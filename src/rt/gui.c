@@ -2978,12 +2978,64 @@ static int          s_pause_open;
 static int          s_pause_resume;      /* the overlay asked to resume */
 static int          s_pause_dirty;       /* the overlay image must be drawn again */
 static int          s_pause_base_dirty;  /* the frozen frame under the scrim must be composed again */
+static int          s_pause_base_upload; /* s_pause_base changed and must be uploaded to the GPU */
 static int          s_pause_have_frame;  /* s_px holds the frozen game frame */
 static int          s_pause_failure_reported;
 static uint64_t     s_pause_next_ns;
-static SDL_Surface  *s_pause_base;       /* the frozen frame under the scrim, at the window's size */
-static SDL_Surface  *s_pause_surface;    /* the overlay image: the base with the pages over it */
+static SDL_Surface  *s_pause_base;       /* the frozen frame under the scrim, at the canvas size */
+static SDL_Surface  *s_pause_surface;    /* transparent premultiplied-alpha menu layer (#5041) */
 static SDL_Renderer *s_pause_ren;        /* draws the pages into s_pause_surface */
+
+/* Numeric pause-loop timing summary (#5041): reset on enter, logged once on leave.
+ * Prints numbers and dimensions only (no title, disc ID, path or device serial). */
+#define PAUSE_STATS_BINS 64u   /* 0.5 ms per bin up to 32 ms, plus one overflow bin */
+typedef struct PauseStats {
+    int      canvas_w, canvas_h;
+    int      display_w, display_h;
+    uint64_t period_us;
+    uint64_t loops;
+    uint64_t presents;
+    uint64_t changed;
+    uint64_t retries;
+    uint64_t late;
+    uint64_t last_present_ns;
+    uint64_t interval_count;
+    uint64_t interval_ns;
+    uint64_t max_ns;
+    uint64_t compose_ns;
+    uint64_t present_ns;
+    uint64_t hist[PAUSE_STATS_BINS + 1u];
+} PauseStats;
+static PauseStats s_pause_stats;
+
+static void gui_pause_stats_log(void) {
+    const PauseStats *st = &s_pause_stats;
+    const double avg_ms = st->interval_count ? (double)st->interval_ns / (double)st->interval_count / 1e6 : 0.0;
+    const double max_ms = (double)st->max_ns / 1e6;
+    double p95_ms = 0.0;
+    if (st->interval_count) {
+        const uint64_t target = (st->interval_count * 95u + 99u) / 100u;
+        uint64_t acc = 0;
+        for (unsigned i = 0; i <= PAUSE_STATS_BINS; i++) {
+            acc += st->hist[i];
+            if (acc >= target) {
+                p95_ms = i < PAUSE_STATS_BINS ? (double)(i + 1u) * 0.5 : max_ms;
+                break;
+            }
+        }
+    }
+    const double compose_avg_ms = st->changed ? (double)st->compose_ns / (double)st->changed / 1e6 : 0.0;
+    const double present_avg_ms = st->presents ? (double)st->present_ns / (double)st->presents / 1e6 : 0.0;
+    fprintf(stderr,
+            "SR_PAUSE: stats canvas=%dx%d display=%dx%d period_us=%llu loops=%llu presents=%llu "
+            "changed=%llu retries=%llu late=%llu avg_ms=%.2f p95_ms=%.2f max_ms=%.2f "
+            "compose_avg_ms=%.2f present_avg_ms=%.2f\n",
+            st->canvas_w, st->canvas_h, st->display_w, st->display_h,
+            (unsigned long long)st->period_us, (unsigned long long)st->loops,
+            (unsigned long long)st->presents, (unsigned long long)st->changed,
+            (unsigned long long)st->retries, (unsigned long long)st->late,
+            avg_ms, p95_ms, max_ms, compose_avg_ms, present_avg_ms);
+}
 static NkOverlayHost *s_pause_host;      /* the pages; NULL shows the base and the notice (no SDL3_ttf or fonts) */
 static int          s_pause_host_tried;
 static char         s_pause_host_error[256];  /* why the pages could not load: the notice's why */
@@ -3345,9 +3397,9 @@ static int gui_pause_compose(int w, int h, int rgba) {
     if (s_pause_base_dirty) {
         if (!gui_pause_compose_base(canvas.w, canvas.h, format, w, h)) return 0;
         s_pause_base_dirty = 0;
+        s_pause_base_upload = 1;
     }
-    SDL_SetSurfaceBlendMode(s_pause_base, SDL_BLENDMODE_NONE);
-    if (!SDL_BlitSurface(s_pause_base, NULL, s_pause_surface, NULL)) return 0;
+    if (!SDL_FillSurfaceRect(s_pause_surface, NULL, 0)) return 0;
     if (s_pause_host) {
         NkOverlayModel model;
         NkOverlayAction action;
@@ -3415,9 +3467,10 @@ static int gui_pause_compose(int w, int h, int rgba) {
             return 1;
         }
         if (!pause_notice_paint(s_pause_ren, &notice)) {
-            /* The notice may have drawn part of its panel before failing. */
+            /* The notice may have drawn part of its panel before failing; clear the menu layer so
+             * the GPU composite shows the frozen base alone. */
             SDL_FlushRenderer(s_pause_ren);
-            if (!SDL_BlitSurface(s_pause_base, NULL, s_pause_surface, NULL)) return 0;
+            if (!SDL_FillSurfaceRect(s_pause_surface, NULL, 0)) return 0;
             return 1;
         }
         SDL_RenderPresent(s_pause_ren);
@@ -3479,7 +3532,9 @@ void gui_pause_enter(void) {
     s_pause_resume = 0;
     s_pause_dirty = 1;
     s_pause_base_dirty = 1;
+    s_pause_base_upload = 0;
     s_pause_next_ns = 0;
+    memset(&s_pause_stats, 0, sizeof(s_pause_stats));
     sdl3vk_set_input_claim(gui_pause_input, NULL);
     s_buttons = 0;
     s_lx = 128;
@@ -3529,8 +3584,11 @@ SrPauseFrame gui_pause_frame(void) {
     if (s_pause_resume) return SR_PAUSE_FRAME_RESUME;
     now = SDL_GetTicksNS();
     if (sdl3vk_window_minimized() || now < s_pause_next_ns) return SR_PAUSE_FRAME_CONTINUE;
+    s_pause_stats.loops++;
     uint64_t period = sdl3vk_display_period_ns();
-    s_pause_next_ns = now + (period ? period : PSP_SCANOUT_PERIOD_NS);
+    uint64_t eff_period = period ? period : PSP_SCANOUT_PERIOD_NS;
+    s_pause_next_ns = now + eff_period;
+    s_pause_stats.period_us = eff_period / 1000u;
     /* A held direction repeats, and a new page's second frame navigates by its layout. */
     if (nk_overlay_host_due(s_pause_host, (double)now / 1e9)) s_pause_dirty = 1;
 
@@ -3540,11 +3598,17 @@ SrPauseFrame gui_pause_frame(void) {
      * pause as a failed overlay present below does: the game meets the same terminal renderer. */
     if (extent < 0) return SR_PAUSE_FRAME_RESUME;
     if (extent == 0) return SR_PAUSE_FRAME_CONTINUE;
-    const void *px = NULL;
-    int pitch = 0, pw = 0, ph = 0;
+    s_pause_stats.display_w = w;
+    s_pause_stats.display_h = h;
+    const void *base_px = NULL, *menu_px = NULL;
+    int base_pitch = 0, menu_pitch = 0, pw = 0, ph = 0;
     if (s_pause_dirty) {
         s_pause_dirty = 0;
-        if (!gui_pause_compose(w, h, rgba)) {
+        const uint64_t t_comp0 = SDL_GetTicksNS();
+        const int composed = gui_pause_compose(w, h, rgba);
+        s_pause_stats.compose_ns += SDL_GetTicksNS() - t_comp0;
+        s_pause_stats.changed++;
+        if (!composed) {
             if (!s_pause_failure_reported) {
                 s_pause_failure_reported = 1;
                 fprintf(stderr, "SR_PAUSE: the overlay image (%dx%d) could not be drawn: %s\n",
@@ -3555,12 +3619,35 @@ SrPauseFrame gui_pause_frame(void) {
             return s_pause_resume ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;
         }
         if (s_pause_resume) return SR_PAUSE_FRAME_RESUME;
-        px = s_pause_surface->pixels;
-        pitch = s_pause_surface->pitch;
+        base_px = s_pause_base_upload ? s_pause_base->pixels : NULL;
+        base_pitch = s_pause_base_upload ? s_pause_base->pitch : 0;
+        menu_px = s_pause_surface->pixels;
+        menu_pitch = s_pause_surface->pitch;
         pw = s_pause_surface->w;
         ph = s_pause_surface->h;
+        s_pause_stats.canvas_w = pw;
+        s_pause_stats.canvas_h = ph;
     }
-    int presented = sdl3vk_present_overlay_scaled(px, pitch, pw, ph);
+    const uint64_t t_pres0 = SDL_GetTicksNS();
+    int presented = sdl3vk_present_overlay_layers(base_px, base_pitch, menu_px, menu_pitch, pw, ph);
+    const uint64_t t_pres1 = SDL_GetTicksNS();
+    s_pause_stats.present_ns += t_pres1 - t_pres0;
+    if (presented == 1) {
+        s_pause_base_upload = 0;
+        s_pause_stats.presents++;
+        if (s_pause_stats.last_present_ns) {
+            const uint64_t dt = t_pres1 - s_pause_stats.last_present_ns;
+            const unsigned bin = dt >= (uint64_t)PAUSE_STATS_BINS * 500000ull
+                                     ? PAUSE_STATS_BINS
+                                     : (unsigned)(dt / 500000ull);
+            s_pause_stats.interval_count++;
+            s_pause_stats.interval_ns += dt;
+            if (dt > s_pause_stats.max_ns) s_pause_stats.max_ns = dt;
+            if (dt > eff_period + 1000000ull) s_pause_stats.late++;
+            s_pause_stats.hist[bin]++;
+        }
+        s_pause_stats.last_present_ns = t_pres1;
+    }
     if (presented == 0) return gui_pause_quit();
     if (presented == 2) {
         s_pause_dirty = 1;
@@ -3586,6 +3673,9 @@ void gui_pause_leave(void) {
     sdl3vk_overlay_release();
     nk_overlay_host_close(s_pause_host);
     gui_pause_free_canvas();
+    gui_pause_stats_log();
+    memset(&s_pause_stats, 0, sizeof(s_pause_stats));
+    s_pause_base_upload = 0;
     s_pause_open = 0;
     sdl3vk_set_play_paused(0);
     s_pause_resume = 0;
@@ -3601,7 +3691,12 @@ void gui_pause_leave(void) {
 static void gui_release_presenter(void) {
 #ifdef SR_SDL3VK
     if (s_sdl3) {
-        if (s_pause_open) sdl3vk_set_input_claim(NULL, NULL);
+        if (s_pause_open) {
+            sdl3vk_set_input_claim(NULL, NULL);
+            gui_pause_stats_log();
+        }
+        memset(&s_pause_stats, 0, sizeof(s_pause_stats));
+        s_pause_base_upload = 0;
         s_pause_open = 0;
         gui_pause_free_canvas();
         /* The pages' fonts, layout core and prompt images go before SDL does; a later

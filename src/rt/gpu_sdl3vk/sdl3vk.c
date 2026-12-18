@@ -42,6 +42,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5124,6 +5125,53 @@ static uint32_t       s_ovl_for_w, s_ovl_for_h;   /* the swapchain extent it was
 static VkFormat       s_ovl_fmt = VK_FORMAT_UNDEFINED;
 static int            s_ovl_valid;
 
+/* Layered pause overlay (#5041): base (opaque frozen frame + scrim) and menu (transparent
+ * premultiplied-alpha UI layer) are uploaded separately and composited on the GPU at canvas
+ * size before the existing copy/blit to the swapchain. Reuses the embedded UI shaders. */
+static const uint32_t k_ovl_layer_vert_spv[] =
+#include "../../ui/shaders/ui_vert.inc"
+;
+static const uint32_t k_ovl_layer_frag_spv[] =
+#include "../../ui/shaders/ui_frag.inc"
+;
+
+typedef struct OverlayLayerVertex {
+    float x, y, u, v;
+    uint8_t rgba[4];
+} OverlayLayerVertex;
+
+static VkImage               s_ovl_layer_base_img;
+static VkDeviceMemory        s_ovl_layer_base_mem;
+static VkBuffer              s_ovl_layer_base_buf;
+static VkDeviceMemory        s_ovl_layer_base_buf_mem;
+static void                 *s_ovl_layer_base_buf_map;
+static VkImage               s_ovl_layer_menu_img;
+static VkDeviceMemory        s_ovl_layer_menu_mem;
+static VkImageView           s_ovl_layer_menu_view;
+static VkBuffer              s_ovl_layer_menu_buf;
+static VkDeviceMemory        s_ovl_layer_menu_buf_mem;
+static void                 *s_ovl_layer_menu_buf_map;
+static VkImage               s_ovl_layer_comp_img;
+static VkDeviceMemory        s_ovl_layer_comp_mem;
+static VkImageView           s_ovl_layer_comp_view;
+static VkFramebuffer         s_ovl_layer_comp_fb;
+static VkBuffer              s_ovl_layer_vbuf;
+static VkDeviceMemory        s_ovl_layer_vbuf_mem;
+static VkRenderPass          s_ovl_layer_pass;
+static VkSampler             s_ovl_layer_sampler;
+static VkDescriptorSetLayout s_ovl_layer_desc_layout;
+static VkDescriptorPool      s_ovl_layer_desc_pool;
+static VkDescriptorSet       s_ovl_layer_desc;
+static VkPipelineLayout      s_ovl_layer_pipe_layout;
+static VkPipeline            s_ovl_layer_pipe;
+static uint32_t              s_ovl_layer_w, s_ovl_layer_h;
+static uint32_t              s_ovl_layer_for_w, s_ovl_layer_for_h;
+static VkFormat              s_ovl_layer_fmt = VK_FORMAT_UNDEFINED;
+static int                   s_ovl_layer_base_valid;
+static int                   s_ovl_layer_menu_valid;
+static int                   s_ovl_layer_composed;
+static int                   s_ovl_layer_valid;
+
 /* The CPU layouts the overlay image can be composed in: 8-bit channels, R,G,B,A or B,G,R,A. The
  * same table (sdl3vk_swap_format_order) is the only set create_swapchain picks from (#4545). */
 static int overlay_format_order(VkFormat fmt, int *rgba) {
@@ -5230,7 +5278,10 @@ int sdl3vk_overlay_extent(int *w, int *h, int *rgba) {
 
 void sdl3vk_overlay_release(void) {
     if (!s_dev) return;
-    if (s_ovl_img || s_ovl_buf) (void)wait_all_present_frames();
+    if (s_ovl_img || s_ovl_buf || s_ovl_layer_base_img || s_ovl_layer_menu_img ||
+        s_ovl_layer_comp_img || s_ovl_layer_base_buf || s_ovl_layer_menu_buf ||
+        s_ovl_layer_vbuf || s_ovl_layer_pipe || s_ovl_layer_pass)
+        (void)wait_all_present_frames();
     if (s_ovl_buf_map) vkUnmapMemory(s_dev, s_ovl_buf_mem);
     if (s_ovl_buf)     vkDestroyBuffer(s_dev, s_ovl_buf, NULL);
     if (s_ovl_buf_mem) vkFreeMemory(s_dev, s_ovl_buf_mem, NULL);
@@ -5245,6 +5296,61 @@ void sdl3vk_overlay_release(void) {
     s_ovl_for_w = s_ovl_for_h = 0;
     s_ovl_fmt = VK_FORMAT_UNDEFINED;
     s_ovl_valid = 0;
+
+    if (s_ovl_layer_pipe)         vkDestroyPipeline(s_dev, s_ovl_layer_pipe, NULL);
+    if (s_ovl_layer_pipe_layout)  vkDestroyPipelineLayout(s_dev, s_ovl_layer_pipe_layout, NULL);
+    if (s_ovl_layer_desc_pool)    vkDestroyDescriptorPool(s_dev, s_ovl_layer_desc_pool, NULL);
+    if (s_ovl_layer_desc_layout)  vkDestroyDescriptorSetLayout(s_dev, s_ovl_layer_desc_layout, NULL);
+    if (s_ovl_layer_sampler)      vkDestroySampler(s_dev, s_ovl_layer_sampler, NULL);
+    if (s_ovl_layer_comp_fb)      vkDestroyFramebuffer(s_dev, s_ovl_layer_comp_fb, NULL);
+    if (s_ovl_layer_pass)         vkDestroyRenderPass(s_dev, s_ovl_layer_pass, NULL);
+    if (s_ovl_layer_comp_view)    vkDestroyImageView(s_dev, s_ovl_layer_comp_view, NULL);
+    if (s_ovl_layer_comp_img)     vkDestroyImage(s_dev, s_ovl_layer_comp_img, NULL);
+    if (s_ovl_layer_comp_mem)     vkFreeMemory(s_dev, s_ovl_layer_comp_mem, NULL);
+    if (s_ovl_layer_menu_view)    vkDestroyImageView(s_dev, s_ovl_layer_menu_view, NULL);
+    if (s_ovl_layer_menu_img)     vkDestroyImage(s_dev, s_ovl_layer_menu_img, NULL);
+    if (s_ovl_layer_menu_mem)     vkFreeMemory(s_dev, s_ovl_layer_menu_mem, NULL);
+    if (s_ovl_layer_base_img)     vkDestroyImage(s_dev, s_ovl_layer_base_img, NULL);
+    if (s_ovl_layer_base_mem)     vkFreeMemory(s_dev, s_ovl_layer_base_mem, NULL);
+    if (s_ovl_layer_vbuf)         vkDestroyBuffer(s_dev, s_ovl_layer_vbuf, NULL);
+    if (s_ovl_layer_vbuf_mem)     vkFreeMemory(s_dev, s_ovl_layer_vbuf_mem, NULL);
+    if (s_ovl_layer_menu_buf_map) vkUnmapMemory(s_dev, s_ovl_layer_menu_buf_mem);
+    if (s_ovl_layer_menu_buf)     vkDestroyBuffer(s_dev, s_ovl_layer_menu_buf, NULL);
+    if (s_ovl_layer_menu_buf_mem) vkFreeMemory(s_dev, s_ovl_layer_menu_buf_mem, NULL);
+    if (s_ovl_layer_base_buf_map) vkUnmapMemory(s_dev, s_ovl_layer_base_buf_mem);
+    if (s_ovl_layer_base_buf)     vkDestroyBuffer(s_dev, s_ovl_layer_base_buf, NULL);
+    if (s_ovl_layer_base_buf_mem) vkFreeMemory(s_dev, s_ovl_layer_base_buf_mem, NULL);
+    s_ovl_layer_pipe = VK_NULL_HANDLE;
+    s_ovl_layer_pipe_layout = VK_NULL_HANDLE;
+    s_ovl_layer_desc_pool = VK_NULL_HANDLE;
+    s_ovl_layer_desc = VK_NULL_HANDLE;
+    s_ovl_layer_desc_layout = VK_NULL_HANDLE;
+    s_ovl_layer_sampler = VK_NULL_HANDLE;
+    s_ovl_layer_comp_fb = VK_NULL_HANDLE;
+    s_ovl_layer_pass = VK_NULL_HANDLE;
+    s_ovl_layer_comp_view = VK_NULL_HANDLE;
+    s_ovl_layer_comp_img = VK_NULL_HANDLE;
+    s_ovl_layer_comp_mem = VK_NULL_HANDLE;
+    s_ovl_layer_menu_view = VK_NULL_HANDLE;
+    s_ovl_layer_menu_img = VK_NULL_HANDLE;
+    s_ovl_layer_menu_mem = VK_NULL_HANDLE;
+    s_ovl_layer_base_img = VK_NULL_HANDLE;
+    s_ovl_layer_base_mem = VK_NULL_HANDLE;
+    s_ovl_layer_vbuf = VK_NULL_HANDLE;
+    s_ovl_layer_vbuf_mem = VK_NULL_HANDLE;
+    s_ovl_layer_menu_buf_map = NULL;
+    s_ovl_layer_menu_buf = VK_NULL_HANDLE;
+    s_ovl_layer_menu_buf_mem = VK_NULL_HANDLE;
+    s_ovl_layer_base_buf_map = NULL;
+    s_ovl_layer_base_buf = VK_NULL_HANDLE;
+    s_ovl_layer_base_buf_mem = VK_NULL_HANDLE;
+    s_ovl_layer_w = s_ovl_layer_h = 0;
+    s_ovl_layer_for_w = s_ovl_layer_for_h = 0;
+    s_ovl_layer_fmt = VK_FORMAT_UNDEFINED;
+    s_ovl_layer_base_valid = 0;
+    s_ovl_layer_menu_valid = 0;
+    s_ovl_layer_composed = 0;
+    s_ovl_layer_valid = 0;
 }
 
 static int overlay_ensure(uint32_t w, uint32_t h) {
@@ -5341,18 +5447,22 @@ int sdl3vk_present_overlay(const void *px, int pitch) {
 /* The blit that shows an overlay image smaller than the swapchain (#4621): all of the image,
  * the right way up, over the whole swapchain image, filtered linearly. Returns the filter to
  * blit with. The capture selftest checks the region and filter the present uses. */
-static VkFilter overlay_scale_blit(VkImageBlit *ib) {
+static VkFilter overlay_scale_blit_for(uint32_t src_w, uint32_t src_h, VkImageBlit *ib) {
     memset(ib, 0, sizeof(*ib));
     ib->srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     ib->srcSubresource.layerCount = 1;
     ib->dstSubresource = ib->srcSubresource;
-    ib->srcOffsets[1].x = (int32_t)s_ovl_w;
-    ib->srcOffsets[1].y = (int32_t)s_ovl_h;
+    ib->srcOffsets[1].x = (int32_t)src_w;
+    ib->srcOffsets[1].y = (int32_t)src_h;
     ib->srcOffsets[1].z = 1;
     ib->dstOffsets[1].x = (int32_t)s_swap_ext.width;
     ib->dstOffsets[1].y = (int32_t)s_swap_ext.height;
     ib->dstOffsets[1].z = 1;
     return VK_FILTER_LINEAR;
+}
+
+static VkFilter overlay_scale_blit(VkImageBlit *ib) {
+    return overlay_scale_blit_for(s_ovl_w, s_ovl_h, ib);
 }
 
 int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
@@ -5500,6 +5610,577 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
         return -1;
     case PRESENT_SURFACE_LOST:
         /* Enqueued, as in present_common: the surface is replaced once the queue is idle. */
+        s_frame_cursor = (s_frame_cursor + 1) % PRESENT_FRAMES;
+        s_surface_lost = 1;
+        return surface_ready() > 0 ? 2 : -1;
+    case PRESENT_TERMINAL:
+    case PRESENT_UNCLASSIFIED:
+    default:
+        s_renderer_terminal = 1;
+        fprintf(stderr, "sdl3vk: pause overlay present failed: %s\n", why ? why : "terminal");
+        return -1;
+    }
+}
+
+static int overlay_create_host_buf(VkDeviceSize size, VkBufferUsageFlags usage,
+                                   VkBuffer *out_buf, VkDeviceMemory *out_mem, void **out_map) {
+    VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    bci.size = size;
+    bci.usage = usage;
+    if (vkCreateBuffer(s_dev, &bci, NULL, out_buf) != VK_SUCCESS) return 0;
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(s_dev, *out_buf, &mr);
+    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mai.memoryTypeIndex == UINT32_MAX ||
+        vkAllocateMemory(s_dev, &mai, NULL, out_mem) != VK_SUCCESS ||
+        vkBindBufferMemory(s_dev, *out_buf, *out_mem, 0) != VK_SUCCESS)
+        return 0;
+    if (out_map && vkMapMemory(s_dev, *out_mem, 0, VK_WHOLE_SIZE, 0, out_map) != VK_SUCCESS)
+        return 0;
+    return 1;
+}
+
+static int overlay_create_dev_image(uint32_t w, uint32_t h, VkFormat fmt,
+                                    VkImageCreateFlags flags, VkImageUsageFlags usage,
+                                    VkImage *out_img, VkDeviceMemory *out_mem) {
+    VkImageCreateInfo imi = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    imi.flags = flags;
+    imi.imageType = VK_IMAGE_TYPE_2D;
+    imi.format = fmt;
+    imi.extent.width = w;
+    imi.extent.height = h;
+    imi.extent.depth = 1;
+    imi.mipLevels = 1;
+    imi.arrayLayers = 1;
+    imi.samples = VK_SAMPLE_COUNT_1_BIT;
+    imi.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imi.usage = usage;
+    imi.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(s_dev, &imi, NULL, out_img) != VK_SUCCESS) return 0;
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(s_dev, *out_img, &mr);
+    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mai.memoryTypeIndex == UINT32_MAX ||
+        vkAllocateMemory(s_dev, &mai, NULL, out_mem) != VK_SUCCESS ||
+        vkBindImageMemory(s_dev, *out_img, *out_mem, 0) != VK_SUCCESS)
+        return 0;
+    return 1;
+}
+
+static int overlay_create_view(VkImage img, VkFormat fmt, VkImageView *out_view) {
+    VkImageViewCreateInfo ivci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    ivci.image = img;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = fmt;
+    ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    ivci.subresourceRange.levelCount = 1;
+    ivci.subresourceRange.layerCount = 1;
+    return vkCreateImageView(s_dev, &ivci, NULL, out_view) == VK_SUCCESS;
+}
+
+static int overlay_layers_ensure(uint32_t w, uint32_t h) {
+    if (s_ovl_layer_comp_img && s_ovl_layer_w == w && s_ovl_layer_h == h &&
+        s_ovl_layer_fmt == s_swap_fmt)
+        return 1;
+    sdl3vk_overlay_release();
+    int rgba = 0;
+    if (!overlay_format_order(s_swap_fmt, &rgba)) goto fail;
+    if (s_pdev_api_version < VK_API_VERSION_1_1) {
+        fprintf(stderr, "sdl3vk: pause overlay layers need Vulkan 1.1+ for embedded SPIR-V 1.3\n");
+        goto fail;
+    }
+    /* Composite in UNORM space so fixed-function blending matches SDL's software blend even when
+     * the swapchain uses an _SRGB format; the composite image itself keeps s_swap_fmt so the final
+     * copy or linear blit to the swapchain behaves identically to the single-image overlay path. */
+    const VkFormat unorm_fmt = rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
+    const VkDeviceSize layer_bytes = (VkDeviceSize)w * (VkDeviceSize)h * 4u;
+    if (!overlay_create_host_buf(layer_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                 &s_ovl_layer_base_buf, &s_ovl_layer_base_buf_mem,
+                                 &s_ovl_layer_base_buf_map))
+        goto fail;
+    if (!overlay_create_host_buf(layer_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                 &s_ovl_layer_menu_buf, &s_ovl_layer_menu_buf_mem,
+                                 &s_ovl_layer_menu_buf_map))
+        goto fail;
+    {
+        void *vmap = NULL;
+        const float fw = (float)w, fh = (float)h;
+        const OverlayLayerVertex quad[4] = {
+            { 0.0f, 0.0f, 0.0f, 0.0f, { 255, 255, 255, 255 } },
+            { fw,   0.0f, 1.0f, 0.0f, { 255, 255, 255, 255 } },
+            { 0.0f, fh,   0.0f, 1.0f, { 255, 255, 255, 255 } },
+            { fw,   fh,   1.0f, 1.0f, { 255, 255, 255, 255 } },
+        };
+        if (!overlay_create_host_buf(sizeof(quad), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                     &s_ovl_layer_vbuf, &s_ovl_layer_vbuf_mem, &vmap))
+            goto fail;
+        memcpy(vmap, quad, sizeof(quad));
+        vkUnmapMemory(s_dev, s_ovl_layer_vbuf_mem);
+    }
+    if (!overlay_create_dev_image(w, h, s_swap_fmt, 0,
+                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                  &s_ovl_layer_base_img, &s_ovl_layer_base_mem))
+        goto fail;
+    if (!overlay_create_dev_image(w, h, unorm_fmt, 0,
+                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                  &s_ovl_layer_menu_img, &s_ovl_layer_menu_mem) ||
+        !overlay_create_view(s_ovl_layer_menu_img, unorm_fmt, &s_ovl_layer_menu_view))
+        goto fail;
+    if (!overlay_create_dev_image(w, h, s_swap_fmt,
+                                  s_swap_fmt != unorm_fmt ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
+                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                  &s_ovl_layer_comp_img, &s_ovl_layer_comp_mem) ||
+        !overlay_create_view(s_ovl_layer_comp_img, unorm_fmt, &s_ovl_layer_comp_view))
+        goto fail;
+
+    {
+        VkAttachmentDescription att = {0};
+        att.format = unorm_fmt;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        VkAttachmentReference ref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        VkSubpassDescription sub = {0};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &ref;
+        VkSubpassDependency dep = {0};
+        dep.srcSubpass = 0;
+        dep.dstSubpass = VK_SUBPASS_EXTERNAL;
+        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        dep.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+        VkRenderPassCreateInfo rpci = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+        rpci.attachmentCount = 1;
+        rpci.pAttachments = &att;
+        rpci.subpassCount = 1;
+        rpci.pSubpasses = &sub;
+        rpci.dependencyCount = 1;
+        rpci.pDependencies = &dep;
+        if (vkCreateRenderPass(s_dev, &rpci, NULL, &s_ovl_layer_pass) != VK_SUCCESS) goto fail;
+    }
+    {
+        VkFramebufferCreateInfo fbci = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+        fbci.renderPass = s_ovl_layer_pass;
+        fbci.attachmentCount = 1;
+        fbci.pAttachments = &s_ovl_layer_comp_view;
+        fbci.width = w;
+        fbci.height = h;
+        fbci.layers = 1;
+        if (vkCreateFramebuffer(s_dev, &fbci, NULL, &s_ovl_layer_comp_fb) != VK_SUCCESS) goto fail;
+    }
+    {
+        VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+        sci.magFilter = VK_FILTER_NEAREST;
+        sci.minFilter = VK_FILTER_NEAREST;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (vkCreateSampler(s_dev, &sci, NULL, &s_ovl_layer_sampler) != VK_SUCCESS) goto fail;
+    }
+    {
+        VkDescriptorSetLayoutBinding dslb = {0};
+        dslb.binding = 0;
+        dslb.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        dslb.descriptorCount = 1;
+        dslb.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo dslci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+        };
+        dslci.bindingCount = 1;
+        dslci.pBindings = &dslb;
+        if (vkCreateDescriptorSetLayout(s_dev, &dslci, NULL, &s_ovl_layer_desc_layout) != VK_SUCCESS)
+            goto fail;
+
+        VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 };
+        VkDescriptorPoolCreateInfo dpci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+        dpci.maxSets = 1;
+        dpci.poolSizeCount = 1;
+        dpci.pPoolSizes = &dps;
+        if (vkCreateDescriptorPool(s_dev, &dpci, NULL, &s_ovl_layer_desc_pool) != VK_SUCCESS)
+            goto fail;
+
+        VkDescriptorSetAllocateInfo dsai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+        dsai.descriptorPool = s_ovl_layer_desc_pool;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &s_ovl_layer_desc_layout;
+        if (vkAllocateDescriptorSets(s_dev, &dsai, &s_ovl_layer_desc) != VK_SUCCESS) goto fail;
+
+        VkDescriptorImageInfo dii = {0};
+        dii.sampler = s_ovl_layer_sampler;
+        dii.imageView = s_ovl_layer_menu_view;
+        dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkWriteDescriptorSet wds = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+        wds.dstSet = s_ovl_layer_desc;
+        wds.dstBinding = 0;
+        wds.descriptorCount = 1;
+        wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wds.pImageInfo = &dii;
+        vkUpdateDescriptorSets(s_dev, 1, &wds, 0, NULL);
+    }
+    {
+        VkPushConstantRange pcr = { VK_SHADER_STAGE_VERTEX_BIT, 0, (uint32_t)(sizeof(float) * 2u) };
+        VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &s_ovl_layer_desc_layout;
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &pcr;
+        if (vkCreatePipelineLayout(s_dev, &plci, NULL, &s_ovl_layer_pipe_layout) != VK_SUCCESS)
+            goto fail;
+    }
+    {
+        VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+        smci.codeSize = sizeof(k_ovl_layer_vert_spv);
+        smci.pCode = k_ovl_layer_vert_spv;
+        VkResult vr = vkCreateShaderModule(s_dev, &smci, NULL, &vert);
+        smci.codeSize = sizeof(k_ovl_layer_frag_spv);
+        smci.pCode = k_ovl_layer_frag_spv;
+        VkResult fr = vr == VK_SUCCESS ? vkCreateShaderModule(s_dev, &smci, NULL, &frag)
+                                       : VK_ERROR_INITIALIZATION_FAILED;
+        VkResult pr = VK_ERROR_INITIALIZATION_FAILED;
+        if (vr == VK_SUCCESS && fr == VK_SUCCESS) {
+            VkPipelineShaderStageCreateInfo stages[2] = {
+                { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                  .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vert, .pName = "main" },
+                { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                  .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = frag, .pName = "main" },
+            };
+            VkVertexInputBindingDescription vbind = {
+                0, (uint32_t)sizeof(OverlayLayerVertex), VK_VERTEX_INPUT_RATE_VERTEX
+            };
+            VkVertexInputAttributeDescription vattr[3] = {
+                { 0, 0, VK_FORMAT_R32G32_SFLOAT, (uint32_t)offsetof(OverlayLayerVertex, x) },
+                { 1, 0, VK_FORMAT_R32G32_SFLOAT, (uint32_t)offsetof(OverlayLayerVertex, u) },
+                { 2, 0, VK_FORMAT_R8G8B8A8_UNORM, (uint32_t)offsetof(OverlayLayerVertex, rgba) },
+            };
+            VkPipelineVertexInputStateCreateInfo vi = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+                .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &vbind,
+                .vertexAttributeDescriptionCount = 3, .pVertexAttributeDescriptions = vattr,
+            };
+            VkPipelineInputAssemblyStateCreateInfo ia = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+            };
+            VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+            VkRect2D sc = { { 0, 0 }, { w, h } };
+            VkPipelineViewportStateCreateInfo vps = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                .viewportCount = 1, .pViewports = &vp,
+                .scissorCount = 1, .pScissors = &sc,
+            };
+            VkPipelineRasterizationStateCreateInfo rs = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                .polygonMode = VK_POLYGON_MODE_FILL,
+                .cullMode = VK_CULL_MODE_NONE,
+                .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+                .lineWidth = 1.0f,
+            };
+            VkPipelineMultisampleStateCreateInfo ms = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+            };
+            VkPipelineColorBlendAttachmentState cba = {0};
+            cba.blendEnable = VK_TRUE;
+            cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            cba.colorBlendOp = VK_BLEND_OP_ADD;
+            cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            cba.alphaBlendOp = VK_BLEND_OP_ADD;
+            cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                 VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+            VkPipelineColorBlendStateCreateInfo cb = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                .attachmentCount = 1, .pAttachments = &cba,
+            };
+            VkGraphicsPipelineCreateInfo gpci = {
+                .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                .stageCount = 2, .pStages = stages,
+                .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+                .pViewportState = &vps, .pRasterizationState = &rs,
+                .pMultisampleState = &ms, .pColorBlendState = &cb,
+                .layout = s_ovl_layer_pipe_layout, .renderPass = s_ovl_layer_pass,
+            };
+            pr = vkCreateGraphicsPipelines(s_dev, VK_NULL_HANDLE, 1, &gpci, NULL, &s_ovl_layer_pipe);
+        }
+        if (frag) vkDestroyShaderModule(s_dev, frag, NULL);
+        if (vert) vkDestroyShaderModule(s_dev, vert, NULL);
+        if (pr != VK_SUCCESS) goto fail;
+    }
+
+    s_ovl_layer_w = w;
+    s_ovl_layer_h = h;
+    s_ovl_layer_fmt = s_swap_fmt;
+    return 1;
+fail:
+    fprintf(stderr, "sdl3vk: pause overlay layers (%ux%u) could not be created\n", w, h);
+    sdl3vk_overlay_release();
+    return 0;
+}
+
+static void overlay_copy_rows(void *dst, const void *src, int pitch, uint32_t w, uint32_t h) {
+    const size_t row = (size_t)w * 4u;
+    if ((size_t)pitch == row)
+        memcpy(dst, src, row * h);
+    else
+        for (uint32_t y = 0; y < h; y++)
+            memcpy((uint8_t *)dst + y * row, (const uint8_t *)src + (size_t)y * (size_t)pitch, row);
+}
+
+static int overlay_upload_layers(const void *base_px, int base_pitch,
+                                 const void *menu_px, int menu_pitch) {
+    const size_t row = (size_t)s_ovl_layer_w * 4u;
+    if (base_px && (base_pitch < 0 || (size_t)base_pitch < row)) return 0;
+    if (menu_px && (menu_pitch < 0 || (size_t)menu_pitch < row)) return 0;
+    if (!wait_all_present_frames()) return 0;
+    if (base_px)
+        overlay_copy_rows(s_ovl_layer_base_buf_map, base_px, base_pitch, s_ovl_layer_w, s_ovl_layer_h);
+    if (menu_px)
+        overlay_copy_rows(s_ovl_layer_menu_buf_map, menu_px, menu_pitch, s_ovl_layer_w, s_ovl_layer_h);
+
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkResetCommandBuffer(s_cmd, 0) != VK_SUCCESS) return 0;
+    if (vkBeginCommandBuffer(s_cmd, &bi) != VK_SUCCESS) return 0;
+    VkBufferImageCopy bic = {0};
+    bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    bic.imageSubresource.layerCount = 1;
+    bic.imageExtent.width = s_ovl_layer_w;
+    bic.imageExtent.height = s_ovl_layer_h;
+    bic.imageExtent.depth = 1;
+    if (base_px) {
+        barrier(s_cmd, s_ovl_layer_base_img, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vkCmdCopyBufferToImage(s_cmd, s_ovl_layer_base_buf, s_ovl_layer_base_img,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        barrier(s_cmd, s_ovl_layer_base_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT);
+    }
+    if (menu_px) {
+        barrier(s_cmd, s_ovl_layer_menu_img, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vkCmdCopyBufferToImage(s_cmd, s_ovl_layer_menu_buf, s_ovl_layer_menu_img,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        barrier(s_cmd, s_ovl_layer_menu_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    }
+    if (vkEndCommandBuffer(s_cmd) != VK_SUCCESS) return 0;
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &s_cmd;
+    if (vkResetFences(s_dev, 1, &s_fence) != VK_SUCCESS) return 0;
+    if (vkQueueSubmit(s_queue, 1, &si, s_fence) != VK_SUCCESS) return 0;
+    if (vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        fprintf(stderr, "sdl3vk: pause overlay layer upload fence wait failed; the renderer is terminal\n");
+        s_renderer_terminal = 1;
+        return 0;
+    }
+    if (base_px) s_ovl_layer_base_valid = 1;
+    if (menu_px) s_ovl_layer_menu_valid = 1;
+    s_ovl_layer_composed = 0;
+    return 1;
+}
+
+static void overlay_record_composite(VkCommandBuffer cmd) {
+    barrier(cmd, s_ovl_layer_comp_img, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkImageCopy ic = {0};
+    ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    ic.srcSubresource.layerCount = 1;
+    ic.dstSubresource = ic.srcSubresource;
+    ic.extent.width = s_ovl_layer_w;
+    ic.extent.height = s_ovl_layer_h;
+    ic.extent.depth = 1;
+    vkCmdCopyImage(cmd, s_ovl_layer_base_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   s_ovl_layer_comp_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    barrier(cmd, s_ovl_layer_comp_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    VkRenderPassBeginInfo rpbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rpbi.renderPass = s_ovl_layer_pass;
+    rpbi.framebuffer = s_ovl_layer_comp_fb;
+    rpbi.renderArea.extent.width = s_ovl_layer_w;
+    rpbi.renderArea.extent.height = s_ovl_layer_h;
+    vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_ovl_layer_pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_ovl_layer_pipe_layout,
+                            0, 1, &s_ovl_layer_desc, 0, NULL);
+    const float size[2] = { (float)s_ovl_layer_w, (float)s_ovl_layer_h };
+    vkCmdPushConstants(cmd, s_ovl_layer_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT,
+                       0, (uint32_t)sizeof(size), size);
+    const VkDeviceSize voff = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &s_ovl_layer_vbuf, &voff);
+    vkCmdDraw(cmd, 4, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+}
+
+int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
+                                  const void *menu_px, int menu_pitch,
+                                  int iw, int ih) {
+    if (s_renderer_terminal || !s_dev) return -1;
+    if (s_quit_requested) return 0;
+    if (s_app_background || s_surface_lost || !s_swap) return surface_ready() > 0 ? 2 : -1;
+    int order = 0;
+    const uint32_t w = s_swap_ext.width, h = s_swap_ext.height;
+    if (!overlay_format_order(s_swap_fmt, &order)) return -1;
+    if (base_px || menu_px) {
+        if (iw <= 0 || ih <= 0) return -1;
+        if ((uint32_t)iw > w || (uint32_t)ih > h) return 2;
+        if (!overlay_layers_ensure((uint32_t)iw, (uint32_t)ih)) {
+            s_ovl_layer_valid = 0;
+            return -1;
+        }
+        if ((!base_px && !s_ovl_layer_base_valid) || (!menu_px && !s_ovl_layer_menu_valid))
+            return 2;
+        if (!overlay_upload_layers(base_px, base_pitch, menu_px, menu_pitch)) {
+            s_ovl_layer_valid = 0;
+            return -1;
+        }
+        s_ovl_layer_for_w = w;
+        s_ovl_layer_for_h = h;
+    }
+    if (!s_ovl_layer_base_valid || !s_ovl_layer_menu_valid ||
+        s_ovl_layer_for_w != w || s_ovl_layer_for_h != h || s_ovl_layer_fmt != s_swap_fmt ||
+        (!base_px && !menu_px && (!s_ovl_layer_valid || !s_ovl_layer_composed)))
+        return 2;
+
+    PresentFrame *f = &s_frame[s_frame_cursor];
+    if (!wait_present_frame(f)) return -1;
+    uint32_t idx = 0;
+    VkResult ar = PSTEP_VK(PSTEP_ACQUIRE, vkAcquireNextImageKHR(s_dev, s_swap, UINT64_MAX, f->sem_acq,
+                                                                VK_NULL_HANDLE, &idx));
+    if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+        if (!create_swapchain()) {
+            if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;
+            if (!sdl3vk_window_minimized()) return -1;
+        }
+        return 2;
+    }
+    if (ar == VK_ERROR_SURFACE_LOST_KHR) {
+        s_surface_lost = 1;
+        return surface_ready() > 0 ? 2 : -1;
+    }
+    if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
+        if (ar == VK_ERROR_DEVICE_LOST) s_renderer_terminal = 1;
+        return -1;
+    }
+    const char *fail_why = NULL;
+    if (s_swap_img_fence[idx] && s_swap_img_fence[idx] != f->fence &&
+        vkWaitForFences(s_dev, 1, &s_swap_img_fence[idx], VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+        fail_why = "swapchain image fence wait failed";
+    s_swap_img_fence[idx] = f->fence;
+
+    VkCommandBuffer cmd = f->cmd;
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (!fail_why && vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) fail_why = "vkResetCommandBuffer failed";
+    if (!fail_why && vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) fail_why = "vkBeginCommandBuffer failed";
+    if (fail_why) {
+        fprintf(stderr, "sdl3vk: pause overlay: %s; the renderer is terminal\n", fail_why);
+        s_renderer_terminal = 1;
+        return -1;
+    }
+    if (!s_ovl_layer_composed) overlay_record_composite(cmd);
+    barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    if (s_ovl_layer_w == w && s_ovl_layer_h == h) {
+        VkImageCopy ic = {0};
+        ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ic.srcSubresource.layerCount = 1;
+        ic.dstSubresource = ic.srcSubresource;
+        ic.extent.width = w; ic.extent.height = h; ic.extent.depth = 1;
+        vkCmdCopyImage(cmd, s_ovl_layer_comp_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    } else {
+        VkImageBlit ib;
+        const VkFilter filter = overlay_scale_blit_for(s_ovl_layer_w, s_ovl_layer_h, &ib);
+        vkCmdBlitImage(cmd, s_ovl_layer_comp_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ib, filter);
+    }
+    barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) fail_why = "vkEndCommandBuffer failed";
+
+    VkPipelineStageFlags wait_st = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.waitSemaphoreCount = 1;
+    si.pWaitSemaphores = &f->sem_acq;
+    si.pWaitDstStageMask = &wait_st;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &s_swap_sem_done[idx];
+    if (!fail_why && vkResetFences(s_dev, 1, &f->fence) != VK_SUCCESS) fail_why = "vkResetFences failed";
+    if (!fail_why && vkQueueSubmit(s_queue, 1, &si, f->fence) != VK_SUCCESS) fail_why = "vkQueueSubmit failed";
+    if (fail_why) {
+        fprintf(stderr, "sdl3vk: pause overlay: %s; the renderer is terminal\n", fail_why);
+        s_renderer_terminal = 1;
+        return -1;
+    }
+    present_frame_submitted(f);
+    f->source = VK_NULL_HANDLE;
+    s_ovl_layer_valid = 1;
+    s_ovl_layer_composed = 1;
+
+    VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores = &s_swap_sem_done[idx];
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &s_swap;
+    pi.pImageIndices = &idx;
+    int did_present = 0;
+    const char *why = NULL;
+    const PresentDisposition disp =
+        classify_present(PSTEP_VK(PSTEP_PRESENT, vkQueuePresentKHR(s_queue, &pi)), &did_present, &why);
+    if (did_present) s_surface_proven = 1;
+    switch (disp) {
+    case PRESENT_OK:
+        s_frame_cursor = (s_frame_cursor + 1) % PRESENT_FRAMES;
+        return 1;
+    case PRESENT_ENQUEUED_REBUILD:
+    case PRESENT_OUT_OF_DATE:
+        s_frame_cursor = (s_frame_cursor + 1) % PRESENT_FRAMES;
+        if (disp == PRESENT_ENQUEUED_REBUILD && !swap_suboptimal_needs_rebuild()) return 1;
+        if (!create_swapchain()) {
+            if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;
+            if (!sdl3vk_window_minimized()) {
+                s_renderer_terminal = 1;
+                fprintf(stderr, "sdl3vk: pause overlay: swapchain rebuild failed\n");
+                return -1;
+            }
+        }
+        return 2;
+    case PRESENT_NOT_ENQUEUED:
+        if (!recover_unenqueued_present(f, idx) || (!create_swapchain() && !s_surface_lost))
+            s_renderer_terminal = 1;
+        fprintf(stderr, "sdl3vk: pause overlay present failed: %s\n", why ? why : "not enqueued");
+        return -1;
+    case PRESENT_SURFACE_LOST:
         s_frame_cursor = (s_frame_cursor + 1) % PRESENT_FRAMES;
         s_surface_lost = 1;
         return surface_ready() > 0 ? 2 : -1;

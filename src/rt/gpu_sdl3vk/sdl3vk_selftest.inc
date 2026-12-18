@@ -5190,6 +5190,56 @@ static int sdl3vk_unsupported_display_selftest(void) {
 }
 #endif
 
+static int selftest_readback_overlay_comp(uint32_t w, uint32_t h, uint32_t *out) {
+    if (!wait_all_present_frames()) return 0;
+    VkBuffer rbuf = VK_NULL_HANDLE;
+    VkDeviceMemory rmem = VK_NULL_HANDLE;
+    void *rmap = NULL;
+    const VkDeviceSize rbytes = (VkDeviceSize)w * (VkDeviceSize)h * 4u;
+    int got = 0;
+    if (overlay_create_host_buf(rbytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rbuf, &rmem, &rmap)) {
+        VkCommandBufferBeginInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        };
+        VkBufferImageCopy bic = {0};
+        bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        bic.imageSubresource.layerCount = 1;
+        bic.imageExtent.width = w;
+        bic.imageExtent.height = h;
+        bic.imageExtent.depth = 1;
+        VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &s_cmd;
+        if (vkResetCommandBuffer(s_cmd, 0) == VK_SUCCESS &&
+            vkBeginCommandBuffer(s_cmd, &bi) == VK_SUCCESS) {
+            vkCmdCopyImageToBuffer(s_cmd, s_ovl_layer_comp_img,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbuf, 1, &bic);
+            VkBufferMemoryBarrier bb = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = rbuf, .offset = 0, .size = rbytes,
+            };
+            vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                 0, 0, NULL, 1, &bb, 0, NULL);
+            if (vkEndCommandBuffer(s_cmd) == VK_SUCCESS &&
+                vkResetFences(s_dev, 1, &s_fence) == VK_SUCCESS &&
+                vkQueueSubmit(s_queue, 1, &si, s_fence) == VK_SUCCESS &&
+                vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS) {
+                memcpy(out, rmap, (size_t)rbytes);
+                got = 1;
+            }
+        }
+    }
+    if (rmap) vkUnmapMemory(s_dev, rmem);
+    if (rbuf) vkDestroyBuffer(s_dev, rbuf, NULL);
+    if (rmem) vkFreeMemory(s_dev, rmem, NULL);
+    return got;
+}
+
 static int sdl3vk_capture_selftest_body(void) {
     int ok = 1;
     int surface_failed = 0;
@@ -5513,6 +5563,131 @@ static int sdl3vk_capture_selftest_body(void) {
                      shown_blit.dstOffsets[0].z != 0 || shown_blit.dstOffsets[1].x != ow ||
                      shown_blit.dstOffsets[1].y != oh || shown_blit.dstOffsets[1].z != 1)) {
             fprintf(stderr, "overlay canvas: a %dx%d image is blitted from %d,%d-%d,%d to "
+                            "%d,%d-%d,%d with filter %d (want 0,0-%d,%d to 0,0-%d,%d, linear)\n",
+                    cw, ch, shown_blit.srcOffsets[0].x, shown_blit.srcOffsets[0].y,
+                    shown_blit.srcOffsets[1].x, shown_blit.srcOffsets[1].y,
+                    shown_blit.dstOffsets[0].x, shown_blit.dstOffsets[0].y,
+                    shown_blit.dstOffsets[1].x, shown_blit.dstOffsets[1].y, (int)shown_filter, cw,
+                    ch, ow, oh);
+            ok = 0;
+        }
+    }
+
+    /* ---- layered pause overlay composite (#5041) --------------------------------------
+     * Base (opaque) and menu (transparent premultiplied-alpha) layers uploaded separately,
+     * composited on the GPU at canvas size (menu + base*(1 - menu.a)), scaled up linearly
+     * when smaller than the swapchain, re-presented with both NULL without uploading,
+     * updated with menu-only (base NULL, preserving base), and checked by GPU readback. */
+    {
+        int ow = 0, oh = 0, orgba = 0, have = 0;
+        int both_r = -9, again_r = -9, menu_only_r = -9, stale_r = -9, full_r = -9;
+        uint32_t up_w = 0, up_h = 0, full_w = 0, full_h = 0;
+        VkImageBlit shown_blit;
+        VkFilter shown_filter = VK_FILTER_NEAREST;
+        memset(&shown_blit, 0, sizeof(shown_blit));
+        const int verr0 = sdl3vk_validation_error_count();
+        int cw = 0, ch = 0;
+        int rb_ok = 0, rb2_ok = 0;
+        if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 && ow >= 6 && oh >= 6) {
+            cw = ow * 2 / 3;
+            ch = oh * 2 / 3;
+            const size_t n = (size_t)(ow + 1) * (size_t)oh;
+            uint32_t *base_px = (uint32_t *)malloc(n * 4u);
+            uint32_t *menu_px = (uint32_t *)malloc(n * 4u);
+            uint32_t *rb_px = (uint32_t *)malloc((size_t)cw * (size_t)ch * 4u);
+            if (base_px && menu_px && rb_px) {
+                have = 1;
+                /* Pixel bytes (c0, c1, c2, a) in memory: same per-byte blend for RGBA and BGRA. */
+                const uint8_t base_c[4] = { 0x30, 0x60, 0x90, 0xFF };
+                const uint8_t opq_c[4]  = { 0xC8, 0x78, 0x28, 0xFF };
+                const uint8_t semi_c[4] = { 0x50, 0x28, 0x14, 0x80 }; /* premultiplied, a=128 */
+                const uint8_t opq2_c[4] = { 0x20, 0xE0, 0x40, 0xFF };
+                uint32_t base_word = 0, opq_word = 0, semi_word = 0, opq2_word = 0;
+                memcpy(&base_word, base_c, 4);
+                memcpy(&opq_word, opq_c, 4);
+                memcpy(&semi_word, semi_c, 4);
+                memcpy(&opq2_word, opq2_c, 4);
+                for (size_t i = 0; i < n; i++) {
+                    base_px[i] = base_word;
+                    menu_px[i] = 0u;
+                }
+                /* Place opaque pixel at (1, 1) and semi-transparent pixel at (2, 1); (0, 0) stays transparent. */
+                menu_px[(size_t)1 * (size_t)cw + 1u] = opq_word;
+                menu_px[(size_t)1 * (size_t)cw + 2u] = semi_word;
+
+                both_r = sdl3vk_present_overlay_layers(base_px, cw * 4, menu_px, cw * 4, cw, ch);
+                up_w = s_ovl_layer_w;
+                up_h = s_ovl_layer_h;
+                shown_filter = overlay_scale_blit_for(s_ovl_layer_w, s_ovl_layer_h, &shown_blit);
+
+                /* Read back the composite image after waiting present frames. */
+                if (both_r == 1 && selftest_readback_overlay_comp((uint32_t)cw, (uint32_t)ch, rb_px)) {
+                    const uint32_t p_bg = rb_px[0];
+                    const uint32_t p_opq = rb_px[(size_t)1 * (size_t)cw + 1u];
+                    const uint32_t p_semi = rb_px[(size_t)1 * (size_t)cw + 2u];
+                    uint8_t got[4];
+                    memcpy(got, &p_semi, 4);
+                    int semi_ok = 1;
+                    for (int c = 0; c < 4; c++) {
+                        int exp = (int)semi_c[c] +
+                                  ((int)base_c[c] * (255 - (int)semi_c[3]) + 127) / 255;
+                        if (exp > 255) exp = 255;
+                        int diff = (int)got[c] - exp;
+                        if (diff < -1 || diff > 1) semi_ok = 0;
+                    }
+                    rb_ok = (p_bg == base_word && p_opq == opq_word && semi_ok);
+                    if (!rb_ok) {
+                        fprintf(stderr, "overlay layers: readback mismatch bg=0x%08x (want 0x%08x) "
+                                        "opq=0x%08x (want 0x%08x) semi=0x%08x\n",
+                                p_bg, base_word, p_opq, opq_word, p_semi);
+                    }
+                }
+
+                /* Repeat with both NULL (no upload), then menu-only update (base NULL). */
+                again_r = sdl3vk_present_overlay_layers(NULL, 0, NULL, 0, 0, 0);
+                menu_px[(size_t)1 * (size_t)cw + 1u] = opq2_word;
+                menu_only_r = sdl3vk_present_overlay_layers(NULL, 0, menu_px, cw * 4, cw, ch);
+                if (menu_only_r == 1 &&
+                    selftest_readback_overlay_comp((uint32_t)cw, (uint32_t)ch, rb_px)) {
+                    rb2_ok = (rb_px[0] == base_word &&
+                              rb_px[(size_t)1 * (size_t)cw + 1u] == opq2_word);
+                    if (!rb2_ok) {
+                        fprintf(stderr, "overlay layers: menu-only readback mismatch "
+                                        "bg=0x%08x (want 0x%08x) opq2=0x%08x (want 0x%08x)\n",
+                                rb_px[0], base_word, rb_px[(size_t)1 * (size_t)cw + 1u], opq2_word);
+                    }
+                }
+
+                stale_r = sdl3vk_present_overlay_layers(base_px, (ow + 1) * 4, menu_px, (ow + 1) * 4,
+                                                        ow + 1, oh);
+                full_r = sdl3vk_present_overlay_layers(base_px, ow * 4, menu_px, ow * 4, ow, oh);
+                full_w = s_ovl_layer_w;
+                full_h = s_ovl_layer_h;
+            }
+            free(base_px);
+            free(menu_px);
+            free(rb_px);
+            sdl3vk_overlay_release();
+        }
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        if (!have || both_r != 1 || up_w != (uint32_t)cw || up_h != (uint32_t)ch || !rb_ok ||
+            again_r != 1 || menu_only_r != 1 || !rb2_ok || stale_r != 2 || full_r != 1 ||
+            full_w != (uint32_t)ow || full_h != (uint32_t)oh || verrors != 0) {
+            fprintf(stderr, "overlay layers: a %dx%d window: %dx%d both=%d (want 1), uploaded %ux%u, "
+                            "readback=%d, repeat=%d (want 1), menu_only=%d (want 1) readback2=%d, "
+                            "larger=%d (want 2), full=%d (want 1) uploaded %ux%u, %d validation error(s)\n",
+                    ow, oh, cw, ch, both_r, up_w, up_h, rb_ok, again_r, menu_only_r, rb2_ok,
+                    stale_r, full_r, full_w, full_h, verrors);
+            ok = 0;
+        }
+        if (have && (shown_filter != VK_FILTER_LINEAR ||
+                     shown_blit.srcOffsets[0].x != 0 || shown_blit.srcOffsets[0].y != 0 ||
+                     shown_blit.srcOffsets[0].z != 0 || shown_blit.srcOffsets[1].x != cw ||
+                     shown_blit.srcOffsets[1].y != ch || shown_blit.srcOffsets[1].z != 1 ||
+                     shown_blit.dstOffsets[0].x != 0 || shown_blit.dstOffsets[0].y != 0 ||
+                     shown_blit.dstOffsets[0].z != 0 || shown_blit.dstOffsets[1].x != ow ||
+                     shown_blit.dstOffsets[1].y != oh || shown_blit.dstOffsets[1].z != 1)) {
+            fprintf(stderr, "overlay layers: a %dx%d composite is blitted from %d,%d-%d,%d to "
                             "%d,%d-%d,%d with filter %d (want 0,0-%d,%d to 0,0-%d,%d, linear)\n",
                     cw, ch, shown_blit.srcOffsets[0].x, shown_blit.srcOffsets[0].y,
                     shown_blit.srcOffsets[1].x, shown_blit.srcOffsets[1].y,

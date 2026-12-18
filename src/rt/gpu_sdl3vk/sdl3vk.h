@@ -614,6 +614,18 @@ int  sdl3vk_present_overlay(const void *px, int pitch);
  * swapchain on the GPU with linear filtering, an image of the extent's size is copied as it is.
  * Only those pixels are uploaded. w and h are read only with px. */
 int  sdl3vk_present_overlay_scaled(const void *px, int pitch, int w, int h);
+/* Shows the pause overlay from two canvas-sized layers (w x h, at most the current extent, #5041):
+ * base_px is the opaque frozen frame under the scrim and menu_px is a transparent-background,
+ * premultiplied-alpha menu layer (both in the byte order sdl3vk_overlay_extent reported). Either
+ * pointer may be NULL to reuse that layer's last uploaded image; both NULL re-presents the last
+ * composite without uploading. When either layer changes, the GPU composites menu over base
+ * (ONE / ONE_MINUS_SRC_ALPHA) at canvas size and then copies or linearly blits the composite to
+ * the swapchain. Returns match sdl3vk_present_overlay: 1 presented, 2 compose/upload again
+ * (extent/format/swapchain changed, canvas larger than extent, or a reused layer is missing),
+ * 0 window closed, -1 failure or no window surface now. */
+int  sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
+                                   const void *menu_px, int menu_pitch,
+                                   int w, int h);
 /* Frees the overlay image when the pause ends. */
 void sdl3vk_overlay_release(void);
 int  sdl3vk_window_minimized(void);
