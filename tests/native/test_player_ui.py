@@ -4599,7 +4599,7 @@ class NativePlayerUiTests(unittest.TestCase):
         "online": str(0x450D), "notices": str(0x450E), "remove_tools": str(0x450F),
         "online_play": str(0x456C), "online_play_toggle": str(0x456D),
         "online_play_preset": str(0x456E), "online_play_server": str(0x456F),
-        "online_play_port": str(0x4567),
+        "online_play_port": str(0x4567), "local_play_toggle": str(0x4710),
         "cover_art": str(0x4563), "refresh_cover_art": str(0x4564),
         "build_cache": str(0x451A), "share_libraries": str(0x451B),
         "build_speed": str(0x4555),
@@ -4748,10 +4748,12 @@ class NativePlayerUiTests(unittest.TestCase):
         )
         self.assertEqual([view for view, _ in self.screens(held)], ["online_settings", "settings"])
         self.assert_nothing_on(held)
-        # The pointer stays where BACK was; the next click lands on whatever is there.
+        # The pointer stays where BACK was; the next click lands on whatever is there. BACK is
+        # pinned in the card's foot (its centre is 8 px above ONLINE AND DEVELOPER's top edge on
+        # Settings), so the pointer is put where the two overlap: (322, 619) at 1280x720.
         again = self.next_ui_run(
             "online-settings",
-            ("WAIT_LAID_OUT=5000", f"MOUSE_ON={back}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60",
+            ("WAIT_LAID_OUT=5000", "MOUSE_MOVE=322,619", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60",
              "MOUSE_UP", "WAIT_MS=600",
              "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=600",
              "MOUSE_DOWN", "WAIT_MS=300", "MOUSE_UP", "WAIT_MS=600"),
@@ -4898,7 +4900,10 @@ class NativePlayerUiTests(unittest.TestCase):
             }
             run = self.next_ui_run(
                 "online-settings",
-                ("WAIT_LAID_OUT=5000", f"MOUSE_ON={0x45B6}", "WAIT_MS=60", "MOUSE_DOWN",
+                # Cheat database is the page's last row, under the fold at 1280x720 with the
+                # Local play row: the wheel brings it into view first.
+                ("WAIT_LAID_OUT=5000", "MOUSE_MOVE=640,300", "MOUSE_WHEEL=-8", "WAIT_MS=200",
+                 "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x45B6}", "WAIT_MS=60", "MOUSE_DOWN",
                  "WAIT_MS=60", "MOUSE_UP", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
                  f"MOUSE_ON={0x45B7}", "WAIT_MS=60", "MOUSE_DOWN", "KEY_RETURN",
                  "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
@@ -5114,17 +5119,18 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(stale_frames, list)
         self.assertEqual(stale_frames[0]["online_play"], "0")
 
-        # Focus moves Developer -> Nickname -> Online play -> Download cover art -> Cheats.
+        # Focus moves Developer -> Nickname -> Online play -> Local play -> Download cover art
+        # -> Cheats.
         order = self.next_ui_run(
             "online-settings",
             ("WAIT_MS=100", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50",
-             "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=100"),
+             "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=100"),
             settings={"nickname": "Player", "nickname_asked": True},
         )
         self.assertEqual(
             self.focus_trail(order),
             [focus["developer"], self.SETTINGS_NICKNAME, focus["online_play"],
-             focus["cover_art"], str(0x4565)],
+             focus["local_play_toggle"], focus["cover_art"], str(0x4565)],
         )
 
     # The nickname editor's on-screen keyboard (#2197): its first letter, q, is where it opens.
@@ -5675,7 +5681,7 @@ class NativePlayerUiTests(unittest.TestCase):
         focus = self.SETTINGS_FOCUS
         to_switch = (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
                      ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-                     ("KEY_DOWN",) * 5 + ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
+                     ("KEY_DOWN",) * 6 + ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
         not_now = self.next_ui_run("settings", to_switch + ("KEY_RETURN", "WAIT_MS=200"))
         said = self.achievements_said(not_now)
         trail = self.focus_trail(not_now)
@@ -5688,9 +5694,9 @@ class NativePlayerUiTests(unittest.TestCase):
             return
         at = trail.index(self.SETTINGS_ACHIEVEMENTS)
         self.assertEqual(
-            trail[at - 5:at + 2],
+            trail[at - 6:at + 2],
             [focus["developer"], self.SETTINGS_NICKNAME, focus["online_play"],
-             self.SETTINGS_COVER_ART, self.SETTINGS_CHEATS, self.SETTINGS_ACHIEVEMENTS,
+             focus["local_play_toggle"], self.SETTINGS_COVER_ART, self.SETTINGS_CHEATS, self.SETTINGS_ACHIEVEMENTS,
              self.ACHIEVEMENTS_NOT_NOW],
             "the keyboard reaches the Achievements switch, and the card opens on NOT NOW")
         views = [view for view, _ in self.screens(not_now)]
@@ -5998,12 +6004,12 @@ class NativePlayerUiTests(unittest.TestCase):
     # On Settings the focus ends on Back, past the Achievements rows: at Larger text the page
     # scrolls to show the focused control, and Back brings the last row's sentence into view.
     RA_SCREENSHOTS: tuple[tuple[str, str, tuple[str, ...], dict[str, object], str], ...] = (
-        ("ra-settings-off", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 6, {}, ""),
-        ("ra-settings-on-sign-in", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 7,
+        ("ra-settings-off", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 7, {}, ""),
+        ("ra-settings-on-sign-in", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 8,
          {"settings": {"achievements_enabled": True}}, ""),
-        ("ra-settings-signed-in", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 7,
+        ("ra-settings-signed-in", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 8,
          {"settings": {"achievements_enabled": True}}, "signed-in"),
-        ("ra-settings-cheats-off", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 7,
+        ("ra-settings-cheats-off", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 8,
          {"settings": {"achievements_enabled": True, "cheats": True}}, "signed-in"),
         # A game's page is scrolled by the wheel to its RetroAchievements card (RA_TITLE_WHEEL).
         ("ra-title-list", "library", OPEN_TITLE,
@@ -7355,11 +7361,11 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIs(off_settings.get("download_cover_art"), False)
 
             # 2. Opt-in switch on Online and developer persists download_cover_art == True
-            #    (Developer -> Nickname -> Online play -> Download cover art).
+            #    (Developer -> Nickname -> Online play -> Local play -> Download cover art).
             opt_in = self.next_ui_run(
                 "online-settings",
-                ("WAIT_MS=100", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=200",
-                 "KEY_ESCAPE", "WAIT_MS=100"),
+                ("WAIT_MS=100", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_RETURN",
+                 "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=100"),
             )
             self.assertIn(self.SETTINGS_FOCUS["cover_art"], self.focus_trail(opt_in))
             saved = opt_in["settings"]
@@ -7453,16 +7459,61 @@ class NativePlayerUiTests(unittest.TestCase):
         )
         if isinstance(untouched["settings"], dict):
             self.assertIsNot(untouched["settings"].get("cheats"), True)
-        # Developer -> Nickname -> Online play -> Download cover art -> Cheats.
+        # Developer -> Nickname -> Online play -> Local play -> Download cover art -> Cheats.
         turned_on = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_RETURN",
-             "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=100"),
+            ("WAIT_MS=100", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN",
+             "KEY_RETURN", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=100"),
         )
         saved = turned_on["settings"]
         assert isinstance(saved, dict)
         self.assertIs(saved.get("cheats"), True)
         self.assertIs(saved.get("download_cover_art"), False)
+
+    def test_next_ui_online_page_back_is_pinned_below_its_scrolling_rows(self) -> None:
+        """BACK on Settings > Online and developer options sits in the card's foot, under the
+        rows, which scroll in their own box: with the Local play row the page is taller than
+        the card at 1280x720, and BACK used to scroll out of the card, below the fold, where a
+        click on its place missed. At 100% and 150% text, BACK is clickable when the page first
+        opens, after focus has gone to the last row, and after the wheel has scrolled the rows;
+        and the focus on the last row is in the picture, not behind BACK."""
+        cheat_db = str(0x45B6)
+        # BACK's place in the card's foot: its left edge is the card's text column and the card
+        # ends at the window's foot bar, so (322, 600) is on it at 100% and at 150% text.
+        click_back = ("MOUSE_MOVE=322,600", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
+                      "WAIT_MS=500")
+        rows_below = 7 if os.name == "nt" else 6  # the rows under Developer mode; the switch for
+        # Achievements is disabled off Windows
+        to_last_row = ("KEY_DOWN", "WAIT_MS=40") * rows_below
+        for text_size in (100, 150):
+            settings = {"text_size": text_size} if text_size != 100 else None
+            for how, before in (
+                ("first open", ()),
+                ("focus on the last row", to_last_row + ("WAIT_LAID_OUT=5000",)),
+                ("rows scrolled by the wheel",
+                 ("MOUSE_MOVE=640,300",) + ("MOUSE_WHEEL=-3", "WAIT_MS=60") * 4
+                 + ("WAIT_LAID_OUT=5000",)),
+            ):
+                with self.subTest(text_size=text_size, how=how):
+                    run = self.next_ui_run(
+                        "online-settings", ("WAIT_LAID_OUT=5000",) + before + click_back,
+                        width=1280, height=720, settings=settings)
+                    self.assertEqual([view for view, _ in self.screens(run)],
+                                     ["online_settings", "settings"], "one click on BACK goes back")
+                    if before == to_last_row + ("WAIT_LAID_OUT=5000",):
+                        self.assertIn(cheat_db, self.focus_trail(run))
+            with self.subTest(text_size=text_size, how="keyboard order"):
+                # Down reaches every row in turn, then BACK; Up from BACK is the last row
+                # again, though the box has that row below BACK's place on the screen.
+                run = self.next_ui_run(
+                    "online-settings",
+                    ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN", "WAIT_MS=40") * (rows_below + 1)
+                    + ("KEY_UP", "WAIT_MS=200"),
+                    width=1280, height=720, settings=settings)
+                trail = self.focus_trail(run)
+                self.assertEqual(len(trail), rows_below + 3, trail)
+                self.assertEqual(trail[-3:], [cheat_db, self.SETTINGS_FOCUS["back"], cheat_db],
+                                 trail)
 
     def test_next_ui_cheat_database_two_step_consent(self) -> None:
         """Settings lists the source on click one. Cancellation starts no DB request, even
@@ -7489,10 +7540,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 "NK_UI_TEST_CHEAT_DB_FILE": str(folder / "database.db"),
                 "NK_UI_TEST_CHEAT_DB_URL": database_url,
             }
-            # Developer, Nickname, Online play, Cover art, Cheats, the Windows
+            # Developer, Nickname, Online play, Local play, Cover art, Cheats, the Windows
             # Achievements switch (disabled on other hosts), then Cheat database.
             open_page = (
-                ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (6 if os.name == "nt" else 5)
+                ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (7 if os.name == "nt" else 6)
                 + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
             )
             first_click = ("KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000")
@@ -7588,7 +7639,7 @@ class NativePlayerUiTests(unittest.TestCase):
             return re.findall(r"next_ui_cheat_db (ok=.*)", str(run["stdout"]))
 
         open_page = (
-            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (6 if os.name == "nt" else 5)
+            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (7 if os.name == "nt" else 6)
             + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
         )
         confirm_download = (

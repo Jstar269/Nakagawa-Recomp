@@ -976,6 +976,7 @@ static void settings_accessibility(NkUi *ui, const PlayerUiSettingsModel *model,
    one, and a pointer picks any value. A row that cannot apply stays in the walk, dimmed and
    inert, so the panel can say why. The rows and the two pinned controls keep the shared
    PLAYER_UI_ID_* ids; the ids below are the page's own parts. */
+#define SET_ID_ONLINE_ROWS SET_ID(0x000560u) /* the Online page's scrolling rows */
 #define SET_ID_ENHANCED_TABS SET_ID(0x000520u)
 #define SET_ID_ENHANCED_TABS_SPAN 0x10u
 #define SET_ID_ENHANCED_PAGE SET_ID(0x000540u)
@@ -2537,6 +2538,71 @@ static bool settings_card_scroll(NkUi *ui, NkUiId scroller) {
     return known && state.max_offset > 0.5f;
 }
 
+/* Local play's consent card (#4085, Experimental), on Online play's card page and built as its
+   card is: it names the exact role and address each time, says what the others receive and
+   what the network can see, and is the only way Local play turns on. JOIN ANOTHER DEVICE opens
+   the address editor; HOST HERE names this device's next home-network address. */
+static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *model, float inner,
+                                     PlayerUiAction *result) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    const NkUiTextStyle line_style = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
+    const bool scrolls = settings_card_scroll(ui, FLOW_ID_CARD);
+    char data_line[sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT)) + NK_NICKNAME_MAX_BYTES];
+    snprintf(data_line, sizeof(data_line), NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT),
+             safe_text(model->nickname, NK_NICKNAME_DEFAULT));
+    scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_LOCAL_CONSENT_EYEBROW), theme->info);
+    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_LOCAL_PLAY), NK_UI_TYPE_TITLE, theme->paper);
+    nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_LOCAL_CONSENT_LEAD), NK_UI_TYPE_BODY_S,
+                    theme->paper);
+    if (scr_wizard_box_begin(ui, 0u)) {
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x780u,
+                        nk_ui_text_break(ui, safe_text(model->local_play_card_line, ""), &line_style,
+                                         inner - 32.0f),
+                        NK_UI_TYPE_BODY_S, model->local_play_card_ready ? theme->paper : theme->warning);
+        {
+            NkUiLayout pick = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+            if (nk_ui_begin_container(ui, SET_ID_TEXT + 0x790u, &pick, NULL)) {
+                if (nk_ui_button(ui, PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE, NK_UI_STR(SETTINGS_HOST_HERE),
+                                 0u)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE);
+                }
+                if (nk_ui_button(ui, PLAYER_UI_ID_LOCAL_PLAY_JOIN,
+                                 NK_UI_STR(SETTINGS_JOIN_ANOTHER_DEVICE), 0u)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN);
+                }
+                nk_ui_end_container(ui);
+            }
+        }
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x782u, data_line, NK_UI_TYPE_BODY_S, theme->paper);
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x787u, NK_UI_STR(SETTINGS_LOCAL_CONSENT_NETWORK),
+                        NK_UI_TYPE_BODY_S, theme->paper);
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x788u, NK_UI_STR(SETTINGS_LOCAL_CONSENT_PAUSE),
+                        NK_UI_TYPE_BODY_S, theme->paper);
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x78Cu, NK_UI_STR(SETTINGS_LOCAL_CONSENT_OPT_IN),
+                        NK_UI_TYPE_BODY_S, theme->paper);
+        nk_ui_end_container(ui);
+    }
+    if (scrolls) {
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x78Du, NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT),
+                        NK_UI_TYPE_CAPTION, theme->muted);
+    }
+    {
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+        row.padding_top = NK_UI_SPACE_1;
+        if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_TURN_ON, NK_UI_STR(SETTINGS_TURN_ON),
+                             NK_UI_BUTTON_PRIMARY |
+                                 (model->local_play_card_ready ? 0u : NK_UI_BUTTON_DISABLED))) {
+                *result = settings_op(PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON);
+            }
+            if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW, NK_UI_STR(SETTINGS_NOT_NOW), 0u)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW);
+            }
+            nk_ui_end_container(ui);
+        }
+    }
+}
+
 /* The most a consent card's scrolling text may take: what the card, at most the room between
    the bars (scr_flow_begin), leaves after its fixed lines and buttons, as the last layout
    measured them (the card's content less the text's own height). Before a first layout, half
@@ -2554,6 +2620,23 @@ static float settings_consent_text_max(NkUi *ui, NkUiId text, float height) {
         room = card - (card_state.viewport + card_state.max_offset - text_state.viewport);
     }
     return room > least ? floorf(room) : least;
+}
+
+/* The Online page's focus order, which its rows name themselves because they scroll in a box
+   above the buttons under it: the nearest control down the screen can be one of those buttons,
+   past rows the box has clipped away, and a move down must reach each row in turn. `after` is
+   the control under the last row (Developer log while it shows, else BACK). */
+typedef struct {
+    NkUiId order[12];
+    size_t count;
+    NkUiId after;
+} SettingsOnlineNav;
+
+static NkUiId settings_online_down(const SettingsOnlineNav *nav, NkUiId id) {
+    for (size_t i = 0u; i < nav->count; ++i) {
+        if (nav->order[i] == id) return i + 1u < nav->count ? nav->order[i + 1u] : nav->after;
+    }
+    return 0u;
 }
 
 /* The Online play card leads with the server and who can see you above its list. When even that
@@ -2661,7 +2744,15 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 online_play_host_in_sentence = true;
             }
         }
-        if (scr_wizard_box_begin(ui, 0u)) {
+        /* The rows scroll in their own box between the title and BACK, as a consent card's text
+           does (settings_consent_text_max), so BACK stays in the card's foot at every window and
+           text size however many rows the page has, and focus on a row scrolls the box, not
+           the card. */
+        NkUiLayout rows_scroll = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 0.0f);
+        rows_scroll.height.max = settings_consent_text_max(ui, SET_ID_ONLINE_ROWS, height);
+        rows_scroll.scroll = true;
+        const bool rows_open = nk_ui_begin_container(ui, SET_ID_ONLINE_ROWS, &rows_scroll, NULL);
+        if (rows_open && scr_wizard_box_begin(ui, 0u)) {
             /* Discord status shows when this build can show it, or while it is stored On
                (so it can be turned off), as the Online mode row does (#2007). */
             bool discord_row = model->discord_available || model->discord_presence;
@@ -2675,7 +2766,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             /* Cheats (#2639): the user's own CWCheat file; the game marks a run that applies one. */
             static const char k_cheats_sentence[] =
                 NK_UI_STR(SETTINGS_CHEATS_EXPLANATION);
-            WizardRow rows[10];
+            /* Local play (#4085, Experimental): its own switch under Online play's row; Off
+               opens its card, as Online play's switch does. */
+            const char *local_play_sentence =
+                safe_text(model->local_play_sentence, NK_UI_STR(SETTINGS_LOCAL_PLAY_OFF_SENTENCE));
+            WizardRow rows[11];
             size_t row_count = 0u;
             if (model->online_mode) {
                 rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_ONLINE_MODE), NK_UI_STR(SETTINGS_ON),
@@ -2692,6 +2787,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_NICKNAME), "", SCR_NICKNAME_SENTENCE};
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_ONLINE_PLAY), online_play_value,
                                             online_play_sentence};
+            rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_LOCAL_PLAY),
+                                            settings_on_off(model->local_play), local_play_sentence};
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART),
                                             settings_on_off(model->download_cover_art),
                                             k_cover_art_sentence};
@@ -2724,24 +2821,46 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             WizardColumn column = scr_wizard_column(ui, rows, row_count, inner - 32.0f,
                                                     model->achievements_enabled ||
                                                         online_play_host_in_sentence);
+            SettingsOnlineNav nav = {{0u}, 0u, PLAYER_UI_ID_SETTINGS_BACK};
             if (online_play_host_in_sentence) column.stacked = true;
+            if (model->developer_mode) nav.after = PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG;
+            nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_DEVELOPER;
+            if (discord_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_DISCORD;
+            nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NICKNAME;
+            nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
+            nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
+            nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
+            nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_CHEATS;
+            if (model->achievements_available || model->achievements_enabled) {
+                nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS;
+            }
+            if (model->achievements_enabled) {
+                nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT;
+            }
+            nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_CHEAT_DB;
+            if (model->online_mode) {
+                column.down = PLAYER_UI_ID_SETTINGS_DEVELOPER;
+            }
             if (model->online_mode &&
                 scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_ONLINE_MODE, SET_ID_TEXT + 0x80u,
                                   NK_UI_STR(SETTINGS_ONLINE_MODE), SCR_ONLINE_STORED_ON_SENTENCE, true,
                                   inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_ONLINE);
             }
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_DEVELOPER);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_DEVELOPER, SET_ID_TEXT + 0x90u,
                               NK_UI_STR(SETTINGS_DEVELOPER_MODE), WIZARD_DEVELOPER_SENTENCE,
                               model->developer_mode, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_DEVELOPER);
             }
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_DISCORD);
             if (discord_row &&
                 scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_DISCORD, SET_ID_TEXT + 0xB0u,
                                   NK_UI_STR(SETTINGS_DISCORD_STATUS), discord_sentence, model->discord_presence,
                                   inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_DISCORD);
             }
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_NICKNAME);
             {
                 /* The console nickname games read (#2197); its button opens the nickname
                    editor. A long one is shortened here. */
@@ -2756,16 +2875,25 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                     *result = settings_op(PLAYER_UI_SETTINGS_EDIT_NICKNAME);
                 }
             }
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY);
             if (scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY, SET_ID_TEXT + 0xA8u,
                                  NK_UI_STR(SETTINGS_ONLINE_PLAY), online_play_value, online_play_sentence,
                                  model->online_play, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY);
             }
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE);
+            if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE, SET_ID_TEXT + 0x618u,
+                                  NK_UI_STR(SETTINGS_LOCAL_PLAY), local_play_sentence,
+                                  model->local_play, inner - 32.0f, &column)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY);
+            }
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_COVER_ART);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_COVER_ART, SET_ID_TEXT + 0xB8u,
                                   NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART), k_cover_art_sentence,
                                   model->download_cover_art, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_COVER_ART);
             }
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_CHEATS);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_CHEATS, SET_ID_TEXT + 0xBCu,
                                   NK_UI_STR(SETTINGS_CHEATS), k_cheats_sentence, model->cheats, inner - 32.0f,
                                   &column)) {
@@ -2773,6 +2901,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             }
             /* One row: the switch where the feature can run, the reason where it cannot. */
             if (model->achievements_available || model->achievements_enabled) {
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS);
                 if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS, SET_ID_TEXT + 0xF0u,
                                       NK_UI_STR(SETTINGS_ACHIEVEMENTS),
                                       SCR_ACHIEVEMENTS_SENTENCE,
@@ -2786,6 +2915,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                     SCR_ACHIEVEMENTS_UNAVAILABLE_SENTENCE,
                     false, true, inner - 32.0f, &column);
             }
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT);
             if (model->achievements_enabled &&
                 scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT,
                                  SET_ID_TEXT + 0xF4u, SCR_ACHIEVEMENTS_ACCOUNT_NAME,
@@ -2801,6 +2931,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                           ? PLAYER_UI_SETTINGS_SIGN_OUT_ACHIEVEMENTS
                                           : PLAYER_UI_SETTINGS_SIGN_IN_ACHIEVEMENTS);
             }
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_CHEAT_DB);
             if (scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_CHEAT_DB, SET_ID_TEXT + 0xF8u,
                                  NK_UI_STR(SETTINGS_CHEAT_DB), NK_UI_STR(LIBRARY_OPEN), "",
                                  false, inner - 32.0f, &column)) {
@@ -2808,17 +2939,22 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             }
             nk_ui_end_container(ui);
         }
+        if (rows_open) nk_ui_end_container(ui); /* SET_ID_ONLINE_ROWS */
         {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_3);
             row.padding_top = NK_UI_SPACE_1;
             if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), NK_UI_BUTTON_PRIMARY)) {
+                /* An up move from BACK lands on the last row, though the box has it clipped
+                   away below BACK. */
+                if (nk_ui_button_between(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
+                                         NK_UI_BUTTON_PRIMARY, PLAYER_UI_ID_SETTINGS_CHEAT_DB, 0u)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_BACK);
                 }
                 if (model->developer_mode &&
-                    nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG,
-                                 NK_UI_STR(SETTINGS_OPEN_DEVELOPER_LOG_F12), 0u)) {
+                    nk_ui_button_between(ui, PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG,
+                                         NK_UI_STR(SETTINGS_OPEN_DEVELOPER_LOG_F12), 0u,
+                                         PLAYER_UI_ID_SETTINGS_CHEAT_DB, 0u)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_OPEN_DEVELOPER_LOG);
                 }
                 nk_ui_end_container(ui);
@@ -3042,6 +3178,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         break;
     }
     case PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD: {
+        if (model->local_play_card) {
+            settings_local_play_card(ui, model, inner, result);
+            break;
+        }
         /* The consent card (owner's wording of 2026-11-19 and 2026-11-20): it names the exact
            server each time, and it is the only way Online play turns on. */
         char server_line[NK_ADHOC_SERVER_MAX_LEN +

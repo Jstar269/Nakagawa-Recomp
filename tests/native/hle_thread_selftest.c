@@ -94,6 +94,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "../core/nk_adhoc_net.h"
 #include "../core/nk_adhoc_relay.h"
 #include "../core/nk_adhoc_relay_client.h"
+#include "../core/nk_adhoc_lan_host.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -14477,6 +14478,155 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
     if (pt_ok) pthread_join(th, NULL);
 #endif
     s_adh_p2_tcp_srv = NULL;
+}
+
+/* ---- #4085 Local play: a game hosts the room only when the launcher says so ---------------- */
+static int s_lp_wait_connected;
+static int s_lp_connected;
+static int s_lp_freed_at_term;
+static uint16_t s_lp_ports[2];
+
+/* Whether nothing has 127.0.0.1:port bound: a bind of it succeeds. */
+static bool lp_port_free(uint16_t port) {
+    adh_p2_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa;
+    if (s == ADH_P2_BAD_SOCK) return false;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(port);
+    const bool ok = bind(s, (struct sockaddr *)&sa, sizeof(sa)) == 0;
+    adh_p2_close_sock(s);
+    return ok;
+}
+
+
+/* The game's ad hoc session as a game opens it: Net, Adhocctl, a handler and Create; with
+ * s_lp_wait_connected, the wait for CONNECTED; then Term, which ends the session. */
+static void lp_main_fn(CpuState *cpu) {
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    s_adh_events = 0u;
+    s_lp_connected = 0;
+    const bool started = net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+                         adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+                         adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
+                         adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
+                         adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u;
+    if (started && s_lp_wait_connected) adh_p2_wait_state(cpu, 1u, 1u);
+    s_lp_connected = started && adh_state() == 1u && s_adh_events >= 1u &&
+                     ADH_AT(0).event == 1 && ADH_AT(0).error == 0u;
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    /* Term ends the session, and the room with it. */
+    s_lp_freed_at_term = lp_port_free(s_lp_ports[0]) && lp_port_free(s_lp_ports[1]);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+}
+
+/* A listener on 127.0.0.1 and an ephemeral port, its port in *port. */
+static adh_p2_sock_t lp_listen(uint16_t *port) {
+    adh_p2_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa;
+    socklen_t len = sizeof(sa);
+    if (s == ADH_P2_BAD_SOCK) return s;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(s, 4) != 0 ||
+        getsockname(s, (struct sockaddr *)&sa, &len) != 0) {
+        adh_p2_close_sock(s);
+        return ADH_P2_BAD_SOCK;
+    }
+    *port = ntohs(sa.sin_port);
+    return s;
+}
+
+/* Whether a connection waits on the listener (select, no wait). */
+static bool lp_inbound(adh_p2_sock_t lsn) {
+    fd_set set;
+    struct timeval tv = {0, 0};
+    FD_ZERO(&set);
+    FD_SET(lsn, &set);
+    return select((int)lsn + 1, &set, NULL, NULL, &tv) > 0;
+}
+
+static void lp_run(const char *enabled, const char *server, const char *host, int wait) {
+    const uint32_t loaded_end = adh_fixture_begin();
+    hle_test_setenv("SR_ADHOC_ENABLED", enabled);
+    hle_test_setenv("SR_ADHOC_SERVER", server);
+    hle_test_setenv("SR_LOCAL_PLAY_HOST", host);
+    hle_net_reset();
+    s_lp_wait_connected = wait;
+    adh_run(ADH_P2_MAIN, lp_main_fn);
+    hle_net_reset();
+    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+    hle_test_setenv("SR_ADHOC_SERVER", NULL);
+    hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL);
+    adh_fixture_end(loaded_end);
+}
+
+static void test_local_play_host_lifecycle(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "local play: WSAStartup");
+#endif
+    char spec[64];
+    uint16_t seen = 0u, other = 0u;
+    adh_p2_sock_t watch = lp_listen(&seen);
+    adh_p2_sock_t spare = lp_listen(&other);
+    expect(watch != ADH_P2_BAD_SOCK && spare != ADH_P2_BAD_SOCK, "local play: test listeners bound");
+    if (watch == ADH_P2_BAD_SOCK || spare == ADH_P2_BAD_SOCK) return;
+    snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)seen, (unsigned)other);
+    unsigned opened = nk_lan_host_listeners_opened();
+
+    /* Off: ad hoc play not opted in. The host address alone neither listens nor connects; the
+     * game plays alone as before (its Create completes offline, so Term ends no request in
+     * flight and the library's thread ends with it). */
+    lp_run(NULL, spec, "127.0.0.1/8", 1);
+    expect(s_lp_connected, "local play: off, the game's group still completes offline");
+    expect(nk_lan_host_listeners_opened() == opened,
+           "local play: without SR_ADHOC_ENABLED=1 the host address opens no listener");
+    expect(!lp_inbound(watch), "local play: without SR_ADHOC_ENABLED=1 nothing connects");
+
+    /* Refused: the host address is not the server's. Nothing listens and the game's client is
+     * never made, so nothing connects. */
+    lp_run("1", spec, "127.0.0.2/8", 0);
+    expect(nk_lan_host_listeners_opened() == opened,
+           "local play: a host address that is not SR_ADHOC_SERVER's opens no listener");
+    expect(!lp_inbound(watch),
+           "local play: a refused host address leaves the game's client unmade (nothing connects)");
+    lp_run("1", spec, "127.0.0.1", 0);
+    expect(nk_lan_host_listeners_opened() == opened && !lp_inbound(watch),
+           "local play: a host address without its prefix is refused the same way");
+
+    /* Not hosting: Online play as before; no listener of the runtime's. */
+    lp_run("1", spec, NULL, 0);
+    expect(nk_lan_host_listeners_opened() == opened,
+           "local play: SR_LOCAL_PLAY_HOST unset or empty opens no listener");
+    adh_p2_close_listener(watch);
+    adh_p2_close_listener(spare);
+
+    /* On: the game hosts on the server's address and its own client joins there. */
+    uint16_t lp = 0u, dp = 0u;
+    adh_p2_sock_t a = lp_listen(&lp);
+    adh_p2_sock_t b = lp_listen(&dp);
+    expect(a != ADH_P2_BAD_SOCK && b != ADH_P2_BAD_SOCK, "local play: two free ports found");
+    if (a != ADH_P2_BAD_SOCK) adh_p2_close_listener(a);
+    if (b != ADH_P2_BAD_SOCK) adh_p2_close_listener(b);
+    snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)lp, (unsigned)dp);
+    s_lp_ports[0] = lp;
+    s_lp_ports[1] = dp;
+    s_lp_freed_at_term = 0;
+    lp_run("1", spec, "127.0.0.1/8", 1);
+    expect(nk_lan_host_listeners_opened() == opened + 2u,
+           "local play: SR_LOCAL_PLAY_HOST naming the server's address opens the two listeners");
+    expect(s_lp_connected,
+           "local play: the game's own client creates its group on its own host (CONNECTED)");
+    expect(s_lp_freed_at_term,
+           "local play: sceNetAdhocctlTerm stops the host and frees both ports");
+#ifdef _WIN32
+    WSACleanup();
+#endif
 }
 
 /* ---- D2 & D12.{2,3,4,5} regressions -------------------------------------------------------- */
@@ -82959,6 +83109,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_audit_20261117_u02();
         test_adhoc_audit_20261117_u02_scan();
         test_adhoc_online_real_tcp_loopback_e2e();
+        test_local_play_host_lifecycle();
         test_adhoc_d2_d12_regressions();
         test_adhoc_d1_lifetime_across_term();
         test_adhoc_d4_ptp_open_connect_regression();
@@ -83203,6 +83354,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_audit_20261117_u02();
     test_adhoc_audit_20261117_u02_scan();
     test_adhoc_online_real_tcp_loopback_e2e();
+    test_local_play_host_lifecycle();
     test_adhoc_d2_d12_regressions();
     test_adhoc_d1_lifetime_across_term();
     test_adhoc_d4_ptp_open_connect_regression();
