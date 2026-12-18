@@ -12,7 +12,7 @@ for that run ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 ## What works today
 
-v0.0.4 is an experimental pre-release. *Hot Shots Tennis: Get a Grip* is playable, with full matches and Story Mode.
+Nakagawa is a work in progress. *Hot Shots Tennis: Get a Grip* is playable, with full matches and Story Mode.
 It runs in **Authentic** mode, as released, or in **Enhanced** mode, which adds options such as texture filtering,
 Smooth motion and Widescreen. **Ace** mode adds a package with a game logic target of one update per guest VBLANK to
 Enhanced (nominally 60 updates per second, about 59.94, against about 29.97 stock). It ships for Hot Shots
