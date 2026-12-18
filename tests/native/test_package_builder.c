@@ -21,9 +21,14 @@
 #include <windows.h>
 #include <aclapi.h>
 #include <wchar.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/locking.h>
+#include <sys/stat.h>
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -3137,8 +3142,8 @@ static void test_failed_build_reason(void) {
             snprintf(expected, sizeof(expected), "Compiler missing.");
         } else {
             snprintf(expected, sizeof(expected),
-                     "The build helper ended unexpectedly during compile (exit %d). "
-                     "Run setup again to continue.", session.exit_code);
+                     "The build helper ended unexpectedly during compile (exit %d).",
+                     session.exit_code);
         }
         if (strcmp(boundary, expected) != 0 || !session.disk_free_measured ||
             session.disk_nearly_full) {
@@ -3168,8 +3173,8 @@ static void test_failed_build_reason(void) {
             snprintf(expected, sizeof(expected), "Compiler missing.");
         } else {
             snprintf(expected, sizeof(expected),
-                     "The build helper ended unexpectedly during compile (exit %d). "
-                     "Run setup again to continue.", session.exit_code);
+                     "The build helper ended unexpectedly during compile (exit %d).",
+                     session.exit_code);
         }
         ok = ok && strcmp(boundary, expected) == 0;
         if (!ok) {
@@ -3341,9 +3346,10 @@ static void test_reused_session_forgets_the_last_failure(void) {
 
     run_session_to_end(&session, "--pass-then-exit-three-build");
     assert(session.is_failed && !session.is_complete && session.exit_code == 3);
+    assert(strstr(session.failure_boundary, "Run setup") == NULL);
     if (strcmp(session.failure_boundary,
-               "The build helper ended unexpectedly during package (exit 3). "
-               "Run setup again to continue.") != 0 || session.failure_code[0]) {
+               "The build helper ended unexpectedly during package (exit 3).") != 0 ||
+        session.failure_code[0]) {
         fprintf(stderr, "  FAIL reused session: reason \"%s\", code \"%s\"\n",
                 session.failure_boundary, session.failure_code);
         assert(!"a reused session keeps no earlier reason or code");
@@ -3580,6 +3586,517 @@ static void test_poll_ends_a_session_whose_child_was_already_reaped(void) {
     assert(session.is_failed);   /* a clean exit without a package event is a failure */
     assert(session.current_stage == PACKAGE_BUILD_STAGE_FAILED);
     assert(session.process.native_handle == NULL);
+}
+
+/* The children below wait for their release file this long at most, so one whose
+ * test failed before releasing it does not outlive the run for long. */
+#define CHILD_RELEASE_WAIT_MS 60000
+
+static bool wait_for_path(const char *path, int timeout_ms) {
+    for (int waited = 0; waited < timeout_ms; waited += 20) {
+        if (nk_platform_file_exists(path)) return true;
+        route_pause_ms(20);
+    }
+    return nk_platform_file_exists(path);
+}
+
+static bool touch_path(const char *path) {
+    FILE *file = fopen(path, "wb");
+    return file != NULL && fclose(file) == 0;
+}
+
+static int child_wait_for_release(const char *ready, const char *release) {
+    if (!touch_path(ready)) return 5;
+    return wait_for_path(release, CHILD_RELEASE_WAIT_MS) ? 0 : 6;
+}
+
+/* Child of test_remove_tools_refuses_a_build_lock_held_elsewhere: takes the build lock the
+ * way nk_cli.py's _try_lock_file does (fcntl.flock LOCK_EX|LOCK_NB on POSIX; msvcrt.locking
+ * LK_NBLCK on byte 0 on Windows) and holds it until released. */
+static int run_child_hold_build_lock(const char *lock_path, const char *ready,
+                                     const char *release) {
+#if defined(_WIN32) || defined(_WIN64)
+    wchar_t wide[NK_MAX_PATH];
+    if (!MultiByteToWideChar(CP_UTF8, 0, lock_path, -1, wide, NK_MAX_PATH)) return 3;
+    int fd = _wopen(wide, _O_RDWR | _O_CREAT | _O_APPEND | _O_BINARY | _O_NOINHERIT,
+                    _S_IREAD | _S_IWRITE);
+    if (fd < 0) return 4;
+    if (_lseek(fd, 0, SEEK_SET) != 0 || _locking(fd, _LK_NBLCK, 1) != 0) return 5;
+#else
+    int fd = open(lock_path, O_RDWR | O_CREAT | O_APPEND, 0600);
+    if (fd < 0) return 4;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) return 5;
+#endif
+    /* The lock goes with the process, as a build's does. */
+    return child_wait_for_release(ready, release);
+}
+
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
+/* Child of test_cancel_keeps_a_build_that_has_not_ended: leaves the process group the spawn
+ * gave it for the parent's, so the terminate's group signals find nobody and it outlives
+ * the terminate wait, as a build stuck in the kernel or out of its group does. */
+static int run_child_leave_group(const char *ready, const char *release) {
+    if (setpgid(0, getpgid(getppid())) != 0) return 4;
+    return child_wait_for_release(ready, release);
+}
+
+/* #4456: a cancel whose process had not ended after the terminate wait cleared is_building
+ * and closed the handle, so the removal guard let the tools go while the build ran on.
+ * Failing before: stop_pending stayed false after the cancel (and POSIX reported the
+ * surviving child as ended). The session now keeps the handle, refuses a new start, and
+ * the poll reaps the child once it ends without waiting for it. */
+static void test_cancel_keeps_a_build_that_has_not_ended(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a cancelled build that has not ended is kept\n");
+    char ready[NK_MAX_PATH];
+    char release[NK_MAX_PATH];
+    const char *root = native_test_get_root();
+    char sep = nk_platform_path_separator();
+    int n;
+    assert(s_self_executable && s_self_executable[0] && root && root[0]);
+    n = snprintf(ready, sizeof(ready), "%s%cleave-group.ready", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(ready));
+    n = snprintf(release, sizeof(release), "%s%cleave-group.release", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(release));
+    (void)remove(ready);
+    (void)remove(release);
+    const char *child_argv[] = { s_self_executable, "--child-leave-group", ready, release, NULL };
+
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80012", "Unending Cancel Fixture");
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
+                                  &session.process));
+    session.is_building = true;
+    const int pid = session.process.process_id;
+    assert(pid > 0);
+    assert(wait_for_path(ready, 10000));
+
+    package_builder_cancel(&session);
+    assert(session.is_cancelled);
+    assert(!session.is_building);
+    assert(session.current_stage == PACKAGE_BUILD_STAGE_CANCELLED);
+    assert(session.stop_pending);
+    assert(session.process.is_active);
+    assert(session.process.process_id == pid);
+    assert(kill((pid_t)pid, 0) == 0);
+    /* A new start would reset the session over the live handle. */
+    assert(package_builder_start(&session, "nk-no-such-python", "nk-no-such-cli", root, root) ==
+           NK_ERROR_ALREADY_EXISTS);
+    assert(session.stop_pending && session.process.process_id == pid);
+
+    /* The poll does not wait for it. */
+    uint64_t before = route_now_ms();
+    package_builder_poll(&session, before);
+    assert(route_now_ms() - before < 1000u);
+    assert(session.stop_pending && session.process.is_active);
+
+    assert(touch_path(release));
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session.stop_pending && route_now_ms() < deadline) {
+        route_pause_ms(20);
+        package_builder_poll(&session, route_now_ms());
+    }
+    assert(!session.stop_pending);
+    assert(session.process.native_handle == NULL && !session.process.is_active);
+    assert(session.is_cancelled && !session.is_failed && !session.is_building);
+    assert(session.current_stage == PACKAGE_BUILD_STAGE_CANCELLED);
+    /* Reaped, not left a zombie: kill finds no such process. */
+    errno = 0;
+    assert(kill((pid_t)pid, 0) != 0 && errno == ESRCH);
+    (void)remove(ready);
+    (void)remove(release);
+}
+#endif
+
+/* Makes an existing file refuse a write open (read-only on Windows, mode 0 elsewhere) and
+ * undoes it through the handle it opened, never by name again, so the file put back is
+ * the one changed. */
+typedef struct {
+#if defined(_WIN32) || defined(_WIN64)
+    HANDLE handle;
+#else
+    int fd;
+#endif
+    bool changed;
+} WriteDenyFixture;
+
+#if defined(_WIN32) || defined(_WIN64)
+static bool write_deny_set_attributes(HANDLE handle, DWORD attributes) {
+    FILE_BASIC_INFO info;
+    memset(&info, 0, sizeof(info)); /* zero times are left as they are */
+    info.FileAttributes = attributes;
+    return SetFileInformationByHandle(handle, FileBasicInfo, &info, sizeof(info)) != 0;
+}
+#endif
+
+static bool write_deny_begin(WriteDenyFixture *fixture, const char *path) {
+    fixture->changed = false;
+#if defined(_WIN32) || defined(_WIN64)
+    wchar_t wide[NK_MAX_PATH];
+    fixture->handle = INVALID_HANDLE_VALUE;
+    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, NK_MAX_PATH)) return false;
+    fixture->handle = CreateFileW(wide, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                  OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (fixture->handle == INVALID_HANDLE_VALUE) return false;
+    fixture->changed = write_deny_set_attributes(fixture->handle, FILE_ATTRIBUTE_READONLY);
+#else
+    fixture->fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fixture->fd < 0) return false;
+    fixture->changed = fchmod(fixture->fd, 0) == 0;
+#endif
+    return fixture->changed;
+}
+
+static bool write_deny_end(WriteDenyFixture *fixture) {
+    bool ok = true;
+#if defined(_WIN32) || defined(_WIN64)
+    if (fixture->handle == INVALID_HANDLE_VALUE) return true;
+    if (fixture->changed) ok = write_deny_set_attributes(fixture->handle, FILE_ATTRIBUTE_NORMAL);
+    ok = CloseHandle(fixture->handle) != 0 && ok;
+    fixture->handle = INVALID_HANDLE_VALUE;
+#else
+    if (fixture->fd < 0) return true;
+    if (fixture->changed) ok = fchmod(fixture->fd, S_IRUSR | S_IWUSR) == 0;
+    ok = close(fixture->fd) == 0 && ok;
+    fixture->fd = -1;
+#endif
+    fixture->changed = false;
+    return ok;
+}
+
+/* #4456: a build in another process (--prepare skips the single-instance lock) holds
+ * <data>/locks/build-package-<DISC>.lock. Failing before: the removal deleted the tools
+ * under it. It now refuses with TOOLS_IN_USE and names the disc, and a lock file whose
+ * holder has ended does not block. */
+static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: tool removal refuses a build lock held elsewhere\n");
+    char data_root[NK_MAX_PATH];
+    char prerequisites_root[NK_MAX_PATH];
+    char marker[NK_MAX_PATH];
+    char locks_dir[NK_MAX_PATH];
+    char lock_path[NK_MAX_PATH];
+    char ready[NK_MAX_PATH];
+    char release[NK_MAX_PATH];
+    char code[48];
+    char message[512];
+    const char *root = native_test_get_root();
+    char sep = nk_platform_path_separator();
+    int n;
+    assert(s_self_executable && s_self_executable[0] && root && root[0]);
+    n = snprintf(data_root, sizeof(data_root), "%s%cbuild-lock-removal", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(data_root));
+    n = snprintf(prerequisites_root, sizeof(prerequisites_root), "%s%cprerequisites", data_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(prerequisites_root));
+    n = snprintf(marker, sizeof(marker), "%s%cinstalled.json", prerequisites_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(marker));
+    n = snprintf(locks_dir, sizeof(locks_dir), "%s%clocks", data_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(locks_dir));
+    n = snprintf(lock_path, sizeof(lock_path), "%s%cbuild-package-TEST80013.lock", locks_dir, sep);
+    assert(n > 0 && (size_t)n < sizeof(lock_path));
+    n = snprintf(ready, sizeof(ready), "%s%cbuild-lock.ready", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(ready));
+    n = snprintf(release, sizeof(release), "%s%cbuild-lock.release", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(release));
+    (void)remove(ready);
+    (void)remove(release);
+    assert(nk_platform_mkdir_p(prerequisites_root));
+    assert(nk_platform_mkdir_p(locks_dir));
+    assert(touch_path(marker));
+
+    const char *child_argv[] = { s_self_executable, "--child-hold-build-lock", lock_path,
+                                 ready, release, NULL };
+    NkProcessHandle holder;
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL, &holder));
+    assert(wait_for_path(ready, 10000));
+
+    assert(!package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                    message, sizeof(message)));
+    assert(strcmp(code, "TOOLS_IN_USE") == 0);
+    /* The holder here is not a build, and the card does not say it is one: the probe saw
+       only that the lock is held (#4456 review). Failing before: it said a build for the
+       disc was running and the tools were in use. */
+    assert(strcmp(message,
+                  "The build lock for TEST80013 is held, so a package build may be running in "
+                  "another Nakagawa window or command. No files were removed. Wait for that "
+                  "build to finish, or close that window or command, then remove the build "
+                  "tools.") == 0);
+    assert(nk_platform_file_exists(marker));
+
+    /* The holder ends; its lock file stays, as a crashed build's does, and no longer
+       blocks. */
+    assert(touch_path(release));
+    assert(nk_platform_wait_process(&holder, 30000) == 0);
+    nk_platform_close_process(&holder);
+    assert(nk_platform_file_exists(lock_path));
+    assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                   message, sizeof(message)));
+    assert(nk_platform_path_missing(prerequisites_root));
+    assert(nk_platform_file_exists(lock_path));
+
+    /* A build lock that cannot be opened may be held: the removal says the check failed,
+       names the lock and what to do, and removes nothing. Failing before: such a lock
+       counted as not held. The results are taken first and the lock made writable again
+       before any of them is asserted, so a failing check never leaves it read-only. */
+    assert(nk_platform_mkdir_p(prerequisites_root));
+    assert(touch_path(marker));
+    WriteDenyFixture deny;
+    bool probe_blocked = write_deny_begin(&deny, lock_path);
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* Permission bits do not stop root. */
+    probe_blocked = probe_blocked && geteuid() != 0;
+#endif
+    /* The card puts the instruction first and the path last. At the size where the whole
+       lock path fits, it names the file; one byte less, it names the locks folder and speaks
+       of the lock files in it (never "this lock file" beside a folder), and only the path
+       is shortened. Failing before: the path came mid-sentence, so a long one cut off the
+       instruction, and a folder could be shown as "that file". */
+    static const char file_text[] =
+        "Nakagawa could not test a build lock, so it cannot tell whether a package build is "
+        "running. No files were removed. If no build is running, delete this lock file, then "
+        "try again: ";
+    static const char folder_text[] =
+        "Nakagawa could not test a lock file in this folder, so it cannot tell whether a "
+        "package build is running. No files were removed. If no build is running, delete the "
+        "build-package lock files in it, then try again: ";
+    char expected[sizeof(message)];
+    char fitting[sizeof(message)];
+    char short_by_one[sizeof(message)];
+    n = snprintf(expected, sizeof(expected), "%s%s", file_text, lock_path);
+    assert(n > 0 && (size_t)n < sizeof(expected));
+    const size_t exact = (size_t)n + 1u;
+    bool refused = false;
+    bool refused_fitting = false;
+    bool refused_short = false;
+    bool marker_kept = false;
+    if (probe_blocked) {
+        refused = !package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                           message, sizeof(message));
+        refused_fitting = !package_builder_remove_downloaded_tools(
+            data_root, code, sizeof(code), fitting, exact);
+        refused_short = !package_builder_remove_downloaded_tools(
+            data_root, code, sizeof(code), short_by_one, exact - 1u);
+        marker_kept = nk_platform_file_exists(marker);
+    }
+    assert(write_deny_end(&deny));
+    if (probe_blocked) {
+        assert(refused && refused_fitting && refused_short && marker_kept);
+        assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+        assert(strcmp(message, expected) == 0);
+        assert(strcmp(fitting, expected) == 0);
+        const size_t lead = sizeof(folder_text) - 1u;
+        assert(strncmp(short_by_one, folder_text, lead) == 0);
+        assert(strstr(short_by_one, "delete this lock file") == NULL);
+        assert(strlen(short_by_one) > lead &&
+               strncmp(short_by_one + lead, locks_dir, strlen(short_by_one) - lead) == 0);
+    } else {
+        printf("[PACKAGE_BUILDER_TEST] an unreadable build lock refuses the removal SKIP "
+               "(permission bits do not stop this user)\n");
+        s_not_run_checks++;
+    }
+    assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                   message, sizeof(message)));
+    assert(nk_platform_path_missing(prerequisites_root));
+    assert(native_test_remove_tree(data_root));
+    (void)remove(ready);
+    (void)remove(release);
+}
+
+/* #4456 review: the lock scan accounts for every entry the building side can lock through.
+ * Each leg takes its results first, undoes its fixture, then asserts. Failing before: a
+ * held lock stored as BUILD-PACKAGE-<ID>.LOCK, a lock that is a link, an entry the listing
+ * could not examine (POSIX: a locks folder that can be listed but not searched) and a
+ * listing that ended on an error (Windows: a name that is not valid UTF-16) were all
+ * passed over, and the tools were removed. */
+typedef struct {
+    const char *target;
+    bool removed;
+} LockProbeRemoval;
+
+/* package_builder_test_set_lock_probe_hook: the lock was listed; remove it before the probe. */
+static void remove_lock_before_probe(const char *lock_path, void *ctx) {
+    LockProbeRemoval *removal = (LockProbeRemoval *)ctx;
+    if (strcmp(lock_path, removal->target) == 0 && remove(lock_path) == 0) removal->removed = true;
+}
+
+static void test_remove_tools_lock_scan_sees_every_entry(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: tool removal lock scan sees every entry\n");
+    char data_root[NK_MAX_PATH];
+    char prerequisites_root[NK_MAX_PATH];
+    char marker[NK_MAX_PATH];
+    char locks_dir[NK_MAX_PATH];
+    char entry[NK_MAX_PATH];
+    char outside[NK_MAX_PATH];
+    char ready[NK_MAX_PATH];
+    char release[NK_MAX_PATH];
+    char code[48];
+    char message[512];
+    const char *root = native_test_get_root();
+    char sep = nk_platform_path_separator();
+    int n;
+    bool removed;
+    bool marker_kept;
+    assert(s_self_executable && s_self_executable[0] && root && root[0]);
+    n = snprintf(data_root, sizeof(data_root), "%s%cbuild-lock-scan", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(data_root));
+    n = snprintf(prerequisites_root, sizeof(prerequisites_root), "%s%cprerequisites", data_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(prerequisites_root));
+    n = snprintf(marker, sizeof(marker), "%s%cinstalled.json", prerequisites_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(marker));
+    n = snprintf(locks_dir, sizeof(locks_dir), "%s%clocks", data_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(locks_dir));
+    n = snprintf(outside, sizeof(outside), "%s%clock-target", data_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(outside));
+    n = snprintf(ready, sizeof(ready), "%s%cbuild-lock-scan.ready", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(ready));
+    n = snprintf(release, sizeof(release), "%s%cbuild-lock-scan.release", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(release));
+    (void)remove(ready);
+    (void)remove(release);
+    assert(nk_platform_mkdir_p(prerequisites_root));
+    assert(nk_platform_mkdir_p(locks_dir));
+    assert(touch_path(marker));
+
+    /* 1. A held lock stored in another case: on case-insensitive storage Python's
+          build-package-<ID>.lock opens this very file. */
+    n = snprintf(entry, sizeof(entry), "%s%cBUILD-PACKAGE-TEST80014.LOCK", locks_dir, sep);
+    assert(n > 0 && (size_t)n < sizeof(entry));
+    const char *child_argv[] = { s_self_executable, "--child-hold-build-lock", entry,
+                                 ready, release, NULL };
+    NkProcessHandle holder;
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL, &holder));
+    assert(wait_for_path(ready, 10000));
+    removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                      message, sizeof(message));
+    marker_kept = nk_platform_file_exists(marker);
+    assert(touch_path(release));
+    assert(nk_platform_wait_process(&holder, 30000) == 0);
+    nk_platform_close_process(&holder);
+    assert(remove(entry) == 0);
+    assert(!removed && marker_kept);
+    assert(strcmp(code, "TOOLS_IN_USE") == 0);
+    assert(strstr(message, "The build lock for TEST80014 is held") != NULL);
+
+    /* 2. A lock that is a link: it is not followed, so it cannot be tested. */
+    n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80015.lock", locks_dir, sep);
+    assert(n > 0 && (size_t)n < sizeof(entry));
+    bool linked;
+#if defined(_WIN32) || defined(_WIN64)
+    /* A junction needs no privilege; a file symlink may. */
+    assert(nk_platform_mkdir_p(outside));
+    char command[3 * NK_MAX_PATH];
+    n = snprintf(command, sizeof(command), "cmd /c mklink /J \"%s\" \"%s\" >nul 2>&1", entry,
+                 outside);
+    assert(n > 0 && (size_t)n < sizeof(command));
+    DWORD attributes = system(command) == 0 ? GetFileAttributesA(entry) : INVALID_FILE_ATTRIBUTES;
+    linked = attributes != INVALID_FILE_ATTRIBUTES &&
+             (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    assert(touch_path(outside));
+    linked = symlink(outside, entry) == 0;
+    assert(linked);
+#endif
+    if (linked) {
+        removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                          message, sizeof(message));
+        marker_kept = nk_platform_file_exists(marker);
+#if defined(_WIN32) || defined(_WIN64)
+        bool unlinked = RemoveDirectoryA(entry) != 0;
+#else
+        bool unlinked = unlink(entry) == 0;
+#endif
+        assert(unlinked && !removed && marker_kept);
+        assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+        assert(strstr(message, entry) != NULL);
+        assert(strstr(message, "It may be a link, which Nakagawa does not follow") != NULL);
+        assert(strstr(message, "No files were removed.") != NULL);
+    } else {
+        printf("[PACKAGE_BUILDER_TEST] a build lock that is a link refuses the removal SKIP "
+               "(this host made no junction)\n");
+        s_not_run_checks++;
+    }
+
+    /* 3. An entry the listing cannot examine, or a listing that stops on an error. */
+#if defined(_WIN32) || defined(_WIN64)
+    wchar_t wide_entry[NK_MAX_PATH];
+    int wide_len = MultiByteToWideChar(CP_UTF8, 0, locks_dir, -1, wide_entry, NK_MAX_PATH);
+    assert(wide_len > 0 && (size_t)wide_len + 32u < NK_MAX_PATH);
+    wcscat(wide_entry, L"\\build-package-");
+    size_t at = wcslen(wide_entry);
+    wide_entry[at] = (wchar_t)0xD800; /* an unpaired surrogate: no UTF-8 spelling */
+    wide_entry[at + 1] = L'\0';
+    wcscat(wide_entry, L".lock");
+    HANDLE made = CreateFileW(wide_entry, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(made != INVALID_HANDLE_VALUE && CloseHandle(made));
+    removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                      message, sizeof(message));
+    marker_kept = nk_platform_file_exists(marker);
+    assert(DeleteFileW(wide_entry));
+    assert(!removed && marker_kept);
+    assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+    assert(strstr(message, "could not read the list of build locks") != NULL);
+    assert(strstr(message, locks_dir) != NULL);
+#else
+    n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80016.lock", locks_dir, sep);
+    assert(n > 0 && (size_t)n < sizeof(entry));
+    assert(touch_path(entry));
+    int dir_fd = open(locks_dir, O_RDONLY | O_DIRECTORY);
+    assert(dir_fd >= 0);
+    /* Read but not search: the names list, their details do not. Not for root. */
+    bool searchable_only_by_root = geteuid() != 0 && fchmod(dir_fd, S_IRUSR) == 0;
+    if (searchable_only_by_root) {
+        removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                          message, sizeof(message));
+        marker_kept = nk_platform_file_exists(marker);
+    }
+    assert(fchmod(dir_fd, S_IRWXU) == 0 && close(dir_fd) == 0);
+    if (searchable_only_by_root) {
+        assert(!removed && marker_kept);
+        assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+        assert(strstr(message, "could not look at a build lock") != NULL);
+        assert(strstr(message, entry) != NULL);
+    } else {
+        printf("[PACKAGE_BUILDER_TEST] an unsearchable locks folder refuses the removal SKIP "
+               "(permission bits do not stop this user)\n");
+        s_not_run_checks++;
+    }
+    assert(remove(entry) == 0);
+#endif
+
+    /* 4. A listed lock that is gone when probed: the check fails and the probe makes no
+          new file (a POSIX build keeps its lock on a file unlinked under it, and a lock on
+          a file made again would be another lock). The next try no longer lists it. The
+          test-only hook removes the file between the listing and the probe. Failing before:
+          the probe created the name again, took that new lock, and the tools went. */
+    n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80017.lock", locks_dir, sep);
+    assert(n > 0 && (size_t)n < sizeof(entry));
+    assert(touch_path(entry));
+    LockProbeRemoval vanish;
+    memset(&vanish, 0, sizeof(vanish));
+    vanish.target = entry;
+    package_builder_test_set_lock_probe_hook(remove_lock_before_probe, &vanish);
+    removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                      message, sizeof(message));
+    package_builder_test_set_lock_probe_hook(NULL, NULL);
+    marker_kept = nk_platform_file_exists(marker);
+    bool not_made_again = nk_platform_path_missing(entry);
+    NkFileLockFailure probe_failure = NK_FILE_LOCK_OK;
+    bool probe_free = nk_platform_file_lock_probe_existing(entry, &probe_failure);
+    bool still_missing = nk_platform_path_missing(entry);
+    if (!not_made_again || !still_missing) (void)remove(entry);
+    assert(vanish.removed && !removed && marker_kept);
+    assert(not_made_again && !probe_free && probe_failure == NK_FILE_LOCK_IO && still_missing);
+    assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+    assert(strstr(message, "Nakagawa could not test a build lock") == message);
+    assert(strstr(message, entry) != NULL);
+
+    /* Every leg undone: nothing holds a lock, and the tools go. */
+    assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                   message, sizeof(message)));
+    assert(nk_platform_path_missing(prerequisites_root));
+    assert(native_test_remove_tree(data_root));
+    (void)remove(ready);
+    (void)remove(release);
 }
 
 static void test_build_speed_reaches_the_child(void) {
@@ -4041,6 +4558,14 @@ static void test_prerequisite_fetch_refuses_a_running_session(void) {
 int main(int argc, char *argv[]) {
     if (argc == 2 && strcmp(argv[1], "--child-exit-zero") == 0) return 0;
     if (argc == 2 && strcmp(argv[1], "--child-exit-three") == 0) return 3;
+    if (argc == 5 && strcmp(argv[1], "--child-hold-build-lock") == 0) {
+        return run_child_hold_build_lock(argv[2], argv[3], argv[4]);
+    }
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
+    if (argc == 4 && strcmp(argv[1], "--child-leave-group") == 0) {
+        return run_child_leave_group(argv[2], argv[3]);
+    }
+#endif
     static const char *const failed_build_modes[] = {
         "--interrupted-build", "--reported-failure", "--disk-full-build",
         "--errno-28-build", "--disk-full-oserror-build", "--disk-full-make-build",
@@ -4111,6 +4636,13 @@ int main(int argc, char *argv[]) {
     test_state_machine_transitions();
     test_clean_exit_without_completion_is_a_failure();
     test_poll_ends_a_session_whose_child_was_already_reaped();
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
+    test_cancel_keeps_a_build_that_has_not_ended();
+#else
+    puts("[PACKAGE_BUILDER_TEST] SKIP a cancelled build that has not ended: the child leaves "
+         "its POSIX process group to outlive the terminate wait, which Windows has no "
+         "equivalent of");
+#endif
     test_failed_build_reason();
     test_reused_session_forgets_the_last_failure();
     test_failure_code_is_typed();
@@ -4147,6 +4679,8 @@ int main(int argc, char *argv[]) {
     test_build_vulkan_selection();
     test_pinned_prerequisite_manifest();
     test_remove_downloaded_tools_preserves_other_app_data();
+    test_remove_tools_refuses_a_build_lock_held_elsewhere();
+    test_remove_tools_lock_scan_sees_every_entry();
     test_clear_shared_library_cache_keeps_other_caches();
     test_bundled_prerequisites();
 #if !defined(__ANDROID__)

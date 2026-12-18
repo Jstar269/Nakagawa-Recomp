@@ -342,6 +342,8 @@ def write_large_library(scratch: Path, data: Path, count: int,
     for index in range(count):
         disc_id = first_disc_id if index == 0 and first_disc_id else f"SCAL{index:05d}"
         iso = discs / f"{disc_id}.iso"
+        if iso.exists():  # A second image can carry the same disc ID.
+            iso = discs / f"{disc_id}-{index}.iso"
         synthetic_art_iso(iso, include_picture=False,
                           icon_bytes=png_pixel(index % 251, (index * 7) % 251, 90))
         games.append({
@@ -7139,6 +7141,8 @@ class NativePlayerUiTests(unittest.TestCase):
             ("WAIT_MS=1", "KEY_RIGHT", "KEY_RETURN"),
             downloaded_tool_payload=True,
         )
+        # #4456 review: the removal returns to build tools and cache, whose notice says so
+        # (the main Settings page shows no notice).
         self.assertEqual([view for view, _ in self.screens(removal)],
                          ["settings", "build_cache", "confirm_remove_tools", "build_cache"],
                          "removing the tools returns to the page that says so (#4762)")
@@ -7149,6 +7153,10 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn(focus["remove_tools"], trail)
         self.assertIn(focus["confirm_remove"], trail)
         self.assertFalse(removal["downloaded_tool_marker_exists"])
+        self.assertRegex(str(removal["stdout"]),
+                         r"\[PLAYER_UI_TEST\] next_ui_cover_cache size=[^|\n]*\|notice="
+                         r"Build tools removed\. The next build asks before downloading them "
+                         r"again\.\|shared=")
 
         kept = self.next_ui_run(
             "settings",
@@ -9642,7 +9650,8 @@ class NativePlayerUiTests(unittest.TestCase):
 
         cancelled = self.run_player(
             "building",
-            ("KEY_ESCAPE", "WAIT_MS=200", "KEY_S", "WAIT_MS=300", "ASSERT_VIEW=settings"),
+            ("KEY_ESCAPE", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=200", "KEY_S",
+             "WAIT_MS=300", "ASSERT_VIEW=settings"),
         )
         self.assert_next_ui_active(cancelled["stdout"])
         self.assertIn(
@@ -9745,8 +9754,8 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(build_frames, list)
         self.assertEqual(build_frames[0]["view"], "building_package")
         self.assertEqual(build_frames[0]["package_building"], "1")
-        self.assertEqual(build_frames[1]["package_cancelled"], "1")
-        self.assertEqual(build_frames[1]["view"], "library")
+        self.assertEqual(build_frames[1]["package_cancelled"], "0")
+        self.assertEqual(build_frames[1]["next_focus"], self.JOB_KEEP)
 
     def test_corrupt_disc_and_error_card_recovery(self) -> None:
         corrupt = self.run_player("library", ("KEY_RETURN",), drop_invalid_iso=True)
@@ -10117,16 +10126,84 @@ class NativePlayerUiTests(unittest.TestCase):
 
     BUILD_ACTION = str(0x4001)
 
-    # The next UI draws the build, build tool download and error screens, with
-    # their actions and Back.
+    JOB_KEEP = str(0x4002)
+    JOB_CANCEL = str(0x4003)
+
+    def test_cancel_job_asks_first(self) -> None:
+        for download in (False, True):
+            view = "ready" if download else "building"
+            page = "prereq_progress" if download else "building_package"
+            env = {"NK_UI_TEST_TOOLS": "progress"} if download else {}
+            flag = "download_cancel" if download else "package_cancelled"
+            button = str(0x4102) if download else self.BUILD_ACTION
+            move = () if download else ("KEY_DOWN",)
+            for back in (("KEY_ESCAPE",), ("KEY_BACKSPACE",), ("KEY_AC_BACK",),
+                         ("MOUSE_X1_DOWN", "MOUSE_X1_UP"), ("PAD_EAST",)):
+                with self.subTest(page=page, back=back):
+                    run = self.run_player(view, (*back, "KEY_ESCAPE"), env_extra=env)
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual(frames[1]["next_focus"], self.JOB_KEEP)
+                    self.assertEqual(frames[-1]["next_focus"], frames[0]["next_focus"])
+                    self.assertTrue(all(f["view"] == page and f[flag] == "0" for f in frames))
+            with self.subTest(button=page):
+                run = self.run_player(
+                    view, (*move, "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+                           "KEY_RETURN", "WAIT_MS=100", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100"),
+                    env_extra=env,
+                )
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                trail = self.focus_trail(run)
+                start = trail.index(button)
+                self.assertEqual(trail[start:start + 5],
+                                 [button, self.JOB_KEEP, button, self.JOB_KEEP, self.JOB_CANCEL])
+                cancelled = next(i for i, frame in enumerate(frames) if frame[flag] == "1")
+                self.assertEqual(frames[cancelled]["next_focus"], self.JOB_CANCEL)
+                self.assertTrue(all(f["view"] == page for f in frames[:cancelled]))
+                if not download:
+                    self.assertTrue(all(f["package_building"] == "1" for f in frames[:cancelled]))
+                self.assertEqual(frames[-1]["view"], "library")
+
+    def test_cancel_job_ends_during_question(self) -> None:
+        for view in ("building", "ready"):
+            for result in ("FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN"):
+                with self.subTest(view=view, result=result):
+                    run = self.run_player(
+                        view, ("KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100",
+                               result, "WAIT_MS=100"),
+                        env_extra={"NK_UI_TEST_TOOLS": "progress"} if view == "ready" else {},
+                    )
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertIn(self.JOB_CANCEL, self.focus_trail(run))
+                    last = frames[-1]
+                    self.assertNotIn(last["next_focus"], (self.JOB_KEEP, self.JOB_CANCEL))
+                    self.assertTrue(all(f["package_cancelled"] == f["download_cancel"] == "0"
+                                        for f in frames))
+                    if result == "FAIL_JOB_WITH_RETURN":
+                        self.assertEqual(last["view"], "error")
+                        self.assertEqual(last["error"], "PACKAGE_BUILD_FAILED" if view == "building"
+                                         else "PREREQUISITE_INSTALL_FAILED")
+                    elif view == "building":
+                        self.assertEqual(last["next_build_built"], "1")
+                        self.assertEqual(last["next_focus"], self.BUILD_ACTION)
+                    else:
+                        # Install succeeded and resumed the original request, whose title left.
+                        self.assertEqual(last["error"], "PREREQUISITE_TITLE_GONE")
+                        self.assertEqual(last["view"], "error")
+
+    def test_cancel_job_back_before_download_or_after_build(self) -> None:
+        for view in ("ready", "build-ready"):
+            run = self.run_player(view, ("KEY_ESCAPE",),
+                                  env_extra={"NK_UI_TEST_TOOLS": "consent"} if view == "ready" else {})
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual(frames[0]["view"], "prereq_consent" if view == "ready" else "building_package")
+            self.assertEqual(frames[1]["view"], "library")
+            self.assertEqual(frames[1]["package_cancelled"], "0")
+
     def test_next_ui_build_screen_cancels_and_returns(self) -> None:
-        building = self.run_player("building", ("KEY_ESCAPE",))
-        frames = building["frames"]
-        assert isinstance(frames, list)
-        self.assertEqual(frames[0]["view"], "building_package")
-        self.assertEqual(frames[0]["package_building"], "1")
-        self.assertEqual(frames[1]["package_cancelled"], "1")
-        self.assertEqual(frames[1]["view"], "library")
         # Launcher review B6: CANCEL BUILD is never the default focus, so a stray
         # Enter leaves the build running; a move reaches it.
         stray = self.run_player("building", ("KEY_RETURN",))
@@ -10149,8 +10226,7 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertIn(self.BUILD_ACTION, self.focus_trail(cancel),
                       "a move from no focus reaches CANCEL BUILD")
-        self.assertEqual(frames[-1]["package_cancelled"], "1",
-                         "Enter on CANCEL BUILD cancels the build")
+        self.assertEqual(frames[-1]["package_cancelled"], "0")
         built = self.run_player("build-ready", ("KEY_RETURN",))
         frames = built["frames"]
         assert isinstance(frames, list)
@@ -10729,6 +10805,63 @@ class NativePlayerUiTests(unittest.TestCase):
                  if line.startswith("[PLAYER_UI_TEST] library_order discs=")]
         assert lines, run["stdout"]
         return lines[-1].split("discs=", 1)[1].split(",")
+
+    def test_game_page_follows_its_image_when_the_library_changes(self) -> None:
+        """#4811: move focus on the open page during the expose redraw, so there is
+        no held action to restore the selection when the list changes."""
+        first, second, third = ("SCAL00000", "SCAL00001", "SCAL00002")
+        for change, tile, order in (
+            ("insert", self.SECOND_TILE, ["Inserted1", first, second, third]),
+            ("remove", self.SECOND_TILE, [second, third]),
+            ("reorder", self.SECOND_TILE, [second, first, third]),
+            ("remove", self.FIRST_TILE, [second, third]),
+        ):
+            with self.subTest(change=change, tile=tile):
+                gone = tile == self.FIRST_TILE
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=300", tile, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300",
+                     "MODAL_EXPOSE_AFTER_RIGHT", "WAIT_MS=400"),
+                    library_titles=3, wait_background=True,
+                    env_extra={"NK_UI_TEST_LIST_AFTER_EXPOSE": change})
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(self.library_order(run), order)
+                self.assertEqual(frames[-1]["next_route"], "1" if gone else "2")
+                if gone:
+                    self.assertEqual(frames[-1]["next_at_root"], "1")
+                self.assertEqual(self.opened_titles(frames), [first if gone else second])
+                if not gone:
+                    self.assertEqual(frames[-1]["selected"], str(order.index(second)))
+
+    def test_game_page_follows_its_game_into_remove_after_reorder(self) -> None:
+        """#4811: open and confirm Remove on ordinary frames after the swap."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, "MODAL_EXPOSE_AFTER_RIGHT", "WAIT_MS=200",
+                        *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400"),
+            wait_background=True, env_extra={"NK_UI_TEST_LIST_AFTER_EXPOSE": "reorder"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(self.REMOVE_CONFIRM, [frame["next_focus"] for frame in frames])
+        self.assertEqual(self.library_order(run), ["TEST00006"])
+        self.assertEqual(frames[-1]["next_at_root"], "1")
+
+    def test_game_page_follows_no_other_image_into_remove(self) -> None:
+        """#4811: Remove opens in the expose redraw. The image leaves, and another
+        image of the same disc takes its position. Both dialog and page must close."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE,
+                        "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400"),
+            library_titles=2, library_first_disc_id="SCAL00001", wait_background=True,
+            env_extra={"NK_UI_TEST_LIST_AFTER_EXPOSE": "remove"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[0]["games"], "2")
+        self.assertEqual(self.opened_titles(frames), ["SCAL00001"])
+        self.assertEqual(self.library_order(run), ["SCAL00001"])
+        self.assertEqual(frames[-1]["next_route"], "1")
+        self.assertEqual(frames[-1]["next_at_root"], "1")
 
     def test_a_held_remove_names_its_game_not_its_position(self) -> None:
         """#4555: the expose redraw confirms Remove from library, and the library changes
@@ -11886,6 +12019,7 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.run_player(
             "library",
             ("CLOSE", "CLOSE"),
+            width=640, height=480,
             env_extra={
                 "NK_UI_TEST_GAME_RUNNING": "1",
                 "NK_UI_TEST_MESSAGEBOX_FAIL": "1",
@@ -11894,6 +12028,15 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[0]["game_running"], "1")
+        self.assertEqual((frames[1]["running"], frames[1]["game_running"]), ("1", "1"),
+                         "The first close must keep the launcher and game running")
+        self.assertEqual(len(frames), 3, "The second close quits")
+        # The draw list is reported before its frame record. Read just the
+        # frame between the two close requests, even if the text wraps.
+        first_close = str(run["stdout"]).split("[PLAYER_UI_TEST] frame=")[1]
+        lines = re.findall(r"^\[PLAYER_UI_TEST\] quit_notice text=(.*)$", first_close, re.M)
+        self.assertEqual(" ".join(line.strip() for line in lines),
+                         "A game is still running. Close again to quit and lose anything it hasn't saved.")
         self.assertEqual(frames[-1]["game_running"], "1")
         self.assertEqual(frames[-1]["running"], "0")
         self.assertIn("Repeat the close request", run["stderr"])
@@ -11904,6 +12047,15 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(dialogs[0]["message"],
                          "A game is still running.\nQuitting closes it, and anything "
                          "since the game's last save is lost.")
+
+    def test_close_without_a_game_needs_no_confirmation(self) -> None:
+        run = self.run_player("library", ("CLOSE",), env_extra={"NK_UI_TEST_MESSAGEBOX_FAIL": "1"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[0]["game_running"], "0")
+        self.assertEqual(frames[1]["running"], "0")
+        self.assertNotIn("QUIT_DIALOG", run["stdout"])
+        self.assertNotIn("quit_notice", run["stdout"])
 
     # SDL3's Windows message box does not widen a button for a long label: it
     # showed "Close game and quit" as "ose game and qu". Labels this short fit.
@@ -12030,12 +12182,72 @@ class FirstRunRouteTests(unittest.TestCase):
         )
         return env
 
-    def run_route(self, scratch: Path, args: Sequence[str]) -> subprocess.CompletedProcess:
+    def run_route(self, scratch: Path, args: Sequence[str], *,
+                  env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        env = self.scratch_env(scratch)
+        if env_extra:
+            env.update(env_extra)
         return subprocess.run(
             [str(PLAYER_EXE), *args, f"--runtime-root={scratch / 'runtime'}"],
-            cwd=ROOT, env=self.scratch_env(scratch), capture_output=True, text=True,
+            cwd=ROOT, env=env, capture_output=True, text=True,
             timeout=120, check=False,
         )
+
+    def test_window_startup_failures_report_the_error_and_show_a_box(self) -> None:
+        # No script or capture on an interactive start. The dummy video driver
+        # keeps even the successful CreateWindow off the desktop.
+        for operation, failure in (
+            ("SDL_Init", {"SDL_VIDEO_DRIVER": "missing-video-driver"}),
+            ("SDL_CreateWindow", {"NK_UI_TEST_WINDOW_FAIL": "1"}),
+            ("SDL_CreateRenderer", {"SDL_RENDER_DRIVER": "missing-render-driver"}),
+        ):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                scratch = Path(tmp)
+                result = self.run_route(
+                    scratch, [f"--user-data-root={scratch / 'data'}"],
+                    env_extra={"SDL_VIDEO_DRIVER": "dummy", "SR_WINDOW_HIDDEN": "1", **failure})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertRegex(result.stderr, rf"(?m)^{operation} failed: \S.*$")
+                self.assertEqual(
+                    [line for line in result.stderr.splitlines() if "DIALOG_HIDDEN" in line],
+                    ["[PLAYER] DIALOG_HIDDEN (SR_WINDOW_HIDDEN is set, so no box opened): "
+                     "Nakagawa Recomp can't start: Nakagawa can't open its window. "
+                     "Update your graphics driver, then start it again. [answered: OK]"],
+                    result.stderr)
+
+    def test_window_startup_failure_stays_quiet_for_captures_and_scripts(self) -> None:
+        for option in ("--screenshot", "--ui-test-events=CLOSE"):
+            with self.subTest(option=option), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                scratch = Path(tmp)
+                arg = f"--screenshot={scratch / 'shot.bmp'}" if option == "--screenshot" else option
+                result = self.run_route(
+                    scratch, [f"--user-data-root={scratch / 'data'}", arg],
+                    env_extra={"SDL_VIDEO_DRIVER": "missing-video-driver", "SR_WINDOW_HIDDEN": "1"})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("SDL_Init failed:", result.stderr)
+                self.assertNotIn("DIALOG_HIDDEN", result.stderr)
+
+    def test_window_startup_failure_stays_quiet_for_headless_launch(self) -> None:
+        for experimental in (False, True):
+            with self.subTest(experimental=experimental), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                scratch = Path(tmp)
+                args = ["--headless-launch"]
+                if experimental:
+                    iso = scratch / "experimental.iso"
+                    executable = build_plain_mips_elf() + bytes(i % 251 for i in range(70000))
+                    create_test_iso_with_executables(
+                        iso, executable, disc_id="ULUS99998", title="Experimental Fixture")
+                    args = [f"--iso={iso}", "--launch-now", *args]
+                result = self.run_route(
+                    scratch, args, env_extra={"SDL_VIDEO_DRIVER": "dummy",
+                                              "SDL_RENDER_DRIVER": "missing-render-driver",
+                                              "SR_WINDOW_HIDDEN": "1"})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                if experimental:
+                    self.assertIn("EXPERIMENTAL_LAUNCH_UNAVAILABLE", result.stderr)
+                self.assertIn("SDL_CreateRenderer failed: missing-render-driver not available",
+                              result.stderr.splitlines())
+                self.assertNotIn("DIALOG_HIDDEN", result.stderr)
 
     def test_bad_startup_iso_opens_error_card_and_keeps_launcher_running(self) -> None:
         with tempfile.TemporaryDirectory(prefix=".first-run-invalid-iso-", dir=ROOT) as tmp:

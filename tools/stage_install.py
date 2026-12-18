@@ -133,6 +133,7 @@ if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 import build_profile  # noqa: E402
+import lint_docs  # noqa: E402
 import make_app_icon  # noqa: E402
 from nk_core.package_cache import sha256_file  # noqa: E402
 from nk_powershell import powershell_env, powershell_exe  # noqa: E402
@@ -1427,6 +1428,41 @@ _ARCHIVE_SUFFIXES = (".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.
                      ".appimage", ".deb", ".rpm")
 
 
+def stage_release_docs(layout: Path, version: str) -> None:
+    """Stage the Windows ZIP's reader pages and check their links before either layout is sealed."""
+    if not re.fullmatch(_VERSION, version):
+        raise InstallError(f"Invalid release version: {version}")
+    layout = layout.resolve()
+    _stage_tree(layout)  # Refuse links, junctions and leftover export metadata before writing.
+    source = layout / "source"
+    docs = layout / "docs"
+    docs.mkdir(exist_ok=True)
+    notes = f"RELEASE_NOTES_v{version}.md"
+    for name in ("PREVIEW_RELEASE.md", "SETUP.md", "SMOKE_TEST.md", notes):
+        shutil.copyfile(source / "docs" / name, docs / name)
+    copies = [*layout.glob("*.md"), *docs.rglob("*.md")]
+    for page in copies:
+        prefix = Path(os.path.relpath(source / page.parent.relative_to(layout), page.parent)).as_posix()
+        text = page.read_text(encoding="utf-8")
+        linked = lint_docs.relocate_doc_links(text, prefix, keep_local=page.parent)
+        if linked != text:
+            page.write_text(linked, encoding="utf-8", newline="\n")
+    # The approved bundle's notices are already attested. Never edit them here.
+    for page in (*copies, *(layout / "bin").glob("*.md"), *source.rglob("*.md")):
+        root = source if page.is_relative_to(source) else layout
+        problems = lint_docs.lint_doc_links_and_topology(page, root)
+        if problems:
+            raise InstallError("\n".join(problems))
+    (layout / "START HERE.txt").write_text(
+        f"Nakagawa Recomp {version}\n\n"
+        f"To check your download, open docs\\{notes}.\n"
+        "Extract the whole ZIP into a new folder. This can take a few minutes.\n"
+        "Open the bin folder and run nakagawa_player.exe.\n"
+        "To play a PSP game, you need your own copy.\n",
+        encoding="utf-8", newline="\r\n",
+    )
+
+
 def is_auxiliary_asset(name: str) -> bool:
     """True when a name filter that skips checksum, signature, source and debug files drops ``name``."""
     lowered = name.lower()
@@ -1728,6 +1764,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--dest", type=Path,
                         help="install folder outside the source tree")
+    parser.add_argument("--stage-release-docs", nargs=2, metavar=("LAYOUT", "VERSION"),
+                        help="stage the Windows release notes and check the packaged pages offline")
     parser.add_argument("--portable-zip", type=Path,
                         help="instead of installing, write this reproducible portable ZIP from "
                              "--zip-stage")
@@ -1787,6 +1825,16 @@ def main(argv=None) -> int:
     parser.add_argument("--dry-run", action="store_true",
                         help="with --uninstall, list what would be removed and remove nothing")
     args = parser.parse_args(argv)
+    if args.stage_release_docs is not None:
+        if len(sys.argv[1:] if argv is None else argv) != 3:
+            parser.error("--stage-release-docs takes only the layout and release version")
+        layout, version = args.stage_release_docs
+        try:
+            stage_release_docs(Path(layout), version)
+        except (InstallError, OSError, UnicodeError) as exc:
+            print(f"stage_install: FAIL: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.portable_zip is not None and args.portable_tar is not None:
         parser.error("--portable-zip and --portable-tar write one archive each; run the tool once per archive")
     archive = args.portable_zip if args.portable_zip is not None else args.portable_tar

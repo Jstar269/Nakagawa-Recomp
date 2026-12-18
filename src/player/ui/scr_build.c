@@ -133,6 +133,42 @@ static void build_card_scroll(NkUi *ui, PlayerUiBuildScroll *keep, size_t line_c
     s->known = true;
 }
 
+/* Back and the progress card's button open the same question. */
+PlayerUiAction scr_cancel_job(NkUi *ui, float width, float height, bool download) {
+    const char *keep = download ? NK_UI_STR(DOWNLOAD_KEEP) : NK_UI_STR(BUILD_KEEP);
+    const char *cancel = download ? NK_UI_STR(DOWNLOAD_CANCEL) : NK_UI_STR(BUILD_CANCEL_BUILD);
+    const NkUiPromptItem prompts[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(BUILD_MOVE)},
+        {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(BUILD_SELECT)},
+        {NK_UI_PROMPT_ACT_BACK, keep}
+    };
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
+    float inner = scr_flow_begin(ui, width, height, 720.0f);
+    if (inner <= 0.0f) return result;
+    scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, cancel, theme->warning);
+    nk_ui_text_role(ui, FLOW_ID_TITLE,
+                    download ? NK_UI_STR(DOWNLOAD_CANCEL_QUESTION) : NK_UI_STR(BUILD_CANCEL_QUESTION),
+                    NK_UI_TYPE_TITLE, theme->paper);
+    nk_ui_text_role(ui, FLOW_ID_LEAD,
+                    download ? NK_UI_STR(DOWNLOAD_CANCEL_NOTE) : NK_UI_STR(BUILD_CANCEL_NOTE),
+                    NK_UI_TYPE_BODY_S, theme->muted);
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+    NkUiFlowRow flow;
+    row.padding_top = NK_UI_SPACE_1;
+    if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
+        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, keep, 0u));
+        if (nk_ui_button(ui, PLAYER_UI_ID_JOB_KEEP, keep, 0u))
+            result.kind = PLAYER_UI_ACTION_KEEP_JOB;
+        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, cancel, NK_UI_BUTTON_DANGER));
+        if (nk_ui_button(ui, PLAYER_UI_ID_JOB_CANCEL, cancel, NK_UI_BUTTON_DANGER))
+            result.kind = PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB;
+        nk_ui_flow_end(ui, &flow);
+    }
+    scr_flow_end(ui, "", prompts, 3u);
+    return result;
+}
+
 PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model) {
     static const char *const stages[4] = {NK_UI_STR(BUILD_PREFLIGHT), NK_UI_STR(BUILD_EXTRACT), NK_UI_STR(BUILD_COMPILE), NK_UI_STR(BUILD_PACKAGE)};
     static const NkUiPromptItem prompts_running[] = {
@@ -146,6 +182,8 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
     float inner;
     char elapsed[48];
     if (ui == NULL || model == NULL) return result;
+    if (!model->built && model->asking_cancel)
+        return scr_cancel_job(ui, model->logical_width, model->logical_height, false);
     theme = nk_ui_theme(ui);
     build_card_scroll(ui, model->scroll, model->line_count);
     float height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
