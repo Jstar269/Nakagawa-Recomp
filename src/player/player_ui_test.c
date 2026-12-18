@@ -965,6 +965,9 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
     bool backdrop_shown = false;
     int backdrop_index = g_ui_test_next_ui != NULL
         ? player_ui_nk_test_backdrop(g_ui_test_next_ui, &backdrop_shown) : -1;
+    /* Where the focused control is drawn, so a mouse walk clicks it there. */
+    NkUiRect focus_rect = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (g_ui_test_next_ui != NULL) (void)player_ui_nk_test_focus_rect(g_ui_test_next_ui, &focus_rect);
     printf("[PLAYER_UI_TEST] frame=%d ticks_ms=%llu view=%s "
            "selected=%d selected_disc=%s selected_title_id=%s "
            "wizard_step=%s "
@@ -993,6 +996,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "next_at_root=%d next_route=%d "
            "error_title=%s error_badge=%s error_retry=%s error_copied=%d "
            "next_package=%d next_expect=%s launch_pending=%d next_focus=%u "
+           "next_focus_rect=%d,%d,%d,%d "
            "outdated=%d outdated_scanned=%d rebuild_prompt=%d rebuild_banner=%d "
            "rebuild_reminder=%d rebuild_queue=%d rebuild_queue_active=%d "
            "rebuild_queue_paused=%d prompt_version=%s "
@@ -1070,6 +1074,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            app->last_error.details_copied ? 1 : 0,
            next_package, next_expect, app->launch_pending ? 1 : 0,
            g_ui_test_next_ui != NULL ? player_ui_nk_test_focus(g_ui_test_next_ui) : 0u,
+           (int)focus_rect.x, (int)focus_rect.y, (int)focus_rect.w, (int)focus_rect.h,
            player_app_outdated_count(app), app->outdated.scanned ? 1 : 0,
            player_app_rebuild_prompt_visible(app) ? 1 : 0,
            player_app_rebuild_banner_visible(app) ? 1 : 0,

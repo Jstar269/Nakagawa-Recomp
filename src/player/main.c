@@ -8496,9 +8496,25 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             snprintf(app->build_session.current_message, sizeof(app->build_session.current_message),
                      "Compiling the translated code");
             app->build_session.elapsed_ms = 1420;
-            package_builder_add_output_line(&app->build_session, "[preflight] PASS: The game and its title file are in order");
-            package_builder_add_output_line(&app->build_session, "[extract] PASS: The game's program files are ready");
-            package_builder_add_output_line(&app->build_session, "[compile] START: Compiling the translated code");
+            {
+                /* The log's lines as nk_cli writes them, through the parser, so the card
+                   marks them as it marks a real build's. */
+                static const char *const steps[] = {
+                    "{\"stage\":\"preflight\",\"status\":\"PASS\","
+                    "\"message\":\"The game and its title file are in order\"}",
+                    "{\"stage\":\"extract\",\"status\":\"PASS\","
+                    "\"message\":\"The game's program files are ready\"}",
+                    "{\"stage\":\"compile\",\"status\":\"START\","
+                    "\"message\":\"Compiling the translated code\"}",
+                };
+                for (size_t step = 0; step < sizeof(steps) / sizeof(steps[0]); ++step) {
+                    PackageProgressEvent step_event;
+                    if (package_builder_parse_progress_line(steps[step], strlen(steps[step]),
+                                                            &step_event)) {
+                        package_builder_apply_event(&app->build_session, &step_event);
+                    }
+                }
+            }
             if (strcmp(test_view, "building-parts") == 0) {
                 /* The compile stage's part count, through the same parser and state
                    machine as a line nk_cli writes. */
@@ -9303,7 +9319,7 @@ static void player_frame_requests(PlayerRun *run) {
     content_import_poll(app);
     player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
     /* The rest of a drop, one disc image whenever the library is showing again. */
-    if (app->active_view == VIEW_LIBRARY && app->drop_next < app->drop_count) {
+    if (app->active_view == VIEW_LIBRARY && !app->drop_active && app->drop_next < app->drop_count) {
         player_open_next_dropped_disc(app);
     }
     if (app->request_font_folder_picker) {

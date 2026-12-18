@@ -661,6 +661,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
        at the design text size it can still be taller than the room, and a body that did not
        scroll pushed the prompt bar out of the window. A page that fits does not move. */
     layout.scroll = SCR_PAGE_BODY_SCROLLS;
+    layout.scroll_bar = SCR_PAGE_BODY_SCROLLS;
     if (nk_ui_begin_container(ui, TITLE_ID_BODY, &layout, NULL)) {
         /* Left column: the art and what the package needs. */
         layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(aside), sizing_grow(),
@@ -692,8 +693,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                            package card describes the package. */
                         nk_ui_status_pill(ui, TITLE_ID_STATUS_PILL, "\xE2\x97\x8F", NK_UI_STR(TITLE_READY),
                                           theme->ready);
-                    } else if (title->library_status != NULL &&
-                               title->library_status[0] != '\0') {
+                    } else if (title->library_status != NULL && title->library_status[0] != '\0' &&
+                               (title->package_state != PLAYER_UI_PACKAGE_READY ||
+                                strcmp(title->library_status, NK_UI_STR(ADAPTER_LIBRARY_READY)) != 0)) {
+                        /* An older build can still play. Keep its warning here too. */
                         nk_ui_status_pill(ui, TITLE_ID_STATUS_PILL, title->status_marker,
                                           title->library_status, title->status_rgba);
                     }
@@ -813,53 +816,6 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                  NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
                     result = action(PLAYER_UI_ACTION_HIDE_RENDER_NOTICE, model->title_index,
                                     PLAYER_UI_PRIMARY_NONE);
-                }
-                nk_ui_end_container(ui);
-            }
-            /* The font note (owner request 2026-11-19): Authentic is the game as released, and
-               stand-in or replacement fonts are not, so the page says so in one sentence, with
-               the way to the PSP's own fonts and Hide. A fact in the page's own colours, never a
-               warning: nothing stops the game from starting, and it is never the default focus,
-               which stays on PLAY. */
-            if (model->font_note_text != NULL && model->font_note_text[0] != '\0' &&
-                nk_ui_card_begin(ui, TITLE_ID_FONT_NOTE, sizing_grow(), sizing_fit(),
-                                 NK_UI_SPACE_2)) {
-                nk_ui_eyebrow(ui, TITLE_ID_FONT_EYEBROW, NK_UI_STR(TITLE_FONTS_HEADING));
-                nk_ui_text_role(ui, TITLE_ID_FONT_TEXT, model->font_note_text, NK_UI_TYPE_BODY_S,
-                                theme->paper);
-                row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
-                row.align_y = NK_UI_ALIGN_CENTER;
-                {
-                    /* Full-size secondary buttons (NK_UI_CONTROL_HEIGHT, 44 px), as the
-                       ENHANCEMENTS card's: the small control is kept for the library's heading row
-                       and the on-screen keyboard (docs/PLAYER_UI_DESIGN.md, Accessibility). */
-                    NkUiFlowRow flow;
-                    const uint32_t flags = NK_UI_BUTTON_NOT_DEFAULT;
-                    /* Only a PC can find a PSP connected by USB: on Android the search lists
-                       drive roots the app cannot read, so there the note offers Choose font
-                       files on Settings > PSP fonts instead (#4034). */
-                    const bool pc = player_ui_host_is_pc(model->host);
-                    const char *get_label =
-                        pc ? NK_UI_STR(TITLE_GET_PSP_FONTS) : NK_UI_STR(TITLE_CHOOSE_FONTS);
-                    if (nk_ui_flow_begin(ui, &flow, TITLE_ID_FONT_ACTIONS, &row,
-                                         width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
-                                             2.0f * NK_UI_SPACE_5)) {
-                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, get_label, flags));
-                        if (nk_ui_button(ui,
-                                         pc ? PLAYER_UI_ID_TITLE_FONT_NOTE_GET
-                                            : PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE,
-                                         get_label, flags)) {
-                            result = action(pc ? PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS
-                                               : PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS,
-                                            model->title_index, PLAYER_UI_PRIMARY_NONE);
-                        }
-                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_HIDE), flags));
-                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE, NK_UI_STR(TITLE_HIDE), flags)) {
-                            result = action(PLAYER_UI_ACTION_HIDE_FONT_NOTE, model->title_index,
-                                            PLAYER_UI_PRIMARY_NONE);
-                        }
-                        nk_ui_flow_end(ui, &flow);
-                    }
                 }
                 nk_ui_end_container(ui);
             }
@@ -1056,6 +1012,56 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 }
                 nk_ui_end_container(ui);
             }
+            /* The font note (owner request 2026-11-19): Authentic is the game as released, and
+               stand-in or replacement fonts are not, so the page says so in one sentence, with
+               the way to the PSP's own fonts and Hide. A fact in the page's own colours, never a
+               warning: nothing stops the game from starting, and it is never the default focus,
+               which stays on PLAY. */
+            if (model->font_note_text != NULL && model->font_note_text[0] != '\0' &&
+                nk_ui_card_begin(ui, TITLE_ID_FONT_NOTE, sizing_grow(), sizing_fit(),
+                                 NK_UI_SPACE_2)) {
+                nk_ui_eyebrow(ui, TITLE_ID_FONT_EYEBROW, NK_UI_STR(TITLE_FONTS_HEADING));
+                nk_ui_text_role(ui, TITLE_ID_FONT_TEXT, model->font_note_text, NK_UI_TYPE_BODY_S,
+                                theme->paper);
+                row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+                row.align_y = NK_UI_ALIGN_CENTER;
+                {
+                    /* Full-size secondary buttons (NK_UI_CONTROL_HEIGHT, 44 px), as the
+                       ENHANCEMENTS card's: the small control is kept for the library's heading row
+                       and the on-screen keyboard (docs/PLAYER_UI_DESIGN.md, Accessibility). */
+                    NkUiFlowRow flow;
+                    const uint32_t flags = NK_UI_BUTTON_NOT_DEFAULT;
+                    /* Only a PC can find a PSP connected by USB: on Android the search lists
+                       drive roots the app cannot read, so there the note offers Choose font
+                       files on Settings > PSP fonts instead (#4034). */
+                    const bool pc = player_ui_host_is_pc(model->host);
+                    const char *get_label =
+                        pc ? NK_UI_STR(TITLE_GET_PSP_FONTS) : NK_UI_STR(TITLE_CHOOSE_FONTS);
+                    if (nk_ui_flow_begin(ui, &flow, TITLE_ID_FONT_ACTIONS, &row,
+                                         width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
+                                             2.0f * NK_UI_SPACE_5)) {
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, get_label, flags));
+                        /* The wide Fonts button can be closer to Saves than to PLAY.
+                           Return to PLAY while leaving setup actions in spatial order. */
+                        NkUiId up = title->primary_action == PLAYER_UI_PRIMARY_PLAY
+                            ? PLAYER_UI_ID_TITLE_PRIMARY : 0u;
+                        if (nk_ui_button_between(ui, pc ? PLAYER_UI_ID_TITLE_FONT_NOTE_GET
+                                                       : PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE,
+                                                 get_label, flags, up, 0u)) {
+                            result = action(pc ? PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS
+                                               : PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS,
+                                            model->title_index, PLAYER_UI_PRIMARY_NONE);
+                        }
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_HIDE), flags));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE, NK_UI_STR(TITLE_HIDE), flags)) {
+                            result = action(PLAYER_UI_ACTION_HIDE_FONT_NOTE, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
+                        }
+                        nk_ui_flow_end(ui, &flow);
+                    }
+                }
+                nk_ui_end_container(ui);
+            }
             /* The player tier, then what to expect in plain words and any
                known issues (#1297). The docs category describes the
                project's test route, so only the developer view names it. */
@@ -1152,17 +1158,34 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                             }
                         }
                         if (title->enhancement_shown) {
-                            nk_ui_flow_item(ui, &buttons, nk_ui_button_width(ui, label, 0u));
-                            if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_60FPS, label,
-                                             NK_UI_BUTTON_NOT_DEFAULT |
-                                             (title->enhancement_on ? NK_UI_BUTTON_PRIMARY : 0u) |
-                                             (title->enhancement_enabled ? 0u
-                                                                         : NK_UI_BUTTON_DISABLED))) {
+                            /* Keep the old button's wrap when the track is narrower. Down
+                               still finds the next line, and Up returns to Enhanced options
+                               even when Play mode is closer to the wrapped switch. */
+                            float old_width = nk_ui_button_width(ui, label, 0u);
+                            float width_needed = nk_ui_toggle_width(ui, label);
+                            uint32_t previous_row = buttons.rows;
+                            nk_ui_flow_item(ui, &buttons, width_needed > old_width ? width_needed : old_width);
+                            NkUiId up = title->options_shown && buttons.rows != previous_row
+                                            ? PLAYER_UI_ID_TITLE_PLAY_OPTIONS : 0u;
+                            if (nk_ui_toggle_between(ui, PLAYER_UI_ID_TITLE_60FPS, label,
+                                                     title->enhancement_on, NK_UI_BUTTON_NOT_DEFAULT |
+                                                     (title->enhancement_enabled ? 0u : NK_UI_BUTTON_DISABLED),
+                                                     up, 0u)) {
                                 result = action(PLAYER_UI_ACTION_TOGGLE_60FPS, model->title_index,
                                                 PLAYER_UI_PRIMARY_NONE);
                             }
                         }
                         nk_ui_flow_end(ui, &buttons);
+                        /* The 60 FPS switch (word and track) is not as wide as the button it
+                           replaced (#4530), so where the row wraps it can start the next line at
+                           a window a few pixels from where the button did. Right from the control
+                           before it reaches it and Left comes back, on one line or wrapped. */
+                        if (title->enhancement_shown && (title->options_shown || title->ace_shown)) {
+                            NkUiId before = title->options_shown ? PLAYER_UI_ID_TITLE_PLAY_OPTIONS
+                                                                 : PLAYER_UI_ID_TITLE_ACE;
+                            nk_ui_focus_beside(ui, before, 0u, PLAYER_UI_ID_TITLE_60FPS);
+                            nk_ui_focus_beside(ui, PLAYER_UI_ID_TITLE_60FPS, before, 0u);
+                        }
                     }
                     /* What the play mode turns on, then what it did last time, each its own
                        paragraph and each whole: the last session shows nowhere else, the parts
