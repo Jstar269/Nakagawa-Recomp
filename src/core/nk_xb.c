@@ -683,27 +683,29 @@ static bool xb_file_read_at(FILE *file, uint64_t offset, void *output,
 }
 
 #ifdef SR_HLE_THREAD_SELFTEST
+#include <stdatomic.h>
 /* Selftest observability: the host filesystem calls a lazy mount makes by path. Each
- * is a full name lookup, and a title mounts every archive it ships at boot. */
-static unsigned long long s_xb_test_lazy_path_calls;
+ * is a full name lookup, and a title mounts every archive it ships at boot. Atomic:
+ * Windows archive discovery opens archives on several threads at once (#4813). */
+static atomic_ullong s_xb_test_lazy_path_calls;
 unsigned long long nk_xb_test_lazy_path_calls(void);
 void nk_xb_test_reset_lazy_path_calls(void);
-unsigned long long nk_xb_test_lazy_path_calls(void) { return s_xb_test_lazy_path_calls; }
+unsigned long long nk_xb_test_lazy_path_calls(void) { return atomic_load(&s_xb_test_lazy_path_calls); }
 /* Lazy mounts whose metadata buffer held the whole archive, member data included;
  * reset with the path-call count. */
-static unsigned long long s_xb_test_lazy_whole_archive_buffers;
+static atomic_ullong s_xb_test_lazy_whole_archive_buffers;
 void nk_xb_test_reset_lazy_path_calls(void) {
-    s_xb_test_lazy_path_calls = 0u;
-    s_xb_test_lazy_whole_archive_buffers = 0u;
+    atomic_store(&s_xb_test_lazy_path_calls, 0u);
+    atomic_store(&s_xb_test_lazy_whole_archive_buffers, 0u);
 }
-#define XB_TEST_COUNT_LAZY_PATH_CALL() (s_xb_test_lazy_path_calls++)
+#define XB_TEST_COUNT_LAZY_PATH_CALL() ((void)atomic_fetch_add(&s_xb_test_lazy_path_calls, 1u))
 unsigned long long nk_xb_test_lazy_whole_archive_buffers(void);
 unsigned long long nk_xb_test_lazy_whole_archive_buffers(void) {
-    return s_xb_test_lazy_whole_archive_buffers;
+    return atomic_load(&s_xb_test_lazy_whole_archive_buffers);
 }
 #define XB_TEST_NOTE_LAZY_METADATA(archive) \
     ((archive)->data_size >= (archive)->source_size \
-         ? (void)s_xb_test_lazy_whole_archive_buffers++ : (void)0)
+         ? (void)atomic_fetch_add(&s_xb_test_lazy_whole_archive_buffers, 1u) : (void)0)
 #else
 #define XB_TEST_COUNT_LAZY_PATH_CALL() ((void)0)
 #define XB_TEST_NOTE_LAZY_METADATA(archive) ((void)0)

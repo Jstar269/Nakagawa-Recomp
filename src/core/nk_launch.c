@@ -2629,6 +2629,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_adhoc_server[sizeof(session->config.online_play_server) + 24];
     char env_adhoc_offset[32];
     char env_adhoc_off_file[NK_MAX_PATH + 32];
+    char env_local_play_host[sizeof(session->config.local_play_host) + 24];
     char env_guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX + 32u];
     char env_cheats_file[NK_MAX_PATH + 24];
     char env_cheats_choices[NK_MAX_PATH + 24];
@@ -2826,10 +2827,23 @@ static NkResult launch_start_child(NkLaunchSession *session) {
             off_path[0] = '\0';
         }
         snprintf(env_adhoc_off_file, sizeof(env_adhoc_off_file), "SR_ADHOC_OFF_FILE=%s", off_path);
+        /* Local play (#4085): this game hosts only with online play on for the launch and a
+           host address that may host and is the server's own; else empty, so nothing listens. */
+        uint32_t hosted = 0u, served = 0u;
+        unsigned prefix = 0u;
+        const bool hosting = adhoc_ok && session->config.local_play_host[0] != '\0' &&
+                             nk_relay_parse_ipv4_prefix(session->config.local_play_host, &hosted,
+                                                        &prefix) &&
+                             nk_relay_lan_address_ok(hosted, prefix, NULL) &&
+                             nk_relay_parse_ipv4(session->config.online_play_server, &served) &&
+                             served == hosted;
+        snprintf(env_local_play_host, sizeof(env_local_play_host), "SR_LOCAL_PLAY_HOST=%s",
+                 hosting ? session->config.local_play_host : "");
         envp[env_count++] = env_adhoc_enabled;
         envp[env_count++] = env_adhoc_server;
         envp[env_count++] = env_adhoc_offset;
         envp[env_count++] = env_adhoc_off_file;
+        envp[env_count++] = env_local_play_host;
     }
     /* And Reduce motion: the pause overlay eases or cuts as the launcher does. */
     envp[env_count++] = session->config.reduce_motion == NK_REDUCE_MOTION_ON ? "SR_REDUCE_MOTION=on"

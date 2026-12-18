@@ -109,11 +109,20 @@ typedef struct {
        clipped to its bounds and scroll with the wheel, a drag or touch, a
        control inside it taking focus, and nk_ui_scroll_to. */
     bool scroll;
+    /* Draw a thin display-only scroll bar at the right edge of the container
+       when its content overflows (hidden when it fits). Overlays inside the
+       container's right edge without moving layout, taking focus or taking
+       pointer input. */
+    bool scroll_bar;
 } NkUiLayout;
 
 /* Scroll containers one frame may hold; a frame that opens more is dropped and
    reported (SCROLL_CONTAINERS_EXCEEDED). */
 #define NK_UI_SCROLL_MAX 16u
+
+/* Part indices for a scroll container's overlay scroll bar (nk_ui_child_id). */
+#define NK_UI_SCROLLBAR_TRACK_PART 0xFF01u
+#define NK_UI_SCROLLBAR_THUMB_PART 0xFF02u
 
 /* A scroll container's state, in logical px: where it is now, and its last layout. */
 typedef struct {
@@ -382,10 +391,7 @@ enum {
     /* A pointer target inside a control that takes the keys (one choice in a row of
        choices): it can be hovered and clicked, and no directional move, Tab or first
        focus lands on it. The screen moves focus back to the owning control. */
-    NK_UI_BUTTON_POINTER_ONLY = 1u << 9,
-    /* A setting in effect (a switch that is On): outlined and lettered in the accent on a
-       raised ground, so it never reads as the focused control or the primary action. */
-    NK_UI_BUTTON_ON = 1u << 10
+    NK_UI_BUTTON_POINTER_ONLY = 1u << 9
 };
 
 /* Device scale and edge rounding are shared helpers for hosts and tests. The
@@ -494,7 +500,7 @@ int nk_ui_list_line_count(const NkUi *ui, const char *list, const NkUiTextStyle 
    it: only type grows, so a screen that reserves room for a run of text in
    logical px reserves it from the text's own measurements, not a constant. */
 float nk_ui_text_scale(const NkUi *ui);
-/* The layout density (NkUiScale.density for the last viewport set). */
+/* Device pixels per layout unit, including the small-window fit. */
 float nk_ui_density(const NkUi *ui);
 /* The width the layout has (NkUiScale.logical_w for the last viewport set). */
 float nk_ui_layout_width(const NkUi *ui);
@@ -608,6 +614,11 @@ bool nk_ui_scroll_state(const NkUi *ui, NkUiId id, NkUiScrollState *out);
    false before it was laid out. A screen that scrolls a group into view uses it. */
 bool nk_ui_element_rect(const NkUi *ui, NkUiId id, NkUiRect *out);
 bool nk_ui_scroll_in_motion(const NkUi *ui);
+/* The player moved scroll container id in this frame's nk_ui_begin: the wheel, a drag or
+   the momentum a drag leaves. Clay pulling the container back inside content that became
+   shorter, nk_ui_scroll_to and focus brought into view are not the player's scrolling. A
+   screen that follows new content until the player scrolls away tells the two apart by it. */
+bool nk_ui_scrolled_by_player(const NkUi *ui, NkUiId id);
 /* Something on screen is still moving: a scroll container, or a transition
    (NkUiStyle.transition) that has not reached its end. A host draws the next
    frame soon, at its display rate, instead of waiting for input. */

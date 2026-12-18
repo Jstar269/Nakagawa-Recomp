@@ -246,6 +246,13 @@ static uint64_t s_present_busy_surface = 0;  /* the window had no surface (Andro
  * stay 0 unless a surface is lost. */
 static int      s_surface_lost = 0;
 static int      s_app_background = 0;
+/* Only the scheduler knows which part of each period a held pump covers. Keep the
+ * endpoints of every pair until taken, including both sides of every foreground gap. */
+static SrAwayPeriod *s_away_periods;
+static size_t s_away_period_n, s_away_period_cap, s_away_period_next;
+/* When the last poll finished (SDL_GetTicksNS). The game polls every frame, so it cannot have
+ * run unobserved for longer than the gap since then. */
+static uint64_t s_poll_end_ns = 0;
 /* 1 while the current surface may be replaced when it is lost: a frame was shown on it, or the
  * platform took the window away since it was made (the background, or no window surface), or it
  * is the surface init made. A surface made by replace_surface starts at 0, so one lost again
@@ -3074,6 +3081,12 @@ static void pump_held_release_input(void) {
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
+    /* A background edge seen in this poll, and when the app left: the event's time, but never
+     * before the last poll ended, because the game ran until then. Events queued while the game
+     * did not poll (the app returned before this poll began) keep their own times. */
+    const uint64_t last_poll_end_ns = s_poll_end_ns;
+    int away_in_poll = 0;
+    uint64_t away_since_ns = 0;
     pump_begin();
     sdl3vk_refresh_cutout();
     while (SDL_PollEvent(&ev)) {
@@ -3089,12 +3102,47 @@ static void poll_input_on_this_stack(void *arg) {
         case SDL_EVENT_DID_ENTER_BACKGROUND:
             s_keyboard.width = 0;
             nk_touch_controls_init(&s_touch);
-            if (!s_app_background) pause_request_latch(SDL3VK_PAUSE_REQUEST_BACKGROUND);
+            if (!s_app_background) {
+                pause_request_latch(SDL3VK_PAUSE_REQUEST_BACKGROUND);
+                if (!s_claim_sink) nk_input_gate_claim(&s_gate);
+                s_mouse_held = 0;
+                aim_reset();
+                away_in_poll = 1;
+                away_since_ns = ev.common.timestamp > last_poll_end_ns ? ev.common.timestamp
+                                                                       : last_poll_end_ns;
+            }
             s_app_background = 1;
             s_surface_lost = 1;
             s_surface_proven = 1;
             break;
-        case SDL_EVENT_DID_ENTER_FOREGROUND: s_app_background = 0; break;
+        case SDL_EVENT_DID_ENTER_FOREGROUND:
+            if (s_app_background && !s_claim_sink)
+                nk_input_gate_release(&s_gate, s_raw_buttons, s_raw_lx, s_raw_ly);
+            /* Both edges in this poll: Android's usual return, after SDL's pump blocked while
+             * the app was paused. Nothing outside saw the background state, so report how long
+             * the app was away; the scheduler holds for that long (#4515). */
+            if (s_app_background && away_in_poll && ev.common.timestamp > away_since_ns) {
+                if (s_away_period_n == s_away_period_cap) {
+                    const size_t cap = s_away_period_cap ? 2u * s_away_period_cap : 16u;
+                    SrAwayPeriod *more = cap <= SIZE_MAX / sizeof(*more)
+                        ? realloc(s_away_periods, cap * sizeof(*more)) : NULL;
+                    if (!more) {
+                        terminal_line("sdl3vk: cannot store the app's away periods; the renderer is terminal\n");
+                        s_renderer_terminal = 1;
+                        s_quit_requested = 1;
+                    } else {
+                        s_away_periods = more;
+                        s_away_period_cap = cap;
+                    }
+                }
+                if (s_away_period_n < s_away_period_cap)
+                    s_away_periods[s_away_period_n++] = (SrAwayPeriod){away_since_ns, ev.common.timestamp};
+            }
+            away_in_poll = 0;
+            s_app_background = 0;
+            if (s_pause_request == SDL3VK_PAUSE_REQUEST_BACKGROUND)
+                s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
+            break;
         case SDL_EVENT_SCREEN_KEYBOARD_SHOWN: s_screen_keyboard_shown = 1; break;
         case SDL_EVENT_SCREEN_KEYBOARD_HIDDEN: s_screen_keyboard_shown = 0; break;
 #if defined(__ANDROID__)
@@ -3140,6 +3188,9 @@ static void poll_input_on_this_stack(void *arg) {
         }
         default: break;
         }
+        /* Keep pumping lifecycle and device events, but never queue background
+         * presses for the game, the keyboard or an open menu. */
+        if (s_app_background) continue;
         /* While the overlay has the input every event is its own; nothing reaches the game. */
         if (s_claim_sink) {
             s_claim_sink(&ev, s_claim_user);
@@ -3225,6 +3276,10 @@ static void poll_input_on_this_stack(void *arg) {
             break;
         }
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
+            /* A press queued by a device that lost the selection (a remote a controller just
+             * replaced, #4287) is ignored, Guide included (#4517). Events are taken in
+             * order, so a press from before the takeover still counts. */
+            if (nk_pad_event_is_stale(s_pad ? SDL_GetGamepadID(s_pad) : 0, ev.gbutton.which)) break;
             /* Guide asks for the pause and is consumed, whatever the profile binds to it. */
             if (ev.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) {
                 pause_request_latch(SDL3VK_PAUSE_REQUEST_USER);
@@ -3273,7 +3328,7 @@ static void poll_input_on_this_stack(void *arg) {
     uint32_t b = sdl3vk_map_keyboard(key_prof, keys, NK_HOST_KEY_LIMIT);
     /* Tab held is fast forward (ace.h), unless the profile binds Tab to a PSP button or the
      * on-screen keyboard has the keys. */
-    ace_ff_hold(!s_text_claim && SDL_SCANCODE_TAB < key_count && keys[SDL_SCANCODE_TAB] &&
+    ace_ff_hold(!s_app_background && !s_text_claim && SDL_SCANCODE_TAB < key_count && keys[SDL_SCANCODE_TAB] &&
                             sdl3vk_map_key(key_prof, (int)SDL_SCANCODE_TAB) == 0u);
 
     uint8_t lx = 128, ly = 128;
@@ -3346,6 +3401,7 @@ static void poll_input_on_this_stack(void *arg) {
     s_buttons = b;
     s_lx = lx; s_ly = ly;
     if (s_quit_requested) *quit = 1;
+    s_poll_end_ns = SDL_GetTicksNS();
 }
 
 /* Event pumping reaches Java on Android (SDL's device polling, text input, rumble), and the JVM
@@ -3463,6 +3519,16 @@ int sdl3vk_take_pause_request(void) {
     int request = s_pause_request;
     s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
     return request;
+}
+
+int sdl3vk_app_backgrounded(void) { return s_app_background; }
+
+unsigned sdl3vk_take_away_periods(SrAwayPeriod *out, unsigned cap) {
+    const size_t left = s_away_period_n - s_away_period_next;
+    const unsigned n = left < cap ? (unsigned)left : cap;
+    for (unsigned i = 0; i < n; i++) out[i] = s_away_periods[s_away_period_next++];
+    if (s_away_period_next == s_away_period_n) s_away_period_next = s_away_period_n = 0;
+    return n;
 }
 
 void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
@@ -5579,6 +5645,9 @@ static void shutdown_on_this_stack(void *unused) {
     s_surface_lost = 0;
     s_swapchain_resize_pending = 0;
     s_app_background = 0;
+    free(s_away_periods);
+    s_away_periods = NULL;
+    s_away_period_n = s_away_period_cap = s_away_period_next = 0;
     s_play_paused = 0;
     s_display_kept_awake = -1;
     s_surface_proven = 1;

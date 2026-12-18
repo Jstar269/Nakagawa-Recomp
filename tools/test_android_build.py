@@ -821,19 +821,49 @@ class AndroidAppContractTests(unittest.TestCase):
         launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
         self.assertIn('"PSP_VFPU_TABLES=assets%cvfpu"', launch)
 
+    def test_package_build_offers_and_requests_share_one_capability(self) -> None:
+        # The screen and state binaries link separately. Check the wiring across
+        # them as well as the rendered actions and words in test_player_screens.
+        player = ROOT / "src/player"
+        callers = {
+            "ui/player_ui_nk.c": (
+                "player_ui_render_disc", "player_ui_render_wizard", "player_ui_render_settings",
+                "player_ui_fill_titles", "player_ui_nk_render",
+            ),
+            "player_state.c": (
+                "player_app_start_package_build_view", "player_app_outdated_scan_begin",
+                "player_app_selected_package_outdated", "player_app_rebuild_queue_load",
+                "player_preflight_status_word_for_host", "player_preflight_plain_message_for_host",
+            ),
+        }
+        for path, functions in callers.items():
+            source = (player / path).read_text(encoding="utf-8")
+            for function in functions:
+                with self.subTest(function=function):
+                    body = re.search(rf"\b{function}\([^;{{}}]*\)\s*\{{(.*?)\n\}}", source, re.S)
+                    self.assertIsNotNone(body, function)
+                    assert body is not None
+                    self.assertIn("title_page_can_build_here(", body[1], function)
+
     def test_package_import_is_requested_from_the_title_card_and_checked_before_launch(self) -> None:
         java = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
         self.assertIn('getExternalFilesDir("package-import")', java.read_text(encoding="utf-8"))
         ui = (ROOT / "src/player/ui/player_ui_nk.c").read_text(encoding="utf-8")
-        self.assertIn("ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY", ui)
         # The library opens its title card through the UI router while the player
         # state stays on the library view. Only the actual title page may probe.
         title_fill = ui.split("static PlayerUiPrimaryAction player_ui_fill_title(", 1)[1]
+        self.assertIn("player_ui_package_action(out, can_build, package_status, android_import_ready,", title_fill)
+        self.assertIn("!can_build && on_title_page && package_status == NK_RUNTIME_PACKAGE_MISSING", title_fill)
+        self.assertIn("player_ui_inbox_copy(player, game, android_import_ready)", title_fill)
+        self.assertIn("player_ui_title_inbox(out, copy)", title_fill)
+        title = (ROOT / "src/player/ui/scr_title.c").read_text(encoding="utf-8")
+        action = title.split("void player_ui_package_action(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY", action)
         android_gate = title_fill.split("bool android_import_ready =", 1)[1].split(";", 1)[0]
         self.assertIn("on_title_page &&", android_gate)
         self.assertNotIn("app->active_view", android_gate)
-        self.assertIn("player_ui_fill_title(player, app, index, true,", ui)
-        self.assertIn("player_ui_fill_title(player, app, (int)i, false,", ui)
+        self.assertIn("player_ui_fill_title(player, app, index, true, can_build,", ui)
+        self.assertIn("player_ui_fill_title(player, app, (int)i, false, can_build,", ui)
         state = (ROOT / "src/player/player_state.c").read_text(encoding="utf-8")
         availability = state.split("bool player_app_android_package_available(", 1)[1]
         availability = availability.split("void player_launch_work_run(", 1)[0]
@@ -3330,10 +3360,84 @@ class AndroidApkLicenceTextTests(unittest.TestCase):
         self.assertEqual(apk_licence_problems(Path(apk), expected), [])
 
 
+# Compile the real activity callbacks with a controllable UI queue and a real run file.
+_STARTUP_ACTIVITY = r"""package io.github.jstar269.nakagawa;
+import java.io.*;
+import java.nio.file.*;
+import java.util.function.BooleanSupplier;
+
+class Host {
+    void onWindowFocusChanged(boolean focused) {}
+    static class Intent {
+        static final int FLAG_ACTIVITY_REORDER_TO_FRONT = 1;
+        Intent(Object owner, Class<?> target) {}
+        Intent addFlags(int flags) { return this; }
+    }
+    static class LauncherActivity {}
+    static class NakagawaHost {
+        static final String TAG = "test";
+        static File dataDir(TitleActivity activity) { return activity.data; }
+    }
+    static class Log {
+        static void w(String tag, String text, Throwable error) { throw new AssertionError(error); }
+    }
+    abstract static class FileObserver {
+        static final int MODIFY = 2;
+        FileObserver(File file, int mask) {}
+        void startWatching() {}
+        void stopWatching() {}
+        abstract void onEvent(int event, String path);
+    }
+}
+
+class TitleActivity extends Host {
+    File data;
+    boolean focus;
+    int requests;
+    Runnable queued;
+    void runOnUiThread(Runnable task) { queued = task; }
+    boolean hasWindowFocus() { return focus; }
+    boolean isFinishing() { return false; }
+    boolean isDestroyed() { return false; }
+    void startActivity(Intent intent) { requests++; }
+
+    // ACTIVITY
+    public static void main(String[] args) throws IOException {
+        TitleActivity a = new TitleActivity();
+        a.data = new File(args[0]);
+        File log = new File(a.data, "cache/player-boot-1-2.events");
+        Files.createDirectories(log.getParentFile().toPath());
+        Files.writeString(log.toPath(), "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: detail\n");
+        a.watchStartup(log);
+        a.mStartupObserver.onEvent(FileObserver.MODIFY, log.getName());
+        a.focus = args[1].equals("queued");
+        if (!a.focus) a.queued.run();
+        if (!args[1].equals("live")) {
+            Files.writeString(log.toPath(), "BOOT_EVENT phase=first_frame source=gpu presented=1\n",
+                              StandardOpenOption.APPEND);
+        }
+        if (a.focus) a.queued.run();
+        a.focus = true;
+        a.onWindowFocusChanged(true);
+        a.onWindowFocusChanged(true);
+        System.out.println(a.requests);
+    }
+}
+"""
+
+
 _TITLE_LIBRARY_PROBE ="""package io.github.jstar269.nakagawa;
 
 public final class TitleLibraryProbe {
     public static void main(String[] args) {
+        if (args[0].equals("--startup")) {
+            TitleLibrary.Startup startup = new TitleLibrary.Startup();
+            for (int i = 1; i < args.length; i++) {
+                for (char c : args[i].toCharArray()) startup.accept(c);
+                System.out.println(startup.frame ? "FRAME" : startup.stop ? "STOP" : "WAIT");
+            }
+            return;
+        }
         if (args[0].equals("--launch-file")) {
             for (int i = 2; i < args.length; i++) {
                 System.out.println(TitleLibrary.launchFile(args[i], args[1]) == null ? "REFUSED" : "OK");
@@ -3378,11 +3482,18 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         package = cls.work / "src" / "io" / "github" / "jstar269" / "nakagawa"
         package.mkdir(parents=True)
         (package / "TitleLibraryProbe.java").write_text(_TITLE_LIBRARY_PROBE, encoding="utf-8")
+        source = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa"
+        activity = (source / "TitleActivity.java").read_text(encoding="utf-8")
+        fields = activity[activity.index("    private FileObserver"):activity.index("    private String mLibraryName")]
+        methods = activity[activity.index("    private void watchStartup"):
+                           activity.index("    protected void onDestroy")]
+        (package / "TitleActivity.java").write_text(
+            _STARTUP_ACTIVITY.replace("// ACTIVITY", fields + methods[:methods.rindex("@Override")]),
+            encoding="utf-8")
         classes = cls.work / "classes"
         subprocess.run([javac, "-d", str(classes), "-encoding", "UTF-8",
-                        str(ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
-                            "nakagawa" / "TitleLibrary.java"),
-                        str(package / "TitleLibraryProbe.java")],
+                        str(source / "TitleLibrary.java"),
+                        str(package / "TitleLibraryProbe.java"), str(package / "TitleActivity.java")],
                        check=True, capture_output=True, text=True, timeout=300)
         cls.java = [cast_str(java), "-cp", str(classes), "io.github.jstar269.nakagawa.TitleLibraryProbe"]
         # The app's two folders, as Android lays them out, and a folder outside both.
@@ -3454,6 +3565,40 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         out = subprocess.run([*self.java, *args], check=True, capture_output=True, text=True,
                              timeout=120).stdout
         return out.splitlines()
+
+    def test_startup_stop_returns_to_the_launcher_only_before_a_frame(self) -> None:
+        boundary = "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail\n"
+        frame = "BOOT_EVENT phase=first_frame source=gpu presented=1\n"
+        self.assertEqual(self._probe("--startup", "BOOT_EVENT phase=window_ready\n",
+                                     boundary[:-1], "\n"), ["WAIT", "WAIT", "STOP"])
+        self.assertEqual(self._probe("--startup", frame, boundary), ["FRAME", "FRAME"])
+        self.assertEqual(self._probe("--startup", "other " + boundary,
+                                     "SEMANTIC_BOUNDARY: bad/path: ignored\n",
+                                     "BOOT_EVENT phase=stop reason=semantic-boundary "
+                                     "boundary=unsupported-interpreter-form issue=308\n"),
+                         ["WAIT", "WAIT", "STOP"])
+
+    def test_startup_stop_handoff_rechecks_recovery(self) -> None:
+        for sequence, requests in (("live", "1"), ("focus", "0"), ("queued", "0")):
+            with self.subTest(sequence=sequence):
+                run = subprocess.run([*self.java[:-1], "io.github.jstar269.nakagawa.TitleActivity",
+                                      str(self.work), sequence], check=True, capture_output=True,
+                                     text=True, timeout=120)
+                self.assertEqual(run.stdout.strip(), requests)
+
+    def test_startup_stop_rejects_malformed_issue(self) -> None:
+        stop = "BOOT_EVENT phase=stop reason=semantic-boundary boundary=unsupported-interpreter-form"
+        for suffix in (" garbage issue=308", " issue=+308", " issue=0308", " issue=308 extra"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self._probe("--startup", stop + suffix + "\n"), ["WAIT"])
+
+    def test_startup_stop_diagnostic_is_not_a_frame(self) -> None:
+        self.assertEqual(self._probe(
+            "--startup",
+            "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: diagnostic BOOT_EVENT phase=first_frame\n",
+            "BOOT_EVENT phase=first_frame source=gpu presented=1 extra\n",
+            "BOOT_EVENT phase=first_frame source=cpu nonzero_pixels=0 total_pixels=12 t_ns=1\r\n"),
+            ["STOP", "STOP", "FRAME"])
 
     def test_only_the_launchers_status_files_are_accepted(self) -> None:
         """A debug build exports TitleActivity, so its env extra may come from any app: the exit

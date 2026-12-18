@@ -121,6 +121,11 @@ typedef struct {
        NK_RELAY_PORT_OFFSET (10000, PPSSPP's) as prepare_session leaves it. A value past 65535
        keeps online play off for the launch. */
     uint32_t online_play_port_offset;
+    /* Local play (#4085): when this device hosts, its address and subnet prefix
+       ("192.168.1.20/24"), and online_play_server is that address. Always exported as
+       SR_LOCAL_PLAY_HOST, empty unless online play is on for this launch and the address is
+       the server's and may host, so nothing listens otherwise. Empty when not hosting. */
+    char local_play_host[20];
     /* Optional local shared guest-memory channel, empty unless the player enabled
        its per-frame memory service for this launch. It never carries network data. */
     char guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX];

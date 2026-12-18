@@ -165,11 +165,16 @@ def build_import_elf(
     corrupt: str | None = None,
     sectionless: bool = False,
     module_attributes: int = 0,
+    variables: dict[str, int] | None = None,
 ) -> bytes:
     """Build a synthetic ELF whose import table lists `libs` as (name, [NIDs]).
 
     sectionless=True omits every section header; the parser must then locate
     SceModuleInfo via phdr[0].p_paddr (the stripped-PRX convention).
+
+    variables maps a library in `libs` to a number of variable imports: its entry
+    then declares that many, is at least six words long, and points at a zeroed
+    variable-stub table of that many 8-byte slots.
 
     module_attributes is written to SceModuleInfo.attribute (0x1000 marks a
     kernel-mode module).
@@ -215,12 +220,15 @@ def build_import_elf(
     for _name, nids in libs:
         stub_vaddrs.append(alloc(b"\0" * (8 * len(nids))))
 
+    var_counts = [(variables or {}).get(name, 0) for name, _nids in libs]
+    vstub_vaddrs = [alloc(b"\0" * (8 * count)) if count else 0 for count in var_counts]
+
     entries = bytearray()
     for i, (_name, nids) in enumerate(libs):
         name_ptr = name_vaddrs[i]
         nid_data = nid_vaddrs[i]
         first_sym = stub_vaddrs[i]
-        size_words = entry_size_words
+        size_words = max(entry_size_words, 6) if var_counts[i] else entry_size_words
         if i == 0:
             if corrupt == "zero_entry_size":
                 size_words = 0
@@ -235,12 +243,16 @@ def build_import_elf(
             elif corrupt == "null_nid_table":
                 nid_data = 0
         entries += struct.pack(
-            "<IHHBBHII", name_ptr, 0x0101, 0x0009, size_words, 0, len(nids), nid_data, first_sym
+            "<IHHBBHII", name_ptr, 0x0101, 0x0009, size_words, var_counts[i], len(nids), nid_data,
+            first_sym
         )
         # entry_overrun claims a large size but emits only the 20-byte header,
         # so the claimed extent genuinely runs past libstubend.
         if corrupt != "entry_overrun":
-            entries += b"\0" * (size_words * 4 - 20 if size_words * 4 > 20 else 0)
+            tail = bytearray(size_words * 4 - 20 if size_words * 4 > 20 else 0)
+            if var_counts[i]:
+                struct.pack_into("<I", tail, 0, vstub_vaddrs[i])
+            entries += tail
 
     libstub = alloc(bytes(entries))
     libstubend = libstub + len(entries)

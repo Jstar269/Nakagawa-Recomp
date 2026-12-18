@@ -522,8 +522,8 @@ the Python digest; `tests/native/test_player_state.c` and
 values from `package.json` alone (`nk_title_manifest_aot_package_build_identity`).
 A game can have several packages (the authentic one, and one for each Ace
 variant it was built as). Each is built on its own and records its own values,
-and the player judges the one the game's settings select, which is the one
-PLAY starts and a rebuild builds.
+and the card judges the one the game's settings select. PLAY starts that
+package and a normal rebuild builds it.
 A package whose values differ is *outdated*: rebuilding it compiles this
 version's runtime, and regenerates its C when the translator changed. These
 are exactly the components the build tools compare before they reuse a
@@ -548,6 +548,11 @@ What the player does (it suggests a rebuild and never forces one):
   answer records the version, so the prompt shows once per update.
   `rebuild_prompt_version` is an optional key: a file without it has never
   shown the prompt.
+* When a game has other old builds, the update prompt and the launch reminder
+  offer to rebuild those too. Rebuild all in the library and Rebuild on the
+  game's page open the same choice. The main button still rebuilds only the
+  version selected for play. The extra choice includes every old build the
+  player can still make for those games, even if the play mode changes later.
 * After Later, a library line ("N games were built by an older Nakagawa.")
   offers Rebuild all and Hide. Hide lasts for the session; the line comes back
   at the next start while outdated games remain.
@@ -560,13 +565,14 @@ What the player does (it suggests a rebuild and never forces one):
   A build you started on its own still opens the build card. The library line counts ("Rebuilding 2 of 5", or
   "Building 2 of 5" once the queue holds a first build) and each card shows
   its state, its place in the queue and its compile progress. The line and
-  the cards count the same games: the ones this run of the queue builds, with
+  the cards count the same packages: the ones this run of the queue builds, with
   the finished ones first, so the game behind "Rebuilding 2 of 5" is followed
   by "Queued 3 of 5". A queued game that turns out to need no build (it was
   rebuilt on its own in the meantime) leaves the run and is not counted. A
-  game can be
-  played until its own rebuild starts; while it runs, that game cannot launch
-  and its card says why. A game whose disc image is missing is skipped and its
+  game can be played until a rebuild of one of its packages starts. While any
+  of them rebuilds, that game cannot launch, even when the package PLAY starts
+  is another one and is ready: PLAY shows REBUILDING… and the card says why.
+  A game whose disc image is missing is skipped and its
   card asks for the disc again; a failed or cancelled build is noted on its
   card and the queue moves on.
 * The same queue takes first builds: a game with no package offers Add to
@@ -582,19 +588,21 @@ What the player does (it suggests a rebuild and never forces one):
   If that build would have opened an error card, the card appears when you return to the Library. The build
   card says how many games follow.
 * The queue survives a restart in `rebuild-queue.json` beside `settings.json`:
-  `{"format": "nakagawa-rebuild-queue", "schema_version": 2, "titles":
+  `{"format": "nakagawa-rebuild-queue", "schema_version": 3, "titles":
   [{"disc_id": "...", "kind": "build" | "rebuild", "state": "pending" |
   "done" | "missing_disc" | "failed"}]}`, in queue order. A build that was
-  running is saved as `pending` and starts again. A schema 1 file (no `kind`,
-  every title a rebuild) is read as rebuilds and rewritten as schema 2. A file
+  running is saved as `pending` and starts again. A rebuild can also name a
+  `variant` (empty for Authentic, the package ID for Ace). Without it, the
+  build follows PLAY when its turn comes. Schemas 1 (all rebuilds) and 2
+  keep that behavior and are rewritten as schema 3. A file
   with another format or an unknown member is left in place and not resumed;
   a file with a newer `schema_version` is not resumed and is never replaced or
   removed. The file goes when nothing is pending.
 * The person's Pause is the marker file `rebuild-queue-paused` beside it, there
   only while a queue is paused; its presence is the whole record and its bytes
   are never read. A paused queue's build that was running starts again only
-  after Resume. The queue file keeps the shape every released player reads, so
-  an older player resumes the queue and ignores the pause. A marker with no
+  after Resume. An older player that understands schema 2 leaves a schema 3
+  queue and its pause marker alone. A marker with no
   queue file beside it (an older player finished the queue) is removed at
   start.
 
@@ -830,7 +838,7 @@ below against the option table and the variables in `docs/SETUP.md`.
 | --- | --- | --- |
 | Build and toolchain inputs | `BUILD_DIR`, `BUILD_ROOT`, `CC`, `GAME_NAME`, `MSYS_PATH`, `NK_BUILD_ROOT`, `NK_INSTALL_ROOT`, `NK_PACKAGE_JOBS`, `NK_POWERSHELL`, `PYTHON`, `SDL3_DIR`, `SDL3_DLL`, `SDL3_PATH`, `SDL3_TTF_DLL`, `TITLE_MANIFEST`, `VULKAN_SDK` | These inputs select compilers, interpreters, dependency paths, or build inputs and outputs. The Vulkan tool uses `VULKAN_SDK` after an explicit SDK path (`tools/vulkan_sdk.py`). SDL discovery consults `SDL3_DIR`, then `SDL3_PATH`, when no explicit path was given (`tools/nk_doctor_checks.py`). The staged SDL library overrides are `SDL3_DLL` and `SDL3_TTF_DLL`. |
 | Documented runtime overrides | `SR_ACE`, `SR_CHEATS`, `SR_CHEATS_FILE`, `SR_FPS_CAP`, `SR_GPU_PIPELINE_CACHE`, `SR_MEMSTICK`, `SR_MOVIE_UPSCALE`, `SR_PRESENT_SCALING`, `SR_PRESENT_UPSCALE`, `SR_RECORD`, `SR_REPLAY`, `SR_SYSTEM_REGISTRY`, `SR_TEX_SCALE_BUDGET_MB`, `SR_USER_DATA_ROOT`, `SR_VIDEO`, `SR_VIDEOREC_DIR`, `SR_WATCHDOG_EXIT` | These listed runtime controls are user-facing and follow the notice policy below. The registry carries each name's kind and default. An invalid `SR_USER_DATA_ROOT` is refused by name. Point `SR_MEMSTICK` at a folder on the computer, never at a real Memory Stick, an SD card or a network drive: the game writes and deletes files there. `SR_SYSTEM_REGISTRY` overrides the registry overlay path (`src/rt/hle_data.c:107-144`): an empty value falls back to the default, and a configured file that cannot be read leaves the change in memory only (`src/rt/hle.c:2190-2200`). |
-| Launcher-owned, not user knobs | `NK_INPUT_PROFILE`, `PSP_ISO`, `SR_ADHOC_ENABLED`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_SERVER`, `SR_CHEATS`, `SR_CHEATS_CHOICES`, `SR_CHEATS_FILE`, `SR_DATAROOT`, `SR_DISC_ID`, `SR_GAME_TITLE`, `SR_MODULE_DIR`, `SR_SAVES_CLAIMS`, `SR_TEX_REPLACE`, `SR_USER_DATA_ROOT` | For player starts, settings and validated launch paths determine the child values for cheats, online ad hoc, guest modules, texture packs and the data directories (`src/core/nk_launch.c`). `SR_SAVES_CLAIMS` names the game's saves claims record on the shared Memory Stick (#2744); the launcher sets it only for a package launch on the shared stick, and an unset value records nothing. `NK_INPUT_PROFILE` is the path the launcher exports for the child. When it has none, it exports the bare name so an inherited value is removed (`src/core/nk_launch.c:1869-1873`, `:1998-2006`). The direct-runtime uses of these variables do not change the player launch contract. |
+| Launcher-owned, not user knobs | `NK_INPUT_PROFILE`, `PSP_ISO`, `SR_ADHOC_ENABLED`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_SERVER`, `SR_CHEATS`, `SR_CHEATS_CHOICES`, `SR_CHEATS_FILE`, `SR_DATAROOT`, `SR_DISC_ID`, `SR_GAME_TITLE`, `SR_LOCAL_PLAY_HOST`, `SR_MODULE_DIR`, `SR_SAVES_CLAIMS`, `SR_TEX_REPLACE`, `SR_USER_DATA_ROOT` | For player starts, settings and validated launch paths determine the child values for cheats, online ad hoc and Local play, guest modules, texture packs and the data directories (`src/core/nk_launch.c`). `SR_SAVES_CLAIMS` names the game's saves claims record on the shared Memory Stick (#2744); the launcher sets it only for a package launch on the shared stick, and an unset value records nothing. `NK_INPUT_PROFILE` is the path the launcher exports for the child. When it has none, it exports the bare name so an inherited value is removed (`src/core/nk_launch.c:1869-1873`, `:1998-2006`). The direct-runtime uses of these variables do not change the player launch contract. |
 | Inherited fallback, not a launcher export | `SR_INPUT_PROFILE` | The runtime reads it only when `NK_INPUT_PROFILE` is unset or empty (`src/core/nk_input_profile.c:2491-2493`; `src/rt/env_registry.h:173`). It is the older name and a fallback, not an alias the launcher writes; an inherited value can reach a launch whose `NK_INPUT_PROFILE` is unset. |
 | Retired runtime overrides | `SR_GLYPHS`, `SR_SMART_2D`, `SR_TEX_SCALE` | Nonempty inherited values are masked on player starts. A directly started runtime refuses nonempty values by name. These controls now use keys in `SR_ACE` (`src/rt/ace.c`). |
 | Diagnostic and developer-only | `SR_DEBUG`, `SR_GE_TIMING`, `SR_HEADLESS_ACCEPT_PRESENTED_FRAMES`, `SR_WINDOW_HIDDEN` | Diagnostic logging, the GE timing model and the frame-acceptance checkpoint are developer controls. `SR_WINDOW_HIDDEN` keeps a test or scripted run off the desktop: hidden presenter windows, and the player's message boxes written to stderr instead. `docs/DEBUGGING.md` describes other registry families, including log, flight recorder and snapshot controls. |

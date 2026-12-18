@@ -8,6 +8,7 @@
 
 #include "package_builder.h"
 #include "nk_achievements.h"
+#include "nk_json.h"
 #include "nk_platform.h"
 
 #ifdef NDEBUG
@@ -18,10 +19,16 @@
 #include <signal.h>
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
+#include <aclapi.h>
 #include <wchar.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/locking.h>
+#include <sys/stat.h>
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -339,6 +346,343 @@ static void test_output_line_circular_buffer(void) {
     /* Out of bounds returns empty string */
     assert(strcmp(package_builder_get_output_line(&session, -1), "") == 0);
     assert(strcmp(package_builder_get_output_line(&session, 8), "") == 0);
+}
+
+/* The review of #4530's build lines: the ring cut an event's message at 180 bytes, so the
+ * Build screen lost the end of a long failure reason that Copy details kept, and could split a
+ * character at the cut. A reason as long as an event carries (511 bytes) reaches the ring
+ * whole, through the parser and package_builder_apply_event. The parser's stage names (the
+ * table the Build screen's marks now share) are unchanged. */
+static void test_output_line_keeps_whole_event(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 3b: an output line keeps the whole event\n");
+    char message[512];
+    size_t used = 0;
+    while (used + 8u <= 179u) {
+        memcpy(message + used, "reason, ", 8u);
+        used += 8u;
+    }
+    while (used < 179u) message[used++] = 'r';
+    memcpy(message + used, "\xC3\xA9", 2u); /* an e-acute across the old 180-byte cut */
+    used += 2u;
+    while (used + 8u <= 507u) {
+        memcpy(message + used, " detail.", 8u);
+        used += 8u;
+    }
+    while (used < 507u) message[used++] = 'd';
+    memcpy(message + used, "TAIL", 5u);
+    assert(strlen(message) == sizeof(message) - 1u);
+
+    char json[1024];
+    int n = snprintf(json, sizeof(json),
+                     "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"%s\"}", message);
+    assert(n > 0 && (size_t)n < sizeof(json));
+    PackageProgressEvent event;
+    assert(package_builder_parse_progress_line(json, (size_t)n, &event));
+    assert(strcmp(event.message, message) == 0);
+
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST00001", "Whole Line Test");
+    package_builder_apply_event(&session, &event);
+    char want[16u + sizeof(message)];
+    snprintf(want, sizeof(want), "[compile] FAIL: %s", message);
+    assert(session.output_line_count == 1);
+    assert(strcmp(package_builder_get_output_line(&session, 0), want) == 0);
+    assert(strcmp(session.failure_boundary, message) == 0);
+
+    static const struct { const char *name; PackageBuildStage stage; } names[] = {
+        {"preflight", PACKAGE_BUILD_STAGE_PREFLIGHT}, {"extract", PACKAGE_BUILD_STAGE_EXTRACT},
+        {"codegen", PACKAGE_BUILD_STAGE_COMPILE}, {"compile", PACKAGE_BUILD_STAGE_COMPILE},
+        {"package", PACKAGE_BUILD_STAGE_PACKAGE}, {"build_package", PACKAGE_BUILD_STAGE_PACKAGE},
+        {"future", PACKAGE_BUILD_STAGE_IDLE}, {"build", PACKAGE_BUILD_STAGE_IDLE},
+        {"Compile", PACKAGE_BUILD_STAGE_IDLE}, {"compiles", PACKAGE_BUILD_STAGE_IDLE},
+        {"", PACKAGE_BUILD_STAGE_IDLE},
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        n = snprintf(json, sizeof(json), "{\"stage\":\"%s\",\"status\":\"PASS\",\"message\":\"m\"}",
+                     names[i].name);
+        assert(package_builder_parse_progress_line(json, (size_t)n, &event));
+        assert(event.stage_enum == names[i].stage);
+    }
+}
+
+/* The review of #4530's build lines (round 3): the Build screen read a line's mark back from
+ * its text, so an event whose stage name held "] PASS: " showed a success mark for what the
+ * parser counted as no stage at all, and the player's own start line showed its raw wrapper.
+ * The builder now marks each line from the event it wrote it for: only a stage the parser
+ * names, starting, passing or failing with a message, gets a mark, and its sentence is the
+ * event's message. Every other line is RAW, its text unchanged. */
+static void test_output_marks_come_from_the_event(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 3c: output marks come from the event, not its text\n");
+    static const struct {
+        const char *json;
+        const char *line;          /* the ring's text, unchanged by marking */
+        PackageBuildLineMark mark;
+        const char *sentence;      /* NULL for RAW */
+    } cases[] = {
+        {"{\"stage\":\"preflight\",\"status\":\"PASS\",\"message\":\"Files ready\"}",
+         "[preflight] PASS: Files ready", PACKAGE_BUILD_LINE_PASSED, "Files ready"},
+        {"{\"stage\":\"compile\",\"status\":\"START\",\"message\":\"Building caf\\u00e9\"}",
+         "[compile] START: Building caf\xC3\xA9", PACKAGE_BUILD_LINE_STARTED, "Building caf\xC3\xA9"},
+        {"{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"Missing part: end\"}",
+         "[compile] FAIL: Missing part: end", PACKAGE_BUILD_LINE_FAILED, "Missing part: end"},
+        {"{\"stage\":\"codegen\",\"status\":\"PASS\",\"message\":\"Code translated\"}",
+         "[codegen] PASS: Code translated", PACKAGE_BUILD_LINE_PASSED, "Code translated"},
+        {"{\"stage\":\"build_package\",\"status\":\"START\",\"message\":\"Packing the game\"}",
+         "[build_package] START: Packing the game", PACKAGE_BUILD_LINE_STARTED,
+         "Packing the game"},
+        /* The malformed stage of the review: the line reads like a compile step that passed. */
+        {"{\"stage\":\"compile] PASS: Ready\",\"status\":\"FAIL\",\"message\":\"Needs attention\"}",
+         "[compile] PASS: Ready] FAIL: Needs attention", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"future\",\"status\":\"PASS\",\"message\":\"Needs attention\"}",
+         "[future] PASS: Needs attention", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"future\",\"status\":\"FAIL\",\"message\":\"Unknown stage\"}",
+         "[future] FAIL: Unknown stage", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"Compile\",\"status\":\"PASS\",\"message\":\"Case counts\"}",
+         "[Compile] PASS: Case counts", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"caf\\u00e9\",\"status\":\"PASS\",\"message\":\"Raw\"}",
+         "[caf\xC3\xA9] PASS: Raw", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"compile\",\"status\":\"WARN\",\"message\":\"35% {path}\"}",
+         "[compile] WARN: 35% {path}", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"compile\",\"status\":\"CANCEL\",\"message\":\"Still raw\"}",
+         "[compile] CANCEL: Still raw", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"compile\",\"status\":\"PASS\",\"message\":\"  \"}",
+         "[compile] PASS:   ", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"compile\",\"status\":\"START\",\"message\":\"\"}",
+         "[compile] START: ", PACKAGE_BUILD_LINE_RAW, NULL},
+        {"{\"stage\":\"unreasonably_long_stage_name_over_31\",\"status\":\"PASS\",\"message\":\"Keep\"}",
+         "[unreasonably_long_stage_name_ov] PASS: Keep", PACKAGE_BUILD_LINE_RAW, NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        PackageProgressEvent event;
+        PackageBuildSession session;
+        const char *sentence = "unset";
+        package_builder_init_session(&session, "TEST00001", "Mark Test");
+        assert(package_builder_parse_progress_line(cases[i].json, strlen(cases[i].json), &event));
+        package_builder_apply_event(&session, &event);
+        assert(session.output_line_count == 1);
+        if (strcmp(package_builder_get_output_line(&session, 0), cases[i].line) != 0) {
+            fprintf(stderr, "case %zu line: %s\n", i, package_builder_get_output_line(&session, 0));
+        }
+        assert(strcmp(package_builder_get_output_line(&session, 0), cases[i].line) == 0);
+        assert(package_builder_get_output_mark(&session, 0, &sentence) == cases[i].mark);
+        if (cases[i].sentence == NULL) {
+            assert(sentence == NULL);
+        } else {
+            assert(sentence != NULL && strcmp(sentence, cases[i].sentence) == 0);
+        }
+    }
+    /* A line the builder did not write from an event is never marked, however it reads. */
+    {
+        PackageBuildSession session;
+        const char *sentence = "unset";
+        package_builder_init_session(&session, "TEST00001", "Mark Test");
+        package_builder_add_output_line(&session, "[compile] PASS: Looks like a step");
+        assert(package_builder_get_output_mark(&session, 0, &sentence) == PACKAGE_BUILD_LINE_RAW);
+        assert(sentence == NULL);
+        assert(package_builder_get_output_mark(&session, 1, &sentence) == PACKAGE_BUILD_LINE_RAW);
+        assert(package_builder_get_output_mark(NULL, 0, &sentence) == PACKAGE_BUILD_LINE_RAW);
+    }
+}
+
+/* Whether s[0..len) is whole UTF-8 (nk_json's own check). */
+static bool whole_utf8(const char *s) {
+    return nk_json_validate_utf8((const uint8_t *)s, strlen(s));
+}
+
+/* The review of #4530's build lines (round 3): a real compiler failure lost its reason. The
+ * player read an event's message into 511 bytes, so nk_cli.py's longest reason (a 300-character
+ * diagnostic, here in four-byte characters, and the log path) lost its end, the cut fell inside
+ * a character, and Copy details and the Build screen carried the broken text. The progress line
+ * below is the one _BuildProgressReporter writes for _package_build_failure_message's message
+ * (json.dumps with ensure_ascii=False; tools/test_iso_parity.py checks that message's longest
+ * form fits). Through package_builder_poll it reaches the session's reason and the newest output
+ * line whole. A message longer than any nk_cli.py writes is cut at a character and ends in an
+ * ellipsis, so the cut shows. */
+static void test_compiler_failure_reason_reaches_the_player_whole(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a compiler failure's whole reason reaches the player\n");
+    static char message[PACKAGE_BUILD_MESSAGE_LEN];
+    size_t used = (size_t)snprintf(message, sizeof(message),
+                                   "PACKAGE_BUILD_FAILED: x.c:1:1: error: ");
+    for (int i = 0; i < 280; ++i) {       /* U+1D11E, four bytes each */
+        memcpy(message + used, "\xF0\x9D\x84\x9E", 4u);
+        used += 4u;
+    }
+    used += (size_t)snprintf(message + used, sizeof(message) - used, "TAIL (exit code 2; full log: /");
+    while (used < (size_t)(1700 - 21)) {  /* a long log path, with an e-acute in it */
+        memcpy(message + used, "\xC3\xA9", 2u);
+        used += 2u;
+    }
+    used += (size_t)snprintf(message + used, sizeof(message) - used, "/build_TEST.log)");
+    assert(used > 1600u && used < sizeof(message) - 1u && whole_utf8(message));
+
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80011", "Compiler Failure Fixture");
+    int n = snprintf(session.progress_file_path, sizeof(session.progress_file_path),
+                     "%s%ccompiler-failure.progress", native_test_get_root(),
+                     nk_platform_path_separator());
+    assert(n > 0 && (size_t)n < sizeof(session.progress_file_path));
+    FILE *progress = nk_fopen_utf8(session.progress_file_path, "wb");
+    assert(progress != NULL);
+    fprintf(progress, "{\"stage\": \"compile\", \"status\": \"FAIL\", \"message\": \"%s\"}\n",
+            message);
+    assert(fclose(progress) == 0);
+    session.is_building = true;
+    package_builder_poll(&session, 1000u);
+    assert(session.is_failed);
+    assert(strcmp(session.failure_boundary, message) == 0);
+    {
+        static char want[PACKAGE_BUILD_LINE_LEN];
+        const char *sentence = NULL;
+        snprintf(want, sizeof(want), "[compile] FAIL: %s", message);
+        assert(strcmp(package_builder_get_output_line(&session, session.output_line_count - 1),
+                      want) == 0);
+        assert(package_builder_get_output_mark(&session, session.output_line_count - 1,
+                                               &sentence) == PACKAGE_BUILD_LINE_FAILED);
+        assert(sentence != NULL && strcmp(sentence, message) == 0);
+    }
+
+    /* Longer than any reason nk_cli.py gives: cut at a character, the cut shown. */
+    static char longer[PACKAGE_BUILD_MESSAGE_LEN + 64];
+    used = (size_t)snprintf(longer, sizeof(longer), "PACKAGE_BUILD_FAILED: x.c:1:1: error: a");
+    while (used + 2u < sizeof(longer)) {
+        memcpy(longer + used, "\xC3\xA9", 2u);
+        used += 2u;
+    }
+    longer[used] = '\0';
+    progress = nk_fopen_utf8(session.progress_file_path, "ab");
+    assert(progress != NULL);
+    fprintf(progress, "{\"stage\": \"compile\", \"status\": \"FAIL\", \"message\": \"%s\"}\n",
+            longer);
+    assert(fclose(progress) == 0);
+    session.failure_boundary[0] = '\0';
+    package_builder_poll(&session, 1100u);
+    {
+        size_t len = strlen(session.failure_boundary);
+        assert(len > 1000u && len < PACKAGE_BUILD_MESSAGE_LEN);
+        assert(whole_utf8(session.failure_boundary));
+        assert(len >= 3u && strcmp(session.failure_boundary + len - 3u, "\xE2\x80\xA6") == 0);
+        assert(strncmp(session.failure_boundary, longer, len - 3u) == 0);
+        assert(whole_utf8(package_builder_get_output_line(&session,
+                                                          session.output_line_count - 1)));
+    }
+    (void)nk_remove_utf8(session.progress_file_path);
+}
+
+/* The review of 93d9ed634 (#4530 round 3): nk_json ends a string value at a decoded NUL, so a
+ * stage written "compile\u0000future" was recognised as compile and its PASS line showed a
+ * success mark, and a status "PASS\u0000x" counted as PASS. A stage or status that held a NUL
+ * is now none the parser knows, so its line stays RAW; a NUL in the message alone, or an
+ * escaped backslash before "u0000", leaves the names as they are. A stage or status longer
+ * than its field was cut at a byte, so 30 letters and an e-acute left half a character in
+ * the field and the output line; the cut now falls between characters. */
+static void test_event_names_are_read_whole(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 3d: a stage or status is recognised only whole\n");
+    static const struct {
+        const char *json;
+        PackageBuildStage stage;
+        PackageProgressStatus status;
+        PackageBuildLineMark mark;
+        const char *line;
+    } cases[] = {
+        {"{\"stage\":\"compile\\u0000future\",\"status\":\"PASS\",\"message\":\"Needs attention\"}",
+         PACKAGE_BUILD_STAGE_IDLE, PACKAGE_PROGRESS_STATUS_PASS, PACKAGE_BUILD_LINE_RAW,
+         "[compile] PASS: Needs attention"},
+        {"{\"stage\":\"package\\u0000\",\"status\":\"PASS\",\"message\":\"Not the package\"}",
+         PACKAGE_BUILD_STAGE_IDLE, PACKAGE_PROGRESS_STATUS_PASS, PACKAGE_BUILD_LINE_RAW,
+         "[package] PASS: Not the package"},
+        {"{\"stage\":\"compile\",\"status\":\"PASS\\u0000x\",\"message\":\"Needs attention\"}",
+         PACKAGE_BUILD_STAGE_COMPILE, PACKAGE_PROGRESS_STATUS_UNKNOWN, PACKAGE_BUILD_LINE_RAW,
+         "[compile] PASS: Needs attention"},
+        {"{\"stage\":\"compile\",\"status\":\"PASS\",\"message\":\"Kept\\u0000 cut\"}",
+         PACKAGE_BUILD_STAGE_COMPILE, PACKAGE_PROGRESS_STATUS_PASS, PACKAGE_BUILD_LINE_PASSED,
+         "[compile] PASS: Kept"},
+        {"{\"stage\":\"compile\",\"status\":\"PASS\",\"message\":\"\\\\u0000 is text\"}",
+         PACKAGE_BUILD_STAGE_COMPILE, PACKAGE_PROGRESS_STATUS_PASS, PACKAGE_BUILD_LINE_PASSED,
+         "[compile] PASS: \\u0000 is text"},
+        {"{\"stage\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u00e9\",\"status\":\"PASS\",\"message\":\"Raw\"}",
+         PACKAGE_BUILD_STAGE_IDLE, PACKAGE_PROGRESS_STATUS_PASS, PACKAGE_BUILD_LINE_RAW,
+         "[aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa] PASS: Raw"},
+        {"{\"stage\":\"compile\",\"status\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\u00e9\",\"message\":\"Raw\"}",
+         PACKAGE_BUILD_STAGE_COMPILE, PACKAGE_PROGRESS_STATUS_UNKNOWN, PACKAGE_BUILD_LINE_RAW,
+         "[compile] bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb: Raw"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        PackageProgressEvent event;
+        PackageBuildSession session;
+        const char *sentence = "unset";
+        package_builder_init_session(&session, "TEST00001", "Name Test");
+        assert(package_builder_parse_progress_line(cases[i].json, strlen(cases[i].json), &event));
+        if (event.stage_enum != cases[i].stage || event.status_enum != cases[i].status) {
+            fprintf(stderr, "case %zu: stage %d status %d\n", i, (int)event.stage_enum,
+                    (int)event.status_enum);
+        }
+        assert(event.stage_enum == cases[i].stage);
+        assert(event.status_enum == cases[i].status);
+        assert(whole_utf8(event.stage) && whole_utf8(event.status));
+        package_builder_apply_event(&session, &event);
+        assert(session.output_line_count == 1);
+        if (strcmp(package_builder_get_output_line(&session, 0), cases[i].line) != 0) {
+            fprintf(stderr, "case %zu line: %s\n", i, package_builder_get_output_line(&session, 0));
+        }
+        assert(strcmp(package_builder_get_output_line(&session, 0), cases[i].line) == 0);
+        assert(whole_utf8(package_builder_get_output_line(&session, 0)));
+        assert(package_builder_get_output_mark(&session, 0, &sentence) == cases[i].mark);
+    }
+    /* Nothing changed for the package's own PASS: it still completes the build, and one that
+       held a NUL does not. */
+    {
+        static const char pass[] =
+            "{\"stage\":\"package\",\"status\":\"PASS\",\"message\":\"Runtime package cached\"}";
+        static const char nul_pass[] =
+            "{\"stage\":\"package\",\"status\":\"PASS\\u0000\",\"message\":\"Runtime package cached\"}";
+        PackageProgressEvent event;
+        PackageBuildSession session;
+        package_builder_init_session(&session, "TEST00001", "Name Test");
+        assert(package_builder_parse_progress_line(nul_pass, sizeof(nul_pass) - 1u, &event));
+        package_builder_apply_event(&session, &event);
+        assert(session.current_stage != PACKAGE_BUILD_STAGE_COMPLETE);
+        assert(package_builder_parse_progress_line(pass, sizeof(pass) - 1u, &event));
+        package_builder_apply_event(&session, &event);
+        assert(session.current_stage == PACKAGE_BUILD_STAGE_COMPLETE);
+    }
+}
+
+/* The review of 93d9ed634 (#4530 round 3): any event that carried a part count was taken for a
+ * count update and left out of the output lines, so a warning or a failure with counters
+ * disappeared from the log the Build screen shows. Counts come on nk_cli.py's RUNNING compile
+ * lines, and only those stay out of it; a WARN or FAIL with a count is a line like any other. */
+static void test_counted_warning_stays_in_the_log(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 3e: a warning that carries a count stays in the log\n");
+    static const char running[] = "{\"stage\":\"compile\",\"status\":\"RUNNING\","
+                                  "\"message\":\"Compiling part 2 of 4\",\"completed\":1,\"total\":4}";
+    static const char warn[] = "{\"stage\":\"compile\",\"status\":\"WARN\","
+                               "\"message\":\"Warning TAIL\",\"completed\":2,\"total\":4}";
+    static const char fail[] = "{\"stage\":\"compile\",\"status\":\"FAIL\","
+                               "\"message\":\"Stopped TAIL\",\"completed\":3,\"total\":4}";
+    PackageProgressEvent event;
+    PackageBuildSession session;
+    const char *sentence = NULL;
+    package_builder_init_session(&session, "TEST00001", "Count Test");
+    assert(package_builder_parse_progress_line(running, sizeof(running) - 1u, &event));
+    package_builder_apply_event(&session, &event);
+    assert(session.output_line_count == 0);
+    assert(session.parts_completed == 1 && session.parts_total == 4);
+    assert(package_builder_parse_progress_line(warn, sizeof(warn) - 1u, &event));
+    assert(event.parts_total == 4);
+    package_builder_apply_event(&session, &event);
+    assert(session.parts_completed == 2 && session.parts_total == 4);
+    assert(session.output_line_count == 1);
+    assert(strcmp(package_builder_get_output_line(&session, 0),
+                  "[compile] WARN: Warning TAIL") == 0);
+    assert(package_builder_get_output_mark(&session, 0, &sentence) == PACKAGE_BUILD_LINE_RAW);
+    assert(package_builder_parse_progress_line(fail, sizeof(fail) - 1u, &event));
+    package_builder_apply_event(&session, &event);
+    assert(session.output_line_count == 2);
+    assert(strcmp(package_builder_get_output_line(&session, 1),
+                  "[compile] FAIL: Stopped TAIL") == 0);
+    assert(package_builder_get_output_mark(&session, 1, &sentence) == PACKAGE_BUILD_LINE_FAILED);
+    assert(sentence != NULL && strcmp(sentence, "Stopped TAIL") == 0);
+    assert(session.is_failed && strcmp(session.failure_boundary, "Stopped TAIL") == 0);
 }
 
 static void test_python_and_cli_discovery(void) {
@@ -2168,6 +2512,32 @@ static void test_release_install_runs_only_its_own_python(void) {
 }
 #endif
 
+/* The last check's problem line (package_builder_per_user_tools_status). */
+static char g_tools_problem[PACKAGE_TOOLS_PROBLEM_MAX];
+
+static PackageToolsStatus tools_status(const char *cli_path, const char *data_root) {
+    return package_builder_per_user_tools_status(cli_path, data_root, g_tools_problem,
+                                                 sizeof(g_tools_problem));
+}
+
+static bool tools_problem_says(const char *text) {
+    if (strstr(g_tools_problem, text)) return true;
+    fprintf(stderr, "problem line \"%s\" lacks \"%s\"\n", g_tools_problem, text);
+    return false;
+}
+
+/* A junction on Windows (what a player makes with mklink /J, no privilege needed), a
+   symbolic link elsewhere; the target need not exist. */
+static void tools_test_link(const char *link, const char *target) {
+#if defined(_WIN32) || defined(_WIN64)
+    char command[2 * NATIVE_TEST_PATH_MAX + 64];
+    snprintf(command, sizeof(command), "cmd /c mklink /J \"%s\" \"%s\" >NUL", link, target);
+    assert(system(command) == 0);
+#else
+    assert(symlink(target, link) == 0);
+#endif
+}
+
 /* #3480: a per-user install made before #3457 wrote installed.json without the
  * "package" object on MSYS2 (.pkg.tar.*) artifacts. Those artifacts must count
  * as not installed so the About screen and build flow offer to re-download. */
@@ -2182,7 +2552,7 @@ static void test_prereq_package_record_required(void) {
     assert(nk_platform_mkdir_p(prereqs_root));
 
     /* No installed.json yet: do not flag a system toolchain as incomplete. */
-    assert(!package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
 
     /* Pre-#3457 record: MSYS2 .pkg.tar.zst artifact lacks a "package" object. */
     bundle_test_write(prereqs_root, "installed.json",
@@ -2200,7 +2570,7 @@ static void test_prereq_package_record_required(void) {
     package_builder_mark_prerequisites_installed(&list, data_root);
     assert(list.items[0].installed);
     assert(!list.items[1].installed);
-    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
 
     /* Non-object "package" value is also rejected. */
     bundle_test_write(prereqs_root, "installed.json",
@@ -2216,7 +2586,18 @@ static void test_prereq_package_record_required(void) {
     package_builder_mark_prerequisites_installed(&list, data_root);
     assert(list.items[0].installed);
     assert(!list.items[1].installed);
-    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+
+    static const char *const programs[] = {
+        "msys64/ucrt64/bin/gcc.exe",
+        "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0/cc1.exe",
+        "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0/collect2.exe",
+        "msys64/ucrt64/x86_64-w64-mingw32/bin/as.exe",
+        "msys64/ucrt64/x86_64-w64-mingw32/bin/ld.exe",
+        "msys64/ucrt64/bin/mingw32-make.exe"
+    };
+    for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i)
+        bundle_test_write(prereqs_root, programs[i], "program");
 
     /* Complete record with "package" object counts as installed. */
     bundle_test_write(prereqs_root, "installed.json",
@@ -2233,7 +2614,149 @@ static void test_prereq_package_record_required(void) {
     package_builder_mark_prerequisites_installed(&list, data_root);
     assert(list.items[0].installed);
     assert(list.items[1].installed);
-    assert(!package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+
+    char path[NATIVE_TEST_PATH_MAX];
+    for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i) {
+        bundle_test_path(path, sizeof(path), prereqs_root, programs[i]);
+        assert(nk_remove_utf8(path) == 0);
+        assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+        bundle_test_write(prereqs_root, programs[i], "program");
+    }
+
+    /* The same record can outlive the DLL or its notice. Read both on each check. */
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"notices\":[\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\"],"
+        "\"package\":{\"dlls\":{\"ucrt64/bin/helper.dll\":\"digest\"}}}}}");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "helper");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    bundle_test_write(prereqs_root, "notices/mingw-w64-ucrt-x86_64-gcc/COPYING", "notice");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    char helper[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(helper, sizeof(helper), prereqs_root, "msys64/ucrt64/bin/helper.dll");
+    assert(nk_remove_utf8(helper) == 0);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    assert(tools_problem_says("msys64/ucrt64/bin/helper.dll is missing"));
+
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    assert(tools_problem_says("msys64/ucrt64/bin/helper.dll is empty"));
+    /* #4477: the download refuses to replace a folder with a file (INSTALL_PATH_CONFLICT),
+       so a folder where the DLL belongs is not offered a download that cannot finish. */
+    assert(nk_remove_utf8(helper) == 0 && nk_platform_mkdir_p(helper));
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_BLOCKED);
+    assert(tools_problem_says("msys64/ucrt64/bin/helper.dll is a folder where a file belongs"));
+    assert(nk_platform_remove_tree(helper, NULL));
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "helper");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    /* A file where a folder belongs is the same, and it is found behind a missing file the
+       download would restore: the DLLs are checked before the compiler's programs. */
+    char program_dir[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(program_dir, sizeof(program_dir), prereqs_root,
+                     "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0");
+    assert(nk_platform_remove_tree(program_dir, NULL));
+    bundle_test_write(prereqs_root, "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0", "file");
+    assert(nk_remove_utf8(helper) == 0);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_BLOCKED);
+    assert(tools_problem_says("msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0 is a file where "
+                              "a folder belongs"));
+    assert(nk_remove_utf8(program_dir) == 0);
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "helper");
+    for (size_t i = 1; i < 3; ++i) bundle_test_write(prereqs_root, programs[i], "program");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+
+    /* #4477: a player may move the whole tools folder to another drive and leave a
+       junction or link in its place. The build and the download both go through it, so it
+       checks as the tools folder, and accepting it ends the repair offer instead of
+       looping. A link to a folder that cannot be found is not offered a download. */
+    char moved[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(moved, sizeof(moved), fx.root, "other-drive");
+    assert(rename(prereqs_root, moved) == 0);
+    tools_test_link(prereqs_root, moved);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    assert(package_builder_load_prerequisites(fx.cli_path, &list, error, sizeof(error)));
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    assert(list.status == PACKAGE_TOOLS_OK && list.items[0].installed && list.items[1].installed);
+    /* Below the moved folder nothing is followed. */
+    char moved_bin[NATIVE_TEST_PATH_MAX];
+    char elsewhere[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(moved_bin, sizeof(moved_bin), moved, "msys64/ucrt64/bin");
+    bundle_test_path(elsewhere, sizeof(elsewhere), fx.root, "bin-elsewhere");
+    assert(rename(moved_bin, elsewhere) == 0);
+    tools_test_link(moved_bin, elsewhere);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_BLOCKED);
+    assert(tools_problem_says("msys64/ucrt64/bin is a link or junction"));
+    assert(nk_platform_remove_tree(moved_bin, NULL));
+    assert(rename(elsewhere, moved_bin) == 0);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    assert(nk_platform_remove_tree(prereqs_root, NULL));
+    char gone[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(gone, sizeof(gone), fx.root, "unplugged-drive");
+    tools_test_link(prereqs_root, gone);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_BLOCKED);
+    assert(tools_problem_says("cannot be found"));
+    assert(nk_platform_remove_tree(prereqs_root, NULL));
+    assert(rename(moved, prereqs_root) == 0);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+
+    /* The GCC folder is named for the version without an MSYS2 epoch or package release,
+       and a version the player cannot read is no reason to download the same one again. */
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"version\":\"1~16.2.0-6\","
+        "\"notices\":[\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\"],"
+        "\"package\":{\"dlls\":{\"ucrt64/bin/helper.dll\":\"digest\"}}}}}");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"version\":\"16.2.0rc1-6\",\"notices\":[],"
+        "\"package\":{\"dlls\":{}}}}}");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_UNCHECKED);
+    assert(tools_problem_says("GCC version 16.2.0rc1-6"));
+
+    /* The target really exists. Neither a sibling's notice nor a redirected
+       directory under our own ID can supply this artifact's notice. */
+    const char *prefix = "{\"installed\":{\"cpython-embed-amd64\":{},"
+                         "\"mingw-w64-ucrt-x86_64-gcc\":{\"package\":{\"dlls\":{}},\"notices\":[";
+    const char *own = "notices/mingw-w64-ucrt-x86_64-gcc";
+    char record[1024];
+    bundle_test_write(prereqs_root, "notices/other/COPYING", "other");
+    snprintf(record, sizeof(record), "%s\"notices/other/COPYING\"]}}}", prefix);
+    bundle_test_write(prereqs_root, "installed.json", record);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    snprintf(record, sizeof(record), "%s\"%s/COPYING\",\"%s/COPYING\"]}}}", prefix, own, own);
+    bundle_test_write(prereqs_root, "installed.json", record);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+
+    FILE *many = bundle_test_open(prereqs_root, "installed.json", "wb");
+    fputs(prefix, many);
+    for (int i = 0; i < 65; ++i) {
+        snprintf(record, sizeof(record), "%s/file%d", own, i);
+        bundle_test_write(prereqs_root, record, "notice");
+        fprintf(many, "%s\"%s\"", i ? "," : "", record);
+    }
+    fputs("]}}}", many);
+    assert(fclose(many) == 0);
+    /* Past the player's own limit is not damage a download would repair: the download
+       writes the same record again, so it is not offered. */
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_UNCHECKED);
+    assert(tools_problem_says("more files than the player checks"));
+
+    char target[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(target, sizeof(target), prereqs_root, "notices/other");
+    bundle_test_path(path, sizeof(path), prereqs_root, "notices/mingw-w64-ucrt-x86_64-gcc/link");
+    tools_test_link(path, target);
+    snprintf(record, sizeof(record), "%s\"%s/link/COPYING\"]}}}", prefix, own);
+    bundle_test_write(prereqs_root, "installed.json", record);
+    snprintf(record, sizeof(record), "%s/link/COPYING", own);
+    bundle_test_path(helper, sizeof(helper), prereqs_root, record);
+    assert(nk_platform_file_exists(helper));
+    /* The download writes through the link, so it would find the same link again. */
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_BLOCKED);
+    assert(tools_problem_says("notices/mingw-w64-ucrt-x86_64-gcc/link is a link or junction"));
+    assert(nk_platform_remove_tree(path, NULL));
 
     /* Marking the same list again reads the record afresh: an artifact counted once
      * is not still counted after its record loses the "package" object or the
@@ -2263,8 +2786,127 @@ static void test_prereq_package_record_required(void) {
         "{\"schema_version\": 1, \"installed\": {}}\n");
     char missing_cli[NATIVE_TEST_PATH_MAX];
     bundle_test_path(missing_cli, sizeof(missing_cli), fx.root, "no-such-nk_cli.py");
-    assert(!package_builder_per_user_prerequisites_incomplete(missing_cli, data_root));
-    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(tools_status(missing_cli, data_root) == PACKAGE_TOOLS_OK);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+}
+
+/* Take every access to path away (deny) or give back what it inherits. On Windows an
+   empty, protected DACL; elsewhere mode 0. */
+static bool tools_test_deny(const char *path, bool deny) {
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[NATIVE_TEST_PATH_MAX];
+    ACL empty;
+    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, NATIVE_TEST_PATH_MAX) ||
+        !InitializeAcl(&empty, sizeof(empty), ACL_REVISION)) return false;
+    SECURITY_INFORMATION info = DACL_SECURITY_INFORMATION |
+        (deny ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION);
+    return SetNamedSecurityInfoW(wide, SE_FILE_OBJECT, info, NULL, NULL, &empty, NULL) ==
+           ERROR_SUCCESS;
+#else
+    return chmod(path, deny ? 0 : 0755) == 0;
+#endif
+}
+
+/* Whether the host refuses to say what path is, rather than saying it is absent: the
+   condition the test needs, checked with the OS's own call. */
+static bool tools_test_lookup_refused(const char *path) {
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[NATIVE_TEST_PATH_MAX];
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, NATIVE_TEST_PATH_MAX)) return false;
+    return !GetFileAttributesExW(wide, GetFileExInfoStandard, &data) &&
+           GetLastError() == ERROR_ACCESS_DENIED;
+#else
+    struct stat st;
+    return lstat(path, &st) != 0 && errno == EACCES;
+#endif
+}
+
+/* #4477: a lookup the OS refuses (access denied) says nothing about whether a file is
+   there, so it never reads as missing and is never a reason to offer the download. This
+   runs the platform layer's own mapping (nk_platform_win32.c, nk_platform_posix.c) on a
+   folder the test makes unreadable; no seam. */
+static void test_prereq_lookup_refused_is_not_missing(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 13b: a refused lookup is not a missing tool (#4477)\n");
+    BundleFixture fx;
+    bundle_fixture_create(&fx, "prereq-lookup-refused");
+    char data_root[NATIVE_TEST_PATH_MAX];
+    char prereqs_root[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(data_root, sizeof(data_root), fx.root, "user-data");
+    bundle_test_path(prereqs_root, sizeof(prereqs_root), data_root, "prerequisites");
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"version\":\"16.2.0-6\",\"notices\":[],"
+        "\"package\":{\"dlls\":{\"ucrt64/bin/helper.dll\":\"digest\"}}}}}");
+    static const char *const files[] = {
+        "msys64/ucrt64/bin/helper.dll",
+        "msys64/ucrt64/bin/gcc.exe",
+        "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0/cc1.exe",
+        "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0/collect2.exe",
+        "msys64/ucrt64/x86_64-w64-mingw32/bin/as.exe",
+        "msys64/ucrt64/x86_64-w64-mingw32/bin/ld.exe",
+        "msys64/ucrt64/bin/mingw32-make.exe"
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i)
+        bundle_test_write(prereqs_root, files[i], "tool");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+
+    char bin[NATIVE_TEST_PATH_MAX];
+    char dll[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(bin, sizeof(bin), prereqs_root, "msys64/ucrt64/bin");
+    bundle_test_path(dll, sizeof(dll), prereqs_root, "msys64/ucrt64/bin/helper.dll");
+    assert(tools_test_deny(bin, true));
+#if defined(_WIN32) || defined(_WIN64)
+    assert(tools_test_deny(dll, true));
+#endif
+    if (!tools_test_lookup_refused(dll)) {
+        /* Root on POSIX reads past mode 0; there is nothing to refuse it. */
+        puts("[PACKAGE_BUILDER_TEST] SKIP refused lookup: this account can read a folder "
+             "denied to it");
+    } else {
+        uint64_t size = 0;
+        assert(nk_platform_inspect_entry(dll, &size) == NK_ENTRY_UNKNOWN);
+        assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_UNCHECKED);
+        assert(tools_problem_says("msys64/ucrt64/bin/helper.dll could not be read"));
+        puts("[PACKAGE_BUILDER_TEST] a refused lookup reads as unchecked, not missing PASS");
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    assert(tools_test_deny(dll, false));
+#endif
+    assert(tools_test_deny(bin, false));
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    assert(native_test_remove_tree(fx.root));
+}
+
+/* The GCC folder name is read from the pinned version the player ships with, so a pin
+   it cannot read fails here rather than calling every healthy install unchecked. */
+static void test_gcc_folder_reads_the_pinned_version(void) {
+    char folder[48];
+    assert(package_builder_gcc_version_folder("16.2.0-6", folder, sizeof(folder)) &&
+           strcmp(folder, "16.2.0") == 0);
+    assert(package_builder_gcc_version_folder("1~16.2.0-6", folder, sizeof(folder)) &&
+           strcmp(folder, "16.2.0") == 0);
+    assert(package_builder_gcc_version_folder("2:17.1.0-1", folder, sizeof(folder)) &&
+           strcmp(folder, "17.1.0") == 0);
+    static const char *const refused[] = {"", "-6", "16.2.0rc1-6", ".16-1", "16..2-1", "16.-1",
+                                          "~16.2.0-1", "16.2.0/x-1"};
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i)
+        assert(!package_builder_gcc_version_folder(refused[i], folder, sizeof(folder)));
+    char cli[NATIVE_TEST_PATH_MAX];
+    snprintf(cli, sizeof(cli), ".%ctools%cnk_cli.py", nk_platform_path_separator(),
+             nk_platform_path_separator());
+    PackagePrerequisiteList list;
+    char error[256];
+    assert(package_builder_load_prerequisites(cli, &list, error, sizeof(error)));
+    bool found = false;
+    for (size_t i = 0; i < list.count; ++i) {
+        if (strcmp(list.items[i].id, "mingw-w64-ucrt-x86_64-gcc") != 0) continue;
+        found = true;
+        assert(package_builder_gcc_version_folder(list.items[i].version, folder, sizeof(folder)));
+        printf("[PACKAGE_BUILDER_TEST] pinned GCC %s keeps its programs under %s PASS\n",
+               list.items[i].version, folder);
+    }
+    assert(found);
 }
 
 /* The build child for test_build_speed_reaches_the_child: this binary, started by
@@ -2307,6 +2949,21 @@ static int run_build_speed_probe(int argc, char *argv[]) {
     if (fclose(f) != 0) return 4;
     return released ? 0 : 5;
 }
+/* Runs `child_argv` as the session's build child and polls until it has ended. */
+static void run_failed_child(PackageBuildSession *session, const char *const *child_argv) {
+    session->is_building = true;
+    session->start_time_ms = 0;
+    bool spawned = nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
+                                          &session->process);
+    assert(spawned);
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session->is_building && route_now_ms() < deadline) {
+        package_builder_poll(session, route_now_ms());
+        if (session->is_building) route_pause_ms(10);
+    }
+    assert(!session->is_building);
+}
+
 /* Stand in for nk_cli.py. The last command spans more than one 512-byte log
  * read, so the old fallback reported just its tail as the reason (#4202). The other
  * modes are the logs five review rounds raised against reading the log's text for a
@@ -2485,8 +3142,8 @@ static void test_failed_build_reason(void) {
             snprintf(expected, sizeof(expected), "Compiler missing.");
         } else {
             snprintf(expected, sizeof(expected),
-                     "The build helper ended unexpectedly during compile (exit %d). "
-                     "Run setup again to continue.", session.exit_code);
+                     "The build helper ended unexpectedly during compile (exit %d).",
+                     session.exit_code);
         }
         if (strcmp(boundary, expected) != 0 || !session.disk_free_measured ||
             session.disk_nearly_full) {
@@ -2516,8 +3173,8 @@ static void test_failed_build_reason(void) {
             snprintf(expected, sizeof(expected), "Compiler missing.");
         } else {
             snprintf(expected, sizeof(expected),
-                     "The build helper ended unexpectedly during compile (exit %d). "
-                     "Run setup again to continue.", session.exit_code);
+                     "The build helper ended unexpectedly during compile (exit %d).",
+                     session.exit_code);
         }
         ok = ok && strcmp(boundary, expected) == 0;
         if (!ok) {
@@ -2583,6 +3240,96 @@ static void run_session_to_end(PackageBuildSession *session, const char *mode) {
     assert(!session->is_building);
 }
 
+/* #4530 and #4202: only a FAIL event supplies a reason. The same long UTF-8 text
+ * in the log alone must leave the exact unexpected-exit message. With an event,
+ * keep the reason whole or end it at a character with an ellipsis. */
+static void test_failed_exit_reason_comes_from_progress(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed exit keeps the progress reason only\n");
+    assert(s_self_executable && s_self_executable[0]);
+    const char *child_argv[] = { s_self_executable, "--child-exit-three", NULL };
+    static char reason[600];
+    static char longer[PACKAGE_BUILD_MESSAGE_LEN + 400];
+    size_t used = (size_t)snprintf(reason, sizeof(reason), "[compile] FAIL: ");
+    while (used < 510u) {
+        reason[used] = (char)('0' + (int)(used % 10u));
+        ++used;
+    }
+    memcpy(reason + used, "\xC3\xA9TAIL", 7u);   /* the e-acute across the old 511-byte read */
+    used += 6u;
+    assert(strlen(reason) == used && used == 516u && whole_utf8(reason));
+    used = (size_t)snprintf(longer, sizeof(longer), "LONG_START ");
+    while (used + 3u < sizeof(longer)) {
+        memcpy(longer + used, "\xE2\x82\xAC", 3u);  /* a euro sign, three bytes each */
+        used += 3u;
+    }
+    longer[used] = '\0';
+    assert(used > PACKAGE_BUILD_MESSAGE_LEN && whole_utf8(longer));
+
+    /* What a helper that exits 3 and says nothing is told: the log's text must change
+     * none of it. The closing words are the production code's to choose (#4883 drops
+     * "Run setup again to continue."), so the test pins the part that names the stage and
+     * the exit code and compares every log-only case with this one. */
+    static char generic[PACKAGE_BUILD_MESSAGE_LEN];
+    {
+        static const char head[] =
+            "The build helper ended unexpectedly during the build (exit 3).";
+        PackageBuildSession quiet;
+        package_builder_init_session(&quiet, "TEST80012", "Failed Exit Quiet Fixture");
+        run_failed_child(&quiet, child_argv);
+        assert(quiet.exit_code == 3 && quiet.is_failed);
+        assert(strncmp(quiet.failure_boundary, head, sizeof(head) - 1u) == 0);
+        assert(strlen(quiet.failure_boundary) < sizeof(generic));
+        snprintf(generic, sizeof(generic), "%s", quiet.failure_boundary);
+    }
+
+    for (int round = 0; round < 2; ++round) {
+        const char *last = round == 0 ? reason : longer;
+        PackageBuildSession session;
+        package_builder_init_session(&session, "TEST80012", "Failed Exit Log Fixture");
+        int n = snprintf(session.log_file_path, sizeof(session.log_file_path),
+                         "%s%cfailed-exit-%d.log", native_test_get_root(),
+                         nk_platform_path_separator(), round);
+        assert(n > 0 && (size_t)n < sizeof(session.log_file_path));
+        FILE *log = nk_fopen_utf8(session.log_file_path, "wb");
+        assert(log != NULL);
+        fputs("[preflight] PASS: an earlier line\r\n", log);
+        fputs(last, log);
+        fputs("\r\n\r\n\n", log);   /* the empty lines after it are not the reason */
+        assert(fclose(log) == 0);
+        run_failed_child(&session, child_argv);
+        assert(session.exit_code == 3 && session.is_failed);
+        assert(strcmp(session.failure_boundary, generic) == 0);
+
+        (void)nk_remove_utf8(session.log_file_path);
+        package_builder_init_session(&session, "TEST80012", "Failed Exit Progress Fixture");
+        n = snprintf(session.progress_file_path, sizeof(session.progress_file_path),
+                     "%s%cfailed-exit-%d.jsonl", native_test_get_root(),
+                     nk_platform_path_separator(), round);
+        assert(n > 0 && (size_t)n < sizeof(session.progress_file_path));
+        FILE *progress = nk_fopen_utf8(session.progress_file_path, "wb");
+        assert(progress != NULL);
+        fprintf(progress, "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"%s\"}\n", last);
+        assert(fclose(progress) == 0);
+        run_failed_child(&session, child_argv);
+        assert(session.exit_code == 3);
+        assert(session.is_failed);
+        assert(whole_utf8(session.failure_boundary));
+        if (round == 0) {
+            if (strcmp(session.failure_boundary, reason) != 0) {
+                fprintf(stderr, "failed exit reason: %s\n", session.failure_boundary);
+            }
+            assert(strcmp(session.failure_boundary, reason) == 0);
+        } else {
+            size_t len = strlen(session.failure_boundary);
+            assert(len > 1000u && len < PACKAGE_BUILD_MESSAGE_LEN);
+            assert(strncmp(session.failure_boundary, "LONG_START ", 11u) == 0);
+            assert(len >= 3u && strcmp(session.failure_boundary + len - 3u, "\xE2\x80\xA6") == 0);
+            assert(strncmp(session.failure_boundary, longer, len - 3u) == 0);
+        }
+        (void)nk_remove_utf8(session.progress_file_path);
+    }
+}
+
 /* #4202 round 7: a reused session starts without the previous run's reason or code. A
  * helper failing with the driver's typed disk-full code, then in the same session one
  * that reports the package PASS and exits 3: the second reason is its own, and no code
@@ -2599,9 +3346,10 @@ static void test_reused_session_forgets_the_last_failure(void) {
 
     run_session_to_end(&session, "--pass-then-exit-three-build");
     assert(session.is_failed && !session.is_complete && session.exit_code == 3);
+    assert(strstr(session.failure_boundary, "Run setup") == NULL);
     if (strcmp(session.failure_boundary,
-               "The build helper ended unexpectedly during package (exit 3). "
-               "Run setup again to continue.") != 0 || session.failure_code[0]) {
+               "The build helper ended unexpectedly during package (exit 3).") != 0 ||
+        session.failure_code[0]) {
         fprintf(stderr, "  FAIL reused session: reason \"%s\", code \"%s\"\n",
                 session.failure_boundary, session.failure_code);
         assert(!"a reused session keeps no earlier reason or code");
@@ -2840,6 +3588,517 @@ static void test_poll_ends_a_session_whose_child_was_already_reaped(void) {
     assert(session.process.native_handle == NULL);
 }
 
+/* The children below wait for their release file this long at most, so one whose
+ * test failed before releasing it does not outlive the run for long. */
+#define CHILD_RELEASE_WAIT_MS 60000
+
+static bool wait_for_path(const char *path, int timeout_ms) {
+    for (int waited = 0; waited < timeout_ms; waited += 20) {
+        if (nk_platform_file_exists(path)) return true;
+        route_pause_ms(20);
+    }
+    return nk_platform_file_exists(path);
+}
+
+static bool touch_path(const char *path) {
+    FILE *file = fopen(path, "wb");
+    return file != NULL && fclose(file) == 0;
+}
+
+static int child_wait_for_release(const char *ready, const char *release) {
+    if (!touch_path(ready)) return 5;
+    return wait_for_path(release, CHILD_RELEASE_WAIT_MS) ? 0 : 6;
+}
+
+/* Child of test_remove_tools_refuses_a_build_lock_held_elsewhere: takes the build lock the
+ * way nk_cli.py's _try_lock_file does (fcntl.flock LOCK_EX|LOCK_NB on POSIX; msvcrt.locking
+ * LK_NBLCK on byte 0 on Windows) and holds it until released. */
+static int run_child_hold_build_lock(const char *lock_path, const char *ready,
+                                     const char *release) {
+#if defined(_WIN32) || defined(_WIN64)
+    wchar_t wide[NK_MAX_PATH];
+    if (!MultiByteToWideChar(CP_UTF8, 0, lock_path, -1, wide, NK_MAX_PATH)) return 3;
+    int fd = _wopen(wide, _O_RDWR | _O_CREAT | _O_APPEND | _O_BINARY | _O_NOINHERIT,
+                    _S_IREAD | _S_IWRITE);
+    if (fd < 0) return 4;
+    if (_lseek(fd, 0, SEEK_SET) != 0 || _locking(fd, _LK_NBLCK, 1) != 0) return 5;
+#else
+    int fd = open(lock_path, O_RDWR | O_CREAT | O_APPEND, 0600);
+    if (fd < 0) return 4;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) return 5;
+#endif
+    /* The lock goes with the process, as a build's does. */
+    return child_wait_for_release(ready, release);
+}
+
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
+/* Child of test_cancel_keeps_a_build_that_has_not_ended: leaves the process group the spawn
+ * gave it for the parent's, so the terminate's group signals find nobody and it outlives
+ * the terminate wait, as a build stuck in the kernel or out of its group does. */
+static int run_child_leave_group(const char *ready, const char *release) {
+    if (setpgid(0, getpgid(getppid())) != 0) return 4;
+    return child_wait_for_release(ready, release);
+}
+
+/* #4456: a cancel whose process had not ended after the terminate wait cleared is_building
+ * and closed the handle, so the removal guard let the tools go while the build ran on.
+ * Failing before: stop_pending stayed false after the cancel (and POSIX reported the
+ * surviving child as ended). The session now keeps the handle, refuses a new start, and
+ * the poll reaps the child once it ends without waiting for it. */
+static void test_cancel_keeps_a_build_that_has_not_ended(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a cancelled build that has not ended is kept\n");
+    char ready[NK_MAX_PATH];
+    char release[NK_MAX_PATH];
+    const char *root = native_test_get_root();
+    char sep = nk_platform_path_separator();
+    int n;
+    assert(s_self_executable && s_self_executable[0] && root && root[0]);
+    n = snprintf(ready, sizeof(ready), "%s%cleave-group.ready", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(ready));
+    n = snprintf(release, sizeof(release), "%s%cleave-group.release", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(release));
+    (void)remove(ready);
+    (void)remove(release);
+    const char *child_argv[] = { s_self_executable, "--child-leave-group", ready, release, NULL };
+
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80012", "Unending Cancel Fixture");
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
+                                  &session.process));
+    session.is_building = true;
+    const int pid = session.process.process_id;
+    assert(pid > 0);
+    assert(wait_for_path(ready, 10000));
+
+    package_builder_cancel(&session);
+    assert(session.is_cancelled);
+    assert(!session.is_building);
+    assert(session.current_stage == PACKAGE_BUILD_STAGE_CANCELLED);
+    assert(session.stop_pending);
+    assert(session.process.is_active);
+    assert(session.process.process_id == pid);
+    assert(kill((pid_t)pid, 0) == 0);
+    /* A new start would reset the session over the live handle. */
+    assert(package_builder_start(&session, "nk-no-such-python", "nk-no-such-cli", root, root) ==
+           NK_ERROR_ALREADY_EXISTS);
+    assert(session.stop_pending && session.process.process_id == pid);
+
+    /* The poll does not wait for it. */
+    uint64_t before = route_now_ms();
+    package_builder_poll(&session, before);
+    assert(route_now_ms() - before < 1000u);
+    assert(session.stop_pending && session.process.is_active);
+
+    assert(touch_path(release));
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session.stop_pending && route_now_ms() < deadline) {
+        route_pause_ms(20);
+        package_builder_poll(&session, route_now_ms());
+    }
+    assert(!session.stop_pending);
+    assert(session.process.native_handle == NULL && !session.process.is_active);
+    assert(session.is_cancelled && !session.is_failed && !session.is_building);
+    assert(session.current_stage == PACKAGE_BUILD_STAGE_CANCELLED);
+    /* Reaped, not left a zombie: kill finds no such process. */
+    errno = 0;
+    assert(kill((pid_t)pid, 0) != 0 && errno == ESRCH);
+    (void)remove(ready);
+    (void)remove(release);
+}
+#endif
+
+/* Makes an existing file refuse a write open (read-only on Windows, mode 0 elsewhere) and
+ * undoes it through the handle it opened, never by name again, so the file put back is
+ * the one changed. */
+typedef struct {
+#if defined(_WIN32) || defined(_WIN64)
+    HANDLE handle;
+#else
+    int fd;
+#endif
+    bool changed;
+} WriteDenyFixture;
+
+#if defined(_WIN32) || defined(_WIN64)
+static bool write_deny_set_attributes(HANDLE handle, DWORD attributes) {
+    FILE_BASIC_INFO info;
+    memset(&info, 0, sizeof(info)); /* zero times are left as they are */
+    info.FileAttributes = attributes;
+    return SetFileInformationByHandle(handle, FileBasicInfo, &info, sizeof(info)) != 0;
+}
+#endif
+
+static bool write_deny_begin(WriteDenyFixture *fixture, const char *path) {
+    fixture->changed = false;
+#if defined(_WIN32) || defined(_WIN64)
+    wchar_t wide[NK_MAX_PATH];
+    fixture->handle = INVALID_HANDLE_VALUE;
+    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, NK_MAX_PATH)) return false;
+    fixture->handle = CreateFileW(wide, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                  OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (fixture->handle == INVALID_HANDLE_VALUE) return false;
+    fixture->changed = write_deny_set_attributes(fixture->handle, FILE_ATTRIBUTE_READONLY);
+#else
+    fixture->fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fixture->fd < 0) return false;
+    fixture->changed = fchmod(fixture->fd, 0) == 0;
+#endif
+    return fixture->changed;
+}
+
+static bool write_deny_end(WriteDenyFixture *fixture) {
+    bool ok = true;
+#if defined(_WIN32) || defined(_WIN64)
+    if (fixture->handle == INVALID_HANDLE_VALUE) return true;
+    if (fixture->changed) ok = write_deny_set_attributes(fixture->handle, FILE_ATTRIBUTE_NORMAL);
+    ok = CloseHandle(fixture->handle) != 0 && ok;
+    fixture->handle = INVALID_HANDLE_VALUE;
+#else
+    if (fixture->fd < 0) return true;
+    if (fixture->changed) ok = fchmod(fixture->fd, S_IRUSR | S_IWUSR) == 0;
+    ok = close(fixture->fd) == 0 && ok;
+    fixture->fd = -1;
+#endif
+    fixture->changed = false;
+    return ok;
+}
+
+/* #4456: a build in another process (--prepare skips the single-instance lock) holds
+ * <data>/locks/build-package-<DISC>.lock. Failing before: the removal deleted the tools
+ * under it. It now refuses with TOOLS_IN_USE and names the disc, and a lock file whose
+ * holder has ended does not block. */
+static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: tool removal refuses a build lock held elsewhere\n");
+    char data_root[NK_MAX_PATH];
+    char prerequisites_root[NK_MAX_PATH];
+    char marker[NK_MAX_PATH];
+    char locks_dir[NK_MAX_PATH];
+    char lock_path[NK_MAX_PATH];
+    char ready[NK_MAX_PATH];
+    char release[NK_MAX_PATH];
+    char code[48];
+    char message[512];
+    const char *root = native_test_get_root();
+    char sep = nk_platform_path_separator();
+    int n;
+    assert(s_self_executable && s_self_executable[0] && root && root[0]);
+    n = snprintf(data_root, sizeof(data_root), "%s%cbuild-lock-removal", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(data_root));
+    n = snprintf(prerequisites_root, sizeof(prerequisites_root), "%s%cprerequisites", data_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(prerequisites_root));
+    n = snprintf(marker, sizeof(marker), "%s%cinstalled.json", prerequisites_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(marker));
+    n = snprintf(locks_dir, sizeof(locks_dir), "%s%clocks", data_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(locks_dir));
+    n = snprintf(lock_path, sizeof(lock_path), "%s%cbuild-package-TEST80013.lock", locks_dir, sep);
+    assert(n > 0 && (size_t)n < sizeof(lock_path));
+    n = snprintf(ready, sizeof(ready), "%s%cbuild-lock.ready", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(ready));
+    n = snprintf(release, sizeof(release), "%s%cbuild-lock.release", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(release));
+    (void)remove(ready);
+    (void)remove(release);
+    assert(nk_platform_mkdir_p(prerequisites_root));
+    assert(nk_platform_mkdir_p(locks_dir));
+    assert(touch_path(marker));
+
+    const char *child_argv[] = { s_self_executable, "--child-hold-build-lock", lock_path,
+                                 ready, release, NULL };
+    NkProcessHandle holder;
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL, &holder));
+    assert(wait_for_path(ready, 10000));
+
+    assert(!package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                    message, sizeof(message)));
+    assert(strcmp(code, "TOOLS_IN_USE") == 0);
+    /* The holder here is not a build, and the card does not say it is one: the probe saw
+       only that the lock is held (#4456 review). Failing before: it said a build for the
+       disc was running and the tools were in use. */
+    assert(strcmp(message,
+                  "The build lock for TEST80013 is held, so a package build may be running in "
+                  "another Nakagawa window or command. No files were removed. Wait for that "
+                  "build to finish, or close that window or command, then remove the build "
+                  "tools.") == 0);
+    assert(nk_platform_file_exists(marker));
+
+    /* The holder ends; its lock file stays, as a crashed build's does, and no longer
+       blocks. */
+    assert(touch_path(release));
+    assert(nk_platform_wait_process(&holder, 30000) == 0);
+    nk_platform_close_process(&holder);
+    assert(nk_platform_file_exists(lock_path));
+    assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                   message, sizeof(message)));
+    assert(nk_platform_path_missing(prerequisites_root));
+    assert(nk_platform_file_exists(lock_path));
+
+    /* A build lock that cannot be opened may be held: the removal says the check failed,
+       names the lock and what to do, and removes nothing. Failing before: such a lock
+       counted as not held. The results are taken first and the lock made writable again
+       before any of them is asserted, so a failing check never leaves it read-only. */
+    assert(nk_platform_mkdir_p(prerequisites_root));
+    assert(touch_path(marker));
+    WriteDenyFixture deny;
+    bool probe_blocked = write_deny_begin(&deny, lock_path);
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* Permission bits do not stop root. */
+    probe_blocked = probe_blocked && geteuid() != 0;
+#endif
+    /* The card puts the instruction first and the path last. At the size where the whole
+       lock path fits, it names the file; one byte less, it names the locks folder and speaks
+       of the lock files in it (never "this lock file" beside a folder), and only the path
+       is shortened. Failing before: the path came mid-sentence, so a long one cut off the
+       instruction, and a folder could be shown as "that file". */
+    static const char file_text[] =
+        "Nakagawa could not test a build lock, so it cannot tell whether a package build is "
+        "running. No files were removed. If no build is running, delete this lock file, then "
+        "try again: ";
+    static const char folder_text[] =
+        "Nakagawa could not test a lock file in this folder, so it cannot tell whether a "
+        "package build is running. No files were removed. If no build is running, delete the "
+        "build-package lock files in it, then try again: ";
+    char expected[sizeof(message)];
+    char fitting[sizeof(message)];
+    char short_by_one[sizeof(message)];
+    n = snprintf(expected, sizeof(expected), "%s%s", file_text, lock_path);
+    assert(n > 0 && (size_t)n < sizeof(expected));
+    const size_t exact = (size_t)n + 1u;
+    bool refused = false;
+    bool refused_fitting = false;
+    bool refused_short = false;
+    bool marker_kept = false;
+    if (probe_blocked) {
+        refused = !package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                           message, sizeof(message));
+        refused_fitting = !package_builder_remove_downloaded_tools(
+            data_root, code, sizeof(code), fitting, exact);
+        refused_short = !package_builder_remove_downloaded_tools(
+            data_root, code, sizeof(code), short_by_one, exact - 1u);
+        marker_kept = nk_platform_file_exists(marker);
+    }
+    assert(write_deny_end(&deny));
+    if (probe_blocked) {
+        assert(refused && refused_fitting && refused_short && marker_kept);
+        assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+        assert(strcmp(message, expected) == 0);
+        assert(strcmp(fitting, expected) == 0);
+        const size_t lead = sizeof(folder_text) - 1u;
+        assert(strncmp(short_by_one, folder_text, lead) == 0);
+        assert(strstr(short_by_one, "delete this lock file") == NULL);
+        assert(strlen(short_by_one) > lead &&
+               strncmp(short_by_one + lead, locks_dir, strlen(short_by_one) - lead) == 0);
+    } else {
+        printf("[PACKAGE_BUILDER_TEST] an unreadable build lock refuses the removal SKIP "
+               "(permission bits do not stop this user)\n");
+        s_not_run_checks++;
+    }
+    assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                   message, sizeof(message)));
+    assert(nk_platform_path_missing(prerequisites_root));
+    assert(native_test_remove_tree(data_root));
+    (void)remove(ready);
+    (void)remove(release);
+}
+
+/* #4456 review: the lock scan accounts for every entry the building side can lock through.
+ * Each leg takes its results first, undoes its fixture, then asserts. Failing before: a
+ * held lock stored as BUILD-PACKAGE-<ID>.LOCK, a lock that is a link, an entry the listing
+ * could not examine (POSIX: a locks folder that can be listed but not searched) and a
+ * listing that ended on an error (Windows: a name that is not valid UTF-16) were all
+ * passed over, and the tools were removed. */
+typedef struct {
+    const char *target;
+    bool removed;
+} LockProbeRemoval;
+
+/* package_builder_test_set_lock_probe_hook: the lock was listed; remove it before the probe. */
+static void remove_lock_before_probe(const char *lock_path, void *ctx) {
+    LockProbeRemoval *removal = (LockProbeRemoval *)ctx;
+    if (strcmp(lock_path, removal->target) == 0 && remove(lock_path) == 0) removal->removed = true;
+}
+
+static void test_remove_tools_lock_scan_sees_every_entry(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: tool removal lock scan sees every entry\n");
+    char data_root[NK_MAX_PATH];
+    char prerequisites_root[NK_MAX_PATH];
+    char marker[NK_MAX_PATH];
+    char locks_dir[NK_MAX_PATH];
+    char entry[NK_MAX_PATH];
+    char outside[NK_MAX_PATH];
+    char ready[NK_MAX_PATH];
+    char release[NK_MAX_PATH];
+    char code[48];
+    char message[512];
+    const char *root = native_test_get_root();
+    char sep = nk_platform_path_separator();
+    int n;
+    bool removed;
+    bool marker_kept;
+    assert(s_self_executable && s_self_executable[0] && root && root[0]);
+    n = snprintf(data_root, sizeof(data_root), "%s%cbuild-lock-scan", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(data_root));
+    n = snprintf(prerequisites_root, sizeof(prerequisites_root), "%s%cprerequisites", data_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(prerequisites_root));
+    n = snprintf(marker, sizeof(marker), "%s%cinstalled.json", prerequisites_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(marker));
+    n = snprintf(locks_dir, sizeof(locks_dir), "%s%clocks", data_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(locks_dir));
+    n = snprintf(outside, sizeof(outside), "%s%clock-target", data_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(outside));
+    n = snprintf(ready, sizeof(ready), "%s%cbuild-lock-scan.ready", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(ready));
+    n = snprintf(release, sizeof(release), "%s%cbuild-lock-scan.release", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(release));
+    (void)remove(ready);
+    (void)remove(release);
+    assert(nk_platform_mkdir_p(prerequisites_root));
+    assert(nk_platform_mkdir_p(locks_dir));
+    assert(touch_path(marker));
+
+    /* 1. A held lock stored in another case: on case-insensitive storage Python's
+          build-package-<ID>.lock opens this very file. */
+    n = snprintf(entry, sizeof(entry), "%s%cBUILD-PACKAGE-TEST80014.LOCK", locks_dir, sep);
+    assert(n > 0 && (size_t)n < sizeof(entry));
+    const char *child_argv[] = { s_self_executable, "--child-hold-build-lock", entry,
+                                 ready, release, NULL };
+    NkProcessHandle holder;
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL, &holder));
+    assert(wait_for_path(ready, 10000));
+    removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                      message, sizeof(message));
+    marker_kept = nk_platform_file_exists(marker);
+    assert(touch_path(release));
+    assert(nk_platform_wait_process(&holder, 30000) == 0);
+    nk_platform_close_process(&holder);
+    assert(remove(entry) == 0);
+    assert(!removed && marker_kept);
+    assert(strcmp(code, "TOOLS_IN_USE") == 0);
+    assert(strstr(message, "The build lock for TEST80014 is held") != NULL);
+
+    /* 2. A lock that is a link: it is not followed, so it cannot be tested. */
+    n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80015.lock", locks_dir, sep);
+    assert(n > 0 && (size_t)n < sizeof(entry));
+    bool linked;
+#if defined(_WIN32) || defined(_WIN64)
+    /* A junction needs no privilege; a file symlink may. */
+    assert(nk_platform_mkdir_p(outside));
+    char command[3 * NK_MAX_PATH];
+    n = snprintf(command, sizeof(command), "cmd /c mklink /J \"%s\" \"%s\" >nul 2>&1", entry,
+                 outside);
+    assert(n > 0 && (size_t)n < sizeof(command));
+    DWORD attributes = system(command) == 0 ? GetFileAttributesA(entry) : INVALID_FILE_ATTRIBUTES;
+    linked = attributes != INVALID_FILE_ATTRIBUTES &&
+             (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    assert(touch_path(outside));
+    linked = symlink(outside, entry) == 0;
+    assert(linked);
+#endif
+    if (linked) {
+        removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                          message, sizeof(message));
+        marker_kept = nk_platform_file_exists(marker);
+#if defined(_WIN32) || defined(_WIN64)
+        bool unlinked = RemoveDirectoryA(entry) != 0;
+#else
+        bool unlinked = unlink(entry) == 0;
+#endif
+        assert(unlinked && !removed && marker_kept);
+        assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+        assert(strstr(message, entry) != NULL);
+        assert(strstr(message, "It may be a link, which Nakagawa does not follow") != NULL);
+        assert(strstr(message, "No files were removed.") != NULL);
+    } else {
+        printf("[PACKAGE_BUILDER_TEST] a build lock that is a link refuses the removal SKIP "
+               "(this host made no junction)\n");
+        s_not_run_checks++;
+    }
+
+    /* 3. An entry the listing cannot examine, or a listing that stops on an error. */
+#if defined(_WIN32) || defined(_WIN64)
+    wchar_t wide_entry[NK_MAX_PATH];
+    int wide_len = MultiByteToWideChar(CP_UTF8, 0, locks_dir, -1, wide_entry, NK_MAX_PATH);
+    assert(wide_len > 0 && (size_t)wide_len + 32u < NK_MAX_PATH);
+    wcscat(wide_entry, L"\\build-package-");
+    size_t at = wcslen(wide_entry);
+    wide_entry[at] = (wchar_t)0xD800; /* an unpaired surrogate: no UTF-8 spelling */
+    wide_entry[at + 1] = L'\0';
+    wcscat(wide_entry, L".lock");
+    HANDLE made = CreateFileW(wide_entry, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(made != INVALID_HANDLE_VALUE && CloseHandle(made));
+    removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                      message, sizeof(message));
+    marker_kept = nk_platform_file_exists(marker);
+    assert(DeleteFileW(wide_entry));
+    assert(!removed && marker_kept);
+    assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+    assert(strstr(message, "could not read the list of build locks") != NULL);
+    assert(strstr(message, locks_dir) != NULL);
+#else
+    n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80016.lock", locks_dir, sep);
+    assert(n > 0 && (size_t)n < sizeof(entry));
+    assert(touch_path(entry));
+    int dir_fd = open(locks_dir, O_RDONLY | O_DIRECTORY);
+    assert(dir_fd >= 0);
+    /* Read but not search: the names list, their details do not. Not for root. */
+    bool searchable_only_by_root = geteuid() != 0 && fchmod(dir_fd, S_IRUSR) == 0;
+    if (searchable_only_by_root) {
+        removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                          message, sizeof(message));
+        marker_kept = nk_platform_file_exists(marker);
+    }
+    assert(fchmod(dir_fd, S_IRWXU) == 0 && close(dir_fd) == 0);
+    if (searchable_only_by_root) {
+        assert(!removed && marker_kept);
+        assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+        assert(strstr(message, "could not look at a build lock") != NULL);
+        assert(strstr(message, entry) != NULL);
+    } else {
+        printf("[PACKAGE_BUILDER_TEST] an unsearchable locks folder refuses the removal SKIP "
+               "(permission bits do not stop this user)\n");
+        s_not_run_checks++;
+    }
+    assert(remove(entry) == 0);
+#endif
+
+    /* 4. A listed lock that is gone when probed: the check fails and the probe makes no
+          new file (a POSIX build keeps its lock on a file unlinked under it, and a lock on
+          a file made again would be another lock). The next try no longer lists it. The
+          test-only hook removes the file between the listing and the probe. Failing before:
+          the probe created the name again, took that new lock, and the tools went. */
+    n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80017.lock", locks_dir, sep);
+    assert(n > 0 && (size_t)n < sizeof(entry));
+    assert(touch_path(entry));
+    LockProbeRemoval vanish;
+    memset(&vanish, 0, sizeof(vanish));
+    vanish.target = entry;
+    package_builder_test_set_lock_probe_hook(remove_lock_before_probe, &vanish);
+    removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                      message, sizeof(message));
+    package_builder_test_set_lock_probe_hook(NULL, NULL);
+    marker_kept = nk_platform_file_exists(marker);
+    bool not_made_again = nk_platform_path_missing(entry);
+    NkFileLockFailure probe_failure = NK_FILE_LOCK_OK;
+    bool probe_free = nk_platform_file_lock_probe_existing(entry, &probe_failure);
+    bool still_missing = nk_platform_path_missing(entry);
+    if (!not_made_again || !still_missing) (void)remove(entry);
+    assert(vanish.removed && !removed && marker_kept);
+    assert(not_made_again && !probe_free && probe_failure == NK_FILE_LOCK_IO && still_missing);
+    assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+    assert(strstr(message, "Nakagawa could not test a build lock") == message);
+    assert(strstr(message, entry) != NULL);
+
+    /* Every leg undone: nothing holds a lock, and the tools go. */
+    assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                   message, sizeof(message)));
+    assert(nk_platform_path_missing(prerequisites_root));
+    assert(native_test_remove_tree(data_root));
+    (void)remove(ready);
+    (void)remove(release);
+}
+
 static void test_build_speed_reaches_the_child(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: build speed reaches the child\n");
     static const PackageBuildSpeed speeds[] = {
@@ -2947,6 +4206,17 @@ static void run_probe_build(PackageBuildSession *session, const char *self,
     char path[NK_MAX_PATH + 16];
     assert(package_builder_start(session, self, "--build-speed-probe", user_data_root,
                                  log_dir) == NK_OK);
+    {
+        /* The player's own start line is a step that starts (#4530 round 3): the Build
+           screen shows its sentence after the start mark, not its "[build] START:" wrapper. */
+        const char *sentence = NULL;
+        char want[64];
+        snprintf(want, sizeof(want), "Building package for %s", session->disc_id);
+        assert(session->output_line_count == 1);
+        assert(strncmp(package_builder_get_output_line(session, 0), "[build] START: ", 15u) == 0);
+        assert(package_builder_get_output_mark(session, 0, &sentence) == PACKAGE_BUILD_LINE_STARTED);
+        assert(sentence != NULL && strcmp(sentence, want) == 0);
+    }
     snprintf(path, sizeof(path), "%s.release", session->progress_file_path);
     {
         FILE *f = fopen(path, "wb");
@@ -3288,6 +4558,14 @@ static void test_prerequisite_fetch_refuses_a_running_session(void) {
 int main(int argc, char *argv[]) {
     if (argc == 2 && strcmp(argv[1], "--child-exit-zero") == 0) return 0;
     if (argc == 2 && strcmp(argv[1], "--child-exit-three") == 0) return 3;
+    if (argc == 5 && strcmp(argv[1], "--child-hold-build-lock") == 0) {
+        return run_child_hold_build_lock(argv[2], argv[3], argv[4]);
+    }
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
+    if (argc == 4 && strcmp(argv[1], "--child-leave-group") == 0) {
+        return run_child_leave_group(argv[2], argv[3]);
+    }
+#endif
     static const char *const failed_build_modes[] = {
         "--interrupted-build", "--reported-failure", "--disk-full-build",
         "--errno-28-build", "--disk-full-oserror-build", "--disk-full-make-build",
@@ -3358,6 +4636,13 @@ int main(int argc, char *argv[]) {
     test_state_machine_transitions();
     test_clean_exit_without_completion_is_a_failure();
     test_poll_ends_a_session_whose_child_was_already_reaped();
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
+    test_cancel_keeps_a_build_that_has_not_ended();
+#else
+    puts("[PACKAGE_BUILDER_TEST] SKIP a cancelled build that has not ended: the child leaves "
+         "its POSIX process group to outlive the terminate wait, which Windows has no "
+         "equivalent of");
+#endif
     test_failed_build_reason();
     test_reused_session_forgets_the_last_failure();
     test_failure_code_is_typed();
@@ -3372,6 +4657,12 @@ int main(int argc, char *argv[]) {
     test_build_speed_reaches_the_child();
     test_android_export_reaches_the_child();
     test_output_line_circular_buffer();
+    test_output_line_keeps_whole_event();
+    test_output_marks_come_from_the_event();
+    test_compiler_failure_reason_reaches_the_player_whole();
+    test_event_names_are_read_whole();
+    test_counted_warning_stays_in_the_log();
+    test_failed_exit_reason_comes_from_progress();
     test_python_candidate_validation();
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
     test_python_versioned_names();
@@ -3388,6 +4679,8 @@ int main(int argc, char *argv[]) {
     test_build_vulkan_selection();
     test_pinned_prerequisite_manifest();
     test_remove_downloaded_tools_preserves_other_app_data();
+    test_remove_tools_refuses_a_build_lock_held_elsewhere();
+    test_remove_tools_lock_scan_sees_every_entry();
     test_clear_shared_library_cache_keeps_other_caches();
     test_bundled_prerequisites();
 #if !defined(__ANDROID__)
@@ -3397,6 +4690,8 @@ int main(int argc, char *argv[]) {
          "the app's own libnk_python.so, which the Python probe cases above cover");
 #endif
     test_prereq_package_record_required();
+    test_prereq_lookup_refused_is_not_missing();
+    test_gcc_folder_reads_the_pinned_version();
 #if defined(_WIN32) || defined(_WIN64)
     test_native_download_verification();
     test_native_transport_user_agent_limit();

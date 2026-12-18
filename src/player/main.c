@@ -1195,8 +1195,9 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
             player_app_set_view(app, VIEW_SETTINGS);
         }
     } else if (app->active_view == VIEW_PREREQ_CONSENT ||
-               app->active_view == VIEW_PREREQ_PROGRESS) {
-        player_app_prereq_cancel(app);
+               app->active_view == VIEW_PREREQ_PROGRESS ||
+               app->active_view == VIEW_BUILDING_PACKAGE) {
+        player_app_back_from_build(app);
     } else if (app->active_view == VIEW_CONFIRM_REMOVE_TOOLS) {
         player_app_set_view(app, VIEW_BUILD_CACHE);
     } else if (app->active_view == VIEW_CHEAT_DB || app->active_view == VIEW_CHEAT_DB_BUSY ||
@@ -1228,8 +1229,6 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_close_enhanced_page(app);
     } else if (app->active_view == VIEW_DEVELOPER_LOG) {
         player_app_close_developer_log(app);
-    } else if (app->active_view == VIEW_BUILDING_PACKAGE) {
-        player_app_back_from_build(app);
     } else if (!player_view_is_library(app->active_view)) {
         player_app_set_view(app, VIEW_LIBRARY);
     } else if (from_keyboard) {
@@ -1980,6 +1979,7 @@ typedef struct {
     char destination[NK_MAX_PATH];
     char error[256];
     bool replace;
+    NkCheatDbCounts counts;
     NkCheatDbStatus result;
 } PlayerCheatDbJob;
 
@@ -2012,20 +2012,52 @@ static int SDLCALL player_cheat_db_thread(void *context) {
             job->result = nk_cheat_db_download(job->transport, &options, &job->source,
                                               job->destination, job->replace,
                                               player_cheat_db_cancelled, job,
-                                              NULL, job->error, sizeof(job->error));
+                                              &job->counts, job->error, sizeof(job->error));
             break;
         case PLAYER_CHEAT_DB_IMPORT:
             job->result = nk_cheat_db_import_file(job->import_path, job->destination,
-                                                 job->replace, NULL, job->error, sizeof(job->error));
+                                                 job->replace, &job->counts, job->error,
+                                                 sizeof(job->error));
             break;
     }
     SDL_SetAtomicInt(&job->done, 1);
     return 0;
 }
 
+/* The page's first line: whether a database is installed, and from when. */
+static void player_cheat_db_refresh_installed(PlayerApp *app) {
+    char root[NK_MAX_PATH];
+    char path[NK_MAX_PATH];
+    app->cheat_db.installed[0] = '\0';
+    if (nk_platform_get_app_data_dir(root, sizeof(root)) &&
+        nk_cheat_db_path(root, path, sizeof(path))) {
+        (void)nk_cheat_db_installed_on(path, app->cheat_db.installed,
+                                       sizeof(app->cheat_db.installed));
+    }
+}
+
+/* The result line, in plain words; the status's name and reason stay a detail beside it. */
+static void player_cheat_db_say(PlayerApp *app, NkCheatDbStatus status,
+                                const NkCheatDbCounts *counts, const char *detail) {
+    nk_cheat_db_result_text(status, counts, app->cheat_db.status, sizeof(app->cheat_db.status));
+    snprintf(app->cheat_db.detail, sizeof(app->cheat_db.detail), "%s",
+             status == NK_CHEAT_DB_OK || !detail ? "" : detail);
+    app->cheat_db.status_ok = status == NK_CHEAT_DB_OK;
+}
+
 static void player_cheat_db_open(PlayerApp *app) {
     app->cheat_db.download_available = player_ui_test_cheat_db_transport() != NULL ||
                                        package_builder_native_transport() != NULL;
+    /* A result already shown is not repeated on a later visit. One that arrived while the page
+       was closed (a download left running with Back) is shown once; a job still running keeps
+       its own line. */
+    if (!app->cheat_db.busy && app->cheat_db.status_seen) {
+        app->cheat_db.status[0] = '\0';
+        app->cheat_db.detail[0] = '\0';
+        app->cheat_db.status_ok = false;
+    }
+    app->cheat_db.status_seen = true;
+    player_cheat_db_refresh_installed(app);
     player_app_set_view(app, VIEW_CHEAT_DB);
 }
 
@@ -2075,14 +2107,16 @@ static void player_cheat_db_start(PlayerApp *app, PlayerCheatDbJobKind kind) {
     if (!job || !job->thread) {
         if (job) package_http_cancel_destroy(job->http_cancel);
         free(job);
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status),
-                 "CHEAT_DB_IO_ERROR: the database worker could not start.");
+        player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
+                            "CHEAT_DB_IO_ERROR: the database worker could not start.");
         player_app_set_view(app, VIEW_CHEAT_DB);
         return;
     }
     s_cheat_db_job = job;
     app->cheat_db.busy = true;
     app->cheat_db.fetching_sources = kind == PLAYER_CHEAT_DB_LIST;
+    app->cheat_db.detail[0] = '\0';
+    app->cheat_db.status_ok = false;
     snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s",
              kind == PLAYER_CHEAT_DB_LIST ? NK_UI_STR(SETTINGS_CHEAT_DB_LIST_BUSY) :
              kind == PLAYER_CHEAT_DB_DOWNLOAD ? NK_UI_STR(SETTINGS_CHEAT_DB_FILE_BUSY) :
@@ -2094,8 +2128,8 @@ static bool player_cheat_db_prepare_confirmation(PlayerApp *app) {
     char root[NK_MAX_PATH];
     if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
         !nk_cheat_db_path(root, app->cheat_db.destination, sizeof(app->cheat_db.destination))) {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status),
-                 "CHEAT_DB_IO_ERROR: the destination could not be resolved.");
+        player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
+                            "CHEAT_DB_IO_ERROR: the destination could not be resolved.");
         return false;
     }
     app->cheat_db.replace = nk_platform_file_exists(app->cheat_db.destination);
@@ -2116,7 +2150,7 @@ static void player_cheat_db_poll(PlayerApp *app) {
         app->cheat_db.status[0] = '\0';
         if (showing && !player_cheat_db_cancelled(job)) {
             if (job->result != NK_CHEAT_DB_OK) {
-                snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s", job->error);
+                player_cheat_db_say(app, job->result, NULL, job->error);
             } else {
                 /* The source list is ordered. Confirm the first source before using its URL. */
                 app->cheat_db.source = job->sources.sources[0];
@@ -2124,11 +2158,12 @@ static void player_cheat_db_poll(PlayerApp *app) {
                 (void)player_cheat_db_prepare_confirmation(app);
             }
         }
-    } else if (job->result != NK_CHEAT_DB_OK) {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s", job->error);
     } else {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s",
-                 NK_UI_STR(SETTINGS_CHEAT_DB_INSTALLED));
+        player_cheat_db_say(app, job->result, &job->counts, job->error);
+        app->cheat_db.status_seen = app->active_view == VIEW_CHEAT_DB ||
+                                    app->active_view == VIEW_CHEAT_DB_BUSY ||
+                                    app->active_view == VIEW_CHEAT_DB_CONFIRM;
+        player_cheat_db_refresh_installed(app);
     }
     package_http_cancel_destroy(job->http_cancel);
     free(job);
@@ -2170,8 +2205,8 @@ static void player_cheat_db_poll_picker(PlayerApp *app) {
         memcpy(app->cheat_db.import_path, s_cheat_db_pick, sizeof(app->cheat_db.import_path));
         (void)player_cheat_db_prepare_confirmation(app);
     } else if (result == 3) {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status),
-                 "CHEAT_DB_IO_ERROR: the file picker could not read the selected path.");
+        player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
+                            "CHEAT_DB_IO_ERROR: the file picker could not read the selected path.");
     }
 }
 
@@ -2825,7 +2860,10 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_OPEN_CONTROLLER:
             player_app_set_view(app, VIEW_CONTROLLER_SETTINGS);
             break;
-        case PLAYER_UI_SETTINGS_OPEN_ONLINE: player_app_set_view(app, VIEW_ONLINE_SETTINGS); break;
+        case PLAYER_UI_SETTINGS_OPEN_ONLINE:
+            app->local_play_notice[0] = '\0';
+            player_app_set_view(app, VIEW_ONLINE_SETTINGS);
+            break;
         case PLAYER_UI_SETTINGS_OPEN_NOTICES: (void)player_app_open_prerequisite_about(app); break;
         case PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS:
             player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
@@ -2870,7 +2908,16 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_REFRESH_ONLINE_PLAY_SERVERS:
             player_online_play_list_start(app, true);
             break;
-        case PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON: (void)player_app_online_play_turn_on(app); break;
+        case PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON:
+            /* The card page shows one card: Local play's while local_play_card is set. */
+            if (app->local_play_card) (void)player_app_local_play_turn_on(app);
+            else (void)player_app_online_play_turn_on(app);
+            break;
+        case PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY:
+            /* Off: the card. On: off at once (#4085). */
+            player_app_set_local_play(app, !app->settings.local_play);
+            break;
+        case PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE: (void)player_app_local_play_card_host(app); break;
         case PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW: player_app_online_play_not_now(app); break;
         case PLAYER_UI_SETTINGS_NEW_CONSOLE_ID: player_online_play_new_console_id(app); break;
         case PLAYER_UI_SETTINGS_TOGGLE_ONLINE:
@@ -3139,7 +3186,15 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         } else if (action->title_index < (size_t)app->game_count) {
             int index = (int)action->title_index;
             const char *disc_id = app->games[index].disc_id;
-            if (op == PLAYER_UI_QUEUE_ADD) {
+            if (action->choice_index >= 0 && (op == PLAYER_UI_QUEUE_REMOVE ||
+                op == PLAYER_UI_QUEUE_EARLIER || op == PLAYER_UI_QUEUE_LATER)) {
+                int at = action->choice_index;
+                if (at < app->rebuild_queue.count &&
+                    strcmp(app->rebuild_queue.entries[at].disc_id, disc_id) == 0) {
+                    (void)player_app_build_queue_edit(app, at, op == PLAYER_UI_QUEUE_REMOVE ? 0
+                        : op == PLAYER_UI_QUEUE_EARLIER ? -1 : 1);
+                }
+            } else if (op == PLAYER_UI_QUEUE_ADD) {
                 (void)player_app_build_queue_add(app, index);
             } else if (op == PLAYER_UI_QUEUE_REMOVE) {
                 (void)player_app_build_queue_remove(app, disc_id);
@@ -3153,7 +3208,18 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     if (action->kind == PLAYER_UI_ACTION_REBUILD) {
         /* Games an older Nakagawa built: the prompt, the library banner, the
            launch reminder and the title page's Rebuild. */
-        switch ((PlayerUiRebuildOp)action->primary) {
+        PlayerUiRebuildOp op = (PlayerUiRebuildOp)action->primary;
+        if (action->choice_index == 1) {
+            if (op == PLAYER_UI_REBUILD_ALL) {
+                (void)player_app_rebuild_packages(app, NULL);
+            } else if (op == PLAYER_UI_REBUILD_NOW && player_app_rebuild_reminder_visible(app)) {
+                (void)player_app_rebuild_packages(app, app->outdated.reminder_game.disc_id);
+            } else if (op == PLAYER_UI_REBUILD_TITLE && action->title_index < (size_t)app->game_count) {
+                (void)player_app_rebuild_packages(app, app->games[action->title_index].disc_id);
+            }
+            return;
+        }
+        switch (op) {
             case PLAYER_UI_REBUILD_ALL:
                 if (player_app_rebuild_prompt_visible(app)) {
                     player_app_rebuild_prompt_answer(app, true);
@@ -3246,9 +3312,14 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     /* The build, build tool download and error screens. */
-    if (action->kind == PLAYER_UI_ACTION_CANCEL_BUILD) {
-        player_app_cancel_package_build(app);
-        player_app_set_view(app, VIEW_LIBRARY);
+    if (action->kind == PLAYER_UI_ACTION_CANCEL_BUILD ||
+        action->kind == PLAYER_UI_ACTION_PREREQ_CANCEL) {
+        player_app_back_from_build(app);
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_KEEP_JOB ||
+        action->kind == PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB) {
+        player_app_answer_cancel_job(app, action->kind == PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_LEAVE_BUILD) {
@@ -3257,10 +3328,6 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     }
     if (action->kind == PLAYER_UI_ACTION_PREREQ_ACCEPT) {
         player_app_prereq_accept(app, app->prerequisites.bootstrap_python);
-        return;
-    }
-    if (action->kind == PLAYER_UI_ACTION_PREREQ_CANCEL) {
-        player_app_prereq_cancel(app);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_RECOVER) {
@@ -3667,6 +3734,14 @@ static bool player_package_status_start_next(
     PlayerRuntimePackageCacheEntry *cached =
         &app->runtime_package_cache[index];
     cached->explicit_retry_pending = false;
+    if (job->build_session_generation && player_app_rebuild_queue_owns_build(app)) {
+        if (!player_app_rebuild_check_target(app, index, &job->game)) {
+            /* Another image of this disc is being checked. */
+            job->build_session_generation = 0;
+        } else if (job->game.enhancement_package_id[0]) {
+            player_app_enhancement_sources(app, &job->enhancement_sources);
+        }
+    }
     bool same_game = player_runtime_package_cache_entry_is_for(cached, &job->game);
     if (same_game) {
         job->prior_status_valid = cached->status_valid;
@@ -3738,6 +3813,19 @@ static void player_package_status_finish(PlayerApp *app,
        permanent failure badge that outranks that later result. */
     if (current_index >= 0) {
         player_app_runtime_package_worker_start_failed_clear(app, &job->game);
+    }
+    /* The build may be for a different package than PLAY. Settle that
+       exact session without publishing its result to the selected card. */
+    if (current_index < 0 && build_check_pending && *build_check_pending &&
+        build_check_cache_generation && job->build_session_generation &&
+        job->build_session_generation == app->rebuild_queue.build_generation &&
+        player_app_rebuild_queue_owns_build(app)) {
+        int index = player_app_find_built_game(app, job->game.disc_id, job->game.iso_path);
+        *build_check_pending = false;
+        *build_check_cache_generation = 0;
+        player_app_rebuild_queue_build_checked(app, index >= 0 &&
+            job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available);
+        if (index >= 0) player_package_status_queue_game(app, index, true, requested, force_requested);
     }
     if (current_index >= 0 && cache_generation_matches) {
         if (job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available) {
@@ -8434,9 +8522,25 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             snprintf(app->build_session.current_message, sizeof(app->build_session.current_message),
                      "Compiling the translated code");
             app->build_session.elapsed_ms = 1420;
-            package_builder_add_output_line(&app->build_session, "[preflight] PASS: The game and its title file are in order");
-            package_builder_add_output_line(&app->build_session, "[extract] PASS: The game's program files are ready");
-            package_builder_add_output_line(&app->build_session, "[compile] START: Compiling the translated code");
+            {
+                /* The log's lines as nk_cli writes them, through the parser, so the card
+                   marks them as it marks a real build's. */
+                static const char *const steps[] = {
+                    "{\"stage\":\"preflight\",\"status\":\"PASS\","
+                    "\"message\":\"The game and its title file are in order\"}",
+                    "{\"stage\":\"extract\",\"status\":\"PASS\","
+                    "\"message\":\"The game's program files are ready\"}",
+                    "{\"stage\":\"compile\",\"status\":\"START\","
+                    "\"message\":\"Compiling the translated code\"}",
+                };
+                for (size_t step = 0; step < sizeof(steps) / sizeof(steps[0]); ++step) {
+                    PackageProgressEvent step_event;
+                    if (package_builder_parse_progress_line(steps[step], strlen(steps[step]),
+                                                            &step_event)) {
+                        package_builder_apply_event(&app->build_session, &step_event);
+                    }
+                }
+            }
             if (strcmp(test_view, "building-parts") == 0) {
                 /* The compile stage's part count, through the same parser and state
                    machine as a line nk_cli writes. */
@@ -8553,9 +8657,19 @@ static int player_command_line_launch(PlayerRun *run) {
     return PLAYER_RUN_CONTINUE;
 }
 
+/* SDL allows a parentless box even before video starts. Keep the original
+   error on stderr too: without a video target the box itself can fail. */
+static void player_show_start_failure(const PlayerRun *run, const char *message) {
+    if (!run->interactive_window || run->app.launch_headless) return;
+    if (run->window) SDL_HideWindow(run->window);
+    player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
+                                        "Nakagawa Recomp can't start", message, NULL);
+}
+
 /* Opens the SDL window and renderer and creates the launcher UI. */
 static int player_open_window(PlayerRun *run) {
     PlayerApp *app = &run->app;
+    run->interactive_window = run->screenshot_path == NULL && !player_ui_test_active(&run->ui_test);
     nk_title_manifest_set_cancel_check(player_closing, NULL);
 
     /* Android: the system's Back reaches the launcher only as SDLK_AC_BACK, which goes back
@@ -8567,6 +8681,7 @@ static int player_open_window(PlayerRun *run) {
     /* Initialize SDL3 */
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        player_show_start_failure(run, NK_UI_STR(ADAPTER_WINDOW_FAILED));
         return 1;
     }
     /* SDL keeps the display awake from video start. The launcher is a menu that can stay open
@@ -8575,9 +8690,6 @@ static int player_open_window(PlayerRun *run) {
     if (!SDL_EnableScreenSaver())
         fprintf(stderr, "The display's sleep setting could not be restored: %s\n", SDL_GetError());
 
-    run->interactive_window = run->screenshot_path == NULL
-        && !player_ui_test_active(&run->ui_test)
-        ;
     SDL_DisplayID startup_display = 0;
     memset(&run->usable_bounds, 0, sizeof(run->usable_bounds));
     run->have_usable_bounds = false;
@@ -8636,16 +8748,16 @@ static int player_open_window(PlayerRun *run) {
     }
 
     Uint32 win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (run->screenshot_path != NULL
-        || player_ui_test_active(&run->ui_test)
-    ) {
+    if (!run->interactive_window) {
         win_flags |= SDL_WINDOW_HIDDEN;
     }
 
-    run->window = SDL_CreateWindow(NK_APP_NAME, run->startup_window.width,
-                                          run->startup_window.height, win_flags);
+    run->window = player_ui_test_window_fails() ? NULL :
+        SDL_CreateWindow(NK_APP_NAME, run->startup_window.width,
+                         run->startup_window.height, win_flags);
     if (!run->window) {
         fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+        player_show_start_failure(run, NK_UI_STR(ADAPTER_WINDOW_FAILED));
         SDL_Quit();
         return 1;
     }
@@ -8686,6 +8798,7 @@ static int player_open_window(PlayerRun *run) {
     run->renderer = SDL_CreateRenderer(run->window, NULL);
     if (!run->renderer) {
         fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
+        player_show_start_failure(run, NK_UI_STR(ADAPTER_WINDOW_FAILED));
         SDL_DestroyWindow(run->window);
         SDL_Quit();
         return 1;
@@ -8707,11 +8820,7 @@ static int player_open_window(PlayerRun *run) {
                                             !player_ui_nk_built_with_launcher(),
                                             message, sizeof(message));
         fprintf(stderr, "[PLAYER] LAUNCHER_UNAVAILABLE: %s\n", message);
-        if (run->interactive_window) {
-            SDL_HideWindow(run->window);
-            player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
-                                                "Nakagawa Recomp can't start", message, NULL);
-        }
+        player_show_start_failure(run, message);
         SDL_DestroyRenderer(run->renderer);
         SDL_DestroyWindow(run->window);
         SDL_Quit();
@@ -8884,6 +8993,14 @@ static void player_pad_event(PlayerRun *run, const SDL_Event *event) {
             player_pad_rescan(run, id);
         }
     }
+}
+
+/* Whether a pad button event comes from a device that is not the selected one. */
+static bool player_pad_button_is_stale(const PlayerRun *run, const SDL_Event *event) {
+    if (event->type != SDL_EVENT_GAMEPAD_BUTTON_DOWN && event->type != SDL_EVENT_GAMEPAD_BUTTON_UP)
+        return false;
+    return nk_pad_event_is_stale(run->gamepad ? SDL_GetGamepadID(run->gamepad) : 0,
+                                 event->gbutton.which);
 }
 
 /* Select a controller, start the background jobs and draw the first frame. */
@@ -9136,7 +9253,10 @@ static void player_frame_events(PlayerRun *run) {
                with a controller attached. */
             if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)
                 player_pad_event(run, &event);
-            if (!player_dispatch_ui_event(app, run->next_ui, run->window, &run->running,
+            /* A press or release queued by a device that lost the selection (a remote the
+               controller just replaced) is dropped: it is no one's input now (#4517). */
+            if (!player_pad_button_is_stale(run, &event) &&
+                !player_dispatch_ui_event(app, run->next_ui, run->window, &run->running,
                                           &close_request_handled_in_batch,
                                           &event)) {
                 switch (event.type) {
@@ -9225,7 +9345,7 @@ static void player_frame_requests(PlayerRun *run) {
     content_import_poll(app);
     player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
     /* The rest of a drop, one disc image whenever the library is showing again. */
-    if (app->active_view == VIEW_LIBRARY && app->drop_next < app->drop_count) {
+    if (app->active_view == VIEW_LIBRARY && !app->drop_active && app->drop_next < app->drop_count) {
         player_open_next_dropped_disc(app);
     }
     if (app->request_font_folder_picker) {

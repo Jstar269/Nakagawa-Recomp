@@ -48,6 +48,8 @@ CONDITIONAL = re.compile(r"^\s*#\s*(?:if|ifdef|ifndef|elif|elifdef|elifndef)\b")
 # path -> (host conditionals it may hold, why they stay). Keep the reason honest:
 # "not yet moved" is a fine reason, with the issue that will move it.
 ALLOWLIST: Mapping[str, tuple[int, str]] = {
+    "src/core/nk_adhoc_lan_host.c": (
+        2, "Local play's LAN host (#4085): non-blocking Winsock2 / POSIX listening socket seam"),
     "src/core/nk_adhoc_relay_client.c": (
         12, "ad hoc relay TCP client (#1139): non-blocking Winsock2 / POSIX socket seam"),
     "src/core/nk_platform.h": (

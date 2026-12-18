@@ -939,7 +939,9 @@ ENCRYPTED_EXECUTABLE: EBOOT.BIN is encrypted and built-in decryption stopped: KE
 
 The results are `KEY_REQUIRED` (a tag the built-in tables don't carry), `MALFORMED_INPUT`, `INTEGRITY_FAILURE`, `DECOMPRESS_FAILURE`, `VALIDATION_FAILURE`, `FIRMWARE_OUT_OF_SCOPE`, `IO_FAILURE`, `RESOURCE_LIMIT` and `INTERNAL_ERROR`. An encrypted guest module stops the same way with `ENCRYPTED_MODULE: <name> is encrypted and built-in decryption stopped: ...`, naming the module. A plain copy you place there is always used and never overwritten. Nothing is written next to the ISO or into this repository.
 
-A PSN release of a UMD game (an `EBOOT.PBP` whose `DATA.PSAR` is an NPUMDIMG disc image) is picked like a disc. The player converts it once, on a background worker with progress and cancel, into `<user data>/discs/<DISC_ID>/<DISC_ID>.iso`: the image is written beside that name, checked (an ISO9660 volume descriptor and a `PARAM.SFO` `DISC_ID` equal to the package's), then renamed into place, and it is then added exactly as a picked ISO. A cancelled or failed conversion removes the partial file. Each time the package is added, the worker reads all of it for its SHA-256 and reuses the image in place only when the image's record names that SHA-256; its size, write time, change time and file identity are noted before it is read and checked again before the record is written, and it is read a second time then, so a package that changed meanwhile is refused as `DISC_IMAGE_READ_FAILED` and its image removed. On Windows the package is also held during the conversion so that no other program can write to it (on a local drive, or a server that enforces this); a package another program already has open for writing, such as a download or sync tool, is read shared and relies on those checks, and the log says so (what the checks catch on each system: [Compressed disc images](#compressed-disc-images)). `--iso=<EBOOT.PBP>` is taken the same way once the player's window is open (with `--stage`, `--stage-only`, `--launch-now` or `--headless-launch` it is converted before inspection, with progress on the console), and `nk_decrypt npumdimg --in EBOOT.PBP --out game.iso` runs the conversion from the command line. A PSOne Classic stops as `PSONE_CLASSIC_UNSUPPORTED` and an updater as `FIRMWARE_OUT_OF_SCOPE` before any key is read; DRM bound to the console that bought the game stops as `CONTEXT_REQUIRED` and is never run with a default. Other PSN (NPDRM) packages and PGD-protected data are not decrypted yet.
+A PSN release of a UMD game (an `EBOOT.PBP` whose `DATA.PSAR` is an NPUMDIMG disc image) is picked like a disc. The player converts it once, on a background worker with progress and cancel, into `<user data>/discs/<DISC_ID>/<DISC_ID>.iso`: the image is written beside that name, checked (an ISO9660 volume descriptor and a `PARAM.SFO` `DISC_ID` equal to the package's), then renamed into place, and it is then added exactly as a picked ISO. A cancelled or failed conversion removes the partial file. Each time the package is added, the worker reads all of it for its SHA-256 and reuses the image in place only when the image's record names that SHA-256; its size, write time, change time and file identity are noted before it is read and checked again before the record is written, and it is read a second time then, so a package that changed meanwhile is refused as `DISC_IMAGE_READ_FAILED` and its image removed. On Windows the package is also held during the conversion so that no other program can write to it (on a local drive, or a server that enforces this); a package another program already has open for writing, such as a download or sync tool, is read shared and relies on those checks, and the log says so (what the checks catch on each system: [Compressed disc images](#compressed-disc-images)). `--iso=<EBOOT.PBP>` is taken the same way once the player's window is open (with `--stage`, `--stage-only`, `--launch-now` or `--headless-launch` it is converted before inspection, with progress on the console), and `nk_decrypt npumdimg --in EBOOT.PBP --out game.iso` runs the conversion from the command line. A PSOne Classic stops as `PSONE_CLASSIC_UNSUPPORTED` and an updater as `FIRMWARE_OUT_OF_SCOPE` before any key is read; DRM bound to the console that bought the game stops as `CONTEXT_REQUIRED` and is never run with a default. Other PSN (NPDRM) packages are not decrypted yet.
+
+For PGD-protected files on the disc image you added, the game supplies a 16-byte key at run time. Nakagawa checks both header MACs and decrypts the requested blocks in memory, on your device. It writes no decrypted file. Every runtime build includes this reader (`src/rt/pgd.c`); it is Experimental ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)). Console-bound PGD is unsupported.
 
 ### Your own firmware
 
@@ -1180,7 +1182,7 @@ A file that covers both kana and Hangul, or neither, names no slot and is skippe
 
 If you already copied your own PSP's fonts into a folder for another program, point the import at that folder; replacement fonts that other programs ship in place of a PSP's are accepted too, but they are shown as stand-ins, never as your PSP's own.
 
-Your PSP's own system fonts must come only from your own device. The project provides no download links or third-party repositories. The import makes no network request, uses no key, and does no decryption, and it never uploads anything.
+Today the font import accepts plain `.pgf` files, replacement fonts included. Fonts-only extraction from a firmware updater or game disc is not available yet; see [Your own firmware](#your-own-firmware). The project provides no download links or third-party repositories. The import makes no network request, uses no key, and does no decryption, and it never uploads anything.
 
 #### Copying the fonts from your PSP
 
@@ -1337,7 +1339,7 @@ python tools/nk_cli.py build-package <disc_id>
 
 This extracts the plaintext executable (or automatically uses `EBOOT.elf` and guest PRXs from `<user data>/titles/<DISC_ID>/decrypted/`), runs the build pipeline, stages runtime assets, and promotes the package to `<user data>/packages/<DISC_ID>/`. The native player (`build/nakagawa_player.exe`) discovers, validates, and launches packages from that directory ([#297](https://github.com/Jstar269/nakagawa-recomp/issues/297)). An explicit `--module-dir <directory>` can be passed when modules are located elsewhere. When a manifest reads BSS metadata from the disc's `~PSP` executable header (`bss_metadata_source: "psp-header"`), `build-package` extracts it directly from the disc image into `cache/packages/<DISC_ID>/selected.psp` and verifies the `~PSP` magic, so `--psp-header` is only needed if the file on the disc lacks that header.
 
-The built package ships its required guest modules inside `<package>/modules/` (copied under their manifest names), and the launcher sets `SR_MODULE_DIR` to `<package>/modules` so launches are self-contained without external dependencies. A run begins at the title's resolved run entry (`run_entry`: a declared `runtime_bindings.fallback_entry`, else `executable.entry`), ensuring that titles requiring a fallback entry point start there across both the native player and CLI launchers. Re-adding an already imported disc in the library preserves its completed staging and extraction state (`player_merge_readded_game`) when the disc ID, version, and image size match. `build-package` always builds with the public runtime backends; PGD-protected game data remains unavailable at run time. The private-backend mode (`PUBLIC_SAFE=0`) was retired on 2026-10-25, and `make` refuses it.
+The built package ships its required guest modules inside `<package>/modules/` (copied under their manifest names), and the launcher sets `SR_MODULE_DIR` to `<package>/modules` so launches are self-contained without external dependencies. A run begins at the title's resolved run entry (`run_entry`: a declared `runtime_bindings.fallback_entry`, else `executable.entry`), ensuring that titles requiring a fallback entry point start there across both the native player and CLI launchers. Re-adding an already imported disc in the library preserves its completed staging and extraction state (`player_merge_readded_game`) when the disc ID, version, and image size match. `build-package` always builds with the public runtime backends, including the disc PGD reader. The private-backend mode (`PUBLIC_SAFE=0`) was retired on 2026-10-25, and `make` refuses it.
 
 Package work is content-addressed below `<user data>/cache/packages/<DISC_ID>/`; the cache key covers executable bytes, analyzer/codegen semantics, codegen options, generated-code/runtime ABI epochs, compiler identity/target, and native flags. An unchanged key reuses the validated runtime package. A compatible native/runtime change reuses generated C from the separate AOT-stage cache, while compiled objects remain in the bounded object-key cache. New package schema v3 installs omit compiler intermediates but still validate every retained file through `completion-manifest.json`; the player continues to check v2 packages with their original generated-object list. The builder writes and verifies the manifest before an atomic directory promotion; same-volume installs share package files with their cache entry by hard link. Damage to a hard-linked installed artifact also invalidates that cache copy, so the next build verifies the AOT stage and rebuilds from the current inputs. The full contract and rebuild-component names are in [`RUNTIME_PACKAGING_ARCHITECTURE.md`](RUNTIME_PACKAGING_ARCHITECTURE.md#6-private-content-addressed-cache-contract-316).
 
@@ -1555,12 +1557,25 @@ Online and developer options > **Cheat database** fills it in either of two ways
   (`CHEAT_DB_SIZE_MISMATCH`, `CHEAT_DB_HASH_MISMATCH`) and nothing is written. The file is also
   read by the cheat reader before it replaces anything; one with a cheat outside every game's
   `_S` line, which would apply to every game, is refused (`CHEAT_DB_NOT_A_DATABASE`).
+  The page says what happened in one plain line: "Cheats added for
+  1,234 games. All start off." on success, and "That file isn't a cheat database. Nothing was
+  changed." on a refusal; the code (`CHEAT_DB_NOT_A_DATABASE` and the rest) stays under it as a
+  detail. A refusal or a failed download leaves the `cheat.db` you had as it was, and a download that
+  broke off is never installed. Before you press anything, the page also says whether a database is
+  installed and on what day it was written.
 - **USE MY OWN FILE** lets you pick a database from disk, then confirm its import. The player
   checks it the same way without a download pin.
 
-Any downloaded or imported database that contains an enabled code is refused by name
-(`CHEAT_DB_NOT_A_DATABASE`). Every code in a database starts off; the
-[Cheats panel](#the-cheats-panel) on a game's page turns one on for that game.
+Every cheat in a database starts off, whatever its state character is. In each cheat line (a `_C` line
+of five characters or more) the player writes `_C0` in place of any other state character: `_C1` to `_C9`
+(on), and a typo such as `_CO` with a letter O, which the offered database has once. The change is one byte
+for one byte, in the `cheat.db` the player saves, and a download's pinned size and SHA-256 are checked before
+it. Nothing starts enabled; the [Cheats panel](#the-cheats-panel) on a game's page turns one on for that game.
+A cheat line with no blank after its state character (`_C0Oops`) is kept as written: the reader lists it as
+a cheat that cannot run and never applies it. The page counts the games that have at least one cheat, once
+each however many sections name them. A file is still refused by name (`CHEAT_DB_NOT_A_DATABASE`) when it is
+not a CWCheat file, has a cheat outside every game's `_S` line, or has no game with a cheat; one over the
+size limit is refused as too large.
 
 #### The Cheats panel
 
@@ -1917,6 +1932,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 | Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached | That switch, and **Refresh cover art** (Settings > Build tools and cache) |
 | Online play (ad hoc relay) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
 | Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
+| Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer > Online play** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
 | Download cheat database | `raw.githubusercontent.com` (HTTPS) | Only when you select **DOWNLOAD** on **Cheat database** (Settings > Online and developer): one request for the project's list of sources, then, after you confirm the source it names, one for that database | That button and its confirmation, per download |
 
 **RetroAchievements** is off by default. Its consent card, a launcher page, names `retroachievements.org` and
@@ -2008,6 +2024,28 @@ entries of PPSSPP's list at revision `3bc60270`: `socom.cc`, `psp.mgn.pub`, `eah
 any host (a maintainer decision of 2026-11-20 on #1139), so these are only its shipped copy. No entry
 ever connects by itself: a server from either list is reached only after you pick it and select
 **TURN ON** on the card that names it.
+
+**Local play** (Experimental; the **Local play** switch on Settings > Online and developer, under
+Online play, off by default; [#4085](https://github.com/Jstar269/nakagawa-recomp/issues/4085)) plays the
+same ad hoc multiplayer between devices on one home network, with no server on the internet. One
+device hosts the room: its game serves the lobby and data relay (`src/core/nk_adhoc_lan_host.c`) on
+the one address its card names, and its own game joins it there; the others choose **Join another
+device** on their card and type that address. The card is the only way to turn it on: it names the
+exact address and role (host, with the subnet it accepts, or join), what the other players'
+devices receive (the same items Online play sends a server), and that the traffic is unencrypted
+plain TCP on ports `27312` and `27313`, so devices on the network can read it and any program that
+speaks this protocol can join the room. **Host here** names this device's next private or link-local
+IPv4 address; there is no broadcast discovery. The host listens on that address only, never on
+every interface, and only while the hosting game's ad hoc session runs; it accepts only loopback and
+private or link-local devices inside that address's subnet, at most 16 players, with bounded
+buffers, rates and timeouts, and it never opens an outbound connection. A player whose game stays
+paused for more than 15 seconds leaves the room; while the hosting game is paused the room waits,
+since the host's clock advances only while its game runs. Local play and Online play are never on
+together: turning either on turns the other off. Turning Local play off ends a running game's room
+the same way as Online play's turn-off. The launcher exports `SR_LOCAL_PLAY_HOST` (the hosting
+address and prefix) beside `SR_ADHOC_ENABLED` and `SR_ADHOC_SERVER`, empty unless this launch
+hosts, so an inherited value never makes a game listen. `network_mode` stays `"offline"`; Local play has its own
+`settings.json` keys (`local_play`, `local_play_address`, `local_play_consent`).
 
 The disc check needs no connection either: Redump's PSP list ships beside the player
 (`assets/redump/`), and a newer list is one you download yourself and import
@@ -2291,7 +2329,7 @@ outside the published repository.
 - **The player says its launcher cannot start (exit code 4):** the launcher needs `SDL3_ttf.dll` and the DLLs it depends on beside `nakagawa_player.exe` (the player never searches for it by name, so a copy only on `PATH` is not used), and its UI fonts in the `assets/fonts/ui` folder beside it. The player names the missing part in its message.
   - **From the release ZIP:** the `bin` folder must hold `nakagawa_player.exe` together with `SDL3.dll`, `SDL3_ttf.dll` and the other `.dll` files the ZIP puts there, and the `bin/assets/fonts/ui` folder. Extract the ZIP again, keeping every folder, and start `bin\nakagawa_player.exe` from the extracted folder; do not move the executable out of `bin` on its own.
   - **From a source build:** install the MSYS2 UCRT64 `sdl3-ttf` package and re-run `mingw32-make player`, which stages the whole closure, the fonts and their licence notices beside `build/nakagawa_player.exe`; the workspace doctor reports `RUNTIME_SDL3_TTF`/`RUNTIME_SDL3_TTF_CLOSURE`.
-- **`PUBLIC_SAFE=1` active:** the runtime always compiles with `PUBLIC_SAFE=1`; the private-backend mode was retired on 2026-10-25. This mode links the public replacements — `iso_public.c` for ISO9660 lookups driven by `PSP_ISO`, `pgf_public.c` for fonts, and the SDL3 audio backend — plus `pgd_unavailable.c`. Disc routes keep working; PGD-protected data is refused in this mode, and the runtime refuses encrypted `~PSP` executables; the player decrypts them before a build (see [Encrypted executables](#encrypted-executables)).
+- **`PUBLIC_SAFE=1` active:** the runtime always compiles with `PUBLIC_SAFE=1`; the private-backend mode was retired on 2026-10-25. This mode links the public replacements — `iso_public.c` for ISO9660 lookups driven by `PSP_ISO`, `pgf_public.c` for fonts, the SDL3 audio backend and the disc PGD reader. The runtime refuses encrypted `~PSP` executables; the player decrypts them before a build (see [Encrypted executables](#encrypted-executables)).
 - **Missing ISO or missing extracted assets in a manual Hot Shots Tennis build:** a game added through the player needs none of this layout; the player stages its files. For the manual build, `place_game_here/ISO/<game>.iso` must be present, and `place_game_here/EXTRACTED/PSP_GAME/USRDIR/xbdata_extracted` (or configured `SR_DATAROOT`) must be populated. `SR_DATAROOT` may instead hold the read-only `<archive>.xb` archives; the runtime mounts those directly ([#298](https://github.com/Jstar269/nakagawa-recomp/issues/298)).
 - **No late PRX exports / asset lookups fail in a manual title build:** restore the `place_game_here/EXTRACTED/` layout with the modules that title's manifest names, from your own disc. For Hot Shots Tennis they are the decrypted `libfont.prx`, `scePsmf_library.prx` and `scePsmfP_library.prx`; another game names its own.
 - **PSP font missing or text not rendering:** open **Settings > PSP FONTS**. It says which of the 18 fonts are your own and which are stand-ins, and **GET FONTS FROM MY PSP** or **CHOOSE FONT FILES** imports the missing ones ([Verification and player status](#verification-and-player-status)). From a source checkout only (the release ZIP puts no Python on `PATH`), `python tools/nk_cli.py fonts status` shows each slot's source and `python tools/nk_cli.py fonts import <folder>` imports a folder of fonts. Your imported fonts are in `<user data>/fonts/v2/` with a `manifest.json`. See [System fonts](#system-fonts).

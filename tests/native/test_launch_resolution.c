@@ -346,6 +346,7 @@ static int write_launch_environment_probe(void) {
     const char *adhoc_server = getenv("SR_ADHOC_SERVER");
     const char *adhoc_offset = getenv("SR_ADHOC_PORT_OFFSET");
     const char *adhoc_off_file = getenv("SR_ADHOC_OFF_FILE");
+    const char *local_play_host = getenv("SR_LOCAL_PLAY_HOST");
     char nickname_utf8[512];
     const char *nickname = probe_env_utf8("SR_NICKNAME", nickname_utf8, sizeof(nickname_utf8));
     const char *cheats = getenv("SR_CHEATS");
@@ -391,6 +392,7 @@ static int write_launch_environment_probe(void) {
                      "SR_ADHOC_SERVER=%s\n"
                      "SR_ADHOC_PORT_OFFSET=%s\n"
                      "SR_ADHOC_OFF_FILE=%s\n"
+                     "SR_LOCAL_PLAY_HOST=%s\n"
                      "SR_CHEATS=%s\n"
                      "SR_CHEATS_FILE=%s\n",
                      iso ? iso : "<unset>",
@@ -432,6 +434,7 @@ static int write_launch_environment_probe(void) {
                      adhoc_server ? adhoc_server : "<unset>",
                      adhoc_offset ? adhoc_offset : "<unset>",
                      adhoc_off_file ? adhoc_off_file : "<unset>",
+                     local_play_host ? local_play_host : "<unset>",
                      cheats ? cheats : "<unset>",
                      cheats_file ? cheats_file : "<unset>") >= 0;
     if (fprintf(f, "SR_CHEATS_CHOICES=%s\n", cheats_choices ? cheats_choices : "<unset>") < 0) ok = 0;
@@ -695,6 +698,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     set_environment_value("SR_ADHOC_SERVER", "poisoned.adhoc.example:27312");
     set_environment_value("SR_ADHOC_PORT_OFFSET", "9999");
     set_environment_value("SR_ADHOC_OFF_FILE", "poisoned-online-off-file");
+    bool had_local_play_host;
+    char *old_local_play_host = capture_environment_value("SR_LOCAL_PLAY_HOST", &had_local_play_host);
+    set_environment_value("SR_LOCAL_PLAY_HOST", "192.168.77.5/24");
 
     /* The enhanced build launches or nothing does (docs/ENHANCEMENT_CONTRACT.md
        section 9): with no packages/<disc>-enhanced-<id>, neither the developer
@@ -908,6 +914,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "9999") == NULL);
     assert(strstr(observed, "SR_ADHOC_OFF_FILE=\n") != NULL);
     assert(strstr(observed, "poisoned-online-off-file") == NULL);
+    /* Local play (#4085): an inherited host address never makes a launch listen. */
+    assert(strstr(observed, "SR_LOCAL_PLAY_HOST=\n") != NULL);
+    assert(strstr(observed, "192.168.77.5") == NULL);
     assert(session.config.online_play_port_offset == 10000u);   /* prepare_session's default */
     assert(!session.config.cheats && session.config.cheats_file[0] == '\0');   /* prepare_session's default */
     assert(strstr(observed, "SR_CHEATS=0\n") != NULL);
@@ -1036,6 +1045,45 @@ static void test_no_iso_child_environment(const char *test_executable,
            file's own _C lines decide and an inherited value names nothing. */
         assert(strstr(observed, "SR_CHEATS_CHOICES=\n") != NULL);
         assert(strstr(observed, "poisoned-parent-choices") == NULL);
+    }
+    {
+        /* Local play (#4085): this game hosts only when the host address is the server's own and
+           may host, with online play on for the launch; otherwise SR_LOCAL_PLAY_HOST is exported
+           empty and nothing listens. */
+        snprintf(session.config.local_play_host, sizeof(session.config.local_play_host), "%s",
+                 "192.168.1.20/24");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_LOCAL_PLAY_HOST=\n") != NULL);   /* the server is socom.cc */
+        snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
+                 "%s", "192.168.1.20");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_ADHOC_ENABLED=1\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_SERVER=192.168.1.20\n") != NULL);
+        assert(strstr(observed, "SR_LOCAL_PLAY_HOST=192.168.1.20/24\n") != NULL);
+        snprintf(session.config.local_play_host, sizeof(session.config.local_play_host), "%s",
+                 "192.168.1.0/24");                                 /* the subnet, not a device */
+        snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
+                 "%s", "192.168.1.0");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_LOCAL_PLAY_HOST=\n") != NULL);
+        snprintf(session.config.local_play_host, sizeof(session.config.local_play_host), "%s",
+                 "8.8.8.8/24");                                     /* not a home network */
+        snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
+                 "%s", "8.8.8.8");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_LOCAL_PLAY_HOST=\n") != NULL);
+        snprintf(session.config.local_play_host, sizeof(session.config.local_play_host), "%s",
+                 "192.168.1.20/24");
+        snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
+                 "%s", "192.168.1.20");
+        session.config.online_play = false;
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_ADHOC_ENABLED=0\n") != NULL);
+        assert(strstr(observed, "SR_LOCAL_PLAY_HOST=\n") != NULL);
+        session.config.online_play = true;
+        snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
+                 "%s", "socom.cc");
+        session.config.local_play_host[0] = '\0';
     }
     {
         /* The Cheats panel's saved choices (src/core/nk_cheats.h): once the title has the
@@ -1823,6 +1871,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     restore_environment_value("SR_ADHOC_PORT_OFFSET", old_adhoc_off, had_adhoc_off);
     free(old_adhoc_off);
     restore_environment_value("SR_ADHOC_OFF_FILE", old_adhoc_off_file, had_adhoc_off_file);
+    restore_environment_value("SR_LOCAL_PLAY_HOST", old_local_play_host, had_local_play_host);
     free(old_adhoc_off_file);
     restore_environment_value("SR_CHEATS", old_cheats, had_cheats);
     restore_environment_value("SR_CHEATS_FILE", old_cheats_file, had_cheats_file);

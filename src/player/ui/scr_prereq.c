@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
-/* The one-time build tool download: consent, then progress. */
+/* The build tool download: consent (or, for installed tools found incomplete, the offer to
+   download them again), then progress. */
 
 #include "player_ui_nk.h"
 #include "nk_ui_text.h"
@@ -26,18 +27,23 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
     char a[32];
     char b[32];
     if (ui == NULL || model == NULL) return result;
+    if (model->in_progress && model->asking_cancel)
+        return scr_cancel_job(ui, model->logical_width, model->logical_height, true);
     theme = nk_ui_theme(ui);
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 820.0f);
     if (inner <= 0.0f) return result;
     if (!model->in_progress) {
         size_t shown = model->item_count;
-        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(PREREQ_CONSENT_EYEBROW), theme->info);
+        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, model->repair ? NK_UI_STR(PREREQ_REPAIR_EYEBROW)
+                                                              : NK_UI_STR(PREREQ_CONSENT_EYEBROW),
+                         theme->info);
         nk_ui_text_role(ui, FLOW_ID_TITLE,
-                        NK_UI_STR(PREREQ_CONSENT_HEADING),
+                        model->repair ? NK_UI_STR(PREREQ_REPAIR_HEADING)
+                                      : NK_UI_STR(PREREQ_CONSENT_HEADING),
                         NK_UI_TYPE_TITLE, theme->paper);
         nk_ui_text_role(ui, FLOW_ID_LEAD,
-                        NK_UI_STR(PREREQ_CONSENT_NOTE),
+                        model->repair ? NK_UI_STR(PREREQ_REPAIR_NOTE) : NK_UI_STR(PREREQ_CONSENT_NOTE),
                         NK_UI_TYPE_BODY_S, theme->muted);
         {
             NkUiLayout rows = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 0.0f);
