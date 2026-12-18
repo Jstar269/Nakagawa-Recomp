@@ -11,6 +11,7 @@
  * the /DATA/FONT list. Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "nk_psp_keystore.h"
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "ge_scene.h"
 #include "nk_memstick_layout.h"   /* the saves claims record (#2744) */
@@ -3404,38 +3405,21 @@ static uint32_t io_ms0_file_ioctl_boundary(uint32_t cmd, int asynchronous) {
 static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen,
                                    uint32_t out, uint32_t outlen, int asynchronous);
 
-/* Whether the PGD setup (ioctl 0x04100001) may go on to the descriptor: the backend reports its
- * keys available. Every public build links pgd_unavailable.c, so the checks after this one are
- * reached only through the selftest seam below, which answers "available" and nothing else: no
- * key, no backend call. */
-#ifdef SR_HLE_THREAD_SELFTEST
-static int s_test_pgd_keys_available;
-void sr_hle_test_set_pgd_keys_available(int available) { s_test_pgd_keys_available = available; }
-#endif
-static int pgd_setup_keys_available(void) {
-#ifdef SR_HLE_THREAD_SELFTEST
-    if (s_test_pgd_keys_available) return 1;
-#endif
-    return sr_pgd_keys_available();
-}
-
-#ifdef SR_HLE_THREAD_SELFTEST
-/* Test-only count of PGD header reads from a host file, so a test can tell that a setup with
- * no host file read nothing. */
-static unsigned s_test_pgd_host_header_reads;
-unsigned sr_hle_test_pgd_host_header_reads(void) { return s_test_pgd_host_header_reads; }
-#endif
-/* The PGD header from the start of a descriptor's host file, its position kept: 1 when all
- * 0x90 bytes were read. */
-static int pgd_read_host_header(FILE *host, uint8_t header[0x90]) {
-#ifdef SR_HLE_THREAD_SELFTEST
-    s_test_pgd_host_header_reads++;
-#endif
-    long save = ftell(host);
-    fseek(host, 0, SEEK_SET);
-    size_t got = fread(header, 1, 0x90, host);
-    if (save >= 0) fseek(host, save, SEEK_SET);
-    return got == 0x90;
+/* Every PGD setup failure, a failed MAC or a wrong key included, reaches the guest as the
+ * invalid-header error, as PPSSPP's sceIoIoctl does (PPSSPP-derived, not PSP-measured). The
+ * named SEMANTIC_BOUNDARY line keeps the distinct cause. */
+static uint32_t pgd_setup_error(SrPgdError cause, int asynchronous) {
+    static const char *const names[SR_PGD_ERROR_COUNT] = {
+        "PGD_HEADER_INVALID", "PGD_MAC_MISMATCH", "PGD_KEY_WRONG", "PGD_TRUNCATED",
+        "PGD_CONTEXT_REQUIRED", "PGD_SETUP_UNAVAILABLE", "PGD_DISC_REQUIRED", "PGD_KEY_INVALID"
+    };
+    static atomic_uint reported;
+    const uint32_t error = 0x80510204u;
+    unsigned bit = 1u << cause;
+    if (!(atomic_fetch_or_explicit(&reported, bit, memory_order_relaxed) & bit))
+        fprintf(stderr, "SEMANTIC_BOUNDARY: %s: %s command 0x04100001 (0x%08x)\n",
+                names[cause], asynchronous ? "sceIoIoctlAsync" : "sceIoIoctl", error);
+    return error;
 }
 
 /* sceIoIoctl (NID 0x63632449): device control on an open fd. First hit live
@@ -3443,9 +3427,7 @@ static int pgd_read_host_header(FILE *host, uint8_t header[0x90]) {
  * takes the save-read path). Reference semantics: PPSSPP Core/HLE/sceIo.cpp
  * __IoIoctl (pinned sparse clone, optional local reverse-engineering notes).
  * Implements the plain-file
- * command set the flat Fd model supports 1:1; the PGD/DRM trio implements only
- * the "file is not actually encrypted" path (PPSSPP proceeds identically for
- * plaintext files, and retail HST savedata is plaintext). Unknown commands
+ * command set and PGD setup at the start of a disc member. Unknown commands
  * print one loud line per unique cmd and return FUNCTION_NOT_SUPPORTED
  * (0x80010086) exactly like the reference fallback. */
 uint32_t h_io_ioctl_args(uint32_t fd, uint32_t cmd, uint32_t in,
@@ -3555,35 +3537,31 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
         MEM_W32(out, f->off);
         return 0;
     case 0x04100001: { /* PGD protected-file setup */
-        if (!in || inlen < 16u) return 0x80510204u;
-        if (!pgd_setup_keys_available()) {
-            static atomic_flag announced = ATOMIC_FLAG_INIT;
-            if (!atomic_flag_test_and_set_explicit(&announced, memory_order_relaxed)) {
-                fprintf(stderr,
-                        "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: %s command "
-                        "0x04100001 requires a PGD backend and valid key context (0x80510204)\n",
-                        asynchronous ? "sceIoIoctlAsync" : "sceIoIoctl");
-            }
-            return 0x80510204u; /* SCE_ERROR_PGD_INVALID_HEADER */
-        }
-        if (!f->host) return 0x80510204u;
-        uint8_t vkey[16];
-        for (int i = 0; i < 16; i++) vkey[i] = (uint8_t)MEM_R8(in + (uint32_t)i);
-        uint8_t header[0x90];
-        if (!pgd_read_host_header(f->host, header)) return 0x80510204;
-        SrPgd *p = sr_pgd_open(header, vkey);
-        if (!p) {
-            /* Wrong key, corrupt header, or a DRM type that needs a per-console
-             * fuse key. Fail exactly like before so the game streams from UMD. */
-            fprintf(stderr, "sceIoIoctl: fd=%u PGD open failed; game will stream from UMD\n", fd);
-            return 0x80510204;  /* SCE_ERROR_PGD_INVALID_HEADER */
-        }
-        if (f->pgd) sr_pgd_free(f->pgd);
+        if (!in || inlen != 16u || !sr_guest_span_readable(in, 16u))
+            return pgd_setup_error(SR_PGD_KEY_INVALID, asynchronous);
+        if (!sr_pgd_keys_available())
+            return pgd_setup_error(SR_PGD_SETUP_UNAVAILABLE, asynchronous);
+        /* on_umd includes host replacements and archives for drive timing.
+         * Only an actual ISO member can supply PGD ciphertext. */
+        if (!f->on_umd || f->host || f->archive_vfs || f->enhancement_data ||
+            f->flash0 || f->raw_umd || f->kind != FD_KIND_FILE)
+            return pgd_setup_error(SR_PGD_DISC_REQUIRED, asynchronous);
+        uint8_t header[0x90], vkey[16];
+        uint32_t size = f->pgd ? sr_pgd_member_size(f->pgd) : f->size;
+        if (size < sizeof(header) || iso_read(f->lba, 0, header, sizeof(header)) != sizeof(header))
+            return pgd_setup_error(SR_PGD_TRUNCATED, asynchronous);
+        for (uint32_t i = 0; i < sizeof(vkey); i++) vkey[i] = (uint8_t)MEM_R8(in + i);
+        SrPgdError error;
+        SrPgd *p = sr_pgd_open(header, vkey, size, &error);
+        nk_secure_zero(vkey, sizeof(vkey));
+        if (!p) return pgd_setup_error(error, asynchronous);
+        sr_pgd_free(f->pgd);
         f->pgd = p;
-        f->size = sr_pgd_data_size(p);   /* switch fd to the logical decrypted view */
+        f->size = sr_pgd_data_size(p);
         f->off = 0;
-        fprintf(stderr, "sceIoIoctl: fd=%u PGD decryption active (logical size=%u, block=%u)\n",
-                fd, sr_pgd_data_size(p), sr_pgd_block_size(p));
+        static atomic_flag announced = ATOMIC_FLAG_INIT;
+        if (!atomic_flag_test_and_set_explicit(&announced, memory_order_relaxed))
+            fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: disc PGD setup (0x04100001)\n");
         return 0;
     }
     case 0x04100002:  /* set PGD offset: header is at file offset 0 for this title */
