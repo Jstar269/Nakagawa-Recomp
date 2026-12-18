@@ -229,11 +229,36 @@ def _extension_disc(*, alternate=None, continuation=None, tail=None, link=None):
 
 
 ISO_HARNESS_C = r"""#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
 #include "iso.h"
+
+/* Observe the production reader's allocations and inject short host reads
+ * at a particular image offset without depending on host file sharing. */
+static unsigned reallocations;
+static long short_at = -1;
+static int read_error;
+
+static void *count_realloc(void *p, size_t size) {
+    reallocations++;
+    return realloc(p, size);
+}
+
+static size_t image_read(void *dst, size_t size, size_t count, FILE *f) {
+    if (short_at >= 0 && ftell(f) == short_at && count > 2) count = 2;
+    return fread(dst, size, count, f);
+}
+
+#define realloc count_realloc
+#define fread image_read
+#define ferror(f) ((read_error && ftell(f) == short_at + 2) || ferror(f))
+#include "iso_public.c"
+#undef ferror
+#undef fread
+#undef realloc
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
@@ -310,6 +335,42 @@ static int extensions(const char *path, const char *mode, const char *plain) {
     uint32_t token, size, lba, sectors;
     char data[12];
     const char *apple = "Caf\xc3\xa9 \xf0\x9f\x8d\x8e.txt";
+    if (!strcmp(mode, "ce-io")) {
+        short_at = 26 * 2048 + 13;
+        CHECK(iso_list("", 0, &e) == -1);
+        short_at = -1;
+        CHECK(iso_lookup("long name.txt", &lba, &size) == 0 && lba == 31);
+        return 0;
+    }
+    if (!strcmp(mode, "short") || !strcmp(mode, "error")) {
+        CHECK(iso_lookup("MULTI.BIN", &token, &size) == 0 && size == 2052);
+        short_at = 34 * 2048;
+        read_error = !strcmp(mode, "error");
+        if (read_error) {
+            CHECK(iso_read(34, 0, data, 4) == -1);
+            CHECK(iso_read(token, 2045, data, 7) == -1);
+        } else {
+            CHECK(iso_read(34, 0, data, 4) == 2 && !memcmp(data, "ta", 2));
+            memset(data, '?', sizeof(data));
+            CHECK(iso_read(token, 2045, data, 7) == 5 && !memcmp(data, "AAAta?", 6));
+            short_at = 30 * 2048;
+            char full[2052];
+            CHECK(iso_read(token, 0, full, sizeof(full)) == 2);
+        }
+        short_at = -1;
+        read_error = 0;
+        CHECK(iso_read(token, 2045, data, 10) == 7 && !memcmp(data, "AAAtail", 7));
+        CHECK(iso_read(token, 2052, data, 1) == 0);
+        return 0;
+    }
+    if (!strcmp(mode, "many")) {
+        reallocations = 0;
+        CHECK(iso_lookup("MULTI.BIN", &token, &size) == 0 && size == 32 * 2048 + 4);
+        CHECK(iso_read(token, size - 5, data, 5) == 5 && !memcmp(data, "Atail", 5));
+        /* Six doublings suffice for 33 sections. Allow directory and token growth too. */
+        CHECK(reallocations <= 12);
+        return 0;
+    }
     if (strcmp(mode, "plain") == 0) {
         CHECK(iso_list("", 0, &e) == 1 && !strcmp(e.name, "PSP_GAME"));
         CHECK(iso_lookup("PSP_GAME/PARAM.SFO", &lba, &size) == 0 && lba == 32 && size == 256);
@@ -765,7 +826,6 @@ class TestPublicIsoVfsC(unittest.TestCase):
             "-o",
             cls.exe,
             str(cls.test_c),
-            str(ROOT / "src" / "rt" / "iso_public.c"),
             str(ROOT / "src" / "core" / "nk_shared_helpers.c"),
             str(ROOT / "src" / "rt" / "perf.c"),
         ]
@@ -783,6 +843,8 @@ class TestPublicIsoVfsC(unittest.TestCase):
             self.assertEqual(result.stderr, b"")
         else:
             self.assertIn(note.encode(), result.stderr)
+        if mode == "short":
+            self.assertNotIn(b"ISO_EXTENT_READ", result.stderr)
 
     def test_plain_system_use(self):
         for system in (b"SPECIAL DATA", b"SP", b"SP\x07\x01\xbe\xef",
@@ -855,6 +917,9 @@ class TestPublicIsoVfsC(unittest.TestCase):
         self.run_image(data, "read", "ISO_SYMLINK_REFUSED")
 
     def test_descriptor_refusals(self):
+        data = _extension_disc()
+        data[17 * 2048 + 90] = ord("X")
+        self.run_image(data, "reject", "ISO_MALFORMED_DESCRIPTOR")
         for offset, note in [(162, "ISO_JOLIET_ROOT"), (6, "ISO_MALFORMED_DESCRIPTOR"),
                              (1, "ISO_MALFORMED_DESCRIPTOR")]:
             data = _extension_disc()
@@ -863,6 +928,43 @@ class TestPublicIsoVfsC(unittest.TestCase):
         data = _extension_disc()
         data[18 * 2048:18 * 2048 + 7] = bytes(7)
         self.run_image(data, "reject", "ISO_MALFORMED_DESCRIPTOR")
+
+    def test_continuation_budget(self):
+        end = _susp(b"NM", b"\0name.txt")
+        for hops in (40, 41):
+            with self.subTest(hops=hops):
+                # Pack disjoint areas in reverse order after the initial pointer.
+                data = _extension_disc(continuation=_ce(26, 13 + 28 * (hops - 1), 28))
+                field = end
+                for i in range(1, hops):
+                    offset = 13 + 28 * i
+                    pos = 26 * 2048 + offset
+                    data[pos:pos + len(field)] = field
+                    field = _ce(26, offset, len(field))
+                if hops == 40:
+                    self.run_image(data, "read", "ISO_SYMLINK_REFUSED")
+                else:
+                    self.run_image(data, "reject", "ISO_SUSP_CHAIN_TOO_LONG")
+        # A single in-range area over the directory limit, even with an early ST.
+        data = _extension_disc()
+        pos = data.index(_ce(26, 13, len(end) + 4))
+        data[pos:pos + 28] = _ce(40, 0, 512 * 1024 + 1)
+        data.extend((end + _susp(b"ST", b"")).ljust(512 * 1024 + 1, b"\0"))
+        self.run_image(data, "reject", "ISO_SUSP_CHAIN_TOO_LONG")
+
+    def test_continuation_read_failure(self):
+        self.run_image(_extension_disc(), "ce-io", "ISO_CE_READ")
+
+    def test_section_growth(self):
+        tail = (_extended_record(b"MULTI.BIN;1", 30, 2048, 128) * 31
+                + _extended_record(b"MULTI.BIN;1", 34, 4))
+        self.run_image(_extension_disc(tail=tail), "many", "ISO_EXTENSIONS")
+
+    def test_split_short_read(self):
+        self.run_image(_extension_disc(), "short", "ISO_EXTENSIONS")
+
+    def test_extent_read_error(self):
+        self.run_image(_extension_disc(), "error", "ISO_EXTENT_READ")
 
     def test_sections_across_directory_sectors(self):
         # Continue the chain after a sector's zero padding. Move the second
@@ -886,6 +988,8 @@ class TestPublicIsoVfsC(unittest.TestCase):
                 self.run_image(_extension_disc(alternate=name), "badname", "ISO_JOLIET_NAME")
         for options, note in [
             (dict(continuation=_ce(26, 13, 28)), "ISO_CE_CYCLE"),
+            (dict(continuation=_ce(26, 12, 2)), "ISO_CE_CYCLE"),
+            (dict(continuation=_ce(26, 40, 2)), "ISO_CE_CYCLE"),
             (dict(continuation=_ce(39, 2047, 12)), "ISO_CE_RANGE"),
             (dict(continuation=_ce(25, 2048, 28)), "ISO_CE_RANGE"),
             (dict(continuation=b"NM\x10\x01\0x"), "ISO_MALFORMED_SUSP"),

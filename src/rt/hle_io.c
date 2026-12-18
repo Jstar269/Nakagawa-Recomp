@@ -590,7 +590,8 @@ static uint32_t io_read_payload(CpuState *s) {
         if (f->host) { size_t got = fread(tmp, 1, n, f->host); if (got < n) n = (uint32_t)got; }
         else {
             int got = io_iso_read(f->lba, f->off + done, tmp, n);
-            n = got > 0 ? (uint32_t)got : 0;
+            if (got < 0) return 0x80010005u;
+            n = (uint32_t)got;
         }
         for (uint32_t k = 0; k < n; k++) MEM_W8(dst + done + k, tmp[k]);
         done += n;

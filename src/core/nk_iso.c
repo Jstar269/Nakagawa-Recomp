@@ -249,7 +249,9 @@ int nk_iso_reader_read(NkIsoReader *reader, uint32_t lba, uint64_t offset, void 
         return -1;
     }
 
+    clearerr(reader->f);
     size_t got = fread(dst, 1, bytes, reader->f);
+    if (got < bytes && ferror(reader->f)) return -1;
     return (int)got;
 }
 
@@ -301,8 +303,7 @@ static bool nk_iso_joliet_root(NkIsoReader *reader, NkIsoExtent *root) {
          * apply the Joliet version check after identifying its escapes. */
         if (vd[0] != 2 || vd[88] != '%' || vd[89] != '/') continue;
         unsigned rank = vd[90] == '@' ? 1 : vd[90] == 'C' ? 2 : vd[90] == 'E' ? 3 : 0;
-        if (!rank) continue;
-        if (vd[6] != 1 || (vd[7] & 1)) return nk_iso_refuse("ISO_MALFORMED_DESCRIPTOR");
+        if (!rank || vd[6] != 1 || (vd[7] & 1)) return nk_iso_refuse("ISO_MALFORMED_DESCRIPTOR");
         NkIsoExtent extent;
         if (vd[156] != 34 || vd[157] || vd[181] != 2 || vd[188] != 1 || vd[189] ||
             !nk_iso_pvd_root_extent(vd, reader->file_size, &extent.lba, &extent.size))
@@ -393,28 +394,22 @@ static bool nk_iso_susp_indicator(const uint8_t *p, size_t size) {
     return size >= 7 && !memcmp(p, "SP\x07\x01\xbe\xef", 6);
 }
 
-/* SUSP 1.12. Read continuation fields individually so a CE length never
- * sizes a host allocation. Each hop must claim new bytes in the image. */
+/* Charge each SUSP continuation at least one sector of the directory budget.
+ * This bounds both seeks and total bytes, even for many tiny, disjoint areas
+ * in a single sector. The sorted ranges retain byte-granular cycle detection. */
 static bool nk_iso_susp(NkIsoReader *reader, const uint8_t *data, uint32_t size,
                         bool dot, NkIsoRockRidge *rr) {
-    NkIsoContinuation *seen = NULL;
+    NkIsoContinuation seen[NK_ISO_MAX_DIR_BYTES / SECTOR_SIZE];
+    uint64_t remaining = reader->file_size < NK_ISO_MAX_DIR_BYTES ? reader->file_size : NK_ISO_MAX_DIR_BYTES;
+    uint8_t *area = NULL;
+    uint32_t capacity = 0;
     size_t count = 0;
     const char *error = "ISO_MALFORMED_SUSP";
-    uint64_t start = 0;
     for (;;) {
         NkIsoContinuation next = {0};
         for (uint32_t pos = 0; pos < size;) {
-            uint8_t field[255];
-            const uint8_t *p;
+            const uint8_t *p = data + pos;
             uint32_t left = size - pos;
-            if (data) {
-                p = data + pos;
-            } else {
-                size_t n = left < sizeof(field) ? left : sizeof(field);
-                if (nk_iso_fseek64(reader->f, (int64_t)(start + pos), SEEK_SET) ||
-                    fread(field, 1, n, reader->f) != n) goto fail;
-                p = field;
-            }
             if (left == 1 && !p[0]) break; /* alignment byte */
             if (left < 4 || p[2] < 4 || p[2] > left) goto fail;
             unsigned n = p[2];
@@ -454,23 +449,41 @@ static bool nk_iso_susp(NkIsoReader *reader, const uint8_t *data, uint32_t size,
             }
         }
         if (!next.size) break;
-        for (size_t i = 0; i < count; i++) {
-            if (next.start < seen[i].start + seen[i].size &&
-                seen[i].start < next.start + next.size) {
-                error = "ISO_CE_CYCLE";
+        size_t lo = 0, hi = count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (seen[mid].start < next.start) lo = mid + 1;
+            else hi = mid;
+        }
+        if ((lo && seen[lo - 1].start + seen[lo - 1].size > next.start) ||
+            (lo < count && next.start + next.size > seen[lo].start)) {
+            error = "ISO_CE_CYCLE";
+            goto fail;
+        }
+        uint32_t charge = next.size < SECTOR_SIZE ? SECTOR_SIZE : next.size;
+        if (charge > remaining) {
+            error = "ISO_SUSP_CHAIN_TOO_LONG";
+            goto fail;
+        }
+        remaining -= charge;
+        if (lo < count) memmove(seen + lo + 1, seen + lo, (count - lo) * sizeof(*seen));
+        seen[lo] = next;
+        count++;
+        if (next.size > capacity) {
+            free(area);
+            capacity = charge;
+            area = malloc(capacity);
+            if (!area) {
+                error = "ISO_NO_MEMORY";
                 goto fail;
             }
         }
-        if (count >= SIZE_MAX / sizeof(*seen)) goto fail;
-        NkIsoContinuation *grown = realloc(seen, (count + 1) * sizeof(*seen));
-        if (!grown) {
-            error = "ISO_NO_MEMORY";
+        if (nk_iso_fseek64(reader->f, (int64_t)next.start, SEEK_SET) ||
+            fread(area, 1, next.size, reader->f) != next.size) {
+            error = "ISO_CE_READ";
             goto fail;
         }
-        seen = grown;
-        seen[count++] = next;
-        data = NULL;
-        start = next.start;
+        data = area;
         size = next.size;
     }
     if (rr->more_name || rr->more_link) goto fail;
@@ -478,10 +491,10 @@ static bool nk_iso_susp(NkIsoReader *reader, const uint8_t *data, uint32_t size,
         error = "ISO_RR_NAME";
         goto fail;
     }
-    free(seen);
+    free(area);
     return true;
 fail:
-    free(seen);
+    free(area);
     return nk_iso_refuse(error);
 }
 #endif

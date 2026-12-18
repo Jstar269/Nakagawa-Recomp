@@ -1225,6 +1225,7 @@ int iso_sector_count(uint32_t *out_sectors) {
 
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     if (s_umd_io_synthetic_enabled && dst) {
+        if (lba == UINT32_MAX) return -1; /* synthetic split file has a host I/O failure */
         atomic_fetch_add(&s_umd_synthetic_reads, 1u);
         if (atomic_load(&s_umd_synthetic_gate) == 1) {
             int waited_ms = 0;
@@ -6027,6 +6028,9 @@ static void test_io_ioctl_disc0_seek_range_and_position(void) {
         expect(ms_cell_ioctl(split, 0x01020006u, 0u, 0u, MS_CELL_IOCTL_OUT, 4u) == 0u &&
                    MEM_R32(MS_CELL_IOCTL_OUT) == 30u,
                "disc0 ioctl: return the first physical sector of a split file");
+        expect(ms_cell_fd_call(MS_CELL_READ, split, MS_CELL_BACK, 4u) == 0x80010005u &&
+                   ms_cell_fd_call(MS_CELL_LSEEK32, split, 0u, 1u) == 0u,
+               "disc0 read: a failed ISO read returns EIO and preserves the position");
         expect(ms_cell_fd_call(MS_CELL_CLOSE, split, 0u, 0u) == 0u, "disc0 ioctl: close the split file");
     }
     s_umd_io_synthetic_enabled = 0;

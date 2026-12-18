@@ -53,7 +53,7 @@ typedef struct {
     char alternate[256];
     NkIsoExtent child, joliet_child;
     NkIsoExtent *sections;
-    size_t count;
+    size_t count, capacity;
     bool rr_name, supplementary;
 } IsoMember;
 
@@ -156,11 +156,10 @@ static int iso_read_map(const IsoMap *map, uint32_t offset, uint8_t *dst, uint32
         }
         uint32_t n = part.size - offset;
         if (n > bytes - done) n = bytes - done;
-        if (nk_iso_reader_read(s_reader, part.lba, offset, dst + done, n) != (int)n) {
-            nk_iso_refuse("ISO_EXTENT_READ");
-            return -1;
-        }
-        done += n;
+        int got = nk_iso_reader_read(s_reader, part.lba, offset, dst + done, n);
+        if (got < 0) return -1;
+        done += (uint32_t)got;
+        if ((uint32_t)got < n) break;
         offset = 0;
     }
     return (int)done;
@@ -392,13 +391,17 @@ static bool iso_system_use(const uint8_t *r, bool root_dot, bool dot, NkIsoRockR
 
 static bool iso_add_section(IsoMember *m, NkIsoExtent part, bool more) {
     if (more && (!part.size || part.size % SECTOR_SIZE)) return nk_iso_refuse("ISO_MULTI_EXTENT");
-    if (part.size > UINT32_MAX - m->info.size || m->count >= SIZE_MAX / sizeof(part))
-        return nk_iso_refuse("ISO_MULTI_EXTENT");
+    if (part.size > UINT32_MAX - m->info.size) return nk_iso_refuse("ISO_MULTI_EXTENT");
     if (more || m->count) {
-        NkIsoExtent *parts = realloc(m->sections, (m->count + 1) * sizeof(part));
-        if (!parts) return nk_iso_refuse("ISO_NO_MEMORY");
-        m->sections = parts;
-        parts[m->count++] = part;
+        if (m->count == m->capacity) {
+            if (m->capacity > SIZE_MAX / sizeof(part) / 2) return nk_iso_refuse("ISO_MULTI_EXTENT");
+            size_t capacity = m->capacity ? m->capacity * 2 : 2;
+            NkIsoExtent *parts = realloc(m->sections, capacity * sizeof(part));
+            if (!parts) return nk_iso_refuse("ISO_NO_MEMORY");
+            m->sections = parts;
+            m->capacity = capacity;
+        }
+        m->sections[m->count++] = part;
     }
     m->info.size += part.size;
     return true;
@@ -700,6 +703,7 @@ int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     } else {
         rc = map ? iso_read_map(map, offset, dst, bytes)
                  : nk_iso_reader_read(s_reader, lba, offset, dst, bytes);
+        if (rc < 0) nk_iso_refuse("ISO_EXTENT_READ");
     }
     ISO_UNLOCK();
     if (perf_started) sr_perf_storage_read(SR_PERF_STORAGE_ISO, bytes, perf_started, rc >= 0);
