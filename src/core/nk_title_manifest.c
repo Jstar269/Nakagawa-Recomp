@@ -7109,6 +7109,15 @@ bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id) {
     return inbox_records(inbox, disc_id, false) == NK_INBOX_READY;
 }
 
+bool nk_title_manifest_unpack_android_file(const char *file_path, const char *disc_id,
+                                           const char *inbox, char *error, size_t error_size) {
+    (void)file_path;
+    (void)disc_id;
+    (void)inbox;
+    if (error && error_size) snprintf(error, error_size, "This app cannot read the exported file yet.");
+    return false;
+}
+
 bool nk_title_manifest_import_android_package(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
