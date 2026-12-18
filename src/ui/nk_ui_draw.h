@@ -105,6 +105,11 @@ typedef struct {
 typedef bool (*NkUiClayPaint)(void *user, void *data, NkUiRect rect, float density,
                               uint32_t element_id);
 
+/* Called when a scroll container's clip closes, with its viewport rect
+   (logical px), right before the scissor ends. */
+typedef bool (*NkUiClayScissorEnd)(void *user, NkUiId id, NkUiRect viewport,
+                                   float density);
+
 void nk_ui_draw_buffer_reset(NkUiDrawBuffer *buffer);
 void nk_ui_draw_buffer_destroy(NkUiDrawBuffer *buffer);
 bool nk_ui_draw_add_rect(NkUiDrawBuffer *buffer, NkUiRect rect, float density,

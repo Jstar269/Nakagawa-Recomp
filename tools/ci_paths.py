@@ -877,6 +877,52 @@ def _is_native_test_read_doc(path: str) -> bool:
     return _names_file(sources, PurePosixPath(_normalise(path)).name)
 
 
+#: The suffixes of the C and C++ sources the CMake build compiles or includes (``.inc`` files are
+#: included by C sources). A change to one runs the quick tier's Linux C compile.
+QUICK_C_SUFFIXES = (".c", ".h", ".inc", ".cpp", ".hpp")
+
+
+def _is_quick_c(path: str) -> bool:
+    """True for a path the quick tier's Linux C compile checks (docs/CI.md, "Quick and full checks"):
+    a C or C++ source or header anywhere, or a CMake input. That job builds every CMake target in
+    the full tier's two configurations, so the build files route it as the sources do."""
+
+    path = _normalise(path)
+    name = PurePosixPath(path).name
+    return path.endswith(QUICK_C_SUFFIXES) or name == "CMakeLists.txt" or name.endswith(".cmake")
+
+
+#: The player UI tests' own files outside ``src/player/`` and ``src/ui/``: the regression driver and
+#: the C selftests ``make player-ui-tests`` builds (mk/native_ui_tests.mk). tools/test_ci_paths.py
+#: checks the list against those recipes.
+QUICK_PLAYER_UI_TEST_FILES = frozenset({
+    "tests/native/test_player_ui.py",
+    "tests/native/osk_overlay_paint_selftest.c",
+    "tests/native/test_launcher_secret.c",
+    "tests/native/test_overlay_host.c",
+    "tests/native/test_overlay_screens.c",
+    "tests/native/test_player_screens.c",
+    "tests/native/test_player_ui_art.c",
+    "tests/native/test_player_ui_music.c",
+    "tests/native/test_player_ui_snd0.c",
+    "tests/native/test_ui_clip.c",
+    "tests/native/test_ui_font_assets.c",
+})
+
+
+def _is_quick_player_ui(path: str) -> bool:
+    """True for a path the quick tier's player UI job runs for: the player and the UI toolkit
+    (``src/player/``, ``src/ui/``), the UI tests' own files, and a document a native-side Python
+    test asserts against (``_is_native_test_read_doc``, such as docs/PLAYER_UI_DESIGN.md)."""
+
+    path = _normalise(path)
+    return (
+        path.startswith(("src/player/", "src/ui/"))
+        or path in QUICK_PLAYER_UI_TEST_FILES
+        or (_is_docs(path) and _is_native_test_read_doc(path))
+    )
+
+
 #: Files whose text decides which Python test modules the native and Windows gates run.
 #: Those gates normally run make targets and fixed ``unittest`` module names. The
 #: OpenGL tests use discovery with a dedicated pattern. The classifier recognises
@@ -1947,6 +1993,13 @@ def classify(
     save_compiler_cache = (
         event_name in COMPILER_CACHE_WRITE_EVENTS and os.environ.get("GITHUB_REF") == "refs/heads/main"
     )
+    # The routed jobs of the quick tier (docs/CI.md, "Quick and full checks"): on a light run each
+    # runs the cheap part of a full-tier gate for the files it checks, so a pull request learns of a
+    # break before a landing batch does. The selected Python tests follow ``run_python``. Like the
+    # other flags these describe the paths on every event; only a light run starts the jobs, and a
+    # change the classifier cannot read (``force_full``) routes them all.
+    quick_c = force_full or any(_is_quick_c(path) for path in files)
+    quick_player_ui = force_full or any(_is_quick_player_ui(path) for path in files)
 
     return {
         "docs_only": str(docs_only).lower(),
@@ -1970,6 +2023,8 @@ def classify(
         "run_installer": str(run_installer).lower(),
         "run_release_prereqs": str(event_name in RELEASE_PREREQS_EVENTS).lower(),
         "run_markdown": str(markdown).lower(),
+        "run_quick_c": str(quick_c).lower(),
+        "run_quick_player_ui": str(quick_player_ui).lower(),
         "run_main_smoke": str(run_main_smoke).lower(),
         "save_compiler_cache": str(save_compiler_cache).lower(),
         "allow_substantive": str(allow_substantive).lower(),

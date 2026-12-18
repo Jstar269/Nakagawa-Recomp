@@ -46,7 +46,12 @@
  *     There is no timeout: a packet a peer leaves unfinished keeps that stream waiting for the
  *     rest, which the game sees as no data on that ad hoc socket, or as no lobby event. A lobby
  *     packet with an unknown opcode, or a PDP or PTP length above the protocol's largest (10240
- *     and 51200 bytes), ends that stream, and the relay client's last error names it. */
+ *     and 51200 bytes), ends that stream, and the relay client's last error names it.
+ *
+ * Local play's address rules at the end of the file (nk_relay_parse_ipv4,
+ * nk_relay_parse_ipv4_prefix, nk_relay_lan_address_ok, nk_relay_lan_peer_ok and
+ * nk_relay_lan_join_ok; #4085, 2026-12-16) are this project's own: the player, the launcher and the
+ * runtime check a Local play address with the same code the host does. */
 
 #include "nk_adhoc_relay.h"
 
@@ -432,4 +437,91 @@ const char *nk_adhoc_relay_server_problem(const char *spec) {
     }
     return "a port is not a whole number from 1 to 65535 (host:lobby_port or "
            "host:lobby_port,data_port)";
+}
+
+/* ---- Local play's address rules (#4085): this project's own ---------------------------- */
+
+bool nk_relay_parse_ipv4(const char *text, uint32_t *out) {
+    if (!text || !out) return false;
+    uint32_t value = 0u;
+    const char *p = text;
+    for (int part = 0; part < 4; part++) {
+        if (*p < '0' || *p > '9') return false;
+        unsigned n = 0u;
+        const char *start = p;
+        while (*p >= '0' && *p <= '9') {
+            n = n * 10u + (unsigned)(*p - '0');
+            if (n > 255u || p - start >= 3) return false;
+            p++;
+        }
+        if (p - start > 1 && *start == '0') return false; /* no leading zero */
+        value = (value << 8) | n;
+        if (part < 3) {
+            if (*p != '.') return false;
+            p++;
+        }
+    }
+    if (*p != '\0') return false;
+    *out = value;
+    return true;
+}
+
+static bool ip_loopback(uint32_t a) { return (a >> 24) == 127u; }
+static bool ip_private_or_link_local(uint32_t a) {
+    return (a >> 24) == 10u || (a >> 20) == 0xac1u /* 172.16/12 */ ||
+           (a >> 16) == 0xc0a8u /* 192.168/16 */ || (a >> 16) == 0xa9feu /* 169.254/16 */;
+}
+static uint32_t prefix_mask(unsigned prefix) {
+    return prefix == 0u ? 0u : (prefix >= 32u ? 0xffffffffu : ~(0xffffffffu >> prefix));
+}
+
+bool nk_relay_lan_address_ok(uint32_t address, unsigned prefix_len, const char **why) {
+    const char *reason = NULL;
+    if (ip_loopback(address)) {
+        reason = NULL;
+    } else if (!ip_private_or_link_local(address)) {
+        reason = "it is not a home-network address (those start 10., 172.16. to 172.31., 192.168. "
+                 "or 169.254.)";
+    } else if (prefix_len < 8u || prefix_len > 32u) {
+        reason = "its subnet prefix is not from 8 to 32";
+    } else if (prefix_len < 31u && (address & ~prefix_mask(prefix_len)) == 0u) {
+        reason = "it is the subnet's network address, not a device's";
+    } else if (prefix_len < 31u && (address | prefix_mask(prefix_len)) == 0xffffffffu) {
+        reason = "it is the subnet's broadcast address, not a device's";
+    }
+    if (why) *why = reason;
+    return reason == NULL;
+}
+
+bool nk_relay_lan_peer_ok(uint32_t served, unsigned prefix_len, uint32_t peer) {
+    if (ip_loopback(peer)) return true;
+    if (!ip_private_or_link_local(peer)) return false;
+    if (prefix_len < 8u || prefix_len > 32u) return false;
+    const uint32_t mask = prefix_mask(prefix_len);
+    return (peer & mask) == (served & mask);
+}
+
+bool nk_relay_parse_ipv4_prefix(const char *text, uint32_t *address, unsigned *prefix_len) {
+    if (!text || !address || !prefix_len) return false;
+    const char *slash = strchr(text, '/');
+    if (!slash || slash == text || (size_t)(slash - text) > 15u) return false;
+    char ip[16];
+    memcpy(ip, text, (size_t)(slash - text));
+    ip[slash - text] = '\0';
+    const char *p = slash + 1;
+    if (*p < '0' || *p > '9' || (p[0] == '0' && p[1] != '\0')) return false;
+    unsigned prefix = 0u;
+    for (; *p >= '0' && *p <= '9'; p++) {
+        prefix = prefix * 10u + (unsigned)(*p - '0');
+        if (prefix > 32u) return false;
+    }
+    uint32_t a = 0u;
+    if (*p != '\0' || !nk_relay_parse_ipv4(ip, &a)) return false;
+    *address = a;
+    *prefix_len = prefix;
+    return true;
+}
+
+bool nk_relay_lan_join_ok(uint32_t address) {
+    return ip_loopback(address) || ip_private_or_link_local(address);
 }
