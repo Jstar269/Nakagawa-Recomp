@@ -246,11 +246,10 @@ static uint64_t s_present_busy_surface = 0;  /* the window had no surface (Andro
  * stay 0 unless a surface is lost. */
 static int      s_surface_lost = 0;
 static int      s_app_background = 0;
-/* Away periods that began and ended within one poll (sdl3vk_take_away_periods). A period past
- * the last slot is merged into it. */
-#define AWAY_PERIODS_MAX 16u
-static SrAwayPeriod s_away_periods[AWAY_PERIODS_MAX];
-static unsigned s_away_period_n = 0;
+/* Only the scheduler knows which part of each period a held pump covers. Keep the
+ * endpoints of every pair until taken, including both sides of every foreground gap. */
+static SrAwayPeriod *s_away_periods;
+static size_t s_away_period_n, s_away_period_cap, s_away_period_next;
 /* When the last poll finished (SDL_GetTicksNS). The game polls every frame, so it cannot have
  * run unobserved for longer than the gap since then. */
 static uint64_t s_poll_end_ns = 0;
@@ -3123,13 +3122,21 @@ static void poll_input_on_this_stack(void *arg) {
              * the app was paused. Nothing outside saw the background state, so report how long
              * the app was away; the scheduler holds for that long (#4515). */
             if (s_app_background && away_in_poll && ev.common.timestamp > away_since_ns) {
-                if (s_away_period_n < AWAY_PERIODS_MAX) {
-                    s_away_periods[s_away_period_n].start_ns = away_since_ns;
-                    s_away_periods[s_away_period_n].end_ns = ev.common.timestamp;
-                    s_away_period_n++;
-                } else {
-                    s_away_periods[AWAY_PERIODS_MAX - 1u].end_ns = ev.common.timestamp;
+                if (s_away_period_n == s_away_period_cap) {
+                    const size_t cap = s_away_period_cap ? 2u * s_away_period_cap : 16u;
+                    SrAwayPeriod *more = cap <= SIZE_MAX / sizeof(*more)
+                        ? realloc(s_away_periods, cap * sizeof(*more)) : NULL;
+                    if (!more) {
+                        terminal_line("sdl3vk: cannot store the app's away periods; the renderer is terminal\n");
+                        s_renderer_terminal = 1;
+                        s_quit_requested = 1;
+                    } else {
+                        s_away_periods = more;
+                        s_away_period_cap = cap;
+                    }
                 }
+                if (s_away_period_n < s_away_period_cap)
+                    s_away_periods[s_away_period_n++] = (SrAwayPeriod){away_since_ns, ev.common.timestamp};
             }
             away_in_poll = 0;
             s_app_background = 0;
@@ -3517,9 +3524,10 @@ int sdl3vk_take_pause_request(void) {
 int sdl3vk_app_backgrounded(void) { return s_app_background; }
 
 unsigned sdl3vk_take_away_periods(SrAwayPeriod *out, unsigned cap) {
-    const unsigned n = s_away_period_n < cap ? s_away_period_n : cap;
-    for (unsigned i = 0; i < n; i++) out[i] = s_away_periods[i];
-    s_away_period_n = 0;
+    const size_t left = s_away_period_n - s_away_period_next;
+    const unsigned n = left < cap ? (unsigned)left : cap;
+    for (unsigned i = 0; i < n; i++) out[i] = s_away_periods[s_away_period_next++];
+    if (s_away_period_next == s_away_period_n) s_away_period_next = s_away_period_n = 0;
     return n;
 }
 
@@ -5637,7 +5645,9 @@ static void shutdown_on_this_stack(void *unused) {
     s_surface_lost = 0;
     s_swapchain_resize_pending = 0;
     s_app_background = 0;
-    s_away_period_n = 0;
+    free(s_away_periods);
+    s_away_periods = NULL;
+    s_away_period_n = s_away_period_cap = s_away_period_next = 0;
     s_play_paused = 0;
     s_display_kept_awake = -1;
     s_surface_proven = 1;

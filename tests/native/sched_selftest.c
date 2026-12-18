@@ -171,7 +171,7 @@ static uint64_t g_test_pump_last_ns, g_test_pump_max_gap_ns;
  * returns with both lifecycle edges. The presenter reports the time away (S17). */
 static uint64_t g_test_pump_away_ns;
 /* The away periods the presenter has reported and the scheduler has not taken yet. */
-static SrAwayPeriod g_test_away_q[8];
+static SrAwayPeriod g_test_away_q[32];
 static unsigned g_test_away_n;
 static void test_report_away(uint64_t start_ns, uint64_t end_ns) {
     if (g_test_away_n < sizeof(g_test_away_q) / sizeof(g_test_away_q[0])) {
@@ -7630,9 +7630,11 @@ static unsigned g_s18_away_n;
 static uint64_t g_s18_t0;
 /* What the poll inside the pump does once it has read the edges: report every period. */
 static void s18_report_away(void) {
-    for (unsigned i = 0u; i < g_s18_away_n; i++)
+    for (unsigned i = 0u; i < g_s18_away_n; i++) {
+        if (g_test_away_n == 32u) sched_away_take();  /* another drain in the same pump */
         test_report_away(g_s18_t0 + g_s18_away[i].from_ms * 1000000ull,
                          g_s18_t0 + g_s18_away[i].to_ms * 1000000ull);
+    }
 }
 
 static void s18_case(const char *name, unsigned pre_ms, unsigned pump_ms, int held, int nested,
@@ -7735,6 +7737,55 @@ static void s18_second_pump_case(void) {
     sr_sched_pause_host = NULL;
 }
 
+/* Simulate preemption immediately after the boundary sample. A second clock read
+ * would see the later time, even though the held duration uses the first one. */
+static uint64_t g_s18_step_ns;
+static uint64_t s18_step_clock(void) {
+    const uint64_t now = g_test_host_ns;
+    g_test_host_ns += g_s18_step_ns;
+    g_s18_step_ns = 0u;
+    return now;
+}
+
+static void s18_boundary_samples(unsigned step_ms) {
+    const uint64_t ms = 1000000ull;
+    hold_test_reset();
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    disable_vblank_sources();
+    g_test_host_ns += 3000u * ms;
+    vtime_refresh();
+    const uint64_t t0 = g_test_host_ns, epoch = s_clock_epoch_ns, start_us = host_us();
+    g_test_host_ns = t0 + 5u * ms;
+    s_host_ns_fn = s18_step_clock;
+    g_s18_step_ns = step_ms * ms;
+    sched_host_pump_enter();
+    expect(g_test_host_ns == t0 + (5u + step_ms) * ms, "S18 entry clock stepped");
+    g_test_host_ns = t0 + 9u * ms;
+    sched_host_pump_enter();
+    sched_host_pump_held();
+    test_report_away(t0 + 3u * ms, t0 + 10u * ms);
+    g_test_host_ns = t0 + 15u * ms;
+    sched_host_pump_leave();
+    g_s18_step_ns = 2u * ms;
+    sched_host_pump_leave();
+    s_host_ns_fn = test_host_ns;
+    expect(s_away_floor_ns == t0 + 15u * ms, "S18 the floor uses the held pump's exit sample");
+    const uint64_t excluded = s_clock_epoch_ns - epoch + s_away_pending_ns;
+    const int64_t advance = (int64_t)host_us() - (int64_t)start_us - 2000;  /* remove post-exit step */
+    if (excluded != 12u * ms || advance != 3000)
+        fprintf(stderr, "S18 entry 5 -> %u ms: excluded %llu ns, guest %+lld us at exit\n",
+                5u + step_ms, (unsigned long long)excluded, (long long)advance);
+    expect(excluded == 12u * ms && advance == 3000, "S18 [3,10) and [5,15) exclude exactly 12 ms");
+    expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S18 settle the time before entry");
+    vtime_refresh();
+    expect(s_clock_epoch_ns - epoch == 12u * ms && s_vtime_us == start_us + 5000u,
+           "S18 guest keeps the 3 ms before background and 2 ms after exit");
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
 static void test_pause_s18_away_and_held_pump_overlap(void) {
     /* Times are ms after the previous poll ended; the pump begins at `pre` and runs `pump`. */
     static const S18Span straddle[] = { {3, 10} };
@@ -7767,6 +7818,16 @@ static void test_pause_s18_away_and_held_pump_overlap(void) {
     s18_case("no hold, two periods", 5, 10, 0, 0, two, 2);
     s18_case("held pump, no away period", 0, 10, 1, 0, NULL, 0);
     s18_second_pump_case();
+    s18_boundary_samples(0);
+    s18_boundary_samples(2);
+    s18_boundary_samples(4);
+    S18Span pairs[33];
+    for (unsigned i = 0; i < 33; i++) pairs[i] = (S18Span){2u*i + 1u, 2u*i + 2u};
+    s18_case("16 separate pairs", 0, 35, 0, 0, pairs, 16);
+    s18_case("17 separate pairs", 0, 35, 0, 0, pairs, 17);
+    s18_case("32 separate pairs", 0, 67, 0, 0, pairs, 32);
+    s18_case("33 separate pairs", 0, 67, 0, 0, pairs, 33);
+    s18_case("33 pairs across a hold", 34, 33, 1, 0, pairs, 33);
 }
 
 #define LOAD_EXEC_RESET_PARENT_ENTRY 0x08ffde00u

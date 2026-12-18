@@ -1253,7 +1253,7 @@ int sdl3vk_pause_input_selftest(void) {
     (void)pause_test_sample();
     SrAwayPeriod away_period;
     const unsigned away_count = pause_test_take_periods(&away_period, 1);
-    const uint64_t away_ns = away_period.end_ns - away_period.start_ns;
+    const uint64_t away_ns = away_count == 1 ? away_period.end_ns - away_period.start_ns : 0u;
     PAUSE_CHECK(!sdl3vk_app_backgrounded() && away_count == 1 && away_ns > 1900000000ull &&
                 away_ns <= 2000000000ull && away_period.end_ns == left_ns + 2000000000ull &&
                 away_period.start_ns + 1000000000ull >= left_ns,
@@ -1284,7 +1284,7 @@ int sdl3vk_pause_input_selftest(void) {
         (void)pause_test_sample();
         SrAwayPeriod late_period;
         const unsigned late_count = pause_test_take_periods(&late_period, 1);
-        const uint64_t late_away_ns = late_period.end_ns - late_period.start_ns;
+        const uint64_t late_away_ns = late_count == 1 ? late_period.end_ns - late_period.start_ns : 0u;
         PAUSE_CHECK(!sdl3vk_app_backgrounded() && late_away_ns > 15000000ull &&
                     late_away_ns <= 20000000ull,
                     "both edges queued before the poll reported %llu ns away (want about 20 ms)",
@@ -1294,6 +1294,34 @@ int sdl3vk_pause_input_selftest(void) {
                     "an away period queued wholly before the poll is its own two timestamps");
         PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
                     "a finished away period queued before the poll left a pause request");
+        bg.common.timestamp = 0;
+    }
+
+    /* One poll receives alternating 1 ms away and 1 ms foreground intervals. */
+    for (unsigned pairs = 16; pairs <= 17; pairs++) {
+        const uint64_t base = SDL_GetTicksNS(), ms = 1000000ull;
+        for (unsigned i = 0; i < pairs; i++) {
+            bg.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+            bg.common.timestamp = base + (2u * i + 1u) * ms;
+            PAUSE_CHECK(SDL_PushEvent(&bg), "could not queue background %u", i);
+            bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+            bg.common.timestamp = base + (2u * i + 2u) * ms;
+            PAUSE_CHECK(SDL_PushEvent(&bg), "could not queue foreground %u", i);
+        }
+        (void)pause_test_sample();
+        SrAwayPeriod periods[17];
+        const unsigned count = pause_test_take_periods(periods, pairs);
+        uint64_t total = 0;
+        for (unsigned i = 0; i < count && i < pairs; i++) {
+            PAUSE_CHECK(periods[i].start_ns == base + (2u * i + 1u) * ms &&
+                        periods[i].end_ns == base + (2u * i + 2u) * ms,
+                        "pair %u of %u has wrong boundaries", i + 1u, pairs);
+            total += periods[i].end_ns - periods[i].start_ns;
+        }
+        PAUSE_CHECK(count == pairs && total == pairs * ms && !sdl3vk_app_backgrounded(),
+                    "%u pairs reported %u periods and %llu ns away", pairs, count,
+                    (unsigned long long)total);
+        PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 0, "batch was reported twice");
         bg.common.timestamp = 0;
     }
 
