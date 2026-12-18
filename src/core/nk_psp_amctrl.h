@@ -10,14 +10,14 @@
  * licence beside KIRK-ENGINE (GPL-3.0-or-later), and this port is conveyed
  * as GPL-3.0-or-later.
  *
- * Modified for this project: the DRM BB MAC and cipher subset a PSN UMD
- * image (NPUMDIMG) needs, decrypt direction only; every call takes an
+ * Modified for this project: the DRM BB MAC and cipher subset for
+ * PSN UMD images (NPUMDIMG) and disc PGD, decrypt direction only; every call takes an
  * NkPspCtx so the keyvault rows and amctrl constants come from the KeyStore
  * and a missing entry fails closed by name; results are the boundary's
  * NK_PSP_* codes.  MAC type 2 and cipher type 2 use the console's fuse ID
  * (KIRK commands 5 and 8) and are refused as CONTEXT_REQUIRED; nothing runs
- * them with a default.  The PGD and fixed-key (sceNpDrmGetFixedKey)
- * functions and the encrypt direction are not ported.
+ * them with a default.  The PGD reader lives in src/rt.
+ * sceNpDrmGetFixedKey and the encrypt direction are not ported.
  */
 
 #ifndef NK_PSP_AMCTRL_H
@@ -47,11 +47,13 @@ typedef struct
 	u8 ctr_base[16];
 } CIPHER_KEY;
 
-/* MAC type 3 (fixed key, MAC encrypted again) is the one enabled; type 2
+/* Fixed-key MAC types 1 (plain) and 3 (encrypted again) are enabled; type 2
  * needs the console's fuse ID and fails CONTEXT_REQUIRED. */
 int sceDrmBBMacInit(NkPspCtx *ctx, MAC_KEY *mkey, int type);
 int sceDrmBBMacUpdate(NkPspCtx *ctx, MAC_KEY *mkey, const u8 *buf, int size);
 int sceDrmBBMacFinal(NkPspCtx *ctx, MAC_KEY *mkey, u8 *buf, const u8 *vkey);
+/* Compare a stored MAC, returning NK_PSP_ERR_INTEGRITY on mismatch. */
+int sceDrmBBMacFinal2(NkPspCtx *ctx, MAC_KEY *mkey, const u8 *tag, const u8 *vkey);
 /* Derive the version key a type-3 BB MAC was made with. */
 int bbmac_getkey(NkPspCtx *ctx, MAC_KEY *mkey, const u8 *bbmac, u8 *vkey);
 
