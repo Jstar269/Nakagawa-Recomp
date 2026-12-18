@@ -4077,9 +4077,9 @@ static int player_state_package_builder_child(int argc, char **argv) {
     return 93;
 }
 
-/* The build tools' fetcher as package_builder_start_prerequisite_fetch starts it. It puts
-   the two tools a build looks for into the data root and reports the install complete; in
-   "cancelled" mode it stops before either, as a fetcher told to cancel does. */
+/* The build tools' fetcher as package_builder_start_prerequisite_fetch starts it. It writes
+   the two tools and the queue fixture's install record before reporting completion.
+   In "cancelled" mode it stops before writing either. */
 static int player_state_prerequisite_fetcher_child(void) {
     const char *data_root = getenv("NK_PREREQ_DATA_ROOT");
     const char *progress_path = getenv("NK_PREREQ_PROGRESS_FILE");
@@ -4097,6 +4097,11 @@ static int player_state_prerequisite_fetcher_child(void) {
         snprintf(tool, sizeof(tool), "%s%c%s", bin, sep, tools[i]);
         write_text_file(tool, "fixture\n");
     }
+    char record[NK_MAX_PATH];
+    n = snprintf(record, sizeof(record), "%s%cprerequisites%cinstalled.json", data_root, sep, sep);
+    if (n < 0 || (size_t)n >= sizeof(record)) return 99;
+    write_text_file(record, "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":"
+                            "{\"version\":\"3.15.1\",\"notices\":[]}}}\n");
     write_text_file(progress_path, "{\"event\": \"install-complete\"}\n");
     return 0;
 }
@@ -7355,10 +7360,9 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
 #if defined(_WIN32) || defined(_WIN64)
         /* An incomplete installation requests the tools even with gcc on PATH. */
         snprintf(path, sizeof(path), "%s%cprerequisites%cinstalled.json", user_root, sep, sep);
-        assert(!nk_platform_file_exists(path));
+        assert(nk_platform_file_exists(path));
         write_text_file(path, "{}\n");
         player_app_rebuild_queue_step(app);
-        assert(nk_remove_utf8(path) == 0);
         queue_run_tool_download(app, user_root, false);
         assert(player_app_prereq_take_resume(app));
         assert(player_app_prereq_resume_build(app));
@@ -7830,6 +7834,8 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
 #if defined(_WIN32) || defined(_WIN64)
     test_queue_start_during_setup(app, user_root, true, QUEUE_START_OK);
     test_queue_start_during_setup(app, user_root, true, QUEUE_START_NO_CLI);
+    snprintf(path, sizeof(path), "%s%cprerequisites%cinstalled.json", user_root, sep, sep);
+    assert(nk_remove_utf8(path) == 0);
     snprintf(path, sizeof(path), "%s%cassets%cprereq_manifest.json", app->install_root, sep, sep);
     assert(nk_remove_utf8(path) == 0);
 #endif
@@ -12084,10 +12090,10 @@ static void test_remove_moved_build_tools(void) {
         free(contents);
     }
     assert(!app->prerequisites.item_count && !app->prerequisites.items.items[0].installed);
-    assert(strstr(app->settings_notice, "Only the link was removed") != NULL);
-    assert(strstr(app->settings_notice, "build tools are still in") != NULL);
-    assert(strstr(app->settings_notice, folder) != NULL);
-    assert(strstr(app->settings_notice, "tools were removed") == NULL);
+    assert(strstr(app->settings_result, "Only the link was removed") != NULL);
+    assert(strstr(app->settings_result, "build tools are still in") != NULL);
+    assert(strstr(app->settings_result, folder) != NULL);
+    assert(strstr(app->settings_result, "tools were removed") == NULL);
     assert(app->active_view == VIEW_BUILD_CACHE);
     free(app);
     puts("[PLAYER_STATE_TEST] moved build tools kept and folder named");
@@ -12159,11 +12165,86 @@ static void test_remove_tools_waits_for_package_build(void) {
     app->prerequisites.phase = PLAYER_PREREQ_IDLE;
     app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
     player_app_remove_prerequisites(app);
-    assert(app->active_view == VIEW_SETTINGS);
+    assert(app->active_view == VIEW_BUILD_CACHE);
     assert(!nk_platform_file_exists(marker));
     assert(!app->prerequisites.item_count && !app->prerequisites.items.items[0].installed);
     assert(native_test_remove_tree(app->runtime_root));
     free(app);
+}
+
+/* #4762 and #4763: what Clear shared library cache, Remove build tools and a Build speed or
+   Share libraries change report belongs to Build tools and cache and is shown once. A warning
+   about the settings file is another notice: neither erases the other, and leaving the page
+   clears only the first. */
+static void test_build_cache_notices_have_one_owner(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    char sep = nk_platform_path_separator();
+    char cache[NK_MAX_PATH], libraries[NK_MAX_PATH], objects[NK_MAX_PATH];
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)));
+    int n = snprintf(app->runtime_root, sizeof(app->runtime_root), "%s%cbuild-cache-notices",
+                     cache, sep);
+    assert(n > 0 && (size_t)n < sizeof(app->runtime_root));
+    if (nk_platform_dir_exists(app->runtime_root)) assert(native_test_remove_tree(app->runtime_root));
+    n = snprintf(libraries, sizeof(libraries), "%s%ccache%cshared-libraries", app->runtime_root,
+                 sep, sep);
+    assert(n > 0 && (size_t)n < sizeof(libraries));
+    n = snprintf(objects, sizeof(objects), "%s%ccache%cobjects%ckeep.o", app->runtime_root, sep,
+                 sep, sep);
+    assert(n > 0 && (size_t)n < sizeof(objects));
+    const char *warning = "Could not open the settings file; this session uses the defaults, "
+                          "and changes here are not saved.";
+    snprintf(app->settings_notice, sizeof(app->settings_notice), "%s", warning);
+
+    /* Clear shared library cache: refused while a package builds, then done. */
+    app->active_view = VIEW_BUILD_CACHE;
+    write_bundle_state_file(app->runtime_root, "cache/shared-libraries/nk_lib_0.c", "x");
+    write_bundle_state_file(app->runtime_root, "cache/objects/keep.o", "x");
+    app->build_session.is_building = true;
+    player_app_clear_shared_library_cache(app);
+    assert(strcmp(app->settings_result,
+                  "A package is building. Clear the shared library cache when it finishes.") == 0);
+    assert(nk_platform_file_exists(objects) && nk_platform_dir_exists(libraries));
+    app->build_session.is_building = false;
+    player_app_clear_shared_library_cache(app);
+    assert(strcmp(app->settings_result,
+                  "Shared library cache cleared. The next build compiles its libraries again.") == 0);
+    assert(!nk_platform_dir_exists(libraries) && nk_platform_file_exists(objects));
+    assert(strcmp(app->settings_notice, warning) == 0);
+
+    /* Another action on the page, or leaving it, clears the result; the warning stays. */
+    player_app_toggle_share_system_libraries(app);
+    assert(app->settings_result[0] == '\0');
+    player_app_clear_shared_library_cache(app);
+    assert(app->settings_result[0] != '\0');
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(app->settings_result[0] == '\0');
+    player_app_set_view(app, VIEW_BUILD_CACHE);
+    assert(app->settings_result[0] == '\0' && strcmp(app->settings_notice, warning) == 0);
+
+    /* Remove build tools: the card returns to the page and says what it did. */
+    write_bundle_state_file(app->runtime_root, "prerequisites/installed.json", "{}");
+    app->prerequisites.items.count = app->prerequisites.item_count = 1;
+    app->prerequisites.items.items[0].installed = true;
+    player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
+    player_app_remove_prerequisites(app);
+    assert(app->active_view == VIEW_BUILD_CACHE);
+    assert(strncmp(app->settings_result, "Build tools removed.", 20) == 0);
+    assert(strstr(app->settings_result, "asks before downloading") != NULL);
+    assert(!app->prerequisites.item_count && !app->prerequisites.items.items[0].installed);
+    assert(strcmp(app->settings_notice, warning) == 0);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(app->settings_result[0] == '\0');
+
+    /* Keeping the tools from the card says nothing and leaves nothing behind. */
+    player_app_set_view(app, VIEW_BUILD_CACHE);
+    player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
+    player_app_set_view(app, VIEW_BUILD_CACHE);
+    assert(app->settings_result[0] == '\0');
+
+    assert(native_test_remove_tree(app->runtime_root));
+    free(app);
+    puts("[PLAYER_STATE_TEST] build tools and cache notices have one owner");
 }
 
 static void test_bundled_prerequisite_build(const char *self_executable) {
@@ -12317,6 +12398,50 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
     snprintf(path, sizeof(path), "%s%cnotices", expected_root, sep);
     assert(strcmp(app->requested_open_path, path) == 0);
 
+    /* #4477: the card's detail says what is wrong in the extracted bundle: an empty listed
+       file is empty, not missing, and a record past the player's limits is a check that
+       could not finish, in the bundle's own folder, not damage. */
+    {
+        char bundle_record[1024];
+        char *notices = NULL;
+        snprintf(bundle_record, sizeof(bundle_record), "%s", record);
+        notices = strstr(bundle_record, "\"notices\": []");
+        assert(notices != NULL);
+        char tail[512];
+        snprintf(tail, sizeof(tail), "%s", notices + strlen("\"notices\": []"));
+        snprintf(notices, sizeof(bundle_record) - (size_t)(notices - bundle_record),
+                 "\"notices\": [\"notices/cpython-embed-amd64/LICENSE.txt\"]%s", tail);
+        write_bundle_state_file(prereqs, "installed.json", bundle_record);
+        write_bundle_state_file(prereqs, "notices/cpython-embed-amd64/LICENSE.txt", "");
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(!player_app_open_prerequisite_about(app));
+        assert(strcmp(app->last_error.error_code, "PREREQUISITE_BUNDLE_INVALID") == 0);
+        if (!strstr(app->last_error.details, "notices/cpython-embed-amd64/LICENSE.txt is empty."))
+            fprintf(stderr, "bundle detail: %s\n", app->last_error.details);
+        assert(strstr(app->last_error.details, "notices/cpython-embed-amd64/LICENSE.txt is empty."));
+        assert(!strstr(app->last_error.details, "missing"));
+
+        char many[8192];
+        size_t used = (size_t)snprintf(many, sizeof(many), "%.*s\"notices\": [",
+                                       (int)(notices - bundle_record), bundle_record);
+        for (int i = 0; i < 65; ++i)
+            used += (size_t)snprintf(many + used, sizeof(many) - used,
+                                     "%s\"notices/cpython-embed-amd64/n%d.txt\"", i ? "," : "", i);
+        snprintf(many + used, sizeof(many) - used, "]%s", tail);
+        write_bundle_state_file(prereqs, "installed.json", many);
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(!player_app_open_prerequisite_about(app));
+        assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_UNCHECKED") == 0);
+        assert(strstr(app->last_error.details, expected_root));
+        assert(strstr(app->last_error.details, "more files than the player checks"));
+        snprintf(path, sizeof(path), "%s%cnotices%ccpython-embed-amd64%cLICENSE.txt", prereqs,
+                 sep, sep, sep);
+        assert(nk_remove_utf8(path) == 0);
+        write_bundle_state_file(prereqs, "installed.json", record);
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(player_app_open_prerequisite_about(app));
+    }
+
     /* A record that no longer matches the pinned manifest is refused by name. */
     player_app_set_view(app, VIEW_LIBRARY);
     char *stale_version = strstr(record, "\"3.15.1\"");
@@ -12327,7 +12452,11 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "PREREQUISITE_BUNDLE_INVALID") == 0);
     /* The card says what to do; the tool's own line (which part is damaged) is in the details. */
-    assert(strstr(app->last_error.message, "Extract the download again") != NULL);
+    assert(strstr(app->last_error.message, "Extract the ZIP again") != NULL);
+    assert(!player_app_open_prerequisite_about(app));
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "PREREQUISITE_BUNDLE_INVALID") == 0);
+    assert(strstr(app->last_error.message, "Extract the ZIP again") != NULL);
     assert(strstr(app->last_error.details, "cpython-embed-amd64") != NULL);
     assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
     assert(!app->build_session.is_building);
@@ -12348,6 +12477,14 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
     printf("[PLAYER_STATE_TEST] bundled prerequisites PASS\n");
 #endif
 }
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) && (defined(_WIN32) || defined(_WIN64))
+static const char *unreadable_tool;
+static NkEntryKind fail_tool_inspection(const char *path, uint64_t *size) {
+    if (strstr(path, unreadable_tool)) return NK_ENTRY_UNKNOWN;
+    return nk_platform_inspect_entry(path, size);
+}
+#endif
 
 /* #3749: BUILD PACKAGE on a Windows release install (bin/ beside source/tools/nk_cli.py) with
  * no prereqs/ bundle and no Python of its own offers the pinned download, and starts no Python
@@ -12441,10 +12578,145 @@ static void test_release_install_build_starts_no_outside_python(const char *self
     assert(offered);
     assert(app->active_view == VIEW_PREREQ_CONSENT);
     assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+    assert(!app->prerequisites.repair);
     assert(!app->build_session.is_building);
     /* And the outside Python was never started. */
     assert(!nk_platform_file_exists(starts));
     player_app_prereq_cancel(app);
+
+    /* A development install may use the system tools. Keep PATH confined to the
+       synthetic tools and use the same disc for Build and Try again. */
+    assert(strlen(outside) < sizeof(app->install_root));
+    memcpy(app->install_root, outside, strlen(outside) + 1u);
+    write_bundle_state_file(outside, "tools/nk_cli.py", "# synthetic CLI\n");
+    write_bundle_state_file(outside, "assets/prereq_manifest.json",
+        "{\"schema_version\":1,\"total_download_bytes\":100,\"artifacts\":["
+        "{\"id\":\"gcc\",\"name\":\"Synthetic gcc\",\"version\":\"1\","
+        "\"url\":\"https://example.com/gcc.pkg.tar.zst\",\"allowed_hosts\":[\"example.com\"],"
+        "\"filename\":\"gcc.pkg.tar.zst\",\"size_bytes\":100,"
+        "\"sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\","
+        "\"license\":\"GPL-3.0-or-later\",\"status\":\"ready\"}]}");
+    write_bundle_state_file(outside, "mingw32-make.exe", "make");
+    assert(player_app_start_package_build(app, 0));
+    assert(app->active_view == VIEW_PREREQ_CONSENT && !app->build_session.is_building);
+    player_app_prereq_cancel(app);
+    write_bundle_state_file(outside, "gcc.exe", "gcc");
+    assert(player_app_start_package_build(app, 0));
+    assert(app->build_session.is_building);
+    poll_player_package_build_to_terminal(app);
+
+    write_bundle_state_file(user_root, "prerequisites/installed.json",
+        "{\"schema_version\":1,\"installed\":{\"gcc\":{\"version\":\"1\",\"notices\":[],"
+        "\"package\":{\"name\":\"gcc\",\"version\":\"1\",\"dlls\":{"
+        "\"ucrt64/bin/helper.dll\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}}}}");
+    write_bundle_state_file(user_root, "prerequisites/msys64/ucrt64/bin/gcc.exe", "gcc");
+    write_bundle_state_file(user_root, "prerequisites/msys64/ucrt64/bin/mingw32-make.exe", "make");
+    write_bundle_state_file(user_root, "prerequisites/msys64/ucrt64/bin/helper.dll", "helper");
+    assert(player_app_open_prerequisite_about(app));
+    assert(app->prerequisites.item_count == 1);
+    char tools_folder[NK_MAX_PATH + 64];
+    snprintf(tools_folder, sizeof(tools_folder), "%s%cprerequisites", user_root, sep);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* A failed metadata lookup is not evidence for a repair download. The card names the
+       folder and what could not be read; from a build it offers Try again, which checks
+       once more, and from Settings it says to open the notices again (#4477). */
+    const char *failures[] = {"helper.dll", "installed.json"};
+    package_builder_inspect_entry = fail_tool_inspection;
+    for (size_t i = 0; i < 2; ++i) {
+        unreadable_tool = failures[i];
+        assert(!player_app_open_prerequisite_about(app));
+        assert(app->active_view == VIEW_ERROR);
+        assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_UNCHECKED") == 0);
+        assert(strstr(app->last_error.message, "then open these notices again."));
+        assert(strstr(app->last_error.details, tools_folder));
+        assert(strstr(app->last_error.details, failures[i]));
+        assert(player_error_retry_label(&app->last_error) == NULL);
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(!player_app_start_package_build(app, 0));
+        assert(app->active_view == VIEW_ERROR && !app->build_session.is_building);
+        assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_UNCHECKED") == 0);
+        assert(strstr(app->last_error.message, "then choose Try again."));
+        assert(strstr(app->last_error.details, tools_folder));
+        const char *retry = player_error_retry_label(&app->last_error);
+        assert(retry && strcmp(retry, "Try again") == 0);
+        assert(!player_app_retry_from_error(app));
+        assert(app->active_view == VIEW_ERROR &&
+               strcmp(app->last_error.error_code, "BUILD_TOOLS_UNCHECKED") == 0);
+        assert(!app->prerequisite_job_started && !app->prerequisite_fetcher_started);
+        assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
+    }
+    package_builder_inspect_entry = nk_platform_inspect_entry;
+#endif
+    char helper[NATIVE_TEST_PATH_MAX];
+    snprintf(helper, sizeof(helper), "%s%cprerequisites%cmsys64%cucrt64%cbin%chelper.dll",
+             user_root, sep, sep, sep, sep, sep);
+    /* #4477: a folder where a listed file belongs is something the download refuses to
+       replace, so Build and Try again end on a card that says so, never on the download. */
+    assert(nk_remove_utf8(helper) == 0 && nk_platform_mkdir_p(helper));
+    assert(!player_app_open_prerequisite_about(app));
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+    assert(strstr(app->last_error.details, "helper.dll is a folder where a file belongs"));
+    assert(strstr(app->last_error.message, "Remove build tools"));
+    player_app_set_view(app, VIEW_LIBRARY);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        assert(!(attempt ? player_app_retry_from_error(app) : player_app_start_package_build(app, 0)));
+        assert(app->active_view == VIEW_ERROR && !app->build_session.is_building);
+        assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+        assert(strstr(app->last_error.details, tools_folder));
+        assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
+        assert(!app->prerequisite_job_started && !app->prerequisite_fetcher_started);
+    }
+    assert(nk_platform_remove_tree(helper, NULL));
+    write_bundle_state_file(user_root, "prerequisites/msys64/ucrt64/bin/helper.dll", "helper");
+    /* #4477: the whole tools folder moved to another drive with a junction in its place is
+       where the build and the download both go, so it checks as complete and builds. */
+    char moved_tools[NK_MAX_PATH + 64];
+    char junction[3 * NK_MAX_PATH];
+    snprintf(moved_tools, sizeof(moved_tools), "%s%cmoved-tools", root, sep);
+    assert(rename(tools_folder, moved_tools) == 0);
+    snprintf(junction, sizeof(junction), "cmd /c mklink /J \"%s\" \"%s\" >NUL", tools_folder,
+             moved_tools);
+    assert(system(junction) == 0);
+    assert(player_app_open_prerequisite_about(app));
+    assert(app->prerequisites.item_count == 1 &&
+           app->prerequisites.items.status == PACKAGE_TOOLS_OK);
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(player_app_start_package_build(app, 0));
+    assert(app->build_session.is_building && app->active_view != VIEW_PREREQ_CONSENT);
+    poll_player_package_build_to_terminal(app);
+    assert(nk_platform_remove_tree(tools_folder, NULL));
+    assert(rename(moved_tools, tools_folder) == 0);
+    /* A partial removal leaves the tools and their record but loses a supporting DLL. */
+    assert(nk_remove_utf8(helper) == 0);
+    assert(player_app_open_prerequisite_about(app));
+    assert(app->prerequisites.item_count == 0);
+    PlayerApp *reopened = calloc(1, sizeof(*reopened));
+    assert(reopened);
+    memcpy(reopened->install_root, app->install_root, sizeof(reopened->install_root));
+    memcpy(reopened->runtime_root, app->runtime_root, sizeof(reopened->runtime_root));
+    reopened->games[0] = app->games[0];
+    reopened->game_count = 1;
+    assert(player_app_open_prerequisite_about(reopened));
+    assert(reopened->prerequisites.item_count == 0 &&
+           reopened->prerequisites.items.status == PACKAGE_TOOLS_INCOMPLETE);
+    assert(player_app_start_package_build(reopened, 0));
+    assert(reopened->active_view == VIEW_PREREQ_CONSENT && !reopened->build_session.is_building);
+    /* The card offers to download the installed tools again, not a first download. */
+    assert(reopened->prerequisites.repair);
+    player_app_prereq_cancel(reopened);
+    player_app_set_build_error(reopened, "compile", "synthetic failure", NULL);
+    assert(player_app_retry_from_error(reopened));
+    assert(reopened->active_view == VIEW_PREREQ_CONSENT && !reopened->build_session.is_building);
+    assert(reopened->prerequisites.repair);
+    player_app_prereq_cancel(reopened);
+    snprintf(helper, sizeof(helper), "%s%cprerequisites%cinstalled.json", user_root, sep, sep);
+    assert(nk_remove_utf8(helper) == 0);
+    assert(player_app_open_prerequisite_about(reopened));
+    assert(reopened->prerequisites.items.status == PACKAGE_TOOLS_INCOMPLETE);
+    assert(player_app_start_package_build(reopened, 0));
+    assert(reopened->active_view == VIEW_PREREQ_CONSENT && !reopened->build_session.is_building);
+    free(reopened);
+    puts("[PLAYER_STATE_TEST] incomplete tools offer repair on Build and Try again PASS");
 
     restore_environment_value("PATH", saved_path, had_path);
     restore_environment_value("PYTHON", saved_python, had_python);
@@ -25456,6 +25728,16 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
 
 int main(int argc, char **argv) {
     const bool ace_declarations_only = argc == 2 && strcmp(argv[1], "--ace-declarations") == 0;
+    if (argc == 2 && strcmp(argv[1], "--build-tools") == 0) {
+        native_test_create_root("build-tools");
+        native_test_isolate_user_data_roots();
+        char self[NK_MAX_PATH];
+        assert(nk_platform_get_executable_path(self, sizeof(self)));
+        test_tree_helpers_walk_a_deep_tree();
+        test_bundled_prerequisite_build(self);
+        test_release_install_build_starts_no_outside_python(self);
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--build-cancel") == 0) {
         native_test_create_root("build-cancel");
         native_test_isolate_user_data_roots();
@@ -25685,6 +25967,7 @@ int main(int argc, char **argv) {
     test_git_snapshot_sees_a_second_change();
     test_package_build_lifecycle(self_executable);
     test_remove_tools_waits_for_package_build();
+    test_build_cache_notices_have_one_owner();
     test_bundled_prerequisite_build(self_executable);
     test_release_install_build_starts_no_outside_python(self_executable);
     test_semicolon_data_folder_downloaded_tools_refused(self_executable);
@@ -30861,7 +31144,7 @@ int main(int argc, char **argv) {
             assert(s_app2->cover_art_generation == 1u);
             assert(!nk_cover_art_misses_contains(&s_app2->cover_art_misses,
                                                  "1111111111111111111111111111111111111111"));
-            assert(strcmp(s_app2->settings_notice,
+            assert(strcmp(s_app2->settings_result,
                           "Cover art cache cleared. Covers for every verified disc download "
                           "again now.") == 0);
             /* #4313: a clear that fails part way asks for a new size, as the shared
@@ -30893,7 +31176,7 @@ int main(int argc, char **argv) {
             clear_refused = geteuid() != 0;
 #endif
             if (clear_refused) {
-                assert(strstr(s_app2->settings_notice, "Couldn't delete every file") != NULL);
+                assert(strstr(s_app2->settings_result, "Couldn't delete every file") != NULL);
                 assert(s_app2->measure_cover_storage);
                 assert(s_app2->cover_art_cache_size_label[0] == '\0');
                 assert(s_app2->cover_art_generation == 1u);

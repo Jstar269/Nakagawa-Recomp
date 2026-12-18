@@ -982,6 +982,9 @@ typedef struct {
     /* Cheats (#2639): the stored switch, off by default. */
     bool cheats;
     const char *cheat_db_status;
+    const char *cheat_db_detail;     /* a refusal's code and reason, small under the status */
+    const char *cheat_db_installed;  /* YYYY-MM-DD the installed database was written, or "" */
+    bool cheat_db_status_ok;
     const char *cheat_db_source;
     const char *cheat_db_maintainer;
     const char *cheat_db_licence;
@@ -1053,6 +1056,7 @@ typedef struct {
     /* Third-party notices: "name version · licence" per downloaded tool */
     const char *tools[PLAYER_UI_SETTINGS_TOOLS];
     size_t tool_count;
+    bool tools_incomplete;
     /* PSP fonts: one status line per slot (Japanese, the 16 Latin indices,
        Korean) and the last import's result */
     const char *font_lines[18];
@@ -1245,11 +1249,13 @@ typedef struct {
     unsigned long long bytes;
 } PlayerUiPrereqItem;
 
-/* The one-time build tool download: consent (VIEW_PREREQ_CONSENT) or progress
+/* The build tool download: consent (VIEW_PREREQ_CONSENT) or progress
    (VIEW_PREREQ_PROGRESS). */
 typedef struct {
     bool in_progress;
     bool asking_cancel;
+    /* Installed tools were found incomplete: the card offers to download them again. */
+    bool repair;
     const PlayerUiPrereqItem *items;
     size_t item_count;
     unsigned long long total_bytes;
@@ -2084,6 +2090,8 @@ bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, floa
 /* Test only: what the nickname editor holds and its count ("12 / 32 bytes") in
    count, or NULL (and "") while it is closed. */
 const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, size_t cap);
+/* Test only: true while the nickname editor is open and showing its refusal note. */
+bool player_ui_nk_test_nickname_refused(const PlayerUiNk *player);
 /* What the library's find box holds while it is open, else NULL. */
 const char *player_ui_nk_test_find(const PlayerUiNk *player);
 /* What the open editor's or find box's note says of the last paste (#4542): "part",
