@@ -716,9 +716,9 @@ declares.
 - **Measured, 16.0.0-pre1** (recorded in #4278). Loaded-host figures: private runs of one match route (the
   maintainer's copy) on a host loaded by other builds, a different load in each run, so not a same-load comparison:
   without the site 31.20 to 34.52 logic updates a second in the match (3 runs), with it 41.90 to 54.47 (3 runs). Every
-  run with the site is above every run without it. On a quiet PC (one run, 2026-12-17, `main` at 337a5abf9, before #4699,
-  the side-serve route) the match ran at a median 59.94 logic updates a second, 59.65 averaged after its first 3 s
-  ([measurements](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-7830389424)). The runs do not show where the rest of the shortfall goes. The site skips the wait only when
+  run with the site is above every run without it. On a quiet PC (one run, 2026-12-18, `main` at e3a4d3d17,
+  the side-serve route) the match ran at a median 59.94 logic updates a second, 59.80 averaged after its first 3 s
+  ([measurements](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-7841694021)). The runs do not show where the rest of the shortfall goes. The site skips the wait only when
   the title's count already shows the VBLANK, that is, once the runtime has delivered it: its VBLANK handler runs at
   a scheduler service point. A VBLANK whose time has passed but that still waits for service is not in the count
   yet. The update then waits, the wait delivers that VBLANK before the thread registers, and the thread waits for

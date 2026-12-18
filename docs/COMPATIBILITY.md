@@ -12,7 +12,7 @@ for that run ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 ## What works today
 
-v0.0.4 is an experimental pre-release. *Hot Shots Tennis: Get a Grip* is playable, with full matches and Story Mode.
+Nakagawa is a work in progress. *Hot Shots Tennis: Get a Grip* is playable, with full matches and Story Mode.
 It runs in **Authentic** mode, as released, or in **Enhanced** mode, which adds options such as texture filtering,
 Smooth motion and Widescreen. **Ace** mode adds a package with a game logic target of one update per guest VBLANK to
 Enhanced (nominally 60 updates per second, about 59.94, against about 29.97 stock). It ships for Hot Shots
@@ -35,8 +35,8 @@ some keep running on a black screen.
 instead of 30, with selected timing values rescaled to match: more real game updates, not repeated or in-between
 frames. "60" is the nominal label: the target is one update per guest VBLANK, 60000/1001 Hz, so about 59.94 updates
 a second against about 29.97 for the stock game. On a quiet PC, a match of package 16.0.0-pre1 ran at a median
-59.94 updates a second, 59.65 averaged over the match after its start, with dips at the game's own scene changes
-(one run on `main` at 337a5abf9, before #4699, [measurements](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-7830389424);
+59.94 updates a second, 59.80 averaged over the match after its start, with dips at the game's own scene changes
+(one run on `main` at e3a4d3d17, 2026-12-18, [measurements](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-7841694021);
 [the known limits](ENHANCEMENT_CONTRACT.md#9101-hot-shots-tennis-ucus98701-hsttimingnative_60hz)).
 LittleBigPlanet has an Experimental Ace package.
 

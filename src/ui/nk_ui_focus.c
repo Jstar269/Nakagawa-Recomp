@@ -186,10 +186,11 @@ static long nk_ui_focus_pick(const NkUiFocusEntry *entries, size_t count,
         return -1;
     }
     /* A named neighbour wins over position (the tab strip's active tab, however far to the
-       side it sits from a full-width row). */
-    if (!horizontal) {
-        NkUiId named = dir == NK_UI_DIR_UP ? from->up : from->down;
-        long to = nk_ui_focus_find(entries, count, named);
+       side it sits from a full-width row; the row beside in a second column). */
+    {
+        NkUiId named = dir == NK_UI_DIR_UP ? from->up : dir == NK_UI_DIR_DOWN ? from->down
+                       : dir == NK_UI_DIR_LEFT ? from->left : from->right;
+        long to = named != 0u ? nk_ui_focus_find(entries, count, named) : -1;
         if (to >= 0 && (size_t)to != current && nk_ui_focus_enabled(&entries[to]) &&
             entries[to].scope == from->scope &&
             (entries[to].flags & NK_UI_FOCUS_POINTER_ONLY) == 0u) {
@@ -338,6 +339,16 @@ bool nk_ui_focus_register(NkUiFocusGraph *graph, const NkUiFocusEntry *entry) {
         graph->capacity = capacity;
     }
     graph->entries[graph->count++] = *entry;
+    return true;
+}
+
+bool nk_ui_focus_link_beside(NkUiFocusGraph *graph, NkUiId id, NkUiId left, NkUiId right) {
+    long at = graph != NULL && id != 0u ? nk_ui_focus_find(graph->entries, graph->count, id) : -1;
+    if (at < 0) {
+        return false;
+    }
+    graph->entries[at].left = left;
+    graph->entries[at].right = right;
     return true;
 }
 

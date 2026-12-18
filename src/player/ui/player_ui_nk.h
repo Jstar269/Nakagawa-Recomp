@@ -649,6 +649,8 @@ typedef struct {
     const char *disc_id;
     const char *badge;              /* the disc's tag; NULL is "Your disc" */
     const char *iso_path;           /* checking: the file being read */
+    bool copied;
+    char copy_size[48];             /* empty when only the expanded ISO's size is known */
     const char *reason;             /* blocked: why, and what to do next */
     const char *profile_note;       /* a refused local title profile, in words */
     const char *profile_details;    /* its refusal, shown as details */
@@ -862,6 +864,7 @@ typedef struct {
     const char *value;          /* "16x", "Off", "Library (On)" on a title's page */
     const char *sentence;
     bool on;                    /* the value that runs is other than Off: its box takes the accent */
+    bool stored_on;             /* the library switch, even when another option overrides it */
     bool inherited;             /* this title follows the library value */
     bool disabled;              /* shown, dimmed and inert: it cannot apply as the page stands */
     const char *disabled_reason;
@@ -1243,6 +1246,27 @@ typedef struct {
     float logical_height;
 } PlayerUiDeveloperLogModel;
 
+/* The build card's scrolling from one frame to the next (player_ui_screen_build): the card
+   keeps the newest output line in view until the player scrolls it away. The host keeps one
+   for each build and zeroes it when a new build starts. */
+typedef struct {
+    float offset;                  /* where the last frame left the card */
+    bool known;                    /* offset is the last frame's */
+    /* The player moved the card away from the newest line, so it stays where it was put.
+       Only the player's input sets or clears it: Page Up or Down, the wheel, a drag. */
+    bool held;
+} PlayerUiBuildScroll;
+
+/* What the builder knew of an output line (package_builder_get_output_mark): a step of a
+   known stage that starts, passes or fails, shown as its sentence after a mark. RAW, the
+   zero, shows the line as it is. */
+typedef enum {
+    PLAYER_UI_BUILD_LINE_RAW = 0,
+    PLAYER_UI_BUILD_LINE_STARTED,
+    PLAYER_UI_BUILD_LINE_PASSED,
+    PLAYER_UI_BUILD_LINE_FAILED
+} PlayerUiBuildLineMark;
+
 /* Package build progress (VIEW_BUILDING_PACKAGE). stage is 0-3 for Preflight,
    Extract, Compile and Package, 4 when every stage is done. */
 typedef struct {
@@ -1257,9 +1281,14 @@ typedef struct {
     const char *message;
     unsigned elapsed_ms;
     const char *lines[4];          /* the last output lines, oldest first */
+    /* Each line's mark and, for a marked one, its sentence (a part of lines[i]): the card
+       shows the mark and the sentence. The screen never reads a mark from a line's text. */
+    PlayerUiBuildLineMark marks[4];
+    const char *sentences[4];
     size_t line_count;
     double now_s;                  /* drives the running bar (0 holds it still) */
     const char *queue_line;        /* "2 more games wait in the build queue.", or NULL */
+    PlayerUiBuildScroll *scroll;   /* the host's, kept between frames; NULL follows always */
     float logical_width;
     float logical_height;
 } PlayerUiBuildModel;
@@ -1717,6 +1746,10 @@ size_t player_ui_library_grid_position(const PlayerUiLibraryModel *model, size_t
    layout (nk_ui_element_rect), whichever reaches furthest; false before one was laid out. */
 bool player_ui_library_right_edge(const NkUi *ui, float *right);
 
+/* Base status before launch, package check and rebuild notices take precedence. */
+void player_ui_library_status(PlayerUiTitle *title, const NkUiTheme *theme, bool package_ready,
+                              bool unrecorded, bool seen_boot);
+
 PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model);
 PlayerUiAction player_ui_screen_title(NkUi *ui,
@@ -1901,7 +1934,7 @@ typedef struct {
     const char *name;           /* the cheat's name, as its file gives it */
     const char *state;          /* "On", "Off", "Cannot run" or "On, cannot run" */
     const char *reason;         /* why it cannot run, with the file's line; NULL when it can */
-    bool on;                    /* its button reads Turn off */
+    bool on;                    /* an enabled cheat can always be turned off */
     bool can_turn_on;           /* false: it cannot run, so Turn on is off */
 } PlayerUiCheatsRow;
 
@@ -2122,6 +2155,9 @@ int player_ui_nk_test_route(const PlayerUiNk *player);
 int player_ui_nk_test_build_built(const PlayerUiNk *player);
 /* Test only: the control the next UI focuses, or 0. */
 unsigned player_ui_nk_test_focus(const PlayerUiNk *player);
+/* Test only: where that control is by the last layout, in logical px; false when nothing
+   is focused or it was not laid out. A mouse walk clicks where a control is drawn. */
+bool player_ui_nk_test_focus_rect(const PlayerUiNk *player, NkUiRect *rect);
 /* The window point at the centre of control `id` by the last frame's layout, as a scripted
    mouse event takes it. False when the control's centre is outside the window. */
 bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, float *x, float *y);
