@@ -68,6 +68,17 @@ $(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_P
 	tests/native/native_test_isolation.c tests/native/test_cover_art.c $(PLAYER_EXTRA_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_cover_art$(EXE_EXT)
 endef
 
+define NEWS_TEST_BIN_CMD
+$(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/news.c \
+	tests/native/native_test_isolation.c tests/native/test_news.c $(PLAYER_EXTRA_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_news$(EXE_EXT)
+endef
+
+.PHONY: news-selftest
+news-selftest: native-core-objects-player
+	@$(call nk_mkdir,$(BUILD_ROOT))
+	$(call NEWS_TEST_BIN_CMD)
+	$(BUILD_ROOT_RUN)/test_news$(EXE_EXT)
+
 # The Online play server list (src/player/adhoc_servers.c, #1139): fetched only with Online play
 # on, and checked as untrusted input. The transport is an in-process fake; nothing goes online.
 # The console ID cases (New console ID) write a synthetic registry file in a temporary root.
@@ -648,6 +659,8 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 	$(BUILD_ROOT_RUN)/test_update_check$(EXE_EXT); rc=$$?; \
 		if [ "$$rc" = 77 ]; then echo "SKIP test_update_check link-safety case (exit 77; the reason is printed above)"; \
 		elif [ "$$rc" != 0 ]; then exit "$$rc"; fi
+	$(call NEWS_TEST_BIN_CMD)
+	$(BUILD_ROOT_RUN)/test_news$(EXE_EXT)
 	$(call COVER_ART_TEST_BIN_CMD)
 	$(BUILD_ROOT_RUN)/test_cover_art$(EXE_EXT)
 	$(call ADHOC_SERVERS_TEST_BIN_CMD)

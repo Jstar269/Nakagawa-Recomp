@@ -834,6 +834,24 @@ endif()
 add_test(NAME cover_art_test COMMAND test_cover_art)
 set_tests_properties(cover_art_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
+# Opt-in About news. Its HTTP tests use loopback only.
+add_executable(test_news
+    tests/native/test_news.c
+    tests/native/native_test_isolation.c
+    src/player/package_builder.c
+    src/player/news.c
+)
+target_include_directories(test_news PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/player
+)
+target_link_libraries(test_news PRIVATE nakagawa_core)
+if(WIN32)
+    target_link_libraries(test_news PRIVATE winhttp bcrypt ws2_32)
+endif()
+add_test(NAME news_test COMMAND test_news)
+set_tests_properties(news_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
 # The Online play server list (#1139) on a fake transport; it never touches the internet.
 add_executable(test_adhoc_servers
     tests/native/test_adhoc_servers.c
@@ -1053,6 +1071,7 @@ if(BUILD_PLAYER)
         src/player/cover_art.c
         src/player/adhoc_servers.c
         src/player/cheat_db.c
+        src/player/news.c
         ${NK_UI_CORE_SOURCES}
         ${NK_UI_EDGE_SOURCES}
         src/ui/backend/nk_ui_sdlr.c

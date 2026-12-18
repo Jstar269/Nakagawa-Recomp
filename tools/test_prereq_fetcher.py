@@ -1952,8 +1952,8 @@ DISCORD_PRESENCE_PATHS = ("src/player/discord_presence.c", "src/player/discord_p
 DISCORD_PIPE_PREFIX = "discord-ipc-"
 # The native transport callers: the prerequisite bootstrap (in package_builder.c), the
 # update check, opt-in RetroAchievements requests from main.c, opt-in cover art (#2632), and
-# the Online play server list (#1139). Another caller is a new egress and must name its
-# documented host and opt-in.
+# the Online play server list (#1139) and About news (#4897). Another caller is a new egress
+# and must name its documented host and opt-in.
 COVER_ART_HOSTS = frozenset({"thumbnails.libretro.com"})
 NATIVE_TRANSPORT_CALLERS = frozenset({
     "src/player/package_builder.c",
@@ -1961,6 +1961,7 @@ NATIVE_TRANSPORT_CALLERS = frozenset({
     "src/player/main.c",
     "src/player/cover_art.c",
     "src/player/adhoc_servers.c",
+    "src/player/news.c",
 })
 
 # Shipped code: everything under src/ and the Python the player runs. The player runs
