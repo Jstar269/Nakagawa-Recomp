@@ -3,15 +3,16 @@
 <!--
   Project website for Nakagawa Recomp, published to GitHub Pages by .github/workflows/pages.yml.
   One self-contained page: inline CSS, two small inline scripts (the theme choice, applied before the first paint,
-  and the theme picker), system fonts, and no web fonts. The page itself loads no script or file from another site
-  except the showcase video's YouTube player (youtube-nocookie.com), embedded in the opening section, which runs
-  YouTube's own scripts and video inside its frame. The page stores
+  and the theme picker with the video poster's click-to-play handler), system fonts, and no web fonts. The page itself
+  loads no script or file from another site on load; clicking the showcase video's poster swaps in YouTube's player
+  (youtube-nocookie.com), which runs YouTube's own scripts and video inside its frame. Without script, the poster
+  links directly to the video on YouTube. The page stores
   one thing, the visitor's theme choice, in their own browser. The Nakagawa mark is drawn inline so it follows the
   bar's colours, and the favicon is the mark.
 
   Layout: one calm column under a deep-blue top bar. The opening section carries the monospaced "MIPS → C → x86-64"
-  line that the share card also shows, a Download button that jumps to the download table, and the showcase video,
-  embedded from YouTube at the column's full width. Sections are
+  line that the share card also shows, a Download button that jumps to the download table, and the showcase video's
+  poster at the column's full width, which swaps in YouTube's player on click. Sections are
   separated by space and hairlines. New releases go in as the first row of the download table, with the "Latest"
   badge; the first row's button is filled and older rows' buttons are outlined. Under the table, "What's new"
   is a short list for the newest release: it says nothing the release notes do not, with the same caveats. A row gives its date and size
@@ -177,8 +178,14 @@
     .btn.ghost, .dl tbody tr + tr .btn { background: transparent; color: var(--accent); border-color: var(--accent); }
     .small { font-size: 14px; color: var(--muted); margin: 12px 0 0; }
     .small + .small { margin-top: 6px; }
-    /* The showcase video: YouTube's player, 16:9, the column's full width. */
-    .video { display: block; width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: 8px; margin-top: 28px; }
+    /* The showcase video: a 16:9 poster link that swaps in YouTube's player on click, the column's full width. */
+    .video { position: relative; display: block; width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: 8px;
+      margin-top: 28px; overflow: hidden; }
+    .video img { display: block; width: 100%; height: 100%; object-fit: cover; }
+    .video .play { position: absolute; inset: 0; margin: auto; width: 68px; height: 48px; }
+    .video .play rect { fill: rgba(20, 24, 30, 0.82); }
+    .video:hover .play rect, .video:focus-visible .play rect { fill: var(--accent); }
+    .video .play polygon { fill: #ffffff; }
 
     /* What's new and Why Nakagawa: a short list, in the same measure as a paragraph. */
     ul.new { margin: 0; padding-left: 1.25em; max-width: 64ch; display: grid; gap: 10px; }
@@ -236,10 +243,8 @@
       <div class="in">
         <p class="kicker">MIPS <span class="to">→</span> C <span class="to">→</span> x86-64</p>
         <h1 id="intro-h">Play your PSP games as native Windows programs.</h1>
-        <p class="intro">Nakagawa Recomp translates the code of a PSP game you own into C ahead of time and compiles it
-          into a native Windows program. Like an emulator, its runtime re-creates the PSP's system software, graphics
-          and sound, and a small interpreter runs valid code that wasn't translated, inside code the analyzer found. It
-          includes no games: you play your own copy.</p>
+        <p class="intro">Nakagawa Recomp turns a PSP game you own into a native Windows program for higher frame rates,
+          faster loading and widescreen. It is a work in progress and includes no games: you play your own copy.</p>
         <p class="status">v0.0.4 - Pro Shop is an experimental pre-release for Windows 11; Linux is
           <a href="https://github.com/Jstar269/Nakagawa-Recomp/issues/306">in progress</a>. Hot
           Shots Tennis: Get a Grip is playable, in Authentic, Enhanced or Ace mode, and most other games are untested or stop
@@ -248,10 +253,14 @@
           <a class="btn" href="#download">Download v0.0.4</a>
           <a class="btn ghost" href="https://github.com/Jstar269/Nakagawa-Recomp/blob/main/docs/COMPATIBILITY.md">See what works</a>
         </div>
-        <iframe class="video" src="https://www.youtube-nocookie.com/embed/mddOVOH1U6g"
-          title="Nakagawa Recomp showcase video (2:53), on YouTube"
-          allow="accelerometer; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-          referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
+        <a class="video" href="https://youtu.be/mddOVOH1U6g">
+          <img src="media/hst-rally-poster.png" width="960" height="544"
+            alt="Play the Nakagawa Recomp showcase video (2:53): a rally in Hot Shots Tennis: Get a Grip">
+          <svg class="play" viewBox="0 0 68 48" aria-hidden="true" focusable="false">
+            <rect width="68" height="48" rx="12"/>
+            <polygon points="27,15 27,33 45,24"/>
+          </svg>
+        </a>
         <p class="small">The showcase video (2:53): the launcher, Enhanced and Ace modes, and games still in
           development. <a href="https://youtu.be/mddOVOH1U6g">Watch it on YouTube</a>. The games shown belong to their
           publishers; this site contains no game data, and you need your own copy of a game to play it.</p>
@@ -428,7 +437,8 @@
   </footer>
 
   <script>
-    /* The theme picker. Auto follows the system; a picked theme is remembered in this browser only. */
+    /* The theme picker (Auto follows the system; a picked theme is remembered in this browser only) and the video
+       poster's click-to-play handler. */
     (function () {
       var root = document.documentElement;
       var colours = { light: "#1c3d6e", dark: "#152c50" };
@@ -454,6 +464,29 @@
             else { window.localStorage.setItem("nk-theme", choice); }
           } catch (e) { /* Storage blocked: the choice lasts for this visit only. */ }
         });
+      }
+      var poster = document.querySelector("a.video");
+      if (poster) {
+        function playVideo(event) {
+          if (event.type === "click" && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)) {
+            return;
+          }
+          if (event.type === "keydown" && event.key !== " ") {
+            return;
+          }
+          event.preventDefault();
+          var frame = document.createElement("iframe");
+          frame.className = "video";
+          frame.src = "https://www.youtube-nocookie.com/embed/mddOVOH1U6g?autoplay=1";
+          frame.title = "Nakagawa Recomp showcase video (2:53), on YouTube";
+          frame.allow = "accelerometer; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share";
+          frame.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+          frame.setAttribute("allowfullscreen", "");
+          poster.parentNode.replaceChild(frame, poster);
+          frame.focus();
+        }
+        poster.addEventListener("click", playVideo);
+        poster.addEventListener("keydown", playVideo);
       }
     })();
   </script>
