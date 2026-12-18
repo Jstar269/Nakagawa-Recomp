@@ -23,6 +23,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from typing import Any
 
 TOOLS = Path(__file__).resolve().parent
 if str(TOOLS) not in sys.path:
@@ -187,11 +188,12 @@ class BuildPortableTests(unittest.TestCase):
         (dest / stage_install.MARKER).write_text("{}", encoding="utf-8")
         return {"source_commit": self.commit}
 
-    def _build(self, out: Path, **overrides) -> dict:
-        options = {"stage": self._stage, "verify_runtime": None, "run": _objdump("2.38"),
+    def _build(self, out: Path, **overrides: Any) -> dict[str, Any]:
+        options: dict[str, Any] = {"stage": self._stage, "verify_runtime": None, "run": _objdump("2.38"),
                    "source_date_epoch": "1700000000"}
         options.update(overrides)
-        return linux_portable.build_portable(self.player, out, **options)
+        summary: dict[str, Any] = linux_portable.build_portable(self.player, out, **options)
+        return summary
 
     def test_archive_layout_modes_and_sums(self) -> None:
         summary = self._build(self.folder / "out")
@@ -222,7 +224,7 @@ class BuildPortableTests(unittest.TestCase):
         self.assertEqual(licence, (ROOT / "LICENSE").read_bytes())
         self.assertIn("NK_GLIBC_NEEDED='2.38'", launcher)
         self.assertIn("NK_INTERPRETER='/lib64/ld-linux-x86-64.so.2'", launcher)
-        listed = dict(reversed(line.split("  ", 1)) for line in sums.splitlines())
+        listed = {name: digest for digest, name in (line.split("  ", 1) for line in sums.splitlines())}
         self.assertEqual(set(listed), set(hashes) - {"SHA256SUMS.txt"})
         self.assertTrue(all(listed[name] == hashes[name] for name in listed))
         self.assertTrue(all(not path.exists() for path in self.staged), "the staging folder was left behind")
@@ -239,7 +241,7 @@ class BuildPortableTests(unittest.TestCase):
     def test_refusals_are_named(self) -> None:
         def failing(dest, player, *, repo):
             raise stage_install.InstallError("INSTALL_RUNTIME_STAGE_FAILED: no SDL3")
-        cases = [
+        cases: list[tuple[dict[str, Any], str]] = [
             ({"is_windows": True}, "LINUX_PORTABLE_HOST"),
             ({"stage": failing}, "LINUX_PORTABLE_STAGE_FAILED: INSTALL_RUNTIME_STAGE_FAILED"),
             ({"source_date_epoch": "soon"}, "LINUX_PORTABLE_EPOCH"),
@@ -424,6 +426,11 @@ _BUILD_SWITCH = "NK_LINUX_PORTABLE_BUILD"
                      "(needs the pinned SDL3 and SDL3_ttf)")
 class BuiltArchiveTests(unittest.TestCase):
     """``make linux-portable`` on this checkout, unpacked and started."""
+
+    folder: Path
+    archive: Path
+    names: list[str]
+    root: Path
 
     @classmethod
     def setUpClass(cls) -> None:
