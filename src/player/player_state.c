@@ -774,6 +774,13 @@ void player_app_sync_library(PlayerApp *app) {
             app->selected_game_index = app->game_count - 1;
         }
     }
+    /* Play can still be waiting for the event loop when the library changes. */
+    if (app->request_launch) {
+        app->request_launch_index = player_app_resolve_game(app, &app->request_launch_game);
+        if (app->request_launch_index < 0) player_app_discard_launch_request(app);
+    }
+    if (app->outdated.reminder_visible && !player_app_rebuild_reminder_visible(app))
+        app->outdated.reminder_visible = false;
     /* Each title's package variant follows its enhancement setting before any
        check or launch reads the entries. */
     player_app_refresh_title_enhancements(app);
@@ -1075,6 +1082,23 @@ int player_app_find_game_by_image(const PlayerApp *app, const char *disc_id,
         }
     }
     return -1;
+}
+
+PlayerGameIdentity player_game_identity(const GameRecord *game) {
+    PlayerGameIdentity identity;
+    memcpy(identity.disc_id, game->disc_id, sizeof(identity.disc_id));
+    memcpy(identity.iso_path, game->iso_path, sizeof(identity.iso_path));
+    return identity;
+}
+
+int player_app_resolve_game(const PlayerApp *app, const PlayerGameIdentity *identity) {
+    if (!app || !identity || !identity->disc_id[0]) return -1;
+    /* An open page normally still has its game selected. Avoid a scan every frame. */
+    int index = app->selected_game_index;
+    if (index >= 0 && index < app->game_count &&
+        strcmp(app->games[index].disc_id, identity->disc_id) == 0 &&
+        strcmp(app->games[index].iso_path, identity->iso_path) == 0) return index;
+    return player_app_find_game_by_image(app, identity->disc_id, identity->iso_path);
 }
 
 int player_app_count_games_with_disc_id(const PlayerApp *app, const char *disc_id) {
@@ -8316,6 +8340,7 @@ void player_app_request_launch(PlayerApp *app, int game_index) {
     }
     app->request_launch = true;
     app->request_launch_index = game_index;
+    app->request_launch_game = player_game_identity(&app->games[game_index]);
 }
 
 static bool player_copy_bounded_text(char *destination, size_t destination_size,
@@ -17631,8 +17656,7 @@ bool player_app_request_play(PlayerApp *app, int game_index) {
         nk_platform_file_exists(game->iso_path) && player_app_selected_package_outdated(app, game)) {
         player_app_discard_launch_request(app);
         app->outdated.reminder_visible = true;
-        snprintf(app->outdated.reminder_disc_id, sizeof(app->outdated.reminder_disc_id),
-                 "%s", game->disc_id);
+        app->outdated.reminder_game = player_game_identity(game);
         return false;
     }
     player_app_request_launch(app, game_index);
@@ -17641,7 +17665,7 @@ bool player_app_request_play(PlayerApp *app, int game_index) {
 
 bool player_app_rebuild_reminder_visible(const PlayerApp *app) {
     return app && app->outdated.reminder_visible &&
-           player_app_find_game_by_disc_id(app, app->outdated.reminder_disc_id) >= 0;
+           player_app_resolve_game(app, &app->outdated.reminder_game) >= 0;
 }
 
 /* A build of the reminder's game that starts under the open reminder closes it:
@@ -17650,10 +17674,10 @@ bool player_app_rebuild_reminder_visible(const PlayerApp *app) {
    for good, not hiding it, keeps it from coming back when the build ends (#4658). */
 static void player_rebuild_reminder_close_if_building(PlayerApp *app) {
     if (app->outdated.reminder_visible && app->build_session.is_building &&
-        strcmp(app->build_session.disc_id, app->outdated.reminder_disc_id) == 0) {
+        strcmp(app->build_session.disc_id, app->outdated.reminder_game.disc_id) == 0) {
         app->outdated.reminder_visible = false;
         player_dev_log_add(app, "launch", "%s: reminder closed, its package rebuilds",
-                           app->outdated.reminder_disc_id);
+                           app->outdated.reminder_game.disc_id);
     }
 }
 
@@ -17662,9 +17686,9 @@ void player_app_rebuild_reminder_play_anyway(PlayerApp *app) {
     player_rebuild_reminder_close_if_building(app);
     if (!app->outdated.reminder_visible) return;
     app->outdated.reminder_visible = false;
-    int index = player_app_find_game_by_disc_id(app, app->outdated.reminder_disc_id);
+    int index = player_app_resolve_game(app, &app->outdated.reminder_game);
     if (index < 0) return;
-    if (!player_played_anyway(app, app->outdated.reminder_disc_id)) {
+    if (!player_played_anyway(app, app->outdated.reminder_game.disc_id)) {
         int slots = (int)(sizeof(app->outdated.played_anyway) /
                           sizeof(app->outdated.played_anyway[0]));
         if (app->outdated.played_anyway_count == slots) {
@@ -17674,7 +17698,7 @@ void player_app_rebuild_reminder_play_anyway(PlayerApp *app) {
         }
         snprintf(app->outdated.played_anyway[app->outdated.played_anyway_count++],
                  sizeof(app->outdated.played_anyway[0]), "%s",
-                 app->outdated.reminder_disc_id);
+                 app->outdated.reminder_game.disc_id);
     }
     player_app_request_launch(app, index);
 }
@@ -17682,7 +17706,8 @@ void player_app_rebuild_reminder_play_anyway(PlayerApp *app) {
 void player_app_rebuild_reminder_rebuild_now(PlayerApp *app) {
     if (!app || !app->outdated.reminder_visible) return;
     app->outdated.reminder_visible = false;
-    (void)player_app_rebuild_enqueue(app, app->outdated.reminder_disc_id);
+    if (player_app_resolve_game(app, &app->outdated.reminder_game) < 0) return;
+    (void)player_app_rebuild_enqueue(app, app->outdated.reminder_game.disc_id);
 }
 
 const PlayerRebuildEntry *player_app_rebuild_entry(const PlayerApp *app,

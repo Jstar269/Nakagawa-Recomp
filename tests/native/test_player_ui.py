@@ -342,6 +342,8 @@ def write_large_library(scratch: Path, data: Path, count: int,
     for index in range(count):
         disc_id = first_disc_id if index == 0 and first_disc_id else f"SCAL{index:05d}"
         iso = discs / f"{disc_id}.iso"
+        if iso.exists():  # A second image can carry the same disc ID.
+            iso = discs / f"{disc_id}-{index}.iso"
         synthetic_art_iso(iso, include_picture=False,
                           icon_bytes=png_pixel(index % 251, (index * 7) % 251, 90))
         games.append({
@@ -10745,6 +10747,63 @@ class NativePlayerUiTests(unittest.TestCase):
                  if line.startswith("[PLAYER_UI_TEST] library_order discs=")]
         assert lines, run["stdout"]
         return lines[-1].split("discs=", 1)[1].split(",")
+
+    def test_game_page_follows_its_image_when_the_library_changes(self) -> None:
+        """#4811: move focus on the open page during the expose redraw, so there is
+        no held action to restore the selection when the list changes."""
+        first, second, third = ("SCAL00000", "SCAL00001", "SCAL00002")
+        for change, tile, order in (
+            ("insert", self.SECOND_TILE, ["Inserted1", first, second, third]),
+            ("remove", self.SECOND_TILE, [second, third]),
+            ("reorder", self.SECOND_TILE, [second, first, third]),
+            ("remove", self.FIRST_TILE, [second, third]),
+        ):
+            with self.subTest(change=change, tile=tile):
+                gone = tile == self.FIRST_TILE
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=300", tile, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300",
+                     "MODAL_EXPOSE_AFTER_RIGHT", "WAIT_MS=400"),
+                    library_titles=3, wait_background=True,
+                    env_extra={"NK_UI_TEST_LIST_AFTER_EXPOSE": change})
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(self.library_order(run), order)
+                self.assertEqual(frames[-1]["next_route"], "1" if gone else "2")
+                if gone:
+                    self.assertEqual(frames[-1]["next_at_root"], "1")
+                self.assertEqual(self.opened_titles(frames), [first if gone else second])
+                if not gone:
+                    self.assertEqual(frames[-1]["selected"], str(order.index(second)))
+
+    def test_game_page_follows_its_game_into_remove_after_reorder(self) -> None:
+        """#4811: open and confirm Remove on ordinary frames after the swap."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, "MODAL_EXPOSE_AFTER_RIGHT", "WAIT_MS=200",
+                        *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400"),
+            wait_background=True, env_extra={"NK_UI_TEST_LIST_AFTER_EXPOSE": "reorder"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(self.REMOVE_CONFIRM, [frame["next_focus"] for frame in frames])
+        self.assertEqual(self.library_order(run), ["TEST00006"])
+        self.assertEqual(frames[-1]["next_at_root"], "1")
+
+    def test_game_page_follows_no_other_image_into_remove(self) -> None:
+        """#4811: Remove opens in the expose redraw. The image leaves, and another
+        image of the same disc takes its position. Both dialog and page must close."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE,
+                        "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400"),
+            library_titles=2, library_first_disc_id="SCAL00001", wait_background=True,
+            env_extra={"NK_UI_TEST_LIST_AFTER_EXPOSE": "remove"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[0]["games"], "2")
+        self.assertEqual(self.opened_titles(frames), ["SCAL00001"])
+        self.assertEqual(self.library_order(run), ["SCAL00001"])
+        self.assertEqual(frames[-1]["next_route"], "1")
+        self.assertEqual(frames[-1]["next_at_root"], "1")
 
     def test_a_held_remove_names_its_game_not_its_position(self) -> None:
         """#4555: the expose redraw confirms Remove from library, and the library changes
