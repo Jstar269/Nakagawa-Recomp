@@ -221,6 +221,18 @@ static NkUiTextBackend screen_test_text_backend(void) {
     return backend;
 }
 
+typedef struct {
+    NkUiTextBackend inner;
+    size_t measure_calls;
+} ScreenCountingTextBackend;
+
+static NkUiTextSize screen_counting_measure(void *user, int font, int px,
+                                            const char *s, size_t n) {
+    ScreenCountingTextBackend *ctx = (ScreenCountingTextBackend *)user;
+    ctx->measure_calls++;
+    return ctx->inner.measure(ctx->inner.user, font, px, s, n);
+}
+
 static void set_test_viewport(NkUi *ui, int width, int height) {
     NkUiViewport viewport = {width, height, 1.0f, 100, 100, 0.0f, 0.0f};
     nk_ui_set_viewport(ui, &viewport);
@@ -5864,6 +5876,163 @@ static void test_settings_pages(void) {
                           saw_end_marker,
                       "in-app document viewer wraps long lines at Large/Larger text sizes and "
                       "reaches every suffix by scrolling");
+                nk_ui_destroy(ui);
+            }
+        }
+        /* #4642: wrapped licence rows are cached for the active document, width and font
+           metrics so stationary frames and paging never re-wrap the document from line 0,
+           while text size or width changes rebuild the cache and closing frees it. */
+        {
+            const NkUiId doc_box_id = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x002001u);
+            ScreenCountingTextBackend counter;
+            NkUiTextBackend backend;
+            NkUiConfig config;
+            NkUiViewport viewport = {1280, 720, 1.0f, 100, 100, 0.0f, 0.0f};
+            PlayerUiSettingsModel model;
+            NkUi *ui;
+            const char *doc_lines[400];
+            char doc_buf[400][160];
+            size_t frame1_calls = 0u;
+            size_t frame2_calls = 0u;
+            size_t max_page_calls = 0u;
+            size_t bottom_stationary_calls = 0u;
+            bool reached_bottom = false;
+            size_t scale_rebuild_calls = 0u;
+            size_t scale_cached_calls = 0u;
+            size_t width_rebuild_calls = 0u;
+            size_t width_cached_calls = 0u;
+            NkUiScrollState scroll_wide;
+            NkUiScrollState scroll_narrow;
+            for (size_t i = 0u; i < 399u; ++i) {
+                int n = snprintf(doc_buf[i], sizeof(doc_buf[i]),
+                                 "Licence line %03zu: Copyright (C) 2026 Nakagawa Recomp "
+                                 "contributors, redistributed under the GNU General Public "
+                                 "License version 3 or later.",
+                                 i + 1u);
+                CHECK(n > 0 && (size_t)n < sizeof(doc_buf[i]), "cached doc line formatted");
+                doc_lines[i] = doc_buf[i];
+            }
+            {
+                int n = snprintf(doc_buf[399], sizeof(doc_buf[399]),
+                                 "Final wrapped line of the document ending with "
+                                 "CACHED_TAIL_REACHABLE_MARKER");
+                CHECK(n > 0 && (size_t)n < sizeof(doc_buf[399]), "cached doc tail formatted");
+                doc_lines[399] = doc_buf[399];
+            }
+            memset(&counter, 0, sizeof(counter));
+            counter.inner = nk_ui_text_fixed();
+            backend = counter.inner;
+            backend.user = &counter;
+            backend.measure = screen_counting_measure;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            config.text = &backend;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "license doc cache regression ui created");
+            if (ui != NULL) {
+                nk_ui_set_viewport(ui, &viewport);
+                memset(&model, 0, sizeof(model));
+                model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+                model.host = NK_HOST_ANDROID;
+                model.license_doc_kind = PLAYER_UI_LICENSE_DOC_CREDITS;
+                model.license_doc_lines = doc_lines;
+                model.license_doc_line_count = 400u;
+                model.logical_width = 1280.0f;
+                model.logical_height = 720.0f;
+
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                frame1_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                frame2_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                for (int page = 0; page < 100; ++page) {
+                    NkUiEvent ev;
+                    NkUiScrollState scroll;
+                    memset(&ev, 0, sizeof(ev));
+                    ev.type = NK_UI_EV_PAGE;
+                    ev.dir = NK_UI_DIR_RIGHT;
+                    ev.down = true;
+                    nk_ui_push_event(ui, &ev);
+                    counter.measure_calls = 0u;
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_settings(ui, &model);
+                    if (counter.measure_calls > max_page_calls) {
+                        max_page_calls = counter.measure_calls;
+                    }
+                    (void)end_frame(ui);
+                    if (nk_ui_scroll_state(ui, doc_box_id, &scroll) &&
+                        scroll.max_offset > 0.0f &&
+                        scroll.offset >= scroll.max_offset - 0.5f) {
+                        reached_bottom = true;
+                        break;
+                    }
+                }
+
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                bottom_stationary_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                viewport.text_size_pct = 150;
+                nk_ui_set_viewport(ui, &viewport);
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                scale_rebuild_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                scale_cached_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                memset(&scroll_wide, 0, sizeof(scroll_wide));
+                (void)nk_ui_scroll_state(ui, doc_box_id, &scroll_wide);
+
+                viewport.pixel_w = 640;
+                model.logical_width = 640.0f;
+                nk_ui_set_viewport(ui, &viewport);
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                width_rebuild_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                width_cached_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                memset(&scroll_narrow, 0, sizeof(scroll_narrow));
+                (void)nk_ui_scroll_state(ui, doc_box_id, &scroll_narrow);
+
+                CHECK(frame1_calls >= 400u && frame2_calls == 0u &&
+                          reached_bottom && max_page_calls < frame1_calls / 4u &&
+                          bottom_stationary_calls == 0u,
+                      "in-app document viewer caches wrapped rows across stationary and paged "
+                      "frames without re-measuring the document");
+                CHECK(scale_rebuild_calls >= 400u && scale_cached_calls == 0u &&
+                          width_rebuild_calls >= 400u && width_cached_calls == 0u &&
+                          scroll_narrow.max_offset > scroll_wide.max_offset,
+                      "in-app document viewer rebuilds wrapped row cache when text size or "
+                      "available width changes");
+
+                model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                (void)end_frame(ui);
+                CHECK(nk_ui_screen_cache(ui) == NULL,
+                      "leaving the in-app document viewer frees its wrapped row cache");
                 nk_ui_destroy(ui);
             }
         }

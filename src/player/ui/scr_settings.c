@@ -16,6 +16,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define SET_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, (offset))
@@ -1494,6 +1495,182 @@ static size_t settings_license_doc_wrap_next(const NkUi *ui, const NkUiTextStyle
     }
     *out_next_seg = fits;
     return fits - seg;
+}
+
+/* Bounded wrapped-row cache for PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC (#4642).
+   The loader caps documents at 262,144 bytes (player_app_open_license_document),
+   so at most 262,145 visual rows can exist even at 1 byte per row. */
+#define SETTINGS_LICENSE_DOC_MAX_ROWS 262145u
+
+typedef struct {
+    uint32_t line_index;
+    uint32_t offset;
+    uint32_t length;
+} SettingsLicenseDocRow;
+
+typedef struct {
+    bool valid;
+    PlayerUiLicenseDoc doc_kind;
+    const char *const *lines_ptr;
+    size_t line_count;
+    const char *first_line_ptr;
+    const char *last_line_ptr;
+    uint64_t content_hash;
+    float text_width;
+    float text_scale;
+    float density;
+    int font;
+    int size_px;
+    float letter_spacing;
+    float line_height;
+    float total_height;
+    SettingsLicenseDocRow *rows;
+    size_t row_count;
+    size_t row_cap;
+} SettingsLicenseDocCache;
+
+static void settings_license_doc_cache_destroy(void *ptr) {
+    SettingsLicenseDocCache *cache = (SettingsLicenseDocCache *)ptr;
+    if (cache == NULL) return;
+    free(cache->rows);
+    free(cache);
+}
+
+static uint64_t settings_license_doc_hash(const char *const *lines, size_t count) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0u; i < count; ++i) {
+        const char *line = lines[i];
+        if (line != NULL) {
+            for (const unsigned char *p = (const unsigned char *)line; *p != '\0'; ++p) {
+                h ^= (uint64_t)(*p);
+                h *= 1099511628211ULL;
+            }
+        }
+        h ^= 0xFFu;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool settings_license_doc_cache_push(SettingsLicenseDocCache *cache,
+                                            size_t line_index, size_t offset, size_t length) {
+    if (cache->row_count >= (size_t)SETTINGS_LICENSE_DOC_MAX_ROWS) {
+        return false;
+    }
+    if (line_index > (size_t)UINT32_MAX || offset > (size_t)UINT32_MAX ||
+        length > (size_t)UINT32_MAX) {
+        return false;
+    }
+    if (cache->row_count == cache->row_cap) {
+        size_t next_cap = cache->row_cap > 0u ? cache->row_cap * 2u : 256u;
+        SettingsLicenseDocRow *grown;
+        if (next_cap > (size_t)SETTINGS_LICENSE_DOC_MAX_ROWS) {
+            next_cap = (size_t)SETTINGS_LICENSE_DOC_MAX_ROWS;
+        }
+        if (next_cap <= cache->row_cap ||
+            next_cap > SIZE_MAX / sizeof(SettingsLicenseDocRow)) {
+            return false;
+        }
+        grown = (SettingsLicenseDocRow *)realloc(cache->rows,
+                                                 next_cap * sizeof(SettingsLicenseDocRow));
+        if (grown == NULL) {
+            return false;
+        }
+        cache->rows = grown;
+        cache->row_cap = next_cap;
+    }
+    cache->rows[cache->row_count].line_index = (uint32_t)line_index;
+    cache->rows[cache->row_count].offset = (uint32_t)offset;
+    cache->rows[cache->row_count].length = (uint32_t)length;
+    cache->row_count++;
+    return true;
+}
+
+static SettingsLicenseDocCache *settings_license_doc_cache_get(
+    NkUi *ui, const PlayerUiSettingsModel *model, const NkUiTextStyle *style,
+    float text_width, float line_h) {
+    size_t logical_count = model->license_doc_lines != NULL ? model->license_doc_line_count : 0u;
+    const char *first_line = logical_count > 0u ? model->license_doc_lines[0] : NULL;
+    const char *last_line = logical_count > 0u ? model->license_doc_lines[logical_count - 1u] : NULL;
+    uint64_t content_hash = logical_count > 0u
+        ? settings_license_doc_hash(model->license_doc_lines, logical_count)
+        : 0u;
+    float text_scale = nk_ui_text_scale(ui);
+    float density = nk_ui_density(ui);
+    SettingsLicenseDocCache *cache = (SettingsLicenseDocCache *)nk_ui_screen_cache(ui);
+    if (cache != NULL && cache->valid &&
+        cache->doc_kind == model->license_doc_kind &&
+        cache->lines_ptr == model->license_doc_lines &&
+        cache->line_count == logical_count &&
+        cache->first_line_ptr == first_line &&
+        cache->last_line_ptr == last_line &&
+        cache->content_hash == content_hash &&
+        cache->text_width == text_width &&
+        cache->text_scale == text_scale &&
+        cache->density == density &&
+        cache->font == style->font &&
+        cache->size_px == style->size_px &&
+        cache->letter_spacing == style->letter_spacing &&
+        cache->line_height == style->line_height) {
+        return cache;
+    }
+    if (cache == NULL) {
+        cache = (SettingsLicenseDocCache *)calloc(1u, sizeof(*cache));
+        if (cache == NULL) {
+            nk_ui_report_screen_cache_error(ui);
+            return NULL;
+        }
+        nk_ui_set_screen_cache(ui, cache, settings_license_doc_cache_destroy);
+    }
+    cache->valid = false;
+    cache->row_count = 0u;
+    cache->total_height = 0.0f;
+    for (size_t i = 0u; i < logical_count; ++i) {
+        const char *line = model->license_doc_lines[i];
+        if (line == NULL || line[0] == '\0') {
+            if (!settings_license_doc_cache_push(cache, i, 0u, 0u)) {
+                free(cache->rows);
+                cache->rows = NULL;
+                cache->row_cap = 0u;
+                cache->row_count = 0u;
+                nk_ui_report_screen_cache_error(ui);
+                return NULL;
+            }
+        } else {
+            size_t len = strlen(line);
+            size_t seg = 0u;
+            while (seg < len) {
+                size_t next_seg = len;
+                size_t take = settings_license_doc_wrap_next(ui, style, text_width, line, len, seg,
+                                                             &next_seg);
+                if (!settings_license_doc_cache_push(cache, i, seg, take)) {
+                    free(cache->rows);
+                    cache->rows = NULL;
+                    cache->row_cap = 0u;
+                    cache->row_count = 0u;
+                    nk_ui_report_screen_cache_error(ui);
+                    return NULL;
+                }
+                seg = next_seg;
+            }
+        }
+    }
+    cache->doc_kind = model->license_doc_kind;
+    cache->lines_ptr = model->license_doc_lines;
+    cache->line_count = logical_count;
+    cache->first_line_ptr = first_line;
+    cache->last_line_ptr = last_line;
+    cache->content_hash = content_hash;
+    cache->text_width = text_width;
+    cache->text_scale = text_scale;
+    cache->density = density;
+    cache->font = style->font;
+    cache->size_px = style->size_px;
+    cache->letter_spacing = style->letter_spacing;
+    cache->line_height = style->line_height;
+    cache->total_height = (float)cache->row_count * line_h;
+    cache->valid = true;
+    return cache;
 }
 
 static void settings_enhanced_scrollbar(NkUi *ui, NkUiId id, NkUiId list) {
@@ -3703,7 +3880,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         float offset = 0.0f;
         NkUiScrollState scroll;
         NkUiNavDir page_dir;
-        size_t logical_count = model->license_doc_lines != NULL ? model->license_doc_line_count : 0u;
+        SettingsLicenseDocCache *cache;
         size_t total_rows = 0u;
         size_t first;
         size_t last;
@@ -3713,23 +3890,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         box_h = height - NK_UI_TOP_BAR_HEIGHT - NK_UI_PROMPT_BAR_HEIGHT - 220.0f;
         if (box_h < 6.0f * line_h) box_h = 6.0f * line_h;
         if (box_h > 460.0f) box_h = 460.0f;
-        for (size_t i = 0u; i < logical_count; ++i) {
-            const char *line = model->license_doc_lines[i];
-            if (line == NULL || line[0] == '\0') {
-                total_rows++;
-            } else {
-                size_t len = strlen(line);
-                size_t seg = 0u;
-                while (seg < len) {
-                    size_t next_seg = len;
-                    (void)settings_license_doc_wrap_next(ui, &data, text_width, line, len, seg,
-                                                         &next_seg);
-                    total_rows++;
-                    seg = next_seg;
-                }
-            }
-        }
-        end = (float)total_rows * line_h > box_h ? (float)total_rows * line_h - box_h : 0.0f;
+        cache = settings_license_doc_cache_get(ui, model, &data, text_width, line_h);
+        if (cache == NULL) break;
+        total_rows = cache->row_count;
+        end = cache->total_height > box_h ? cache->total_height - box_h : 0.0f;
         if (nk_ui_scroll_state(ui, doc_box_id, &scroll)) offset = scroll.offset;
         while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page_dir)) {
             offset += page_dir == NK_UI_DIR_RIGHT ? box_h - line_h : line_h - box_h;
@@ -3756,42 +3920,22 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 box.padding_left = box.padding_right = 14.0f;
                 box.scroll = true;
                 if (nk_ui_begin_container(ui, doc_box_id, &box, &style)) {
-                    size_t row_idx = 0u;
                     nk_ui_spacer(ui, doc_top_spacer, sizing_fixed(1.0f),
                                  sizing_fixed((float)first * line_h));
-                    for (size_t i = 0u; i < logical_count && row_idx < last; ++i) {
-                        const char *line = model->license_doc_lines[i];
-                        if (line == NULL || line[0] == '\0') {
-                            if (row_idx >= first) {
-                                nk_ui_text(ui, (NkUiId)(doc_lines_base + (NkUiId)row_idx), " ",
-                                           &data);
-                            }
-                            row_idx++;
+                    for (size_t row_idx = first; row_idx < last; ++row_idx) {
+                        const SettingsLicenseDocRow *row = &cache->rows[row_idx];
+                        const char *line = model->license_doc_lines[row->line_index];
+                        char row_buf[2048];
+                        size_t copy_len = row->length < sizeof(row_buf) - 1u
+                            ? (size_t)row->length : sizeof(row_buf) - 1u;
+                        if (line == NULL || copy_len == 0u) {
+                            nk_ui_text(ui, (NkUiId)(doc_lines_base + (NkUiId)row_idx), " ",
+                                       &data);
                         } else {
-                            size_t len = strlen(line);
-                            size_t seg = 0u;
-                            while (seg < len && row_idx < last) {
-                                size_t next_seg = len;
-                                size_t take = settings_license_doc_wrap_next(ui, &data, text_width,
-                                                                             line, len, seg,
-                                                                             &next_seg);
-                                if (row_idx >= first) {
-                                    char row_buf[2048];
-                                    size_t copy_len = take < sizeof(row_buf) - 1u
-                                        ? take : sizeof(row_buf) - 1u;
-                                    if (copy_len == 0u) {
-                                        nk_ui_text(ui, (NkUiId)(doc_lines_base + (NkUiId)row_idx),
-                                                   " ", &data);
-                                    } else {
-                                        memcpy(row_buf, line + seg, copy_len);
-                                        row_buf[copy_len] = '\0';
-                                        nk_ui_text(ui, (NkUiId)(doc_lines_base + (NkUiId)row_idx),
-                                                   row_buf, &data);
-                                    }
-                                }
-                                row_idx++;
-                                seg = next_seg;
-                            }
+                            memcpy(row_buf, line + row->offset, copy_len);
+                            row_buf[copy_len] = '\0';
+                            nk_ui_text(ui, (NkUiId)(doc_lines_base + (NkUiId)row_idx),
+                                       row_buf, &data);
                         }
                     }
                     nk_ui_spacer(ui, doc_bot_spacer, sizing_fixed(1.0f),
@@ -4067,6 +4211,9 @@ PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *
     float width;
     float height;
     if (ui == NULL || model == NULL) return result;
+    if (model->page != PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC && nk_ui_screen_cache(ui) != NULL) {
+        nk_ui_set_screen_cache(ui, NULL, NULL);
+    }
     width = model->logical_width > 80.0f ? model->logical_width : 1280.0f;
     height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
     if (model->page != PLAYER_UI_SETTINGS_PAGE_MAIN) {

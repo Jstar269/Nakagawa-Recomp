@@ -91,6 +91,7 @@ enum {
     NK_UI_ERROR_OPEN_CONTAINER,
     NK_UI_ERROR_DRAW,
     NK_UI_ERROR_EVENT_QUEUE,
+    NK_UI_ERROR_SCREEN_CACHE,
     NK_UI_ERROR_END             /* one past the last; stays at most 29 */
 };
 /* Compile-time check in the C99 form (no _Static_assert under -std=c99): an
@@ -196,6 +197,8 @@ struct NkUi {
     size_t tap_count;
     bool taps_queued;
     bool tapped_back;
+    void *screen_cache;
+    void (*screen_cache_destroy)(void *cache);
 };
 
 void *nk_ui_clay_create(size_t arena_bytes, float width, float height,
@@ -555,6 +558,11 @@ NkUi *nk_ui_create(const NkUiConfig *config) {
 void nk_ui_destroy(NkUi *ui) {
     if (ui == NULL) {
         return;
+    }
+    if (ui->screen_cache != NULL && ui->screen_cache_destroy != NULL) {
+        ui->screen_cache_destroy(ui->screen_cache);
+        ui->screen_cache = NULL;
+        ui->screen_cache_destroy = NULL;
     }
     nk_ui_clay_destroy(ui->clay);
     nk_ui_focus_graph_destroy(ui->focus_graph);
@@ -1065,8 +1073,39 @@ float nk_ui_text_scale(const NkUi *ui) {
     return ui != NULL ? ui->text_scale : 1.0f;
 }
 
+float nk_ui_density(const NkUi *ui) {
+    return ui != NULL ? ui->scale.density : 1.0f;
+}
+
 float nk_ui_layout_width(const NkUi *ui) {
     return ui != NULL ? ui->scale.logical_w : 0.0f;
+}
+
+void *nk_ui_screen_cache(const NkUi *ui) {
+    return ui != NULL ? ui->screen_cache : NULL;
+}
+
+void nk_ui_set_screen_cache(NkUi *ui, void *cache, void (*destroy)(void *cache)) {
+    if (ui == NULL) {
+        if (cache != NULL && destroy != NULL) {
+            destroy(cache);
+        }
+        return;
+    }
+    if (ui->screen_cache != NULL && ui->screen_cache != cache &&
+        ui->screen_cache_destroy != NULL) {
+        ui->screen_cache_destroy(ui->screen_cache);
+    }
+    ui->screen_cache = cache;
+    ui->screen_cache_destroy = cache != NULL ? destroy : NULL;
+}
+
+void nk_ui_report_screen_cache_error(NkUi *ui) {
+    if (ui == NULL) {
+        return;
+    }
+    nk_ui_fail(ui, NK_UI_ERROR_SCREEN_CACHE, "SCREEN_CACHE_FULL",
+               "screen cache exceeded capacity or allocation failed");
 }
 
 float nk_ui_text_width(const NkUi *ui, const char *text, const NkUiTextStyle *style) {

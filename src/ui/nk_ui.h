@@ -494,8 +494,17 @@ int nk_ui_list_line_count(const NkUi *ui, const char *list, const NkUiTextStyle 
    it: only type grows, so a screen that reserves room for a run of text in
    logical px reserves it from the text's own measurements, not a constant. */
 float nk_ui_text_scale(const NkUi *ui);
+/* The layout density (NkUiScale.density for the last viewport set). */
+float nk_ui_density(const NkUi *ui);
 /* The width the layout has (NkUiScale.logical_w for the last viewport set). */
 float nk_ui_layout_width(const NkUi *ui);
+/* Screen-owned cache attached to a UI instance: freed automatically on
+   nk_ui_destroy or when replaced with NULL. */
+void *nk_ui_screen_cache(const NkUi *ui);
+void nk_ui_set_screen_cache(NkUi *ui, void *cache, void (*destroy)(void *cache));
+/* Report a fatal screen-cache allocation or limit failure through report_error
+   and drop the current frame rather than drawing partial content. */
+void nk_ui_report_screen_cache_error(NkUi *ui);
 /* How wide `text` lays out in `style` on one line, in layout units, at the
    current text size and after the host's display rules. */
 float nk_ui_text_width(const NkUi *ui, const char *text, const NkUiTextStyle *style);
