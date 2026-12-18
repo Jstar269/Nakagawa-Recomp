@@ -162,9 +162,14 @@ static atomic_int s_hle_init_state;
  * not change after process launch, so cache the logging switch instead of
  * searching the environment on every guest syscall. */
 int hle_log_on(void) {
+#ifdef SR_HLE_THREAD_SELFTEST
+    /* The fixture toggles logging around the standard stream writes. */
+    return getenv("SR_HLELOG") != NULL;
+#else
     static int enabled = -1;
     if (enabled < 0) enabled = getenv("SR_HLELOG") != NULL;
     return enabled;
+#endif
 }
 
 static int hle_nidlog_on(void) {
@@ -1608,7 +1613,7 @@ int sreg_walk(const char *path, int create, uint8_t flags, uint32_t *err, int *c
                     !(flags & SREG_NODE_READONLY)) {
                     /* A read-only subtree is generated from the served fonts: an open cannot add to
                      * it, so a missing entry (an absent font index) finds nothing. */
-                    fprintf(stderr, "sceReg: \"%s\" is not served: the font subtree is read-only and an "
+                    nk_guest_log("sceReg: \"%s\" is not served: the font subtree is read-only and an "
                                     "open does not create entries in it\n", path);
                     *err = SREG_ERR_NOT_FOUND;
                     return -1;
@@ -3813,7 +3818,7 @@ uint32_t hle_io_raw_device_boundary(IoRawDeviceBoundary operation,
                                                  bit, memory_order_acq_rel);
     if (!(previous & bit)) {
         if (path && path[0])
-            fprintf(stderr,
+            nk_guest_log(
                     "SEMANTIC_BOUNDARY: IO_RAW_DEVICE_OPERATION: %s on raw device '%s' "
                     "is not supported yet (0x80010086)\n", api, path);
         else
@@ -4613,7 +4618,8 @@ void sr_hle_init(void) {
     hle_register_ctrl_sampling_handlers();
     sr_hle_power_register_lock();
     hle_register_gpi_gpo_handlers();
-    hle_register_std_handle_handlers();
+    hle_register_init_kernel_utils_1();
+    hle_register_init_kernel_utils_2();
     hle_register_mpeg_shared_handlers();
     hle_register_psmf_player_handlers();
     hle_register_partition_savedata_handlers();

@@ -16,6 +16,7 @@ import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.util.function.BooleanSupplier;
 
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
@@ -50,7 +51,7 @@ public class TitleActivity extends SDLActivity {
     /** The launcher's exit file for this launch, from the env extra, or null. */
     private String mExitFile;
     private FileObserver mStartupObserver;
-    private boolean mStartupStopPending;
+    private BooleanSupplier mStartupStopPending;
     private String mLibraryName = "";
     private String mLibraryPath = "";
     private String[] mArgs = new String[0];
@@ -137,24 +138,33 @@ public class TitleActivity extends SDLActivity {
             final TitleLibrary.Startup startup = new TitleLibrary.Startup();
             long offset;
 
-            @Override
-            public void onEvent(int event, String path) {
-                if (!log.getName().equals(path) || startup.frame || startup.stop) return;
+            private boolean readEvents() {
                 try (FileInputStream file = new FileInputStream(log)) {
                     file.getChannel().position(offset);
                     BufferedInputStream input = new BufferedInputStream(file);
-                    int c;
-                    while (!startup.frame && (c = input.read()) >= 0) {
+                    long end = file.getChannel().size();
+                    while (!startup.frame && offset < end) {
+                        int c = input.read();
+                        if (c < 0) return false;
                         startup.accept(c);
                         offset++;
                     }
+                    return offset <= end;
                 } catch (IOException e) {
                     Log.w(NakagawaHost.TAG, "Could not read the game's startup events", e);
+                    return false;
                 }
+            }
+
+            @Override
+            public void onEvent(int event, String path) {
+                if (!log.getName().equals(path) || startup.frame || startup.stop || !readEvents()) return;
                 if (startup.frame || startup.stop) stopWatching();
                 if (startup.stop && !startup.frame) {
                     runOnUiThread(() -> {
-                        mStartupStopPending = true;
+                        // A second write can precede either this callback or focus, even
+                        // when Android has not yet delivered its MODIFY notification.
+                        mStartupStopPending = () -> readEvents() && !startup.frame;
                         if (hasWindowFocus()) showStartupStop();
                     });
                 }
@@ -167,12 +177,13 @@ public class TitleActivity extends SDLActivity {
     @Override
     public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if (focused && mStartupStopPending) showStartupStop();
+        if (focused && mStartupStopPending != null) showStartupStop();
     }
 
     private void showStartupStop() {
-        mStartupStopPending = false;
-        if (!isFinishing() && !isDestroyed()) {
+        BooleanSupplier pending = mStartupStopPending;
+        mStartupStopPending = null;
+        if (!isFinishing() && !isDestroyed() && pending.getAsBoolean()) {
             startActivity(new Intent(this, LauncherActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
         }

@@ -26,8 +26,8 @@ Classes are listed strongest first. A path takes the first class whose source na
 | `hardware-measured` | 64 | 77 |
 | `ppsspp-derived` | 201 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 404 | 187 |
-| `unverified` | 60 | 22 |
+| `synthetic` | 407 | 187 |
+| `unverified` | 57 | 22 |
 | total | 729 | 374 |
 
 The VFPU census also lists 301 forms the runtime refuses at the
@@ -85,7 +85,7 @@ a title that translates none has generated code unchanged.
 
 | NID | Name | Subsystem | Class | Basis |
 | --- | --- | --- | --- | --- |
-| `0x00061e74` | `newlibModuleStreamWrite` | kernel_utils | `unverified` | no recorded evidence |
+| `0x00061e74` | `newlibModuleStreamWrite` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0x011f03c1` | `sceRtcGetAccumulativeTime` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x01562ba3` | `sceAudioOutput2Reserve` | audio | `hardware-measured` | PSP oracle PSP-HLE-AUDIO-SRC-001 |
 | `0x01977054` | `sceMpegGetUserdataAu` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
@@ -141,7 +141,7 @@ a title that translates none has generated code unchanged.
 | `0x132f1eca` | `sceAtracReinit` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x13407f13` | `sceMpegRingbufferDestruct` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x136caf51` | `sceAudioOutputBlocking` | audio | `ppsspp-derived` | registry notes name PPSSPP; unlinked hardware note |
-| `0x13a5abef` | `sceKernelPrintf` | kernel_utils | `unverified` | no recorded evidence |
+| `0x13a5abef` | `sceKernelPrintf` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0x13f592bc` | `sceAudioOutputPannedBlocking` | audio | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x1575d64b` | `sceAtracLowLevelInitDecoder` | audio_codec | `unverified` | no recorded evidence |
 | `0x1579a159` | `sceUtilityLoadNetModule` | utility | `synthetic` | HLE selftest dispatch |
@@ -661,7 +661,7 @@ a title that translates none has generated code unchanged.
 | `0xca04a2b9` | `sceKernelRegisterSubIntrHandler` | kernel_interrupt | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xca3ca3d2` | `sceAtracGetBufferInfoForReseting` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0xca5eda6f` | `sceNetAdhocMatchingCreate` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
-| `0xcab439df` | `printf` | kernel_utils | `unverified` | no recorded evidence |
+| `0xcab439df` | `printf` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0xcb05f8d6` | `sceIoGetAsyncStat` | io | `unverified` | no recorded evidence |
 | `0xcb2e439e` | `sceAudioSetChannelDataLen` | audio | `synthetic` | HLE selftest dispatch |
 | `0xcbcd4f79` | `__sceSasSetSimpleADSR` | audio | `synthetic` | HLE selftest dispatch |

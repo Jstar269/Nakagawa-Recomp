@@ -2465,7 +2465,7 @@ void sr_hle_test_saves_claims_reset(void) {
  * without PSP_O_TRUNC. PSP_O_EXCL without PSP_O_CREAT opens the existing file. */
 static uint32_t io_open_exclusive_existing(const char *path) {
     if (data_io_log_on())
-        fprintf(stderr, "sceIoOpen: %s exists; PSP_O_CREAT|PSP_O_EXCL answers EEXIST\n", path);
+        nk_guest_log("sceIoOpen: %s exists; PSP_O_CREAT|PSP_O_EXCL answers EEXIST\n", path);
     return 0x80010011u;
 }
 
@@ -2537,7 +2537,7 @@ int io_restore_truncated_gap(Fd *f) {
 static uint32_t io_open_read_only_create_boundary(const char *path) {
     static atomic_flag reported = ATOMIC_FLAG_INIT;
     if (!atomic_flag_test_and_set_explicit(&reported, memory_order_acq_rel))
-        fprintf(stderr,
+        nk_guest_log(
                 "SEMANTIC_BOUNDARY: IO_OPEN_READ_ONLY_CREATE: sceIoOpen(%s) with PSP_O_CREAT and "
                 "without write access, in a case no PSP cell measures (an existing fatms0: file, "
                 "PSP_O_APPEND, PSP_O_TRUNC on a missing file, PSP_O_EXCL on an existing file or "
@@ -2554,7 +2554,7 @@ static uint32_t io_open_read_only_create_boundary(const char *path) {
 static uint32_t io_open_trunc_boundary(const char *path) {
     static atomic_flag reported = ATOMIC_FLAG_INIT;
     if (!atomic_flag_test_and_set_explicit(&reported, memory_order_acq_rel))
-        fprintf(stderr,
+        nk_guest_log(
                 "SEMANTIC_BOUNDARY: IO_OPEN_TRUNC_UNMEASURED: sceIoOpen(%s) with PSP_O_TRUNC "
                 "without write access or with PSP_O_APPEND, in a case no PSP cell measures, is "
                 "not supported yet (0x80010086)\n", path);
@@ -2579,7 +2579,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
     /* PSP flags: WRONLY=2, RDWR=3, APPEND=0x100, CREAT=0x200, TRUNC=0x400. */
     if (!path) return 0x80010016u;
     if (data_io_log_on())
-        fprintf(stderr, "HLE_IoOpen: opening '%s' flags=0x%x\n", path, flags);
+        nk_guest_log("HLE_IoOpen: opening '%s' flags=0x%x\n", path, flags);
     IoRawDevicePath raw_device = io_raw_device_path(path);
     if (raw_device != IO_RAW_DEVICE_NONE && flags != 0x00000001u &&
         flags != 0x000f0001u)
@@ -2756,7 +2756,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
          * append and read-only streams on their existing policy. */
         const int write_counted = fp && (writing || creating) && !(flags & 0x0100u);
         if (write_counted && setvbuf(fp, NULL, _IONBF, 0u) != 0) {
-            fprintf(stderr, "sceIoOpen: cannot configure counted host writes: %s\n", path);
+            nk_guest_log("sceIoOpen: cannot configure counted host writes: %s\n", path);
             fclose(fp);
             return 0x80010005u;
         }
@@ -2777,7 +2777,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                  * other refusal keeps its code. */
                 if (open_status == SR_CD_INVALID_PATH && sr_cd_ms0_guest_has_dos_device(path))
                     return 0x80010002u;
-                fprintf(stderr, "sceIoOpen: contained Memory Stick path refused (%s): %s\n",
+                nk_guest_log("sceIoOpen: contained Memory Stick path refused (%s): %s\n",
                         path, sr_cd_status_name(open_status));
                 return ms0_posix_psp_error(open_status);
             }
@@ -2792,7 +2792,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                     uint32_t loose_size = 0;
                     int loose_result = data_loose_file_open(key, &loose, &loose_size);
                     if (loose_result < 0) {
-                        fprintf(stderr, "host_data: loose override is unsafe for %s\n", path);
+                        nk_guest_log("host_data: loose override is unsafe for %s\n", path);
                         free(key);
                         return 0x80010005;
                     }
@@ -2801,7 +2801,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                         s_fds[slot].size = loose_size; s_fds[slot].off = 0;
                         s_fds[slot].writable = writing || creating;
                         s_fds[slot].on_umd = 1;
-                        if (data_io_log_on()) fprintf(stderr, "Open(%s) -> loose archive override size=%u\n",
+                        if (data_io_log_on()) nk_guest_log("Open(%s) -> loose archive override size=%u\n",
                                                         path, (unsigned)loose_size);
                         free(key);
                         return (uint32_t)slot;
@@ -2818,12 +2818,12 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                 if (dfp) {
                     uint32_t actual_size = 0;
                     if (!sr_stream_size_u32(dfp, &actual_size)) {
-                        fprintf(stderr, "host_data: indexed asset size is unavailable or exceeds guest limit for %s\n",
+                        nk_guest_log("host_data: indexed asset size is unavailable or exceeds guest limit for %s\n",
                                 path);
                         fclose(dfp);
                         return 0x80010005;
                     }
-                    if (data_io_log_on()) fprintf(stderr, "Open(%s) -> data-root %s size=%u\n",
+                    if (data_io_log_on()) nk_guest_log("Open(%s) -> data-root %s size=%u\n",
                                                     path, entry->host, (unsigned)actual_size);
                     s_fds[slot].used = 1; s_fds[slot].host = dfp; s_fds[slot].lba = 0;
                     s_fds[slot].size = actual_size;
@@ -2835,7 +2835,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                 /* An indexed extracted asset must not silently fall through to an
                  * unrelated ISO or synthetic host path.  Enumeration was complete;
                  * an access-time open failure is a hard, attributed VFS error. */
-                fprintf(stderr, "host_data: indexed asset open failed for %s (errno=%d)\n",
+                nk_guest_log("host_data: indexed asset open failed for %s (errno=%d)\n",
                         path, errno);
                 if (in_iso) goto from_iso;
                 return 0x80010002;
@@ -2854,7 +2854,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                         s_fds[slot].archive_mount = archive_file.mount_index;
                         s_fds[slot].archive_entry = archive_file.entry_index;
                         s_fds[slot].on_umd = 1;
-                        if (data_io_log_on()) fprintf(stderr, "Open(%s) -> XB member size=%u\n",
+                        if (data_io_log_on()) nk_guest_log("Open(%s) -> XB member size=%u\n",
                                                         path, (unsigned)archive_file.size);
                         free(key);
                         return (uint32_t)slot;
@@ -2863,21 +2863,21 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                 }
             }
             if (in_iso) goto from_iso;
-            fprintf(stderr, "sceIoOpen: not found: %s\n", path);
+            nk_guest_log("sceIoOpen: not found: %s\n", path);
             return 0x80010002;
         }
         /* Count an append's progress at fwrite, before a later flush can hide
          * an accepted prefix. Ordinary files keep their existing stream policy. */
         if ((writing || creating) && (flags & 0x0100u) &&
             setvbuf(fp, NULL, _IONBF, 0u) != 0) {
-            fprintf(stderr, "sceIoOpen: cannot configure counted append: %s\n", path);
+            nk_guest_log("sceIoOpen: cannot configure counted append: %s\n", path);
             fclose(fp);
             return 0x80010005u;
         }
         uint32_t host_size = 0;
         if (!sr_stream_size_u32(fp, &host_size)) {
             fclose(fp);
-            fprintf(stderr, "sceIoOpen: host file size is unavailable or exceeds guest limit: %s\n",
+            nk_guest_log("sceIoOpen: host file size is unavailable or exceeds guest limit: %s\n",
                     path);
             return 0x80010005;
         }
@@ -2887,7 +2887,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
             truncated_bytes = io_truncate_keeping_bytes(fp, host_size);
             if (!truncated_bytes) {
                 fclose(fp);
-                fprintf(stderr, "sceIoOpen: PSP_O_TRUNC failed on the host file: %s\n", path);
+                nk_guest_log("sceIoOpen: PSP_O_TRUNC failed on the host file: %s\n", path);
                 return 0x80010005;
             }
             host_size = 0;
@@ -3021,11 +3021,11 @@ static int hle_enhancement_attach(int slot, const char *path, uint32_t flags) {
         f->off = 0;
         entry->served = 1;
         if (data_io_log_on())
-            fprintf(stderr, "Open(%s) -> enhancement data file size=%u\n", path, entry->size);
+            nk_guest_log("Open(%s) -> enhancement data file size=%u\n", path, entry->size);
         free(key);
         return 1;
     }
-    fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: %s (%s) does not hold the stock bytes the "
+    nk_guest_log("ENHANCEMENT_DATA_MISMATCH: %s (%s) does not hold the stock bytes the "
                     "enhancement package rewrites\n",
             path, read_ok ? "digest differs" : "read failed");
     free(key);

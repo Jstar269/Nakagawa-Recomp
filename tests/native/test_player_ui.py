@@ -11540,11 +11540,31 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertNotIn("READY", ended.upper())
                     self.assertIn("PGD_SETUP_UNAVAILABLE", ended)
 
+    def test_startup_stop_rejects_malformed_issue(self) -> None:
+        stop = "BOOT_EVENT phase=stop reason=semantic-boundary boundary=unsupported-interpreter-form"
+        for suffix in (" garbage issue=308", " issue=+308", " issue=0308", " issue=308 extra"):
+            with self.subTest(suffix=suffix):
+                live, ended = self.startup_stop_draws(stop + suffix + "\n")
+                self.assertNotIn("QUIT TO LIBRARY", live.upper())
+                self.assertIn("READY", ended.upper())
+
+    def test_startup_stop_diagnostic_is_not_a_frame(self) -> None:
+        live, ended = self.startup_stop_draws(
+            "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: diagnostic BOOT_EVENT phase=first_frame\n"
+            "BOOT_EVENT phase=first_frame source=gpu presented=1 extra\n")
+        self.assertIn("QUIT TO LIBRARY", live.upper())
+        self.assertIn("STOPPED", ended.upper())
+
     def test_startup_stop_needs_a_named_boundary_and_no_frame(self) -> None:
         for lines in ("unrelated SEMANTIC_BOUNDARY: FAKE: ignored\n",
                       "SEMANTIC_BOUNDARY: bad/path: ignored\n",
-                      "BOOT_EVENT phase=first_frame source=cpu\nSEMANTIC_BOUNDARY: LATE: ignored\n",
-                      "SEMANTIC_BOUNDARY: RECOVERED: ignored\nBOOT_EVENT phase=first_frame\n"):
+                      "BOOT_EVENT phase=first_frame source=cpu nonzero_pixels=0 total_pixels=12 t_ns=1\n"
+                      "SEMANTIC_BOUNDARY: LATE: ignored\n",
+                      "SEMANTIC_BOUNDARY: RECOVERED: ignored\n"
+                      "BOOT_EVENT phase=first_frame source=gpu presented=1 t_ns=123\r\n",
+                      "BOOT_EVENT phase=first_frame source=gpu presented=1\nSEMANTIC_BOUNDARY: LATE: ignored\n",
+                      "SEMANTIC_BOUNDARY: RECOVERED: ignored\n"
+                      "BOOT_EVENT phase=first_frame source=cpu nonzero_pixels=1 total_pixels=12\n"):
             with self.subTest(lines=lines):
                 live, ended = self.startup_stop_draws(lines)
                 self.assertNotIn("QUIT TO LIBRARY", live.upper())

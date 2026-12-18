@@ -30,6 +30,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 #include "recomp.h"
+#include "../core/nk_shared_helpers.h"
 #include "sce_kernel_errors.h"
 #include "sr_coro.h"     /* portable cooperative-coroutine primitive (replaces Win32 fibers) */
 #include "perf.h"
@@ -1345,7 +1346,7 @@ static void sched_dump_thread_detail(const TCB *t) {
                  sched_nid_label(t->last_import_nid, nl, sizeof nl), t->last_import_ret,
                  t->last_import_repeats);
     if (obj[0] || blocked[0] || last[0])
-        fprintf(stderr, "    uid=0x%x waits%s%s%s;%s\n", t->uid, obj[0] || blocked[0] ? "" : " -",
+        nk_guest_log("    uid=0x%x waits%s%s%s;%s\n", t->uid, obj[0] || blocked[0] ? "" : " -",
                 obj, blocked, last[0] ? last : " no import returned yet");
     (void)nb; (void)nl;
 }

@@ -27,18 +27,25 @@ final class TitleLibrary {
                 "[ \\t]*SEMANTIC_BOUNDARY: [A-Za-z0-9_-]{1,95}([:;].*)?"
                 + "|BOOT_EVENT phase=stop reason=semantic-boundary boundary=[a-z0-9-]{1,95}"
                 + "( issue=[1-9][0-9]{0,3})?");
+        // gui.c emits one of these two records, optionally timestamped by the shared writer.
+        private static final Pattern FRAME = Pattern.compile(
+                "BOOT_EVENT phase=first_frame source=(gpu presented=1|cpu nonzero_pixels=[0-9]+ total_pixels=[0-9]+)"
+                + "( t_ns=[0-9]+)?");
         private final StringBuilder line = new StringBuilder();
         boolean frame;
         boolean stop;
 
         void accept(int c) {
-            if (frame || c == '\r') return;
+            if (frame) return;
             if (c != '\n') {
-                if (line.length() < 1024) line.append((char)c);
+                if (c == 0) line.setLength(1024);
+                else if (line.length() < 1024) line.append((char)c);
                 return;
             }
             if (line.length() < 1024) {
-                frame = line.indexOf("BOOT_EVENT phase=first_frame") >= 0;
+                int n = line.length();
+                if (n > 0 && line.charAt(n - 1) == '\r') line.setLength(n - 1);
+                frame = FRAME.matcher(line).matches();
                 if (STOP.matcher(line).matches()) stop = true;
             }
             line.setLength(0);

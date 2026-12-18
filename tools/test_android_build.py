@@ -3330,6 +3330,72 @@ class AndroidApkLicenceTextTests(unittest.TestCase):
         self.assertEqual(apk_licence_problems(Path(apk), expected), [])
 
 
+# Compile the real activity callbacks with a controllable UI queue and a real run file.
+_STARTUP_ACTIVITY = r"""package io.github.jstar269.nakagawa;
+import java.io.*;
+import java.nio.file.*;
+import java.util.function.BooleanSupplier;
+
+class Host {
+    void onWindowFocusChanged(boolean focused) {}
+    static class Intent {
+        static final int FLAG_ACTIVITY_REORDER_TO_FRONT = 1;
+        Intent(Object owner, Class<?> target) {}
+        Intent addFlags(int flags) { return this; }
+    }
+    static class LauncherActivity {}
+    static class NakagawaHost {
+        static final String TAG = "test";
+        static File dataDir(TitleActivity activity) { return activity.data; }
+    }
+    static class Log {
+        static void w(String tag, String text, Throwable error) { throw new AssertionError(error); }
+    }
+    abstract static class FileObserver {
+        static final int MODIFY = 2;
+        FileObserver(File file, int mask) {}
+        void startWatching() {}
+        void stopWatching() {}
+        abstract void onEvent(int event, String path);
+    }
+}
+
+class TitleActivity extends Host {
+    File data;
+    boolean focus;
+    int requests;
+    Runnable queued;
+    void runOnUiThread(Runnable task) { queued = task; }
+    boolean hasWindowFocus() { return focus; }
+    boolean isFinishing() { return false; }
+    boolean isDestroyed() { return false; }
+    void startActivity(Intent intent) { requests++; }
+
+    // ACTIVITY
+    public static void main(String[] args) throws IOException {
+        TitleActivity a = new TitleActivity();
+        a.data = new File(args[0]);
+        File log = new File(a.data, "cache/player-boot-1-2.events");
+        Files.createDirectories(log.getParentFile().toPath());
+        Files.writeString(log.toPath(), "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: detail\n");
+        a.watchStartup(log);
+        a.mStartupObserver.onEvent(FileObserver.MODIFY, log.getName());
+        a.focus = args[1].equals("queued");
+        if (!a.focus) a.queued.run();
+        if (!args[1].equals("live")) {
+            Files.writeString(log.toPath(), "BOOT_EVENT phase=first_frame source=gpu presented=1\n",
+                              StandardOpenOption.APPEND);
+        }
+        if (a.focus) a.queued.run();
+        a.focus = true;
+        a.onWindowFocusChanged(true);
+        a.onWindowFocusChanged(true);
+        System.out.println(a.requests);
+    }
+}
+"""
+
+
 _TITLE_LIBRARY_PROBE ="""package io.github.jstar269.nakagawa;
 
 public final class TitleLibraryProbe {
@@ -3386,11 +3452,18 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         package = cls.work / "src" / "io" / "github" / "jstar269" / "nakagawa"
         package.mkdir(parents=True)
         (package / "TitleLibraryProbe.java").write_text(_TITLE_LIBRARY_PROBE, encoding="utf-8")
+        source = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa"
+        activity = (source / "TitleActivity.java").read_text(encoding="utf-8")
+        fields = activity[activity.index("    private FileObserver"):activity.index("    private String mLibraryName")]
+        methods = activity[activity.index("    private void watchStartup"):
+                           activity.index("    protected void onDestroy")]
+        (package / "TitleActivity.java").write_text(
+            _STARTUP_ACTIVITY.replace("// ACTIVITY", fields + methods[:methods.rindex("@Override")]),
+            encoding="utf-8")
         classes = cls.work / "classes"
         subprocess.run([javac, "-d", str(classes), "-encoding", "UTF-8",
-                        str(ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
-                            "nakagawa" / "TitleLibrary.java"),
-                        str(package / "TitleLibraryProbe.java")],
+                        str(source / "TitleLibrary.java"),
+                        str(package / "TitleLibraryProbe.java"), str(package / "TitleActivity.java")],
                        check=True, capture_output=True, text=True, timeout=300)
         cls.java = [cast_str(java), "-cp", str(classes), "io.github.jstar269.nakagawa.TitleLibraryProbe"]
         # The app's two folders, as Android lays them out, and a folder outside both.
@@ -3474,6 +3547,28 @@ class AndroidTitleLibraryTests(unittest.TestCase):
                                      "BOOT_EVENT phase=stop reason=semantic-boundary "
                                      "boundary=unsupported-interpreter-form issue=308\n"),
                          ["WAIT", "WAIT", "STOP"])
+
+    def test_startup_stop_handoff_rechecks_recovery(self) -> None:
+        for sequence, requests in (("live", "1"), ("focus", "0"), ("queued", "0")):
+            with self.subTest(sequence=sequence):
+                run = subprocess.run([*self.java[:-1], "io.github.jstar269.nakagawa.TitleActivity",
+                                      str(self.work), sequence], check=True, capture_output=True,
+                                     text=True, timeout=120)
+                self.assertEqual(run.stdout.strip(), requests)
+
+    def test_startup_stop_rejects_malformed_issue(self) -> None:
+        stop = "BOOT_EVENT phase=stop reason=semantic-boundary boundary=unsupported-interpreter-form"
+        for suffix in (" garbage issue=308", " issue=+308", " issue=0308", " issue=308 extra"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self._probe("--startup", stop + suffix + "\n"), ["WAIT"])
+
+    def test_startup_stop_diagnostic_is_not_a_frame(self) -> None:
+        self.assertEqual(self._probe(
+            "--startup",
+            "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: diagnostic BOOT_EVENT phase=first_frame\n",
+            "BOOT_EVENT phase=first_frame source=gpu presented=1 extra\n",
+            "BOOT_EVENT phase=first_frame source=cpu nonzero_pixels=0 total_pixels=12 t_ns=1\r\n"),
+            ["STOP", "STOP", "FRAME"])
 
     def test_only_the_launchers_status_files_are_accepted(self) -> None:
         """A debug build exports TitleActivity, so its env extra may come from any app: the exit

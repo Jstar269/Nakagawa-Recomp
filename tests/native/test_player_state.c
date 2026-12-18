@@ -2293,7 +2293,8 @@ static int repeat_launch_child_mode(void) {
            first_frame (src/rt/gui.c). */
         FILE *events = fopen(boot_event_path, "ab");
         if (!events) return 6;
-        ok = fprintf(events, "BOOT_EVENT phase=%s source=cpu\n", window_ready) >= 0;
+        ok = fprintf(events, "BOOT_EVENT phase=%s source=cpu%s\n", window_ready,
+                     strcmp(window_ready, "first_frame") == 0 ? " nonzero_pixels=1 total_pixels=12" : "") >= 0;
         if (fclose(events) != 0) ok = 0;
         if (!ok) return 6;
     }
@@ -2480,7 +2481,7 @@ static void append_boot_event_to_session(PlayerApp *app, const char *line) {
 }
 
 static void append_first_frame_after_live_read(PlayerApp *app) {
-    append_boot_event_to_session(app, "BOOT_EVENT phase=first_frame source=cpu\n");
+    append_boot_event_to_session(app, "BOOT_EVENT phase=first_frame source=cpu nonzero_pixels=1 total_pixels=12\n");
 }
 
 static void append_window_ready_after_live_read(PlayerApp *app) {

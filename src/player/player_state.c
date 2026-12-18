@@ -3182,11 +3182,30 @@ static void player_read_boot_events(PlayerApp *app, bool live);
 static void player_drain_boot_events(PlayerApp *app);
 static void player_save_refusals_clear(PlayerApp *app);
 
+static bool player_event_decimal(const char **cursor, const char *field) {
+    size_t n = strlen(field);
+    if (strncmp(*cursor, field, n) != 0) return false;
+    size_t digits = strspn(*cursor + n, "0123456789");
+    if (!digits) return false;
+    *cursor += n + digits;
+    return true;
+}
+
 /* The runtime writes this at the first guest frame or the first GPU present
    (src/rt/gui.c), after guest code has run; window_ready comes from gui_init
    before the guest starts and proves no game ran. */
 static bool player_boot_event_is_first_frame(const char *line) {
-    return line && strstr(line, "BOOT_EVENT phase=first_frame") != NULL;
+    static const char prefix[] = "BOOT_EVENT phase=first_frame source=";
+    static const char gpu[] = "gpu presented=1";
+    if (strncmp(line, prefix, sizeof(prefix) - 1u) != 0) return false;
+    const char *p = line + sizeof(prefix) - 1u;
+    if (strncmp(p, gpu, sizeof(gpu) - 1u) == 0) {
+        p += sizeof(gpu) - 1u;
+    } else if (!player_event_decimal(&p, "cpu nonzero_pixels=") ||
+               !player_event_decimal(&p, " total_pixels=")) {
+        return false;
+    }
+    return !*p || (player_event_decimal(&p, " t_ns=") && !*p);
 }
 
 bool player_app_child_window_ready(PlayerApp *app) {
@@ -8588,25 +8607,20 @@ static bool player_semantic_stop_line(const char *line, char *boundary, size_t b
         "BOOT_EVENT phase=stop reason=semantic-boundary boundary=";
     if (strncmp(line, prefix, sizeof(prefix) - 1u) != 0) return false;
     const char *start = line + sizeof(prefix) - 1u;
-    const char *separator = strchr(start, ' ');
-    const char *issue = separator ? strstr(separator, " issue=") : NULL;
-    if (separator && !issue) return false;
-    size_t name_len = strcspn(start, " \r\n");
-    if (!name_len || name_len >= boundary_size ||
-        strspn(start, "abcdefghijklmnopqrstuvwxyz0123456789-") != name_len) return false;
-    unsigned long parsed = 0;
-    if (issue) {
-        const char *digits = issue + 7;
-        char *digits_end = NULL;
-        parsed = strtoul(digits, &digits_end, 10);
-        if (digits_end == digits || parsed == 0 || parsed > 9999ul ||
-            (*digits_end != '\n' && *digits_end != '\r' && *digits_end != '\0')) {
-            return false;
-        }
+    size_t name_len = strspn(start, "abcdefghijklmnopqrstuvwxyz0123456789-");
+    if (!name_len || name_len >= boundary_size) return false;
+    const char *end = start + name_len;
+    unsigned int parsed = 0;
+    if (strncmp(end, " issue=", 7) == 0) {
+        end += 7;
+        size_t digits = strspn(end, "0123456789");
+        if (!digits || digits > 4 || *end == '0') return false;
+        for (size_t i = 0; i < digits; ++i) parsed = parsed * 10u + (unsigned int)(*end++ - '0');
     }
+    if (*end && strcmp(end, "\n") != 0 && strcmp(end, "\r\n") != 0) return false;
     memcpy(boundary, start, name_len);
     boundary[name_len] = '\0';
-    *issue_number = (unsigned int)parsed;
+    *issue_number = parsed;
     return true;
 }
 
@@ -9230,6 +9244,7 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
         offset++;
         if (ch == '\n') {
             if (!overflow) {
+                if (used && line[used - 1u] == '\r') --used;
                 line[used] = '\0';
                 if (player_boot_event_is_first_frame(line)) {
                     app->child_first_frame = true;
@@ -9257,8 +9272,8 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
             app->boot_event_read_offset = offset;
             used = 0u;
             overflow = false;
-        } else if (ch != '\r') {
-            if (used + 1u < sizeof(line)) line[used++] = (char)ch;
+        } else {
+            if (ch && used + 1u < sizeof(line)) line[used++] = (char)ch;
             else overflow = true;
         }
     }
