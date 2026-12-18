@@ -30,14 +30,19 @@ requires a module's imports from LIB to be exactly that set (the registry
 cases pin their sceReg imports this way). ``--forbid-library LIB`` requires a
 module to import nothing at all from LIB (the font-list case forbids every
 sceReg import, read-only or not, so the probe itself can never open a
-registry category).
+registry category). ``--only-exact-libraries`` requires every library a module
+imports from to have an ``--exact-library`` set, so the whole import list is
+pinned and an import from any other library fails the gate; it also refuses
+every variable import, which an ``--exact-library`` set cannot pin (the
+unattended ad hoc PDP case pins its complete inventory this way).
 
 Usage: user_mode_imports.py [--exact-library LIB=NID,...] [--forbid-library LIB]
-       MODULE [MODULE ...]
+       [--only-exact-libraries] MODULE [MODULE ...]
 Exit status: 0 when every module passes, 1 when a user-mode module imports a
 kernel-only library or an unattributed stub, any module imports a registry
-call outside the read-only set, an --exact-library set differs, or a
---forbid-library library is imported at all, 2 when a
+call outside the read-only set, an --exact-library set differs, a
+--forbid-library library is imported at all, or, with --only-exact-libraries,
+a library without an --exact-library set or any variable is imported, 2 when a
 module cannot be read, its import table is malformed, or the arguments are
 malformed.
 """
@@ -144,8 +149,10 @@ def check_import_table(
     table: ImportTable,
     exact_libraries: dict[str, frozenset[int]] | None = None,
     forbidden_libraries: frozenset[str] = frozenset(),
+    only_exact_libraries: bool = False,
 ) -> GateResult:
-    """Apply the user-mode, read-only registry, exact-library and forbidden-library rules."""
+    """Apply the user-mode, read-only registry, exact-library, forbidden-library and
+    only-exact-libraries rules."""
     libraries = tuple(dict.fromkeys(func.library for func in table.funcs))
     nids_by_library: dict[str, list[int]] = {}
     for func in table.funcs:
@@ -196,6 +203,18 @@ def check_import_table(
             violations.append(LibraryViolation(
                 library, "imports from a library this case forbids (--forbid-library)",
                 tuple(listed)))
+    if only_exact_libraries:
+        for library, nids in nids_by_library.items():
+            if library not in (exact_libraries or {}):
+                violations.append(LibraryViolation(
+                    library, "imports from a library no --exact-library set names "
+                    "(--only-exact-libraries)", tuple(nids)))
+        # --exact-library pins function NIDs only, so a variable import cannot be pinned:
+        # under --only-exact-libraries any variable import fails, in any library.
+        for library, count in table.variables:
+            violations.append(LibraryViolation(
+                library, f"imports {count} variable(s), which --only-exact-libraries cannot "
+                "pin", ()))
     return GateResult(table.module_attributes, libraries, tuple(violations))
 
 
@@ -203,9 +222,11 @@ def check_module(
     data: bytes,
     exact_libraries: dict[str, frozenset[int]] | None = None,
     forbidden_libraries: frozenset[str] = frozenset(),
+    only_exact_libraries: bool = False,
 ) -> GateResult:
     """Parse a linked PSP ELF/PRX image and apply the import rules."""
-    return check_import_table(parse_import_table(data), exact_libraries, forbidden_libraries)
+    return check_import_table(parse_import_table(data), exact_libraries, forbidden_libraries,
+                              only_exact_libraries)
 
 
 def parse_exact_library(value: str) -> tuple[str, frozenset[int]]:
@@ -252,9 +273,13 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     exact: dict[str, frozenset[int]] = {}
     forbidden: set[str] = set()
+    only_exact = False
     modules: list[str] = []
     while args:
         arg = args.pop(0)
+        if arg == "--only-exact-libraries":
+            only_exact = True
+            continue
         if arg == "--forbid-library":
             if not args or not args[0] or args[0].startswith("--"):
                 print("user-mode import gate: --forbid-library needs LIB", file=sys.stderr)
@@ -280,13 +305,18 @@ def main(argv: list[str] | None = None) -> int:
         exact[library] = nids
     if not modules:
         print("usage: user_mode_imports.py [--exact-library LIB=NID,...] "
-              "[--forbid-library LIB] MODULE [MODULE ...]", file=sys.stderr)
+              "[--forbid-library LIB] [--only-exact-libraries] MODULE [MODULE ...]",
+              file=sys.stderr)
+        return EXIT_UNREADABLE
+    if only_exact and not exact:
+        print("user-mode import gate: --only-exact-libraries needs at least one --exact-library",
+              file=sys.stderr)
         return EXIT_UNREADABLE
     status = EXIT_OK
     for arg in modules:
         try:
             data = Path(arg).read_bytes()
-            result = check_module(data, exact, frozenset(forbidden))
+            result = check_module(data, exact, frozenset(forbidden), only_exact)
         except (OSError, ImportTableError) as exc:
             print(f"user-mode import gate: FAILED: {arg}: cannot read import table: {exc}",
                   file=sys.stderr)
