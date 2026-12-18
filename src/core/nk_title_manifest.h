@@ -303,6 +303,21 @@ NkRuntimePackageStatus nk_title_manifest_validate_aot_package(
     size_t reason_size
 );
 
+/* Presence only. Import still validates the staged files against the disc. */
+typedef enum {
+    NK_INBOX_PENDING,
+    NK_INBOX_UNAVAILABLE,
+    NK_INBOX_EMPTY,
+    NK_INBOX_NESTED,
+    NK_INBOX_MISSING_IDENTITY,
+    NK_INBOX_MISSING_MANIFEST,
+    NK_INBOX_READY
+} NkInboxCopy;
+
+NkInboxCopy nk_title_manifest_inspect_inbox(const char *inbox, const char *disc_id);
+/* The same two records, without searching subfolders, for the launch gate. */
+bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id);
+
 /* Import a stock PC-built arm64 Android package for an existing library disc.
  * The inbox mirrors packages/ and title-input-identities/. Validate a private
  * staging copy against the live disc before publishing it, without replacing a

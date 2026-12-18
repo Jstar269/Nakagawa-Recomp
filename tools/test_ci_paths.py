@@ -3016,5 +3016,62 @@ class WindowsOnlyTestRoutingTests(unittest.TestCase):
             self.assertIsNone(ci_paths_module._windows_only_test_modules())
 
 
+class QuickTierRoutingTests(unittest.TestCase):
+    """The routed quick jobs' flags (docs/CI.md, "Quick and full checks"): ``run_quick_c`` starts the
+    Linux C compile and ``run_quick_player_ui`` the player UI tests on a light run."""
+
+    def flags(self, paths: list[str]) -> tuple[str, str]:
+        outputs = classify(paths)
+        return outputs["run_quick_c"], outputs["run_quick_player_ui"]
+
+    def test_c_and_cmake_inputs_route_the_c_compile(self) -> None:
+        for path in ("src/rt/driver.c", "src/core/nk_json.h", "tests/native/test_update_check.c",
+                     "src/rt/vfpu_ops.inc", "tools/gate_stub.c", "CMakeLists.txt", "cmake/Toolchain.cmake",
+                     "third_party/clay/clay.h", "src/player/main.c"):
+            with self.subTest(path=path):
+                self.assertEqual(self.flags([path])[0], "true")
+        for path in ("tools/codegen.py", "docs/CI.md", "Makefile", "mk/native_ui_tests.mk",
+                     ".github/workflows/ci.yml"):
+            with self.subTest(path=path):
+                self.assertEqual(self.flags([path])[0], "false")
+
+    def test_the_player_ui_and_its_tests_route_the_player_ui_job(self) -> None:
+        for path in ("src/player/player_state.c", "src/player/ui/launcher_secret.c", "src/ui/nk_ui.h",
+                     *sorted(ci_paths_module.QUICK_PLAYER_UI_TEST_FILES), "docs/PLAYER_UI_DESIGN.md"):
+            with self.subTest(path=path):
+                self.assertEqual(self.flags([path])[1], "true")
+        for path in ("src/rt/driver.c", "src/core/nk_json.c", "tests/native/test_update_check.c",
+                     "tools/codegen.py", "docs/CI.md", ".github/workflows/ci.yml"):
+            with self.subTest(path=path):
+                self.assertEqual(self.flags([path])[1], "false")
+
+    def test_a_documentation_only_change_routes_no_quick_job(self) -> None:
+        # A document no tools module names (the name is joined so that this module does not name it).
+        outputs = classify(["docs/UNROUTED_DOCUMENT" + ".md"])
+        self.assertEqual((outputs["run_quick_c"], outputs["run_quick_player_ui"], outputs["run_python"]),
+                         ("false", "false", "false"))
+
+    def test_an_unreadable_change_routes_every_quick_job(self) -> None:
+        for paths in ([], ["<history-unavailable>"], ["unrecognised/path.xyz"]):
+            with self.subTest(paths=paths):
+                self.assertEqual(self.flags(paths), ("true", "true"))
+
+    def test_the_ui_test_files_are_the_ones_the_ui_targets_build(self) -> None:
+        """Every tests/native file the player UI make targets name is listed, and nothing else:
+        ``player-ui-tests`` and its prerequisite selftests (mk/native_ui_tests.mk) and the
+        ``player-ui-regressions`` driver."""
+        text = read_makefile(ROOT)
+        prerequisites = re.search(r"^player-ui-tests:([^\n]*)$", text, re.M)
+        assert prerequisites is not None
+        targets = ["player-ui-tests", *prerequisites.group(1).split()]
+        named: set[str] = set()
+        for target in targets:
+            for match in re.finditer(rf"^{re.escape(target)}:[^\n]*\n((?:\t[^\n]*\n|[ \t]*\n)*)", text, re.M):
+                named.update(re.findall(r"tests/native/[\w./-]+\.(?:c|h|py)", match.group(1)))
+        self.assertIn('-p "test_player_ui.py"', text)
+        named.add("tests/native/test_player_ui.py")
+        self.assertEqual(named, set(ci_paths_module.QUICK_PLAYER_UI_TEST_FILES))
+
+
 if __name__ == "__main__":
     unittest.main()

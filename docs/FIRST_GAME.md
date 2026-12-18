@@ -66,17 +66,18 @@ attestation check for `nakagawa_player.exe`. That check needs the GitHub CLI; pl
 4. If **Choose a nickname** opens, choose **Skip** to keep **Player**. To use a different nickname, type it and
    choose **Done**. This is the name games see for your PSP, not an account sign-in.
 
-The player is not code-signed, so Windows SmartScreen may say "Windows protected your PC" the first time.
-SmartScreen warns about programs it does not recognize, which includes a new program with no publisher signature,
-and also about programs reported as unsafe. The warning cannot tell you whether your copy is the one the project
-published; only the checks in section 2 tell you that. Do those checks first, and do not turn SmartScreen off.
-A detection by your antivirus program is not the same thing as the SmartScreen warning: if it reports or
-quarantines a file, stop.
+`nakagawa_player.exe` has no Windows publisher signature, so SmartScreen may say "Windows protected your PC"
+the first time you run it. SmartScreen warns about unrecognized apps and about unsafe ones, and it cannot tell
+you whether your copy is the one this project published. Do the checks in section 2 and the
+[release notes](RELEASE_NOTES_v0.0.4.md#checking-your-download) first, and don't turn SmartScreen or your
+antivirus off.
 
-**If your antivirus flags the player**, use the commands in the
-[release notes](RELEASE_NOTES_v0.0.4.md#checking-your-download) to compare the ZIP's SHA-256 with
-the published checksum and verify the build attestation for `nakagawa_player.exe`. If both checks pass, report
-the detection as a possible false positive to your antivirus vendor.
+Go on only if SmartScreen says the app is unrecognized. If Windows or your antivirus says the file might be
+malicious, reports a threat, or quarantines a file, stop and don't run it, even if the checks pass. Report it
+privately through [`SECURITY.md`](../SECURITY.md#report-a-vulnerability); if every check passed, also report
+an antivirus flag to your antivirus vendor as a possible false positive. Choose **More info** and then
+**Run anyway** only when every check passed, any signature check you ran succeeded, and no antivirus flagged
+the file.
 
 **Normal or portable.** By default the library, settings and saves live in your Windows profile (section 7). To keep
 them beside this copy of the program instead, close the player and create an empty file named `portable.txt` in

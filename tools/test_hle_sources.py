@@ -403,6 +403,7 @@ class NoOtherReaderTests(unittest.TestCase):
         "tools/test_progress_evidence.py": "a synthetic tree",
         "tools/test_provenance_record_gap.py": "paths handed to the record-gap check",
         "tools/test_purity_gate.py": "a synthetic tree",
+        "tools/test_sched_invariants.py": "the host-thread audit's expected git grep matches (#4813)",
     }
 
     @staticmethod
