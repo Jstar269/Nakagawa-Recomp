@@ -100,7 +100,7 @@ static const struct {
     {"ZIP_NAME_CONFLICT", "A file in it has the name of a folder in it."},
     {"ZIP_EXISTS", "A file it would write is there already."},
     {"ZIP_LEFT_OUT", "A file or folder could not be put in the backup: a link, a junction, a "
-                     "cloud file that is not on this computer, or one that cannot be read."},
+                     "cloud file that is not on this device, or one that cannot be read."},
     {"ZIP_INFLATE", "A compressed file in it is damaged: it does not unpack."},
 };
 
