@@ -58,6 +58,17 @@ writing, and generated AOT per-instruction hooks are disabled. Runtime seams use
 entirely. The benchmark command measures the remaining runtime branch cost rather than assuming a
 zero-cost binary.
 
+With `SR_PERF=1` each second also writes a `PERF_PACING` line (#4815, #4656), counters only: it
+splits the present into `acquire_ms` (the swapchain acquire), `fence_ms` (the frame's and the
+swapchain image's fence waits) and `queue_ms` (`vkQueuePresentKHR`), each with its longest single
+call (`max_`), beside `present_ms` and `presents`. It also counts the VBLANK waits that blocked
+(`vblank_waits`, any guest thread), the ones whose own service point first delivered a VBLANK
+that was due and not yet delivered (`owed_waits`, with `owed_episodes` delivered and `owed_multi`
+that delivered two or more), and, on Android, the host core the guest thread was on (`cpu`, -1
+elsewhere). An owed wait is an update that reached its wait a period or more after the VBLANK it
+follows, whatever made it late; the existing `PERF_ATTRIB vblank_late` lines say which phase the
+late latches were in. Nothing here changes when a VBLANK is delivered.
+
 The CSV's `fps` and `present_submits` columns count presents, re-presents of one finished frame
 included. `new_frames` counts new game frames as the overlay does: a present of a framebuffer other
 than the previous present's, or of one the GE drew to (a clear-only draw counts), blitted into or the

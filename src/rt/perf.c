@@ -12,6 +12,9 @@
 #include "../core/nk_shared_helpers.h"
 
 #include <inttypes.h>
+#if defined(__ANDROID__)
+#include <sched.h>
+#endif
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -101,6 +104,16 @@ typedef struct SrPerfMetrics {
     uint64_t ge_wait_ns;
     uint64_t present_ns;
     uint64_t present_wait_ns;
+    uint64_t present_max_ns;        /* the longest single present call (#4815) */
+    uint64_t present_wait_max_ns;   /* the longest single fence wait inside a present */
+    uint64_t present_acquire_ns;    /* time in the swapchain acquire (a blocking one waits for an image) */
+    uint64_t present_acquire_max_ns;
+    uint64_t present_queue_ns;      /* time in vkQueuePresentKHR */
+    uint64_t present_queue_max_ns;
+    uint64_t vblank_waits;          /* VBLANK waits that blocked (any guest thread) (#4656) */
+    uint64_t vblank_owed_waits;     /* ... whose own service point first delivered an owed VBLANK */
+    uint64_t vblank_owed_episodes;  /* VBLANKs delivered by those service points */
+    uint64_t vblank_owed_multi;     /* ... owed waits that delivered two or more */
     uint64_t vblanks;
     uint64_t presents;
     uint64_t new_frames;            /* presents of a buffer other than the previous present's, or of one rendered to since */
@@ -1274,6 +1287,42 @@ static void sample_gpu_replay(void) {
  * depths are taken just before each push, in milliseconds of 44.1 kHz audio, so a q_min_ms
  * near zero is a channel about to run dry. starved_ms is the silence the device played on
  * the channel's underruns; a gap with no push at all is reported at the push that ends it. */
+/* PERF_PACING (#4815, #4656): where one second of present time went, and how many VBLANK waits
+ * had a VBLANK owed first. present_ms is the whole present call; acquire_ms, fence_ms and
+ * queue_ms are the parts spent in the swapchain acquire, the fence waits (the frame's, then the
+ * swapchain image's) and vkQueuePresentKHR, so the rest is the present's own recording; each
+ * max_ is the longest single call in the second. owed_waits counts the waits (of vblank_waits,
+ * any guest thread) whose own service point delivered a VBLANK that was due and not yet
+ * delivered, so the thread then waited for the next one; owed_multi of them delivered two or
+ * more. cpu is the host core the guest thread was on when the line was written (Android; -1
+ * elsewhere), one sample a second. A line of its own: the PERF line's fields are fixed. */
+static int perf_pacing_cpu(void) {
+#if defined(__ANDROID__)
+    return sched_getcpu();
+#else
+    return -1;
+#endif
+}
+
+static void perf_format_pacing(char *out, size_t cap, const SrPerfMetrics *m, int cpu) {
+    snprintf(out, cap,
+             "PERF_PACING presents=%llu present_ms=%.3f max_present_ms=%.3f acquire_ms=%.3f "
+             "max_acquire_ms=%.3f fence_ms=%.3f max_fence_ms=%.3f queue_ms=%.3f max_queue_ms=%.3f "
+             "vblank_waits=%llu owed_waits=%llu owed_episodes=%llu owed_multi=%llu cpu=%d\n",
+             (unsigned long long)m->presents, ms(m->present_ns), ms(m->present_max_ns),
+             ms(m->present_acquire_ns), ms(m->present_acquire_max_ns), ms(m->present_wait_ns),
+             ms(m->present_wait_max_ns), ms(m->present_queue_ns), ms(m->present_queue_max_ns),
+             (unsigned long long)m->vblank_waits, (unsigned long long)m->vblank_owed_waits,
+             (unsigned long long)m->vblank_owed_episodes,
+             (unsigned long long)m->vblank_owed_multi, cpu);
+}
+
+static void perf_emit_pacing(const SrPerfMetrics *m) {
+    char line[384];
+    perf_format_pacing(line, sizeof line, m, perf_pacing_cpu());
+    perf_emit_line(line, strlen(line));
+}
+
 static void perf_emit_audio_queue(const SrPerfMetrics *m) {
     for (int ch = 0; ch < SR_PERF_AUDIO_CHANNELS; ch++) {
         if (!m->audio_queue_pushes[ch]) continue;
@@ -1368,6 +1417,7 @@ static void report_if_due(uint64_t now) {
             ms(m.audio_mix_ns), ms(m.audio_output_ns));
     perf_emit_ge_frontend(&m);
     perf_emit_audio_queue(&m);
+    perf_emit_pacing(&m);
     }
     if (s_perf.csv) {
         csv_row(s_perf.csv, &m, s_perf.total_vblanks, wall_ns);
@@ -2051,13 +2101,42 @@ void sr_perf_present_submit(void) {
 
 void sr_perf_present_wait(uint64_t started_ns) {
     if (!s_perf.enabled || s_perf.shutdown || !started_ns) return;
-    ADD(present_wait_ns, elapsed_ns(started_ns));
+    const uint64_t e = elapsed_ns(started_ns);
+    ADD(present_wait_ns, e);
+    KEEP_MAX(present_wait_max_ns, e);
     ADD(present_waits, 1);
+}
+
+void sr_perf_present_acquire(uint64_t started_ns) {
+    if (!s_perf.enabled || s_perf.shutdown || !started_ns) return;
+    const uint64_t e = elapsed_ns(started_ns);
+    ADD(present_acquire_ns, e);
+    KEEP_MAX(present_acquire_max_ns, e);
+}
+
+void sr_perf_present_queue(uint64_t started_ns) {
+    if (!s_perf.enabled || s_perf.shutdown || !started_ns) return;
+    const uint64_t e = elapsed_ns(started_ns);
+    ADD(present_queue_ns, e);
+    KEEP_MAX(present_queue_max_ns, e);
+}
+
+void sr_perf_vblank_wait(uint32_t owed_episodes) {
+    if (!s_perf.enabled || s_perf.shutdown) return;
+    ADD(vblank_waits, 1);
+    if (!owed_episodes) return;
+    ADD(vblank_owed_waits, 1);
+    ADD(vblank_owed_episodes, owed_episodes);
+    if (owed_episodes > 1u) ADD(vblank_owed_multi, 1);
 }
 
 void sr_perf_present_done(uint64_t started_ns, int result) {
     if (!s_perf.enabled || s_perf.shutdown) return;
-    if (started_ns) ADD(present_ns, elapsed_ns(started_ns));
+    if (started_ns) {
+        const uint64_t e = elapsed_ns(started_ns);
+        ADD(present_ns, e);
+        KEEP_MAX(present_max_ns, e);
+    }
     if (result == 1) ADD(presents, 1);
     sr_rt_phase = SR_RT_PHASE_OTHER;
 }

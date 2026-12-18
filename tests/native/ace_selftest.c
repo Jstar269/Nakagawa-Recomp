@@ -1710,6 +1710,26 @@ static AceRate det_run(AceDetector *d, uint32_t *vc, const uint8_t *gaps, size_t
     return d->stable;
 }
 
+/* The frame rate a presenter asks the display for (#4815): each stable class on the 59.94 Hz VBLANK
+ * clock, and the clock's own rate for every state with no class. */
+static int rate_near(double a, double b) { return (a > b ? a - b : b - a) < 1e-3; }
+
+static void cell_display_rate(void) {
+    const double clock = 60000.0 / 1001.0;
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K1), clock), "60 Hz class asks 59.94: %f",
+          (double)ace_display_rate_hz(ACE_RATE_K1));
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K2), clock / 2.0), "30 Hz class asks 29.97: %f",
+          (double)ace_display_rate_hz(ACE_RATE_K2));
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K3), clock / 3.0), "20 Hz class asks 19.98: %f",
+          (double)ace_display_rate_hz(ACE_RATE_K3));
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K4), clock / 4.0), "15 Hz class asks 14.985: %f",
+          (double)ace_display_rate_hz(ACE_RATE_K4));
+    const AceRate none[] = { ACE_RATE_NONE, ACE_RATE_STATIC, ACE_RATE_VARIABLE };
+    for (unsigned i = 0; i < sizeof none / sizeof none[0]; i++)
+        CHECK(rate_near(ace_display_rate_hz(none[i]), clock), "%s asks the clock's 59.94: %f",
+              ace_rate_name(none[i]), (double)ace_display_rate_hz(none[i]));
+}
+
 static void cell_detector(void) {
     AceDetector d;
     uint32_t vc = 1000;
@@ -3351,6 +3371,7 @@ int main(int argc, char **argv) {
     cell_pace();
     cell_switch();
     cell_detector();
+    cell_display_rate();
     cell_feed();
     cell_readout();
     cell_readout_clock_boundaries();

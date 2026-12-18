@@ -427,6 +427,11 @@ int ace_det_flip(AceDetector *d, uint32_t vcount, int new_frame);
  * comes two VBLANKs after the one before it is held again. */
 int ace_det_holds(const AceDetector *d);
 const char *ace_rate_name(AceRate rate);   /* "60 Hz", "30 Hz", ..., "static", "variable" */
+/* The frame rate in Hz a presenter asks a display that takes a request for (#4815): the class's
+ * rate on the guest's VBLANK clock (59.94, 29.97, 19.98, 14.985). NONE, STATIC and VARIABLE, and
+ * every title with Ace off (the detector reads NONE), get the VBLANK clock's own 59.94: the
+ * most a title can show, which is what the system chose for it anyway. */
+float ace_display_rate_hz(AceRate rate);
 
 /* ---- observation: the speed readout --------------------------------------------------------- */
 
