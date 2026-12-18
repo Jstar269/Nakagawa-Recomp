@@ -670,7 +670,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_REMOVE_ANDROID_REPLACES "Another image of this game was built for Android into the same " "folder. Building this one replaces it: the Nakagawa app keeps one " "package per game."
 #define NK_UI_EN_REMOVE_ANDROID_BUSY "Another game is building. Build for Android can start once it has " "finished."
 #define NK_UI_EN_REMOVE_ANDROID_READY "Android package ready"
-#define NK_UI_EN_REMOVE_ANDROID_STEPS "Copy the .nkandroid file from here to your device, for example by USB. Add the same game if needed, open it and use Choose exported file, then Import and play. Copying the packages and title-input-identities folders to Android/data/io.github.jstar269.nakagawa/files/package-import/ works too."
+#define NK_UI_EN_REMOVE_ANDROID_STEPS "Copy the .nkandroid file from here to your device, for example by USB. Add the same game if needed, open it and use Choose exported file, then Import and play. If no .nkandroid file is here, copy the packages and title-input-identities folders to Android/data/io.github.jstar269.nakagawa/files/package-import/ instead."
 #define NK_UI_EN_REMOVE_ANDROID_OPEN_FOLDER "Open folder"
 #define NK_UI_EN_REMOVE_ANDROID_FAILED_FORMAT "The Android package wasn't built: %s"
 #define NK_UI_EN_REMOVE_ANDROID_LOG_FORMAT "What the build did is in %s."

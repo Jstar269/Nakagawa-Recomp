@@ -4831,6 +4831,7 @@ ANDROID_FILE_MAX_NAME = 200
 ANDROID_FILE_MAX_COMPONENTS = 8
 ANDROID_FILE_MAX_COMPONENT = 64
 ANDROID_FILE_MAX_BYTES = 2 * 1024 * 1024 * 1024
+ANDROID_FILE_SUFFIX = ".nkandroid"
 ANDROID_FILE_COMPONENT = re.compile(r"[A-Za-z0-9_+=-][A-Za-z0-9._+=-]*")
 ANDROID_FILE_FOLDERS = ("packages", "title-input-identities")
 ANDROID_FILE_REQUIRED = ("packages/{disc}/completion-manifest.json",
@@ -4910,8 +4911,8 @@ def write_android_file(export_root: Path, disc_id: str) -> Path:
               disc.encode("ascii").ljust(16, b"\0") +
               struct.pack("<QQ", len(table), total_bytes) + hashlib.sha256(table).digest())
     assert len(header) == ANDROID_FILE_HEADER_BYTES
-    final = export_root / f"{disc}.nkandroid"
-    partial = export_root / f".{disc}.nkandroid.partial"
+    final = export_root / f"{disc}{ANDROID_FILE_SUFFIX}"
+    partial = export_root / f".{disc}{ANDROID_FILE_SUFFIX}.partial"
     try:
         with partial.open("wb") as out:
             out.write(header)
@@ -4944,7 +4945,14 @@ def _announce_android_export(target_dir: Path, reporter: Any) -> None:
         try:
             written = write_android_file(root, disc)
         except (ValueError, OSError) as exc:
-            skipped = f"ANDROID_FILE_SKIPPED: {exc}; the two folders are still the export"
+            # A file an earlier build wrote no longer matches the folders: never leave it to be picked.
+            stale = root / f"{disc.upper()}{ANDROID_FILE_SUFFIX}"
+            try:
+                stale.unlink(missing_ok=True)
+                note = "the two folders are still the export"
+            except OSError as unlink_exc:
+                note = f"an older {stale.name} could not be removed ({unlink_exc}); do not use it"
+            skipped = f"ANDROID_FILE_SKIPPED: {exc}; {note}"
             if not reporter.is_json_stdout:
                 print(skipped)
             reporter.log(skipped)

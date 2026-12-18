@@ -1387,7 +1387,8 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("player_host_import_content_uri(", worker)
         self.assertIn("player_font_import_documents(job->fonts, content_import_font_document,", worker)
         self.assertIn("player_host_import_content_uri(", document)
-        self.assertEqual(source.count("player_host_import_content_uri("), 2)
+        # The third caller is the exported-file job (#4212): one private copy, unpacked by the consume step.
+        self.assertEqual(source.count("player_host_import_content_uri("), 3)
 
     def test_saves_use_a_transient_directory_grant(self) -> None:
         java = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
@@ -2707,6 +2708,7 @@ class AndroidPackageExportTests(unittest.TestCase):
         refusals = set(re.findall(r'f?"(ANDROID_[A-Z0-9_]+): ', cli))
         refusals.discard("ANDROID_EXPORT")  # the success line, not a refusal
         refusals.discard("ANDROID_EXPORT_ENV")
+        refusals.discard("ANDROID_FILE_SKIPPED")  # a warning: the two folders are still the export
         state = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
         table = re.search(r"k_android_export_codes\[\] = \{(.*?)\};", state, re.S)
         self.assertIsNotNone(table)
@@ -5562,6 +5564,27 @@ class AndroidBundleWriterTests(unittest.TestCase):
         self.assertTrue(any(line.startswith("ANDROID_FILE_SKIPPED: ") for line in logged2))
         self.assertIn("ANDROID_FILE_SKIPPED: ", stdout2.getvalue())
         self.assertTrue(logged2[-1].startswith("ANDROID_EXPORT: "))
+
+    def test_a_refused_rewrite_removes_the_older_file(self) -> None:
+        disc = GOLDEN_DISC_ID
+        export_root = self.root / "exports" / "android" / disc
+        target_dir = export_root / "packages" / disc
+        _write_tree(export_root, disc, {
+            f"packages/{disc}/completion-manifest.json": GOLDEN_COMPLETION,
+            f"title-input-identities/{disc}/title-input-identity.json": GOLDEN_IDENTITY,
+        })
+        reporter = mock.Mock(is_json_stdout=False)
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.nk_cli._announce_android_export(target_dir, reporter)
+        written = export_root / f"{disc}.nkandroid"
+        self.assertTrue(written.is_file())
+        # The next build puts a file in the package that the format refuses.
+        (target_dir / "bad name.bin").write_bytes(b"x")
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.nk_cli._announce_android_export(target_dir, reporter)
+        self.assertFalse(written.exists())
+        logged = [call.args[0] for call in reporter.log.call_args_list]
+        self.assertTrue(any(line.startswith("ANDROID_FILE_SKIPPED: ") for line in logged))
 
 
 if __name__ == "__main__":

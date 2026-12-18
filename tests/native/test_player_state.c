@@ -5871,7 +5871,7 @@ static void bundle_test_expect_unpacked(const char *file, const char *inbox, con
 
 static void test_android_exported_file_unpacks_and_refuses(void) {
     char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], file[NK_MAX_PATH + 32], path[NK_MAX_PATH + 128];
-    char error[256], before[65], after[65];
+    char error[256];
     assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
     snprintf(inbox, sizeof(inbox), "%s/exported-file-inbox", root);
     snprintf(file, sizeof(file), "%s/exported-file.nkandroid", root);
@@ -5997,6 +5997,7 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
 #if !defined(_WIN32)
     write_binary_file(file, good, size);
     if (symlink(file, path) == 0) {
+        char before[65], after[65];
         bundle_test_tree_digest(inbox, before);
         assert(!nk_title_manifest_unpack_android_file(path, "TEST00042", inbox, error, sizeof(error)));
         bundle_test_tree_digest(inbox, after);
@@ -6016,6 +6017,41 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
         bundle_test_refused_names(inbox, file, names[i]);
+    {
+        /* Spare bytes after the last record are part of no entry: the table must be used up. */
+        uint64_t table = bundle_test_get64(good + 32);
+        uint8_t *spare = (uint8_t *)calloc(1, size + 43u);
+        assert(spare);
+        memcpy(spare, good, 80u + (size_t)table);
+        memcpy(spare + 80u + table + 43u, good + 80u + table, size - 80u - (size_t)table);
+        bundle_test_put64(spare + 32, table + 43u);
+        bundle_test_put64(spare + 40, size + 43u);
+        bundle_test_seal(spare, size + 43u);
+        bundle_test_refused("spare table bytes", spare, size + 43u, "TEST00042", inbox, file);
+        free(spare);
+    }
+    {
+        /* Two names that one volume treats as the same file (a case-insensitive volume, as
+           Android's shared storage often is): the second create must fail, not replace the first. */
+        char probe[NK_MAX_PATH + 40], twin[NK_MAX_PATH + 40];
+        snprintf(probe, sizeof(probe), "%s/CaseProbe.tmp", root);
+        snprintf(twin, sizeof(twin), "%s/caseprobe.tmp", root);
+        write_text_file(probe, "x");
+        bool folds = nk_platform_file_exists(twin);
+        (void)nk_remove_utf8(probe);
+        if (folds) {
+            BundleTestFile twins[] = {
+                {"packages/TEST00042/Mod.bin", "one"},
+                {"packages/TEST00042/completion-manifest.json", "{}"},
+                {"packages/TEST00042/mod.bin", "two"},
+                {"title-input-identities/TEST00042/title-input-identity.json", "{}"},
+            };
+            uint8_t *buf = bundle_test_build(twins, 4, "TEST00042", &size);
+            /* "Mod.bin" < "completion-manifest.json" < "mod.bin": ascending bytes, so only the clash refuses it. */
+            bundle_test_refused("names that differ only by case", buf, size, "TEST00042", inbox, file);
+            free(buf);
+        }
+    }
     {
         /* Duplicates and names out of order. */
         BundleTestFile twice[] = {
@@ -6066,6 +6102,7 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
     uint8_t *other = bundle_test_build(changed, 3, "TEST00042", &size);
     write_binary_file(file, other, size);
     for (unsigned step = 1; step <= 8; step++) {
+        char before[65], after[65];
         bundle_test_tree_digest(inbox, before);
         nk_title_manifest_test_fail_android_file_step(step);
         bool ok = nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error));
