@@ -259,6 +259,11 @@ class SiteStaticTests(unittest.TestCase):
         self.assertEqual(problems, [])
         scripts_text = "\n".join(collector.scripts)
         self.assertIn(VIDEO_EMBED_AUTOPLAY, scripts_text, "the YouTube player address must be in the click handler")
+        allow_match = re.search(r'\bframe\.allow\s*=\s*"([^"]+)"', scripts_text)
+        self.assertIsNotNone(allow_match, "the click handler must set frame.allow")
+        assert allow_match
+        allow_tokens = [part.strip() for part in allow_match.group(1).split(";")]
+        self.assertIn("autoplay", allow_tokens, "the click handler's frame.allow must permit autoplay")
         text_without_scripts = re.sub(r"<script\b[^>]*>.*?</script>", "", _page_text(), flags=re.S | re.I)
         self.assertNotIn(VIDEO_EMBED, text_without_scripts, "YouTube player address must appear only in the click handler")
         self.assertEqual(len(collector.poster_links), 1, f"expected one video poster link to {VIDEO_LINK}")
@@ -312,6 +317,30 @@ class SiteStaticTests(unittest.TestCase):
             }
             self.assertEqual(sorted(cells), ["meta", "rel", "size"], row)
             self.assertEqual(cells["meta"], f"{cells['rel']} · {cells['size']}", row)
+
+    def test_status_line_has_no_hardcoded_version(self) -> None:
+        match = re.search(r'<p class="status">(.*?)</p>', _page_text(), re.S)
+        self.assertIsNotNone(match, 'no <p class="status"> element')
+        assert match
+        status_text = " ".join(re.sub(r"<[^>]+>", "", match.group(1)).split())
+        self.assertTrue(status_text, "the status line is empty")
+        self.assertNotRegex(
+            status_text, r"(?i)\bv?\d+\.\d+(?:\.\d+)?\b", f"hardcoded version in status line: {status_text!r}"
+        )
+
+    def test_meta_description_matches_intro_first_sentence(self) -> None:
+        intro_match = re.search(r'<p class="intro">(.*?)</p>', _page_text(), re.S)
+        self.assertIsNotNone(intro_match, 'no <p class="intro"> element')
+        assert intro_match
+        intro_text = " ".join(re.sub(r"<[^>]+>", "", intro_match.group(1)).split())
+        first_sentence = intro_text.split(".", 1)[0].strip() + "."
+        descriptions = [
+            str(attrs.get("content") or "")
+            for tag, attrs in _parsed().tags
+            if tag == "meta" and attrs.get("name") == "description"
+        ]
+        self.assertEqual(len(descriptions), 1, "expected one <meta name='description'>")
+        self.assertEqual(" ".join(descriptions[0].split()), first_sentence)
 
 
 # ---- Browser checks ----
@@ -842,6 +871,8 @@ class SiteBrowserTests(unittest.TestCase):
                 self.assertEqual(page.locator("a.video").count(), 0)
                 self.assertEqual(frame.get_attribute("src"), VIDEO_EMBED_AUTOPLAY)
                 self.assertTrue((frame.get_attribute("title") or "").strip())
+                allow_tokens = [part.strip() for part in (frame.get_attribute("allow") or "").split(";")]
+                self.assertIn("autoplay", allow_tokens)
                 self.assertEqual(frame.get_attribute("referrerpolicy"), "strict-origin-when-cross-origin")
                 self.assertIsNotNone(frame.get_attribute("allowfullscreen"))
                 self.assertEqual(foreign, [VIDEO_EMBED_AUTOPLAY])
