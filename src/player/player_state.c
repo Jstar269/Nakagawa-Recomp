@@ -7617,10 +7617,7 @@ static const char *player_android_package_inbox(const char *root, const GameReco
     snprintf(relative, sizeof(relative), "packages/%s", disc);
     if (!player_join_path(path, sizeof(path), root, relative) ||
         !nk_platform_path_missing(path)) return NULL;
-    snprintf(relative, sizeof(relative), "packages/%s/%s", disc, NK_AOT_COMPLETION_MANIFEST);
-    if (!player_join_path(path, sizeof(path), inbox, relative) ||
-        !nk_platform_file_exists(path)) return NULL;
-    return inbox;
+    return nk_title_manifest_inbox_ready(inbox, disc) ? inbox : NULL;
 }
 
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game) {
@@ -8125,6 +8122,11 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     return true;
 }
 
+const char *player_package_not_ready_text(NkHostKind host) {
+    return host == NK_HOST_ANDROID ? NK_UI_STR(ADAPTER_IMPORT_FAILED)
+                                   : NK_UI_STR(ADAPTER_PACKAGE_NOT_READY);
+}
+
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (!app || !work) return false;
     player_launch_work_release(work);
@@ -8140,7 +8142,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE) {
         player_app_set_error(app, "RUNTIME_PACKAGE_NOT_READY", "Game not ready",
-                             "This game isn't ready to start yet. Build or repair its game files, then try again.",
+                             player_package_not_ready_text(nk_platform_host_kind()),
                              "Back to library", VIEW_LIBRARY);
         player_set_boundary_text(app, work->package_error[0] ? work->package_error :
                                      "Runtime package is missing or incompatible.");

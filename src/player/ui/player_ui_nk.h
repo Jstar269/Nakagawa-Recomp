@@ -5,7 +5,7 @@
 #define PLAYER_UI_NK_H
 
 #include "../../ui/nk_ui.h"
-#include "../../core/nk_title_manifest.h" /* NkRuntimePackageStatus */
+#include "../../core/nk_title_manifest.h" /* NkRuntimePackageStatus, NkInboxCopy */
 #include "../../ui/nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
 #include "../../core/nk_nickname.h" /* the nickname editor's default and cap (#2197) */
 #include "../../core/nk_platform.h" /* NkHostKind: the words a screen uses for the host */
@@ -447,6 +447,8 @@ typedef struct {
 static inline bool title_page_can_build_here(NkHostKind host) {
     return host != NK_HOST_ANDROID;
 }
+
+void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy);
 
 /* A checked package that is missing, stale or incompatible. */
 void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePackageStatus status,
@@ -1319,6 +1321,7 @@ typedef struct {
 
 typedef struct {
     const PlayerUiTitle *title;
+    const char *inbox_folder; /* The destination for a missing package. */
     /* The Android inbox notice (#4498), in drawing order; NULL lines are not drawn. */
     const char *android_inbox_state;
     const char *android_inbox_plays;
