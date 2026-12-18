@@ -81,7 +81,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_DEVLOG_PROMPT_SELECT "Select"
 #define NK_UI_EN_DEVLOG_CLOSE "Close"
 #define NK_UI_EN_DEVLOG_TITLE "\xE2\x96\xB2" " Developer mode"
-#define NK_UI_EN_DEVLOG_PRIVACY_NOTE "Log stays on this device. It hides your home path if known."
+#define NK_UI_EN_DEVLOG_PRIVACY_NOTE "Log stays on this device. Home paths are hidden."
 #define NK_UI_EN_DEVLOG_NO_ENTRIES "Nothing logged yet."
 #define NK_UI_EN_DEVLOG_COPY "Copy"
 #define NK_UI_EN_DEVLOG_SAVE "Save"
