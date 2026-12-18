@@ -2702,7 +2702,7 @@ def synthetic_psar(
         assert 0 < len(name) < 0xFC
         record[4:4 + len(name)] = name
         struct.pack_into("<II", record, 0x104, len(encoded), expanded_size)
-        psar += seal(record)
+        psar += seal(bytes(record))
         start = len(psar)
         psar += encoded
         spans[name] = (start, len(psar))
@@ -2732,6 +2732,8 @@ def psar_sealer(*, type1: bool) -> Callable[[bytes], bytes]:
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
 class TestPsarFonts(unittest.TestCase):
+    exe: ClassVar[Path]
+
     @classmethod
     def setUpClass(cls):
         cls.exe = build_tool()
@@ -3048,6 +3050,8 @@ class TestPsarFonts(unittest.TestCase):
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
 class TestPsarFontReadAndPublishBoundaries(unittest.TestCase):
     """The production CLI built with source-owned read and interruption canaries."""
+
+    exe: ClassVar[Path]
 
     @classmethod
     def setUpClass(cls):

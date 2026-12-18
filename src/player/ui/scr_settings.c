@@ -3757,11 +3757,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 char line[NK_FONT_TEXT_MAX + 20];
                 NkUiTextStyle font = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
                 if (item == 0u) {
-                    snprintf(filename, sizeof(filename), "%s", "jpn0.pgf");
+                    snprintf(filename, sizeof(filename), "%s", NK_UI_STR(SETTINGS_PSP_FONT_FILE_JAPANESE));
                 } else if (item == NK_FONT_PSP_FONT_COUNT - 1u) {
-                    snprintf(filename, sizeof(filename), "%s", "kr0.pgf");
+                    snprintf(filename, sizeof(filename), "%s", NK_UI_STR(SETTINGS_PSP_FONT_FILE_KOREAN));
                 } else {
-                    snprintf(filename, sizeof(filename), "ltn%u.pgf", (unsigned)(item - 1u));
+                    snprintf(filename, sizeof(filename), NK_UI_STR(SETTINGS_PSP_FONT_FILE_LATIN_FORMAT),
+                             (unsigned)(item - 1u));
                 }
                 snprintf(line, sizeof(line), "%s  %s", filename,
                          safe_text(model->font_lines[item], ""));
