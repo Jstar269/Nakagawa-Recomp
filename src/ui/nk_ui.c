@@ -141,6 +141,7 @@ struct NkUi {
        open now, the wheel notches this frame's events gave them, and whether
        one moved. */
     NkUiId scroll_ids[NK_UI_SCROLL_MAX];
+    bool scroll_bars[NK_UI_SCROLL_MAX];
     size_t scroll_count;
     NkUiId laid_ids[NK_UI_SCROLL_MAX];
     size_t laid_count;
@@ -235,7 +236,8 @@ float nk_ui_clay_update_scroll(void *clay, const NkUiId *ids, size_t count, floa
                                float delta_s);
 NkUiId nk_ui_clay_pointer_target(void *clay, bool (*accept)(void *user, NkUiId id), void *user);
 bool nk_ui_clay_end(void *clay, NkUiDrawBuffer *draw, float density,
-                    float delta_s, NkUiClayPaint paint, void *paint_user);
+                    float delta_s, NkUiClayPaint paint, NkUiClayScissorEnd on_scissor_end,
+                    void *paint_user);
 size_t nk_ui_dump_draw_list(const NkUiDrawList *list, char *out, size_t cap);
 void nk_ui_clay_report_own(void *clay, unsigned bit, const char *kind, const char *text,
                            bool fatal);
@@ -792,6 +794,7 @@ static bool nk_ui_open(NkUi *ui, NkUiId id, const NkUiLayout *layout, const NkUi
             nk_ui_fail(ui, NK_UI_ERROR_SCROLL_MAX, "SCROLL_CONTAINERS_EXCEEDED",
                        "The frame opened more scroll containers than NK_UI_SCROLL_MAX.");
         } else {
+            ui->scroll_bars[ui->scroll_count] = layout->scroll_bar;
             ui->scroll_ids[ui->scroll_count++] = id;
         }
         nk_ui_register_scroller(ui, id);
@@ -2099,6 +2102,77 @@ static bool nk_ui_paint_backdrop(NkUi *ui) {
                                ui->backdrop.id);
 }
 
+/* Draws a thin display-only scroll bar at the right edge of a scrolling
+   container that opted in (`layout.scroll_bar = true`), right before its
+   scissor closes so it overlays its own content without affecting layout,
+   focus, pointer input or modal z-order. Hidden when the content fits. */
+static bool nk_ui_paint_scrollbar(void *user, NkUiId id, NkUiRect viewport, float density) {
+    NkUi *ui = (NkUi *)user;
+    NkUiScrollState state;
+    bool enabled = false;
+    const float bar_w = 4.0f;
+    const float inset_x = 4.0f;
+    float inset_y = NK_UI_SPACE_2;
+    float bar_x;
+    float track_y;
+    float track_h;
+    float content;
+    float thumb_h;
+    float fraction;
+    float thumb_y;
+    NkUiRect track_rect;
+    NkUiRect thumb_rect;
+    if (ui == NULL || id == 0u) {
+        return true;
+    }
+    for (size_t i = 0u; i < ui->scroll_count; ++i) {
+        if (ui->scroll_ids[i] == id) {
+            enabled = ui->scroll_bars[i];
+            break;
+        }
+    }
+    if (!enabled) {
+        return true;
+    }
+    if (!nk_ui_clay_scroll_state(ui->clay, id, &state) || state.max_offset <= 0.5f ||
+        state.viewport <= 1.0f || viewport.w < bar_w + 2.0f || viewport.h <= 1.0f) {
+        return true;
+    }
+    if (viewport.h <= 2.0f * inset_y + 4.0f) {
+        inset_y = 0.0f;
+    }
+    bar_x = viewport.x + viewport.w - inset_x - bar_w;
+    if (bar_x < viewport.x) {
+        bar_x = viewport.x;
+    }
+    track_y = viewport.y + inset_y;
+    track_h = viewport.h - 2.0f * inset_y;
+    content = state.max_offset + state.viewport;
+    thumb_h = track_h * (state.viewport / content);
+    if (thumb_h < 24.0f) {
+        thumb_h = 24.0f;
+    }
+    if (thumb_h > track_h) {
+        thumb_h = track_h;
+    }
+    fraction = state.offset / state.max_offset;
+    if (fraction < 0.0f) {
+        fraction = 0.0f;
+    }
+    if (fraction > 1.0f) {
+        fraction = 1.0f;
+    }
+    thumb_y = track_y + (track_h - thumb_h) * fraction;
+    track_rect = (NkUiRect){bar_x, track_y, bar_w, track_h};
+    thumb_rect = (NkUiRect){bar_x, thumb_y, bar_w, thumb_h};
+    if (!nk_ui_draw_add_rect(&ui->draw, track_rect, density, 2.0f, ui->theme.line,
+                             nk_ui_child_id(id, NK_UI_SCROLLBAR_TRACK_PART))) {
+        return false;
+    }
+    return nk_ui_draw_add_rect(&ui->draw, thumb_rect, density, 2.0f, ui->theme.dim,
+                               nk_ui_child_id(id, NK_UI_SCROLLBAR_THUMB_PART));
+}
+
 const NkUiDrawList *nk_ui_end(NkUi *ui) {
     if (ui == NULL || !ui->frame_open) {
         return NULL;
@@ -2135,7 +2209,8 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
        a transition starting now gets one frame of it, not the whole wait for
        input, and begins its course where it should. */
     if (!nk_ui_clay_end(ui->clay, &ui->draw, ui->scale.density,
-                        (float)nk_ui_transition_delta(ui), nk_ui_paint_custom, ui)) {
+                        (float)nk_ui_transition_delta(ui), nk_ui_paint_custom,
+                        nk_ui_paint_scrollbar, ui)) {
         ui->frame_ok = false;
     }
     ui->transitioning = nk_ui_clay_transitioning(ui->clay) || ui->art_fading;

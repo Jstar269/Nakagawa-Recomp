@@ -15724,6 +15724,172 @@ static void test_achievements_card_and_sign_in(void) {
     }
 }
 
+static bool draw_list_rect_for_id(const NkUiDrawList *draw, NkUiId id, int out[4]) {
+    if (draw == NULL) return false;
+    for (uint32_t i = 0u; i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind == NK_UI_DRAW_RECTANGLE && cmd->element_id == id) {
+            out[0] = cmd->bounds[0];
+            out[1] = cmd->bounds[1];
+            out[2] = cmd->bounds[2];
+            out[3] = cmd->bounds[3];
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool rect_overlaps_px(const int a[4], const int b[4]) {
+    return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+}
+
+/* Any scrolling page body draws a thin display-only scroll bar at its right edge
+   above the control-hint bar, covering no control or text, with its thumb moving
+   from top to bottom as the page scrolls and sized to the visible share of the
+   page; a page that fits draws no bar (#4891). */
+static void test_page_scroll_bar(void) {
+    static const NkUiId k_set_body = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000020u);
+    static const NkUiId k_set_prompts = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000040u);
+    static const NkUiId k_about_body = NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000020u);
+    static const uint32_t k_track_part = NK_UI_SCROLLBAR_TRACK_PART;
+    static const uint32_t k_thumb_part = NK_UI_SCROLLBAR_THUMB_PART;
+    static const struct { int w; int h; int pct; } cases[] = {
+        {960, 540, 150},
+        {1280, 720, 100}
+    };
+    const int saved_pct = g_flow_text_size_pct;
+    for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+        NkUi *ui = NULL;
+        const NkUiDrawList *draw;
+        NkUiScrollState state;
+        NkUiRect body = {0};
+        NkUiRect prompts = {0};
+        const NkUiId track_id = nk_ui_child_id(k_set_body, k_track_part);
+        const NkUiId thumb_id = nk_ui_child_id(k_set_body, k_thumb_part);
+        int thumb_top[4] = {0, 0, 0, 0};
+        int thumb_end[4] = {0, 0, 0, 0};
+        int track_px[4] = {0, 0, 0, 0};
+        bool has_thumb = false;
+        bool has_track = false;
+        bool covers_content = false;
+        g_flow_text_size_pct = cases[c].pct;
+        draw = flow_case_layout(FLOW_SETTINGS, cases[c].w, cases[c].h, &ui);
+        CHECK(ui != NULL && draw != NULL, "settings scroll bar case laid out");
+        if (ui != NULL && draw != NULL) {
+            CHECK(nk_ui_scroll_state(ui, k_set_body, &state) && state.max_offset > 0.5f &&
+                      state.viewport > 1.0f,
+                  "settings page scrolls at this size");
+            CHECK(nk_ui_element_rect(ui, k_set_body, &body) &&
+                      nk_ui_element_rect(ui, k_set_prompts, &prompts),
+                  "settings body and prompt bar rects present");
+            has_thumb = draw_list_rect_for_id(draw, thumb_id, thumb_top);
+            has_track = draw_list_rect_for_id(draw, track_id, track_px);
+            CHECK(has_thumb, "scrolling settings page draws a scroll bar thumb");
+            if (has_thumb) {
+                NkUiViewport vp = launcher_viewport(cases[c].w, cases[c].h, 1.0f);
+                float density = nk_ui_scale_for_viewport(&vp).density;
+                int body_x0 = (int)floorf(body.x * density + 0.5f);
+                int body_y0 = (int)floorf(body.y * density + 0.5f);
+                int body_x1 = (int)floorf((body.x + body.w) * density + 0.5f);
+                int body_y1 = (int)floorf((body.y + body.h) * density + 0.5f);
+                int prompt_y0 = (int)floorf(prompts.y * density + 0.5f);
+                int inset_limit = (int)ceilf(12.0f * density) + 1;
+                int right_margin = (int)ceilf(16.0f * density) + 1;
+                int bar_box[4] = {
+                    has_track ? track_px[0] : thumb_top[0],
+                    has_track ? track_px[1] : thumb_top[1],
+                    has_track ? track_px[2] : thumb_top[2],
+                    has_track ? track_px[3] : thumb_top[3]
+                };
+                CHECK(thumb_top[0] >= body_x1 - right_margin && thumb_top[2] <= body_x1 &&
+                          thumb_top[2] - thumb_top[0] >= 2 && thumb_top[2] - thumb_top[0] <= 10,
+                      "scroll bar thumb sits cleanly at the right edge of the body");
+                CHECK(thumb_top[1] >= body_y0 && thumb_top[3] <= body_y1 &&
+                          thumb_top[3] <= prompt_y0,
+                      "scroll bar thumb stays inside the body and above the prompt bar");
+                CHECK(thumb_top[1] <= body_y0 + inset_limit && thumb_top[3] < body_y1,
+                      "scroll bar thumb starts at the top before scrolling");
+                for (uint32_t i = 0u; i < draw->ncmd; ++i) {
+                    const NkUiDrawCmd *cmd = &draw->cmd[i];
+                    int vis[4];
+                    if (cmd->element_id == thumb_id || cmd->element_id == track_id ||
+                        cmd->element_id == k_set_body ||
+                        cmd->element_id == NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000001u) ||
+                        cmd->element_id == NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000050u)) {
+                        continue;
+                    }
+                    if (cmd->kind != NK_UI_DRAW_TEXT && cmd->kind != NK_UI_DRAW_RECTANGLE &&
+                        cmd->kind != NK_UI_DRAW_BORDER) {
+                        continue;
+                    }
+                    vis[0] = cmd->bounds[0] > cmd->clip[0] ? cmd->bounds[0] : cmd->clip[0];
+                    vis[1] = cmd->bounds[1] > cmd->clip[1] ? cmd->bounds[1] : cmd->clip[1];
+                    vis[2] = cmd->bounds[2] < cmd->clip[2] ? cmd->bounds[2] : cmd->clip[2];
+                    vis[3] = cmd->bounds[3] < cmd->clip[3] ? cmd->bounds[3] : cmd->clip[3];
+                    if (vis[2] <= vis[0] || vis[3] <= vis[1]) continue;
+                    if (vis[0] < body_x0 || vis[2] > body_x1 ||
+                        vis[1] < body_y0 || vis[3] > body_y1) {
+                        continue;
+                    }
+                    if (rect_overlaps_px(bar_box, vis)) {
+                        covers_content = true;
+                        break;
+                    }
+                }
+                CHECK(!covers_content, "scroll bar covers no control or text");
+                /* Not focusable: requesting focus on the thumb leaves focus elsewhere. */
+                nk_ui_focus(ui, thumb_id);
+                nk_ui_scroll_to(ui, k_set_body, state.max_offset);
+                nk_ui_begin(ui, 0.0);
+                (void)draw_flow_case(ui, FLOW_SETTINGS);
+                draw = end_frame(ui);
+                CHECK(draw != NULL, "scrolled settings frame succeeds");
+                CHECK(nk_ui_focused(ui) != thumb_id, "scroll bar thumb is not focusable");
+                if (draw != NULL) {
+                    bool has_end = draw_list_rect_for_id(draw, thumb_id, thumb_end);
+                    CHECK(has_end, "scroll bar thumb still drawn after scrolling to end");
+                    if (has_end) {
+                        float track_h = (float)(thumb_end[3] - thumb_top[1]);
+                        float thumb_h = (float)(thumb_top[3] - thumb_top[1]);
+                        float share = state.viewport / (state.viewport + state.max_offset);
+                        float expected_h = track_h * share;
+                        float min_thumb = 24.0f * density;
+                        if (expected_h < min_thumb) expected_h = min_thumb;
+                        if (expected_h > track_h) expected_h = track_h;
+                        CHECK(thumb_end[1] > thumb_top[1] && thumb_end[3] >= body_y1 - inset_limit &&
+                                  thumb_end[3] <= body_y1 && thumb_end[3] <= prompt_y0,
+                              "scroll bar thumb sits at the bottom after scrolling to the end");
+                        CHECK(abs((thumb_end[3] - thumb_end[1]) - (thumb_top[3] - thumb_top[1])) <= 1,
+                              "scroll bar thumb keeps its length when scrolled");
+                        CHECK(fabsf(thumb_h - expected_h) <= 2.5f,
+                              "scroll bar thumb length matches the visible share of the page");
+                    }
+                }
+            }
+        }
+        nk_ui_destroy(ui);
+    }
+    /* A page that fits at 1280 x 720 (100 % text) draws no scroll bar. */
+    {
+        NkUi *ui = NULL;
+        const NkUiDrawList *draw;
+        NkUiScrollState state;
+        int dummy[4];
+        g_flow_text_size_pct = 100;
+        draw = flow_case_layout(FLOW_PAGE_ABOUT, 1280, 720, &ui);
+        CHECK(ui != NULL && draw != NULL, "about page laid out at 1280 x 720");
+        if (ui != NULL && draw != NULL) {
+            CHECK(nk_ui_scroll_state(ui, k_about_body, &state) && state.max_offset <= 0.5f,
+                  "about page fits at 1280 x 720 without scrolling");
+            CHECK(!draw_list_rect_for_id(draw, nk_ui_child_id(k_about_body, k_thumb_part), dummy) &&
+                      !draw_list_rect_for_id(draw, nk_ui_child_id(k_about_body, k_track_part), dummy),
+                  "no scroll bar is drawn when the page fits");
+        }
+        nk_ui_destroy(ui);
+    }
+    g_flow_text_size_pct = saved_pct;
+}
+
 int main(int argc, char **argv) {
     static char library[DUMP_CAP];
     static char title[DUMP_CAP];
@@ -15751,6 +15917,7 @@ int main(int argc, char **argv) {
     test_error_card_keeps_a_long_reason();
     test_every_screen_fits_the_window();
     test_tall_title_page_scrolls();
+    test_page_scroll_bar();
     test_title_page_lists_256_achievements();
     test_small_text_colours();
     test_enhanced_rows_stay_put();

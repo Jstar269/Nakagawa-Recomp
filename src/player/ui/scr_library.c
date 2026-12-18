@@ -737,6 +737,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
        prompt bar off the window, at any text size (the other pages do the same:
        SCR_PAGE_BODY_SCROLLS in scr_shared.h). */
     layout.scroll = true;
+    layout.scroll_bar = true;
     if (nk_ui_begin_container(ui, LIBRARY_ID_BODY, &layout, NULL)) {
         size_t columns = model->columns > 0u ? model->columns : 1u;
         size_t page_size;

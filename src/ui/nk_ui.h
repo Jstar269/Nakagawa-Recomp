@@ -109,11 +109,20 @@ typedef struct {
        clipped to its bounds and scroll with the wheel, a drag or touch, a
        control inside it taking focus, and nk_ui_scroll_to. */
     bool scroll;
+    /* Draw a thin display-only scroll bar at the right edge of the container
+       when its content overflows (hidden when it fits). Overlays inside the
+       container's right edge without moving layout, taking focus or taking
+       pointer input. */
+    bool scroll_bar;
 } NkUiLayout;
 
 /* Scroll containers one frame may hold; a frame that opens more is dropped and
    reported (SCROLL_CONTAINERS_EXCEEDED). */
 #define NK_UI_SCROLL_MAX 16u
+
+/* Part indices for a scroll container's overlay scroll bar (nk_ui_child_id). */
+#define NK_UI_SCROLLBAR_TRACK_PART 0xFF01u
+#define NK_UI_SCROLLBAR_THUMB_PART 0xFF02u
 
 /* A scroll container's state, in logical px: where it is now, and its last layout. */
 typedef struct {
