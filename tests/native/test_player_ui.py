@@ -9880,7 +9880,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     if result == "FAIL_JOB_WITH_RETURN":
                         self.assertEqual(last["view"], "error")
                         self.assertEqual(last["error"], "PACKAGE_BUILD_FAILED" if view == "building"
-                                         else "INSTALL_FAILED")
+                                         else "PREREQUISITE_INSTALL_FAILED")
                     elif view == "building":
                         self.assertEqual(last["next_build_built"], "1")
                         self.assertEqual(last["next_focus"], self.BUILD_ACTION)

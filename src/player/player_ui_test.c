@@ -1928,7 +1928,8 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                     app->prerequisites.disc_id[0] = '\0';
                     player_app_prereq_complete(app);
                 } else {
-                    player_app_prereq_fail(app, "INSTALL_FAILED", "Synthetic download failure.");
+                    player_app_prereq_fail(app, "PREREQUISITE_INSTALL_FAILED",
+                                           "Synthetic download failure.");
                 }
             } else if (app->active_view == VIEW_BUILDING_PACKAGE) {
                 /* A package PASS is visible while the helper is still exiting. */
