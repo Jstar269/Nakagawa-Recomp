@@ -34,6 +34,7 @@
 #define TITLE_ID_INBOX_WARNING TITLE_ID(0x0000D3u)
 #define TITLE_ID_INBOX_PLAYS TITLE_ID(0x0000D4u)
 #define TITLE_ID_INBOX_REASON TITLE_ID(0x0000D5u)
+#define TITLE_ID_INBOX_FOLDER TITLE_ID(0x0000D6u)
 #define TITLE_ID_NOTE TITLE_ID(0x00000Bu)
 #define TITLE_ID_NOTE_TEXT TITLE_ID(0x00000Cu)
 #define TITLE_ID_CRUMB TITLE_ID(0x000002u)
@@ -212,6 +213,21 @@ static const char *package_state_text(const PlayerUiTitleModel *model) {
         default:
             return model->title->primary_action == PLAYER_UI_PRIMARY_PLAY || !model->build_unavailable
                 ? NK_UI_STR(TITLE_PACKAGE_NOT_READY) : NK_UI_STR(SHARED_PACKAGE_TO_PHONE);
+    }
+}
+
+/* Replace the generic transfer advice with the inbox diagnosis. Only
+   player_ui_package_action decides whether the live check permits import. */
+void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy) {
+    title->input_note = "";
+    switch (copy) {
+    case NK_INBOX_PENDING: title->library_status_detail = NK_UI_STR(TITLE_PACKAGE_CHECKING); break;
+    case NK_INBOX_EMPTY: title->library_status_detail = NK_UI_STR(TITLE_INBOX_EMPTY); break;
+    case NK_INBOX_NESTED: title->library_status_detail = NK_UI_STR(TITLE_INBOX_NESTED); break;
+    case NK_INBOX_MISSING_IDENTITY: title->library_status_detail = NK_UI_STR(TITLE_INBOX_IDENTITY); break;
+    case NK_INBOX_MISSING_MANIFEST: title->library_status_detail = NK_UI_STR(TITLE_INBOX_MANIFEST); break;
+    case NK_INBOX_UNAVAILABLE: title->library_status_detail = NK_UI_STR(TITLE_INBOX_UNAVAILABLE); break;
+    case NK_INBOX_READY: title->library_status_detail = NK_UI_STR(TITLE_INBOX_READY); break;
     }
 }
 
@@ -928,6 +944,13 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     }
                     nk_ui_flow_end(ui, &flow);
                 }
+            }
+            if (!player_ui_host_is_pc(model->host) && model->inbox_folder && model->inbox_folder[0]) {
+                NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+                path.wrap = true;
+                float room = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside;
+                nk_ui_text(ui, TITLE_ID_INBOX_FOLDER,
+                           nk_ui_text_break_path(ui, model->inbox_folder, &path, room), &path);
             }
             /* The Android inbox notice (#4498) sits under the action row, so PLAY stays on
                screen at rest whatever the notice says; the notice scrolls with the page. */

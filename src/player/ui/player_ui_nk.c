@@ -135,6 +135,7 @@ typedef struct PlayerUiInboxJob {
     char root[NK_MAX_PATH];
     char library[NK_MAX_PATH]; /* the library file Remove reads again */
     const char *inbox;
+    NkInboxCopy copy;
     NkAndroidInboxReport previous;
     NkAndroidInboxReport report;
 } PlayerUiInboxJob;
@@ -153,6 +154,7 @@ struct PlayerUiNk {
         struct PlayerUiInboxJob *job; /* the check running now, or NULL */
         GameRecord game;              /* the game `report` is for */
         NkAndroidInboxReport report;
+        NkInboxCopy copy;
         bool report_valid;            /* `report` is a finished check of `game` */
         bool checked_this_visit;      /* a check started on this title-page visit finished */
         bool visit;                   /* the title page is open */
@@ -4391,6 +4393,8 @@ static int SDLCALL player_ui_nk_inbox_worker(void *userdata) {
                                          player_ui_nk_inbox_cancelled,
                                          player_ui_nk_inbox_rechecking, job,
                                          &job->previous, &job->report);
+    if (job->report.result == NK_ANDROID_INBOX_NONE)
+        job->copy = nk_title_manifest_inspect_inbox(job->inbox, job->game.disc_id);
     SDL_SetAtomicInt(&job->done, 1);
     return 0;
 }
@@ -4427,6 +4431,7 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
         if (!SDL_GetAtomicInt(&job->cancel) && job->report.result != NK_ANDROID_INBOX_CANCELLED) {
             player->inbox_check.game = job->game;
             player->inbox_check.report = job->report;
+            player->inbox_check.copy = job->copy;
             player->inbox_check.report_valid = true;
             player->inbox_check.checked_this_visit = true;
             player_ui_nk_request_present(player);
@@ -4462,6 +4467,19 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
         return;
     }
     player->inbox_check.job = job;
+}
+
+/* Only the live launch gate can offer Import. A worker result explains a
+   missing copy, but cannot authorize one after either record disappears. */
+static NkInboxCopy player_ui_inbox_copy(const PlayerUiNk *player, const GameRecord *game,
+                                        bool import_ready) {
+    if (import_ready) return NK_INBOX_READY;
+    if (!nk_platform_android_package_inbox()) return NK_INBOX_UNAVAILABLE;
+    if (!player->inbox_check.checked_this_visit ||
+        !player_android_inbox_same_game(&player->inbox_check.game, game))
+        return NK_INBOX_PENDING;
+    NkInboxCopy copy = player->inbox_check.copy;
+    return copy == NK_INBOX_READY ? NK_INBOX_UNAVAILABLE : copy;
 }
 
 static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
@@ -4737,7 +4755,10 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
                package_status == NK_RUNTIME_PACKAGE_INCOMPATIBLE) {
         player_ui_package_action(out, can_build, package_status, android_import_ready, build_blocker != NULL);
         primary = out->primary_action;
-        if (package_status == NK_RUNTIME_PACKAGE_INCOMPATIBLE) {
+        if (!can_build && on_title_page && package_status == NK_RUNTIME_PACKAGE_MISSING) {
+            NkInboxCopy copy = player_ui_inbox_copy(player, game, android_import_ready);
+            player_ui_title_inbox(out, copy);
+        } else if (package_status == NK_RUNTIME_PACKAGE_INCOMPATIBLE) {
             (void)player_incompatible_reason_line(reason, player->status_text[index],
                                                   sizeof(player->status_text[index]));
         }
@@ -5818,6 +5839,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 player_app_can_build_for_android(app, index);
             player_ui_title_art(player, app, (size_t)index, true);
             model.title = &player->titles[index];
+            if (!can_build &&
+                player_app_cached_runtime_package_status(app, game) == NK_RUNTIME_PACKAGE_MISSING &&
+                model.title->package_state == PLAYER_UI_PACKAGE_MISSING)
+                model.inbox_folder = nk_platform_android_package_inbox();
             PlayerAndroidInboxNotice inbox_notice;
             if (player->inbox_check.checked_this_visit &&
                 player_android_inbox_notice(

@@ -853,6 +853,9 @@ class AndroidAppContractTests(unittest.TestCase):
         # state stays on the library view. Only the actual title page may probe.
         title_fill = ui.split("static PlayerUiPrimaryAction player_ui_fill_title(", 1)[1]
         self.assertIn("player_ui_package_action(out, can_build, package_status, android_import_ready,", title_fill)
+        self.assertIn("!can_build && on_title_page && package_status == NK_RUNTIME_PACKAGE_MISSING", title_fill)
+        self.assertIn("player_ui_inbox_copy(player, game, android_import_ready)", title_fill)
+        self.assertIn("player_ui_title_inbox(out, copy)", title_fill)
         title = (ROOT / "src/player/ui/scr_title.c").read_text(encoding="utf-8")
         action = title.split("void player_ui_package_action(", 1)[1].split("\n}", 1)[0]
         self.assertIn("ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY", action)

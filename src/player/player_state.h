@@ -2857,6 +2857,7 @@ typedef struct {
 } PlayerLaunchWork;
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
+const char *player_package_not_ready_text(NkHostKind host);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
 /* `library` is the library file Remove reads again (player_android_inbox_library_path);
    the steps are given only where it can be read. The rule the result follows is at
