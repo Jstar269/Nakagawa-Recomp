@@ -10986,10 +10986,17 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
     assert(saves_test_entries_named(f.saves_root, restore_prefix) == 0u);
     nk_zip_test_reset();
 
-    /* N-b: the restore's swap cannot be confirmed on the disk (folder syncs: the before-restore
-       backup's, then the save root's after the swap). The saves are restored, the old ones
-       are kept aside, and the message says so instead of only "restored". */
+    /* Refuse to start a swap if its marker could not be synced. */
     player_saves_test_fail_sync_dir(2u);
+    assert(player_app_restore_saves(app, 0, good, "20261105-100940", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(saves_test_has_text(data_bin, "changed bytes"));
+    assert(saves_test_entries_named(f.saves_root, ".nakagawa-save-swap") == 0u);
+
+    /* N-b: the restore's swap cannot be confirmed on the disk (folder syncs: the before-restore
+       backup's, the marker's, then the save root's after the swap). The saves are restored, the old ones
+       are kept aside, and the message says so instead of only "restored". */
+    player_saves_test_fail_sync_dir(3u);
     assert(player_app_restore_saves(app, 0, good, "20261105-100950", kept, sizeof(kept), error,
                                     sizeof(error)) == PLAYER_SAVES_DONE);
     assert(strstr(error, "could not be confirmed on the disk") != NULL);
@@ -11001,9 +11008,9 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
     assert(error[0] == '\0');
 
     /* N-f: Add-replace deletes the copy it replaced only after the swap is on the disk (folder
-       syncs: the before-add backup's, the new copy's, then SAVEDATA's after the swap). With
+       syncs: the before-add backup's, the new copy's, the marker's, then SAVEDATA's after the swap). With
        that last sync failing, the new save is in place and the old copy is still there. */
-    player_saves_test_fail_sync_dir(3u);
+    player_saves_test_fail_sync_dir(4u);
     assert(player_app_add_save(app, 0, pick, true, false, "20261105-100970", added, sizeof(added),
                                error, sizeof(error)) == PLAYER_SAVES_DONE);
     assert(strstr(error, "the copy it replaced was kept") != NULL);
@@ -11600,6 +11607,122 @@ static void test_saves_refuse_while_the_stick_is_moving(void) {
 }
 
 #if defined(NK_SAVES_TEST_SEAMS)
+/* #4944: leave the disk exactly between the two renames. No failing call returns
+   to Restore or Add, so neither their rollback nor their cleanup can run. */
+static void test_saves_interrupted_swaps(void) {
+    static const struct {
+        const char *action, *live, *aside, *stage;
+    } cases[] = {
+        {"own restore", "SVA04944", "SVA04944-backup-20261217-120000",
+         ".SVA04944-restore-20261217-120000"},
+        {"own add", "SVA04944/PSP/SAVEDATA/SVA04944DATA00",
+         "SVA04944/PSP/SAVEDATA/.SVA04944DATA00-replaced-20261217-120000-2",
+         "SVA04944/PSP/SAVEDATA/.SVA04944DATA00-add-20261217-120000"},
+        {"shared restore", "Memory Stick/PSP/SAVEDATA/SVA04944DATA00",
+         "Kept copies/SVA04944-restore-20261217-120000/PSP/SAVEDATA/SVA04944DATA00",
+         ".SVA04944-restore-20261217-120000/PSP/SAVEDATA/SVA04944DATA00"},
+        {"shared add", "Memory Stick/PSP/SAVEDATA/SVA04944DATA00",
+         "Kept copies/SVA04944-add-20261217-120000/PSP/SAVEDATA/SVA04944DATA00",
+         ".SVA04944DATA00-add-20261217-120000"}
+    };
+    unsigned failed = 0u;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        StickFixture s = {0};
+        char live[NK_MAX_PATH * 2], aside[NK_MAX_PATH * 2], stage[NK_MAX_PATH * 2];
+        char marker[NK_MAX_PATH], parent[NK_MAX_PATH * 2], error[NK_MAX_PATH];
+        if (i < 2u) {
+            removal_fixture_make(&s.f, "SVA04944");
+            s.app = removal_test_app(&s.f, "SVA04944");
+            assert(nk_memstick_layout_paths(s.f.saves_root, &s.paths));
+        } else {
+            stick_fixture_make(&s, "SVA04944");
+        }
+        stick_test_path(live, sizeof(live), s.f.saves_root, cases[i].live);
+        stick_test_path(aside, sizeof(aside), s.f.saves_root, cases[i].aside);
+        stick_test_path(stage, sizeof(stage), s.f.saves_root, cases[i].stage);
+        stick_test_path(marker, sizeof(marker), s.f.saves_root, ".nakagawa-save-swap");
+        stick_test_file(live, "DATA.BIN", "old bytes");
+        stick_test_file(stage, "DATA.BIN", "new bytes");
+        memcpy(parent, aside, strlen(aside) + 1u);
+        *strrchr(parent, nk_platform_path_separator()) = '\0';
+        assert(nk_platform_mkdir_p(parent));
+        FILE *file = nk_fopen_utf8(marker, "wb");
+        assert(file && fprintf(file, "%s\n", cases[i].aside) > 0 && fclose(file) == 0);
+        assert(nk_rename_utf8(live, aside) == 0 && nk_platform_path_missing(live));
+
+        if (i % 2u == 0u) {
+            PlayerApp *next = calloc(1, sizeof(*next));
+            assert(next);
+            player_app_init(next);
+            free(next);
+        } else {
+            (void)player_app_back_up_saves(s.app, 0, "20261217-120100", PLAYER_SAVE_BACKUP_MANUAL,
+                                          NULL, 0u, error, sizeof(error));
+        }
+        bool back = nk_platform_dir_exists(live) && stick_test_has_text(live, "DATA.BIN", "old bytes");
+        fprintf(stderr, "%s: interrupted %s: old bytes back at live path\n",
+                back ? "PASS" : "FAIL", cases[i].action);
+        if (!back) ++failed;
+        assert(stick_test_has_text(stage, "DATA.BIN", "new bytes"));
+        if (back) {
+            assert(nk_platform_path_missing(marker));
+            /* Run the actual writer too. Refuse installation and immediate rollback.
+               Recovery must retry the marked copy, even with older backups present. */
+            char input[NK_MAX_PATH * 2], opened[NK_MAX_PATH * 2];
+            const char *stamp = "20261217-121200";
+            if (i % 2u == 0u) {
+                if (i == 0u) {
+                    assert(player_app_back_up_saves(s.app, 0, "20261217-121000",
+                                                    PLAYER_SAVE_BACKUP_MANUAL, input, sizeof(input),
+                                                    error, sizeof(error)) == PLAYER_SAVES_DONE);
+                } else {
+                    const char *units[] = {s.own};
+                    stick_test_backup(&s, s.paths.stick, units, 1u, "20261217-121100",
+                                      input, sizeof(input));
+                }
+                stick_test_file(live, "DATA.BIN", "latest");
+                player_saves_test_fail_renames_from(3u);
+                assert(player_app_restore_saves(s.app, 0, input, stamp, NULL, 0u, error,
+                                                sizeof(error)) == PLAYER_SAVES_FAILED);
+            } else {
+                stick_test_path(input, sizeof(input), native_test_get_root(),
+                                "pick4944/SAVEDATA/SVA04944DATA00");
+                stick_test_file(input, "PARAM.SFO", "PSF new");
+                stick_test_file(input, "DATA.BIN", "replacement");
+                stick_test_file(live, "DATA.BIN", "latest");
+                player_saves_test_fail_renames_from(3u);
+                assert(player_app_add_save(s.app, 0, input, true, false, stamp, NULL, 0u,
+                                           error, sizeof(error)) == PLAYER_SAVES_FAILED);
+            }
+            assert(nk_platform_path_missing(live) && nk_platform_file_exists(marker));
+            assert(!player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
+                                                      sizeof(error)));
+            assert(strstr(error, stamp) && nk_platform_path_missing(live));
+            player_saves_test_fail_rename(0u);
+            assert(player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
+                                                     sizeof(error)));
+            assert(stick_test_has_text(live, "DATA.BIN", "latest"));
+            assert(nk_platform_path_missing(marker));
+
+            /* The second rename finished but the marker survived. Even an empty live
+               directory must win on POSIX, where rename can replace it. */
+            assert(nk_rename_utf8(live, aside) == 0 && nk_platform_mkdir_p(live));
+            file = nk_fopen_utf8(marker, "wb");
+            assert(file && fprintf(file, "%s\n", cases[i].aside) > 0 && fclose(file) == 0);
+            assert(player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
+                                                     sizeof(error)));
+            assert(nk_platform_dir_exists(live) && stick_test_missing(live, "DATA.BIN"));
+            assert(stick_test_has_text(aside, "DATA.BIN", "latest"));
+            assert(nk_platform_path_missing(marker));
+        }
+        (void)nk_remove_utf8(marker);
+        (void)nk_platform_remove_tree(aside, NULL);
+        (void)nk_platform_remove_tree(stage, NULL);
+        stick_fixture_free(&s);
+    }
+    assert(failed == 0u);
+}
+
 /* #2744: a restore onto the shared stick whose rename fails part way. A refused rename of a
    unit stops the restore with the units before it restored and that one as it was; with the
    renames failing from the one that puts a unit in place on (a crash between the two renames
@@ -11654,7 +11777,10 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
     assert(list[0].kind == PLAYER_SAVE_BACKUP_BEFORE_RESTORE &&
            strcmp(list[0].stamp, "20261129-110200") == 0);
     assert(stick_test_zip_text(list[0].path, own_data, "changed again"));
-    assert(saves_test_entries_named(s.f.saves_root, ".SVR02744-restore-") == 0u);
+    assert(saves_test_entries_named(s.f.saves_root, ".SVR02744-restore-") == 1u);
+    assert(player_app_back_up_saves(s.app, 0, "20261129-110300", PLAYER_SAVE_BACKUP_MANUAL,
+                                    NULL, 0u, error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, own_data, "changed again"));
     (void)nk_platform_remove_tree(source, NULL);
     stick_fixture_free(&s);
     printf("PASS: saves: a restore onto the shared stick that stops part way leaves each unit "
@@ -25899,6 +26025,14 @@ int main(int argc, char **argv) {
         test_package_build_lifecycle(self);
         return s_package_rebuild_skipped ? 77 : 0;
     }
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (argc == 2 && strcmp(argv[1], "--save-swaps") == 0) {
+        native_test_create_root("save-swaps");
+        native_test_isolate_user_data_roots();
+        test_saves_interrupted_swaps();
+        return 0;
+    }
+#endif
     if (argc == 2 && strcmp(argv[1], "--automatic-save-backups") == 0) {
         native_test_create_root("automatic-save-backups");
         native_test_isolate_user_data_roots();
@@ -26111,6 +26245,7 @@ int main(int argc, char **argv) {
     test_remove_stick_notice("SVZ03511", false, false);
     test_saves_refuse_while_the_stick_is_moving();
 #if defined(NK_SAVES_TEST_SEAMS)
+    test_saves_interrupted_swaps();
     test_saves_ready_stick_restore_stops_part_way();
 #endif
     test_single_instance_per_data_folder();
