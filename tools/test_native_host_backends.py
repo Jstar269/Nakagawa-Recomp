@@ -455,10 +455,18 @@ class NativeHostBackendTests(unittest.TestCase):
 
     def test_player_state(self) -> None:
         """Library entry lookup and honest add results, with no SDL involved."""
+        from tools.test_psp_decrypt import (
+            PSAR_DISC_MEMBER, build_disc_image, psar_font_entries, psar_pgfs,
+            psar_sealer, synthetic_psar, wrap_psar,
+        )
+
         # The package-validator mode, which the production smoke and player package
         # route tests run, must leave the developer's profile alone too.
         runtime_root = self.enterContext(
             scratch_dir.TemporaryDirectory(prefix="nk_backend_runtime_"))
+        disc = Path(runtime_root) / "fonts.iso"
+        archive, _ = synthetic_psar(psar_font_entries(psar_pgfs()), seal=psar_sealer(type1=True))
+        disc.write_bytes(build_disc_image({PSAR_DISC_MEMBER: wrap_psar(archive)}))
         stdout = _build_and_run(
             self, "tests/native/test_player_state.c", "test_player_state",
             extra_sources=(
@@ -472,6 +480,7 @@ class NativeHostBackendTests(unittest.TestCase):
                 "src/rt/texrepl.c",
             ),
             extra_runs=(
+                ("--fonts-disc-action", str(disc)),
                 ("--validate-package", runtime_root, "ULUS99998", "SYNTH00001", "1",
                  "EBOOT.BIN"),
             ),

@@ -3683,6 +3683,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                         theme->paper);
         nk_ui_text_role(ui, SET_ID_TEXT + 0xDDu, summary, NK_UI_TYPE_BODY_S,
                         all_own ? theme->ready : theme->warning);
+        if (!all_own) {
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x21Au, NK_UI_STR(SETTINGS_PSP_FONTS_DIFFERENCES),
+                            NK_UI_TYPE_BODY_S, theme->muted);
+        }
         nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_PSP_FONTS_EXPERIMENTAL),
                         NK_UI_TYPE_BODY_S, theme->muted);
         if (model->font_disc_title) {

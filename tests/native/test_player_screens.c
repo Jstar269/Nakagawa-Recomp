@@ -5871,9 +5871,23 @@ static void test_psp_fonts_page(void) {
           "Remove imported fonts removes them");
     CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) &&
               strstr(dump, "3 of 18 PSP fonts imported.") != NULL &&
+              strstr(dump, "Optional.") != NULL &&
+              strstr(dump, "Copying the") != NULL && strstr(dump, "fonts from your PSP") != NULL &&
+              strstr(dump, "Cyrillic") == NULL && strstr(dump, "rarely used characters") != NULL &&
+              strstr(dump, "Japanese and Korean fonts") != NULL && strstr(dump, "narrower") != NULL &&
               strstr(dump, "flash0:/font") != NULL &&
               strstr(dump, "Imported 3 fonts") != NULL,
           "the page shows the aggregate status and keeps the folder import instructions");
+
+    {
+        static const char *const slots[] = {"Japanese: synthetic fallback", "Korean: synthetic fallback",
+                                            "Latin 16: synthetic fallback"};
+        g_fonts_details = true;
+        CHECK(flow_case_text_whole_by_id(FLOW_SETTINGS_FONTS, 1280, 720, FLOW_ID_CARD,
+                                         slots, sizeof(slots) / sizeof(slots[0]), NULL),
+              "expanded details show the stand-in status through the last Latin slot");
+        g_fonts_details = false;
+    }
 
     /* #4315: with no imports, the first and last slots carry nk_font's full instruction.
        Read the scrolling card to the end and reject an ellipsis on either row. */
@@ -14402,7 +14416,7 @@ static void test_host_words_on_android(void) {
     /* #4031: Settings, PSP fonts. A device copies the .pgf files to itself and chooses them;
        Get fonts from my PSP, which looks for a PSP among a PC's drives, is a PC's. */
     CHECK(dump_flow_case(FLOW_SETTINGS_FONTS_DEVICE, dump, sizeof(dump)) &&
-              strstr(dump, "Download") != NULL &&
+              strstr(dump, "Download") != NULL && strstr(dump, "indexed") != NULL &&
               strstr(dump, "storage") != NULL && strstr(dump, "flash0:/font") != NULL &&
               strstr(dump, "\"CHOOSE FONT FILES\"") != NULL,
           "on Android PSP fonts says to copy the files to the device and choose them");
