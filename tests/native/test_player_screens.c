@@ -10501,6 +10501,39 @@ static void test_small_text_colours(void) {
         double wave = (enhanced_luminance(note_rgba) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05);
         CHECK(enhanced_contrast(note_rgba, theme.surface) >= 4.5 && wave >= 4.5,
               "Love All credits note reaches 4.5:1 on the ground and the brightest wave");
+
+        /* #4773: About's footnotes over the waves (source commit and data folder) and its
+           credits note inside the card reach 4.5:1 in every launcher theme. */
+        {
+            PlayerUiAboutModel about = {0};
+            about.logical_width = 1280.0f;
+            about.logical_height = 800.0f;
+            about.build_commit = "0123abc";
+            about.data_root_line = "Data folder: C:\\example";
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_about(ui, &about);
+            draw = end_frame(ui);
+            const NkUiId over_waves[2] = {
+                NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x00002Du),
+                NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x00002Fu)
+            };
+            for (size_t f = 0u; f < 2u; ++f) {
+                const NkUiDrawCmd *foot = find_command(draw, over_waves[f], NK_UI_DRAW_TEXT, 0u);
+                uint32_t foot_rgba = foot != NULL ? foot->rgba_pm : 0u;
+                double foot_wave =
+                    (enhanced_luminance(foot_rgba) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05);
+                CHECK(foot != NULL, "About draws its over-wave footnote");
+                CHECK(foot_rgba == theme.muted, "About over-wave footnote uses muted text");
+                CHECK(enhanced_contrast(foot_rgba, theme.surface) >= 4.5 && foot_wave >= 4.5,
+                      "About over-wave footnote reaches 4.5:1 on the ground and brightest wave");
+            }
+            const NkUiDrawCmd *credits_note = find_command(draw, 0x500003F0u, NK_UI_DRAW_TEXT, 0u);
+            uint32_t credits_rgba = credits_note != NULL ? credits_note->rgba_pm : 0u;
+            CHECK(credits_note != NULL, "About draws its credits note inside the card");
+            CHECK(credits_rgba == theme.muted, "About credits note uses muted text");
+            CHECK(enhanced_contrast(credits_rgba, theme.surface_raised) >= 4.5,
+                  "About credits note reaches 4.5:1 on its card");
+        }
         nk_ui_destroy(ui);
     }
 }

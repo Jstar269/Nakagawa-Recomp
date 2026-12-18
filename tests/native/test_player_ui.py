@@ -1468,7 +1468,6 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
     # is pinned at its measured ratio, so a better or a worse colour fails here.
     KNOWN_SHORTFALLS = {
         ("dim", "ground"): (4.16, "footnotes, disabled labels and a dimmed row's chips on the page"),
-        ("dim", "wave_limit"): (2.53, "About's footnotes over the brightest waves allowed"),
         ("dim", "panel"): (3.86, "notes in cards and disabled buttons on a card"),
         ("dim", "control"): (3.55, "a disabled primary button"),
         ("selected_neutral_edge_dimmed", "control"): (
@@ -1724,6 +1723,45 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
                 if ratio < self.TARGETS["text"]:
                     short.append(f"{what} on {name}: {ratio:.2f}:1")
         self.assertEqual(short, [], "text a player needs below 4.5:1")
+
+    def test_about_footnotes_meet_the_text_target(self) -> None:
+        """#4773: About's footnotes over the waves (source commit and data folder) and its
+        credits note inside the card meet 4.5:1 on their backgrounds. test_player_screens.c
+        draws About in every launcher theme."""
+        theme = self.theme_values()
+        metrics = {e["name"]: self.c_value(str(e["value"])) for e in self.record["metrics"]}
+        wave_lum = float(metrics["NK_UI_WAVES_LUMINANCE_MAX"])
+
+        def luminance(rgba: str) -> float:
+            return wcag_luminance(self.rgba(rgba)[:3])
+
+        about = _c_function_body(_c_code("src/player/ui/scr_about.c"), "player_ui_screen_about")
+        found = re.findall(
+            r"nk_ui_text_role\(\s*ui,\s*(\w+),[^;]*?NK_UI_TYPE_FOOTNOTE,\s*theme->(\w+)\)",
+            about,
+            re.S,
+        )
+        by_id = dict(found)
+        self.assertEqual(
+            sorted(by_id),
+            ["0x500003F0u", "ABOUT_ID_BUILD", "ABOUT_ID_DATA_ROOT"],
+            "About's three footnotes: credits note, source commit and data folder",
+        )
+        short = []
+        for elem_id in ("ABOUT_ID_BUILD", "ABOUT_ID_DATA_ROOT"):
+            colour = by_id[elem_id]
+            fg_lum = luminance(theme[colour])
+            wave_ratio = wcag_contrast(fg_lum, wave_lum)
+            if wave_ratio < self.TARGETS["text"]:
+                short.append(f"{elem_id} (theme->{colour}) over wave_limit: {wave_ratio:.2f}:1")
+            ground_ratio = wcag_contrast(fg_lum, luminance(theme["surface"]))
+            if ground_ratio < self.TARGETS["text"]:
+                short.append(f"{elem_id} (theme->{colour}) on surface: {ground_ratio:.2f}:1")
+        credits_colour = by_id["0x500003F0u"]
+        card_ratio = wcag_contrast(luminance(theme[credits_colour]), luminance(theme["surface_raised"]))
+        if card_ratio < self.TARGETS["text"]:
+            short.append(f"0x500003F0u (theme->{credits_colour}) on surface_raised: {card_ratio:.2f}:1")
+        self.assertEqual(short, [], "About footnotes below 4.5:1")
 
     def test_known_shortfalls_table_matches(self) -> None:
         measured = self.measured_pairs()
