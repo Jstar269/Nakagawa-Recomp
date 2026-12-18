@@ -1792,12 +1792,14 @@ static void gui_ace_smooth_init(void) {
  * side of the frame. Smooth motion's HUD mask and depth are sized to the 480-wide frame, so in
  * this build the two are exclusive: with smooth motion on, Fill reports itself unavailable. */
 static int s_wide_on;
+static int s_wide_shape;
 
 static void gui_cull_sync(void);
 
 static void gui_wide_init(void) {
     const AceConfig *effective = ace_effective();
     s_wide_on = 0;
+    s_wide_shape = ACE_WIDE_SHAPE_ADAPTIVE;
     if (!g_ace_on || effective->wide != ACE_WIDE_FILL) return;
     if (ace_wide_fill_blocked_by_smooth(effective->wide == ACE_WIDE_FILL,
                                         effective->smooth != ACE_SMOOTH_OFF)) {
@@ -1806,6 +1808,7 @@ static void gui_wide_init(void) {
         return;
     }
     s_wide_on = 1;
+    s_wide_shape = effective->wide_shape;
     ace_confirm(ACE_FEATURE_WIDE);
     ge_wide_set_cull(effective->cull);
     ace_set_finish_hook(gui_cull_sync);   /* the exit path reads the final count (contract 11.3.6) */
@@ -1826,6 +1829,7 @@ static void gui_wide_release(void) {
     if (s_wide_on) (void)ge_wide_set_wing(0);
     ge_wide_set_cull(0);
     s_wide_on = 0;
+    s_wide_shape = ACE_WIDE_SHAPE_ADAPTIVE;
 }
 #endif /* !SR_GUI_PRESENT_SELFTEST */
 
@@ -2523,7 +2527,9 @@ static void convert_fb_pixels(uint32_t fbaddr, int fmt, uint32_t stride) {
 static void gui_wide_update(uint32_t fbaddr) {
     int w = 0, h = 0;
     if (!s_wide_on) return;
-    if (sdl3vk_window_pixel_size(&w, &h)) (void)ge_wide_set_wing(ge_wide_wing_for(w, h));
+    if (s_wide_shape != ACE_WIDE_SHAPE_ADAPTIVE || sdl3vk_window_pixel_size(&w, &h)) {
+        (void)ge_wide_set_wing(ge_wide_wing_for_shape(s_wide_shape, w, h));
+    }
     gui_cull_sync();
     ge_wide_note_display(fbaddr);
 }
