@@ -15020,7 +15020,7 @@ static bool setup_text_matches(NkHostKind host, const char *actual, const char *
 static void test_setup_text_by_host(void) {
     static const NkHostKind hosts[] = {NK_HOST_ANDROID, NK_HOST_WINDOWS, NK_HOST_LINUX};
     static const char advice[] =
-        "Use Build for Android in Nakagawa on a desktop or laptop, then copy the package to this phone.";
+        "Use Build for Android in Nakagawa on a desktop or laptop, then copy the package to this device.";
     PlayerApp *app = calloc(1, sizeof(*app));
     bool ok = true;
     assert(app != NULL);

@@ -12703,7 +12703,7 @@ static void test_build_for_android_dialog(void) {
               /* The dump escapes each backslash. */
               strstr(dump, "C:\\\\Nakagawa data\\\\exports\\\\android\\\\TEST00005") != NULL,
           "the result card says the package is ready and where it is");
-    CHECK(dump_says(dump, "Open Nakagawa on your phone once to create the folder. Copy the packages"),
+    CHECK(dump_says(dump, "Open Nakagawa on your device once to create the folder. Copy the packages"),
           "the PC tells the player to open the app before copying the folders");
     /* Wrapped text is dumped a line at a time, so the phone folder is read from
        the card's runs, joined as the person reads it. */
@@ -14349,7 +14349,7 @@ static void test_package_actions_by_host(NkUi *ui) {
         {NK_HOST_ANDROID, true} /* same device wording with local tools */
     };
     static const char advice[] =
-        "Use Build for Android in Nakagawa on a desktop or laptop, then copy the package to this phone.";
+        "Use Build for Android in Nakagawa on a desktop or laptop, then copy the package to this device.";
     static char dump[CASE_DUMP_CAP];
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         const bool phone = cases[i].host == NK_HOST_ANDROID;
