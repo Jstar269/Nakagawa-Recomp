@@ -2600,7 +2600,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
         nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_ONLINE_AND_DEVELOPER_OPTIONS), NK_UI_TYPE_TITLE,
                         theme->paper);
-        /* RetroAchievements is its own opt-in; the news/reports online mode remains unbuilt.
+        /* RetroAchievements is its own opt-in; news and reports are not built.
            The warning says the feature stays off only while it is off: once the player has
            turned it on and agreed, the line would be wrong, so it goes. */
         const char *online_line = model->achievements_enabled ? NULL
@@ -2635,7 +2635,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         }
         if (scr_wizard_box_begin(ui, 0u)) {
             /* Discord status shows when this build can show it, or while it is stored On
-               (so it can be turned off), as the Online mode row does (#2007). */
+               (so it can be turned off), as the other stored-On rows do (#2007). */
             bool discord_row = model->discord_available || model->discord_presence;
             const char *discord_sentence = model->discord_available
                 ? SCR_DISCORD_SENTENCE : SCR_DISCORD_STORED_ON_SENTENCE;
@@ -2649,10 +2649,6 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 NK_UI_STR(SETTINGS_CHEATS_EXPLANATION);
             WizardRow rows[10];
             size_t row_count = 0u;
-            if (model->online_mode) {
-                rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_ONLINE_MODE), NK_UI_STR(SETTINGS_ON),
-                                                SCR_ONLINE_STORED_ON_SENTENCE};
-            }
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_DEVELOPER_MODE),
                                             settings_on_off(model->developer_mode),
                                             WIZARD_DEVELOPER_SENTENCE};
@@ -2697,12 +2693,6 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                                     model->achievements_enabled ||
                                                         online_play_host_in_sentence);
             if (online_play_host_in_sentence) column.stacked = true;
-            if (model->online_mode &&
-                scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_ONLINE_MODE, SET_ID_TEXT + 0x80u,
-                                  NK_UI_STR(SETTINGS_ONLINE_MODE), SCR_ONLINE_STORED_ON_SENTENCE, true,
-                                  inner - 32.0f, &column)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_ONLINE);
-            }
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_DEVELOPER, SET_ID_TEXT + 0x90u,
                               NK_UI_STR(SETTINGS_DEVELOPER_MODE), WIZARD_DEVELOPER_SENTENCE,
                               model->developer_mode, inner - 32.0f, &column)) {
