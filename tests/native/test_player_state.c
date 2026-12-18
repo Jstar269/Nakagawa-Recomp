@@ -2922,6 +2922,89 @@ static void test_report_this_game(void) {
         assert(strstr(report, "%USERPROFILE%") == NULL);
         assert(strstr(report, "Runtime source: ") == NULL);
 
+        /* #4489: Copy details and the report link mask paths outside the profile folder
+           with the same rule as tools/nk_core/report_bundle.py (redact_text): drive,
+           file:///, \\?\, WSL /mnt/<letter>/ and UNC paths become "<path>", other
+           accounts' Windows/POSIX profile shapes become "~", and generic profile names
+           such as Public stay readable. Expected strings below match what
+           report_bundle.redact_text returns for the same inputs. */
+        {
+#define RP_USERS "Us" "ers"
+#define RP_HOMEDIR "ho" "me"
+            ErrorState saved_error = app->last_error;
+            const char *outside_log = SR_SELFTEST_BUILD_ROOT "/player_state_outside_mask-last.txt";
+            char long_event[PLAYER_DEV_LOG_LINE_MAX + 96];
+            size_t prefix_len = (size_t)snprintf(long_event, sizeof(long_event),
+                                                 "BOOT_EVENT phase=long path=D:\\MorganVale\\");
+            assert(prefix_len > 0 && prefix_len + 260u < sizeof(long_event));
+            memset(long_event + prefix_len, 'a', 260u);
+            long_event[prefix_len + 260u] = '\n';
+            long_event[prefix_len + 261u] = '\0';
+
+            char log_body[1024];
+            int log_n = snprintf(
+                log_body, sizeof(log_body),
+                "BOOT_EVENT phase=mount iso=D:\\MorganVale\\Games\\disc.iso, "
+                "unc=\\\\NASBOX\\MorganVale\\psp, wsl=/mnt/d/MorganVale/isos\n"
+                "BOOT_EVENT phase=profile other=C:\\" RP_USERS "\\MorganVale\\AppData, "
+                "posix=/" RP_HOMEDIR "/morganvale/.local\n"
+                "%s",
+                long_event);
+            assert(log_n > 0 && (size_t)log_n < sizeof(log_body));
+            write_text_file(outside_log, log_body);
+
+            snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
+                     "Cannot open D:\\MorganVale\\Games\\disc.iso, "
+                     "file:///E:/MorganVale/alt.iso, or \\\\?\\F:\\MorganVale\\raw.iso; "
+                     "see C:\\" RP_USERS "\\Public\\Documents");
+            snprintf(app->last_error.details, sizeof(app->last_error.details),
+                     "Share \\\\NASBOX\\MorganVale\\psp, wsl /mnt/d/MorganVale/isos; "
+                     "other C:\\" RP_USERS "\\MorganVale\\AppData and "
+                     "/" RP_HOMEDIR "/morganvale/.local; "
+                     "self " RP_HOME RP_SEP "x (Synthetic Example)");
+            snprintf(app->last_error.log_file_path, sizeof(app->last_error.log_file_path),
+                     "%s", outside_log);
+
+            assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
+                                                      RP_HOME, user, report, sizeof(report)) > 0);
+            assert(strstr(report, "Morgan") == NULL && strstr(report, "morgan") == NULL);
+            assert(strstr(report, "Vale") == NULL && strstr(report, "vale") == NULL);
+            assert(strstr(report, "Synthetic") == NULL && strstr(report, "synthetic-example") == NULL);
+            assert(strstr(report, "%USERPROFILE%") == NULL);
+            assert(strstr(report,
+                          "Reason: Cannot open <path>, <path>, or <path>; "
+                          "see C:\\" RP_USERS "\\Public\\Documents\n") != NULL);
+            assert(strstr(report,
+                          "Details: Share <path>, wsl <path>; "
+                          "other ~\\AppData and ~/.local; "
+                          "self ~" RP_SEP "x (<user>)\n") != NULL);
+            assert(strstr(report,
+                          "  BOOT_EVENT phase=mount iso=<path>, unc=<path>, wsl=<path>\n") != NULL);
+            assert(strstr(report,
+                          "  BOOT_EVENT phase=profile other=~\\AppData, posix=~/.local\n") != NULL);
+            assert(strstr(report, "  BOOT_EVENT phase=long path=<path>\n") != NULL);
+
+            /* An outside data root in Log file: itself is masked to <path>. */
+            snprintf(app->last_error.log_file_path, sizeof(app->last_error.log_file_path),
+                     "D:\\MorganVale\\Data\\logs\\game-TEST00042-last.txt");
+            assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
+                                                      RP_HOME, user, report, sizeof(report)) > 0);
+            assert(strstr(report, "Morgan") == NULL && strstr(report, "Vale") == NULL);
+            assert(strstr(report, "Log file: <path>\n") != NULL);
+
+            /* Report link: an outside path in the problem text leaves no trace of the name. */
+            PlayerReportFacts outside_link = from_card;
+            outside_link.problem = "Cannot open D:\\MorganVale\\Games\\disc.iso";
+            assert(player_report_discussion_url(&outside_link, RP_HOME, user, url, sizeof(url)));
+            assert(strstr(url, "Morgan") == NULL && strstr(url, "morgan") == NULL);
+            assert(strstr(url, "Vale") == NULL && strstr(url, "vale") == NULL);
+            assert(strstr(url, "%3Cpath%3E") != NULL);
+
+            app->last_error = saved_error;
+#undef RP_USERS
+#undef RP_HOMEDIR
+        }
+
         /* #2875: the report names the runtime source commit the package records, beside
            the player commit; an unknown one says why; a package without the record shows
            no line, and a store for the same title keeps the line. A card that is not about
@@ -5089,14 +5172,24 @@ static void test_error_cards_are_plain(void) {
         (void)player_display_text_with_home(report_run_log, profile, shown_home,
                                             sizeof(shown_home));
         assert(player_dev_log_redact(shown_home, NULL, user, shown, sizeof(shown)));
-        snprintf(expected, sizeof(expected), "Log file: %s\n", shown);
+        bool masked_outside =
+            (isalpha((unsigned char)shown[0]) && shown[1] == ':' &&
+             (shown[2] == '/' || shown[2] == '\\')) ||
+            (shown[0] == '\\' && shown[1] == '\\') ||
+            (strncmp(shown, "/mnt/", 5) == 0 && isalpha((unsigned char)shown[5]) &&
+             (shown[6] == '/' || shown[6] == '\\'));
+        int expected_n = snprintf(expected, sizeof(expected), "Log file: %s\n",
+                                  masked_outside ? "<path>" : shown);
+        assert(expected_n > 0 && (size_t)expected_n < sizeof(expected));
         char *log_line = strstr(report, "\nLog file: ");
         assert(log_line != NULL);
         assert(strncmp(log_line + 1, expected, strlen(expected)) == 0);
         /* Start at the checked line's trailing newline to include the next line. */
         const char *log_end = log_line + strlen(expected);
         assert(strstr(log_end, "\nLog file: ") == NULL);
-        assert(strstr(log_line, "/player_state_report_TEST00042-last.txt\n") != NULL);
+        if (!masked_outside) {
+            assert(strstr(log_line, "/player_state_report_TEST00042-last.txt\n") != NULL);
+        }
         if (strlen(profile) > 3u) assert(strstr(report, profile) == NULL);
 
         /* Keep rejecting unrelated Windows paths before and after the checked line. */

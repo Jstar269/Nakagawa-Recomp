@@ -6531,19 +6531,267 @@ static void player_report_append(char *out, size_t out_size, size_t *used,
     *used += (size_t)written < room ? (size_t)written : room;
 }
 
-/* Copy details and the report link share one redaction: the profile folder as
-   "~" (the display rewrite the Settings paths use), then the user name, as a
-   whole word anywhere else, as "<user>" (the developer log's rewrite). */
+static bool player_report_is_sep(char c) {
+    return c == '\\' || c == '/';
+}
+
+static size_t player_report_ci_prefix(const char *p, const char *lit) {
+    size_t i = 0;
+    while (lit[i] != '\0') {
+        if (tolower((unsigned char)p[i]) != tolower((unsigned char)lit[i])) return 0;
+        ++i;
+    }
+    return i;
+}
+
+static bool player_report_is_generic_profile_name(const char *s, size_t len) {
+    static const char *const k_generic[] = {
+        "public", "default", "default user", "all users",
+        "shared", "defaultuser0", "guest"
+    };
+    for (size_t i = 0; i < sizeof(k_generic) / sizeof(k_generic[0]); ++i) {
+        size_t n = strlen(k_generic[i]);
+        if (len != n) continue;
+        bool match = true;
+        for (size_t j = 0; j < n; ++j) {
+            if (tolower((unsigned char)s[j]) != (unsigned char)k_generic[i][j]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+static bool player_report_is_profile_name_char(char c, bool allow_backslash) {
+    if (c == '\0' || c == '/' || (!allow_backslash && c == '\\')) return false;
+    return strchr("\"'<>|:*?,;(){}[]\r\n\t", c) == NULL;
+}
+
+/* Matches report_bundle._USERS_DIR at p (case-insensitive). */
+static size_t player_report_match_users_dir(const char *p, bool *is_generic_out) {
+    const char *cur = p;
+    if (cur[0] == '\\' && cur[1] == '\\' && (cur[2] == '?' || cur[2] == '.') && cur[3] == '\\') {
+        cur += 4;
+    } else if (player_report_ci_prefix(cur, "file:/")) {
+        const char *slash_start = cur + 5;
+        const char *slash_end = slash_start;
+        while (*slash_end == '/') ++slash_end;
+        if ((size_t)(slash_end - slash_start) >= 2u &&
+            player_report_ci_prefix(slash_end - 1, "/mnt/") &&
+            isalpha((unsigned char)slash_end[4])) {
+            cur = slash_end - 1;
+        } else if (isalpha((unsigned char)slash_end[0]) && slash_end[1] == ':') {
+            cur = slash_end;
+        } else if ((size_t)(slash_end - slash_start) >= 2u) {
+            cur = slash_end - 1;
+        } else if (*slash_end == '\\') {
+            cur = slash_end;
+        } else {
+            return 0;
+        }
+    }
+    if (player_report_ci_prefix(cur, "/mnt/") && isalpha((unsigned char)cur[5])) {
+        cur += 6;
+    } else if (isalpha((unsigned char)cur[0]) && cur[1] == ':') {
+        cur += 2;
+    }
+    if (!player_report_is_sep(*cur)) return 0;
+    while (player_report_is_sep(*cur)) ++cur;
+    size_t dir_len = player_report_ci_prefix(cur, "Users");
+    if (dir_len == 0) dir_len = player_report_ci_prefix(cur, "Documents and Settings");
+    if (dir_len == 0) return 0;
+    cur += dir_len;
+    if (!player_report_is_sep(*cur)) return 0;
+    while (player_report_is_sep(*cur)) ++cur;
+    const char *name_start = cur;
+    while (player_report_is_profile_name_char(*cur, false)) ++cur;
+    size_t name_len = (size_t)(cur - name_start);
+    if (name_len == 0) return 0;
+    if (is_generic_out) {
+        *is_generic_out = player_report_is_generic_profile_name(name_start, name_len);
+    }
+    return (size_t)(cur - p);
+}
+
+/* Matches report_bundle._POSIX_HOME at p (case-sensitive). */
+static size_t player_report_match_posix_home(const char *start, const char *p,
+                                             bool *is_generic_out) {
+    if (p > start) {
+        char prev = p[-1];
+        if (isalnum((unsigned char)prev) || prev == '_' || prev == '.' || prev == '-') {
+            return 0;
+        }
+    }
+    const char *cur = p;
+    if (strncmp(cur, "/var/", 5) == 0) cur += 4;
+    if (strncmp(cur, "/home/", 6) == 0) {
+        cur += 6;
+    } else if (strncmp(cur, "/Users/", 7) == 0) {
+        cur += 7;
+    } else {
+        return 0;
+    }
+    const char *name_start = cur;
+    while (player_report_is_profile_name_char(*cur, true)) ++cur;
+    size_t name_len = (size_t)(cur - name_start);
+    if (name_len == 0) return 0;
+    if (is_generic_out) {
+        *is_generic_out = player_report_is_generic_profile_name(name_start, name_len);
+    }
+    return (size_t)(cur - p);
+}
+
+/* Matches report_bundle._OUTSIDE_PATH_START at p. */
+static size_t player_report_match_outside_start(const char *start, const char *p) {
+    if (p > start) {
+        char prev = p[-1];
+        bool escaped_break = (p - start >= 2) && p[-2] == '\\' &&
+                             (prev == 'n' || prev == 'r' || prev == 't');
+        bool word_before = isalnum((unsigned char)prev) || prev == '_' ||
+                           prev == '.' || prev == '\\' || prev == '-';
+        if (word_before && !escaped_break) return 0;
+    }
+    const char *cur = p;
+    if (cur[0] == '\\' && cur[1] == '\\' && (cur[2] == '?' || cur[2] == '.') &&
+        cur[3] == '\\' && isalpha((unsigned char)cur[4]) && cur[5] == ':') {
+        cur += 6;
+    } else if (strncmp(cur, "file:/", 6) == 0) {
+        const char *q = cur + 6;
+        while (*q == '/') ++q;
+        if (!isalpha((unsigned char)q[0]) || q[1] != ':') return 0;
+        cur = q + 2;
+    } else if (isalpha((unsigned char)cur[0]) && cur[1] == ':') {
+        cur += 2;
+    } else if (strncmp(cur, "/mnt/", 5) == 0 && isalpha((unsigned char)cur[5])) {
+        cur += 6;
+    } else if (cur[0] == '\\' && cur[1] == '\\') {
+        const char *q = cur + 2;
+        if (q[0] == '\\' && q[1] == '\\') q += 2;
+        if (!(isalnum((unsigned char)*q) || *q == '_' || *q == '$')) return 0;
+        ++q;
+        while (isalnum((unsigned char)*q) || *q == '.' || *q == '_' || *q == '$' || *q == '-') {
+            ++q;
+        }
+        cur = q;
+    } else {
+        return 0;
+    }
+    if (!player_report_is_sep(*cur)) return 0;
+    while (player_report_is_sep(*cur)) ++cur;
+    return (size_t)(cur - p);
+}
+
+static bool player_report_buf_append(char *out, size_t out_size, size_t *used,
+                                     const char *data, size_t len) {
+    if (*used >= out_size || len >= out_size - *used) return false;
+    memcpy(out + *used, data, len);
+    *used += len;
+    return true;
+}
+
+static void player_report_redact_users_dir(const char *in, char *out, size_t out_size) {
+    size_t used = 0;
+    const char *p = in;
+    if (out_size == 0) return;
+    while (*p != '\0') {
+        bool is_generic = false;
+        size_t len = player_report_match_users_dir(p, &is_generic);
+        if (len > 0) {
+            if (is_generic) {
+                if (!player_report_buf_append(out, out_size, &used, p, len)) break;
+            } else {
+                if (!player_report_buf_append(out, out_size, &used, "~", 1u)) break;
+            }
+            p += len;
+            continue;
+        }
+        if (!player_report_buf_append(out, out_size, &used, p, 1u)) break;
+        ++p;
+    }
+    out[used] = '\0';
+}
+
+static void player_report_redact_posix_home(const char *in, char *out, size_t out_size) {
+    size_t used = 0;
+    const char *p = in;
+    if (out_size == 0) return;
+    while (*p != '\0') {
+        bool is_generic = false;
+        size_t len = player_report_match_posix_home(in, p, &is_generic);
+        if (len > 0) {
+            if (is_generic) {
+                if (!player_report_buf_append(out, out_size, &used, p, len)) break;
+            } else {
+                if (!player_report_buf_append(out, out_size, &used, "~", 1u)) break;
+            }
+            p += len;
+            continue;
+        }
+        if (!player_report_buf_append(out, out_size, &used, p, 1u)) break;
+        ++p;
+    }
+    out[used] = '\0';
+}
+
+static void player_report_redact_outside_paths(const char *in, char *out, size_t out_size) {
+    size_t used = 0;
+    const char *p = in;
+    if (out_size == 0) return;
+    while (*p != '\0') {
+        size_t start_len = player_report_match_outside_start(in, p);
+        if (start_len > 0) {
+            bool is_generic = false;
+            size_t shape_len = player_report_match_users_dir(p, &is_generic);
+            if (shape_len > 0 && is_generic) {
+                if (!player_report_buf_append(out, out_size, &used, p, shape_len)) break;
+                p += shape_len;
+                continue;
+            }
+            const char *end = p + start_len;
+            while (*end != '\0' && strchr("\r\n\t\"'<>|:*?,;", *end) == NULL) ++end;
+            if (!player_report_buf_append(out, out_size, &used, "<path>", 6u)) break;
+            p = end;
+            continue;
+        }
+        if (!player_report_buf_append(out, out_size, &used, p, 1u)) break;
+        ++p;
+    }
+    out[used] = '\0';
+}
+
+/* Copy details and the report link share one redaction, following the report ZIP's
+   order (tools/nk_core/report_bundle.py, redact_text): the known profile folder as
+   "~", other accounts' Windows/POSIX profile shapes as "~" (generic profile names
+   such as Public kept), any remaining drive, \\?\, file:///, WSL /mnt/<letter>/ or
+   UNC path as "<path>", then the account name as a whole word as "<user>". */
 static void player_report_redact(const char *in, const char *profile, const char *user,
                                  char *out, size_t out_size) {
-    char *homed = malloc(out_size);
-    if (!homed) {
-        if (out_size) out[0] = '\0';
+    if (!out || out_size == 0) return;
+    out[0] = '\0';
+    const char *src = in ? in : "";
+    size_t src_len = strlen(src);
+    if (src_len > (SIZE_MAX - 64u) / 2u) return;
+    size_t shrink_cap = src_len + 16u;
+    size_t path_cap = src_len * 2u + 64u;
+    char *buf_a = (char *)malloc(shrink_cap);
+    char *buf_b = (char *)malloc(shrink_cap);
+    char *buf_c = (char *)malloc(path_cap);
+    if (!buf_a || !buf_b || !buf_c) {
+        free(buf_a);
+        free(buf_b);
+        free(buf_c);
         return;
     }
-    (void)player_display_text_with_home(in, profile, homed, out_size);
-    (void)player_dev_log_redact(homed, NULL, user, out, out_size);
-    free(homed);
+    (void)player_display_text_with_home(src, profile, buf_a, shrink_cap);
+    player_report_redact_users_dir(buf_a, buf_b, shrink_cap);
+    player_report_redact_posix_home(buf_b, buf_a, shrink_cap);
+    player_report_redact_outside_paths(buf_a, buf_c, path_cap);
+    (void)player_dev_log_redact(buf_c, NULL, user, out, out_size);
+    free(buf_a);
+    free(buf_b);
+    free(buf_c);
 }
 
 static const char *player_package_status_word(NkRuntimePackageStatus status) {
