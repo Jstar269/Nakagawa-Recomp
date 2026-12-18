@@ -158,6 +158,7 @@ struct PlayerUiNk {
         bool report_valid;            /* `report` is a finished check of `game` */
         bool checked_this_visit;      /* a check started on this title-page visit finished */
         bool visit;                   /* the title page is open */
+        unsigned file_serial;         /* the exported-file jobs this page already looked after */
         uint64_t next_ms;             /* when to look at the inbox again */
     } inbox_check;
     NkUiViewport viewport;
@@ -4438,6 +4439,12 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     bool same = player->inbox_check.report_valid &&
                 player_android_inbox_same_game(&player->inbox_check.game, game);
     if (!same) player->inbox_check.checked_this_visit = false;
+    /* An exported file was just unpacked into the inbox (#4212): look again at once, not at the
+       next two-second turn, so the page reaches its ready notice without waiting. */
+    if (player->inbox_check.file_serial != app->android_file.finished_serial) {
+        player->inbox_check.file_serial = app->android_file.finished_serial;
+        player->inbox_check.next_ms = 0u;
+    }
     if (player->inbox_check.visit && player->inbox_check.checked_this_visit &&
         now < player->inbox_check.next_ms) return;
     player->inbox_check.visit = true;
@@ -5861,6 +5868,27 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 player_app_cached_runtime_package_status(app, game) == NK_RUNTIME_PACKAGE_MISSING &&
                 model.title->package_state == PLAYER_UI_PACKAGE_MISSING)
                 model.inbox_folder = nk_platform_android_package_inbox();
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            /* A PC has no inbox: the regression run's Android page gets a stand-in path, so the
+               page's inbox line and its Choose exported file can be looked at. */
+            if (model.host == NK_HOST_ANDROID && !model.inbox_folder &&
+                model.title->package_state == PLAYER_UI_PACKAGE_MISSING)
+                model.inbox_folder = "Android/data/test/files/package-import";
+#endif
+            {
+                /* The exported file being added for this game: one line with its percent. */
+                static char working[96];
+                if (app->android_file.busy && strcmp(app->android_file.disc_id, game->disc_id) == 0) {
+                    if (app->android_file.percent >= 0) {
+                        (void)snprintf(working, sizeof(working),
+                                       NK_UI_STR(TITLE_ANDROID_FILE_WORKING_FORMAT),
+                                       app->android_file.percent);
+                        model.android_file_working = working;
+                    } else {
+                        model.android_file_working = NK_UI_STR(TITLE_ANDROID_FILE_WORKING);
+                    }
+                }
+            }
             PlayerAndroidInboxNotice inbox_notice;
             if (player->inbox_check.checked_this_visit &&
                 player_android_inbox_notice(

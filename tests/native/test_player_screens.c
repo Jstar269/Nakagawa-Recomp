@@ -436,10 +436,14 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                /* A game's page listing the largest set the player keeps (256 rows, #1316),
                   checked by its own test rather than by every sweep. */
                FLOW_PAGE_TITLE_ACH_256,
-               FLOW_PAGE_TITLE_INBOX } FlowCase;
+               FLOW_PAGE_TITLE_INBOX,
+               /* #4212: an Android game's page with Choose exported file, or its working line. */
+               FLOW_PAGE_TITLE_ANDROID_FILE } FlowCase;
 
 /* Which notice state FLOW_PAGE_TITLE_INBOX draws (0: the steps; 1 to 7: the others). */
 static int g_inbox_case = 0;
+/* FLOW_PAGE_TITLE_ANDROID_FILE: the page while an exported file is being added. */
+static bool g_android_file_working = false;
 #define INBOX_CASES 8
 
 static NkHostKind g_notices_host = NK_HOST_WINDOWS;
@@ -1673,6 +1677,28 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         steam.logical_width = g_flow_width;
         steam.logical_height = g_flow_height;
         return player_ui_screen_steam(ui, &steam);
+    }
+    if (which == FLOW_PAGE_TITLE_ANDROID_FILE) {
+        static PlayerUiTitle fixture;
+        static char working[96];
+        PlayerUiTitleModel title;
+        fixture = k_titles[3];
+        fixture.can_build_for_android = false;
+        player_ui_package_action(&fixture, false, NK_RUNTIME_PACKAGE_MISSING, false, false);
+        player_ui_title_inbox(&fixture, NK_INBOX_EMPTY);
+        memset(&title, 0, sizeof(title));
+        title.title = &fixture;
+        title.title_index = 3u;
+        title.host = NK_HOST_ANDROID;
+        title.build_unavailable = true;
+        title.inbox_folder = "Android/data/io.github.jstar269.nakagawa/files/package-import";
+        if (g_android_file_working) {
+            (void)snprintf(working, sizeof(working), NK_UI_STR(TITLE_ANDROID_FILE_WORKING_FORMAT), 42);
+            title.android_file_working = working;
+        }
+        title.logical_width = g_flow_width;
+        title.logical_height = g_flow_height;
+        return player_ui_screen_title(ui, &title);
     }
     if (which == FLOW_PAGE_TITLE_ANDROID) {
         /* #3956: a disc's title page with Add to Steam, Build for Android, Report a problem
@@ -3710,6 +3736,10 @@ static int pseudo_layout_report(bool pseudo) {
             g_enhanced_mode_count = 3;
             pseudo_check_flow(FLOW_SETTINGS_ACE_TITLE, report_case);
             pseudo_check_flow(FLOW_PAGE_TITLE_INBOX, report_case + 1);
+            pseudo_check_flow(FLOW_PAGE_TITLE_ANDROID_FILE, report_case + 3);
+            g_android_file_working = true;
+            pseudo_check_flow(FLOW_PAGE_TITLE_ANDROID_FILE, report_case + 4);
+            g_android_file_working = false;
             /* Build tools and cache with its sizes still being measured (#4313). */
             g_storage_measuring = true;
             pseudo_check_flow(FLOW_SETTINGS_BUILD_CACHE, report_case + 2);
@@ -14666,13 +14696,13 @@ static void test_build_for_android_dialog(void) {
               /* The dump escapes each backslash. */
               strstr(dump, "C:\\\\Nakagawa data\\\\exports\\\\android\\\\TEST00005") != NULL,
           "the result card says the package is ready and where it is");
-    CHECK(dump_says(dump, "Open Nakagawa on your device once to create the folder. Copy the packages"),
-          "the PC tells the player to open the app before copying the folders");
+    CHECK(dump_says(dump, "Copy the .nkandroid file from here to your device"),
+          "the PC tells the player to copy the one exported file to the device");
     /* Wrapped text is dumped a line at a time, so the phone folder is read from
        the card's runs, joined as the person reads it. */
     CHECK(flow_case_text_holds(FLOW_PAGE_ANDROID_READY, 1280, 800, FLOW_ID_DETAILS + 3u,
                                "Android/data/io.github.jstar269.nakagawa/files/package-import/") &&
-              dump_says(dump, "choose Import and play."),
+              dump_says(dump, "then Import and play."),
           "the result card says where it goes on the phone and what to choose there");
     CHECK(strstr(dump, "BUILD AGAIN") != NULL, "a built game offers Build again");
     {
@@ -16193,7 +16223,7 @@ static PlayerUiAction android_fonts_frame(NkUi *ui, const PlayerUiTitleModel *ti
 static void test_android_inbox_page(void) {
     static const struct { NkInboxCopy copy; const char *words; } cases[] = {
         {NK_INBOX_PENDING, "Checking the package for this game."},
-        {NK_INBOX_EMPTY, "Copy this game's packages and title-input-identities folders here."},
+        {NK_INBOX_EMPTY, "Choose the exported file, or copy this game's packages and title-input-identities folders here."},
         {NK_INBOX_NESTED, "Move packages and title-input-identities up one folder."},
         {NK_INBOX_MISSING_IDENTITY, "Copy the title-input-identities folder again."},
         {NK_INBOX_MISSING_MANIFEST, "Copy the packages folder again to include the missing manifest."},
@@ -16236,6 +16266,108 @@ static void test_android_inbox_page(void) {
                   game.primary_action == (ready ? PLAYER_UI_PRIMARY_PLAY : PLAYER_UI_PRIMARY_NONE),
               "only a complete copy offers Import and play, never Build package");
     }
+    nk_ui_destroy(ui);
+}
+
+/* #4212: an Android game's page with no package offers Choose exported file beside the inbox
+   folder line; a PC's page does not; while a file is being added the button gives way to one
+   line with the percent; the page and the PC's Build for Android card fit small windows and big
+   text. Failing before: neither the button, the action nor the line existed, and the card's steps
+   told the user to copy the two folders only. */
+static void test_android_exported_file_page(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    NkUiTextBackend text = screen_test_text_backend();
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create a UI for the exported file page");
+    if (!ui) return;
+    set_test_viewport(ui, 1280, 800);
+    PlayerUiTitleModel model = {0};
+    PlayerUiTitle game = k_titles[3];
+    model.title = &game;
+    model.title_index = 3u;
+    model.host = NK_HOST_ANDROID;
+    model.build_unavailable = true;
+    model.inbox_folder = "Android/data/io.github.jstar269.nakagawa/files/package-import/";
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    player_ui_package_action(&game, false, NK_RUNTIME_PACKAGE_MISSING, false, false);
+    player_ui_title_inbox(&game, NK_INBOX_EMPTY);
+    PlayerUiAction act = android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+    act = android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"CHOOSE EXPORTED FILE\"") != NULL,
+          "an Android page with a missing package offers Choose exported file");
+    act = android_fonts_frame(ui, &model, NULL, PLAYER_UI_ID_TITLE_ANDROID_FILE, dump, sizeof(dump));
+    CHECK(act.kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE && act.title_index == 3u,
+          "pressing it asks for the picker for that game");
+
+    /* While a file is being added: the line with its percent, and no button to press again. */
+    model.android_file_working = "Adding the exported file: 42%";
+    (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+    act = android_fonts_frame(ui, &model, NULL, PLAYER_UI_ID_TITLE_ANDROID_FILE, dump, sizeof(dump));
+    CHECK(strstr(dump, "42%") != NULL && strstr(dump, "CHOOSE EXPORTED FILE") == NULL,
+          "while a file is added the page shows its percent and no second button");
+    CHECK(act.kind != PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE,
+          "the button cannot be pressed while a file is added");
+    model.android_file_working = NULL;
+
+    /* A PC's page, and an Android page with no inbox line, never offer it. */
+    model.host = NK_HOST_WINDOWS;
+    model.build_unavailable = false;
+    (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+    (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+    CHECK(strstr(dump, "CHOOSE EXPORTED FILE") == NULL, "a PC's page has no Choose exported file");
+    model.host = NK_HOST_ANDROID;
+    model.build_unavailable = true;
+    model.inbox_folder = NULL;
+    (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+    (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+    CHECK(strstr(dump, "CHOOSE EXPORTED FILE") == NULL,
+          "an Android page that has no inbox folder line offers no file either");
+    nk_ui_destroy(ui);
+
+    /* The page fits: the button whole at the small window and at 150 % text, and the working
+       line whole. */
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 100}, {960, 540, 150}, {640, 480, 150}};
+    const int saved = g_flow_text_size_pct;
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        g_flow_text_size_pct = sizes[i].pct;
+        g_android_file_working = false;
+        CHECK(flow_case_shows_whole(FLOW_PAGE_TITLE_ANDROID_FILE, sizes[i].w, sizes[i].h,
+                                    "CHOOSE EXPORTED FILE"),
+              "Choose exported file is whole on screen at rest");
+        g_android_file_working = true;
+        CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_TITLE_ANDROID_FILE, sizes[i].w, sizes[i].h,
+                                             "Adding the exported file: 42%"),
+              "the working line is whole when scrolled to");
+    }
+    g_android_file_working = false;
+    g_flow_text_size_pct = saved;
+
+    /* The PC's Build for Android card tells the user about the one file. */
+    PlayerUiAndroidModel android;
+    memset(&android, 0, sizeof(android));
+    android.title = "Synthetic Untested Fixture";
+    android.title_index = 3u;
+    android.apk_name = "nakagawa.apk";
+    android.stage = PLAYER_UI_ANDROID_READY;
+    android.folder = "D:\\Nakagawa data\\exports\\android\\TEST00005";
+    android.logical_width = 1280.0f;
+    android.logical_height = 800.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create a UI for the result card");
+    if (!ui) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_android(ui, &android);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, ".nkandroid") != NULL, "the result card names the exported file to copy");
     nk_ui_destroy(ui);
 }
 
@@ -18099,6 +18231,7 @@ int main(int argc, char **argv) {
     test_input_chip_words();
     test_shared_device_words();
     test_android_inbox_page();
+    test_android_exported_file_page();
     test_host_words_on_android();
     test_android_fonts_offer_no_psp_search();
     test_safe_area_pixel_rect();

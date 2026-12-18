@@ -4468,7 +4468,7 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
     assert(app != NULL && work != NULL);
     nk_library_init(&app->library);
     assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID),
-                  "Check that both folders copied over, then try importing again.") == 0);
+                  "Check that the exported file or both folders copied over, then try importing again.") == 0);
     assert(strcmp(player_package_not_ready_text(NK_HOST_WINDOWS),
                   "This game isn't ready to start yet. Build or repair its game files, then try again.") == 0);
     work->game_index = -1;
@@ -24424,6 +24424,18 @@ static void test_picker_reply_must_match_its_request(void) {
     assert(player_app_pick_accept(app, PLAYER_PICK_DISC, disc, 3u));
     assert(player_app_pick_accept(app, PLAYER_PICK_APK, apk, 3u));
     assert(!player_app_pick_accept(app, PLAYER_PICK_APK, 0u, 3u));
+
+    /* Choose exported file (#4212): the same rules, and its own request, apart from the others.
+       A late reply of an earlier request, or of a page that was left, is dropped. */
+    first = player_app_pick_begin(app, PLAYER_PICK_ANDROID_FILE, 3u);
+    second = player_app_pick_begin(app, PLAYER_PICK_ANDROID_FILE, 3u);
+    unsigned other = player_app_pick_begin(app, PLAYER_PICK_APK, 3u);
+    assert(first != second && !player_app_pick_accept(app, PLAYER_PICK_ANDROID_FILE, first, 3u));
+    assert(player_app_pick_accept(app, PLAYER_PICK_APK, other, 3u));
+    assert(player_app_pick_accept(app, PLAYER_PICK_ANDROID_FILE, second, 3u));
+    assert(!player_app_pick_accept(app, PLAYER_PICK_ANDROID_FILE, second, 3u));
+    first = player_app_pick_begin(app, PLAYER_PICK_ANDROID_FILE, 3u);
+    assert(!player_app_pick_accept(app, PLAYER_PICK_ANDROID_FILE, first, 4u));
     free(app);
 
     /* The reply a dialog's callback hands over is one record: the request number, the answer
@@ -24468,6 +24480,250 @@ static void test_picker_reply_must_match_its_request(void) {
     assert(player_dev_log_count(app) == 2u);
     assert(strstr(player_dev_log_line(app, 1), "late APK file picker reply"));
     assert(player_app_pick_accept(app, PLAYER_PICK_APK, newer, 2u));
+    free(app);
+}
+
+/* The single exported file (#4212): the job that copies a picked file and unpacks it for the
+ * game the page was opened for. The copy and the unpacker are the two function pointers
+ * production fills with the host's reader and nk_title_manifest_unpack_android_file; here the
+ * copy reads a plain path and the unpacker is a fake that makes the two folders.
+ *
+ * Failing before: there was no job. Mutants killed: the job handing the unpacker another game's
+ * disc ID, and one that calls the unpacker for a copy that was cancelled or over the size cap. */
+typedef struct {
+    unsigned unpack_calls;
+    char disc_id[64];
+    char path[NK_MAX_PATH];
+    bool copy_existed;          /* the checked copy was there while the unpacker ran */
+    bool refuse;                /* the fake unpacker refuses */
+    const char *refusal;        /* with this sentence (NULL: none) */
+    unsigned copy_calls;
+    bool options_as_wanted;     /* the job handed the copy the options the contract asks for */
+    int64_t claim_bytes;        /* the size the "provider" reports (-1: the file's own) */
+    uint64_t copied_seen;       /* the last progress report */
+    unsigned cancel_after_progress; /* cancelled once progress was reported this many times */
+    unsigned progress_calls;
+    bool cancelled_now;
+} TestAndroidFile;
+
+static bool test_android_file_cancelled(void *ctx) {
+    TestAndroidFile *t = (TestAndroidFile *)ctx;
+    return t->cancelled_now || (t->cancel_after_progress && t->progress_calls >= t->cancel_after_progress);
+}
+
+static void test_android_file_progress(void *ctx, uint64_t copied, int64_t expected) {
+    TestAndroidFile *t = (TestAndroidFile *)ctx;
+    (void)expected;
+    t->copied_seen = copied;
+    ++t->progress_calls;
+}
+
+typedef struct {
+    FILE *file;
+} TestAndroidFileReader;
+
+static ptrdiff_t test_android_file_read(void *ctx, void *buf, size_t cap) {
+    TestAndroidFileReader *r = (TestAndroidFileReader *)ctx;
+    return (ptrdiff_t)fread(buf, 1, cap, r->file);
+}
+
+static TestAndroidFile *g_test_android_file;
+
+static bool test_android_file_copy(const char *source, const char *dest_dir,
+                                   const PlayerStageImportOptions *given, char *error,
+                                   size_t error_size) {
+    TestAndroidFile *t = g_test_android_file;
+    PlayerStageImportOptions options = *given;
+    ++t->copy_calls;
+    t->options_as_wanted = options.max_bytes == NK_ANDROID_FILE_MAX_BYTES && options.consume != NULL &&
+                           !options.keep_digest && options.lease == NULL;
+    TestAndroidFileReader reader = { fopen(source, "rb") };
+    if (!reader.file) {
+        snprintf(error, error_size, "cannot open the test source");
+        return false;
+    }
+    fseek(reader.file, 0, SEEK_END);
+    options.expected_bytes = t->claim_bytes >= 0 ? t->claim_bytes : (int64_t)ftell(reader.file);
+    fseek(reader.file, 0, SEEK_SET);
+    bool ok = player_stage_import_stream_verified(test_android_file_read, &reader, dest_dir,
+                                                  "TEST.nkandroid", &options, NULL, 0u, NULL,
+                                                  error, error_size);
+    fclose(reader.file);
+    return ok;
+}
+
+static char g_test_android_inbox[NK_MAX_PATH];
+
+static bool test_android_file_unpack(const char *file_path, const char *disc_id, const char *inbox,
+                                     char *error, size_t error_size) {
+    TestAndroidFile *t = g_test_android_file;
+    char folder[NK_MAX_PATH], file[NK_MAX_PATH], where[NK_MAX_PATH];
+    ++t->unpack_calls;
+    snprintf(t->disc_id, sizeof(t->disc_id), "%s", disc_id);
+    snprintf(t->path, sizeof(t->path), "%s", file_path);
+    t->copy_existed = nk_platform_file_exists(file_path);
+    assert(strcmp(inbox, g_test_android_inbox) == 0);
+    if (t->refuse) {
+        if (t->refusal) snprintf(error, error_size, "%s", t->refusal);
+        return false;
+    }
+    snprintf(where, sizeof(where), "packages%c%s", nk_platform_path_separator(), disc_id);
+    test_content_uri_path(folder, inbox, where);
+    assert(nk_platform_mkdir_p(folder));
+    test_content_uri_path(file, folder, "completion-manifest.json");
+    write_text_file(file, "{}");
+    snprintf(where, sizeof(where), "title-input-identities%c%s", nk_platform_path_separator(), disc_id);
+    test_content_uri_path(folder, inbox, where);
+    assert(nk_platform_mkdir_p(folder));
+    test_content_uri_path(file, folder, "title-input-identity.json");
+    write_text_file(file, "{}");
+    return true;
+}
+
+static bool test_android_file_count_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    if (strcmp(name, ".import.lock") != 0) ++*(unsigned *)ctx;
+    return true;
+}
+
+/* How many entries the copy's folder holds besides the imports lock. */
+static unsigned test_android_file_left_over(const char *dir) {
+    unsigned left = 0u;
+    if (nk_platform_path_missing(dir)) return 0u;
+    assert(nk_platform_list_dir(dir, test_android_file_count_entry, &left));
+    return left;
+}
+
+static bool test_android_file_inbox_has(const char *disc_id) {
+    char where[NK_MAX_PATH], one[NK_MAX_PATH], two[NK_MAX_PATH];
+    snprintf(where, sizeof(where), "packages%c%s%ccompletion-manifest.json",
+             nk_platform_path_separator(), disc_id, nk_platform_path_separator());
+    test_content_uri_path(one, g_test_android_inbox, where);
+    snprintf(where, sizeof(where), "title-input-identities%c%s%ctitle-input-identity.json",
+             nk_platform_path_separator(), disc_id, nk_platform_path_separator());
+    test_content_uri_path(two, g_test_android_inbox, where);
+    return nk_platform_file_exists(one) && nk_platform_file_exists(two);
+}
+
+static void test_android_file_job(void) {
+    char root[NK_MAX_PATH], source[NK_MAX_PATH], dest[NK_MAX_PATH], error[256];
+    TestAndroidFile t;
+    test_content_uri_path(root, native_test_get_root(), "android-file-job");
+    test_content_uri_path(dest, root, "imports-android-file");
+    test_content_uri_path(g_test_android_inbox, root, "inbox");
+    test_content_uri_path(source, root, "picked.nkandroid");
+    assert(nk_platform_mkdir_p(root));
+    write_text_file(source, "abc");
+    g_test_android_file = &t;
+    PlayerAndroidFileJob job = {
+        .source = source, .disc_id = "TEST12345", .inbox = g_test_android_inbox, .dest_dir = dest,
+        .copy = test_android_file_copy, .unpack = test_android_file_unpack,
+        .cancelled = test_android_file_cancelled, .progress = test_android_file_progress, .ctx = &t,
+    };
+
+    /* A good file: the unpacker runs once, for the page's game, on the checked private copy,
+       under the contract's options; both folders are in the inbox and the copy is gone. */
+    memset(&t, 0, sizeof(t));
+    t.claim_bytes = -1;
+    assert(player_android_file_run(&job, error, sizeof(error)));
+    assert(error[0] == '\0');
+    assert(t.unpack_calls == 1u && t.copy_existed && t.options_as_wanted);
+    assert(strcmp(t.disc_id, "TEST12345") == 0);
+    assert(test_android_file_inbox_has("TEST12345"));
+    assert(nk_platform_path_missing(t.path));
+    assert(test_android_file_left_over(dest) == 0u);
+    assert(t.copied_seen == 3u && t.progress_calls > 0u);
+
+    /* The game is the one the job was given, not a fixed or a previous one. */
+    job.disc_id = "OTHER00001";
+    memset(&t, 0, sizeof(t));
+    t.claim_bytes = -1;
+    assert(player_android_file_run(&job, error, sizeof(error)));
+    assert(strcmp(t.disc_id, "OTHER00001") == 0 && test_android_file_inbox_has("OTHER00001"));
+    job.disc_id = "TEST12345";
+
+    /* The unpacker's refusal comes back as its one sentence; nothing is left in the copy's folder. */
+    memset(&t, 0, sizeof(t));
+    t.claim_bytes = -1;
+    t.refuse = true;
+    t.refusal = "That file is for another game.";
+    assert(!player_android_file_run(&job, error, sizeof(error)));
+    assert(strcmp(error, "That file is for another game.") == 0);
+    assert(t.unpack_calls == 1u && t.copy_existed);
+    assert(nk_platform_path_missing(t.path) && test_android_file_left_over(dest) == 0u);
+
+    /* A refusal with no words still gives the player a sentence. */
+    memset(&t, 0, sizeof(t));
+    t.claim_bytes = -1;
+    t.refuse = true;
+    assert(!player_android_file_run(&job, error, sizeof(error)));
+    assert(error[0] != '\0' && test_android_file_left_over(dest) == 0u);
+
+    /* A file over the size cap is refused before the unpacker is called. */
+    memset(&t, 0, sizeof(t));
+    t.claim_bytes = (int64_t)NK_ANDROID_FILE_MAX_BYTES + 1;
+    assert(!player_android_file_run(&job, error, sizeof(error)));
+    assert(t.unpack_calls == 0u && error[0] != '\0' && test_android_file_left_over(dest) == 0u);
+
+    /* A job cancelled before it starts copies and unpacks nothing. */
+    memset(&t, 0, sizeof(t));
+    t.claim_bytes = -1;
+    t.cancelled_now = true;
+    assert(!player_android_file_run(&job, error, sizeof(error)));
+    assert(t.copy_calls == 0u && t.unpack_calls == 0u && test_android_file_left_over(dest) == 0u);
+
+    /* One cancelled while it copies never reaches the unpacker and leaves no copy. */
+    memset(&t, 0, sizeof(t));
+    t.claim_bytes = -1;
+    t.cancel_after_progress = 1u;
+    assert(!player_android_file_run(&job, error, sizeof(error)));
+    assert(t.copy_calls == 1u && t.unpack_calls == 0u && test_android_file_left_over(dest) == 0u);
+
+    /* A source that cannot be opened is refused with a sentence. */
+    char missing[NK_MAX_PATH];
+    test_content_uri_path(missing, root, "missing.nkandroid");
+    job.source = missing;
+    memset(&t, 0, sizeof(t));
+    t.claim_bytes = -1;
+    assert(!player_android_file_run(&job, error, sizeof(error)));
+    assert(t.unpack_calls == 0u && error[0] != '\0');
+    job.source = source;
+
+    /* A job missing a game, an inbox or an unpacker is refused, not run. */
+    memset(&t, 0, sizeof(t));
+    job.disc_id = "";
+    assert(!player_android_file_run(&job, error, sizeof(error)) && t.copy_calls == 0u);
+    job.disc_id = "TEST12345";
+    job.inbox = NULL;
+    assert(!player_android_file_run(&job, error, sizeof(error)) && t.copy_calls == 0u);
+    job.inbox = g_test_android_inbox;
+    job.unpack = NULL;
+    assert(!player_android_file_run(&job, error, sizeof(error)) && t.copy_calls == 0u);
+    g_test_android_file = NULL;
+
+    /* The page's request and the job's state: one at a time, for the game asked about. */
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    app->game_count = 2;
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "AAAA00001");
+    snprintf(app->games[1].disc_id, sizeof(app->games[1].disc_id), "BBBB00002");
+    assert(!player_app_android_file_ask(app, -1) && !player_app_android_file_ask(app, 2));
+    assert(!app->android_file.request_picker);
+    assert(player_app_android_file_ask(app, 1));
+    assert(app->android_file.request_picker && strcmp(app->android_file.disc_id, "BBBB00002") == 0);
+    app->android_file.request_picker = false;
+    player_app_android_file_begin(app);
+    assert(app->android_file.busy && app->android_file.percent == -1);
+    assert(!player_app_android_file_ask(app, 0) && !app->android_file.request_picker);
+    assert(strcmp(app->android_file.disc_id, "BBBB00002") == 0);
+    player_app_android_file_progress(app, 42);
+    assert(app->android_file.percent == 42);
+    player_app_android_file_end(app, false);
+    assert(!app->android_file.busy && app->android_file.finished_serial == 0u);
+    player_app_android_file_begin(app);
+    player_app_android_file_end(app, true);
+    assert(!app->android_file.busy && app->android_file.finished_serial == 1u);
+    assert(player_app_android_file_ask(app, 0));
     free(app);
 }
 
@@ -36317,6 +36573,7 @@ int main(int argc, char **argv) {
     test_wizard_ready_step_reports_a_title_not_saved();
     test_prerequisite_resume_follows_the_title();
     test_picker_reply_must_match_its_request();
+    test_android_file_job();
     assert(test_content_uri_import_verified(NULL));
 
     /* Last: it changes how this whole process loads libraries. */

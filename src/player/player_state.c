@@ -6408,6 +6408,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"SAVES_RESTORE_FAILED", "Not restored"},
     {"TEXTURE_PACK_PICKER_FAILED", "Picker not shown"},
     {"ANDROID_APK_PICKER_FAILED", "Picker not shown"},
+    {"ANDROID_FILE_FAILED", "File not added"},
     {"LAUNCH_DETAILS_UNAVAILABLE", "Game not started"},
     {"ENHANCEMENT_UNAVAILABLE", "Enhancement unavailable"},
     {"TEXTURE_PACK_REFUSED", "Texture pack refused"},
@@ -13745,7 +13746,8 @@ bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial
 }
 
 void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why) {
-    const char *name = kind == PLAYER_PICK_APK ? "APK file" : "disc";
+    const char *name = kind == PLAYER_PICK_APK ? "APK file"
+                       : kind == PLAYER_PICK_ANDROID_FILE ? "exported file" : "disc";
     fprintf(stderr, "[PLAYER] PICK_DROPPED: a late %s picker reply was not used (%s).\n", name,
             why);
     if (app) player_dev_log_add(app, "picker", "a late %s picker reply was not used (%s)", name, why);
@@ -13787,6 +13789,89 @@ PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *se
     }
     reply->state = PLAYER_PICK_REPLY_NONE;
     return state;
+}
+
+bool player_app_android_file_ask(PlayerApp *app, int index) {
+    if (!app || app->android_file.busy || index < 0 || index >= app->game_count) return false;
+    const char *disc_id = app->games[index].disc_id;
+    if (!disc_id[0]) return false;
+    snprintf(app->android_file.disc_id, sizeof(app->android_file.disc_id), "%s", disc_id);
+    app->android_file.request_picker = true;
+    return true;
+}
+
+void player_app_android_file_begin(PlayerApp *app) {
+    app->android_file.busy = true;
+    app->android_file.percent = -1;
+}
+
+void player_app_android_file_progress(PlayerApp *app, int percent) {
+    app->android_file.percent = percent > 100 ? 100 : percent;
+}
+
+void player_app_android_file_end(PlayerApp *app, bool unpacked) {
+    app->android_file.busy = false;
+    app->android_file.percent = -1;
+    if (unpacked) ++app->android_file.finished_serial;
+}
+
+/* The copy's callbacks get this, which forwards to the job's. */
+typedef struct {
+    const PlayerAndroidFileJob *job;
+} AndroidFileCopyCtx;
+
+static bool android_file_cancelled(void *ctx) {
+    const PlayerAndroidFileJob *job = ((const AndroidFileCopyCtx *)ctx)->job;
+    return job->cancelled && job->cancelled(job->ctx);
+}
+
+static void android_file_progress(void *ctx, uint64_t copied, int64_t expected) {
+    const PlayerAndroidFileJob *job = ((const AndroidFileCopyCtx *)ctx)->job;
+    if (job->progress) job->progress(job->ctx, copied, expected);
+}
+
+/* Runs under the imports lock with the checked private copy, which is deleted afterwards. */
+static bool android_file_consume(void *ctx, const char *path, const char *name, char *error,
+                                 size_t error_size) {
+    const PlayerAndroidFileJob *job = ((const AndroidFileCopyCtx *)ctx)->job;
+    (void)name;
+    if (android_file_cancelled(ctx)) {
+        if (error && error_size) error[0] = '\0';
+        return false;
+    }
+    if (job->unpack(path, job->disc_id, job->inbox, error, error_size)) return true;
+    if (error && error_size && !error[0]) {
+        snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_UNREADABLE));
+    }
+    return false;
+}
+
+bool player_android_file_run(const PlayerAndroidFileJob *job, char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!job || !job->source || !job->source[0] || !job->disc_id || !job->disc_id[0] ||
+        !job->inbox || !job->inbox[0] || !job->dest_dir || !job->dest_dir[0] || !job->copy ||
+        !job->unpack) {
+        if (error && error_size) snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_NO_INBOX));
+        return false;
+    }
+    AndroidFileCopyCtx ctx = { job };
+    if (android_file_cancelled(&ctx)) return false;
+    PlayerStageImportOptions options = {
+        .max_bytes = NK_ANDROID_FILE_MAX_BYTES,
+        .expected_bytes = -1,
+        .keep_digest = false,
+        .lease = NULL,
+        .library_path = NULL,
+        .cancelled = android_file_cancelled,
+        .progress = android_file_progress,
+        .consume = android_file_consume,
+        .callback_ctx = &ctx,
+    };
+    const bool ok = job->copy(job->source, job->dest_dir, &options, error, error_size);
+    if (!ok && error && error_size && !error[0] && !android_file_cancelled(&ctx)) {
+        snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_UNREADABLE));
+    }
+    return ok;
 }
 
 void player_app_content_import_progress(PlayerApp *app, bool font, int percent) {

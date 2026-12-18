@@ -156,6 +156,8 @@ typedef enum {
                                            PLAYER_UI_FIND_EDITED, _DONE or _CANCEL */
     PLAYER_UI_ACTION_DISC_VERIFY,       /* the library's disc check line; .primary carries
                                            the op (PlayerUiDiscVerifyOp) */
+    PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE, /* an Android game's page: Choose exported file (#4212);
+                                             .title_index is the game */
     PLAYER_UI_ACTION_OPEN_SAVES,        /* the title page's Saves (#1883) */
     PLAYER_UI_ACTION_SAVES,             /* a Saves dialog control; .primary carries the
                                            op (PlayerUiSavesOp) */
@@ -1357,6 +1359,10 @@ typedef struct {
     const char *android_inbox_reason;
     const char *android_inbox_before;
     const char *android_inbox_steps;
+    /* The exported file (#4212): the page offers Choose exported file beside the inbox folder
+       line. While a copy runs, android_file_working is its one line ("... 42%") and the button
+       is not drawn. */
+    const char *android_file_working;
     size_t title_index;
     const char *achievements_status; /* the signed-in game's achievement status, or NULL */
     /* Why nothing is earned now (cheats on, the 60 FPS game-logic package), or NULL: the card
@@ -1477,6 +1483,7 @@ enum {
     PLAYER_UI_ID_STEAM_BACK = 0x4442u,
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
     PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
+    PLAYER_UI_ID_TITLE_ANDROID_FILE = 0x2025u,      /* Choose exported file (#4212) */
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,
     PLAYER_UI_ID_ANDROID_BACK = 0x4483u,

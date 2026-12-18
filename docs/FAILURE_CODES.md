@@ -375,6 +375,7 @@ Do not rename, remove or rewrite modules in the original image.
 | Code | Where | Meaning |
 | --- | --- | --- |
 | `ANDROID_APK_PICKER_FAILED` | player | Build for Android: the file picker for the Nakagawa APK could not open, or returned a file too deep to read. |
+| `ANDROID_FILE_FAILED` | player | An Android game's page: the exported file could not be picked, copied or unpacked into the package inbox. Nothing was added. |
 | `ANDROID_APK_REQUIRED` | player | Build for Android: no Nakagawa APK was named, so there is no SDL3 to link the game against. |
 | `ANDROID_APK_UNREADABLE` | player | Build for Android: the file chosen as the Nakagawa APK could not be read as an APK. |
 | `ANDROID_APK_UNUSABLE` | player | Build for Android: the APK holds no whole arm64 `libSDL3.so`, so it is not a Nakagawa APK the game can be built for. |

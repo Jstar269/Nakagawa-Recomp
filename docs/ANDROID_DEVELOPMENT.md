@@ -43,8 +43,11 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    Nakagawa does not download the NDK. If it asks for its Windows build tools, **Download** approves that
    separate download and **Cancel** stops it. This makes the stock Android package, not the PC package or an
    Enhanced or Ace build. On **Android package ready**, choose **Open folder**.
-4. **Copy both exported folders.** From the export folder (`exports/android/<DISC_ID>/` in the PC's Nakagawa
-   data folder), copy `packages` and `title-input-identities`, with their contents and names intact, into
+4. **Copy the exported file.** From the export folder (`exports/android/<DISC_ID>/` in the PC's Nakagawa
+   data folder), copy `<DISC_ID>.nkandroid` to the handheld, for example by USB. On the game's page in the app,
+   choose **Choose exported file** and pick that file. The app adds the package to its inbox itself; the page
+   then shows **IMPORT AND PLAY** as below. The folder copy in this step still works instead:
+   copy `packages` and `title-input-identities`, with their contents and names intact, into
    `Android/data/io.github.jstar269.nakagawa/files/package-import/` on the handheld's primary Android profile.
    For example, the result should contain `package-import/packages/<DISC_ID>/completion-manifest.json` and
    `package-import/title-input-identities/<DISC_ID>/title-input-identity.json`. Don't copy the whole

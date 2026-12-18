@@ -35,6 +35,7 @@
 #define TITLE_ID_INBOX_PLAYS TITLE_ID(0x0000D4u)
 #define TITLE_ID_INBOX_REASON TITLE_ID(0x0000D5u)
 #define TITLE_ID_INBOX_FOLDER TITLE_ID(0x0000D6u)
+#define TITLE_ID_INBOX_WORKING TITLE_ID(0x0000D7u)
 #define TITLE_ID_NOTE TITLE_ID(0x00000Bu)
 #define TITLE_ID_NOTE_TEXT TITLE_ID(0x00000Cu)
 #define TITLE_ID_CRUMB TITLE_ID(0x000002u)
@@ -892,6 +893,18 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                 : PLAYER_UI_QUEUE_REMOVE));
                         }
                     }
+                    /* An exported file (#4212): beside the inbox folder line it is the way in, and
+                       while one is being added the line under the row says so instead. */
+                    if (!player_ui_host_is_pc(model->host) && model->inbox_folder &&
+                        model->inbox_folder[0] && model->android_file_working == NULL) {
+                        const char *choose = NK_UI_STR(TITLE_CHOOSE_ANDROID_FILE);
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, choose, NK_UI_BUTTON_LARGE));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID_FILE, choose,
+                                         NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
+                            result = action(PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
+                        }
+                    }
                     /* Saves (#1883): back up, restore, add a save, open the folder. */
                     nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_SAVES), save_flags));
                     if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_SAVES, NK_UI_STR(TITLE_SAVES), save_flags)) {
@@ -923,6 +936,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 float room = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside;
                 nk_ui_text(ui, TITLE_ID_INBOX_FOLDER,
                            nk_ui_text_break_path(ui, model->inbox_folder, &path, room), &path);
+                if (model->android_file_working != NULL) {
+                    nk_ui_text_role(ui, TITLE_ID_INBOX_WORKING, model->android_file_working,
+                                    NK_UI_TYPE_BODY_S, theme->paper);
+                }
             }
             /* The Android inbox notice (#4498) sits under the action row, so PLAY stays on
                screen at rest whatever the notice says; the notice scrolls with the page. */

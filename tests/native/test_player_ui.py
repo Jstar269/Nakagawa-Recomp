@@ -11074,6 +11074,37 @@ class NativePlayerUiTests(unittest.TestCase):
                          ("2", self.TITLE_ANDROID), "Back returns to the button")
         self.assertEqual(frames[-1]["view"], frames[0]["view"], "nothing was built")
 
+    TITLE_ANDROID_FILE = str(0x2025)
+
+    def test_android_title_page_offers_choose_exported_file(self) -> None:
+        """#4212: on an Android host a game with no package offers Choose exported file beside the
+        inbox folder line; the button takes the focus and opens the picker, and the file picked
+        goes to the job, which here (a PC has no package inbox) refuses with ANDROID_FILE_FAILED
+        and "Nothing was added.", on the usual error screen.
+        Failing before: the page had no such button and nothing asked for the picker."""
+        picked = str(ROOT / "build" / "synthetic-exported.nkandroid")
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            session = Path(tmp) / "session.txt"
+            session.write_bytes(b"")
+            run = self.run_player(
+                "library",
+                ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "KEY_LEFT", "WAIT_MS=200",
+                 "KEY_RETURN", "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=600",
+                 "KEY_ESCAPE", "WAIT_MS=200"),
+                wait_background=True, library_titles=1, timeout=120.0,
+                env_extra={"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_GAME_EVENTS": str(session)})
+        self.assert_next_ui_active(str(run["stdout"]))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        focus = [(frame["next_route"], frame["next_focus"]) for frame in frames]
+        self.assertIn(("2", self.TITLE_ANDROID_FILE), focus,
+                      f"the Android title page offers Choose exported file: {focus}")
+        draws = re.findall(r"title_draw running=\d (.*)", str(run["stdout"]))
+        self.assertTrue(any("CHOOSE EXPORTED FILE" in line.upper() for line in draws),
+                        "the page draws the button")
+        self.assertIn("pick_file answered", str(run["stdout"]), "the button asked for the picker")
+        self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]), "the refused file names its code")
+
     def test_build_for_android_drops_a_late_apk_reply_from_a_closed_dialog(self) -> None:
         """#4736: Choose APK is asked, the dialog is left and opened again, and only then does the
         picker answer. The reply belongs to the dialog that asked, so the new dialog is not given
