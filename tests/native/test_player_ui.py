@@ -1467,7 +1467,7 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
     # Pairs drawn today below their target. The owner decides what changes; until then each
     # is pinned at its measured ratio, so a better or a worse colour fails here.
     KNOWN_SHORTFALLS = {
-        ("dim", "ground"): (4.16, "footnotes, disabled labels and a dimmed row's chips on the page"),
+        ("dim", "ground"): (4.16, "the update link, disabled labels and a dimmed row's chips on the page"),
         ("dim", "panel"): (3.86, "notes in cards and disabled buttons on a card"),
         ("dim", "control"): (3.55, "a disabled primary button"),
         ("selected_neutral_edge_dimmed", "control"): (
