@@ -982,6 +982,12 @@ static void player_user_env_utf8(bool home, char *out, size_t out_size) {
     if (nk_platform_env_utf8(name, out, out_size) != 1) out[0] = '\0';
 }
 
+static void player_host_env_utf8(char *out, size_t out_size) {
+    bool windows = nk_platform_host_kind() == NK_HOST_WINDOWS;
+    const char *name = windows ? "COMPUTERNAME" : "HOSTNAME";
+    if (nk_platform_env_utf8(name, out, out_size) != 1) out[0] = '\0';
+}
+
 size_t player_display_text(const char *in, char *out, size_t out_size) {
     char home[MAX_PATH_LEN];
     player_user_env_utf8(true, home, sizeof(home));
@@ -5156,19 +5162,52 @@ bool player_dev_log_redact(const char *in, const char *profile, const char *user
     return fits;
 }
 
-/* The profile folder and user name the redaction takes out, read in UTF-8 as the text it
-   searches is (player_user_env_utf8), into the caller's buffers; NULL for one unset. */
+static bool player_redact_whole_word(const char *in, const char *word, const char *replacement,
+                                     char *out, size_t out_size) {
+    size_t used = 0;
+    bool fits = true;
+    size_t word_len = word ? strlen(word) : 0;
+    size_t rep_len = replacement ? strlen(replacement) : 0;
+    const char *src = in ? in : "";
+    const char *p = src;
+    if (!out || out_size == 0) return false;
+    while (*p != '\0') {
+        size_t skip = 0;
+        if (word_len >= 2 && (p == src || !player_dev_log_word_char(p[-1]))) {
+            skip = player_dev_log_match(p, word);
+            if (skip == 0 || player_dev_log_word_char(p[skip])) skip = 0;
+        }
+        if (skip > 0) {
+            if (used + rep_len >= out_size) { fits = false; break; }
+            memcpy(out + used, replacement, rep_len);
+            used += rep_len;
+            p += skip;
+        } else {
+            if (used + 1 >= out_size) { fits = false; break; }
+            out[used++] = *p++;
+        }
+    }
+    out[used] = '\0';
+    return fits;
+}
+
+/* The profile folder, user name and machine name the redaction takes out, read in UTF-8 as
+   the text it searches is (player_user_env_utf8, player_host_env_utf8), into the caller's
+   buffers; NULL for one unset. */
 typedef struct {
     char profile[MAX_PATH_LEN];
     char user[256];
+    char host[256];
 } PlayerUserIdentity;
 
 static void player_dev_log_identity(PlayerUserIdentity *identity, const char **profile,
-                                    const char **user) {
+                                    const char **user, const char **host) {
     player_user_env_utf8(true, identity->profile, sizeof(identity->profile));
     player_user_env_utf8(false, identity->user, sizeof(identity->user));
+    player_host_env_utf8(identity->host, sizeof(identity->host));
     *profile = identity->profile[0] ? identity->profile : NULL;
     *user = identity->user[0] ? identity->user : NULL;
+    if (host) *host = identity->host[0] ? identity->host : NULL;
 }
 
 void player_dev_log_add(PlayerApp *app, const char *source, const char *fmt, ...) {
@@ -5193,7 +5232,7 @@ void player_dev_log_add(PlayerApp *app, const char *source, const char *fmt, ...
         if (*c == '\r' || *c == '\n' || *c == '\t') *c = ' ';
     }
     PlayerUserIdentity identity;
-    player_dev_log_identity(&identity, &profile, &user);
+    player_dev_log_identity(&identity, &profile, &user, NULL);
     (void)player_dev_log_redact(raw, profile, user, text, sizeof(text));
     if (app->dev_log.count < PLAYER_DEV_LOG_LINES) {
         slot = (app->dev_log.head + app->dev_log.count) % PLAYER_DEV_LOG_LINES;
@@ -5263,7 +5302,7 @@ bool player_dev_log_save(PlayerApp *app) {
     if (ok) {
         char shown[sizeof(app->dev_log.notice)];
         PlayerUserIdentity identity;
-        player_dev_log_identity(&identity, &profile, &user);
+        player_dev_log_identity(&identity, &profile, &user, NULL);
         (void)player_dev_log_redact(path, profile, user, shown, sizeof(shown));
         snprintf(app->dev_log.notice, sizeof(app->dev_log.notice), "Saved to %.200s", shown);
     } else {
@@ -6765,33 +6804,39 @@ static void player_report_redact_outside_paths(const char *in, char *out, size_t
    order (tools/nk_core/report_bundle.py, redact_text): the known profile folder as
    "~", other accounts' Windows/POSIX profile shapes as "~" (generic profile names
    such as Public kept), any remaining drive, \\?\, file:///, WSL /mnt/<letter>/ or
-   UNC path as "<path>", then the account name as a whole word as "<user>". */
+   UNC path as "<path>", then the account name as a whole word as "<user>", then the
+   machine name as a whole word as "<host>". */
 static void player_report_redact(const char *in, const char *profile, const char *user,
-                                 char *out, size_t out_size) {
+                                 const char *host, char *out, size_t out_size) {
     if (!out || out_size == 0) return;
     out[0] = '\0';
     const char *src = in ? in : "";
     size_t src_len = strlen(src);
-    if (src_len > (SIZE_MAX - 64u) / 2u) return;
+    if (src_len > (SIZE_MAX - 64u) / 3u) return;
     size_t shrink_cap = src_len + 16u;
     size_t path_cap = src_len * 2u + 64u;
+    size_t user_cap = src_len * 3u + 64u;
     char *buf_a = (char *)malloc(shrink_cap);
     char *buf_b = (char *)malloc(shrink_cap);
     char *buf_c = (char *)malloc(path_cap);
-    if (!buf_a || !buf_b || !buf_c) {
+    char *buf_d = (char *)malloc(user_cap);
+    if (!buf_a || !buf_b || !buf_c || !buf_d) {
         free(buf_a);
         free(buf_b);
         free(buf_c);
+        free(buf_d);
         return;
     }
     (void)player_display_text_with_home(src, profile, buf_a, shrink_cap);
     player_report_redact_users_dir(buf_a, buf_b, shrink_cap);
     player_report_redact_posix_home(buf_b, buf_a, shrink_cap);
     player_report_redact_outside_paths(buf_a, buf_c, path_cap);
-    (void)player_dev_log_redact(buf_c, NULL, user, out, out_size);
+    (void)player_dev_log_redact(buf_c, NULL, user, buf_d, user_cap);
+    (void)player_redact_whole_word(buf_d, host, "<host>", out, out_size);
     free(buf_a);
     free(buf_b);
     free(buf_c);
+    free(buf_d);
 }
 
 static const char *player_package_status_word(NkRuntimePackageStatus status) {
@@ -6816,14 +6861,15 @@ size_t player_app_format_error_report(const PlayerApp *app, const char *version,
                                       char *out, size_t out_size) {
     const char *profile = NULL;
     const char *user = NULL;
+    const char *host = NULL;
     PlayerUserIdentity identity;
-    player_dev_log_identity(&identity, &profile, &user);
-    return player_app_format_error_report_for(app, version, profile, user, out, out_size);
+    player_dev_log_identity(&identity, &profile, &user, &host);
+    return player_app_format_error_report_for(app, version, profile, user, host, out, out_size);
 }
 
 size_t player_app_format_error_report_for(const PlayerApp *app, const char *version,
                                           const char *profile, const char *user,
-                                          char *out, size_t out_size) {
+                                          const char *host, char *out, size_t out_size) {
     if (!out || out_size == 0) return 0;
     out[0] = '\0';
     if (!app) return 0;
@@ -6945,7 +6991,7 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
                                  events[(event_next + 8u - event_count + i) % 8u]);
         }
     }
-    player_report_redact(raw, profile, user, out, out_size);
+    player_report_redact(raw, profile, user, host, out, out_size);
     return strlen(out);
 }
 
@@ -7123,7 +7169,7 @@ static void player_report_copy_text(char *out, size_t out_size, const char *in,
    A replacement is at most five times what it replaces ("<user>" for a two-letter name). */
 static void player_report_redacted_text(char *out, size_t out_size, const char *in,
                                         const char *profile, const char *user,
-                                        size_t max_bytes) {
+                                        const char *host, size_t max_bytes) {
     size_t n = in ? strlen(in) : 0u;
     char *scratch;
     size_t scratch_size;
@@ -7133,13 +7179,14 @@ static void player_report_redacted_text(char *out, size_t out_size, const char *
     scratch_size = n * 5u + 64u;
     scratch = (char *)malloc(scratch_size);
     if (!scratch) return;
-    player_report_redact(in ? in : "", profile, user, scratch, scratch_size);
+    player_report_redact(in ? in : "", profile, user, host, scratch, scratch_size);
     player_report_copy_text(out, out_size, scratch, max_bytes);
     free(scratch);
 }
 
 bool player_report_discussion_url(const PlayerReportFacts *facts, const char *profile,
-                                  const char *user, char *out, size_t out_size) {
+                                  const char *user, const char *host,
+                                  char *out, size_t out_size) {
     /* The free text each field may take; with these the whole link stays near
        1500 characters even when every byte of the title needs an escape, so
        the final cap below only matters for text this table did not foresee. */
@@ -7155,8 +7202,8 @@ bool player_report_discussion_url(const PlayerReportFacts *facts, const char *pr
     size_t used = 0;
     if (!facts || !out || out_size == 0) return false;
     out[0] = '\0';
-    player_report_redacted_text(name, sizeof(name), facts->title_name, profile, user, 96u);
-    player_report_redacted_text(problem, sizeof(problem), facts->problem, profile, user, 96u);
+    player_report_redacted_text(name, sizeof(name), facts->title_name, profile, user, host, 96u);
+    player_report_redacted_text(problem, sizeof(problem), facts->problem, profile, user, host, 96u);
     player_report_copy_text(disc_id, sizeof(disc_id), facts->disc_id, 31u);
     player_report_copy_text(disc_version, sizeof(disc_version), facts->disc_version, 23u);
     player_report_copy_text(version, sizeof(version), facts->version, 63u);
@@ -7166,7 +7213,7 @@ bool player_report_discussion_url(const PlayerReportFacts *facts, const char *pr
     /* "<game title> (<DISC_ID>): <boundary or crash>". */
     snprintf(raw, sizeof(raw), "%s (%s)%s%s", name[0] ? name : "Unknown game", disc_id,
              problem[0] ? ": " : "", problem);
-    player_report_redact(raw, profile, user, title, sizeof(title));
+    player_report_redact(raw, profile, user, host, title, sizeof(title));
     /* The facts, then the two parts the reporter writes. GitHub renders the
        body as Markdown. A .github/DISCUSSION_TEMPLATE/compatibility-reports.yml
        form, when one is added, takes its fields by id instead of body
@@ -7184,7 +7231,7 @@ bool player_report_discussion_url(const PlayerReportFacts *facts, const char *pr
              disc_version[0] ? disc_version : "unknown",
              version[0] ? version : "unknown", platform[0] ? platform : "unknown",
              problem[0] ? "- Problem: " : "", problem, problem[0] ? "\n" : "");
-    player_report_redact(raw, profile, user, body, sizeof(body));
+    player_report_redact(raw, profile, user, host, body, sizeof(body));
 
     size_t limit = PLAYER_REPORT_URL_MAX < out_size - 1u ? PLAYER_REPORT_URL_MAX : out_size - 1u;
     static const char base[] = PLAYER_REPORT_REPO_URL "/discussions/new?category="
@@ -7223,6 +7270,7 @@ bool player_app_report_url(const PlayerApp *app, int game_index, const ErrorStat
     char problem[128] = "";
     const char *profile = NULL;
     const char *user = NULL;
+    const char *host = NULL;
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     const GameRecord *game = &app->games[game_index];
     if (error) (void)player_error_report_problem(error, problem, sizeof(problem));
@@ -7231,8 +7279,8 @@ bool player_app_report_url(const PlayerApp *app, int game_index, const ErrorStat
         player_platform_name(), problem
     };
     PlayerUserIdentity identity;
-    player_dev_log_identity(&identity, &profile, &user);
-    return player_report_discussion_url(&facts, profile, user, out, out_size);
+    player_dev_log_identity(&identity, &profile, &user, &host);
+    return player_report_discussion_url(&facts, profile, user, host, out, out_size);
 }
 
 const char *player_plain_reason(const char *text) {
