@@ -414,7 +414,10 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_CHEATS, FLOW_PAGE_CHEATS_OFF, FLOW_PAGE_CHEATS_NONE,
                FLOW_PAGE_TITLE_LONGEST_AUTHENTIC, FLOW_PAGE_TITLE_LONGEST_ENHANCED,
                FLOW_PAGE_TITLE_LONGEST_ACE,
-               FLOW_CONSENT_FULL, FLOW_NICKNAME_FIRST, FLOW_NICKNAME_FULL,
+               FLOW_CONSENT_FULL,
+               /* The offer to download installed build tools again that were found
+                  incomplete (#4477). */
+               FLOW_CONSENT_REPAIR, FLOW_NICKNAME_FIRST, FLOW_NICKNAME_FULL,
                FLOW_NICKNAME_REFUSED,
                /* RetroAchievements' password editor with a password typed (#1316). */
                FLOW_RA_PASSWORD,
@@ -438,6 +441,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
 static int g_inbox_case = 0;
 #define INBOX_CASES 8
 
+static NkHostKind g_notices_host = NK_HOST_WINDOWS;
 /* The window size the game-found and Settings cases lay out for. */
 static float g_flow_width = 1280.0f;
 static float g_flow_height = 800.0f;
@@ -906,6 +910,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.tools[0] = k_settings_tools[0];
     settings.tools[1] = k_settings_tools[1];
     settings.tool_count = 2u;
+    settings.tools_incomplete = which == FLOW_SETTINGS_NOTICES;
+    if (settings.tools_incomplete) settings.host = g_notices_host;
     settings.logical_width = g_flow_width;
     settings.logical_height = g_flow_height;
     return player_ui_screen_settings(ui, &settings);
@@ -1776,6 +1782,17 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         pre.items = g_full_prereqs;
         pre.item_count = sizeof(g_full_prereqs) / sizeof(g_full_prereqs[0]);
         pre.total_bytes = total;
+        pre.logical_width = g_flow_width;
+        pre.logical_height = g_flow_height;
+        return player_ui_screen_prereq(ui, &pre);
+    }
+    if (which == FLOW_CONSENT_REPAIR) {
+        PlayerUiPrereqModel pre;
+        memset(&pre, 0, sizeof(pre));
+        pre.repair = true;
+        pre.items = k_prereqs;
+        pre.item_count = sizeof(k_prereqs) / sizeof(k_prereqs[0]);
+        pre.total_bytes = 53481472ull;
         pre.logical_width = g_flow_width;
         pre.logical_height = g_flow_height;
         return player_ui_screen_prereq(ui, &pre);
@@ -5677,10 +5694,27 @@ static void test_settings_pages(void) {
           "without the font note text the game's page has no font note");
     CHECK(dump_flow_case(FLOW_SETTINGS_NOTICES, dump, sizeof(dump)) &&
               strstr(dump, "synthetic-compiler 14.2") != NULL &&
+              strstr(dump, "build tools are incomplete") != NULL &&
+              strstr(dump, "Start a build to review the download.") != NULL &&
               strstr(dump, "GNU GPL version 3.") != NULL &&
               strstr(dump, "also allows later versions;") != NULL,
           "the notices list the downloaded tools and the program's licence: GNU GPL version 3, "
           "with later versions allowed only for its own code");
+    g_notices_host = NK_HOST_LINUX;
+    CHECK(dump_flow_case(FLOW_SETTINGS_NOTICES, dump, sizeof(dump)) &&
+              strstr(dump, "Use your system's Python, GCC and make.") != NULL &&
+              strstr(dump, "review the download") == NULL,
+          "a Windows data folder on Linux points to system tools");
+    g_notices_host = NK_HOST_WINDOWS;
+    /* #4477: installed tools found incomplete are offered again as a repair; the card says
+       so and does not call the download one-time. */
+    CHECK(dump_flow_case(FLOW_CONSENT_REPAIR, dump, sizeof(dump)) &&
+              strstr(dump, "The installed build tools are incomplete, so they will be downloaded") &&
+              strstr(dump, "Download the build tools again?") &&
+              !strstr(dump, "ne-time") && !strstr(dump, "NE-TIME") &&
+              dump_flow_case(FLOW_CONSENT, dump, sizeof(dump)) &&
+              (strstr(dump, "ne-time") || strstr(dump, "NE-TIME")),
+          "the repair card says the installed tools are incomplete and will be downloaded again");
     /* The About page's licence card: the program is GNU GPL version 3. The maintainer decided on
        2026-12-16 (#4754) that the detail (two included parts are version 3 only, Nakagawa's own
        code also allows later versions) lives in the linked notices and NOTICE.md, not on the
@@ -12580,6 +12614,7 @@ static NkUiId android_default_focus(const PlayerUiAndroidModel *model) {
    chosen, shows the build with Stop build, then a card with the export's folder and how to
    copy it to the phone, a failure with its log, and for a missing NDK one screen that names
    the version and how to install it. Every case fits 960 x 540. */
+
 static void test_build_for_android_dialog(void) {
     static char dump[CASE_DUMP_CAP];
     NkUiConfig config;
@@ -14294,6 +14329,140 @@ static void test_android_fonts_offer_no_psp_search(void) {
     nk_ui_destroy(ui);
 }
 
+static void check_phone_setup_text(const char *dump) {
+    static const char *const forbidden[] = {
+        "PC", "computer", "drive", "Close other programs", "BUILD PACKAGE", "Reinstall",
+        "build it there", "build the package next"
+    };
+    for (size_t i = 0; i < sizeof(forbidden) / sizeof(forbidden[0]); ++i) {
+        CHECK(!dump_says(dump, forbidden[i]), forbidden[i]);
+    }
+}
+
+/* #4869: exercise the same package decision the adapter makes, then draw it.
+   A cached status detail normally takes precedence over the card's sentence. */
+static void test_package_actions_by_host(NkUi *ui) {
+    static const struct {
+        NkHostKind host;
+        bool can_build;
+    } cases[] = {
+        {NK_HOST_ANDROID, false}, {NK_HOST_WINDOWS, true}, {NK_HOST_LINUX, true},
+        {NK_HOST_ANDROID, true} /* same device wording with local tools */
+    };
+    static const char advice[] =
+        "Use Build for Android in Nakagawa on a desktop or laptop, then copy the package to this phone.";
+    static char dump[CASE_DUMP_CAP];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const bool phone = cases[i].host == NK_HOST_ANDROID;
+        const bool can_build = cases[i].can_build;
+        PlayerUiTitle game = k_titles[1];
+        PlayerUiTitleModel title = {0};
+        PlayerUiWizardModel wizard = {0};
+        PlayerUiDiscModel disc = {0};
+        PlayerUiSettingsModel settings = {0};
+        title.host = wizard.host = settings.host = cases[i].host;
+        title.build_unavailable = wizard.build_unavailable = disc.build_unavailable =
+            settings.build_unavailable = !can_build;
+        title.logical_width = wizard.logical_width = disc.logical_width = settings.logical_width = 1280;
+        title.logical_height = wizard.logical_height = disc.logical_height = settings.logical_height = 800;
+        title.title = &game;
+        game.library_status_detail = "Status: Not prepared";
+        player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_MISSING, false, false);
+        (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+        if (!can_build) {
+            CHECK(game.primary_action == PLAYER_UI_PRIMARY_NONE && !game.primary_action_enabled &&
+                      strcmp(game.primary_action_label, "BUILD PACKAGE") != 0,
+                  "a missing Android package has no build action or label");
+            CHECK(dump_says(dump, advice) && dump_says(dump, "Status: Not prepared"),
+                  "the phone explains the transfer alongside the package status");
+            check_phone_setup_text(dump);
+            PlayerUiAction act = android_fonts_frame(ui, &title, NULL, PLAYER_UI_ID_TITLE_PRIMARY,
+                                                      dump, sizeof(dump));
+            CHECK(act.kind != PLAYER_UI_ACTION_PRIMARY, "Confirm cannot start a phone build");
+            player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_MISSING, true, false);
+            (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+            CHECK(dump_says(dump, "IMPORT AND PLAY") && !dump_says(dump, advice),
+                  "an import arriving on the open card clears the transfer note");
+            game = k_titles[1];
+            player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_MISSING, false, false);
+            (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+            CHECK(dump_says(dump, advice), "a card without a diagnostic explains the transfer");
+            player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_MISSING, true, false);
+            (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+            CHECK(dump_says(dump, "IMPORT AND PLAY") && !dump_says(dump, advice),
+                  "an available import also replaces the default transfer sentence");
+            game.library_status_detail = "Status: Not prepared";
+            player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_MISSING, true, false);
+            (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+            CHECK(game.primary_action == PLAYER_UI_PRIMARY_PLAY && game.primary_action_enabled &&
+                      dump_says(dump, "IMPORT AND PLAY") && !dump_says(dump, advice),
+                  "an available package still imports without asking for a copy");
+        } else {
+            CHECK(game.primary_action == PLAYER_UI_PRIMARY_BUILD && game.primary_action_enabled &&
+                      dump_says(dump, "BUILD PACKAGE") && dump_says(dump, "Status: Not prepared"),
+                  "an available builder keeps Build and its status detail");
+            game.library_status_detail = "";
+            (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+            CHECK(dump_says(dump, "The package for this game is not ready yet."),
+                  "an available builder keeps the missing package sentence");
+        }
+        player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_STALE, false, false);
+        CHECK(game.primary_action == (can_build ? PLAYER_UI_PRIMARY_BUILD : PLAYER_UI_PRIMARY_NONE) &&
+                  !strcmp(game.primary_action_label, can_build ? "REBUILD PACKAGE" : ""),
+              "a stale package needs a builder to rebuild");
+        player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_INCOMPATIBLE, false, false);
+        CHECK(game.primary_action == (can_build ? PLAYER_UI_PRIMARY_REBUILD : PLAYER_UI_PRIMARY_NONE) &&
+                  !strcmp(game.primary_action_label, can_build ? "REBUILD PACKAGE" : ""),
+              "an incompatible package needs a builder to replace it");
+
+        disc.kind = PLAYER_UI_DISC_SUPPORTED;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_disc(ui, &disc);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, !can_build ? "On Nakagawa's list. Add it to your library."
+              : "On Nakagawa's list. Add it to your library, then build it there to play."),
+              "the disc card describes what this host can do");
+        if (!can_build) check_phone_setup_text(dump);
+
+        if (phone && can_build) {
+            (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+            CHECK(dump_says(dump, "this device, and gets it ready to build and play.") &&
+                      !dump_says(dump, "this PC"),
+                  "a phone with tools can build and keeps the device wording");
+        }
+        wizard.step = 3;
+        wizard.recorded = wizard.supported = true;
+        (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+        CHECK(dump_says(dump, !can_build ? "On Nakagawa's list. Add it to your library."
+              : "On Nakagawa's compatibility list. Add it to your library, then build it there to play."),
+              "Verify gives the right advice for a recorded disc");
+        if (!can_build) check_phone_setup_text(dump);
+        wizard.extracting = wizard.converting_package = true;
+        (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+        CHECK(dump_says(dump, phone
+              ? "Nakagawa converts the PSN package to a disc image on this device only once."
+              : "The PSN package is being turned back into its disc image on this PC. This happens once."),
+              "the conversion note names the host");
+        if (phone) check_phone_setup_text(dump);
+        wizard.extracting = wizard.converting_package = false;
+        wizard.step = 5;
+        (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+        CHECK(dump_says(dump, !can_build ? "\"Files copied\"" : "Files copied: build the package next") &&
+                  dump_says(dump, !can_build ? advice : "The game is saved to your library. Open it there "
+                                                       "and choose BUILD PACKAGE to make it playable."),
+              "the last setup step gives a usable next step");
+        if (!can_build) check_phone_setup_text(dump);
+
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &settings);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK((strstr(dump, "BUILD TOOLS AND CACHE") != NULL) == can_build,
+              "Settings offers build tools only with a builder");
+    }
+}
+
 static void test_host_words_on_android(void) {
     NkUiTextBackend text = screen_test_text_backend();
     NkUiConfig config;
@@ -14311,6 +14480,7 @@ static void test_host_words_on_android(void) {
     CHECK(ui != NULL, "create a UI for the host's words");
     if (ui == NULL) return;
     set_test_viewport(ui, 1280, 800);
+    test_package_actions_by_host(ui);
     CHECK(player_ui_host_is_pc(NK_HOST_WINDOWS) && player_ui_host_is_pc(NK_HOST_LINUX) &&
               player_ui_host_is_pc(NK_HOST_MACOS) && !player_ui_host_is_pc(NK_HOST_ANDROID),
           "Windows, Linux and macOS are PCs; Android is not");
@@ -14343,6 +14513,7 @@ static void test_host_words_on_android(void) {
         wizard.logical_width = 1280.0f;
         wizard.logical_height = 800.0f;
         wizard.host = NK_HOST_ANDROID;
+        wizard.build_unavailable = true;
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_wizard(ui, &wizard);
         (void)end_frame(ui);
@@ -14351,7 +14522,8 @@ static void test_host_words_on_android(void) {
                   strstr(dump, "this window") == NULL && strstr(dump, "drop an") == NULL,
               "on Android the wizard never says this PC, a PC or this window");
         if (step == 0) {
-            CHECK(strstr(dump, "copies its files to this device") != NULL &&
+            CHECK(strstr(dump, "copies its files to this device.") != NULL &&
+                      strstr(dump, "build and play") == NULL &&
                       strstr(dump, "Your games stay on this device.") != NULL &&
                       strstr(dump, "A device with a recent graphics driver") != NULL &&
                       strstr(dump, "Touch, a controller, or a keyboard and mouse") != NULL,
@@ -14361,6 +14533,7 @@ static void test_host_words_on_android(void) {
                   "on Android the choose step only says to choose");
         }
         wizard.host = NK_HOST_WINDOWS;
+        wizard.build_unavailable = false;
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_wizard(ui, &wizard);
         (void)end_frame(ui);
@@ -14860,6 +15033,19 @@ static void test_nickname_keyboard(void) {
               flow_case_shows(FLOW_NICKNAME_REFUSED, 853, 480, "DONE") &&
               flow_case_shows(FLOW_NICKNAME_FIRST, 960, 540, "SKIP"),
           "at the design text size the whole keyboard fits the smallest window");
+    {
+        static char dump[CASE_DUMP_CAP];
+        CHECK(strcmp(NK_UI_STR(FORM_NICKNAME_REFUSED),
+                     "Use 1 to 32 letters. Accented and Japanese letters count more.") == 0 &&
+                  dump_flow_case(FLOW_NICKNAME_REFUSED, dump, sizeof(dump)) &&
+                  strstr(dump, "Use 1 to 32 letters.") != NULL &&
+                  strstr(dump, "count more.") != NULL &&
+                  strstr(dump, "A nickname is 1 to 32 bytes") == NULL,
+              "a refused nickname shows the short refusal sentence");
+        CHECK(dump_flow_case(FLOW_NICKNAME_FIRST, dump, sizeof(dump)) &&
+                  strstr(dump, "Use 1 to 32 letters") == NULL,
+              "the first-launch nickname prompt shows no refusal before one happens");
+    }
 }
 
 /* #4542: pasted text goes through the field's own rules, as typed text does. ui_keyboard_paste
@@ -15362,6 +15548,69 @@ static bool dump_text_says(const char *dump, const char *sentence) {
     return strstr(text, sentence) != NULL;
 }
 
+/* Button text in draw order is the golden for each confirmation. The
+   second page action cancels without answering a launch or update prompt. */
+static void test_rebuild_choice_goldens(void) {
+    static const struct {
+        PlayerUiRebuildOp origin;
+        PlayerUiRebuildOp primary;
+        PlayerUiRebuildOp back;
+        const char *buttons;
+        const char *with_others;
+    } goldens[] = {
+        {PLAYER_UI_REBUILD_NONE, PLAYER_UI_REBUILD_ALL, PLAYER_UI_REBUILD_LATER,
+         "REBUILD ALL LATER", "REBUILD ALL LATER REBUILD EVERY OLD VERSION OF THESE GAMES"},
+        {PLAYER_UI_REBUILD_ALL, PLAYER_UI_REBUILD_ALL, PLAYER_UI_REBUILD_NONE,
+         "REBUILD ALL CANCEL", "REBUILD ALL CANCEL REBUILD EVERY OLD VERSION OF THESE GAMES"},
+        {PLAYER_UI_REBUILD_NONE, PLAYER_UI_REBUILD_NOW, PLAYER_UI_REBUILD_PLAY_ANYWAY,
+         "REBUILD NOW PLAY ANYWAY", "REBUILD NOW PLAY ANYWAY REBUILD ALL OLD VERSIONS"},
+        {PLAYER_UI_REBUILD_TITLE, PLAYER_UI_REBUILD_TITLE, PLAYER_UI_REBUILD_NONE,
+         "REBUILD NOW CANCEL", "REBUILD NOW CANCEL REBUILD ALL OLD VERSIONS"}
+    };
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0; i < sizeof(goldens) / sizeof(goldens[0]); ++i) {
+        PlayerUiRebuildModel model = {0};
+        model.origin = goldens[i].origin;
+        model.title = goldens[i].primary == PLAYER_UI_REBUILD_ALL ? NULL : "Synthetic game";
+        model.text = "Built by an older Nakagawa.";
+        model.logical_width = 1280;
+        model.logical_height = 800;
+        for (int offer = 0; offer <= 1; ++offer) {
+            static char dump[CASE_DUMP_CAP];
+            NkUi *ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the package choice UI");
+            if (!ui) return;
+            model.offer_others = offer != 0;
+            set_test_viewport(ui, 1280, 800);
+            nk_ui_focus(ui, PLAYER_UI_ID_REBUILD_PRIMARY);
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_rebuild(ui, &model);
+                (void)end_frame(ui);
+            }
+            (void)dump_frame(ui, dump, sizeof(dump));
+            CHECK(dump_text_says(dump, goldens[i].buttons) &&
+                  dump_text_says(dump, goldens[i].with_others) == model.offer_others,
+                  "the confirmation offers extra packages only when another build is old");
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_REBUILD_PRIMARY, "extra packages are opt-in");
+            nk_ui_destroy(ui);
+            PlayerUiAction primary = activate_rebuild_button(PLAYER_UI_ID_REBUILD_PRIMARY, &model);
+            CHECK(rebuild_op_is(primary, goldens[i].primary) && primary.choice_index == -1,
+                  "the usual action keeps the selected build");
+            CHECK(rebuild_op_is(activate_rebuild_button(PLAYER_UI_ID_REBUILD_SECOND, &model),
+                                goldens[i].back), "the second choice never rebuilds");
+            if (offer) {
+                PlayerUiAction extra = activate_rebuild_button(PLAYER_UI_ID_REBUILD_OTHERS, &model);
+                CHECK(rebuild_op_is(extra, goldens[i].primary) && extra.choice_index == 1,
+                      "only the extra action requests every old build");
+            }
+        }
+    }
+}
+
 /* Whether a text run containing `needle` is drawn whole in the window on the page's first,
    unscrolled frame: not clipped at all, by a scroll container or by the window's edge. */
 static void test_achievements_card_and_sign_in(void) {
@@ -15618,6 +15867,7 @@ int main(int argc, char **argv) {
     test_outcome_lines_take_their_colour();
     test_stop_game_asks_first();
     test_rebuild_prompt_reminder_and_banner();
+    test_rebuild_choice_goldens();
     test_build_queue_screens();
     test_disc_verify_line_badge_and_note();
     test_binding_labels_fit();

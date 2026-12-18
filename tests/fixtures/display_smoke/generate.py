@@ -2211,9 +2211,9 @@ def _require_flight_event_counts(bundle: dict, frames: int, label: str) -> int:
             f"{label} has unexpected deterministic GE/SetFrameBuf counts: {actual_guest}"
         )
 
-    for event in bundle["events"]:
-        if event["class"] != "present" or event["kind"] != FLIGHT_KIND_PRESENT_SET_FRAMEBUF:
-            continue
+    display = [event for event in bundle["events"] if event["class"] == "present"]
+    flips = [event for event in display if event["kind"] == FLIGHT_KIND_PRESENT_SET_FRAMEBUF]
+    for event in flips:
         actual = (event["arg0"], event["arg1"], event["arg2"])
         expected = (FRAMEBUFFER, PIXEL_FORMAT, STRIDE)
         if actual != expected:
@@ -2221,16 +2221,35 @@ def _require_flight_event_counts(bundle: dict, frames: int, label: str) -> int:
                 f"{label} SetFrameBuf arguments {actual} differ from {expected}"
             )
 
-    # The 30 Hz host output cap does not wait for a missed slot. Hosted Windows CI
-    # observed 31 presents on #1058 and 60 then 31 across #1076's two launches;
-    # local runs observed 30. Keep the guest event stream and pixels exact while
-    # accepting the measured wall-clock range of 30 through one per guest frame.
+    # The 30 Hz cap can skip slots (30 locally, 31 and 60 on hosted Windows).
+    # This guest rewrites the active buffer. A VBLANK during the next fill can
+    # show changed pixels before SetFrameBuf (61 on hosted Windows in #4862, more
+    # with a slowed fill). sr_vblank_tick presents either the pending flip or
+    # the changed scanout once per tick. After the last SetFrameBuf there are
+    # no more pixel writes, so only one final present is possible.
     host_presents = counts.get(("present", FLIGHT_KIND_PRESENT_FRAME), 0)
     minimum = frames // 2
-    if not minimum <= host_presents <= frames:
+    first_tick, final_tick = flips[0]["arg3"], flips[-1]["arg3"]
+    maximum = final_tick - first_tick + 1
+    if not minimum <= host_presents <= maximum:
         raise RuntimeError(
-            f"{label} host present count {host_presents} outside measured range {minimum}..{frames}"
+            f"{label} host present count {host_presents} outside VBLANK range {minimum}..{maximum}"
         )
+
+    # Check the order too. A skipped slot elsewhere must not mask a duplicate.
+    if display[0]["kind"] != FLIGHT_KIND_PRESENT_SET_FRAMEBUF:
+        raise RuntimeError(f"{label} host present before the first SetFrameBuf")
+    last_tick = first_tick
+    for event in display[1:]:
+        tick = event["arg3"]
+        if event["kind"] == FLIGHT_KIND_PRESENT_SET_FRAMEBUF:
+            if tick < last_tick:
+                raise RuntimeError(f"{label} SetFrameBuf at VBLANK {tick} precedes {last_tick}")
+        elif tick <= last_tick:
+            raise RuntimeError(f"{label} host present at VBLANK {tick} must follow {last_tick}")
+        elif last_tick > final_tick:
+            raise RuntimeError(f"{label} multiple host presents after the final SetFrameBuf")
+        last_tick = tick
     return host_presents
 
 
@@ -2334,7 +2353,7 @@ def flight_smoke(build_dir: Path) -> int:
     print(
         f"DISPLAY_FLIGHT_SMOKE status=PASS ge=4 set_framebuf={frames} "
         f"host_present={host_present_counts[0]},{host_present_counts[1]} "
-        f"bounds={frames // 2}..{frames} pixel_frames={pixel_frames[0]},{pixel_frames[1]} "
+        f"bounds={frames // 2}..one_per_vblank pixel_frames={pixel_frames[0]},{pixel_frames[1]} "
         "pixels=EXACT identical=MATCH mutation=FIRST_GE_DRAW_COUNT "
         f"trigger=GE_DRAW_1@{terminal['sequence']}"
     )

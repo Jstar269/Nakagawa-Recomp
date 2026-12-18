@@ -373,6 +373,8 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
         NkUiFlowRow flow;
         if (nk_ui_flow_begin(ui, &flow, SET_ID_ACTIONS, &layout, column)) {
             for (size_t i = 0u; i < sizeof(actions) / sizeof(actions[0]); ++i) {
+                if (actions[i].op == PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE &&
+                    model->build_unavailable) continue;
                 nk_ui_flow_item(ui, &flow,
                                 nk_ui_button_width(ui, actions[i].label, actions[i].flags));
                 /* Left and Right stay on this row: the cards' last rows end just above it. */
@@ -3700,10 +3702,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                            nk_ui_text_clamp(ui, safe_text(model->tools[i], ""), &data,
                                             inner - 32.0f, 1), &data);
             }
-            if (model->tool_count == 0u) {
-                nk_ui_text_role(ui, SET_ID_TEXT + 0x9Fu,
-                                NK_UI_STR(SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS),
-                                NK_UI_TYPE_BODY_S, theme->muted);
+            if (model->tools_incomplete || model->tool_count == 0u) {
+                const char *message = NK_UI_STR(SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS);
+                if (model->tools_incomplete)
+                    message = model->host == NK_HOST_WINDOWS ? NK_UI_STR(SETTINGS_NOTICES_TOOLS_INCOMPLETE)
+                                                             : NK_UI_STR(SETTINGS_NOTICES_SYSTEM_TOOLS);
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x9Fu, message, NK_UI_TYPE_BODY_S, theme->muted);
             }
             nk_ui_end_container(ui);
         }
