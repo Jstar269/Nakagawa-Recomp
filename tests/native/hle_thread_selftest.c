@@ -5955,7 +5955,7 @@ static void test_io_ioctl_pgd(void) {
     s_umd_io_synthetic_enabled = 1;
     uint32_t fd = pgd_open_fixture(), high;
     const uint32_t invalid = 0x80510204u;
-    const uint32_t mismatch = 0x80510300u;
+    const uint32_t mismatch = 0x80510204u;
     uint8_t key[16];
     for (unsigned i = 0; i < sizeof(key); i++) key[i] = (uint8_t)(5 * i + 1);
     fd_guest_copy(MS_CELL_IOCTL_IN, key, sizeof(key));

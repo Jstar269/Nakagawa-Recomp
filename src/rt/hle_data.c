@@ -3168,16 +3168,16 @@ static uint32_t io_ms0_file_ioctl_boundary(uint32_t cmd, int asynchronous) {
 static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen,
                                    uint32_t out, uint32_t outlen, int asynchronous);
 
-/* The established invalid-header error covers setup failures. For failed MACs
- * use sceDrmBBMacFinal2's mismatch code (PPSSPP-derived, not PSP-measured). */
+/* Every PGD setup failure, a failed MAC or a wrong key included, reaches the guest as the
+ * invalid-header error, as PPSSPP's sceIoIoctl does (PPSSPP-derived, not PSP-measured). The
+ * named SEMANTIC_BOUNDARY line keeps the distinct cause. */
 static uint32_t pgd_setup_error(SrPgdError cause, int asynchronous) {
     static const char *const names[SR_PGD_ERROR_COUNT] = {
         "PGD_HEADER_INVALID", "PGD_MAC_MISMATCH", "PGD_KEY_WRONG", "PGD_TRUNCATED",
         "PGD_CONTEXT_REQUIRED", "PGD_SETUP_UNAVAILABLE", "PGD_DISC_REQUIRED", "PGD_KEY_INVALID"
     };
     static atomic_uint reported;
-    uint32_t error = cause == SR_PGD_MAC_MISMATCH || cause == SR_PGD_KEY_WRONG
-                         ? 0x80510300u : 0x80510204u;
+    const uint32_t error = 0x80510204u;
     unsigned bit = 1u << cause;
     if (!(atomic_fetch_or_explicit(&reported, bit, memory_order_relaxed) & bit))
         fprintf(stderr, "SEMANTIC_BOUNDARY: %s: %s command 0x04100001 (0x%08x)\n",

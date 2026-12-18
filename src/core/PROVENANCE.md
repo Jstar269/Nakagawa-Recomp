@@ -120,8 +120,8 @@ it; the phase-1 disc route then runs unchanged.
   allocation in `pgd_open`. The DNAS table, `sceDrmBBMacFinal2`, `bbmac_getkey` and block decryption
   are unchanged from the pin above. LOCAL DELTA: require the game's key, check both header MACs before
   parsing the descriptor, bound padded ciphertext to the ISO member and read one block at a time.
-  Console-bound types return `CONTEXT_REQUIRED`. The ioctl reports MAC failures with the compare
-  routine's `0x80510300` and other setup failures with the existing `0x80510204`. This mapping is
+  Console-bound types return `CONTEXT_REQUIRED`. The ioctl reports every setup failure, a failed MAC
+  included, as `0x80510204`; the named boundary line keeps the cause. This mapping is
   PPSSPP-derived, not PSP-measured.
 - `nk_psp_lzrc.c/.h` from `Core/FileSystems/tlzrc.cpp` (SHA-256
   `ccf084593f0de93154597d47a470a7b539d4ca0cfa4773fddfd91c9a9e8a026a`), "based on benhur's code, rewrite by tpu",
