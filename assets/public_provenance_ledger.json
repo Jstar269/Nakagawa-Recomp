@@ -10739,17 +10739,6 @@
       }
     },
     {
-      "path": "src/rt/pgd_unavailable.c",
-      "classification": "project_authored_attested",
-      "evidence": {
-        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
-        "record_id": "pgd-public-safe-seam",
-        "evidence_tier": "S",
-        "authorship": "project-authored-independent record",
-        "upstream_attribution": null
-      }
-    },
-    {
       "path": "src/rt/pgf_api.h",
       "classification": "project_authored_attested",
       "evidence": {
