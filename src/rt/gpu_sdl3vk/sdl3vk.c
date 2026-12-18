@@ -5106,11 +5106,12 @@ int sdl3vk_wait_image(void *vk_image) {
 }
 
 /* ---- pause overlay (#1159) ----------------------------------------------------------
- * While the game is stopped the pause presenter shows one image, composed on the CPU (the
- * frozen game frame, the scrim and the overlay screens) at the swapchain's size or smaller
- * (#4621). It is uploaded once per change into a device-local image and copied, or scaled
- * with a linear blit, to each acquired swapchain image, so a present that shows the same
- * image again costs no upload. The four formats overlay_format_order accepts must support
+ * While the game is stopped the pause presenter shows one image at the swapchain's size or
+ * smaller (#4621). The pause menu (#5041) hands it over as two layers, the frozen game frame
+ * with its scrim and the overlay screens on a transparent layer, composited on the GPU; the
+ * older single-image API below still takes one composed image. The image is uploaded once per
+ * change into a device-local image and copied, or scaled with a linear blit, to each acquired
+ * swapchain image, so a present that shows the same image again costs no upload. The four formats overlay_format_order accepts must support
  * that blit (blit source and destination, linear filtering) in optimal tiling on every
  * Vulkan device, as the game's own present blit relies on. None of this is a game frame:
  * it never serves a capture or counts as a present. */

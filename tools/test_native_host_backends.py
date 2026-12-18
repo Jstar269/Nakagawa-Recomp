@@ -911,6 +911,11 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertIn("gui_pause_compose_base(canvas.w, canvas.h, format, w, h)", compose)
         self.assertNotIn("SDL_BlitSurface(s_pause_base,", compose,
                          "gui_pause_compose still copies the whole base surface on the CPU")
+        self.assertIn("s_pause_base_dirty = 0;\n        s_pause_base_upload = 1;", compose,
+                      "a recomposed base is not marked for upload")
+        self.assertLess(compose.index("SDL_SetSurfaceClipRect(s_pause_surface, NULL);"),
+                        compose.index("SDL_FillSurfaceRect(s_pause_surface, NULL, 0)"),
+                        "the menu layer is cleared inside the last clip, not the whole layer")
         clear_menu = "SDL_FillSurfaceRect(s_pause_surface, NULL, 0)"
         self.assertIn(clear_menu, compose, "the menu surface is not cleared to transparent")
         self.assertLess(compose.index(clear_menu), compose.index("if (s_pause_host) {"),
@@ -927,6 +932,14 @@ class NativeHostExitSourceTests(unittest.TestCase):
                         "pw = s_pause_surface->w;", "ph = s_pause_surface->h;",
                         "sdl3vk_present_overlay_layers(base_px, base_pitch, menu_px, menu_pitch, pw, ph);"):
             self.assertIn(layered, frame, "the presenter is not given both pause layers and their size")
+        self.assertEqual(frame.count("s_pause_base_upload = 0;"), 1,
+                         "the base upload flag is cleared in more than one place")
+        after_present = frame[frame.index("sdl3vk_present_overlay_layers("):]
+        self.assertLess(after_present.index("if (presented == 1) {"),
+                        after_present.index("s_pause_base_upload = 0;"))
+        self.assertLess(after_present.index("s_pause_base_upload = 0;"),
+                        after_present.index("if (presented == 0)"),
+                        "the base upload flag is cleared only after a successful present")
 
         leave = _function_body(gui, "void gui_pause_leave(void) {")
         self.assertIn("gui_pause_stats_log();", leave,
@@ -996,8 +1009,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertIn("if (!pause_notice_paint(s_pause_ren, &notice)) {", notice)
         self.assertNotIn("SDL_BlitSurface(s_pause_base,", notice,
                          "notice failure fallback still re-blits the base surface")
-        self.assertIn("SDL_FillSurfaceRect(s_pause_surface, NULL, 0)", notice,
-                      "notice failure fallback does not clear the menu layer to transparent")
+        self.assertIn("SDL_FillSurfaceRect(s_pause_surface, NULL, 0)) return 0;\n            return 1;", notice,
+                      "notice failure fallback does not clear the menu layer to transparent and go on")
 
         enter = _function_body(gui, "void gui_pause_enter(void) {")
         create = enter.index("nk_overlay_host_create(")

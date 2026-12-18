@@ -3374,7 +3374,8 @@ static void gui_pause_act(NkOverlayAction action) {
     }
 }
 
-/* Draws the overlay image for a w x h swapchain: the base, then the pages over it. The pages
+/* Draws the overlay layers for a w x h swapchain: the base (when it changed), and the pages on
+ * their own transparent layer, which the presenter lays over the base on the GPU (#5041). The pages
  * are composed on the canvas nk_overlay_canvas_for picks, which the presenter scales up to the
  * swapchain (#4621); the notice shown without them is composed at the swapchain's size. */
 static int gui_pause_compose(int w, int h, int rgba) {
@@ -3399,6 +3400,8 @@ static int gui_pause_compose(int w, int h, int rgba) {
         s_pause_base_dirty = 0;
         s_pause_base_upload = 1;
     }
+    /* The software renderer leaves its last clip on the surface, and the fill honours it. */
+    SDL_SetSurfaceClipRect(s_pause_surface, NULL);
     if (!SDL_FillSurfaceRect(s_pause_surface, NULL, 0)) return 0;
     if (s_pause_host) {
         NkOverlayModel model;
@@ -3470,6 +3473,7 @@ static int gui_pause_compose(int w, int h, int rgba) {
             /* The notice may have drawn part of its panel before failing; clear the menu layer so
              * the GPU composite shows the frozen base alone. */
             SDL_FlushRenderer(s_pause_ren);
+            SDL_SetSurfaceClipRect(s_pause_surface, NULL);
             if (!SDL_FillSurfaceRect(s_pause_surface, NULL, 0)) return 0;
             return 1;
         }

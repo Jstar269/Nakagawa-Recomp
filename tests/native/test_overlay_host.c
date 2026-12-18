@@ -3,8 +3,8 @@
 
 /* The in-game overlay's runtime host (#1159, C9c) on its production path: SDL3_ttf
    and the bundled UI fonts, real SDL key and pad events through nk_ui's SDL input,
-   and the pages drawn by the SDL_Renderer backend into a software surface laid over
-   a composed base, as the pause presenter (src/rt/gui.c) draws them.
+   and the pages drawn by the SDL_Renderer backend into a transparent software surface that
+   is composited over a base, as the pause presenter (src/rt/gui.c) draws them.
 
    Exit 77 means SKIP with the reason printed: a build without the SDL3 or SDL3_ttf
    headers, or a host where the SDL3_ttf library cannot be loaded. */
@@ -253,8 +253,8 @@ static void test_pad_lost_and_resize(void) {
    1080p Android handheld at 420 dpi, or at 2) and a 4K window at display scale 2 are composed
    on a canvas the GPU scales up, not at the window's size: fewer pixels composed per changed
    menu frame, with the window's own layout. A window at display scale 1 keeps its own size.
-   Each case draws the menu as the pause presenter does (its base copied under the pages without
-   blending, gui_pause_compose), moves the highlight down and draws again, at the window's size
+   Each case draws the menu as the pause presenter does (the pages on a transparent layer, composited over
+   the base, gui_pause_compose), moves the highlight down and draws again, at the window's size
    (as before #4621) and on the canvas, checks the highlight moved, and prints both frames'
    time; the checks are on pixels and layout sizes, which do not depend on the machine.
    Failing-before: composed at the window's size, every case at a display scale above 1

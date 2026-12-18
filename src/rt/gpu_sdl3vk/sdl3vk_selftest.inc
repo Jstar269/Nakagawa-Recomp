@@ -5580,14 +5580,14 @@ static int sdl3vk_capture_selftest_body(void) {
      * updated with menu-only (base NULL, preserving base), and checked by GPU readback. */
     {
         int ow = 0, oh = 0, orgba = 0, have = 0;
-        int both_r = -9, again_r = -9, menu_only_r = -9, stale_r = -9, full_r = -9;
+        int both_r = -9, again_r = -9, menu_only_r = -9, base2_r = -9, stale_r = -9, full_r = -9;
         uint32_t up_w = 0, up_h = 0, full_w = 0, full_h = 0;
         VkImageBlit shown_blit;
         VkFilter shown_filter = VK_FILTER_NEAREST;
         memset(&shown_blit, 0, sizeof(shown_blit));
         const int verr0 = sdl3vk_validation_error_count();
         int cw = 0, ch = 0;
-        int rb_ok = 0, rb2_ok = 0;
+        int rb_ok = 0, rb2_ok = 0, rb3_ok = 0;
         if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 && ow >= 6 && oh >= 6) {
             cw = ow * 2 / 3;
             ch = oh * 2 / 3;
@@ -5602,11 +5602,13 @@ static int sdl3vk_capture_selftest_body(void) {
                 const uint8_t opq_c[4]  = { 0xC8, 0x78, 0x28, 0xFF };
                 const uint8_t semi_c[4] = { 0x50, 0x28, 0x14, 0x80 }; /* premultiplied, a=128 */
                 const uint8_t opq2_c[4] = { 0x20, 0xE0, 0x40, 0xFF };
-                uint32_t base_word = 0, opq_word = 0, semi_word = 0, opq2_word = 0;
+                const uint8_t base2_c[4] = { 0x70, 0x10, 0xA0, 0xFF };
+                uint32_t base_word = 0, opq_word = 0, semi_word = 0, opq2_word = 0, base2_word = 0;
                 memcpy(&base_word, base_c, 4);
                 memcpy(&opq_word, opq_c, 4);
                 memcpy(&semi_word, semi_c, 4);
                 memcpy(&opq2_word, opq2_c, 4);
+                memcpy(&base2_word, base2_c, 4);
                 for (size_t i = 0; i < n; i++) {
                     base_px[i] = base_word;
                     menu_px[i] = 0u;
@@ -5658,6 +5660,22 @@ static int sdl3vk_capture_selftest_body(void) {
                     }
                 }
 
+                /* A second base at the same canvas size (the Scaling row recomposes the frozen
+                 * frame): it must replace the first, and the menu layer must stay as it was. */
+                for (size_t i = 0; i < (size_t)cw * (size_t)ch; i++) base_px[i] = base2_word;
+                base2_r = sdl3vk_present_overlay_layers(base_px, cw * 4, NULL, 0, cw, ch);
+                if (base2_r == 1 &&
+                    selftest_readback_overlay_comp((uint32_t)cw, (uint32_t)ch, rb_px)) {
+                    rb3_ok = (rb_px[0] == base2_word &&
+                              rb_px[(size_t)1 * (size_t)cw + 1u] == opq2_word);
+                    if (!rb3_ok) {
+                        fprintf(stderr, "overlay layers: new-base readback mismatch "
+                                        "bg=0x%08x (want 0x%08x) opq2=0x%08x (want 0x%08x)\n",
+                                rb_px[0], base2_word, rb_px[(size_t)1 * (size_t)cw + 1u], opq2_word);
+                    }
+                }
+                for (size_t i = 0; i < n; i++) base_px[i] = base_word;
+
                 stale_r = sdl3vk_present_overlay_layers(base_px, (ow + 1) * 4, menu_px, (ow + 1) * 4,
                                                         ow + 1, oh);
                 full_r = sdl3vk_present_overlay_layers(base_px, ow * 4, menu_px, ow * 4, ow, oh);
@@ -5671,13 +5689,13 @@ static int sdl3vk_capture_selftest_body(void) {
         }
         const int verrors = sdl3vk_validation_error_count() - verr0;
         if (!have || both_r != 1 || up_w != (uint32_t)cw || up_h != (uint32_t)ch || !rb_ok ||
-            again_r != 1 || menu_only_r != 1 || !rb2_ok || stale_r != 2 || full_r != 1 ||
+            again_r != 1 || menu_only_r != 1 || !rb2_ok || base2_r != 1 || !rb3_ok || stale_r != 2 || full_r != 1 ||
             full_w != (uint32_t)ow || full_h != (uint32_t)oh || verrors != 0) {
             fprintf(stderr, "overlay layers: a %dx%d window: %dx%d both=%d (want 1), uploaded %ux%u, "
                             "readback=%d, repeat=%d (want 1), menu_only=%d (want 1) readback2=%d, "
-                            "larger=%d (want 2), full=%d (want 1) uploaded %ux%u, %d validation error(s)\n",
+                            "new_base=%d (want 1) readback3=%d, larger=%d (want 2), full=%d (want 1) uploaded %ux%u, %d validation error(s)\n",
                     ow, oh, cw, ch, both_r, up_w, up_h, rb_ok, again_r, menu_only_r, rb2_ok,
-                    stale_r, full_r, full_w, full_h, verrors);
+                    base2_r, rb3_ok, stale_r, full_r, full_w, full_h, verrors);
             ok = 0;
         }
         if (have && (shown_filter != VK_FILTER_LINEAR ||

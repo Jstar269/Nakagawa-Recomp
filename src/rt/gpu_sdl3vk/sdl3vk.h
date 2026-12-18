@@ -626,7 +626,7 @@ int  sdl3vk_present_overlay_scaled(const void *px, int pitch, int w, int h);
 int  sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
                                    const void *menu_px, int menu_pitch,
                                    int w, int h);
-/* Frees the overlay image when the pause ends. */
+/* Frees the overlay images (single-image and layered) when the pause ends. */
 void sdl3vk_overlay_release(void);
 int  sdl3vk_window_minimized(void);
 /* The game window's fullscreen state: 1 fullscreen, 0 windowed, -1 when it cannot change mode
