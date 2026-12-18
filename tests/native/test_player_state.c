@@ -25601,8 +25601,54 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     assert(nk_platform_set_app_data_dir_override(NULL));
 }
 
+static void test_fonts_disc_action(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    assert(app != NULL);
+    app->game_count = 2;
+    GameRecord *selected = &app->games[0];
+    GameRecord *another = &app->games[1];
+    snprintf(selected->disc_id, sizeof(selected->disc_id), "TEST4314A");
+    snprintf(another->disc_id, sizeof(another->disc_id), "TEST4314B");
+    snprintf(another->iso_path, sizeof(another->iso_path), "%s%cmissing.iso",
+             native_test_get_root(), nk_platform_path_separator());
+
+    /* An unselected added disc cannot be read in place of the selected card. */
+    player_app_set_view(app, VIEW_PSP_FONTS);
+    assert(player_app_fonts_disc(app) == NULL);
+    assert(!player_app_fonts_import_from_disc(app));
+    assert(strstr(app->wizard.font_message, "Select a game disc") != NULL);
+    assert(app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+    snprintf(selected->iso_path, sizeof(selected->iso_path), "selected.iso");
+    assert(player_app_fonts_disc(app) == selected);
+    selected->is_sample = true;
+    assert(player_app_fonts_disc(app) == NULL);
+    selected->is_sample = false;
+    selected->is_showcase_package = true;
+    assert(player_app_fonts_disc(app) == NULL);
+
+    /* A selected added disc reaches the fonts-only reader and presents its status. */
+    app->selected_game_index = 1;
+    assert(player_app_fonts_disc(app) == another);
+    assert(!player_app_fonts_import_from_disc(app));
+    assert(strstr(app->wizard.font_message, "PSAR_FONT_READ_FAILED") != NULL);
+    app->fonts_page_details = true;
+    player_app_close_fonts_page(app);
+    assert(!app->fonts_page_details);
+    app->wizard.font_message[0] = '\0';
+    assert(!player_app_fonts_import_from_disc(app));
+    assert(!app->wizard.font_message[0]);
+    free(app);
+    puts("Player disc font action PASS");
+}
+
 int main(int argc, char **argv) {
     const bool ace_declarations_only = argc == 2 && strcmp(argv[1], "--ace-declarations") == 0;
+    if (argc == 2 && strcmp(argv[1], "--fonts-disc-action") == 0) {
+        native_test_create_root("fonts-disc-action");
+        native_test_isolate_user_data_roots();
+        test_fonts_disc_action();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--build-tools") == 0) {
         native_test_create_root("build-tools");
         native_test_isolate_user_data_roots();
@@ -25795,6 +25841,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    test_fonts_disc_action();
     test_remove_moved_build_tools();
     test_versioned_user_data();
     test_psn_package_imports_as_its_iso();

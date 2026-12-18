@@ -3662,89 +3662,111 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     case PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT:
         settings_problem_report(ui, model, inner, result);
         break;
-    case PLAYER_UI_SETTINGS_PAGE_FONTS:
-        /* Walkthrough blocker: the wizard's Fonts step is not on the Add to
-           library path, so the import lives here, with each slot's status. */
-        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
-        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_PSP_FONTS), NK_UI_TYPE_TITLE, theme->paper);
-        nk_ui_text_role(ui, FLOW_ID_LEAD,
-                        /* #2005: what the stand-in fonts change, as font/README.md
-                           describes them: letter shapes, Latin line widths within 3 %, and the
-                           characters they lack. The Latin stand-ins have every character
-                           of the PSP's Latin fonts, Cyrillic included (--latin-cyrillic-text
-                           in mk/housekeeping.mk); the Japanese one lacks about 2,200 of the
-                           PSP font's characters, all outside code page 932, and the Korean
-                           one 512, none of them Hangul. A device copies the files to
-                           itself (#4031). */
-                        player_ui_host_is_pc(model->host)
-                            ? NK_UI_STR(SETTINGS_PSP_FONTS_LEAD)
-                            : NK_UI_STR(SETTINGS_PSP_FONTS_LEAD_DEVICE),
-                        NK_UI_TYPE_BODY_S, theme->muted);
-        if (model->font_summary != NULL && model->font_summary[0] != '\0') {
-            nk_ui_text_role(ui, SET_ID_TEXT + 0xDDu, model->font_summary, NK_UI_TYPE_BODY_S,
-                            model->fonts_all_own ? theme->ready : theme->warning);
+    case PLAYER_UI_SETTINGS_PAGE_FONTS: {
+        const bool pc = player_ui_host_is_pc(model->host);
+        const bool all_own = model->font_own_count >= NK_FONT_PSP_FONT_COUNT;
+        char summary[128];
+        char source[NK_MAX_TITLE_LEN + 128];
+        NkUiTextStyle source_text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
+        NkUiLayout front = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                       NK_UI_SPACE_3);
+        if (all_own) {
+            snprintf(summary, sizeof(summary), "%s", NK_UI_STR(SETTINGS_PSP_FONTS_OWN));
+        } else if (model->font_own_count > 0) {
+            snprintf(summary, sizeof(summary), NK_UI_STR(SETTINGS_PSP_FONTS_MIXED),
+                     model->font_own_count, NK_FONT_PSP_FONT_COUNT);
+        } else {
+            snprintf(summary, sizeof(summary), "%s", NK_UI_STR(SETTINGS_PSP_FONTS_STAND_INS));
         }
-        if (scr_wizard_box_begin(ui, 0u)) {
-            NkUiLayout cols = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
-                                          NK_UI_SPACE_4);
-            if (nk_ui_begin_container(ui, SET_ID_TEXT + 0xD0u, &cols, NULL)) {
-                float column = (inner - 32.0f - 2.0f * NK_UI_SPACE_4) / 3.0f;
-                for (int c = 0; c < 3; ++c) {
-                    NkUiLayout col = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(column),
-                                                 sizing_fit(), 2.0f);
-                    if (!nk_ui_begin_container(ui, (NkUiId)(SET_ID_TEXT + 0xD1u + (NkUiId)c),
-                                               &col, NULL)) {
-                        continue;
-                    }
-                    for (size_t r = 0u; r < 6u; ++r) {
-                        size_t item = (size_t)c * 6u + r;
-                        NkUiTextStyle font = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
-                        if (item >= model->font_line_count) break;
-                        nk_ui_text(ui, (NkUiId)(SET_ID_TEXT + 0xE0u + (NkUiId)item),
-                                   safe_text(model->font_lines[item], ""), &font);
-                    }
-                    nk_ui_end_container(ui);
-                }
-                nk_ui_end_container(ui);
-            }
-            if (model->font_message != NULL && model->font_message[0] != '\0') {
-                NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION,
-                                                note_rgba(theme, model->font_message_kind));
-                nk_ui_text(ui, SET_ID_TEXT + 0xDCu,
-                           nk_ui_text_clamp(ui, model->font_message, &text, inner - 32.0f, 2),
-                           &text);
+        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
+        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_PSP_FONTS), NK_UI_TYPE_TITLE,
+                        theme->paper);
+        nk_ui_text_role(ui, SET_ID_TEXT + 0xDDu, summary, NK_UI_TYPE_BODY_S,
+                        all_own ? theme->ready : theme->warning);
+        nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_PSP_FONTS_EXPERIMENTAL),
+                        NK_UI_TYPE_BODY_S, theme->muted);
+        if (model->font_disc_title) {
+            snprintf(source, sizeof(source), NK_UI_STR(SETTINGS_PSP_FONTS_DISC_FORMAT),
+                     model->font_disc_title);
+        } else {
+            snprintf(source, sizeof(source), "%s", NK_UI_STR(SETTINGS_PSP_FONTS_SELECT_DISC));
+        }
+        nk_ui_text(ui, SET_ID_TEXT + 0x214u, nk_ui_text_break(ui, source, &source_text, inner),
+                   &source_text);
+        if (nk_ui_begin_container(ui, SET_ID_TEXT + 0x215u, &front, NULL)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS,
+                             NK_UI_STR(SETTINGS_PSP_FONTS_FROM_DISC),
+                             model->font_disc_title ? NK_UI_BUTTON_PRIMARY : NK_UI_BUTTON_DISABLED)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS);
             }
             nk_ui_end_container(ui);
         }
-        {
-            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                         NK_UI_SPACE_3);
-            row.padding_top = NK_UI_SPACE_1;
-            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                /* Get fonts from my PSP looks for a PSP among a PC's drives
-                   (nk_font_find_psp_folder); a device has none it can read, so
-                   there Choose font files is the way in (#4031). */
-                const bool pc = player_ui_host_is_pc(model->host);
-                if (pc && nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_PSP_FONTS,
-                                       NK_UI_STR(SETTINGS_GET_FONTS_FROM_MY_PSP),
-                                       NK_UI_BUTTON_PRIMARY)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_PSP_FONTS);
-                }
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_IMPORT_FONTS, NK_UI_STR(SETTINGS_CHOOSE_FONT_FILES),
-                                 pc ? 0u : NK_UI_BUTTON_PRIMARY)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_IMPORT_FONTS);
-                }
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_REMOVE_FONTS, NK_UI_STR(SETTINGS_REMOVE_IMPORTED_FONTS),
-                                 0u)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_REMOVE_FONTS);
-                }
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), 0u)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_BACK);
-                }
-                nk_ui_end_container(ui);
+        if (model->font_message != NULL && model->font_message[0] != '\0') {
+            NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION,
+                                            note_rgba(theme, model->font_message_kind));
+            nk_ui_text(ui, SET_ID_TEXT + 0xDCu,
+                       nk_ui_text_break(ui, model->font_message, &text, inner), &text);
+        }
+        if (nk_ui_begin_container(ui, SET_ID_TEXT + 0x216u, &front, NULL)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_FONT_DETAILS,
+                             model->font_details ? NK_UI_STR(SETTINGS_PSP_FONTS_HIDE_DETAILS)
+                                                 : NK_UI_STR(SETTINGS_PSP_FONTS_SHOW_DETAILS),
+                             NK_UI_BUTTON_NOT_DEFAULT)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS);
             }
+            nk_ui_end_container(ui);
+        }
+        if (model->font_details && scr_wizard_box_begin(ui, 0u)) {
+            for (size_t item = 0; item < model->font_line_count && item < NK_FONT_PSP_FONT_COUNT;
+                 ++item) {
+                char filename[16];
+                char line[NK_FONT_TEXT_MAX + 20];
+                NkUiTextStyle font = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
+                if (item == 0u) {
+                    snprintf(filename, sizeof(filename), "%s", "jpn0.pgf");
+                } else if (item == NK_FONT_PSP_FONT_COUNT - 1u) {
+                    snprintf(filename, sizeof(filename), "%s", "kr0.pgf");
+                } else {
+                    snprintf(filename, sizeof(filename), "ltn%u.pgf", (unsigned)(item - 1u));
+                }
+                snprintf(line, sizeof(line), "%s  %s", filename,
+                         safe_text(model->font_lines[item], ""));
+                nk_ui_text(ui, (NkUiId)(SET_ID_TEXT + 0xE0u + (NkUiId)item),
+                           nk_ui_text_break(ui, line, &font, inner - 32.0f), &font);
+            }
+            nk_ui_end_container(ui);
+        }
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x217u, NK_UI_STR(SETTINGS_PSP_FONTS_OTHER_WAYS),
+                        NK_UI_TYPE_LABEL, theme->paper);
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x218u,
+                        pc ? NK_UI_STR(SETTINGS_PSP_FONTS_OTHER_PC)
+                           : NK_UI_STR(SETTINGS_PSP_FONTS_OTHER_DEVICE),
+                        NK_UI_TYPE_BODY_S, theme->muted);
+        if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &front, NULL)) {
+            if (pc && nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_PSP_FONTS,
+                                   NK_UI_STR(SETTINGS_GET_FONTS_FROM_MY_PSP),
+                                   model->font_disc_title ? 0u : NK_UI_BUTTON_PRIMARY)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_PSP_FONTS);
+            }
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_IMPORT_FONTS,
+                             NK_UI_STR(SETTINGS_CHOOSE_FONT_FILES),
+                             pc || model->font_disc_title ? 0u : NK_UI_BUTTON_PRIMARY)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_IMPORT_FONTS);
+            }
+            nk_ui_end_container(ui);
+        }
+        if (nk_ui_begin_container(ui, SET_ID_TEXT + 0x219u, &front, NULL)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_REMOVE_FONTS,
+                             NK_UI_STR(SETTINGS_REMOVE_IMPORTED_FONTS), 0u)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_REMOVE_FONTS);
+            }
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), 0u)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_BACK);
+            }
+            nk_ui_end_container(ui);
         }
         break;
+    }
     case PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET:
         /* Factory reset: back to a first run, with the user data moved
            aside (player_app_factory_reset), never deleted. */
