@@ -1372,6 +1372,7 @@ typedef struct {
     /* With more in the set than the page lists: how many it shows and where to see the rest. */
     char achievements_more[160];
     bool stalled_game_notice_visible;
+    const char *startup_stop;
     /* The notice is for frames that show nothing, not for frames that stopped. */
     bool stalled_game_dark_picture;
     /* The render notice (#2151): the slower path this game's latest launch draws with, in
