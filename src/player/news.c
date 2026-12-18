@@ -182,13 +182,21 @@ static NkNewsStatus read_feed(PackageHttpResponse *response, NkNewsFeed *out) {
     return nk_news_parse(body, used, out, NULL, 0);
 }
 
+/* The default transport: one anonymous GET that refuses every redirect, like the player's. */
+static bool news_default_get(void *options, const char *url, const char *allowed_host,
+                             PackageHttpResponse *response) {
+    return allowed_host && strcmp(allowed_host, NK_NEWS_HOST) == 0 &&
+           package_builder_native_transport_request(options, url, NK_NEWS_HOST,
+                                                    "GET", NULL, NULL, 0u, response);
+}
+
 NkNewsStatus nk_news_fetch(PackageHttpOpen transport, void *ctx, NkNewsFeed *out,
                            char *error, size_t error_size) {
     static const PackageHttpOptions options = {NK_NEWS_USER_AGENT, NULL};
     PackageHttpResponse response = {0};
     if (!out) return result(NK_NEWS_INVALID, error, error_size);
     if (!transport) {
-        transport = package_builder_native_transport();
+        transport = news_default_get;
         ctx = (void *)&options;
     }
     if (!transport || !transport(ctx, NK_NEWS_URL, NK_NEWS_HOST, &response))

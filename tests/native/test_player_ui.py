@@ -4816,7 +4816,9 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_back_held_a_normal_click_goes_back_once(self) -> None:
         """#4758: BACK on Settings > Online and developer options sits where ONLINE AND DEVELOPER
-        sits on Settings. A click held for 300 ms (a hand's click is 80 to 250) did nothing: the
+        sits on Settings (before the Show news row, #4897, made the page taller: the held click runs
+        in a 800 px window so BACK stays at the foot of the scrolling card and focusing it still
+        scrolls the card; the next clicks run in a taller one that shows both controls). A click held for 300 ms (a hand's click is 80 to 250) did nothing: the
         press focused BACK and its focus ring scrolled the card by a few px, which counted as a
         drag that cancels the click, so the owner clicked again and again. Each click now does one
         thing: BACK goes back and stays back, the next click on the same spot opens the page, and
@@ -4827,7 +4829,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "online-settings",
             ("WAIT_LAID_OUT=5000", f"MOUSE_ON={back}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=300",
              "MOUSE_UP", "WAIT_MS=500"),
-            height=1000,
+            height=800,
         )
         self.assertEqual([view for view, _ in self.screens(held)], ["online_settings", "settings"])
         self.assert_nothing_on(held)
