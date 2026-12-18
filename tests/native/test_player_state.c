@@ -9994,7 +9994,8 @@ static void test_build_outcome_is_shown_once_per_session(void) {
     assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0);
     assert(strcmp(app->last_error.failed_stage, "compile") == 0);
     char report[PLAYER_ERROR_DETAILS_MAX + 4096];
-    assert(player_app_format_error_report_for(app, "test", NULL, NULL, report, sizeof(report)) > 0);
+    assert(player_app_format_error_report_for(app, "test", NULL, NULL, NULL, report,
+                                              sizeof(report)) > 0);
     assert(strstr(report, "Stage: compile\nReason: [extract] FAIL: Synthetic compile failure.\n"));
     player_app_set_view(app, app->last_error.return_view);
     for (int frame = 0; frame < 3; frame++) {
@@ -10061,7 +10062,8 @@ static void test_build_failure_reason_reaches_copy_details_whole(void) {
     player_app_set_view(app, VIEW_BUILDING_PACKAGE);
     assert(player_app_apply_build_outcome(app));
     assert(strcmp(app->last_error.boundary_text, reason) == 0);
-    assert(player_app_format_error_report_for(app, "test", NULL, NULL, report, sizeof(report)) > 0);
+    assert(player_app_format_error_report_for(app, "test", NULL, NULL, NULL, report,
+                                              sizeof(report)) > 0);
     snprintf(want, sizeof(want), "Reason: %s\n", reason);
     assert(strstr(report, want) != NULL);
     assert(nk_json_validate_utf8((const uint8_t *)report, strlen(report)));
