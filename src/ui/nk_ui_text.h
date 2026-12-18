@@ -1023,7 +1023,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_FORM_NICKNAME "Nickname"
 #define NK_UI_EN_FORM_NICKNAME_EDIT_HELP "Games show it as your PSP's nickname when they start; a game that " "saved its own nickname keeps that one. Up to 32 bytes of text " "(32 letters, about 10 Japanese characters)."
 #define NK_UI_EN_FORM_NICKNAME_FIRST_LAUNCH_HELP "Games show it as your PSP's nickname. Type up to 32 bytes of text " "(32 letters, about 10 Japanese characters), or skip to keep \"" NK_NICKNAME_DEFAULT "\". " "You can change it in Settings."
-#define NK_UI_EN_FORM_NICKNAME_REFUSED "A nickname is 1 to 32 bytes of text (32 plain letters; accented or " "Japanese letters take 2 to 4 bytes each), with no control characters and not only spaces."
+#define NK_UI_EN_FORM_NICKNAME_REFUSED "Use 1 to 32 letters. Accented and Japanese letters count more."
 #define NK_UI_EN_FORM_OFF "Off"
 #define NK_UI_EN_FORM_ON "On"
 #define NK_UI_EN_FORM_ONLINE_MODE "Online mode"

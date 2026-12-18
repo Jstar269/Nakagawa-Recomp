@@ -5724,8 +5724,8 @@ static void test_settings_pages(void) {
         static const char *const ends[] = {"removed.", "them."};
         int saved_text = g_flow_text_size_pct;
         g_build_cache_notice =
-            "The downloaded build tools were removed. The queue's next build looks for tools "
-            "again and may ask to download them.";
+            "Build tools removed. The queue's next build looks for tools again and may ask to "
+            "download them.";
         for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
             g_flow_text_size_pct = text_sizes[t];
             for (size_t h = 0u; h < sizeof(heights) / sizeof(heights[0]); ++h) {
@@ -14836,6 +14836,19 @@ static void test_nickname_keyboard(void) {
               flow_case_shows(FLOW_NICKNAME_REFUSED, 853, 480, "DONE") &&
               flow_case_shows(FLOW_NICKNAME_FIRST, 960, 540, "SKIP"),
           "at the design text size the whole keyboard fits the smallest window");
+    {
+        static char dump[CASE_DUMP_CAP];
+        CHECK(strcmp(NK_UI_STR(FORM_NICKNAME_REFUSED),
+                     "Use 1 to 32 letters. Accented and Japanese letters count more.") == 0 &&
+                  dump_flow_case(FLOW_NICKNAME_REFUSED, dump, sizeof(dump)) &&
+                  strstr(dump, "Use 1 to 32 letters.") != NULL &&
+                  strstr(dump, "count more.") != NULL &&
+                  strstr(dump, "A nickname is 1 to 32 bytes") == NULL,
+              "a refused nickname shows the short refusal sentence");
+        CHECK(dump_flow_case(FLOW_NICKNAME_FIRST, dump, sizeof(dump)) &&
+                  strstr(dump, "Use 1 to 32 letters") == NULL,
+              "the first-launch nickname prompt shows no refusal before one happens");
+    }
 }
 
 /* #4542: pasted text goes through the field's own rules, as typed text does. ui_keyboard_paste

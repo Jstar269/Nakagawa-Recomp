@@ -29,8 +29,14 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    on **Add a disc image you own**. Pick the image and wait for the disc check. Check the title and disc ID,
    then choose **Add to library** if offered, and let any copying finish. A supported disc that is ready to
    add shows **Game found**. An untested disc can show **Not tested yet** and still offer **Add to library**.
-   If the disc needs files, follow the instructions on its card before continuing. A matching title or disc ID
-   is not evidence that two different revisions of the image match.
+   If the card shows **Needs your files**, that disc cannot be added on Android yet because its folder is
+   inside the app's private storage ([#4871](https://github.com/Jstar269/nakagawa-recomp/issues/4871)). A
+   matching title or disc ID is not evidence that two different revisions of the image match.
+
+   Until the package is copied over, the game's page on the phone shows **BUILD PACKAGE** (and setup may tell
+   you to build the package next). Do not choose **BUILD PACKAGE** on the phone: Android cannot build packages
+   yet ([#4869](https://github.com/Jstar269/nakagawa-recomp/issues/4869)). Build the package on your PC in
+   step 3 and copy it over in step 4.
 3. **Build on the PC.** On a desktop Nakagawa build that offers Android export, open the game's page and choose
    **Build for Android (Experimental)** if it is offered. Choose **Choose APK**, select the same APK you
    installed on the handheld, then choose **Build**, or **Build again** if the dialog shows a ready export for

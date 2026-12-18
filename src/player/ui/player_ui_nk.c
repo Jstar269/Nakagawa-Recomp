@@ -1786,9 +1786,16 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                      ? app->cover_art_cache_size_label
                                      : NK_UI_STR(SETTINGS_MEASURING);
     model.share_system_libraries = app->settings.share_system_libraries;
-    /* The build tools and cache page says what its buttons did; settings a newer Nakagawa
-       saved are named on every page. */
-    model.notice = player_app_settings_notice_for(app, app->active_view);
+    /* A warning about the settings file or the launcher window shows on every Settings page,
+       since none of them saves while it stands (#4763). What Clear, Remove or Refresh just did
+       comes first, on the page that has those buttons, and goes when the player leaves it. */
+    if (app->settings_notice[0] != '\0') model.notice = app->settings_notice;
+    if (model.page == PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE && app->settings_result[0] != '\0') {
+        static char shown[sizeof(app->settings_result) + sizeof(app->settings_notice) + 2];
+        snprintf(shown, sizeof(shown), "%s%s%s", app->settings_result,
+                 app->settings_notice[0] != '\0' ? " " : "", app->settings_notice);
+        model.notice = shown;
+    }
     /* The graphics preset's note (#2150) says where it applies, on the page that has its row:
        Settings > Enhanced. It is derived from the choice, so it goes with Custom and is back
        after a restart. */
@@ -1822,6 +1829,15 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             printf("[PLAYER_UI_TEST] next_ui_cover_cache %s\n", line);
             printf("[PLAYER_UI_TEST] next_ui_build_cache shared=%s|tools=%s|covers=%s\n",
                    shared, tools, covers);
+        }
+    }
+    if (model.page == PLAYER_UI_SETTINGS_PAGE_MAIN) {
+        /* The main page's notice (a settings-file warning, #4763), printed when it changes. */
+        static char reported[sizeof(app->settings_notice)];
+        const char *line = model.notice != NULL ? model.notice : "";
+        if (strcmp(reported, line) != 0) {
+            snprintf(reported, sizeof(reported), "%s", line);
+            printf("[PLAYER_UI_TEST] next_ui_settings_notice %s\n", line);
         }
     }
 #endif
@@ -2793,6 +2809,10 @@ const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, si
         return stars;
     }
     return player->nickname_text;
+}
+
+bool player_ui_nk_test_nickname_refused(const PlayerUiNk *player) {
+    return player != NULL && player->nickname_open && player->nickname_refused;
 }
 
 bool player_ui_nk_test_laid_out(const PlayerUiNk *player) {
@@ -5423,9 +5443,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_NICKNAME) {
             /* Skip keeps the value; a Save the rule refuses keeps the editor open, with the old
-               value, and says why. */
+               value, and says why. In the nickname editor, Done with nothing typed keeps what
+               the field shows (like Skip/Cancel), while only spaces is still refused (#4873). */
             char trimmed[NK_ADHOC_SERVER_MAX_LEN + 1u];
             bool save = (unsigned)action.primary == PLAYER_UI_NICKNAME_SAVE;
+            bool nickname_keep = save && !player->nickname_is_port &&
+                                 !player->nickname_is_server &&
+                                 player->nickname_text[0] == '\0';
             const char *chosen = player_ui_nickname_trimmed(player->nickname_text, trimmed,
                                                             sizeof(trimmed));
             /* Other server opens the consent card for it, as any server picked does. */
@@ -5434,8 +5458,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 : player->nickname_is_server
                 ? !save || player_app_open_online_play_card(app, chosen)
                 : player->nickname_first_launch
-                    ? player_app_nickname_prompt_answer(app, save ? chosen : NULL)
-                    : !save || player_app_set_nickname(app, chosen);
+                    ? player_app_nickname_prompt_answer(app, save && !nickname_keep ? chosen : NULL)
+                    : !save || nickname_keep || player_app_set_nickname(app, chosen);
             if (done && save && player->nickname_is_server) {
                 player->nickname_return_focus = PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW;
             }

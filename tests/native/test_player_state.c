@@ -8217,25 +8217,27 @@ static void remove_tools_from_queue_case(PlayerApp *app, const char *data_root,
     n = snprintf(app->runtime_root, sizeof(app->runtime_root), "%s", data_root);
     assert(n > 0 && (size_t)n < sizeof(app->runtime_root));
     app->settings_notice[0] = '\0';
+    app->settings_result[0] = '\0';
     app->last_error.error_code[0] = '\0';
     app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
     player_app_remove_prerequisites(app);
     memcpy(app->runtime_root, runtime_root, sizeof(runtime_root));
 }
 
-/* #4456 review: the removal went ahead, and the page it returns to shows `notice`, through the
- * call the Settings adapter makes for the page of the active view. Failing before: it went
- * back to the main Settings page, which shows no notice, so neither the removal nor what the
- * queue's next build will need reached the player. */
+/* #4456 review: the removal went ahead, and the page it returns to carries `notice` as what the
+ * removal just did, which Build tools and cache shows (settings_result, #4762). Failing before:
+ * it went back to the main Settings page, which shows no such notice, so neither the removal
+ * nor what the queue's next build will need reached the player. */
 static void assert_tools_removed_notice_shown(const PlayerApp *app, const char *notice) {
-    const char *shown = player_app_settings_notice_for(app, app->active_view);
-    if (app->active_view != VIEW_BUILD_CACHE || !shown || strcmp(shown, notice) != 0) {
+    const char *shown = app->settings_result;
+    if (app->active_view != VIEW_BUILD_CACHE || strcmp(shown, notice) != 0) {
         fprintf(stderr, "[PLAYER_STATE_TEST] after the removal: view %d, notice shown \"%s\", "
-                "card \"%s\"\n", (int)app->active_view, shown ? shown : "(none)",
+                "card \"%s\"\n", (int)app->active_view, shown[0] ? shown : "(none)",
                 app->active_view == VIEW_ERROR ? app->last_error.message : "(none)");
     }
     assert(app->active_view == VIEW_BUILD_CACHE);
-    assert(shown && strcmp(shown, notice) == 0);
+    assert(strcmp(shown, notice) == 0);
+    assert(!app->settings_notice[0]);
 }
 
 /* #4456 review: the removal was refused with `message`; a card that names Pause comes only
@@ -8267,10 +8269,10 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
         "tools.";
 #if defined(_WIN32) || defined(_WIN64)
     static const char *const paused_notice =
-        "The downloaded build tools were removed. The queue's next build looks for tools "
-        "again and may ask to download them.";
+        "Build tools removed. The queue's next build looks for tools again and may ask to "
+        "download them.";
 #else
-    static const char *const paused_notice = "The downloaded build tools were removed.";
+    static const char *const paused_notice = "Build tools removed. The next build asks before downloading them again.";
 #endif
     char sep = nk_platform_path_separator();
     char path[NATIVE_TEST_PATH_MAX + 192];
@@ -8356,6 +8358,7 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
             assert(!app->build_session.is_building);
         }
         app->settings_notice[0] = '\0';
+        app->settings_result[0] = '\0';
         app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
         player_app_remove_prerequisites(app);
         if (app->active_view != VIEW_ERROR) {
@@ -8401,7 +8404,7 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
     assert(queue->entries[1].state == PLAYER_REBUILD_ACTIVE);
     remove_tools_from_queue_case(app, scratch, scratch_marker);
     assert(!nk_platform_file_exists(scratch_marker));
-    assert_tools_removed_notice_shown(app, "The downloaded build tools were removed.");
+    assert_tools_removed_notice_shown(app, "Build tools removed. The next build asks before downloading them again.");
     player_app_runtime_package_cache_invalidate(app);
     player_app_rebuild_queue_build_checked(
         app, player_app_validate_runtime_package(app, second, NULL, reason, sizeof(reason)) ==
@@ -8442,6 +8445,7 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
     assert(player_app_build_queue_remove(app, "ULUS99995"));
     assert(!queue->active && !nk_platform_file_exists(queue_path));
     app->settings_notice[0] = '\0';
+    app->settings_result[0] = '\0';
     app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
     memset(&app->prerequisites, 0, sizeof(app->prerequisites));
@@ -8540,7 +8544,7 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
             if (!twice) {
                 assert(!player_app_build_queue_offers_pause(app));
                 remove_tools_from_queue_case(app, scratch, scratch_marker);
-                assert_tools_removed_notice_shown(app, "The downloaded build tools were removed.");
+                assert_tools_removed_notice_shown(app, "Build tools removed. The next build asks before downloading them again.");
                 assert(!nk_platform_file_exists(scratch_marker));
             } else {
                 assert(player_app_build_queue_entry_game(app, 1) == 3);
@@ -8619,7 +8623,7 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
         queue->entries[0].kind = PLAYER_QUEUE_BUILD;
         assert(player_app_build_queue_entry_game(app, 0) < 0);
         remove_tools_from_queue_case(app, scratch, scratch_marker);
-        assert_tools_removed_notice_shown(app, "The downloaded build tools were removed.");
+        assert_tools_removed_notice_shown(app, "Build tools removed. The next build asks before downloading them again.");
         assert(!nk_platform_file_exists(scratch_marker));
         reset_build_queue(app, queue_path);
         printf("[PLAYER_STATE_TEST] the Remove build tools card names only what the player can "
@@ -12396,10 +12400,10 @@ static void test_remove_moved_build_tools(void) {
         free(contents);
     }
     assert(!app->prerequisites.item_count && !app->prerequisites.items.items[0].installed);
-    assert(strstr(app->settings_notice, "Only the link was removed") != NULL);
-    assert(strstr(app->settings_notice, "build tools are still in") != NULL);
-    assert(strstr(app->settings_notice, folder) != NULL);
-    assert(strstr(app->settings_notice, "tools were removed") == NULL);
+    assert(strstr(app->settings_result, "Only the link was removed") != NULL);
+    assert(strstr(app->settings_result, "build tools are still in") != NULL);
+    assert(strstr(app->settings_result, folder) != NULL);
+    assert(strstr(app->settings_result, "tools were removed") == NULL);
     assert(app->active_view == VIEW_BUILD_CACHE);
     free(app);
     puts("[PLAYER_STATE_TEST] moved build tools kept and folder named");
@@ -12493,11 +12497,86 @@ static void test_remove_tools_waits_for_package_build(void) {
 
     app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
     player_app_remove_prerequisites(app);
-    assert_tools_removed_notice_shown(app, "The downloaded build tools were removed.");
+    assert_tools_removed_notice_shown(app, "Build tools removed. The next build asks before downloading them again.");
     assert(!nk_platform_file_exists(marker));
     assert(!app->prerequisites.item_count && !app->prerequisites.items.items[0].installed);
     assert(native_test_remove_tree(app->runtime_root));
     free(app);
+}
+
+/* #4762 and #4763: what Clear shared library cache, Remove build tools and a Build speed or
+   Share libraries change report belongs to Build tools and cache and is shown once. A warning
+   about the settings file is another notice: neither erases the other, and leaving the page
+   clears only the first. */
+static void test_build_cache_notices_have_one_owner(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    char sep = nk_platform_path_separator();
+    char cache[NK_MAX_PATH], libraries[NK_MAX_PATH], objects[NK_MAX_PATH];
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)));
+    int n = snprintf(app->runtime_root, sizeof(app->runtime_root), "%s%cbuild-cache-notices",
+                     cache, sep);
+    assert(n > 0 && (size_t)n < sizeof(app->runtime_root));
+    if (nk_platform_dir_exists(app->runtime_root)) assert(native_test_remove_tree(app->runtime_root));
+    n = snprintf(libraries, sizeof(libraries), "%s%ccache%cshared-libraries", app->runtime_root,
+                 sep, sep);
+    assert(n > 0 && (size_t)n < sizeof(libraries));
+    n = snprintf(objects, sizeof(objects), "%s%ccache%cobjects%ckeep.o", app->runtime_root, sep,
+                 sep, sep);
+    assert(n > 0 && (size_t)n < sizeof(objects));
+    const char *warning = "Could not open the settings file; this session uses the defaults, "
+                          "and changes here are not saved.";
+    snprintf(app->settings_notice, sizeof(app->settings_notice), "%s", warning);
+
+    /* Clear shared library cache: refused while a package builds, then done. */
+    app->active_view = VIEW_BUILD_CACHE;
+    write_bundle_state_file(app->runtime_root, "cache/shared-libraries/nk_lib_0.c", "x");
+    write_bundle_state_file(app->runtime_root, "cache/objects/keep.o", "x");
+    app->build_session.is_building = true;
+    player_app_clear_shared_library_cache(app);
+    assert(strcmp(app->settings_result,
+                  "A package is building. Clear the shared library cache when it finishes.") == 0);
+    assert(nk_platform_file_exists(objects) && nk_platform_dir_exists(libraries));
+    app->build_session.is_building = false;
+    player_app_clear_shared_library_cache(app);
+    assert(strcmp(app->settings_result,
+                  "Shared library cache cleared. The next build compiles its libraries again.") == 0);
+    assert(!nk_platform_dir_exists(libraries) && nk_platform_file_exists(objects));
+    assert(strcmp(app->settings_notice, warning) == 0);
+
+    /* Another action on the page, or leaving it, clears the result; the warning stays. */
+    player_app_toggle_share_system_libraries(app);
+    assert(app->settings_result[0] == '\0');
+    player_app_clear_shared_library_cache(app);
+    assert(app->settings_result[0] != '\0');
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(app->settings_result[0] == '\0');
+    player_app_set_view(app, VIEW_BUILD_CACHE);
+    assert(app->settings_result[0] == '\0' && strcmp(app->settings_notice, warning) == 0);
+
+    /* Remove build tools: the card returns to the page and says what it did. */
+    write_bundle_state_file(app->runtime_root, "prerequisites/installed.json", "{}");
+    app->prerequisites.items.count = app->prerequisites.item_count = 1;
+    app->prerequisites.items.items[0].installed = true;
+    player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
+    player_app_remove_prerequisites(app);
+    assert(app->active_view == VIEW_BUILD_CACHE);
+    assert(strncmp(app->settings_result, "Build tools removed.", 20) == 0);
+    assert(strstr(app->settings_result, "asks before downloading") != NULL);
+    assert(!app->prerequisites.item_count && !app->prerequisites.items.items[0].installed);
+    assert(strcmp(app->settings_notice, warning) == 0);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(app->settings_result[0] == '\0');
+
+    /* Keeping the tools from the card says nothing and leaves nothing behind. */
+    player_app_set_view(app, VIEW_BUILD_CACHE);
+    player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
+    player_app_set_view(app, VIEW_BUILD_CACHE);
+    assert(app->settings_result[0] == '\0');
+
+    assert(native_test_remove_tree(app->runtime_root));
+    free(app);
+    puts("[PLAYER_STATE_TEST] build tools and cache notices have one owner");
 }
 
 static void test_bundled_prerequisite_build(const char *self_executable) {
@@ -12660,14 +12739,15 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
              "%s", app->games[0].disc_id);
     app->rebuild_queue.entries[0].state = PLAYER_REBUILD_PENDING;
     app->settings_notice[0] = '\0';
+    app->settings_result[0] = '\0';
     player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
     player_app_remove_prerequisites(app);
 #if defined(_WIN32) || defined(_WIN64)
     assert_tools_removed_notice_shown(
-        app, "The downloaded build tools were removed. The queue's next build looks for "
-             "tools again and may ask to download them.");
+        app, "Build tools removed. The queue's next build looks for tools again and may ask to "
+             "download them.");
 #else
-    assert_tools_removed_notice_shown(app, "The downloaded build tools were removed.");
+    assert_tools_removed_notice_shown(app, "Build tools removed. The next build asks before downloading them again.");
 #endif
     assert(!nk_platform_dir_exists(path));
     app->rebuild_queue = saved_queue;
@@ -26047,6 +26127,7 @@ int main(int argc, char **argv) {
     test_git_snapshot_sees_a_second_change();
     test_package_build_lifecycle(self_executable);
     test_remove_tools_waits_for_package_build();
+    test_build_cache_notices_have_one_owner();
     test_bundled_prerequisite_build(self_executable);
     test_release_install_build_starts_no_outside_python(self_executable);
     test_semicolon_data_folder_downloaded_tools_refused(self_executable);
@@ -31222,7 +31303,7 @@ int main(int argc, char **argv) {
             assert(s_app2->cover_art_generation == 1u);
             assert(!nk_cover_art_misses_contains(&s_app2->cover_art_misses,
                                                  "1111111111111111111111111111111111111111"));
-            assert(strcmp(s_app2->settings_notice,
+            assert(strcmp(s_app2->settings_result,
                           "Cover art cache cleared. Covers for every verified disc download "
                           "again now.") == 0);
             /* #4313: a clear that fails part way asks for a new size, as the shared
@@ -31254,7 +31335,7 @@ int main(int argc, char **argv) {
             clear_refused = geteuid() != 0;
 #endif
             if (clear_refused) {
-                assert(strstr(s_app2->settings_notice, "Couldn't delete every file") != NULL);
+                assert(strstr(s_app2->settings_result, "Couldn't delete every file") != NULL);
                 assert(s_app2->measure_cover_storage);
                 assert(s_app2->cover_art_cache_size_label[0] == '\0');
                 assert(s_app2->cover_art_generation == 1u);
