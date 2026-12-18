@@ -373,6 +373,8 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
         NkUiFlowRow flow;
         if (nk_ui_flow_begin(ui, &flow, SET_ID_ACTIONS, &layout, column)) {
             for (size_t i = 0u; i < sizeof(actions) / sizeof(actions[0]); ++i) {
+                if (actions[i].op == PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE &&
+                    model->build_unavailable) continue;
                 nk_ui_flow_item(ui, &flow,
                                 nk_ui_button_width(ui, actions[i].label, actions[i].flags));
                 /* Left and Right stay on this row: the cards' last rows end just above it. */
@@ -2800,19 +2802,37 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         const bool confirm = model->page == PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM;
         const NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
         const float text_width = inner - 2.0f * NK_UI_SPACE_4;
+        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
         nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_CHEAT_DB), NK_UI_TYPE_TITLE,
                         theme->paper);
         if (scr_wizard_box_begin(ui, 0u)) {
             if (!confirm) {
-                const char *lead = model->cheat_db_download_available
-                    ? NK_UI_STR(SETTINGS_CHEAT_DB_DOWNLOAD_LEAD) : NK_UI_STR(SETTINGS_CHEAT_DB_OFFLINE);
-                nk_ui_text_role(ui, SET_ID_TEXT + 0x7D0u,
-                                nk_ui_text_break(ui, lead, &body, text_width),
-                                NK_UI_TYPE_BODY_S, theme->paper);
-                if (model->cheat_db_status && model->cheat_db_status[0]) {
+                /* Status first: what is installed, then what the last try did. The result is
+                   a line of its own in its colour, its code a small detail under it. */
+                const bool has_status = model->cheat_db_status && model->cheat_db_status[0];
+                char installed[96];
+                if (model->cheat_db_installed && model->cheat_db_installed[0]) {
+                    snprintf(installed, sizeof(installed), NK_UI_STR(SETTINGS_CHEAT_DB_INSTALLED_FORMAT),
+                             model->cheat_db_installed);
+                } else {
+                    snprintf(installed, sizeof(installed), "%s", NK_UI_STR(SETTINGS_CHEAT_DB_NOT_INSTALLED));
+                }
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x7D0u, installed, NK_UI_TYPE_BODY, theme->paper);
+                if (has_status) {
                     nk_ui_text_role(ui, SET_ID_TEXT + 0x7D1u,
                                     nk_ui_text_break(ui, model->cheat_db_status, &body, text_width),
-                                    NK_UI_TYPE_BODY_S, theme->paper);
+                                    NK_UI_TYPE_BODY_S,
+                                    model->cheat_db_busy ? theme->muted
+                                    : model->cheat_db_status_ok ? theme->ready : theme->error);
+                }
+                if (!model->cheat_db_busy && model->cheat_db_detail && model->cheat_db_detail[0]) {
+                    char detail[320];
+                    const NkUiTextStyle caption = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
+                    snprintf(detail, sizeof(detail), NK_UI_STR(SETTINGS_CHEAT_DB_DETAIL_FORMAT),
+                             model->cheat_db_detail);
+                    nk_ui_text_role(ui, SET_ID_TEXT + 0x7D8u,
+                                    nk_ui_text_break(ui, detail, &caption, text_width),
+                                    NK_UI_TYPE_CAPTION, theme->muted);
                 }
             } else {
                 if (model->cheat_db_import) {
@@ -2844,7 +2864,18 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             }
             nk_ui_end_container(ui);
         }
-        NkUiLayout actions = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fit(), sizing_fit(), NK_UI_SPACE_2);
+        if (!confirm) {
+            /* The consent text sits right above the button it is about. */
+            nk_ui_text_role(ui, FLOW_ID_LEAD,
+                            model->cheat_db_download_available
+                                ? NK_UI_STR(SETTINGS_CHEAT_DB_DOWNLOAD_LEAD)
+                                : NK_UI_STR(SETTINGS_CHEAT_DB_OFFLINE),
+                            NK_UI_TYPE_BODY_S, theme->muted);
+        }
+        NkUiLayout actions = layout_make(confirm ? NK_UI_LAYOUT_COLUMN : NK_UI_LAYOUT_ROW,
+                                         sizing_fit(), sizing_fit(),
+                                         confirm ? NK_UI_SPACE_2 : NK_UI_SPACE_3);
+        if (!confirm) actions.padding_top = NK_UI_SPACE_1;
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &actions, NULL)) {
             if (confirm) {
                 if (nk_ui_button(ui, PLAYER_UI_ID_CHEAT_DB_CONFIRM,
@@ -2859,7 +2890,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                     *result = settings_op(PLAYER_UI_SETTINGS_FETCH_CHEAT_DB_SOURCES);
                 }
                 if (nk_ui_button(ui, PLAYER_UI_ID_CHEAT_DB_IMPORT,
-                                 NK_UI_STR(SETTINGS_CHEAT_DB_IMPORT), 0u)) {
+                                 NK_UI_STR(SETTINGS_CHEAT_DB_IMPORT),
+                                 model->cheat_db_download_available ? 0u : NK_UI_BUTTON_PRIMARY)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_CHOOSE_CHEAT_DB_FILE);
                 }
             }
@@ -3530,10 +3562,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                            nk_ui_text_clamp(ui, safe_text(model->tools[i], ""), &data,
                                             inner - 32.0f, 1), &data);
             }
-            if (model->tool_count == 0u) {
-                nk_ui_text_role(ui, SET_ID_TEXT + 0x9Fu,
-                                NK_UI_STR(SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS),
-                                NK_UI_TYPE_BODY_S, theme->muted);
+            if (model->tools_incomplete || model->tool_count == 0u) {
+                const char *message = NK_UI_STR(SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS);
+                if (model->tools_incomplete)
+                    message = model->host == NK_HOST_WINDOWS ? NK_UI_STR(SETTINGS_NOTICES_TOOLS_INCOMPLETE)
+                                                             : NK_UI_STR(SETTINGS_NOTICES_SYSTEM_TOOLS);
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x9Fu, message, NK_UI_TYPE_BODY_S, theme->muted);
             }
             nk_ui_end_container(ui);
         }

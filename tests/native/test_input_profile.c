@@ -3912,6 +3912,15 @@ static void test_pad_selection(void) {
     assert(!nk_pad_should_select(hat, stick));
     assert(!nk_pad_should_select(stick, hat));
     assert(!nk_pad_should_select(remote, (NkPadCandidate){remote.id, 2, 0}));
+
+    /* A press queued by the remote after the controller took over is stale (#4517); the
+     * controller's own press, and one that names no device, are not. With no pad selected,
+     * every real device's press is stale. */
+    assert(nk_pad_event_is_stale(stick.id, remote.id));
+    assert(!nk_pad_event_is_stale(stick.id, stick.id));
+    assert(!nk_pad_event_is_stale(stick.id, 0));
+    assert(nk_pad_event_is_stale(none.id, remote.id));
+    assert(!nk_pad_event_is_stale(none.id, 0));
 }
 
 int main(void) {
