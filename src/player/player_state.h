@@ -182,6 +182,12 @@ typedef enum {
 
 typedef NkGameEntry GameRecord;
 
+/* A library position is valid only until the next sync. Two images can share a disc ID. */
+typedef struct {
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    char iso_path[NK_MAX_PATH];
+} PlayerGameIdentity;
+
 /* Requested client-area geometry in SDL screen/window coordinate units. */
 typedef struct {
     int x;
@@ -663,10 +669,16 @@ typedef struct {
     char error_message[512];
     bool cancel_requested;
     bool bootstrap_python;
+    /* The consent card offers to download installed build tools again because files of
+       theirs are missing or empty (#4477), not to download them for the first time. */
+    bool repair;
     bool resume_build_pending;
     /* The build queue's own start opened this download, and the queue paused when it
        failed: Retry download makes the queue's game its build again (#4470). */
     bool queue_retry;
+    bool from_queue;
+    bool pinned;
+    char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     /* The verified release bundle (#1285) the About screen listed, or empty
        when it listed the per-user download; licence texts open from here. */
     char bundle_root[NK_MAX_PATH];
@@ -772,9 +784,9 @@ typedef struct {
     PlayerView return_view;
     bool pick_again; /* Open the disc picker after returning to return_view. */
     char failed_stage[64];
-    /* As long as the launcher's own reason (NkLaunchSession.last_error), which can end with
-       the step that fixes it: Copy details carries it whole. */
-    char boundary_text[2048];
+    /* Copy details carries the whole build failure or launcher reason (2048 bytes
+       including the terminator, as in NkLaunchSession.last_error). */
+    char boundary_text[PACKAGE_BUILD_MESSAGE_LEN];
     char log_file_path[MAX_PATH_LEN];
     /* The game the card is about, for its retry action; "" for none. */
     char subject_disc_id[32];
@@ -928,7 +940,9 @@ typedef struct {
    its own sentence; the developer message stays in the log. */
 const char *player_preflight_label(const PlayerPreflightCheck *check);
 const char *player_preflight_status_word(const PlayerPreflightCheck *check);
+const char *player_preflight_status_word_for_host(const PlayerPreflightCheck *check, NkHostKind host);
 const char *player_preflight_plain_message(const PlayerPreflightCheck *check);
+const char *player_preflight_plain_message_for_host(const PlayerPreflightCheck *check, NkHostKind host);
 /* True for a check that keeps the game out of the library in this version: an
    unreadable disc or an executable Nakagawa cannot use. Only these rows read as
    errors; the rest are steps for later, on a card that offers ADD TO LIBRARY. */
@@ -1046,6 +1060,9 @@ typedef struct {
 typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    /* At most three other buildable combinations of timing and culling. */
+    int other_count;
+    char others[3][NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool disc_missing;      /* its source disc image is not where the library says */
 } PlayerOutdatedTitle;
 
@@ -1072,7 +1089,7 @@ typedef struct {
     /* The reminder a launch of an outdated game shows. Play anyway is kept
        for the rest of the session, so the same game does not ask again. */
     bool reminder_visible;
-    char reminder_disc_id[MAX_DISC_ID_LEN];
+    PlayerGameIdentity reminder_game;
     int played_anyway_count;
     char played_anyway[64][MAX_DISC_ID_LEN];
 } PlayerOutdatedState;
@@ -1095,29 +1112,31 @@ typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     PlayerRebuildState state;
     PlayerQueueKind kind;
+    bool pinned;  /* false follows PLAY at start, true with "" means Authentic */
+    char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
 } PlayerRebuildEntry;
 
 /* The build queue: one queue for Add to queue and Rebuild all, one build at a
  * time, in its order. Its file, rebuild-queue.json beside settings.json:
- *   {"format": "nakagawa-rebuild-queue", "schema_version": 2,
+ *   {"format": "nakagawa-rebuild-queue", "schema_version": 3,
  *    "titles": [{"disc_id": "TEST00006", "kind": "build", "state": "pending"}, ...]}
  * The titles are in queue order. kind is "build" or "rebuild"; state is
  * "pending", "done", "missing_disc" or "failed", and a title whose build was
  * running when the player closed is saved as "pending" and starts again.
  * Schema 1 had no kind: every title in it is a rebuild, and the next save
- * writes schema 2. A file with another format or an unknown member is not
- * resumed. A file with a newer schema_version is not resumed and never
+ * writes schema 3. Schema 3 adds an optional "variant" for pinned rebuilds.
+ * Without it (including schemas 1 and 2), follow PLAY. A file with another
+ * format or an unknown member is not resumed. A file with a newer schema_version is not resumed and never
  * replaced or removed: this player's queue then lasts until it closes. The
  * file goes once nothing is pending.
  *
  * The queue screen's Pause lives beside it in rebuild-queue-paused, a marker
- * whose presence alone means "paused" (its bytes are never read). Keeping it
- * out of rebuild-queue.json leaves that file in the shape every released
- * player reads, so an older player resumes the queue and ignores the pause.
+ * whose presence alone means "paused" (its bytes are never read).
+ * A newer queue and its marker are left together for the newer player.
  * The marker exists only while a queue is paused; a marker with no queue file
  * beside it is stale (an older player finished the queue) and goes at start. */
 #define PLAYER_REBUILD_QUEUE_FORMAT "nakagawa-rebuild-queue"
-#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 2
+#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 3
 #define PLAYER_REBUILD_QUEUE_FILE "rebuild-queue.json"
 #define PLAYER_REBUILD_QUEUE_PAUSED_FILE "rebuild-queue-paused"
 
@@ -1186,7 +1205,11 @@ struct PlayerApp {
         NkCheatDbSource source;
         char import_path[NK_MAX_PATH];
         char destination[NK_MAX_PATH];
-        char status[256];
+        char status[256];   /* the page's result or progress line, in plain words */
+        char detail[256];   /* a refusal's code and reason, shown small beneath it */
+        char installed[16]; /* YYYY-MM-DD the installed database was written; "" when none */
+        bool status_ok;     /* the result line is a success */
+        bool status_seen;   /* the page was open when the result came */
         bool replace;
         bool download_available;
         bool picking;
@@ -1208,6 +1231,7 @@ struct PlayerApp {
     SetupWizardState wizard;
     PlayerPackageBuildPreflight package_build_preflight;
     PackageBuildSession build_session;
+    bool asking_cancel;  /* the question over the build or build tools progress card */
     /* The build session whose failure or cancellation has been shown, so the
        main loop shows it once and the user can leave the card (#1277). */
     uint64_t build_outcome_handled_generation;
@@ -1343,7 +1367,7 @@ struct PlayerApp {
        this flag; the event loop in main.c opens it. */
     bool request_font_folder_picker;
     bool request_cheat_db_picker;
-    /* Saves > Add a save (#1883) asks for the host folder dialog for games[saves_pick_index];
+    /* Saves > Add a save (#1883) asks for the host folder dialog for saves_pick_game;
        main.c opens it, and the folder picked waits in saves_picked (saves_pick_ready) until
        the Saves dialog takes it. A cancelled dialog leaves nothing. */
     bool request_save_folder_picker;
@@ -1379,7 +1403,7 @@ struct PlayerApp {
     char texpack_page_key[PLAYER_DISC_ID_KEY_LEN];
     char texpack_page_path[NK_MAX_PATH];
     PlayerTexturePackInfo texpack_page_info;
-    int saves_pick_index;
+    PlayerGameIdentity saves_pick_game;
     bool saves_pick_ready;
     char saves_picked[NK_MAX_PATH];
     /* The library card requests a package-status worker retry through this
@@ -1390,6 +1414,7 @@ struct PlayerApp {
        this instead of starting the game from draw code. */
     bool request_launch;
     int request_launch_index;
+    PlayerGameIdentity request_launch_game;
     /* Factory reset's Reset button asked for the reset. The event loop runs
        it, because only it knows which background jobs are still working. */
     bool request_factory_reset;
@@ -1430,7 +1455,13 @@ struct PlayerApp {
     /* Settings > PSP fonts was opened from a game's page (its font note's Get fonts from my
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
-    char settings_notice[NK_MAX_PATH + 128]; /* Includes the folder of moved build tools. */
+    /* A warning about the settings file or the launcher window (load, fullscreen): every
+       Settings page shows it, and it stays while the cause does. */
+    char settings_notice[NK_MAX_PATH + 128];
+    /* What Clear shared library cache, Remove build tools or Refresh cover art just did, for
+       Settings > Build tools and cache alone (#4762, #4763). Another action or leaving the
+       page clears it (player_app_set_view). Includes the folder of moved build tools. */
+    char settings_result[NK_MAX_PATH + 128];
     /* Cover art cache state (#2632): generation bumps on cache refresh/clear so UI
        thumbnails invalidate and missing covers re-check once; size_label backs
        Settings > Build tools and cache without stat'ing every frame. */
@@ -2651,6 +2682,8 @@ int player_app_count_games_with_disc_id(const PlayerApp *app, const char *disc_i
 /* The card of one image, by its disc ID and file, or -1. */
 int player_app_find_game_by_image(const PlayerApp *app, const char *disc_id,
                                   const char *iso_path);
+PlayerGameIdentity player_game_identity(const GameRecord *game);
+int player_app_resolve_game(const PlayerApp *app, const PlayerGameIdentity *identity);
 
 /* Disc ID of the selected library card, or NULL when no card is selected. The
    per-title controller mapping choice (#520) needs one to name. */
@@ -2824,6 +2857,7 @@ typedef struct {
 } PlayerLaunchWork;
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
+const char *player_package_not_ready_text(NkHostKind host);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
 /* `library` is the library file Remove reads again (player_android_inbox_library_path);
    the steps are given only where it can be read. The rule the result follows is at
@@ -2983,6 +3017,8 @@ bool player_psn_package_convert(const PlayerPsnPackage *package,
  * worker once it takes the request. finish restores the view the package was
  * picked from, so the ISO is then imported exactly as a picked disc. */
 void player_app_psn_conversion_begin(PlayerApp *app, const PlayerPsnPackage *package);
+void player_app_psn_conversion_begin_for_host(PlayerApp *app, const PlayerPsnPackage *package,
+                                              NkHostKind host);
 bool player_app_psn_conversion_take_request(PlayerApp *app);
 void player_app_psn_conversion_progress(PlayerApp *app, uint64_t done_bytes,
                                         uint64_t total_bytes);
@@ -3052,6 +3088,11 @@ bool player_pick_reply_put(PlayerPickReply *reply, unsigned serial, PlayerPickRe
 PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *serial,
                                             char *text, size_t text_size);
 bool player_app_content_import_matches(const PlayerApp *app, const char *path);
+/* True when the disc's picked file matches the pending content import copy.
+ * Formats its size into copy_size for a direct ISO; leaves copy_size empty for
+ * an expanded compressed image or when no size is known. */
+bool player_app_disc_copy_info(const PlayerApp *app, const GameRecord *game,
+                               char *copy_size, size_t copy_size_cap);
 void player_app_finish_content_import(PlayerApp *app, bool committed);
 void player_app_content_import_inspected(PlayerApp *app);
 void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
@@ -3172,21 +3213,20 @@ bool player_app_rebuild_package(PlayerApp *app, int game_index);
    and settings.rebuild_prompt_version is not player_version.
    A game is judged by the package PLAY would start: the one its settings select
    (GameRecord.enhancement_package_id: its authentic package, or an Ace build),
-   which is also the one a rebuild builds. Its other packages are not judged
-   (#4325). A change of that selection asks for a new scan. */
+   which is also the one a normal rebuild builds. Other ages only decide
+   which extra packages to offer at confirmation (#4328). A change of that
+   selection asks for a new scan. */
 typedef struct {
     char source_root[NK_MAX_PATH];
     char user_data_root[NK_MAX_PATH];
     bool identity_known;
     NkPackageBuildIdentity identity;
     int count;
-    char disc_ids[MAX_LIBRARY_GAMES][MAX_DISC_ID_LEN];
     char iso_paths[MAX_LIBRARY_GAMES][NK_MAX_PATH];
-    /* The package each game selects ("" is its authentic one). */
-    char variants[MAX_LIBRARY_GAMES][NK_MAX_ENHANCEMENT_PACKAGE_ID];
-    /* Results, written by player_outdated_scan_run. */
+    /* PLAY's package and its buildable alternatives. The worker keeps
+       only old alternatives and marks the selected package separately. */
+    PlayerOutdatedTitle packages[MAX_LIBRARY_GAMES];
     bool outdated[MAX_LIBRARY_GAMES];
-    bool disc_missing[MAX_LIBRARY_GAMES];
 } PlayerOutdatedScan;
 
 bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan);
@@ -3239,10 +3279,14 @@ bool player_app_set_nickname(PlayerApp *app, const char *nickname);
 /* PLAY for a game. An outdated game whose disc is in place asks first (the
    reminder: Rebuild now or Play anyway) unless Play anyway was chosen for it
    this session; anything else asks the event loop to launch. Returns true when
-   the launch was asked for. A game whose own rebuild runs never launches, and a
+   the launch was asked for. A game never launches while a build of it runs, and a
    build of that game starting under its open reminder closes the reminder (the
    next rebuild_queue_step, or Play anyway itself), as its page says it rebuilds. */
 bool player_app_request_play(PlayerApp *app, int game_index);
+/* A build of this game runs: any of its packages (the one PLAY starts or
+   another the build queue rebuilds) or its Android export. The game does not
+   launch until it ends, so the title page offers no PLAY meanwhile. */
+bool player_app_game_build_running(const PlayerApp *app, const GameRecord *game);
 bool player_app_rebuild_reminder_visible(const PlayerApp *app);
 void player_app_rebuild_reminder_play_anyway(PlayerApp *app);
 void player_app_rebuild_reminder_rebuild_now(PlayerApp *app);
@@ -3255,6 +3299,11 @@ void player_app_rebuild_reminder_rebuild_now(PlayerApp *app);
    none is pending. load reads the file at start (the queue resumes); a file
    from a newer player is not read. */
 bool player_app_rebuild_all(PlayerApp *app);
+/* NULL disc_id means the games in Rebuild all. */
+bool player_app_rebuild_has_others(const PlayerApp *app, const char *disc_id);
+bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id);
+/* Edit one visible package by queue index. Zero removes it, -1/+1 moves it. */
+bool player_app_build_queue_edit(PlayerApp *app, int index, int direction);
 bool player_app_rebuild_enqueue(PlayerApp *app, const char *disc_id);
 /* The title page's Add to queue: the game goes last in the build queue (a
    rebuild if an older Nakagawa built it), and the queue starts if it was idle.
@@ -3283,6 +3332,14 @@ bool player_app_rebuild_queue_paused_path(const PlayerApp *app, char *out, size_
 int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int *out_total);
 /* The library's queue line has something to show: games wait or build. */
 bool player_app_build_queue_has_waiting(const PlayerApp *app);
+/* The library index of the game of queue entry `entry` while the queue still builds it: the
+   one building or one that waits, whose game is in the library; else -1. The queue screen
+   lists these games and no others (a waiting game that left the library is dropped at the
+   queue's next step). */
+int player_app_build_queue_entry_game(const PlayerApp *app, int entry);
+/* The queue screen offers Pause: it lists a game, and the queue is neither paused nor held
+   (scr_build.c draws Pause then, and Resume when paused or held). */
+bool player_app_build_queue_offers_pause(const PlayerApp *app);
 void player_app_rebuild_queue_step(PlayerApp *app);
 bool player_app_rebuild_queue_load(PlayerApp *app);
 bool player_app_rebuild_queue_save(const PlayerApp *app);
@@ -3290,6 +3347,7 @@ bool player_app_rebuild_queue_path(const PlayerApp *app, char *out, size_t out_s
 /* The build session that runs belongs to the queue. Its outcome goes to the
    queue, not to a card, and the view stays where the user is. */
 bool player_app_rebuild_queue_owns_build(const PlayerApp *app);
+bool player_app_rebuild_check_target(const PlayerApp *app, int index, GameRecord *target);
 /* The check after a queue build finished: ok when the new package passed. */
 void player_app_rebuild_queue_build_checked(PlayerApp *app, bool ok);
 /* The queue's entry for a game, or NULL. */
@@ -3297,13 +3355,18 @@ const PlayerRebuildEntry *player_app_rebuild_entry(const PlayerApp *app,
                                                    const GameRecord *game);
 
 /* What a game's cards say about an older build: the library card's status
-   word, the title page's package sentence, and whether its rebuild runs (it
-   cannot launch then). fraction is the rebuild's compile share, or -1. Returns
-   false for a game with nothing to say (not outdated, not in the queue). */
+   word, the title page's package sentence, and whether its rebuild, or one of
+   its other packages', runs (it cannot launch then). fraction is the rebuild's
+   compile share, or -1. Returns false for a game with nothing to say (not
+   outdated, not in the queue, no other package rebuilding). */
 typedef struct {
     const char *word;
     const char *detail;
     bool rebuilding;
+    /* Another package of this game rebuilds (the build queue's Ace or
+       Authentic one). The package PLAY starts is untouched, but the game
+       waits for that build: the card says so and PLAY is off. */
+    bool other_building;
     /* Rebuild is offered on the title page: not while the game waits in the
        queue or rebuilds, and not without its disc. */
     bool can_rebuild;
@@ -3339,7 +3402,9 @@ void player_app_set_package_revalidation_error(PlayerApp *app, const char *reaso
    of which view is currently visible. */
 void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms);
 void player_app_cancel_package_build(PlayerApp *app);
+/* Back and the visible Cancel button on either build flow card. */
 void player_app_back_from_build(PlayerApp *app);
+void player_app_answer_cancel_job(PlayerApp *app, bool cancel);
 bool player_app_build_ready_for_check(const PlayerApp *app);
 /* Record a finished session once, even if its library entry has gone away. A session whose
    library entry exists now has its package check outstanding until
@@ -3434,6 +3499,9 @@ bool player_app_request_license_folder(PlayerApp *app);
    resolved or created it raises the DATA_DIR_UNAVAILABLE card, returning to
    Settings, and returns false. Other kinds are refused. */
 bool player_app_request_user_folder(PlayerApp *app, NkPathType kind);
+/* Settings > Build tools and cache > Remove build tools. Removed: back to that page, whose
+   notice says so. Refused: a card that says why (the rule for its sentence is above the
+   function). */
 void player_app_remove_prerequisites(PlayerApp *app);
 
 /* Factory reset: the player goes back to a first run by

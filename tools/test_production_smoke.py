@@ -551,7 +551,7 @@ class TestProductionSmoke(unittest.TestCase):
             "ge.o", "flight_recorder.o", "recomp.o", "guest_interp.o", "title_config.o", "vfpu_tables.o", "debug.o",
             "watchpoints_file.o", "guest_printf.o", "perf.o", "fbcap_policy.o", "fbcap.o",
             "ge_capture.o", "vfpu_interp.o", "hle.o", "sched.o", "sr_coro.o",
-            "iso_public.o", "pgd_unavailable.o", "mpeg.o", "pgf_public.o",
+            "iso_public.o", "pgd.o", "mpeg.o", "pgf_public.o",
             "gui.o", "audio_sdl3.o", "h264_mf.o", "h264_null.o", "savedata.o",
             "osk_win.o", "driver.o", "sdl3vk.o", "ge_gpu.o",
             "atrac3p_atrac3p_api.o",
@@ -2050,38 +2050,59 @@ class TestFlightSmokeProjection(unittest.TestCase):
                 "terminal": {"sequence": len(events)}}
 
     @staticmethod
-    def _count_bundle(frames, host_presents):
+    def _count_bundle(frames, host_presents, extra_ticks=0):
         events = [
             {"class": "ge", "kind": kind}
             for kind in (20, 25, 26, 27)
         ]
-        events.extend(
-            {"class": "present", "kind": 28,
-             "arg0": 0x04000000, "arg1": 3, "arg2": 512, "arg3": frame}
-            for frame in range(frames)
-        )
-        events.extend(
-            {"class": "present", "kind": 29}
-            for _ in range(host_presents)
-        )
+        tick = 2
+        for frame in range(frames):
+            events.append({"class": "present", "kind": 28,
+                           "arg0": 0x04000000, "arg1": 3, "arg2": 512, "arg3": tick})
+            # The next fill can span extra VBLANKs before the second SetFrameBuf.
+            for _ in range(1 + (extra_ticks if frame == 0 else 0)):
+                tick += 1
+                if host_presents:
+                    events.append({"class": "present", "kind": 29, "arg3": tick})
+                    host_presents -= 1
+        for _ in range(host_presents):
+            tick += 1
+            events.append({"class": "present", "kind": 29, "arg3": tick})
         return {"events": events}
 
-    def test_host_present_count_allows_measured_windows_timing_range(self):
-        for count in (30, 31, 60):
-            with self.subTest(count=count):
+    def test_host_present_count_allows_changed_scanout_on_extra_vblanks(self):
+        for count, extra in ((30, 0), (31, 0), (60, 0), (61, 1), (62, 2)):
+            with self.subTest(count=count, extra=extra):
                 self.assertEqual(
                     display_generator._require_flight_event_counts(
-                        self._count_bundle(60, count), 60, "measured"
+                        self._count_bundle(60, count, extra), 60, "measured"
                     ),
                     count,
                 )
-        for count in (29, 61):
-            with self.subTest(count=count), self.assertRaisesRegex(
-                RuntimeError, "outside measured range 30..60"
+        for count, extra in ((29, 0), (61, 0), (62, 1)):
+            with self.subTest(count=count, extra=extra), self.assertRaisesRegex(
+                RuntimeError, rf"outside VBLANK range 30\.\.{60 + extra}$"
             ):
                 display_generator._require_flight_event_counts(
-                    self._count_bundle(60, count), 60, "out-of-range"
+                    self._count_bundle(60, count, extra), 60, "out-of-range"
                 )
+
+    def test_spare_vblanks_cannot_cover_a_duplicate_or_an_exit_present(self):
+        bundle = self._count_bundle(60, 61, extra_ticks=2)
+        presents = [e for e in bundle["events"] if e["kind"] == 29]
+        presents[1]["arg3"] = presents[0]["arg3"]
+        with self.assertRaisesRegex(RuntimeError, "host present at VBLANK"):
+            display_generator._require_flight_event_counts(bundle, 60, "duplicate")
+
+        bundle = self._count_bundle(60, 62, extra_ticks=2)
+        events = bundle["events"]
+        # Move the first present to a new tick after the final flip.
+        first = next(e for e in events if e["kind"] == 29)
+        events.remove(first)
+        first["arg3"] = events[-1]["arg3"] + 1
+        events.append(first)
+        with self.assertRaisesRegex(RuntimeError, "after the final SetFrameBuf"):
+            display_generator._require_flight_event_counts(bundle, 60, "exit")
 
     def test_guest_event_counts_and_set_framebuf_arguments_stay_exact(self):
         bundle = self._count_bundle(60, 31)

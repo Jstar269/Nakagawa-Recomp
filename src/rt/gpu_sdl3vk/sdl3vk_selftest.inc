@@ -913,6 +913,13 @@ static void pause_test_guide_release(SDL_Joystick *joy) {
 }
 
 /* One host poll followed by one game sample, the order a VBLANK sees them in. */
+/* The away periods sdl3vk_take_away_periods hands over; out may be NULL when only the count matters. */
+static unsigned pause_test_take_periods(SrAwayPeriod *out, unsigned cap) {
+    SrAwayPeriod scratch[16];
+    if (!out) { out = scratch; cap = 16u; }
+    return sdl3vk_take_away_periods(out, cap);
+}
+
 static uint32_t pause_test_sample(void) {
     int quit = 0;
     poll_input(&quit);
@@ -1008,7 +1015,25 @@ int sdl3vk_pause_input_selftest(void) {
     const uint32_t circle = gamepad_button(SDL_GAMEPAD_BUTTON_EAST);
     PauseTestSink sink = {0};
 
-    (void)pause_test_sample();
+    /* The controller's arrival is already queued. Behind it wait a press from the remote it
+     * replaces (#4517), which must not reach the game, and a press from the controller,
+     * which must. The press order is what the queue holds, with no wait in it. */
+    SDL_Event queued;
+    SDL_zero(queued);
+    queued.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+    queued.gbutton.down = true;
+    queued.gbutton.which = remote_id;
+    queued.gbutton.button = SDL_GAMEPAD_BUTTON_EAST;
+    PAUSE_CHECK(remote_id && SDL_PushEvent(&queued), "could not queue the remote's press");
+    queued.gbutton.which = id;
+    queued.gbutton.button = SDL_GAMEPAD_BUTTON_SOUTH;
+    PAUSE_CHECK(SDL_PushEvent(&queued), "could not queue the controller's press");
+    const uint32_t takeover_seen = pause_test_sample();
+    PAUSE_CHECK(!(takeover_seen & circle), "a press queued from the replaced remote reached the game");
+    PAUSE_CHECK(takeover_seen & cross, "a press queued from the controller that took over was lost");
+    const uint32_t takeover_pad_pulses = sdl3vk_take_pad_pulses();
+    PAUSE_CHECK(!(takeover_pad_pulses & circle) && (takeover_pad_pulses & cross),
+                "the keyboard's pad pulses do not follow the controller that took over");
     PAUSE_CHECK(s_pad != NULL, "the virtual gamepad was not opened");
     PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id,
                 "a controller did not take over from a remote");
@@ -1187,11 +1212,18 @@ int sdl3vk_pause_input_selftest(void) {
     (void)pause_test_sample();
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_BACKGROUND,
                 "entering background did not ask for a pause");
+    PAUSE_CHECK(sdl3vk_app_backgrounded(), "taking the request released the background hold");
     PAUSE_CHECK(sdl3vk_window_minimized() == 1,
                 "backgrounded app did not report window minimized");
+    sdl3vk_set_text_claim(1);
+    pause_test_key(SDLK_F1, false);
+    pause_test_back(false);
     bg.type = SDL_EVENT_DID_ENTER_BACKGROUND;
     SDL_PushEvent(&bg);
     (void)pause_test_sample();
+    Sdl3VkKeyEvent key;
+    PAUSE_CHECK(sdl3vk_take_key_events(&key, 1) == 0, "background Back cancelled text entry");
+    sdl3vk_set_text_claim(0);
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
                 "a second background event asked for a second pause");
     bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
@@ -1199,6 +1231,120 @@ int sdl3vk_pause_input_selftest(void) {
     (void)pause_test_sample();
     PAUSE_CHECK(sdl3vk_window_minimized() == 0,
                 "returning to foreground left window minimized");
+    PAUSE_CHECK(!sdl3vk_app_backgrounded(), "foreground left the background hold set");
+    PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 0,
+                "a background seen in its own poll was also reported as missed time");
+
+    /* #4515: both edges in one poll, as Android delivers a Home trip once SDL's blocking pump
+     * returns. The background state never shows, so the time away is reported, once. It runs
+     * from the later of the background event and the end of the last poll to the foreground
+     * event. */
+    const uint64_t left_ns = SDL_GetTicksNS();
+    bg.common.timestamp = left_ns;
+    bg.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+    SDL_PushEvent(&bg);
+    bg.type = SDL_EVENT_DID_ENTER_BACKGROUND;
+    SDL_PushEvent(&bg);
+    bg.common.timestamp = left_ns + 2000000000ull;
+    bg.type = SDL_EVENT_WILL_ENTER_FOREGROUND;
+    SDL_PushEvent(&bg);
+    bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+    SDL_PushEvent(&bg);
+    (void)pause_test_sample();
+    SrAwayPeriod away_period;
+    const unsigned away_count = pause_test_take_periods(&away_period, 1);
+    const uint64_t away_ns = away_count == 1 ? away_period.end_ns - away_period.start_ns : 0u;
+    PAUSE_CHECK(!sdl3vk_app_backgrounded() && away_count == 1 && away_ns > 1900000000ull &&
+                away_ns <= 2000000000ull && away_period.end_ns == left_ns + 2000000000ull &&
+                away_period.start_ns + 1000000000ull >= left_ns,
+                "both edges in one poll reported %u period(s), %llu ns away (want one, about 2 s, "
+                "ending at the foreground event)", away_count, (unsigned long long)away_ns);
+    PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 0, "the time away was reported twice");
+    PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                "a finished away period left a pause request");
+    bg.common.timestamp = 0;
+
+    /* #4515: both edges were queued and the app was already back before this poll began (the
+     * game did not poll while away). Both event times are before the poll's start and after
+     * the last poll's end, so the whole interval between them is the time away, not zero. */
+    {
+        const uint64_t left_before_poll_ns = SDL_GetTicksNS();
+        bg.common.timestamp = left_before_poll_ns;
+        bg.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+        SDL_PushEvent(&bg);
+        bg.type = SDL_EVENT_DID_ENTER_BACKGROUND;
+        SDL_PushEvent(&bg);
+        bg.common.timestamp = left_before_poll_ns + 20000000ull;
+        bg.type = SDL_EVENT_WILL_ENTER_FOREGROUND;
+        SDL_PushEvent(&bg);
+        bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+        SDL_PushEvent(&bg);
+        /* Real time passes before the game polls again, as it does while the app is away. */
+        SDL_Delay(60);
+        (void)pause_test_sample();
+        SrAwayPeriod late_period;
+        const unsigned late_count = pause_test_take_periods(&late_period, 1);
+        const uint64_t late_away_ns = late_count == 1 ? late_period.end_ns - late_period.start_ns : 0u;
+        PAUSE_CHECK(!sdl3vk_app_backgrounded() && late_away_ns > 15000000ull &&
+                    late_away_ns <= 20000000ull,
+                    "both edges queued before the poll reported %llu ns away (want about 20 ms)",
+                    (unsigned long long)late_away_ns);
+        PAUSE_CHECK(late_count == 1 && late_period.start_ns == left_before_poll_ns &&
+                    late_period.end_ns == left_before_poll_ns + 20000000ull,
+                    "an away period queued wholly before the poll is its own two timestamps");
+        PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                    "a finished away period queued before the poll left a pause request");
+        bg.common.timestamp = 0;
+    }
+
+    /* One poll receives alternating 1 ms away and 1 ms foreground intervals. */
+    for (unsigned pairs = 16; pairs <= 17; pairs++) {
+        const uint64_t base = SDL_GetTicksNS(), ms = 1000000ull;
+        for (unsigned i = 0; i < pairs; i++) {
+            bg.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+            bg.common.timestamp = base + (2u * i + 1u) * ms;
+            PAUSE_CHECK(SDL_PushEvent(&bg), "could not queue background %u", i);
+            bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+            bg.common.timestamp = base + (2u * i + 2u) * ms;
+            PAUSE_CHECK(SDL_PushEvent(&bg), "could not queue foreground %u", i);
+        }
+        (void)pause_test_sample();
+        SrAwayPeriod periods[17];
+        const unsigned count = pause_test_take_periods(periods, pairs);
+        uint64_t total = 0;
+        for (unsigned i = 0; i < count && i < pairs; i++) {
+            PAUSE_CHECK(periods[i].start_ns == base + (2u * i + 1u) * ms &&
+                        periods[i].end_ns == base + (2u * i + 2u) * ms,
+                        "pair %u of %u has wrong boundaries", i + 1u, pairs);
+            total += periods[i].end_ns - periods[i].start_ns;
+        }
+        PAUSE_CHECK(count == pairs && total == pairs * ms && !sdl3vk_app_backgrounded(),
+                    "%u pairs reported %u periods and %llu ns away", pairs, count,
+                    (unsigned long long)total);
+        PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 0, "batch was reported twice");
+        bg.common.timestamp = 0;
+    }
+
+    /* Home under a menu has no request edge. Back while away must neither
+     * resume it nor reach the game, even during the return transition. */
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    const int escapes = sink.escapes;
+    bg.type = SDL_EVENT_DID_ENTER_BACKGROUND;
+    SDL_PushEvent(&bg);
+    bg.type = SDL_EVENT_WILL_ENTER_FOREGROUND;
+    SDL_PushEvent(&bg);
+    pause_test_back(false);
+    (void)pause_test_sample();
+    PAUSE_CHECK(sdl3vk_app_backgrounded() && sink.escapes == escapes &&
+                sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                "background Back reached the menu or requested a pause");
+    bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+    SDL_PushEvent(&bg);
+    pause_test_back(false);
+    (void)pause_test_sample();
+    PAUSE_CHECK(!sdl3vk_app_backgrounded() && sdl3vk_input_claimed() && sink.escapes == escapes + 1,
+                "the same menu did not get Back on return");
+    sdl3vk_set_input_claim(NULL, NULL);
 
     if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
     SDL_DetachVirtualJoystick(extra_id);

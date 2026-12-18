@@ -56,7 +56,8 @@ from publication_policy import PolicyError, canonical_digest, load_policy  # noq
 from public_export import build_document, write_document  # noqa: E402
 
 #: The fifteen paths introduced by ee3985619879f9048344fada20c2d9a64471058d.
-#: Reproduced as names only. The fixtures below carry synthetic content.
+#: Reproduced as names only. The fixtures below carry synthetic content, and their
+#: synthetic policy excludes all fifteen, as the canonical policy did then.
 INCIDENT_PATHS = (
     "font/jpn0.pgf",
     "font/kr0.pgf",
@@ -74,6 +75,11 @@ INCIDENT_PATHS = (
     "tools/test_pgd_hardening.py",
     "tools/test_pgd_malformed.py",
 )
+
+#: The incident path the canonical policy includes since 2026-12-17: the public disc
+#: PGD reader has the name now. The file the incident put there is refused by its
+#: content instead (PgdReaderPathTests in tools/test_public_ci_wiring.py).
+INCIDENT_PATH_NOW_PUBLIC = "src/rt/pgd.c"
 
 #: A syntactically valid PGF header: 4-byte header word then the "PGF0"
 #: signature, matching the real on-disk layout. The remainder is filler. This
@@ -798,8 +804,12 @@ class TestPositiveControls(FixtureMixin, unittest.TestCase):
 
     def test_canonical_policy_loads_and_excludes_the_incident_set(self):
         policy = load_policy(CANONICAL_POLICY)
+        self.assertIn(INCIDENT_PATH_NOW_PUBLIC, INCIDENT_PATHS)
         for path in INCIDENT_PATHS:
             with self.subTest(path=path):
+                if path == INCIDENT_PATH_NOW_PUBLIC:
+                    self.assertEqual(policy.resolve(path).disposition, publication_policy.INCLUDED)
+                    continue
                 self.assertTrue(policy.resolve(path).is_excluded,
                                 f"{path} must be excluded by the canonical policy")
 
