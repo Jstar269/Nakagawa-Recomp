@@ -821,19 +821,49 @@ class AndroidAppContractTests(unittest.TestCase):
         launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
         self.assertIn('"PSP_VFPU_TABLES=assets%cvfpu"', launch)
 
+    def test_package_build_offers_and_requests_share_one_capability(self) -> None:
+        # The screen and state binaries link separately. Check the wiring across
+        # them as well as the rendered actions and words in test_player_screens.
+        player = ROOT / "src/player"
+        callers = {
+            "ui/player_ui_nk.c": (
+                "player_ui_render_disc", "player_ui_render_wizard", "player_ui_render_settings",
+                "player_ui_fill_titles", "player_ui_nk_render",
+            ),
+            "player_state.c": (
+                "player_app_start_package_build_view", "player_app_outdated_scan_begin",
+                "player_app_selected_package_outdated", "player_app_rebuild_queue_load",
+                "player_preflight_status_word_for_host", "player_preflight_plain_message_for_host",
+            ),
+        }
+        for path, functions in callers.items():
+            source = (player / path).read_text(encoding="utf-8")
+            for function in functions:
+                with self.subTest(function=function):
+                    body = re.search(rf"\b{function}\([^;{{}}]*\)\s*\{{(.*?)\n\}}", source, re.S)
+                    self.assertIsNotNone(body, function)
+                    assert body is not None
+                    self.assertIn("title_page_can_build_here(", body[1], function)
+
     def test_package_import_is_requested_from_the_title_card_and_checked_before_launch(self) -> None:
         java = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
         self.assertIn('getExternalFilesDir("package-import")', java.read_text(encoding="utf-8"))
         ui = (ROOT / "src/player/ui/player_ui_nk.c").read_text(encoding="utf-8")
-        self.assertIn("ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY", ui)
         # The library opens its title card through the UI router while the player
         # state stays on the library view. Only the actual title page may probe.
         title_fill = ui.split("static PlayerUiPrimaryAction player_ui_fill_title(", 1)[1]
+        self.assertIn("player_ui_package_action(out, can_build, package_status, android_import_ready,", title_fill)
+        self.assertIn("!can_build && on_title_page && package_status == NK_RUNTIME_PACKAGE_MISSING", title_fill)
+        self.assertIn("player_ui_inbox_copy(player, game, android_import_ready)", title_fill)
+        self.assertIn("player_ui_title_inbox(out, copy)", title_fill)
+        title = (ROOT / "src/player/ui/scr_title.c").read_text(encoding="utf-8")
+        action = title.split("void player_ui_package_action(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY", action)
         android_gate = title_fill.split("bool android_import_ready =", 1)[1].split(";", 1)[0]
         self.assertIn("on_title_page &&", android_gate)
         self.assertNotIn("app->active_view", android_gate)
-        self.assertIn("player_ui_fill_title(player, app, index, true,", ui)
-        self.assertIn("player_ui_fill_title(player, app, (int)i, false,", ui)
+        self.assertIn("player_ui_fill_title(player, app, index, true, can_build,", ui)
+        self.assertIn("player_ui_fill_title(player, app, (int)i, false, can_build,", ui)
         state = (ROOT / "src/player/player_state.c").read_text(encoding="utf-8")
         availability = state.split("bool player_app_android_package_available(", 1)[1]
         availability = availability.split("void player_launch_work_run(", 1)[0]

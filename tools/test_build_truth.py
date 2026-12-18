@@ -5144,6 +5144,8 @@ _C_KEPT_BUILD_LITERALS: dict[tuple[str, str], str] = {
         "directory, never the checkout's build/",
     ("tests/native/test_launch_resolution.c", "build"):
         "strstr() over the product's resolved executable path: a string read, nothing is written",
+    ("tests/native/test_package_builder.c", "build"):
+        "a build-log stage name the parser must not accept: a string compare, nothing is written",
 }
 
 

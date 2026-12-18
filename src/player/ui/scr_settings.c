@@ -67,8 +67,9 @@ static const char *settings_on_off(bool on) {
     return on ? NK_UI_STR(SETTINGS_ON) : NK_UI_STR(SETTINGS_OFF);
 }
 
-/* A named row with its value on the button beside it. Returns true when the
-   button is activated. */
+/* NULL selects a switch. Launcher music can also name an audio problem
+   in its state label. Other values open a page or cycle through choices.
+   A switch takes the small button's box, so the page keeps its rows. */
 static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
                          const char *value, bool on, float name_width) {
     const NkUiTheme *theme = nk_ui_theme(ui);
@@ -87,9 +88,10 @@ static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
     }
     /* Left and Right stay in the row, so Right from a GAME row reaches the
        LAUNCHER AND SOUND row beside it (Controls among them), not the top bar. */
-    pressed = nk_ui_button(ui, button, value,
-                           NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW |
-                               (on ? NK_UI_BUTTON_PRIMARY : 0u));
+    uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW;
+    pressed = value == NULL || button == PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC
+        ? nk_ui_toggle(ui, button, value, on, flags)
+        : nk_ui_button(ui, button, value, flags);
     nk_ui_end_container(ui);
     return pressed;
 }
@@ -241,11 +243,11 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                 *result = settings_op(PLAYER_UI_SETTINGS_CYCLE_RESOLUTION);
             }
             if (settings_row(ui, 2u, PLAYER_UI_ID_SETTINGS_VSYNC, NK_UI_STR(SETTINGS_VSYNC),
-                             settings_on_off(model->vsync), model->vsync, name_width)) {
+                             NULL, model->vsync, name_width)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_VSYNC);
             }
             if (settings_row(ui, 3u, PLAYER_UI_ID_SETTINGS_FULLSCREEN, NK_UI_STR(SETTINGS_GAME_FULLSCREEN),
-                             settings_on_off(model->fullscreen), model->fullscreen,
+                             NULL, model->fullscreen,
                              name_width)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_FULLSCREEN);
             }
@@ -258,7 +260,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
             if (settings_row(ui, 12u, PLAYER_UI_ID_SETTINGS_ACE_OPEN, NK_UI_STR(SETTINGS_PLAY_MODE),
                              model->enhanced_library_on ? NK_UI_STR(SETTINGS_ENHANCED_OPTIONS)
                                                         : NK_UI_STR(SETTINGS_AUTHENTIC_OPTIONS),
-                             model->enhanced_library_on, name_width)) {
+                             false, name_width)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ACE);
             }
             char count[16];
@@ -281,7 +283,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                                SET_ID_TEXT + 0x11u, PLAYER_UI_SETTINGS_VOLUME_DOWN,
                                PLAYER_UI_SETTINGS_VOLUME_UP, name_width, result);
             if (settings_row(ui, 6u, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN,
-                             NK_UI_STR(SETTINGS_LAUNCHER_FULLSCREEN_F11), settings_on_off(model->launcher_fullscreen),
+                             NK_UI_STR(SETTINGS_LAUNCHER_FULLSCREEN_F11), NULL,
                              model->launcher_fullscreen, name_width)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_FULLSCREEN);
             }
@@ -290,7 +292,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY);
             }
             if (settings_row(ui, 8u, PLAYER_UI_ID_SETTINGS_UI_SOUNDS, NK_UI_STR(SETTINGS_MENU_SOUNDS),
-                             settings_on_off(model->ui_sounds), model->ui_sounds, name_width)) {
+                             NULL, model->ui_sounds, name_width)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_UI_SOUNDS);
             }
             if (settings_row(ui, 9u, PLAYER_UI_ID_SETTINGS_CONTROLLER, NK_UI_STR(SETTINGS_CONTROLS),
@@ -305,9 +307,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                places beside the GAME rows. Its level is its own, as the menu sounds'
                is: Game volume is the game's. */
             if (settings_row(ui, 14u, PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC, NK_UI_STR(SETTINGS_LAUNCHER_MUSIC),
-                             model->launcher_music_value != NULL
-                                 ? model->launcher_music_value
-                                 : settings_on_off(model->launcher_music),
+                             model->launcher_music_value,
                              model->launcher_music, name_width)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_MUSIC);
             }
@@ -320,7 +320,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                                PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP, name_width, result);
             /* A game's own startup clip on its page (SND0.AT3), at the Music volume. */
             if (settings_row(ui, 16u, PLAYER_UI_ID_SETTINGS_GAME_MUSIC, NK_UI_STR(SETTINGS_GAME_PAGE_MUSIC),
-                             settings_on_off(model->game_music), model->game_music,
+                             NULL, model->game_music,
                              name_width)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_GAME_MUSIC);
             }
@@ -344,6 +344,24 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
             nk_ui_end_container(ui);
         }
         nk_ui_end_container(ui);
+    }
+    {
+        /* Left and Right go to the row beside in the other card. A name that wraps at a
+           larger text size sets the two cards' rows unevenly, so position alone could pick
+           the row above or below; and a named row is taken even while the page has it
+           scrolled away, so a move never leaves the cards for the top bar. */
+        static const NkUiId beside[][2] = {
+            {PLAYER_UI_ID_SETTINGS_RESOLUTION, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN},
+            {PLAYER_UI_ID_SETTINGS_VSYNC, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN},
+            {PLAYER_UI_ID_SETTINGS_FULLSCREEN, PLAYER_UI_ID_SETTINGS_ACCESSIBILITY},
+            {PLAYER_UI_ID_SETTINGS_SCALING, PLAYER_UI_ID_SETTINGS_UI_SOUNDS},
+            {PLAYER_UI_ID_SETTINGS_ACE_OPEN, PLAYER_UI_ID_SETTINGS_CONTROLLER},
+            {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, PLAYER_UI_ID_SETTINGS_UPDATES},
+        };
+        for (size_t i = 0u; i < sizeof(beside) / sizeof(beside[0]); ++i) {
+            nk_ui_focus_beside(ui, beside[i][0], 0u, beside[i][1]);
+            nk_ui_focus_beside(ui, beside[i][1], beside[i][0], 0u);
+        }
     }
     layout = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
     {
@@ -373,6 +391,8 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
         NkUiFlowRow flow;
         if (nk_ui_flow_begin(ui, &flow, SET_ID_ACTIONS, &layout, column)) {
             for (size_t i = 0u; i < sizeof(actions) / sizeof(actions[0]); ++i) {
+                if (actions[i].op == PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE &&
+                    model->build_unavailable) continue;
                 nk_ui_flow_item(ui, &flow,
                                 nk_ui_button_width(ui, actions[i].label, actions[i].flags));
                 /* Left and Right stay on this row: the cards' last rows end just above it. */
@@ -1041,11 +1061,11 @@ static float settings_enhanced_stepper_width(const NkUi *ui, const char *const *
    walk with nothing drawn in it (settings_enhanced_row_blank). */
 static bool settings_enhanced_row_begin(NkUi *ui, NkUiId id, const char *name, const char *tag,
                                         bool dimmed, uint32_t flags, float name_limit,
-                                        NkUiId up, NkUiId down, bool blank) {
+                                        NkUiId up, NkUiId down, bool blank, float height) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     bool focused = nk_ui_button_focused(ui, id);
     NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(),
-                                 sizing_fixed(settings_enhanced_row_height(ui)), NK_UI_SPACE_3);
+                                 sizing_fixed(height), NK_UI_SPACE_3);
     NkUiStyle style;
     NkUiTextStyle name_style = nk_ui_type(NK_UI_TYPE_BODY, dimmed ? theme->muted : theme->paper);
     memset(&style, 0, sizeof(style));
@@ -1154,14 +1174,14 @@ static int settings_enhanced_row_keys(NkUi *ui, NkUiId id, bool *activated) {
    or a clicked arrow, and *activated for the select button; returns whether it has focus. */
 static bool settings_enhanced_step_row(NkUi *ui, NkUiId id, const char *name, const char *value,
                                        float width, float box_width, NkUiId up, NkUiId down,
-                                       bool blank, int *step, bool *activated) {
+                                       bool blank, float height, int *step, bool *activated) {
     bool focused;
     int keys;
     *step = 0;
     *activated = false;
     if (!settings_enhanced_row_begin(ui, id, name, NULL, false, NK_UI_BUTTON_OWNS_HORIZONTAL,
                                      width - box_width - 3.0f * NK_UI_SPACE_3, up, down,
-                                     blank)) {
+                                     blank, height)) {
         return false;
     }
     if (!blank) *step = settings_enhanced_stepper(ui, id, value, box_width, false, false);
@@ -1235,18 +1255,20 @@ static const char *settings_enhanced_part_label(const PlayerUiEnhancedRow *row, 
                                 : safe_text(row->labels[choice - (title ? 1 : 0)], NK_UI_STR(SETTINGS_OFF));
 }
 
-/* A part's row: its name, its tag, and every value it can take, the current one marked. When
+/* A part's row: name, tag, then a switch or a list of choices. When
    the values do not fit beside the name (a larger text size), or the part has more of them
    than PLAYER_ENHANCED_PART_MAX_CHOICES, the row shows "< value >" instead. Returns whether
    the row has focus. */
 static bool settings_enhanced_part_row(NkUi *ui, const PlayerUiSettingsModel *model,
-                                       const PlayerUiEnhancedRow *row, float width, NkUiId up,
+                                       const PlayerUiEnhancedRow *row, float width, float height, NkUiId up,
                                        bool blank, PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     const bool title = model->enhanced_title != NULL;
     const int choice_count = row->label_count + (title ? 1 : 0);
     const int unavailable = row->unavailable_label > 0
         ? row->unavailable_label - 1 + (title ? 1 : 0) : -1;
+    /* A title adds Library. FSR 1 / Off also has two choices but names a method. */
+    const bool toggle = choice_count == 2 && !title && row->part != PLAYER_PART_UPSCALE;
     const bool boxed = choice_count <= PLAYER_ENHANCED_PART_MAX_CHOICES;
     const NkUiId id = PLAYER_UI_ID_ENHANCED_PART(row->part);
     const char *labels[PLAYER_ENHANCED_PART_MAX_CHOICES];
@@ -1266,7 +1288,10 @@ static bool settings_enhanced_part_row(NkUi *ui, const PlayerUiSettingsModel *mo
     bool compact;
     if (choice_count <= 0) return false;
     if (selected < 0 || selected >= choice_count) selected = 0;
-    if (boxed) {
+    if (toggle) {
+        choices_width = nk_ui_toggle_width(ui, NULL);
+        compact = false;
+    } else if (boxed) {
         for (int choice = 0; choice < choice_count; ++choice) {
             labels[choice] = settings_enhanced_part_label(row, title, choice);
             choices_width += settings_enhanced_chip_width(ui, labels[choice]);
@@ -1290,11 +1315,13 @@ static bool settings_enhanced_part_row(NkUi *ui, const PlayerUiSettingsModel *mo
     if (!settings_enhanced_row_begin(ui, id, row->name, row->tag, row->disabled,
                                      NK_UI_BUTTON_OWNS_HORIZONTAL,
                                      inner - NK_UI_SPACE_3 - tag_width - choices_width, up, 0u,
-                                     blank)) {
+                                     blank, height)) {
         return false;
     }
     if (blank) {
         /* nothing: see settings_enhanced_row_blank */
+    } else if (toggle) {
+        nk_ui_toggle_content(ui, id, NULL, row->stored_on, row->disabled);
     } else if (compact) {
         step = settings_enhanced_stepper(ui, id, settings_enhanced_part_label(row, title, selected),
                                          choices_width, row->disabled, title && selected == 0);
@@ -1337,7 +1364,7 @@ static bool settings_enhanced_part_row(NkUi *ui, const PlayerUiSettingsModel *mo
 
 /* A game's texture pack rows: the name, what is chosen, and the action in its own box. */
 static bool settings_enhanced_action_row(NkUi *ui, NkUiId id, const char *name,
-                                         const char *value, const char *action, float width,
+                                         const char *value, const char *action, float width, float height,
                                          NkUiId up, bool blank, PlayerUiAction *result,
                                          PlayerUiSettingsOp op) {
     const NkUiTheme *theme = nk_ui_theme(ui);
@@ -1358,7 +1385,7 @@ static bool settings_enhanced_action_row(NkUi *ui, NkUiId id, const char *name,
     button.align_x = NK_UI_ALIGN_CENTER;
     button.align_y = NK_UI_ALIGN_CENTER;
     if (!settings_enhanced_row_begin(ui, id, name, NULL, false, 0u, name_width + 1.0f, up, 0u,
-                                     blank)) {
+                                     blank, height)) {
         return false;
     }
     focused = nk_ui_button_focused(ui, id);
@@ -1712,7 +1739,10 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
     const NkUiTheme *theme = nk_ui_theme(ui);
     const bool title = model->enhanced_title != NULL;
     const bool has_notice = model->notice != NULL && model->notice[0] != '\0';
-    const float row_height = settings_enhanced_row_height(ui);
+    /* A switch sits in a row as the value boxes did, so every row keeps one height. */
+    const float pinned_height = settings_enhanced_row_height(ui);
+    const float row_height = pinned_height;
+    const float page_gap = ENHANCED_PAGE_GAP;
     const float pitch = row_height + 1.0f;
     float detail_width;
     float left_width;
@@ -1830,9 +1860,9 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                       settings_enhanced_text_height(ui, lead, NK_UI_TYPE_BODY_S, inner) +
                       (has_notice ? settings_enhanced_text_height(ui, model->notice,
                                                                   NK_UI_TYPE_CAPTION, inner) +
-                                    ENHANCED_PAGE_GAP : 0.0f) +
-                      4.0f * ENHANCED_PAGE_GAP + ENHANCED_BOX_TOP + ENHANCED_BOX_PAD +
-                      2.0f * row_height + ENHANCED_TABS_HEIGHT + 1.0f + 4.0f * ENHANCED_BOX_GAP +
+                                    page_gap : 0.0f) +
+                      4.0f * page_gap + ENHANCED_BOX_TOP + ENHANCED_BOX_PAD +
+                      2.0f * pinned_height + ENHANCED_TABS_HEIGHT + 1.0f + 4.0f * ENHANCED_BOX_GAP +
                       2.0f * ENHANCED_LIST_PAD +
                       nk_ui_line_box(ui, NK_UI_CONTROL_HEIGHT, &label);
         /* The last row has no divider under it. */
@@ -1840,7 +1870,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
         if (visible_rows > most_rows) visible_rows = most_rows;
         if (visible_rows < 2) visible_rows = most_rows < 2 ? most_rows : 2;
     }
-    page = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), ENHANCED_PAGE_GAP);
+    page = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), page_gap);
     if (!nk_ui_begin_container(ui, SET_ID_ENHANCED_PAGE, &page, NULL)) return;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, title ? NK_UI_STR(SETTINGS_GAME) : NK_UI_STR(SETTINGS_SECTION),
         theme->accent_dark);
@@ -1869,7 +1899,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                 bool activated = false;
                 if (settings_enhanced_step_row(ui, PLAYER_UI_ID_SETTINGS_PRESET,
                                                NK_UI_STR(SETTINGS_GRAPHICS_PRESET), preset, row_width, box_width,
-                                               0u, 0u, false, &step, &activated)) {
+                                               0u, 0u, false, pinned_height, &step, &activated)) {
                     settings_enhanced_control_detail(
                         &detail, NK_UI_STR(SETTINGS_GRAPHICS_PRESET), preset,
                         NK_UI_STR(SETTINGS_ENHANCED_PRESET_EXPLANATION),
@@ -1884,7 +1914,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                    may sit far to one side of these full-width rows. */
                 if (settings_enhanced_step_row(ui, PLAYER_UI_ID_SETTINGS_ACE_MODE, NK_UI_STR(SETTINGS_PLAY_MODE),
                                                mode,
-                                               row_width, box_width, 0u, active_tab_id, false,
+                                               row_width, box_width, 0u, active_tab_id, false, pinned_height,
                                                &step, &activated)) {
                     settings_enhanced_control_detail(
                         &detail, NK_UI_STR(SETTINGS_PLAY_MODE), mode,
@@ -1952,7 +1982,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                             if ((int)row->group != active_group) continue;
                             settings_enhanced_list_divider(ui, &placed);
                             focused = settings_enhanced_part_row(
-                                ui, model, row, row_width,
+                                ui, model, row, row_width, row_height,
                                 placed.listed == 0 ? active_tab_id : 0u,
                                 settings_enhanced_row_blank(ui, &window, placed.listed, id),
                                 result);
@@ -1977,7 +2007,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                                 ui, id, NK_UI_STR(SETTINGS_FRAME_PACING), pacing, row_width, box_width,
                                 placed.listed == 0 ? active_tab_id : 0u, 0u,
                                 settings_enhanced_row_blank(ui, &window, placed.listed, id),
-                                &step, &activated);
+                                row_height, &step, &activated);
                             if (focused) {
                                 /* fps_cap is the library's: a game's page says so. */
                                 settings_enhanced_control_detail(&detail, NK_UI_STR(SETTINGS_FRAME_PACING), pacing,
@@ -1999,7 +2029,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                             focused = settings_enhanced_action_row(
                                 ui, id, NK_UI_STR(SETTINGS_TEXTURE_PACK_FOLDER), model->texpack_value,
                                     NK_UI_STR(SETTINGS_CHOOSE),
-                                row_width, placed.listed == 0 ? active_tab_id : 0u,
+                                row_width, row_height, placed.listed == 0 ? active_tab_id : 0u,
                                 settings_enhanced_row_blank(ui, &window, placed.listed, id),
                                 result, PLAYER_UI_SETTINGS_CHOOSE_TEXPACK);
                             if (focused) {
@@ -2014,7 +2044,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                                 settings_enhanced_list_divider(ui, &placed);
                                 focused = settings_enhanced_action_row(
                                     ui, id, NK_UI_STR(SETTINGS_REMOVE_TEXTURE_PACK), NULL,
-                                        NK_UI_STR(SETTINGS_REMOVE), row_width, 0u,
+                                        NK_UI_STR(SETTINGS_REMOVE), row_width, row_height, 0u,
                                     settings_enhanced_row_blank(ui, &window, placed.listed, id),
                                     result, PLAYER_UI_SETTINGS_REMOVE_TEXPACK);
                                 if (focused) {
@@ -3560,10 +3590,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                            nk_ui_text_clamp(ui, safe_text(model->tools[i], ""), &data,
                                             inner - 32.0f, 1), &data);
             }
-            if (model->tool_count == 0u) {
-                nk_ui_text_role(ui, SET_ID_TEXT + 0x9Fu,
-                                NK_UI_STR(SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS),
-                                NK_UI_TYPE_BODY_S, theme->muted);
+            if (model->tools_incomplete || model->tool_count == 0u) {
+                const char *message = NK_UI_STR(SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS);
+                if (model->tools_incomplete)
+                    message = model->host == NK_HOST_WINDOWS ? NK_UI_STR(SETTINGS_NOTICES_TOOLS_INCOMPLETE)
+                                                             : NK_UI_STR(SETTINGS_NOTICES_SYSTEM_TOOLS);
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x9Fu, message, NK_UI_TYPE_BODY_S, theme->muted);
             }
             nk_ui_end_container(ui);
         }
@@ -3855,6 +3887,7 @@ PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *
     layout.align_x = NK_UI_ALIGN_CENTER;
     layout.padding_top = height >= 680.0f ? NK_UI_SPACE_7 : NK_UI_SPACE_4;
     layout.scroll = SCR_PAGE_BODY_SCROLLS;
+    layout.scroll_bar = SCR_PAGE_BODY_SCROLLS;
     if (nk_ui_begin_container(ui, SET_ID_BODY, &layout, NULL)) {
         settings_main(ui, model, width, height, &result);
         nk_ui_end_container(ui);

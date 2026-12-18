@@ -153,14 +153,30 @@ bool nk_platform_available_disk_bytes(const char *path, uint64_t *available) {
     return true;
 }
 
-static bool tree_size_posix(const char *path, uint64_t *bytes) {
+static NkEntryKind inspect_entry_posix(const char *path, uint64_t *size, bool follow) {
     struct stat st;
-    if (lstat(path, &st) != 0) return errno == ENOENT || errno == ENOTDIR;
-    if (S_ISLNK(st.st_mode)) return true;
-    if (!S_ISDIR(st.st_mode)) {
-        if (S_ISREG(st.st_mode)) *bytes += (uint64_t)st.st_size;
-        return true;
-    }
+    if (!path || !*path || !size) return NK_ENTRY_UNKNOWN;
+    if ((follow ? stat(path, &st) : lstat(path, &st)) != 0)
+        return errno == ENOENT || errno == ENOTDIR ? NK_ENTRY_MISSING : NK_ENTRY_UNKNOWN;
+    if (S_ISDIR(st.st_mode)) return NK_ENTRY_DIRECTORY;
+    if (!S_ISREG(st.st_mode)) return NK_ENTRY_OTHER;
+    *size = (uint64_t)st.st_size;
+    return NK_ENTRY_FILE;
+}
+
+NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size) {
+    return inspect_entry_posix(path, size, false);
+}
+
+NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size) {
+    return inspect_entry_posix(path, size, true);
+}
+
+static bool tree_size_posix(const char *path, uint64_t *bytes) {
+    uint64_t size;
+    NkEntryKind kind = nk_platform_inspect_entry(path, &size);
+    if (kind == NK_ENTRY_FILE) *bytes += size;
+    if (kind != NK_ENTRY_DIRECTORY) return kind != NK_ENTRY_UNKNOWN;
     DIR *dir = opendir(path);
     if (!dir) return false;
     struct dirent *ent;
@@ -694,6 +710,42 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
     lock->fd = fd;
     lock->held = true;
     lock->failure = NK_FILE_LOCK_OK;
+    return true;
+}
+
+bool nk_platform_file_lock_probe_existing(const char *path, NkFileLockFailure *failure) {
+    NkFileLockFailure unused;
+    if (!failure) failure = &unused;
+    *failure = NK_FILE_LOCK_IO;
+    if (!path || !*path) return false;
+    /* No O_CREAT: a name that is gone is not a lock that was let go. An unlinked file keeps
+       its holder's flock, and a file made again here would be another one. */
+    int flags = O_RDWR;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = open(path, flags);
+    if (fd < 0) return false;
+    int rc;
+    do {
+        rc = flock(fd, LOCK_EX | LOCK_NB);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        if (errno == EWOULDBLOCK) *failure = NK_FILE_LOCK_HELD;
+        close(fd);
+        return false;
+    }
+    struct stat held;
+    struct stat named;
+    bool same = fstat(fd, &held) == 0 && held.st_nlink != 0 && lstat(path, &named) == 0 &&
+                named.st_dev == held.st_dev && named.st_ino == held.st_ino;
+    flock(fd, LOCK_UN);
+    close(fd);
+    if (!same) return false;
+    *failure = NK_FILE_LOCK_OK;
     return true;
 }
 
@@ -1611,7 +1663,10 @@ static void posix_child_terminate(NkProcessHandle *process) {
             posix_child_wait(process, NK_KILL_GRACE_MS);
         }
     }
-    process->is_active = false;
+    /* is_active stays as the waits left it: true when the child was not reaped, as on
+       Win32. Clearing it here reported a child that outlived the kill (one that left its
+       process group, or is stuck in the kernel) as ended, and its caller dropped the
+       handle while it ran on (#4456). */
 }
 
 static void posix_child_close(NkProcessHandle *process) {

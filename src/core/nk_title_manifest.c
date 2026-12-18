@@ -7,6 +7,7 @@
 #endif
 
 #include "nk_title_manifest.h"
+#include "../ui/nk_ui_text.h"
 #include "nk_iso.h"
 #include "nk_json.h"
 #include "nk_platform.h"
@@ -7052,6 +7053,62 @@ static bool package_import_install_identity(const char *root, const char *disc,
            nk_platform_sync_dir(root);
 }
 
+typedef struct {
+    const char *inbox;
+    char package[32];
+    char identity[48];
+    bool nested;
+} InboxFolders;
+
+/* Look only one level down, and require both folders for this particular disc. */
+static bool inbox_child(const char *name, bool is_dir, void *ctx) {
+    InboxFolders *folders = ctx;
+    char child[NK_MAX_PATH * 2], path[NK_MAX_PATH * 2];
+    if (is_dir && package_join_path(child, sizeof(child), folders->inbox, name) &&
+        package_join_path(path, sizeof(path), child, folders->package) &&
+        nk_platform_dir_exists(path) &&
+        package_join_path(path, sizeof(path), child, folders->identity) &&
+        nk_platform_dir_exists(path)) {
+        folders->nested = true;
+        return false;
+    }
+    return true;
+}
+
+static NkInboxCopy inbox_records(const char *inbox, const char *disc_id, bool look_for_nested) {
+    char disc[10], package[NK_MAX_PATH * 2], path[NK_MAX_PATH * 2];
+    InboxFolders folders = {.inbox = inbox};
+    if (!inbox || !*inbox || !nk_manifest_normalize_disc_id(disc_id, disc))
+        return NK_INBOX_UNAVAILABLE;
+    int p = snprintf(folders.package, sizeof(folders.package), "packages/%s", disc);
+    int i = snprintf(folders.identity, sizeof(folders.identity), "title-input-identities/%s", disc);
+    if (p < 0 || (size_t)p >= sizeof(folders.package) ||
+        i < 0 || (size_t)i >= sizeof(folders.identity) ||
+        !package_join_path(package, sizeof(package), inbox, folders.package))
+        return NK_INBOX_UNAVAILABLE;
+    bool manifest = package_direct_file(package, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path));
+    bool identity = package_local_identity_file(inbox, disc, path);
+    if (manifest && identity) return NK_INBOX_READY;
+    if (manifest) return NK_INBOX_MISSING_IDENTITY;
+    if (identity) return NK_INBOX_MISSING_MANIFEST;
+    if (!look_for_nested) return NK_INBOX_EMPTY;
+    if (!nk_platform_list_dir(inbox, inbox_child, &folders) && !folders.nested)
+        return NK_INBOX_UNAVAILABLE;
+    if (folders.nested) return NK_INBOX_NESTED;
+    if (nk_platform_dir_exists(package)) return NK_INBOX_MISSING_MANIFEST;
+    if (package_join_path(path, sizeof(path), inbox, folders.identity) && nk_platform_dir_exists(path))
+        return NK_INBOX_MISSING_IDENTITY;
+    return NK_INBOX_EMPTY;
+}
+
+NkInboxCopy nk_title_manifest_inspect_inbox(const char *inbox, const char *disc_id) {
+    return inbox_records(inbox, disc_id, true);
+}
+
+bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id) {
+    return inbox_records(inbox, disc_id, false) == NK_INBOX_READY;
+}
+
 bool nk_title_manifest_import_android_package(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -7084,10 +7141,11 @@ bool nk_title_manifest_import_android_package(
     snprintf(leaf, sizeof(leaf), ".android-import-%02x%02x%02x%02x%02x%02x%02x%02x",
              (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
              (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
+    failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
     if (!package_join_path(staging, sizeof(staging), user_data_root, leaf) ||
         !nk_platform_path_missing(staging) || !nk_platform_mkdir_p_private(staging)) goto done;
     created = true;
-    failure = "Could not stage the inbox package and its title input identity.";
+    failure = NK_UI_STR(ADAPTER_IMPORT_COPY);
     if (!package_join_path(staged_package, sizeof(staged_package), staging, package_relative) ||
         !package_join_path(staged_identity, sizeof(staged_identity), staging, identity_relative) ||
         !package_import_artifacts(source, staged_package) ||
@@ -7095,7 +7153,7 @@ bool nk_title_manifest_import_android_package(
     if (is_experimental) {
         char profile[48];
         snprintf(profile, sizeof(profile), "experimental/%s/profile.json", disc);
-        failure = "Could not stage the existing library disc's experimental profile.";
+        failure = NK_UI_STR(ADAPTER_IMPORT_PROFILE);
         if (!package_import_copy(user_data_root, staging, profile)) goto done;
     }
     NkRuntimePackageInfo info;
@@ -7109,12 +7167,12 @@ bool nk_title_manifest_import_android_package(
         if (reason && reason_size) snprintf(reason, reason_size, "%s", check_reason);
         goto done;
     }
-    failure = "The inbox identity could not be installed or conflicts with the library identity.";
+    failure = NK_UI_STR(ADAPTER_IMPORT_IDENTITY);
     if (!package_join_path(target_identity, sizeof(target_identity), user_data_root, identity_relative) ||
         !package_join_path(identity_parent, sizeof(identity_parent), user_data_root, identity_parent_relative) ||
         !package_import_install_identity(user_data_root, disc, staged_identity,
                                          target_identity, identity_parent)) goto done;
-    failure = "The verified Android package could not be installed without replacing a library package.";
+    failure = NK_UI_STR(ADAPTER_IMPORT_INSTALL);
     if (!package_join_path(packages, sizeof(packages), user_data_root, "packages") ||
         !nk_platform_mkdir_p_private(packages) || !package_path_is_within(user_data_root, packages) ||
         !nk_platform_sync_dir(user_data_root) ||

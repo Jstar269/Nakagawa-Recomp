@@ -29,7 +29,8 @@ Every derived file below is labelled `derived-translated` in the trusted provena
     reverse engineering by tpu, no licence notice of its own (PPSSPP ships it under GPL-2.0-or-later beside
     KIRK-ENGINE): the `loc_1CD4`, `loc_1CE4` and `loc_1CF4` constants, as KeyStore values `amctrl.loc_1CD4/1CE4/1CF4`,
     and the keyvault rows 0x38, 0x39 and 0x63 (`kirk.keyvault.56/57/99`) the DRM BB MAC and cipher use (added
-    2026-10-27 for PSN UMD images, phase 2).
+    2026-10-27 for PSN UMD images, phase 2). The disc PGD reader also uses `dnas_key1A90` as
+    `amctrl.dnas_key1A90` for the flag-2 header MAC.
 - Licence: the file is GPL-3.0-or-later, which both upstream licences permit; both copyright notices are kept in its
   header.
 - LOCAL DELTA: the values and array names are unchanged. The file is C data in one table; a tag that appears in both
@@ -60,8 +61,8 @@ Every derived file below is labelled `derived-translated` in the trusted provena
     tag of the family, no kernel or VSH key and no keyvault row came back;
   - the type-3 DRM BB patch tag `0x89742B04`, the SPRX decrypt-mode pad `xor_91E0A9AD` and the KIRK command-2 results,
     which need the installing console's context (PBP/NPDRM);
-  - amctrl's fixed-key tables (`key_357C`, `key_363C`, `dnas_key1A90`, `dnas_key1AA0`), which only PGD data and
-    `sceNpDrmGetFixedKey` use;
+  - the tables for `sceNpDrmGetFixedKey` (`key_357C`, `key_363C`) and the flag-1 key
+    `dnas_key1AA0`. Disc PGD uses only flag 2.
   - every KIRK value no game recipe uses: curve 2, the signing key `kirk16_key`, and the keyvault rows no included
     recipe names (among them `0x4E`, the updater's, and `0x52`, the Media Engine image's).
 - Regenerating: the table is a mechanical extraction of the two pinned files under the rules above. A refresh pins a new
@@ -103,14 +104,25 @@ it; the phase-1 disc route then runs unchanged.
   `ec416616fcf8facf305e4969376ab15a933a4290915b5913d8ceef1cf0450c91`) and `ext/libkirk/amctrl.h` (SHA-256
   `c2f4d9f24d86f9a6f5157de03a01707efee20d29d89edd68dbd2edbea2886d90`), "written by tpu". The upstream files carry no
   licence notice; PPSSPP ships them under its GPL-2.0-or-later licence beside KIRK-ENGINE (GPL-3.0-or-later), and the
-  port is GPL-3.0-or-later. LOCAL DELTA: the MAC (type 3) and cipher (type 1, decrypt) subset only
+  port is GPL-3.0-or-later. LOCAL DELTA: the MAC (types 1 and 3) and cipher (type 1, decrypt) subset only
   (`sceDrmBBMacInit/Update/Final`, `bbmac_getkey`, `sceDrmBBCipherInit/Update/Final`); the KIRK passes go through
   the engine's `kirk4`/`kirk7` and the constants come from the KeyStore, so a missing one fails closed by name; the
   fuse-ID types (MAC type 2, cipher type 2, KIRK commands 5 and 8) fail `CONTEXT_REQUIRED` instead of running with a
   default fuse ID; local bounded buffers; a cipher run that is not a multiple of 16 derives its last keystream block in
   full; a MAC update that leaves only the previous full pad block chains it instead of dropping it; since 2026-11-18
   the cipher's counter base is derived once per `sceDrmBBCipherInit` instead of once per 2 KiB chunk. Not ported:
-  `sceDrmBBMacFinal2`, `sceNpDrmGetFixedKey`, the PGD functions and the encrypt direction.
+  `sceNpDrmGetFixedKey` and the encrypt direction. The disc reader adds `sceDrmBBMacFinal2` for
+  plain and wrapped tags. It compares all 16 bytes and reports `NK_PSP_ERR_INTEGRITY` on mismatch.
+- Disc PGD, `derived-translated`, GPL-3.0-or-later. `src/rt/pgd.c` adapts tpu's `pgd_open`,
+  `pgd_decrypt_block` and `pgd_close` from PPSSPP `9e430c9729d2c0db6aeb0563d662a6f2c5a7a209`,
+  `ext/libkirk/amctrl.c` (SHA-256 `99d1fd3f77f3dea4ae18c2c0e6c1d513984524c619da3bad9f3905e5465946cf`),
+  and `PGD_DESC` and `pgd_valid_block_size` from `amctrl.h` (same hash as above). The later revision checks
+  allocation in `pgd_open`. The DNAS table, `sceDrmBBMacFinal2`, `bbmac_getkey` and block decryption
+  are unchanged from the pin above. LOCAL DELTA: require the game's key, check both header MACs before
+  parsing the descriptor, bound padded ciphertext to the ISO member and read one block at a time.
+  Console-bound types return `CONTEXT_REQUIRED`. The ioctl reports every setup failure, a failed MAC
+  included, as `0x80510204`; the named boundary line keeps the cause. This mapping is
+  PPSSPP-derived, not PSP-measured.
 - `nk_psp_lzrc.c/.h` from `Core/FileSystems/tlzrc.cpp` (SHA-256
   `ccf084593f0de93154597d47a470a7b539d4ca0cfa4773fddfd91c9a9e8a026a`), "based on benhur's code, rewrite by tpu",
   Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later, kept GPL-2.0-or-later with its notice. LOCAL DELTA: C99 with
