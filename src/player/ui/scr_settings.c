@@ -3887,6 +3887,7 @@ PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *
     layout.align_x = NK_UI_ALIGN_CENTER;
     layout.padding_top = height >= 680.0f ? NK_UI_SPACE_7 : NK_UI_SPACE_4;
     layout.scroll = SCR_PAGE_BODY_SCROLLS;
+    layout.scroll_bar = SCR_PAGE_BODY_SCROLLS;
     if (nk_ui_begin_container(ui, SET_ID_BODY, &layout, NULL)) {
         settings_main(ui, model, width, height, &result);
         nk_ui_end_container(ui);

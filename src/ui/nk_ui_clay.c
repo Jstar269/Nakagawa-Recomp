@@ -1082,10 +1082,14 @@ bool nk_ui_clay_element_rect(void *opaque_clay, NkUiId id, NkUiRect *out) {
 }
 
 bool nk_ui_clay_end(void *opaque_clay, NkUiDrawBuffer *draw, float density,
-                    float delta_s, NkUiClayPaint paint, void *paint_user) {
+                    float delta_s, NkUiClayPaint paint, NkUiClayScissorEnd on_scissor_end,
+                    void *paint_user) {
     NkUiClay *clay = (NkUiClay *)opaque_clay;
     Clay_RenderCommandArray commands;
     Clay_Context *restore;
+    NkUiId scissor_ids[NK_UI_DRAW_CLIP_DEPTH];
+    NkUiRect scissor_boxes[NK_UI_DRAW_CLIP_DEPTH];
+    uint32_t scissor_depth = 0u;
     int32_t i;
     bool ok = true;
     if (clay == NULL || !clay->frame_open || draw == NULL || density <= 0.0f) {
@@ -1158,10 +1162,26 @@ bool nk_ui_clay_end(void *opaque_clay, NkUiDrawBuffer *draw, float density,
             break;
         }
         case CLAY_RENDER_COMMAND_TYPE_SCISSOR_START:
+            if (scissor_depth < NK_UI_DRAW_CLIP_DEPTH) {
+                scissor_ids[scissor_depth] = id;
+                scissor_boxes[scissor_depth] = rect;
+            }
+            ++scissor_depth;
             ok = nk_ui_draw_add_scissor(draw, true, nk_ui_clay_round_scissor(box, density), id);
             break;
         case CLAY_RENDER_COMMAND_TYPE_SCISSOR_END:
-            ok = nk_ui_draw_add_scissor(draw, false, nk_ui_clay_round_scissor(box, density), id);
+            if (scissor_depth > 0u) {
+                --scissor_depth;
+                if (scissor_depth < NK_UI_DRAW_CLIP_DEPTH && scissor_ids[scissor_depth] != 0u &&
+                    on_scissor_end != NULL) {
+                    ok = on_scissor_end(paint_user, scissor_ids[scissor_depth],
+                                        scissor_boxes[scissor_depth], density);
+                }
+            }
+            if (ok) {
+                ok = nk_ui_draw_add_scissor(draw, false, nk_ui_clay_round_scissor(box, density),
+                                            id);
+            }
             break;
         case CLAY_RENDER_COMMAND_TYPE_CUSTOM:
             if (paint != NULL && command->renderData.custom.customData != NULL) {
