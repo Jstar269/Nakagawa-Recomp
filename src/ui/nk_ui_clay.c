@@ -476,8 +476,20 @@ static Clay_SizingAxis nk_ui_clay_sizing(NkUiSizing sizing) {
     case NK_UI_SIZE_FIXED:
         return CLAY_SIZING_FIXED(sizing.value > 0.0f ? sizing.value : 0.0f);
     case NK_UI_SIZE_PERCENT: {
+        /* A percent axis shares its storage with the minimum and keeps no maximum of its own, yet
+           Clay reads that maximum when it carries wrapped heights up the tree (Clay's height
+           clamp after text wrapping). CLAY_SIZING_PERCENT leaves those four bytes unspecified:
+           a build that left something there let the box's own text make its row taller, and one
+           that left zeros did not, so the same layout came out a few pixels apart between
+           compilers and optimisation levels (Settings > Enhanced's detail panel at 960 x 540 and
+           150 % text). Zero is the maximum that keeps the box out of its row's height: the row
+           is as tall as its other children. */
+        Clay_SizingAxis axis;
         float percent = isfinite(sizing.value) && sizing.value > 0.0f ? sizing.value : 0.0f;
-        return CLAY_SIZING_PERCENT(percent > 1.0f ? 1.0f : percent);
+        memset(&axis, 0, sizeof(axis));
+        axis.size.percent = percent > 1.0f ? 1.0f : percent;
+        axis.type = CLAY__SIZING_TYPE_PERCENT;
+        return axis;
     }
     case NK_UI_SIZE_GROW:
         return CLAY_SIZING_GROW(min, max);
