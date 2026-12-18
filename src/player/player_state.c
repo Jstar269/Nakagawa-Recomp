@@ -31,6 +31,7 @@
 #include "nk_psp_container.h"
 #include "nk_psp_keystore.h"
 #include "nk_psp_npumdimg.h"
+#include "nk_psp_psar_fonts.h"
 #include "nk_pbp_homebrew.h"
 #include "iso_reader.h"
 #include "nk_title_manifest.h"
@@ -6172,7 +6173,10 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     }
     if (view == VIEW_LIBRARY && app->save_refused_notice[0]) app->save_refused_notice_visible = true;
     if (view != VIEW_ACE_SETTINGS) app->enhanced_page_disc[0] = '\0';
-    if (view != VIEW_PSP_FONTS) app->fonts_page_from_title = false;
+    if (view != VIEW_PSP_FONTS) {
+        app->fonts_page_from_title = false;
+        app->fonts_page_details = false;
+    }
     if (view == VIEW_BUILD_CACHE) player_app_request_storage_sizes(app, true, true);
     /* What an action on Build tools and cache reported is for that page and shown once: it goes
        when the player leaves. The removal card hands its result to the page it returns to. */
@@ -16758,6 +16762,43 @@ bool player_app_fonts_import_folder(PlayerApp *app, const char *folder) {
     if (!player_app_font_root(root, sizeof(root))) root[0] = '\0';
     bool ok = nk_font_import_folder(root, folder, NULL, &result, error, sizeof(error));
     return player_app_note_font_import(app, ok ? &result : NULL, error);
+}
+
+const GameRecord *player_app_fonts_disc(const PlayerApp *app) {
+    const GameRecord *game;
+    if (!player_app_selected_disc_id(app)) return NULL;
+    game = &app->games[app->selected_game_index];
+    if (game->is_sample || game->is_showcase_package || !game->iso_path[0]) return NULL;
+    return game;
+}
+
+bool player_app_fonts_import_from_disc(PlayerApp *app) {
+    const GameRecord *game;
+    NkPsarFontResult result = {0};
+    char root[NK_MAX_PATH];
+    bool ok;
+    if (!app || app->active_view != VIEW_PSP_FONTS) return false;
+    game = player_app_fonts_disc(app);
+    if (!game) {
+        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s",
+                 NK_UI_STR(SETTINGS_PSP_FONTS_SELECT_DISC));
+        app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
+        return false;
+    }
+    if (!player_app_font_root(root, sizeof(root))) root[0] = '\0';
+    ok = nk_psp_import_fonts(game->iso_path, true, root, &result);
+    if (ok) {
+        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s",
+                 result.message);
+        app->wizard.font_message_kind = !result.warning && result.count >= NK_FONT_PSP_FONT_COUNT
+                                            ? PLAYER_NOTE_DONE : PLAYER_NOTE_WARNING;
+    } else {
+        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s (%s)",
+                 result.message, result.status);
+        app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
+    }
+    player_app_refresh_font_status(app);
+    return ok;
 }
 
 /* How many bytes of text fit in max without cutting a UTF-8 character in two. */

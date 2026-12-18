@@ -1670,16 +1670,20 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                 model.reset_folders[model.reset_folder_count++] = player->reset_folders[i];
             }
             break;
-        case VIEW_PSP_FONTS:
+        case VIEW_PSP_FONTS: {
+            const GameRecord *disc = player_app_fonts_disc(app);
             model.page = PLAYER_UI_SETTINGS_PAGE_FONTS;
             if (app->wizard.font_slot_detail[0][0] == '\0') player_app_refresh_font_status(app);
             model.font_line_count = player_ui_font_lines(
                 app, model.font_lines, sizeof(model.font_lines) / sizeof(model.font_lines[0]));
             model.font_message = app->wizard.font_message;
             model.font_message_kind = player_ui_note_kind(app->wizard.font_message_kind);
-            model.font_summary = app->wizard.font_summary;
-            model.fonts_all_own = app->wizard.font_own_count >= NK_FONT_PSP_FONT_COUNT;
+            model.font_own_count = app->wizard.font_own_count;
+            model.font_disc_title = disc ? (disc->title_name[0] ? disc->title_name : disc->disc_id)
+                                         : NULL;
+            model.font_details = app->fonts_page_details;
             break;
+        }
         case VIEW_SETTINGS:
         default: model.page = PLAYER_UI_SETTINGS_PAGE_MAIN; break;
     }
@@ -2760,9 +2764,9 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
             }
             case VIEW_DEVELOPER_LOG: focus = PLAYER_UI_ID_DEVELOPER_LOG_CLOSE; break;
             case VIEW_PSP_FONTS:
-                /* A device has no Get fonts from my PSP (#4031). */
-                focus = player_ui_host_is_pc(nk_platform_host_kind())
-                    ? PLAYER_UI_ID_SETTINGS_PSP_FONTS : PLAYER_UI_ID_SETTINGS_IMPORT_FONTS;
+                focus = player_app_fonts_disc(app) ? PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS
+                    : player_ui_host_is_pc(nk_platform_host_kind()) ? PLAYER_UI_ID_SETTINGS_PSP_FONTS
+                                                                   : PLAYER_UI_ID_SETTINGS_IMPORT_FONTS;
                 break;
             case VIEW_UPDATES:
                 /* Each step's result is a screen of its own, focused on what comes

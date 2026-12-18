@@ -2963,6 +2963,16 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_set_view(app, VIEW_PSP_FONTS);
             break;
         case PLAYER_UI_SETTINGS_IMPORT_FONTS: app->request_font_folder_picker = true; break;
+        case PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS:
+            if (s_content_import && s_content_import->font) {
+                content_import_refused(app, true, "Wait for the current font import to finish.");
+            } else {
+                (void)player_app_fonts_import_from_disc(app);
+            }
+            break;
+        case PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS:
+            if (app->active_view == VIEW_PSP_FONTS) app->fonts_page_details = !app->fonts_page_details;
+            break;
         case PLAYER_UI_SETTINGS_REMOVE_FONTS: player_app_fonts_remove_imports(app); break;
         case PLAYER_UI_SETTINGS_PSP_FONTS: (void)player_app_fonts_import_from_psp(app); break;
         case PLAYER_UI_SETTINGS_NONE:

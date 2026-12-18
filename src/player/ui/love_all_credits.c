@@ -23,6 +23,8 @@ const LoveAllCredit g_love_all_credits[] = {
      "John Kelley (John-K) and contributors"},
     {LOVE_ALL_ENTRY, "PPSSPP game key tables",
      NULL},
+    {LOVE_ALL_ENTRY, "PPSSPP updater font reader",
+     "PPSSPP Project and Draan"},
     {LOVE_ALL_ENTRY, "PPSSPP PSN image reader",
      NULL},
     {LOVE_ALL_ENTRY, "PPSSPP disc PGD reader",

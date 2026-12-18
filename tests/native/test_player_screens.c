@@ -389,7 +389,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_WIZ_COPY_FAILED, FLOW_WIZ_GUIDED, FLOW_ERROR_STOP, FLOW_ERROR_CRASH,
                FLOW_DISC_CHECKING, FLOW_DISC_SUPPORTED,
                FLOW_DISC_UNTESTED, FLOW_DISC_FONTS, FLOW_DISC_IMPORTED, FLOW_DISC_BLOCKED, FLOW_DISC_UNSUPPORTED,
-               FLOW_DISC_GUIDED, FLOW_SETTINGS, FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_ONLINE_ON,
+               FLOW_DISC_GUIDED, FLOW_SETTINGS, FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_ONLINE_DEVICE,
+               FLOW_SETTINGS_ONLINE_ON,
                FLOW_SETTINGS_ONLINE_PLAY, FLOW_SETTINGS_ONLINE_PLAY_CARD,
                FLOW_SETTINGS_ONLINE_PLAY_SERVERS,
                /* RetroAchievements (#1316): its consent card and its sign-in form. */
@@ -599,6 +600,8 @@ static PlayerUiAction draw_disc_case(NkUi *ui, FlowCase which) {
 
 static const char *const k_font_lines[18];
 static bool g_fonts_missing;
+static bool g_fonts_disc_added;
+static bool g_fonts_details;
 static const char k_no_fonts_summary[] =
     "None of the 18 PSP fonts is your PSP's original yet, so games show a stand-in that looks different.";
 
@@ -626,7 +629,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         NK_UI_STR(ADAPTER_MODE_ENHANCED), NK_UI_STR(ADAPTER_MODE_ACE)
     };
     memset(&settings, 0, sizeof(settings));
-    settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_ON ||
+    settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_DEVICE ||
+                    which == FLOW_SETTINGS_ONLINE_ON ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
                     which == FLOW_SETTINGS_ONLINE_NO_DISCORD
         ? PLAYER_UI_SETTINGS_PAGE_ONLINE
@@ -917,6 +921,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             "Nakagawa couldn't reach GitHub. Check your internet connection and try again "
             "later. Nothing was changed.";
     }
+    if (which == FLOW_SETTINGS_ONLINE_DEVICE) settings.host = NK_HOST_ANDROID;
     if (which == FLOW_SETTINGS_FONTS || which == FLOW_SETTINGS_FONTS_DEVICE) {
         if (which == FLOW_SETTINGS_FONTS_DEVICE) settings.host = NK_HOST_ANDROID;
         for (size_t i = 0u; i < sizeof(k_font_lines) / sizeof(k_font_lines[0]); ++i) {
@@ -924,8 +929,9 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         }
         settings.font_message = g_fonts_missing ? NULL : "Imported 3 fonts from C:/synthetic/psp-fonts.";
         settings.font_message_kind = PLAYER_UI_NOTE_DONE;
-        settings.font_summary = g_fonts_missing ? k_no_fonts_summary
-            : "3 of the 18 PSP fonts are your PSP's originals; the rest show a stand-in that looks different.";
+        settings.font_own_count = g_fonts_missing ? 0 : 3;
+        settings.font_disc_title = g_fonts_disc_added ? "Synthetic disc" : NULL;
+        settings.font_details = g_fonts_details;
     }
     settings.tools[0] = k_settings_tools[0];
     settings.tools[1] = k_settings_tools[1];
@@ -5362,13 +5368,24 @@ static void test_settings_pages(void) {
               strstr(dump, "For Test Game alone.") != NULL &&
               strstr(dump, "Library (16x)") != NULL &&
               strstr(dump, "Library (Enhanced)") != NULL &&
-              strstr(dump, "Texture pack folder") != NULL &&
+              strstr(dump, "Texture pack folder (Experimental)") != NULL &&
               strstr(dump, "\xE2\x80\xA6\"") == NULL,
           "a title page makes inherited values visible as Library values");
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_ADVANCED;
     CHECK(dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1200, dump, sizeof(dump)) &&
-              strstr(dump, "ACE ONLY") != NULL,
+              strstr(dump, "ACE ONLY") != NULL &&
+              strstr(dump, "Loading speed") != NULL,
           "Ace-only options carry a small condition tag");
+    g_enhanced_focus_id = PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_LOAD);
+    {
+        bool ok = dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1200, dump, sizeof(dump));
+        const char *panel = ok ? strstr(dump, "FOCUSED OPTION") : NULL;
+        const char *exp = panel != NULL ? strstr(panel, "Experimental.") : NULL;
+        const char *first = panel != NULL ? strstr(panel, "Automatic speeds up") : NULL;
+        CHECK(exp != NULL && first != NULL && exp < first,
+              "Loading speed panel description marks it Experimental before the old first words");
+    }
+    g_enhanced_focus_id = 0u;
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
     /* #2007: Settings has one row, which opens the page; the default and what Enhanced is live
        on that page. */
@@ -5411,6 +5428,13 @@ static void test_settings_pages(void) {
               activate_flow_button(PLAYER_UI_ID_SETTINGS_ONLINE_MODE, FLOW_SETTINGS_ONLINE).kind ==
                   PLAYER_UI_ACTION_NONE,
           "Online and developer shows one plain line instead of an inert online switch");
+    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
+              strstr(dump, "\"ONLINE PLAY: OFF\"") != NULL &&
+              strstr(dump, "ONLINE PLAY (EXPERIMENTAL)") == NULL,
+          "Online play stays plain on PC");
+    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE_DEVICE, dump, sizeof(dump)) &&
+              strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): OFF\"") != NULL,
+          "Online play carries the Experimental label on Android");
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "not encrypted") != NULL && strstr(dump, "SOCOM.CC") != NULL &&
               strstr(dump, "a4:c1:b2:c3:d4:e5") != NULL &&
@@ -6330,10 +6354,35 @@ static void test_settings_pages(void) {
           "a download refused at its signature offers the release page and Check again");
 }
 
-/* Walkthrough blocker: Settings > PSP fonts imports and removes the user's
-   PSP fonts and shows every slot's status, with the plain hint. */
+/* Settings > PSP fonts requires a selected disc and an explicit action.
+   The per-file list is available on request. */
 static void test_psp_fonts_page(void) {
     static char dump[CASE_DUMP_CAP];
+    CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) &&
+              strstr(dump, "Experimental") != NULL &&
+              strstr(dump, "GET FONTS FROM A GAME DISC") != NULL &&
+              strstr(dump, "Other ways") != NULL,
+          "PSP fonts offers an Experimental game-disc import and keeps other ways");
+    CHECK(strstr(dump, "Select a game disc in your library first.") != NULL &&
+              strstr(dump, "Japanese: synthetic fallback") == NULL &&
+              strstr(dump, "ltn15.pgf") == NULL,
+          "a closed details list hides individual files");
+    CHECK(activate_flow_button(PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS,
+                               FLOW_SETTINGS_FONTS).kind == PLAYER_UI_ACTION_NONE,
+          "the disc button cannot start without a selected disc");
+    g_fonts_disc_added = true;
+    CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) &&
+              strstr(dump, "Synthetic disc") != NULL,
+          "the selected disc is named before the import");
+    CHECK((PlayerUiSettingsOp)activate_flow_button(PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS,
+                                                   FLOW_SETTINGS_FONTS).primary ==
+              PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS,
+          "pressing the disc button asks for the explicit disc import");
+    g_fonts_disc_added = false;
+    CHECK((PlayerUiSettingsOp)activate_flow_button(PLAYER_UI_ID_SETTINGS_FONT_DETAILS,
+                                                   FLOW_SETTINGS_FONTS).primary ==
+              PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS,
+          "Show details toggles the per-file list");
     CHECK(activate_flow_button(PLAYER_UI_ID_SETTINGS_FONTS, FLOW_SETTINGS).kind ==
               PLAYER_UI_ACTION_SETTINGS &&
               (PlayerUiSettingsOp)activate_flow_button(PLAYER_UI_ID_SETTINGS_FONTS,
@@ -6353,34 +6402,44 @@ static void test_psp_fonts_page(void) {
               PLAYER_UI_SETTINGS_REMOVE_FONTS,
           "Remove imported fonts removes them");
     CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) &&
-              strstr(dump, "Optional.") != NULL && strstr(dump, "flash0:/font") != NULL &&
-              /* The dump holds one run per wrapped line, so each phrase is short
-                 enough to stay on one line. */
-              strstr(dump, "Copying the") != NULL &&
-              strstr(dump, "fonts from your PSP") != NULL &&
-              /* #2005: what a player without the PSP's fonts sees, before they decide.
-                 The Latin stand-ins have the PSP's Cyrillic letters; only rare Japanese
-                 and Korean characters are missing. */
+              strstr(dump, "3 of 18 PSP fonts imported.") != NULL &&
+              strstr(dump, "Optional.") != NULL &&
+              strstr(dump, "Copying the") != NULL && strstr(dump, "fonts from your PSP") != NULL &&
               strstr(dump, "Cyrillic") == NULL && strstr(dump, "rarely used characters") != NULL &&
-              strstr(dump, "Japanese and Korean fonts") != NULL &&
-              strstr(dump, "narrower") != NULL &&
-              strstr(dump, "Japanese: synthetic fallback") != NULL &&
-              strstr(dump, "Korean: synthetic fallback") != NULL &&
-              strstr(dump, "Latin 16: synthetic fallback") != NULL &&
+              strstr(dump, "Japanese and Korean fonts") != NULL && strstr(dump, "narrower") != NULL &&
+              strstr(dump, "flash0:/font") != NULL &&
               strstr(dump, "Imported 3 fonts") != NULL,
-          "the page says the fonts are optional, how to copy them, and every slot's status");
+          "the page shows the aggregate status and keeps the folder import instructions");
+
+    {
+        static const char *const slots[] = {"Japanese: synthetic fallback", "Korean: synthetic fallback",
+                                            "Latin 16: synthetic fallback"};
+        g_fonts_details = true;
+        CHECK(flow_case_text_whole_by_id(FLOW_SETTINGS_FONTS, 1280, 720, FLOW_ID_CARD,
+                                         slots, sizeof(slots) / sizeof(slots[0]), NULL),
+              "expanded details show the stand-in status through the last Latin slot");
+        g_fonts_details = false;
+    }
 
     /* #4315: with no imports, the first and last slots carry nk_font's full instruction.
        Read the scrolling card to the end and reject an ellipsis on either row. */
     {
         static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {640, 480}};
         static const char *const words[] = {"Japanese:", "Import", "font.", "Korean:", "Import", "font."};
+        static const char *const files[] = {"jpn0.pgf", "ltn0.pgf", "ltn15.pgf", "kr0.pgf"};
         const NkUiId set = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x0010E0u);
         const NkUiId wiz = NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x001060u);
         const NkUiId settings[] = {set, set, set, set + 17u, set + 17u, set + 17u};
         const NkUiId wizard[] = {wiz, wiz, wiz, wiz + 17u, wiz + 17u, wiz + 17u};
         int saved = g_flow_text_size_pct;
         g_fonts_missing = true;
+        CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) &&
+                  strstr(dump, "Using stand-in fonts") != NULL,
+              "the summary identifies stand-in fonts when none came from the PSP");
+        g_fonts_details = true;
+        CHECK(flow_case_text_whole_by_id(FLOW_SETTINGS_FONTS, 960, 540, FLOW_ID_CARD,
+                                         files, sizeof(files) / sizeof(files[0]), NULL),
+              "the expanded details list names the Japanese, Latin and Korean files");
         for (int pct = 100; pct <= 150; pct += 25) {
             g_flow_text_size_pct = pct;
             for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
@@ -6392,6 +6451,7 @@ static void test_psp_fonts_page(void) {
                       "the wizard shows the Japanese and Korean font instructions whole");
             }
         }
+        g_fonts_details = false;
         g_fonts_missing = false;
         g_flow_text_size_pct = saved;
     }
@@ -8121,7 +8181,7 @@ static void test_enhanced_walk_at_every_text_size(void) {
                 if (tab == PLAYER_UI_ENHANCED_GROUP_PICTURE &&
                     pages[g] == FLOW_SETTINGS_ACE_TITLE) {
                     stops[count] = PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE;
-                    names[count++] = "Texture pack folder";
+                    names[count++] = "Texture pack folder (Experimental)";
                 }
                 stops[count] = PLAYER_UI_ID_SETTINGS_BACK;
                 names[count++] = "Back";
