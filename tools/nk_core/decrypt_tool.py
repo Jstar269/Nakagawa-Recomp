@@ -5,10 +5,10 @@
 
 Compiles the portable C99 decryption engine under ``src/core`` into a
 cached helper binary under ``build/`` that the Python tooling and the
-test suite invoke.  The binary decrypts with the built-in game tables
-; a test may replace them with a key file of
-synthetic keys.  A missing entry fails closed naming the exact entry the
-container needs, and the firmware refusal runs before any key lookup.
+test suite invoke. Game decryption refuses firmware before any key lookup.
+Tests may replace the built-in game tables with a synthetic key file.
+The separate Experimental psar-fonts command needs the native font reader
+and the platform's private storage routines. It accepts no key file.
 """
 
 from __future__ import annotations
@@ -41,6 +41,18 @@ SOURCES = (
     "src/core/nk_decrypt_main.c",
 )
 
+CLI_SOURCES = SOURCES + (
+    "src/core/nk_psp_psar_fonts.c",
+    "src/core/nk_font.c",
+    "src/rt/pgf_public.c",
+    "src/core/nk_pgf_host.c",
+    "src/core/nk_platform_win32.c" if os.name == "nt" else "src/core/nk_platform_posix.c",
+)
+
+HOST_LIBS = (
+    ("-lshell32", "-lole32", "-luuid", "-lwinhttp", "-lbcrypt") if os.name == "nt" else ("-lm", "-pthread")
+)
+
 
 def _compiler() -> Optional[str]:
     return os.environ.get("CC") or shutil.which("gcc") or shutil.which("cc")
@@ -58,11 +70,14 @@ def find_or_build_tool(root: Union[Path, str]) -> Path:
 
     digest = hashlib.sha256()
     digest.update(cc.encode("utf-8"))
-    for rel in SOURCES:
+    digest.update(repr(HOST_LIBS).encode("utf-8"))
+    for rel in CLI_SOURCES:
         source = root / rel
         digest.update(rel.encode("utf-8"))
         digest.update(source.read_bytes())
-    for header in sorted((root / "src" / "core").rglob("*.h")):
+    headers = list((root / "src" / "core").rglob("*.h"))
+    headers.extend((root / "src" / "rt").glob("*.h"))
+    for header in sorted(headers):
         rel = header.relative_to(root).as_posix()
         digest.update(rel.encode("utf-8"))
         digest.update(header.read_bytes())
@@ -73,11 +88,8 @@ def find_or_build_tool(root: Union[Path, str]) -> Path:
 
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = [cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-I", str(root / "src" / "core")]
-    cmd.extend(str(root / rel) for rel in SOURCES)
-    if os.name == "nt":
-        # CommandLineToArgvW: nk_decrypt rebuilds its arguments as UTF-8 from the wide
-        # command line, so a non-ASCII profile path reaches it intact.
-        cmd.append("-lshell32")
+    cmd.extend(str(root / rel) for rel in CLI_SOURCES)
+    cmd.extend(HOST_LIBS)
     cmd.extend(["-o", str(out)])
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:

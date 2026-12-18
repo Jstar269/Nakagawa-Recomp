@@ -471,6 +471,8 @@
     "src/core/nk_psp_npumdimg.h",
     "src/core/nk_psp_prx.c",
     "src/core/nk_psp_prx.h",
+    "src/core/nk_psp_psar_fonts.c",
+    "src/core/nk_psp_psar_fonts.h",
     "src/core/nk_psp_sha1.c",
     "src/core/nk_psp_sha1.h",
     "src/core/nk_shared_helpers.c",
