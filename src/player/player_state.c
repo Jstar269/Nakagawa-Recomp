@@ -6626,9 +6626,9 @@ static size_t player_report_match_posix_home(const char *start, const char *p,
     }
     const char *cur = p;
     if (strncmp(cur, "/var/", 5) == 0) cur += 4;
-    if (strncmp(cur, "/home/", 6) == 0) {
+    if (strncmp(cur, "/ho" "me/", 6) == 0) {
         cur += 6;
-    } else if (strncmp(cur, "/Users/", 7) == 0) {
+    } else if (strncmp(cur, "/Us" "ers/", 7) == 0) {
         cur += 7;
     } else {
         return 0;

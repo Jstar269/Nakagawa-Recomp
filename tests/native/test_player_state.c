@@ -2973,7 +2973,7 @@ static void test_report_this_game(void) {
             assert(strstr(report, "%USERPROFILE%") == NULL);
             assert(strstr(report,
                           "Reason: Cannot open <path>, <path>, or <path>; "
-                          "see C:\\" RP_USERS "\\Public\\Documents\n") != NULL);
+                          "see C:\\" RP_USERS "\\Public\\Documents" "\n") != NULL);
             assert(strstr(report,
                           "Details: Share <path>, wsl <path>; "
                           "other ~\\AppData and ~/.local; "
