@@ -1198,13 +1198,13 @@ int ms0_try_legacy_flat_import(const char *guest_path, const char *host_path) {
         /* A partial copy left in place would be found by the next open, so the import would never
          * run again and the guest would read a truncated save as a whole one. */
         int removed = ms0_remove_import_utf8(host_path);
-        fprintf(stderr,
+        nk_guest_log(
                 "ms0: legacy flat import of '%s' from SR_FSDIR failed; the partial copy %s\n",
                 guest_path, removed ? "was removed" : "could not be removed");
         return 0;
     }
     atomic_fetch_add_explicit(&s_ms0_legacy_import_count, 1u, memory_order_release);
-    fprintf(stderr,
+    nk_guest_log(
             "ms0: imported legacy flat file '%s' from SR_FSDIR into unified Memory Stick root\n",
             guest_path);
     return 1;

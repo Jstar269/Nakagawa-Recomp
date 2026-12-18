@@ -1104,7 +1104,6 @@
     "src/rt/perf.h",
     "src/rt/pgd.c",
     "src/rt/pgd_api.h",
-    "src/rt/pgd_unavailable.c",
     "src/rt/pgf_api.h",
     "src/rt/pgf_public.c",
     "src/rt/prx_loader.c",

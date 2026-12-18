@@ -117,6 +117,8 @@ typedef struct {
     uint32_t extracted_visual_count;
     uint32_t extracted_layout_count;
     char last_played[32];
+    /* Player session only, like the package selection below. Never written to library.json. */
+    char last_startup_stop[96];
     /* A bundled demo or UI fixture, shown as SAMPLE. It exists only in memory:
        nk_library_save never writes it, so it cannot reach the user's library.json. */
     bool is_sample;

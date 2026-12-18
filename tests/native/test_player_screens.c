@@ -5402,7 +5402,7 @@ static void test_settings_pages(void) {
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "not encrypted") != NULL && strstr(dump, "SOCOM.CC") != NULL &&
               strstr(dump, "a4:c1:b2:c3:d4:e5") != NULL &&
-              strstr(dump, "your PC's hardware address") != NULL &&
+              strstr(dump, "your device's hardware address") != NULL &&
               strstr(dump, "\"PORT OFFSET: 10000\"") != NULL &&
               strstr(dump, "\"NEW CONSOLE ID\"") != NULL &&
               player_ui_server_accepts(':', NULL) && !player_ui_server_accepts(' ', NULL) &&
@@ -11085,6 +11085,39 @@ static void test_small_text_colours(void) {
         double wave = (enhanced_luminance(note_rgba) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05);
         CHECK(enhanced_contrast(note_rgba, theme.surface) >= 4.5 && wave >= 4.5,
               "Love All credits note reaches 4.5:1 on the ground and the brightest wave");
+
+        /* #4773: About's footnotes over the waves (source commit and data folder) and its
+           credits note inside the card reach 4.5:1 in every launcher theme. */
+        {
+            PlayerUiAboutModel about = {0};
+            about.logical_width = 1280.0f;
+            about.logical_height = 800.0f;
+            about.build_commit = "0123abc";
+            about.data_root_line = "Data folder: C:\\example";
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_about(ui, &about);
+            draw = end_frame(ui);
+            const NkUiId over_waves[2] = {
+                NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x00002Du),
+                NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x00002Fu)
+            };
+            for (size_t f = 0u; f < 2u; ++f) {
+                const NkUiDrawCmd *foot = find_command(draw, over_waves[f], NK_UI_DRAW_TEXT, 0u);
+                uint32_t foot_rgba = foot != NULL ? foot->rgba_pm : 0u;
+                double foot_wave =
+                    (enhanced_luminance(foot_rgba) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05);
+                CHECK(foot != NULL, "About draws its over-wave footnote");
+                CHECK(foot_rgba == theme.muted, "About over-wave footnote uses muted text");
+                CHECK(enhanced_contrast(foot_rgba, theme.surface) >= 4.5 && foot_wave >= 4.5,
+                      "About over-wave footnote reaches 4.5:1 on the ground and brightest wave");
+            }
+            const NkUiDrawCmd *credits_note = find_command(draw, 0x500003F0u, NK_UI_DRAW_TEXT, 0u);
+            uint32_t credits_rgba = credits_note != NULL ? credits_note->rgba_pm : 0u;
+            CHECK(credits_note != NULL, "About draws its credits note inside the card");
+            CHECK(credits_rgba == theme.muted, "About credits note uses muted text");
+            CHECK(enhanced_contrast(credits_rgba, theme.surface_raised) >= 4.5,
+                  "About credits note reaches 4.5:1 on its card");
+        }
         nk_ui_destroy(ui);
     }
 }
@@ -13481,6 +13514,21 @@ static void test_stalled_game_offers_stop_once(void) {
     CHECK(strstr(dump, "only a black screen") != NULL, "a dark-picture card names the black screen");
     CHECK(strstr(dump, "hasn't drawn anything new") == NULL, "a dark-picture card drops the no-frames text");
     CHECK(strstr(dump, "KEEP WAITING") != NULL, "the dark-picture card keeps Keep waiting");
+    model.stalled_game_dark_picture = false;
+    model.startup_stop = "PGD_SETUP_UNAVAILABLE";
+    model.host = NK_HOST_ANDROID;
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "PGD_SETUP_UNAVAILABLE") && strstr(dump, "DETAILS"),
+          "a named startup stop puts the code under Details");
+    CHECK(strstr(dump, "QUIT TO LIBRARY") && !strstr(dump, "KEEP WAITING") &&
+          !strstr(dump, "STOP GAME"), "only Quit to library ends a named startup stop");
+    CHECK(activate_title_button(PLAYER_UI_ID_TITLE_STALL_STOP_GAME, &model).kind ==
+              PLAYER_UI_ACTION_STALL_STOP_GAME, "Quit to library reaches the notice action");
     nk_ui_destroy(ui);
 }
 
@@ -14096,6 +14144,9 @@ static void check_saves_folder(NkUi *ui, PlayerUiSavesModel saves) {
         (void)player_ui_screen_saves(ui, &saves);
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, saves.has_saves ? "Backups are copies on this device."
+                                               : NK_UI_EN_REMOVE_SAVES_EMPTY),
+              "Saves describes local backups only when there are saves");
         CHECK((strstr(dump, "OPEN SAVE FOLDER") != NULL) == !android,
               "only desktop Saves cards show Open save folder");
         push_nav(ui, NK_UI_DIR_RIGHT);
@@ -16486,6 +16537,31 @@ static void test_package_actions_by_host(NkUi *ui) {
     }
 }
 
+/* These lines are shared by Android and desktop. Check the full English
+   strings, including text below the scroll area or beyond a clamp. */
+static void test_shared_device_words(void) {
+    static const char *const lines[] = {
+        NK_UI_EN_SHARED_DEVELOPER_DESCRIPTION,
+        NK_UI_EN_SHARED_NICKNAME_DESCRIPTION,
+        NK_UI_EN_SHARED_ONLINE_PLAY_CUSTOM_SERVER,
+        NK_UI_EN_FORM_SERVER_ADDRESS_HELP,
+        NK_UI_EN_SETTINGS_ONLINE_PLAY_NO_CONSOLE_ID,
+        NK_UI_EN_SETTINGS_ONLINE_PLAY_CONSOLE_ID_FORMAT,
+        NK_UI_EN_SETTINGS_ONLINE_CONSENT_CONSOLE_ID,
+        NK_UI_EN_SETTINGS_ONLINE_CONSENT_UNSHARED_DATA,
+        NK_UI_EN_DEVLOG_PRIVACY_NOTE,
+        NK_UI_EN_REMOVE_SAVES_USAGE_FORMAT,
+        NK_UI_EN_SETTINGS_UPDATE_LEAD,
+        NK_UI_EN_SETTINGS_REPORT_LEAD,
+        NK_UI_EN_SETTINGS_FACTORY_RESET_NO_USER_DATA,
+    };
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        CHECK(!strstr(lines[i], "this PC") && !strstr(lines[i], "your PC") &&
+                  !strstr(lines[i], "PC's") && !strstr(lines[i], "computer"),
+              lines[i]);
+    }
+}
+
 static void test_host_words_on_android(void) {
     NkUiTextBackend text = screen_test_text_backend();
     NkUiConfig config;
@@ -16530,7 +16606,7 @@ static void test_host_words_on_android(void) {
               strstr(frame, "\"TEST THIS DEVICE\"") != NULL,
           "on Android the empty library says this device and offers no drop");
 
-    for (step = 0; step <= 2; step += 2) { /* welcome, then choose a disc */
+    for (step = 0; step <= 2; ++step) { /* welcome, options, then choose a disc */
         memset(&wizard, 0, sizeof(wizard));
         wizard.step = step;
         wizard.logical_width = 1280.0f;
@@ -16551,6 +16627,9 @@ static void test_host_words_on_android(void) {
                       strstr(dump, "A device with a recent graphics driver") != NULL &&
                       strstr(dump, "Touch, a controller, or a keyboard and mouse") != NULL,
                   "on Android the welcome step names the device and its inputs");
+        } else if (step == 1) {
+            CHECK(dump_says(dump, NK_UI_EN_SHARED_DEVELOPER_DESCRIPTION),
+                  "the Android wizard shows the shared developer log description");
         } else {
             CHECK(strstr(dump, "\"Choose a disc image below.\"") != NULL,
                   "on Android the choose step only says to choose");
@@ -16561,10 +16640,15 @@ static void test_host_words_on_android(void) {
         (void)player_ui_screen_wizard(ui, &wizard);
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
-        CHECK(step == 0 ? strstr(dump, "Your games stay on this PC.") != NULL &&
-                              strstr(dump, "Keyboard and mouse, or a controller") != NULL
-                        : strstr(dump, "or drop an .iso file onto this window.") != NULL,
-              "a PC's wizard keeps its words");
+        if (step == 1) {
+            CHECK(dump_says(dump, NK_UI_EN_SHARED_DEVELOPER_DESCRIPTION),
+                  "the desktop wizard shows the shared developer log description");
+        } else {
+            CHECK(step == 0 ? strstr(dump, "Your games stay on this PC.") != NULL &&
+                                  strstr(dump, "Keyboard and mouse, or a controller") != NULL
+                            : strstr(dump, "or drop an .iso file onto this window.") != NULL,
+                  "a PC's wizard keeps its words");
+        }
     }
 
     memset(&title, 0, sizeof(title));
@@ -18067,6 +18151,7 @@ int main(int argc, char **argv) {
     test_disc_verify_line_badge_and_note();
     test_binding_labels_fit();
     test_input_chip_words();
+    test_shared_device_words();
     test_android_inbox_page();
     test_host_words_on_android();
     test_android_fonts_offer_no_psp_search();

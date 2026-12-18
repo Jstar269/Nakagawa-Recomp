@@ -33,10 +33,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    inside the app's private storage ([#4871](https://github.com/Jstar269/nakagawa-recomp/issues/4871)). A
    matching title or disc ID is not evidence that two different revisions of the image match.
 
-   Until the package is copied over, the game's page on the phone shows **BUILD PACKAGE** (and setup may tell
-   you to build the package next). Do not choose **BUILD PACKAGE** on the phone: Android cannot build packages
-   yet ([#4869](https://github.com/Jstar269/nakagawa-recomp/issues/4869)). Build the package on your PC in
-   step 3 and copy it over in step 4.
+   Until the package is copied over, the game's page on Android shows no build button and instead tells you to
+   build for Android on a PC and copy the package to the device. Build the package on your PC in step 3 and
+   copy it over in step 4.
 3. **Build on the PC.** On a desktop Nakagawa build that offers Android export, open the game's page and choose
    **Build for Android (Experimental)** if it is offered. Choose **Choose APK**, select the same APK you
    installed on the handheld, then choose **Build**, or **Build again** if the dialog shows a ready export for
@@ -265,7 +264,7 @@ Hosted CI's Android launcher build job builds that launcher-only APK for arm64-v
 clean checkout, with the versions listed under [Prerequisites](#prerequisites), on every change
 that runs the native gates ([`CI.md`](CI.md#android-launcher-build)). It builds and packages;
 it does not run the APK. It keeps the APK for 14 days as the artifact
-`nakagawa-android-arm64-debug`, for [testing on a phone](#test-on-a-phone). The same job then
+`nakagawa-android-arm64-debug`, for [testing on a device](#test-on-a-device). The same job then
 builds the showcase packages of step 2 against that APK's `libSDL3.so`, with PSPDEV for the PRXs,
 and checks each `lib<game>.so`'s ELF header, load and dynamic segments, dependencies and
 symbols against what an API 29 device provides; it does not load the library
@@ -550,7 +549,7 @@ The PC player runs the same build from a game's page: **Build for Android (Exper
 a dialog where **Choose APK** picks the APK and **Build** starts it. The build runs in the
 dialog, never in the PC build's card or the PC package's status, and logs to
 `logs/build_<disc-id>_android.log`. When it is written, a card gives the export's folder, how to
-copy it to the phone and **Open folder**. A missing or unusable NDK opens one screen that names
+copy it to the device and **Open folder**. A missing or unusable NDK opens one screen that names
 the NDK version and how to install it, with **Check again**; any other refusal shows its words
 and the log ([Build for Android](PLAYER_UI_DESIGN.md#build-for-android-built)). If the build
 tools are missing, the dialog opens BUILD PACKAGE's consent card first: nothing downloads
@@ -688,7 +687,7 @@ The steps, and what each one removes:
 4. **Import and play.** Installs the inbox build after checking it again. The old build is already gone at
    this point; if this check fails, the game has no build until a working one is in the inbox.
 
-A build on the phone also needs a C compiler, GNU Make and CPython in the APK. Android lets an
+A build on the device also needs a C compiler, GNU Make and CPython in the APK. Android lets an
 app run only the programs it ships in its native library folder, so those would ship there as
 `lib*.so` files. `nk_platform_spawn_tool` starts only programs in that folder, and on Android the
 package builder's Python is the APK's `libnk_python.so` there. The default APK bundles none of
@@ -749,13 +748,13 @@ exit and boot-event files and the app folder, which `TitleActivity` sets from Ja
 an arm64 library loaded by path under translation. The title library now applies it first
 (`nk_platform_android_import_environment` in `nk_android_title_main`).
 
-## Test on a phone
+## Test on a device
 
-A physical arm64 phone (Android 10 or later) can run the debug APK. Two routes:
+A physical arm64 device (Android 10 or later) can run the debug APK. Two routes:
 
 | Route | Needs | Gives |
 | --- | --- | --- |
-| A. Install the CI build on the phone | A GitHub sign-in on the phone | The launcher only |
+| A. Install the CI build on the device | A GitHub sign-in on the device | The launcher only |
 | B. Install from the PC with `adb` | A USB cable, and the PC build above for the showcase demos | The launcher, the showcase demos, and a log to review locally |
 
 **Keep the old app if it holds a save or setup you want.** Android will not install an
@@ -916,7 +915,7 @@ after an uninstall on a physical device.
 
 ### Route A: install the CI build, no PC
 
-1. On the phone, open the repository's **Actions** tab, workflow **CI**, and the latest run on
+1. On the device, open the repository's **Actions** tab, workflow **CI**, and the latest run on
    `main` (or on the pull request you are testing). On the run's summary page, under
    **Artifacts**, download `nakagawa-android-arm64-debug`. It downloads as a `.zip`.
 2. Open the `.zip` in the **Files** app and extract it. You get `app-debug.apk`.
@@ -931,10 +930,10 @@ needs route B.
 
 ### Route B: install from the PC with adb
 
-1. On the phone, turn on **Developer options**: **Settings** > **About phone**, tap **Build
+1. On the device, turn on **Developer options**: **Settings** > **About phone**, tap **Build
    number** seven times. Then, in **Settings** > **System** > **Developer options**, turn on
    **USB debugging**.
-2. Connect the phone by USB and accept the debugging prompt on the phone. `adb devices` lists it
+2. Connect the device by USB and accept the debugging prompt on the device. `adb devices` lists it
    as `device`.
 3. Build the APK with the showcase demos bundled ([Build](#build), with `-Pnk.abis=arm64-v8a`),
    or use the CI artifact from route A for the launcher alone. Install it:
@@ -944,11 +943,11 @@ needs route B.
    ```
 
 4. Start the launcher from the app drawer. An APK built with `nk.demos` carries the showcase
-   demos where the library looks for them. Whether a phone lists them and starts them with
+   demos where the library looks for them. Whether a device lists them and starts them with
    **Play** has not been checked; so far only the emulator under ARM translation has, which is
    not a device result ([Run in the emulator](#run-in-the-emulator), [Limits](#limits)). The
    `adb shell am start` command under [Run in the emulator](#run-in-the-emulator) starts one
-   directly. On a phone, `<app files>` is the same `/data/user/0/io.github.jstar269.nakagawa/files`.
+   directly. On a device, `<app files>` is the same `/data/user/0/io.github.jstar269.nakagawa/files`.
 
 ### What to try
 
@@ -957,7 +956,7 @@ needs route B.
   animates, with sound, and returning leaves no "Game couldn't start" message. Note whether it
   turns to landscape: in the portrait emulator it stayed portrait, letterboxed. If the library is empty, the log says why
   (`Showcase <disc> (<id>) skipped: ...`).
-- **Rotate** the phone while the demo runs.
+- **Rotate** the device while the demo runs.
 - **Fold and unfold** while the demo runs. The screen size changes, so the presenter has to
   recreate its swapchain.
 - **Background and return.** Press Home while the demo runs, wait ten seconds, and switch back;
@@ -980,7 +979,7 @@ needs route B.
 ### What to report
 
 For each item: what you did, what you saw (a short screen recording helps), and whether it
-recovered. Add the phone model, its Android version (**Settings** > **About phone**), and which
+recovered. Add the device model, its Android version (**Settings** > **About phone**), and which
 build you installed (the CI run's link, or the commit you built).
 
 With route B, capture the app's own log. Clear the log first, run the steps, then save it:
@@ -1009,7 +1008,7 @@ names, private paths, credentials and game-derived details. Do not attach app da
 ## Native tests on a device
 
 The native CTest set (the core, launcher-state and UI tests, and the runtime's coroutine, FP
-conversion and GE reference selftests) builds for arm64-v8a with the NDK and runs on a phone over
+conversion and GE reference selftests) builds for arm64-v8a with the NDK and runs on a device over
 `adb`, without Gradle or the APK. Configure the top-level CMake project with the NDK's toolchain
 file and `NK_ANDROID_TEST_DIR`, a folder under `/data/local/tmp`:
 
@@ -1051,7 +1050,7 @@ skipped.
 
 ## On-device toolchain
 
-To compile a title's generated C on the phone, the APK can carry a C toolchain: clang and lld
+To compile a title's generated C on the device, the APK can carry a C toolchain: clang and lld
 21.1.8, GNU make 4.4.1, CPython 3.15.2 and a sysroot for `aarch64-linux-android29`. None of it comes
 from the NDK. `tools/android_toolchain.py` builds clang, lld, the runtimes, the sysroot and make
 from pinned sources, and stages the official CPython Android release unchanged
@@ -1225,7 +1224,7 @@ holding the import lock can refuse another disc import until its call returns or
 | Disc import | The system document picker (SAF) hands the launcher a document URI. A background copy checks the provider's length when available and checks the local write against the bytes received. A second file with the same name is refused. See [Picked discs and fonts](#picked-discs-and-fonts) for cancellation, recovery and removal. The Android picker round trip has not been run on a device. |
 | Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the stock arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); four retail games built this way have been imported on one phone and reached their first screens; none was played beyond those screens in that test. A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **IMPORT AND PLAY** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
-| Building on the phone | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
+| Building on the device | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. While the app is in the background the scheduler holds the game: no guest time, VBLANK or alarm passes for the time away, its sound is held once, and a pause menu left open stays open on return. The same holds during text entry or a dialog, and when SDL delivers the background and return events together after the return, as it does when its event pump blocks while the app is paused. Losing focus alone does not pause the game. Checked by host selftests only; the scheduler's background hold has not run on a device. |
 | Input | SDL gamepads reach the runtime's ordinary input path. Without a controller the game window draws an on-screen touch pad (#4211): L and R in the top corners with Pause between them, the D-pad and the stick on the left, the face buttons on the right, Select and Start at the bottom, kept out of a display cutout and the system's gesture strips (SDL's safe area). The drawn zones are the zones fingers press, from one table (`nk_touch_zones` in `src/core/nk_input_profile.h`). While a game controller is open the pad hides and touches on it press nothing (a finger held as the controller connects lets go; touch works again as soon as the last controller disconnects). A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad, does not count: the runtime counts a gamepad as a game controller only when it has a stick (two axes) or a hat, SDL's own test for a device that is a controller, so with one the pad stays; it also hides while the pause overlay or the game's on-screen keyboard has the input; `SR_TOUCH_PAD=0` turns it off, touch and drawing both. The host touch and in-game UI selftests cover the pad. Device testing is pending. |
 | Video | The FFmpeg H.264 subset builds for Android; it has not been run on a device. |
