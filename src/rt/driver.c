@@ -24,6 +24,9 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 #include "recomp.h"
+#ifdef SR_SDL3VK
+#include "gpu_sdl3vk/sdl3vk.h"
+#endif
 #include "../core/nk_shared_helpers.h"
 #include "debug.h"
 #include "title_config.h"
@@ -995,6 +998,11 @@ have_image:;
         s_driver_pause_host.enter = gui_pause_enter;
         s_driver_pause_host.frame = gui_pause_frame;
         s_driver_pause_host.leave = gui_pause_leave;
+#ifdef SR_SDL3VK
+        s_driver_pause_host.backgrounded = sdl3vk_app_backgrounded;
+        s_driver_pause_host.drain = gui_pump;
+        s_driver_pause_host.take_away_periods = sdl3vk_take_away_periods;
+#endif
     }
     sr_sched_pause_host = &s_driver_pause_host;
 

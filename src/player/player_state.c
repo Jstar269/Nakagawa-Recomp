@@ -774,6 +774,13 @@ void player_app_sync_library(PlayerApp *app) {
             app->selected_game_index = app->game_count - 1;
         }
     }
+    /* Play can still be waiting for the event loop when the library changes. */
+    if (app->request_launch) {
+        app->request_launch_index = player_app_resolve_game(app, &app->request_launch_game);
+        if (app->request_launch_index < 0) player_app_discard_launch_request(app);
+    }
+    if (app->outdated.reminder_visible && !player_app_rebuild_reminder_visible(app))
+        app->outdated.reminder_visible = false;
     /* Each title's package variant follows its enhancement setting before any
        check or launch reads the entries. */
     player_app_refresh_title_enhancements(app);
@@ -1075,6 +1082,23 @@ int player_app_find_game_by_image(const PlayerApp *app, const char *disc_id,
         }
     }
     return -1;
+}
+
+PlayerGameIdentity player_game_identity(const GameRecord *game) {
+    PlayerGameIdentity identity;
+    memcpy(identity.disc_id, game->disc_id, sizeof(identity.disc_id));
+    memcpy(identity.iso_path, game->iso_path, sizeof(identity.iso_path));
+    return identity;
+}
+
+int player_app_resolve_game(const PlayerApp *app, const PlayerGameIdentity *identity) {
+    if (!app || !identity || !identity->disc_id[0]) return -1;
+    /* An open page normally still has its game selected. Avoid a scan every frame. */
+    int index = app->selected_game_index;
+    if (index >= 0 && index < app->game_count &&
+        strcmp(app->games[index].disc_id, identity->disc_id) == 0 &&
+        strcmp(app->games[index].iso_path, identity->iso_path) == 0) return index;
+    return player_app_find_game_by_image(app, identity->disc_id, identity->iso_path);
 }
 
 int player_app_count_games_with_disc_id(const PlayerApp *app, const char *disc_id) {
@@ -5878,7 +5902,10 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->request_launch)
         player_app_discard_launch_request(app);
-    if (app->active_view != view) app->content_flow_serial++;
+    if (app->active_view != view) {
+        app->content_flow_serial++;
+        app->asking_cancel = false;
+    }
     /* The summary of dropped files is for the library, once: it goes when the library is
        left after showing it, and not while more dropped images still wait to open. */
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY &&
@@ -7601,10 +7628,7 @@ static const char *player_android_package_inbox(const char *root, const GameReco
     snprintf(relative, sizeof(relative), "packages/%s", disc);
     if (!player_join_path(path, sizeof(path), root, relative) ||
         !nk_platform_path_missing(path)) return NULL;
-    snprintf(relative, sizeof(relative), "packages/%s/%s", disc, NK_AOT_COMPLETION_MANIFEST);
-    if (!player_join_path(path, sizeof(path), inbox, relative) ||
-        !nk_platform_file_exists(path)) return NULL;
-    return inbox;
+    return nk_title_manifest_inbox_ready(inbox, disc) ? inbox : NULL;
 }
 
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game) {
@@ -8109,6 +8133,11 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     return true;
 }
 
+const char *player_package_not_ready_text(NkHostKind host) {
+    return host == NK_HOST_ANDROID ? NK_UI_STR(ADAPTER_IMPORT_FAILED)
+                                   : NK_UI_STR(ADAPTER_PACKAGE_NOT_READY);
+}
+
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (!app || !work) return false;
     player_launch_work_release(work);
@@ -8124,7 +8153,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE) {
         player_app_set_error(app, "RUNTIME_PACKAGE_NOT_READY", "Game not ready",
-                             "This game isn't ready to start yet. Build or repair its game files, then try again.",
+                             player_package_not_ready_text(nk_platform_host_kind()),
                              "Back to library", VIEW_LIBRARY);
         player_set_boundary_text(app, work->package_error[0] ? work->package_error :
                                      "Runtime package is missing or incompatible.");
@@ -8324,6 +8353,7 @@ void player_app_request_launch(PlayerApp *app, int game_index) {
     }
     app->request_launch = true;
     app->request_launch_index = game_index;
+    app->request_launch_game = player_game_identity(&app->games[game_index]);
 }
 
 static bool player_copy_bounded_text(char *destination, size_t destination_size,
@@ -9474,6 +9504,16 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
             "Back to build", VIEW_BUILDING_PACKAGE);
         return false;
     }
+    /* Starting here would reset the session and drop the handle of a cancelled build
+       that has not ended (#4456). */
+    if (app->build_session.stop_pending) {
+        player_app_set_error(
+            app, "PACKAGE_BUILD_IN_PROGRESS", "Package build still stopping",
+            "A package build you cancelled has not stopped yet. Wait a moment, then start "
+            "the build again.",
+            "Back to library", VIEW_LIBRARY);
+        return false;
+    }
     if (game_index < 0 || game_index >= app->game_count) return false;
     /* A build for Android is the stock package, so the entry's enhancement has no say. */
     GameRecord target;
@@ -9895,10 +9935,31 @@ bool player_app_rebuild_package(PlayerApp *app, int game_index) {
     return player_app_start_package_build(app, game_index);
 }
 
+static bool player_job_can_cancel(PlayerApp *app) {
+    const PackageBuildSession *build = &app->build_session;
+    if (app->active_view == VIEW_BUILDING_PACKAGE)
+        return build->is_building && !build->is_complete && !build->is_failed &&
+               !build->is_cancelled;
+    if (app->active_view != VIEW_PREREQ_PROGRESS || app->prerequisites.cancel_requested)
+        return false;
+    if (app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP) {
+        /* Leave a published result for the launcher's next poll. */
+        bool finished = false;
+        if (app->prerequisite_job_started)
+            package_builder_bootstrap_python_poll(&app->bootstrap_session, NULL,
+                &finished, NULL, NULL, 0, NULL, 0);
+        return !finished;
+    }
+    return app->prerequisites.phase == PLAYER_PREREQ_DOWNLOAD &&
+           (!app->prerequisite_fetcher_started ||
+            (build->is_building && !build->prerequisite_install_complete && !build->is_failed));
+}
+
 void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms) {
     if (!app) return;
     bool building = app->build_session.is_building;
     package_builder_poll(&app->build_session, current_time_ms);
+    if (app->asking_cancel && !player_job_can_cancel(app)) app->asking_cancel = false;
     /* The prerequisite fetcher also uses this session. Even a failed build
        can leave new files behind. */
     if (building && !app->build_session.is_building) player_app_request_storage_sizes(app, true, false);
@@ -9911,10 +9972,37 @@ void player_app_cancel_package_build(PlayerApp *app) {
 
 void player_app_back_from_build(PlayerApp *app) {
     if (!app) return;
-    /* Back follows the visible button, even while the child finishes after PASS. */
-    if (!app->build_session.is_complete || app->build_session.is_failed)
+    if (app->asking_cancel) {
+        player_app_answer_cancel_job(app, false);
+    } else if (app->active_view == VIEW_PREREQ_CONSENT) {
+        player_app_prereq_cancel(app);
+    } else if (app->active_view == VIEW_PREREQ_PROGRESS) {
+        app->asking_cancel = player_job_can_cancel(app);
+    } else if (app->active_view == VIEW_BUILDING_PACKAGE) {
+        /* Input precedes the frame poll. A finished build just leaves (#4476),
+           even while its child is still exiting after PASS. */
+        package_builder_refresh(&app->build_session);
+        if (player_job_can_cancel(app))
+            app->asking_cancel = true;
+        else
+            player_app_set_view(app, VIEW_LIBRARY);
+    }
+}
+
+void player_app_answer_cancel_job(PlayerApp *app, bool cancel) {
+    if (!app || !app->asking_cancel) return;
+    app->asking_cancel = false;
+    if (!cancel) return;
+    /* A result can arrive between drawing the question and applying its action. */
+    if (app->active_view == VIEW_BUILDING_PACKAGE || app->prerequisite_fetcher_started)
+        package_builder_refresh(&app->build_session);
+    if (!player_job_can_cancel(app)) return;
+    if (app->active_view == VIEW_PREREQ_PROGRESS) {
+        player_app_prereq_cancel(app);
+    } else {
         player_app_cancel_package_build(app);
-    player_app_set_view(app, VIEW_LIBRARY);
+        if (app->build_session.is_cancelled) player_app_set_view(app, VIEW_LIBRARY);
+    }
 }
 
 bool player_app_build_ready_for_check(const PlayerApp *app) {
@@ -9959,6 +10047,7 @@ bool player_app_prereq_begin(PlayerApp *app, int game_index,
                              bool python_missing, bool toolchain_missing) {
     if (!app || game_index < 0 || game_index >= app->game_count ||
         (!python_missing && !toolchain_missing)) return false;
+    app->asking_cancel = false;
     memset(&app->prerequisites, 0, sizeof(app->prerequisites));
     app->prerequisites.phase = PLAYER_PREREQ_CONSENT;
     snprintf(app->prerequisites.disc_id, sizeof(app->prerequisites.disc_id), "%s",
@@ -10002,6 +10091,7 @@ void player_app_prereq_update_progress(PlayerApp *app, const char *item,
 void player_app_prereq_complete(PlayerApp *app) {
     if (!app || (app->prerequisites.phase != PLAYER_PREREQ_BOOTSTRAP &&
                  app->prerequisites.phase != PLAYER_PREREQ_DOWNLOAD)) return;
+    app->asking_cancel = false;
     app->prerequisites.phase = PLAYER_PREREQ_INSTALLED;
     app->prerequisites.resume_build_pending = true;
     app->prerequisite_job_started = false;
@@ -10020,6 +10110,7 @@ void player_app_prereq_fail(PlayerApp *app, const char *code,
              "%s", message && message[0] ? message :
              "The build tools could not be installed. Check your internet connection and free "
              "disk space, then try again.");
+    app->asking_cancel = false;
     app->prerequisites.phase = PLAYER_PREREQ_FAILED;
     if (strcmp(app->prerequisites.error_code, "CLI_NOT_FOUND") == 0) {
         player_app_set_cli_not_found_error(app, "Retry download",
@@ -10073,6 +10164,7 @@ void player_app_prereq_finish_cancel(PlayerApp *app) {
     if (!app) return;
     app->prerequisites.cancel_requested = false;
     app->prerequisites.resume_build_pending = false;
+    app->asking_cancel = false;
     app->prerequisites.phase = PLAYER_PREREQ_CANCELLED;
     app->prerequisite_job_started = false;
     app->prerequisite_fetcher_started = false;
@@ -10251,6 +10343,25 @@ bool player_app_request_user_folder(PlayerApp *app, NkPathType kind) {
     return player_app_request_open_folder(app, path);
 }
 
+/* Remove build tools while something may still use them: which card for which state, first
+   match wins. A card names only what the player can do in that state; Pause only while the
+   queue screen offers it (player_app_build_queue_offers_pause, the same rule the screen
+   draws its rows by).
+   1. The tools download or install runs: wait for it, or cancel it.
+   2. A build runs, and the queue screen offers Pause (the queue lists a game and is neither
+      paused nor held): "Pause the queue". Waiting for this build is not enough, since the
+      queue starts its next game after it.
+   3. A build runs, and the queue screen offers no Pause (no queue, a paused or held queue, or
+      one whose games all left the library): wait for that build, named as the player knows
+      it: "the build for Android" for an Android export, else "the package build".
+   4. A cancelled build has not stopped yet: wait, or end its process by hand.
+   5. No build runs, but the queue screen offers Pause (between two queued builds): as 2.
+   6. Otherwise the removal goes ahead, unless a build lock is held or cannot be checked
+      (package_builder_remove_downloaded_tools says which). Its notice, on Build tools and
+      cache, adds the queue's next build when a game the queue would still build waits. */
+static const char k_remove_tools_queue_text[] =
+    "There are games in the build queue. Pause the queue before removing the build tools.";
+
 void player_app_remove_prerequisites(PlayerApp *app) {
     if (!app) return;
     /* The download comes first: it runs in the build session, so is_building is
@@ -10264,12 +10375,53 @@ void player_app_remove_prerequisites(PlayerApp *app) {
                              "Back to settings", VIEW_SETTINGS);
         return;
     }
-    /* Rebuild all can be running behind the confirmation card. */
+    /* The build queue goes on: it starts its next game once the one that builds has ended
+       and been checked, and that game would find the tools gone (#4457). A paused or held
+       queue starts nothing by itself, so its games alone do not hold the tools (#4449); the
+       notice below says what Resume will need then. Nor does a game that left the library:
+       the queue builds it no more (#4485 is the queue that stops on such a game). */
+    bool queue_goes_on = player_app_build_queue_offers_pause(app);
+    /* A build can be running behind the confirmation card. When it is one of the queue's
+       games, waiting for it alone is not enough. */
     if (app->build_session.is_building) {
         player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
-                             "Wait for the package build to finish, then remove the build tools.",
+                             queue_goes_on ? k_remove_tools_queue_text
+                             : player_app_build_session_is_android_export(app)
+                                 ? "Wait for the build for Android to finish, then remove "
+                                   "the build tools."
+                                 : "Wait for the package build to finish, then remove the "
+                                   "build tools.",
                              "Back to settings", VIEW_SETTINGS);
         return;
+    }
+    /* A cancelled build that had not ended keeps running until the build poll reaps
+       it (#4456). Name the process, so a build that never ends can be ended by hand. */
+    if (app->build_session.stop_pending) {
+        char why[400];
+        snprintf(why, sizeof(why),
+                 "A package build you cancelled has not stopped yet, so it may still be "
+                 "using the build tools. Wait a moment, then try again. If it does not "
+                 "stop, end process %d in your system's task manager or restart the "
+                 "computer, then remove the build tools.",
+                 app->build_session.process.process_id);
+        player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use", why,
+                             "Back to settings", VIEW_SETTINGS);
+        return;
+    }
+    /* Between two queued builds is_building is false: the one that ended waits for its
+       package check, and then the next waits for the queue's next step. */
+    if (queue_goes_on) {
+        player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
+                             k_remove_tools_queue_text, "Back to settings", VIEW_SETTINGS);
+        return;
+    }
+    /* A game the queue would still build waits: one the queue screen lists. */
+    bool queue_pending = false;
+    for (int i = 0; i < app->rebuild_queue.count; i++) {
+        if (app->rebuild_queue.entries[i].state == PLAYER_REBUILD_PENDING &&
+            player_app_build_queue_entry_game(app, i) >= 0) {
+            queue_pending = true;
+        }
     }
     char data_root[NK_MAX_PATH];
     char code[48];
@@ -10284,11 +10436,17 @@ void player_app_remove_prerequisites(PlayerApp *app) {
             app->prerequisites.items.items[i].installed = false;
         app->prerequisites.item_count = 0;
         app->prerequisites.phase = PLAYER_PREREQ_IDLE;
-        /* Either way the page the player lands on says what happened: Build tools and cache,
-           where they asked (#4762). */
+        /* No probe here of which tools the next build would use (that would start the
+           bundle's Python on this thread): the sentence holds for the bundle, tools on
+           PATH and a new download alike. Build tools and cache shows it, where the removal
+           was asked (#4762); with a game the queue would still build waiting, it says what
+           that build will need (#4457). */
         snprintf(app->settings_result, sizeof(app->settings_result), "%s",
                  message[0] ? message
-                            : "Build tools removed. The next build asks before downloading them again.");
+                 : queue_pending && package_builder_toolchain_download_available()
+                     ? "Build tools removed. The queue's next build looks for tools again and "
+                       "may ask to download them."
+                     : "Build tools removed. The next build asks before downloading them again.");
         player_app_set_view(app, VIEW_BUILD_CACHE);
         return;
     }
@@ -17511,8 +17669,7 @@ bool player_app_request_play(PlayerApp *app, int game_index) {
         nk_platform_file_exists(game->iso_path) && player_app_selected_package_outdated(app, game)) {
         player_app_discard_launch_request(app);
         app->outdated.reminder_visible = true;
-        snprintf(app->outdated.reminder_disc_id, sizeof(app->outdated.reminder_disc_id),
-                 "%s", game->disc_id);
+        app->outdated.reminder_game = player_game_identity(game);
         return false;
     }
     player_app_request_launch(app, game_index);
@@ -17521,7 +17678,7 @@ bool player_app_request_play(PlayerApp *app, int game_index) {
 
 bool player_app_rebuild_reminder_visible(const PlayerApp *app) {
     return app && app->outdated.reminder_visible &&
-           player_app_find_game_by_disc_id(app, app->outdated.reminder_disc_id) >= 0;
+           player_app_resolve_game(app, &app->outdated.reminder_game) >= 0;
 }
 
 /* A build of the reminder's game that starts under the open reminder closes it:
@@ -17530,10 +17687,10 @@ bool player_app_rebuild_reminder_visible(const PlayerApp *app) {
    for good, not hiding it, keeps it from coming back when the build ends (#4658). */
 static void player_rebuild_reminder_close_if_building(PlayerApp *app) {
     if (app->outdated.reminder_visible && app->build_session.is_building &&
-        strcmp(app->build_session.disc_id, app->outdated.reminder_disc_id) == 0) {
+        strcmp(app->build_session.disc_id, app->outdated.reminder_game.disc_id) == 0) {
         app->outdated.reminder_visible = false;
         player_dev_log_add(app, "launch", "%s: reminder closed, its package rebuilds",
-                           app->outdated.reminder_disc_id);
+                           app->outdated.reminder_game.disc_id);
     }
 }
 
@@ -17542,9 +17699,9 @@ void player_app_rebuild_reminder_play_anyway(PlayerApp *app) {
     player_rebuild_reminder_close_if_building(app);
     if (!app->outdated.reminder_visible) return;
     app->outdated.reminder_visible = false;
-    int index = player_app_find_game_by_disc_id(app, app->outdated.reminder_disc_id);
+    int index = player_app_resolve_game(app, &app->outdated.reminder_game);
     if (index < 0) return;
-    if (!player_played_anyway(app, app->outdated.reminder_disc_id)) {
+    if (!player_played_anyway(app, app->outdated.reminder_game.disc_id)) {
         int slots = (int)(sizeof(app->outdated.played_anyway) /
                           sizeof(app->outdated.played_anyway[0]));
         if (app->outdated.played_anyway_count == slots) {
@@ -17554,7 +17711,7 @@ void player_app_rebuild_reminder_play_anyway(PlayerApp *app) {
         }
         snprintf(app->outdated.played_anyway[app->outdated.played_anyway_count++],
                  sizeof(app->outdated.played_anyway[0]), "%s",
-                 app->outdated.reminder_disc_id);
+                 app->outdated.reminder_game.disc_id);
     }
     player_app_request_launch(app, index);
 }
@@ -17562,7 +17719,8 @@ void player_app_rebuild_reminder_play_anyway(PlayerApp *app) {
 void player_app_rebuild_reminder_rebuild_now(PlayerApp *app) {
     if (!app || !app->outdated.reminder_visible) return;
     app->outdated.reminder_visible = false;
-    (void)player_app_rebuild_enqueue(app, app->outdated.reminder_disc_id);
+    if (player_app_resolve_game(app, &app->outdated.reminder_game) < 0) return;
+    (void)player_app_rebuild_enqueue(app, app->outdated.reminder_game.disc_id);
 }
 
 const PlayerRebuildEntry *player_app_rebuild_entry(const PlayerApp *app,
@@ -17901,6 +18059,26 @@ bool player_app_build_queue_has_waiting(const PlayerApp *app) {
     if (!app || !app->rebuild_queue.active) return false;
     for (int i = 0; i < app->rebuild_queue.count; i++) {
         if (player_rebuild_waiting(&app->rebuild_queue.entries[i])) return true;
+    }
+    return false;
+}
+
+int player_app_build_queue_entry_game(const PlayerApp *app, int entry) {
+    if (!app || !app->rebuild_queue.active || entry < 0 || entry >= app->rebuild_queue.count ||
+        entry >= MAX_LIBRARY_GAMES ||
+        !player_rebuild_waiting(&app->rebuild_queue.entries[entry])) {
+        return -1;
+    }
+    return player_app_find_game_by_disc_id(app, app->rebuild_queue.entries[entry].disc_id);
+}
+
+bool player_app_build_queue_offers_pause(const PlayerApp *app) {
+    if (!app || !app->rebuild_queue.active || app->rebuild_queue.paused ||
+        app->rebuild_queue.held) {
+        return false;
+    }
+    for (int i = 0; i < app->rebuild_queue.count; i++) {
+        if (player_app_build_queue_entry_game(app, i) >= 0) return true;
     }
     return false;
 }
@@ -18251,10 +18429,14 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         queue->deferred_start_error.error_code[0] = '\0';
     }
     /* Paused: the person's Pause, or a build that could not start. A build
-       that ran when Pause came was followed above; no next one starts. A finished
-       build whose package check has not reported keeps its session, whoever
-       started it: the next build would drop that check (#4558). */
+       that ran when Pause came was followed above; no next one starts. A cancelled
+       build whose process has not ended yet still owns the session, and a start now
+       would be refused and pause the queue: wait, and the next game starts by itself
+       once package_builder_poll has reaped it. A finished build whose package check
+       has not reported keeps its session, whoever started it: the next build would
+       drop that check (#4558). */
     if (queue->paused || queue->held || app->build_session.is_building ||
+        app->build_session.stop_pending ||
         player_app_build_check_outstanding(app) ||
         app->launch_pending || player_prerequisite_flow_active(app)) return;
     /* First, every waiting game the queue has nothing to build for leaves the

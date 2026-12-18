@@ -11,10 +11,10 @@
  * as GPL-3.0-or-later.
  *
  * Modified for this project (see src/core/PROVENANCE.md):
- *   - the DRM BB MAC (type 3) and cipher (type 1, decrypt) subset a PSN UMD
- *     image needs: sceDrmBBMacInit/Update/Final, bbmac_getkey and
- *     sceDrmBBCipherInit/Update/Final.  sceDrmBBMacFinal2, the fixed-key
- *     and PGD functions and the encrypt direction are not ported;
+ *   - the DRM BB MAC (types 1 and 3) and cipher (type 1, decrypt) for
+ *     PSN UMD images and disc PGD. Final2 compares all bytes and returns
+ *     NK_PSP_ERR_INTEGRITY on mismatch. The PGD reader lives in src/rt.
+ *     sceNpDrmGetFixedKey and the encrypt direction are not ported;
  *   - every call takes an NkPspCtx: keyvault rows 0x38, 0x39 and 0x63 go
  *     through the engine's kirk4/kirk7 passes and the loc_1CD4, loc_1CE4
  *     and loc_1CF4 constants are KeyStore entries (amctrl.loc_*), so the
@@ -122,6 +122,7 @@ static int sub_158(NkPspCtx *ctx, u8 *buf, int size, u8 *key, int key_type)
 
 
 // type:
+//      1: fixed key, plain MAC
 //      2: use fuse id (refused: CONTEXT_REQUIRED)
 //      3: use fixed id
 int sceDrmBBMacInit(NkPspCtx *ctx, MAC_KEY *mkey, int type)
@@ -130,7 +131,7 @@ int sceDrmBBMacInit(NkPspCtx *ctx, MAC_KEY *mkey, int type)
 	memset(mkey, 0, sizeof(*mkey));
 	if (type == 2)
 		return refuse_fuse_id(ctx, "this DRM BB MAC (type 2)");
-	if (type != 3) {
+	if (type != 1 && type != 3) {
 		return nk_psp_fail(ctx, NK_PSP_ERR_UNSUPPORTED, NULL,
 		                   "DRM BB MAC type %d is not part of the built-in "
 		                   "decryption boundary", type);
@@ -148,7 +149,7 @@ int sceDrmBBMacUpdate(NkPspCtx *ctx, MAC_KEY *mkey, const u8 *buf, int size)
 
 	if (ctx == NULL || mkey == NULL || size < 0 || (buf == NULL && size != 0))
 		return NK_PSP_ERR_INTERNAL;
-	if (mkey->type != 3 || mkey->pad_size < 0 || mkey->pad_size > 16 ||
+	if ((mkey->type != 1 && mkey->type != 3) || mkey->pad_size < 0 || mkey->pad_size > 16 ||
 	    size > INT_MAX - 16) {
 		return nk_psp_fail(ctx, NK_PSP_ERR_INTERNAL, NULL,
 		                   "DRM BB MAC state is not initialised");
@@ -220,7 +221,7 @@ int sceDrmBBMacFinal(NkPspCtx *ctx, MAC_KEY *mkey, u8 *buf, const u8 *vkey)
 	const u8 *loc_1CD4 = NULL;
 
 	if (ctx == NULL || mkey == NULL || buf == NULL) return NK_PSP_ERR_INTERNAL;
-	if (mkey->type != 3 || mkey->pad_size < 0 || mkey->pad_size > 16) {
+	if ((mkey->type != 1 && mkey->type != 3) || mkey->pad_size < 0 || mkey->pad_size > 16) {
 		return nk_psp_fail(ctx, NK_PSP_ERR_INTERNAL, NULL,
 		                   "DRM BB MAC state is not initialised");
 	}
@@ -286,6 +287,24 @@ int sceDrmBBMacFinal(NkPspCtx *ctx, MAC_KEY *mkey, u8 *buf, const u8 *vkey)
 
 _exit:
 	return retv;
+}
+
+int sceDrmBBMacFinal2(NkPspCtx *ctx, MAC_KEY *mkey, const u8 *tag, const u8 *vkey)
+{
+	u8 actual[16], plain[16];
+	unsigned diff = 0;
+	if (!mkey || !tag) return NK_PSP_ERR_INTERNAL;
+	int type = mkey->type;
+	int rc = sceDrmBBMacFinal(ctx, mkey, actual, vkey);
+	if (rc) return rc;
+	if (type == 3) {
+		rc = do_kirk7(ctx, plain, tag, 16, AMCTRL_BBMAC_CODE);
+		if (rc) return rc;
+		tag = plain;
+	}
+	for (int i = 0; i < 16; i++) diff |= actual[i] ^ tag[i];
+	return diff ? nk_psp_fail(ctx, NK_PSP_ERR_INTEGRITY, NULL,
+	                          "DRM BB MAC mismatch") : NK_PSP_OK;
 }
 
 // get key from bbmac

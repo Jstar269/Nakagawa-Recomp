@@ -140,6 +140,7 @@ static int flat_entry_length(const char *name)
         {"kirk.ecdsa.gy2", 20},
         {"kirk.ecdsa.px1", 20},
         {"kirk.ecdsa.py1", 20},
+        {NK_PSP_PGD_DNAS_KEY, 16},
         {"amctrl.loc_1CD4", 16},
         {"amctrl.loc_1CE4", 16},
         {"amctrl.loc_1CF4", 16},
