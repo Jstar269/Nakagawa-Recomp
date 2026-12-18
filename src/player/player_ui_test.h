@@ -66,7 +66,8 @@ enum {
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE = -20261208,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN = -20261211,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT = -20261215,
-    PLAYER_UI_TEST_ACTION_CLIPBOARD = -20261216
+    PLAYER_UI_TEST_ACTION_CLIPBOARD = -20261216,
+    PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD = -20261217
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -234,6 +235,7 @@ void player_ui_test_report_held_action_dropped(const char *disc_id);
 /* Hooks where the UI-test build reports or answers instead of acting. */
 void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *dialog);
 bool player_ui_test_messagebox_fails(void);
+bool player_ui_test_window_fails(void);
 void player_ui_test_report_open_url(const char *url);
 void player_ui_test_report_copied_details(bool copied, const char *report);
 PackageHttpOpen player_ui_test_update_transport(void);
@@ -364,6 +366,7 @@ static inline void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *d
     (void)dialog;
 }
 static inline bool player_ui_test_messagebox_fails(void) { return false; }
+static inline bool player_ui_test_window_fails(void) { return false; }
 static inline void player_ui_test_report_open_url(const char *url) { (void)url; }
 static inline void player_ui_test_report_copied_details(bool copied, const char *report) {
     (void)copied; (void)report;

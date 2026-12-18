@@ -4628,26 +4628,29 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIs(saved.get("nickname_asked"), True)
 
     def test_next_ui_settings_edits_the_nickname(self) -> None:
-        """#2197: Settings > Online and developer > Nickname opens the editor on its keyboard.
-        Typing on a physical keyboard moves focus to Done, so Enter saves what was typed; an
-        empty Done (Backspace on nothing, then Enter) is refused and leaves the nickname as it
-        was; Cancel returns to the row. Failing-before: the page had no Nickname row."""
+        """#2197, #4873: Settings > Online and developer > Nickname opens the editor on its
+        keyboard. Typing on a physical keyboard moves focus to Done, so Enter saves what was
+        typed; an empty Done (Backspace on nothing, then Enter) closes the editor and keeps the
+        nickname as it was with no refusal; Cancel returns to the row. Failing-before: the page
+        had no Nickname row."""
         run = self.next_ui_run(
             "online-settings",
             ("WAIT_MS=100", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100", "TEXT=Kai", "KEY_RETURN",
              "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_BACKSPACE", "KEY_RETURN",
-             "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
+             "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
             settings={"nickname": "Old name", "nickname_asked": True})
         trail = self.focus_trail(run)
         self.assertEqual(trail[:4], [self.SETTINGS_FOCUS["developer"], self.SETTINGS_NICKNAME,
                                      self.NICKNAME_KEY_Q, self.NICKNAME_SAVE], trail)
         self.assertEqual(trail[-1], self.SETTINGS_NICKNAME, "Cancel returns to the row")
+        self.assertNotIn("refused=1", str(run["stdout"]),
+                         "empty Done does not show a refusal")
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "online_settings", "the editor keeps the page")
         settings = run["settings"]
         assert isinstance(settings, dict)
-        self.assertEqual(settings.get("nickname"), "Kai", "Save kept it; the empty Save did not")
+        self.assertEqual(settings.get("nickname"), "Kai", "Save kept it; the empty Save did too")
         # Typing stops at the 32-byte cap: 33 letters save as 32.
         capped = self.next_ui_run(
             "online-settings",
@@ -5293,6 +5296,80 @@ class NativePlayerUiTests(unittest.TestCase):
                                  f"{name}: the refused Done keeps the editor open as it was")
                 self.assertNotEqual(self.focus_trail(run)[-1], self.SETTINGS_NICKNAME,
                                     f"{name}: the editor did not close")
+                self.assertIn("refused=1", str(run["stdout"]),
+                              f"{name}: spaces alone shows the refusal")
+
+    def test_next_ui_nickname_done_with_nothing_typed_keeps_shown_name(self) -> None:
+        """#4873: Done with nothing typed keeps what the field shows, both on the first-launch
+        prompt (keeps Player and marks nickname_asked, no refusal) and in Settings (keeps the
+        current non-default nickname and closes the editor, no refusal). Only spaces typed on the
+        first-launch prompt is still refused. Failing-before: Done with nothing typed refused and
+        kept the prompt/editor open."""
+        first = self.next_ui_run("nickname-prompt", ("WAIT_MS=300", "PAD_START", "WAIT_MS=200"))
+        self.assertIn(self.NICKNAME_KEY_Q, self.focus_trail(first),
+                      "the first-launch prompt opened")
+        self.assertNotIn("refused=1", str(first["stdout"]),
+                         "first-launch Done with nothing typed shows no refusal")
+        saved_first = first["settings"]
+        self.assertIsInstance(saved_first, dict, "first-launch Done with nothing typed saves")
+        assert isinstance(saved_first, dict)
+        self.assertEqual(saved_first.get("nickname"), "Player")
+        self.assertIs(saved_first.get("nickname_asked"), True)
+        again = self.next_ui_run("nickname-prompt", ("WAIT_MS=300",), settings=saved_first)
+        self.assertNotIn(self.NICKNAME_KEY_Q, self.focus_trail(again),
+                         "the prompt does not come back after Done with nothing typed")
+
+        old = {"nickname": "Old name", "nickname_asked": True}
+        settings_run = self.next_ui_run(
+            "online-settings",
+            ("WAIT_MS=100", "PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100",
+             "PAD_START", "WAIT_MS=200"),
+            settings=dict(old))
+        self.assertNotIn("refused=1", str(settings_run["stdout"]),
+                         "Settings Done with nothing typed shows no refusal")
+        self.assertEqual(self.focus_trail(settings_run)[-1], self.SETTINGS_NICKNAME,
+                         "Settings Done with nothing typed closes the editor")
+        saved_settings = settings_run["settings"]
+        kept = saved_settings.get("nickname") if isinstance(saved_settings, dict) else old["nickname"]
+        self.assertEqual(kept, "Old name", "Settings Done with nothing typed keeps the nickname")
+
+        spaces_first = self.next_ui_run(
+            "nickname-prompt", ("WAIT_MS=300", "TEXT=   ", "KEY_RETURN", "WAIT_MS=200"))
+        self.assertIn("refused=1", str(spaces_first["stdout"]),
+                      "first-launch spaces alone is still refused")
+        self.assertEqual(self.nickname_states(spaces_first)[-1], ("   ", "3 / 32 bytes"),
+                         "first-launch spaces alone keeps the prompt open")
+        self.assertFalse(isinstance(spaces_first["settings"], dict) and
+                         spaces_first["settings"].get("nickname_asked") is True,
+                         "first-launch spaces alone does not mark the prompt answered")
+
+    def test_next_ui_port_and_server_editors_still_refuse_empty_done(self) -> None:
+        """#4873: the port offset and custom server editors share the nickname editor widget,
+        and an empty Done there must still be refused and keep the editor open."""
+        focus = self.SETTINGS_FOCUS
+        port_run = self.next_ui_run(
+            "online-play-settings",
+            ("WAIT_MS=100", "KEY_DOWN", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100",
+             "PAD_START", "WAIT_MS=200"),
+            settings={"nickname": "Player", "nickname_asked": True})
+        self.assertIn("refused=1", str(port_run["stdout"]),
+                      "port editor refuses an empty Done")
+        self.assertNotEqual(self.focus_trail(port_run)[-1], focus["online_play_port"],
+                            "port editor stays open after an empty Done")
+        self.assertEqual(self.nickname_states(port_run)[-1], ("", "0 / 5 bytes"),
+                         "port editor still shows empty text while open")
+
+        server_run = self.next_ui_run(
+            "online-play-servers",
+            ("WAIT_MS=200",) + ("KEY_DOWN", "WAIT_MS=60") * 5 +
+            ("KEY_RETURN", "WAIT_MS=100", "PAD_START", "WAIT_MS=200"),
+            settings={"nickname": "Player", "nickname_asked": True})
+        self.assertIn("refused=1", str(server_run["stdout"]),
+                      "server editor refuses an empty Done")
+        self.assertNotEqual(self.focus_trail(server_run)[-1], focus["online_play_server"],
+                            "server editor stays open after an empty Done")
+        self.assertNotIn("online_play_card", [view for view, _ in self.screens(server_run)],
+                         "server editor does not open the consent card on empty Done")
 
     def test_next_ui_nickname_physical_tab_moves_focus_and_is_not_shift(self) -> None:
         """#2197 review N3: a physical Tab is the toolkit's focus cycle (NK_UI_EV_CYCLE) in the
@@ -10293,6 +10370,30 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["next_focus"], self.TITLE_PRIMARY,
                          "PLAY has focus once the package check turns it on")
 
+    def test_title_disables_play_while_another_package_rebuilds(self) -> None:
+        """#4328: exercise the title adapter with Authentic ready while Ace builds."""
+        run = self.run_player(
+            "ready", ("WAIT_PACKAGE_STATUS=OK,10000", "KEY_RETURN",
+                      "START_OTHER_PACKAGE_BUILD", "END_OTHER_PACKAGE_BUILD"),
+            post_build_ready=True, wait_background=True,
+        )
+        self.assert_next_ui_active(str(run["stdout"]))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        building = [frame for frame in frames if frame["package_building"] == "1"]
+        self.assertTrue(building, run["stdout"])
+        for frame in building:
+            self.assertEqual(frame["next_route"], "2")  # title
+            self.assertEqual(frame["next_package"], self.PACKAGE_READY)
+            self.assertTrue(frame["next_primary_label"].startswith("disabled:REBUILDING"),
+                            frame["next_primary_label"])
+            self.assertEqual(frame["next_primary"], "0")  # PLAYER_UI_PRIMARY_NONE
+        after = frames[-1]
+        self.assertEqual(after["package_building"], "0")
+        self.assertEqual(after["next_route"], "2")
+        self.assertEqual(after["next_primary_label"], "PLAY")
+        self.assertEqual(after["next_primary"], "1")  # PLAYER_UI_PRIMARY_PLAY
+
     ROUTE_REBUILD = "7"
     OUTDATED_LABEL = "Built_by_an_older_Nakagawa._Rebuild_for_the_latest_fixes."
     # The scan hashes this checkout's source tree: well under a second here, a few on a
@@ -11722,6 +11823,7 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.run_player(
             "library",
             ("CLOSE", "CLOSE"),
+            width=640, height=480,
             env_extra={
                 "NK_UI_TEST_GAME_RUNNING": "1",
                 "NK_UI_TEST_MESSAGEBOX_FAIL": "1",
@@ -11730,6 +11832,15 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[0]["game_running"], "1")
+        self.assertEqual((frames[1]["running"], frames[1]["game_running"]), ("1", "1"),
+                         "The first close must keep the launcher and game running")
+        self.assertEqual(len(frames), 3, "The second close quits")
+        # The draw list is reported before its frame record. Read just the
+        # frame between the two close requests, even if the text wraps.
+        first_close = str(run["stdout"]).split("[PLAYER_UI_TEST] frame=")[1]
+        lines = re.findall(r"^\[PLAYER_UI_TEST\] quit_notice text=(.*)$", first_close, re.M)
+        self.assertEqual(" ".join(line.strip() for line in lines),
+                         "A game is still running. Close again to quit and lose anything it hasn't saved.")
         self.assertEqual(frames[-1]["game_running"], "1")
         self.assertEqual(frames[-1]["running"], "0")
         self.assertIn("Repeat the close request", run["stderr"])
@@ -11740,6 +11851,15 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(dialogs[0]["message"],
                          "A game is still running.\nQuitting closes it, and anything "
                          "since the game's last save is lost.")
+
+    def test_close_without_a_game_needs_no_confirmation(self) -> None:
+        run = self.run_player("library", ("CLOSE",), env_extra={"NK_UI_TEST_MESSAGEBOX_FAIL": "1"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[0]["game_running"], "0")
+        self.assertEqual(frames[1]["running"], "0")
+        self.assertNotIn("QUIT_DIALOG", run["stdout"])
+        self.assertNotIn("quit_notice", run["stdout"])
 
     # SDL3's Windows message box does not widen a button for a long label: it
     # showed "Close game and quit" as "ose game and qu". Labels this short fit.
@@ -11866,12 +11986,72 @@ class FirstRunRouteTests(unittest.TestCase):
         )
         return env
 
-    def run_route(self, scratch: Path, args: Sequence[str]) -> subprocess.CompletedProcess:
+    def run_route(self, scratch: Path, args: Sequence[str], *,
+                  env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        env = self.scratch_env(scratch)
+        if env_extra:
+            env.update(env_extra)
         return subprocess.run(
             [str(PLAYER_EXE), *args, f"--runtime-root={scratch / 'runtime'}"],
-            cwd=ROOT, env=self.scratch_env(scratch), capture_output=True, text=True,
+            cwd=ROOT, env=env, capture_output=True, text=True,
             timeout=120, check=False,
         )
+
+    def test_window_startup_failures_report_the_error_and_show_a_box(self) -> None:
+        # No script or capture on an interactive start. The dummy video driver
+        # keeps even the successful CreateWindow off the desktop.
+        for operation, failure in (
+            ("SDL_Init", {"SDL_VIDEO_DRIVER": "missing-video-driver"}),
+            ("SDL_CreateWindow", {"NK_UI_TEST_WINDOW_FAIL": "1"}),
+            ("SDL_CreateRenderer", {"SDL_RENDER_DRIVER": "missing-render-driver"}),
+        ):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                scratch = Path(tmp)
+                result = self.run_route(
+                    scratch, [f"--user-data-root={scratch / 'data'}"],
+                    env_extra={"SDL_VIDEO_DRIVER": "dummy", "SR_WINDOW_HIDDEN": "1", **failure})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertRegex(result.stderr, rf"(?m)^{operation} failed: \S.*$")
+                self.assertEqual(
+                    [line for line in result.stderr.splitlines() if "DIALOG_HIDDEN" in line],
+                    ["[PLAYER] DIALOG_HIDDEN (SR_WINDOW_HIDDEN is set, so no box opened): "
+                     "Nakagawa Recomp can't start: Nakagawa can't open its window. "
+                     "Update your graphics driver, then start it again. [answered: OK]"],
+                    result.stderr)
+
+    def test_window_startup_failure_stays_quiet_for_captures_and_scripts(self) -> None:
+        for option in ("--screenshot", "--ui-test-events=CLOSE"):
+            with self.subTest(option=option), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                scratch = Path(tmp)
+                arg = f"--screenshot={scratch / 'shot.bmp'}" if option == "--screenshot" else option
+                result = self.run_route(
+                    scratch, [f"--user-data-root={scratch / 'data'}", arg],
+                    env_extra={"SDL_VIDEO_DRIVER": "missing-video-driver", "SR_WINDOW_HIDDEN": "1"})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("SDL_Init failed:", result.stderr)
+                self.assertNotIn("DIALOG_HIDDEN", result.stderr)
+
+    def test_window_startup_failure_stays_quiet_for_headless_launch(self) -> None:
+        for experimental in (False, True):
+            with self.subTest(experimental=experimental), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                scratch = Path(tmp)
+                args = ["--headless-launch"]
+                if experimental:
+                    iso = scratch / "experimental.iso"
+                    executable = build_plain_mips_elf() + bytes(i % 251 for i in range(70000))
+                    create_test_iso_with_executables(
+                        iso, executable, disc_id="ULUS99998", title="Experimental Fixture")
+                    args = [f"--iso={iso}", "--launch-now", *args]
+                result = self.run_route(
+                    scratch, args, env_extra={"SDL_VIDEO_DRIVER": "dummy",
+                                              "SDL_RENDER_DRIVER": "missing-render-driver",
+                                              "SR_WINDOW_HIDDEN": "1"})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                if experimental:
+                    self.assertIn("EXPERIMENTAL_LAUNCH_UNAVAILABLE", result.stderr)
+                self.assertIn("SDL_CreateRenderer failed: missing-render-driver not available",
+                              result.stderr.splitlines())
+                self.assertNotIn("DIALOG_HIDDEN", result.stderr)
 
     def test_bad_startup_iso_opens_error_card_and_keeps_launcher_running(self) -> None:
         with tempfile.TemporaryDirectory(prefix=".first-run-invalid-iso-", dir=ROOT) as tmp:

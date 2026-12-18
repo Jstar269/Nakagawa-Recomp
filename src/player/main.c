@@ -3162,7 +3162,15 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         } else if (action->title_index < (size_t)app->game_count) {
             int index = (int)action->title_index;
             const char *disc_id = app->games[index].disc_id;
-            if (op == PLAYER_UI_QUEUE_ADD) {
+            if (action->choice_index >= 0 && (op == PLAYER_UI_QUEUE_REMOVE ||
+                op == PLAYER_UI_QUEUE_EARLIER || op == PLAYER_UI_QUEUE_LATER)) {
+                int at = action->choice_index;
+                if (at < app->rebuild_queue.count &&
+                    strcmp(app->rebuild_queue.entries[at].disc_id, disc_id) == 0) {
+                    (void)player_app_build_queue_edit(app, at, op == PLAYER_UI_QUEUE_REMOVE ? 0
+                        : op == PLAYER_UI_QUEUE_EARLIER ? -1 : 1);
+                }
+            } else if (op == PLAYER_UI_QUEUE_ADD) {
                 (void)player_app_build_queue_add(app, index);
             } else if (op == PLAYER_UI_QUEUE_REMOVE) {
                 (void)player_app_build_queue_remove(app, disc_id);
@@ -3176,7 +3184,18 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     if (action->kind == PLAYER_UI_ACTION_REBUILD) {
         /* Games an older Nakagawa built: the prompt, the library banner, the
            launch reminder and the title page's Rebuild. */
-        switch ((PlayerUiRebuildOp)action->primary) {
+        PlayerUiRebuildOp op = (PlayerUiRebuildOp)action->primary;
+        if (action->choice_index == 1) {
+            if (op == PLAYER_UI_REBUILD_ALL) {
+                (void)player_app_rebuild_packages(app, NULL);
+            } else if (op == PLAYER_UI_REBUILD_NOW && player_app_rebuild_reminder_visible(app)) {
+                (void)player_app_rebuild_packages(app, app->outdated.reminder_disc_id);
+            } else if (op == PLAYER_UI_REBUILD_TITLE && action->title_index < (size_t)app->game_count) {
+                (void)player_app_rebuild_packages(app, app->games[action->title_index].disc_id);
+            }
+            return;
+        }
+        switch (op) {
             case PLAYER_UI_REBUILD_ALL:
                 if (player_app_rebuild_prompt_visible(app)) {
                     player_app_rebuild_prompt_answer(app, true);
@@ -3689,6 +3708,14 @@ static bool player_package_status_start_next(
     PlayerRuntimePackageCacheEntry *cached =
         &app->runtime_package_cache[index];
     cached->explicit_retry_pending = false;
+    if (job->build_session_generation && player_app_rebuild_queue_owns_build(app)) {
+        if (!player_app_rebuild_check_target(app, index, &job->game)) {
+            /* Another image of this disc is being checked. */
+            job->build_session_generation = 0;
+        } else if (job->game.enhancement_package_id[0]) {
+            player_app_enhancement_sources(app, &job->enhancement_sources);
+        }
+    }
     bool same_game = player_runtime_package_cache_entry_is_for(cached, &job->game);
     if (same_game) {
         job->prior_status_valid = cached->status_valid;
@@ -3760,6 +3787,19 @@ static void player_package_status_finish(PlayerApp *app,
        permanent failure badge that outranks that later result. */
     if (current_index >= 0) {
         player_app_runtime_package_worker_start_failed_clear(app, &job->game);
+    }
+    /* The build may be for a different package than PLAY. Settle that
+       exact session without publishing its result to the selected card. */
+    if (current_index < 0 && build_check_pending && *build_check_pending &&
+        build_check_cache_generation && job->build_session_generation &&
+        job->build_session_generation == app->rebuild_queue.build_generation &&
+        player_app_rebuild_queue_owns_build(app)) {
+        int index = player_app_find_built_game(app, job->game.disc_id, job->game.iso_path);
+        *build_check_pending = false;
+        *build_check_cache_generation = 0;
+        player_app_rebuild_queue_build_checked(app, index >= 0 &&
+            job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available);
+        if (index >= 0) player_package_status_queue_game(app, index, true, requested, force_requested);
     }
     if (current_index >= 0 && cache_generation_matches) {
         if (job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available) {
@@ -8575,9 +8615,19 @@ static int player_command_line_launch(PlayerRun *run) {
     return PLAYER_RUN_CONTINUE;
 }
 
+/* SDL allows a parentless box even before video starts. Keep the original
+   error on stderr too: without a video target the box itself can fail. */
+static void player_show_start_failure(const PlayerRun *run, const char *message) {
+    if (!run->interactive_window || run->app.launch_headless) return;
+    if (run->window) SDL_HideWindow(run->window);
+    player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
+                                        "Nakagawa Recomp can't start", message, NULL);
+}
+
 /* Opens the SDL window and renderer and creates the launcher UI. */
 static int player_open_window(PlayerRun *run) {
     PlayerApp *app = &run->app;
+    run->interactive_window = run->screenshot_path == NULL && !player_ui_test_active(&run->ui_test);
     nk_title_manifest_set_cancel_check(player_closing, NULL);
 
     /* Android: the system's Back reaches the launcher only as SDLK_AC_BACK, which goes back
@@ -8589,6 +8639,7 @@ static int player_open_window(PlayerRun *run) {
     /* Initialize SDL3 */
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        player_show_start_failure(run, NK_UI_STR(ADAPTER_WINDOW_FAILED));
         return 1;
     }
     /* SDL keeps the display awake from video start. The launcher is a menu that can stay open
@@ -8597,9 +8648,6 @@ static int player_open_window(PlayerRun *run) {
     if (!SDL_EnableScreenSaver())
         fprintf(stderr, "The display's sleep setting could not be restored: %s\n", SDL_GetError());
 
-    run->interactive_window = run->screenshot_path == NULL
-        && !player_ui_test_active(&run->ui_test)
-        ;
     SDL_DisplayID startup_display = 0;
     memset(&run->usable_bounds, 0, sizeof(run->usable_bounds));
     run->have_usable_bounds = false;
@@ -8658,16 +8706,16 @@ static int player_open_window(PlayerRun *run) {
     }
 
     Uint32 win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (run->screenshot_path != NULL
-        || player_ui_test_active(&run->ui_test)
-    ) {
+    if (!run->interactive_window) {
         win_flags |= SDL_WINDOW_HIDDEN;
     }
 
-    run->window = SDL_CreateWindow(NK_APP_NAME, run->startup_window.width,
-                                          run->startup_window.height, win_flags);
+    run->window = player_ui_test_window_fails() ? NULL :
+        SDL_CreateWindow(NK_APP_NAME, run->startup_window.width,
+                         run->startup_window.height, win_flags);
     if (!run->window) {
         fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+        player_show_start_failure(run, NK_UI_STR(ADAPTER_WINDOW_FAILED));
         SDL_Quit();
         return 1;
     }
@@ -8708,6 +8756,7 @@ static int player_open_window(PlayerRun *run) {
     run->renderer = SDL_CreateRenderer(run->window, NULL);
     if (!run->renderer) {
         fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
+        player_show_start_failure(run, NK_UI_STR(ADAPTER_WINDOW_FAILED));
         SDL_DestroyWindow(run->window);
         SDL_Quit();
         return 1;
@@ -8729,11 +8778,7 @@ static int player_open_window(PlayerRun *run) {
                                             !player_ui_nk_built_with_launcher(),
                                             message, sizeof(message));
         fprintf(stderr, "[PLAYER] LAUNCHER_UNAVAILABLE: %s\n", message);
-        if (run->interactive_window) {
-            SDL_HideWindow(run->window);
-            player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
-                                                "Nakagawa Recomp can't start", message, NULL);
-        }
+        player_show_start_failure(run, message);
         SDL_DestroyRenderer(run->renderer);
         SDL_DestroyWindow(run->window);
         SDL_Quit();

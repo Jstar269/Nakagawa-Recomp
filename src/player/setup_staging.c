@@ -5,6 +5,7 @@
 #define _DEFAULT_SOURCE
 
 #include "setup_staging.h"
+#include "../ui/nk_ui_text.h"
 
 #include "nk_disc_expand.h"
 #include "nk_iso.h"
@@ -1200,39 +1201,35 @@ static bool stage_record_matches(const char *tree, const char *identity,
 
 /* Plain words for a failed extraction. The extractor's own technical detail
  * follows the sentence when it adds something. */
-static void stage_title_extraction_message(NkResult result, const char *detail,
-                                           char *message, size_t message_size) {
-    const char *sentence;
+const char *player_stage_extraction_text(NkHostKind host, NkResult result) {
     switch (result) {
         case NK_ERROR_CANCELLED:
-            sentence = "[STAGE_CANCELLED] Setup was cancelled before the game's files were in place, so nothing was added. Start setup again whenever you are ready.";
-            break;
+            return "[STAGE_CANCELLED] Setup was cancelled before the game's files were in place, so nothing was added. Start setup again whenever you are ready.";
         case NK_ERROR_FILE_NOT_FOUND:
-            sentence = "[STAGE_REQUIRED_FILE_MISSING] The disc image or the game program on it could not be found. Check that the disc image file is still there and complete, then try again.";
-            break;
+            return "[STAGE_REQUIRED_FILE_MISSING] The disc image or the game program on it could not be found. Check that the disc image file is still there and complete, then try again.";
         case NK_ERROR_INVALID_ISO:
-            sentence = "[STAGE_ISO_INVALID] This file does not look like a complete PSP disc image. Make a fresh copy of your disc and try again.";
-            break;
+            return "[STAGE_ISO_INVALID] This file does not look like a complete PSP disc image. Make a fresh copy of your disc and try again.";
         case NK_ERROR_INVALID_XB:
-            sentence = "[STAGE_XB_INVALID] One of the game's data archives on the disc could not be read. The disc image may be damaged; make a fresh copy of your disc and try again.";
-            break;
+            return "[STAGE_XB_INVALID] One of the game's data archives on the disc could not be read. The disc image may be damaged; make a fresh copy of your disc and try again.";
         case NK_ERROR_PATH_TOO_LONG:
             /* Not the disc: the folder the files go into is too deep. */
-            sentence = "[STAGE_PATH_TOO_LONG] The path to Nakagawa's data folder is too long for " STAGE_PATH_LIMIT_OWNER ", so this game's deepest files could not be copied into it. Nothing is wrong with the disc. Start Nakagawa with a shorter data folder (--user-data-root=<a short folder>) and try again.";
-            break;
+            return "[STAGE_PATH_TOO_LONG] The path to Nakagawa's data folder is too long for " STAGE_PATH_LIMIT_OWNER ", so this game's deepest files could not be copied into it. Nothing is wrong with the disc. Start Nakagawa with a shorter data folder (--user-data-root=<a short folder>) and try again.";
         case NK_ERROR_IO:
-            sentence = "[STAGE_STORAGE_IO] The game's files could not be written. Check that the drive has free space and that Nakagawa's data folder is writable, then try again.";
-            break;
+            return host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_STORAGE_IO_DEVICE)
+                                           : NK_UI_STR(WIZARD_STORAGE_IO);
         case NK_ERROR_PERMISSION:
-            sentence = "[STAGE_PERMISSION] Permission was denied while writing the game's files. Check the permissions of Nakagawa's data folder, then try again.";
-            break;
+            return "[STAGE_PERMISSION] Permission was denied while writing the game's files. Check the permissions of Nakagawa's data folder, then try again.";
         case NK_ERROR_OUT_OF_MEMORY:
-            sentence = "[STAGE_MEMORY] The computer ran out of memory while setting up the game. Close other programs and try again.";
-            break;
+            return host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_MEMORY_DEVICE)
+                                           : NK_UI_STR(WIZARD_MEMORY);
         default:
-            sentence = "[STAGE_FAILED] The game's files could not be set up. Try again; if it keeps happening, the details below say what stopped it.";
-            break;
+            return "[STAGE_FAILED] The game's files could not be set up. Try again; if it keeps happening, the details below say what stopped it.";
     }
+}
+
+static void stage_title_extraction_message(NkResult result, const char *detail,
+                                           char *message, size_t message_size) {
+    const char *sentence = player_stage_extraction_text(nk_platform_host_kind(), result);
     if (result != NK_ERROR_CANCELLED && detail && detail[0] && detail[0] != '[') {
         stage_title_message(message, message_size, "%s Details: %s", sentence, detail);
     } else {

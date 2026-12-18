@@ -332,6 +332,13 @@ extern int sr_hle_test_data_state(void);
 extern size_t sr_hle_test_data_entry_count(void);
 extern int sr_hle_test_data_key_seen(const char *key_prefix);
 extern void sr_hle_test_data_reset(int pace_ms);
+extern void sr_hle_test_data_archive_open_pace(int ms);
+extern void sr_hle_test_data_archive_open_threads(int threads, int fail_slot);
+extern void sr_hle_test_data_archive_open_faults(int no_helpers);
+extern void sr_archive_vfs_test_fail_adopt(int nth);
+extern void sr_hle_test_data_archive_open_stats(long *helpers_started, long *retry_held,
+                                                long *retry_mounts, long *retry_capacity);
+extern long sr_hle_test_data_archive_opens_peak(void);
 extern void sr_hle_test_saves_claims_reset(void);
 extern void sr_hle_test_data_set_archive_walk_hook(void (*hook)(const wchar_t *dir));
 extern unsigned long long sr_hle_test_data_phase_ms(unsigned int phase);
@@ -30782,6 +30789,141 @@ static void test_archive_discovery_skips_unpack_folders_only(void) {
         snprintf(dir, sizeof dir, "%s%s", base, s_xb_unpack_dirs[i]);
         rmdir(dir);
     }
+}
+
+/* 2c-bis. #4813: Windows discovery opens archives on several threads (Defender scans each
+ * one it has no verdict for as it is opened, about 10 ms, so one at a time cost 13-25 s
+ * for a staged title) and then mounts them in sorted order on one thread. The index, the
+ * winner of a duplicate member and the refusal on a bad archive stay what mounting one at
+ * a time gave. POSIX opens them in turn and must give the same results. */
+static void test_archive_discovery_parallel_open_keeps_order(void) {
+    enum { PARALLEL_ARCHIVES = 64 };
+    char scratch[MAX_PATH], base[MAX_PATH + 40], good[MAX_PATH + 48], bad[MAX_PATH + 48];
+    expect(hle_scratch_root(scratch, sizeof scratch), "the parallel-open fixture has a scratch root");
+    nk_platform_mkdir_p(HLE_BUILD_ROOT);
+    snprintf(base, sizeof base, "%s/xb_parallel_%lu", scratch, (unsigned long)getpid());
+    snprintf(good, sizeof good, "%s/good", base);
+    snprintf(bad, sizeof bad, "%s/bad", base);
+    int made = nk_platform_mkdir_p(good) && nk_platform_mkdir_p(bad);
+    for (unsigned i = 0; made && i < PARALLEL_ARCHIVES; i++) {
+        char relative[64], member[64], body[32];
+        /* Two archives, early and late in sorted order, carry the same member. */
+        if (i == 5u || i == 60u) snprintf(member, sizeof member, "data/dup.to");
+        else snprintf(member, sizeof member, "data/p/m%03u.to", i);
+        snprintf(body, sizeof body, "body-%03u", i);
+        snprintf(relative, sizeof relative, "/good/a%03u.xb", i);
+        made = xb_unpack_write_archive(base, relative, member, body);
+        if (made && i != 30u) {
+            snprintf(relative, sizeof relative, "/bad/a%03u.xb", i);
+            made = xb_unpack_write_archive(base, relative, member, body);
+        }
+    }
+    char broken[MAX_PATH + 64];
+    snprintf(broken, sizeof broken, "%s/a030.xb", bad);
+    const uint8_t truncated[] = { 0x78, 0x65, 0x00, 0x01, 0x01, 0x00, 0x00 };
+    FILE *file = made ? fopen(broken, "wb") : NULL;
+    made = file != NULL && fwrite(truncated, 1u, sizeof truncated, file) == sizeof truncated;
+    if (file) made = fclose(file) == 0 && made;
+    expect(made, "the parallel-open fixture was created");
+
+    /* Forced 4 threads (opens overlap); forced 1 (one at a time, the fallback); 4 threads with
+     * no helper able to start; 4 threads where the 10th archive's parallel open fails as out of
+     * memory (every archive opened ahead is closed and the rest, 55, opened again, mount one at
+     * a time after the 9 earlier mounts); and 4 threads where adding the 10th archive to the
+     * index fails on a name copy after the index has grown (the index is emptied and all 64 are
+     * mounted again one at a time). Each gives the same READY index and the same winner of the
+     * duplicate member. POSIX discovery opens in turn and has none of these seams. */
+    static const struct {
+        int threads, fail_open, fail_adopt, no_helpers;
+        unsigned long long opens;
+        const char *name;
+    } modes[] = {
+        { 4, 0, 0, 0, PARALLEL_ARCHIVES, "4 threads" },
+        { 1, 0, 0, 0, PARALLEL_ARCHIVES, "one at a time" },
+        { 4, 0, 0, 1, PARALLEL_ARCHIVES, "4 threads, no helper started" },
+        { 4, 10, 0, 0, PARALLEL_ARCHIVES - 1u + 55u, "4 threads, open 10 failed" },
+        { 4, 0, 10, 0, PARALLEL_ARCHIVES * 2u, "4 threads, mount 10 failed" },
+    };
+    for (size_t m = 0; m < sizeof modes / sizeof modes[0]; m++) {
+        char what[160];
+        prewarm_env_restore();
+        hle_test_setenv("SR_DATAROOT", good);
+        sr_hle_test_data_reset(0);
+        sr_hle_test_data_archive_open_pace(3);
+        sr_hle_test_data_archive_open_threads(modes[m].threads, modes[m].fail_open);
+        sr_hle_test_data_archive_open_faults(modes[m].no_helpers);
+#ifdef _WIN32
+        sr_archive_vfs_test_fail_adopt(modes[m].fail_adopt);
+#endif
+        nk_xb_test_reset_lazy_path_calls();
+        snprintf(what, sizeof what, "%s: a root of 64 archives reaches READY", modes[m].name);
+        expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY, what);
+        snprintf(what, sizeof what, "%s: every archive's member is in the index", modes[m].name);
+        expect(sr_hle_test_data_entry_count() == PARALLEL_ARCHIVES, what);
+        snprintf(what, sizeof what, "%s: each archive is opened once, and again only after a "
+                 "takeover", modes[m].name);
+#ifdef _WIN32
+        expect(nk_xb_test_lazy_path_calls() == modes[m].opens, what);
+#else
+        expect(nk_xb_test_lazy_path_calls() == PARALLEL_ARCHIVES, what);  /* POSIX opens in turn */
+#endif
+#ifdef _WIN32
+        long helpers = 0, held = 0, retry_mounts = 0, retry_capacity = 0;
+        sr_hle_test_data_archive_open_stats(&helpers, &held, &retry_mounts, &retry_capacity);
+        bool parallel = modes[m].threads > 1 && !modes[m].no_helpers;
+        snprintf(what, sizeof what, "%s: helper threads started only when asked and able "
+                 "(otherwise the overlap below is not tested)", modes[m].name);
+        expect(parallel ? helpers >= 1 : helpers == 0, what);
+        snprintf(what, sizeof what, "%s: Windows discovery opens archives side by side only "
+                 "with helpers", modes[m].name);
+        expect(parallel ? sr_hle_test_data_archive_opens_peak() >= 2
+                        : sr_hle_test_data_archive_opens_peak() < 2, what);
+        snprintf(what, sizeof what, "%s: the one-at-a-time mount takes over only after a "
+                 "failure, holding none of the archives opened ahead", modes[m].name);
+        expect((modes[m].fail_open || modes[m].fail_adopt) ? held == 0 : held == -1, what);
+        snprintf(what, sizeof what, "%s: after a failed open the takeover keeps the 9 earlier "
+                 "mounts; after a failed mount it starts from an emptied index", modes[m].name);
+        expect(modes[m].fail_adopt ? retry_mounts == 0 && retry_capacity == 0
+               : modes[m].fail_open ? retry_mounts == 9 && retry_capacity > 0
+                                    : retry_mounts == -1, what);
+#endif
+        snprintf(what, sizeof what, "%s: the first archive in sorted order still wins a duplicate "
+                 "member", modes[m].name);
+        expect(hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/dup.to", "body-005"),
+               what);
+        snprintf(what, sizeof what, "%s: members from the first, middle and last archives are "
+                 "served from their own archive", modes[m].name);
+        expect(hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m000.to", "body-000") &&
+                   hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m009.to",
+                                                  "body-009") &&
+                   hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m031.to",
+                                                  "body-031") &&
+                   hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m063.to",
+                                                  "body-063"),
+               what);
+    }
+
+    hle_test_setenv("SR_DATAROOT", bad);
+    sr_hle_test_data_reset(0);
+    sr_hle_test_data_archive_open_pace(3);
+    sr_hle_test_data_archive_open_threads(4, 0);
+    expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_FAILED,
+           "a malformed archive among 64 still fails the archive route closed");
+    expect(sr_hle_test_data_state() == SR_DATA_TEST_STATE_FAILED,
+           "the malformed archive among many leaves no READY index");
+
+    prewarm_env_restore();
+    sr_hle_test_data_reset(0);
+    for (unsigned i = 0; i < PARALLEL_ARCHIVES; i++) {
+        char path[MAX_PATH + 64];
+        snprintf(path, sizeof path, "%s/a%03u.xb", good, i);
+        nk_remove_utf8(path);
+        snprintf(path, sizeof path, "%s/a%03u.xb", bad, i);
+        nk_remove_utf8(path);
+    }
+    rmdir(good);
+    rmdir(bad);
+    rmdir(base);
 }
 
 /* 2d. A directory that vanishes between archive discovery pushing it and opening it (a
@@ -83242,6 +83384,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_extracted_data_prepares_before_guest_and_lookup_never_builds();
     test_disc_route_serves_archive_and_loose_content_in_one_namespace();
     test_archive_discovery_skips_unpack_folders_only();
+    test_archive_discovery_parallel_open_keeps_order();
     test_archive_discovery_walks_past_a_vanished_directory();
     test_primary_extracted_archive_duplicates_match_main();
     test_direct_xb_read_precedence_and_listing();
