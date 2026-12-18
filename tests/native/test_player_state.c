@@ -7978,6 +7978,9 @@ static void test_two_package_queue_file(PlayerApp *app) {
     memset(&app->rebuild_queue, 0, sizeof(app->rebuild_queue));
 }
 
+static const char single_rebuild_detail[] =
+    "Rebuilding for this version of Nakagawa. You can play it when the rebuild ends.";
+
 static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, const char *media,
                                         const NkPackageBuildIdentity *current,
                                         const NkPackageBuildIdentity *older, const char *ace) {
@@ -8258,6 +8261,8 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
     player_app_rebuild_queue_step(app);
     assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
     assert(strcmp(app->build_session.enhancement_package_id, ace) == 0);
+    assert(player_app_rebuild_card(app, game, &card) && card.rebuilding);
+    assert(strcmp(card.detail, single_rebuild_detail) == 0);
     poll_player_package_build_to_terminal(app);
     assert(app->build_session.is_complete && !app->build_session.is_failed);
     player_app_runtime_package_cache_invalidate(app);
@@ -8294,6 +8299,45 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
     printf("[PLAYER_STATE_TEST] a change of the package a game plays asks for a new age scan "
            "PASS\n");
 
+    /* Keep the default order. Authentic builds first, but PLAY must wait for Ace too. */
+    g_fixture_build_identity = older;
+    write_runtime_package_fixture_with_source_media(
+        user_root, game->disc_id, game->title_id, SR_CPUSTATE_ABI_VERSION, executable,
+        FIXTURE_SHA256, NULL, source_media_json);
+    write_runtime_package_fixture_for_ace(user_root, game->disc_id, game->title_id, executable,
+                                          source_media_json, ace, false);
+    g_fixture_build_identity = NULL;
+    player_app_runtime_package_cache_invalidate(app);
+    scan_outdated(app, "9.9.9-test");
+    assert(player_app_rebuild_packages(app, game->disc_id));
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    assert(queue->count == 2 && !queue->entries[0].variant[0] &&
+           strcmp(queue->entries[1].variant, ace) == 0);
+    for (int i = 0; i < 2; ++i) {
+        if (i == 1) {
+            /* Select Ace to check the last package's own card. */
+            snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
+        }
+        player_app_rebuild_queue_step(app);
+        assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+        assert(queue->entries[i].state == PLAYER_REBUILD_ACTIVE);
+        assert(player_app_rebuild_card(app, game, &card) && card.rebuilding);
+        if (i == 0) {
+            assert(queue->entries[1].state == PLAYER_REBUILD_PENDING);
+            assert(strcmp(card.detail, "You can play when all rebuilds for this game finish.") == 0);
+        } else {
+            assert(strcmp(card.detail, single_rebuild_detail) == 0);
+        }
+        poll_player_package_build_to_terminal(app);
+        assert(app->build_session.is_complete && !app->build_session.is_failed);
+        player_app_runtime_package_cache_invalidate(app);
+        assert(player_app_validate_runtime_package(app, game, NULL, reason, sizeof(reason)) ==
+               NK_RUNTIME_PACKAGE_OK);
+        player_app_rebuild_queue_build_checked(app, true);
+        assert(queue->entries[i].state == PLAYER_REBUILD_DONE);
+    }
+    assert(!queue->active);
+    game->enhancement_package_id[0] = '\0';
     test_rebuild_package_choice(app, user_root, source_media_json, current, older, ace);
     *game = saved_game;
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ENHANCEMENT_ID",
@@ -8401,6 +8445,7 @@ static void test_rebuild_all_counts_what_it_builds(PlayerApp *app, const char *u
     assert(strcmp(text, "Rebuilding 1 of 3") == 0 && !offers);
     assert(player_app_rebuild_card(app, &app->games[3], &card) && card.rebuilding &&
            card.queue_place == 1 && card.queue_total == 3);
+    assert(strcmp(card.detail, single_rebuild_detail) == 0); /* only other games wait */
     assert(player_app_rebuild_card(app, &app->games[2], &card) &&
            strcmp(card.word, "Queued") == 0 && card.queue_place == 2 && card.queue_total == 3);
     assert(player_app_rebuild_card(app, &app->games[1], &card) &&

@@ -18593,6 +18593,13 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
         out->word = "Rebuilding";
         out->detail = "Rebuilding for this version of Nakagawa. You can play it when the "
                       "rebuild ends.";
+        const PlayerRebuildQueue *queue = &app->rebuild_queue;
+        for (const PlayerRebuildEntry *next = entry + 1; next < queue->entries + queue->count; ++next) {
+            if (next->state == PLAYER_REBUILD_PENDING && strcmp(next->disc_id, game->disc_id) == 0) {
+                out->detail = NK_UI_STR(ADAPTER_LIBRARY_WAIT_FOR_REBUILDS);
+                break;
+            }
+        }
         if (app->build_session.is_building &&
             strcmp(app->build_session.disc_id, game->disc_id) == 0) {
             out->fraction = package_builder_compile_fraction(&app->build_session);
