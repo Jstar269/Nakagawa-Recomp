@@ -1008,7 +1008,25 @@ int sdl3vk_pause_input_selftest(void) {
     const uint32_t circle = gamepad_button(SDL_GAMEPAD_BUTTON_EAST);
     PauseTestSink sink = {0};
 
-    (void)pause_test_sample();
+    /* The controller's arrival is already queued. Behind it wait a press from the remote it
+     * replaces (#4517), which must not reach the game, and a press from the controller,
+     * which must. The press order is what the queue holds, with no wait in it. */
+    SDL_Event queued;
+    SDL_zero(queued);
+    queued.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+    queued.gbutton.down = true;
+    queued.gbutton.which = remote_id;
+    queued.gbutton.button = SDL_GAMEPAD_BUTTON_EAST;
+    PAUSE_CHECK(remote_id && SDL_PushEvent(&queued), "could not queue the remote's press");
+    queued.gbutton.which = id;
+    queued.gbutton.button = SDL_GAMEPAD_BUTTON_SOUTH;
+    PAUSE_CHECK(SDL_PushEvent(&queued), "could not queue the controller's press");
+    const uint32_t takeover_seen = pause_test_sample();
+    PAUSE_CHECK(!(takeover_seen & circle), "a press queued from the replaced remote reached the game");
+    PAUSE_CHECK(takeover_seen & cross, "a press queued from the controller that took over was lost");
+    const uint32_t takeover_pad_pulses = sdl3vk_take_pad_pulses();
+    PAUSE_CHECK(!(takeover_pad_pulses & circle) && (takeover_pad_pulses & cross),
+                "the keyboard's pad pulses do not follow the controller that took over");
     PAUSE_CHECK(s_pad != NULL, "the virtual gamepad was not opened");
     PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id,
                 "a controller did not take over from a remote");

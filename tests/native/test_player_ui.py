@@ -1391,6 +1391,24 @@ class LauncherControllerSelectionWiringSourceTests(unittest.TestCase):
         self.assert_has(added, r"player_pad_rescan\(run, id\);",
                         "losing the chosen pad no longer chooses among the pads left")
 
+    def test_a_press_queued_by_the_replaced_device_is_dropped(self) -> None:
+        """#4517: nk_pad_event_is_stale (test_input_profile.c) is the rule; the launcher must
+        apply it to every pad button event before the event reaches the UI."""
+        main = _c_code("src/player/main.c")
+        stale = _c_function_body(main, "player_pad_button_is_stale")
+        self.assert_has(stale, r"SDL_EVENT_GAMEPAD_BUTTON_DOWN\s*&&\s*event->type\s*!=\s*"
+                               r"SDL_EVENT_GAMEPAD_BUTTON_UP\)\s*return false;",
+                        "the stale check no longer covers both the press and the release")
+        self.assert_has(stale, r"nk_pad_event_is_stale\(run->gamepad \? SDL_GetGamepadID\(run->gamepad\) "
+                               r": 0,\s*event->gbutton\.which\)",
+                        "the stale check no longer compares the event's device with the selected pad")
+        events = _c_function_body(main, "player_frame_events")
+        self.assert_has(events, r"if \(!player_pad_button_is_stale\(run, &event\) &&\s*"
+                                r"!player_dispatch_ui_event\(",
+                        "a button event from the replaced device still reaches the launcher")
+        self.assertEqual(main.count("player_dispatch_ui_event("), 2,
+                         "the launcher dispatches events somewhere the stale check does not guard")
+
 
 class LegacyRendererSourceTests(unittest.TestCase):
     """The old renderer is gone (#2071): nk_ui is the launcher, with no switch back."""
@@ -2982,6 +3000,69 @@ class NativePlayerUiTests(unittest.TestCase):
             visited, ["build_cache", "confirm_remove_tools", "build_cache", "settings"], views
         )
 
+    @staticmethod
+    def cache_page_notices(run: dict[str, object]) -> list[str]:
+        """The notice Build tools and cache showed each time it changed, in order."""
+        prefix = "[PLAYER_UI_TEST] next_ui_cover_cache size="
+        # The line also carries the measured sizes (|shared=, |tools=); a size settling prints
+        # the same notice again, which is not a change of notice.
+        notices: list[str] = []
+        for line in str(run["stdout"]).splitlines():
+            if line.startswith(prefix):
+                notice = line.split("|notice=", 1)[1].split("|shared=", 1)[0]
+                if not notices or notices[-1] != notice:
+                    notices.append(notice)
+        return notices
+
+    def test_build_cache_notices_are_said_once_and_warnings_show_on_settings(self) -> None:
+        """#4762 and #4763: Remove build tools says so on the page it returns to; Clear shared
+        library cache's notice goes when the player leaves the page; a settings-file warning
+        shows on Settings, and on this page after the result."""
+        reopen = ("KEY_ESCAPE", "WAIT_VIEW=settings,5000", "KEY_RETURN",
+                  "WAIT_VIEW=build_cache,5000", "WAIT_LAID_OUT=5000", "WAIT_MS=200")
+        # Share libraries, Build speed, Clear: two Tabs, Return. Opened from Settings.
+        to_page = ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS + (
+            "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_LAID_OUT=5000")
+        cleared = self.next_ui_run(
+            "settings", to_page + ("KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=200") + reopen)
+        notices = self.cache_page_notices(cleared)
+        self.assertEqual(
+            notices[-2:],
+            ["Shared library cache cleared. The next build compiles its libraries again.", ""],
+            notices)
+
+        removed = self.next_ui_run(
+            "settings",
+            to_page + ("KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                       "WAIT_VIEW=confirm_remove_tools,5000", "WAIT_LAID_OUT=5000",
+                       "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_MS=200")
+            + reopen,
+            downloaded_tool_payload=True,
+        )
+        self.assertFalse(removed["downloaded_tool_marker_exists"])
+        notices = self.cache_page_notices(removed)
+        self.assertEqual(
+            notices[-2:],
+            ["Build tools removed. The next build asks before downloading them again.", ""],
+            notices)
+
+        # A warning about the settings file is on Settings, and after a result on this page.
+        warned = self.next_ui_run(
+            "settings",
+            ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS
+            + ("KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_LAID_OUT=5000",
+               "KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=200"),
+            settings={"schema_version": 0},
+        )
+        warning = "Unsupported settings schema version; defaults restored."
+        self.assertIn(f"[PLAYER_UI_TEST] next_ui_settings_notice {warning}", str(warned["stdout"]))
+        notices = self.cache_page_notices(warned)
+        self.assertEqual(notices[0], warning, notices)
+        self.assertEqual(
+            notices[-1],
+            "Shared library cache cleared. The next build compiles its libraries again. " + warning,
+            notices)
+
     def test_next_ui_library_card_shows_the_disc_icon_once_read(self) -> None:
         """The next UI reads ICON0.PNG from the disc in the background and shows
         it on the card; a disc that cannot be read keeps the placeholder."""
@@ -4547,26 +4628,29 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIs(saved.get("nickname_asked"), True)
 
     def test_next_ui_settings_edits_the_nickname(self) -> None:
-        """#2197: Settings > Online and developer > Nickname opens the editor on its keyboard.
-        Typing on a physical keyboard moves focus to Done, so Enter saves what was typed; an
-        empty Done (Backspace on nothing, then Enter) is refused and leaves the nickname as it
-        was; Cancel returns to the row. Failing-before: the page had no Nickname row."""
+        """#2197, #4873: Settings > Online and developer > Nickname opens the editor on its
+        keyboard. Typing on a physical keyboard moves focus to Done, so Enter saves what was
+        typed; an empty Done (Backspace on nothing, then Enter) closes the editor and keeps the
+        nickname as it was with no refusal; Cancel returns to the row. Failing-before: the page
+        had no Nickname row."""
         run = self.next_ui_run(
             "online-settings",
             ("WAIT_MS=100", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100", "TEXT=Kai", "KEY_RETURN",
              "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_BACKSPACE", "KEY_RETURN",
-             "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
+             "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
             settings={"nickname": "Old name", "nickname_asked": True})
         trail = self.focus_trail(run)
         self.assertEqual(trail[:4], [self.SETTINGS_FOCUS["developer"], self.SETTINGS_NICKNAME,
                                      self.NICKNAME_KEY_Q, self.NICKNAME_SAVE], trail)
         self.assertEqual(trail[-1], self.SETTINGS_NICKNAME, "Cancel returns to the row")
+        self.assertNotIn("refused=1", str(run["stdout"]),
+                         "empty Done does not show a refusal")
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "online_settings", "the editor keeps the page")
         settings = run["settings"]
         assert isinstance(settings, dict)
-        self.assertEqual(settings.get("nickname"), "Kai", "Save kept it; the empty Save did not")
+        self.assertEqual(settings.get("nickname"), "Kai", "Save kept it; the empty Save did too")
         # Typing stops at the 32-byte cap: 33 letters save as 32.
         capped = self.next_ui_run(
             "online-settings",
@@ -5212,6 +5296,80 @@ class NativePlayerUiTests(unittest.TestCase):
                                  f"{name}: the refused Done keeps the editor open as it was")
                 self.assertNotEqual(self.focus_trail(run)[-1], self.SETTINGS_NICKNAME,
                                     f"{name}: the editor did not close")
+                self.assertIn("refused=1", str(run["stdout"]),
+                              f"{name}: spaces alone shows the refusal")
+
+    def test_next_ui_nickname_done_with_nothing_typed_keeps_shown_name(self) -> None:
+        """#4873: Done with nothing typed keeps what the field shows, both on the first-launch
+        prompt (keeps Player and marks nickname_asked, no refusal) and in Settings (keeps the
+        current non-default nickname and closes the editor, no refusal). Only spaces typed on the
+        first-launch prompt is still refused. Failing-before: Done with nothing typed refused and
+        kept the prompt/editor open."""
+        first = self.next_ui_run("nickname-prompt", ("WAIT_MS=300", "PAD_START", "WAIT_MS=200"))
+        self.assertIn(self.NICKNAME_KEY_Q, self.focus_trail(first),
+                      "the first-launch prompt opened")
+        self.assertNotIn("refused=1", str(first["stdout"]),
+                         "first-launch Done with nothing typed shows no refusal")
+        saved_first = first["settings"]
+        self.assertIsInstance(saved_first, dict, "first-launch Done with nothing typed saves")
+        assert isinstance(saved_first, dict)
+        self.assertEqual(saved_first.get("nickname"), "Player")
+        self.assertIs(saved_first.get("nickname_asked"), True)
+        again = self.next_ui_run("nickname-prompt", ("WAIT_MS=300",), settings=saved_first)
+        self.assertNotIn(self.NICKNAME_KEY_Q, self.focus_trail(again),
+                         "the prompt does not come back after Done with nothing typed")
+
+        old = {"nickname": "Old name", "nickname_asked": True}
+        settings_run = self.next_ui_run(
+            "online-settings",
+            ("WAIT_MS=100", "PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100",
+             "PAD_START", "WAIT_MS=200"),
+            settings=dict(old))
+        self.assertNotIn("refused=1", str(settings_run["stdout"]),
+                         "Settings Done with nothing typed shows no refusal")
+        self.assertEqual(self.focus_trail(settings_run)[-1], self.SETTINGS_NICKNAME,
+                         "Settings Done with nothing typed closes the editor")
+        saved_settings = settings_run["settings"]
+        kept = saved_settings.get("nickname") if isinstance(saved_settings, dict) else old["nickname"]
+        self.assertEqual(kept, "Old name", "Settings Done with nothing typed keeps the nickname")
+
+        spaces_first = self.next_ui_run(
+            "nickname-prompt", ("WAIT_MS=300", "TEXT=   ", "KEY_RETURN", "WAIT_MS=200"))
+        self.assertIn("refused=1", str(spaces_first["stdout"]),
+                      "first-launch spaces alone is still refused")
+        self.assertEqual(self.nickname_states(spaces_first)[-1], ("   ", "3 / 32 bytes"),
+                         "first-launch spaces alone keeps the prompt open")
+        self.assertFalse(isinstance(spaces_first["settings"], dict) and
+                         spaces_first["settings"].get("nickname_asked") is True,
+                         "first-launch spaces alone does not mark the prompt answered")
+
+    def test_next_ui_port_and_server_editors_still_refuse_empty_done(self) -> None:
+        """#4873: the port offset and custom server editors share the nickname editor widget,
+        and an empty Done there must still be refused and keep the editor open."""
+        focus = self.SETTINGS_FOCUS
+        port_run = self.next_ui_run(
+            "online-play-settings",
+            ("WAIT_MS=100", "KEY_DOWN", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100",
+             "PAD_START", "WAIT_MS=200"),
+            settings={"nickname": "Player", "nickname_asked": True})
+        self.assertIn("refused=1", str(port_run["stdout"]),
+                      "port editor refuses an empty Done")
+        self.assertNotEqual(self.focus_trail(port_run)[-1], focus["online_play_port"],
+                            "port editor stays open after an empty Done")
+        self.assertEqual(self.nickname_states(port_run)[-1], ("", "0 / 5 bytes"),
+                         "port editor still shows empty text while open")
+
+        server_run = self.next_ui_run(
+            "online-play-servers",
+            ("WAIT_MS=200",) + ("KEY_DOWN", "WAIT_MS=60") * 5 +
+            ("KEY_RETURN", "WAIT_MS=100", "PAD_START", "WAIT_MS=200"),
+            settings={"nickname": "Player", "nickname_asked": True})
+        self.assertIn("refused=1", str(server_run["stdout"]),
+                      "server editor refuses an empty Done")
+        self.assertNotEqual(self.focus_trail(server_run)[-1], focus["online_play_server"],
+                            "server editor stays open after an empty Done")
+        self.assertNotIn("online_play_card", [view for view, _ in self.screens(server_run)],
+                         "server editor does not open the consent card on empty Done")
 
     def test_next_ui_nickname_physical_tab_moves_focus_and_is_not_shift(self) -> None:
         """#2197 review N3: a physical Tab is the toolkit's focus cycle (NK_UI_EV_CYCLE) in the
@@ -6981,7 +7139,8 @@ class NativePlayerUiTests(unittest.TestCase):
             downloaded_tool_payload=True,
         )
         self.assertEqual([view for view, _ in self.screens(removal)],
-                         ["settings", "build_cache", "confirm_remove_tools", "settings"])
+                         ["settings", "build_cache", "confirm_remove_tools", "build_cache"],
+                         "removing the tools returns to the page that says so (#4762)")
         trail = self.focus_trail(removal)
         self.assertIn(focus["build_cache"], trail)
         self.assertIn(focus["share_libraries"], trail, "the page opens on its switch")
@@ -7023,8 +7182,8 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run(
             "build-cache", ("WAIT_MS=400", "KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=400",
                             "KEY_TAB", "KEY_RETURN", "WAIT_VIEW=confirm_remove_tools,5000",
-                            "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=settings,5000",
-                            "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_MS=400"),
+                            "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
+                            "WAIT_MS=400"),
             shared_cache={"one/a": bytes(1024), "two/b": bytes(1025)},
             downloaded_tool_payload=True, cover_cache={"cover.png": bytes(4096)})
         sizes = re.findall(r"next_ui_build_cache shared=([^|]+)\|tools=([^|]+)\|covers=([^\n]+)",
@@ -7347,7 +7506,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
             from_disk = self.next_ui_run(
                 "online-settings", open_page + (
-                    "PAD_DPAD_DOWN", "PAD_SOUTH", f"PICK_FILE={folder / 'database.db'}",
+                    "PAD_DPAD_RIGHT", "PAD_SOUTH", f"PICK_FILE={folder / 'database.db'}",
                     "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
                     "PAD_DPAD_UP", "PAD_SOUTH",
                 ) + return_to_page,
@@ -7355,6 +7514,85 @@ class NativePlayerUiTests(unittest.TestCase):
             )
             self.assertEqual(request_urls(from_disk), [])
             self.assertEqual(from_disk["cheat_db_bytes"], contents)
+
+    def test_next_ui_cheat_database_says_what_happened(self) -> None:
+        """#4755: the page says whether a database is installed before anything is pressed, a
+        download whose cheats start enabled is installed with every one of them off and says how
+        many games it added, and a refusal says plainly that nothing was changed, keeps the
+        installed database as it was and leaves the code as a detail."""
+        host = "raw.githubusercontent.com"
+        digest = "2" * 40
+        database_url = f"https://{host}/test/fixture/{digest}/cheat.db"
+        enabled = (b"_S TEST-00001\n_G Synthetic\n_C1 On in the source\n_L 0x20001000 0x00000001\n"
+                   b"_C0 Off in the source\n_L 0x20001004 0x00000001\n"
+                   b"_CO Letter O in the source\n_L 0x20001008 0x00000001\n")
+        not_a_database = b"nothing here is a cheat\n"
+        sentinel = b"previous database"
+
+        def entry(contents: bytes) -> dict[str, object]:
+            return {
+                "id": "fixture", "name": "Fixture database", "maintainer": "Fixture maintainer",
+                "licence": "No licence stated", "homepage": "https://example.invalid/fixture",
+                "commit": digest, "url": database_url, "size": len(contents),
+                "sha256": hashlib.sha256(contents).hexdigest(),
+            }
+
+        def page_lines(run: dict[str, object]) -> list[str]:
+            return re.findall(r"next_ui_cheat_db (ok=.*)", str(run["stdout"]))
+
+        open_page = (
+            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (6 if os.name == "nt" else 5)
+            + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
+        )
+        confirm_download = (
+            "KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
+            "KEY_UP", "KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
+        )
+        with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
+            folder = Path(tmp)
+
+            def run_with(contents: bytes, seed: bytes | None) -> dict[str, object]:
+                listing = {"format": "nakagawa-cheat-db-sources", "schema_version": 1,
+                           "sources": [entry(contents)]}
+                (folder / "sources.json").write_text(json.dumps(listing), encoding="utf-8")
+                (folder / "database.db").write_bytes(contents)
+                return self.next_ui_run(
+                    "online-settings", open_page + confirm_download,
+                    env_extra={
+                        "NK_UI_TEST_CHEAT_DB_LIST": str(folder / "sources.json"),
+                        "NK_UI_TEST_CHEAT_DB_FILE": str(folder / "database.db"),
+                        "NK_UI_TEST_CHEAT_DB_URL": database_url,
+                    },
+                    cheat_db_seed=seed,
+                )
+
+            # Before anything is pressed: not installed, then installed with a day.
+            fresh = self.next_ui_run("online-settings", open_page)
+            self.assertEqual(page_lines(fresh), ["ok=0 installed= status= detail="])
+            seeded = self.next_ui_run("online-settings", open_page, cheat_db_seed=sentinel)
+            self.assertRegex(page_lines(seeded)[-1],
+                             r"^ok=0 installed=\d{4}-\d{2}-\d{2} status= detail=$")
+
+            # A cheat that starts on in the source is installed off, and the page says so.
+            added = run_with(enabled, sentinel)
+            self.assertEqual(added["cheat_db_bytes"],
+                             enabled.replace(b"_C1", b"_C0").replace(b"_CO", b"_C0"))
+            self.assertRegex(
+                page_lines(added)[-1],
+                r"^ok=1 installed=\d{4}-\d{2}-\d{2} status=Cheats added for 1 game\. All start off\. detail=$")
+
+            # A file that is not a cheat database: plain words, the code as a detail, nothing replaced.
+            refused = run_with(not_a_database, sentinel)
+            self.assertEqual(refused["cheat_db_bytes"], sentinel)
+            last = page_lines(refused)[-1]
+            self.assertRegex(last, r"^ok=0 installed=\d{4}-\d{2}-\d{2} "
+                                   r"status=That file isn't a cheat database\. Nothing was changed\. "
+                                   r"detail=CHEAT_DB_NOT_A_DATABASE: ")
+            self.assertNotIn("(_C0)", last.split("status=")[1].split(" detail=")[0])
+            # Without a database before, a refusal installs none.
+            none = run_with(not_a_database, None)
+            self.assertIsNone(none["cheat_db_bytes"])
+            self.assertIn("ok=0 installed= status=That file isn't a cheat database.", page_lines(none)[-1])
 
     # The next UI's controller page (player_ui_nk.h), as the frame line prints it.
     CONTROLLER_FOCUS = {
@@ -10131,6 +10369,30 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["next_primary_label"], "PLAY", run["stdout"])
         self.assertEqual(frames[-1]["next_focus"], self.TITLE_PRIMARY,
                          "PLAY has focus once the package check turns it on")
+
+    def test_title_disables_play_while_another_package_rebuilds(self) -> None:
+        """#4328: exercise the title adapter with Authentic ready while Ace builds."""
+        run = self.run_player(
+            "ready", ("WAIT_PACKAGE_STATUS=OK,10000", "KEY_RETURN",
+                      "START_OTHER_PACKAGE_BUILD", "END_OTHER_PACKAGE_BUILD"),
+            post_build_ready=True, wait_background=True,
+        )
+        self.assert_next_ui_active(str(run["stdout"]))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        building = [frame for frame in frames if frame["package_building"] == "1"]
+        self.assertTrue(building, run["stdout"])
+        for frame in building:
+            self.assertEqual(frame["next_route"], "2")  # title
+            self.assertEqual(frame["next_package"], self.PACKAGE_READY)
+            self.assertTrue(frame["next_primary_label"].startswith("disabled:REBUILDING"),
+                            frame["next_primary_label"])
+            self.assertEqual(frame["next_primary"], "0")  # PLAYER_UI_PRIMARY_NONE
+        after = frames[-1]
+        self.assertEqual(after["package_building"], "0")
+        self.assertEqual(after["next_route"], "2")
+        self.assertEqual(after["next_primary_label"], "PLAY")
+        self.assertEqual(after["next_primary"], "1")  # PLAYER_UI_PRIMARY_PLAY
 
     ROUTE_REBUILD = "7"
     OUTDATED_LABEL = "Built_by_an_older_Nakagawa._Rebuild_for_the_latest_fixes."

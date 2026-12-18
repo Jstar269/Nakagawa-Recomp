@@ -1978,6 +1978,7 @@ typedef struct {
     char destination[NK_MAX_PATH];
     char error[256];
     bool replace;
+    NkCheatDbCounts counts;
     NkCheatDbStatus result;
 } PlayerCheatDbJob;
 
@@ -2010,20 +2011,52 @@ static int SDLCALL player_cheat_db_thread(void *context) {
             job->result = nk_cheat_db_download(job->transport, &options, &job->source,
                                               job->destination, job->replace,
                                               player_cheat_db_cancelled, job,
-                                              NULL, job->error, sizeof(job->error));
+                                              &job->counts, job->error, sizeof(job->error));
             break;
         case PLAYER_CHEAT_DB_IMPORT:
             job->result = nk_cheat_db_import_file(job->import_path, job->destination,
-                                                 job->replace, NULL, job->error, sizeof(job->error));
+                                                 job->replace, &job->counts, job->error,
+                                                 sizeof(job->error));
             break;
     }
     SDL_SetAtomicInt(&job->done, 1);
     return 0;
 }
 
+/* The page's first line: whether a database is installed, and from when. */
+static void player_cheat_db_refresh_installed(PlayerApp *app) {
+    char root[NK_MAX_PATH];
+    char path[NK_MAX_PATH];
+    app->cheat_db.installed[0] = '\0';
+    if (nk_platform_get_app_data_dir(root, sizeof(root)) &&
+        nk_cheat_db_path(root, path, sizeof(path))) {
+        (void)nk_cheat_db_installed_on(path, app->cheat_db.installed,
+                                       sizeof(app->cheat_db.installed));
+    }
+}
+
+/* The result line, in plain words; the status's name and reason stay a detail beside it. */
+static void player_cheat_db_say(PlayerApp *app, NkCheatDbStatus status,
+                                const NkCheatDbCounts *counts, const char *detail) {
+    nk_cheat_db_result_text(status, counts, app->cheat_db.status, sizeof(app->cheat_db.status));
+    snprintf(app->cheat_db.detail, sizeof(app->cheat_db.detail), "%s",
+             status == NK_CHEAT_DB_OK || !detail ? "" : detail);
+    app->cheat_db.status_ok = status == NK_CHEAT_DB_OK;
+}
+
 static void player_cheat_db_open(PlayerApp *app) {
     app->cheat_db.download_available = player_ui_test_cheat_db_transport() != NULL ||
                                        package_builder_native_transport() != NULL;
+    /* A result already shown is not repeated on a later visit. One that arrived while the page
+       was closed (a download left running with Back) is shown once; a job still running keeps
+       its own line. */
+    if (!app->cheat_db.busy && app->cheat_db.status_seen) {
+        app->cheat_db.status[0] = '\0';
+        app->cheat_db.detail[0] = '\0';
+        app->cheat_db.status_ok = false;
+    }
+    app->cheat_db.status_seen = true;
+    player_cheat_db_refresh_installed(app);
     player_app_set_view(app, VIEW_CHEAT_DB);
 }
 
@@ -2073,14 +2106,16 @@ static void player_cheat_db_start(PlayerApp *app, PlayerCheatDbJobKind kind) {
     if (!job || !job->thread) {
         if (job) package_http_cancel_destroy(job->http_cancel);
         free(job);
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status),
-                 "CHEAT_DB_IO_ERROR: the database worker could not start.");
+        player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
+                            "CHEAT_DB_IO_ERROR: the database worker could not start.");
         player_app_set_view(app, VIEW_CHEAT_DB);
         return;
     }
     s_cheat_db_job = job;
     app->cheat_db.busy = true;
     app->cheat_db.fetching_sources = kind == PLAYER_CHEAT_DB_LIST;
+    app->cheat_db.detail[0] = '\0';
+    app->cheat_db.status_ok = false;
     snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s",
              kind == PLAYER_CHEAT_DB_LIST ? NK_UI_STR(SETTINGS_CHEAT_DB_LIST_BUSY) :
              kind == PLAYER_CHEAT_DB_DOWNLOAD ? NK_UI_STR(SETTINGS_CHEAT_DB_FILE_BUSY) :
@@ -2092,8 +2127,8 @@ static bool player_cheat_db_prepare_confirmation(PlayerApp *app) {
     char root[NK_MAX_PATH];
     if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
         !nk_cheat_db_path(root, app->cheat_db.destination, sizeof(app->cheat_db.destination))) {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status),
-                 "CHEAT_DB_IO_ERROR: the destination could not be resolved.");
+        player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
+                            "CHEAT_DB_IO_ERROR: the destination could not be resolved.");
         return false;
     }
     app->cheat_db.replace = nk_platform_file_exists(app->cheat_db.destination);
@@ -2114,7 +2149,7 @@ static void player_cheat_db_poll(PlayerApp *app) {
         app->cheat_db.status[0] = '\0';
         if (showing && !player_cheat_db_cancelled(job)) {
             if (job->result != NK_CHEAT_DB_OK) {
-                snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s", job->error);
+                player_cheat_db_say(app, job->result, NULL, job->error);
             } else {
                 /* The source list is ordered. Confirm the first source before using its URL. */
                 app->cheat_db.source = job->sources.sources[0];
@@ -2122,11 +2157,12 @@ static void player_cheat_db_poll(PlayerApp *app) {
                 (void)player_cheat_db_prepare_confirmation(app);
             }
         }
-    } else if (job->result != NK_CHEAT_DB_OK) {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s", job->error);
     } else {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s",
-                 NK_UI_STR(SETTINGS_CHEAT_DB_INSTALLED));
+        player_cheat_db_say(app, job->result, &job->counts, job->error);
+        app->cheat_db.status_seen = app->active_view == VIEW_CHEAT_DB ||
+                                    app->active_view == VIEW_CHEAT_DB_BUSY ||
+                                    app->active_view == VIEW_CHEAT_DB_CONFIRM;
+        player_cheat_db_refresh_installed(app);
     }
     package_http_cancel_destroy(job->http_cancel);
     free(job);
@@ -2168,8 +2204,8 @@ static void player_cheat_db_poll_picker(PlayerApp *app) {
         memcpy(app->cheat_db.import_path, s_cheat_db_pick, sizeof(app->cheat_db.import_path));
         (void)player_cheat_db_prepare_confirmation(app);
     } else if (result == 3) {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status),
-                 "CHEAT_DB_IO_ERROR: the file picker could not read the selected path.");
+        player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
+                            "CHEAT_DB_IO_ERROR: the file picker could not read the selected path.");
     }
 }
 
@@ -3126,7 +3162,15 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         } else if (action->title_index < (size_t)app->game_count) {
             int index = (int)action->title_index;
             const char *disc_id = app->games[index].disc_id;
-            if (op == PLAYER_UI_QUEUE_ADD) {
+            if (action->choice_index >= 0 && (op == PLAYER_UI_QUEUE_REMOVE ||
+                op == PLAYER_UI_QUEUE_EARLIER || op == PLAYER_UI_QUEUE_LATER)) {
+                int at = action->choice_index;
+                if (at < app->rebuild_queue.count &&
+                    strcmp(app->rebuild_queue.entries[at].disc_id, disc_id) == 0) {
+                    (void)player_app_build_queue_edit(app, at, op == PLAYER_UI_QUEUE_REMOVE ? 0
+                        : op == PLAYER_UI_QUEUE_EARLIER ? -1 : 1);
+                }
+            } else if (op == PLAYER_UI_QUEUE_ADD) {
                 (void)player_app_build_queue_add(app, index);
             } else if (op == PLAYER_UI_QUEUE_REMOVE) {
                 (void)player_app_build_queue_remove(app, disc_id);
@@ -3140,7 +3184,18 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     if (action->kind == PLAYER_UI_ACTION_REBUILD) {
         /* Games an older Nakagawa built: the prompt, the library banner, the
            launch reminder and the title page's Rebuild. */
-        switch ((PlayerUiRebuildOp)action->primary) {
+        PlayerUiRebuildOp op = (PlayerUiRebuildOp)action->primary;
+        if (action->choice_index == 1) {
+            if (op == PLAYER_UI_REBUILD_ALL) {
+                (void)player_app_rebuild_packages(app, NULL);
+            } else if (op == PLAYER_UI_REBUILD_NOW && player_app_rebuild_reminder_visible(app)) {
+                (void)player_app_rebuild_packages(app, app->outdated.reminder_disc_id);
+            } else if (op == PLAYER_UI_REBUILD_TITLE && action->title_index < (size_t)app->game_count) {
+                (void)player_app_rebuild_packages(app, app->games[action->title_index].disc_id);
+            }
+            return;
+        }
+        switch (op) {
             case PLAYER_UI_REBUILD_ALL:
                 if (player_app_rebuild_prompt_visible(app)) {
                     player_app_rebuild_prompt_answer(app, true);
@@ -3653,6 +3708,14 @@ static bool player_package_status_start_next(
     PlayerRuntimePackageCacheEntry *cached =
         &app->runtime_package_cache[index];
     cached->explicit_retry_pending = false;
+    if (job->build_session_generation && player_app_rebuild_queue_owns_build(app)) {
+        if (!player_app_rebuild_check_target(app, index, &job->game)) {
+            /* Another image of this disc is being checked. */
+            job->build_session_generation = 0;
+        } else if (job->game.enhancement_package_id[0]) {
+            player_app_enhancement_sources(app, &job->enhancement_sources);
+        }
+    }
     bool same_game = player_runtime_package_cache_entry_is_for(cached, &job->game);
     if (same_game) {
         job->prior_status_valid = cached->status_valid;
@@ -3724,6 +3787,19 @@ static void player_package_status_finish(PlayerApp *app,
        permanent failure badge that outranks that later result. */
     if (current_index >= 0) {
         player_app_runtime_package_worker_start_failed_clear(app, &job->game);
+    }
+    /* The build may be for a different package than PLAY. Settle that
+       exact session without publishing its result to the selected card. */
+    if (current_index < 0 && build_check_pending && *build_check_pending &&
+        build_check_cache_generation && job->build_session_generation &&
+        job->build_session_generation == app->rebuild_queue.build_generation &&
+        player_app_rebuild_queue_owns_build(app)) {
+        int index = player_app_find_built_game(app, job->game.disc_id, job->game.iso_path);
+        *build_check_pending = false;
+        *build_check_cache_generation = 0;
+        player_app_rebuild_queue_build_checked(app, index >= 0 &&
+            job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available);
+        if (index >= 0) player_package_status_queue_game(app, index, true, requested, force_requested);
     }
     if (current_index >= 0 && cache_generation_matches) {
         if (job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available) {
@@ -8872,6 +8948,14 @@ static void player_pad_event(PlayerRun *run, const SDL_Event *event) {
     }
 }
 
+/* Whether a pad button event comes from a device that is not the selected one. */
+static bool player_pad_button_is_stale(const PlayerRun *run, const SDL_Event *event) {
+    if (event->type != SDL_EVENT_GAMEPAD_BUTTON_DOWN && event->type != SDL_EVENT_GAMEPAD_BUTTON_UP)
+        return false;
+    return nk_pad_event_is_stale(run->gamepad ? SDL_GetGamepadID(run->gamepad) : 0,
+                                 event->gbutton.which);
+}
+
 /* Select a controller, start the background jobs and draw the first frame. */
 static void player_loop_start(PlayerRun *run) {
     PlayerApp *app = &run->app;
@@ -9122,7 +9206,10 @@ static void player_frame_events(PlayerRun *run) {
                with a controller attached. */
             if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)
                 player_pad_event(run, &event);
-            if (!player_dispatch_ui_event(app, run->next_ui, run->window, &run->running,
+            /* A press or release queued by a device that lost the selection (a remote the
+               controller just replaced) is dropped: it is no one's input now (#4517). */
+            if (!player_pad_button_is_stale(run, &event) &&
+                !player_dispatch_ui_event(app, run->next_ui, run->window, &run->running,
                                           &close_request_handled_in_batch,
                                           &event)) {
                 switch (event.type) {

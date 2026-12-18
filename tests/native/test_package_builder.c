@@ -18,6 +18,7 @@
 #include <signal.h>
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
+#include <aclapi.h>
 #include <wchar.h>
 #else
 #include <dirent.h>
@@ -2173,6 +2174,32 @@ static void test_release_install_runs_only_its_own_python(void) {
 }
 #endif
 
+/* The last check's problem line (package_builder_per_user_tools_status). */
+static char g_tools_problem[PACKAGE_TOOLS_PROBLEM_MAX];
+
+static PackageToolsStatus tools_status(const char *cli_path, const char *data_root) {
+    return package_builder_per_user_tools_status(cli_path, data_root, g_tools_problem,
+                                                 sizeof(g_tools_problem));
+}
+
+static bool tools_problem_says(const char *text) {
+    if (strstr(g_tools_problem, text)) return true;
+    fprintf(stderr, "problem line \"%s\" lacks \"%s\"\n", g_tools_problem, text);
+    return false;
+}
+
+/* A junction on Windows (what a player makes with mklink /J, no privilege needed), a
+   symbolic link elsewhere; the target need not exist. */
+static void tools_test_link(const char *link, const char *target) {
+#if defined(_WIN32) || defined(_WIN64)
+    char command[2 * NATIVE_TEST_PATH_MAX + 64];
+    snprintf(command, sizeof(command), "cmd /c mklink /J \"%s\" \"%s\" >NUL", link, target);
+    assert(system(command) == 0);
+#else
+    assert(symlink(target, link) == 0);
+#endif
+}
+
 /* #3480: a per-user install made before #3457 wrote installed.json without the
  * "package" object on MSYS2 (.pkg.tar.*) artifacts. Those artifacts must count
  * as not installed so the About screen and build flow offer to re-download. */
@@ -2187,7 +2214,7 @@ static void test_prereq_package_record_required(void) {
     assert(nk_platform_mkdir_p(prereqs_root));
 
     /* No installed.json yet: do not flag a system toolchain as incomplete. */
-    assert(!package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
 
     /* Pre-#3457 record: MSYS2 .pkg.tar.zst artifact lacks a "package" object. */
     bundle_test_write(prereqs_root, "installed.json",
@@ -2205,7 +2232,7 @@ static void test_prereq_package_record_required(void) {
     package_builder_mark_prerequisites_installed(&list, data_root);
     assert(list.items[0].installed);
     assert(!list.items[1].installed);
-    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
 
     /* Non-object "package" value is also rejected. */
     bundle_test_write(prereqs_root, "installed.json",
@@ -2221,7 +2248,18 @@ static void test_prereq_package_record_required(void) {
     package_builder_mark_prerequisites_installed(&list, data_root);
     assert(list.items[0].installed);
     assert(!list.items[1].installed);
-    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+
+    static const char *const programs[] = {
+        "msys64/ucrt64/bin/gcc.exe",
+        "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0/cc1.exe",
+        "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0/collect2.exe",
+        "msys64/ucrt64/x86_64-w64-mingw32/bin/as.exe",
+        "msys64/ucrt64/x86_64-w64-mingw32/bin/ld.exe",
+        "msys64/ucrt64/bin/mingw32-make.exe"
+    };
+    for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i)
+        bundle_test_write(prereqs_root, programs[i], "program");
 
     /* Complete record with "package" object counts as installed. */
     bundle_test_write(prereqs_root, "installed.json",
@@ -2238,7 +2276,149 @@ static void test_prereq_package_record_required(void) {
     package_builder_mark_prerequisites_installed(&list, data_root);
     assert(list.items[0].installed);
     assert(list.items[1].installed);
-    assert(!package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+
+    char path[NATIVE_TEST_PATH_MAX];
+    for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i) {
+        bundle_test_path(path, sizeof(path), prereqs_root, programs[i]);
+        assert(nk_remove_utf8(path) == 0);
+        assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+        bundle_test_write(prereqs_root, programs[i], "program");
+    }
+
+    /* The same record can outlive the DLL or its notice. Read both on each check. */
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"notices\":[\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\"],"
+        "\"package\":{\"dlls\":{\"ucrt64/bin/helper.dll\":\"digest\"}}}}}");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "helper");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    bundle_test_write(prereqs_root, "notices/mingw-w64-ucrt-x86_64-gcc/COPYING", "notice");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    char helper[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(helper, sizeof(helper), prereqs_root, "msys64/ucrt64/bin/helper.dll");
+    assert(nk_remove_utf8(helper) == 0);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    assert(tools_problem_says("msys64/ucrt64/bin/helper.dll is missing"));
+
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    assert(tools_problem_says("msys64/ucrt64/bin/helper.dll is empty"));
+    /* #4477: the download refuses to replace a folder with a file (INSTALL_PATH_CONFLICT),
+       so a folder where the DLL belongs is not offered a download that cannot finish. */
+    assert(nk_remove_utf8(helper) == 0 && nk_platform_mkdir_p(helper));
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_BLOCKED);
+    assert(tools_problem_says("msys64/ucrt64/bin/helper.dll is a folder where a file belongs"));
+    assert(nk_platform_remove_tree(helper, NULL));
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "helper");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    /* A file where a folder belongs is the same, and it is found behind a missing file the
+       download would restore: the DLLs are checked before the compiler's programs. */
+    char program_dir[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(program_dir, sizeof(program_dir), prereqs_root,
+                     "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0");
+    assert(nk_platform_remove_tree(program_dir, NULL));
+    bundle_test_write(prereqs_root, "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0", "file");
+    assert(nk_remove_utf8(helper) == 0);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_BLOCKED);
+    assert(tools_problem_says("msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0 is a file where "
+                              "a folder belongs"));
+    assert(nk_remove_utf8(program_dir) == 0);
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "helper");
+    for (size_t i = 1; i < 3; ++i) bundle_test_write(prereqs_root, programs[i], "program");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+
+    /* #4477: a player may move the whole tools folder to another drive and leave a
+       junction or link in its place. The build and the download both go through it, so it
+       checks as the tools folder, and accepting it ends the repair offer instead of
+       looping. A link to a folder that cannot be found is not offered a download. */
+    char moved[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(moved, sizeof(moved), fx.root, "other-drive");
+    assert(rename(prereqs_root, moved) == 0);
+    tools_test_link(prereqs_root, moved);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    assert(package_builder_load_prerequisites(fx.cli_path, &list, error, sizeof(error)));
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    assert(list.status == PACKAGE_TOOLS_OK && list.items[0].installed && list.items[1].installed);
+    /* Below the moved folder nothing is followed. */
+    char moved_bin[NATIVE_TEST_PATH_MAX];
+    char elsewhere[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(moved_bin, sizeof(moved_bin), moved, "msys64/ucrt64/bin");
+    bundle_test_path(elsewhere, sizeof(elsewhere), fx.root, "bin-elsewhere");
+    assert(rename(moved_bin, elsewhere) == 0);
+    tools_test_link(moved_bin, elsewhere);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_BLOCKED);
+    assert(tools_problem_says("msys64/ucrt64/bin is a link or junction"));
+    assert(nk_platform_remove_tree(moved_bin, NULL));
+    assert(rename(elsewhere, moved_bin) == 0);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    assert(nk_platform_remove_tree(prereqs_root, NULL));
+    char gone[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(gone, sizeof(gone), fx.root, "unplugged-drive");
+    tools_test_link(prereqs_root, gone);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_BLOCKED);
+    assert(tools_problem_says("cannot be found"));
+    assert(nk_platform_remove_tree(prereqs_root, NULL));
+    assert(rename(moved, prereqs_root) == 0);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+
+    /* The GCC folder is named for the version without an MSYS2 epoch or package release,
+       and a version the player cannot read is no reason to download the same one again. */
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"version\":\"1~16.2.0-6\","
+        "\"notices\":[\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\"],"
+        "\"package\":{\"dlls\":{\"ucrt64/bin/helper.dll\":\"digest\"}}}}}");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"version\":\"16.2.0rc1-6\",\"notices\":[],"
+        "\"package\":{\"dlls\":{}}}}}");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_UNCHECKED);
+    assert(tools_problem_says("GCC version 16.2.0rc1-6"));
+
+    /* The target really exists. Neither a sibling's notice nor a redirected
+       directory under our own ID can supply this artifact's notice. */
+    const char *prefix = "{\"installed\":{\"cpython-embed-amd64\":{},"
+                         "\"mingw-w64-ucrt-x86_64-gcc\":{\"package\":{\"dlls\":{}},\"notices\":[";
+    const char *own = "notices/mingw-w64-ucrt-x86_64-gcc";
+    char record[1024];
+    bundle_test_write(prereqs_root, "notices/other/COPYING", "other");
+    snprintf(record, sizeof(record), "%s\"notices/other/COPYING\"]}}}", prefix);
+    bundle_test_write(prereqs_root, "installed.json", record);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    snprintf(record, sizeof(record), "%s\"%s/COPYING\",\"%s/COPYING\"]}}}", prefix, own, own);
+    bundle_test_write(prereqs_root, "installed.json", record);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+
+    FILE *many = bundle_test_open(prereqs_root, "installed.json", "wb");
+    fputs(prefix, many);
+    for (int i = 0; i < 65; ++i) {
+        snprintf(record, sizeof(record), "%s/file%d", own, i);
+        bundle_test_write(prereqs_root, record, "notice");
+        fprintf(many, "%s\"%s\"", i ? "," : "", record);
+    }
+    fputs("]}}}", many);
+    assert(fclose(many) == 0);
+    /* Past the player's own limit is not damage a download would repair: the download
+       writes the same record again, so it is not offered. */
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_UNCHECKED);
+    assert(tools_problem_says("more files than the player checks"));
+
+    char target[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(target, sizeof(target), prereqs_root, "notices/other");
+    bundle_test_path(path, sizeof(path), prereqs_root, "notices/mingw-w64-ucrt-x86_64-gcc/link");
+    tools_test_link(path, target);
+    snprintf(record, sizeof(record), "%s\"%s/link/COPYING\"]}}}", prefix, own);
+    bundle_test_write(prereqs_root, "installed.json", record);
+    snprintf(record, sizeof(record), "%s/link/COPYING", own);
+    bundle_test_path(helper, sizeof(helper), prereqs_root, record);
+    assert(nk_platform_file_exists(helper));
+    /* The download writes through the link, so it would find the same link again. */
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_BLOCKED);
+    assert(tools_problem_says("notices/mingw-w64-ucrt-x86_64-gcc/link is a link or junction"));
+    assert(nk_platform_remove_tree(path, NULL));
 
     /* Marking the same list again reads the record afresh: an artifact counted once
      * is not still counted after its record loses the "package" object or the
@@ -2268,8 +2448,127 @@ static void test_prereq_package_record_required(void) {
         "{\"schema_version\": 1, \"installed\": {}}\n");
     char missing_cli[NATIVE_TEST_PATH_MAX];
     bundle_test_path(missing_cli, sizeof(missing_cli), fx.root, "no-such-nk_cli.py");
-    assert(!package_builder_per_user_prerequisites_incomplete(missing_cli, data_root));
-    assert(package_builder_per_user_prerequisites_incomplete(fx.cli_path, data_root));
+    assert(tools_status(missing_cli, data_root) == PACKAGE_TOOLS_OK);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+}
+
+/* Take every access to path away (deny) or give back what it inherits. On Windows an
+   empty, protected DACL; elsewhere mode 0. */
+static bool tools_test_deny(const char *path, bool deny) {
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[NATIVE_TEST_PATH_MAX];
+    ACL empty;
+    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, NATIVE_TEST_PATH_MAX) ||
+        !InitializeAcl(&empty, sizeof(empty), ACL_REVISION)) return false;
+    SECURITY_INFORMATION info = DACL_SECURITY_INFORMATION |
+        (deny ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION);
+    return SetNamedSecurityInfoW(wide, SE_FILE_OBJECT, info, NULL, NULL, &empty, NULL) ==
+           ERROR_SUCCESS;
+#else
+    return chmod(path, deny ? 0 : 0755) == 0;
+#endif
+}
+
+/* Whether the host refuses to say what path is, rather than saying it is absent: the
+   condition the test needs, checked with the OS's own call. */
+static bool tools_test_lookup_refused(const char *path) {
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[NATIVE_TEST_PATH_MAX];
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, NATIVE_TEST_PATH_MAX)) return false;
+    return !GetFileAttributesExW(wide, GetFileExInfoStandard, &data) &&
+           GetLastError() == ERROR_ACCESS_DENIED;
+#else
+    struct stat st;
+    return lstat(path, &st) != 0 && errno == EACCES;
+#endif
+}
+
+/* #4477: a lookup the OS refuses (access denied) says nothing about whether a file is
+   there, so it never reads as missing and is never a reason to offer the download. This
+   runs the platform layer's own mapping (nk_platform_win32.c, nk_platform_posix.c) on a
+   folder the test makes unreadable; no seam. */
+static void test_prereq_lookup_refused_is_not_missing(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 13b: a refused lookup is not a missing tool (#4477)\n");
+    BundleFixture fx;
+    bundle_fixture_create(&fx, "prereq-lookup-refused");
+    char data_root[NATIVE_TEST_PATH_MAX];
+    char prereqs_root[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(data_root, sizeof(data_root), fx.root, "user-data");
+    bundle_test_path(prereqs_root, sizeof(prereqs_root), data_root, "prerequisites");
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"version\":\"16.2.0-6\",\"notices\":[],"
+        "\"package\":{\"dlls\":{\"ucrt64/bin/helper.dll\":\"digest\"}}}}}");
+    static const char *const files[] = {
+        "msys64/ucrt64/bin/helper.dll",
+        "msys64/ucrt64/bin/gcc.exe",
+        "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0/cc1.exe",
+        "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0/collect2.exe",
+        "msys64/ucrt64/x86_64-w64-mingw32/bin/as.exe",
+        "msys64/ucrt64/x86_64-w64-mingw32/bin/ld.exe",
+        "msys64/ucrt64/bin/mingw32-make.exe"
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i)
+        bundle_test_write(prereqs_root, files[i], "tool");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+
+    char bin[NATIVE_TEST_PATH_MAX];
+    char dll[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(bin, sizeof(bin), prereqs_root, "msys64/ucrt64/bin");
+    bundle_test_path(dll, sizeof(dll), prereqs_root, "msys64/ucrt64/bin/helper.dll");
+    assert(tools_test_deny(bin, true));
+#if defined(_WIN32) || defined(_WIN64)
+    assert(tools_test_deny(dll, true));
+#endif
+    if (!tools_test_lookup_refused(dll)) {
+        /* Root on POSIX reads past mode 0; there is nothing to refuse it. */
+        puts("[PACKAGE_BUILDER_TEST] SKIP refused lookup: this account can read a folder "
+             "denied to it");
+    } else {
+        uint64_t size = 0;
+        assert(nk_platform_inspect_entry(dll, &size) == NK_ENTRY_UNKNOWN);
+        assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_UNCHECKED);
+        assert(tools_problem_says("msys64/ucrt64/bin/helper.dll could not be read"));
+        puts("[PACKAGE_BUILDER_TEST] a refused lookup reads as unchecked, not missing PASS");
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    assert(tools_test_deny(dll, false));
+#endif
+    assert(tools_test_deny(bin, false));
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    assert(native_test_remove_tree(fx.root));
+}
+
+/* The GCC folder name is read from the pinned version the player ships with, so a pin
+   it cannot read fails here rather than calling every healthy install unchecked. */
+static void test_gcc_folder_reads_the_pinned_version(void) {
+    char folder[48];
+    assert(package_builder_gcc_version_folder("16.2.0-6", folder, sizeof(folder)) &&
+           strcmp(folder, "16.2.0") == 0);
+    assert(package_builder_gcc_version_folder("1~16.2.0-6", folder, sizeof(folder)) &&
+           strcmp(folder, "16.2.0") == 0);
+    assert(package_builder_gcc_version_folder("2:17.1.0-1", folder, sizeof(folder)) &&
+           strcmp(folder, "17.1.0") == 0);
+    static const char *const refused[] = {"", "-6", "16.2.0rc1-6", ".16-1", "16..2-1", "16.-1",
+                                          "~16.2.0-1", "16.2.0/x-1"};
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i)
+        assert(!package_builder_gcc_version_folder(refused[i], folder, sizeof(folder)));
+    char cli[NATIVE_TEST_PATH_MAX];
+    snprintf(cli, sizeof(cli), ".%ctools%cnk_cli.py", nk_platform_path_separator(),
+             nk_platform_path_separator());
+    PackagePrerequisiteList list;
+    char error[256];
+    assert(package_builder_load_prerequisites(cli, &list, error, sizeof(error)));
+    bool found = false;
+    for (size_t i = 0; i < list.count; ++i) {
+        if (strcmp(list.items[i].id, "mingw-w64-ucrt-x86_64-gcc") != 0) continue;
+        found = true;
+        assert(package_builder_gcc_version_folder(list.items[i].version, folder, sizeof(folder)));
+        printf("[PACKAGE_BUILDER_TEST] pinned GCC %s keeps its programs under %s PASS\n",
+               list.items[i].version, folder);
+    }
+    assert(found);
 }
 
 /* The build child for test_build_speed_reaches_the_child: this binary, started by
@@ -3648,6 +3947,8 @@ int main(int argc, char *argv[]) {
          "the app's own libnk_python.so, which the Python probe cases above cover");
 #endif
     test_prereq_package_record_required();
+    test_prereq_lookup_refused_is_not_missing();
+    test_gcc_folder_reads_the_pinned_version();
 #if defined(_WIN32) || defined(_WIN64)
     test_native_download_verification();
     test_native_transport_user_agent_limit();

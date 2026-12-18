@@ -25,6 +25,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -261,48 +262,313 @@ static bool prerequisite_needs_package_record(const PackagePrerequisite *item) {
     return item && strstr(item->filename, ".pkg.tar.") != NULL;
 }
 
-void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *list,
-                                                      const char *prerequisites_root) {
-    if (!list || !prerequisites_root || !prerequisites_root[0]) return;
-    for (size_t i = 0; i < list->count; i++) {
-        list->items[i].installed = false;
+static bool bundle_join(char *out, size_t out_size, const char *root, const char *relative);
+static bool bundle_relative_path_safe(const char *path);
+
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+NkEntryKind (*package_builder_inspect_entry)(const char *, uint64_t *) = nk_platform_inspect_entry;
+#else
+#define package_builder_inspect_entry nk_platform_inspect_entry
+#endif
+
+/* Keep the worst finding, and the first one at that status. */
+#if defined(__GNUC__)
+static PackageToolsStatus tools_note(PackagePrerequisiteList *list, PackageToolsStatus status,
+                                     const char *format, ...) __attribute__((format(printf, 3, 4)));
+#endif
+static PackageToolsStatus tools_note(PackagePrerequisiteList *list, PackageToolsStatus status,
+                                     const char *format, ...) {
+    if (status > list->status) {
+        va_list args;
+        va_start(args, format);
+        vsnprintf(list->problem, sizeof(list->problem), format, args);
+        va_end(args);
+        list->status = status;
     }
+    return status;
+}
+
+/* One listed file below the tools root. Every folder on its way is inspected without
+   following a link or junction, so a file that passes is inside the root. The download
+   (tools/nk_core/prereq_fetcher.py, _merge_staged_tree) replaces a missing or empty file
+   and makes a missing folder, so those are INCOMPLETE. It refuses a folder where a file
+   belongs and a file where a folder belongs (INSTALL_PATH_CONFLICT), and it writes through
+   a link, so the same link would be found again: those are BLOCKED. */
+static PackageToolsStatus prerequisite_file(PackagePrerequisiteList *list, const char *root,
+                                            const char *relative) {
     char path[NK_MAX_PATH];
-    int n = snprintf(path, sizeof(path), "%s%cinstalled.json",
-                     prerequisites_root, nk_platform_path_separator());
-    if (n < 0 || (size_t)n >= sizeof(path)) return;
-    FILE *file = nk_fopen_utf8(path, "rb");
-    if (!file) return;
-    if (fseek(file, 0, SEEK_END) != 0) { fclose(file); return; }
-    long size = ftell(file);
-    if (size <= 0 || size > 2 * 1024 * 1024 || fseek(file, 0, SEEK_SET) != 0) {
-        fclose(file);
+    if (!bundle_relative_path_safe(relative))
+        return tools_note(list, PACKAGE_TOOLS_INCOMPLETE,
+                          "installed.json lists a file outside the build tools: %.200s",
+                          relative ? relative : "(not a name)");
+    if (!bundle_join(path, sizeof(path), root, relative))
+        return tools_note(list, PACKAGE_TOOLS_UNCHECKED, "the path of %.200s is too long", relative);
+    char sep = nk_platform_path_separator();
+    char *start = path + strlen(root) + 1;
+    char *part = start;
+    for (;;) {
+        char *end = strchr(part, sep);
+        if (end) *end = '\0';
+        int shown = (int)strlen(start);
+        uint64_t size = 0;
+        NkEntryKind kind = package_builder_inspect_entry(path, &size);
+        if (kind == NK_ENTRY_UNKNOWN)
+            return tools_note(list, PACKAGE_TOOLS_UNCHECKED, "%.*s could not be read", shown, relative);
+        if (kind == NK_ENTRY_MISSING)
+            return tools_note(list, PACKAGE_TOOLS_INCOMPLETE, "%.*s is missing", shown, relative);
+        if (!end) {
+            if (kind == NK_ENTRY_FILE)
+                return size ? PACKAGE_TOOLS_OK
+                            : tools_note(list, PACKAGE_TOOLS_INCOMPLETE, "%s is empty", relative);
+            return tools_note(list, PACKAGE_TOOLS_BLOCKED, kind == NK_ENTRY_DIRECTORY
+                              ? "%s is a folder where a file belongs"
+                              : "%s is a link, junction or special file where a file belongs",
+                              relative);
+        }
+        if (kind != NK_ENTRY_DIRECTORY)
+            return tools_note(list, PACKAGE_TOOLS_BLOCKED, kind == NK_ENTRY_FILE
+                              ? "%.*s is a file where a folder belongs"
+                              : "%.*s is a link or junction; only the whole build tools folder "
+                                "may be moved", shown, relative);
+        *end = sep;
+        part = end + 1;
+    }
+}
+
+/* Bound the complete inventory before any payload lookup. The JSON reader
+   already rejects duplicate keys in the DLL map. A record the installer could not
+   have written is damaged, and the download writes a new one; a record past the
+   player's own limits is not damage (a download would write it again), so it is
+   UNCHECKED, never a download offer. */
+static bool prerequisite_inventory_valid(const NkJsonNode *installed,
+                                          PackagePrerequisiteList *list) {
+    size_t total = 0;
+    for (size_t i = 0; i < list->count; ++i) {
+        const char *id = list->items[i].id;
+        const NkJsonNode *record = nk_json_obj_get(installed, id);
+        const NkJsonNode *dlls = nk_json_obj_get(nk_json_obj_get(record, "package"), "dlls");
+        const NkJsonNode *notices = nk_json_obj_get(record, "notices");
+        size_t count = nk_json_array_count(notices);
+        size_t entries = count + (nk_json_is_object(dlls) ? dlls->u.obj.count : 0);
+        total += entries;
+        if (entries > 64 || total > 256) {
+            tools_note(list, PACKAGE_TOOLS_UNCHECKED,
+                       "installed.json lists more files than the player checks (64 a tool, 256 "
+                       "in all)");
+            return false;
+        }
+        if (notices && !nk_json_is_array(notices)) {
+            tools_note(list, PACKAGE_TOOLS_INCOMPLETE, "installed.json is damaged: %s", id);
+            return false;
+        }
+        for (size_t j = 0; j < count; ++j) {
+            const char *name = nk_json_get_string(nk_json_array_get(notices, j));
+            bool bad = !name || strncmp(name, "notices/", 8) || strncmp(name + 8, id, strlen(id)) ||
+                       name[8 + strlen(id)] != '/' || !bundle_relative_path_safe(name);
+            for (size_t k = 0; !bad && k < j; ++k) {
+                const char *other = nk_json_get_string(nk_json_array_get(notices, k));
+                bad = nk_platform_compare_file_names(name, other) == 0;
+            }
+            if (bad) {
+                tools_note(list, PACKAGE_TOOLS_INCOMPLETE,
+                           "installed.json is damaged: a notice of %s", id);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+#define PACKAGE_GCC_PATH "msys64/ucrt64/bin/gcc"
+#define PACKAGE_MAKE_PATH "msys64/ucrt64/bin/mingw32-make"
+
+bool package_builder_gcc_version_folder(const char *package_version, char *out, size_t out_size) {
+    if (!package_version || !out || !out_size) return false;
+    const char *version = package_version;
+    size_t epoch = strspn(version, "0123456789");
+    if (epoch && (version[epoch] == '~' || version[epoch] == ':')) version += epoch + 1;
+    size_t len = strcspn(version, "-");
+    if (!len || len >= out_size || strspn(version, "0123456789.") != len ||
+        version[0] == '.' || version[len - 1] == '.') return false;
+    for (size_t i = 1; i < len; ++i)
+        if (version[i] == '.' && version[i - 1] == '.') return false;
+    memcpy(out, version, len);
+    out[len] = '\0';
+    return true;
+}
+
+/* Every file one tool's record lists, then, for a download, the programs a C build runs:
+   the MSYS2 record inventories DLLs, not those. The check goes on past a missing file, so
+   something a download cannot replace is found even behind one it can. */
+static PackageToolsStatus prerequisite_files(PackagePrerequisiteList *list, const char *root,
+                                              const PackagePrerequisite *item,
+                                              const NkJsonNode *record, bool downloaded) {
+    PackageToolsStatus worst = PACKAGE_TOOLS_OK;
+#define PREREQUISITE_FILE_CHECK(relative) do { \
+        PackageToolsStatus found_ = prerequisite_file(list, root, (relative)); \
+        if (found_ > worst) worst = found_; \
+        if (worst == PACKAGE_TOOLS_UNCHECKED) return worst; \
+    } while (0)
+    const NkJsonNode *pkg = nk_json_obj_get(record, "package");
+    if (pkg || prerequisite_needs_package_record(item)) {
+        const NkJsonNode *dlls = nk_json_obj_get(pkg, "dlls");
+        if (!nk_json_is_object(dlls))
+            return tools_note(list, PACKAGE_TOOLS_INCOMPLETE,
+                              "installed.json has no file list for %s", item->id);
+        for (size_t i = 0; i < dlls->u.obj.count; ++i) {
+            char relative[NK_MAX_PATH];
+            int n = snprintf(relative, sizeof(relative), "msys64/%s", dlls->u.obj.members[i].key);
+            if (n < 0 || (size_t)n >= sizeof(relative))
+                return tools_note(list, PACKAGE_TOOLS_INCOMPLETE,
+                                  "installed.json is damaged: a file of %s", item->id);
+            PREREQUISITE_FILE_CHECK(relative);
+        }
+    }
+    const NkJsonNode *notices = nk_json_obj_get(record, "notices");
+    for (size_t i = 0; i < nk_json_array_count(notices); ++i)
+        PREREQUISITE_FILE_CHECK(nk_json_get_string(nk_json_array_get(notices, i)));
+    if (downloaded && !strcmp(item->id, "mingw-w64-ucrt-x86_64-gcc")) {
+        const char *version = nk_json_get_string(nk_json_obj_get(record, "version"));
+        if (!version) version = item->version;
+        char folder[sizeof(item->version)];
+        /* The pinned version always reads (test_package_builder ties the two), so one
+           that does not is no reason to download the same version again. */
+        if (!package_builder_gcc_version_folder(version, folder, sizeof(folder)))
+            return tools_note(list, PACKAGE_TOOLS_UNCHECKED,
+                              "installed.json gives GCC version %.47s, which the player cannot "
+                              "read", version);
+        char cc1[160], collect[160];
+        const char *dir = "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32";
+        snprintf(cc1, sizeof(cc1), "%s/%s/cc1.exe", dir, folder);
+        snprintf(collect, sizeof(collect), "%s/%s/collect2.exe", dir, folder);
+        const char *programs[] = {
+            PACKAGE_GCC_PATH ".exe", cc1, collect,
+            "msys64/ucrt64/x86_64-w64-mingw32/bin/as.exe",
+            "msys64/ucrt64/x86_64-w64-mingw32/bin/ld.exe",
+            PACKAGE_MAKE_PATH ".exe"
+        };
+        for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i)
+            PREREQUISITE_FILE_CHECK(programs[i]);
+    }
+#undef PREREQUISITE_FILE_CHECK
+    return worst;
+}
+
+/* A folder the record says holds the payload, inspected when the record is gone. */
+static void prerequisite_payload_folder(PackagePrerequisiteList *list, const char *root_path,
+                                        const char *name) {
+    char path[NK_MAX_PATH];
+    uint64_t size = 0;
+    if (!bundle_join(path, sizeof(path), root_path, name)) {
+        tools_note(list, PACKAGE_TOOLS_UNCHECKED, "%s could not be read", name);
+        return;
+    }
+    NkEntryKind kind = package_builder_inspect_entry(path, &size);
+    if (kind == NK_ENTRY_UNKNOWN) tools_note(list, PACKAGE_TOOLS_UNCHECKED, "%s could not be read", name);
+    else if (kind == NK_ENTRY_DIRECTORY)
+        tools_note(list, PACKAGE_TOOLS_INCOMPLETE, "installed.json is missing beside %s", name);
+    else if (kind != NK_ENTRY_MISSING)
+        tools_note(list, PACKAGE_TOOLS_BLOCKED, kind == NK_ENTRY_FILE
+                   ? "%s is a file where a folder belongs"
+                   : "%s is a link or junction; only the whole build tools folder may be moved",
+                   name);
+}
+
+static void mark_prerequisites(PackagePrerequisiteList *list, const char *root_path,
+                               bool downloaded) {
+    list->status = PACKAGE_TOOLS_OK;
+    list->problem[0] = '\0';
+    for (size_t i = 0; i < list->count; i++) list->items[i].installed = false;
+    char path[NK_MAX_PATH];
+    uint64_t size = 0;
+    NkEntryKind kind = package_builder_inspect_entry(root_path, &size);
+    if (kind == NK_ENTRY_OTHER) {
+        /* A player who moved the whole tools folder to another drive leaves a link or
+           junction in its place. The build and the download both go through it, so the
+           folder it names is the tools folder, and below it nothing is followed: every file
+           the check passes is inside that folder. */
+        kind = nk_platform_inspect_target(root_path, &size);
+        if (kind == NK_ENTRY_MISSING) {
+            tools_note(list, PACKAGE_TOOLS_BLOCKED, "the build tools folder is a link or junction "
+                       "to a folder that cannot be found; is its drive connected?");
+            return;
+        }
+        if (kind == NK_ENTRY_FILE) kind = NK_ENTRY_OTHER;
+    }
+    if (kind == NK_ENTRY_UNKNOWN) {
+        tools_note(list, PACKAGE_TOOLS_UNCHECKED, "the build tools folder could not be read");
+        return;
+    }
+    if (kind == NK_ENTRY_MISSING) return;
+    if (kind != NK_ENTRY_DIRECTORY) {
+        tools_note(list, PACKAGE_TOOLS_BLOCKED, "the build tools folder is not a folder");
+        return;
+    }
+    if (!bundle_join(path, sizeof(path), root_path, "installed.json")) {
+        tools_note(list, PACKAGE_TOOLS_UNCHECKED, "the build tools folder's path is too long");
+        return;
+    }
+    kind = package_builder_inspect_entry(path, &size);
+    if (kind == NK_ENTRY_UNKNOWN) {
+        tools_note(list, PACKAGE_TOOLS_UNCHECKED, "installed.json could not be read");
+        return;
+    }
+    if (kind == NK_ENTRY_MISSING) {
+        /* A partial removal may lose the record first. No payload at all
+           leaves a clean system-toolchain install alone. */
+        prerequisite_payload_folder(list, root_path, "msys64");
+        if (list->status != PACKAGE_TOOLS_UNCHECKED)
+            prerequisite_payload_folder(list, root_path, "python");
+        return;
+    }
+    if (kind != NK_ENTRY_FILE) {
+        /* The download replaces the record with os.replace, which cannot replace a folder. */
+        tools_note(list, PACKAGE_TOOLS_BLOCKED, kind == NK_ENTRY_DIRECTORY
+                   ? "installed.json is a folder where a file belongs"
+                   : "installed.json is a link, junction or special file where a file belongs");
+        return;
+    }
+    if (!size || size > 2 * 1024 * 1024) {
+        tools_note(list, PACKAGE_TOOLS_INCOMPLETE, size ? "installed.json is too large"
+                                                        : "installed.json is empty");
+        return;
+    }
+    FILE *file = nk_platform_open_regular_file(path);
+    if (!file) {
+        tools_note(list, PACKAGE_TOOLS_UNCHECKED, "installed.json could not be read");
         return;
     }
     char *contents = (char *)malloc((size_t)size);
-    if (!contents) { fclose(file); return; }
-    if (fread(contents, 1, (size_t)size, file) != (size_t)size) {
+    bool read_ok = contents && fread(contents, 1, (size_t)size, file) == size &&
+                   fgetc(file) == EOF && !ferror(file);
+    fclose(file);
+    if (!read_ok) {
         free(contents);
-        fclose(file);
+        tools_note(list, PACKAGE_TOOLS_UNCHECKED, "installed.json could not be read");
         return;
     }
-    fclose(file);
     char parse_error[128];
     NkJsonNode *root = nk_json_parse(contents, (size_t)size, parse_error, sizeof(parse_error));
     free(contents);
     NkJsonNode *installed = nk_json_obj_get(root, "installed");
-    if (!root || !nk_json_is_object(root) || !installed || !nk_json_is_object(installed)) {
+    if (!nk_json_is_object(installed)) {
+        tools_note(list, PACKAGE_TOOLS_INCOMPLETE, "installed.json is damaged");
         if (root) nk_json_free(root);
+        return;
+    }
+    if (!prerequisite_inventory_valid(installed, list)) {
+        nk_json_free(root);
         return;
     }
     for (size_t i = 0; i < list->count; i++) {
         PackagePrerequisite *item = &list->items[i];
         NkJsonNode *record = nk_json_obj_get(installed, item->id);
-        if (!record || !nk_json_is_object(record)) continue;
-        if (prerequisite_needs_package_record(item)) {
-            NkJsonNode *pkg = nk_json_obj_get(record, "package");
-            if (!pkg || !nk_json_is_object(pkg)) continue;
-        }
+        PackageToolsStatus status = nk_json_is_object(record)
+            ? prerequisite_files(list, root_path, item, record, downloaded)
+            : tools_note(list, PACKAGE_TOOLS_INCOMPLETE, "installed.json has no entry for %s",
+                         item->id);
+        if (status == PACKAGE_TOOLS_UNCHECKED) break;
+        if (status != PACKAGE_TOOLS_OK) continue;
         item->installed = true;
         NkJsonNode *version = nk_json_obj_get(record, "version");
         NkJsonNode *license = nk_json_obj_get(record, "license");
@@ -321,33 +587,34 @@ void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *li
     nk_json_free(root);
 }
 
+void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *list,
+                                                      const char *prerequisites_root) {
+    if (list && prerequisites_root && *prerequisites_root)
+        mark_prerequisites(list, prerequisites_root, false);
+}
+
 void package_builder_mark_prerequisites_installed(PackagePrerequisiteList *list,
                                                    const char *data_root) {
     if (!list || !data_root || !data_root[0]) return;
-    char prerequisites_root[NK_MAX_PATH];
-    int n = snprintf(prerequisites_root, sizeof(prerequisites_root), "%s%cprerequisites",
-                     data_root, nk_platform_path_separator());
-    if (n < 0 || (size_t)n >= sizeof(prerequisites_root)) return;
-    package_builder_mark_prerequisites_installed_at(list, prerequisites_root);
+    char root[NK_MAX_PATH];
+    if (!bundle_join(root, sizeof(root), data_root, "prerequisites")) {
+        for (size_t i = 0; i < list->count; i++) list->items[i].installed = false;
+        list->status = PACKAGE_TOOLS_OK;
+        tools_note(list, PACKAGE_TOOLS_UNCHECKED, "the build tools folder's path is too long");
+        return;
+    }
+    mark_prerequisites(list, root, true);
 }
 
-bool package_builder_per_user_prerequisites_incomplete(const char *cli_path,
-                                                       const char *data_root) {
-    if (!cli_path || !cli_path[0] || !data_root || !data_root[0]) return false;
-    char installed_path[NK_MAX_PATH];
-    char sep = nk_platform_path_separator();
-    int n = snprintf(installed_path, sizeof(installed_path), "%s%cprerequisites%cinstalled.json",
-                     data_root, sep, sep);
-    if (n < 0 || (size_t)n >= sizeof(installed_path) || !nk_platform_file_exists(installed_path)) {
-        return false;
-    }
+PackageToolsStatus package_builder_per_user_tools_status(const char *cli_path, const char *data_root,
+                                                         char *problem, size_t problem_size) {
     PackagePrerequisiteList list;
-    if (!package_builder_load_prerequisites(cli_path, &list, NULL, 0)) return false;
+    if (problem && problem_size) problem[0] = '\0';
+    if (!cli_path || !*cli_path || !data_root || !*data_root ||
+        !package_builder_load_prerequisites(cli_path, &list, NULL, 0)) return PACKAGE_TOOLS_OK;
     package_builder_mark_prerequisites_installed(&list, data_root);
-    for (size_t i = 0; i < list.count; i++) {
-        if (!list.items[i].installed) return true;
-    }
-    return false;
+    if (problem && problem_size) snprintf(problem, problem_size, "%s", list.problem);
+    return list.status;
 }
 
 /* ---- Bundled prerequisites (#1285) ---------------------------------------
@@ -395,8 +662,7 @@ static bool bundle_relative_path_safe(const char *path) {
     for (;;) {
         const char *end = strchr(segment, '/');
         size_t len = end ? (size_t)(end - segment) : strlen(segment);
-        if (len == 0 || (len == 1 && segment[0] == '.') ||
-            (len == 2 && segment[0] == '.' && segment[1] == '.')) return false;
+        if (!len || segment[len - 1] == '.' || segment[len - 1] == ' ') return false;
         for (size_t i = 0; i < len; i++) {
             unsigned char ch = (unsigned char)segment[i];
             if (ch < 0x20 || ch == 0x7f || ch == '\\' || ch == ':') return false;
@@ -2735,14 +3001,14 @@ PackageBundleStatus package_builder_resolve_bundled_tools(const char *install_ro
 
     char python_candidate[NK_MAX_PATH];
     char vulkan_file[NK_MAX_PATH];
-    if (!bundled_tool_path(out->root, "msys64/ucrt64/bin/gcc" PACKAGE_BUNDLE_EXE,
+    if (!bundled_tool_path(out->root, PACKAGE_GCC_PATH PACKAGE_BUNDLE_EXE,
                            out->gcc_path, sizeof(out->gcc_path))) {
         out->status = bundle_invalid(out->error, sizeof(out->error), "the bundled compiler is missing",
-                                     "msys64/ucrt64/bin/gcc" PACKAGE_BUNDLE_EXE);
-    } else if (!bundled_tool_path(out->root, "msys64/ucrt64/bin/mingw32-make" PACKAGE_BUNDLE_EXE,
+                                     PACKAGE_GCC_PATH PACKAGE_BUNDLE_EXE);
+    } else if (!bundled_tool_path(out->root, PACKAGE_MAKE_PATH PACKAGE_BUNDLE_EXE,
                                   out->make_path, sizeof(out->make_path))) {
         out->status = bundle_invalid(out->error, sizeof(out->error), "the bundled make is missing",
-                                     "msys64/ucrt64/bin/mingw32-make" PACKAGE_BUNDLE_EXE);
+                                     PACKAGE_MAKE_PATH PACKAGE_BUNDLE_EXE);
     } else if (!bundled_tool_path(out->root, PACKAGE_BUNDLE_VULKAN_HEADER, vulkan_file,
                                   sizeof(vulkan_file))) {
         /* A bundle build compiles and links against the bundle's Vulkan alone
