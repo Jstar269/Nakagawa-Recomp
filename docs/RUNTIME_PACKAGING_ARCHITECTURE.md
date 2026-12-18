@@ -7,8 +7,9 @@
 > image, or from the decrypted `EBOOT.elf` in the title's folder for an encrypted disc (the
 > player decrypts it from the user's disc, #1494), and the
 > player consumes the resulting package. The player checks each disc against Redump's PSP
-> list, and the release ZIP carries the pinned build tools in `prereqs/`. Installers and a
-> precompiled, compiler-free end-user route (#308) are not built.
+> list, and the release ZIP carries the pinned build tools in `prereqs/`. The per-user Windows
+> installer is built by `tools/build_installer.py` and checked in CI; a precompiled,
+> compiler-free end-user route (#308) is not built.
 
 ## 1. Context and Goals
 
@@ -96,7 +97,7 @@ first and each OS is a thin wrapper around them):
 
 | Target Environment | Packaging Strategy | Binary Artifacts |
 | --- | --- | --- |
-| **Windows x86-64** | Portable ZIP, and beside it an optional per-user `Setup.exe` with the same files ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208), [`SETUP.md`](SETUP.md#windows-installer-setupexe)). No MSI or MSIX | `nakagawa_player.exe`, `bin/nakagawa_core.dll` (or static), `build/<game>/<game>.exe`, SDL3.dll, SDL3_ttf.dll + resolved closure, `THIRD_PARTY_NOTICES/` |
+| **Windows x86-64** | Portable ZIP, and beside it an optional per-user `Setup.exe` with the same files ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208), [`SETUP.md`](SETUP.md#windows-installer-setupexe)). No MSI or MSIX | `nakagawa_player.exe` (`nakagawa_core` linked statically), `build/<game>/<game>.exe`, SDL3.dll, SDL3_ttf.dll + resolved closure, `THIRD_PARTY_NOTICES/` |
 | **Linux / Steam Deck** | Tarball plus a per-user `.desktop` entry, written by the same stager (`tools/stage_install.py`). No AppImage. No Flatpak: its sandbox conflicts with the host compiler the player needs | `nakagawa_player`, `bin/<game>`, `libSDL3.so` |
 | **macOS ARM64** | Not supported; an App Bundle (`Nakagawa.app`) is the intended form | `Nakagawa.app/Contents/MacOS/nakagawa_player`, helper executables in `MacOS/` |
 | **Android** | Not supported for play; a development APK holds the launcher and the showcase demos (see `ANDROID_DEVELOPMENT.md`). The user may move their own packages and saves to their own device; Experimental: `nk_cli.py build-package --target android` builds a disc's stock package on the PC into `exports/android/<disc id>/`, laid out as the app's package inbox | the APK's native libraries |
@@ -521,8 +522,8 @@ the Python digest; `tests/native/test_player_state.c` and
 values from `package.json` alone (`nk_title_manifest_aot_package_build_identity`).
 A game can have several packages (the authentic one, and one for each Ace
 variant it was built as). Each is built on its own and records its own values,
-and the player judges the one the game's settings select, which is the one
-PLAY starts and a rebuild builds.
+and the card judges the one the game's settings select. PLAY starts that
+package and a normal rebuild builds it.
 A package whose values differ is *outdated*: rebuilding it compiles this
 version's runtime, and regenerates its C when the translator changed. These
 are exactly the components the build tools compare before they reuse a
@@ -547,6 +548,11 @@ What the player does (it suggests a rebuild and never forces one):
   answer records the version, so the prompt shows once per update.
   `rebuild_prompt_version` is an optional key: a file without it has never
   shown the prompt.
+* When a game has other old builds, the update prompt and the launch reminder
+  offer to rebuild those too. Rebuild all in the library and Rebuild on the
+  game's page open the same choice. The main button still rebuilds only the
+  version selected for play. The extra choice includes every old build the
+  player can still make for those games, even if the play mode changes later.
 * After Later, a library line ("N games were built by an older Nakagawa.")
   offers Rebuild all and Hide. Hide lasts for the session; the line comes back
   at the next start while outdated games remain.
@@ -559,13 +565,14 @@ What the player does (it suggests a rebuild and never forces one):
   A build you started on its own still opens the build card. The library line counts ("Rebuilding 2 of 5", or
   "Building 2 of 5" once the queue holds a first build) and each card shows
   its state, its place in the queue and its compile progress. The line and
-  the cards count the same games: the ones this run of the queue builds, with
+  the cards count the same packages: the ones this run of the queue builds, with
   the finished ones first, so the game behind "Rebuilding 2 of 5" is followed
   by "Queued 3 of 5". A queued game that turns out to need no build (it was
   rebuilt on its own in the meantime) leaves the run and is not counted. A
-  game can be
-  played until its own rebuild starts; while it runs, that game cannot launch
-  and its card says why. A game whose disc image is missing is skipped and its
+  game can be played until a rebuild of one of its packages starts. While any
+  of them rebuilds, that game cannot launch, even when the package PLAY starts
+  is another one and is ready: PLAY shows REBUILDING… and the card says why.
+  A game whose disc image is missing is skipped and its
   card asks for the disc again; a failed or cancelled build is noted on its
   card and the queue moves on.
 * The same queue takes first builds: a game with no package offers Add to
@@ -581,26 +588,31 @@ What the player does (it suggests a rebuild and never forces one):
   If that build would have opened an error card, the card appears when you return to the Library. The build
   card says how many games follow.
 * The queue survives a restart in `rebuild-queue.json` beside `settings.json`:
-  `{"format": "nakagawa-rebuild-queue", "schema_version": 2, "titles":
+  `{"format": "nakagawa-rebuild-queue", "schema_version": 3, "titles":
   [{"disc_id": "...", "kind": "build" | "rebuild", "state": "pending" |
   "done" | "missing_disc" | "failed"}]}`, in queue order. A build that was
-  running is saved as `pending` and starts again. A schema 1 file (no `kind`,
-  every title a rebuild) is read as rebuilds and rewritten as schema 2. A file
+  running is saved as `pending` and starts again. A rebuild can also name a
+  `variant` (empty for Authentic, the package ID for Ace). Without it, the
+  build follows PLAY when its turn comes. Schemas 1 (all rebuilds) and 2
+  keep that behavior and are rewritten as schema 3. A file
   with another format or an unknown member is left in place and not resumed;
   a file with a newer `schema_version` is not resumed and is never replaced or
   removed. The file goes when nothing is pending.
 * The person's Pause is the marker file `rebuild-queue-paused` beside it, there
   only while a queue is paused; its presence is the whole record and its bytes
   are never read. A paused queue's build that was running starts again only
-  after Resume. The queue file keeps the shape every released player reads, so
-  an older player resumes the queue and ignores the pause. A marker with no
+  after Resume. An older player that understands schema 2 leaves a schema 3
+  queue and its pause marker alone. A marker with no
   queue file beside it (an older player finished the queue) is removed at
   start.
 
 A rebuild never removes the old package first. The build runs in the
 content-addressed cache entry, is validated, copied next to the package,
 validated again, and only then swapped in, with the old package moved back if
-the swap fails (`_promote_cache_entry` in `tools/nk_cli.py`). A failed or
+the swap fails (`_promote_cache_entry` in `tools/nk_cli.py`). It also stays on
+disk until the title's identity record is written, and goes back if that write
+fails or the build is cancelled during it (a process killed outright cannot run
+this step). A failed or
 cancelled build therefore leaves the old package in place and launchable. The
 one gap is a build stopped between the swap's two renames, which leaves the old
 package in `cache/packages/<DISC_ID>/previous-<package folder>-<n>`: the next
@@ -706,7 +718,7 @@ The folders are the per-user ones of [`SETUP.md`](SETUP.md) (on Windows
 | --- | --- | --- | --- |
 | `<data>/library.json` (`src/core/nk_library.c`; read too by `tools/nk_core/library.py` and `nk_cli`) | `schema_version` 1, the only version so far (v0.0.1 and later). `source_image_path`, added after v0.0.1, is an optional member v0.0.1 skips | (none exist) | Refused by the reader for any readable newer version, including above 1,000,000; the Library screen names it. The normal player commit (`library_commit`) rereads the library and refuses any readable newer primary, including above 1,000,000, before writing. The older `.bak` beside it is not loaded in its place. A direct `nk_library_save` is limited by the 1,000,000 writer probe, so it can replace a primary above that unless the `.bak` has a readable version above 1 and at or below 1,000,000; it makes no versioned backup |
 | `<config>/settings.json` (`src/player/player_state.c`) | `schema_version` 1 (before v0.0.1), 2 (v0.0.1 and later) | 1 to 2: an `fps_cap` of 30 or 60 becomes PSP timing; `settings.json.v1.bak` on the first save | Refused by the reader for a readable version at or below 1,000,000; defaults, and every Settings page says changes are not saved. Above 1,000,000 the reader still sets the newer-format notice, but the writer's probe does not see that version, so the shared guard does not refuse a save |
-| `<config>/input_profile.json` (`src/core/nk_input_profile.c`) | `schema_version` 1, 2 (per-title map, #520), 3 (keyboard keys, #1299; v0.0.1 and later), 4 (analog stick keys), 5 (mouse aiming, #1791), 6 (mouse buttons as keys, #1791) | 1 to 2: no per-title map; 2 to 3: default keys; 3 to 4: default stick keys (I, K, J, L), with a direction left unbound when its default key is already a button's key; 4 to 5: aiming off; 5 to 6: nothing changes. `.v1.bak` to `.v5.bak` on the first save | Refused by the reader for a readable version at or below 1,000,000; the Controls page names it and its changes do not replace it in that case. Above 1,000,000 the reader still calls it newer, but the writer's probe does not, so the save path can replace it |
+| `<config>/input_profile.json` (`src/core/nk_input_profile.c`) | `schema_version` 1, 2 (per-title map, #520), 3 (keyboard keys, #1299; v0.0.1 and later), 4 (analog stick keys), 5 (mouse aiming, #1791), 6 (mouse buttons as keys, #1791), 7 (the Android touch pad, #4239) | 1 to 2: no per-title map; 2 to 3: default keys; 3 to 4: default stick keys (I, K, J, L), with a direction left unbound when its default key is already a button's key; 4 to 5: aiming off; 5 to 6 and 6 to 7: nothing changes (7: the touch pad stays on). `.v1.bak` to `.v6.bak` on the first save | Refused by the reader for a readable version at or below 1,000,000; the Controls page names it and its changes do not replace it in that case. Above 1,000,000 the reader still calls it newer, but the writer's probe does not, so the save path can replace it |
 | `<saves>/<DISC_ID>/` and `<saves>/Memory Stick/`, with the layout record `<saves>/nakagawa-saves.json` (#2744) | The stick contents are the PSP's own Memory Stick layout (`PSP/SAVEDATA/...`), defined by the PSP rather than by Nakagawa. The per-game folders are the package launch root of v0.0.1 to v0.0.3; a package launch now uses the shared `Memory Stick`, and the layout record says what state it is in: `schema_version` 1, the only version so far (`src/core/nk_memstick_layout.h`) | No record: the first package launch copies the per-game folders to the shared stick and leaves them as they were, so an older player still reads them | The record is refused by name, `SAVES_LAYOUT_NEWER`: no game starts and nothing in `<saves>` changes |
 | `<data>/packages/<DISC_ID>/package.json`, `build-report.json`, `completion-manifest.json` | `nakagawa-aot-package` schema 3 (the player still reads v2), cache key and completion schema 2, and the ABI epochs of section 6 (the cache and completion schemas are unchanged since v0.0.1) | Built output, not user data: a package from another epoch is INCOMPATIBLE and its card offers REBUILD PACKAGE | INCOMPATIBLE with the card line "built by a newer Nakagawa (package format N; this player reads 3)". The player never changes it; only a rebuild the user asks for replaces it |
 | `<data>/title-input-identities/<DISC_ID>/title-input-identity.json` | `schema_version` 2 | Rebuilt by the next package build | Read as absent; the package card asks for a rebuild |
@@ -738,7 +750,7 @@ makes no versioned backup.
 | --- | --- | --- | --- | --- | --- |
 | `library.json` (`nk_library_load`, `library_load` and `nk_library_save` in `src/core/nk_library.c`; `NK_LIBRARY_SCHEMA_VERSION` in `src/core/nk_library.h`) | 1, the first and only version (v0.0.1 and later). `source_image_path`, `content_sha1`, `content_crc32` and `disc_verification` are optional members an older reader skips | No older version exists and there is no migration table. A version below 1 is not carried forward: it fails as invalid, so the `.bak` recovery in the last column applies | `NK_ERROR_NEWER_SCHEMA`, an empty library, and `newer_schema_version` set for any readable newer primary, including above 1,000,000. The normal player commit (`library_commit`) rereads the library and refuses it before writing. The `.bak` is not read in its place. A direct `nk_library_save` writes nothing while the primary or `.bak` has a readable version above 1 and at or below 1,000,000; above 1,000,000 its probe treats the primary as unreadable, so that direct save is not refused unless the `.bak` is itself a readable version above 1 and at or below 1,000,000, and no versioned backup is made | `NK_OK` with an empty library. When the primary is missing, a `.bak` beside it is read as the library | A parse failure, a missing `games` array, or a version below 1: the `.bak` is read; if that fails too, an error and an empty library. A file that is there but cannot be opened or read is not damaged: the `.bak` is not used instead, and nothing is written over it |
 | `settings.json` (`player_app_load_settings` and `player_app_save_settings` in `src/player/player_state.c`; `NK_PLAYER_SETTINGS_SCHEMA_VERSION` in `src/player/player_state.h`) | 2 (v0.0.1 and later); 1 is the format before v0.0.1 | 1 to 2 in memory: an `fps_cap` of 30 or 60 becomes PSP timing (`-1`), and an explicit 0 stays uncapped. The file is not rewritten on load; the first save keeps it as `settings.json.v1.bak` | Defaults in memory, `settings_newer_schema` set, and a notice naming the format. The shared writer refuses the save with `NK_ERROR_NEWER_SCHEMA` when the version is readable at or below 1,000,000; above that it treats the version as unreadable and does not refuse the save | Defaults, no notice, `NK_OK` | A missing, non-integer or below-1 `schema_version`: defaults and "Unsupported settings schema version; defaults restored." A corrupt or non-object file: defaults and "Settings file is corrupt; defaults restored." A zero-byte or over-1 MiB file: defaults and "Settings file has invalid size; defaults restored." A file that cannot be opened or read: defaults, `settings_unreadable`, and no save over it in that session |
-| `input_profile.json` (`nk_input_profile_file_load` and `nk_input_profile_file_save` in `src/core/nk_input_profile.c`; `NK_INPUT_PROFILE_SCHEMA_VERSION` and the per-member constants in `src/core/nk_input_profile.h`) | 6 (mouse buttons, #1791); 5 added `aim` (#1791), 4 stick keys, 3 keyboard keys (#1299), 2 the per-title map (#520), 1 the first global mapping | 1 to 6 load in memory, one step at a time: v1 gets no per-title map, v2 the default keyboard keys, v3 the default stick keys (a direction stays unbound when its default key is already one of that file's button keys), v4 aiming off, and v5 changes nothing. The file is not rewritten on load; the first save keeps it as `input_profile.json.v<n>.bak`. A version that carries a member introduced later, such as `per_title` in v1 or mouse buttons in v5, refuses the whole document | `NK_ERROR_NEWER_SCHEMA`, defaults, and a diagnostic that names the version and says the file is kept as it is. The save path refuses it when the version is readable at or below 1,000,000; above that the shared writer's probe treats it as unreadable and does not refuse the save | `NK_ERROR_FILE_NOT_FOUND`; the player treats that as no profile and uses the defaults | Missing, non-numeric or non-whole `schema_version`, a version below 1, invalid JSON, or any invalid entry: defaults and `NK_ERROR_GENERIC`. The Controls page's first save moves a file that exists but did not load for any reason except a newer version to `input_profile.json.unreadable.bak`, and does not save if that move fails. A zero-byte or over-1 MiB file, or one that cannot be opened or read, takes the same `.unreadable.bak` route |
+| `input_profile.json` (`nk_input_profile_file_load` and `nk_input_profile_file_save` in `src/core/nk_input_profile.c`; `NK_INPUT_PROFILE_SCHEMA_VERSION` and the per-member constants in `src/core/nk_input_profile.h`) | 7 (the Android touch pad, #4239); 6 mouse buttons (#1791), 5 added `aim` (#1791), 4 stick keys, 3 keyboard keys (#1299), 2 the per-title map (#520), 1 the first global mapping | 1 to 7 load in memory, one step at a time: v1 gets no per-title map, v2 the default keyboard keys, v3 the default stick keys (a direction stays unbound when its default key is already one of that file's button keys), v4 aiming off, and v5 and v6 change nothing (v6: the touch pad stays on). The file is not rewritten on load; the first save keeps it as `input_profile.json.v<n>.bak`. A version that carries a member introduced later, such as `per_title` in v1 or mouse buttons in v5, refuses the whole document | `NK_ERROR_NEWER_SCHEMA`, defaults, and a diagnostic that names the version and says the file is kept as it is. The save path refuses it when the version is readable at or below 1,000,000; above that the shared writer's probe treats it as unreadable and does not refuse the save | `NK_ERROR_FILE_NOT_FOUND`; the player treats that as no profile and uses the defaults | Missing, non-numeric or non-whole `schema_version`, a version below 1, invalid JSON, or any invalid entry: defaults and `NK_ERROR_GENERIC`. The Controls page's first save moves a file that exists but did not load for any reason except a newer version to `input_profile.json.unreadable.bak`, and does not save if that move fails. A zero-byte or over-1 MiB file, or one that cannot be opened or read, takes the same `.unreadable.bak` route |
 | `registry/system.json` (the PSP system settings a game changes; `sreg_ensure_loaded`, `sreg_overlay_apply` and `sreg_persist` in `src/rt/hle.c`; `SREG_OVERLAY_VERSION` in `src/rt/hle.c`; `SR_SYSTEM_REGISTRY` overrides the path) | 1, with `"schema": "nakagawa.psp-system-registry-overlay"`; the only version so far (v0.0.1 and later) | No older version exists and there is no migration: any version other than 1 is invalid | Not preserved as a newer file: a later version fails the same `schema_version` check, so it is ignored like any invalid overlay and moved to `system.json.corrupt` on the next flush, then replaced | First run: the modeled defaults. The host time-zone seed may write a fresh overlay at start-up | Unparseable JSON, a wrong or missing `schema`, a version other than 1, a wrong shape, or a file over 1 MiB: reported, ignored, and the modeled defaults are served; the next flush (at start-up when the host time zone is seeded, or a game's `sceRegFlush*`) renames it to `system.json.corrupt` (kept, not deleted) before writing a fresh one; if the rename fails, it is not written over. A file that cannot be opened or read is reported and left in place, and no flush writes over it |
 
 ### Backups, and what is not one

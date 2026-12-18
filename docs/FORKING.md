@@ -27,13 +27,13 @@ hosted rows come from reading each workflow, because a clone that is never pushe
 | `provenance-attestation.yml`, **Fork provenance check** | Did not exist | | Runs on a fork's pull requests into its default branch, with no secret (below). |
 | `ci-trust-verdict.yml`, **Compute trusted CI verdict** | Fails | It requires **Trusted provenance attestation** to succeed. `VERDICT_READ_TOKEN` is optional; without it the reads use `GITHUB_TOKEN`. | Requires **Fork provenance check** in a fork, everything else unchanged. Advisory unless you add a ruleset (rulesets are not copied). |
 | `ci-trust-verdict.yml`, **Record, carry or withdraw CI-change approval** | Never triggers | It reacts to the `ci-change-approved` label, and a fork has no labels. A pull request that changes CI files fails the verdict with `CI_CHANGE_UNAPPROVED` until someone with write access applies it. | Same; create the label once (`gh label create ci-change-approved`). |
-| `provenance-attestation-merge-group.yml` | Never triggers | It runs only for merge-queue groups, which a fork has only if it sets up a merge queue. If you set one up, this job needs the upstream's secret and fails. | Same. A fork does not need a merge queue. |
+| `provenance-attestation-merge-group.yml` | Starts after each `CI` run; its job is skipped | Its job runs only for merge-queue groups, which a fork has only if it sets up a merge queue. If you set one up, this job needs the upstream's secret and fails. | Same. A fork does not need a merge queue. |
 | `ci.yml`, all jobs (**Classify change** to **CI required**) | Run | GitHub-hosted runners. The self-hosted pool is used only in the upstream (`tools/ci_paths.py`, `SELF_HOSTED_REPOSITORY`), and `NK_SELF_HOSTED_*` variables are unset in a fork. On a pull request that adds a file, **Hygiene and security** (publication safety) and **Public export audit** fail until the path is admitted, as they do upstream. | Same. Once you admit the path in your fork (below), they pass. |
 | `codeql.yml`, **Trusted CodeQL** | Runs on pushes to the default branch | Pull requests are scanned only on `batch/` branches and merge groups, the upstream's landing routes. | Same. |
 | `dependency-review.yml`, `osv-scanner.yml`, `clusterfuzzlite.yml` | Run | No secret or repository condition. | Same. |
 | `pages.yml`, **Deploy to GitHub Pages** | Fails on pushes to the default branch | The fork has GitHub Pages turned off. **Build site** passes. | Same; turn Pages on (**Settings**, **Pages**, source **GitHub Actions**) or ignore the job. |
 | `scorecards.yml` | Off | Scheduled only (manual runs work). | Same. |
-| `provenance-attestation.yml`, **Showcase demo PRXs**, **Candidate binary build and SLSA Build L2** | Manual, from the default branch | Release-candidate jobs. Not run in this measurement. | Same. |
+| `provenance-attestation.yml`, **Showcase demo PRXs (PSPDEV)**, **Candidate binary build and SLSA Build L2** | Manual, from a branch named `main` | Release-candidate jobs. Not run in this measurement. | Same, with a `candidate_sha` input. Two later jobs, **Candidate Linux binary build and SLSA Build L2** and **Staged Linux bundle starts offscreen without system SDL3 (dummy audio, no controller test)**, start the same way. |
 
 ### Local gates
 
@@ -152,7 +152,9 @@ the build it was before the settings existed.
 ## Become your fork's provenance authority
 
 Every public file has a provenance entry in `assets/public_provenance_ledger.json`, and every new
-file needs an admission before the gates pass. Upstream, admissions come from the maintainer's
+file needs an admission before the gates pass, except a new test that the
+[test-file class rule](../CONTRIBUTING.md#new-test-files) covers: `make contrib-refresh` publishes
+such a test with no record and no admission. Upstream, admissions come from the maintainer's
 private ledger. In your fork, they come from an authority you create once:
 
 ```powershell
@@ -434,7 +436,8 @@ constants in `tools/provenance_mode.py` are changed to its own.
   (section 2), and section 10 defines Authentic, Enhanced and Ace. Enhanced parts are project code in
   the player and runtime (`src/rt/ace.h`, `src/rt/gpu_sdl3vk/ace_ui.h`). Ace adds a title's own
   package, today its 60 FPS game logic package (section 9): draft one with
-  `python tools/enhancement_package.py --draft`, validate it, and build it with
+  `python tools/enhancement_package.py --draft <selected.elf> --title-id <title_id> --out <package.json>`,
+  validate it with `python tools/enhancement_package.py <package.json>`, and build it with
   `python tools/nk_cli.py build-package <DISC_ID> --enhancement-package <package>`.
 - **Title profiles.** Public title manifests live in [`assets/titles/`](../assets/titles/README.md),
   validated by `python tools/title_manifest.py <manifest>`; they hold configuration only, never game
@@ -453,8 +456,9 @@ public issue ([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)).
 
 1. **Add the disc and read its checklist.** Add the `.iso` in the player, or run
    `python tools/nk_cli.py bringup <game.iso> --work-dir <private folder> --report <report.json>`.
-   A valid disc with no profile yet comes in as **EXPERIMENTAL**; its checklist names whatever is
-   missing ([`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md#when-something-is-not-supported-yet)).
+   The player shows a valid disc with no profile yet as **Not tested yet**, and its library card
+   reads **Untested** until its package is ready; the disc's checklist names whatever is missing
+   ([`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md#when-something-is-not-supported-yet)).
 2. **Read the report.** The bring-up builds a package, launches it under a time limit and writes a
    public-safe report. Its `failure_class` names the stage and reason it stopped
    ([`FAILURE_CODES.md`](FAILURE_CODES.md)). When the game installs code at run time, `--capture-rounds`
@@ -462,7 +466,7 @@ public issue ([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)).
 3. **Read the `HLE` lines on stderr.** They appear in every run
    ([`DEBUGGING.md`](DEBUGGING.md#the-hle-lines-on-stderr)):
    - `HLE: unimplemented nid 0x<nid> (<name>)` means the game called an import with no handler; the
-     next line names where to add one in `src/rt/hle.c`.
+     next line names where to add one: the subsystem's own `src/rt/hle_<subsystem>.c`.
    - `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here (#<issue>)` is an unmodelled stop: a handler
      met a case the runtime does not model. The run exits with code 7 and the player shows an
      `unsupported-import-<name>` card. Model the case; never work around the stop.
@@ -495,4 +499,7 @@ public issue ([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)).
    over: the upstream maintainer admits paths in the upstream's own authority, and **Trusted provenance
    attestation** stays red until then. That is expected. Do not include your fork's
    `assets/public_source_profile.json`, `assets/public_provenance_ledger.json` or `PUBLIC_EXPORT.json`
-   changes for new paths; for edits to existing files, `make contrib-refresh` is enough.
+   changes for new paths; for edits to existing files, `make contrib-refresh` is enough. A new test
+   that the [test-file class rule](../CONTRIBUTING.md#new-test-files) covers is the exception: run
+   `make contrib-refresh` on the branch, which adds it to those files, and the attestation passes
+   with no admission.

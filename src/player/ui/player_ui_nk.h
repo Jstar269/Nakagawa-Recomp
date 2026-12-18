@@ -4,10 +4,12 @@
 #ifndef PLAYER_UI_NK_H
 #define PLAYER_UI_NK_H
 
-#include "nk_ui.h"
-#include "nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
+#include "../../ui/nk_ui.h"
+#include "../../core/nk_title_manifest.h" /* NkRuntimePackageStatus */
+#include "../../ui/nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
 #include "../../core/nk_nickname.h" /* the nickname editor's default and cap (#2197) */
 #include "../../core/nk_platform.h" /* NkHostKind: the words a screen uses for the host */
+#include "../package_builder.h"
 #include "ui_keyboard.h"             /* its on-screen keyboard */
 
 #include <stdbool.h>
@@ -229,7 +231,8 @@ typedef enum {
     PLAYER_UI_NICKNAME_NONE = 0,
     PLAYER_UI_NICKNAME_SAVE,        /* Done: save what is typed */
     PLAYER_UI_NICKNAME_SKIP,        /* the prompt's Skip, or Settings' Cancel; Back too */
-    PLAYER_UI_NICKNAME_EDITED       /* an on-screen key changed the text or its case */
+    PLAYER_UI_NICKNAME_EDITED,      /* an on-screen key changed the text or its case */
+    PLAYER_UI_NICKNAME_PASTE        /* PASTE: paste the clipboard's text (#4542) */
 } PlayerUiNicknameOp;
 
 /* The nickname editor (#2197): the first-launch prompt (Done, Skip) or Settings >
@@ -245,6 +248,7 @@ typedef struct {
     const char *current;    /* the nickname or server in use, shown while nothing is typed */
     bool refused;           /* the last Done was refused */
     const char *refused_reason; /* server_mode: why, in words (nk_adhoc_relay_server_problem) */
+    UiKeyboardPaste paste;  /* the last paste, until the next edit: PART and NOTHING are said */
     float logical_width;
     float logical_height;
 } PlayerUiNicknameModel;
@@ -276,6 +280,7 @@ typedef enum {
 #define PLAYER_UI_FIND_EDITED 1u /* the text or the letter case changed */
 #define PLAYER_UI_FIND_DONE 2u   /* Done, or the pad's Start: on to the matches */
 #define PLAYER_UI_FIND_CANCEL 3u /* Cancel: clear and close the box */
+#define PLAYER_UI_FIND_PASTE 4u  /* PASTE: paste the clipboard's text (#4542) */
 
 /* What a control about games an older Nakagawa built asks for
    (PLAYER_UI_ACTION_REBUILD). main.c runs the player_state handlers. */
@@ -289,9 +294,11 @@ typedef enum {
     PLAYER_UI_REBUILD_TITLE          /* the title page's Rebuild (.title_index) */
 } PlayerUiRebuildOp;
 
-/* The once-per-update prompt (two choices) and the launch reminder: one
+/* The update, library, launch and game page confirmations: one
    sentence each, with the primary choice focused first. */
 typedef struct {
+    bool offer_others;
+    PlayerUiRebuildOp origin;   /* ALL or TITLE for the extra confirmation from a page */
     const char *title;          /* the reminder: the game's name; NULL for the prompt */
     const char *text;
     float logical_width;
@@ -432,6 +439,17 @@ typedef struct {
     bool can_build_for_android;
 } PlayerUiTitle;
 
+/* The adapter and state share this decision. When the on-device builder
+   lands, use package_builder_build_available_here() for the actual device.
+   A simulated Android host must not inherit the test PC's toolchain. */
+static inline bool title_page_can_build_here(NkHostKind host) {
+    return host != NK_HOST_ANDROID;
+}
+
+/* A checked package that is missing, stale or incompatible. */
+void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePackageStatus status,
+                              bool import_ready, bool blocked);
+
 typedef struct {
     const PlayerUiTitle *titles;
     size_t title_count;
@@ -460,6 +478,8 @@ typedef struct {
     bool find_open;
     const char *find_query;
     UiKeyboard *find_keyboard;
+    UiKeyboardPaste find_paste; /* the last paste, until the next edit: PART and NOTHING
+                                   are said under the box (#4542) */
     size_t game_total;
     /* Why no saved games are listed although a library file exists (a newer
        Nakagawa wrote it, and it is kept as it is), or NULL. */
@@ -591,6 +611,7 @@ typedef struct {
        offers Check again and Open folder instead of only choosing another disc. */
     PlayerUiInputGuide input_guide;
     NkHostKind host;                /* as PlayerUiLibraryModel.host */
+    bool build_unavailable;         /* independent of the device wording */
 } PlayerUiWizardModel;
 
 /* The card a disc gets when it is added from the library: checking it
@@ -637,6 +658,7 @@ typedef struct {
     /* Not every PSP font is the user's own: a card that offers Add to library has one
        line pointing to Settings, PSP fonts (#4031). */
     bool fonts_hint;
+    bool build_unavailable;
 } PlayerUiDiscModel;
 
 /* One server the Online play picker offers (#1139): its name, its host[:ports], where it is
@@ -969,10 +991,15 @@ typedef struct {
     /* Opt-in cover art (#2632): off by default, plus formatted cache size shown
        under Settings > Build tools and cache. */
     bool download_cover_art;
+    const char *shared_cache_size;
+    const char *tools_size;
     const char *cover_art_cache_size;
     /* Cheats (#2639): the stored switch, off by default. */
     bool cheats;
     const char *cheat_db_status;
+    const char *cheat_db_detail;     /* a refusal's code and reason, small under the status */
+    const char *cheat_db_installed;  /* YYYY-MM-DD the installed database was written, or "" */
+    bool cheat_db_status_ok;
     const char *cheat_db_source;
     const char *cheat_db_maintainer;
     const char *cheat_db_licence;
@@ -996,6 +1023,11 @@ typedef struct {
     unsigned long long update_zip_bytes;
     unsigned long long update_received_bytes;
     const char *update_folder;      /* the downloads folder or the new version's folder */
+    /* Where this copy keeps the library, saves and settings when a new version started from
+       its own folder would not find them (#4583): the portable data folder beside it, or the
+       folder given with --user-data-root. NULL for the per-user folders every version finds. */
+    const char *update_data_folder;
+    bool update_data_portable;      /* update_data_folder is this copy's portable data folder */
     const char *update_error_title;
     const char *update_error_message;
     /* Problem report (VIEW_PROBLEM_REPORT): the files it would hold, then where it went */
@@ -1039,6 +1071,7 @@ typedef struct {
     /* Third-party notices: "name version · licence" per downloaded tool */
     const char *tools[PLAYER_UI_SETTINGS_TOOLS];
     size_t tool_count;
+    bool tools_incomplete;
     /* PSP fonts: one status line per slot (Japanese, the 16 Latin indices,
        Korean) and the last import's result */
     const char *font_lines[18];
@@ -1057,6 +1090,7 @@ typedef struct {
     /* As PlayerUiLibraryModel.host: PSP fonts tells a device to copy the files to itself,
        and offers Get fonts from my PSP only on a PC (#4031). */
     NkHostKind host;
+    bool build_unavailable;
 } PlayerUiSettingsModel;
 
 /* Whether a display refresh rate (Hz) gives the game's 60 Hz (59.94 Hz) frames even motion.
@@ -1118,7 +1152,8 @@ typedef enum {
     PLAYER_UI_CONTROLLER_AIM_SMOOTHING_DOWN,
     PLAYER_UI_CONTROLLER_AIM_SMOOTHING_UP,
     PLAYER_UI_CONTROLLER_AIM_INVERT_X,       /* left and right swap */
-    PLAYER_UI_CONTROLLER_AIM_INVERT_Y        /* up and down swap */
+    PLAYER_UI_CONTROLLER_AIM_INVERT_Y,       /* up and down swap */
+    PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD
 } PlayerUiControllerOp;
 
 #define PLAYER_UI_CONTROLLER_BUTTONS 14u   /* INPUT_CONTROL_DIGITAL_COUNT */
@@ -1158,6 +1193,8 @@ typedef struct {
     const char *scope;              /* "global mapping", "TEST00005 only" */
     bool scope_title;               /* editing one game's own mapping */
     bool offer_scope;               /* a game is selected, so the choice is offered */
+    bool offer_touch_pad;           /* the host has an on-screen pad */
+    bool touch_pad_on;
     const char *status;             /* a binding's note, a load or save problem, or the pad */
     bool status_error;              /* status is something to fix */
     const char *deadzone;           /* "Dead zone 9%" */
@@ -1227,10 +1264,12 @@ typedef struct {
     unsigned long long bytes;
 } PlayerUiPrereqItem;
 
-/* The one-time build tool download: consent (VIEW_PREREQ_CONSENT) or progress
+/* The build tool download: consent (VIEW_PREREQ_CONSENT) or progress
    (VIEW_PREREQ_PROGRESS). */
 typedef struct {
     bool in_progress;
+    /* Installed tools were found incomplete: the card offers to download them again. */
+    bool repair;
     const PlayerUiPrereqItem *items;
     size_t item_count;
     unsigned long long total_bytes;
@@ -1276,6 +1315,12 @@ typedef struct {
 
 typedef struct {
     const PlayerUiTitle *title;
+    /* The Android inbox notice (#4498), in drawing order; NULL lines are not drawn. */
+    const char *android_inbox_state;
+    const char *android_inbox_plays;
+    const char *android_inbox_reason;
+    const char *android_inbox_before;
+    const char *android_inbox_steps;
     size_t title_index;
     const char *achievements_status; /* the signed-in game's achievement status, or NULL */
     /* Why nothing is earned now (cheats on, the 60 FPS game-logic package), or NULL: the card
@@ -1312,6 +1357,7 @@ typedef struct {
        and Open folder (#308); file_count 0 when it waits for none. */
     PlayerUiInputGuide input_guide;
     NkHostKind host;        /* as PlayerUiLibraryModel.host */
+    bool build_unavailable;
 } PlayerUiTitleModel;
 
 typedef struct {
@@ -1407,6 +1453,9 @@ enum {
     PLAYER_UI_ID_TAB_LIBRARY = 0x0F01u,
     PLAYER_UI_ID_TAB_ABOUT = 0x0F02u,
     PLAYER_UI_ID_TAB_SETTINGS = 0x0F03u,
+    PLAYER_UI_ID_QUIT_LAYER = 0x0F04u,
+    PLAYER_UI_ID_QUIT_NOTICE = 0x0F05u,
+    PLAYER_UI_ID_QUIT_TEXT = 0x0F06u,
     PLAYER_UI_ID_ABOUT_NOTICES = 0x3001u,
     PLAYER_UI_ID_ABOUT_LOVE_ALL = 0x3002u,         /* About's Love All, once the code is found */
     PLAYER_UI_ID_LOVE_ALL_BACK = 0x3003u,          /* Love All's Back */
@@ -1457,6 +1506,7 @@ enum {
     PLAYER_UI_ID_LIBRARY_REBUILD_ALL = 0x4530u,       /* the older-build banner's Rebuild all */
     PLAYER_UI_ID_LIBRARY_REBUILD_HIDE = 0x4531u,      /* the older-build banner's Hide */
     PLAYER_UI_ID_REBUILD_PRIMARY = 0x4532u,           /* Rebuild all / Rebuild now */
+    PLAYER_UI_ID_REBUILD_OTHERS = 0x4534u,
     PLAYER_UI_ID_REBUILD_SECOND = 0x4533u,            /* Later / Play anyway */
     PLAYER_UI_ID_TITLE_REBUILD = 0x2021u,             /* the title page's Rebuild */
     PLAYER_UI_ID_TITLE_QUEUE = 0x2022u,               /* Add to / Remove from queue */
@@ -1525,6 +1575,7 @@ enum {
     PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN_CANCEL = 0x45B3u, /* its CANCEL */
     PLAYER_UI_ID_ACHIEVEMENTS_CONSENT_TEXT = 0x45B4u, /* RA's consent card: its scrolling text */
     PLAYER_UI_ID_ACHIEVEMENTS_AGREE = 0x45B5u,        /* RA's card: AGREE AND TURN ON */
+    PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT = 0x45C0u,  /* the Online play card's scrolling text */
     PLAYER_UI_ID_SETTINGS_CHEAT_DB = 0x45B6u,
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,
     PLAYER_UI_ID_CHEAT_DB_IMPORT = 0x45B8u,
@@ -1554,6 +1605,7 @@ enum {
     PLAYER_UI_ID_CONTROLLER_AIM_INVERT_X = 0x4634u,
     PLAYER_UI_ID_CONTROLLER_AIM_INVERT_Y = 0x4635u,
     PLAYER_UI_ID_CONTROLLER_AIM_DONE = 0x4636u,
+    PLAYER_UI_ID_CONTROLLER_TOUCH_PAD = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x34u),
     PLAYER_UI_ID_CONTROLLER_GLYPH_BASE = 0x4640u,    /* + the control, 0-18; not focusable */
     PLAYER_UI_ID_DEVELOPER_LOG_COPY = 0x4701u,
     PLAYER_UI_ID_DEVELOPER_LOG_SAVE = 0x4702u,
@@ -1608,6 +1660,9 @@ bool nk_ui_router_pop(NkUiRouter *router);
 bool nk_ui_router_handle_event(NkUiRouter *router, const NkUiEvent *event);
 PlayerUiRoute nk_ui_router_current(const NkUiRouter *router);
 size_t nk_ui_router_depth(const NkUiRouter *router);
+/* Moves whenever the current route changes (replace to another route, push, pop): a reply to a
+   file picker is used only if it has not moved since the picker was asked for. */
+unsigned nk_ui_router_generation(const NkUiRouter *router);
 void nk_ui_router_set_focus(NkUiRouter *router, NkUiId id);
 NkUiId nk_ui_router_take_focus_restore(NkUiRouter *router);
 
@@ -1884,6 +1939,7 @@ typedef struct {
     size_t first_row;           /* the page's first row, from 0 */
     size_t total;               /* games waiting or building */
     bool paused;                /* a build could not start: Resume goes on */
+    bool tools_cancelled;       /* the first game's build tools request was cancelled */
     bool held;                  /* the person paused it: Resume goes on */
     bool building;              /* a game builds now (it finishes while paused) */
     float logical_width;
@@ -2016,6 +2072,9 @@ bool player_ui_nk_find_open(const PlayerUiNk *player);
 /* A pick belongs to the Saves card that opened it, through both Add questions. */
 bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app);
 void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app);
+/* Where the player is in its screens, for a file picker's request to remember (0 with no
+   launcher): it moves on every change of route. See player_app_pick_begin. */
+unsigned player_ui_nk_nav_serial(const PlayerUiNk *player);
 /* RetroAchievements' SIGN IN (#1316): hands the sign-in form's username and password to the one
    sign-in request (player_ui_sign_in_take: the form's password is wiped whatever the result). */
 bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t username_cap,
@@ -2042,11 +2101,19 @@ int player_ui_nk_test_route(const PlayerUiNk *player);
 int player_ui_nk_test_build_built(const PlayerUiNk *player);
 /* Test only: the control the next UI focuses, or 0. */
 unsigned player_ui_nk_test_focus(const PlayerUiNk *player);
+/* The window point at the centre of control `id` by the last frame's layout, as a scripted
+   mouse event takes it. False when the control's centre is outside the window. */
+bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, float *x, float *y);
 /* Test only: what the nickname editor holds and its count ("12 / 32 bytes") in
    count, or NULL (and "") while it is closed. */
 const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, size_t cap);
+/* Test only: true while the nickname editor is open and showing its refusal note. */
+bool player_ui_nk_test_nickname_refused(const PlayerUiNk *player);
 /* What the library's find box holds while it is open, else NULL. */
 const char *player_ui_nk_test_find(const PlayerUiNk *player);
+/* What the open editor's or find box's note says of the last paste (#4542): "part",
+   "nothing", or "none" (no note); NULL while neither is open. */
+const char *player_ui_nk_test_paste(const PlayerUiNk *player);
 /* Test only: how many of the library's games the last library frame's grid held (the
    find box's matches while it is open), and in *total how many games it has. */
 size_t player_ui_nk_test_library_grid(const PlayerUiNk *player, size_t *total);
@@ -2069,6 +2136,9 @@ int player_ui_nk_test_device_resets(const PlayerUiNk *player);
 int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown);
 /* Test only: the font file bytes the launcher has read so far (nk_ui_ttf_loaded_bytes). */
 size_t player_ui_nk_test_font_bytes(const PlayerUiNk *player);
+/* Test only: the last drawn frame's draw list as nk_ui_dump writes it, so a run can
+   read the text the page showed (#4583). */
+size_t player_ui_nk_test_dump(const PlayerUiNk *player, char *out, size_t cap);
 /* Test only: print each compatibility record's category tier and tier. */
 void player_ui_nk_test_report_compatibility(void);
 #endif
@@ -2084,6 +2154,7 @@ void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused);
 /* Once per loop, whatever view shows: the launcher music follows its setting,
    whether a game is starting or running, and the window's focus (#2207). */
 void player_ui_nk_update_music(PlayerUiNk *player, PlayerApp *app);
+void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app);
 /* True when neither the launcher music, an open game page's clip nor the UI sounds
    hold an audio stream and no worker is decoding a track or clip: a game may start.
    True for a NULL player. */

@@ -1234,6 +1234,15 @@ class TestBundleRuntimeDlls(unittest.TestCase):
 class TestReleaseDocumentation(unittest.TestCase):
     def test_release_docs_match_current_player_boundaries(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        # The README is a short page that links to the guides (#4701). The rating table it used to
+        # carry is "At a glance" in docs/COMPATIBILITY.md, and its build steps are the quick start
+        # of docs/SETUP.md, section 3; the assertions on those passages read them there.
+        compatibility = (ROOT / "docs" / "COMPATIBILITY.md").read_text(encoding="utf-8")
+        self.assertEqual(compatibility.count("\n### At a glance\n"), 1)
+        glance = compatibility.split("\n### At a glance\n", 1)[1].split("\n## ", 1)[0]
+        setup = (ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
+        self.assertEqual(setup.count("**Quick start.**"), 1)
+        quick_start = setup.split("**Quick start.**", 1)[1].split("**The display smoke build.**", 1)[0]
         preview = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
         workflow = (
             ROOT / ".github" / "workflows" / "provenance-attestation.yml"
@@ -1241,22 +1250,26 @@ class TestReleaseDocumentation(unittest.TestCase):
         smoke = (ROOT / "docs" / "SMOKE_TEST.md").read_text(encoding="utf-8")
         release_notes = (ROOT / "docs" / "RELEASE_NOTES_v0.0.1.md").read_text(encoding="utf-8")
 
-        self.assertIn("PAC-MAN Championship Edition", readme)
-        self.assertIn("#556", readme)
-        self.assertIn("#308", readme)
-        self.assertNotIn("#285", readme)
-        # #308 is stated as the current limit, not as coming work (no teasers in the README): the
-        # row for any other game says where those games stand today and cites #308 itself.
-        other_games = [line for line in readme.splitlines() if line.startswith("| Any other PSP game |")]
-        self.assertEqual(len(other_games), 1, "README.md needs exactly one 'Any other PSP game' row")
+        self.assertIn("PAC-MAN Championship Edition", glance)
+        self.assertIn("#556", glance)
+        self.assertIn("#308", glance)
+        for text in (readme, glance):
+            self.assertNotIn("#285", text)
+        # #308 is stated as the current limit, not as coming work (no teasers in the README or in
+        # the table it links to): the row for any other game says where those games stand today
+        # and cites #308 itself.
+        other_games = [line for line in glance.splitlines() if line.startswith("| Any other PSP game |")]
+        self.assertEqual(len(other_games), 1,
+                         "docs/COMPATIBILITY.md, At a glance, needs exactly one 'Any other PSP game' row")
         self.assertIn("usually names what stops it", other_games[0])
         self.assertIn("Most are untested or have had only a first launch with no input", other_games[0])
         self.assertIn("/issues/308)", other_games[0])
-        self.assertNotIn("in the works", readme.lower())
-        self.assertIn("START SETUP WIZARD", readme)
+        for text in (readme, glance, quick_start):
+            self.assertNotIn("in the works", text.lower())
+        self.assertIn("START SETUP WIZARD", quick_start)
         # The default launcher adds later games through the library's add tile,
         # not the legacy renderer's ADD ANOTHER ISO button.
-        self.assertIn("Add a disc image you own", readme)
+        self.assertIn("Add a disc image you own", quick_start)
         english = launcher_english_catalog(ROOT)
         library = launcher_c_source(ROOT / "src/player/ui/scr_library.c")
         self.assertRegex(library,
@@ -1272,14 +1285,16 @@ class TestReleaseDocumentation(unittest.TestCase):
                          '"A disc image (.iso) of a PSP game you own"')
         wizard_copy = re.sub(r"\bNK_UI_STR\((\w+)\)", lambda match: english[match[1]], wizard)
         self.assertNotIn("A decrypted .iso", wizard_copy)
-        self.assertNotIn("click **Add Game**", readme)
-        self.assertNotIn("No second verified title.", readme)
-        self.assertIn("consent once", readme.lower())
+        for text in (readme, glance, quick_start):
+            self.assertNotIn("click **Add Game**", text)
+            self.assertNotIn("No second verified title.", text)
+        self.assertIn("consent once", quick_start.lower())
         self.assertNotIn("automatic decryption is in the works", readme.lower())
-        # Built-in decryption (#295): the README says Nakagawa decrypts the
-        # user's own disc locally and never asks for a key file.
-        self.assertIn("decrypts your own disc", readme)
-        self.assertNotIn("key file", readme.lower())
+        # Built-in decryption (#295): the README and the quick start say Nakagawa decrypts the
+        # user's own disc locally and never ask for a key file.
+        for text in (readme, quick_start):
+            self.assertIn("decrypts your own disc", text)
+            self.assertNotIn("key file", text.lower())
         self.assertIn("#308", release_notes)
         self.assertNotIn("#285", release_notes)
         self.assertIn("PGD-protected content is unsupported", release_notes)
@@ -1403,6 +1418,43 @@ class TestPackageDiskSpace(unittest.TestCase):
                 "PACKAGE_DISK_FULL: At least 3 more bytes of package files remain to copy; "
                 "3 bytes are free.",
             )
+            self.assertIsInstance(raised.exception, nk_cli.PackageDiskFullError)
+
+    def _failure_event(self, error: Exception) -> dict:
+        """The FAIL event _build_package writes when its stages raise ``error``."""
+        with tempfile.TemporaryDirectory(prefix="nk-package-fail-event-") as temporary:
+            progress = Path(temporary) / "progress.jsonl"
+            reporter = nk_cli._BuildProgressReporter(str(progress))
+            args = SimpleNamespace(disc_id="TEST00001", aot_stage_dir=None)
+            with patch.object(nk_cli, "_android_export_build", return_value=False):
+                with patch.object(nk_cli, "_run_package_stages", side_effect=error):
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        status = nk_cli._build_package(args, None, reporter)
+            self.assertEqual(status, 1)
+            events: list[dict] = [
+                json.loads(line) for line in progress.read_text("utf-8").splitlines()]
+        self.assertEqual([event["status"] for event in events], ["FAIL"])
+        return events[0]
+
+    def test_disk_full_failure_event_carries_its_code(self):
+        """#4202: the player says the disk is full only from the event's typed code."""
+        message = ("PACKAGE_DISK_FULL: The package needs at least 8 bytes for its files; "
+                   "7 bytes are free.")
+        event = self._failure_event(nk_cli.PackageDiskFullError(message))
+        self.assertEqual(event["code"], "PACKAGE_DISK_FULL")
+        self.assertEqual(event["message"], message)
+
+    def test_a_quoted_disk_full_code_is_no_code(self):
+        """#4202: a compiler diagnostic that quotes the code carries none."""
+        quoted = ("PACKAGE_BUILD_FAILED: ../tag.c:1:2: error: #error PACKAGE_DISK_FULL: "
+                  "deliberate test (exit code 2)")
+        for error in (nk_cli.PackageBuildError(quoted),
+                      nk_cli.PackageBuildError("PACKAGE_DISK_FULL: quoted by a planner"),
+                      OSError(28, "No space left on device")):
+            with self.subTest(error=str(error)):
+                event = self._failure_event(error)
+                self.assertNotIn("code", event)
+                self.assertEqual(event["message"], str(error))
 
     def test_package_tree_copy_uses_same_volume_hardlinks(self):
         with tempfile.TemporaryDirectory(prefix="nk-package-hardlink-") as temporary:

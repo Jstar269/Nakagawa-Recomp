@@ -11,7 +11,7 @@ it shares with the desktop build are checked here, without an SDK:
   import and bridge, the FFmpeg H.264 subset), so a source added to one is not missing from the
   other;
 - SDL3 and SDL3_ttf are pinned to the commits hosted CI builds;
-- the app asks for no permission at all (the product is offline, AGENTS.md section 5);
+- only opt-in Online play needs a permission (INTERNET, AGENTS.md section 5);
 - the names the native and Java halves use to find each other agree;
 - machine-local Android state stays out of the repository.
 
@@ -22,7 +22,7 @@ named by its environment variables.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 import contextlib
 import hashlib
 import io
@@ -35,10 +35,11 @@ import struct
 import subprocess
 import tempfile
 import types
-from typing import Any
+from typing import IO, Any, NoReturn
 import unittest
 from unittest import mock
 import sys
+import warnings
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -134,6 +135,324 @@ def _unconditional_definitions(text: str, variable: str) -> set[str]:
             definitions.update(token[2:] for token in match.group(1).split()
                                if token.startswith("-D") and len(token) > 2)
     return definitions
+
+
+# The licence texts the APK carries, which the app unpacks to <files>/assets/licenses (#4541).
+APK_LICENCE_DIR = "assets/app/assets/licenses/"
+# The six of the SDL3_ttf build the APK bundles: (path in the pinned checkout, name in the APK).
+SDL3_TTF_LICENCE_TEXTS = (
+    ("SDL_ttf/LICENSE.txt", "SDL_ttf-LICENSE.txt"),
+    ("SDL_ttf/external/freetype/LICENSE.TXT", "FreeType-LICENSE.TXT"),
+    ("SDL_ttf/external/freetype/docs/FTL.TXT", "FreeType-FTL.TXT"),
+    ("SDL_ttf/external/harfbuzz/COPYING", "HarfBuzz-COPYING"),
+    ("SDL_ttf/external/plutosvg/LICENSE", "plutosvg-LICENSE"),
+    ("SDL_ttf/external/plutovg/LICENSE", "plutovg-LICENSE"),
+)
+# android/app/build.gradle.kts as the source check knows it (#4541). The check is fail-closed: the
+# staging task and the asset pattern must read exactly as below, and any other line of the Android
+# Gradle files that names the task, its folder or the licence folder, or sets an asset pattern,
+# fails it, by its line. A change to them is added here on purpose, once a built APK has shown
+# that every licence text still reaches it (AndroidApkLicenceTextTests). It checks the written
+# form only: which files repoRoot and depsDir name, and what Gradle runs, the APK check decides.
+APK_GRADLE = "android/app/build.gradle.kts"
+# Every line of code of the stageBundledAssets task, in order ('//' comment lines and blank lines
+# aside, which can neither hold nor hide code).
+APK_STAGING_TASK = (
+    'val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {',
+    '    dependsOn(fetchNativeDeps)',
+    '    dependsOn(generateProjectFonts)',
+    '    into(bundledAssets)',
+    '    from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }',
+    '    from(projectFontDir) {',
+    '        include(projectFonts.flatMap { listOf("$it.pgf", "$it.json", "$it-OFL.txt") })',
+    '        into("app/font")',
+    '    }',
+    '    from(File(depsDir, "SDL_ttf/LICENSE.txt")) { into("app/assets/licenses"); rename { "SDL_ttf-LICENSE.txt" } }',
+    '    from(File(depsDir, "SDL_ttf/external/freetype/LICENSE.TXT")) { into("app/assets/licenses"); rename { "FreeType-LICENSE.TXT" } }',
+    '    from(File(depsDir, "SDL_ttf/external/freetype/docs/FTL.TXT")) { into("app/assets/licenses"); rename { "FreeType-FTL.TXT" } }',
+    '    from(File(depsDir, "SDL_ttf/external/harfbuzz/COPYING")) { into("app/assets/licenses"); rename { "HarfBuzz-COPYING" } }',
+    '    from(File(depsDir, "SDL_ttf/external/plutosvg/LICENSE")) { into("app/assets/licenses"); rename { "plutosvg-LICENSE" } }',
+    '    from(File(depsDir, "SDL_ttf/external/plutovg/LICENSE")) { into("app/assets/licenses"); rename { "plutovg-LICENSE" } }',
+    '    from(File(repoRoot, "LICENSE")) { into("app/assets/licenses") }',
+    '    from(File(repoRoot, "NOTICE.md")) { into("app/assets/licenses") }',
+    '    from(File(repoRoot, "CREDITS.md")) { into("app/assets/licenses") }',
+    '    from(File(repoRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }',
+    '    from(File(repoRoot, "assets/redump")) { into("app/assets/redump") }',
+    '    from(vfpuTables) { into("app/assets/vfpu") }',
+    '    for (title in titles) {',
+    '        from(title.image) { into("app/titles/${title.id}"); rename { "${title.id}_image.bin" } }',
+    '        from(File(title.dir, "package.json")) { into("app/titles/${title.id}") }',
+    '    }',
+    '    demos?.let { root -> from(File(root, "THIRD_PARTY_NOTICES")) { into("app/demos/THIRD_PARTY_NOTICES") } }',
+    '    for (demo in demoPackages) {',
+    '        from(demo.dir) {',
+    '            include(demo.listed + "completion-manifest.json")',
+    '            into("app/demos/packages/${demo.dir.name}")',
+    '        }',
+    '        from(File(demo.dir.parentFile.parentFile, "images/${demo.dir.name}.iso")) { into("app/demos/images") }',
+    '    }',
+    '}',
+)
+# The lines outside the task that name it or its folder: the folder, the app's asset source, and
+# the build's dependency on the task. Each must be there once.
+APK_STAGING_WIRING = (
+    'val bundledAssets: File = layout.buildDirectory.dir("generated/nk-assets").get().asFile',
+    '            assets.directories.add(bundledAssets.path)',
+    '    dependsOn(fetchNativeDeps, stageBundledAssets)',
+)
+# The asset pattern: aapt's default without its "." and "_" rules (a demo package lists dot
+# files), as the androidResources block sets it, its three lines of code in order.
+APK_ASSET_PATTERN = "!.svn:!.git:!.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~"
+APK_ASSET_SETTING = (
+    "    androidResources {",
+    f'        ignoreAssetsPattern = "{APK_ASSET_PATTERN}"',
+    "    }",
+)
+# What a line names that makes it part of the staging or the asset pattern.
+_GRADLE_STAGING_NAME = re.compile(r"stageBundledAssets|bundledAssets|assets/licenses")
+_GRADLE_ASSET_SETTING_NAME = re.compile(r"ignoreAssets|androidResources|aaptOptions|AAPT_IGNORE",
+                                        re.I)
+# A copy of a licence text in APK_STAGING_TASK: (root, source path, name in the APK).
+_APK_LICENCE_STEP = re.compile(
+    r'^    from\(File\((repoRoot|depsDir), "([^"$]+)"\)\) \{ into\("app/assets/licenses"\)'
+    r'(?:; rename \{ "([^"$]+)" \})? \}$')
+
+
+def project_root_documents() -> tuple[str, ...]:
+    """The project's own licence, notices and credits every package carries at its root: the
+    root documents a Windows package must hold (build_installer.REQUIRED_PACKAGE_FILES) and the
+    project notices the package step copies (package_notices.PROJECT_NOTICE_FILES)."""
+    import build_installer  # noqa: PLC0415
+    import package_notices  # noqa: PLC0415
+
+    names = {name for name in build_installer.REQUIRED_PACKAGE_FILES
+             if "/" not in name and name != build_installer.SUMS_NAME}
+    names.update(package_notices.PROJECT_NOTICE_FILES)
+    return tuple(sorted(names))
+
+
+def _blank_block_comments(text: str) -> str:
+    """text with each '/* */' block comment (nested ones as Kotlin reads them) replaced by spaces,
+    its line breaks kept so line numbers stay. A scanner, not a pattern: a '//' comment runs to the
+    end of its line and a string or character literal to its closing quote, and a '/*' or '//' inside
+    either (or '//' inside a block comment) starts nothing, so code that follows is never eaten."""
+    out: list[str] = []
+    i, size, depth = 0, len(text), 0
+    while i < size:
+        two = text[i:i + 2]
+        char = text[i]
+        if depth:
+            if two == "/*":
+                depth, step = depth + 1, 2
+            elif two == "*/":
+                depth, step = depth - 1, 2
+            else:
+                step = 1
+            out.append("".join(c if c == "\n" else " " for c in text[i:i + step]))
+            i += step
+        elif two == "/*":
+            depth = 1
+            out.append("  ")
+            i += 2
+        elif two == "//":
+            end = text.find("\n", i)
+            end = size if end < 0 else end
+            out.append(text[i:end])
+            i = end
+        elif text.startswith('"""', i):
+            end = text.find('"""', i + 3)
+            end = size if end < 0 else end + 3
+            out.append(text[i:end])
+            i = end
+        elif char == '"':
+            j = i + 1
+            while j < size and text[j] not in '"\n':
+                j += 2 if text[j] == "\\" else 1
+            if j < size and text[j] == '"':
+                j += 1
+            out.append(text[i:j])
+            i = j
+        elif char == "'" and (m := re.match(r"'(?:\\.[^'\n]*|[^'\\\n])'", text[i:i + 12])):
+            out.append(m.group())
+            i += m.end()
+        else:
+            out.append(char)
+            i += 1
+    return "".join(out)
+
+
+def _gradle_code_lines(text: str) -> list[tuple[int, str]]:
+    """(line number, line) of each line of Kotlin or properties text that is not blank and not a
+    '//' comment line, with the text of each '/* */' block comment taken out (a statement inside
+    one does not run)."""
+    text = _blank_block_comments(text)
+    return [(number, line) for number, line in enumerate(text.splitlines(), 1)
+            if line.strip() and not line.lstrip().startswith("//")]
+
+
+def apk_gradle_problems(gradle: str, others: Mapping[str, str] | None = None) -> list[str]:
+    """What in the Android Gradle files is not the licence staging and the asset pattern the source
+    check knows (APK_STAGING_TASK, APK_STAGING_WIRING, APK_ASSET_SETTING), each named by its file and
+    line: gradle is android/app/build.gradle.kts, others the other Gradle files by their path."""
+    problems: list[str] = []
+    code = _gradle_code_lines(gradle)
+    known: set[int] = set()
+    opening = [index for index, (_, line) in enumerate(code) if line == APK_STAGING_TASK[0]]
+    if len(opening) != 1:
+        problems.append(f"{APK_GRADLE}: {len(opening)} lines open stageBundledAssets as the check "
+                        f"knows it: {APK_STAGING_TASK[0]}")
+    else:
+        for offset, expected in enumerate(APK_STAGING_TASK):
+            index = opening[0] + offset
+            if index >= len(code):
+                problems.append(f"{APK_GRADLE}: the file ends inside stageBundledAssets")
+                break
+            number, line = code[index]
+            if line != expected:
+                problems.append(f"{APK_GRADLE}:{number}: stageBundledAssets is not the staging the "
+                                f"check knows (it expects {expected.strip()!r}): {line.strip()}")
+                break
+            known.add(index)
+    setting = [index for index, (_, line) in enumerate(code) if line == APK_ASSET_SETTING[0]]
+    if len(setting) != 1:
+        problems.append(f"{APK_GRADLE}: {len(setting)} androidResources blocks as the check knows it")
+    else:
+        for offset, expected in enumerate(APK_ASSET_SETTING):
+            index = setting[0] + offset
+            number, line = code[index] if index < len(code) else (0, "")
+            if line != expected:
+                problems.append(f"{APK_GRADLE}:{number}: not the asset pattern the check knows (it "
+                                f"expects {expected.strip()!r}): {line.strip()}")
+                break
+            known.add(index)
+    wiring = list(APK_STAGING_WIRING)
+    for index, (number, line) in enumerate(code):
+        if index in known:
+            continue
+        if line in wiring:
+            wiring.remove(line)
+        elif _GRADLE_STAGING_NAME.search(line):
+            problems.append(f"{APK_GRADLE}:{number}: names the staging or its folder in a way the "
+                            f"check does not know: {line.strip()}")
+        elif _GRADLE_ASSET_SETTING_NAME.search(line):
+            problems.append(f"{APK_GRADLE}:{number}: an asset setting the check does not know: "
+                            f"{line.strip()}")
+    problems.extend(f"{APK_GRADLE}: missing {line.strip()!r}" for line in wiring)
+    for path, other in sorted((others or {}).items()):
+        for number, line in _gradle_code_lines(other):
+            if _GRADLE_STAGING_NAME.search(line) or _GRADLE_ASSET_SETTING_NAME.search(line):
+                problems.append(f"{path}:{number}: names the staging or an asset setting outside "
+                                f"{APK_GRADLE}: {line.strip()}")
+    return problems
+
+
+def android_other_gradle_files() -> dict[str, str]:
+    """The Android Gradle files besides android/app/build.gradle.kts, by their repository path."""
+    return {path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
+            for path in sorted(ANDROID.rglob("*"))
+            if path.is_file() and path.suffix in (".kts", ".gradle", ".properties", ".toml")
+            and path.relative_to(ROOT).as_posix() != APK_GRADLE
+            and not {"build", ".gradle", ".cxx"} & set(path.relative_to(ANDROID).parts)}
+
+
+def apk_licence_steps() -> list[tuple[str, str, str]]:
+    """(root, source path, name in the APK) of each licence text the known staging copies."""
+    steps: list[tuple[str, str, str]] = []
+    for line in APK_STAGING_TASK:
+        match = _APK_LICENCE_STEP.match(line)
+        if match:
+            root, source, rename = match.groups()
+            steps.append((root, source, rename or source.rsplit("/", 1)[-1]))
+    return steps
+
+
+def apk_expected_licence_texts(deps_dir: Path | None) -> dict[str, bytes | None]:
+    """Each licence text an APK built from this checkout must carry, by its name in the APK, with
+    the bytes it must hold, independent of the Gradle script that stages them: the project's
+    root documents (project_root_documents), the repository's bytes, and the SDL3_ttf texts
+    (SDL3_TTF_LICENCE_TEXTS), the pinned checkout's bytes (deps_dir, Gradle's nk.depsDir), or
+    None (present and not empty) without one. A staging that copies the wrong file under a
+    right name, or stages a text not listed here, fails against it."""
+    expected: dict[str, bytes | None] = {name: (ROOT / name).read_bytes()
+                                         for name in project_root_documents()}
+    for source, name in SDL3_TTF_LICENCE_TEXTS:
+        expected[name] = (deps_dir / source).read_bytes() if deps_dir is not None else None
+    return expected
+
+
+def aapt_ignores(name: str, is_dir: bool, pattern: str) -> bool:
+    """Whether the Android asset merge leaves out a file or folder of this name under the aapt
+    ignore pattern Gradle's androidResources.ignoreAssetsPattern sets: ':'-separated entries,
+    each optionally marked '!' (left out without a warning) and '<dir>' or '<file>' (folders or
+    files only), matching a whole name, a '<prefix>*' or a '*<suffix>', case-insensitively. A
+    bare '*' matches every name, as the Android Gradle Plugin's asset merge reads it (#4541
+    review: ':!<file>*' left every app asset out of a built APK).
+
+    The second check of the asset pattern: the first is that build.gradle.kts sets exactly
+    APK_ASSET_PATTERN (apk_gradle_problems); this one says that pattern keeps every licence and
+    font file the APK must carry, under the names they have now."""
+    if name in (".", ".."):
+        return True
+    folded = name.casefold()
+    for entry in pattern.split(":"):
+        entry = entry.removeprefix("!")
+        if entry.startswith("<dir>"):
+            if not is_dir:
+                continue
+            entry = entry[len("<dir>"):]
+        elif entry.startswith("<file>"):
+            if is_dir:
+                continue
+            entry = entry[len("<file>"):]
+        if not entry:
+            continue
+        entry = entry.casefold()
+        if entry.startswith("*"):
+            if folded.endswith(entry[1:]):
+                return True
+        elif entry.endswith("*"):
+            if folded.startswith(entry[:-1]):
+                return True
+        elif folded == entry:
+            return True
+    return False
+
+
+def aapt_ignored_paths(paths: Iterable[str], pattern: str) -> list[str]:
+    """The asset paths (relative to an asset folder, '/'-separated) the pattern leaves out of the
+    APK: a path goes when its file name or any folder above it matches."""
+    ignored = []
+    for path in paths:
+        parts = path.split("/")
+        if any(aapt_ignores(part, index < len(parts) - 1, pattern) for index, part in enumerate(parts)):
+            ignored.append(path)
+    return ignored
+
+
+def apk_licence_problems(apk: Path, expected: Mapping[str, bytes | None]) -> list[str]:
+    """What is wrong with the licence texts the APK carries under APK_LICENCE_DIR: each expected
+    name is there exactly once, not empty and, where its text is known, byte for byte that text;
+    and nothing else is there."""
+    problems: list[str] = []
+    with zipfile.ZipFile(apk) as archive:
+        found: dict[str, list[zipfile.ZipInfo]] = {}
+        for info in archive.infolist():
+            if info.filename.startswith(APK_LICENCE_DIR):
+                found.setdefault(info.filename[len(APK_LICENCE_DIR):], []).append(info)
+        for name, text in sorted(expected.items()):
+            entries = found.get(name, [])
+            if len(entries) != 1:
+                problems.append(f"{name}: {len(entries)} entries")
+                continue
+            data = archive.read(entries[0])
+            if not data:
+                problems.append(f"{name}: empty")
+            elif text is not None and data != text:
+                problems.append(f"{name}: truncated, {len(data)} of {len(text)} bytes"
+                                if text.startswith(data) else f"{name}: not the expected text")
+        problems.extend(f"{name}: not a licence text the build stages"
+                        for name in sorted(set(found) - set(expected)))
+    return problems
 
 
 class AndroidRuntimeInventoryTests(unittest.TestCase):
@@ -502,19 +821,46 @@ class AndroidAppContractTests(unittest.TestCase):
         launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
         self.assertIn('"PSP_VFPU_TABLES=assets%cvfpu"', launch)
 
+    def test_package_build_offers_and_requests_share_one_capability(self) -> None:
+        # The screen and state binaries link separately. Check the wiring across
+        # them as well as the rendered actions and words in test_player_screens.
+        player = ROOT / "src/player"
+        callers = {
+            "ui/player_ui_nk.c": (
+                "player_ui_render_disc", "player_ui_render_wizard", "player_ui_render_settings",
+                "player_ui_fill_titles", "player_ui_nk_render",
+            ),
+            "player_state.c": (
+                "player_app_start_package_build_view", "player_app_outdated_scan_begin",
+                "player_app_selected_package_outdated", "player_app_rebuild_queue_load",
+                "player_preflight_status_word_for_host", "player_preflight_plain_message_for_host",
+            ),
+        }
+        for path, functions in callers.items():
+            source = (player / path).read_text(encoding="utf-8")
+            for function in functions:
+                with self.subTest(function=function):
+                    body = re.search(rf"\b{function}\([^;{{}}]*\)\s*\{{(.*?)\n\}}", source, re.S)
+                    self.assertIsNotNone(body, function)
+                    assert body is not None
+                    self.assertIn("title_page_can_build_here(", body[1], function)
+
     def test_package_import_is_requested_from_the_title_card_and_checked_before_launch(self) -> None:
         java = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
         self.assertIn('getExternalFilesDir("package-import")', java.read_text(encoding="utf-8"))
         ui = (ROOT / "src/player/ui/player_ui_nk.c").read_text(encoding="utf-8")
-        self.assertIn("ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY", ui)
         # The library opens its title card through the UI router while the player
         # state stays on the library view. Only the actual title page may probe.
         title_fill = ui.split("static PlayerUiPrimaryAction player_ui_fill_title(", 1)[1]
+        self.assertIn("player_ui_package_action(out, can_build, package_status, android_import_ready,", title_fill)
+        title = (ROOT / "src/player/ui/scr_title.c").read_text(encoding="utf-8")
+        action = title.split("void player_ui_package_action(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY", action)
         android_gate = title_fill.split("bool android_import_ready =", 1)[1].split(";", 1)[0]
         self.assertIn("on_title_page &&", android_gate)
         self.assertNotIn("app->active_view", android_gate)
-        self.assertIn("player_ui_fill_title(player, app, index, true,", ui)
-        self.assertIn("player_ui_fill_title(player, app, (int)i, false,", ui)
+        self.assertIn("player_ui_fill_title(player, app, index, true, can_build,", ui)
+        self.assertIn("player_ui_fill_title(player, app, (int)i, false, can_build,", ui)
         state = (ROOT / "src/player/player_state.c").read_text(encoding="utf-8")
         availability = state.split("bool player_app_android_package_available(", 1)[1]
         availability = availability.split("void player_launch_work_run(", 1)[0]
@@ -556,11 +902,264 @@ class AndroidAppContractTests(unittest.TestCase):
                              ("SDL_ttf/external/plutovg/LICENSE", "plutovg-LICENSE")):
             self.assertIn(f'from(File(depsDir, "{source}"))', body)
             self.assertIn(f'rename {{ "{name}" }}', body)
-        self.assertEqual(len(re.findall(r'into\("app/assets/licenses"\)', body)), 6)
+        # Six third-party texts and the project's own three (the case below).
+        self.assertEqual(len(re.findall(r'into\("app/assets/licenses"\)', body)), 9)
         # Every submodule deps.cmake pins is one the APK names the licence of.
         deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")
         for path in re.findall(r'"(external/[a-z]+)=[0-9a-f]{40}"', deps):
             self.assertIn(f'from(File(depsDir, "SDL_ttf/{path}/', body, path)
+
+    def test_apk_ships_the_projects_own_licence_and_notices(self) -> None:
+        """The APK conveys the program, so it carries the project's licence text (LICENSE, the GNU
+        GPL version 3 the whole program is distributed under; the project's own files are
+        GPL-3.0-or-later, NOTICE.md) and its notices and credits, as every Windows package does
+        (#4541). The Gradle files read exactly as the source check knows them (apk_gradle_problems,
+        fail-closed), and the staging it knows copies exactly the project's root documents a
+        package must hold and the six SDL3_ttf texts, each once. A built APK's check
+        (AndroidApkLicenceTextTests) is the one that proves what a build ships."""
+        gradle = (ROOT / APK_GRADLE).read_text(encoding="utf-8")
+        self.assertEqual(apk_gradle_problems(gradle, android_other_gradle_files()), [],
+                         "a form the check does not know: add it to APK_STAGING_TASK, "
+                         "APK_STAGING_WIRING or APK_ASSET_SETTING on purpose, once a built APK "
+                         "passes AndroidApkLicenceTextTests")
+        steps = apk_licence_steps()
+        names = [name for _, _, name in steps]
+        project = project_root_documents()
+        self.assertLessEqual({"LICENSE", "NOTICE.md", "CREDITS.md"}, set(project))
+        self.assertEqual(sorted(names), sorted([*project, *(name for _, name in SDL3_TTF_LICENCE_TEXTS)]))
+        for name in project:
+            self.assertGreater((ROOT / name).stat().st_size, 0, name)
+            self.assertIn(("repoRoot", name, name), steps)
+        for source, name in SDL3_TTF_LICENCE_TEXTS:
+            self.assertIn(("depsDir", source, name), steps)
+        # Every copy into the licence folder is one of those steps.
+        self.assertEqual(sum("app/assets/licenses" in line for line in APK_STAGING_TASK), len(steps))
+        # Nothing in the known task changes a staged file's name or bytes, or leaves one out.
+        task = "\n".join(APK_STAGING_TASK)
+        self.assertNotRegex(task, r"\b(filter|expand|filteringCharset|eachFile|filesMatching|exclude"
+                                  r"|doFirst|doLast|delete|duplicatesStrategy|with)\b")
+        self.assertEqual(re.findall(r"\brename\b(?! \{ \"[^\"]*\" \})", task), [])
+
+    def test_the_gradle_check_fails_closed(self) -> None:
+        """Any other spelling of the licence staging or the asset pattern fails the source check, at
+        its line: the reviews' mutants (a copy commented out, in a string literal, under a block or
+        a brace-free if or else, or in a continued expression; a pattern that names the licence
+        texts, a bare file wildcard, a concatenated pattern) and spellings the earlier extractor
+        took for the known pattern (a call on the literal, a raw string, the plural setting). A new
+        form is added to the check on purpose (APK_STAGING_TASK, APK_ASSET_SETTING)."""
+        gradle = (ROOT / APK_GRADLE).read_text(encoding="utf-8")
+        others = android_other_gradle_files()
+        self.assertEqual(apk_gradle_problems(gradle, others), [])
+        step = '    from(File(repoRoot, "NOTICE.md")) { into("app/assets/licenses") }\n'
+        setting = f'        ignoreAssetsPattern = "{APK_ASSET_PATTERN}"\n'
+        credits = '    from(File(repoRoot, "CREDITS.md")) { into("app/assets/licenses") }\n'
+        self.assertEqual(gradle.count(step), 1)
+        self.assertEqual(gradle.count(setting), 1)
+        self.assertEqual(gradle.count(credits), 1)
+        pattern_line = setting.rstrip("\n").rsplit('"', 1)[0]
+        mutants = (
+            ("commented out", step, "    // " + step.lstrip()),
+            ("raw string", step, '    description = """\n' + step + '    """\n'),
+            ("brace-free if", step, "    if (false)\n" + step),
+            ("brace-free else", step, "    if (true) dependsOn(fetchNativeDeps) else\n" + step),
+            ("block", step, "    if (false) {\n" + step + "    }\n"),
+            ("continued expression", step, "    val unused = false &&\n" + step),
+            ("deleted after the copy", credits,
+             credits + '    doLast { delete(File(bundledAssets, "app/assets/licenses/NOTICE.md")) }\n'),
+            ("the licence texts by name", setting, pattern_line + ':!LICENSE*"\n'),
+            ("a bare file wildcard", setting, pattern_line + ':!<file>*"\n'),
+            ("a concatenated pattern", setting, pattern_line + '" +\n            ":!LICENSE*"\n'),
+            ("a call on the literal", setting, pattern_line + '".plus(":!LICENSE*")\n'),
+            ("a raw string pattern", setting,
+             setting.replace(f'"{APK_ASSET_PATTERN}"', f'"""{APK_ASSET_PATTERN}:!LICENSE*"""')),
+            ("the plural setting", setting, setting + '        ignoreAssetsPatterns += "!LICENSE*"\n'))
+        for label, old, new in mutants:
+            mutated = gradle.replace(old, new)
+            before = _gradle_code_lines(gradle)
+            after = _gradle_code_lines(mutated)
+            changed = next(number for (number, line), (_, was) in zip(after, before, strict=False)
+                           if line != was)
+            with self.subTest(label):
+                problems = apk_gradle_problems(mutated, others)
+                self.assertTrue(any(problem.startswith(f"{APK_GRADLE}:{changed}:")
+                                    for problem in problems), (changed, problems))
+        # Outside the task and the androidResources block, and in the other Gradle files.
+        for label, addition in (
+                ("the task configured again", 'tasks.named<Sync>("stageBundledAssets") { exclude("**/LICENSE") }'),
+                ("the folder written again", 'tasks.register<Delete>("x") { delete(File(bundledAssets, "app")) }'),
+                ("a second asset setting", 'android.androidResources.ignoreAssetsPattern = "!LICENSE*"'),
+                ("the old setting", 'android.aaptOptions.ignoreAssets = "!LICENSE*"')):
+            with self.subTest(label):
+                number = len(gradle.rstrip("\n").splitlines()) + 1
+                problems = apk_gradle_problems(gradle.rstrip("\n") + "\n" + addition + "\n", others)
+                self.assertTrue(any(problem.startswith(f"{APK_GRADLE}:{number}:") for problem in problems),
+                                problems)
+                path = "android/build.gradle.kts"
+                other = {**others, path: others[path] + addition + "\n"}
+                self.assertTrue(any(problem.startswith(f"{path}:") for problem in apk_gradle_problems(gradle, other)))
+        # A wiring line that goes is named too.
+        wiring = APK_STAGING_WIRING[2] + "\n"
+        self.assertEqual(gradle.count(wiring), 1)
+        self.assertEqual(apk_gradle_problems(gradle.replace(wiring, ""), others),
+                         [f"{APK_GRADLE}: missing {APK_STAGING_WIRING[2].strip()!r}"])
+
+    def test_the_gradle_check_needs_the_wiring_to_run(self) -> None:
+        """The asset source and the preBuild dependency the staging needs are checked as code that
+        runs: either one inside a block comment (the APK then builds with no app asset, #4541
+        review) is named missing, as one that is deleted is."""
+        gradle = (ROOT / APK_GRADLE).read_text(encoding="utf-8")
+        others = android_other_gradle_files()
+        self.assertEqual(apk_gradle_problems(gradle, others), [])
+        for wiring in APK_STAGING_WIRING[1:]:
+            line = wiring + "\n"
+            self.assertEqual(gradle.count(line), 1)
+            missing = [f"{APK_GRADLE}: missing {wiring.strip()!r}"]
+            for label, commented in (
+                    ("a block comment around the line", "/*\n" + line + "*/\n"),
+                    ("a block comment on the line", "/* " + wiring.strip() + " */\n"),
+                    ("a comment block over several lines", "/*\nthe wiring:\n" + line + "*/\n")):
+                with self.subTest(wiring=wiring.strip(), form=label):
+                    self.assertEqual(apk_gradle_problems(gradle.replace(line, commented), others),
+                                     missing)
+
+    def test_the_gradle_check_reads_comments_and_strings_in_order(self) -> None:
+        """A '/*' inside a '//' comment or a string starts no block comment, and a '//' inside a
+        string or a block comment starts no line comment (#4541 round 5 review: the code after
+        '// ... /* ...' was taken as comment text). Code that follows is still checked, a real
+        comment still hides what is in it, and line numbers hold."""
+        gradle = (ROOT / APK_GRADLE).read_text(encoding="utf-8")
+        others = android_other_gradle_files()
+        self.assertEqual(apk_gradle_problems(gradle, others), [])
+        exclusion = 'tasks.named<Sync>("stageBundledAssets") { exclude("**/LICENSE") }'
+        number = len(gradle.rstrip("\n").splitlines()) + 1
+        for label, before, offset in (
+                ("a line comment holding a block comment start",
+                 "// Exclude the project licence from app/assets/licenses/*\n", 1),
+                ("a line comment with a start and no end", "// the files in /* here\n", 1),
+                ("a string holding a block comment start", 'val glob = "/*"\n', 1),
+                ("a string holding a line comment start", 'val url = "http://example.test"\n', 1),
+                ("a raw string holding both", 'val text = """\n// /*\n"""\n', 3),
+                ("a character literal", "val slash = '/'\n", 1),
+                ("a block comment holding a line comment start", "/* see // here */ ", 0),
+                ("a block comment ended before the code", "/* a */ ", 0),
+                ("a nested block comment", "/* a /* b */ c */ ", 0)):
+            with self.subTest(label):
+                problems = apk_gradle_problems(gradle.rstrip("\n") + "\n" + before + exclusion + "\n", others)
+                self.assertTrue(any(problem.startswith(f"{APK_GRADLE}:{number + offset}:")
+                                    for problem in problems), (number + offset, problems))
+        # What a real comment holds does not run, in either style; a string holds no comment.
+        for label, addition in (
+                ("a line comment", "// " + exclusion + "\n"),
+                ("a block comment", "/* " + exclusion + " */\n"),
+                ("a block comment over lines", "/*\n" + exclusion + "\n*/\n"),
+                ("a block comment after a string", 'val a = "//" /* ' + exclusion + " */\n"),
+                ("a block comment after a line comment on an earlier line",
+                 "// a /* b\n/* " + exclusion + " */\n")):
+            with self.subTest(label):
+                self.assertEqual(apk_gradle_problems(gradle.rstrip("\n") + "\n" + addition, others), [])
+        # The wiring commented out in either style is named missing; the same line is accepted
+        # next to a comment or string that holds comment starts.
+        for wiring in APK_STAGING_WIRING[1:]:
+            line = wiring + "\n"
+            missing = [f"{APK_GRADLE}: missing {wiring.strip()!r}"]
+            for label, replacement in (
+                    ("a line comment", "    // " + wiring.strip() + "\n"),
+                    ("a block comment", "    /* " + wiring.strip() + " */\n")):
+                with self.subTest(wiring=wiring.strip(), form=label):
+                    self.assertEqual(apk_gradle_problems(gradle.replace(line, replacement), others), missing)
+            for label, around in (("a line comment", "// a /* b\n"), ("a string", 'val a = "/*"\n')):
+                with self.subTest(wiring=wiring.strip(), beside=label):
+                    self.assertEqual(apk_gradle_problems(gradle.replace(line, around + line), others), [])
+        lines = _gradle_code_lines('a // x /* y\n/* z\n// w */ b\nc "/*" d\n')
+        self.assertEqual(lines, [(1, "a // x /* y"), (3, " " * 8 + "b"), (4, 'c "/*" d')])
+
+    def test_the_asset_pattern_keeps_every_licence_text(self) -> None:
+        """androidResources.ignoreAssetsPattern decides which staged files the asset merge keeps;
+        one that matches a licence text, a font's OFL text or a folder above one leaves it out of
+        every APK while the staging still copies it (#4541). build.gradle.kts sets exactly
+        APK_ASSET_PATTERN (apk_gradle_problems); this second check, without the SDK, says that
+        pattern keeps every licence text and font file the APK must carry, under their names now."""
+        gradle = (ROOT / APK_GRADLE).read_text(encoding="utf-8")
+        self.assertIn(f'        ignoreAssetsPattern = "{APK_ASSET_PATTERN}"\n', gradle)
+        pattern = APK_ASSET_PATTERN
+        fonts = re.search(r"val projectFonts: List<String> = listOf\((.*?)\)", gradle, flags=re.S)
+        assert fonts is not None
+        notices = [APK_LICENCE_DIR.removeprefix("assets/") + name
+                   for name in [*project_root_documents(), *(name for _, name in SDL3_TTF_LICENCE_TEXTS)]]
+        notices += [f"app/font/{name}-OFL.txt" for name in re.findall(r'"([a-z0-9]+)"', fonts.group(1))]
+        ui = ROOT / "assets" / "fonts" / "ui"
+        notices += ["app/assets/fonts/ui/" + path.relative_to(ui).as_posix()
+                    for path in sorted(ui.rglob("*")) if path.is_file()]
+        self.assertGreaterEqual(sum(path.endswith("OFL.txt") for path in notices), 22)
+        self.assertEqual(aapt_ignored_paths(notices, pattern), [])
+        # The model sees the patterns that would drop them (#4541 reviews): a folder above the
+        # licence texts, the OFL texts by suffix, one file by name, files only, and a bare
+        # wildcard, which matches every name.
+        self.assertEqual(len(aapt_ignored_paths(notices, pattern + ":!LICENSE*")), 9)
+        self.assertEqual(len(aapt_ignored_paths(notices, pattern + ":!*OFL.txt")), 22)
+        self.assertEqual(aapt_ignored_paths(notices, pattern + ":notice.MD"),
+                         ["app/assets/licenses/NOTICE.md"])
+        self.assertEqual(aapt_ignored_paths(notices, pattern + ":<dir>CREDITS.md"), [])
+        self.assertEqual(aapt_ignored_paths(notices, pattern + ":<file>CREDITS.md"),
+                         ["app/assets/licenses/CREDITS.md"])
+        for wildcard in (":!<file>*", ":*", ":!<dir>*"):
+            with self.subTest(wildcard):
+                self.assertEqual(aapt_ignored_paths(notices, pattern + wildcard), notices)
+
+    def test_the_apk_licence_check_refuses_a_missing_empty_truncated_or_changed_text(self) -> None:
+        """apk_licence_problems on a constructed APK passes a complete one and names each defect of
+        one text. AndroidApkLicenceTextTests runs the same check on a built APK, only when
+        NK_ANDROID_EXPORT_APK names one (it skips otherwise, and hosted CI does not build one for
+        it); without NK_ANDROID_DEPS_DIR it checks the SDL3_ttf texts present and not empty only."""
+        unpinned = apk_expected_licence_texts(None)
+        # The inventory is the project's root documents and the SDL3_ttf texts, from their own
+        # files: nothing the Gradle script stages adds to it or changes its bytes.
+        self.assertEqual(set(unpinned), {*project_root_documents(),
+                                         *(name for _, name in SDL3_TTF_LICENCE_TEXTS)})
+        for name in project_root_documents():
+            self.assertEqual(unpinned[name], (ROOT / name).read_bytes(), name)
+        with mock.patch(f"{__name__}.apk_licence_steps", side_effect=AssertionError("read Gradle")), \
+                mock.patch(f"{__name__}.apk_gradle_problems", side_effect=AssertionError("read Gradle")):
+            self.assertEqual(apk_expected_licence_texts(None), unpinned)
+        # The SDL3_ttf texts stand in for the pinned checkout's (a deps_dir).
+        complete = {name: text if text is not None else f"{name}: a pinned licence text\n".encode()
+                    for name, text in unpinned.items()}
+        temporary = tempfile.TemporaryDirectory(prefix="nk-apk-licences-")
+        self.addCleanup(temporary.cleanup)
+        work = Path(temporary.name)
+
+        def apk(members: Mapping[str, bytes], *, extra: tuple[tuple[str, bytes], ...] = ()) -> Path:
+            path = work / f"{len(list(work.iterdir()))}.apk"
+            with zipfile.ZipFile(path, "w") as archive, warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)  # zipfile: a duplicate name
+                archive.writestr("lib/arm64-v8a/libSDL3.so", b"\x7fELF")
+                for name, data in [*members.items(), *extra]:
+                    archive.writestr(APK_LICENCE_DIR + name, data)
+            return path
+
+        self.assertEqual(apk_licence_problems(apk(complete), complete), [])
+        self.assertEqual(apk_licence_problems(apk(complete), unpinned), [])
+        for name in (*project_root_documents(), "HarfBuzz-COPYING"):
+            text = complete[name]
+            changed = bytes([text[0] ^ 0x20]) + text[1:]
+            for members, extra, problem in (
+                    ({key: value for key, value in complete.items() if key != name}, (),
+                     f"{name}: 0 entries"),
+                    ({**complete, name: b""}, (), f"{name}: empty"),
+                    ({**complete, name: text[:len(text) // 2]}, (),
+                     f"{name}: truncated, {len(text) // 2} of {len(text)} bytes"),
+                    ({**complete, name: changed}, (), f"{name}: not the expected text"),
+                    (complete, ((name, text),), f"{name}: 2 entries")):
+                with self.subTest(name=name, problem=problem):
+                    self.assertEqual(apk_licence_problems(apk(members, extra=extra), complete), [problem])
+        # Without the pinned checkout an SDL3_ttf text must still be there, once and not empty.
+        harfbuzz = {key: value for key, value in complete.items() if key != "HarfBuzz-COPYING"}
+        self.assertEqual(apk_licence_problems(apk(harfbuzz), unpinned), ["HarfBuzz-COPYING: 0 entries"])
+        self.assertEqual(apk_licence_problems(apk(complete, extra=(("README", b"x"),)), complete),
+                         ["README: not a licence text the build stages"])
+        # A staging that copies CREDITS.md under NOTICE.md's name ships the wrong notice.
+        swapped = {**complete, "NOTICE.md": complete["CREDITS.md"]}
+        self.assertEqual(apk_licence_problems(apk(swapped), complete), ["NOTICE.md: not the expected text"])
 
     @staticmethod
     def _sdl_orientation_request(hint: str, resizable: bool) -> str:
@@ -640,13 +1239,23 @@ class AndroidAppContractTests(unittest.TestCase):
                          r"\"sdl3vk: swapchain %ux%u.*?#endif", source, re.S)
         self.assertIsNotNone(line, "the swapchain line is printed on every desktop replacement")
 
-    def test_manifest_requests_no_permissions(self) -> None:
+    def test_manifest_requests_only_internet_for_online_play(self) -> None:
         manifests = sorted(ANDROID.glob("app/src/*/AndroidManifest.xml"))
-        # An empty glob (a moved source set) would otherwise pass without reading one manifest.
-        self.assertIn(ANDROID / "app" / "src" / "main" / "AndroidManifest.xml", manifests)
+        main = ANDROID / "app" / "src" / "main" / "AndroidManifest.xml"
+        self.assertIn(main, manifests)
         for manifest in manifests:
-            text = manifest.read_text(encoding="utf-8")
-            self.assertNotIn("uses-permission", text, f"{manifest} asks for a permission")
+            root = ET.parse(manifest).getroot()
+            # Include SDK-specific declarations and reject a version cap on INTERNET.
+            permissions = [(node.tag, node.attrib) for node in root if node.tag.startswith("uses-permission")]
+            internet = ("uses-permission", {ANDROID_NS + "name": "android.permission.INTERNET"})
+            self.assertEqual(permissions, [internet] if manifest == main else [], manifest)
+            app = root.find("application")
+            if manifest == main:
+                self.assertIsNotNone(app)
+            if app is not None:
+                self.assertEqual(app.get(ANDROID_NS + "usesCleartextTraffic"),
+                                 "false" if manifest == main else None, manifest)
+                self.assertNotIn(ANDROID_NS + "networkSecurityConfig", app.attrib, manifest)
 
     def test_a_tv_launcher_entry_comes_with_its_banner(self) -> None:
         """#3843 item 11: Android TV's home screen shows an app by its 320x180 dp banner, and a
@@ -827,7 +1436,7 @@ class AndroidAppContractTests(unittest.TestCase):
         shutdown = main.split("static void content_import_shutdown(void) {", 1)[1].split("\n}", 1)[0]
         self.assertLess(shutdown.index("SDL_DetachThread(thread);"), shutdown.index("SDL_WaitThread("))
         self.assertIn("Closing without waiting for the document", shutdown)
-        self.assertIn("player_queue_picked_path(&s_disc_pick, filelist[0]);", main)
+        self.assertIn("player_queue_picked_disc((unsigned)(uintptr_t)userdata, filelist[0]);", main)
         # The font picker's whole list is queued, not its first path alone (#4031).
         self.assertIn("PlayerFontPick *pick = player_font_pick_from_list(filelist);", main)
         self.assertNotIn("player_queue_picked_path(&s_font_pick, filelist[0]);", main)
@@ -970,12 +1579,16 @@ class AndroidAppContractTests(unittest.TestCase):
         poll = poll[:poll.index("\n}\n")]
         self.assertIn("sdl3vk_refresh_cutout();", poll)
         present = sdl3vk[sdl3vk.index("static int present_common(VkImage src, int srcw, int srch, "
-                                      "const uint32_t *upload) {"):]
+                                      "const uint32_t *upload,\n"
+                                      "                          const OskHitMap *cpu_keyboard) {"):]
         present = present[:present.index("\n}\n")]
         self.assertIn("Sdl3VkPresentPlan plan = sdl3vk_window_plan(showw, showh, dw, dh);", present)
         self.assertNotIn("sdl3vk_present_plan(", present)
         gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
-        pause = gui[gui.index("static int gui_pause_compose_base(int w, int h, SDL_PixelFormat format) {"):]
+        # The pause base places the picture for the swapchain's w x h, also when it is composed
+        # on the smaller canvas the presenter scales up (#4621).
+        pause = gui[gui.index("static int gui_pause_compose_base(int cw, int ch, SDL_PixelFormat format, "
+                              "int w, int h) {"):]
         pause = pause[:pause.index("\n}\n")]
         self.assertIn("sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,\n"
                       "                                                               "
@@ -2039,12 +2652,17 @@ def _fake_apk(path: Path, members: Mapping[str, bytes]) -> Path:
 
 
 def _fake_ndk(root: Path) -> Path:
+    """Install the host's NDK drivers and return the one Make should run."""
     import nk_cli  # noqa: PLC0415
 
-    bin_dir = root / "toolchains" / "llvm" / "prebuilt" / nk_cli._android_ndk_host_tag() / "bin"
+    bin_dir: Path = root / "toolchains" / "llvm" / "prebuilt" / nk_cli._android_ndk_host_tag() / "bin"
     bin_dir.mkdir(parents=True)
-    (bin_dir / f"aarch64-linux-android{nk_cli.ANDROID_TITLE_API}-clang").write_text("", encoding="ascii")
-    return root
+    driver = bin_dir / f"aarch64-linux-android{nk_cli.ANDROID_TITLE_API}-clang"
+    driver.write_text("#!/usr/bin/env bash\n", encoding="ascii")
+    if sys.platform == "win32":
+        driver = driver.with_suffix(".cmd")
+        driver.touch()
+    return driver
 
 
 class AndroidPackageExportTests(unittest.TestCase):
@@ -2208,15 +2826,26 @@ class AndroidPackageExportTests(unittest.TestCase):
 
     def test_the_ndk_is_found_where_the_sdk_manager_installs_it(self) -> None:
         sdk = self.root / "sdk"
-        _fake_ndk(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION)
+        driver = _fake_ndk(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION)
         clang = self.nk_cli._resolve_android_ndk_clang(None, {"ANDROID_HOME": str(sdk)})
-        self.assertEqual(clang.name, f"aarch64-linux-android{self.nk_cli.ANDROID_TITLE_API}-clang")
-        self.assertTrue(clang.is_relative_to(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION))
+        self.assertEqual(clang, driver)
         # ANDROID_NDK_HOME comes first; an explicit folder is used as it is, any version.
-        other = _fake_ndk(self.root / "ndk-other")
-        self.assertTrue(self.nk_cli._resolve_android_ndk_clang(
-            None, {"ANDROID_HOME": str(sdk), "ANDROID_NDK_HOME": str(other)}).is_relative_to(other))
-        self.assertTrue(self.nk_cli._resolve_android_ndk_clang(other, {}).is_relative_to(other))
+        other = self.root / "ndk-other"
+        other_driver = _fake_ndk(other)
+        self.assertEqual(self.nk_cli._resolve_android_ndk_clang(
+            None, {"ANDROID_HOME": str(sdk), "ANDROID_NDK_HOME": str(other)}), other_driver)
+        self.assertEqual(self.nk_cli._resolve_android_ndk_clang(other, {}), other_driver)
+
+    def test_windows_requires_only_the_cmd_driver(self) -> None:
+        with mock.patch.object(sys, "platform", "win32"):
+            ndk = self.root / "ndk"
+            wrapper = _fake_ndk(ndk)
+            wrapper.unlink()
+            with self.assertRaisesRegex(self.nk_cli.PackageBuildError, r"ANDROID_NDK_UNUSABLE: .*clang\.cmd"):
+                self.nk_cli._resolve_android_ndk_clang(ndk, {})
+            wrapper.with_suffix("").unlink()
+            wrapper.touch()
+            self.assertEqual(self.nk_cli._resolve_android_ndk_clang(ndk, {}), wrapper)
 
     def test_a_missing_or_unusable_ndk_stops_by_name(self) -> None:
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_NDK_MISSING"):
@@ -2353,15 +2982,26 @@ class AndroidPackageExportTests(unittest.TestCase):
         (include / "stdio.h").write_text("#error the host C library\n", encoding="ascii")
         return include
 
+    def test_the_export_sets_cc_to_the_host_ndk_driver(self) -> None:
+        (self.root / "libSDL3.so").touch()
+        environ = {"ANDROID_SDL3_INCLUDE": str(self._host_include()), "ANDROID_SDL3_LIBDIR": str(self.root)}
+        for platform in ("win32", "linux", "darwin"):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform):
+                ndk = self.root / "ndk"
+                driver = _fake_ndk(ndk)
+                args = mock.Mock(android_ndk=ndk, android_apk=None)
+                overrides = self.nk_cli._android_export_environment(args, self.user, environ)
+                self.assertEqual(overrides["CC"], driver.as_posix())
+
     def test_the_environment_names_the_ndk_the_apk_sdl3_and_only_sdl_headers(self) -> None:
         sdk = self.root / "sdk"
-        _fake_ndk(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION)
+        driver = _fake_ndk(sdk / "ndk" / self.nk_cli.ANDROID_NDK_VERSION)
         include = self._host_include()
         apk = _fake_apk(self.root / "app.apk", {self.nk_cli.ANDROID_APK_SDL3_MEMBER: _arm64_library()})
         environ = {"ANDROID_HOME": str(sdk), "SDL3_DIR": str(include.parent), "PATH": ""}
         args = mock.Mock(android_ndk=None, android_apk=apk)
         overrides = self.nk_cli._android_export_environment(args, self.user, environ)
-        self.assertTrue(overrides["CC"].endswith(f"aarch64-linux-android{self.nk_cli.ANDROID_TITLE_API}-clang"))
+        self.assertEqual(overrides["CC"], driver.as_posix())
         self.assertTrue((Path(overrides["ANDROID_SDL3_LIBDIR"]) / "libSDL3.so").is_file())
         headers = Path(overrides["ANDROID_SDL3_INCLUDE"])
         self.assertEqual(overrides["ANDROID_SDL3_TTF_INCLUDE"], overrides["ANDROID_SDL3_INCLUDE"])
@@ -2486,9 +3126,46 @@ class AndroidPackageExportTests(unittest.TestCase):
             with self.subTest(path=other.relative_to(self.user).as_posix()):
                 self.assertFalse(self.nk_cli._is_android_export_package(other))
 
-    def test_a_configured_toolchain_and_sdl3_are_used_as_given(self) -> None:
-        """The developer route: CC, ANDROID_SDL3_INCLUDE and ANDROID_SDL3_LIBDIR set in the
-        environment are used, and nothing is copied over them."""
+    def test_a_configured_ndk_driver_uses_its_cmd_sibling_only_on_windows(self) -> None:
+        driver = self.root / "aarch64-linux-android29-clang"
+        driver.touch()
+        wrapper = driver.with_suffix(".cmd")
+        wrapper.touch()
+        (self.root / "libSDL3.so").touch()
+        environ = {"CC": str(driver), "CC_TARGET": "aarch64-unknown-linux-android29",
+                   "ANDROID_SDL3_INCLUDE": str(self._host_include()), "ANDROID_SDL3_LIBDIR": str(self.root)}
+        args = mock.Mock(android_ndk=None, android_apk=None)
+        for platform in ("win32", "linux", "darwin"):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform):
+                overrides = self.nk_cli._android_export_environment(args, self.user, environ)
+                self.assertEqual(overrides.get("CC"), wrapper.as_posix() if platform == "win32" else None)
+        with mock.patch.object(self.nk_cli, "sys", mock.Mock(platform="win32")):
+            environ.update(CC=driver.name, PATH=str(driver.parent))
+            self.assertEqual(self.nk_cli._android_export_environment(args, self.user, environ).get("CC"),
+                             wrapper.as_posix())
+            environ["CC"] = str(wrapper)
+            self.assertNotIn("CC", self.nk_cli._android_export_environment(args, self.user, environ))
+
+    def test_windows_refuses_a_configured_ndk_driver_without_its_cmd_sibling(self) -> None:
+        with mock.patch.object(sys, "platform", "win32"):
+            wrapper = _fake_ndk(self.root / "configured")
+            wrapper.unlink()
+            other_ndk = self.root / "other"
+            other = _fake_ndk(other_ndk)
+        (self.root / "libSDL3.so").touch()
+        environ = {"ANDROID_NDK_HOME": str(other_ndk), "PATH": f"{wrapper.parent}{os.pathsep}{other.parent}",
+                   "ANDROID_SDL3_INCLUDE": str(self._host_include()), "ANDROID_SDL3_LIBDIR": str(self.root)}
+        args = mock.Mock(android_ndk=None, android_apk=None)
+        driver = wrapper.with_suffix("")
+        for cc in (str(driver), driver.name):
+            environ["CC"] = cc
+            with self.subTest(cc=cc), mock.patch.object(self.nk_cli, "sys", mock.Mock(platform="win32")), \
+                    mock.patch.object(self.nk_cli.package_cache, "compiler_target", return_value="unavailable"):
+                with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_NDK_UNUSABLE") as error:
+                    self.nk_cli._android_export_environment(args, self.user, environ)
+                self.assertIn(str(wrapper), str(error.exception))
+
+    def test_a_custom_android_compiler_and_sdl3_are_used_as_given(self) -> None:
         headers = self.root / "android-headers"
         (headers / "SDL3").mkdir(parents=True)
         (headers / "SDL3" / "SDL_version.h").write_text("#define SDL_MAJOR_VERSION 3\n",
@@ -2496,11 +3173,12 @@ class AndroidPackageExportTests(unittest.TestCase):
         libdir = self.root / "apk-libs"
         libdir.mkdir()
         (libdir / "libSDL3.so").write_bytes(b"\x7fELF synthetic")
-        environ = {"CC": str(self.root / "aarch64-linux-android29-clang"),
+        environ = {"CC": str(self.root / "custom-android-clang"),
                    "ANDROID_SDL3_INCLUDE": str(headers),
                    "ANDROID_SDL3_LIBDIR": str(libdir)}
-        with mock.patch.object(self.nk_cli.package_cache, "compiler_target",
-                               return_value="aarch64-unknown-linux-android29"):
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(self.nk_cli.package_cache, "compiler_target",
+                                  return_value="aarch64-unknown-linux-android29"):
             overrides = self.nk_cli._android_export_environment(
                 mock.Mock(android_ndk=None, android_apk=None), self.user, environ)
         self.assertEqual(overrides, {})
@@ -2656,6 +3334,27 @@ class AndroidPackageExportRouteTests(unittest.TestCase):
         self.assertEqual((second_folder / "libSDL3.so").read_bytes(), second_sdl3)
         self.assertEqual(android_title_library_problems(
             package / document["executable"]["path"], second_folder, stubs), [])
+
+
+# The pinned SDL3 and SDL3_ttf checkout the APK was built from (Gradle's nk.depsDir), which makes
+# the SDL3_ttf texts byte-checked too; without it they are checked present and not empty.
+ANDROID_DEPS_DIR = "NK_ANDROID_DEPS_DIR"
+
+
+class AndroidApkLicenceTextTests(unittest.TestCase):
+    """A built APK carries every licence text, byte for byte (#4541). It runs only when
+    NK_ANDROID_EXPORT_APK names an APK built from this checkout (`gradle -p android assembleDebug
+    -Pnk.abis=arm64-v8a`) and skips otherwise; hosted CI does not run it yet. It needs only the
+    APK, so a host without the NDK still runs it. The SDL3_ttf texts are checked byte for byte
+    when NK_ANDROID_DEPS_DIR names the pinned checkout, and present and not empty without it."""
+
+    def test_the_apk_carries_every_licence_text_byte_for_byte(self) -> None:
+        apk = os.environ.get(ANDROID_EXPORT_APK)
+        if not apk:
+            self.skipTest(f"NOT_RUN: {ANDROID_EXPORT_APK} names no Nakagawa APK")
+        deps = os.environ.get(ANDROID_DEPS_DIR)
+        expected = apk_expected_licence_texts(Path(deps) if deps else None)
+        self.assertEqual(apk_licence_problems(Path(apk), expected), [])
 
 
 _TITLE_LIBRARY_PROBE ="""package io.github.jstar269.nakagawa;
@@ -3941,6 +4640,437 @@ class AndroidShowcaseBuildTests(unittest.TestCase):
                 self.assertEqual(android_package_manifest_problems(package), [])
 
 
+# Devices with 16 KB memory pages map a library's LOAD segments only at multiples of 16 KB, so a
+# library linked for 4 KB pages may fail to load there, which can keep the app from starting.
+# Android's 16 KB compatibility mode lets some such apps run, so the failure is not certain; the
+# check still holds every library to 16 KB (#4544).
+ANDROID_PAGE_ALIGN = 0x4000
+ANDROID_APK_LIBRARY_PREFIX = "lib/arm64-v8a/"
+# The APK whose arm64 libraries and zip layout AndroidApkPageAlignmentTests check (the release APK,
+# android/app/build/outputs/apk/release/app-release-unsigned.apk), and a staged arm64 jniLibs
+# folder AndroidJniLibsPageAlignmentTests checks (the toolchain's <nk.toolchain>/jniLibs/arm64-v8a).
+# Without ..._REQUIRED=1 a missing input or tool is a NOT_RUN skip; with it, a failure.
+ANDROID_ALIGNMENT_APK = "NK_ANDROID_APK"
+ANDROID_ALIGNMENT_JNILIBS = "NK_ANDROID_JNILIBS"
+ANDROID_ALIGNMENT_REQUIRED = "NK_ANDROID_ALIGNMENT_REQUIRED"
+_PT_PHDR_SIZE = 56
+# The extra-field ID zipalign pads a local header with, used by _stored_library_apk.
+_ZIP_ALIGNMENT_EXTRA = 0xD935
+
+
+def _alignment_not_run(case: unittest.TestCase, reason: str) -> NoReturn:
+    """Report a 16 KB alignment check that cannot run: a skip that says NOT_RUN and why, or with
+    NK_ANDROID_ALIGNMENT_REQUIRED=1 a failure, so a required check never passes by checking nothing."""
+    if os.environ.get(ANDROID_ALIGNMENT_REQUIRED) == "1":
+        case.fail(f"{ANDROID_ALIGNMENT_REQUIRED}=1: {reason}")
+    case.skipTest(f"NOT_RUN: {reason}")
+
+
+def _elf_head(handle: IO[bytes]) -> bytes:
+    """The ELF header and program headers of the file open in `handle`, read from its start, so a
+    100 MB toolchain library is not read whole. A file that is not ELF64 yields its first 64 bytes."""
+    head = handle.read(64)
+    if len(head) < 64 or head[:4] != b"\x7fELF" or head[4] != 2:
+        return head
+    phoff = struct.unpack_from("<Q", head, 0x20)[0]
+    phentsize, phnum = struct.unpack_from("<HH", head, 0x36)
+    end = phoff + phentsize * phnum
+    return head + handle.read(end - 64) if 64 < end <= 1 << 20 else head
+
+
+def android_page_alignment_problems(name: str, head: bytes) -> list[str]:
+    """What can keep one arm64 library from loading on a device with 16 KB pages, one line each.
+
+    `head` holds the file from its start through its program headers (_elf_head). It must be a
+    little-endian ELF64 AArch64 object with a LOAD segment, and each LOAD segment's alignment (the
+    Align column of `llvm-readelf -lW`) must be a multiple of ANDROID_PAGE_ALIGN.
+    """
+    return _android_page_alignment(name, head)[0]
+
+
+def _android_page_alignment(name: str, head: bytes) -> tuple[list[str], int]:
+    """android_page_alignment_problems, and how many LOAD segments it checked."""
+    if len(head) < 64 or head[:4] != b"\x7fELF":
+        return [f"{name}: not an ELF file"], 0
+    if head[4] != 2 or head[5] != 1:
+        return [f"{name}: not a little-endian ELF64 object"], 0
+    machine = struct.unpack_from("<H", head, 18)[0]
+    if machine != _EM_AARCH64:
+        return [f"{name}: ELF machine {machine}, not AArch64 ({_EM_AARCH64})"], 0
+    phoff = struct.unpack_from("<Q", head, 0x20)[0]
+    phentsize, phnum = struct.unpack_from("<HH", head, 0x36)
+    if phnum and (phentsize < _PT_PHDR_SIZE or phoff + phentsize * phnum > len(head)):
+        return [f"{name}: its {phnum} program headers at {phoff:#x} are not readable"], 0
+    problems = []
+    loads = 0
+    for index in range(phnum):
+        kind, _flags, offset, _vaddr, _paddr, _filesz, _memsz, align = struct.unpack_from(
+            "<IIQQQQQQ", head, phoff + index * phentsize)
+        if kind != _PT_LOAD:
+            continue
+        loads += 1
+        if align < ANDROID_PAGE_ALIGN or align % ANDROID_PAGE_ALIGN:
+            problems.append(f"{name}: LOAD segment at offset {offset:#x} is aligned to {align:#x}, not a "
+                            f"multiple of {ANDROID_PAGE_ALIGN:#x}, so a device with 16 KB pages may not load "
+                            "it (link with -Wl,-z,max-page-size=16384)")
+    if not loads:
+        problems.append(f"{name}: has no LOAD segment")
+    return problems, loads
+
+
+def android_apk_alignment_problems(apk: Path) -> list[str]:
+    """android_page_alignment_problems for every lib/arm64-v8a/*.so the APK holds; an APK that
+    holds none is refused, so a wrong file or ABI never passes by checking nothing."""
+    return android_apk_alignment_report(apk)[0]
+
+
+def android_apk_alignment_report(apk: Path) -> tuple[list[str], int, int]:
+    """android_apk_alignment_problems, the number of libraries it read and of LOAD segments it checked."""
+    problems: list[str] = []
+    segments = 0
+    with zipfile.ZipFile(apk) as archive:
+        members = [info for info in archive.infolist()
+                   if info.filename.startswith(ANDROID_APK_LIBRARY_PREFIX) and info.filename.endswith(".so")]
+        for info in members:
+            with archive.open(info) as handle:
+                found, loads = _android_page_alignment(info.filename, _elf_head(handle))
+            problems += found
+            segments += loads
+    if not members:
+        problems.append(f"{apk.name}: holds no {ANDROID_APK_LIBRARY_PREFIX}*.so")
+    return problems, len(members), segments
+
+
+def android_jnilibs_alignment_problems(folder: Path) -> list[str]:
+    """android_page_alignment_problems for every *.so in a staged arm64 jniLibs folder; an empty
+    folder is refused."""
+    return android_jnilibs_alignment_report(folder)[0]
+
+
+def android_jnilibs_alignment_report(folder: Path) -> tuple[list[str], int, int]:
+    """android_jnilibs_alignment_problems, the number of libraries it read and of LOAD segments it
+    checked."""
+    libraries = sorted(folder.glob("*.so"))
+    problems: list[str] = []
+    segments = 0
+    for library in libraries:
+        with library.open("rb") as handle:
+            found, loads = _android_page_alignment(library.name, _elf_head(handle))
+        problems += found
+        segments += loads
+    if not libraries:
+        problems.append(f"{folder}: holds no *.so")
+    return problems, len(libraries), segments
+
+
+def android_zipalign_command(apk: Path) -> list[str] | None:
+    """`zipalign -c -P 16 -v 4 <apk>` from the build-tools the app builds with (buildToolsVersion
+    in android/app/build.gradle.kts) under ANDROID_HOME or ANDROID_SDK_ROOT, else from PATH.
+    -P 16 checks that each uncompressed .so starts on a 16 KB boundary, so the APK guards a later
+    switch from useLegacyPackaging (compressed libraries) to libraries mapped from the APK."""
+    gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+    version = re.search(r'buildToolsVersion = "([^"]+)"', gradle)
+    tool = None
+    for sdk in filter(None, (os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT"))):
+        for name in ("zipalign", "zipalign.exe"):
+            candidate = Path(sdk) / "build-tools" / (version.group(1) if version else "") / name
+            if version and candidate.is_file():
+                tool = str(candidate)
+                break
+        if tool:
+            break
+    tool = tool or shutil.which("zipalign")
+    return [tool, "-c", "-P", "16", "-v", "4", str(apk)] if tool else None
+
+
+def _elf_with_loads(*aligns: int, machine: int = _EM_AARCH64) -> bytes:
+    """An ELF64 header and one LOAD program header per alignment in `aligns`."""
+    header = bytearray(_elf_header(machine))
+    struct.pack_into("<Q", header, 0x20, 64)
+    struct.pack_into("<HH", header, 0x36, _PT_PHDR_SIZE, len(aligns))
+    program = b"".join(struct.pack("<IIQQQQQQ", _PT_LOAD, 5, index * 0x10000, index * 0x10000,
+                                   index * 0x10000, 0x100, 0x100, align)
+                       for index, align in enumerate(aligns))
+    return bytes(header) + program
+
+
+def _android_llvm_tool(name: str) -> str | None:
+    """An LLVM tool from NK_ANDROID_LLVM_BIN, the NDK the app builds with (ndkVersion) under
+    ANDROID_HOME or ANDROID_SDK_ROOT, else PATH."""
+    folders = [os.environ.get("NK_ANDROID_LLVM_BIN", "")]
+    gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+    ndk = re.search(r'ndkVersion = "([^"]+)"', gradle)
+    for sdk in filter(None, (os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT"))):
+        prebuilt = Path(sdk) / "ndk" / (ndk.group(1) if ndk else "") / "toolchains" / "llvm" / "prebuilt"
+        folders += [str(host / "bin") for host in sorted(prebuilt.glob("*"))] if ndk else []
+    for folder in filter(None, folders):
+        for candidate in (name, name + ".exe"):
+            if (Path(folder) / candidate).is_file():
+                return str(Path(folder) / candidate)
+    return shutil.which(name)
+
+
+class AndroidPageAlignmentCheckTests(unittest.TestCase):
+    """The 16 KB page check AndroidApkPageAlignmentTests and AndroidJniLibsPageAlignmentTests apply,
+    on synthetic and linked libraries: each case it must refuse is refused, what it must accept is
+    accepted, and a missing input or tool is NOT_RUN, or a failure when required (#4544)."""
+
+    def test_load_segments_aligned_to_16_kb_or_more_pass(self) -> None:
+        self.assertEqual(android_page_alignment_problems("libok.so", _elf_with_loads(0x4000, 0x4000)), [])
+        self.assertEqual(android_page_alignment_problems("libok.so", _elf_with_loads(0x10000)), [])
+
+    def test_a_load_segment_aligned_below_16_kb_is_refused_by_name(self) -> None:
+        problems = android_page_alignment_problems("libfour.so", _elf_with_loads(0x4000, 0x1000))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("libfour.so: LOAD segment at offset 0x10000 is aligned to 0x1000", problems[0])
+        self.assertEqual(len(android_page_alignment_problems("libx.so", _elf_with_loads(0x2000, 0x1000))), 2)
+
+    def test_an_alignment_that_is_not_a_multiple_of_16_kb_is_refused(self) -> None:
+        self.assertEqual(len(android_page_alignment_problems("libodd.so", _elf_with_loads(0x6000))), 1)
+
+    def test_other_program_headers_are_not_load_segments(self) -> None:
+        head = bytearray(_elf_with_loads(0x4000, 0x1000))
+        struct.pack_into("<I", head, 64 + _PT_PHDR_SIZE, _PT_DYNAMIC)
+        self.assertEqual(android_page_alignment_problems("libdyn.so", bytes(head)), [])
+
+    def test_what_is_not_an_arm64_library_is_refused(self) -> None:
+        self.assertEqual(android_page_alignment_problems("libx.so", b"not an elf"), ["libx.so: not an ELF file"])
+        self.assertIn("not a little-endian ELF64", android_page_alignment_problems(
+            "libx.so", _elf_header(_EM_AARCH64, elf_class=1))[0])
+        self.assertIn("not AArch64", android_page_alignment_problems(
+            "libx.so", _elf_with_loads(0x4000, machine=62))[0])
+        self.assertEqual(android_page_alignment_problems("libx.so", _elf_with_loads()),
+                         ["libx.so: has no LOAD segment"])
+        self.assertIn("not readable", android_page_alignment_problems(
+            "libx.so", _elf_with_loads(0x4000)[:100])[0])
+
+    def test_the_apk_check_reads_every_arm64_library_and_only_those(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            apk = _fake_apk(Path(scratch) / "app.apk", {
+                "lib/arm64-v8a/libmain.so": _elf_with_loads(0x4000),
+                "lib/arm64-v8a/libnk_clang.so": _elf_with_loads(0x1000),
+                "lib/x86_64/libmain.so": b"another ABI",
+                "assets/toolchain/sysroot.tar": b"not a library"})
+            problems = android_apk_alignment_problems(apk)
+            self.assertEqual(len(problems), 1)
+            self.assertTrue(problems[0].startswith("lib/arm64-v8a/libnk_clang.so: LOAD segment"), problems)
+            empty = _fake_apk(Path(scratch) / "empty.apk", {"lib/x86_64/libmain.so": _elf_with_loads(0x4000)})
+            self.assertEqual(android_apk_alignment_problems(empty),
+                             ["empty.apk: holds no lib/arm64-v8a/*.so"])
+
+    def test_the_jnilibs_check_reads_every_library_in_the_folder(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            folder = Path(scratch)
+            self.assertEqual(android_jnilibs_alignment_problems(folder), [f"{folder}: holds no *.so"])
+            (folder / "libnk_lld.so").write_bytes(_elf_with_loads(0x4000) + bytes(0x200))
+            self.assertEqual(android_jnilibs_alignment_problems(folder), [])
+            (folder / "libpython3.15.so").write_bytes(_elf_with_loads(0x1000))
+            problems = android_jnilibs_alignment_problems(folder)
+            self.assertEqual(len(problems), 1)
+            self.assertTrue(problems[0].startswith("libpython3.15.so: LOAD segment"), problems)
+
+    def test_a_library_linked_for_4_kb_pages_is_refused_and_one_for_16_kb_passes(self) -> None:
+        """Real lld links: the check agrees with the Align column of `llvm-readelf -lW`. clang links
+        with the ld.lld found beside it (--ld-path), so a partial LLVM without lld is NOT_RUN by name."""
+        tools = {name: _android_llvm_tool(name) for name in ("clang", "ld.lld", "llvm-readelf")}
+        missing = [name for name, path in tools.items() if path is None]
+        if missing:
+            _alignment_not_run(self, f"no {' or '.join(missing)} (set NK_ANDROID_LLVM_BIN or ANDROID_HOME)")
+        clang, lld, readelf = (str(tools[name]) for name in ("clang", "ld.lld", "llvm-readelf"))
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            root = Path(scratch)
+            (root / "x.c").write_text("int nk_align_probe(int v) { return v + 1; }\n", encoding="ascii")
+            for page, refused in ((4096, True), (16384, False)):
+                library = root / f"libpage{page}.so"
+                link = subprocess.run(
+                    [clang, "--target=aarch64-linux-android29", "-shared", "-nostdlib", "-fuse-ld=lld",
+                     f"--ld-path={lld}", f"-Wl,-z,max-page-size={page}", "-o", str(library),
+                     str(root / "x.c")],
+                    capture_output=True, text=True, check=False, timeout=120)
+                if link.returncode != 0 and "unable to find" in link.stderr + link.stdout:
+                    _alignment_not_run(self, "this clang cannot link for Android: " + link.stderr.strip()[:200])
+                self.assertEqual(link.returncode, 0, link.stderr)
+                listing = subprocess.run([readelf, "-lW", str(library)], capture_output=True, text=True,
+                                         check=True, timeout=120).stdout
+                aligns = [int(line.split()[-1], 16) for line in listing.splitlines()
+                          if line.split()[:1] == ["LOAD"]]
+                with self.subTest(page=page):
+                    self.assertTrue(aligns)
+                    self.assertEqual(all(align < ANDROID_PAGE_ALIGN for align in aligns), refused, listing)
+                    with library.open("rb") as handle:
+                        problems = android_page_alignment_problems(library.name, _elf_head(handle))
+                    self.assertEqual(len(problems), len(aligns) if refused else 0, problems)
+
+    def test_zipalign_holds_a_stored_library_to_a_16_kb_boundary(self) -> None:
+        """The zip half of the check, at the threshold: a stored .so that starts on a 4 KB or 8 KB
+        boundary passes the 4 KB rule (`-P 4`) but is refused by `zipalign -c -P 16`, and one on a
+        16 KB boundary passes. The manifest is compressed, so only the library's offset decides."""
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            command = android_zipalign_command(Path(scratch) / "probe.apk")
+            if command is None:
+                _alignment_not_run(self, "no zipalign (set ANDROID_HOME to an SDK with the build-tools)")
+            for offset, accepted in ((4096, False), (8192, False), (16384, True)):
+                apk = _stored_library_apk(Path(scratch) / f"at{offset}.apk", offset)
+                with self.subTest(offset=offset):
+                    four_kb = subprocess.run([command[0], "-c", "-P", "4", "-v", "4", str(apk)],
+                                             capture_output=True, text=True, timeout=120)
+                    self.assertEqual(four_kb.returncode, 0, four_kb.stdout + four_kb.stderr)
+                    result = subprocess.run(android_zipalign_command(apk) or [], capture_output=True,
+                                            text=True, timeout=120)
+                    self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+                    verdict = "(OK)" if accepted else f"(BAD - {offset})"
+                    self.assertIn(f"{offset} lib/arm64-v8a/libmain.so {verdict}", result.stdout)
+
+    def test_a_missing_linker_is_not_run_by_name_and_fails_when_required(self) -> None:
+        """A partial LLVM (clang and llvm-readelf, no ld.lld) does not fail the ordinary suite: the
+        link test is a NOT_RUN skip naming ld.lld, and a failure under NK_ANDROID_ALIGNMENT_REQUIRED=1."""
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            partial, empty = Path(scratch) / "llvm", Path(scratch) / "empty"
+            partial.mkdir()
+            empty.mkdir()
+            for name in ("clang.exe", "llvm-readelf.exe"):
+                (partial / name).write_bytes(b"")
+            case = (AndroidPageAlignmentCheckTests,
+                    "test_a_library_linked_for_4_kb_pages_is_refused_and_one_for_16_kb_passes")
+            env = {"NK_ANDROID_LLVM_BIN": str(partial), "PATH": str(empty), "ANDROID_HOME": "",
+                   "ANDROID_SDK_ROOT": "", ANDROID_ALIGNMENT_REQUIRED: ""}
+            result, _ = _run_alignment_case(*case, env)
+            self.assertEqual((result.failures, result.errors), ([], []))
+            self.assertEqual(len(result.skipped), 1)
+            self.assertRegex(result.skipped[0][1], r"^NOT_RUN: no ld\.lld ")
+            result, _ = _run_alignment_case(*case, {**env, ANDROID_ALIGNMENT_REQUIRED: "1"})
+            self.assertEqual(len(result.failures), 1, result.errors)
+            self.assertIn(f"{ANDROID_ALIGNMENT_REQUIRED}=1: no ld.lld", result.failures[0][1])
+
+    def test_the_apk_check_names_what_it_checked_and_never_passes_on_nothing_when_required(self) -> None:
+        apk_tests = [(AndroidApkPageAlignmentTests, name) for name in (
+            "test_every_arm64_library_in_the_apk_is_aligned_for_16_kb_pages",
+            "test_the_apk_passes_zipalign_with_16_kb_pages")]
+        with tempfile.TemporaryDirectory(prefix="nk-android-align-") as scratch:
+            apk = _fake_apk(Path(scratch) / "app.apk", {
+                "lib/arm64-v8a/libmain.so": _elf_with_loads(0x4000),
+                "lib/arm64-v8a/libSDL3.so": _elf_with_loads(0x4000, 0x10000)})
+            result, output = _run_alignment_case(*apk_tests[0], {ANDROID_ALIGNMENT_APK: str(apk)})
+            self.assertTrue(result.wasSuccessful() and not result.skipped, result.failures)
+            self.assertIn(f"{ANDROID_ALIGNMENT_APK}: checked 3 LOAD segments in 2 arm64 libraries of {apk}",
+                          output)
+            nothing = _fake_apk(Path(scratch) / "nothing.apk", {"lib/x86_64/libmain.so": _elf_with_loads(0x4000)})
+            result, output = _run_alignment_case(*apk_tests[0], {ANDROID_ALIGNMENT_APK: str(nothing)})
+            self.assertEqual(len(result.failures), 1)
+            self.assertIn("checked 0 LOAD segments in 0 arm64 libraries", output)
+            missing = str(Path(scratch) / "missing-release.apk")
+            for required, outcome in (("", "skipped"), ("1", "failures")):
+                for case in apk_tests:
+                    with self.subTest(required=required, test=case[1]):
+                        result, _ = _run_alignment_case(*case, {ANDROID_ALIGNMENT_APK: missing,
+                                                                ANDROID_ALIGNMENT_REQUIRED: required})
+                        self.assertEqual(len(getattr(result, outcome)), 1)
+                        self.assertIn(f"{ANDROID_ALIGNMENT_APK} names no file ({missing})",
+                                      getattr(result, outcome)[0][1])
+            empty = Path(scratch) / "empty"
+            empty.mkdir()
+            result, _ = _run_alignment_case(*apk_tests[1], {
+                ANDROID_ALIGNMENT_APK: str(apk), "PATH": str(empty), "ANDROID_HOME": "", "ANDROID_SDK_ROOT": "",
+                ANDROID_ALIGNMENT_REQUIRED: "1"})
+            self.assertEqual(len(result.failures), 1, result.errors)
+            self.assertIn(f"{ANDROID_ALIGNMENT_REQUIRED}=1: no zipalign", result.failures[0][1])
+
+    def test_the_release_guide_requires_the_apk_check(self) -> None:
+        """The guide's release command runs the APK class in required mode, so a missing APK or tool,
+        or an APK with no arm64 library, fails it instead of passing with skips."""
+        guide = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+        command = re.search(r"```bash\n(NK_ANDROID_APK=[^`]*?AndroidApkPageAlignmentTests)\n```", guide)
+        self.assertIsNotNone(command, "no release alignment command in docs/ANDROID_DEVELOPMENT.md")
+        self.assertIn(f"{ANDROID_ALIGNMENT_REQUIRED}=1", command.group(1) if command else "")
+
+
+def _stored_library_apk(path: Path, offset: int) -> Path:
+    """An APK holding a stored lib/arm64-v8a/libmain.so whose data starts at byte `offset`, padded by
+    a zipalign extra field in its local header, then a compressed manifest. The offset is read back
+    from the written local header, so the fixture is what its name says."""
+    name = "lib/arm64-v8a/libmain.so"
+    info = zipfile.ZipInfo(name)
+    info.compress_type = zipfile.ZIP_STORED
+    pad = offset - 30 - len(name)
+    info.extra = struct.pack("<HHH", _ZIP_ALIGNMENT_EXTRA, pad - 4, 4) + bytes(pad - 6)
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(info, _elf_with_loads(0x4000))
+        archive.writestr("AndroidManifest.xml", b"x" * 1000, compress_type=zipfile.ZIP_DEFLATED)
+    with zipfile.ZipFile(path) as archive:
+        header = archive.getinfo(name).header_offset
+    name_size, extra_size = struct.unpack_from("<HH", path.read_bytes(), header + 26)
+    if header + 30 + name_size + extra_size != offset:
+        raise AssertionError(f"{path.name}: library data at {header + 30 + name_size + extra_size}, not {offset}")
+    return path
+
+
+def _run_alignment_case(case_class: type[unittest.TestCase], name: str,
+                        env: Mapping[str, str]) -> tuple[unittest.TestResult, str]:
+    """Run one 16 KB alignment test under `env` (an empty value unsets the variable) and return its
+    result and what it wrote to stderr."""
+    result = unittest.TestResult()
+    output = io.StringIO()
+    with mock.patch.dict(os.environ, {}), contextlib.redirect_stderr(output):
+        for variable, value in env.items():
+            if value:
+                os.environ[variable] = value
+            else:
+                os.environ.pop(variable, None)
+        case_class(name).run(result)
+    return result, output.getvalue()
+
+
+def _alignment_input(case: unittest.TestCase, variable: str, want_dir: bool) -> Path:
+    """The APK or folder `variable` names; NOT_RUN (a failure when required) when it names none."""
+    value = os.environ.get(variable, "")
+    path = Path(value)
+    if value and (path.is_dir() if want_dir else path.is_file()):
+        return path
+    _alignment_not_run(case, f"{variable} names no {'folder' if want_dir else 'file'}"
+                       + (f" ({value})" if value else ""))
+
+
+def _check_alignment_report(case: unittest.TestCase, variable: str, where: Path,
+                            report: tuple[list[str], int, int]) -> None:
+    """Say how many libraries and LOAD segments were checked, then require no problem."""
+    problems, libraries, segments = report
+    print(f"{variable}: checked {segments} LOAD segments in {libraries} arm64 libraries of {where}",
+          file=sys.stderr)
+    case.assertEqual(problems, [])
+
+
+class AndroidApkPageAlignmentTests(unittest.TestCase):
+    """Every arm64 library a built APK ships is aligned for 16 KB pages, and the APK passes
+    `zipalign -c -P 16 -v 4` (#4544). Hosted CI builds no release APK, so this runs where the
+    release APK is built (docs/ANDROID_DEVELOPMENT.md, "The release APK"). Without NK_ANDROID_APK
+    or zipalign it reports NOT_RUN as a skip, and NK_ANDROID_ALIGNMENT_REQUIRED=1 makes each a
+    failure. An APK that is supplied but holds no arm64 library fails either way."""
+
+    def test_every_arm64_library_in_the_apk_is_aligned_for_16_kb_pages(self) -> None:
+        apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
+        _check_alignment_report(self, ANDROID_ALIGNMENT_APK, apk, android_apk_alignment_report(apk))
+
+    def test_the_apk_passes_zipalign_with_16_kb_pages(self) -> None:
+        apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
+        command = android_zipalign_command(apk)
+        if command is None:
+            _alignment_not_run(self, "no zipalign (set ANDROID_HOME to an SDK with the build-tools)")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        print(f"zipalign {' '.join(command[1:-1])} {apk.name}: "
+              + (result.stdout.strip().splitlines() or ["no output"])[-1], file=sys.stderr)
+        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-4000:])
+
+
+class AndroidJniLibsPageAlignmentTests(unittest.TestCase):
+    """Every library of a staged arm64 jniLibs folder (NK_ANDROID_JNILIBS, such as the toolchain's
+    under nk.toolchain) is aligned for 16 KB pages, checked before a build (#4544); NOT_RUN as for
+    the APK."""
+
+    def test_every_staged_jnilibs_library_is_aligned_for_16_kb_pages(self) -> None:
+        folder = _alignment_input(self, ANDROID_ALIGNMENT_JNILIBS, True)
+        _check_alignment_report(self, ANDROID_ALIGNMENT_JNILIBS, folder, android_jnilibs_alignment_report(folder))
+
+
 class AndroidDeviceFacingResourceTests(unittest.TestCase):
     """What a device reads from the app besides its code (#4017): the launcher icon, the
     backup and transfer rules, Game Mode, the Vulkan requirement, and the store texts."""
@@ -3995,13 +5125,16 @@ class AndroidDeviceFacingResourceTests(unittest.TestCase):
         self.assertEqual(application.get(f"{self.NS}allowBackup"), "false")
         rules = self._resource(application.get(f"{self.NS}dataExtractionRules"), "xml")
         self.assertEqual(rules.tag, "data-extraction-rules")
+        # Android 12+ distinguishes the storage domains in each transfer section.
+        domains = (
+            "root", "file", "database", "sharedpref", "external",
+            "device_root", "device_file", "device_database", "device_sharedpref",
+        )
         for section in ("cloud-backup", "device-transfer"):
-            element = rules.find(section)
-            self.assertIsNotNone(element, section)
-            assert element is not None
-            self.assertEqual(element.findall("include"), [], section)
-            excluded = {(rule.get("domain"), rule.get("path")) for rule in element.findall("exclude")}
-            self.assertEqual(excluded, {("root", "."), ("device_root", "."), ("external", ".")}, section)
+            sections = rules.findall(section)
+            self.assertEqual(len(sections), 1, section)
+            entries = [(rule.tag, rule.get("domain"), rule.get("path")) for rule in sections[0]]
+            self.assertCountEqual(entries, [("exclude", domain, ".") for domain in domains], section)
         # The store text promises exactly this.
         self.assertIn("Android's backup and device transfer copy none of your games, packages or saves",
                       (self.STORE / "full_description.txt").read_text(encoding="utf-8"))

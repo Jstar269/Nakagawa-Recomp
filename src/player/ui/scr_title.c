@@ -29,6 +29,11 @@
 #define TITLE_ID_STATUS_EYEBROW TITLE_ID(0x000025u)
 #define TITLE_ID_STATUS_PILL TITLE_ID(0x000026u)
 #define TITLE_ID_STATUS_DETAIL TITLE_ID(0x00000Au)
+#define TITLE_ID_INBOX_NOTICE TITLE_ID(0x0000D1u)
+#define TITLE_ID_INBOX_STEPS TITLE_ID(0x0000D2u)
+#define TITLE_ID_INBOX_WARNING TITLE_ID(0x0000D3u)
+#define TITLE_ID_INBOX_PLAYS TITLE_ID(0x0000D4u)
+#define TITLE_ID_INBOX_REASON TITLE_ID(0x0000D5u)
 #define TITLE_ID_NOTE TITLE_ID(0x00000Bu)
 #define TITLE_ID_NOTE_TEXT TITLE_ID(0x00000Cu)
 #define TITLE_ID_CRUMB TITLE_ID(0x000002u)
@@ -162,21 +167,51 @@ static uint32_t tier_rgba(const NkUiTheme *theme, PlayerUiTier tier) {
     }
 }
 
+void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePackageStatus status,
+                              bool import_ready, bool blocked) {
+    title->primary_action = PLAYER_UI_PRIMARY_NONE;
+    if (status == NK_RUNTIME_PACKAGE_MISSING && import_ready) {
+        title->input_note = "";
+        title->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY);
+        title->primary_action = PLAYER_UI_PRIMARY_PLAY;
+    } else if (!can_build) {
+        title->primary_action_label = "";
+        /* Keep any diagnostic on the package card. Without one the card
+           already shows the transfer instructions as its default sentence. */
+        if (title->library_status_detail && title->library_status_detail[0]) {
+            title->input_note = NK_UI_STR(SHARED_PACKAGE_TO_PHONE);
+        }
+    } else {
+        title->primary_action_label = status == NK_RUNTIME_PACKAGE_MISSING
+            ? NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE)
+            : NK_UI_STR(ADAPTER_TITLE_ACTION_REBUILD_PACKAGE);
+        if (status == NK_RUNTIME_PACKAGE_INCOMPATIBLE) {
+            title->primary_action = PLAYER_UI_PRIMARY_REBUILD;
+        } else if (!blocked) {
+            title->primary_action = PLAYER_UI_PRIMARY_BUILD;
+        }
+    }
+    title->primary_action_enabled = title->primary_action != PLAYER_UI_PRIMARY_NONE;
+}
+
 /* The package card's sentence for each package state (#1297). */
-static const char *package_state_text(PlayerUiPackageState state, NkHostKind host) {
-    switch (state) {
+static const char *package_state_text(const PlayerUiTitleModel *model) {
+    switch (model->title->package_state) {
         case PLAYER_UI_PACKAGE_READY:
-            return player_ui_host_is_pc(host) ? NK_UI_STR(TITLE_PACKAGE_READY)
-                                              : NK_UI_STR(TITLE_PACKAGE_READY_DEVICE);
+            return player_ui_host_is_pc(model->host) ? NK_UI_STR(TITLE_PACKAGE_READY)
+                                                     : NK_UI_STR(TITLE_PACKAGE_READY_DEVICE);
         case PLAYER_UI_PACKAGE_CHECKING: return NK_UI_STR(TITLE_PACKAGE_CHECKING);
         case PLAYER_UI_PACKAGE_BUILDING: return NK_UI_STR(TITLE_PACKAGE_BUILDING);
         case PLAYER_UI_PACKAGE_CHECK_FAILED: return NK_UI_STR(TITLE_PACKAGE_CHECK_FAILED);
         case PLAYER_UI_PACKAGE_STARTING:
             return NK_UI_STR(TITLE_PACKAGE_STARTING);
         case PLAYER_UI_PACKAGE_RUNNING:
-            return NK_UI_STR(TITLE_PACKAGE_RUNNING);
+            return model->build_unavailable ? NK_UI_STR(TITLE_PACKAGE_RUNNING_DEVICE)
+                                            : NK_UI_STR(TITLE_PACKAGE_RUNNING);
         case PLAYER_UI_PACKAGE_MISSING:
-        default: return NK_UI_STR(TITLE_PACKAGE_NOT_READY);
+        default:
+            return model->title->primary_action == PLAYER_UI_PRIMARY_PLAY || !model->build_unavailable
+                ? NK_UI_STR(TITLE_PACKAGE_NOT_READY) : NK_UI_STR(SHARED_PACKAGE_TO_PHONE);
     }
 }
 
@@ -273,9 +308,9 @@ static float title_achievement_icon(const NkUi *ui) {
 }
 
 /* One achievement: its icon slot, its title in the strong style (two lines at most), its
-   description under it in the dim style (one line), and its points in a pill at the right:
+   description under it in muted text (one line), and its points in a pill at the right:
    the number alone, since the card's progress line above says "N of M points" once.
-   An unlocked one is at full contrast with the accent on its frame; a locked one is dimmed. */
+   Unlocking brightens the title and points and adds the accent to the frame. */
 static void title_achievement_row(NkUi *ui, size_t index, const PlayerUiAchievementRow *row,
                                   float inner) {
     const NkUiTheme *theme = nk_ui_theme(ui);
@@ -323,8 +358,7 @@ static void title_achievement_row(NkUi *ui, size_t index, const PlayerUiAchievem
         if (nk_ui_begin_container(ui, id + 3u, &column, NULL)) {
             NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TILE_TITLE,
                                              unlocked ? theme->paper : theme->muted);
-            NkUiTextStyle words = nk_ui_type(NK_UI_TYPE_CAPTION,
-                                             unlocked ? theme->muted : theme->dim);
+            NkUiTextStyle words = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
             nk_ui_text(ui, id + 4u,
                        nk_ui_text_clamp(ui, safe_text(row->title, NK_UI_STR(TITLE_ACHIEVEMENT_UNTITLED)),
                                         &title, text_w, 2), &title);
@@ -462,7 +496,7 @@ static void title_achievements_card(NkUi *ui, const PlayerUiTitleModel *model, f
     }
     if (model->achievements_more[0]) {
         nk_ui_text_role(ui, TITLE_ID_ACHIEVEMENTS_MORE, model->achievements_more,
-                        NK_UI_TYPE_FOOTNOTE, theme->dim);
+                        NK_UI_TYPE_FOOTNOTE, theme->muted);
     }
     nk_ui_end_container(ui);
 }
@@ -654,14 +688,14 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                        reason, or the package state's own sentence. */
                     bool live = title->package_state == PLAYER_UI_PACKAGE_STARTING ||
                                 title->package_state == PLAYER_UI_PACKAGE_RUNNING;
-                    const char *state_text = package_state_text(title->package_state, model->host);
+                    const char *state_text = package_state_text(model);
                     nk_ui_text_role(ui, TITLE_ID_STATUS_DETAIL,
                                     live ? state_text
                                          : safe_text(title->library_status_detail, state_text),
                                     NK_UI_TYPE_BODY_S, theme->muted);
                 }
-                /* The decrypted-files note belongs to the steps that need those
-                   files: a built, starting or running package has them (#1297). */
+                /* Instructions for supplying a package or decrypted files are
+                   only relevant while the package is not ready. */
                 if (title->input_note != NULL && title->input_note[0] != '\0' &&
                     (title->package_state == PLAYER_UI_PACKAGE_MISSING ||
                      title->package_state == PLAYER_UI_PACKAGE_CHECKING ||
@@ -834,7 +868,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                        : NK_UI_BUTTON_DISABLED);
                     uint32_t save_flags = NK_UI_BUTTON_LARGE |
                         (title->save_folder_enabled ? 0u : NK_UI_BUTTON_DISABLED);
-                    if (!stop_in_stall_card) {
+                    /* An empty label means there is no action on this host. */
+                    if (!stop_in_stall_card &&
+                        (title->primary_action_label == NULL || title->primary_action_label[0])) {
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, primary, primary_flags));
                         if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_PRIMARY, primary, primary_flags)) {
                             result = action(PLAYER_UI_ACTION_PRIMARY, model->title_index,
@@ -891,6 +927,23 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
                     nk_ui_flow_end(ui, &flow);
+                }
+            }
+            /* The Android inbox notice (#4498) sits under the action row, so PLAY stays on
+               screen at rest whatever the notice says; the notice scrolls with the page. */
+            if (model->android_inbox_state != NULL) {
+                const struct { NkUiId id; const char *text; uint32_t rgba; } lines[] = {
+                    {TITLE_ID_INBOX_NOTICE, model->android_inbox_state, theme->paper},
+                    {TITLE_ID_INBOX_PLAYS, model->android_inbox_plays, theme->muted},
+                    {TITLE_ID_INBOX_REASON, model->android_inbox_reason, theme->muted},
+                    {TITLE_ID_INBOX_WARNING, model->android_inbox_before, theme->warning},
+                    {TITLE_ID_INBOX_STEPS, model->android_inbox_steps, theme->paper},
+                };
+                for (size_t i = 0u; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+                    if (lines[i].text != NULL) {
+                        nk_ui_text_role(ui, lines[i].id, lines[i].text, NK_UI_TYPE_BODY_S,
+                                        lines[i].rgba);
+                    }
                 }
             }
             if (scr_input_guide_present(&model->input_guide)) {

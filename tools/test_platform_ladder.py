@@ -553,7 +553,7 @@ class ChildEnvironmentContractTests(unittest.TestCase):
                     7,
                     stdout=(
                         f"HLE: unimplemented nid {unsupported} (unknown) (thread uid 0x133)\n"
-                        f"     -> add a handler in src/rt/hle.c: "
+                        f"     -> add a handler in its subsystem's src/rt/hle_<subsystem>.c: "
                         f'sr_hle_register({unsupported}u, "sceUnknown", h_...);\n'
                     ),
                     stderr="",
@@ -920,7 +920,8 @@ class Title2ContractTests(unittest.TestCase):
         nid = f"0x{generator.TITLE2_UNSUPPORTED_NID:08x}"
         stop = (
             f"HLE: unimplemented nid {nid} (unknown) (thread uid 0x133)\n"
-            f'     -> add a handler in src/rt/hle.c: sr_hle_register({nid}u, "sceUnknown", h_...);\n'
+            "     -> add a handler in its subsystem's src/rt/hle_<subsystem>.c: "
+            f'sr_hle_register({nid}u, "sceUnknown", h_...);\n'
         )
 
         def output(returncode: int, stdout: str) -> subprocess.CompletedProcess:

@@ -133,8 +133,9 @@ PlayerUiAction player_ui_screen_love_all(NkUi *ui, const PlayerUiLoveAllModel *m
             nk_ui_text_role(ui, LOVE_ID_THANKS,
                             NK_UI_STR(LOVE_ALL_THANKS),
                             NK_UI_TYPE_BODY, theme->muted);
+            /* Paper, not muted: it keeps its margin over the brightest wave in every theme. */
             nk_ui_text_role(ui, LOVE_ID_TAIL, NK_UI_STR(LOVE_ALL_CREDITS_FILES),
-                            NK_UI_TYPE_FOOTNOTE, theme->dim);
+                            NK_UI_TYPE_FOOTNOTE, theme->paper);
             {
                 NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), 0.0f);
                 row.padding_top = NK_UI_SPACE_4;

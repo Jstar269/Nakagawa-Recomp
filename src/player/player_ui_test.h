@@ -64,7 +64,10 @@ enum {
     PLAYER_UI_TEST_ACTION_ASSERT_DEVICE_RESETS = -20261120,
     PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN = -20261204,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE = -20261208,
-    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN = -20261211
+    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN = -20261211,
+    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT = -20261215,
+    PLAYER_UI_TEST_ACTION_CLIPBOARD = -20261216,
+    PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD = -20261217
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -188,7 +191,7 @@ bool player_ui_test_fail_report_thread_create(void);
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
                                 bool background_pending);
 void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event);
-void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window);
+void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app);
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
                               bool running, const char *invalid_disc_message);
 /* The launcher's factory reset restarts a new copy; a scripted run says it skipped it. */
@@ -225,10 +228,14 @@ const char *player_ui_test_slow_start_text(void);
 void player_ui_test_slow_start(const PlayerUiTestLaunch *launch);
 /* The launch worker starts: whether the launcher held no music stream then. */
 void player_ui_test_report_launch_worker(bool launcher_audio_closed);
+/* The frame loop dropped a UI action the expose redraw held, because its game or page was
+   gone (#4555): the disc ID it named, empty when none. */
+void player_ui_test_report_held_action_dropped(const char *disc_id);
 
 /* Hooks where the UI-test build reports or answers instead of acting. */
 void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *dialog);
 bool player_ui_test_messagebox_fails(void);
+bool player_ui_test_window_fails(void);
 void player_ui_test_report_open_url(const char *url);
 void player_ui_test_report_copied_details(bool copied, const char *report);
 PackageHttpOpen player_ui_test_update_transport(void);
@@ -291,8 +298,8 @@ static inline void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app,
 static inline void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event) {
     (void)t; (void)event;
 }
-static inline void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window) {
-    (void)t; (void)window;
+static inline void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app) {
+    (void)t; (void)window; (void)app;
 }
 static inline void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app,
                                             SDL_Renderer *renderer, bool running,
@@ -352,10 +359,14 @@ static inline void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
 static inline void player_ui_test_report_launch_worker(bool launcher_audio_closed) {
     (void)launcher_audio_closed;
 }
+static inline void player_ui_test_report_held_action_dropped(const char *disc_id) {
+    (void)disc_id;
+}
 static inline void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *dialog) {
     (void)dialog;
 }
 static inline bool player_ui_test_messagebox_fails(void) { return false; }
+static inline bool player_ui_test_window_fails(void) { return false; }
 static inline void player_ui_test_report_open_url(const char *url) { (void)url; }
 static inline void player_ui_test_report_copied_details(bool copied, const char *report) {
     (void)copied; (void)report;

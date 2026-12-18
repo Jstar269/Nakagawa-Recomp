@@ -154,6 +154,9 @@ const struct SrPauseHost *sr_sched_pause_host = NULL;
 void sr_audio_pause_enter(void) {}
 void sr_audio_pause_leave(void) {}
 int sr_audio_pause_script_ready(void) { return 1; }
+/* A held window pump stops and restarts the device (#4335); the gate has none. */
+int sr_audio_host_hold(void) { return 0; }
+int sr_audio_host_release(void) { return 1; }
 /* driver.c opens the host audio device before the scheduler starts (#2361); the microtest never
  * enters the scheduler, and this link has no audio backend: no device. */
 int sr_audio_init(void) { return -1; }
@@ -229,6 +232,8 @@ int ge_loaded = 0;
 /* --- GUI stubs (gui.c) --- */
 void     gui_init(const char *title) { (void)title; }
 int      gui_on(void) { return 0; }
+/* The gate opens no window, so gui_init never refuses a display (#4545). */
+int      gui_display_refused(void) { return 0; }
 void     gui_pump(void) {}
 uint32_t gui_buttons(void) { return 0u; }
 uint32_t gui_consume_button_pulses(void) { return 0u; }

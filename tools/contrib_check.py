@@ -192,6 +192,12 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
         recipes=("$(PLAYER_UI_TEST_EXE)",),
         defines=("NK_PLAYER_UI_REGRESSION_TEST",),
     ),
+    # The package builder's test reaches a test-only hook that the header declares
+    # under the same define its build sets.
+    "tests/native/test_package_builder.c": StrictUnit(
+        recipes=("package-builder-test-bin",),
+        defines=("NK_PLAYER_UI_REGRESSION_TEST",),
+    ),
     # The RA bridge uses pinned player-only rcheevos headers. Those include roots come from
     # the player recipe, not the generic native-core include set.
     "src/core/nk_achievements.c": StrictUnit(

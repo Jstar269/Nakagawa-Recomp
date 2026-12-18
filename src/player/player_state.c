@@ -16,8 +16,10 @@
 
 
 #include "player_state.h"
+#include "ui/player_ui_nk.h" /* title_page_can_build_here */
 #include "setup_staging.h"
 #include "../ui/nk_ui_text.h"
+#include "../rt/recomp.h"
 #include "ace.h"
 #include "texrepl.h"
 #include "nk_font.h"
@@ -207,7 +209,6 @@ void player_app_init(PlayerApp *app) {
     app->window_width = 1280;
     app->window_height = 720;
     app->should_quit = false;
-    snprintf(app->cover_art_cache_size_label, sizeof(app->cover_art_cache_size_label), "0 KB");
 
     /* Defaults first; player_app_load_settings then applies settings.json over
        them when the file reads. */
@@ -1558,8 +1559,8 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->controller_connected = false;
     settings->network_mode = NK_NETWORK_MODE_OFFLINE;
     settings->online_mode = false;
-    settings->online_news = true;
-    settings->online_reports = true;
+    settings->online_news = false;
+    settings->online_reports = false;
     settings->share_system_libraries = true;
     settings->build_speed = PACKAGE_BUILD_SPEED_BALANCED;
     settings->check_updates_at_start = false;
@@ -2301,7 +2302,7 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     /* network_mode is not read: "offline" is the only mode this build accepts, so
        any stored value, known or not, stays at the offline default. The online
        and developer switches are the user's choices, read as booleans; a value
-       of another type keeps the default (off, or on for the online parts). */
+       of another type keeps the default (off). */
     {
         static const char *const keys[4] = {"online_mode", "online_news", "online_reports",
                                             "developer_mode"};
@@ -3179,6 +3180,8 @@ bool player_app_boot_event_is_window_ready(const char *line) {
 }
 
 static void player_read_boot_events(PlayerApp *app, bool live);
+static void player_drain_boot_events(PlayerApp *app);
+static void player_save_refusals_clear(PlayerApp *app);
 
 /* The runtime writes this at the first guest frame or the first GPU present
    (src/rt/gui.c), after guest code has run; window_ready comes from gui_init
@@ -3258,7 +3261,7 @@ static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
     printf("[PLAYER] Game process %d wrote no boot event in %llu ms; stopping it\n",
            app->launch_session.process.process_id, (unsigned long long)elapsed_ms);
     nk_launch_stop(&app->launch_session);
-    player_read_boot_events(app, false);
+    player_drain_boot_events(app);
     app->is_game_running = false;
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
@@ -3730,6 +3733,7 @@ static void player_app_choose_package_variant(GameRecord *game,
                                               const PlayerTitleEnhancement *enhancement,
                                               bool logic_60, bool cull);
 static void player_outdated_remove(PlayerApp *app, const char *disc_id);
+static int player_rebuild_active_index(const PlayerRebuildQueue *queue);
 
 static void player_app_select_package_variant(PlayerApp *app, int game_index) {
     GameRecord *game = &app->games[game_index];
@@ -3787,6 +3791,39 @@ static void player_app_choose_package_variant(GameRecord *game,
     } else {
         game->enhancement_package_id[0] = '\0';
     }
+}
+
+/* Enumerate the folders this builder can actually recreate, using the same
+   variant names as PLAY. A missing declaration rules out its old folders. */
+static bool player_build_variant(const PlayerTitleEnhancement *enhancement, int parts,
+                                 GameRecord *game) {
+    bool timing = (parts & 1) != 0;
+    bool cull = (parts & 2) != 0;
+    if ((timing && !enhancement->available) || (cull && !enhancement->cull_available)) {
+        return false;
+    }
+    player_app_choose_package_variant(game, enhancement, timing, cull);
+    return !parts || (nk_title_manifest_enhancement_variant_valid(game->enhancement_package_id) &&
+                      (parts != 3 || strchr(game->enhancement_package_id, '+')));
+}
+
+static bool player_rebuild_target(const PlayerApp *app, int index, const char *variant,
+                                  GameRecord *target) {
+    *target = app->games[index];
+    /* The command line names the parts to build. A declaration may have
+       changed since the scan, so check that they still name this variant. */
+    PlayerTitleEnhancement available = {0};
+    if (*variant) {
+        NkLaunchEnhancementSources sources;
+        player_app_enhancement_sources(app, &sources);
+        (void)player_read_title_enhancement(sources.user_root, sources.shipped_root,
+                                             target, &available);
+    }
+    for (int parts = 0; parts < 4; ++parts) {
+        if (player_build_variant(&available, parts, target) &&
+            strcmp(target->enhancement_package_id, variant) == 0) return true;
+    }
+    return false;
 }
 
 /* A change to a part or a mode at the library's level can change what every title builds. */
@@ -4871,12 +4908,14 @@ void player_app_discord_shutdown(PlayerApp *app) {
 void player_app_toggle_share_system_libraries(PlayerApp *app) {
     if (!app) return;
     app->settings.share_system_libraries = !app->settings.share_system_libraries;
+    app->settings_result[0] = '\0';
     maybe_persist_settings(app);
 }
 
 void player_app_cycle_build_speed(PlayerApp *app) {
     if (!app) return;
     app->settings.build_speed = package_build_speed_next(app->settings.build_speed);
+    app->settings_result[0] = '\0';
     player_dev_log_add(app, "settings", "build speed %s",
                        package_build_speed_key(app->settings.build_speed));
     maybe_persist_settings(app);
@@ -5451,6 +5490,10 @@ static bool player_removal_variant_entry(const char *name, bool is_dir, void *ct
     return true;
 }
 
+bool player_app_uses_portable_data(const PlayerApp *app) {
+    return app != NULL && app->user_data_root[0] == '\0' && nk_portable_root_in_effect();
+}
+
 bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
                                   PlayerRemovalPlan *plan) {
     if (!plan) return false;
@@ -5842,9 +5885,22 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
         app->kept_copies_notice_visible = false;
     }
     if (view == VIEW_LIBRARY && app->kept_copies_notice[0]) app->kept_copies_notice_visible = true;
+    /* So is a save the last run's recovery refused (#4584). */
+    if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY &&
+        app->save_refused_notice_visible) {
+        app->save_refused_notice[0] = '\0';
+        app->save_refused_notice_visible = false;
+    }
+    if (view == VIEW_LIBRARY && app->save_refused_notice[0]) app->save_refused_notice_visible = true;
     if (view != VIEW_ACE_SETTINGS) app->enhanced_page_disc[0] = '\0';
     if (view != VIEW_PSP_FONTS) app->fonts_page_from_title = false;
-    if (view == VIEW_BUILD_CACHE) player_app_refresh_cover_art_cache_size(app);
+    if (view == VIEW_BUILD_CACHE) player_app_request_storage_sizes(app, true, true);
+    /* What an action on Build tools and cache reported is for that page and shown once: it goes
+       when the player leaves. The removal card hands its result to the page it returns to. */
+    if (view != VIEW_BUILD_CACHE ||
+        (app->active_view != VIEW_BUILD_CACHE && app->active_view != VIEW_CONFIRM_REMOVE_TOOLS)) {
+        app->settings_result[0] = '\0';
+    }
     app->active_view = view;
 }
 
@@ -5871,21 +5927,12 @@ void player_app_drop_begin(PlayerApp *app) {
     app->drop_count = 0;
     app->drop_next = 0;
     app->drop_seen = 0;
+    app->drop_too_long = 0;
+    app->drop_long_name[0] = '\0';
+    app->drop_long_pending = false;
     app->drop_active = true;
     app->drop_notice[0] = '\0';
     app->drop_notice_visible = false;
-}
-
-/* Files past the queue's limit are counted in drop_seen but not kept. */
-void player_app_drop_add(PlayerApp *app, const char *path) {
-    if (!app || !path || !path[0]) return;
-    if (!app->drop_active) player_app_drop_begin(app);
-    app->drop_seen++;
-    if (app->drop_count < PLAYER_DROP_QUEUE_MAX &&
-        snprintf(app->drop_paths[app->drop_count], sizeof(app->drop_paths[0]), "%s", path) <
-            (int)sizeof(app->drop_paths[0])) {
-        app->drop_count++;
-    }
 }
 
 static const char *player_path_base_name(const char *path) {
@@ -5896,6 +5943,45 @@ static const char *player_path_base_name(const char *path) {
     return name;
 }
 
+/* A file name for a card: whole when it is at most 60 bytes, else its start and its end
+   joined by "...", so two long names that differ at the end still differ and the extension
+   stays. Each cut falls between UTF-8 characters, never inside one. out holds 64 bytes. */
+static void player_shorten_file_name(const char *name, char *out, size_t out_size) {
+    const size_t limit = 60u, tail_bytes = 24u;
+    size_t length = strlen(name);
+    size_t head;
+    const char *tail;
+    if (length <= limit) {
+        snprintf(out, out_size, "%s", name);
+        return;
+    }
+    tail = name + length - tail_bytes;
+    while (*tail && ((unsigned char)*tail & 0xC0u) == 0x80u) tail++;
+    head = limit - 3u - tail_bytes;
+    while (head > 0u && ((unsigned char)name[head] & 0xC0u) == 0x80u) head--;
+    snprintf(out, out_size, "%.*s...%s", (int)head, name, tail);
+}
+
+/* Files past the queue's limit are counted in drop_seen but not kept. A path that does not
+   fit a slot is counted apart and named, never cut short: a cut path would open another
+   file or none (#4737). */
+void player_app_drop_add(PlayerApp *app, const char *path) {
+    if (!app || !path || !path[0]) return;
+    if (!app->drop_active) player_app_drop_begin(app);
+    app->drop_seen++;
+    if (strlen(path) >= sizeof(app->drop_paths[0])) {
+        if (app->drop_too_long++ == 0u) {
+            player_shorten_file_name(player_path_base_name(path), app->drop_long_name,
+                                     sizeof(app->drop_long_name));
+        }
+        return;
+    }
+    if (app->drop_count < PLAYER_DROP_QUEUE_MAX) {
+        snprintf(app->drop_paths[app->drop_count], sizeof(app->drop_paths[0]), "%s", path);
+        app->drop_count++;
+    }
+}
+
 void player_app_drop_finish(PlayerApp *app) {
     size_t kept = 0;
     size_t skipped;
@@ -5903,7 +5989,11 @@ void player_app_drop_finish(PlayerApp *app) {
     char first_skipped[96] = "";
     if (!app || !app->drop_active) return;
     app->drop_active = false;
-    if (app->drop_seen <= 1u) return; /* a lone file takes the path it always has */
+    if (app->drop_seen <= 1u) {
+        /* A lone file takes the path it always has; one that cannot be taken says so. */
+        app->drop_long_pending = app->drop_too_long > 0u;
+        return;
+    }
     /* Keep the disc images in drop order; name the first file that is not one. */
     for (size_t i = 0; i < app->drop_count; i++) {
         if (player_path_looks_like_disc_image(app->drop_paths[i])) {
@@ -5916,7 +6006,8 @@ void player_app_drop_finish(PlayerApp *app) {
                      player_path_base_name(app->drop_paths[i]));
         }
     }
-    not_taken = app->drop_seen - app->drop_count; /* past the queue's limit */
+    /* past the queue's limit; the files whose path is too long are named on their own */
+    not_taken = app->drop_seen - app->drop_count - app->drop_too_long;
     skipped = app->drop_count - kept;
     app->drop_count = kept;
     app->drop_next = 0;
@@ -5925,7 +6016,10 @@ void player_app_drop_finish(PlayerApp *app) {
         const size_t cap = sizeof(app->drop_notice);
         size_t used = 0;
         used += (size_t)snprintf(out, cap, "%zu files were dropped.", app->drop_seen);
-        if (kept == 0) {
+        if (kept == 0 && app->drop_too_long > 0u) {
+            /* A file that could not be read may have been a disc image: do not say none was. */
+            used += (size_t)snprintf(out + used, cap - used, " Nothing was opened.");
+        } else if (kept == 0) {
             used += (size_t)snprintf(out + used, cap - used,
                                      " None is a disc image (.iso, .cso, .zso, .chd or .pbp), "
                                      "so nothing was opened.");
@@ -5942,6 +6036,14 @@ void player_app_drop_finish(PlayerApp *app) {
                                      skipped, skipped == 1 ? "" : "s",
                                      skipped == 1 ? "is" : "are", first_skipped,
                                      skipped > 1 ? " and more" : "");
+        }
+        if (app->drop_too_long == 1u && used < cap) {
+            used += (size_t)snprintf(out + used, cap - used,
+                                     NK_UI_STR(LIBRARY_DROP_LONG_PATH_ONE), app->drop_long_name);
+        } else if (app->drop_too_long > 1u && used < cap) {
+            used += (size_t)snprintf(out + used, cap - used,
+                                     NK_UI_STR(LIBRARY_DROP_LONG_PATH_MANY), app->drop_too_long,
+                                     app->drop_long_name);
         }
         if (not_taken > 0 && used < cap) {
             (void)snprintf(out + used, cap - used,
@@ -5964,6 +6066,9 @@ void player_app_drop_discard(PlayerApp *app, const char *reason) {
     app->drop_count = 0;
     app->drop_next = 0;
     app->drop_seen = 0;
+    app->drop_too_long = 0;
+    app->drop_long_name[0] = '\0';
+    app->drop_long_pending = false;
     app->drop_active = false;
     app->drop_notice[0] = '\0';
     app->drop_notice_visible = false;
@@ -5972,6 +6077,32 @@ void player_app_drop_discard(PlayerApp *app, const char *reason) {
         snprintf(app->drop_notice, sizeof(app->drop_notice),
                  "A game is being set up. Drop the file again when it has finished.");
         app->drop_notice_visible = true;
+    }
+}
+
+/* A lone dropped file with a path too long to read: say so the way the picker does for a
+   picked one, on the wizard's status line or the error card (#4737). */
+void player_app_drop_show_refusal(PlayerApp *app) {
+    char message[256];
+    if (!app || !app->drop_long_pending) return;
+    app->drop_long_pending = false;
+    snprintf(message, sizeof(message), NK_UI_STR(LIBRARY_DROP_LONG_PATH_BODY),
+             app->drop_long_name);
+    player_dev_log_add(app, "drop", "a dropped file's path is too long to read: not added");
+    if (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SELECT_GAME) {
+        /* The step that shows the status line, where a picked file is refused the same way. */
+        player_app_wizard_reset_extraction(app);
+        app->wizard.iso_selected = false;
+        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
+                 "%.48s: %.200s", "DISC_PATH_TOO_LONG", message);
+    } else if (app->active_view == VIEW_SETUP_WIZARD) {
+        /* Any other step shows no status line, and its chosen disc stays: the card goes back
+           to the wizard. */
+        player_app_set_error(app, "DISC_PATH_TOO_LONG", NK_UI_STR(LIBRARY_DROP_LONG_PATH_TITLE),
+                             message, "Back", VIEW_SETUP_WIZARD);
+    } else {
+        player_app_set_error(app, "DISC_PATH_TOO_LONG", NK_UI_STR(LIBRARY_DROP_LONG_PATH_TITLE),
+                             message, "Choose another disc", VIEW_LIBRARY);
     }
 }
 
@@ -5991,6 +6122,7 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
     app->last_error.details[0] = '\0';
     snprintf(app->last_error.recovery_action_label, sizeof(app->last_error.recovery_action_label), "%s", recovery_label ? recovery_label : "Back to library");
     app->last_error.return_view = return_view;
+    app->last_error.pick_again = false;
     app->last_error.failed_stage[0] = '\0';
     app->last_error.boundary_text[0] = '\0';
     app->last_error.log_file_path[0] = '\0';
@@ -6008,6 +6140,13 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
     app->active_view = VIEW_ERROR;
     player_dev_log_add(app, "error", "%s: %s", app->last_error.error_code,
                        app->last_error.title);
+}
+
+void player_app_set_pick_again_error(PlayerApp *app, const char *code, const char *title,
+                                     const char *message, PlayerView return_view) {
+    if (!app) return;
+    player_app_set_error(app, code, title, message, "Choose another disc", return_view);
+    app->last_error.pick_again = true;
 }
 
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
@@ -6171,12 +6310,18 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"RUNTIME_START_TIMEOUT", "Game didn't start"},
     {"TITLE_DATA_MISSING", "Game data needed"},
     {"RUNTIME_PACKAGE_NOT_READY", "Game not ready"},
+    /* Preparing the launch stopped (player_app_launch_finish): the card leads with a sentence,
+       and the launcher's own reason goes to the details. */
+    {"RUNTIME_NOT_FOUND", "Game not ready"},
+    {"STAGED_EXECUTABLE_INVALID", "Game not ready"},
+    {"MANIFEST_MISMATCH", "Game not ready"},
     {"TITLE_PROFILE_INVALID", "Title settings needed"},
     {"PACKAGE_REVALIDATION_FAILED", "Package check"},
     {"PACKAGE_BUILD_FAILED", "Build stopped"},
     {"PACKAGE_BUILD_REFUSED", "Build not started"},
     {"STICK_IN_USE", "Memory Stick in use"},
     {"HOMEBREW_FOLDER_TAKEN", "Homebrew folder in use"},
+    {"MEMSTICK_ROOT_REFUSED", "Save folder needed"},
     {"SAVES_NOT_MOVED", "Saves not moved"},
     {"PACKAGE_BUILD_IN_PROGRESS", "Build running"},
     {"PACKAGE_DISK_FULL", "Disk full"},
@@ -6184,10 +6329,13 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"WINDOWS_DEFENDER_THREAT", "Blocked by Windows"},
     {"WINDOWS_POLICY_BLOCKED", "Blocked by Windows"},
     {"SPAWN_FAILED", "Build not started"},
-    {"PROCESS_SPAWN_FAILED", "Build not started"},
+    /* The game's own program did not start; the package builder's is SPAWN_FAILED. */
+    {"PROCESS_SPAWN_FAILED", "Game not started"},
     {"DATA_DIR_UNAVAILABLE", "Data folder needed"},
     {"PYTHON_NOT_FOUND", "Build tools needed"},
     {"CLI_NOT_FOUND", "Build tools needed"},
+    {"BUILD_TOOLS_UNCHECKED", "Build tools could not be checked"},
+    {"BUILD_TOOLS_BLOCKED", "Build tools folder needs attention"},
     {"BUILD_TOOLCHAIN_MISSING", "Build tools needed"},
     {"PREREQUISITE_MANIFEST_INVALID", "Build tools damaged"},
     {"PREREQUISITE_BUNDLE_INVALID", "Build tools damaged"},
@@ -6199,6 +6347,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
        (package_builder_remove_downloaded_tools). */
     {"PATH_TOO_LONG", "Path too long"},
     {"REMOVE_FAILED", "Not removed"},
+    {"REMOVE_PLAN_FAILED", "Not removed"},
     {"SAVES_ADD_FAILED", "Save not added"},
     {"SAVES_BACKUP_FAILED", "Not backed up"},
     {"SAVES_PICKER_FAILED", "Picker not shown"},
@@ -6219,6 +6368,24 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"EXPERIMENTAL_PROFILE_FAILED", "Not saved"},
     {"HOMEBREW_ALREADY_ADDED", "Already added"},
     {"HOMEBREW_KEPT_COPY_NOT_DELETED", "Not deleted"},
+    /* A picked package or disc image refused by name (player_psn_package_inspect,
+       player_disc_image_expand), where the DISC_ and PBP_ families cover the rest; and every
+       result the conversion worker forwards from nk_psp_status_name (player_psn_package_convert,
+       the homebrew conversion). CANCELLED never opens a card. */
+    {"HOMEBREW_KEY_TAKEN", "Not added"},
+    {"HOMEBREW_FOLDER_UNSUPPORTED", "Not added"},
+    {"HOMEBREW_KERNEL_MODE_UNSUPPORTED", "Package not supported"},
+    {"PSONE_CLASSIC_UNSUPPORTED", "Package not supported"},
+    {"FIRMWARE_OUT_OF_SCOPE", "Package not supported"},
+    {"KEY_REQUIRED", "Package not supported"},
+    {"UNSUPPORTED_SCHEME", "Package not supported"},
+    {"CONTEXT_REQUIRED", "Package not supported"},
+    {"MALFORMED_INPUT", "File damaged"},
+    {"INTEGRITY_FAILURE", "File damaged"},
+    {"DECOMPRESS_FAILURE", "File damaged"},
+    /* The built-in key tables did not load: a defect in the player, as INTERNAL_ERROR. */
+    {"KEY_FILE_INVALID", "Player problem"},
+    {"IO_FAILURE", "Not added"},
     {"FACTORY_RESET_BUSY", "Reset waiting"},
     {"FACTORY_RESET_FAILED", "Reset stopped"},
     {"FACTORY_RESET_UNVERIFIED_ROOT", "Reset refused"},
@@ -6230,6 +6397,8 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"OFFLINE_OR_NETWORK_ERROR", "Download failed"},
     {"HASH_MISMATCH", "Download failed"},
     {"SIZE_MISMATCH", "Download failed"},
+    {"REDIRECT_REJECTED", "Download failed"},
+    {"TRUNCATED_BODY", "Download failed"},
 };
 
 static const struct { const char *prefix; const char *badge; } k_error_badge_families[] = {
@@ -6243,11 +6412,23 @@ static const struct { const char *prefix; const char *badge; } k_error_badge_fam
 
 const char *player_error_badge(const ErrorState *error) {
     if (!error) return "Problem";
+    /* The build tools download's fetcher did not start (player_app_prereq_start_failed): an
+       install failure. The same code from a build (package_builder_start) stays "Build not started". */
+    if (error->return_view == VIEW_PREREQ_CONSENT &&
+        strcmp(error->error_code, "SPAWN_FAILED") == 0) {
+        return "Install failed";
+    }
     for (size_t i = 0; i < sizeof(k_error_badges) / sizeof(k_error_badges[0]); i++) {
         if (strcmp(error->error_code, k_error_badges[i].code) == 0) {
             return k_error_badges[i].badge;
         }
     }
+    /* Any other code from the build tools install (the downloader, the CPython bootstrap) is
+       not a download problem: a file could not be written, the list or an archive was refused.
+       The download problems, and the install's own named cards (Disk full, Build tools
+       damaged), are named above. Before the families: an install code such as
+       PYTHON_ARCHIVE_EXTRACT_FAILED or PREREQUISITE_INSTALL_FAILED is an install failure. */
+    if (error->return_view == VIEW_PREREQ_CONSENT) return "Install failed";
     for (size_t i = 0; i < sizeof(k_error_badge_families) / sizeof(k_error_badge_families[0]);
          i++) {
         if (strncmp(error->error_code, k_error_badge_families[i].prefix,
@@ -6255,8 +6436,6 @@ const char *player_error_badge(const ErrorState *error) {
             return k_error_badge_families[i].badge;
         }
     }
-    /* A failed build tools download carries whatever code the downloader named. */
-    if (error->return_view == VIEW_PREREQ_CONSENT) return "Download failed";
     /* The code itself goes to the developer log and the copied details. */
     return "Problem";
 }
@@ -6884,6 +7063,24 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                              "Back to library", VIEW_LIBRARY);
         snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
                  "Stopped at %s: the renderer could show no more frames.", where);
+    } else if (strcmp(code, "RUNTIME_SEMANTIC_BOUNDARY") == 0 && boundary != NULL &&
+               strcmp(boundary, "display-unsupported") == 0) {
+        /* The game window could not use the display (#4545, gui.c): it offers no picture mode
+           the window can show the game, its pause menu and its HUD in, its picture modes lack
+           a use the window needs, or their list kept changing while it was read. At the start
+           no window opened and the game did not start; while it ran, the display changed or
+           the window moved to another display. The card says what to try, not a cause it
+           cannot know (HDR is one), nor a feature the game needed. */
+        snprintf(message, sizeof(message),
+                 "Nakagawa can't show the game and its menus on this display. If HDR is on, try "
+                 "turning it off or moving Nakagawa to another display. Then select Restart "
+                 "game. If the game was already running, anything since your last in-game save "
+                 "is lost; saves the game finished writing are kept.");
+        player_app_set_error(app, code, "Display not supported", message,
+                             "Back to library", VIEW_LIBRARY);
+        snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
+                 "Stopped at %s: the display offers no picture mode the game window can use.",
+                 where);
     } else if (strcmp(code, "RUNTIME_SEMANTIC_BOUNDARY") == 0) {
         if (boundary != NULL && strcmp(boundary, "target-not-executable") == 0 &&
             nk_disc_id_is_non_retail_key(disc_id)) {
@@ -7141,6 +7338,7 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
     app->fsr1_session_refusal = NK_FSR1_REFUSAL_NONE;
     app->twin_session_preset = PLAYER_PRESET_CUSTOM;
     app->twin_session_refusal = NK_TWIN_REFUSAL_NONE;
+    player_save_refusals_clear(app);
     app->render_path_disc[0] = '\0';
     app->render_effects = 0u;
     app->render_effects_text[0] = '\0';
@@ -7211,9 +7409,11 @@ void player_launcher_note_presented(PlayerLauncherShown *shown, uint64_t key, ui
     shown->at_ms = now_ms;
 }
 
-/* Copies a boundary reason into the error card. A reason longer than the
- * card's buffer is shortened there and written whole to stderr, so it is
- * never silently lost. */
+/* Copies a boundary reason into the error card. The card holds a whole launcher reason; a
+ * longer one is shortened there and written whole to stderr, so it is never silently lost. */
+_Static_assert(sizeof(((ErrorState *)0)->boundary_text) >=
+                   sizeof(((NkLaunchSession *)0)->last_error),
+               "the error card keeps the launcher's whole reason");
 static void player_set_boundary_text(PlayerApp *app, const char *reason) {
     int n = snprintf(app->last_error.boundary_text,
                      sizeof(app->last_error.boundary_text), "%s", reason);
@@ -7403,6 +7603,148 @@ bool player_app_android_package_available(const PlayerApp *app, const GameRecord
            player_android_package_inbox(root, game) != NULL;
 }
 
+/* Whether adding this game's disc image again, after Remove, makes the library entry this
+ * check judged the inbox for: the same disc key (with the game's own entry gone, a disc
+ * an older entry kept under its v1 key is keyed again by the image), the same catalog
+ * title, and an executable and disc revision that Import's identity check reads the same
+ * way (an empty value skips that check, so it can only accept more). */
+static bool player_android_readd_matches(const GameRecord *game) {
+    IsoInspectResult inspected;
+    if (!iso_inspect_file(game->iso_path, &inspected) || !inspected.success ||
+        !inspected.is_supported) return false;
+    (void)iso_inspect_result_for_library(&inspected, NULL, 0);
+    const char *exe = inspected.executables.selected_path;
+    return strcmp(inspected.disc_id, game->disc_id) == 0 &&
+           strcmp(inspected.matched_title_id, game->title_id) == 0 &&
+           (!exe[0] || strcmp(exe, game->selected_executable) == 0) &&
+           (!inspected.disc_version[0] ||
+            strcmp(inspected.disc_version, game->disc_version) == 0);
+}
+
+/* THE RULE for the inbox notice (#4498). The page may tell a player to remove an
+ * installed package only when every fact that advice depends on
+ *   1. was read successfully, from the sources Remove and Import themselves read: the
+ *      inbox as Import stages it, both packages, the library's identity record (and an
+ *      experimental game's profile), the disc image, and the library file Remove reads;
+ *   2. is still true after the player follows the steps: Remove deletes the installed
+ *      package (and an experimental game's profile), adding the disc again makes a new
+ *      library entry from the image, and Import then checks the inbox for that entry;
+ *   3. was not taken from a reused result that skipped the readability check.
+ * Any doubt gives UNKNOWN, which never shows steps. UNKNOWN depends only on files the
+ * decision reads. A cautious notice is acceptable; a wrong removal instruction is not.
+ * Clause 1 and 3 are kept by nk_title_manifest_compare_android_package, clause 2 and the
+ * library file here. */
+NkAndroidInboxComparison player_android_package_recheck(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
+    memset(out, 0, sizeof(*out));
+    if (!inbox || !root || !game || game->is_sample || player_game_is_showcase(game) ||
+        game->is_showcase_package || !game->iso_path[0] || game->enhancement_package_id[0] ||
+        nk_platform_path_is_device(game->iso_path)) return NK_ANDROID_INBOX_NONE;
+    NkAndroidInboxComparison result = nk_title_manifest_compare_android_package(
+        inbox, root, game->disc_id, game->title_id, game->is_experimental,
+        game->selected_executable, game->disc_version, game->iso_path, SR_CPUSTATE_ABI_VERSION,
+        cancel, rechecking, cancel_user, previous, out);
+    out->library_shared = false;
+    if (result != NK_ANDROID_INBOX_DIFFERENT) return result;
+    /* Clause 2. An experimental game's profile is deleted by Remove and written again
+       from the image, and Import reads it: what Import would then do cannot be read
+       before the steps are followed (#4498 round 4 H1). A catalogued game's entry is
+       made again from the image; it was found to match for this stamp if this result
+       is the one reused. */
+    bool reused = previous && previous->result == NK_ANDROID_INBOX_DIFFERENT &&
+                  previous->stamp_ok && out->stamp_ok && strcmp(previous->stamp, out->stamp) == 0;
+    if (game->is_experimental || (!reused && !player_android_readd_matches(game))) {
+        out->result = NK_ANDROID_INBOX_UNKNOWN;
+        out->doubt = NK_ANDROID_INBOX_DOUBT_AFTER;
+        return out->result;
+    }
+    /* Clause 1 for Remove: it reads the library file again and keeps the package when
+       the file holds another image of this disc, and removes nothing when the file
+       cannot be read (player_app_remove_game_and_data). Not part of the stamp, so it is
+       read on every check (#4498 round 4 L1). */
+    PlayerLibraryFileImages images = library && library[0]
+        ? player_library_file_other_image(NULL, game, library) : PLAYER_LIBRARY_FILE_UNREADABLE;
+    if (images == PLAYER_LIBRARY_FILE_UNREADABLE) {
+        out->result = NK_ANDROID_INBOX_UNKNOWN;
+        out->doubt = NK_ANDROID_INBOX_DOUBT_READ;
+        out->stamp_ok = false;
+    } else if (images == PLAYER_LIBRARY_FILE_OTHER_IMAGE) {
+        out->library_shared = true;
+    }
+    return out->result;
+}
+
+NkAndroidInboxComparison player_android_package_probe(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
+    return player_android_package_recheck(inbox, root, library, game, cancel, NULL, cancel_user,
+                                          previous, out);
+}
+
+bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size) {
+    return app && out && out_size && player_library_file_path(app, out, out_size);
+}
+
+bool player_android_inbox_pending(NkAndroidInboxReport *report) {
+    if (report->result != NK_ANDROID_INBOX_DIFFERENT && report->result != NK_ANDROID_INBOX_BLOCKED &&
+        report->result != NK_ANDROID_INBOX_UNUSABLE) return false;
+    report->result = NK_ANDROID_INBOX_UNKNOWN;
+    report->doubt = NK_ANDROID_INBOX_DOUBT_READ;
+    report->installed_plays = false;
+    report->stamp_ok = false;
+    return true;
+}
+
+bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown) {
+    return player_game_same_package(checked, shown) &&
+           strcmp(checked->iso_path, shown->iso_path) == 0 &&
+           strcmp(checked->title_id, shown->title_id) == 0 &&
+           strcmp(checked->selected_executable, shown->selected_executable) == 0 &&
+           strcmp(checked->disc_version, shown->disc_version) == 0;
+}
+
+bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *shown,
+                                 const NkAndroidInboxReport *report, bool disc_id_shared,
+                                 PlayerAndroidInboxNotice *out) {
+    memset(out, 0, sizeof(*out));
+    if (!player_android_inbox_same_game(checked, shown)) return false;
+    switch (report->result) {
+    case NK_ANDROID_INBOX_DIFFERENT:
+    case NK_ANDROID_INBOX_BLOCKED:
+        /* A refused identity record may differ only in its formatting: the build is not
+           called different. */
+        out->state = report->result == NK_ANDROID_INBOX_BLOCKED ? NK_UI_STR(TITLE_INBOX_BLOCKED)
+                                                                : NK_UI_STR(TITLE_INBOX_DIFFERENT);
+        if (report->result == NK_ANDROID_INBOX_BLOCKED) {
+            out->reason = NK_UI_STR(TITLE_INBOX_BLOCKED_RECORD);
+        } else if (disc_id_shared || report->library_shared) {
+            /* Remove keeps a package another entry of the disc ID uses, in this window's
+               library or in the library file it reads again. */
+            out->reason = NK_UI_STR(TITLE_INBOX_BLOCKED_SHARED);
+        } else {
+            out->before = NK_UI_STR(TITLE_INBOX_BEFORE);
+            out->steps = NK_UI_STR(TITLE_INBOX_STEPS);
+        }
+        break;
+    case NK_ANDROID_INBOX_ARRIVING: out->state = NK_UI_STR(TITLE_INBOX_ARRIVING); break;
+    case NK_ANDROID_INBOX_UNUSABLE: out->state = NK_UI_STR(TITLE_INBOX_UNUSABLE); break;
+    case NK_ANDROID_INBOX_UNKNOWN:
+        /* Any doubt: no steps, and why (THE RULE at player_android_package_recheck). */
+        out->state = NK_UI_STR(TITLE_INBOX_UNKNOWN);
+        out->reason = report->doubt == NK_ANDROID_INBOX_DOUBT_AFTER ? NK_UI_STR(TITLE_INBOX_UNKNOWN_AFTER)
+                    : report->doubt == NK_ANDROID_INBOX_DOUBT_INSTALLED
+                        ? NK_UI_STR(TITLE_INBOX_UNKNOWN_INSTALLED)
+                        : NK_UI_STR(TITLE_INBOX_UNKNOWN_READ);
+        break;
+    default: return false;
+    }
+    if (report->installed_plays) out->plays = NK_UI_STR(TITLE_INBOX_PLAYS);
+    return true;
+}
+
 void player_launch_work_run(PlayerLaunchWork *work) {
     if (!work) return;
     const GameRecord *game = &work->game;
@@ -7574,7 +7916,7 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
     const char *notices[] = {app->content_import_notice,
                              app->save_backup_failed ? NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED) : "",
                              app->data_folder_notice, app->library_notice, app->drop_notice,
-                             app->cli_notice, app->kept_copies_notice};
+                             app->cli_notice, app->kept_copies_notice, app->save_refused_notice};
     for (size_t i = 0u; i < sizeof(notices) / sizeof(notices[0]); ++i) {
         if (notices[i][0] == '\0') continue;
         size_t used = strlen(out);
@@ -7801,6 +8143,14 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     app->stick_move_cancel_requested = false;
     if (work->failed_step == PLAYER_LAUNCH_STEP_PREPARE) {
         if (app->boot_event_file_path[0]) (void)nk_remove_utf8(app->boot_event_file_path);
+        if (work->result == NK_ERROR_MEMSTICK_ROOT_REFUSED) {
+            player_app_set_error(app, "MEMSTICK_ROOT_REFUSED",
+                                 NK_UI_STR(ERROR_STICK_FOLDER_TITLE),
+                                 NK_UI_STR(ERROR_STICK_FOLDER_MESSAGE),
+                                 "Back to library", VIEW_LIBRARY);
+            player_set_boundary_text(app, app->launch_session.last_error);
+            return false;
+        }
         const char *err_code = "RUNTIME_NOT_FOUND";
         const char *err_title = "Recompiled game not available";
         if (work->result == NK_ERROR_INVALID_EXECUTABLE) {
@@ -7817,10 +8167,16 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
             app,
             err_code,
             err_title,
-            app->launch_session.last_error[0] ? app->launch_session.last_error : "The recompiled game binary or configuration could not be found.",
+            "Nakagawa couldn't get this game ready to start, so it was not started. The details "
+            "say what the launcher found. If they don't help, use Copy details when you report "
+            "it.",
             "Back to library",
             VIEW_LIBRARY
         );
+        /* The launcher's own reason names files and paths: the details and Copy details. */
+        player_set_boundary_text(app, app->launch_session.last_error[0]
+                                          ? app->launch_session.last_error
+                                          : "The recompiled game binary or configuration could not be found.");
         return false;
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_START) {
@@ -7842,10 +8198,15 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
             app,
             "PROCESS_SPAWN_FAILED",
             "Couldn't launch the game",
-            app->launch_session.last_error[0] ? app->launch_session.last_error : "The operating system could not start the game's program.",
+            "Nakagawa couldn't start the game's program, so the game did not run. Try again; if "
+            "it happens again, use Copy details when you report it.",
             "Back to library",
             VIEW_LIBRARY
         );
+        /* The operating system's error and the program's path: the details and Copy details. */
+        player_set_boundary_text(app, app->launch_session.last_error[0]
+                                          ? app->launch_session.last_error
+                                          : "The operating system could not start the game's program.");
         return false;
     }
 
@@ -7945,8 +8306,7 @@ void player_app_request_launch(PlayerApp *app, int game_index) {
     if (game_index < 0 || game_index >= app->game_count) return;
     /* A package that is being rebuilt is about to be replaced: its game waits
        until the rebuild ends (its card says so). */
-    if (app->build_session.is_building &&
-        strcmp(app->build_session.disc_id, app->games[game_index].disc_id) == 0) {
+    if (player_app_game_build_running(app, &app->games[game_index])) {
         player_dev_log_add(app, "launch", "%s: not started while its package rebuilds",
                            app->games[game_index].disc_id);
         return;
@@ -8094,7 +8454,7 @@ void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size) {
     }
     printf("[PLAYER] Stopping active game session...\n");
     nk_launch_stop(&app->launch_session);
-    player_read_boot_events(app, false);
+    player_drain_boot_events(app);
     app->is_game_running = false;
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
@@ -8149,7 +8509,7 @@ void player_app_stop_stalled_game(PlayerApp *app) {
 
     printf("[PLAYER] Stopping stalled game session...\n");
     nk_launch_stop(&app->launch_session);
-    player_read_boot_events(app, false);
+    player_drain_boot_events(app);
     app->is_game_running = false;
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
@@ -8741,6 +9101,111 @@ static void player_consume_stall_event_line(PlayerApp *app, const char *line) {
     }
 }
 
+/* A save folder's name as the player shows it: a byte outside printable ASCII becomes '?'. The
+   name the events carry stays the folder's identity; only what is shown changes. */
+static void player_save_name_for_display(const char *name, char *out, size_t out_size) {
+    size_t i = 0u;
+    for (; name[i] && i + 1u < out_size; ++i) {
+        const unsigned char c = (unsigned char)name[i];
+        out[i] = c >= 0x20u && c < 0x7fu ? (char)c : '?';
+    }
+    out[i] = '\0';
+}
+
+/* The run's list of refused save folders is gone, and with it the runtime's count. */
+static void player_save_refusals_clear(PlayerApp *app) {
+    free(app->save_refused);
+    app->save_refused = NULL;
+    app->save_refused_count = 0u;
+    app->save_refused_cap = 0u;
+    app->save_refused_total = 0ul;
+}
+
+/* The save folders the running launch's save recovery refused (#4584): a refused line adds one, a
+   recovered line drops the same folder, so the run's end names only the ones still refused. The
+   list grows with the run, so every folder still refused keeps its name. Each line also carries
+   how many the runtime holds refused, which still counts a folder the list had no memory left to
+   keep. The runtime's stderr shares the session file with its event file's lines, so a line can
+   come twice; each name is kept once. */
+static void player_consume_savedata_event_line(PlayerApp *app, const char *line) {
+    char name[NK_SAVEDATA_EVENT_NAME_MAX] = {0};
+    unsigned long refused = 0ul;
+    const NkSavedataEvent kind = nk_savedata_event_parse(line, name, sizeof(name), &refused);
+    if (kind == NK_SAVEDATA_EVENT_NONE) return;
+    app->save_refused_total = refused;
+    char shown[NK_SAVEDATA_EVENT_NAME_MAX];
+    player_save_name_for_display(name, shown, sizeof(shown));
+    size_t i = 0u;
+    while (i < app->save_refused_count && strcmp(app->save_refused[i], name) != 0) ++i;
+    if (kind == NK_SAVEDATA_EVENT_REFUSED) {
+        if (i < app->save_refused_count) return;
+        if (app->save_refused_count == app->save_refused_cap) {
+            const size_t cap = app->save_refused_cap ? app->save_refused_cap * 2u : 8u;
+            void *grown = cap > SIZE_MAX / sizeof(*app->save_refused)
+                ? NULL : realloc(app->save_refused, cap * sizeof(*app->save_refused));
+            if (grown) {
+                app->save_refused = (char (*)[NK_SAVEDATA_EVENT_NAME_MAX])grown;
+                app->save_refused_cap = cap;
+            }
+        }
+        if (app->save_refused_count < app->save_refused_cap) {
+            /* name and each row are NK_SAVEDATA_EVENT_NAME_MAX bytes: it always fits. */
+            memcpy(app->save_refused[app->save_refused_count++], name, sizeof(name));
+        }
+        player_dev_log_add(app, "saves", "save recovery refused %s; every file was kept", shown);
+        return;
+    }
+    if (i == app->save_refused_count) return;
+    if (i != --app->save_refused_count) {
+        memcpy(app->save_refused[i], app->save_refused[app->save_refused_count],
+               sizeof(app->save_refused[0]));
+    }
+    player_dev_log_add(app, "saves", "save %s recovered", shown);
+}
+
+/* At the end of a run (#4584): the save folders it left refused become the library's one notice
+   about them, which names the game and up to PLAYER_SAVE_REFUSED_MAX saves, never a path, says
+   how many more there are, that every file was kept and what to do. The named line goes to
+   stdout and the developer log. */
+static void player_app_publish_save_refusals(PlayerApp *app) {
+    unsigned long total = app->save_refused_total;
+    if (total < app->save_refused_count) total = (unsigned long)app->save_refused_count;
+    const size_t shown = app->save_refused_count < PLAYER_SAVE_REFUSED_MAX
+                             ? app->save_refused_count : PLAYER_SAVE_REFUSED_MAX;
+    char names[PLAYER_SAVE_REFUSED_MAX * (NK_SAVEDATA_EVENT_NAME_MAX + 2u) + 64u] = "";
+    size_t used = 0u;
+    for (size_t i = 0u; i < shown; ++i) {
+        char name[NK_SAVEDATA_EVENT_NAME_MAX];
+        player_save_name_for_display(app->save_refused[i], name, sizeof(name));
+        const int n = snprintf(names + used, sizeof(names) - used, "%s%s", used ? ", " : "", name);
+        if (n < 0 || (size_t)n >= sizeof(names) - used) break;
+        used += (size_t)n;
+    }
+    player_save_refusals_clear(app);
+    if (total == 0ul) return;
+    /* Only a folder the list had no memory left to keep can stay refused with no name. */
+    const int more = used == 0u
+        ? snprintf(names, sizeof(names), "%s", NK_UI_STR(SAVE_RECOVERY_REFUSED_SOME))
+        : total > shown ? snprintf(names + used, sizeof(names) - used,
+                                   NK_UI_STR(SAVE_RECOVERY_REFUSED_MORE_FORMAT),
+                                   total - (unsigned long)shown)
+                        : 0;
+    if (more < 0) names[used] = '\0';
+    /* The title (under NK_MAX_TITLE_LEN) and four names fit the notice with room to spare. Only
+       an encoding error, which plain %s cannot raise, leaves it empty; the line below still
+       names the saves. */
+    const int written =
+        snprintf(app->save_refused_notice, sizeof(app->save_refused_notice),
+                 NK_UI_STR(SAVE_RECOVERY_REFUSED_NOTICE_FORMAT),
+                 app->running_title[0] ? app->running_title : NK_UI_STR(SAVE_RECOVERY_REFUSED_GAME),
+                 names);
+    if (written < 0) app->save_refused_notice[0] = '\0';
+    app->save_refused_notice_visible = app->active_view == VIEW_LIBRARY;
+    printf("[PLAYER] SAVEDATA_RECOVERY_REFUSED: %s: %s\n", app->launch_session.disc_id, names);
+    player_dev_log_add(app, "saves", "SAVEDATA_RECOVERY_REFUSED: %s: %s",
+                       app->launch_session.disc_id, names);
+}
+
 /* Runtime stderr is appended to this session file. Read only complete lines
  * added since the previous frame, instead of rescanning the growing log. */
 static void player_read_boot_events(PlayerApp *app, bool live) {
@@ -8785,6 +9250,7 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
                 line[used] = '\0';
                 if (live) player_consume_stall_event_line(app, line);
                 player_app_consume_render_path_line(app, line);
+                player_consume_savedata_event_line(app, line);
                 if (live && player_app_boot_event_is_window_ready(line)) {
                     app->child_window_ready = true;
                 }
@@ -8803,6 +9269,13 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
         }
     }
     fclose(events);
+}
+
+/* The last read of a run's boot events, once its child has ended or was stopped, and what the
+   run leaves the library to say about its saves (#4584). */
+static void player_drain_boot_events(PlayerApp *app) {
+    player_read_boot_events(app, false);
+    player_app_publish_save_refusals(app);
 }
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
@@ -8826,7 +9299,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
         ? (now_ms - app->launch_time_ms) : 0;
     int code = nk_launch_wait(&app->launch_session, 0);
     /* The child could append its last event after the live read took its snapshot. */
-    player_read_boot_events(app, false);
+    player_drain_boot_events(app);
     char stopped_boundary[96] = "";
     unsigned int stopped_issue = 0;
     bool has_semantic_stop = player_read_semantic_stop(
@@ -8837,7 +9310,6 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
        exit 0 after the first frame is a short but successful run (#306).
        window_ready alone is not that: it is written before guest code runs. */
     bool premature_exit = elapsed_ms < 500 && (code != 0 || !app->child_first_frame);
-    bool runtime_failed = premature_exit || code != 0 || has_semantic_stop;
     /* Restart game on the card relaunches this one. */
     char stopped_disc_id[sizeof(app->last_error.subject_disc_id)];
     snprintf(stopped_disc_id, sizeof(stopped_disc_id), "%s",
@@ -8873,8 +9345,9 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
         if (events) fclose(events);
     }
     /* The whole run's output stays in the logs folder as game-<disc>-last.txt
-       (#1303); the error card and Copy details name that file. Without it, a
-       failed run keeps its cache file as before. */
+       (#1303); the error card and Copy details name that file. Without it, the
+       run keeps its cache file, its only output, whether it failed or not
+       (#4450). */
     char kept_log[NK_MAX_PATH] = "";
     if (app->boot_event_file_path[0]) {
         if (nk_launch_keep_run_log(app->boot_event_file_path, stopped_disc_id,
@@ -8884,7 +9357,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
             player_dev_log_add(app, "runtime", "game output could not be kept in the logs folder");
         }
     }
-    if (app->boot_event_file_path[0] && (kept_log[0] || !runtime_failed)) {
+    if (app->boot_event_file_path[0] && kept_log[0]) {
         (void)nk_remove_utf8(app->boot_event_file_path);
     }
     const char *run_log = kept_log[0] ? kept_log : app->boot_event_file_path;
@@ -8905,13 +9378,84 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     return true;
 }
 
+/* The build tools could not be checked (UNCHECKED), or hold something a download cannot
+   replace (BLOCKED): neither is offered a download (#4477). The card names the folder and
+   what the check found, and says what the player can do; from a build, Try again checks
+   once more. */
+static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status, const char *root,
+                                 const char *problem, bool settings, bool retry_build) {
+    const bool unchecked = status == PACKAGE_TOOLS_UNCHECKED;
+    const char *back = settings ? "Back to settings" : "Back to library";
+    const PlayerView view = settings ? VIEW_SETTINGS : VIEW_LIBRARY;
+    const char *message;
+    if (unchecked) {
+        message = settings
+            ? "Nakagawa couldn't finish checking the build tools in the folder below, so it "
+              "downloaded and changed nothing. Make sure the folder's drive is connected and "
+              "that you can open the folder, then open these notices again."
+            : "Nakagawa couldn't finish checking the build tools in the folder below, so it "
+              "downloaded and changed nothing. Make sure the folder's drive is connected and "
+              "that you can open the folder, then choose Try again.";
+    } else {
+        message = settings
+            ? "Something in the build tools folder below is in the way, and downloading the "
+              "tools again can't replace it. Move it out of the way, or choose Remove build "
+              "tools in Settings, then build a game."
+            : "Something in the build tools folder below is in the way, and downloading the "
+              "tools again can't replace it. Move it out of the way, or choose Remove build "
+              "tools in Settings, then choose Try again.";
+    }
+    char details[PLAYER_ERROR_DETAILS_MAX];
+    snprintf(details, sizeof(details), "Build tools folder: %s\n%s.", root ? root : "",
+             problem && problem[0] ? problem : "no detail was recorded");
+    if (unchecked)
+        player_app_set_error_with_details(app, "BUILD_TOOLS_UNCHECKED",
+                                          "Build tools could not be checked", message, details,
+                                          back, view);
+    else
+        player_app_set_error_with_details(app, "BUILD_TOOLS_BLOCKED",
+                                          "Build tools folder needs attention", message, details,
+                                          back, view);
+    player_dev_log_add(app, "build", "%s: %s: %s", app->last_error.error_code, root ? root : "",
+                       problem && problem[0] ? problem : "no detail was recorded");
+    if (retry_build && app->build_session.disc_id[0]) {
+        snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
+                 app->build_session.disc_id);
+        snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path), "%s",
+                 app->build_session.iso_path);
+        app->last_error.retry = PLAYER_ERROR_RETRY_BUILD;
+    }
+    return false;
+}
+
+static void player_tools_folder(const char *data_root, char *out, size_t out_size) {
+    snprintf(out, out_size, "%s%cprerequisites", data_root, nk_platform_path_separator());
+}
+
+static bool player_tools_bundle_invalid(PlayerApp *app, const char *details, bool settings) {
+    player_app_set_error_with_details(
+        app, "PREREQUISITE_BUNDLE_INVALID", "Bundled build tools are damaged",
+        "Extract the ZIP again with all its folders and start the player from there.",
+        details, settings ? "Back to settings" : "Back to library",
+        settings ? VIEW_SETTINGS : VIEW_LIBRARY);
+    return false;
+}
+
 /* BUILD PACKAGE shows the build card; a Rebuild all build (show_build_view
    false) runs behind whatever the user looks at. A build that needs the tool
    download still opens its consent card: only the user can agree to it. */
 static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                 bool show_build_view,
-                                                const char *android_apk) {
+                                                const char *android_apk,
+                                                const PlayerRebuildEntry *queued) {
     if (!app) return false;
+    /* Also cover non-screen requests, including a queued build or a retry. */
+    if (!title_page_can_build_here(nk_platform_host_kind())) {
+        player_app_set_error(app, "PACKAGE_BUILD_REFUSED", NK_UI_STR(TITLE_PACKAGE_NOT_READY),
+                             NK_UI_STR(SHARED_PACKAGE_TO_PHONE), NK_UI_STR(ERROR_BACK_TO_LIBRARY),
+                             VIEW_LIBRARY);
+        return false;
+    }
     if (app->build_session.is_building) {
         player_app_set_error(
             app, "PACKAGE_BUILD_IN_PROGRESS", "Package build already running",
@@ -8919,9 +9463,25 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
             "Back to build", VIEW_BUILDING_PACKAGE);
         return false;
     }
+    /* Starting here would reset the session and drop the handle of a cancelled build
+       that has not ended (#4456). */
+    if (app->build_session.stop_pending) {
+        player_app_set_error(
+            app, "PACKAGE_BUILD_IN_PROGRESS", "Package build still stopping",
+            "A package build you cancelled has not stopped yet. Wait a moment, then start "
+            "the build again.",
+            "Back to library", VIEW_LIBRARY);
+        return false;
+    }
     if (game_index < 0 || game_index >= app->game_count) return false;
     /* A build for Android is the stock package, so the entry's enhancement has no say. */
-    if (!android_apk && player_app_title_60hz_blocked(app, game_index)) {
+    GameRecord target;
+    bool pinned = queued && queued->pinned;
+    if (pinned && !player_rebuild_target(app, game_index, queued->variant, &target)) {
+        player_app_set_build_error(app, "preflight", "This build is no longer available.", "");
+        return false;
+    }
+    if (!android_apk && !pinned && player_app_title_60hz_blocked(app, game_index)) {
         player_app_set_error(
             app, "ENHANCEMENT_UNAVAILABLE", "60 FPS enhancement unavailable",
             "60 FPS game logic is on for this game, but its enhancement package is missing "
@@ -8946,8 +9506,9 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     package_builder_init_session(&app->build_session, game->disc_id, game->title_name);
     snprintf(app->build_session.enhancement_package_id,
              sizeof(app->build_session.enhancement_package_id), "%s",
-             game->enhancement_package_id);
-    app->build_session.enhancement_hook_only = game->enhancement_hook_only;
+             pinned ? target.enhancement_package_id : game->enhancement_package_id);
+    app->build_session.enhancement_hook_only = pinned ? target.enhancement_hook_only
+                                                      : game->enhancement_hook_only;
     /* This card's own image: another one can have the same disc ID. */
     snprintf(app->build_session.iso_path, sizeof(app->build_session.iso_path), "%s",
              game->iso_path);
@@ -8992,14 +9553,19 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     PackageBundledTools bundled;
     PackageBundleStatus bundle_status =
         package_builder_resolve_bundled_tools(app->install_root, cli_path, &bundled);
-    if (bundle_status == PACKAGE_BUNDLE_INVALID) {
-        player_app_set_error_with_details(
-            app, "PREREQUISITE_BUNDLE_INVALID", "Bundled build tools are damaged",
-            "The build tools that came with Nakagawa Recomp are damaged or incomplete. "
-            "Extract the download again, keeping every folder, then start the player "
-            "from the extracted folder.",
-            bundled.error, "Back to library", VIEW_LIBRARY);
-        return false;
+    if (bundle_status == PACKAGE_BUNDLE_INVALID)
+        return player_tools_bundle_invalid(app, bundled.error, false);
+    PackageToolsStatus tools = PACKAGE_TOOLS_OK;
+    if (bundle_status == PACKAGE_BUNDLE_ABSENT && package_builder_toolchain_download_available()) {
+        char problem[PACKAGE_TOOLS_PROBLEM_MAX];
+        tools = package_builder_per_user_tools_status(cli_path, user_data_root, problem,
+                                                      sizeof(problem));
+        if (tools == PACKAGE_TOOLS_UNCHECKED || tools == PACKAGE_TOOLS_BLOCKED) {
+            char folder[NK_MAX_PATH + 16];
+            player_tools_folder(user_data_root, folder, sizeof(folder));
+            /* Try again starts this PC's build, so a build for Android offers none. */
+            return player_tools_problem(app, tools, folder, problem, false, android_apk == NULL);
+        }
     }
     bool have_python;
     bool have_gcc;
@@ -9020,11 +9586,23 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                       user_data_root,
                                                       make_path, sizeof(make_path));
     }
-    bool missing_toolchain = !have_gcc || !have_make;
-    if (!missing_toolchain && bundle_status != PACKAGE_BUNDLE_VALID &&
-        package_builder_toolchain_download_available() &&
-        package_builder_per_user_prerequisites_incomplete(cli_path, user_data_root)) {
-        missing_toolchain = true;
+    bool missing_toolchain = !have_gcc || !have_make || tools == PACKAGE_TOOLS_INCOMPLETE;
+    /* #4205: the downloaded tools are in a data folder whose path contains ';', so the
+       build's resolver rejects them (the folder cannot be one PATH entry). With no
+       developer toolchain on PATH, refuse here before the build starts instead of
+       spawning a build that can find neither gcc nor make. */
+    if (bundle_status != PACKAGE_BUNDLE_VALID &&
+        package_builder_downloaded_tools_in_separator_path(user_data_root) &&
+        (!have_gcc || !have_make)) {
+        player_app_set_error(
+            app, "BUILD_TOOLCHAIN_MISSING", "Build tools not found",
+            "Your data folder's path contains a semicolon (';'), so Nakagawa cannot use the "
+            "build tools downloaded into it: that folder cannot be one PATH entry. No other "
+            "gcc and make were found on PATH. Start Nakagawa in portable mode from a folder "
+            "whose path has no ';' (portable.txt beside nakagawa_player.exe), or put an MSYS2 "
+            "UCRT64 bin folder on PATH, then try again.",
+            "Back to library", VIEW_LIBRARY);
+        return false;
     }
     if ((!have_python || missing_toolchain) && !package_builder_toolchain_download_available()) {
         /* No download exists off Windows: the build runs the system's python,
@@ -9053,7 +9631,14 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         }
         if (!player_app_prereq_begin(app, game_index, !have_python,
                                      missing_toolchain)) return false;
+        app->prerequisites.from_queue = queued != NULL;
+        app->prerequisites.pinned = pinned;
+        if (pinned) {
+            snprintf(app->prerequisites.variant, sizeof(app->prerequisites.variant), "%s",
+                     queued->variant);
+        }
         app->android_export.resume_after_tools = android_apk != NULL;
+        app->prerequisites.repair = tools == PACKAGE_TOOLS_INCOMPLETE;
         app->prerequisites.items = list;
         app->prerequisites.item_count = (int)list.count;
         app->prerequisites.total_bytes = list.total_bytes;
@@ -9116,7 +9701,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
 }
 
 bool player_app_start_package_build(PlayerApp *app, int game_index) {
-    return player_app_start_package_build_view(app, game_index, true, NULL);
+    return player_app_start_package_build_view(app, game_index, true, NULL, NULL);
 }
 
 bool player_app_can_build_for_android_on(const PlayerApp *app, int game_index,
@@ -9187,7 +9772,7 @@ bool player_app_start_android_export(PlayerApp *app, int game_index) {
     export_state->log_file_path[0] = '\0';
     export_state->resume_after_tools = false;
     /* The dialog shows the build, so the build card does not open. */
-    if (!player_app_start_package_build_view(app, game_index, false, export_state->apk_path) ||
+    if (!player_app_start_package_build_view(app, game_index, false, export_state->apk_path, NULL) ||
         !app->build_session.is_building) {
         return false;
     }
@@ -9262,7 +9847,9 @@ bool player_app_apply_android_export_outcome(PlayerApp *app) {
                            export_state->folder[0] ? export_state->folder : "the exports folder");
         return true;
     }
-    if (session->is_cancelled) {
+    /* A failure the helper reported stays when Cancel comes after it, as a PC build's does
+       (player_app_apply_build_outcome); only a stop with no failure builds nothing. */
+    if (session->is_cancelled && !session->is_failed) {
         export_state->state = PLAYER_ANDROID_EXPORT_IDLE;
         return true;
     }
@@ -9309,12 +9896,62 @@ bool player_app_rebuild_package(PlayerApp *app, int game_index) {
 
 void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms) {
     if (!app) return;
+    bool building = app->build_session.is_building;
     package_builder_poll(&app->build_session, current_time_ms);
+    /* The prerequisite fetcher also uses this session. Even a failed build
+       can leave new files behind. */
+    if (building && !app->build_session.is_building) player_app_request_storage_sizes(app, true, false);
 }
 
 void player_app_cancel_package_build(PlayerApp *app) {
     if (!app) return;
     package_builder_cancel(&app->build_session);
+}
+
+void player_app_back_from_build(PlayerApp *app) {
+    if (!app) return;
+    /* Back follows the visible button, even while the child finishes after PASS. */
+    if (!app->build_session.is_complete || app->build_session.is_failed)
+        player_app_cancel_package_build(app);
+    player_app_set_view(app, VIEW_LIBRARY);
+}
+
+bool player_app_build_ready_for_check(const PlayerApp *app) {
+    return app && app->build_session.is_complete && !app->build_session.is_building &&
+           !app->build_session.is_failed && !app->build_session.is_cancelled;
+}
+
+bool player_app_take_build_check(PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
+                                 uint64_t *generation, int *game_index) {
+    if (!player_app_build_ready_for_check(app) || player_app_build_session_is_prerequisite_fetch(app))
+        return false;
+    const PackageBuildSession *build = &app->build_session;
+    if (*generation != 0 && *generation == build->session_generation &&
+        disc_id[0] && strcmp(disc_id, build->disc_id) == 0) return false;
+
+    snprintf(disc_id, MAX_DISC_ID_LEN, "%s", build->disc_id);
+    *generation = build->session_generation;
+    *game_index = player_app_find_built_game(app, build->disc_id, build->iso_path);
+    app->build_check_outstanding_generation = *game_index >= 0 ? build->session_generation : 0;
+    return true;
+}
+
+int player_app_build_check_card(const PlayerApp *app) {
+    if (!app || app->build_check_outstanding_generation == 0 ||
+        app->build_check_outstanding_generation != app->build_session.session_generation ||
+        !player_app_build_ready_for_check(app)) return -1;
+    /* A check whose library entry has gone cannot report; waiting for it would hold the
+       queue for good. */
+    return player_app_find_built_game(app, app->build_session.disc_id,
+                                      app->build_session.iso_path);
+}
+
+bool player_app_build_check_outstanding(const PlayerApp *app) {
+    return player_app_build_check_card(app) >= 0;
+}
+
+void player_app_build_check_reported(PlayerApp *app) {
+    if (app) app->build_check_outstanding_generation = 0;
 }
 
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
@@ -9394,6 +10031,19 @@ void player_app_prereq_fail(PlayerApp *app, const char *code,
     }
 }
 
+void player_app_prereq_start_failed(PlayerApp *app, const PackageBuildSession *session) {
+    if (!app || !session) return;
+    const char *code = session->failure_code[0] ? session->failure_code
+                                                 : "PREREQUISITE_FETCH_START_FAILED";
+    const char *message = session->failure_boundary[0] ? session->failure_boundary
+        : "The build tool download could not start. Check that Nakagawa's data folder can be "
+          "written to, then try again.";
+    /* The fetcher's own process did not start: the card says so in the player's words; the
+       technical boundary text stays in the session log. */
+    if (strcmp(code, "SPAWN_FAILED") == 0) message = NK_UI_STR(PREREQ_FETCH_START_FAILED);
+    player_app_prereq_fail(app, code, message);
+}
+
 static void player_rebuild_queue_retry_tools(PlayerApp *app);
 
 void player_app_prereq_retry(PlayerApp *app) {
@@ -9468,11 +10118,16 @@ bool player_app_prereq_resume_build(PlayerApp *app) {
     }
     /* The queue's build when its entry waits on this fetch with no build yet. A pending
        entry for the same game can still be built from its own page, and stays the person's. */
-    const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, &app->games[game_index]);
-    bool queued = app->rebuild_queue.active && entry && entry->state == PLAYER_REBUILD_ACTIVE &&
-                  app->rebuild_queue.build_generation == 0 &&
-                  player_app_build_session_is_prerequisite_fetch(app);
-    bool started = player_app_start_package_build_view(app, game_index, !queued, NULL);
+    int active = player_rebuild_active_index(&app->rebuild_queue);
+    const PlayerRebuildEntry *entry = active < 0 ? NULL : &app->rebuild_queue.entries[active];
+    bool queued = app->prerequisites.from_queue;
+    if (queued && (!app->rebuild_queue.active || !entry || app->rebuild_queue.build_generation ||
+                   !player_app_build_session_is_prerequisite_fetch(app) ||
+                   strcmp(entry->disc_id, app->prerequisites.disc_id) != 0 ||
+                   entry->pinned != app->prerequisites.pinned ||
+                   strcmp(entry->variant, app->prerequisites.variant) != 0)) return false;
+    bool started = player_app_start_package_build_view(app, game_index, !queued, NULL,
+                                                       queued ? entry : NULL);
     /* As the queue's own start does: the build is the queue's from here, so one that ends
        before the queue's next step still reaches the queue, not an error card. */
     if (started && queued && app->build_session.is_building) {
@@ -9516,15 +10171,27 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
     /* A verified release bundle (#1285) is what BUILD PACKAGE uses, so list it
        and its notices; otherwise list the per-user download. */
     char bundle_root[NK_MAX_PATH];
-    if (package_builder_bundled_prerequisites_root(app->install_root, bundle_root,
-                                                   sizeof(bundle_root)) &&
-        package_builder_check_bundled_prerequisites(bundle_root, &list, error, sizeof(error)) ==
-            PACKAGE_BUNDLE_VALID) {
+    PackageBundleStatus bundle = PACKAGE_BUNDLE_ABSENT;
+    if (package_builder_bundled_prerequisites_root(app->install_root, bundle_root, sizeof(bundle_root)))
+        bundle = package_builder_check_bundled_prerequisites(bundle_root, &list, error, sizeof(error));
+    if (bundle == PACKAGE_BUNDLE_INVALID) return player_tools_bundle_invalid(app, error, true);
+    char folder[NK_MAX_PATH + 16];
+    if (bundle == PACKAGE_BUNDLE_VALID) {
         package_builder_mark_prerequisites_installed_at(&list, bundle_root);
+        snprintf(folder, sizeof(folder), "%s", bundle_root);
+        /* A fresh extraction replaces whatever is wrong in the bundle; the detail says what. */
+        if (list.status == PACKAGE_TOOLS_INCOMPLETE || list.status == PACKAGE_TOOLS_BLOCKED) {
+            char details[PACKAGE_TOOLS_PROBLEM_MAX + 2];
+            snprintf(details, sizeof(details), "%s.", list.problem);
+            return player_tools_bundle_invalid(app, details, true);
+        }
     } else {
         bundle_root[0] = '\0';
         package_builder_mark_prerequisites_installed(&list, data_root);
+        player_tools_folder(data_root, folder, sizeof(folder));
     }
+    if (list.status == PACKAGE_TOOLS_UNCHECKED || list.status == PACKAGE_TOOLS_BLOCKED)
+        return player_tools_problem(app, list.status, folder, list.problem, true, false);
     app->prerequisites.items = list;
     snprintf(app->prerequisites.bundle_root, sizeof(app->prerequisites.bundle_root), "%s",
              bundle_root);
@@ -9583,6 +10250,25 @@ bool player_app_request_user_folder(PlayerApp *app, NkPathType kind) {
     return player_app_request_open_folder(app, path);
 }
 
+/* Remove build tools while something may still use them: which card for which state, first
+   match wins. A card names only what the player can do in that state; Pause only while the
+   queue screen offers it (player_app_build_queue_offers_pause, the same rule the screen
+   draws its rows by).
+   1. The tools download or install runs: wait for it, or cancel it.
+   2. A build runs, and the queue screen offers Pause (the queue lists a game and is neither
+      paused nor held): "Pause the queue". Waiting for this build is not enough, since the
+      queue starts its next game after it.
+   3. A build runs, and the queue screen offers no Pause (no queue, a paused or held queue, or
+      one whose games all left the library): wait for that build, named as the player knows
+      it: "the build for Android" for an Android export, else "the package build".
+   4. A cancelled build has not stopped yet: wait, or end its process by hand.
+   5. No build runs, but the queue screen offers Pause (between two queued builds): as 2.
+   6. Otherwise the removal goes ahead, unless a build lock is held or cannot be checked
+      (package_builder_remove_downloaded_tools says which). Its notice, on Build tools and
+      cache, adds the queue's next build when a game the queue would still build waits. */
+static const char k_remove_tools_queue_text[] =
+    "There are games in the build queue. Pause the queue before removing the build tools.";
+
 void player_app_remove_prerequisites(PlayerApp *app) {
     if (!app) return;
     /* The download comes first: it runs in the build session, so is_building is
@@ -9596,16 +10282,57 @@ void player_app_remove_prerequisites(PlayerApp *app) {
                              "Back to settings", VIEW_SETTINGS);
         return;
     }
-    /* Rebuild all can be running behind the confirmation card. */
+    /* The build queue goes on: it starts its next game once the one that builds has ended
+       and been checked, and that game would find the tools gone (#4457). A paused or held
+       queue starts nothing by itself, so its games alone do not hold the tools (#4449); the
+       notice below says what Resume will need then. Nor does a game that left the library:
+       the queue builds it no more (#4485 is the queue that stops on such a game). */
+    bool queue_goes_on = player_app_build_queue_offers_pause(app);
+    /* A build can be running behind the confirmation card. When it is one of the queue's
+       games, waiting for it alone is not enough. */
     if (app->build_session.is_building) {
         player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
-                             "Wait for the package build to finish, then remove the build tools.",
+                             queue_goes_on ? k_remove_tools_queue_text
+                             : player_app_build_session_is_android_export(app)
+                                 ? "Wait for the build for Android to finish, then remove "
+                                   "the build tools."
+                                 : "Wait for the package build to finish, then remove the "
+                                   "build tools.",
                              "Back to settings", VIEW_SETTINGS);
         return;
     }
+    /* A cancelled build that had not ended keeps running until the build poll reaps
+       it (#4456). Name the process, so a build that never ends can be ended by hand. */
+    if (app->build_session.stop_pending) {
+        char why[400];
+        snprintf(why, sizeof(why),
+                 "A package build you cancelled has not stopped yet, so it may still be "
+                 "using the build tools. Wait a moment, then try again. If it does not "
+                 "stop, end process %d in your system's task manager or restart the "
+                 "computer, then remove the build tools.",
+                 app->build_session.process.process_id);
+        player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use", why,
+                             "Back to settings", VIEW_SETTINGS);
+        return;
+    }
+    /* Between two queued builds is_building is false: the one that ended waits for its
+       package check, and then the next waits for the queue's next step. */
+    if (queue_goes_on) {
+        player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
+                             k_remove_tools_queue_text, "Back to settings", VIEW_SETTINGS);
+        return;
+    }
+    /* A game the queue would still build waits: one the queue screen lists. */
+    bool queue_pending = false;
+    for (int i = 0; i < app->rebuild_queue.count; i++) {
+        if (app->rebuild_queue.entries[i].state == PLAYER_REBUILD_PENDING &&
+            player_app_build_queue_entry_game(app, i) >= 0) {
+            queue_pending = true;
+        }
+    }
     char data_root[NK_MAX_PATH];
     char code[48];
-    char message[512];
+    char message[sizeof(app->settings_result)];
     if (!player_app_data_root(app, data_root, sizeof(data_root))) {
         snprintf(code, sizeof(code), "DATA_DIR_UNAVAILABLE");
         snprintf(message, sizeof(message), "%s. No files were removed.",
@@ -9616,9 +10343,18 @@ void player_app_remove_prerequisites(PlayerApp *app) {
             app->prerequisites.items.items[i].installed = false;
         app->prerequisites.item_count = 0;
         app->prerequisites.phase = PLAYER_PREREQ_IDLE;
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
-                 "The downloaded build tools were removed.");
-        player_app_set_view(app, VIEW_SETTINGS);
+        /* No probe here of which tools the next build would use (that would start the
+           bundle's Python on this thread): the sentence holds for the bundle, tools on
+           PATH and a new download alike. Build tools and cache shows it, where the removal
+           was asked (#4762); with a game the queue would still build waiting, it says what
+           that build will need (#4457). */
+        snprintf(app->settings_result, sizeof(app->settings_result), "%s",
+                 message[0] ? message
+                 : queue_pending && package_builder_toolchain_download_available()
+                     ? "Build tools removed. The queue's next build looks for tools again and "
+                       "may ask to download them."
+                     : "Build tools removed. The next build asks before downloading them again.");
+        player_app_set_view(app, VIEW_BUILD_CACHE);
         return;
     }
     player_app_set_error(app, code[0] ? code : "TOOLS_REMOVE_FAILED",
@@ -12247,21 +12983,36 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
 
 void player_app_clear_shared_library_cache(PlayerApp *app) {
     if (!app) return;
+    app->settings_result[0] = '\0';
     if (app->build_session.is_building) {
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
+        snprintf(app->settings_result, sizeof(app->settings_result),
                  "A package is building. Clear the shared library cache when it finishes.");
         return;
     }
     char data_root[NK_MAX_PATH];
     char code[48];
     if (!player_app_data_root(app, data_root, sizeof(data_root))) {
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
+        snprintf(app->settings_result, sizeof(app->settings_result),
                  "The app-data folder is unavailable. Nothing was removed.");
     } else if (package_builder_clear_shared_library_cache(data_root, code, sizeof(code),
-                                                          app->settings_notice,
-                                                          sizeof(app->settings_notice))) {
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
+                                                          app->settings_result,
+                                                          sizeof(app->settings_result))) {
+        snprintf(app->settings_result, sizeof(app->settings_result),
                  "Shared library cache cleared. The next build compiles its libraries again.");
+    }
+    /* A failed removal may have cleared part of the folder. */
+    player_app_request_storage_sizes(app, true, false);
+}
+
+void player_app_request_storage_sizes(PlayerApp *app, bool build, bool covers) {
+    if (!app) return;
+    if (build) {
+        app->measure_build_storage = app->build_storage_measuring = true;
+        app->shared_cache_size_label[0] = app->tools_size_label[0] = '\0';
+    }
+    if (covers) {
+        app->measure_cover_storage = app->cover_storage_measuring = true;
+        app->cover_art_cache_size_label[0] = '\0';
     }
 }
 
@@ -12283,40 +13034,28 @@ void player_app_toggle_download_cover_art(PlayerApp *app) {
     maybe_persist_settings(app);
 }
 
-void player_app_refresh_cover_art_cache_size(PlayerApp *app) {
-    char data_root[NK_MAX_PATH];
-    uint64_t bytes = 0u;
-    if (!app) return;
-    if (nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root))) {
-        (void)nk_cover_art_cache_size(data_root, &bytes);
-    }
-    app->cover_art_cache_bytes = bytes;
-    nk_cover_art_format_size(bytes, app->cover_art_cache_size_label,
-                             sizeof(app->cover_art_cache_size_label));
-    app->cover_art_cache_size_known = true;
-}
-
 void player_app_refresh_cover_art_cache(PlayerApp *app) {
     char data_root[NK_MAX_PATH];
     char code[48];
     if (!app) return;
+    app->settings_result[0] = '\0';
     if (!nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root))) {
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
+        snprintf(app->settings_result, sizeof(app->settings_result),
                  "The app-data folder is unavailable. No cover art was removed.");
         return;
     }
+    /* A failed removal may have cleared part of the folder. */
+    player_app_request_storage_sizes(app, false, true);
     if (!nk_cover_art_clear_cache(data_root, code, sizeof(code),
-                                  app->settings_notice, sizeof(app->settings_notice))) {
+                                  app->settings_result, sizeof(app->settings_result))) {
         return;
     }
     memset(app->cover_art_state, 0, sizeof(app->cover_art_state));
     nk_cover_art_misses_clear(&app->cover_art_misses);
     app->cover_art_generation++;
-    app->cover_art_cache_bytes = 0u;
     nk_cover_art_format_size(0u, app->cover_art_cache_size_label,
                              sizeof(app->cover_art_cache_size_label));
-    app->cover_art_cache_size_known = true;
-    snprintf(app->settings_notice, sizeof(app->settings_notice), "%s",
+    snprintf(app->settings_result, sizeof(app->settings_result), "%s",
              app->settings.download_cover_art
                  ? "Cover art cache cleared. Covers for every verified disc download again now."
                  : "Cover art cache cleared.");
@@ -12334,11 +13073,16 @@ void player_app_set_build_error(
     /* A preflight refusal is not a failed build: the build never started and
        the reason says what the user needs to do (#1286). */
     bool refused = failed_stage && strcmp(failed_stage, "preflight") == 0;
-    bool disk_full = reason && strstr(reason, "PACKAGE_DISK_FULL:") != NULL;
-    bool compile_disk_full = reason &&
-        (strstr(reason, "No space left") != NULL || strstr(reason, "[Errno 28]") != NULL ||
-         strstr(reason, "[WinError 112]") != NULL ||
-         strstr(reason, "not enough space on the disk") != NULL);
+    /* The rule (#4202, #4552): the card says the disk is full only when the build's own
+       driver reported that, in its structured result (the FAIL event's "code", kept as
+       failure_code). A low-space measurement adds a separate, factual line and never
+       replaces or rewrites the failure. No text is ever searched to decide either: a
+       compiler diagnostic can quote any code or any words. */
+    const PackageBuildSession *session = &app->build_session;
+    bool disk_full = session->is_failed &&
+                     strcmp(session->failure_code, "PACKAGE_DISK_FULL") == 0;
+    bool drive_low = session->is_failed && session->disk_free_measured &&
+                     session->disk_nearly_full;
     char msg[512];
     if (refused) {
         snprintf(msg, sizeof(msg), "%.400s The build did not start.",
@@ -12346,11 +13090,10 @@ void player_app_set_build_error(
         player_app_set_error(app, "PACKAGE_BUILD_REFUSED", "Build not started",
                              msg, "Back to library", VIEW_LIBRARY);
     } else if (disk_full) {
-        const char *disk_detail = reason ? strstr(reason, "PACKAGE_DISK_FULL: ") : NULL;
-        if (disk_detail) {
-            disk_detail += strlen("PACKAGE_DISK_FULL: ");
+        /* The driver's message, shown without its leading code (player_plain_reason). */
+        if (reason) {
             snprintf(msg, sizeof(msg), "%.300s Free space on the drive that holds Nakagawa's "
-                     "data folder, then press Try again.", disk_detail);
+                     "data folder, then press Try again.", player_plain_reason(reason));
         } else {
             snprintf(msg, sizeof(msg), "The build ran out of disk space. Free some space on "
                      "the drive that holds Nakagawa's data folder, then press Try again.");
@@ -12358,10 +13101,18 @@ void player_app_set_build_error(
         player_app_set_error(app, "PACKAGE_DISK_FULL", "Not enough disk space",
                              msg, "Back to library", VIEW_LIBRARY);
     } else {
-        if (compile_disk_full) {
-            snprintf(msg, sizeof(msg), "Compilation ran out of disk space before the package "
-                     "size could be measured. Free space, then press Try again. If it stops "
-                     "again, use Copy details and include the report when you ask for help.");
+        if (drive_low) {
+            char free_text[48];
+            uint64_t free_mb = session->disk_free_bytes / (1024u * 1024u);
+            if (free_mb == 0u) {
+                snprintf(free_text, sizeof(free_text), "less than 1 MB");
+            } else {
+                snprintf(free_text, sizeof(free_text), "%llu MB", (unsigned long long)free_mb);
+            }
+            snprintf(msg, sizeof(msg), "The build stopped before the game was ready. When it "
+                     "stopped, the drive that holds Nakagawa's data had %s free. Free some "
+                     "space, then press Try again. If it stops again, use Copy details and "
+                     "include the report when you ask for help.", free_text);
         } else {
             snprintf(msg, sizeof(msg), "The build stopped before the game was ready. Press Try "
                      "again. If it stops again, use Copy details and include the report when "
@@ -12426,6 +13177,11 @@ bool player_app_apply_build_outcome(PlayerApp *app) {
     if (!app) return false;
     const PackageBuildSession *session = &app->build_session;
     if (!session->is_failed && !session->is_cancelled) return false;
+    /* A FAIL event arrives before its child exits: the outcome waits for the end of the
+       session (package_builder_poll or package_builder_cancel), where the drive is
+       measured, so the card is never built before what it says about the drive (#4202).
+       Nothing is consumed meanwhile. */
+    if (session->is_building) return false;
     /* A build for Android reports in its own dialog (player_app_apply_android_export_outcome). */
     if (player_app_build_session_is_android_export(app)) return false;
     if (session->session_generation == 0 ||
@@ -12456,8 +13212,10 @@ bool player_app_apply_build_outcome(PlayerApp *app) {
             session->failure_boundary[0] ? session->failure_boundary
                                          : "Package build failed.",
             session->log_file_path);
-    } else {
+    } else if (app->active_view == VIEW_BUILDING_PACKAGE) {
         player_app_set_view(app, VIEW_LIBRARY);
+    } else {
+        return false;
     }
     return true;
 }
@@ -12587,6 +13345,84 @@ bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
            (view != VIEW_SETUP_WIZARD || app->wizard.step == step);
 }
 
+unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial) {
+    if (!app || (unsigned)kind >= (unsigned)PLAYER_PICK_KIND_COUNT) return 0u;
+    if (++app->pick_serial == 0u) ++app->pick_serial;
+    PlayerPickTicket *ticket = &app->pick_ticket[kind];
+    ticket->serial = app->pick_serial;
+    ticket->view = (int)app->active_view;
+    ticket->wizard_step = (int)app->wizard.step;
+    ticket->flow_serial = app->content_flow_serial;
+    ticket->nav_serial = nav_serial;
+    return ticket->serial;
+}
+
+bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial,
+                            unsigned nav_serial) {
+    if (!app || (unsigned)kind >= (unsigned)PLAYER_PICK_KIND_COUNT) return false;
+    PlayerPickTicket *ticket = &app->pick_ticket[kind];
+    const char *why = NULL;
+    if (serial == 0u || serial != ticket->serial) {
+        why = "a newer request replaced it";
+    } else if (!player_app_content_flow_current(app, (PlayerView)ticket->view,
+                                                (WizardStep)ticket->wizard_step,
+                                                ticket->flow_serial) ||
+               nav_serial != ticket->nav_serial) {
+        why = "the screen that asked for it was left";
+        ticket->serial = 0u;
+    } else {
+        ticket->serial = 0u;
+        return true;
+    }
+    player_app_pick_dropped(app, kind, why);
+    return false;
+}
+
+void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why) {
+    const char *name = kind == PLAYER_PICK_APK ? "APK file" : "disc";
+    fprintf(stderr, "[PLAYER] PICK_DROPPED: a late %s picker reply was not used (%s).\n", name,
+            why);
+    if (app) player_dev_log_add(app, "picker", "a late %s picker reply was not used (%s)", name, why);
+}
+
+bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial) {
+    const bool dropped = reply->state != PLAYER_PICK_REPLY_NONE;
+    reply->latest = serial;
+    reply->serial = 0u;
+    reply->state = PLAYER_PICK_REPLY_NONE;
+    reply->path[0] = '\0';
+    reply->error[0] = '\0';
+    return dropped;
+}
+
+bool player_pick_reply_put(PlayerPickReply *reply, unsigned serial, PlayerPickReplyState state,
+                           const char *text) {
+    if (serial == 0u || serial != reply->latest) return false;
+    reply->serial = serial;
+    reply->path[0] = '\0';
+    reply->error[0] = '\0';
+    if (state == PLAYER_PICK_REPLY_PICKED && text) {
+        snprintf(reply->path, sizeof(reply->path), "%s", text);
+    } else if (state == PLAYER_PICK_REPLY_FAILED && text) {
+        snprintf(reply->error, sizeof(reply->error), "%s", text);
+    }
+    reply->state = state;
+    return true;
+}
+
+PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *serial,
+                                            char *text, size_t text_size) {
+    PlayerPickReplyState state = reply->state;
+    if (state == PLAYER_PICK_REPLY_NONE) return state;
+    if (serial) *serial = reply->serial;
+    if (text && text_size) {
+        snprintf(text, text_size, "%s",
+                 state == PLAYER_PICK_REPLY_PICKED ? reply->path : reply->error);
+    }
+    reply->state = PLAYER_PICK_REPLY_NONE;
+    return state;
+}
+
 void player_app_content_import_progress(PlayerApp *app, bool font, int percent) {
     char *status = app->content_import_notice;
     size_t size = sizeof(app->content_import_notice);
@@ -12693,6 +13529,17 @@ void player_app_wizard_cancel(PlayerApp *app) {
     }
     player_app_finish_content_import(app, false);
     player_app_set_view(app, VIEW_LIBRARY);
+}
+
+void player_app_wizard_refuse(PlayerApp *app, const char *code, const char *message) {
+    if (!app) return;
+    player_app_wizard_reset_extraction(app);
+    app->wizard.iso_selected = false;
+    snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "%s",
+             message && message[0] ? message : "This file can't be added. Choose another file.");
+    /* The code alone: the sentence can name the file's folder. */
+    player_dev_log_add(app, "setup", "%s: the Setup wizard refused the picked file",
+                       code && code[0] ? code : "ERROR_UNKNOWN");
 }
 
 void player_app_wizard_reset_extraction(PlayerApp *app) {
@@ -12829,6 +13676,10 @@ bool player_preflight_check_blocks(const PlayerPreflightCheck *check) {
 }
 
 const char *player_preflight_status_word(const PlayerPreflightCheck *check) {
+    return player_preflight_status_word_for_host(check, nk_platform_host_kind());
+}
+
+const char *player_preflight_status_word_for_host(const PlayerPreflightCheck *check, NkHostKind host) {
     if (!check) return "Unknown";
     if (check->status == PREFLIGHT_OK) return "Ready";
     if (player_preflight_check_blocks(check)) return "Can't use";
@@ -12836,7 +13687,9 @@ const char *player_preflight_status_word(const PlayerPreflightCheck *check) {
         switch (check->status) {
             case PREFLIGHT_MISSING: return "Not built yet";
             case PREFLIGHT_STALE:
-            case PREFLIGHT_INCOMPATIBLE: return "Build again";
+            case PREFLIGHT_INCOMPATIBLE:
+                return title_page_can_build_here(host) ? "Build again"
+                                                       : NK_UI_STR(WIZARD_PACKAGE_OUTDATED_DEVICE);
             default: return "Not yet";
         }
     }
@@ -12860,6 +13713,10 @@ const char *player_preflight_status_word(const PlayerPreflightCheck *check) {
 }
 
 const char *player_preflight_plain_message(const PlayerPreflightCheck *check) {
+    return player_preflight_plain_message_for_host(check, nk_platform_host_kind());
+}
+
+const char *player_preflight_plain_message_for_host(const PlayerPreflightCheck *check, NkHostKind host) {
     if (!check) return "";
     if (check->plain[0]) return check->plain;
     /* The checks speak in file, cache and profile terms for the developer log;
@@ -12893,16 +13750,19 @@ const char *player_preflight_plain_message(const PlayerPreflightCheck *check) {
         switch (check->status) {
             case PREFLIGHT_OK: return "Built and ready to play.";
             case PREFLIGHT_MISSING:
-                return "Not built yet. After you add the game, build it from the Library.";
+                return !title_page_can_build_here(host) ? NK_UI_STR(SHARED_PACKAGE_TO_PHONE)
+                    : "Not built yet. After you add the game, build it from the Library.";
             case PREFLIGHT_STALE:
             case PREFLIGHT_INCOMPATIBLE:
-                return "Built by an older version of Nakagawa. Build it again from the Library.";
+                return !title_page_can_build_here(host) ? NK_UI_STR(SHARED_PACKAGE_TO_PHONE)
+                    : "Built by an older version of Nakagawa. Build it again from the Library.";
             default:
                 return "Nakagawa can't build this game yet.";
         }
     } else if (strcmp(check->code, "DATA_ROOT") == 0) {
         if (ok) return "The game's files are ready.";
-        return "Nakagawa checks the game's files again after you build it.";
+        return !title_page_can_build_here(host) ? NK_UI_STR(WIZARD_DATA_CHECK_DEVICE)
+            : "Nakagawa checks the game's files again after you build it.";
     } else if (strcmp(check->code, "SYSTEM_FONTS") == 0) {
         if (ok) return "PSP system fonts found.";
         if (check->status == PREFLIGHT_INVALID) {
@@ -13531,11 +14391,11 @@ void player_app_refuse_homebrew_elsewhere(PlayerApp *app, const PlayerPsnPackage
         player_app_wizard_reset_extraction(app);
         app->wizard.iso_selected = false;
         snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "HOMEBREW_ALREADY_ADDED: %.120s was added before from another folder.", title);
+                 "%.120s was added before from another folder.", title);
         back = VIEW_SETUP_WIZARD;
     }
-    player_app_set_error(app, "HOMEBREW_ALREADY_ADDED", "Program added from another folder",
-                         message, "Choose another disc", back);
+    player_app_set_pick_again_error(app, "HOMEBREW_ALREADY_ADDED",
+                                    "Program added from another folder", message, back);
     if (!in_library && player_homebrew_key_valid(package->disc_id)) {
         snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
                  package->disc_id);
@@ -14228,6 +15088,12 @@ bool player_disc_image_expand(PlayerPsnPackage *package,
 }
 
 void player_app_psn_conversion_begin(PlayerApp *app, const PlayerPsnPackage *package) {
+    player_app_psn_conversion_begin_for_host(app, package, nk_platform_host_kind());
+}
+
+void player_app_psn_conversion_begin_for_host(PlayerApp *app, const PlayerPsnPackage *package,
+                                              NkHostKind host) {
+    int written;
     if (app == NULL || package == NULL) return;
     app->psn_package = *package;
     app->psn_conversion_return_view = app->active_view;
@@ -14250,23 +15116,26 @@ void player_app_psn_conversion_begin(PlayerApp *app, const PlayerPsnPackage *pac
         const char *name = player_path_base_name(package->pbp_path);
         snprintf(app->wizard.extraction_current_file,
                  sizeof(app->wizard.extraction_current_file), "%.200s", name);
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "Reading %.100s, then expanding it into a plain disc image on this PC "
-                 "unless it was added before. That needs as much free space as the game's "
-                 ".iso.", name);
-    } else if (package->homebrew) {
-        snprintf(app->wizard.extraction_current_file,
-                 sizeof(app->wizard.extraction_current_file), "%s.iso", package->disc_id);
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "Adding %.120s from its package as a disc image on this PC…",
-                 package->title[0] ? package->title : "the homebrew");
+        written = snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
+                           host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_EXPAND_DEVICE_FORMAT)
+                                                   : NK_UI_STR(WIZARD_EXPAND_FORMAT), name);
     } else {
-        snprintf(app->wizard.extraction_current_file,
-                 sizeof(app->wizard.extraction_current_file), "%s.iso", package->disc_id);
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "Converting %.120s (%s) from its PSN package into a disc image on this PC…",
-                 package->title[0] ? package->title : "the game", package->disc_id);
+        written = snprintf(app->wizard.extraction_current_file,
+                           sizeof(app->wizard.extraction_current_file), "%s.iso", package->disc_id);
+        if (written < 0) app->wizard.extraction_current_file[0] = '\0';
+        if (package->homebrew) {
+            written = snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
+                               host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_HOMEBREW_DEVICE_FORMAT)
+                                                       : NK_UI_STR(WIZARD_HOMEBREW_FORMAT),
+                               package->title[0] ? package->title : "the homebrew");
+        } else {
+            written = snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
+                               host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_PSN_DEVICE_FORMAT)
+                                                       : NK_UI_STR(WIZARD_PSN_FORMAT),
+                               package->title[0] ? package->title : "the game", package->disc_id);
+        }
     }
+    if (written < 0) app->wizard.status_message[0] = '\0';
 }
 
 bool player_app_psn_conversion_take_request(PlayerApp *app) {
@@ -16367,6 +17236,7 @@ bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan) {
     if (!app || !scan) return false;
     memset(scan, 0, sizeof(*scan));
     app->outdated.scan_requested = false;
+    if (!title_page_can_build_here(nk_platform_host_kind())) return false;
     if (!player_outdated_package_root(app, scan->user_data_root, sizeof(scan->user_data_root))) {
         return false;
     }
@@ -16385,12 +17255,21 @@ bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan) {
     for (int i = 0; i < app->game_count && scan->count < MAX_LIBRARY_GAMES; i++) {
         const GameRecord *game = &app->games[i];
         if (!player_outdated_scan_game(game)) continue;
-        snprintf(scan->disc_ids[scan->count], sizeof(scan->disc_ids[0]), "%s", game->disc_id);
+        PlayerOutdatedTitle *packages = &scan->packages[scan->count];
+        snprintf(packages->disc_id, sizeof(packages->disc_id), "%s", game->disc_id);
         snprintf(scan->iso_paths[scan->count], sizeof(scan->iso_paths[0]), "%s",
                  game->iso_path);
         /* The package PLAY starts and a rebuild builds (#4325). */
-        snprintf(scan->variants[scan->count], sizeof(scan->variants[0]), "%s",
-                 game->enhancement_package_id);
+        snprintf(packages->variant, sizeof(packages->variant), "%s", game->enhancement_package_id);
+        GameRecord candidate = {0};
+        for (int parts = 0; parts < 4 && packages->other_count < 3; ++parts) {
+            if (!player_build_variant(&app->title_enhancements[i], parts, &candidate) ||
+                strcmp(candidate.enhancement_package_id, game->enhancement_package_id) == 0) {
+                continue;
+            }
+            snprintf(packages->others[packages->other_count++], sizeof(packages->others[0]),
+                     "%s", candidate.enhancement_package_id);
+        }
         scan->count++;
     }
     app->outdated.scan_running = true;
@@ -16405,19 +17284,31 @@ void player_outdated_scan_run(PlayerOutdatedScan *scan) {
     }
     if (!scan->identity_known) return;
     for (int i = 0; i < scan->count; i++) {
-        if (!player_package_built_by_older_version(scan->user_data_root, scan->disc_ids[i],
-                                                    scan->variants[i], &scan->identity)) {
+        PlayerOutdatedTitle *packages = &scan->packages[i];
+        int old = 0;
+        for (int j = 0; j < packages->other_count; ++j) {
+            if (player_package_built_by_older_version(scan->user_data_root, packages->disc_id,
+                                                      packages->others[j], &scan->identity)) {
+                if (old != j) memcpy(packages->others[old], packages->others[j],
+                                     sizeof(packages->others[old]));
+                ++old;
+            }
+        }
+        packages->other_count = old;
+        if (!player_package_built_by_older_version(scan->user_data_root, packages->disc_id,
+                                                    packages->variant, &scan->identity)) {
             continue;
         }
         scan->outdated[i] = true;
-        scan->disc_missing[i] = scan->iso_paths[i][0] == '\0' ||
+        packages->disc_missing = scan->iso_paths[i][0] == '\0' ||
                                 !nk_platform_file_exists(scan->iso_paths[i]);
     }
 }
 
 bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game) {
     char root[NK_MAX_PATH];
-    if (!app || !game || !player_outdated_scan_game(game) ||
+    if (!app || !game || !title_page_can_build_here(nk_platform_host_kind()) ||
+        !player_outdated_scan_game(game) ||
         !player_outdated_package_root(app, root, sizeof(root))) return false;
     if (!app->outdated.identity_known) {
         char source_root[NK_MAX_PATH];
@@ -16449,14 +17340,12 @@ void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *s
     for (int i = 0; scan->identity_known && i < scan->count; i++) {
         /* The library may have changed while the worker read the packages. */
         if (!scan->outdated[i]) continue;
-        int index = player_app_find_game_by_disc_id(app, scan->disc_ids[i]);
-        if (index < 0 || strcmp(scan->variants[i], app->games[index].enhancement_package_id) != 0) {
+        const PlayerOutdatedTitle *title = &scan->packages[i];
+        int index = player_app_find_game_by_disc_id(app, title->disc_id);
+        if (index < 0 || strcmp(title->variant, app->games[index].enhancement_package_id) != 0) {
             continue;
         }
-        PlayerOutdatedTitle *title = &app->outdated.titles[app->outdated.count++];
-        snprintf(title->disc_id, sizeof(title->disc_id), "%s", scan->disc_ids[i]);
-        snprintf(title->variant, sizeof(title->variant), "%s", scan->variants[i]);
-        title->disc_missing = scan->disc_missing[i];
+        app->outdated.titles[app->outdated.count++] = *title;
     }
     if (app->outdated.count > 1) {
         qsort(app->outdated.titles, (size_t)app->outdated.count,
@@ -16520,7 +17409,7 @@ size_t player_app_rebuild_prompt_text(const PlayerApp *app, char *out, size_t ou
     return player_written_length(written, out_size);
 }
 
-void player_app_rebuild_prompt_answer(PlayerApp *app, bool rebuild_all) {
+static void player_rebuild_record_answer(PlayerApp *app, bool rebuild_all) {
     if (!app || !app->outdated.prompt_visible) return;
     app->outdated.prompt_visible = false;
     snprintf(app->settings.rebuild_prompt_version,
@@ -16531,19 +17420,30 @@ void player_app_rebuild_prompt_answer(PlayerApp *app, bool rebuild_all) {
     }
     player_dev_log_add(app, "rebuild", "prompt answered: %s",
                        rebuild_all ? "Rebuild all" : "Later");
+}
+
+void player_app_rebuild_prompt_answer(PlayerApp *app, bool rebuild_all) {
+    if (!app || !app->outdated.prompt_visible) return;
+    player_rebuild_record_answer(app, rebuild_all);
     if (rebuild_all) (void)player_app_rebuild_all(app);
 }
 
+/* An unpinned entry can resolve to any variant, so it cannot coexist
+   with a pinned entry for that disc. */
 static int player_rebuild_find_count(const PlayerRebuildQueue *queue, int count,
-                                     const char *disc_id) {
+                                     const char *disc_id, const char *variant) {
     for (int i = 0; queue && disc_id && i < count; i++) {
-        if (strcmp(queue->entries[i].disc_id, disc_id) == 0) return i;
+        const PlayerRebuildEntry *entry = &queue->entries[i];
+        if (strcmp(entry->disc_id, disc_id) == 0 &&
+            (!variant || !entry->pinned || strcmp(entry->variant, variant) == 0)) return i;
     }
     return -1;
 }
 
-static int player_rebuild_find(const PlayerRebuildQueue *queue, const char *disc_id) {
-    return queue ? player_rebuild_find_count(queue, queue->count, disc_id) : -1;
+static int player_rebuild_selected(const PlayerApp *app, const char *disc_id) {
+    int index = disc_id && *disc_id ? player_app_find_game_by_disc_id(app, disc_id) : -1;
+    return player_rebuild_find_count(&app->rebuild_queue, app->rebuild_queue.count, disc_id,
+                                      index < 0 ? NULL : app->games[index].enhancement_package_id);
 }
 
 static int player_rebuild_active_index(const PlayerRebuildQueue *queue) {
@@ -16643,11 +17543,24 @@ static bool player_played_anyway(const PlayerApp *app, const char *disc_id) {
     return false;
 }
 
+bool player_app_game_build_running(const PlayerApp *app, const GameRecord *game) {
+    return app && game && app->build_session.is_building &&
+           strcmp(app->build_session.disc_id, game->disc_id) == 0;
+}
+
+/* The build that runs is for another package of this game: the build queue
+   rebuilds its Ace or Authentic package while PLAY selects the other one. */
+static bool player_rebuild_other_package_builds(const PlayerApp *app, const GameRecord *game) {
+    return player_app_game_build_running(app, game) &&
+           !player_app_build_session_is_android_export(app) &&
+           !player_app_build_session_is_prerequisite_fetch(app) &&
+           strcmp(app->build_session.enhancement_package_id, game->enhancement_package_id) != 0;
+}
+
 bool player_app_request_play(PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     const GameRecord *game = &app->games[game_index];
-    if (app->build_session.is_building &&
-        strcmp(app->build_session.disc_id, game->disc_id) == 0) {
+    if (player_app_game_build_running(app, game)) {
         player_app_discard_launch_request(app);
         player_dev_log_add(app, "launch", "%s: not started while its package rebuilds",
                            game->disc_id);
@@ -16676,8 +17589,23 @@ bool player_app_rebuild_reminder_visible(const PlayerApp *app) {
            player_app_find_game_by_disc_id(app, app->outdated.reminder_disc_id) >= 0;
 }
 
+/* A build of the reminder's game that starts under the open reminder closes it:
+   Play anyway would be refused while the package rebuilds, and the game's page
+   already says it rebuilds (REBUILDING, as for PLAY with no reminder). Closing it
+   for good, not hiding it, keeps it from coming back when the build ends (#4658). */
+static void player_rebuild_reminder_close_if_building(PlayerApp *app) {
+    if (app->outdated.reminder_visible && app->build_session.is_building &&
+        strcmp(app->build_session.disc_id, app->outdated.reminder_disc_id) == 0) {
+        app->outdated.reminder_visible = false;
+        player_dev_log_add(app, "launch", "%s: reminder closed, its package rebuilds",
+                           app->outdated.reminder_disc_id);
+    }
+}
+
 void player_app_rebuild_reminder_play_anyway(PlayerApp *app) {
-    if (!app || !app->outdated.reminder_visible) return;
+    if (!app) return;
+    player_rebuild_reminder_close_if_building(app);
+    if (!app->outdated.reminder_visible) return;
     app->outdated.reminder_visible = false;
     int index = player_app_find_game_by_disc_id(app, app->outdated.reminder_disc_id);
     if (index < 0) return;
@@ -16705,7 +17633,8 @@ void player_app_rebuild_reminder_rebuild_now(PlayerApp *app) {
 const PlayerRebuildEntry *player_app_rebuild_entry(const PlayerApp *app,
                                                    const GameRecord *game) {
     if (!app || !game || !game->disc_id[0]) return NULL;
-    int index = player_rebuild_find(&app->rebuild_queue, game->disc_id);
+    int index = player_rebuild_find_count(&app->rebuild_queue, app->rebuild_queue.count,
+                                          game->disc_id, game->enhancement_package_id);
     return index >= 0 ? &app->rebuild_queue.entries[index] : NULL;
 }
 
@@ -16823,10 +17752,12 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
     for (int i = 0; i < app->rebuild_queue.count; i++) {
         /* Disc IDs are checked to be plain letters, digits, - and _ when they
            are read back, so they need no escaping. */
-        fprintf(f, "%s\n    {\"disc_id\": \"%s\", \"kind\": \"%s\", \"state\": \"%s\"}",
-                i ? "," : "", app->rebuild_queue.entries[i].disc_id,
-                player_queue_kind_name(app->rebuild_queue.entries[i].kind),
-                player_rebuild_state_name(app->rebuild_queue.entries[i].state));
+        const PlayerRebuildEntry *entry = &app->rebuild_queue.entries[i];
+        fprintf(f, "%s\n    {\"disc_id\": \"%s\", \"kind\": \"%s\", \"state\": \"%s\"",
+                i ? "," : "", entry->disc_id, player_queue_kind_name(entry->kind),
+                player_rebuild_state_name(entry->state));
+        if (entry->pinned) fprintf(f, ", \"variant\": \"%s\"", entry->variant);
+        fputc('}', f);
     }
     fprintf(f, "\n  ]\n}\n");
     bool ok = fflush(f) == 0;
@@ -16841,7 +17772,8 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
 bool player_app_rebuild_queue_load(PlayerApp *app) {
     char path[MAX_PATH_LEN];
     char marker[MAX_PATH_LEN];
-    if (!app || !player_app_rebuild_queue_path(app, path, sizeof(path))) return false;
+    if (!app || !title_page_can_build_here(nk_platform_host_kind()) ||
+        !player_app_rebuild_queue_path(app, path, sizeof(path))) return false;
     bool marked = player_app_rebuild_queue_paused_path(app, marker, sizeof(marker)) &&
                   nk_platform_file_exists(marker);
     if (!nk_platform_file_exists(path)) {
@@ -16877,7 +17809,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
     int64_t schema = 0;
     const NkJsonNode *titles = root ? nk_json_obj_get(root, "titles") : NULL;
     const char *format = root ? nk_json_get_string(nk_json_obj_get(root, "format")) : NULL;
-    if (!root || root->type != NK_JSON_OBJECT || root->u.obj.count != 3) {
+    if (!root || root->type != NK_JSON_OBJECT) {
         why = "is not a rebuild queue";
     } else if (!format || strcmp(format, PLAYER_REBUILD_QUEUE_FORMAT) != 0) {
         why = "has another format";
@@ -16887,7 +17819,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
     } else if (schema > PLAYER_REBUILD_QUEUE_SCHEMA_VERSION) {
         why = "was written by a newer Nakagawa";
         app->rebuild_queue.file_is_newer = true;
-    } else if (!titles || titles->type != NK_JSON_ARRAY ||
+    } else if (root->u.obj.count != 3 || !titles || titles->type != NK_JSON_ARRAY ||
                nk_json_array_count(titles) > MAX_LIBRARY_GAMES) {
         why = "has no valid title list";
     }
@@ -16899,14 +17831,18 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
         PlayerRebuildState state;
         /* Schema 1 queued only rebuilds and had no kind. */
         PlayerQueueKind kind = PLAYER_QUEUE_REBUILD;
-        size_t members = schema == 1 ? 2u : 3u;
+        const NkJsonNode *target = schema == 3 ? nk_json_obj_get(item, "variant") : NULL;
+        const char *variant = target ? nk_json_get_string(target) : NULL;
+        size_t members = schema == 1 ? 2u : target ? 4u : 3u;
         if (!item || item->type != NK_JSON_OBJECT || item->u.obj.count != members ||
             !player_rebuild_disc_id_valid(disc_id) ||
             !player_rebuild_state_from_name(
                 nk_json_get_string(nk_json_obj_get(item, "state")), &state) ||
             (schema >= 2 && !player_queue_kind_from_name(
                 nk_json_get_string(nk_json_obj_get(item, "kind")), &kind)) ||
-            player_rebuild_find_count(queue, count, disc_id) >= 0) {
+            (target && (!variant || kind != PLAYER_QUEUE_REBUILD ||
+                        (*variant && !nk_title_manifest_enhancement_variant_valid(variant)))) ||
+            player_rebuild_find_count(queue, count, disc_id, variant) >= 0) {
             why = "has an invalid title";
             break;
         }
@@ -16914,6 +17850,9 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
                  disc_id);
         queue->entries[count].state = state;
         queue->entries[count].kind = kind;
+        queue->entries[count].pinned = target != NULL;
+        snprintf(queue->entries[count].variant, sizeof(queue->entries[count].variant), "%s",
+                 variant ? variant : "");
         count++;
     }
     if (root) nk_json_free(root);
@@ -16935,9 +17874,9 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
     player_dev_log_add(app, "rebuild", "build queue %s with %d titles%s",
                        queue->held ? "loaded, paused," : "resumed", count,
                        schema == 1 ? " (from a schema 1 rebuild queue)" : "");
-    /* Schema 1 becomes schema 2 on disk at once: every title a rebuild. */
-    if (schema == 1 && !player_app_rebuild_queue_save(app)) {
-        player_dev_log_add(app, "rebuild", "the schema 1 queue file could not be rewritten");
+    /* Legacy entries still follow PLAY when their turn comes. */
+    if (schema < PLAYER_REBUILD_QUEUE_SCHEMA_VERSION && !player_app_rebuild_queue_save(app)) {
+        player_dev_log_add(app, "rebuild", "the old queue file could not be rewritten");
     }
     return true;
 }
@@ -16951,9 +17890,11 @@ static void player_rebuild_queue_drop(PlayerRebuildQueue *queue, int index) {
 /* Adds (or re-queues) one title, last in the queue. */
 static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, PlayerQueueKind kind) {
     PlayerRebuildQueue *queue = &app->rebuild_queue;
-    if (!player_rebuild_disc_id_valid(disc_id) ||
-        player_app_find_game_by_disc_id(app, disc_id) < 0) return false;
-    int index = player_rebuild_find(queue, disc_id);
+    if (!player_rebuild_disc_id_valid(disc_id)) return false;
+    int game = player_app_find_game_by_disc_id(app, disc_id);
+    if (game < 0) return false;
+    const char *variant = app->games[game].enhancement_package_id;
+    int index = player_rebuild_find_count(queue, queue->count, disc_id, variant);
     if (index >= 0) {
         if (queue->entries[index].state == PLAYER_REBUILD_PENDING ||
             queue->entries[index].state == PLAYER_REBUILD_ACTIVE) return false;
@@ -16961,10 +17902,15 @@ static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, Player
         player_rebuild_queue_drop(queue, index);
     }
     if (queue->count >= MAX_LIBRARY_GAMES) return false;
+    bool siblings = player_rebuild_find_count(queue, queue->count, disc_id, NULL) >= 0;
+    if (siblings && kind != PLAYER_QUEUE_REBUILD) return false;
     snprintf(queue->entries[queue->count].disc_id,
              sizeof(queue->entries[queue->count].disc_id), "%s", disc_id);
     queue->entries[queue->count].state = PLAYER_REBUILD_PENDING;
     queue->entries[queue->count].kind = kind;
+    queue->entries[queue->count].pinned = siblings;
+    snprintf(queue->entries[queue->count].variant, sizeof(queue->entries[queue->count].variant),
+             "%s", siblings ? variant : "");
     queue->count++;
     return true;
 }
@@ -17024,6 +17970,26 @@ bool player_app_build_queue_has_waiting(const PlayerApp *app) {
     return false;
 }
 
+int player_app_build_queue_entry_game(const PlayerApp *app, int entry) {
+    if (!app || !app->rebuild_queue.active || entry < 0 || entry >= app->rebuild_queue.count ||
+        entry >= MAX_LIBRARY_GAMES ||
+        !player_rebuild_waiting(&app->rebuild_queue.entries[entry])) {
+        return -1;
+    }
+    return player_app_find_game_by_disc_id(app, app->rebuild_queue.entries[entry].disc_id);
+}
+
+bool player_app_build_queue_offers_pause(const PlayerApp *app) {
+    if (!app || !app->rebuild_queue.active || app->rebuild_queue.paused ||
+        app->rebuild_queue.held) {
+        return false;
+    }
+    for (int i = 0; i < app->rebuild_queue.count; i++) {
+        if (player_app_build_queue_entry_game(app, i) >= 0) return true;
+    }
+    return false;
+}
+
 int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int *out_total) {
     int place = 0;
     int total = 0;
@@ -17031,9 +17997,10 @@ int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int 
         /* The one building was the first that waited when it started, and
            nothing moves past it, so it is always first. */
         int active = player_rebuild_active_index(&app->rebuild_queue);
+        int selected = player_rebuild_selected(app, disc_id);
         if (active >= 0) {
             total = 1;
-            if (disc_id && strcmp(app->rebuild_queue.entries[active].disc_id, disc_id) == 0) {
+            if (active == selected) {
                 place = 1;
             }
         }
@@ -17041,7 +18008,7 @@ int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int 
             const PlayerRebuildEntry *entry = &app->rebuild_queue.entries[i];
             if (entry->state != PLAYER_REBUILD_PENDING) continue;
             total++;
-            if (disc_id && strcmp(entry->disc_id, disc_id) == 0) place = total;
+            if (i == selected) place = total;
         }
     }
     if (out_total) *out_total = total;
@@ -17050,11 +18017,13 @@ int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int 
 
 bool player_app_build_queue_remove(PlayerApp *app, const char *disc_id) {
     if (!app || !app->rebuild_queue.active) return false;
+    return player_app_build_queue_edit(app, player_rebuild_selected(app, disc_id), 0);
+}
+
+static bool player_queue_remove_at(PlayerApp *app, int index) {
     PlayerRebuildQueue *queue = &app->rebuild_queue;
-    int index = player_rebuild_find(queue, disc_id);
-    if (index < 0 || queue->entries[index].state != PLAYER_REBUILD_PENDING) return false;
+    player_dev_log_add(app, "rebuild", "%s removed from the build queue", queue->entries[index].disc_id);
     player_rebuild_queue_drop(queue, index);
-    player_dev_log_add(app, "rebuild", "%s removed from the build queue", disc_id);
     if (!player_app_build_queue_has_waiting(app)) {
         /* Nothing waits: the queue ends, and its file goes. */
         queue->active = false;
@@ -17069,9 +18038,15 @@ bool player_app_build_queue_remove(PlayerApp *app, const char *disc_id) {
 
 bool player_app_build_queue_move(PlayerApp *app, const char *disc_id, int direction) {
     if (!app || !app->rebuild_queue.active || direction == 0) return false;
+    return player_app_build_queue_edit(app, player_rebuild_selected(app, disc_id), direction);
+}
+
+bool player_app_build_queue_edit(PlayerApp *app, int index, int direction) {
+    if (!app || !app->rebuild_queue.active) return false;
     PlayerRebuildQueue *queue = &app->rebuild_queue;
-    int index = player_rebuild_find(queue, disc_id);
-    if (index < 0 || queue->entries[index].state != PLAYER_REBUILD_PENDING) return false;
+    if (index < 0 || index >= queue->count ||
+        queue->entries[index].state != PLAYER_REBUILD_PENDING) return false;
+    if (!direction) return player_queue_remove_at(app, index);
     int step = direction < 0 ? -1 : 1;
     int other = index + step;
     /* Past finished titles, and past waiting ones whose game left the library
@@ -17091,9 +18066,12 @@ bool player_app_build_queue_move(PlayerApp *app, const char *disc_id, int direct
     PlayerRebuildEntry moved = queue->entries[index];
     queue->entries[index] = queue->entries[other];
     queue->entries[other] = moved;
-    int total = 0;
-    int place = player_app_build_queue_place(app, disc_id, &total);
-    player_dev_log_add(app, "rebuild", "%s moved to %d of %d in the build queue", disc_id,
+    int place = 0, total = 0;
+    for (int i = 0; i < queue->count; ++i) {
+        if (player_rebuild_waiting(&queue->entries[i])) ++total;
+        if (i == other) place = total;
+    }
+    player_dev_log_add(app, "rebuild", "%s moved to %d of %d in the build queue", moved.disc_id,
                        place, total);
     (void)player_app_rebuild_queue_save(app);
     return true;
@@ -17129,6 +18107,75 @@ bool player_app_build_queue_resume(PlayerApp *app) {
     return true;
 }
 
+bool player_app_rebuild_has_others(const PlayerApp *app, const char *disc_id) {
+    if (!app) return false;
+    if (disc_id) {
+        const PlayerOutdatedTitle *title = player_outdated_find(app, disc_id);
+        return title && title->other_count > 0;
+    }
+    for (int i = 0; i < app->outdated.count; ++i) {
+        if (app->outdated.titles[i].other_count) return true;
+    }
+    return false;
+}
+
+/* Commit the whole choice or none of it. Never silently lose the last few
+   packages of a large library when the queue is full. */
+bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id) {
+    if (!app) return false;
+    PlayerRebuildQueue *next = malloc(sizeof(*next));
+    if (!next) {
+        player_app_set_build_error(app, "preflight", "Not enough memory for the build queue.", "");
+        return false;
+    }
+    *next = app->rebuild_queue;
+    if (!next->active) {
+        next->count = 0;
+        next->build_generation = 0;
+    }
+    int added = 0;
+    for (int i = 0; i < app->outdated.count; ++i) {
+        const PlayerOutdatedTitle *title = &app->outdated.titles[i];
+        if (disc_id && strcmp(title->disc_id, disc_id) != 0) continue;
+        int index = player_app_find_game_by_disc_id(app, title->disc_id);
+        if (index < 0 || !player_rebuild_disc_id_valid(title->disc_id) ||
+            strcmp(title->variant, app->games[index].enhancement_package_id) != 0) continue;
+        for (int j = 0; j <= title->other_count; ++j) {
+            const char *variant = j ? title->others[j - 1] : title->variant;
+            GameRecord target;
+            if (!player_rebuild_target(app, index, variant, &target) ||
+                !player_app_selected_package_outdated(app, &target)) continue;
+            int at = player_rebuild_find_count(next, next->count, title->disc_id, variant);
+            if (at >= 0) {
+                PlayerRebuildEntry *waiting = &next->entries[at];
+                if (waiting->state == PLAYER_REBUILD_ACTIVE ||
+                    (waiting->state == PLAYER_REBUILD_PENDING && waiting->pinned)) continue;
+                player_rebuild_queue_drop(next, at);
+            }
+            if (next->count >= MAX_LIBRARY_GAMES) {
+                free(next);
+                player_app_set_build_error(app, "preflight",
+                    "The queue is full. Rebuild fewer games at a time.", "");
+                return false;
+            }
+            PlayerRebuildEntry *entry = &next->entries[next->count++];
+            entry->kind = PLAYER_QUEUE_REBUILD;
+            entry->state = PLAYER_REBUILD_PENDING;
+            entry->pinned = true;
+            snprintf(entry->disc_id, sizeof(entry->disc_id), "%s", title->disc_id);
+            snprintf(entry->variant, sizeof(entry->variant), "%s", variant);
+            ++added;
+        }
+    }
+    app->rebuild_queue = *next;
+    free(next);
+    if (!disc_id) player_rebuild_record_answer(app, true);
+    else app->outdated.reminder_visible = false;
+    app->outdated.scan_requested = true;
+    player_dev_log_add(app, "rebuild", "%d outdated packages queued", added);
+    return player_rebuild_queue_start(app, added);
+}
+
 bool player_app_rebuild_all(PlayerApp *app) {
     if (!app) return false;
     player_rebuild_queue_begin_run(app);
@@ -17144,9 +18191,26 @@ bool player_app_rebuild_all(PlayerApp *app) {
 }
 
 bool player_app_rebuild_queue_owns_build(const PlayerApp *app) {
-    return app && app->rebuild_queue.active && app->rebuild_queue.build_generation != 0 &&
-           app->rebuild_queue.build_generation == app->build_session.session_generation &&
-           player_rebuild_active_index(&app->rebuild_queue) >= 0;
+    if (!app || !app->rebuild_queue.active || !app->rebuild_queue.build_generation ||
+        app->rebuild_queue.build_generation != app->build_session.session_generation ||
+        player_app_build_session_is_prerequisite_fetch(app) ||
+        player_app_build_session_is_android_export(app)) return false;
+    int active = player_rebuild_active_index(&app->rebuild_queue);
+    if (active < 0) return false;
+    const PlayerRebuildEntry *entry = &app->rebuild_queue.entries[active];
+    return strcmp(app->build_session.disc_id, entry->disc_id) == 0 &&
+           (!entry->pinned || strcmp(app->build_session.enhancement_package_id, entry->variant) == 0);
+}
+
+bool player_app_rebuild_check_target(const PlayerApp *app, int index, GameRecord *target) {
+    if (!target || !player_app_rebuild_queue_owns_build(app) || index < 0 ||
+        index != player_app_find_built_game(app, app->build_session.disc_id,
+                                            app->build_session.iso_path)) return false;
+    *target = app->games[index];
+    snprintf(target->enhancement_package_id, sizeof(target->enhancement_package_id), "%s",
+             app->build_session.enhancement_package_id);
+    target->enhancement_hook_only = app->build_session.enhancement_hook_only;
+    return true;
 }
 
 /* The queue is done once nothing is pending or building. Its entries stay in
@@ -17169,18 +18233,28 @@ static void player_rebuild_queue_settle(PlayerApp *app) {
 }
 
 void player_app_rebuild_queue_build_checked(PlayerApp *app, bool ok) {
-    if (!app) return;
+    if (!player_app_rebuild_queue_owns_build(app)) return;
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     int active = player_rebuild_active_index(queue);
     if (active < 0) return;
     PlayerRebuildEntry *entry = &queue->entries[active];
+    if (player_app_rebuild_queue_owns_build(app) && app->build_session.is_cancelled)
+        ok = false;
     entry->state = ok ? PLAYER_REBUILD_DONE : PLAYER_REBUILD_FAILED;
+    /* The queue's own build is checked once, here: its check has reported. */
+    if (queue->build_generation != 0 &&
+        queue->build_generation == app->build_check_outstanding_generation) {
+        player_app_build_check_reported(app);
+    }
     queue->build_generation = 0;
     if (entry->kind == PLAYER_QUEUE_BUILD) {
         player_dev_log_add(app, "rebuild", ok ? "%s built" :
                            "%s: the build did not finish; the queue goes on", entry->disc_id);
     } else {
-        if (ok) player_outdated_remove(app, entry->disc_id);
+        const PlayerOutdatedTitle *title = player_outdated_find(app, entry->disc_id);
+        if (ok && title && strcmp(title->variant, app->build_session.enhancement_package_id) == 0) {
+            player_outdated_remove(app, entry->disc_id);
+        }
         player_dev_log_add(app, "rebuild", ok ? "%s rebuilt" :
                            "%s: the rebuild did not finish; its old package stays",
                            entry->disc_id);
@@ -17194,8 +18268,11 @@ void player_app_rebuild_queue_build_checked(PlayerApp *app, bool ok) {
    install (#4470). A cancelled retry pauses the queue again in its next step. */
 static void player_rebuild_queue_retry_tools(PlayerApp *app) {
     PlayerRebuildQueue *queue = &app->rebuild_queue;
-    int index = player_rebuild_find(queue, app->prerequisites.disc_id);
-    if (!queue->active || index < 0 || player_rebuild_active_index(queue) >= 0 ||
+    int index = player_rebuild_find_count(queue, queue->count, app->prerequisites.disc_id,
+                                          app->prerequisites.variant);
+    if (!app->prerequisites.from_queue || !queue->active || index < 0 ||
+        queue->entries[index].pinned != app->prerequisites.pinned ||
+        player_rebuild_active_index(queue) >= 0 ||
         queue->entries[index].state != PLAYER_REBUILD_PENDING ||
         app->build_session.is_building) return;
     queue->entries[index].state = PLAYER_REBUILD_ACTIVE;
@@ -17213,25 +18290,19 @@ static bool player_prerequisite_flow_active(const PlayerApp *app) {
 }
 
 void player_app_rebuild_queue_step(PlayerApp *app) {
-    if (!app || !app->rebuild_queue.active) return;
+    if (!app) return;
+    player_rebuild_reminder_close_if_building(app);
+    if (!app->rebuild_queue.active) return;
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     int active = player_rebuild_active_index(queue);
     if (active >= 0) {
         PlayerRebuildEntry *entry = &queue->entries[active];
         if (app->build_session.is_building) {
-            /* The build the queue asked for, possibly started again after the
-               tool download: adopt its session. The download itself runs in
-               the session the queue's start made, with the title's disc ID,
-               and is not the build (#4309). */
-            if (queue->build_generation == 0 &&
-                !player_app_build_session_is_prerequisite_fetch(app) &&
-                strcmp(app->build_session.disc_id, entry->disc_id) == 0) {
-                queue->build_generation = app->build_session.session_generation;
-            }
+            /* Only start and prerequisite resume can assign ownership. A
+               different build of this same disc may be running instead. */
             return;
         }
-        if (queue->build_generation != 0 &&
-            queue->build_generation == app->build_session.session_generation) {
+        if (player_app_rebuild_queue_owns_build(app)) {
             /* Ended: a failure or cancel reaches the queue through
                player_app_apply_build_outcome, a finished build through the
                check after it (player_app_rebuild_queue_build_checked). */
@@ -17244,7 +18315,8 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         queue->paused = true;
         queue->build_generation = 0;
         /* Its build tools download failed: that card's Retry download goes on with it. */
-        app->prerequisites.queue_retry = app->prerequisites.phase == PLAYER_PREREQ_FAILED &&
+        app->prerequisites.queue_retry = app->prerequisites.from_queue &&
+                                         app->prerequisites.phase == PLAYER_PREREQ_FAILED &&
                                          strcmp(app->prerequisites.disc_id, entry->disc_id) == 0;
         player_dev_log_add(app, "rebuild", "%s: its build did not start; the queue waits",
                            entry->disc_id);
@@ -17264,8 +18336,15 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         queue->deferred_start_error.error_code[0] = '\0';
     }
     /* Paused: the person's Pause, or a build that could not start. A build
-       that ran when Pause came was followed above; no next one starts. */
+       that ran when Pause came was followed above; no next one starts. A cancelled
+       build whose process has not ended yet still owns the session, and a start now
+       would be refused and pause the queue: wait, and the next game starts by itself
+       once package_builder_poll has reaped it. A finished build whose package check
+       has not reported keeps its session, whoever started it: the next build would
+       drop that check (#4558). */
     if (queue->paused || queue->held || app->build_session.is_building ||
+        app->build_session.stop_pending ||
+        player_app_build_check_outstanding(app) ||
         app->launch_pending || player_prerequisite_flow_active(app)) return;
     /* First, every waiting game the queue has nothing to build for leaves the
        run, wherever it stands: gone from the library, or built some other way
@@ -17276,7 +18355,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         const PlayerRebuildEntry *entry = &queue->entries[i];
         if (entry->state != PLAYER_REBUILD_PENDING) continue;
         int index = player_app_find_game_by_disc_id(app, entry->disc_id);
-        bool rebuilt_since = entry->kind == PLAYER_QUEUE_REBUILD &&
+        bool rebuilt_since = !entry->pinned && entry->kind == PLAYER_QUEUE_REBUILD &&
             app->outdated.scanned && app->outdated.identity_known &&
             index >= 0 && !player_app_game_is_outdated(app, &app->games[index]) &&
             !player_app_selected_package_outdated(app, &app->games[index]);
@@ -17305,6 +18384,20 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                                entry->disc_id);
             continue;
         }
+        if (entry->pinned) {
+            GameRecord target;
+            if (!player_rebuild_target(app, index, entry->variant, &target)) {
+                entry->state = PLAYER_REBUILD_FAILED;
+                player_dev_log_add(app, "rebuild", "%s: build option no longer available",
+                                   entry->disc_id);
+                continue;
+            }
+            if (!player_app_selected_package_outdated(app, &target)) {
+                player_dev_log_add(app, "rebuild", "%s: package no longer outdated", entry->disc_id);
+                player_rebuild_queue_drop(queue, i--);
+                continue;
+            }
+        }
         if (!player_app_build_package_preflight(app, index, true)) {
             /* This title's own inputs refuse the build (its card shows why);
                the rest of the queue goes on. */
@@ -17320,7 +18413,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                            entry->kind == PLAYER_QUEUE_BUILD ? "build" : "rebuild");
         bool in_setup = app->active_view == VIEW_SETUP_WIZARD;
         uint64_t previous_generation = app->build_session.session_generation;
-        if (!player_app_start_package_build_view(app, index, false, NULL)) {
+        if (!player_app_start_package_build_view(app, index, false, NULL, entry)) {
             if (in_setup && app->active_view == VIEW_ERROR) {
                 queue->deferred_start_error = app->last_error;
                 app->active_view = VIEW_SETUP_WIZARD;
@@ -17355,6 +18448,20 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
     if (entry) {
         out->kind = entry->kind;
         out->queue_place = player_rebuild_run_place(app, game->disc_id, &out->queue_total);
+    }
+    if (player_rebuild_other_package_builds(app, game)) {
+        out->other_building = true;
+        /* Keep the selected package's place instead of showing the other
+           package's compile progress against a waiting entry. */
+        if (out->queue_place > 0) {
+            out->word = NK_UI_STR(ADAPTER_LIBRARY_QUEUED);
+            out->detail = NK_UI_STR(ADAPTER_LIBRARY_WAIT_FOR_REBUILDS);
+        } else {
+            out->word = NK_UI_STR(ADAPTER_LIBRARY_REBUILDING);
+            out->detail = NK_UI_STR(ADAPTER_LIBRARY_OTHER_REBUILD);
+            out->fraction = package_builder_compile_fraction(&app->build_session);
+        }
+        return true;
     }
     if (entry && entry->kind == PLAYER_QUEUE_BUILD) {
         /* A first build from the queue: it waits, builds, or says it did not. */
