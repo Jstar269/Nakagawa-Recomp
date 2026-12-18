@@ -11,7 +11,9 @@ source file is vendored here.
 Written for this project with Claude Code (Claude Opus 5.5) from the documented formats, GPL-3.0-or-later:
 
 - `nk_ld_launcher.c`: starts `libnk_lld.so` as `ld.lld`. Android runs only `lib*.so` files from an app's native library
-  folder, and lld chooses its role from its program name.
+  folder, and lld chooses its role from its program name. The same launcher is staged a second time as `libnk_cc.so`,
+  and picks its role from the name it runs under: as `libnk_cc.so` it starts `libnk_clang.so` as `clang` with the
+  sysroot, the resource directory and `libnk_ld.so` as the linker already set (from `NK_ANDROID_TOOLCHAIN_DIR`).
 - `nk_python_launcher.c`: `libnk_python.so`, the `python` program, which the CPython release for Android does not
   include. It runs Python's own command line (`Py_BytesMain`).
 - `sysroot-inputs.json`: the pins below.
@@ -30,13 +32,14 @@ SHA-256 in `sysroot-inputs.json` (which also records each file's git blob ID).
 | [AOSP system/logging](https://android.googlesource.com/platform/system/logging) | `android-16.0.0_r4`, `58dac317ea08b8f275ebd01ce864acab2de30b93` | `liblog/include/android/log.h`, `liblog/liblog.map.txt` | Apache-2.0 |
 | [AOSP frameworks/base](https://android.googlesource.com/platform/frameworks/base) | `android-16.0.0_r4`, `45034f0663f960d9ee5fb0a101a4732b71f6e2f4` | `native/android/libandroid.map.txt` | Apache-2.0 |
 | [AOSP frameworks/native](https://android.googlesource.com/platform/frameworks/native) | `android-16.0.0_r4`, `fcbde2bcff56ca1d7bec9cabf8bdca5e288bf103` | `vulkan/libvulkan/libvulkan.map.txt` | Apache-2.0 |
+| [AOSP libnativehelper](https://android.googlesource.com/platform/libnativehelper) | `android-16.0.0_r4`, `2d584ec2da2c5271ed1576593c6590d652806f0d` | `include_jni/jni.h` (the runtime's Android code includes it) | Apache-2.0 |
 | [Khronos Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) | `v1.4.363`, `6802bb4733b63ed5efd3adb308a6c885ef180ea1` | `include/vulkan/*.h`, `include/vk_video/*.h` | Apache-2.0 OR MIT |
 | [SPDX license-list-data](https://github.com/spdx/license-list-data) | `v3.29.0`, `31ba1a50e5397e00a304dbadc76531740e89ee48` | `text/GPL-2.0-only.txt`, `text/Linux-syscall-note.txt` | the licence texts themselves |
 
 What the archive holds:
 
 - headers, laid out as the NDK lays them out: bionic's, the kernel's (`asm-arm64/asm` under
-  `aarch64-linux-android/asm`), `android/log.h`, and the Vulkan headers;
+  `aarch64-linux-android/asm`), `android/log.h`, `jni.h`, and the Vulkan headers;
 - crt objects (`crtbegin_dynamic.o`, `crtbegin_so.o`, `crtend_android.o`, `crtend_so.o`, `crt_pad_segment.o`)
   compiled from bionic's sources by the project's clang;
 - stub shared libraries generated from the symbol files: `libc.so`, `libm.so` and `libdl.so` versioned, and `liblog.so`,
@@ -64,7 +67,7 @@ What the APK carries, from `tools/android_toolchain.py`'s staging step:
 
 - `jniLibs/arm64-v8a/libnk_clang.so` and `libnk_lld.so` (the device binaries, linked without a symbol table so that
   two builds give the same bytes; a crash trace from them therefore shows only addresses, and symbolizing one needs a
-  relink of the same build folder without `--strip-all`) and `libnk_ld.so` (the launcher);
+  relink of the same build folder without `--strip-all`) and `libnk_ld.so` and `libnk_cc.so` (the launcher, under its two names);
 - `assets/toolchain/sysroot.tar` (above) and `clang-resource.tar` (clang's own headers, the builtins and libunwind);
 - `assets/toolchain/NOTICES/llvm/<project>/LICENSE.TXT` for llvm, clang, lld, compiler-rt, libunwind, libcxxabi and
   libcxx, copied from the checked tarball;

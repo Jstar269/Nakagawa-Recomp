@@ -10460,6 +10460,53 @@ class NativePlayerUiTests(unittest.TestCase):
                                             "RUNTIME_PREMATURE_EXIT", "RUNTIME_ERROR_EXIT"),
                       run["stdout"])
 
+    REBUILD_SECOND = str(0x4533)  # PLAYER_UI_ID_REBUILD_SECOND: Later, Play anyway
+
+    def test_a_bare_confirm_on_the_older_build_prompts_rebuilds_nothing(self) -> None:
+        """Owner decision 2026-12-17: Later and Play anyway hold the first focus.
+
+        The update's prompt opens on Later and a launch's reminder on Play anyway,
+        on every platform, so Return answers them without a rebuild: Return closes
+        the prompt, Return opens the title, PLAY shows the reminder, and one more
+        Return starts the game with no build queued or started. Failing-before:
+        both opened on the rebuild, so the first Return queued every older game."""
+        run = self.run_player(
+            "ready",
+            (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}",
+             "KEY_RETURN", "WAIT_MS=300",            # the prompt: Later
+             "KEY_RETURN", "WAIT_MS=400",            # open the title
+             "KEY_RETURN", "WAIT_MS=300",            # PLAY: the reminder
+             "KEY_RETURN", "WAIT_MS=2000"),          # Play anyway
+            post_build_ready=True, wait_background=True,
+            package_built_by="v0.0.1",
+            env_extra=self.CLI_INSTALL_ROOT,
+        )
+        self.assert_next_ui_active(str(run["stdout"]))
+        self.assertIn("wait_outdated_scan result=PASS outdated=1 prompt=1", str(run["stdout"]))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        prompted = [frame for frame in frames if frame.get("rebuild_prompt", "0") == "1" and
+                    frame["next_route"] == self.ROUTE_REBUILD]
+        self.assertTrue(prompted, run["stdout"])
+        self.assertEqual(prompted[-1]["next_focus"], self.REBUILD_SECOND, "the prompt opens on Later")
+        after = frames[frames.index(prompted[-1]) + 1:]
+        self.assertTrue(after and all(frame.get("rebuild_prompt", "0") == "0" for frame in after),
+                        "Return on the prompt answers Later")
+        reminded = [frame for frame in after if frame.get("rebuild_reminder", "0") == "1" and
+                    frame["next_route"] == self.ROUTE_REBUILD]
+        self.assertTrue(reminded, "PLAY on an outdated game asks first")
+        self.assertEqual(reminded[-1]["next_focus"], self.REBUILD_SECOND,
+                         "the reminder opens on Play anyway")
+        launched = frames[frames.index(reminded[-1]) + 1:]
+        self.assertIn("1", [frame["launch_pending"] for frame in launched], run["stdout"])
+        self.assertTrue(all(frame.get("rebuild_queue", "0") == "0" and
+                            frame.get("rebuild_queue_active", "0") == "0" and
+                            frame.get("package_building", "0") == "0" for frame in frames),
+                        "a bare confirm queued or started no build")
+        self.assertIn(frames[-1]["error"], ("RUNTIME_NOT_FOUND", "PROCESS_SPAWN_FAILED",
+                                            "RUNTIME_PREMATURE_EXIT", "RUNTIME_ERROR_EXIT"),
+                      run["stdout"])
+
     def test_package_built_by_this_nakagawa_is_not_outdated(self) -> None:
         """The player's own build identity matches what package_cache.py records.
 

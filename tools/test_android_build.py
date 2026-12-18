@@ -1906,6 +1906,67 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn('return new File(context.getFilesDir(), "Nakagawa");', host)
         self.assertIn('setenv("NK_ANDROID_DATA_DIR", data.getAbsolutePath());', host)
 
+    def test_the_phone_s_build_tree_ships_only_with_the_toolchain(self) -> None:
+        """-Pnk.toolchain also bundles the project source and the SDL headers the on-device package
+        build needs (assets/toolchain/build-tree.tar and sdl3-include.tar, written by
+        tools/android_toolchain.py --build-tree); the host unpacks both to toolchain/ and, without
+        nk.toolchain, the default APK's tasks and asset roots do not change."""
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        script = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", gradle, flags=re.S))
+
+        # The task exists only when nk.toolchain is set, and runs the tool's --build-tree mode.
+        self.assertEqual(script.count('"stageBuildTree"'), 1)
+        self.assertIn("val stageBuildTree = toolchain?.let {", script)
+        task = script[script.index('tasks.register<Exec>("stageBuildTree")'):]
+        task = task[:task.index("\n}\n")]
+        self.assertIn("dependsOn(fetchNativeDeps)", task)
+        self.assertIn("workingDir = repoRoot", task)
+        command = re.search(r"commandLine\((.*?)\n        \)", task, flags=re.S)
+        self.assertIsNotNone(command, "stageBuildTree runs one command")
+        assert command is not None
+        self.assertEqual(
+            [re.sub(r"\s+", " ", line.strip()) for line in command.group(1).strip().splitlines()],
+            ['pythonProgram, "-I", File(repoRoot, "tools/android_toolchain.py").path,',
+             '"--build-tree", out.path, "--repo", repoRoot.path,',
+             '"--sdl3-include", File(depsDir, "SDL/include").path,',
+             '"--sdl3-ttf-include", File(depsDir, "SDL_ttf/include").path,'])
+        self.assertIn('val out = File(toolchainBuildTreeAssets, "toolchain")', task)
+        self.assertIn(
+            'val toolchainBuildTreeAssets: File = layout.buildDirectory.dir("generated/nk-toolchain-assets")',
+            script)
+        # Never up to date (the tracked files are its input); a stale file does not stay in the APK;
+        # a missing archive fails the build instead of shipping a toolchain without it.
+        self.assertIn("outputs.upToDateWhen { false }", task)
+        self.assertIn("toolchainBuildTreeAssets.deleteRecursively()", task)
+        for name in ("build-tree.tar", "sdl3-include.tar"):
+            self.assertIn('"%s"' % name, task)
+        self.assertIn("throw GradleException(", task)
+
+        # The asset root and the preBuild dependency are the toolchain's alone.
+        sources = script[script.index('getByName("main") {'):]
+        sources = sources[:sources.index("\n        }\n")]
+        guarded = sources[sources.index("if (toolchain != null) {"):]
+        self.assertIn("assets.directories.add(toolchainBuildTreeAssets.path)", guarded)
+        self.assertEqual(script.count("toolchainBuildTreeAssets.path"), 1)
+        pre_build = script[script.index('tasks.named("preBuild") {'):]
+        pre_build = pre_build[:pre_build.index("\n}\n")]
+        self.assertIn("stageBuildTree?.let { dependsOn(it) }", pre_build)
+        self.assertIn("dependsOn(fetchNativeDeps, stageBundledAssets)", pre_build)
+
+        # The host unpacks both archives, to the folders the build reads them from.
+        host = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+                / "NakagawaHost.java").read_text(encoding="utf-8")
+        table = host[host.index("TOOLCHAIN_ARCHIVES = {"):]
+        table = table[:table.index("};")]
+        self.assertEqual(re.findall(r'\{"([a-z0-9.-]+)", "([a-z0-9-]+)"\}', table),
+                         [("sysroot.tar", "sysroot"), ("clang-resource.tar", "clang-resource"),
+                          ("python-stdlib.tar", "python"), ("build-tree.tar", "build-tree"),
+                          ("sdl3-include.tar", "sdl3-include")])
+        # ... and the tool writes archives under exactly those names.
+        tool = (ROOT / "tools" / "android_toolchain.py").read_text(encoding="utf-8")
+        self.assertIn('BUILD_TREE_SOURCE = "build-tree.tar"', tool)
+        self.assertIn('BUILD_TREE_SDL = "sdl3-include.tar"', tool)
+
     def test_local_android_state_is_ignored(self) -> None:
         ignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
         for entry in ("/android/local.properties", "/android/.gradle/", "/android/app/.cxx/",

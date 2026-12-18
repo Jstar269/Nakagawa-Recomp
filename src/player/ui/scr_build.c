@@ -141,7 +141,7 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
             nk_ui_end_container(ui);
         }
     }
-    scr_flow_end(ui, NK_UI_STR(BUILD_BUILD_HELP),
+    scr_flow_end(ui, model->on_device ? NK_UI_STR(BUILD_BUILD_HELP_ON_DEVICE) : NK_UI_STR(BUILD_BUILD_HELP),
              model->built ? prompts_done : prompts_running, 2u);
     return result;
 }

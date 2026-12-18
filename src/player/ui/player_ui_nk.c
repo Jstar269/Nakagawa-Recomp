@@ -2434,7 +2434,10 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         int count = build->output_line_count;
         int first = count > 4 ? count - 4 : 0;
         memset(&model, 0, sizeof(model));
-        if (build->title_name[0] != '\0') {
+        if (build->title_name[0] != '\0' && build->device.cc_path[0] != '\0') {
+            snprintf(player->flow_title, sizeof(player->flow_title), NK_UI_STR(ADAPTER_FLOW_TITLE_ON_DEVICE),
+                     build->title_name, build->disc_id);
+        } else if (build->title_name[0] != '\0') {
             snprintf(player->flow_title, sizeof(player->flow_title), NK_UI_STR(ADAPTER_FLOW_TITLE_WITH_STATUS),
                      build->title_name, build->disc_id);
         } else {
@@ -2442,6 +2445,7 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
                      build->disc_id);
         }
         model.title_line = player->flow_title;
+        model.on_device = build->device.cc_path[0] != '\0';
         model.built = build->is_complete && !build->is_failed;
         player->build_built = model.built ? 1 : 0;
         switch (build->current_stage) {
@@ -6367,7 +6371,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         PlayerUiRebuildModel model;
         memset(&model, 0, sizeof(model));
         if (player->rebuild_focus_pending) {
-            nk_ui_focus(player->ui, PLAYER_UI_ID_REBUILD_PRIMARY);
+            /* The owner, 2026-12-17: the update's prompt holds Later and a launch's
+               reminder holds Play anyway first, so a bare confirm rebuilds nothing. A
+               rebuild asked for on a page holds its Rebuild. */
+            nk_ui_focus(player->ui, player->rebuild_origin == PLAYER_UI_REBUILD_NONE
+                                        ? PLAYER_UI_ID_REBUILD_SECOND
+                                        : PLAYER_UI_ID_REBUILD_PRIMARY);
             player->rebuild_focus_pending = false;
         }
         model.origin = player->rebuild_origin;

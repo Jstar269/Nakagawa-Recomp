@@ -478,6 +478,11 @@ static uint64_t route_now_ms(void) {
 #endif
 }
 
+/* An snprintf result that must fit: a path or line the test builds is never cut short. */
+static void assert_formatted(int written, size_t size) {
+    assert(written > 0 && (size_t)written < size);
+}
+
 static void route_pause_ms(int ms) {
 #if defined(_WIN32) || defined(_WIN64)
     Sleep((DWORD)ms);
@@ -2592,6 +2597,22 @@ static int run_build_speed_probe(int argc, char *argv[]) {
         }
     }
     if (fclose(f) != 0) return 4;
+    /* The tool variables a build on the device hands nk_cli.py (#4900), one NAME=value line
+       each, "(unset)" for one the child did not get. */
+    if (snprintf(path, sizeof(path), "%s.env", progress) >= (int)sizeof(path)) return 3;
+    f = fopen(path, "wb");
+    if (!f) return 3;
+    static const char *const device_variables[] = {
+        "CC", "NK_MAKE", "ANDROID_SDL3_INCLUDE", "ANDROID_SDL3_TTF_INCLUDE", "ANDROID_SDL3_LIBDIR",
+    };
+    for (size_t i = 0; i < sizeof(device_variables) / sizeof(device_variables[0]); ++i) {
+        const char *value = getenv(device_variables[i]);
+        if (fprintf(f, "%s=%s\n", device_variables[i], value ? value : "(unset)") < 0) {
+            fclose(f);
+            return 4;
+        }
+    }
+    if (fclose(f) != 0) return 4;
     snprintf(path, sizeof(path), "%s.speed", progress);
     f = fopen(path, "wb");
     if (!f) return 3;
@@ -3236,14 +3257,17 @@ static void test_build_speed_reaches_the_child(void) {
         nk_remove_utf8(path);
         snprintf(path, sizeof(path), "%s.args", session.progress_file_path);
         nk_remove_utf8(path);
+        assert_formatted(snprintf(path, sizeof(path), "%s.env", session.progress_file_path),
+                         sizeof(path));
+        nk_remove_utf8(path);
     }
 }
 
 /* Runs one build of `session` with the probe child and puts the arguments nk_cli.py got,
-   one a line, in args. */
-static void run_probe_build(PackageBuildSession *session, const char *self,
-                            const char *user_data_root, const char *log_dir,
-                            char *args, size_t args_size) {
+   one a line, in args, and its device tool variables (NAME=value lines) in env. */
+static void run_probe_build_env(PackageBuildSession *session, const char *self,
+                                const char *user_data_root, const char *log_dir,
+                                char *args, size_t args_size, char *env, size_t env_size) {
     char path[NK_MAX_PATH + 16];
     assert(package_builder_start(session, self, "--build-speed-probe", user_data_root,
                                  log_dir) == NK_OK);
@@ -3268,11 +3292,28 @@ static void run_probe_build(PackageBuildSession *session, const char *self,
         args[n] = '\0';
         fclose(f);
     }
-    static const char *const suffixes[] = {"", ".speed", ".release", ".args"};
+    assert_formatted(snprintf(path, sizeof(path), "%s.env", session->progress_file_path),
+                     sizeof(path));
+    {
+        FILE *f = fopen(path, "rb");
+        assert(f != NULL);
+        size_t n = fread(env, 1, env_size - 1u, f);
+        env[n] = '\0';
+        fclose(f);
+    }
+    static const char *const suffixes[] = {"", ".speed", ".release", ".args", ".env"};
     for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i) {
         snprintf(path, sizeof(path), "%s%s", session->progress_file_path, suffixes[i]);
         nk_remove_utf8(path);
     }
+}
+
+static void run_probe_build(PackageBuildSession *session, const char *self,
+                            const char *user_data_root, const char *log_dir,
+                            char *args, size_t args_size) {
+    char env[4096];
+    run_probe_build_env(session, self, user_data_root, log_dir, args, args_size, env,
+                        sizeof(env));
 }
 
 /* Build for Android (#3956): a session that names the Nakagawa APK runs nk_cli.py with
@@ -3323,6 +3364,223 @@ static void test_android_export_reaches_the_child(void) {
              log_dir, sep, log_dir, sep, user_data_root, apk);
     assert(strcmp(args, expected) == 0);
     assert(strstr(args, "--experimental-60hz") == NULL && strstr(args, "--ace-cull") == NULL);
+}
+
+/* The parent's own value of a tool variable as the probe child writes it. */
+static void device_variable_line(char *out, size_t out_size, const char *name) {
+    const char *value = getenv(name);
+    assert_formatted(snprintf(out, out_size, "%s=%s\n", name, value ? value : "(unset)"),
+                     out_size);
+}
+
+/* A build on the device itself (#4900): a session whose device tools are set starts
+ * nk_cli.py with the device's own package arguments (no --target, no --android-apk, the
+ * ordinary log name, even with an APK named), and the child gets CC, NK_MAKE and the three
+ * SDL3 folders from those tools. A session without them changes nothing the child gets.
+ * Failing before: the child got no CC or NK_MAKE, so nk_cli.py on the device found neither
+ * a compiler nor make. */
+static void test_device_build_reaches_the_child(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a build on the device hands the child its tools\n");
+    char self[NK_MAX_PATH];
+    char log_dir[NK_MAX_PATH];
+    char user_data_root[NK_MAX_PATH];
+    char args[4096];
+    char env[4096];
+    char expected[4096];
+    const char *root = native_test_get_root();
+    const char sep = nk_platform_path_separator();
+    assert(s_self_executable && s_self_executable[0]);
+    assert(nk_platform_absolute_path(s_self_executable, self, sizeof(self)));
+    assert(root && root[0]);
+    assert_formatted(snprintf(log_dir, sizeof(log_dir), "%s%cdevice-build-logs", root, sep),
+                     sizeof(log_dir));
+    assert_formatted(snprintf(user_data_root, sizeof(user_data_root), "%s%cdevice-build-data",
+                              root, sep),
+                     sizeof(user_data_root));
+
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80009", "Device Build Probe");
+    session.build_speed = PACKAGE_BUILD_SPEED_BALANCED;
+    run_probe_build_env(&session, self, user_data_root, log_dir, args, sizeof(args), env,
+                        sizeof(env));
+    {
+        char line[NK_MAX_PATH + 64];
+        expected[0] = '\0';
+        static const char *const names[] = {
+            "CC", "NK_MAKE", "ANDROID_SDL3_INCLUDE", "ANDROID_SDL3_TTF_INCLUDE",
+            "ANDROID_SDL3_LIBDIR",
+        };
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+            device_variable_line(line, sizeof(line), names[i]);
+            assert(strlen(expected) + strlen(line) < sizeof(expected));
+            strcat(expected, line);
+        }
+        assert(strcmp(env, expected) == 0);
+    }
+
+    package_builder_init_session(&session, "TEST80009", "Device Build Probe");
+    session.build_speed = PACKAGE_BUILD_SPEED_BALANCED;
+    assert_formatted(snprintf(session.android_apk_path, sizeof(session.android_apk_path), "%s",
+                              "/synthetic/nakagawa.apk"),
+                     sizeof(session.android_apk_path));
+    assert_formatted(snprintf(session.device.python_path, sizeof(session.device.python_path), "%s",
+                              "/synthetic/lib/libnk_python.so"),
+                     sizeof(session.device.python_path));
+    assert_formatted(snprintf(session.device.cc_path, sizeof(session.device.cc_path), "%s",
+                              "/synthetic/lib/libnk_cc.so"),
+                     sizeof(session.device.cc_path));
+    assert_formatted(snprintf(session.device.make_path, sizeof(session.device.make_path), "%s",
+                              "/synthetic/lib/libnk_make.so"),
+                     sizeof(session.device.make_path));
+    assert_formatted(snprintf(session.device.cli_path, sizeof(session.device.cli_path), "%s",
+                              "/synthetic/toolchain/build-tree/source/tools/nk_cli.py"),
+                     sizeof(session.device.cli_path));
+    assert_formatted(snprintf(session.device.sdl3_include, sizeof(session.device.sdl3_include), "%s",
+                              "/synthetic/toolchain/sdl3-include"),
+                     sizeof(session.device.sdl3_include));
+    assert_formatted(snprintf(session.device.sdl3_libdir, sizeof(session.device.sdl3_libdir), "%s",
+                              "/synthetic/lib"),
+                     sizeof(session.device.sdl3_libdir));
+    run_probe_build_env(&session, self, user_data_root, log_dir, args, sizeof(args), env,
+                        sizeof(env));
+    assert_formatted(snprintf(expected, sizeof(expected),
+                              "build-package\nTEST80009\n--build-speed\nbalanced\n--progress-json\n"
+                              "%s%cbuild_TEST80009_progress.jsonl\n--log-file\n"
+                              "%s%cbuild_TEST80009.log\n--user-data-root\n%s\n",
+                              log_dir, sep, log_dir, sep, user_data_root),
+                     sizeof(expected));
+    assert(strcmp(args, expected) == 0);
+    assert(strcmp(env,
+                  "CC=/synthetic/lib/libnk_cc.so\n"
+                  "NK_MAKE=/synthetic/lib/libnk_make.so\n"
+                  "ANDROID_SDL3_INCLUDE=/synthetic/toolchain/sdl3-include\n"
+                  "ANDROID_SDL3_TTF_INCLUDE=/synthetic/toolchain/sdl3-include\n"
+                  "ANDROID_SDL3_LIBDIR=/synthetic/lib\n") == 0);
+}
+
+/* Writes an empty file at <root>/<relative>, making its folders. */
+static void device_tools_touch(const char *root, const char *relative) {
+    char path[NK_MAX_PATH];
+    char folder[NK_MAX_PATH];
+    int n = snprintf(path, sizeof(path), "%s/%s", root, relative);
+    assert_formatted(n, sizeof(path));
+    memcpy(folder, path, (size_t)n + 1u);
+    char *slash = strrchr(folder, '/');
+    assert(slash != NULL);
+    *slash = '\0';
+    assert(nk_platform_mkdir_p(folder));
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    fclose(f);
+}
+
+/* The on-device build's tools (#4900) are found only all together: every program in the tool
+ * folder (libnk_python.so, libnk_cc.so, libnk_make.so, and libnk_clang.so, libnk_lld.so,
+ * libnk_ld.so and libSDL3.so behind them) and, in the toolchain folder, the build tree's
+ * nk_cli.py, both SDL3 header folders, the sysroot, clang's resource folder and Python's
+ * library. Each one missing makes the whole set unavailable, so the player never offers a
+ * build that would stop for want of a tool. A host with no bundled tool folder (this test's)
+ * can always offer a build. Failing before: nothing looked for the device's tools. */
+static void test_device_tools_found_only_together(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: the on-device tools are found only together\n");
+    char tool_dir[NK_MAX_PATH];
+    char toolchain_dir[NK_MAX_PATH];
+    const char *root = native_test_get_root();
+    assert(root && root[0]);
+    assert_formatted(snprintf(tool_dir, sizeof(tool_dir), "%s/device-tools/lib", root),
+                     sizeof(tool_dir));
+    assert_formatted(snprintf(toolchain_dir, sizeof(toolchain_dir), "%s/device-tools/toolchain",
+                              root),
+                     sizeof(toolchain_dir));
+    static const char *const programs[] = {
+        "libnk_python.so", "libnk_cc.so", "libnk_make.so", "libnk_clang.so", "libnk_lld.so",
+        "libnk_ld.so", "libSDL3.so",
+    };
+    static const char *const toolchain_files[] = {
+        "build-tree/source/tools/nk_cli.py", "sdl3-include/SDL3/SDL_version.h",
+        "sdl3-include/SDL3_ttf/SDL_ttf.h", "sdl3-include/SDL3_ttf/SDL_textengine.h",
+        "sysroot/usr/include/stdio.h",
+        "clang-resource/include/stddef.h", "python/lib/python3.15/os.py",
+    };
+    for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i) {
+        device_tools_touch(tool_dir, programs[i]);
+    }
+    for (size_t i = 0; i < sizeof(toolchain_files) / sizeof(toolchain_files[0]); ++i) {
+        device_tools_touch(toolchain_dir, toolchain_files[i]);
+    }
+
+    PackageDeviceTools tools;
+    assert(package_builder_device_tools_at(tool_dir, toolchain_dir, &tools));
+    char expected[NK_MAX_PATH + 64];
+    assert_formatted(snprintf(expected, sizeof(expected), "%s/libnk_python.so", tool_dir), sizeof(expected));
+    assert(strcmp(tools.python_path, expected) == 0);
+    assert_formatted(snprintf(expected, sizeof(expected), "%s/libnk_cc.so", tool_dir), sizeof(expected));
+    assert(strcmp(tools.cc_path, expected) == 0);
+    assert_formatted(snprintf(expected, sizeof(expected), "%s/libnk_make.so", tool_dir), sizeof(expected));
+    assert(strcmp(tools.make_path, expected) == 0);
+    assert_formatted(snprintf(expected, sizeof(expected), "%s/build-tree/source/tools/nk_cli.py", toolchain_dir), sizeof(expected));
+    assert(strcmp(tools.cli_path, expected) == 0);
+    assert_formatted(snprintf(expected, sizeof(expected), "%s/sdl3-include", toolchain_dir), sizeof(expected));
+    assert(strcmp(tools.sdl3_include, expected) == 0);
+    assert(strcmp(tools.sdl3_libdir, tool_dir) == 0);
+
+    /* Each piece missing on its own: the set is unavailable and *out is cleared. */
+    char path[NK_MAX_PATH + 64];
+    for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i) {
+        assert_formatted(snprintf(path, sizeof(path), "%s/%s", tool_dir, programs[i]),
+                         sizeof(path));
+        assert(nk_remove_utf8(path) == 0);
+        assert(!package_builder_device_tools_at(tool_dir, toolchain_dir, &tools));
+        assert(tools.cc_path[0] == '\0' && tools.cli_path[0] == '\0');
+        device_tools_touch(tool_dir, programs[i]);
+        assert(package_builder_device_tools_at(tool_dir, toolchain_dir, &tools));
+    }
+    for (size_t i = 0; i < sizeof(toolchain_files) / sizeof(toolchain_files[0]); ++i) {
+        assert_formatted(snprintf(path, sizeof(path), "%s/%s", toolchain_dir,
+                                  toolchain_files[i]),
+                         sizeof(path));
+        assert(nk_remove_utf8(path) == 0);
+        /* The three folders count as present while they exist, so empty them too. */
+        char *slash = strchr(path + strlen(toolchain_dir) + 1u, '/');
+        bool folder_rule = strncmp(toolchain_files[i], "sysroot/", 8) == 0 ||
+                           strncmp(toolchain_files[i], "clang-resource/", 15) == 0 ||
+                           strncmp(toolchain_files[i], "python/", 7) == 0;
+        if (folder_rule) {
+            char folder[NK_MAX_PATH + 64];
+            assert_formatted(snprintf(folder, sizeof(folder), "%s/%.*s", toolchain_dir,
+                                      (int)(slash - (path + strlen(toolchain_dir) + 1u)),
+                                      path + strlen(toolchain_dir) + 1u),
+                             sizeof(folder));
+            assert(nk_platform_remove_tree(folder, NULL));
+        }
+        assert(!package_builder_device_tools_at(tool_dir, toolchain_dir, &tools));
+        device_tools_touch(toolchain_dir, toolchain_files[i]);
+        assert(package_builder_device_tools_at(tool_dir, toolchain_dir, &tools));
+    }
+    assert(!package_builder_device_tools_at(NULL, toolchain_dir, &tools));
+    assert(!package_builder_device_tools_at(tool_dir, "", &tools));
+    assert(!package_builder_device_tools_at(tool_dir, NULL, &tools));
+    assert(!package_builder_device_tools_at(tool_dir, toolchain_dir, NULL));
+
+    /* The screens' decision: an Android host builds only on the device, with its own tools;
+       a PC simulating one never does, whatever tools the PC has (#4869). */
+    assert(package_builder_can_build_on(NK_HOST_WINDOWS, NK_HOST_WINDOWS, false));
+    assert(package_builder_can_build_on(NK_HOST_LINUX, NK_HOST_LINUX, false));
+    assert(package_builder_can_build_on(NK_HOST_ANDROID, NK_HOST_ANDROID, true));
+    assert(!package_builder_can_build_on(NK_HOST_ANDROID, NK_HOST_ANDROID, false));
+    assert(!package_builder_can_build_on(NK_HOST_ANDROID, NK_HOST_WINDOWS, true));
+    assert(!package_builder_can_build_on(NK_HOST_ANDROID, NK_HOST_LINUX, true));
+
+    /* This host has no bundled tool folder: a build is offered, and no device tools exist. */
+    char host_tool_dir[NK_MAX_PATH];
+    if (!nk_platform_get_tool_dir(host_tool_dir, sizeof(host_tool_dir))) {
+        assert(package_builder_build_available_here());
+        assert(!package_builder_device_tools(&tools));
+    } else {
+        puts("[PACKAGE_BUILDER_TEST] SKIP build offered without a tool folder: this host has "
+             "a bundled tool folder (Android), checked above through the folder rule");
+        s_not_run_checks++;
+    }
 }
 
 static bool session_output_has(const PackageBuildSession *session, const char *needle) {
@@ -3671,6 +3929,8 @@ int main(int argc, char *argv[]) {
 #endif
     test_build_speed_reaches_the_child();
     test_android_export_reaches_the_child();
+    test_device_build_reaches_the_child();
+    test_device_tools_found_only_together();
     test_output_line_circular_buffer();
     test_python_candidate_validation();
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)

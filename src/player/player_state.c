@@ -9509,8 +9509,16 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                  sizeof(app->build_session.android_apk_path), "%s", android_apk);
     }
 
+    /* A build on the device itself (#4900, Experimental): the app's own Python, compiler,
+       make and build tree, all found together or not at all. Build for Android is a PC's
+       export and never takes this route. */
+    PackageDeviceTools device_tools;
+    const bool on_device = !android_apk && package_builder_device_tools(&device_tools);
     char cli_path[NK_MAX_PATH];
-    if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {
+    if (on_device) {
+        snprintf(cli_path, sizeof(cli_path), "%s", device_tools.cli_path);
+        app->build_session.device = device_tools;
+    } else if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {
         player_app_set_cli_not_found_error(app, "Back to library",
                                            VIEW_LIBRARY);
         return false;
@@ -9541,12 +9549,16 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
        it outranks PATH and the per-user download, needs no consent card and
        no network, and a damaged one is refused by name rather than replaced. */
     PackageBundledTools bundled;
+    memset(&bundled, 0, sizeof(bundled));
     PackageBundleStatus bundle_status =
-        package_builder_resolve_bundled_tools(app->install_root, cli_path, &bundled);
+        on_device ? PACKAGE_BUNDLE_ABSENT
+                  : package_builder_resolve_bundled_tools(app->install_root, cli_path, &bundled);
     if (bundle_status == PACKAGE_BUNDLE_INVALID)
         return player_tools_bundle_invalid(app, bundled.error, false);
     PackageToolsStatus tools = PACKAGE_TOOLS_OK;
-    if (bundle_status == PACKAGE_BUNDLE_ABSENT && package_builder_toolchain_download_available()) {
+    /* The device's tools come with the app; a PC's download is never theirs. */
+    if (!on_device && bundle_status == PACKAGE_BUNDLE_ABSENT &&
+        package_builder_toolchain_download_available()) {
         char problem[PACKAGE_TOOLS_PROBLEM_MAX];
         tools = package_builder_per_user_tools_status(cli_path, user_data_root, problem,
                                                       sizeof(problem));
@@ -9567,6 +9579,13 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         snprintf(app->build_session.prerequisites_root,
                  sizeof(app->build_session.prerequisites_root), "%s", bundled.root);
         have_python = have_gcc = have_make = true;
+    } else if (on_device) {
+        /* The compiler and make were found with the build tree; the interpreter still
+           passes the version probe every Python here does. */
+        have_python = package_builder_find_python(python_path, sizeof(python_path));
+        snprintf(gcc_path, sizeof(gcc_path), "%s", device_tools.cc_path);
+        snprintf(make_path, sizeof(make_path), "%s", device_tools.make_path);
+        have_gcc = have_make = true;
     } else {
         have_python = package_builder_find_python_in_root(app->install_root, user_data_root,
                                                           python_path, sizeof(python_path));
@@ -17099,7 +17118,13 @@ bool player_app_build_source_root(const PlayerApp *app, char *out, size_t out_si
     char cli[NK_MAX_PATH];
     if (!out || out_size == 0) return false;
     out[0] = '\0';
-    if (!app || !package_builder_find_cli(app->install_root, cli, sizeof(cli))) return false;
+    if (!app) return false;
+    /* On the device, the tree a build there compiles: the app's own (#4900). */
+    PackageDeviceTools device_tools;
+    if (package_builder_device_tools(&device_tools)) {
+        return player_source_root_from_cli(device_tools.cli_path, out, out_size);
+    }
+    if (!package_builder_find_cli(app->install_root, cli, sizeof(cli))) return false;
     return player_source_root_from_cli(cli, out, out_size);
 }
 

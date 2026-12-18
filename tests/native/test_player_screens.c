@@ -13499,7 +13499,7 @@ static void test_rebuild_prompt_reminder_and_banner(void) {
     CHECK(ui != NULL, "create the launch reminder UI");
     if (ui == NULL) return;
     set_test_viewport(ui, 1280, 800);
-    nk_ui_focus(ui, PLAYER_UI_ID_REBUILD_PRIMARY);
+    nk_ui_focus(ui, PLAYER_UI_ID_REBUILD_SECOND);
     for (int frame = 0; frame < 2; ++frame) {
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_rebuild(ui, &reminder);
@@ -13512,7 +13512,9 @@ static void test_rebuild_prompt_reminder_and_banner(void) {
     (void)snprintf(expect, sizeof(expect), "\"REBUILD NOW\"");
     CHECK(strstr(dump, expect) != NULL && strstr(dump, "\"PLAY ANYWAY\"") != NULL,
           "the reminder offers Rebuild now and Play anyway");
-    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_REBUILD_PRIMARY, "Rebuild now is the main action");
+    /* The owner, 2026-12-17: the reminder opens on Play anyway (the player sets it,
+       test_player_ui.py pins that); the screen keeps it. */
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_REBUILD_SECOND, "Play anyway keeps the first focus");
     nk_ui_destroy(ui);
     {
         NkUiRouter *router = nk_ui_router_create();
@@ -13946,6 +13948,21 @@ static void test_build_queue_screens(void) {
         (void)dump_frame(ui, dump, sizeof(dump));
         CHECK(strstr(dump, "from the build queue") == NULL,
               "a written package's card drops the queue line");
+        /* A device that builds with its own tools says so, not "this PC" (#4900). */
+        CHECK(strstr(dump, "\"The game is translated and compiled on this PC. "
+                           "The first build takes a while.\"") != NULL,
+              "a PC build's footer names this PC");
+        build.on_device = true;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_build(ui, &build);
+            (void)end_frame(ui);
+        }
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, "\"The game is translated and compiled on this device. "
+                           "The first build takes a while.\"") != NULL &&
+                  strstr(dump, "on this PC") == NULL,
+              "a build on the device names this device, never this PC");
         nk_ui_destroy(ui);
     }
 }

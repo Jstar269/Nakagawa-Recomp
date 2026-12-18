@@ -178,6 +178,9 @@ PLAYER_NOT_CODES = {
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
     # one it removes from a release-bundle build's environment (#4199)
     "MSYS_PATH", "VK_SDK_PATH",
+    # the variables a package build on an Android device hands its child: the compiler, and the
+    # SDL3 headers and libraries the title links against (#4900)
+    "CC", "ANDROID_SDL3_INCLUDE", "ANDROID_SDL3_TTF_INCLUDE", "ANDROID_SDL3_LIBDIR",
     # cover art: fetch status names (nk_cover_art_status_name, used by tests only) and the cache-clear
     # error code, which the Refresh notice replaces with its own text; neither reaches the problem report
     "COVER_ART_CLEAR_FAILED", "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "REDIRECT_REFUSED",

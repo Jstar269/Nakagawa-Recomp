@@ -314,6 +314,41 @@ class NkCliProgressTests(unittest.TestCase):
             for alarm in ("!", "warning", "WARNING", "danger", "overheat", "crash"):
                 self.assertNotIn(alarm, text)
 
+    def test_notes_on_an_android_device_name_the_device_and_no_duration(self) -> None:
+        """A build on the device itself (#4900) names the device, never a PC, and claims no
+        time it takes there, which nobody has measured. A PC's notes are unchanged, and the
+        default follows sys.platform. Failing before: every note said "your PC" and "for a
+        few minutes" on a phone."""
+        import nk_cli
+
+        notices = [
+            nk_cli.compile_load_notice(8, 8, device=True),
+            nk_cli.compile_load_notice(3, 24, device=True),
+            nk_cli.compile_load_notice(1, 8, "memory", None, device=True),
+            nk_cli.compile_load_notice(1, 1, "cpu", 3.0, device=True),
+        ]
+        self.assertEqual(notices[0], "Building uses most of this device's power, "
+                                     "so other apps may feel slower until it finishes.")
+        self.assertEqual(notices[1], "Building uses some of this device's power, "
+                                     "so other apps may feel a little slower until it finishes.")
+        self.assertIn("this device is low on free memory", notices[2])
+        self.assertIn("because this device reports a single processor", notices[3])
+        speed = nk_cli.compile_speed_line("balanced", 1, "cpu", device=True)
+        self.assertIn("because this device reports one processor", speed)
+        for text in notices + [speed]:
+            self.assertNotIn("PC", text)
+            self.assertNotIn("minute", text)
+        self.assertEqual(nk_cli.compile_load_notice(8, 8, device=False),
+                         "Building uses most of your PC's power for a few minutes, "
+                         "so other apps may feel slower until it finishes.")
+        self.assertIn("because your PC reports one processor",
+                      nk_cli.compile_speed_line("balanced", 1, "cpu", device=False))
+        with patch.object(nk_cli.sys, "platform", "android"):
+            self.assertEqual(nk_cli.compile_load_notice(8, 8), notices[0])
+        with patch.object(nk_cli.sys, "platform", "win32"):
+            self.assertEqual(nk_cli.compile_load_notice(8, 8),
+                             nk_cli.compile_load_notice(8, 8, device=False))
+
     def test_compile_progress_relay_passes_the_one_job_reason(self) -> None:
         import nk_cli
 

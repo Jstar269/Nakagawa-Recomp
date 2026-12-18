@@ -439,11 +439,14 @@ typedef struct {
     bool can_build_for_android;
 } PlayerUiTitle;
 
-/* The adapter and state share this decision. When the on-device builder
-   lands, use package_builder_build_available_here() for the actual device.
-   A simulated Android host must not inherit the test PC's toolchain. */
+/* The adapter and state share this decision (package_builder_can_build_on): an
+   Android host builds only on the device itself, with the app's own tools
+   (#4900, Experimental). A simulated Android host must not inherit the test
+   PC's toolchain. */
 static inline bool title_page_can_build_here(NkHostKind host) {
-    return host != NK_HOST_ANDROID;
+    return package_builder_can_build_on(host, nk_platform_host_kind(),
+                                        host == NK_HOST_ANDROID &&
+                                            package_builder_build_available_here());
 }
 
 /* A checked package that is missing, stale or incompatible. */
@@ -1252,6 +1255,7 @@ typedef struct {
     size_t line_count;
     double now_s;                  /* drives the running bar (0 holds it still) */
     const char *queue_line;        /* "2 more games wait in the build queue.", or NULL */
+    bool on_device;                /* the device builds it with its own tools, not a PC */
     float logical_width;
     float logical_height;
 } PlayerUiBuildModel;

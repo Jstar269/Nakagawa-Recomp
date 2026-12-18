@@ -17,7 +17,7 @@ nothing from the NDK ships:
   tools/android_stubgen.py.
 
 Beside bionic, android/toolchain/sysroot-inputs.json pins, by SHA-256, the rest of what the
-NDK's sysroot offers a C program: `android/log.h` and the liblog, libandroid and libvulkan
+NDK's sysroot offers a C program: `android/log.h`, `jni.h` and the liblog, libandroid and libvulkan
 symbol files from AOSP at the same tag (their stubs unversioned, as the NDK ships them), the
 Khronos Vulkan headers, and the licence texts, the kernel's GPL-2.0-only and
 Linux-syscall-note included. Every licence ships under NOTICES/.
@@ -81,7 +81,10 @@ NOTICES = ("libc/NOTICE", "libm/NOTICE", "libdl/NOTICE")
 INPUTS_FILE = Path(__file__).resolve().parent.parent / "android" / "toolchain" / "sysroot-inputs.json"
 
 #: (input path, sysroot path) for single headers, and (input folder, sysroot folder) for trees.
-EXTRA_HEADERS = (("system/logging/liblog/include/android/log.h", "usr/include/android/log.h"),)
+EXTRA_HEADERS = (
+    ("system/logging/liblog/include/android/log.h", "usr/include/android/log.h"),
+    ("libnativehelper/include_jni/jni.h", "usr/include/jni.h"),
+)
 EXTRA_HEADER_TREES = (
     ("Vulkan-Headers/include/vulkan", "usr/include/vulkan"),
     ("Vulkan-Headers/include/vk_video", "usr/include/vk_video"),
@@ -99,12 +102,36 @@ EXTRA_NOTICES = (
     ("system/logging/liblog/NOTICE", "NOTICES/liblog/NOTICE"),
     ("frameworks/base/NOTICE", "NOTICES/frameworks-base/NOTICE"),
     ("frameworks/native/NOTICE", "NOTICES/frameworks-native/NOTICE"),
+    ("libnativehelper/NOTICE", "NOTICES/libnativehelper/NOTICE"),
     ("Vulkan-Headers/LICENSE.md", "NOTICES/Vulkan-Headers/LICENSE.md"),
     ("Vulkan-Headers/LICENSES/Apache-2.0.txt", "NOTICES/Vulkan-Headers/LICENSES/Apache-2.0.txt"),
     ("Vulkan-Headers/LICENSES/MIT.txt", "NOTICES/Vulkan-Headers/LICENSES/MIT.txt"),
     ("license-list-data/text/GPL-2.0-only.txt", "NOTICES/linux-uapi/GPL-2.0-only.txt"),
     ("license-list-data/text/Linux-syscall-note.txt", "NOTICES/linux-uapi/Linux-syscall-note.txt"),
 )
+
+
+def title_only(name: str) -> bool:
+    """Whether the pinned input *name* is a header or licence text of the EXTRA_* tables: what
+    titles read, not what clang, lld and the runtimes are built against. The stub libraries
+    are not: the runtimes' configure links a check against liblog."""
+    return (name in {source for source, _ in EXTRA_HEADERS}
+            or any(name.startswith(f"{tree}/") for tree, _ in EXTRA_HEADER_TREES)
+            or name in {source for source, _ in EXTRA_NOTICES})
+
+
+def title_only_path(path: str) -> bool:
+    """Whether the sysroot path *path* (from its root, `/`-separated) is one a title-only
+    input writes."""
+    return (path in {dest for _, dest in EXTRA_HEADERS}
+            or any(path.startswith(f"{dest}/") for _, dest in EXTRA_HEADER_TREES)
+            or path in {dest for _, dest in EXTRA_NOTICES})
+
+
+def title_only_includes() -> tuple[str, ...]:
+    """The title-only headers as an #include names them: `jni.h`, `android/log.h`, `vulkan/`."""
+    return (*(dest.removeprefix("usr/include/") for _, dest in EXTRA_HEADERS),
+            *(f"{dest.removeprefix('usr/include/')}/" for _, dest in EXTRA_HEADER_TREES))
 
 
 @dataclass(frozen=True)

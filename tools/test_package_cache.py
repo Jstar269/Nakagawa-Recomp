@@ -1471,6 +1471,45 @@ class PackageCacheTests(unittest.TestCase):
             shutil.copyfile(root / "nk-fake-cc", moved / "nk-fake-cc")
             self.assertEqual(self._identity(environment, moved_programs, root=moved), first)
 
+    def test_the_device_compilers_launcher_names_the_compiler_and_linker_it_starts(self) -> None:
+        """On a device CC is libnk_cc.so, a launcher that starts libnk_clang.so, which links
+        through libnk_ld.so and libnk_lld.so beside it (#4900). An APK update that replaces any
+        one of them and keeps the launcher must recompile the native package and keep the
+        generated C. Failing before: the identity hashed only the launcher, so the cache
+        reused objects built by the previous compiler ("reuse", no reasons)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            launcher = root / "libnk_cc.so"
+            launcher.write_bytes(b"launcher bytes")
+            launched = {}
+            for name in ("libnk_clang.so", "libnk_ld.so", "libnk_lld.so"):
+                launched[name] = root / name
+                launched[name].write_bytes(f"{name} 21.1.8".encode("utf-8"))
+            _environment, programs = self._fake_toolchain(root)
+            environment = {"CC": launcher.name, "PATH": ""}
+            first = self._identity(environment, programs, root=root)
+            for name, path in launched.items():
+                self.assertIn(f"|{name}:{package_cache.sha256_file(path)}|", first)
+            self.assertNotIn(str(root), first)
+            current = self.key(compiler=first)
+            for name, path in launched.items():
+                with self.subTest(program=name):
+                    original = path.read_bytes()
+                    path.write_bytes(original + b" updated")
+                    decision = package_cache.compare_cache_keys(
+                        current, self.key(compiler=self._identity(environment, programs, root=root)))
+                    path.write_bytes(original)
+                    self.assertEqual(decision.action, "native-recompile")
+                    self.assertTrue(decision.generated_c_reusable)
+                    self.assertFalse(decision.native_objects_reusable)
+                    self.assertIn("native:compiler_identity", decision.reasons)
+            self.assertEqual(self._identity(environment, programs, root=root), first)
+            # A launched program that is missing is named, never silently left out.
+            launched["libnk_lld.so"].unlink()
+            self.assertIn("|libnk_lld.so:unavailable|", self._identity(environment, programs, root=root))
+            # Any other driver name is a compiler itself and names nothing beside it.
+            self.assertNotIn("libnk_clang.so", self._identity(*self._fake_toolchain(root), root=root))
+
     def test_object_key_tracks_the_compiler_and_assembler_only(self) -> None:
         environment, programs = self._fake_toolchain(self.root)
         driver = self.root / environment["CC"]
@@ -1508,6 +1547,45 @@ class PackageCacheTests(unittest.TestCase):
             programs["as"].unlink()
             self.assertIsNone(package_cache.object_compiler_identity(environment["CC"], environment=environment))
         self.assertIn("|as:unavailable|", self._identity(environment, programs, root=self.root))
+
+    def test_object_key_of_the_device_launcher_tracks_the_compiler_it_starts(self) -> None:
+        """The per-object key on a device (#4900): CC is libnk_cc.so, which starts
+        libnk_clang.so; an APK update that replaces clang or lld and keeps the launcher must
+        not reuse an object the previous compiler built."""
+        _environment, programs = self._fake_toolchain(self.root)
+        launcher = self.root / "libnk_cc.so"
+        launcher.write_bytes(b"launcher bytes")
+        launched = {}
+        for name in ("libnk_clang.so", "libnk_ld.so", "libnk_lld.so"):
+            launched[name] = self.root / name
+            launched[name].write_bytes(f"{name} 21.1.8".encode("utf-8"))
+        environment = {"CC": launcher.name, "PATH": ""}
+        command = package_cache.parse_compile_command("libnk_cc.so -c a.c -o a.o")
+
+        def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "-v":
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="fixed version")
+            name = argv[1].removeprefix("-print-prog-name=")
+            return subprocess.CompletedProcess(argv, 0, stdout=str(programs[name]), stderr="")
+
+        def key() -> str:
+            identity = package_cache.object_compiler_identity(launcher.name, environment=environment)
+            assert identity is not None
+            return str(package_cache.object_cache_key(
+                command, compiler_identity_text=identity, build_dir="", preprocessed=b"int x;\n",
+            ))
+
+        with mock.patch.object(package_cache.shutil, "which", return_value=str(launcher)), \
+                mock.patch.object(package_cache.subprocess, "run", side_effect=run):
+            original = key()
+            for name, path in launched.items():
+                with self.subTest(program=name):
+                    before = path.read_bytes()
+                    path.write_bytes(before + b" updated")
+                    changed = key()
+                    path.write_bytes(before)
+                    self.assertNotEqual(changed, original)
+                    self.assertEqual(key(), original)
 
     def test_compiler_identity_changes_the_native_key_alone(self) -> None:
         old = self.key(compiler="gcc:" + "1" * 64)

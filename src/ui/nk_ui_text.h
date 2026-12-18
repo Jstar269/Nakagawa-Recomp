@@ -434,6 +434,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_BUILD_WAITING_FOR_OUTPUT "Waiting for the first build output…"
 #define NK_UI_EN_BUILD_BACK_TO_LIBRARY "Back to library"
 #define NK_UI_EN_BUILD_BUILD_HELP "The game is translated and compiled on this PC. The first build takes a while."
+#define NK_UI_EN_BUILD_BUILD_HELP_ON_DEVICE "The game is translated and compiled on this device. The first build takes a while."
 #define NK_UI_EN_BUILD_MOVE "Move"
 #define NK_UI_EN_BUILD_QUEUE_HEADING "Build queue"
 #define NK_UI_EN_BUILD_QUEUE_TOOLS_CANCELLED "You cancelled the build tools request. Resume asks again for the same game."
@@ -1220,6 +1221,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_QUEUE_WAITING "Waiting"
 #define NK_UI_EN_ADAPTER_FLOW_TITLE_WITH_STATUS "%s (%s)"
 #define NK_UI_EN_ADAPTER_FLOW_PACKAGE_BUILD "Package build (%s)"
+/* A package build that runs on the Android device itself (#4900): title, disc ID. */
+#define NK_UI_EN_ADAPTER_FLOW_TITLE_ON_DEVICE "%s (%s), building on this device (Experimental)"
 #define NK_UI_EN_ADAPTER_BUILD_QUEUE_ONE_MORE "Then 1 more game from the build queue."
 #define NK_UI_EN_ADAPTER_BUILD_QUEUE_MORE_GAMES "Then %d more games from the build queue."
 #define NK_UI_EN_ADAPTER_REMOVE_BUILT_PACKAGE "Built package"
