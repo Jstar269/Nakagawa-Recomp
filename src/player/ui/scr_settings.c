@@ -373,6 +373,8 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
         NkUiFlowRow flow;
         if (nk_ui_flow_begin(ui, &flow, SET_ID_ACTIONS, &layout, column)) {
             for (size_t i = 0u; i < sizeof(actions) / sizeof(actions[0]); ++i) {
+                if (actions[i].op == PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE &&
+                    model->build_unavailable) continue;
                 nk_ui_flow_item(ui, &flow,
                                 nk_ui_button_width(ui, actions[i].label, actions[i].flags));
                 /* Left and Right stay on this row: the cards' last rows end just above it. */

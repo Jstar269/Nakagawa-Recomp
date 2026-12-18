@@ -16,6 +16,7 @@
 
 
 #include "player_state.h"
+#include "ui/player_ui_nk.h" /* title_page_can_build_here */
 #include "setup_staging.h"
 #include "../ui/nk_ui_text.h"
 #include "../rt/recomp.h"
@@ -9448,6 +9449,13 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                 const char *android_apk,
                                                 const PlayerRebuildEntry *queued) {
     if (!app) return false;
+    /* Also cover non-screen requests, including a queued build or a retry. */
+    if (!title_page_can_build_here(nk_platform_host_kind())) {
+        player_app_set_error(app, "PACKAGE_BUILD_REFUSED", NK_UI_STR(TITLE_PACKAGE_NOT_READY),
+                             NK_UI_STR(SHARED_PACKAGE_TO_PHONE), NK_UI_STR(ERROR_BACK_TO_LIBRARY),
+                             VIEW_LIBRARY);
+        return false;
+    }
     if (app->build_session.is_building) {
         player_app_set_error(
             app, "PACKAGE_BUILD_IN_PROGRESS", "Package build already running",
@@ -13592,6 +13600,10 @@ bool player_preflight_check_blocks(const PlayerPreflightCheck *check) {
 }
 
 const char *player_preflight_status_word(const PlayerPreflightCheck *check) {
+    return player_preflight_status_word_for_host(check, nk_platform_host_kind());
+}
+
+const char *player_preflight_status_word_for_host(const PlayerPreflightCheck *check, NkHostKind host) {
     if (!check) return "Unknown";
     if (check->status == PREFLIGHT_OK) return "Ready";
     if (player_preflight_check_blocks(check)) return "Can't use";
@@ -13599,7 +13611,9 @@ const char *player_preflight_status_word(const PlayerPreflightCheck *check) {
         switch (check->status) {
             case PREFLIGHT_MISSING: return "Not built yet";
             case PREFLIGHT_STALE:
-            case PREFLIGHT_INCOMPATIBLE: return "Build again";
+            case PREFLIGHT_INCOMPATIBLE:
+                return title_page_can_build_here(host) ? "Build again"
+                                                       : NK_UI_STR(WIZARD_PACKAGE_OUTDATED_DEVICE);
             default: return "Not yet";
         }
     }
@@ -13623,6 +13637,10 @@ const char *player_preflight_status_word(const PlayerPreflightCheck *check) {
 }
 
 const char *player_preflight_plain_message(const PlayerPreflightCheck *check) {
+    return player_preflight_plain_message_for_host(check, nk_platform_host_kind());
+}
+
+const char *player_preflight_plain_message_for_host(const PlayerPreflightCheck *check, NkHostKind host) {
     if (!check) return "";
     if (check->plain[0]) return check->plain;
     /* The checks speak in file, cache and profile terms for the developer log;
@@ -13656,16 +13674,19 @@ const char *player_preflight_plain_message(const PlayerPreflightCheck *check) {
         switch (check->status) {
             case PREFLIGHT_OK: return "Built and ready to play.";
             case PREFLIGHT_MISSING:
-                return "Not built yet. After you add the game, build it from the Library.";
+                return !title_page_can_build_here(host) ? NK_UI_STR(SHARED_PACKAGE_TO_PHONE)
+                    : "Not built yet. After you add the game, build it from the Library.";
             case PREFLIGHT_STALE:
             case PREFLIGHT_INCOMPATIBLE:
-                return "Built by an older version of Nakagawa. Build it again from the Library.";
+                return !title_page_can_build_here(host) ? NK_UI_STR(SHARED_PACKAGE_TO_PHONE)
+                    : "Built by an older version of Nakagawa. Build it again from the Library.";
             default:
                 return "Nakagawa can't build this game yet.";
         }
     } else if (strcmp(check->code, "DATA_ROOT") == 0) {
         if (ok) return "The game's files are ready.";
-        return "Nakagawa checks the game's files again after you build it.";
+        return !title_page_can_build_here(host) ? NK_UI_STR(WIZARD_DATA_CHECK_DEVICE)
+            : "Nakagawa checks the game's files again after you build it.";
     } else if (strcmp(check->code, "SYSTEM_FONTS") == 0) {
         if (ok) return "PSP system fonts found.";
         if (check->status == PREFLIGHT_INVALID) {
@@ -14991,6 +15012,12 @@ bool player_disc_image_expand(PlayerPsnPackage *package,
 }
 
 void player_app_psn_conversion_begin(PlayerApp *app, const PlayerPsnPackage *package) {
+    player_app_psn_conversion_begin_for_host(app, package, nk_platform_host_kind());
+}
+
+void player_app_psn_conversion_begin_for_host(PlayerApp *app, const PlayerPsnPackage *package,
+                                              NkHostKind host) {
+    int written;
     if (app == NULL || package == NULL) return;
     app->psn_package = *package;
     app->psn_conversion_return_view = app->active_view;
@@ -15013,23 +15040,26 @@ void player_app_psn_conversion_begin(PlayerApp *app, const PlayerPsnPackage *pac
         const char *name = player_path_base_name(package->pbp_path);
         snprintf(app->wizard.extraction_current_file,
                  sizeof(app->wizard.extraction_current_file), "%.200s", name);
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "Reading %.100s, then expanding it into a plain disc image on this PC "
-                 "unless it was added before. That needs as much free space as the game's "
-                 ".iso.", name);
-    } else if (package->homebrew) {
-        snprintf(app->wizard.extraction_current_file,
-                 sizeof(app->wizard.extraction_current_file), "%s.iso", package->disc_id);
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "Adding %.120s from its package as a disc image on this PC…",
-                 package->title[0] ? package->title : "the homebrew");
+        written = snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
+                           host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_EXPAND_DEVICE_FORMAT)
+                                                   : NK_UI_STR(WIZARD_EXPAND_FORMAT), name);
     } else {
-        snprintf(app->wizard.extraction_current_file,
-                 sizeof(app->wizard.extraction_current_file), "%s.iso", package->disc_id);
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "Converting %.120s (%s) from its PSN package into a disc image on this PC…",
-                 package->title[0] ? package->title : "the game", package->disc_id);
+        written = snprintf(app->wizard.extraction_current_file,
+                           sizeof(app->wizard.extraction_current_file), "%s.iso", package->disc_id);
+        if (written < 0) app->wizard.extraction_current_file[0] = '\0';
+        if (package->homebrew) {
+            written = snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
+                               host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_HOMEBREW_DEVICE_FORMAT)
+                                                       : NK_UI_STR(WIZARD_HOMEBREW_FORMAT),
+                               package->title[0] ? package->title : "the homebrew");
+        } else {
+            written = snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
+                               host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_PSN_DEVICE_FORMAT)
+                                                       : NK_UI_STR(WIZARD_PSN_FORMAT),
+                               package->title[0] ? package->title : "the game", package->disc_id);
+        }
     }
+    if (written < 0) app->wizard.status_message[0] = '\0';
 }
 
 bool player_app_psn_conversion_take_request(PlayerApp *app) {
@@ -17130,6 +17160,7 @@ bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan) {
     if (!app || !scan) return false;
     memset(scan, 0, sizeof(*scan));
     app->outdated.scan_requested = false;
+    if (!title_page_can_build_here(nk_platform_host_kind())) return false;
     if (!player_outdated_package_root(app, scan->user_data_root, sizeof(scan->user_data_root))) {
         return false;
     }
@@ -17200,7 +17231,8 @@ void player_outdated_scan_run(PlayerOutdatedScan *scan) {
 
 bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game) {
     char root[NK_MAX_PATH];
-    if (!app || !game || !player_outdated_scan_game(game) ||
+    if (!app || !game || !title_page_can_build_here(nk_platform_host_kind()) ||
+        !player_outdated_scan_game(game) ||
         !player_outdated_package_root(app, root, sizeof(root))) return false;
     if (!app->outdated.identity_known) {
         char source_root[NK_MAX_PATH];
@@ -17664,7 +17696,8 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
 bool player_app_rebuild_queue_load(PlayerApp *app) {
     char path[MAX_PATH_LEN];
     char marker[MAX_PATH_LEN];
-    if (!app || !player_app_rebuild_queue_path(app, path, sizeof(path))) return false;
+    if (!app || !title_page_can_build_here(nk_platform_host_kind()) ||
+        !player_app_rebuild_queue_path(app, path, sizeof(path))) return false;
     bool marked = player_app_rebuild_queue_paused_path(app, marker, sizeof(marker)) &&
                   nk_platform_file_exists(marker);
     if (!nk_platform_file_exists(path)) {
