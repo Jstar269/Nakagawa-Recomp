@@ -4653,20 +4653,24 @@ class NativePlayerUiTests(unittest.TestCase):
         press focused BACK and its focus ring scrolled the card by a few px, which counted as a
         drag that cancels the click, so the owner clicked again and again. Each click now does one
         thing: BACK goes back and stays back, the next click on the same spot opens the page, and
-        the one after goes back again; nothing the page can switch on is touched. Failing-before:
-        the held click stayed on the page."""
+        the one after goes back again (on a Windows build, with its Discord status row, the
+        pointer is moved onto each button instead); nothing the page can switch on is touched.
+        Failing-before: the held click stayed on the page."""
         back, online = self.SETTINGS_FOCUS["back"], self.SETTINGS_FOCUS["online"]
+        # A Windows build's page has a Discord status row (#4896): BACK must be on screen, so
+        # the window is tall, and BACK no longer sits over ONLINE AND DEVELOPER there. Other
+        # hosts keep the default window and the pointer where it was.
+        window = self.TALL if self.DISCORD_ROW_FOCUS else {}
         held = self.next_ui_run(
             "online-settings",
             ("WAIT_LAID_OUT=5000", f"MOUSE_ON={back}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=300",
              "MOUSE_UP", "WAIT_MS=500"),
-            **self.TALL,  # the Windows page has a Discord status row: BACK must be on screen
+            **window,
         )
         self.assertEqual([view for view, _ in self.screens(held)], ["online_settings", "settings"])
         self.assert_nothing_on(held)
         # The pointer stays where BACK was; the next click lands on whatever is there. On a
-        # Windows build the page has a Discord status row, so its BACK no longer sits over
-        # ONLINE AND DEVELOPER (#4896): the pointer goes to each button in turn instead.
+        # Windows build the pointer goes to each button in turn instead (see above).
         if self.DISCORD_ROW_FOCUS:
             to_online = ("WAIT_LAID_OUT=5000", f"MOUSE_ON={online}", "WAIT_MS=60")
             to_back = ("WAIT_LAID_OUT=5000", f"MOUSE_ON={back}", "WAIT_MS=60")
@@ -4678,7 +4682,7 @@ class NativePlayerUiTests(unittest.TestCase):
              "MOUSE_UP", "WAIT_MS=600") + to_online +
             ("MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=600") + to_back +
             ("MOUSE_DOWN", "WAIT_MS=300", "MOUSE_UP", "WAIT_MS=600"),
-            **self.TALL,
+            **window,
         )
         self.assertEqual(
             [view for view, _ in self.screens(again)],
