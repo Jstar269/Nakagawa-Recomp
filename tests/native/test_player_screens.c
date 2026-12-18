@@ -373,11 +373,11 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_ERROR_REASON_2047, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
                FLOW_WIZ_BAD_DISC, FLOW_WIZ_CHOSEN,
                FLOW_WIZ_COPYING, FLOW_WIZ_VERIFY, FLOW_WIZ_EXPERIMENTAL, FLOW_WIZ_FONTS,
-               FLOW_WIZ_READY, FLOW_WIZ_STAGED, FLOW_WIZ_OPTIONS, FLOW_WIZ_OPTIONS_ON, FLOW_WIZ_BLOCKED,
+               FLOW_WIZ_READY, FLOW_WIZ_STAGED, FLOW_WIZ_OPTIONS, FLOW_WIZ_BLOCKED,
                FLOW_WIZ_COPY_FAILED, FLOW_WIZ_GUIDED, FLOW_ERROR_STOP, FLOW_ERROR_CRASH,
                FLOW_DISC_CHECKING, FLOW_DISC_SUPPORTED,
                FLOW_DISC_UNTESTED, FLOW_DISC_FONTS, FLOW_DISC_BLOCKED, FLOW_DISC_UNSUPPORTED,
-               FLOW_DISC_GUIDED, FLOW_SETTINGS, FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_ONLINE_ON,
+               FLOW_DISC_GUIDED, FLOW_SETTINGS, FLOW_SETTINGS_ONLINE,
                FLOW_SETTINGS_ONLINE_PLAY, FLOW_SETTINGS_ONLINE_PLAY_CARD,
                FLOW_SETTINGS_ONLINE_PLAY_SERVERS,
                /* RetroAchievements (#1316): its consent card and its sign-in form. */
@@ -606,7 +606,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         NK_UI_STR(ADAPTER_MODE_ENHANCED), NK_UI_STR(ADAPTER_MODE_ACE)
     };
     memset(&settings, 0, sizeof(settings));
-    settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_ON ||
+    settings.page = which == FLOW_SETTINGS_ONLINE ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
                     which == FLOW_SETTINGS_ONLINE_NO_DISCORD
         ? PLAYER_UI_SETTINGS_PAGE_ONLINE
@@ -758,10 +758,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.game_music = true;
     settings.controller_line = "keyboard and mouse";
     settings.saves_folder = "C:/synthetic/Nakagawa/saves";
-    /* Off, the default; its own case has the stored setting On (#2007). */
-    settings.online_mode = which == FLOW_SETTINGS_ONLINE_ON;
-    /* Discord status (#2259): a build that can show it on the plain page; the stored online
-       mode case is a build that cannot, where the row is hidden; and a build that cannot with
+    /* Discord status (#2259): a build that can show it on the plain page; a build that cannot,
+       where the row is hidden; and a build that cannot with
        Discord status stored On, where the row stays so it can be turned off. The page of a
        build that cannot, with both settings Off, shows only Developer mode and Nickname. */
     settings.discord_available = which == FLOW_SETTINGS_ONLINE;
@@ -1163,9 +1161,7 @@ static PlayerUiAction draw_wizard_case(NkUi *ui, FlowCase which) {
                                   "Sound 80% \xC2\xB7 Package ready";
             break;
         case FLOW_WIZ_OPTIONS:
-        case FLOW_WIZ_OPTIONS_ON:
             wizard.step = 1;
-            wizard.online_mode = which == FLOW_WIZ_OPTIONS_ON;
             break;
         case FLOW_WIZ_BLOCKED:
             /* #1280: an experimental disc this version cannot use. */
@@ -5359,17 +5355,15 @@ static void test_settings_pages(void) {
                                    "for this game.", NULL, true),
           "a game's Enhanced page says whose it is, what each part follows and why it has no Ace");
     g_enhanced_focus_id = 0u;
-    /* #2007: "Online mode" has nothing to switch yet, so the options step and the Online and
-       developer page offer no switch, News or Reports button. #4259: their one line tells the
+    /* #2007, #4834: the options step and the Online and developer page offer no Online mode
+       switch, News or Reports button. #4259: their one line tells the
        player to turn on online features in Settings, never that none are built. */
     CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
               strstr(dump, "Turn on online features in Settings.") != NULL &&
               strstr(dump, "aren't built") == NULL &&
               strstr(dump, "ONLINE MODE") == NULL && strstr(dump, "NEWS:") == NULL &&
               strstr(dump, "REPORTS:") == NULL && strstr(dump, "\"DEVELOPER MODE: ") != NULL &&
-              strstr(dump, "\"ONLINE PLAY: ") != NULL &&
-              activate_flow_button(PLAYER_UI_ID_SETTINGS_ONLINE_MODE, FLOW_SETTINGS_ONLINE).kind ==
-                  PLAYER_UI_ACTION_NONE,
+              strstr(dump, "\"ONLINE PLAY: ") != NULL,
           "Online and developer shows one plain line instead of an inert online switch");
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "not encrypted") != NULL && strstr(dump, "SOCOM.CC") != NULL &&
@@ -5465,7 +5459,6 @@ static void test_settings_pages(void) {
         PlayerUiSettingsModel six;
         const NkUiDrawList *draw = NULL;
         static const NkUiId full_order[] = {
-            PLAYER_UI_ID_SETTINGS_ONLINE_MODE,
             PLAYER_UI_ID_SETTINGS_DEVELOPER,
             PLAYER_UI_ID_SETTINGS_DISCORD,
             PLAYER_UI_ID_SETTINGS_NICKNAME,
@@ -5484,7 +5477,6 @@ static void test_settings_pages(void) {
             set_test_viewport(ui, 1280, 800);
             memset(&six, 0, sizeof(six));
             six.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
-            six.online_mode = true;
             six.developer_mode = true;
             six.discord_available = true;
             six.discord_presence = true;
@@ -5500,7 +5492,7 @@ static void test_settings_pages(void) {
                 draw = nk_ui_end(ui);
             }
             CHECK(draw != NULL && nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
-                      strstr(dump, "\"ONLINE MODE: ON\"") != NULL &&
+                      strstr(dump, "\"ONLINE MODE") == NULL &&
                       strstr(dump, "\"ONLINE PLAY: ON (SOCOM.CC)\"") != NULL &&
                       strstr(dump, "\"DOWNLOAD COVER ART: ON\"") != NULL &&
                       strstr(dump, "\"CHEAT DATABASE: OPEN\"") != NULL,
@@ -5524,9 +5516,9 @@ static void test_settings_pages(void) {
             nk_ui_destroy(ui);
         }
     }
-    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE_ON, dump, sizeof(dump)) &&
+    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE_NO_DISCORD, dump, sizeof(dump)) &&
               strstr(dump, "DISCORD STATUS") == NULL &&
-              activate_flow_button(PLAYER_UI_ID_SETTINGS_DISCORD, FLOW_SETTINGS_ONLINE_ON).kind ==
+              activate_flow_button(PLAYER_UI_ID_SETTINGS_DISCORD, FLOW_SETTINGS_ONLINE_NO_DISCORD).kind ==
                   PLAYER_UI_ACTION_NONE,
           "a build that can't show Discord status has no row for it");
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_DISCORD_ON, 960, 540, dump, sizeof(dump)) &&
@@ -5536,31 +5528,10 @@ static void test_settings_pages(void) {
                                                   FLOW_SETTINGS_ONLINE_DISCORD_ON),
                              PLAYER_UI_SETTINGS_TOGGLE_DISCORD),
           "a stored On keeps its Discord status row, so it can be turned off");
-    /* A stored online_mode of On still shows its switch, so it can be turned off. */
-    CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_ON, 960, 540, dump, sizeof(dump)) &&
-              strstr(dump, "Online mode is on in your settings") != NULL &&
-              settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_ONLINE_MODE,
-                                                  FLOW_SETTINGS_ONLINE_ON),
-                             PLAYER_UI_SETTINGS_TOGGLE_ONLINE),
-          "Online and developer offers the switch while the stored online mode is On");
-    CHECK(flow_row_sentence_is_beside_button(FLOW_SETTINGS_ONLINE_ON,
-                                             PLAYER_UI_ID_SETTINGS_ONLINE_MODE,
-                                             "Online mode is on in your settings"),
-          "Settings > Online keeps the stored Online mode sentence beside its button at design size");
-    CHECK(flow_case_fits(FLOW_WIZ_OPTIONS_ON, 960, 540, dump, sizeof(dump)) &&
-              strstr(dump, "Online mode is on in your settings") != NULL &&
-              wizard_op_is(activate_flow_button(PLAYER_UI_ID_WIZARD_ONLINE, FLOW_WIZ_OPTIONS_ON),
-                           PLAYER_UI_WIZARD_TOGGLE_ONLINE),
-          "the options step offers the switch while the stored online mode is On");
-    CHECK(flow_row_sentence_is_beside_button(FLOW_WIZ_OPTIONS_ON, PLAYER_UI_ID_WIZARD_ONLINE,
-                                             "Online mode is on in your settings"),
-          "wizard Options keeps the stored Online mode sentence beside its button at design size");
     CHECK(dump_flow_case(FLOW_WIZ_OPTIONS, dump, sizeof(dump)) &&
               strstr(dump, "Turn on online features in Settings.") != NULL &&
               strstr(dump, "aren't built") == NULL &&
-              strstr(dump, "ONLINE MODE") == NULL &&
-              activate_flow_button(PLAYER_UI_ID_WIZARD_ONLINE, FLOW_WIZ_OPTIONS).kind ==
-                  PLAYER_UI_ACTION_NONE,
+              strstr(dump, "ONLINE MODE") == NULL,
           "the options step shows one plain line instead of an inert online switch");
     CHECK(flow_case_fits(FLOW_PAGE_TITLE_ACE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"PLAY MODE: ACE\"") != NULL &&
@@ -9903,13 +9874,11 @@ static void test_game_page_text_is_never_cut(void) {
         {FLOW_SETTINGS_ACHIEVEMENTS_CARD, NULL, 0u, "RetroAchievements' consent card", 125},
         {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, NULL, 0u, "RetroAchievements' sign-in form", 125},
         {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, NULL, 0u, "the Online play server picker", 125},
-        {FLOW_SETTINGS_ONLINE_ON, NULL, 0u, "Settings > Online with Online mode on", 125},
         {FLOW_SETTINGS_ONLINE_DISCORD_ON, NULL, 0u, "Settings > Online with Discord status on",
          125},
         {FLOW_SETTINGS_ONLINE_NO_DISCORD, NULL, 0u, "Settings > Online without Discord status",
          125},
-        {FLOW_WIZ_OPTIONS, NULL, 0u, "wizard's options", 125},
-        {FLOW_WIZ_OPTIONS_ON, NULL, 0u, "wizard's options with Online mode on", 125}
+        {FLOW_WIZ_OPTIONS, NULL, 0u, "wizard's options", 125}
     };
     int saved = g_flow_text_size_pct;
     for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {

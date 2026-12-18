@@ -1,24 +1,21 @@
-# Online mode and developer mode (design)
+# Online features and developer mode (design)
 
-Status: step 1 of the implementation order is built (the switches, the wizard step and the developer log panel).
-The update check is built too, as its own opt-in feature outside online mode (see
-[Update check](#update-check)), as are [Discord status](#discord-status) and
-[RetroAchievements](#retroachievements), each with its own opt-in. News and sending a report from inside the player are not built; the report links that open a browser are ([Reports](#reports)). The player is offline unless the user asks
-([`SETUP.md`](SETUP.md#network-use)). This page is the contract the implementation follows. In the design, a news
-feed and sending reports from the player sit behind an **online mode** that the setup wizard asks about, and a
-**developer mode** shows a developer log for diagnosing new issues. The update check and the report links that open
-a browser need no online mode.
+Status: the switches, the wizard step and the developer log panel are built. The update check is built as its own
+opt-in feature (see [Update check](#update-check)), as are [Discord status](#discord-status) and
+[RetroAchievements](#retroachievements), each with its own opt-in. News and sending a report from inside the player
+are not built; the report links that open a browser are ([Reports](#reports)). The player is offline unless the user
+asks ([`SETUP.md`](SETUP.md#network-use)). This page is the contract the implementation follows. There is no master
+"online mode" switch (removed in #4834, v0.1.0): every online feature asks for itself, and a **developer mode** shows
+a developer log for diagnosing new issues. The update check and the report links that open a browser need no switch
+beyond their own.
 
 ## Principles
 
-- **Asked once, changeable anytime.** The setup wizard step offers the switches for online mode and developer
-  mode, and each is a switch in Settings afterwards. Both start switched off. Until the online features exist
-  the Online mode switch is not shown to anyone whose stored setting is Off (see the note under the table).
-- **One host.** Online mode is planned and not built, so nothing in this build talks to `nakagawa.jaycast.net`.
-  When it ships, online mode will talk only to `nakagawa.jaycast.net` over HTTPS, with The FreshWire
-  cross-posting there so the allowlist stays one host. (Each opt-in feature outside online mode uses its own
-  hosts, for example GitHub's for the update check, `thumbnails.libretro.com` for cover art and the relay server
-  the user turns on for Online play.) `docs/SETUP.md` Network use lists every host and connection.
+- **Asked once, changeable anytime.** The setup wizard step offers the Developer mode switch, which is also a switch
+  in Settings afterwards. It starts switched off.
+- **Each feature has its own host.** Nothing in this build talks to `nakagawa.jaycast.net`. Each opt-in feature uses
+  its own hosts, for example GitHub's for the update check, `thumbnails.libretro.com` for cover art and the relay
+  server the user turns on for Online play. `docs/SETUP.md` Network use lists every host and connection.
 - **Nothing is sent on its own.** No telemetry, analytics, crash upload or identifier. The automatic traffic, each
   part only once the user turned its feature on, is: the one update check at start; the cover-art download when
   **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc
@@ -29,44 +26,40 @@ a browser need no online mode.
   string `NakagawaRecomp/UpdateCheck`, with no version or system details.
 - **Game data never leaves the PC.** No game code, game data, decrypted module, package, save, guest memory or
   capture is ever uploaded (`AGENTS.md`, section 5). A report sends only the fields the user sees in its preview.
-- **Offline stays complete.** Every feature works without online mode except news and sending a report from inside the player, and
-  neither is built yet. The report links that open a browser, and the local problem report, need no online mode. A network failure is
-  shown once, quietly, and never blocks the library or a game.
-- **Games stay offline.** Online mode is a launcher feature. The PSP network services a game calls stay fail-closed
-  whatever this setting says. Only the separate opt-in [Online play](#online-play) feature connects a game's ad hoc
-  networking, and only to the server its card names.
+- **Offline stays complete.** Every feature works without a network except news and sending a report from inside the
+  player, and neither is built yet. The report links that open a browser, and the local problem report, need no
+  network. A network failure is shown once, quietly, and never blocks the library or a game.
+- **Games stay offline.** The PSP network services a game calls stay fail-closed. Only the separate opt-in
+  [Online play](#online-play) feature connects a game's ad hoc networking, and only to the server its card names.
 
 ## Setup wizard step: "Online and developer options"
 
-Shown right after Welcome, before the game step, so every first run sees it (it needs no game). The design is two
-switches, each with one plain sentence (today the Online mode row is hidden, as the note below the table says):
+Shown right after Welcome, before the game step, so every first run sees it (it needs no game). It has one switch
+with one plain sentence:
 
 | Switch | Default | Sentence |
 | --- | --- | --- |
-| Online mode | Off | "When on, Nakagawa checks nakagawa.jaycast.net for news and lets you send reports. Nothing is sent without you." |
 | Developer mode | Off | "Show a developer log on screen to help track down problems. Stays on this PC." |
 
-Until news and reports exist, the wizard step and Settings > Online and developer do not show the Online mode
-switch or its two parts (news, reports). The wizard step says "Turn on online features in Settings." and has only
-the Developer mode switch. Settings > Online and developer shows that line too, or, where RetroAchievements can
-run, "RetroAchievements stays off until you turn it on and agree to what is sent.", and neither once **Achievements**
-is on. Its rows are **Developer mode**, **Discord status** in a build that can show it ([Discord status](#discord-status)),
-**Nickname**, **Online play** ([Online play](#online-play)), **Download cover art**, **Cheats**, **Achievements**
-([RetroAchievements](#retroachievements), with the account row while it is on) and **Cheat database**. A user whose
-stored `online_mode` is On still gets the Online mode switch (with a sentence that it does nothing yet), so it can
-be turned off. The `online_mode`, `online_news` and `online_reports` settings are still stored, so a build that
-adds the features keeps what the user chose. Nothing goes online by default: `online_mode`, `online_news` and
-`online_reports` all start off in a new settings file (`src/player/player_state.c`), and an existing file keeps what
-it stores. Nothing reads the two parts yet, so they do nothing until news and reports are built. A stored `true` is
-not consent: each feature asks when it ships, as the opt-in checklist requires. With online mode on, Settings will
-show the two parts again, each switchable alone.
+The wizard step says "Turn on online features in Settings." and has only the Developer mode switch. Settings >
+Online and developer shows that line too, or, where RetroAchievements can run, "RetroAchievements stays off until
+you turn it on and agree to what is sent.", and neither once **Achievements** is on. Its rows are **Developer
+mode**, **Discord status** in a build that can show it ([Discord status](#discord-status)), **Nickname**, **Online
+play** ([Online play](#online-play)), **Download cover art**, **Cheats**, **Achievements**
+([RetroAchievements](#retroachievements), with the account row while it is on) and **Cheat database**.
+The `online_news` and `online_reports` settings are stored, so a build that adds those features keeps what the
+user chose. Nothing goes online by default: both start off in a new settings file (`src/player/player_state.c`),
+and an existing file keeps what it stores. Nothing reads them yet, so they do nothing until news and reports are
+built. A stored `true` is not consent: each feature asks when it ships, as the opt-in checklist requires. The
+`online_mode` setting that earlier versions stored is gone (#4834): it gated nothing, a settings file that still
+has the key loads without error, the key is ignored, and the next save leaves it out. A single switch that turns
+every online feature off is proposed in #4959.
 The step is skippable; skipping keeps developer mode off.
-
 ## Update check
 
 Built for v0.0.2: a way for users to check for updates and, when they choose, download and unpack the newer
 version. It works on Windows only for now; elsewhere the player says so and points to the release page. It
-replaces the signed `updates.json` design this section held before: the update check is its own opt-in feature, not a part of online mode, and it uses GitHub, where the releases
+replaces the signed `updates.json` design this section held before: the update check is its own opt-in feature, and it uses GitHub, where the releases
 already are.
 
 - **Settings > Updates.** CHECK FOR UPDATES asks GitHub's public Releases API for this repository once
@@ -319,7 +312,7 @@ Built for v0.0.2: browser links, with no network call from the player.
 - If a `.github/DISCUSSION_TEMPLATE/compatibility-reports.yml` form is added later, its fields are filled by
   their ids instead of `body`.
 
-The plan below is the later in-player report, once online mode ships.
+The plan below is the later in-player report.
 
 - A **Report** action on a game's title page and on every error card composes a report inside the player: player
   version and build date, operating system, disc ID and title, the furthest stage reached and the named boundary
@@ -351,7 +344,7 @@ zero host sockets open; lone-console `sceNetAdhocctl` follows PSP measurements a
 ad hoc imports stay named refusals (`0x80010086`).
 
 A separate switch, **Online play** (**Settings > Online and developer > Online play**), lets games use
-the PSP's ad hoc multiplayer over the internet. It is not part of legacy online mode: it lets games reach other
+the PSP's ad hoc multiplayer over the internet. It lets games reach other
 players through a community relay server, says on its consent card that the connection is not encrypted, and is off by
 default. The page also shows the random console ID with **New console ID** (refused while a game runs, since the
 game keeps the ID it started with), and the advanced **Port offset** (`online_play_port_offset`, 0 to 65535,
@@ -482,13 +475,13 @@ default 10000).
 
 ## Policy and code changes this needs
 
-1. `AGENTS.md`, section 5: offline by default becomes "offline until the user turns on online mode; then only
-   news and user-sent reports, only to `nakagawa.jaycast.net`". The update check and the other opt-in features need
+1. `AGENTS.md`, section 5: if news and user-sent reports ship through `nakagawa.jaycast.net`, they each get their own
+   opt-in and a section 5 entry. The update check and the other opt-in features need
    no entry of their own: section 5 already allows a documented opt-in feature.
 2. Until the first network feature ships, `network_mode` in `settings.json` stays `"offline"` (the only value
-   `AGENTS.md` section 5 accepts) and the user's choice lives in a separate `online_mode` key, with the per-feature
-   switches (`online_news`, `online_reports`) and `developer_mode` beside it. The update check has its own key,
-   `check_updates_at_start`, outside online mode. `network_mode` gains
+   `AGENTS.md` section 5 accepts) and the user's choices live in separate keys: the per-feature
+   switches (`online_news`, `online_reports`) and `developer_mode`. The update check has its own key,
+   `check_updates_at_start`. `network_mode` gains
    `"online"` when step 2 ships, together with the section 5 change in item 1; any unknown value still reads as
    offline.
 3. `docs/SETUP.md` "Network use" gains one row per feature when each ships; the egress allowlist test

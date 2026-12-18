@@ -1025,7 +1025,6 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     model.logical_height = scale.logical_h;
     model.disc_id = game->disc_id;
     model.title_name = game->title_name;
-    model.online_mode = app->settings.online_mode;
     model.developer_mode = app->settings.developer_mode;
     switch (app->wizard.step) {
         case WIZARD_STEP_SELECT_GAME:
@@ -1646,7 +1645,6 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         player->settings_saves[0] = '\0';
     }
     model.saves_folder = player->settings_saves;
-    model.online_mode = app->settings.online_mode;
     model.online_news = app->settings.online_news;
     model.online_reports = app->settings.online_reports;
     model.developer_mode = app->settings.developer_mode;
@@ -2678,17 +2676,15 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     ? PLAYER_UI_ID_REPORT_CREATE : PLAYER_UI_ID_SETTINGS_BACK;
                 break;
             case VIEW_ONLINE_SETTINGS:
-                /* The Online mode switch is drawn only while online mode is stored
-                   On (scr_settings.c); otherwise Developer mode is the first row.
-                   Coming back from the Online play page returns to its row. */
+                /* Developer mode is the first row. Coming back from the Online play
+                   page returns to its row. */
                 if (player->last_view == VIEW_ONLINE_PLAY_SETTINGS) {
                     focus = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
                 } else if (player->last_view == VIEW_CHEAT_DB ||
                            player->last_view == VIEW_CHEAT_DB_BUSY) {
                     focus = PLAYER_UI_ID_SETTINGS_CHEAT_DB;
                 } else {
-                    focus = app->settings.online_mode ? PLAYER_UI_ID_SETTINGS_ONLINE_MODE
-                                                      : PLAYER_UI_ID_SETTINGS_DEVELOPER;
+                    focus = PLAYER_UI_ID_SETTINGS_DEVELOPER;
                 }
                 break;
             case VIEW_CHEAT_DB:

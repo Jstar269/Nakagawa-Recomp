@@ -146,14 +146,10 @@ typedef struct {
 } WizardColumn;
 
 /* The wizard and Settings show this one line, telling the user to turn on online features in
-   Settings, where the Online mode switch and its News and Reports buttons were (#2007).
-   The stored online_mode setting is unchanged; docs/ONLINE_FEATURES.md has the plan. */
+   Settings (#2007). There is no Online mode switch (#4834); each feature has its own. */
 #define SCR_ONLINE_OFF_UNTIL_ON_LINE NK_UI_STR(SHARED_ONLINE_OFF_UNTIL_ON)
 /* The Nickname row in Settings (#2197): its button opens the nickname editor. */
 #define SCR_NICKNAME_SENTENCE NK_UI_STR(SHARED_NICKNAME_DESCRIPTION)
-/* A user whose stored online_mode is On still gets the switch, with what it does now, so
-   they can turn it off. Nobody else sees it (#2007). */
-#define SCR_ONLINE_STORED_ON_SENTENCE NK_UI_STR(SHARED_ONLINE_STORED_ON)
 /* Discord status (#2259) on Settings > Online and developer. */
 #define SCR_DISCORD_SENTENCE NK_UI_STR(SHARED_DISCORD_DESCRIPTION)
 /* RetroAchievements (#1316) on Settings > Online and developer: the switch, the reason it is
@@ -209,6 +205,6 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
                             float width, const WizardColumn *column);
 bool scr_wizard_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                        const char *sentence, bool on, float width, const WizardColumn *column);
-WizardColumn scr_online_developer_column(NkUi *ui, bool online_on, bool developer, float width);
+WizardColumn scr_online_developer_column(NkUi *ui, bool developer, float width);
 
 #endif /* NK_PLAYER_UI_SCR_SHARED_H */

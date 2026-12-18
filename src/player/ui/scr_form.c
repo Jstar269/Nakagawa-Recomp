@@ -465,13 +465,10 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     return result;
 }
 
-WizardColumn scr_online_developer_column(NkUi *ui, bool online_on, bool developer, float width) {
-    /* The Online mode row is there only while the stored setting is On. */
+WizardColumn scr_online_developer_column(NkUi *ui, bool developer, float width) {
     const WizardRow rows[] = {
-        {NK_UI_STR(FORM_ONLINE_MODE), NK_UI_STR(FORM_ON), SCR_ONLINE_STORED_ON_SENTENCE},
         {NK_UI_STR(FORM_DEVELOPER_MODE), developer ? NK_UI_STR(FORM_ON) : NK_UI_STR(FORM_OFF),
             WIZARD_DEVELOPER_SENTENCE}
     };
-    return online_on ? scr_wizard_column(ui, rows, 2u, width, false)
-                     : scr_wizard_column(ui, rows + 1, 1u, width, false);
+    return scr_wizard_column(ui, rows, 1u, width, false);
 }

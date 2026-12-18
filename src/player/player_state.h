@@ -509,14 +509,12 @@ typedef struct {
     char controller_name[64];
     bool controller_connected;
     NkNetworkMode network_mode; /* reserved master switch; offline is the only mode today */
-    /* Online and developer options (docs/ONLINE_FEATURES.md). online_mode covers the
-       separate news/report features; RetroAchievements has its own opt-in below, and the
-       reserved network_mode remains offline in either case. */
-    bool online_mode;      /* off by default; asked by the setup wizard */
+    /* Online and developer options (docs/ONLINE_FEATURES.md). Each online feature has its own
+       opt-in below, and the reserved network_mode remains offline. */
     /* Both off in a new file; nothing reads them yet. A stored true is not consent: the feature
        asks when it ships (docs/SETUP.md, the opt-in checklist). */
-    bool online_news;      /* the news strip, when online mode ships */
-    bool online_reports;   /* user-sent reports, when online mode ships */
+    bool online_news;      /* the news strip, when news ships */
+    bool online_reports;   /* user-sent reports, when reports ship */
     bool developer_mode;   /* shows the developer log panel (F12, Select + R) */
     /* Opt-in ad hoc online play (#1139): off by default, never enabled by
        network_mode or inherited environment. Stores a validated community relay
@@ -819,7 +817,7 @@ typedef struct {
 
 typedef enum {
     WIZARD_STEP_WELCOME = 0,
-    WIZARD_STEP_ONLINE_OPTIONS, /* online mode and developer mode, both off unless chosen;
+    WIZARD_STEP_ONLINE_OPTIONS, /* developer mode, off unless chosen;
                                    right after Welcome so every first run sees it */
     WIZARD_STEP_SELECT_GAME,
     WIZARD_STEP_INSPECT_VERIFY,
@@ -3545,7 +3543,6 @@ void player_app_set_build_error(
 
 /* Online and developer options. None of these opens a connection: they record
    the user's choice for the online features docs/ONLINE_FEATURES.md plans. */
-void player_app_set_online_mode(PlayerApp *app, bool on);
 void player_app_toggle_online_feature(PlayerApp *app, int feature); /* 0 news, 1 reports */
 void player_app_toggle_update_check_at_start(PlayerApp *app);
 /* Discord status (#2259). The switch stays off while nk_discord_available() is false. */

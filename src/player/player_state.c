@@ -1582,7 +1582,6 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->controller_name[0] = '\0';
     settings->controller_connected = false;
     settings->network_mode = NK_NETWORK_MODE_OFFLINE;
-    settings->online_mode = false;
     settings->online_news = false;
     settings->online_reports = false;
     settings->share_system_libraries = true;
@@ -2326,13 +2325,13 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     /* network_mode is not read: "offline" is the only mode this build accepts, so
        any stored value, known or not, stays at the offline default. The online
        and developer switches are the user's choices, read as booleans; a value
-       of another type keeps the default (off). */
+       of another type keeps the default (off). An "online_mode" that an older
+       file still holds is ignored: that setting was removed (#4834). */
     {
-        static const char *const keys[4] = {"online_mode", "online_news", "online_reports",
-                                            "developer_mode"};
-        bool *fields[4] = {&app->settings.online_mode, &app->settings.online_news,
-                           &app->settings.online_reports, &app->settings.developer_mode};
-        for (int k = 0; k < 4; ++k) {
+        static const char *const keys[3] = {"online_news", "online_reports", "developer_mode"};
+        bool *fields[3] = {&app->settings.online_news, &app->settings.online_reports,
+                           &app->settings.developer_mode};
+        for (int k = 0; k < 3; ++k) {
             NkJsonNode *node = nk_json_obj_get(root, keys[k]);
             bool value = false;
             if (node && nk_json_get_bool(node, &value)) *fields[k] = value;
@@ -2748,7 +2747,6 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"launcher_window_width\": %d,\n", app->settings.launcher_window_width);
     fprintf(f, "  \"launcher_window_height\": %d,\n", app->settings.launcher_window_height);
     fprintf(f, "  \"network_mode\": \"offline\",\n");
-    fprintf(f, "  \"online_mode\": %s,\n", app->settings.online_mode ? "true" : "false");
     fprintf(f, "  \"online_news\": %s,\n", app->settings.online_news ? "true" : "false");
     fprintf(f, "  \"online_reports\": %s,\n", app->settings.online_reports ? "true" : "false");
     fprintf(f, "  \"developer_mode\": %s,\n", app->settings.developer_mode ? "true" : "false");
@@ -4942,14 +4940,6 @@ void player_app_cycle_build_speed(PlayerApp *app) {
     app->settings_result[0] = '\0';
     player_dev_log_add(app, "settings", "build speed %s",
                        package_build_speed_key(app->settings.build_speed));
-    maybe_persist_settings(app);
-}
-
-void player_app_set_online_mode(PlayerApp *app, bool on) {
-    if (!app) return;
-    app->settings.online_mode = on;
-    player_dev_log_add(app, "settings", "online mode %s (this build makes no connection)",
-                       on ? "on" : "off");
     maybe_persist_settings(app);
 }
 
@@ -13594,7 +13584,6 @@ void player_app_wizard_back(PlayerApp *app) {
 
 void player_app_wizard_skip_options(PlayerApp *app) {
     if (!app || app->wizard.step != WIZARD_STEP_ONLINE_OPTIONS) return;
-    if (app->settings.online_mode) player_app_set_online_mode(app, false);
     if (app->settings.developer_mode) player_app_set_developer_mode(app, false);
     app->wizard.step = WIZARD_STEP_SELECT_GAME;
 }
