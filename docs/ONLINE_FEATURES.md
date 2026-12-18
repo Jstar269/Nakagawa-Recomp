@@ -46,7 +46,7 @@ switch here.
 | Switch or setting | Default | What it does |
 | --- | --- | --- |
 | Developer mode (`developer_mode`) | Off | Shows a local developer log. |
-| Show news (`online_news`) | Off | "Reads a short list of project news from raw.githubusercontent.com when you open About. Nothing about you or your games is sent." |
+| Show news (`online_news`) | Off | "Reads news from raw.githubusercontent.com when you open About. Nothing about you is sent." |
 | Online mode (`online_mode`) | Off | Legacy setting that does nothing. |
 | `online_reports` | Off | Reserved for in-player reports. |
 | `news_area_version` | Written as `1` | Records the version of the news consent in this file. |

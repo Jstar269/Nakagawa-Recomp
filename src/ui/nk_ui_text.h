@@ -761,7 +761,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_DOWNLOAD "Download"
 #define NK_UI_EN_SETTINGS_DOWNLOAD_COVER_ART "Download cover art"
 #define NK_UI_EN_SETTINGS_SHOW_NEWS "Show news"
-#define NK_UI_EN_SETTINGS_SHOW_NEWS_SENTENCE "Reads a short list of project news from raw.githubusercontent.com when you open About. Nothing about you or your games is sent."
+#define NK_UI_EN_SETTINGS_SHOW_NEWS_SENTENCE "Reads news from raw.githubusercontent.com when you open About. Nothing about you is sent."
 #define NK_UI_EN_SETTINGS_ENHANCED "Enhanced"
 #define NK_UI_EN_SETTINGS_ENHANCED_LIBRARY_LEAD "Enhanced adds modern touches that work for every game, such as sharper " "textures and crisp system text. The games themselves run as released."
 #define NK_UI_EN_SETTINGS_ENHANCED_OPTIONS "Enhanced: options"

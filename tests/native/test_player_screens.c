@@ -9766,8 +9766,8 @@ static void test_news_card(void) {
     const char *const loading[] = {"NEWS", "Loading news.", "REFRESH"};
     const char *const failed[] = {"NEWS", "Couldn't load the news.", "later.", "REFRESH"};
     const char *const empty[] = {"NEWS", "No news right now.", "REFRESH"};
-    const char *const consent[] = {"SHOW NEWS: OFF", "Reads a short list of project news",
-                                   "raw.githubusercontent.com", "is sent."};
+    const char *const consent[] = {"SHOW NEWS: OFF", "Reads news from",
+                                   "raw.githubusercontent.com", "sent."};
     const int saved = g_flow_text_size_pct;
 
     for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {

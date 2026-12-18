@@ -2883,8 +2883,8 @@ class TestNewsEgress(unittest.TestCase):
         self.assertIn("job->transport = player_news_native_get;", main)
         strings = (REPO_ROOT / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
         self.assertIn('NK_UI_EN_SETTINGS_SHOW_NEWS "Show news"', strings)
-        self.assertIn("Reads a short list of project news from raw.githubusercontent.com "
-                      "when you open About. Nothing about you or your games is sent.", strings)
+        self.assertIn("Reads news from raw.githubusercontent.com "
+                      "when you open About. Nothing about you is sent.", strings)
 
     def test_news_uses_only_the_documented_get(self) -> None:
         header = (REPO_ROOT / "src/player/news.h").read_text(encoding="utf-8")

@@ -4827,16 +4827,21 @@ class NativePlayerUiTests(unittest.TestCase):
             "online-settings",
             ("WAIT_LAID_OUT=5000", f"MOUSE_ON={back}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=300",
              "MOUSE_UP", "WAIT_MS=500"),
+            height=1000,
         )
         self.assertEqual([view for view, _ in self.screens(held)], ["online_settings", "settings"])
         self.assert_nothing_on(held)
-        # The pointer stays where BACK was; the next click lands on whatever is there.
+        # Settings > Online and developer grew a row (Show news, #4897), so its BACK no longer sits
+        # where ONLINE AND DEVELOPER does and the window needs the height to show both: the
+        # pointer is moved onto each control instead of staying where BACK was.
         again = self.next_ui_run(
             "online-settings",
             ("WAIT_LAID_OUT=5000", f"MOUSE_ON={back}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60",
              "MOUSE_UP", "WAIT_MS=600",
-             "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=600",
+             f"MOUSE_ON={online}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=600",
+             "WAIT_LAID_OUT=5000", f"MOUSE_ON={back}", "WAIT_MS=60",
              "MOUSE_DOWN", "WAIT_MS=300", "MOUSE_UP", "WAIT_MS=600"),
+            height=1000,
         )
         self.assertEqual(
             [view for view, _ in self.screens(again)],
