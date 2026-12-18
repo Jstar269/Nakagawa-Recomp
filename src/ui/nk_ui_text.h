@@ -1102,6 +1102,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_COMPAT_LBP_SAVE "Disc 1.00 stayed on the loading screen with a save from disc 2.00."
 #define NK_UI_EN_ADAPTER_COMPAT_PACMAN_FIRST_STAGE "Reaches the title screen and plays a stage. The rest of the game has not been tried yet."
 #define NK_UI_EN_ADAPTER_UI_INIT_FAILED "The launcher could not start"
+#define NK_UI_EN_ADAPTER_WINDOW_FAILED "Nakagawa can't open its window. Update your graphics driver, then start it again."
+#define NK_UI_EN_ADAPTER_QUIT_NOTICE "A game is still running. Close again to quit and lose anything it hasn't saved."
 #define NK_UI_EN_ADAPTER_UI_FONTS_MISSING "its fonts (assets%cfonts%cui) are missing or damaged"
 #define NK_UI_EN_ADAPTER_UI_FONT_FALLBACK_FAILED "The launcher could not configure the font fallback chain."
 #define NK_UI_EN_ADAPTER_UI_RENDERER_UNAVAILABLE "The launcher could not access the player renderer."

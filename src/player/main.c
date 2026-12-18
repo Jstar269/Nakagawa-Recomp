@@ -8631,9 +8631,19 @@ static int player_command_line_launch(PlayerRun *run) {
     return PLAYER_RUN_CONTINUE;
 }
 
+/* SDL allows a parentless box even before video starts. Keep the original
+   error on stderr too: without a video target the box itself can fail. */
+static void player_show_start_failure(const PlayerRun *run, const char *message) {
+    if (!run->interactive_window || run->app.launch_headless) return;
+    if (run->window) SDL_HideWindow(run->window);
+    player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
+                                        "Nakagawa Recomp can't start", message, NULL);
+}
+
 /* Opens the SDL window and renderer and creates the launcher UI. */
 static int player_open_window(PlayerRun *run) {
     PlayerApp *app = &run->app;
+    run->interactive_window = run->screenshot_path == NULL && !player_ui_test_active(&run->ui_test);
     nk_title_manifest_set_cancel_check(player_closing, NULL);
 
     /* Android: the system's Back reaches the launcher only as SDLK_AC_BACK, which goes back
@@ -8645,6 +8655,7 @@ static int player_open_window(PlayerRun *run) {
     /* Initialize SDL3 */
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        player_show_start_failure(run, NK_UI_STR(ADAPTER_WINDOW_FAILED));
         return 1;
     }
     /* SDL keeps the display awake from video start. The launcher is a menu that can stay open
@@ -8653,9 +8664,6 @@ static int player_open_window(PlayerRun *run) {
     if (!SDL_EnableScreenSaver())
         fprintf(stderr, "The display's sleep setting could not be restored: %s\n", SDL_GetError());
 
-    run->interactive_window = run->screenshot_path == NULL
-        && !player_ui_test_active(&run->ui_test)
-        ;
     SDL_DisplayID startup_display = 0;
     memset(&run->usable_bounds, 0, sizeof(run->usable_bounds));
     run->have_usable_bounds = false;
@@ -8714,16 +8722,16 @@ static int player_open_window(PlayerRun *run) {
     }
 
     Uint32 win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (run->screenshot_path != NULL
-        || player_ui_test_active(&run->ui_test)
-    ) {
+    if (!run->interactive_window) {
         win_flags |= SDL_WINDOW_HIDDEN;
     }
 
-    run->window = SDL_CreateWindow(NK_APP_NAME, run->startup_window.width,
-                                          run->startup_window.height, win_flags);
+    run->window = player_ui_test_window_fails() ? NULL :
+        SDL_CreateWindow(NK_APP_NAME, run->startup_window.width,
+                         run->startup_window.height, win_flags);
     if (!run->window) {
         fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+        player_show_start_failure(run, NK_UI_STR(ADAPTER_WINDOW_FAILED));
         SDL_Quit();
         return 1;
     }
@@ -8764,6 +8772,7 @@ static int player_open_window(PlayerRun *run) {
     run->renderer = SDL_CreateRenderer(run->window, NULL);
     if (!run->renderer) {
         fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
+        player_show_start_failure(run, NK_UI_STR(ADAPTER_WINDOW_FAILED));
         SDL_DestroyWindow(run->window);
         SDL_Quit();
         return 1;
@@ -8785,11 +8794,7 @@ static int player_open_window(PlayerRun *run) {
                                             !player_ui_nk_built_with_launcher(),
                                             message, sizeof(message));
         fprintf(stderr, "[PLAYER] LAUNCHER_UNAVAILABLE: %s\n", message);
-        if (run->interactive_window) {
-            SDL_HideWindow(run->window);
-            player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
-                                                "Nakagawa Recomp can't start", message, NULL);
-        }
+        player_show_start_failure(run, message);
         SDL_DestroyRenderer(run->renderer);
         SDL_DestroyWindow(run->window);
         SDL_Quit();
