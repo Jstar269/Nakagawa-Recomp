@@ -66,6 +66,8 @@ static inline const char *safe_text(const char *text, const char *fallback) {
    that fits leaves nothing to scroll, so the page looks and behaves as before. */
 #define SCR_PAGE_BODY_SCROLLS true
 
+PlayerUiAction player_ui_news_card(NkUi *ui, const PlayerUiAboutModel *model, float width);
+
 /* An outcome line's colour: only a warning is amber, and only a failure red. */
 static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) {
     switch (kind) {

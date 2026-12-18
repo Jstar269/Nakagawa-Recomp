@@ -776,6 +776,7 @@ def compute_effective_timeout(
       - WAIT_UPDATE=<phase>,<timeout_ms>: waits until the update phase is <phase>, by its
         "update=" name (available, downloaded, installed, failed, idle, ...); the run fails,
         naming the phase it last saw, when timeout_ms passes first.
+      - WAIT_NEWS=<ready or failed>,<timeout_ms>: waits for the news worker's result.
       - WAIT_REPORT=<phase>,<timeout_ms>: waits for the Problem report phase number.
       - WAIT_MUSIC=<state>,<timeout_ms>: waits until the launcher music is in <state>, by
         its "music=" name (loading, playing, fading_out, paused, stopped, missing, ...).
@@ -811,7 +812,7 @@ def compute_effective_timeout(
                 effective += int(ev.split(",", 1)[1]) / 1000.0
             except ValueError:
                 pass
-        elif ev.startswith(("WAIT_PACKAGE_STATUS=", "WAIT_UPDATE=",
+        elif ev.startswith(("WAIT_PACKAGE_STATUS=", "WAIT_UPDATE=", "WAIT_NEWS=",
                             "WAIT_PACKAGE_FAILURE=")) and "," in ev:
             try:
                 effective += int(ev.rsplit(",", 1)[1]) / 1000.0
@@ -4159,6 +4160,127 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.screens(from_title), [library, title, about, title, library],
                          "Back from About returns to the title page it was opened from")
 
+    NEWS_GET = ("url=https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json "
+                "allow=raw.githubusercontent.com user_agent=NakagawaRecomp/News")
+    NEWS_LINK = "https://github.com/Jstar269/nakagawa-recomp/releases"
+    NEWS_FAILURE = "Couldn't load the news. Try Refresh later."
+
+    @staticmethod
+    def news_click(control: str | int) -> tuple[str, ...]:
+        return ("WAIT_LAID_OUT=5000", f"MOUSE_ON={control}",
+                "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP")
+
+    @staticmethod
+    def news_requests(run: dict[str, object]) -> list[str]:
+        return re.findall(r"\[PLAYER_UI_TEST\] news_get (.+)", str(run["stdout"]))
+
+    @staticmethod
+    def about_text(run: dict[str, object]) -> list[str]:
+        return re.findall(r"\[PLAYER_UI_TEST\] about_text text=(.*)", str(run["stdout"]))
+
+    def test_next_ui_news_consent_about_refresh_and_turn_off(self) -> None:
+        """#4897: the Settings switch saves consent, About fetches once, and Refresh retries."""
+        feed = {
+            "format": "nakagawa-news", "schema_version": 1,
+            "items": [
+                {"kind": "news", "date": "2026-12-18", "title": "One offline headline",
+                 "text": "The first item is shown.", "link": self.NEWS_LINK},
+                {"date": "2026-12-17", "title": "Two offline headlines",
+                 "text": "The second item is shown."},
+            ],
+        }
+        with tempfile.TemporaryDirectory(prefix=".news-", dir=ROOT) as tmp:
+            fixture = Path(tmp) / "news.json"
+            fixture.write_text(json.dumps(feed), encoding="utf-8")
+            env = {"NK_UI_TEST_NEWS_FILE": str(fixture)}
+            show_news = self.news_click(self.SETTINGS_NEWS)
+            about = self.news_click(0x0F02)
+            ready = ("WAIT_NEWS=ready,5000", "WAIT_LAID_OUT=5000")
+            enabled = self.next_ui_run("online-settings", show_news + ("WAIT_MS=150",),
+                                       env_extra=env, **self.TALL)
+            saved = enabled["settings"]
+            assert isinstance(saved, dict)
+            self.assertIs(saved.get("online_news"), True)
+            self.assertEqual(saved.get("news_area_version"), 1)
+            self.assertEqual(self.news_requests(enabled), [], "consent alone starts no request")
+
+            run = self.next_ui_run(
+                "online-settings",
+                show_news + ("KEY_ESCAPE", "WAIT_VIEW=settings,5000") + about + ready
+                + self.news_click(0x3005) + self.news_click(0x3004) + ready
+                + self.news_click(0x0F03) + ("WAIT_VIEW=settings,5000",)
+                + ("WAIT_LAID_OUT=5000",) + self.TO_SETTINGS_BUTTONS
+                + ("KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=online_settings,5000")
+                + show_news + ("KEY_ESCAPE", "WAIT_VIEW=settings,5000") + about
+                + ("WAIT_MS=150",),
+                env_extra=env, **self.TALL,
+            )
+            stdout = str(run["stdout"])
+            self.assertEqual(self.news_requests(run), [self.NEWS_GET, self.NEWS_GET])
+            self.assertEqual(stdout.partition("wait_news result=PASS")[0].count("news_get "), 1)
+            self.assertEqual(re.findall(r"\[PLAYER_UI_TEST\] open_url=(\S+)", stdout),
+                             [self.NEWS_LINK])
+            shown = self.about_text(run)
+            self.assertTrue(any(
+                "2026-12-18 One offline headline The first item is shown." in page
+                and "2026-12-17 Two offline headlines The second item is shown." in page
+                for page in shown
+            ), shown)
+            self.assertNotIn("One offline headline", shown[-1], "no News card after turn-off")
+            self.assertNotIn("Refresh", shown[-1], shown[-1])
+            self.assertEqual(self.screens(run)[-1], ("library", "3"))
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            self.assertIn("2", [frame["news_count"] for frame in frames])
+            self.assertEqual((frames[-1]["news"], frames[-1]["news_count"]), ("0", "0"))
+            saved = run["settings"]
+            assert isinstance(saved, dict)
+            self.assertIs(saved.get("online_news"), False)
+
+    def test_next_ui_news_waits_while_settings_covers_about(self) -> None:
+        """Settings keeps the About route underneath it. The switch alone cannot fetch."""
+        run = self.next_ui_run(
+            "library", self.news_click(0x0F02) + self.news_click(0x0F03)
+            + ("WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000") + self.TO_SETTINGS_BUTTONS
+            + ("KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=online_settings,5000")
+            + self.news_click(self.SETTINGS_NEWS) + ("WAIT_MS=150",),
+            **self.TALL,
+        )
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((frames[-1]["view"], frames[-1]["news"]), ("online_settings", "1"))
+        self.assertEqual(self.news_requests(run), [])
+
+    def test_next_ui_news_off_makes_no_request(self) -> None:
+        """Opening About in an offline profile cannot start a news request."""
+        for settings in (None, {"online_news": True},
+                         {"online_news": False, "news_area_version": 1}):
+            with self.subTest(settings=settings):
+                run = self.next_ui_run("library", self.news_click(0x0F02) + ("WAIT_MS=150",),
+                                       settings=settings)
+                self.assertEqual(self.screens(run)[-1], ("library", "3"))
+                self.assertEqual(self.news_requests(run), [])
+                shown = self.about_text(run)
+                self.assertTrue(shown)
+                self.assertNotIn("Refresh", shown[-1])
+                self.assertNotIn(self.NEWS_FAILURE, shown[-1])
+
+    def test_next_ui_news_malformed_feed_shows_failure(self) -> None:
+        """A malformed answer draws the failure line and leaves About usable."""
+        with tempfile.TemporaryDirectory(prefix=".news-", dir=ROOT) as tmp:
+            fixture = Path(tmp) / "news.json"
+            fixture.write_text('{"format":"nakagawa-news","schema_version":1,"items":[', encoding="utf-8")
+            run = self.next_ui_run(
+                "library", self.news_click(0x0F02) + ("WAIT_NEWS=failed,5000", "WAIT_LAID_OUT=5000"),
+                settings={"online_news": True, "news_area_version": 1},
+                env_extra={"NK_UI_TEST_NEWS_FILE": str(fixture)},
+            )
+        self.assertEqual(self.news_requests(run), [self.NEWS_GET])
+        self.assertEqual(self.screens(run)[-1], ("library", "3"))
+        shown = self.about_text(run)
+        self.assertIn(self.NEWS_FAILURE, shown[-1])
+        self.assertIn("Refresh", shown[-1])
+
     def test_next_ui_saves_back_answers_the_question_first(self) -> None:
         """Audit 2026-11-17: B or Esc while the Saves card asks Restore answers it with Cancel
         and keeps the card (docs/PLAYER_UI_DESIGN.md); the next Back closes it. Failing-before:
@@ -4664,7 +4786,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # What the owner's report (#4758) is about: nothing that goes online, deletes or records is on
     # unless the player turned it on.
     NOTHING_ON = ("developer_mode", "online_play", "online_play_consented", "cover_art", "cheats",
-                  "achievements")
+                  "achievements", "news")
 
     def assert_nothing_on(self, run: dict[str, object], message: str = "") -> None:
         frames = run["frames"]
@@ -4674,8 +4796,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(frame[field], "0", f"{field} is on in frame {frame['frame']} {message}")
 
     def test_next_ui_a_new_data_folder_turns_nothing_on(self) -> None:
-        """#4758: with no settings file, Online play, Download cover art, Cheats, Achievements and
-        the developer log are all off, and so is the consent behind Online play. A settings file
+        """#4758: with no settings file, Online play, Download cover art, Show news, Cheats,
+        Achievements and the developer log are off, and so is consent for Online play. A settings file
         that says Online play is on without the consent TURN ON writes (the server it names) is
         read as off, and a different server in the consent is read as off too."""
         fresh = self.next_ui_run("library", ("WAIT_MS=100",))
@@ -4759,8 +4881,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_next_ui_a_click_that_began_on_another_page_acts_on_nothing(self) -> None:
         """#4758: the page that received the press owns the click. When the page changes under a
         held button, the release on the new page activates nothing there, whichever control it
-        lands on: not a switch that goes online (Online play, Download cover art), not the
-        consent card's TURN ON, not Cheats, not Achievements or its AGREE AND TURN ON."""
+        lands on, including the Show news row and the consent cards' buttons."""
         focus = self.SETTINGS_FOCUS
         back, cover, cheats = focus["back"], focus["cover_art"], self.SETTINGS_CHEATS
         card_on, card_not_now = self.ONLINE_PLAY_TURN_ON, self.ONLINE_PLAY_NOT_NOW
@@ -4778,7 +4899,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assert_nothing_on(run)
         # The page's BACK opens Settings > Online and developer; the release lands on each switch
         # that page has where BACK was.
-        for name, release in (("Download cover art", cover), ("Cheats", cheats),
+        for name, release in (("Download cover art", cover), ("Show news", self.SETTINGS_NEWS),
+                              ("Cheats", cheats),
                               ("Online play", focus["online_play"]),
                               ("Developer mode", focus["developer"])):
             with self.subTest(f"back to the options page, release on {name}"):
@@ -4827,7 +4949,8 @@ class NativePlayerUiTests(unittest.TestCase):
             click(self.ONLINE_PLAY_TURN_ON) + ("WAIT_MS=300",), **self.TALL)
         last = turned_on["frames"][-1]  # type: ignore[index]
         self.assertEqual((last["online_play"], last["online_play_consented"]), ("1", "1"))
-        for name, control in (("cover_art", focus["cover_art"]), ("cheats", self.SETTINGS_CHEATS)):
+        for name, control in (("cover_art", focus["cover_art"]), ("news", self.SETTINGS_NEWS),
+                              ("cheats", self.SETTINGS_CHEATS)):
             with self.subTest(name):
                 run = self.next_ui_run("online-settings", ("WAIT_LAID_OUT=5000",) + click(control))
                 self.assertEqual(run["frames"][-1][name], "1")  # type: ignore[index]
@@ -4858,7 +4981,9 @@ class NativePlayerUiTests(unittest.TestCase):
             }
             run = self.next_ui_run(
                 "online-settings",
-                ("WAIT_LAID_OUT=5000", f"MOUSE_ON={0x45B6}", "WAIT_MS=60", "MOUSE_DOWN",
+                # Bring Cheat database into view below the news consent before clicking it.
+                ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (7 if os.name == "nt" else 6)
+                + ("WAIT_MS=400", f"MOUSE_ON={0x45B6}", "WAIT_MS=60", "MOUSE_DOWN",
                  "WAIT_MS=60", "MOUSE_UP", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
                  f"MOUSE_ON={0x45B7}", "WAIT_MS=60", "MOUSE_DOWN", "KEY_RETURN",
                  "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
@@ -5074,17 +5199,17 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(stale_frames, list)
         self.assertEqual(stale_frames[0]["online_play"], "0")
 
-        # Focus moves Developer -> Nickname -> Online play -> Download cover art -> Cheats.
+        # Focus moves Developer -> Nickname -> Online play -> Download cover art -> News -> Cheats.
         order = self.next_ui_run(
             "online-settings",
             ("WAIT_MS=100", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50",
-             "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=100"),
+             "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=100"),
             settings={"nickname": "Player", "nickname_asked": True},
         )
         self.assertEqual(
             self.focus_trail(order),
             [focus["developer"], self.SETTINGS_NICKNAME, focus["online_play"],
-             focus["cover_art"], str(0x4565)],
+             focus["cover_art"], self.SETTINGS_NEWS, self.SETTINGS_CHEATS],
         )
 
     # The nickname editor's on-screen keyboard (#2197): its first letter, q, is where it opens.
@@ -5596,9 +5721,10 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.screens(tabs), [("settings", "1"), ("library", "3")],
                          "the ABOUT tab on Settings closes it and opens About")
 
-    # Settings > Online and developer: Download cover art, Cheats, then the RetroAchievements
-    # switch (#1316), the last row, which exists where the platform has a credential store.
+    # Settings > Online and developer: Download cover art, Show news, Cheats, then the
+    # RetroAchievements switch (#1316) where the platform has a credential store.
     SETTINGS_COVER_ART = str(0x4563)
+    SETTINGS_NEWS = str(0x4513)
     SETTINGS_CHEATS = str(0x4565)
     SETTINGS_ACHIEVEMENTS = str(0x455C)
 
@@ -5635,7 +5761,7 @@ class NativePlayerUiTests(unittest.TestCase):
         focus = self.SETTINGS_FOCUS
         to_switch = (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
                      ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-                     ("KEY_DOWN",) * 5 + ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
+                     ("KEY_DOWN",) * 6 + ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
         not_now = self.next_ui_run("settings", to_switch + ("KEY_RETURN", "WAIT_MS=200"))
         said = self.achievements_said(not_now)
         trail = self.focus_trail(not_now)
@@ -5648,9 +5774,10 @@ class NativePlayerUiTests(unittest.TestCase):
             return
         at = trail.index(self.SETTINGS_ACHIEVEMENTS)
         self.assertEqual(
-            trail[at - 5:at + 2],
+            trail[at - 6:at + 2],
             [focus["developer"], self.SETTINGS_NICKNAME, focus["online_play"],
-             self.SETTINGS_COVER_ART, self.SETTINGS_CHEATS, self.SETTINGS_ACHIEVEMENTS,
+             self.SETTINGS_COVER_ART, self.SETTINGS_NEWS, self.SETTINGS_CHEATS,
+             self.SETTINGS_ACHIEVEMENTS,
              self.ACHIEVEMENTS_NOT_NOW],
             "the keyboard reaches the Achievements switch, and the card opens on NOT NOW")
         views = [view for view, _ in self.screens(not_now)]
@@ -5957,12 +6084,12 @@ class NativePlayerUiTests(unittest.TestCase):
     # On Settings the focus ends on Back, past the Achievements rows: at Larger text the page
     # scrolls to show the focused control, and Back brings the last row's sentence into view.
     RA_SCREENSHOTS: tuple[tuple[str, str, tuple[str, ...], dict[str, object], str], ...] = (
-        ("ra-settings-off", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 6, {}, ""),
-        ("ra-settings-on-sign-in", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 7,
+        ("ra-settings-off", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 8, {}, ""),
+        ("ra-settings-on-sign-in", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 9,
          {"settings": {"achievements_enabled": True}}, ""),
-        ("ra-settings-signed-in", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 7,
+        ("ra-settings-signed-in", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 9,
          {"settings": {"achievements_enabled": True}}, "signed-in"),
-        ("ra-settings-cheats-off", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 7,
+        ("ra-settings-cheats-off", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 9,
          {"settings": {"achievements_enabled": True, "cheats": True}}, "signed-in"),
         # A game's page is scrolled by the wheel to its RetroAchievements card (RA_TITLE_WHEEL).
         ("ra-title-list", "library", OPEN_TITLE,
@@ -7406,11 +7533,11 @@ class NativePlayerUiTests(unittest.TestCase):
         )
         if isinstance(untouched["settings"], dict):
             self.assertIsNot(untouched["settings"].get("cheats"), True)
-        # Developer -> Nickname -> Online play -> Download cover art -> Cheats.
+        # Developer -> Nickname -> Online play -> Download cover art -> News -> Cheats.
         turned_on = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_RETURN",
-             "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=100"),
+            ("WAIT_MS=100",) + ("KEY_DOWN",) * 5
+            + ("KEY_RETURN", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=100"),
         )
         saved = turned_on["settings"]
         assert isinstance(saved, dict)
@@ -7442,10 +7569,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 "NK_UI_TEST_CHEAT_DB_FILE": str(folder / "database.db"),
                 "NK_UI_TEST_CHEAT_DB_URL": database_url,
             }
-            # Developer, Nickname, Online play, Cover art, Cheats, the Windows
+            # Developer, Nickname, Online play, Cover art, News, Cheats, the Windows
             # Achievements switch (disabled on other hosts), then Cheat database.
             open_page = (
-                ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (6 if os.name == "nt" else 5)
+                ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (7 if os.name == "nt" else 6)
                 + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
             )
             first_click = ("KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000")
@@ -7541,7 +7668,7 @@ class NativePlayerUiTests(unittest.TestCase):
             return re.findall(r"next_ui_cheat_db (ok=.*)", str(run["stdout"]))
 
         open_page = (
-            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (6 if os.name == "nt" else 5)
+            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (7 if os.name == "nt" else 6)
             + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
         )
         confirm_download = (

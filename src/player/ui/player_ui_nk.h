@@ -10,6 +10,7 @@
 #include "../../core/nk_nickname.h" /* the nickname editor's default and cap (#2197) */
 #include "../../core/nk_platform.h" /* NkHostKind: the words a screen uses for the host */
 #include "../package_builder.h"
+#include "../news.h"
 #include "ui_keyboard.h"             /* its on-screen keyboard */
 
 #include <stdbool.h>
@@ -803,7 +804,9 @@ typedef enum {
     PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_USERNAME, /* the sign-in form's Username: the editor */
     PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_PASSWORD, /* its Password: the editor, masked */
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT,      /* its SIGN IN: the password is sent once */
-    PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL /* its CANCEL (and Back): the form is wiped */
+    PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL, /* its CANCEL (and Back): the form is wiped */
+    PLAYER_UI_SETTINGS_REFRESH_NEWS,             /* the About card's Refresh button */
+    PLAYER_UI_SETTINGS_OPEN_NEWS_LINK            /* choice_index names the item */
 } PlayerUiSettingsOp;
 
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
@@ -1365,6 +1368,10 @@ typedef struct {
     const char *build_commit;   /* short source commit, or NULL / "" */
     const char *data_root_line; /* which data folder is in use (#1850), or NULL / "" */
     bool love_all;              /* the classic cheat code was found: About offers Love All */
+    bool news_on;
+    NkNewsState news_state;
+    const NkNewsFeed *news_feed;
+    const char *news_error;
     float logical_width;
     float logical_height;
 } PlayerUiAboutModel;
@@ -1459,6 +1466,8 @@ enum {
     PLAYER_UI_ID_ABOUT_NOTICES = 0x3001u,
     PLAYER_UI_ID_ABOUT_LOVE_ALL = 0x3002u,         /* About's Love All, once the code is found */
     PLAYER_UI_ID_LOVE_ALL_BACK = 0x3003u,          /* Love All's Back */
+    PLAYER_UI_ID_ABOUT_NEWS_REFRESH = 0x3004u,
+    PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE = 0x3005u,    /* + the visible item's index (0 to 2) */
     PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME = 0x4512u, /* Accessibility: the launcher theme */
     PLAYER_UI_ID_DISC_PRIMARY = 0x4801u,
     PLAYER_UI_ID_DISC_SECOND = 0x4802u,
@@ -1615,6 +1624,7 @@ enum {
 };
 
 /* The shared id families (nk_ui.h's id scheme): each holds every id made from it. */
+#define PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE_SPAN 3u /* visible news items */
 #define PLAYER_UI_ID_CONTROLLER_BUTTON_BASE_SPAN 0x20u  /* PLAYER_UI_CONTROLLER_CONTROLS */
 #define PLAYER_UI_ID_CONTROLLER_GLYPH_BASE_SPAN 0x20u
 #define PLAYER_UI_ID_LIBRARY_ITEM_BASE_SPAN 0x1000u    /* NK_MAX_GAMES */
@@ -2084,6 +2094,8 @@ bool player_ui_nk_nickname_open(const PlayerUiNk *player);
 /* True when the next UI shows the Library at the bottom of its stack (Esc
    there asks to quit, as in the existing UI). */
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);
+/* True when the latest frame drew About and its route is still current. */
+bool player_ui_nk_about_open(const PlayerUiNk *player);
 /* The most titles one frame shows: a library page's cards and its demos. */
 #define PLAYER_UI_SHOWN_TITLES_MAX 256u
 /* The library indices of the titles the last frame showed (the cards of the

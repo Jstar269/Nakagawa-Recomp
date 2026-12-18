@@ -454,6 +454,7 @@ set(NK_UI_PLAYER_TITLE_SOURCES
     src/player/ui/scr_prereq.c
     src/player/ui/scr_error.c
     src/player/ui/scr_about.c
+    src/player/ui/scr_news.c
     src/player/ui/scr_wizard.c
     src/player/ui/scr_disc.c
     src/player/ui/scr_settings.c

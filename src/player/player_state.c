@@ -2070,6 +2070,7 @@ typedef void (*PlayerSettingsMigration)(PlayerSettings *settings, const NkJsonNo
 
 /* The largest settings.json the reader accepts. */
 #define PLAYER_SETTINGS_MAX_BYTES (1024 * 1024)
+#define PLAYER_NEWS_AREA_VERSION 1
 
 static void settings_migrate_v1_to_v2(PlayerSettings *settings, const NkJsonNode *root) {
     /* Version 1's fps_cap 30 and 60 capped host presentation and could hide a
@@ -2312,6 +2313,15 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
             NkJsonNode *node = nk_json_obj_get(root, keys[k]);
             bool value = false;
             if (node && nk_json_get_bool(node, &value)) *fields[k] = value;
+        }
+    }
+
+    /* Older players stored online_news before the feature asked for consent. */
+    {
+        uint32_t news_area_version;
+        if (!nk_json_get_uint32(nk_json_obj_get(root, "news_area_version"), &news_area_version) ||
+            news_area_version < PLAYER_NEWS_AREA_VERSION) {
+            app->settings.online_news = false;
         }
     }
 
@@ -2726,6 +2736,7 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"network_mode\": \"offline\",\n");
     fprintf(f, "  \"online_mode\": %s,\n", app->settings.online_mode ? "true" : "false");
     fprintf(f, "  \"online_news\": %s,\n", app->settings.online_news ? "true" : "false");
+    fprintf(f, "  \"news_area_version\": %d,\n", PLAYER_NEWS_AREA_VERSION);
     fprintf(f, "  \"online_reports\": %s,\n", app->settings.online_reports ? "true" : "false");
     fprintf(f, "  \"developer_mode\": %s,\n", app->settings.developer_mode ? "true" : "false");
     fprintf(f, "  \"online_play\": %s,\n", app->settings.online_play ? "true" : "false");

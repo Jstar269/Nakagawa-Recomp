@@ -24,6 +24,7 @@
 #include "cover_art.h"
 #include "adhoc_servers.h"
 #include "cheat_db.h"
+#include "news.h"
 #include "setup_staging.h"
 #include "nk_title_manifest.h"
 #include "generated/nk_title_catalog.h"
@@ -503,14 +504,11 @@ typedef struct {
     char controller_name[64];
     bool controller_connected;
     NkNetworkMode network_mode; /* reserved master switch; offline is the only mode today */
-    /* Online and developer options (docs/ONLINE_FEATURES.md). online_mode covers the
-       separate news/report features; RetroAchievements has its own opt-in below, and the
-       reserved network_mode remains offline in either case. */
-    bool online_mode;      /* off by default; asked by the setup wizard */
-    /* Both off in a new file; nothing reads them yet. A stored true is not consent: the feature
-       asks when it ships (docs/SETUP.md, the opt-in checklist). */
-    bool online_news;      /* the news strip, when online mode ships */
-    bool online_reports;   /* user-sent reports, when online mode ships */
+    /* Online and developer options (docs/ONLINE_FEATURES.md). Each shipped online feature
+       has its own opt-in. The reserved network_mode remains offline. */
+    bool online_mode;      /* legacy setting, off by default */
+    bool online_news;      /* About news card, off by default */
+    bool online_reports;   /* reserved for in-player reports, off by default */
     bool developer_mode;   /* shows the developer log panel (F12, Select + R) */
     /* Opt-in ad hoc online play (#1139): off by default, never enabled by
        network_mode or inherited environment. Stores a validated community relay
@@ -1245,6 +1243,10 @@ struct PlayerApp {
     bool request_open_folder;
     char requested_open_path[NK_MAX_PATH];
     PlayerUpdateState update;
+    NkNewsState news_state;
+    NkNewsFeed news_feed;
+    char news_error[128];
+    struct PlayerNewsJob *news_job;
     PlayerReportState report;
     /* Live RetroAchievements status; credentials and the rc_client stay in PlayerRun, never in
        settings.json or PlayerApp's persisted state. */
