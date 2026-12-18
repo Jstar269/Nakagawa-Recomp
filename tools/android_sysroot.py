@@ -111,6 +111,29 @@ EXTRA_NOTICES = (
 )
 
 
+def title_only(name: str) -> bool:
+    """Whether the pinned input *name* is a header or licence text of the EXTRA_* tables: what
+    titles read, not what clang, lld and the runtimes are built against. The stub libraries
+    are not: the runtimes' configure links a check against liblog."""
+    return (name in {source for source, _ in EXTRA_HEADERS}
+            or any(name.startswith(f"{tree}/") for tree, _ in EXTRA_HEADER_TREES)
+            or name in {source for source, _ in EXTRA_NOTICES})
+
+
+def title_only_path(path: str) -> bool:
+    """Whether the sysroot path *path* (from its root, `/`-separated) is one a title-only
+    input writes."""
+    return (path in {dest for _, dest in EXTRA_HEADERS}
+            or any(path.startswith(f"{dest}/") for _, dest in EXTRA_HEADER_TREES)
+            or path in {dest for _, dest in EXTRA_NOTICES})
+
+
+def title_only_includes() -> tuple[str, ...]:
+    """The title-only headers as an #include names them: `jni.h`, `android/log.h`, `vulkan/`."""
+    return (*(dest.removeprefix("usr/include/") for _, dest in EXTRA_HEADERS),
+            *(f"{dest.removeprefix('usr/include/')}/" for _, dest in EXTRA_HEADER_TREES))
+
+
 @dataclass(frozen=True)
 class StubInput:
     library: str

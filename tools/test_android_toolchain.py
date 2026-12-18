@@ -1223,7 +1223,7 @@ class StampTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
             cfg = _config(Path(tmp))
             (cfg.build / "host").mkdir(parents=True)
-            toolchain._mark(cfg.build / "host", cfg.identity())
+            toolchain._mark(cfg.build / "host", cfg)
             # cmake is never started: a run would fail, as "cmake" here names nothing built.
             toolchain.stage_host(toolchain.Config(**{**cfg.__dict__, "cmake": str(Path(tmp) / "none")}))
 
@@ -1241,12 +1241,13 @@ class StampTests(unittest.TestCase):
             folder = cfg.build / "host"
             (folder / "bin").mkdir(parents=True)
             (folder / "bin" / "clang").write_bytes(b"built from the old pins")
-            old = cfg.identity()
-            toolchain._mark(folder, old)
-            with mock.patch.object(toolchain, "PYTHON_VERSION", "3.15.99"):
-                self.assertNotEqual(cfg.identity(), old)
+            old = cfg.identity("host")
+            toolchain._mark(folder, cfg)
+            with mock.patch.object(toolchain, "LLVM_SHA256", "0" * 64):
+                self.assertNotEqual(cfg.identity("host"), old)
                 self.assertEqual(self._run_host(cfg), ["host configure", "host build"])
-                self.assertEqual((folder / ".done").read_text(encoding="utf-8"), cfg.identity())
+                self.assertEqual((folder / ".done").read_text(encoding="utf-8"),
+                                 toolchain._inputs_text(cfg))
             self.assertFalse((folder / "bin" / "clang").exists())
 
     def test_a_stamp_that_records_no_identity_is_built_again(self) -> None:
@@ -1256,12 +1257,17 @@ class StampTests(unittest.TestCase):
             folder.mkdir(parents=True)
             (folder / ".done").write_text("done\n", encoding="utf-8")   # the old stamp
             self.assertEqual(self._run_host(cfg), ["host configure", "host build"])
+            # One that predates an input the stage now reads.
+            document = cfg.inputs()
+            del document["host_tools"]
+            (folder / ".done").write_text(json.dumps(document), encoding="utf-8")
+            self.assertEqual(self._run_host(cfg), ["host configure", "host build"])
 
     def test_an_interrupted_stage_of_the_same_build_keeps_its_files(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
             cfg = _config(Path(tmp))
             folder = cfg.build / "host"
-            toolchain._start(folder, cfg.identity())
+            toolchain._start(folder, "host", cfg)
             (folder / "half-built.o").write_bytes(b"o")
             self.assertEqual(self._run_host(cfg), ["host configure", "host build"])
             self.assertTrue((folder / "half-built.o").is_file())
@@ -1286,13 +1292,159 @@ class StampTests(unittest.TestCase):
                 if libcxx["present"]:
                     (install / "lib" / "libc++.a").write_bytes(b"a")
 
-            with mock.patch.object(toolchain, "_run", run):
+            with mock.patch.object(toolchain, "_run", run), \
+                    mock.patch.object(toolchain, "check_title_only_unread"):
                 with self.assertRaises(FileNotFoundError):   # libc++.a missing: after the headers
                     toolchain.stage_runtimes(cfg)
                 libcxx["present"] = True
                 toolchain.stage_runtimes(cfg)
-            self.assertTrue(toolchain._done(cfg.build / "rt", cfg.identity()))
+            self.assertTrue(toolchain._done(cfg.build / "rt", "rt", cfg))
             self.assertTrue((cfg.sysroot / "usr" / "include" / "c++" / "v1" / "vector").is_file())
+
+
+COMPILER_STAGES = ("source", "host", "rt", "device")
+
+
+def _identities(cfg: toolchain.Config) -> dict[str, str]:
+    return {stage: cfg.identity(stage) for stage in toolchain.STAGE_INPUTS}
+
+
+def _pins_with(name: str, sha256: str) -> dict[str, object]:
+    import android_sysroot
+    pins = json.loads(json.dumps(android_sysroot.load_pins()))
+    pins[name] = sha256
+    return pins
+
+
+class StageIdentityTests(unittest.TestCase):
+    """Each stage is rebuilt for a change of what it is built from, and only then (#4930)."""
+
+    def _changed(self, cfg: toolchain.Config, patch: mock._patch) -> set[str]:
+        before = _identities(cfg)
+        with patch:
+            after = _identities(cfg)
+        return {stage for stage in before if before[stage] != after[stage]}
+
+    def test_a_title_only_sysroot_pin_leaves_clang_and_lld_alone(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            cfg = _config(Path(tmp))
+            for name in ("libnativehelper/include_jni/jni.h", "libnativehelper/NOTICE"):
+                pins = _pins_with(name, "1" * 64)
+                changed = self._changed(cfg, mock.patch.object(
+                    toolchain.android_sysroot, "load_pins", lambda pins=pins: pins))
+                self.assertEqual(changed, {"sysroot", "make", "python"}, name)
+
+    def test_an_llvm_pin_or_option_rebuilds_clang_and_lld(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            cfg = _config(Path(tmp))
+            for patch in (mock.patch.object(toolchain, "LLVM_SHA256", "0" * 64),
+                          mock.patch.object(toolchain, "LLVM_COMMON",
+                                            (*toolchain.LLVM_COMMON, "-DLLVM_ENABLE_ASSERTIONS=ON"))):
+                self.assertLessEqual({"host", "rt", "device"}, self._changed(cfg, patch))
+            device_only = mock.patch.object(toolchain, "DEVICE_LINK", f"{toolchain.DEVICE_LINK} -s")
+            self.assertEqual(self._changed(cfg, device_only), {"device"})
+            runtimes = mock.patch.object(toolchain, "RUNTIMES", (*toolchain.RUNTIMES, "-DX=1"))
+            self.assertEqual(self._changed(cfg, runtimes), {"rt", "device"})
+
+    def test_a_stub_library_pin_rebuilds_the_runtimes_and_the_device_build(self) -> None:
+        # The runtimes' configure links a check against liblog (COMPILER_RT_HAS_LIBLOG).
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            cfg = _config(Path(tmp))
+            pins = _pins_with("system/logging/liblog/liblog.map.txt", "1" * 64)
+            changed = self._changed(cfg, mock.patch.object(
+                toolchain.android_sysroot, "load_pins", lambda: pins))
+            self.assertEqual(changed, {"sysroot", "rt", "device", "make", "python"})
+
+    def test_a_compiler_stage_built_under_other_title_only_pins_is_kept_after_the_guard(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            cfg = _config(Path(tmp))
+            folder = cfg.build / "android"
+            (folder / "bin").mkdir(parents=True)
+            (folder / "bin" / "clang").write_bytes(b"clang")
+            # A stamp the tool wrote before the stages had their own identities: every input.
+            (folder / ".done").write_text(json.dumps(cfg.inputs(), indent=2, sort_keys=True) + "\n",
+                                          encoding="utf-8")
+            pins = _pins_with("libnativehelper/include_jni/jni.h", "1" * 64)
+            guarded: list[Path] = []
+            with mock.patch.object(toolchain.android_sysroot, "load_pins", lambda: pins), \
+                    mock.patch.object(toolchain, "_run", side_effect=AssertionError("rebuilt")), \
+                    mock.patch.object(toolchain, "check_title_only_unread",
+                                      lambda cfg, folder, log: guarded.append(folder)):
+                toolchain.stage_device(cfg)
+                self.assertEqual(guarded, [folder])
+                self.assertEqual((folder / ".done").read_text(encoding="utf-8"),
+                                 toolchain._inputs_text(cfg))
+                toolchain.stage_device(cfg)   # now recorded exactly: no second guard run
+                self.assertEqual(guarded, [folder])
+            self.assertEqual((folder / "bin" / "clang").read_bytes(), b"clang")
+
+    def test_the_device_build_puts_libcxx_back_into_a_rebuilt_sysroot(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            cfg = _config(Path(tmp))
+            install = cfg.build / "rt-install"
+            (install / "include" / "c++" / "v1").mkdir(parents=True)
+            (install / "include" / "c++" / "v1" / "vector").write_bytes(b"h")
+            (install / "lib").mkdir(parents=True)
+            (install / "lib" / "libc++.a").write_bytes(b"a")
+            (cfg.sysroot / toolchain.SYSROOT_LIB).mkdir(parents=True)   # rebuilt: no libc++
+            seen: list[bool] = []
+
+            def run(command: list[str], log: Path, what: str, *args: object, **kwargs: object) -> None:
+                seen.append((cfg.sysroot / "usr" / "include" / "c++" / "v1" / "vector").is_file())
+                raise toolchain.ToolchainError("stop after the configure")
+
+            with mock.patch.object(toolchain, "_run", run), \
+                    mock.patch.object(toolchain, "device_configure", lambda cfg: ["configure"]):
+                with self.assertRaisesRegex(toolchain.ToolchainError, "after the configure"):
+                    toolchain.stage_device(cfg)
+            self.assertEqual(seen, [True])
+            self.assertTrue((cfg.sysroot / toolchain.SYSROOT_LIB / "libc++.a").is_file())
+
+
+class TitleOnlyGuardTests(unittest.TestCase):
+    """check_title_only_unread: what keeps a reused compiler stage honest."""
+
+    def _guard(self, cfg: toolchain.Config, configure: str | None, deps: str) -> None:
+        folder = cfg.build / "android"
+        (folder / "CMakeFiles").mkdir(parents=True, exist_ok=True)
+        if configure is not None:
+            (folder / "CMakeFiles" / "CMakeConfigureLog.yaml").write_text(configure, encoding="utf-8")
+        ran: list[list[str]] = []
+
+        def run(command: list[str], stdout: object, **kwargs: object) -> subprocess.CompletedProcess:
+            ran.append(command)
+            stdout.write(deps.encode())   # type: ignore[attr-defined]
+            return subprocess.CompletedProcess(command, 0)
+
+        with mock.patch.object(toolchain.subprocess, "run", run):
+            toolchain.check_title_only_unread(cfg, folder, cfg.work / "logs" / "deps.log")
+        self.assertEqual(ran[0][-3:], ["-n", "-t", "deps"])   # never opens the logs for writing
+
+    def test_a_build_that_read_no_title_only_file_passes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            cfg = _config(Path(tmp))
+            sysroot = cfg.sysroot.as_posix()
+            self._guard(cfg, "checks:\n  - \"Looking for unistd.h\"\n", (
+                "lib/Support/Path.cpp.o: #deps 2, deps mtime 1 (VALID)\n"
+                f"    {sysroot}/usr/include/c++/v1/vector\n    {sysroot}/usr/include/stdio.h\n\n"))
+
+    def test_a_title_only_header_a_compile_read_stops_the_build(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            cfg = _config(Path(tmp))
+            for header in ("jni.h", "android/log.h", "vulkan/vulkan_core.h"):
+                deps = ("a.o: #deps 1, deps mtime 1 (VALID)\n"
+                        f"    {cfg.sysroot.as_posix()}/usr/include/{header}\n")
+                with self.assertRaisesRegex(toolchain.ToolchainError, re.escape(header)):
+                    self._guard(cfg, "checks: []\n", deps)
+
+    def test_a_configure_check_for_a_title_only_header_stops_the_build(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            cfg = _config(Path(tmp))
+            with self.assertRaisesRegex(toolchain.ToolchainError, "jni.h"):
+                self._guard(cfg, "checks:\n  - \"Looking for include file jni.h\"\n", "")
+            with self.assertRaisesRegex(toolchain.ToolchainError, "is missing"):
+                (cfg.build / "android" / "CMakeFiles" / "CMakeConfigureLog.yaml").unlink()
+                self._guard(cfg, None, "")
 
 
 class StageOutputTests(unittest.TestCase):

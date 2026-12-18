@@ -1071,7 +1071,11 @@ building it and putting it in the APK.
    ```
 
    The first build takes about three hours at `--jobs 3`; each stage keeps a `.done` stamp, so an
-   interrupted build resumes. Two builds give the same bytes.
+   interrupted build resumes. Two builds give the same bytes. A stage is built again only when
+   what it is built from changes: a new pin for a header or licence text that only titles read,
+   such as `jni.h`, rebuilds the sysroot, make and CPython's launcher, not clang or lld. The
+   tool first checks, from the configure logs and `ninja -t deps`, that the clang, lld and
+   runtimes builds read none of those files, and stops if one did.
 
 2. Bundle it with `-Pnk.toolchain=<scratch>/tc-out -Pnk.abis=arm64-v8a` on the Gradle command
    line ([Build](#build)). The app gets `libnk_clang.so`, `libnk_lld.so`, `libnk_ld.so`,
