@@ -102,14 +102,37 @@ typedef struct {
     bool installed;
 } PackagePrerequisite;
 
+/* What the check of installed build tools found, in rising order: the worst finding is
+ * the answer. INCOMPLETE is what downloading the tools again puts right (a missing or
+ * empty file, a missing folder, a damaged record). BLOCKED is something in the way that a
+ * download cannot replace, so no download is offered for it: a folder or link where a
+ * file belongs, a file or link where a folder belongs, or a link or junction below the
+ * tools folder (the tools folder itself may be one, to a folder the player moved it to).
+ * UNCHECKED is a lookup that failed or a record past the player's limits: nothing is
+ * known, so nothing is offered. */
+typedef enum {
+    PACKAGE_TOOLS_OK, PACKAGE_TOOLS_INCOMPLETE, PACKAGE_TOOLS_BLOCKED, PACKAGE_TOOLS_UNCHECKED
+} PackageToolsStatus;
+
+#define PACKAGE_TOOLS_PROBLEM_MAX (NK_MAX_PATH + 128)
+
 typedef struct {
     PackagePrerequisite items[PACKAGE_BUILDER_MAX_PREREQUISITES];
     size_t count;
     uint64_t total_bytes;
+    PackageToolsStatus status;
+    /* The first finding at that status, a path below the tools folder and what is wrong
+     * with it ("msys64/ucrt64/bin/x.dll is empty"); empty when the status is OK. */
+    char problem[PACKAGE_TOOLS_PROBLEM_MAX];
 } PackagePrerequisiteList;
 
 #define PACKAGE_BUILD_MAX_OUTPUT_LINES 8
 #define PACKAGE_BUILD_LINE_LEN 256
+/* A failed build whose data drive has less free space than this when it ends gets a
+   line on its card saying how much was free (#4202). The line is an observation, not
+   the reason the build stopped: that stays the build's own. Above it nothing is said,
+   whatever the log says. */
+#define PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES (64u * 1024u * 1024u)
 
 typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];
@@ -117,6 +140,9 @@ typedef struct {
     /* Monotonic process-local identity for this build invocation. Disc IDs
        can be reused after a cache invalidation, so they are not a session key. */
     uint64_t session_generation;
+    /* The stage the build is in; once a failure is recorded, the stage it failed in, which
+       later events that are no failure and Cancel leave alone (#4202): the card and Copy
+       details read it. */
     PackageBuildStage current_stage;
     char current_stage_name[32];
     char current_message[512];
@@ -180,6 +206,18 @@ typedef struct {
     bool is_failed;
     bool is_cancelled;
     int exit_code;
+    /* The drive the build writes to (the user data root, else the logs folder), and
+       what was measured on it when the build failed: disk_nearly_full when fewer than
+       disk_full_limit_bytes were free (0 there means PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES).
+       It is taken in the call that ends a failed session (package_builder_poll, or
+       package_builder_cancel), so it exists before any card is built. The card adds it
+       as a line of its own; it never says the disk is full from it (only failure_code
+       PACKAGE_DISK_FULL, the driver's typed code, does). */
+    char data_volume_path[NK_MAX_PATH];
+    uint64_t disk_full_limit_bytes;
+    uint64_t disk_free_bytes;
+    bool disk_free_measured;
+    bool disk_nearly_full;
 
     /* Circular buffer of last output lines */
     char output_lines[PACKAGE_BUILD_MAX_OUTPUT_LINES][PACKAGE_BUILD_LINE_LEN];
@@ -289,6 +327,10 @@ bool package_builder_find_tool(const char *name, char *out_path, size_t out_size
  * lookup is PATH only. */
 bool package_builder_find_tool_in_root(const char *name, const char *data_root,
                                        char *out_path, size_t out_size);
+/* Whether the per-user download has a gcc under data_root but its bin folder contains
+ * the PATH list separator (';'), so the resolver rejects it as not one PATH entry and
+ * the child cannot run it (#4205). Windows only; false elsewhere. */
+bool package_builder_downloaded_tools_in_separator_path(const char *data_root);
 
 /* Read the pinned prerequisites from assets/prereq_manifest.json adjacent to
  * the source tree containing cli_path. Only ready artifacts with an HTTPS URL,
@@ -302,11 +344,17 @@ void package_builder_mark_prerequisites_installed(PackagePrerequisiteList *list,
                                                    const char *data_root);
 void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *list,
                                                       const char *prerequisites_root);
-/* True when <data_root>/prerequisites/installed.json exists (a per-user build-tools
- * install is present) and at least one pinned artifact is not counted as installed
- * (for example, a pre-#3457 MSYS2 record without a "package" object, #3480). */
-bool package_builder_per_user_prerequisites_incomplete(const char *cli_path,
-                                                       const char *data_root);
+/* No per-user install means the system tools may be used. problem (may be NULL) gets
+ * the list's problem line. */
+PackageToolsStatus package_builder_per_user_tools_status(const char *cli_path, const char *data_root,
+                                                         char *problem, size_t problem_size);
+/* The folder GCC keeps cc1 and collect2 in is named for the GCC version alone: "16.2.0"
+ * for the pinned package version "16.2.0-6", or for "1~16.2.0-6" with an MSYS2 epoch
+ * (which pacman writes "1:"). False for a version it cannot read. */
+bool package_builder_gcc_version_folder(const char *package_version, char *out, size_t out_size);
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+extern NkEntryKind (*package_builder_inspect_entry)(const char *, uint64_t *);
+#endif
 
 /* Bundled build prerequisites (#1285). A release zip carries the pinned tree in
  * prereqs/ beside bin/ and source/: the python/, msys64/ and notices/ layout of
@@ -560,11 +608,10 @@ bool package_builder_compose_build_path(const char *toolchain_bin, const char *p
                                         char *out, size_t out_size);
 
 /* Start the package build as a child process with nk_platform_spawn_tool (on
- * Android only a tool in the app's native library folder can start). With
- * session->prerequisites_root set (a verified release bundle), the child's
- * VULKAN_SDK is the bundle's msys64/ucrt64 prefix and VK_SDK_PATH is removed, so
- * the build never uses an installed Vulkan SDK (#4199); otherwise both are
- * inherited unchanged. */
+ * Android only a tool in the app's native library folder can start). A verified
+ * release bundle (#4199) or a per-user download selected to lead PATH on Windows
+ * (#4205) sets the child's VULKAN_SDK to its own msys64/ucrt64 prefix and removes
+ * VK_SDK_PATH. Other builds inherit both unchanged. */
 NkResult package_builder_start(
     PackageBuildSession *session,
     const char *python_path,

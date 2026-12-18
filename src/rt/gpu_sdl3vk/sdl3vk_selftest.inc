@@ -1015,7 +1015,25 @@ int sdl3vk_pause_input_selftest(void) {
     const uint32_t circle = gamepad_button(SDL_GAMEPAD_BUTTON_EAST);
     PauseTestSink sink = {0};
 
-    (void)pause_test_sample();
+    /* The controller's arrival is already queued. Behind it wait a press from the remote it
+     * replaces (#4517), which must not reach the game, and a press from the controller,
+     * which must. The press order is what the queue holds, with no wait in it. */
+    SDL_Event queued;
+    SDL_zero(queued);
+    queued.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+    queued.gbutton.down = true;
+    queued.gbutton.which = remote_id;
+    queued.gbutton.button = SDL_GAMEPAD_BUTTON_EAST;
+    PAUSE_CHECK(remote_id && SDL_PushEvent(&queued), "could not queue the remote's press");
+    queued.gbutton.which = id;
+    queued.gbutton.button = SDL_GAMEPAD_BUTTON_SOUTH;
+    PAUSE_CHECK(SDL_PushEvent(&queued), "could not queue the controller's press");
+    const uint32_t takeover_seen = pause_test_sample();
+    PAUSE_CHECK(!(takeover_seen & circle), "a press queued from the replaced remote reached the game");
+    PAUSE_CHECK(takeover_seen & cross, "a press queued from the controller that took over was lost");
+    const uint32_t takeover_pad_pulses = sdl3vk_take_pad_pulses();
+    PAUSE_CHECK(!(takeover_pad_pulses & circle) && (takeover_pad_pulses & cross),
+                "the keyboard's pad pulses do not follow the controller that took over");
     PAUSE_CHECK(s_pad != NULL, "the virtual gamepad was not opened");
     PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id,
                 "a controller did not take over from a remote");
@@ -2633,6 +2651,14 @@ static void touch_test_finger(SDL_EventType type, SDL_TouchID touch, SDL_FingerI
     SDL_PushEvent(&ev);
 }
 
+static int touch_test_menu_tap(SDL_TouchID screen, float x, float y) {
+    uint8_t lx, ly;
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 26, x, y);
+    touch_test_finger(SDL_EVENT_FINGER_UP, screen, 26, x, y);
+    (void)mbtn_test_sample(&lx, &ly);
+    return sdl3vk_take_pause_request();
+}
+
 static void touch_test_app_event(SDL_EventType type) {
     SDL_Event ev;
     SDL_zero(ev);
@@ -2878,6 +2904,47 @@ static int sdl3vk_touch_controls_selftest(void) {
     sdl3vk_set_text_claim(1);
     seen = mbtn_test_sample(&lx, &ly);
     TOUCH_CHECK((seen & cross) == 0, "the on-screen keyboard opening left Cross held (0x%x)", seen);
+    /* Synthetic accepted frames. In the wide upload the 480 columns start at
+     * column 80. The blit starts at (100, 48), at twice the upload size. */
+    {
+        Sdl3VkKeyEvent keys[4];
+        s_keyboard.hits = (OskHitMap){ .field = 42, .cell = { [10] = {22, 84, 62, 108},
+                                                 [64] = {374, 224, 458, 248} } };
+        s_keyboard.width = 1480;
+        s_keyboard.height = 640;
+        s_keyboard.generation = s_swapchain_gen;
+        s_keyboard.upload_width = 640;
+        s_keyboard.plan = (Sdl3VkPresentPlan){ .x = 100, .y = 48, .w = 1280, .h = 544 };
+        /* The background event above lost the surface. The simulated new
+         * picture becomes tappable only after its replacement is available. */
+        TOUCH_CHECK(keyboard_cell_at(305.f / 1480, 217.f / 640) == -1,
+                    "a lost surface took a tap");
+        s_surface_lost = 0;
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 21, 305.f / 1480, 217.f / 640);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 21, 1020.f / 1480, 500.f / 640);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 21, 1020.f / 1480, 500.f / 640);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 22, 1175.f / 1480, 543.f / 640);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 23, 303.f / 1480, 217.f / 640);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, SDL_MOUSE_TOUCHID, 24, 305.f / 1480, 217.f / 640);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, SDL_PEN_TOUCHID, 25, 305.f / 1480, 217.f / 640);
+        (void)mbtn_test_sample(&lx, &ly);
+        s_keyboard.hits.field = 43; /* a new frame before GUI delivery */
+        TOUCH_CHECK(sdl3vk_take_key_events(keys, 4) == 2 && keys[0].field == 42 && keys[1].field == 42 &&
+                    keys[0].key == SDL3VK_KEY_CELL && keys[0].codepoint == 10 &&
+                    keys[1].key == SDL3VK_KEY_CELL && keys[1].codepoint == 64,
+                    "wide keyboard: expected just A and OK");
+        s_keyboard.upload_width = 0;
+        s_keyboard.width = 960;
+        s_keyboard.height = 544;
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 26, 42.f / 960, 96.f / 544);
+        (void)mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(sdl3vk_take_key_events(keys, 4) == 1 && keys[0].codepoint == 10,
+                    "window-resolution cap was scaled a second time");
+        s_keyboard.generation++;
+        TOUCH_CHECK(keyboard_cell_at(42.f / 960, 96.f / 544) == -1, "stale swapchain took a tap");
+        sdl3vk_set_text_area_rows(0, 0);
+        TOUCH_CHECK(!s_keyboard.width, "the dialog retained the last keyboard");
+    }
     touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 11, circle_x, circle_y);
     seen = mbtn_test_sample(&lx, &ly);
     seen |= mbtn_test_sample(&lx, &ly);
@@ -2978,28 +3045,64 @@ static int sdl3vk_touch_controls_selftest(void) {
         touch_test_finger(SDL_EVENT_FINGER_UP, screen, 23, 0.0f, 0.0f);
         (void)mbtn_test_sample(&lx, &ly);
 
+        /* Pause is midway between the shoulders. Probe the safe area's centre and rim
+         * independently of the zone table, including the cutout offset. Only a fresh
+         * press asks for the menu, and its finger never becomes a PSP control. */
+        const float px = (safe.x + 0.5f * safe.w) / 2400.0f, py = z[NK_TOUCH_ZONE_L].cy / 1080.0f;
+        const float rim = 0.065f * safe.h;
+        (void)sdl3vk_take_pause_request();
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 24, px, py);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_USER,
+                    "Pause tap did not request the menu");
+        TOUCH_CHECK(!seen && lx == 128 && ly == 128, "Pause reached the game (0x%x %u,%u)", seen, lx, ly);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 24, c->cx / 2400.0f, c->cy / 1080.0f);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(!seen && sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                    "dragging from Pause pressed Cross or repeated Pause (0x%x)", seen);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 24, px, py);
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 25, px + (rim + 0.5f) / 2400.0f, py);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 25, px, py);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 25, px, py);
+        (void)mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                    "a drag into Pause requested the menu");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px + (rim - 0.5f) / 2400.0f, py) ==
+                    SDL3VK_PAUSE_REQUEST_USER,
+                    "a quick tap inside the Pause rim missed the menu");
+
         /* Where the pad hides. */
         memset(&view, 0, sizeof view);
         view.pressed = 0xA5A5u;
         sdl3vk_set_text_claim(1);
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0 && view.pressed == 0xA5A5u,
                     "the pad shows while the on-screen keyboard has the input");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
+                    "hidden Pause requested the menu while the on-screen keyboard has the input");
         sdl3vk_set_text_claim(0);
         sdl3vk_set_input_claim(pause_test_sink, &sink);
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
                     "the pad shows while the overlay has the input");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
+                    "hidden Pause requested the menu while the overlay has the input");
         sdl3vk_set_input_claim(NULL, NULL);
         s_app_background = 1;
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0, "the pad shows in the background");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
+                    "hidden Pause requested the menu in the background");
         s_app_background = 0;
         /* An open game controller (the virtual ones below take the real path). */
         s_touch_pad_yields = 1;
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
                     "the pad shows with a controller open");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
+                    "hidden Pause requested the menu with a controller open");
         s_touch_pad_yields = 0;
         s_touch_routed = 0;
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
                     "the pad shows with the touch routing off");
+        TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
+                    "hidden Pause requested the menu with the touch routing off");
         s_touch_routed = 1;
         TOUCH_CHECK(sdl3vk_touch_pad_view(0, 1080, &view) == 0 &&
                     sdl3vk_touch_pad_view(2400, 1080, NULL) == 0,
@@ -4729,9 +4832,22 @@ static VkResult pace_test_acquire(VkDevice dev, VkSwapchainKHR swap, uint64_t ti
     return vkAcquireNextImageKHR(dev, swap, timeout, sem, fence, idx);
 }
 
+/* Substitute a picture without keys for an upload and a wide software
+ * keyboard on its held VBLANK. Only the latter has a live key map. */
+static VkImage s_keyboard_test_picture;
+static void *keyboard_test_show(void *cmd, void *src, int *w, int *h, const OskHitMap **keyboard) {
+    static const OskHitMap held = { .field = 42, .cell = { [10] = {22, 84, 62, 108} } };
+    (void)cmd;
+    *keyboard = src ? NULL : &held;
+    *w = 640;
+    *h = PSP_H;
+    return (void *)s_keyboard_test_picture;
+}
+
 /* A show pass that only counts its calls. */
 static int s_pace_test_pass_calls;
-static void *pace_test_show_pass(void *cmd, void *src, int *w, int *h) {
+static void *pace_test_show_pass(void *cmd, void *src, int *w, int *h, const struct OskHitMap **keyboard) {
+    (void)keyboard;
     (void)cmd; (void)src; (void)w; (void)h;
     s_pace_test_pass_calls++;
     return NULL;
@@ -4953,9 +5069,103 @@ static int sdl3vk_present_completed_selftest(void) {
     return ok;
 }
 
+#ifdef SR_VIDEOREC_SELFTEST
+/* A display the presenter cannot draw into when the game window opens (#4545): sdl3vk_init on a
+ * surface that offers only a 10-bit pair, or that does not allow TRANSFER_DST, asks for no
+ * swapchain, fails after it found its device, and unwinds every object it made; and
+ * sdl3vk_display_unsupported() still says so afterwards, which gui_init reads to stop the run by
+ * name instead of falling back to a window without the pause menu (the GDI window, or none). A
+ * surface whose format list grows on every read, with only an sRGB pair in the part read, fails
+ * the same way, kept as sdl3vk_display_unsettled() (not unsupported), which gui_init refuses too.
+ * The next init on the real surface clears both. Returns 0, 77 when Vulkan is unavailable, or 1. */
+static int sdl3vk_unsupported_display_selftest(void) {
+    if (!sdl3vk_init("Nakagawa GPU display selftest")) return cap_test_init_failed();
+    sdl3vk_shutdown();
+    const int errors = sdl3vk_validation_error_count();
+    int ok = 1;
+    /* As in the lifecycle selftest: the test's own instance and SDL video reference keep the
+     * driver and the display connection up across the init cycles below. */
+    VkInstanceCreateInfo keep_ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    VkInstance keep = VK_NULL_HANDLE;
+    (void)vkCreateInstance(&keep_ci, NULL, &keep);
+    const int keep_video = SDL_InitSubSystem(SDL_INIT_VIDEO) ? 1 : 0;
+    s_lifecycle_test_holds_video = keep_video;
+
+    static const VkSurfaceFormatKHR only_10bit[] = {
+        { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR } };
+    /* Every count misses the last entry, B8G8R8A8_UNORM, so every read is VK_INCOMPLETE. */
+    static const VkSurfaceFormatKHR srgb_then_grown[] = {
+        { VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR } };
+    const struct {
+        const char *what;
+        const VkSurfaceFormatKHR *list;   /* NULL: the real list */
+        uint32_t n, grow, lag;
+        VkImageUsageFlags usage;          /* nonzero: the surface's usages ANDed with it */
+        int unsupported, unsettled;       /* what is kept after the unwind */
+    } cases[] = {
+        { "only a 10-bit pair", only_10bit, 1, 0, 0, 0, 1, 0 },
+        { "no TRANSFER_DST usage", NULL, 0, 0, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, 0 },
+        { "a list that grows on every read", srgb_then_grown, 2, 1, 1000, 0, 0, 1 },
+    };
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        const unsigned creates = s_test_swap_creates;
+        s_test_surface_pairs = cases[c].list;
+        s_test_surface_pair_n = cases[c].n;
+        s_test_surface_pair_grow = cases[c].grow;
+        s_test_surface_pair_lag = cases[c].lag;
+        s_test_surface_usage_mask = cases[c].usage;
+        const int inited = sdl3vk_init("Nakagawa GPU display selftest");
+        s_test_surface_pairs = NULL;
+        s_test_surface_pair_grow = 0;
+        s_test_surface_pair_lag = 0;
+        s_test_surface_usage_mask = 0;
+        const int display = sdl3vk_display_unsupported();
+        const int unsettled = sdl3vk_display_unsettled();
+        const int status = cap_test_init_status();
+        const int live = lifecycle_live_objects();
+        if (inited || display != cases[c].unsupported || unsettled != cases[c].unsettled ||
+            status != 1 || live != 0 || s_test_swap_creates != creates) {
+            fprintf(stderr, "display: %s at init: init returned %d, display unsupported %d and "
+                            "unsettled %d after the unwind, selftest status %d, %d object(s) "
+                            "alive, %u swapchain creation(s) (want 0, %d, %d, 1, 0, 0)\n",
+                    cases[c].what, inited, display, unsettled, status, live,
+                    s_test_swap_creates - creates, cases[c].unsupported, cases[c].unsettled);
+            ok = 0;
+        }
+        if (inited) sdl3vk_shutdown();
+    }
+    {
+        const int inited = sdl3vk_init("Nakagawa GPU display selftest");
+        const int display = sdl3vk_display_unsupported() || sdl3vk_display_unsettled();
+        if (!inited || display) {
+            fprintf(stderr, "display: the real surface after a refusal: init returned %d, display "
+                            "unsupported or unsettled %d (want 1, 0)\n", inited, display);
+            ok = 0;
+        }
+        if (inited) sdl3vk_shutdown();
+    }
+
+    if (keep) vkDestroyInstance(keep, NULL);
+    if (keep_video) {
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        s_lifecycle_test_holds_video = 0;
+    }
+    if (sdl3vk_validation_error_count() != errors) {
+        fprintf(stderr, "display: %d validation error(s)\n", sdl3vk_validation_error_count() - errors);
+        ok = 0;
+    }
+    if (!ok) return 1;
+    puts("gpu capture selftest: an unsupported or unsettled display is refused at init and named "
+         "after the unwind OK");
+    return 0;
+}
+#endif
+
 static int sdl3vk_capture_selftest_body(void) {
     int ok = 1;
     int surface_failed = 0;
+    int display_failed = 0;   /* set only by the SR_VIDEOREC_SELFTEST build */
 
     /* ---- pure framebuffer-capture policy (fbcap_policy.h); no Vulkan needed --------- */
     if (sr_fbcap_owner(0, 0) != SR_FBCAP_NONE) {
@@ -5187,6 +5397,11 @@ static int sdl3vk_capture_selftest_body(void) {
         int surface = sdl3vk_surface_selftest();
         if (surface == 77) return surface;
         surface_failed = surface != 0;
+#ifdef SR_VIDEOREC_SELFTEST
+        const int display = sdl3vk_unsupported_display_selftest();
+        if (display == 77) return display;
+        display_failed = display != 0;
+#endif
     }
     if (!sdl3vk_init("Nakagawa GPU capture selftest")) return cap_test_init_failed();
     /* Every "no validation error" check below means something only if the layer is on. */
@@ -5210,6 +5425,72 @@ static int sdl3vk_capture_selftest_body(void) {
             fprintf(stderr, "touch: the layout's window %.0fx%.0f (area %.1f,%.1f %.1fx%.1f) is "
                             "not the %dx%d window's\n", (double)ww, (double)wh, (double)area.x,
                     (double)area.y, (double)area.w, (double)area.h, w, h);
+            ok = 0;
+        }
+    }
+
+    /* ---- pause overlay on a smaller canvas (#4621) ------------------------------------
+     * An image composed at two thirds of the window is uploaded at that size, not the
+     * window's, and shown scaled up by a linear blit the validation layer accepts; the same
+     * image is shown again without an upload; one larger than the extent asks to be composed
+     * again; one at the extent's size is still copied as it is. The blit the present records
+     * for the smaller image covers the whole swapchain image from the whole image, the right
+     * way up, filtered linearly (round 2: a blit to the image's own size, which left the
+     * picture in the upper-left part of the screen, passed every check above). */
+    {
+        int ow = 0, oh = 0, orgba = 0, have = 0;
+        int scaled = -9, again = -9, stale = -9, full = -9;
+        uint32_t up_w = 0, up_h = 0, full_w = 0, full_h = 0;
+        VkImageBlit shown_blit;
+        VkFilter shown_filter = VK_FILTER_NEAREST;
+        memset(&shown_blit, 0, sizeof(shown_blit));
+        const int verr0 = sdl3vk_validation_error_count();
+        int cw = 0, ch = 0;
+        if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 && ow >= 3 && oh >= 3) {
+            uint32_t *opx = (uint32_t *)malloc((size_t)(ow + 1) * (size_t)oh * 4u);
+            cw = ow * 2 / 3;
+            ch = oh * 2 / 3;
+            if (opx) {
+                have = 1;
+                for (size_t i = 0; i < (size_t)(ow + 1) * (size_t)oh; i++) opx[i] = 0xFF4080C0u;
+                scaled = sdl3vk_present_overlay_scaled(opx, cw * 4, cw, ch);
+                up_w = s_ovl_w;
+                up_h = s_ovl_h;
+                shown_filter = overlay_scale_blit(&shown_blit);
+                again = sdl3vk_present_overlay_scaled(NULL, 0, 0, 0);
+                stale = sdl3vk_present_overlay_scaled(opx, (ow + 1) * 4, ow + 1, oh);
+                full = sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+                full_w = s_ovl_w;
+                full_h = s_ovl_h;
+            }
+            free(opx);
+            sdl3vk_overlay_release();
+        }
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        if (!have || scaled != 1 || up_w != (uint32_t)cw || up_h != (uint32_t)ch || again != 1 ||
+            stale != 2 || full != 1 || full_w != (uint32_t)ow || full_h != (uint32_t)oh ||
+            verrors != 0) {
+            fprintf(stderr, "overlay canvas: a %dx%d window: image %dx%d shown=%d (want 1), "
+                            "uploaded %ux%u (want %dx%d), shown again=%d (want 1), larger than "
+                            "the extent=%d (want 2), full size shown=%d (want 1) uploaded %ux%u, "
+                            "%d validation error(s)\n", ow, oh, cw, ch, scaled, up_w, up_h, cw,
+                    ch, again, stale, full, full_w, full_h, verrors);
+            ok = 0;
+        }
+        if (have && (shown_filter != VK_FILTER_LINEAR ||
+                     shown_blit.srcOffsets[0].x != 0 || shown_blit.srcOffsets[0].y != 0 ||
+                     shown_blit.srcOffsets[0].z != 0 || shown_blit.srcOffsets[1].x != cw ||
+                     shown_blit.srcOffsets[1].y != ch || shown_blit.srcOffsets[1].z != 1 ||
+                     shown_blit.dstOffsets[0].x != 0 || shown_blit.dstOffsets[0].y != 0 ||
+                     shown_blit.dstOffsets[0].z != 0 || shown_blit.dstOffsets[1].x != ow ||
+                     shown_blit.dstOffsets[1].y != oh || shown_blit.dstOffsets[1].z != 1)) {
+            fprintf(stderr, "overlay canvas: a %dx%d image is blitted from %d,%d-%d,%d to "
+                            "%d,%d-%d,%d with filter %d (want 0,0-%d,%d to 0,0-%d,%d, linear)\n",
+                    cw, ch, shown_blit.srcOffsets[0].x, shown_blit.srcOffsets[0].y,
+                    shown_blit.srcOffsets[1].x, shown_blit.srcOffsets[1].y,
+                    shown_blit.dstOffsets[0].x, shown_blit.dstOffsets[0].y,
+                    shown_blit.dstOffsets[1].x, shown_blit.dstOffsets[1].y, (int)shown_filter, cw,
+                    ch, ow, oh);
             ok = 0;
         }
     }
@@ -5392,6 +5673,22 @@ static int sdl3vk_capture_selftest_body(void) {
     }
     remove("selftest_cpu.ppm");
 
+    /* Publish the CPU caps through a real present, then replace the keyboard
+     * with an ordinary picture while the text claim is still held. */
+    {
+        OskHitMap hits = { .cell = { [10] = {22, 84, 62, 108} } };
+        sdl3vk_set_text_area_rows(224, PSP_H);
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+        if (sdl3vk_present_keyboard(px, PSP_W, &hits) != 1 || !s_keyboard.width ||
+            s_keyboard.upload_width != PSP_W || s_keyboard.hits.cell[10][0] != 22 ||
+            sdl3vk_present_rgba(px) != 1 || s_keyboard.hits.cell[10][0] != 0) {
+            fprintf(stderr, "cpu: keyboard bounds did not follow the presented picture\n");
+            ok = 0;
+        }
+        sdl3vk_set_text_area_rows(0, 0);
+        sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+    }
+
     /* ---- the F3 HUD composes over the picture (#314, LIVE_FRAME_OVERLAY) ---------------
      * The performance HUD, and in developer mode the profile HUD, are copied into a rectangle
      * of the window's image after the frame blit: a rectangle inside the window that leaves
@@ -5505,10 +5802,10 @@ static int sdl3vk_capture_selftest_body(void) {
             fprintf(stderr, "hud: opening F3 after program replacement revived the old count\n");
             ok = 0;
         }
-        /* A swapchain that is not 8-bit RGBA or BGRA (a 10-bit or a half-float surface, which
-         * create_swapchain takes when the surface offers no B8G8R8A8_UNORM) gets no HUD: the
-         * HUD's 4-byte texels would show the wrong colours there, or be too few for the copy.
-         * The format stands in for the one create_swapchain stored. */
+        /* A swapchain that is not 8-bit RGBA or BGRA (10-bit or half float, which
+         * create_swapchain never takes since #4545) gets no HUD: the HUD's 4-byte texels would
+         * show the wrong colours there, or be too few for the copy. The format stands in for the
+         * one create_swapchain stored. */
         {
             static const VkFormat other[] = { VK_FORMAT_A2B10G10R10_UNORM_PACK32,
                                               VK_FORMAT_R16G16B16A16_SFLOAT };
@@ -6128,6 +6425,233 @@ static int sdl3vk_capture_selftest_body(void) {
         }
     }
 
+    /* ---- the swapchain pair a surface offers (#4545) --------------------------------------
+     * create_swapchain is driven with surface-format lists the test gives, answered with the
+     * query's count and VK_INCOMPLETE rules (surface_formats_query). It takes only a pair the
+     * whole presenter draws into, and on that swapchain the pause overlay is shown (its extent,
+     * in the format's channel order, and two presents) and the HUD is copied from a surface in the
+     * same channel order. A list that grew between the count and the read is read again, so a
+     * UNORM pair appended after an sRGB or an unusable prefix is the one taken. With nothing
+     * usable, with a surface that does not allow TRANSFER_DST, or with a list that grows on every
+     * read and holds no UNORM pair in the part read, no swapchain is asked for: the renderer is
+     * terminal with one named line, and the pause caller is told (-1), never left waiting on a
+     * menu it cannot see; the first two mark the display unsupported, the third does not. A pick
+     * the real surface does not offer is checked, but its live half is skipped (said on stdout).
+     * The real list is put back at the end, and the swapchain made from it is the pair init took.
+     * The seam exists only in the selftest build (SR_VIDEOREC_SELFTEST). */
+#ifdef SR_VIDEOREC_SELFTEST
+    {
+#define SURF_PAIR(f, c) { (VkFormat)(f), (VkColorSpaceKHR)(c) }
+        static const VkSurfaceFormatKHR only_srgb[] = { SURF_PAIR(43, 0), SURF_PAIR(50, 0) };
+        static const VkSurfaceFormatKHR rgba_bgra[] = { SURF_PAIR(37, 0), SURF_PAIR(44, 0) };
+        static const VkSurfaceFormatKHR srgb_rgba[] = { SURF_PAIR(50, 0), SURF_PAIR(37, 0) };
+        static const VkSurfaceFormatKHR unknown_first[] = {
+            SURF_PAIR(1000156000, 0), SURF_PAIR(9, 0), SURF_PAIR(41, 0), SURF_PAIR(97, 0),
+            SURF_PAIR(64, 0), SURF_PAIR(50, 0) };
+        static const VkSurfaceFormatKHR wide_cs[] = {
+            SURF_PAIR(44, 1000104002), SURF_PAIR(44, 1000104008), SURF_PAIR(44, 1000104001),
+            SURF_PAIR(50, 0) };
+        /* Lists whose last entry is missed by the first count (it was added while the list was
+         * read): a UNORM pair after an sRGB prefix, and after an unusable one. */
+        static const VkSurfaceFormatKHR grew_after_srgb[] = { SURF_PAIR(50, 0), SURF_PAIR(44, 0) };
+        static const VkSurfaceFormatKHR grew_after_10bit[] = { SURF_PAIR(64, 0), SURF_PAIR(44, 0) };
+        static const VkSurfaceFormatKHR unorm_then_srgb[] = { SURF_PAIR(44, 0), SURF_PAIR(50, 0) };
+        static const VkSurfaceFormatKHR only_10bit[] = { SURF_PAIR(64, 0) };
+        /* 40 pairs, the usable one last: past the 32 the presenter once read. */
+        static VkSurfaceFormatKHR long_list[40];
+        for (int i = 0; i < 40; i++) {
+            long_list[i].format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            long_list[i].colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        }
+        long_list[39].format = VK_FORMAT_B8G8R8A8_SRGB;
+#undef SURF_PAIR
+        /* The pair init took from the real list, which the end of the block expects back. */
+        const VkFormat init_fmt = s_swap_fmt;
+        const VkColorSpaceKHR init_cs = s_swap_color_space;
+        const struct {
+            const char *what;
+            const VkSurfaceFormatKHR *list;
+            uint32_t n, grow, lag;   /* the next `lag` counts miss the last `grow` entries */
+            int want, complete;
+            uint32_t counts;         /* count queries the read makes */
+        } scases[] = {
+            { "only sRGB formats", only_srgb, 2, 0, 0, 1, 1, 1 },
+            { "BGRA before RGBA", rgba_bgra, 2, 0, 0, 1, 1, 1 },
+            { "RGBA UNORM before BGRA sRGB", srgb_rgba, 2, 0, 0, 1, 1, 1 },
+            { "unknown, single-channel, integer and wide formats first", unknown_first, 6, 0, 0,
+              5, 1, 1 },
+            { "wide-gamut and HDR colour spaces", wide_cs, 4, 0, 0, 3, 1, 1 },
+            { "a UNORM pair added after an sRGB prefix while the list was read", grew_after_srgb,
+              2, 1, 1, 1, 1, 2 },
+            { "a UNORM pair added after an unusable prefix while the list was read",
+              grew_after_10bit, 2, 1, 1, 1, 1, 2 },
+            { "a list that grows on every read, a UNORM pair in the part read", unorm_then_srgb,
+              2, 1, 1000, 0, 0, SURFACE_FORMAT_READS },
+            { "40 pairs, the usable one last", long_list, 40, 0, 0, 39, 1, 1 },
+        };
+        const int saved_mode = s_hud_enabled;
+        for (size_t c = 0; c < sizeof scases / sizeof scases[0]; c++) {
+            const char *what = scases[c].what;
+            s_test_surface_pairs = scases[c].list;
+            s_test_surface_pair_n = scases[c].n;
+            s_test_surface_pair_grow = scases[c].grow;
+            s_test_surface_pair_lag = scases[c].lag;
+            s_test_surface_counts = 0;
+            s_test_surface_pick.complete = -1;
+            const int made = create_swapchain();
+            s_test_surface_pairs = NULL;
+            s_test_surface_pair_grow = 0;
+            s_test_surface_pair_lag = 0;
+            const VkSurfaceFormatKHR want = scases[c].list[scases[c].want];
+            if (s_test_surface_pick.index != scases[c].want ||
+                s_test_surface_pick.format != (int)want.format ||
+                s_test_surface_pick.color_space != (int)want.colorSpace ||
+                s_test_surface_pick.complete != scases[c].complete ||
+                s_test_surface_counts != scases[c].counts) {
+                fprintf(stderr, "surface pair: %s: picked entry %d (%d/%d, list complete %d) after "
+                                "%u count(s); want entry %d (%d/%d, complete %d) after %u\n", what,
+                        s_test_surface_pick.index, s_test_surface_pick.format,
+                        s_test_surface_pick.color_space, s_test_surface_pick.complete,
+                        (unsigned)s_test_surface_counts, scases[c].want, (int)want.format,
+                        (int)want.colorSpace, scases[c].complete, (unsigned)scases[c].counts);
+                ok = 0;
+                continue;
+            }
+            if (!s_test_surface_pick.made) {
+                if (made || sdl3vk_renderer_terminal()) {
+                    fprintf(stderr, "surface pair: %s: an unmade pick returned %d, terminal %d\n",
+                            what, made, sdl3vk_renderer_terminal());
+                    ok = 0;
+                }
+                printf("gpu capture selftest: surface pair '%s': pick OK; live half SKIP (this "
+                       "surface does not offer %d/%d)\n", what, (int)want.format,
+                       (int)want.colorSpace);
+                continue;
+            }
+            int want_rgba = -1;
+            (void)sdl3vk_swap_format_order((int)want.format, &want_rgba, NULL);
+            int ow = 0, oh = 0, orgba = -1;
+            if (!made || s_swap_fmt != want.format || s_swap_color_space != want.colorSpace ||
+                sdl3vk_overlay_extent(&ow, &oh, &orgba) != 1 || orgba != want_rgba) {
+                fprintf(stderr, "surface pair: %s: made %d, swapchain %d/%d, overlay extent %dx%d "
+                                "order %d (want %d/%d, order %d)\n", what, made, (int)s_swap_fmt,
+                        (int)s_swap_color_space, ow, oh, orgba, (int)want.format,
+                        (int)want.colorSpace, want_rgba);
+                ok = 0;
+                continue;
+            }
+            const size_t opitch = (size_t)ow * 4u;
+            uint8_t *opx = (uint8_t *)malloc(opitch * (size_t)oh);
+            if (!opx) {
+                fprintf(stderr, "surface pair: %s: out of memory\n", what); ok = 0;
+                continue;
+            }
+            for (size_t i = 0; i < opitch * (size_t)oh; i++) opx[i] = (uint8_t)(i * 5u);
+            const int shown = sdl3vk_present_overlay(opx, (int)opitch);
+            const int again = sdl3vk_present_overlay(NULL, 0);
+            free(opx);
+            sdl3vk_overlay_release();
+            hud_set_mode(SDL3VK_HUD_PERF);
+            const unsigned before = s_hud_last.copies;
+            const int game = sdl3vk_present_rgba(px);
+            const SDL_PixelFormat hud_fmt = s_hud_surf ? s_hud_surf->format : SDL_PIXELFORMAT_UNKNOWN;
+            hud_set_mode(saved_mode);
+            const SDL_PixelFormat want_hud = want_rgba ? SDL_PIXELFORMAT_RGBA32
+                                                       : SDL_PIXELFORMAT_BGRA32;
+            if (shown != 1 || again != 1 || game != 1 || s_hud_last.copies != before + 1u ||
+                hud_fmt != want_hud) {
+                fprintf(stderr, "surface pair: %s: overlay presents %d, %d (want 1, 1), game "
+                                "present %d, HUD copies %u (want 1) from SDL format 0x%x (want "
+                                "0x%x)\n", what, shown, again, game, s_hud_last.copies - before,
+                        (unsigned)hud_fmt, (unsigned)want_hud);
+                ok = 0;
+                continue;
+            }
+            printf("gpu capture selftest: surface pair '%s': %d/%d taken; pause overlay and HUD "
+                   "shown\n", what, (int)want.format, (int)want.colorSpace);
+        }
+        /* No swapchain is asked for: terminal, named in one line, the swapchain kept as it was;
+         * the pause caller is told. Only a 10-bit format, or a surface without TRANSFER_DST
+         * usage (pick 99: no format list is read), is a display the presenter cannot use; a list
+         * that grows on every read with only sRGB in the part read is not decided at all. */
+        const struct {
+            const char *what;
+            const VkSurfaceFormatKHR *list;   /* NULL: the real list */
+            uint32_t n, grow, lag;
+            VkImageUsageFlags usage;          /* nonzero: the surface's usages ANDed with it */
+            int pick, display;
+            uint32_t counts;
+        } rcases[] = {
+            { "only a 10-bit format", only_10bit, 1, 0, 0, 0, -2, 1, 1 },
+            { "a surface without TRANSFER_DST usage", NULL, 0, 0, 0,
+              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 99, 1, 0 },
+            { "a list that grows on every read, only sRGB in the part read", grew_after_srgb, 2,
+              1, 1000, 0, -3, 0, SURFACE_FORMAT_READS },
+        };
+        for (size_t c = 0; c < sizeof rcases / sizeof rcases[0]; c++) {
+            const int saved_reported = s_terminal_reported;
+            const unsigned saved_lines = s_terminal_lines;
+            const VkFormat kept = s_swap_fmt;
+            const unsigned creates = s_test_swap_creates;
+            s_terminal_reported = 0;
+            s_terminal_lines = 0;
+            s_test_surface_pick.index = 99;
+            s_test_surface_counts = 0;
+            s_test_surface_pairs = rcases[c].list;
+            s_test_surface_pair_n = rcases[c].n;
+            s_test_surface_pair_grow = rcases[c].grow;
+            s_test_surface_pair_lag = rcases[c].lag;
+            s_test_surface_usage_mask = rcases[c].usage;
+            const int made = create_swapchain();
+            s_test_surface_pairs = NULL;
+            s_test_surface_pair_grow = 0;
+            s_test_surface_pair_lag = 0;
+            s_test_surface_usage_mask = 0;
+            const int terminal = sdl3vk_renderer_terminal();
+            const int display = sdl3vk_display_unsupported();
+            const int extent = sdl3vk_overlay_extent(NULL, NULL, NULL);
+            const int overlay = sdl3vk_present_overlay(NULL, 0);
+            if (made || s_test_surface_pick.index != rcases[c].pick || !terminal ||
+                s_terminal_lines != 1u || !s_terminal_reported || display != rcases[c].display ||
+                s_test_surface_counts != rcases[c].counts || s_test_swap_creates != creates ||
+                s_swap_fmt != kept || extent != -1 || overlay != -1) {
+                fprintf(stderr, "surface pair: %s: made %d, pick %d, terminal %d in %u line(s), "
+                                "display unsupported %d, %u count(s), %u swapchain creation(s), "
+                                "swapchain format %d (was %d), overlay extent %d and present %d "
+                                "(want 0, %d, 1 in 1, %d, %u, 0, unchanged, -1, -1)\n",
+                        rcases[c].what, made, s_test_surface_pick.index, terminal,
+                        s_terminal_lines, display, (unsigned)s_test_surface_counts,
+                        s_test_swap_creates - creates, (int)s_swap_fmt, (int)kept, extent,
+                        overlay, rcases[c].pick, rcases[c].display, (unsigned)rcases[c].counts);
+                ok = 0;
+            }
+            /* Only the list that would not hold still is unsettled, and kept for gui.c. */
+            if (sdl3vk_display_unsettled() != (rcases[c].pick == -3)) {
+                fprintf(stderr, "surface pair: %s: display unsettled %d (want %d)\n",
+                        rcases[c].what, sdl3vk_display_unsettled(), rcases[c].pick == -3);
+                ok = 0;
+            }
+            s_renderer_terminal = 0;
+            s_display_unsupported = 0;
+            s_display_unsettled = 0;
+            s_terminal_reported = saved_reported;
+            s_terminal_lines = saved_lines;
+        }
+        /* The real list again: the pair init took from it, whichever of the four that was. */
+        {
+            const int made = create_swapchain();
+            if (!made || !s_test_surface_pick.made || !s_test_surface_pick.complete ||
+                s_swap_fmt != init_fmt || s_swap_color_space != init_cs) {
+                fprintf(stderr, "surface pair: the real surface gave made %d, %d/%d, complete %d "
+                                "(init took %d/%d)\n", made, (int)s_swap_fmt,
+                        (int)s_swap_color_space, s_test_surface_pick.complete, (int)init_fmt,
+                        (int)init_cs);
+                ok = 0;
+            }
+        }
+    }
+#endif
+
     /* ---- cancel: an armed capture never serviced reports "nothing attempted" --------- */
     if (!sr_capture_arm("selftest_cancel.ppm")) {
         fprintf(stderr, "cancel: arm refused\n"); ok = 0;
@@ -6188,6 +6712,27 @@ static int sdl3vk_capture_selftest_body(void) {
             fprintf(stderr, "scaled: PPM bytes wrong (pitch or truncation)\n"); ok = 0;
         }
         remove("selftest_scaled.ppm");
+        /* The returned picture determines both the caps and the width
+         * used to undo the wings, even on a present without an upload. */
+        {
+            const OskHitMap upload = { .field = 41, .cell = { [10] = {12, 84, 52, 108} } };
+            const Sdl3VkShowPass saved = s_show_pass;
+            s_keyboard_test_picture = big.img;
+            sdl3vk_set_show_pass(keyboard_test_show);
+            sdl3vk_set_text_area_rows(224, PSP_H);
+            sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+            if (sdl3vk_present_keyboard(px, PSP_W, &upload) != 1 || s_keyboard.hits.field ||
+                s_keyboard.upload_width || sdl3vk_present_held() != 1 || !s_keyboard.width ||
+                s_keyboard.upload_width != 640 || s_keyboard.hits.field != 42 ||
+                osk_hit_cell(&s_keyboard.hits, 22, 84) != 10) {
+                fprintf(stderr, "scaled: keys did not follow the replacement image\n");
+                ok = 0;
+            }
+            sdl3vk_set_text_area_rows(0, 0);
+            sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+            sdl3vk_set_show_pass(saved);
+            s_keyboard_test_picture = VK_NULL_HANDLE;
+        }
         /* A region no image can have is refused before anything is recorded: an armed capture
          * fails, nothing reaches the validation layer, and the next present is shown. */
         {
@@ -6486,10 +7031,18 @@ static int sdl3vk_capture_selftest_body(void) {
     {
         /* Test 1: VK_SUBOPTIMAL_KHR (enqueued rebuild) */
         uint64_t sc0 = sdl3vk_swapchain_generation();
+        OskHitMap caps = { .cell = { [10] = {22, 84, 62, 108} } };
+        sdl3vk_set_text_area_rows(224, PSP_H);
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
         sdl3vk_present_fault_inject(VK_SUBOPTIMAL_KHR);
-        if (sdl3vk_present_rgba(px) != 1) {
+        if (sdl3vk_present_keyboard(px, PSP_W, &caps) != 1) {
             fprintf(stderr, "present fault SUBOPTIMAL: expected present success (1)\n"); ok = 0;
         }
+        if (s_keyboard.width) {
+            fprintf(stderr, "present fault SUBOPTIMAL: old keyboard survived rebuild\n"); ok = 0;
+        }
+        sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+        sdl3vk_set_text_area_rows(0, 0);
         if (sdl3vk_swapchain_generation() <= sc0) {
             fprintf(stderr, "present fault SUBOPTIMAL: expected swapchain rebuild\n"); ok = 0;
         }
@@ -6756,6 +7309,10 @@ static int sdl3vk_capture_selftest_body(void) {
     }
     if (surface_failed) {
         fprintf(stderr, "gpu capture selftest: the window-surface cases failed (above)\n");
+        ok = 0;
+    }
+    if (display_failed) {
+        fprintf(stderr, "gpu capture selftest: the unsupported-display cases failed (above)\n");
         ok = 0;
     }
     if (!ok) return 1;

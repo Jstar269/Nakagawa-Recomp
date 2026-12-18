@@ -682,6 +682,11 @@ ZIP's own Vulkan headers and loader import library whether or not a Vulkan SDK i
 whose `prereqs` folder lacks `include\vulkan\vulkan.h` or `lib\libvulkan-1.dll.a` is refused with
 `PREREQUISITE_BUNDLE_INVALID` naming the missing file.
 
+On Windows, when **BUILD PACKAGE** puts the per-user download's `bin` first on the build child's
+`PATH`, it uses that download's Vulkan headers and loader import library, even from a source
+checkout. The player sets `VULKAN_SDK` to `<data folder>\prerequisites\msys64\ucrt64` and removes
+`VK_SDK_PATH` in the child only. A checkout using your own toolchain inherits both variables unchanged.
+
 ## 1. Install the core toolchain
 
 Install [MSYS2](https://www.msys2.org/), open its **UCRT64** terminal, and run the two commands below. On a new
@@ -1273,7 +1278,25 @@ To verify that system fonts are in place:
 
 ## 3. Build
 
-The public checkout's end-to-end display build and player launch is:
+**Quick start.** A checkout of `main` is the development version, toward v0.1.0. To build the released version, check out the
+`v0.0.4` tag, whose player calls itself `0.0.4`.
+
+1. Get the source and build the player from its folder:
+   `git clone https://github.com/Jstar269/Nakagawa-Recomp.git`, then `cd Nakagawa-Recomp`, then
+   `mingw32-make player`.
+2. Start `build\nakagawa_player.exe`, then drag a game's `.iso` into the window or choose **START SETUP WIZARD**.
+   Later games go in through the **Add a disc image you own** tile in the library.
+3. The player checks the disc. If the game's code is encrypted, Nakagawa decrypts your own disc on your PC into that
+   game's folder. If a file can't be decrypted, the player names it and the reason, and you can add a decrypted copy
+   from your own disc instead.
+4. Press **BUILD PACKAGE**, then **PLAY**. If your PC doesn't have the build tools yet, consent once and the player
+   downloads the exact versions it needs.
+
+The release ZIP includes two showcase demos that need no game files. From a checkout,
+`mingw32-make player showcase` builds them, and the player lists them on its own. On Windows this needs WSL 2 and
+PSPDEV ([steps](#showcase-demos-on-windows-wsl-2-and-pspdev)).
+
+**The display smoke build.** The public checkout's end-to-end display build and player launch is:
 
 ```powershell
 $env:Path = "C:\msys64\ucrt64\bin;$env:Path"
@@ -1532,12 +1555,25 @@ Online and developer options > **Cheat database** fills it in either of two ways
   (`CHEAT_DB_SIZE_MISMATCH`, `CHEAT_DB_HASH_MISMATCH`) and nothing is written. The file is also
   read by the cheat reader before it replaces anything; one with a cheat outside every game's
   `_S` line, which would apply to every game, is refused (`CHEAT_DB_NOT_A_DATABASE`).
+  The page says what happened in one plain line: "Cheats added for
+  1,234 games. All start off." on success, and "That file isn't a cheat database. Nothing was
+  changed." on a refusal; the code (`CHEAT_DB_NOT_A_DATABASE` and the rest) stays under it as a
+  detail. A refusal or a failed download leaves the `cheat.db` you had as it was, and a download that
+  broke off is never installed. Before you press anything, the page also says whether a database is
+  installed and on what day it was written.
 - **USE MY OWN FILE** lets you pick a database from disk, then confirm its import. The player
   checks it the same way without a download pin.
 
-Any downloaded or imported database that contains an enabled code is refused by name
-(`CHEAT_DB_NOT_A_DATABASE`). Every code in a database starts off; the
-[Cheats panel](#the-cheats-panel) on a game's page turns one on for that game.
+Every cheat in a database starts off, whatever its state character is. In each cheat line (a `_C` line
+of five characters or more) the player writes `_C0` in place of any other state character: `_C1` to `_C9`
+(on), and a typo such as `_CO` with a letter O, which the offered database has once. The change is one byte
+for one byte, in the `cheat.db` the player saves, and a download's pinned size and SHA-256 are checked before
+it. Nothing starts enabled; the [Cheats panel](#the-cheats-panel) on a game's page turns one on for that game.
+A cheat line with no blank after its state character (`_C0Oops`) is kept as written: the reader lists it as
+a cheat that cannot run and never applies it. The page counts the games that have at least one cheat, once
+each however many sections name them. A file is still refused by name (`CHEAT_DB_NOT_A_DATABASE`) when it is
+not a CWCheat file, has a cheat outside every game's `_S` line, or has no game with a cheat; one over the
+size limit is refused as too large.
 
 #### The Cheats panel
 

@@ -9,8 +9,10 @@
 #include "nk_launch.h"
 #include "nk_platform.h"
 #include "nk_shared_helpers.h"
+#include "../ui/nk_ui_text.h"
 
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -323,26 +325,121 @@ NkCheatDbStatus nk_cheat_db_fetch_sources(PackageHttpOpen transport, void *trans
 
 /* ---- Checking and writing ---- */
 
-/* Inspect every game. The reader's summary counts entries in other games but does
- * not expose their flags; a database introduced from Settings must start with them off. */
-static bool count_disabled_games(const char *text, size_t size, uint32_t *games) {
-    size_t pos = 0u;
-    *games = 0u;
-    if (size >= 3u && memcmp(text, "\xef\xbb\xbf", 3u) == 0) pos = 3u;
-    while (pos < size) {
-        size_t end = pos;
-        while (end < size && text[end] != '\n') end++;
-        while (pos < end && strchr(" \t\r\f\v", text[pos]) != NULL && text[pos] != '\0') pos++;
-        if (end - pos >= 2u && text[pos] == '_') {
-            if (text[pos + 1u] == 'S') {
-                ++*games;
-            } else if (text[pos + 1u] == 'C' && end - pos >= 5u && text[pos + 2u] != '0') {
-                return false;
-            }
-        }
-        pos = end + 1u;
-    }
+/* One line of a CWCheat file as the reader sees it: no blanks at either end. */
+static bool is_blank_char(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v';
+}
+
+typedef struct {
+    size_t next;    /* where the next line starts */
+    size_t start;   /* this line, trimmed */
+    size_t length;
+} CheatLine;
+
+static bool next_cheat_line(const char *text, size_t size, CheatLine *line) {
+    size_t pos = line->next;
+    size_t end;
+    if (pos >= size) return false;
+    end = pos;
+    while (end < size && text[end] != '\n') end++;
+    line->next = end + 1u;
+    while (pos < end && is_blank_char(text[pos])) pos++;
+    while (end > pos && is_blank_char(text[end - 1u])) end--;
+    line->start = pos;
+    line->length = end - pos;
     return true;
+}
+
+static size_t cheat_scan_start(const char *text, size_t size) {
+    return size >= 3u && memcmp(text, "\xef\xbb\xbf", 3u) == 0 ? 3u : 0u;
+}
+
+/* The reader starts a cheat at a _C line of five characters or more ("_C0 1" is the shortest, as
+ * in PPSSPP); whatever stands where its state belongs, the line is a cheat. */
+static bool is_cheat_line(const char *text, const CheatLine *line) {
+    return line->length >= 5u && text[line->start] == '_' && text[line->start + 1u] == 'C';
+}
+
+/* The reader's own on/off byte of a _C line: '0' is off, '1' to '9' on. A database is read with
+ * every cheat off whatever its state character is (a database in the wild has a typo there), so
+ * the character is rewritten to '0': one byte for one byte, so the pinned size and SHA-256 of a
+ * download, checked before this runs, still describe what came. */
+size_t nk_cheat_db_turn_off(char *text, size_t size) {
+    CheatLine line = {0u, 0u, 0u};
+    size_t turned = 0u;
+    if (!text) return 0u;
+    line.next = cheat_scan_start(text, size);
+    while (next_cheat_line(text, size, &line)) {
+        if (is_cheat_line(text, &line) && text[line.start + 2u] != '0') {
+            text[line.start + 2u] = '0';
+            turned++;
+        }
+    }
+    return turned;
+}
+
+static int compare_game_ids(const void *a, const void *b) {
+    return strcmp((const char *)a, (const char *)b);
+}
+
+#define CHEAT_DB_GAME_ID_MAX 32u
+
+/* Every game that has at least one cheat, once however many sections name it: a section with no
+ * cheat is no game, and a game spread over two sections is one. Returns 0, 1 for a cheat that is
+ * not off (_C0) and 2 for no memory. */
+static int scan_database(const char *text, size_t size, uint32_t *games) {
+    char (*ids)[CHEAT_DB_GAME_ID_MAX] = NULL;
+    size_t count = 0u;
+    size_t capacity = 0u;
+    size_t unique = 0u;
+    char current[CHEAT_DB_GAME_ID_MAX] = "";
+    bool counted = false;
+    CheatLine line = {0u, 0u, 0u};
+    *games = 0u;
+    line.next = cheat_scan_start(text, size);
+    while (next_cheat_line(text, size, &line)) {
+        const char *at = text + line.start;
+        if (line.length >= 2u && at[0] == '_' && at[1] == 'S') {
+            size_t n = 0u;
+            for (size_t i = 2u; i < line.length && n + 1u < sizeof(current); i++) {
+                char c = at[i];
+                if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+                if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) current[n++] = c;
+            }
+            current[n] = '\0';
+            counted = false;
+        } else if (is_cheat_line(text, &line)) {
+            if (at[2] != '0') {
+                free(ids);
+                return 1;
+            }
+            if (!counted && current[0] != '\0') {
+                if (count == capacity) {
+                    size_t grown = capacity == 0u ? 256u : capacity * 2u;
+                    char (*resized)[CHEAT_DB_GAME_ID_MAX] = (char (*)[CHEAT_DB_GAME_ID_MAX])realloc(
+                        ids, grown * sizeof(*ids));
+                    if (!resized) {
+                        free(ids);
+                        return 2;
+                    }
+                    ids = resized;
+                    capacity = grown;
+                }
+                memcpy(ids[count++], current, sizeof(current));
+            }
+            counted = true;
+        }
+    }
+    if (count > 0u) {
+        qsort(ids, count, sizeof(*ids), compare_game_ids);
+        unique = 1u;
+        for (size_t i = 1u; i < count; i++) {
+            if (strcmp(ids[i], ids[i - 1u]) != 0) unique++;
+        }
+    }
+    free(ids);
+    *games = (uint32_t)unique;
+    return 0;
 }
 
 NkCheatDbStatus nk_cheat_db_check_text(const char *text, size_t size, NkCheatDbCounts *counts,
@@ -380,9 +477,13 @@ NkCheatDbStatus nk_cheat_db_check_text(const char *text, size_t size, NkCheatDbC
                     "it has cheats outside any game's _S line, which would apply to every game");
     }
     nk_cheats_free(set);
-    if (!count_disabled_games(text, size, &games)) {
-        return fail(NK_CHEAT_DB_NOT_A_DATABASE, error, error_size,
-                    "every cheat in the database must start off (_C0)");
+    switch (scan_database(text, size, &games)) {
+        case 1:
+            return fail(NK_CHEAT_DB_NOT_A_DATABASE, error, error_size,
+                        "every cheat in the database must start off (_C0)");
+        case 2:
+            return fail(NK_CHEAT_DB_OUT_OF_MEMORY, error, error_size, "out of memory");
+        default: break;
     }
     if (games == 0u || summary.other_game == 0u) {
         return fail(NK_CHEAT_DB_NOT_A_DATABASE, error, error_size, "it names no game and no cheat");
@@ -473,6 +574,7 @@ NkCheatDbStatus nk_cheat_db_download(PackageHttpOpen transport, void *transport_
         return fail(NK_CHEAT_DB_HASH_MISMATCH, error, error_size,
                     "the download is not the file the list pins; nothing was written");
     }
+    (void)nk_cheat_db_turn_off(body, size);
     status = nk_cheat_db_check_text(body, size, counts, error, error_size);
     if (status == NK_CHEAT_DB_OK && should_cancel && should_cancel(cancel_context)) {
         status = fail(NK_CHEAT_DB_CANCELLED, error, error_size, "cancelled");
@@ -529,12 +631,83 @@ NkCheatDbStatus nk_cheat_db_import_file(const char *source_path, const char *des
         return fail(NK_CHEAT_DB_IO_ERROR, error, error_size, "the file could not be read");
     }
     fclose(f);
+    (void)nk_cheat_db_turn_off(body, used);
     status = nk_cheat_db_check_text(body, used, counts, error, error_size);
     if (status == NK_CHEAT_DB_OK) {
         status = write_atomic(dest_path, body, used, overwrite, error, error_size);
     }
     free(body);
     return status;
+}
+
+/* ---- What the Settings page says ---- */
+
+bool nk_cheat_db_installed_on(const char *path, char *out, size_t out_size) {
+    FILE *f;
+    NkFileWriteTime written;
+    time_t when;
+    struct tm *local;
+    if (out && out_size > 0u) out[0] = '\0';
+    if (!path || !path[0] || !out || out_size < 11u) return false;
+    f = nk_platform_open_regular_file(path);
+    if (!f) return false;
+    if (!nk_platform_file_write_time(f, &written)) {
+        fclose(f);
+        return false;
+    }
+    fclose(f);
+    when = (time_t)written.seconds;
+    local = localtime(&when);
+    if (!local || strftime(out, out_size, "%Y-%m-%d", local) != 10u) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+void nk_cheat_db_result_text(NkCheatDbStatus status, const NkCheatDbCounts *counts, char *out,
+                             size_t out_size) {
+    const char *text;
+    char number[16];
+    if (!out || out_size == 0u) return;
+    switch (status) {
+        case NK_CHEAT_DB_OK: {
+            uint32_t games = counts ? counts->games : 0u;
+            char digits[16];
+            size_t length;
+            size_t at = 0u;
+            snprintf(digits, sizeof(digits), "%lu", (unsigned long)games);
+            length = strlen(digits);
+            for (size_t i = 0u; i < length && at + 2u < sizeof(number); i++) {
+                if (i > 0u && (length - i) % 3u == 0u) number[at++] = ',';
+                number[at++] = digits[i];
+            }
+            number[at] = '\0';
+            if (games == 1u) {
+                snprintf(out, out_size, "%s", NK_UI_STR(SETTINGS_CHEAT_DB_ADDED_ONE));
+            } else {
+                snprintf(out, out_size, NK_UI_STR(SETTINGS_CHEAT_DB_ADDED_FORMAT), number);
+            }
+            return;
+        }
+        case NK_CHEAT_DB_NOT_A_DATABASE: text = NK_UI_STR(SETTINGS_CHEAT_DB_NOT_A_DATABASE); break;
+        case NK_CHEAT_DB_TOO_LARGE: text = NK_UI_STR(SETTINGS_CHEAT_DB_TOO_LARGE); break;
+        case NK_CHEAT_DB_NOT_REACHED:
+        case NK_CHEAT_DB_HTTP_STATUS:
+        case NK_CHEAT_DB_REDIRECT_REFUSED: text = NK_UI_STR(SETTINGS_CHEAT_DB_NOT_REACHED); break;
+        case NK_CHEAT_DB_TRUNCATED: text = NK_UI_STR(SETTINGS_CHEAT_DB_TRUNCATED); break;
+        case NK_CHEAT_DB_SIZE_MISMATCH:
+        case NK_CHEAT_DB_HASH_MISMATCH: text = NK_UI_STR(SETTINGS_CHEAT_DB_NOT_EXPECTED); break;
+        case NK_CHEAT_DB_LIST_INVALID: text = NK_UI_STR(SETTINGS_CHEAT_DB_LIST_INVALID); break;
+        case NK_CHEAT_DB_LIST_VERSION: text = NK_UI_STR(SETTINGS_CHEAT_DB_LIST_VERSION); break;
+        case NK_CHEAT_DB_EXISTS: text = NK_UI_STR(SETTINGS_CHEAT_DB_EXISTS); break;
+        case NK_CHEAT_DB_IO_ERROR: text = NK_UI_STR(SETTINGS_CHEAT_DB_IO_ERROR); break;
+        case NK_CHEAT_DB_CANCELLED: text = NK_UI_STR(SETTINGS_CHEAT_DB_CANCELLED); break;
+        case NK_CHEAT_DB_OUT_OF_MEMORY: text = NK_UI_STR(SETTINGS_CHEAT_DB_OUT_OF_MEMORY); break;
+        case NK_CHEAT_DB_BAD_ARGUMENT:
+        default: text = NK_UI_STR(SETTINGS_CHEAT_DB_FAILED); break;
+    }
+    snprintf(out, out_size, "%s", text);
 }
 
 /* ---- The Cheats panel (cheat_db.h) --------------------------------------------------------- */

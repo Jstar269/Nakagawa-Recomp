@@ -1658,6 +1658,61 @@ static int test_scroll_container(void) {
     return 1;
 }
 
+/* The owner's Online and developer page: a click on BACK, held for a normal 200 ms or more,
+   did nothing, because the press focused BACK and its focus ring (a few px past the card's
+   edge) scrolled the page, and that scrolling counted as a drag that cancels the click. Only
+   the pointer's own travel past the slop is a drag, so a held
+   click fires on its release. */
+static int test_held_click_is_not_a_drag(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    NkUiId activated = 0u;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create held-click context");
+    set_test_window(ui);
+    for (frame = 0; frame < 3; ++frame) (void)draw_scroll_list(ui, NULL);
+    /* Row 46 sits exactly at the list's top: its focus ring is cut there. */
+    nk_ui_scroll_to(ui, 30u, 264.0f);
+    for (frame = 0; frame < 3; ++frame) (void)draw_scroll_list(ui, NULL);
+    CHECK(scroll_offset(ui) == 264.0f, "row 46 starts at the top of the list");
+    push_pointer(ui, 50.0f, 10.0f, true);
+    for (frame = 0; frame < 30; ++frame) {
+        activated = draw_scroll_list(ui, NULL);
+        CHECK(activated == 0u, "a press alone activates nothing");
+    }
+    CHECK(nk_ui_focused(ui) == 46u, "the press focused row 46");
+    push_pointer(ui, 50.0f, 10.0f, false);
+    for (frame = 0; frame < 3 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
+    CHECK(activated == 46u, "a click held for 30 frames still fires on its release");
+
+    /* A few px of the hand's own jitter while held is still a click; past the slop it is a drag. */
+    push_pointer(ui, 50.0f, 10.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 52.0f, 13.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 52.0f, 13.0f, false);
+    activated = 0u;
+    for (frame = 0; frame < 3 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
+    CHECK(activated == 46u, "a click that moved a few px while held still fires");
+    push_pointer(ui, 50.0f, 10.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 50.0f, 22.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 50.0f, 10.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 50.0f, 10.0f, false);
+    activated = 0u;
+    for (frame = 0; frame < 3 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
+    CHECK(activated == 0u, "a pointer that went past the slop while held was a drag, no click");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
 /* A 60 px band (id 1) holding one wide page button (60); with `modal`, a
    200 px dialog card (70) with its own button (71) floats centred over it. */
 static NkUiId draw_modal_page(NkUi *ui, bool modal) {
@@ -3670,7 +3725,7 @@ int main(int argc, char **argv) {
         !test_draw_list_digest() || !test_app_icon() ||
         !test_display_text_rules() || !test_list_lines() || !test_layout_error_kinds() ||
         !test_layout_errors_reported() || !test_pointer_hover_and_press() ||
-        !test_pointer_respects_clip() || !test_scroll_container() ||
+        !test_pointer_respects_clip() || !test_scroll_container() || !test_held_click_is_not_a_drag() ||
         !test_draw_clips_nest() || !test_draw_text_runs_reused() ||
         !test_modal_card_floats() || !test_focus_ring_floats() ||
         !test_focus_ring_moves() || !test_focus_ring_waits_for_keys_after_touch() ||
