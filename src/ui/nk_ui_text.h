@@ -1337,7 +1337,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_LIBRARY_UPDATE_NOTICE "Version %.40s is out"
 #define NK_UI_EN_ADAPTER_ACHIEVEMENT_SET_READY "Achievement set loaded."
 #define NK_UI_EN_ADAPTER_ACHIEVEMENT_MORE "Showing %zu of %zu achievements. All of them are on " "this game's page at retroachievements.org."
-#define NK_UI_EN_ADAPTER_ACHIEVEMENT_SIGN_IN "Sign in in Settings > Online and developer options > Achievements to load this game's set."
+#define NK_UI_EN_ADAPTER_ACHIEVEMENT_SIGN_IN "Sign in under Settings > Online and developer options > Achievements to load this game's set."
 #define NK_UI_EN_ADAPTER_ACHIEVEMENT_PLAY_TO_LOAD "Play this game to load its achievement set."
 #define NK_UI_EN_ADAPTER_REMOVE_ERROR_TITLE "The game was not removed"
 #define NK_UI_EN_ADAPTER_REMOVE_PATH_TOO_LONG "Nakagawa could not list this game's files safely: a folder " "path is too long. Nothing was removed."
