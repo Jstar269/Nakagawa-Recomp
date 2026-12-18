@@ -163,6 +163,66 @@ def create_synthetic_vfs_iso(path: Path) -> None:
     path.write_bytes(data)
 
 
+def _susp(tag, body):
+    return tag + bytes((4 + len(body), 1)) + body
+
+
+def _extended_record(name, lba, size, flags=0, system=b""):
+    rec = bytearray(_dir_record(name, lba, size, bool(flags & 2)))
+    rec[25] = flags
+    rec.extend(system)
+    rec.extend(bytes(len(rec) % 2))
+    rec[0] = len(rec)
+    return rec
+
+
+def _ce(lba, offset, length):
+    return _susp(b"CE", b"".join(map(_both_endian32, (lba, offset, length))))
+
+
+def _extension_disc(*, alternate=None, continuation=None, tail=None, link=None):
+    """Two trees in different orders, a split NM and a split file with a gap."""
+    data = bytearray(40 * 2048)
+
+    def put(sector, contents, offset=0):
+        pos = sector * 2048 + offset
+        data[pos:pos + len(contents)] = contents
+
+    for sector, kind, root in [(16, 1, 20), (17, 2, 21), (18, 255, None)]:
+        put(sector, bytes((kind,)) + b"CD001\x01")
+        if root:
+            put(sector, _dir_record(b"\0", root, 2048, True), 156)
+    put(17, b"%/E", 88)
+    sp = _susp(b"SP", b"\xbe\xef\0") + _susp(b"ER", b"\x0a\0\0\x01RRIP_1991A")
+    if continuation is None:
+        continuation = _susp(b"NM", b"\0name.txt") + _susp(b"ST", b"")
+    put(26, continuation, 13)
+    nm = _susp(b"ZZ", b"unknown") + _susp(b"NM", b"\x01long ") + _ce(26, 13, len(continuation))
+    # SL parent and literal components. The target must never be opened.
+    if link is None:
+        link = _susp(b"SL", b"\0\x04\0\0\x06escape")
+    if tail is None:
+        tail = _extended_record(b"MULTI.BIN;1", 34, 4)
+    put(20, _extended_record(b"\0", 20, 2048, 2, sp)
+        + _dir_record(b"\1", 20, 2048, True)
+        + _extended_record(b"MULTI.BIN;1", 30, 2048, 128) + tail
+        + _extended_record(b"SHORT.TXT;1", 31, 3, system=nm)
+        + _extended_record(b"LINK.;1", 0, 0, system=link)
+        + _dir_record(b"SUB", 22, 2048, True))
+    put(21, _dir_record("Sub".encode("utf-16-be"), 23, 2048, True)
+        + _dir_record("multi.bin".encode("utf-16-be"), 35, 3, False))
+    put(22, _dir_record(b"CAFE_1.TXT;1", 32, 5, False))
+    if alternate is None:
+        alternate = "Caf\u00e9 \U0001f34e.txt;1".encode("utf-16-be")
+    put(23, _dir_record(alternate, 32, 5, False))
+    put(30, b"A" * 2048)
+    put(31, b"raw")
+    put(32, b"apple")
+    put(34, b"tail")
+    put(35, b"bad")
+    return data
+
+
 ISO_HARNESS_C = r"""#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
@@ -237,7 +297,67 @@ static void set_env_iso(const char *val) {
 #endif
 }
 
+#define CHECK(test) do { if (!(test)) { fprintf(stderr, "FAIL: %s\n", #test); return 1; } } while (0)
+
+static int extensions(const char *path, const char *mode, const char *plain) {
+    set_env_iso(path);
+    IsoDirEntry e;
+    uint32_t token, size, lba, sectors;
+    char data[12];
+    const char *apple = "Caf\xc3\xa9 \xf0\x9f\x8d\x8e.txt";
+    if (strcmp(mode, "reject") == 0 || strcmp(mode, "badname") == 0) {
+        int sub = strcmp(mode, "badname") == 0;
+        const char *dir = sub ? "SUB" : "";
+        CHECK(iso_list(dir, 0, &e) == -1);
+        CHECK(iso_list(dir, 0, &e) == -1);
+        CHECK(iso_lookup(sub ? "SUB/CAFE_1.TXT" : "MULTI.BIN", &lba, &size) == -1);
+        return 0;
+    }
+    CHECK(iso_init() == 0 && iso_sector_count(&sectors) == 0 && sectors == 40);
+    if (strcmp(mode, "three") == 0) {
+        CHECK(iso_lookup("MULTI.BIN", &token, &size) == 0 && size == 4100);
+        CHECK(iso_physical_lba(token) == 30);
+        CHECK(iso_list("", 0, &e) == 1 && e.size == 4100 && e.lba == 30);
+        char full[4100];
+        CHECK(iso_read(token, 0, full, sizeof(full)) == 4100);
+        for (int i = 0; i < 2048; i++) CHECK(full[i] == 'A' && full[2048 + i] == 'B');
+        CHECK(!memcmp(full + 4096, "tail", 4));
+        CHECK(iso_lookup("LINK", &lba, &size) == -1);
+        return 0;
+    }
+    CHECK(iso_lookup("disc0:/multi.bin", &token, &size) == 0 && size == 2052);
+    CHECK(iso_physical_lba(token) == 30);
+    CHECK(iso_list("", 0, &e) == 1 && !strcmp(e.name, "MULTI.BIN") && e.size == 2052 && e.lba == 30);
+    CHECK(iso_list("", 1, &e) == 1 && !strcmp(e.name, "long name.txt"));
+    CHECK(iso_lookup("long name.txt", &lba, &size) == 0 && lba == 31 && size == 3);
+    CHECK(iso_lookup("SHORT.TXT;1", &lba, &size) == 0 && lba == 31);
+    CHECK(iso_list("", 2, &e) == 1 && e.is_symlink && !e.is_dir && !strcmp(e.name, "LINK"));
+    CHECK(iso_lookup("LINK", &lba, &size) == -1 && iso_list("LINK", 0, &e) == -1);
+    CHECK(iso_list("", 3, &e) == 1 && !strcmp(e.name, "SUB") && e.is_dir);
+    CHECK(iso_list("", 4, &e) == 0);
+    CHECK(iso_list("sub", 0, &e) == 1 && !strcmp(e.name, apple) && e.lba == 32);
+    char name[128];
+    snprintf(name, sizeof(name), "disc0:/SUB/%s", apple);
+    CHECK(iso_lookup(name, &lba, &size) == 0 && size == 5);
+    CHECK(iso_read(lba, 0, data, 5) == 5 && !memcmp(data, "apple", 5));
+    CHECK(iso_lookup("sub/cafe_1.txt", &lba, &size) == 0 && lba == 32);
+    CHECK(iso_read(token, 2045, data, 10) == 7 && !memcmp(data, "AAAtail", 7));
+    CHECK(iso_read(token, 2049, data, 3) == 3 && !memcmp(data, "ail", 3));
+    CHECK(iso_read(token, 2052, data, 1) == 0);
+    CHECK(iso_lookup("disc0:/sce_lbn1e_size803", &lba, &size) == 0 && lba == 30);
+    CHECK(iso_read(lba, 2048, data, 3) == 3 && !memcmp(data, "raw", 3));
+    CHECK(iso_lookup("disc0:/sce_lbnFFFFFFFF_size1", &lba, &size) == -1);
+    CHECK(iso_lookup("disc0:/sce_lbn27_size801", &lba, &size) == -1);
+    CHECK(iso_lookup("MULTI.BIN", &lba, &size) == 0 && lba == token);
+    set_env_iso(plain);
+    CHECK(iso_init() == 0 && iso_sector_count(&sectors) == 0 && sectors == 1024);
+    CHECK(iso_list("", 0, &e) == 1 && !strcmp(e.name, "PSP_GAME"));
+    CHECK(iso_read(token, 0, data, 1) <= 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4) return extensions(argv[1], argv[2], argv[3]);
     if (argc < 2) {
         fprintf(stderr, "usage: %s <iso_path>\n", argv[0]);
         return 1;
@@ -617,6 +737,78 @@ class TestPublicIsoVfsC(unittest.TestCase):
         if result.returncode != 0:
             raise AssertionError("iso_test_harness did not compile:\n" + result.stderr)
 
+    def run_image(self, data, mode, note):
+        path = Path(self.tmp) / "extensions.iso"
+        path.write_bytes(data)
+        result = subprocess.run([self.exe, str(path), mode, str(self.iso_path)],
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(note.encode(), result.stderr)
+
+    def test_extension_reads(self):
+        self.run_image(_extension_disc(), "read", "ISO_SYMLINK_REFUSED")
+        # An enhanced descriptor can precede the Joliet one.
+        data = _extension_disc()
+        data[18 * 2048:20 * 2048] = data[17 * 2048:19 * 2048]
+        data[17 * 2048 + 6] = 2
+        data[17 * 2048 + 88:17 * 2048 + 91] = bytes(3)
+        self.run_image(data, "read", "ISO_SYMLINK_REFUSED")
+        # Two disjoint continuation areas in one sector are not a cycle.
+        end = _susp(b"NM", b"\0name.txt")
+        data = _extension_disc(continuation=_ce(26, 70, len(end)))
+        start = 26 * 2048 + 70
+        data[start:start + len(end)] = end
+        self.run_image(data, "read", "ISO_SYMLINK_REFUSED")
+
+    def test_descriptor_refusals(self):
+        for offset, note in [(162, "ISO_JOLIET_ROOT"), (6, "ISO_MALFORMED_DESCRIPTOR"),
+                             (1, "ISO_MALFORMED_DESCRIPTOR")]:
+            data = _extension_disc()
+            data[17 * 2048 + offset] ^= 1
+            self.run_image(data, "reject", note)
+        data = _extension_disc()
+        data[18 * 2048:18 * 2048 + 7] = bytes(7)
+        self.run_image(data, "reject", "ISO_MALFORMED_DESCRIPTOR")
+
+    def test_sections_across_directory_sectors(self):
+        # Continue the chain after a sector's zero padding. Move the second
+        # tree's root so the primary directory has room for the extra sector.
+        middle = _extended_record(b"MULTI.BIN;1", 33, 2048, 128)
+        data = _extension_disc(tail=middle + _extended_record(b"MULTI.BIN;1", 34, 4))
+        data[24 * 2048:25 * 2048] = data[21 * 2048:22 * 2048]
+        data[17 * 2048 + 158:17 * 2048 + 166] = _both_endian32(24)
+        data[16 * 2048 + 166:16 * 2048 + 174] = _both_endian32(4096)
+        data[20 * 2048 + 10:20 * 2048 + 18] = _both_endian32(4096)
+        cut = data.index(middle, 20 * 2048)
+        data[21 * 2048:22 * 2048] = data[cut:21 * 2048].ljust(2048, b"\0")
+        data[cut:21 * 2048] = bytes(21 * 2048 - cut)
+        data[33 * 2048:34 * 2048] = b"B" * 2048
+        self.run_image(data, "three", "ISO_SYMLINK_REFUSED")
+
+    def test_malformed_extensions(self):
+        for name in [b"\0a\xff", b"\xd8\0", b"\xdc\0", b"\xd8\0\0x",
+                     *[s.encode("utf-16-be") for s in ("a\0b", "a/b", "..", "a\\b", "ms0:x", "a*?")]]:
+            with self.subTest(name=name):
+                self.run_image(_extension_disc(alternate=name), "badname", "ISO_JOLIET_NAME")
+        for options, note in [
+            (dict(continuation=_ce(26, 13, 28)), "ISO_CE_CYCLE"),
+            (dict(continuation=_ce(39, 2047, 12)), "ISO_CE_RANGE"),
+            (dict(continuation=_ce(25, 2048, 28)), "ISO_CE_RANGE"),
+            (dict(continuation=b"NM\x10\x01\0x"), "ISO_MALFORMED_SUSP"),
+            (dict(continuation=_susp(b"NM", b"\x01x")), "ISO_MALFORMED_SUSP"),
+            (dict(continuation=_susp(b"NM", b"\0/x")), "ISO_RR_NAME"),
+            (dict(continuation=_susp(b"NM", b"\0x\0y")), "ISO_RR_NAME"),
+            (dict(continuation=_susp(b"NM", b"\0\xc0\xaf")), "ISO_RR_NAME"),
+            (dict(link=_susp(b"SL", b"\0\0\x08x")), "ISO_MALFORMED_SUSP"),
+            (dict(tail=b""), "ISO_MULTI_EXTENT"),
+            (dict(tail=_extended_record(b"MULTI.BIN;2", 34, 4)), "ISO_MULTI_EXTENT"),
+            (dict(tail=_extended_record(b"MULTI.BIN;1", 34, 4, 2)), "ISO_MULTI_EXTENT"),
+            (dict(tail=_extended_record(b"MULTI.BIN;1", 40, 1)), "ISO_MULTI_EXTENT"),
+        ]:
+            with self.subTest(options=options):
+                self.run_image(_extension_disc(**options), "reject", note)
+        self.run_image(_extension_disc()[:34 * 2048 + 3], "reject", "ISO_MULTI_EXTENT")
+
     def test_public_iso_vfs_contract(self):
         result = subprocess.run([self.exe, str(self.iso_path)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -653,7 +845,9 @@ class TestSelftestHarness(unittest.TestCase):
     def test_required_compiler_missing_fails_instead_of_skipping(self):
         skipped = self._run_without_compiler(require=False)
         self.assertEqual(skipped.returncode, 0, skipped.stdout + skipped.stderr)
-        self.assertIn("skipped=2", skipped.stderr)
+        expected = sum(unittest.defaultTestLoader.loadTestsFromTestCase(cls).countTestCases()
+                       for cls in (TestVfsSelftestC, TestPublicIsoVfsC))
+        self.assertIn(f"skipped={expected}", skipped.stderr)
         required = self._run_without_compiler(require=True)
         self.assertNotEqual(required.returncode, 0, required.stdout + required.stderr)
         self.assertIn("NK_REQUIRE_CC=1 but no C compiler", required.stderr)
