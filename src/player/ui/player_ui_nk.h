@@ -4,10 +4,12 @@
 #ifndef PLAYER_UI_NK_H
 #define PLAYER_UI_NK_H
 
-#include "nk_ui.h"
-#include "nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
+#include "../../ui/nk_ui.h"
+#include "../../core/nk_title_manifest.h" /* NkRuntimePackageStatus */
+#include "../../ui/nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
 #include "../../core/nk_nickname.h" /* the nickname editor's default and cap (#2197) */
 #include "../../core/nk_platform.h" /* NkHostKind: the words a screen uses for the host */
+#include "../package_builder.h"
 #include "ui_keyboard.h"             /* its on-screen keyboard */
 
 #include <stdbool.h>
@@ -294,9 +296,11 @@ typedef enum {
     PLAYER_UI_REBUILD_TITLE          /* the title page's Rebuild (.title_index) */
 } PlayerUiRebuildOp;
 
-/* The once-per-update prompt (two choices) and the launch reminder: one
+/* The update, library, launch and game page confirmations: one
    sentence each, with the primary choice focused first. */
 typedef struct {
+    bool offer_others;
+    PlayerUiRebuildOp origin;   /* ALL or TITLE for the extra confirmation from a page */
     const char *title;          /* the reminder: the game's name; NULL for the prompt */
     const char *text;
     float logical_width;
@@ -436,6 +440,17 @@ typedef struct {
        a PC. Last, so positional fixture lists stay valid. */
     bool can_build_for_android;
 } PlayerUiTitle;
+
+/* The adapter and state share this decision. When the on-device builder
+   lands, use package_builder_build_available_here() for the actual device.
+   A simulated Android host must not inherit the test PC's toolchain. */
+static inline bool title_page_can_build_here(NkHostKind host) {
+    return host != NK_HOST_ANDROID;
+}
+
+/* A checked package that is missing, stale or incompatible. */
+void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePackageStatus status,
+                              bool import_ready, bool blocked);
 
 typedef struct {
     const PlayerUiTitle *titles;
@@ -598,6 +613,7 @@ typedef struct {
        offers Check again and Open folder instead of only choosing another disc. */
     PlayerUiInputGuide input_guide;
     NkHostKind host;                /* as PlayerUiLibraryModel.host */
+    bool build_unavailable;         /* independent of the device wording */
 } PlayerUiWizardModel;
 
 /* The card a disc gets when it is added from the library: checking it
@@ -644,6 +660,7 @@ typedef struct {
     /* Not every PSP font is the user's own: a card that offers Add to library has one
        line pointing to Settings, PSP fonts (#4031). */
     bool fonts_hint;
+    bool build_unavailable;
 } PlayerUiDiscModel;
 
 /* One server the Online play picker offers (#1139): its name, its host[:ports], where it is
@@ -1075,6 +1092,7 @@ typedef struct {
     /* As PlayerUiLibraryModel.host: PSP fonts tells a device to copy the files to itself,
        and offers Get fonts from my PSP only on a PC (#4031). */
     NkHostKind host;
+    bool build_unavailable;
 } PlayerUiSettingsModel;
 
 /* Whether a display refresh rate (Hz) gives the game's 60 Hz (59.94 Hz) frames even motion.
@@ -1343,6 +1361,7 @@ typedef struct {
        and Open folder (#308); file_count 0 when it waits for none. */
     PlayerUiInputGuide input_guide;
     NkHostKind host;        /* as PlayerUiLibraryModel.host */
+    bool build_unavailable;
 } PlayerUiTitleModel;
 
 typedef struct {
@@ -1490,6 +1509,7 @@ enum {
     PLAYER_UI_ID_LIBRARY_REBUILD_ALL = 0x4530u,       /* the older-build banner's Rebuild all */
     PLAYER_UI_ID_LIBRARY_REBUILD_HIDE = 0x4531u,      /* the older-build banner's Hide */
     PLAYER_UI_ID_REBUILD_PRIMARY = 0x4532u,           /* Rebuild all / Rebuild now */
+    PLAYER_UI_ID_REBUILD_OTHERS = 0x4534u,
     PLAYER_UI_ID_REBUILD_SECOND = 0x4533u,            /* Later / Play anyway */
     PLAYER_UI_ID_TITLE_REBUILD = 0x2021u,             /* the title page's Rebuild */
     PLAYER_UI_ID_TITLE_QUEUE = 0x2022u,               /* Add to / Remove from queue */
