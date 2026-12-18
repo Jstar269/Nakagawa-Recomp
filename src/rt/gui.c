@@ -689,7 +689,7 @@ static int render_notice_words(NkRenderFallback fallback, const char **head, con
         return 1;
     case NK_RENDER_FALLBACK_SOFTWARE_GE:
         *head = "Drawn in software";
-        *text = "The GPU renderer did not start on this PC, so the game is drawn in software and "
+        *text = "The GPU renderer did not start, so the game is drawn in software and "
                 "may run slower. Updating the graphics driver may help.";
         *hint = "Esc or Guide opens the menu and hides this";
         return 1;
@@ -5557,7 +5557,9 @@ static void selftest_render_notice(void) {
         if (f == NK_RENDER_FALLBACK_VULKAN_CPU) {
             assert(strstr(text, "Vulkan is running on the CPU") && strstr(text, "graphics card"));
         } else {
-            assert(strstr(text, "did not start on this PC") && strstr(text, "drawn in software") &&
+            const char *cause = f == NK_RENDER_FALLBACK_GDI_PRESENTER
+                ? "Vulkan did not start on this PC," : "The GPU renderer did not start,";
+            assert(strstr(text, cause) && strstr(text, "drawn in software") &&
                    strstr(text, "graphics driver"));
         }
         assert(strstr(text, "may run slower") != NULL);
