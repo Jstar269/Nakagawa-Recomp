@@ -95,6 +95,11 @@ WizardColumn scr_wizard_column(NkUi *ui, const WizardRow *rows, size_t count, fl
         float need = nk_ui_button_width(
             ui, scr_wizard_label(ui, label, sizeof(label), rows[i].name, rows[i].value, width),
             0u);
+        if (strcmp(rows[i].value, NK_UI_STR(FORM_ON)) == 0 ||
+            strcmp(rows[i].value, NK_UI_STR(FORM_OFF)) == 0) {
+            float toggle = nk_ui_toggle_width(ui, label);
+            if (toggle > need) need = toggle;
+        }
         if (need > column.cell) column.cell = need;
     }
     if (!stack_at_design_size && !(nk_ui_text_scale(ui) > 1.0f)) return column;
@@ -131,12 +136,7 @@ static void scr_wizard_report_cut(NkUiId text_id, const char *name, bool label_c
 }
 #endif
 
-/* A setting's button, "Name: value", with the sentence that explains it beside
-   it (or under it, as `column` says; NULL lays the row out on its own); the
-   button is outlined in the accent while the setting is in effect (NK_UI_BUTTON_ON), apart
-   from the focus ring and the filled primary action. Returns true when the
-   button is activated. */
-
+/* A named value and its explanation. A NULL value denotes a binary switch. */
 bool scr_wizard_value(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                          const char *value, const char *sentence, bool on, float width,
                          const WizardColumn *column) {
@@ -150,6 +150,8 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, disabled ? theme->dim : theme->muted);
+    bool toggle = value == NULL;
+    if (toggle) value = on ? NK_UI_STR(FORM_ON) : NK_UI_STR(FORM_OFF);
     WizardColumn own;
     char buffer[SCR_WIZARD_LABEL_MAX];
     const char *label;
@@ -175,11 +177,9 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
         NkUiLayout cell = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(column->cell), sizing_fit(),
                                       0.0f);
         if (nk_ui_begin_container(ui, text_id + 1u, &cell, NULL)) {
-            pressed = nk_ui_button_between(
-                ui, id, label,
-                NK_UI_BUTTON_GROW | (on && !disabled ? NK_UI_BUTTON_ON : 0u) |
-                    (disabled ? NK_UI_BUTTON_DISABLED : 0u),
-                0u, column->down);
+            uint32_t flags = NK_UI_BUTTON_GROW | (disabled ? NK_UI_BUTTON_DISABLED : 0u);
+            pressed = toggle ? nk_ui_toggle_between(ui, id, label, on, flags, 0u, column->down)
+                             : nk_ui_button_between(ui, id, label, flags, 0u, column->down);
             nk_ui_end_container(ui);
         }
     }
@@ -198,13 +198,10 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
     return pressed;
 }
 
-/* One option switch: a button reading "Name: On" or "Name: Off" (accent while
-   on) with its sentence beside it. Returns true when activated. */
 bool scr_wizard_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                           const char *sentence, bool on, float width,
                           const WizardColumn *column) {
-    return scr_wizard_value(ui, id, text_id, name, on ? NK_UI_STR(FORM_ON) : NK_UI_STR(FORM_OFF),
-                            sentence, on, width, column);
+    return scr_wizard_value(ui, id, text_id, name, NULL, sentence, on, width, column);
 }
 
 bool player_ui_nickname_accepts(uint32_t codepoint, void *user) {

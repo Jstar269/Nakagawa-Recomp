@@ -10131,8 +10131,11 @@ bool player_app_apply_android_export_outcome(PlayerApp *app) {
     const char *code = player_android_export_code(session->failure_boundary, &rest);
     snprintf(export_state->failure_code, sizeof(export_state->failure_code), "%s",
              code ? code : "");
-    snprintf(export_state->failure_message, sizeof(export_state->failure_message), "%s",
+    /* The build's message holds up to PACKAGE_BUILD_MESSAGE_LEN (2048) bytes and this field 512:
+       a longer one is cut at the field on purpose, not on a half character. */
+    snprintf(export_state->failure_message, sizeof(export_state->failure_message), "%.511s",
              rest && rest[0] ? rest : "The build for Android stopped.");
+    texpack_utf8_trim(export_state->failure_message);
     export_state->state = code && (strcmp(code, "ANDROID_NDK_MISSING") == 0 ||
                                    strcmp(code, "ANDROID_NDK_UNUSABLE") == 0)
         ? PLAYER_ANDROID_EXPORT_NDK_MISSING : PLAYER_ANDROID_EXPORT_FAILED;
@@ -13410,16 +13413,23 @@ void player_app_set_build_error(
     bool drive_low = session->is_failed && session->disk_free_measured &&
                      session->disk_nearly_full;
     char msg[512];
+    /* The card's sentence holds at most 400 bytes of the reason (300 of a disk-full one),
+       cut at a character with "…" so a long reason never ends inside one; the whole reason
+       is the details' (boundary_text). */
+    char said[401];
     if (refused) {
-        snprintf(msg, sizeof(msg), "%.400s The build did not start.",
-                 reason ? player_plain_reason(reason) : "The build was refused before it started.");
+        (void)package_builder_copy_text(said, sizeof(said),
+                                        reason ? player_plain_reason(reason)
+                                               : "The build was refused before it started.");
+        snprintf(msg, sizeof(msg), "%s The build did not start.", said);
         player_app_set_error(app, "PACKAGE_BUILD_REFUSED", "Build not started",
                              msg, "Back to library", VIEW_LIBRARY);
     } else if (disk_full) {
         /* The driver's message, shown without its leading code (player_plain_reason). */
         if (reason) {
-            snprintf(msg, sizeof(msg), "%.300s Free space on the drive that holds Nakagawa's "
-                     "data folder, then press Try again.", player_plain_reason(reason));
+            (void)package_builder_copy_text(said, 301u, player_plain_reason(reason));
+            snprintf(msg, sizeof(msg), "%s Free space on the drive that holds Nakagawa's "
+                     "data folder, then press Try again.", said);
         } else {
             snprintf(msg, sizeof(msg), "The build ran out of disk space. Free some space on "
                      "the drive that holds Nakagawa's data folder, then press Try again.");
@@ -13461,7 +13471,8 @@ void player_app_set_build_error(
         snprintf(app->last_error.failed_stage, sizeof(app->last_error.failed_stage), "%s", failed_stage);
     }
     if (boundary_text) {
-        snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text), "%s", boundary_text);
+        package_builder_copy_text(app->last_error.boundary_text,
+                                  sizeof(app->last_error.boundary_text), boundary_text);
     }
     if (refused) {
         /* The message already carries the reason; the details name the step. */
@@ -13768,6 +13779,19 @@ void player_app_content_import_progress(PlayerApp *app, bool font, int percent) 
 bool player_app_content_import_matches(const PlayerApp *app, const char *path) {
     return app->pending_content_import &&
            player_stage_same_import_path(app->pending_content_path, path);
+}
+
+bool player_app_disc_copy_info(const PlayerApp *app, const GameRecord *game,
+                               char *copy_size, size_t copy_size_cap) {
+    if (copy_size && copy_size_cap > 0u) copy_size[0] = '\0';
+    if (!app || !game) return false;
+    const char *path = game->source_image_path[0] ? game->source_image_path : game->iso_path;
+    if (!player_app_content_import_matches(app, path)) return false;
+    if (!game->source_image_path[0] && game->iso_size_bytes > 0u &&
+        copy_size && copy_size_cap > 0u) {
+        nk_shared_format_size(copy_size, copy_size_cap, game->iso_size_bytes);
+    }
+    return true;
 }
 
 void player_app_finish_content_import(PlayerApp *app, bool committed) {
@@ -18826,6 +18850,13 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
         out->word = "Rebuilding";
         out->detail = "Rebuilding for this version of Nakagawa. You can play it when the "
                       "rebuild ends.";
+        const PlayerRebuildQueue *queue = &app->rebuild_queue;
+        for (const PlayerRebuildEntry *next = entry + 1; next < queue->entries + queue->count; ++next) {
+            if (next->state == PLAYER_REBUILD_PENDING && strcmp(next->disc_id, game->disc_id) == 0) {
+                out->detail = NK_UI_STR(ADAPTER_LIBRARY_WAIT_FOR_REBUILDS);
+                break;
+            }
+        }
         if (app->build_session.is_building &&
             strcmp(app->build_session.disc_id, game->disc_id) == 0) {
             out->fraction = package_builder_compile_fraction(&app->build_session);
