@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 #include "player_ui_nk.h"
+#include "scr_shared.h"
 
 #include "player_state.h"
 #include "../../rt/ace.h"
@@ -5229,6 +5230,33 @@ static void player_ui_secret_draw(PlayerUiNk *player, NkUiScale scale, double no
                          scale.logical_w, scale.logical_h);
 }
 
+/* A close can come from any page. Keep the warning above the prompt bar
+   for as long as another close would force the game to quit. */
+static void player_ui_quit_notice(NkUi *ui, NkUiScale scale) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY, theme->paper);
+    NkUiLayout layer = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(scale.logical_w),
+                                    sizing_fixed(scale.logical_h), 0.0f);
+    layer.align_x = NK_UI_ALIGN_CENTER;
+    layer.align_y = NK_UI_ALIGN_END;
+    layer.padding_left = layer.padding_right = NK_UI_SPACE_4;
+    layer.padding_bottom = NK_UI_PROMPT_BAR_HEIGHT + NK_UI_SPACE_4;
+    if (!nk_ui_begin_overlay(ui, PLAYER_UI_ID_QUIT_LAYER, &layer, NULL, 13)) return;
+    NkUiLayout card = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fit(), sizing_fit(), 0.0f);
+    card.padding_left = card.padding_right = NK_UI_SPACE_4;
+    card.padding_top = card.padding_bottom = NK_UI_SPACE_3;
+    NkUiStyle style = {0};
+    style.fill_rgba = theme->surface_high;
+    style.border_rgba = theme->warning;
+    style.border_width = NK_UI_BORDER_HAIRLINE;
+    style.corner_radius = NK_UI_RADIUS_CONTROL;
+    if (nk_ui_begin_container(ui, PLAYER_UI_ID_QUIT_NOTICE, &card, &style)) {
+        nk_ui_text(ui, PLAYER_UI_ID_QUIT_TEXT, NK_UI_STR(ADAPTER_QUIT_NOTICE), &text);
+        nk_ui_end_container(ui);
+    }
+    nk_ui_end_container(ui);
+}
+
 /* What a frame shows, for player_launcher_present_due: its draw list's digest with the
    output's size, the safe area the list is drawn in and the ground colour around it. */
 static uint64_t player_ui_frame_key(uint64_t list_digest, int pixel_w, int pixel_h,
@@ -6425,6 +6453,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     }
     nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
     player_ui_secret_draw(player, scale, now_s);
+    if (app->close_confirmation_pending) player_ui_quit_notice(player->ui, scale);
     draw_list = nk_ui_end(player->ui);
     if (nk_ui_take_prompt_back(player->ui)) {
         if (player->saves_waiting_pick) player_ui_nk_cancel_save_pick(player, app);
@@ -6468,6 +6497,16 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     if (draw_list == NULL) return false;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     player_ui_report_enhanced_panel(player, draw_list);
+    /* Report only the visible lines of the warning, including any wrapping. */
+    if (app->close_confirmation_pending) {
+        for (uint32_t j = 0; j < draw_list->ncmd; ++j) {
+            const NkUiDrawCmd *cmd = &draw_list->cmd[j];
+            if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != PLAYER_UI_ID_QUIT_TEXT ||
+                memcmp(cmd->clip, cmd->bounds, sizeof(cmd->bounds)) != 0) continue;
+            const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+            printf("[PLAYER_UI_TEST] quit_notice text=%.*s\n", (int)run->length, run->text);
+        }
+    }
     /* Only fully visible message runs from Verify and Game found. Both
        screens use eight ids per check, with the sentence at offset three. */
     if (getenv("NK_UI_TEST_CHECK_ROWS") != NULL &&

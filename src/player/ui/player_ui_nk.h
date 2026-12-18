@@ -1453,6 +1453,9 @@ enum {
     PLAYER_UI_ID_TAB_LIBRARY = 0x0F01u,
     PLAYER_UI_ID_TAB_ABOUT = 0x0F02u,
     PLAYER_UI_ID_TAB_SETTINGS = 0x0F03u,
+    PLAYER_UI_ID_QUIT_LAYER = 0x0F04u,
+    PLAYER_UI_ID_QUIT_NOTICE = 0x0F05u,
+    PLAYER_UI_ID_QUIT_TEXT = 0x0F06u,
     PLAYER_UI_ID_ABOUT_NOTICES = 0x3001u,
     PLAYER_UI_ID_ABOUT_LOVE_ALL = 0x3002u,         /* About's Love All, once the code is found */
     PLAYER_UI_ID_LOVE_ALL_BACK = 0x3003u,          /* Love All's Back */
