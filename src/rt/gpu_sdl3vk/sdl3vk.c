@@ -4553,8 +4553,15 @@ static int64_t android_thread_cpu_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000ll + (int64_t)ts.tv_nsec;
 }
 
+/* The rate the screen shows pictures at: the detector's class, with smooth motion's in-betweens
+ * counted (ace_display_rate_hz). */
+static float android_title_rate_hz(void) {
+    const AceConfig *cfg = ace_effective();
+    return ace_display_rate_hz(ace_rate_stable(), cfg && cfg->smooth != ACE_SMOOTH_OFF);
+}
+
 static void android_send_frame_rate(void) {
-    float hz = ace_display_rate_hz(ace_rate_stable());
+    float hz = android_title_rate_hz();
     ANativeWindow *window = (ANativeWindow *)SDL_GetPointerProperty(
         SDL_GetWindowProperties(s_win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
     if (!window) return;
@@ -4607,7 +4614,7 @@ static void android_hint_open(int64_t target_ns) {
 }
 
 static void android_hint_frame(void) {
-    const int64_t target_ns = (int64_t)(1.0e9 / (double)ace_display_rate_hz(ace_rate_stable()));
+    const int64_t target_ns = (int64_t)(1.0e9 / (double)android_title_rate_hz());
     if (!s_adr.hint_tried) android_hint_open(target_ns);
     if (!s_adr.hint_session || gettid() != s_adr.hint_tid) return;
     if (target_ns != s_adr.hint_target_ns) {

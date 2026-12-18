@@ -1716,18 +1716,24 @@ static int rate_near(double a, double b) { return (a > b ? a - b : b - a) < 1e-3
 
 static void cell_display_rate(void) {
     const double clock = 60000.0 / 1001.0;
-    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K1), clock), "60 Hz class asks 59.94: %f",
-          (double)ace_display_rate_hz(ACE_RATE_K1));
-    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K2), clock / 2.0), "30 Hz class asks 29.97: %f",
-          (double)ace_display_rate_hz(ACE_RATE_K2));
-    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K3), clock / 3.0), "20 Hz class asks 19.98: %f",
-          (double)ace_display_rate_hz(ACE_RATE_K3));
-    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K4), clock / 4.0), "15 Hz class asks 14.985: %f",
-          (double)ace_display_rate_hz(ACE_RATE_K4));
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K1, 0), clock), "60 Hz class asks 59.94: %f",
+          (double)ace_display_rate_hz(ACE_RATE_K1, 0));
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K2, 0), clock / 2.0), "30 Hz class asks 29.97: %f",
+          (double)ace_display_rate_hz(ACE_RATE_K2, 0));
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K3, 0), clock / 3.0), "20 Hz class asks 19.98: %f",
+          (double)ace_display_rate_hz(ACE_RATE_K3, 0));
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K4, 0), clock / 4.0), "15 Hz class asks 14.985: %f",
+          (double)ace_display_rate_hz(ACE_RATE_K4, 0));
+    /* Smooth motion shows an in-between on the VBLANK after each 30 Hz frame: 59.94 pictures. */
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K2, 1), clock), "30 Hz with smooth motion asks 59.94: %f",
+          (double)ace_display_rate_hz(ACE_RATE_K2, 1));
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K3, 1), clock / 3.0) &&
+              rate_near(ace_display_rate_hz(ACE_RATE_K1, 1), clock),
+          "smooth motion changes no class but 30 Hz");
     const AceRate none[] = { ACE_RATE_NONE, ACE_RATE_STATIC, ACE_RATE_VARIABLE };
     for (unsigned i = 0; i < sizeof none / sizeof none[0]; i++)
-        CHECK(rate_near(ace_display_rate_hz(none[i]), clock), "%s asks the clock's 59.94: %f",
-              ace_rate_name(none[i]), (double)ace_display_rate_hz(none[i]));
+        CHECK(rate_near(ace_display_rate_hz(none[i], 0), clock), "%s asks the clock's 59.94: %f",
+              ace_rate_name(none[i]), (double)ace_display_rate_hz(none[i], 0));
 }
 
 static void cell_detector(void) {

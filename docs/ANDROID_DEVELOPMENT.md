@@ -1013,7 +1013,8 @@ system answered once per change (the `nakagawa-title` lines of the capture above
 - **A frame rate.** `ANativeWindow_setFrameRate` (Android 11) with fixed-source compatibility, so a
   120 Hz panel is not held to a 60 Hz override for a window that asked for nothing: 59.94 Hz, or
   29.97, 19.98 or 14.985 Hz when Ace's detector reads the title's rate as 30, 20 or 15 Hz
-  (a title with Ace off reads as none, so it asks 59.94). It is sent again when the window's
+  (a title with Ace off reads as none, so it asks 59.94; a 30 Hz title with smooth motion on asks
+  59.94 too, as it shows an in-between on every other VBLANK). It is sent again when the window's
   surface is replaced. The log line says the system accepted or refused the request; it does not
   say the display switched. `adb shell dumpsys display` and `dumpsys SurfaceFlinger` show the mode
   and the frame rate the system chose.

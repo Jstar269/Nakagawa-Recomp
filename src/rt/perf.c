@@ -7,6 +7,10 @@
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+/* sched_getcpu (PERF_PACING's cpu field) is declared by bionic only under _GNU_SOURCE. */
+#if defined(__ANDROID__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 
 #include "perf.h"
 #include "../core/nk_shared_helpers.h"
