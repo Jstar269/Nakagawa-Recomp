@@ -121,6 +121,20 @@ The attested `toolchain.json` records the full source commit, clean-tree status,
 
 An SLSA Build L3 isolated builder is not part of this Build L2 procedure.
 
+### Release-cut page checklist
+
+In the release commit, update every page that names the latest release (keep download-check names in step with `tools/test_release_notes_download_checks.py`):
+
+- `docs/FIRST_GAME.md`: update the latest release name, ZIP and `.sha256` names, `Get-FileHash` command and published hash, release-notes links, build-tools and update wording, and any `On main` or draft-notes references.
+- `docs/README.md`: point the current-release and latest-notes entries to the new release, and update the status table (`DRAFT` to `CURRENT`, previous release to `HISTORICAL`).
+- `docs/index.html`: update the meta descriptions, hero status and download button, download table's `Latest` row (version, date, size, tag link), ZIP/installer and update notes, "What's new" section, release-notes links, and next-release line.
+- `SECURITY.md`: add the new supported release row with its release-notes link, and mark the previous release superseded with no fixes.
+- `.github/ISSUE_TEMPLATE/bug_report.yml`: update the example version and placeholder in the `Version` field.
+- `.github/ISSUE_TEMPLATE/smoke_test_report.yml`: update the example version and placeholder in the `Version` field.
+- `docs/STATUS.md`: update the latest release name and its release-notes link.
+- `docs/RELEASE_NOTES_v0.0.4.md`: change `Status: CURRENT` to `Status: HISTORICAL` and link the new release notes.
+- `docs/RELEASE_NOTES_v0.0.1.md`, `docs/RELEASE_NOTES_v0.0.2.md`, `docs/RELEASE_NOTES_v0.0.3.md`: update the header's "The current release is ..." line and notes link.
+
 ### Download and verify the Build L2 bundle
 
 After the maintainer freezes the approved 40-character `main` SHA and the workflow run succeeds, download that run's `nakagawa-windows-x64-binaries-<SHA>` artifact. Set `$CandidateSha` to the approved full SHA and `$RunId` to the successful workflow run ID:
