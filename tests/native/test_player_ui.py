@@ -5385,7 +5385,7 @@ class NativePlayerUiTests(unittest.TestCase):
         old = {"nickname": "Old name", "nickname_asked": True}
         settings_run = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100", "PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100",
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS + ("PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100",
              "PAD_START", "WAIT_MS=200"),
             settings=dict(old))
         self.assertNotIn("refused=1", str(settings_run["stdout"]),
@@ -7620,6 +7620,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
         open_page = (
             ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (6 if os.name == "nt" else 5)
+            + self.DISCORD_ROW_DOWNS
             + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
         )
         confirm_download = (
