@@ -89,6 +89,12 @@ static inline uint16_t read_le16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
+/* ECMA-119 7.2.3. Zero cannot identify a volume in a set. */
+static uint16_t nk_iso_volume_sequence(const uint8_t *p) {
+    uint16_t sequence = read_le16(p);
+    return sequence == ((uint16_t)p[2] << 8 | p[3]) ? sequence : 0;
+}
+
 /* Safe helper to read uint32 big-endian */
 static inline uint32_t read_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
@@ -115,6 +121,7 @@ struct NkIsoReader {
     uint64_t file_size;
     uint32_t root_lba;
     uint32_t root_size;
+    uint16_t volume_sequence;
     char volume_id[33];
     uint64_t directory_bytes_read;
 };
@@ -199,6 +206,8 @@ NkIsoReader *nk_iso_reader_open(const char *iso_path) {
     reader->file_size = file_size;
     reader->root_lba = root_lba_le;
     reader->root_size = root_sz_le;
+    /* Only split files require a usable volume sequence. */
+    reader->volume_sequence = nk_iso_volume_sequence(pvd + 124);
 
     memcpy(reader->volume_id, &pvd[40], 32);
     reader->volume_id[32] = '\0';
@@ -380,6 +389,10 @@ typedef struct {
     uint32_t size;
 } NkIsoContinuation;
 
+static bool nk_iso_susp_indicator(const uint8_t *p, size_t size) {
+    return size >= 7 && !memcmp(p, "SP\x07\x01\xbe\xef", 6);
+}
+
 /* SUSP 1.12. Read continuation fields individually so a CE length never
  * sizes a host allocation. Each hop must claim new bytes in the image. */
 static bool nk_iso_susp(NkIsoReader *reader, const uint8_t *data, uint32_t size,
@@ -410,7 +423,7 @@ static bool nk_iso_susp(NkIsoReader *reader, const uint8_t *data, uint32_t size,
                 if (p[3] != 1 || n != 4) goto fail;
                 break;
             } else if (!memcmp(p, "SP", 2)) {
-                if (!dot || n != 7 || p[3] != 1 || p[4] != 0xbe || p[5] != 0xef) goto fail;
+                if (!dot || !nk_iso_susp_indicator(p, n)) goto fail;
             } else if (!memcmp(p, "ER", 2)) {
                 if (n < 8 || p[3] != 1 || 8u + p[4] + p[5] + p[6] != n) goto fail;
             } else if (!memcmp(p, "CE", 2)) {

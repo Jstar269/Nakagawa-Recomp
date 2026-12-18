@@ -376,9 +376,12 @@ static bool iso_system_use(const uint8_t *r, bool root_dot, bool dot, NkIsoRockR
     /* Only SP on the primary root's self record opts in. CD-ROM XA may
      * precede it with its 14-byte system use record. */
     if (root_dot) {
-        unsigned off = size >= 16 && memcmp(p, "SP", 2) && !memcmp(p + 14, "SP", 2) ? 14 : 0;
-        if (size < off + 2 || memcmp(p + off, "SP", 2)) return true;
-        if (size < off + 7 || (off && p[off + 6] != off)) return nk_iso_refuse("ISO_MALFORMED_SUSP");
+        unsigned off = 0;
+        if (!nk_iso_susp_indicator(p, size)) {
+            if (size < 14 || !nk_iso_susp_indicator(p + 14, size - 14)) return true;
+            off = 14;
+            if (p[off + 6] != off) return nk_iso_refuse("ISO_MALFORMED_SUSP");
+        }
         s_susp_skip = p[off + 6];
         return nk_iso_susp(s_reader, p + off, size - off, true, rr);
     }
@@ -399,6 +402,13 @@ static bool iso_add_section(IsoMember *m, NkIsoExtent part, bool more) {
     }
     m->info.size += part.size;
     return true;
+}
+
+static void iso_primary_name(const char *original, char *out) {
+    size_t n = strcspn(original, ";");
+    if (n && original[n - 1] == '.') n--;
+    memcpy(out, original, n);
+    out[n] = '\0';
 }
 
 /* ECMA-119 9.1. A file section must be followed by another record
@@ -426,8 +436,9 @@ static bool iso_records(IsoDirectory *dir, const uint8_t *buf, NkIsoExtent exten
         bool more = (r[25] & 128) != 0;
         bool multi = first || more;
         if (multi && (dot || (r[25] & 2) || r[1] || r[26] || r[27] ||
+                      !s_reader->volume_sequence || nk_iso_volume_sequence(r + 28) != s_reader->volume_sequence ||
                       (first && (first[32] != r[32] || memcmp(first + 33, r + 33, r[32]) ||
-                                 ((r[25] ^ first[25]) & 0x7f) || memcmp(first + 28, r + 28, 4)))))
+                                 ((r[25] ^ first[25]) & 0x7f)))))
             return nk_iso_refuse("ISO_MULTI_EXTENT");
         NkIsoRockRidge rr = {0};
         if (!joliet && !iso_system_use(r, root_dot, dot, &rr)) return false;
@@ -457,9 +468,7 @@ static bool iso_records(IsoDirectory *dir, const uint8_t *buf, NkIsoExtent exten
                     m->rr_name = true;
                     memcpy(m->info.name, rr.name, rr.len + 1);
                 } else {
-                    size_t n = strcspn(m->original, ";");
-                    if (n && m->original[n - 1] == '.') n--;
-                    memcpy(m->info.name, m->original, n);
+                    iso_primary_name(m->original, m->info.name);
                 }
                 if (m->info.is_dir) m->child = part;
             }
@@ -563,6 +572,18 @@ static bool iso_directory(const char *path, NkIsoExtent primary, NkIsoExtent jol
     return true;
 }
 
+/* Primary identifiers win in either record order. Listing must use the
+ * same rule before offering an alternate spelling to the caller. */
+static IsoMember *iso_find_member(const char *name) {
+    IsoMember *alternate = NULL;
+    for (size_t i = 0; i < s_dir.count; i++) {
+        IsoMember *m = &s_dir.members[i];
+        if (iso_primary_matches(m, name)) return m;
+        if (!alternate && iso_alternate_matches(m, name)) alternate = m;
+    }
+    return alternate;
+}
+
 /* Resolve under ISO_LOCK. A NULL output requests the directory itself.
  * Each descent consumes one component and keeps both child extents. */
 static bool iso_resolve(const char *path, IsoMember **file) {
@@ -584,15 +605,7 @@ static bool iso_resolve(const char *path, IsoMember **file) {
             continue;
         }
         if (!iso_directory(prefix, primary, joliet)) return false;
-        IsoMember *found = NULL;
-        for (size_t i = 0; i < s_dir.count; i++) {
-            IsoMember *m = &s_dir.members[i];
-            if (iso_primary_matches(m, part)) {
-                found = m;
-                break;
-            }
-            if (!found && iso_alternate_matches(m, part)) found = m;
-        }
+        IsoMember *found = iso_find_member(part);
         if (!found) return false;
         if (found->info.is_symlink) return nk_iso_refuse("ISO_SYMLINK_REFUSED");
         if (file && !next) {
@@ -716,6 +729,26 @@ uint32_t iso_physical_lba(uint32_t lba_or_token) {
     return lba;
 }
 
+static bool iso_list_name_matches(const IsoMember *m, const char *name) {
+    /* At the root, a raw sector path takes precedence even over a primary name. */
+    uint32_t lba, size;
+    if (!s_dir_path[0] && iso_parse_sector_extent(name, &lba, &size)) return false;
+    return iso_find_member(name) == m;
+}
+
+static bool iso_list_member(const IsoMember *m, IsoDirEntry *out) {
+    IsoDirEntry entry = m->info;
+    if ((m->rr_name || m->supplementary || m->alternate[0]) && !iso_list_name_matches(m, entry.name)) {
+        /* Leave the cached aliases intact. Only the advertised name changes. */
+        if (m->supplementary) return nk_iso_refuse("ISO_AMBIGUOUS_NAME");
+        memset(entry.name, 0, sizeof(entry.name));
+        iso_primary_name(m->original, entry.name);
+        if (!iso_list_name_matches(m, entry.name)) return nk_iso_refuse("ISO_AMBIGUOUS_NAME");
+    }
+    *out = entry;
+    return true;
+}
+
 int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
     char path[sizeof(s_dir_path)];
     if (!out || !iso_normalize_path(guest_path, path, sizeof(path))) return -1;
@@ -724,7 +757,7 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
     if (ensure_reader_locked() == 0 &&
         ((s_dir_valid && !strcmp(path, s_dir_path)) || iso_resolve(path, NULL))) {
         rc = index < s_dir.count;
-        if (rc) *out = s_dir.members[index].info;
+        if (rc && !iso_list_member(&s_dir.members[index], out)) rc = -1;
     }
     ISO_UNLOCK();
     return rc;

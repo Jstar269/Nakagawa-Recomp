@@ -68,6 +68,10 @@ class TestVfsSelftestC(unittest.TestCase):
         self.assertIn("vfs selftest: OK", result.stdout)
 
 
+def _both_endian16(value: int) -> bytes:
+    return value.to_bytes(2, "little") + value.to_bytes(2, "big")
+
+
 def _both_endian32(value: int) -> bytes:
     return value.to_bytes(4, "little") + value.to_bytes(4, "big")
 
@@ -78,7 +82,7 @@ def _dir_record(name: bytes, extent_lba: int, size_bytes: int, is_dir: bool) -> 
     rec[2:10] = _both_endian32(extent_lba)
     rec[10:18] = _both_endian32(size_bytes)
     rec[25] = 0x02 if is_dir else 0x00
-    rec[28:32] = (1).to_bytes(2, "little") + (1).to_bytes(2, "big")
+    rec[28:32] = _both_endian16(1)
     rec[32] = len(name)
     rec[33 : 33 + len(name)] = name
     if len(rec) % 2:
@@ -191,6 +195,7 @@ def _extension_disc(*, alternate=None, continuation=None, tail=None, link=None):
     for sector, kind, root in [(16, 1, 20), (17, 2, 21), (18, 255, None)]:
         put(sector, bytes((kind,)) + b"CD001\x01")
         if root:
+            put(sector, _both_endian16(1), 124)
             put(sector, _dir_record(b"\0", root, 2048, True), 156)
     put(17, b"%/E", 88)
     sp = _susp(b"SP", b"\xbe\xef\0") + _susp(b"ER", b"\x0a\0\0\x01RRIP_1991A")
@@ -305,6 +310,37 @@ static int extensions(const char *path, const char *mode, const char *plain) {
     uint32_t token, size, lba, sectors;
     char data[12];
     const char *apple = "Caf\xc3\xa9 \xf0\x9f\x8d\x8e.txt";
+    if (strcmp(mode, "plain") == 0) {
+        CHECK(iso_list("", 0, &e) == 1 && !strcmp(e.name, "PSP_GAME"));
+        CHECK(iso_lookup("PSP_GAME/PARAM.SFO", &lba, &size) == 0 && lba == 32 && size == 256);
+        uint8_t sfo[256];
+        CHECK(iso_read(lba, 0, sfo, sizeof(sfo)) == 256);
+        for (size_t i = 0; i < sizeof(sfo); i++) CHECK(sfo[i] == 0x33);
+        return 0;
+    }
+    if (strcmp(mode, "ambiguous") == 0) {
+        CHECK(iso_list("", 1, &e) == -1);
+        CHECK(iso_lookup("beta.txt", &lba, &size) == 0 && lba == 32);
+        return 0;
+    }
+    if (strcmp(mode, "collision") == 0) {
+        CHECK(iso_lookup("beta.txt", &lba, &size) == 0 && lba == 32 && size == 5);
+        unsigned seen = 0;
+        for (int i = 0; i < 2; i++) {
+            CHECK(iso_list("", i, &e) == 1);
+            CHECK(iso_lookup(e.name, &lba, &size) == 0 && lba == e.lba && size == e.size);
+            CHECK(size <= sizeof(data) && iso_read(lba, 0, data, size) == (int)size);
+            if (lba == 31) {
+                CHECK(!strcmp(e.name, "ALPHA.TXT") && size == 3 && !memcmp(data, "raw", 3));
+                seen |= 1;
+            } else {
+                CHECK(lba == 32 && !strcmp(e.name, "gamma.txt") && size == 5 && !memcmp(data, "apple", 5));
+                seen |= 2;
+            }
+        }
+        CHECK(seen == 3 && iso_list("", 2, &e) == 0);
+        return 0;
+    }
     if (strcmp(mode, "reject") == 0 || strcmp(mode, "badname") == 0) {
         int sub = strcmp(mode, "badname") == 0;
         const char *dir = sub ? "SUB" : "";
@@ -743,7 +779,65 @@ class TestPublicIsoVfsC(unittest.TestCase):
         result = subprocess.run([self.exe, str(path), mode, str(self.iso_path)],
                                 capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(note.encode(), result.stderr)
+        if note is None:
+            self.assertEqual(result.stderr, b"")
+        else:
+            self.assertIn(note.encode(), result.stderr)
+
+    def test_plain_system_use(self):
+        for system in (b"SPECIAL DATA", b"SP", b"SP\x07\x01\xbe\xef",
+                       b"SP\x08\x01\xbe\xef\0\0", b"SP\x07\x02\xbe\xef\0",
+                       b"SP\x07\x01\xbe\xee\0", bytes(14) + b"SPECIAL DATA"):
+            with self.subTest(system=system):
+                data = bytearray(self.iso_path.read_bytes())
+                root = 33 * 2048
+                entries = (_extended_record(b"\0", 33, 2048, 2, system)
+                           + _dir_record(b"\1", 33, 2048, True)
+                           + _dir_record(b"PSP_GAME", 34, 2048, True))
+                data[root:root + len(entries)] = entries
+                self.run_image(data, "plain", None)
+        # A real SP still makes malformed fields after it fatal.
+        data = _extension_disc()
+        data[20 * 2048 + 34 + 7 + 2] = 3  # invalid ER length
+        self.run_image(data, "reject", "ISO_MALFORMED_SUSP")
+
+    def test_rock_ridge_name_collision(self):
+        alpha = _extended_record(b"ALPHA.TXT;1", 31, 3, system=_susp(b"NM", b"\0beta.txt"))
+        beta = _extended_record(b"BETA.TXT;1", 32, 5, system=_susp(b"NM", b"\0gamma.txt"))
+        raw = _extended_record(b"ALPHA.TXT;1", 31, 3, system=_susp(b"NM", b"\0sce_lbn20_size5"))
+        duplicate = _dir_record(b"ALPHA.TXT;2", 35, 3, False)
+        for case, records in [("first", alpha + beta), ("last", beta + alpha),
+                              ("sector", raw + beta), ("duplicate", duplicate + alpha + beta)]:
+            with self.subTest(case=case):
+                data = _extension_disc()
+                data[17 * 2048] = 255  # primary tree only
+                entries = (_extended_record(b"\0", 20, 2048, 2, _susp(b"SP", b"\xbe\xef\0"))
+                           + _dir_record(b"\1", 20, 2048, True) + records)
+                data[20 * 2048:21 * 2048] = entries.ljust(2048, b"\0")
+                if case == "duplicate":
+                    self.run_image(data, "ambiguous", "ISO_AMBIGUOUS_NAME")
+                else:
+                    self.run_image(data, "collision", "ISO_EXTENSIONS")
+
+    def test_split_volume_sequence(self):
+        one, two = _both_endian16(1), _both_endian16(2)
+        mixed = one[:2] + two[2:]
+        for descriptor, first, last in [(one, mixed, mixed), (one, two, two), (one, one, two),
+                                        (mixed, one, one), (bytes(4), bytes(4), bytes(4)),
+                                        (two, two, two)]:
+            with self.subTest(descriptor=descriptor, first=first, last=last):
+                data = _extension_disc()
+                for sector in (16, 17):
+                    data[sector * 2048 + 124:sector * 2048 + 128] = descriptor
+                pos = 20 * 2048
+                for sequence in (first, last):
+                    pos = data.index(b"MULTI.BIN;1", pos) - 33
+                    data[pos + 28:pos + 32] = sequence
+                    pos += data[pos]
+                if descriptor == first == last == two:
+                    self.run_image(data, "read", "ISO_SYMLINK_REFUSED")
+                else:
+                    self.run_image(data, "reject", "ISO_MULTI_EXTENT")
 
     def test_extension_reads(self):
         self.run_image(_extension_disc(), "read", "ISO_SYMLINK_REFUSED")
