@@ -1688,7 +1688,13 @@ void sr_ctrl_sample(void) {
     /* Late pad sampling (ace.h): a button pulse a refresh consumed into the previous sample, which
      * no guest call was handed, would without the part still be pending here, so this sample
      * carries it, and keeps it as a tap if it is refreshed in turn. 0 unless a refresh ran. */
-    const uint32_t refresh_taps = keyboard_took_sample ? 0u : ctrl_unread_refresh_taps();
+    uint32_t refresh_taps = keyboard_took_sample ? 0u : ctrl_unread_refresh_taps();
+    if (refresh_taps && s_ctrl_sampling_cycle) {
+        /* A due cycle sample already takes the refreshed input. Carry only what remains
+         * pending after it latches. */
+        ctrl_cycle_catch_up();
+        refresh_taps = ctrl_unread_refresh_taps();
+    }
     buttons |= refresh_taps;
     /* The sample is final here: SR_RECORD writes it down and SR_REPLAY hands back the recorded
      * one, before anything below reads it (replay_checkpoint.h). */

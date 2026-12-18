@@ -4873,12 +4873,14 @@ void player_app_discord_shutdown(PlayerApp *app) {
 void player_app_toggle_share_system_libraries(PlayerApp *app) {
     if (!app) return;
     app->settings.share_system_libraries = !app->settings.share_system_libraries;
+    app->settings_result[0] = '\0';
     maybe_persist_settings(app);
 }
 
 void player_app_cycle_build_speed(PlayerApp *app) {
     if (!app) return;
     app->settings.build_speed = package_build_speed_next(app->settings.build_speed);
+    app->settings_result[0] = '\0';
     player_dev_log_add(app, "settings", "build speed %s",
                        package_build_speed_key(app->settings.build_speed));
     maybe_persist_settings(app);
@@ -5858,6 +5860,12 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (view != VIEW_ACE_SETTINGS) app->enhanced_page_disc[0] = '\0';
     if (view != VIEW_PSP_FONTS) app->fonts_page_from_title = false;
     if (view == VIEW_BUILD_CACHE) player_app_request_storage_sizes(app, true, true);
+    /* What an action on Build tools and cache reported is for that page and shown once: it goes
+       when the player leaves. The removal card hands its result to the page it returns to. */
+    if (view != VIEW_BUILD_CACHE ||
+        (app->active_view != VIEW_BUILD_CACHE && app->active_view != VIEW_CONFIRM_REMOVE_TOOLS)) {
+        app->settings_result[0] = '\0';
+    }
     app->active_view = view;
 }
 
@@ -6291,6 +6299,8 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"DATA_DIR_UNAVAILABLE", "Data folder needed"},
     {"PYTHON_NOT_FOUND", "Build tools needed"},
     {"CLI_NOT_FOUND", "Build tools needed"},
+    {"BUILD_TOOLS_UNCHECKED", "Build tools could not be checked"},
+    {"BUILD_TOOLS_BLOCKED", "Build tools folder needs attention"},
     {"BUILD_TOOLCHAIN_MISSING", "Build tools needed"},
     {"PREREQUISITE_MANIFEST_INVALID", "Build tools damaged"},
     {"PREREQUISITE_BUNDLE_INVALID", "Build tools damaged"},
@@ -9334,6 +9344,69 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     return true;
 }
 
+/* The build tools could not be checked (UNCHECKED), or hold something a download cannot
+   replace (BLOCKED): neither is offered a download (#4477). The card names the folder and
+   what the check found, and says what the player can do; from a build, Try again checks
+   once more. */
+static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status, const char *root,
+                                 const char *problem, bool settings, bool retry_build) {
+    const bool unchecked = status == PACKAGE_TOOLS_UNCHECKED;
+    const char *back = settings ? "Back to settings" : "Back to library";
+    const PlayerView view = settings ? VIEW_SETTINGS : VIEW_LIBRARY;
+    const char *message;
+    if (unchecked) {
+        message = settings
+            ? "Nakagawa couldn't finish checking the build tools in the folder below, so it "
+              "downloaded and changed nothing. Make sure the folder's drive is connected and "
+              "that you can open the folder, then open these notices again."
+            : "Nakagawa couldn't finish checking the build tools in the folder below, so it "
+              "downloaded and changed nothing. Make sure the folder's drive is connected and "
+              "that you can open the folder, then choose Try again.";
+    } else {
+        message = settings
+            ? "Something in the build tools folder below is in the way, and downloading the "
+              "tools again can't replace it. Move it out of the way, or choose Remove build "
+              "tools in Settings, then build a game."
+            : "Something in the build tools folder below is in the way, and downloading the "
+              "tools again can't replace it. Move it out of the way, or choose Remove build "
+              "tools in Settings, then choose Try again.";
+    }
+    char details[PLAYER_ERROR_DETAILS_MAX];
+    snprintf(details, sizeof(details), "Build tools folder: %s\n%s.", root ? root : "",
+             problem && problem[0] ? problem : "no detail was recorded");
+    if (unchecked)
+        player_app_set_error_with_details(app, "BUILD_TOOLS_UNCHECKED",
+                                          "Build tools could not be checked", message, details,
+                                          back, view);
+    else
+        player_app_set_error_with_details(app, "BUILD_TOOLS_BLOCKED",
+                                          "Build tools folder needs attention", message, details,
+                                          back, view);
+    player_dev_log_add(app, "build", "%s: %s: %s", app->last_error.error_code, root ? root : "",
+                       problem && problem[0] ? problem : "no detail was recorded");
+    if (retry_build && app->build_session.disc_id[0]) {
+        snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
+                 app->build_session.disc_id);
+        snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path), "%s",
+                 app->build_session.iso_path);
+        app->last_error.retry = PLAYER_ERROR_RETRY_BUILD;
+    }
+    return false;
+}
+
+static void player_tools_folder(const char *data_root, char *out, size_t out_size) {
+    snprintf(out, out_size, "%s%cprerequisites", data_root, nk_platform_path_separator());
+}
+
+static bool player_tools_bundle_invalid(PlayerApp *app, const char *details, bool settings) {
+    player_app_set_error_with_details(
+        app, "PREREQUISITE_BUNDLE_INVALID", "Bundled build tools are damaged",
+        "Extract the ZIP again with all its folders and start the player from there.",
+        details, settings ? "Back to settings" : "Back to library",
+        settings ? VIEW_SETTINGS : VIEW_LIBRARY);
+    return false;
+}
+
 /* BUILD PACKAGE shows the build card; a Rebuild all build (show_build_view
    false) runs behind whatever the user looks at. A build that needs the tool
    download still opens its consent card: only the user can agree to it. */
@@ -9421,14 +9494,19 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     PackageBundledTools bundled;
     PackageBundleStatus bundle_status =
         package_builder_resolve_bundled_tools(app->install_root, cli_path, &bundled);
-    if (bundle_status == PACKAGE_BUNDLE_INVALID) {
-        player_app_set_error_with_details(
-            app, "PREREQUISITE_BUNDLE_INVALID", "Bundled build tools are damaged",
-            "The build tools that came with Nakagawa Recomp are damaged or incomplete. "
-            "Extract the download again, keeping every folder, then start the player "
-            "from the extracted folder.",
-            bundled.error, "Back to library", VIEW_LIBRARY);
-        return false;
+    if (bundle_status == PACKAGE_BUNDLE_INVALID)
+        return player_tools_bundle_invalid(app, bundled.error, false);
+    PackageToolsStatus tools = PACKAGE_TOOLS_OK;
+    if (bundle_status == PACKAGE_BUNDLE_ABSENT && package_builder_toolchain_download_available()) {
+        char problem[PACKAGE_TOOLS_PROBLEM_MAX];
+        tools = package_builder_per_user_tools_status(cli_path, user_data_root, problem,
+                                                      sizeof(problem));
+        if (tools == PACKAGE_TOOLS_UNCHECKED || tools == PACKAGE_TOOLS_BLOCKED) {
+            char folder[NK_MAX_PATH + 16];
+            player_tools_folder(user_data_root, folder, sizeof(folder));
+            /* Try again starts this PC's build, so a build for Android offers none. */
+            return player_tools_problem(app, tools, folder, problem, false, android_apk == NULL);
+        }
     }
     bool have_python;
     bool have_gcc;
@@ -9449,12 +9527,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                       user_data_root,
                                                       make_path, sizeof(make_path));
     }
-    bool missing_toolchain = !have_gcc || !have_make;
-    if (!missing_toolchain && bundle_status != PACKAGE_BUNDLE_VALID &&
-        package_builder_toolchain_download_available() &&
-        package_builder_per_user_prerequisites_incomplete(cli_path, user_data_root)) {
-        missing_toolchain = true;
-    }
+    bool missing_toolchain = !have_gcc || !have_make || tools == PACKAGE_TOOLS_INCOMPLETE;
     /* #4205: the downloaded tools are in a data folder whose path contains ';', so the
        build's resolver rejects them (the folder cannot be one PATH entry). With no
        developer toolchain on PATH, refuse here before the build starts instead of
@@ -9500,6 +9573,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         if (!player_app_prereq_begin(app, game_index, !have_python,
                                      missing_toolchain)) return false;
         app->android_export.resume_after_tools = android_apk != NULL;
+        app->prerequisites.repair = tools == PACKAGE_TOOLS_INCOMPLETE;
         app->prerequisites.items = list;
         app->prerequisites.item_count = (int)list.count;
         app->prerequisites.total_bytes = list.total_bytes;
@@ -10027,15 +10101,27 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
     /* A verified release bundle (#1285) is what BUILD PACKAGE uses, so list it
        and its notices; otherwise list the per-user download. */
     char bundle_root[NK_MAX_PATH];
-    if (package_builder_bundled_prerequisites_root(app->install_root, bundle_root,
-                                                   sizeof(bundle_root)) &&
-        package_builder_check_bundled_prerequisites(bundle_root, &list, error, sizeof(error)) ==
-            PACKAGE_BUNDLE_VALID) {
+    PackageBundleStatus bundle = PACKAGE_BUNDLE_ABSENT;
+    if (package_builder_bundled_prerequisites_root(app->install_root, bundle_root, sizeof(bundle_root)))
+        bundle = package_builder_check_bundled_prerequisites(bundle_root, &list, error, sizeof(error));
+    if (bundle == PACKAGE_BUNDLE_INVALID) return player_tools_bundle_invalid(app, error, true);
+    char folder[NK_MAX_PATH + 16];
+    if (bundle == PACKAGE_BUNDLE_VALID) {
         package_builder_mark_prerequisites_installed_at(&list, bundle_root);
+        snprintf(folder, sizeof(folder), "%s", bundle_root);
+        /* A fresh extraction replaces whatever is wrong in the bundle; the detail says what. */
+        if (list.status == PACKAGE_TOOLS_INCOMPLETE || list.status == PACKAGE_TOOLS_BLOCKED) {
+            char details[PACKAGE_TOOLS_PROBLEM_MAX + 2];
+            snprintf(details, sizeof(details), "%s.", list.problem);
+            return player_tools_bundle_invalid(app, details, true);
+        }
     } else {
         bundle_root[0] = '\0';
         package_builder_mark_prerequisites_installed(&list, data_root);
+        player_tools_folder(data_root, folder, sizeof(folder));
     }
+    if (list.status == PACKAGE_TOOLS_UNCHECKED || list.status == PACKAGE_TOOLS_BLOCKED)
+        return player_tools_problem(app, list.status, folder, list.problem, true, false);
     app->prerequisites.items = list;
     snprintf(app->prerequisites.bundle_root, sizeof(app->prerequisites.bundle_root), "%s",
              bundle_root);
@@ -10116,7 +10202,7 @@ void player_app_remove_prerequisites(PlayerApp *app) {
     }
     char data_root[NK_MAX_PATH];
     char code[48];
-    char message[sizeof(app->settings_notice)];
+    char message[sizeof(app->settings_result)];
     if (!player_app_data_root(app, data_root, sizeof(data_root))) {
         snprintf(code, sizeof(code), "DATA_DIR_UNAVAILABLE");
         snprintf(message, sizeof(message), "%s. No files were removed.",
@@ -10126,16 +10212,13 @@ void player_app_remove_prerequisites(PlayerApp *app) {
         for (size_t i = 0; i < app->prerequisites.items.count; i++)
             app->prerequisites.items.items[i].installed = false;
         app->prerequisites.item_count = 0;
-        if (message[0]) {
-            snprintf(app->settings_notice, sizeof(app->settings_notice), "%s", message);
-            app->prerequisites.phase = PLAYER_PREREQ_IDLE;
-            player_app_set_view(app, VIEW_BUILD_CACHE);
-            return;
-        }
         app->prerequisites.phase = PLAYER_PREREQ_IDLE;
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
-                 "The downloaded build tools were removed.");
-        player_app_set_view(app, VIEW_SETTINGS);
+        /* Either way the page the player lands on says what happened: Build tools and cache,
+           where they asked (#4762). */
+        snprintf(app->settings_result, sizeof(app->settings_result), "%s",
+                 message[0] ? message
+                            : "Build tools removed. The next build asks before downloading them again.");
+        player_app_set_view(app, VIEW_BUILD_CACHE);
         return;
     }
     player_app_set_error(app, code[0] ? code : "TOOLS_REMOVE_FAILED",
@@ -12764,20 +12847,21 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
 
 void player_app_clear_shared_library_cache(PlayerApp *app) {
     if (!app) return;
+    app->settings_result[0] = '\0';
     if (app->build_session.is_building) {
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
+        snprintf(app->settings_result, sizeof(app->settings_result),
                  "A package is building. Clear the shared library cache when it finishes.");
         return;
     }
     char data_root[NK_MAX_PATH];
     char code[48];
     if (!player_app_data_root(app, data_root, sizeof(data_root))) {
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
+        snprintf(app->settings_result, sizeof(app->settings_result),
                  "The app-data folder is unavailable. Nothing was removed.");
     } else if (package_builder_clear_shared_library_cache(data_root, code, sizeof(code),
-                                                          app->settings_notice,
-                                                          sizeof(app->settings_notice))) {
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
+                                                          app->settings_result,
+                                                          sizeof(app->settings_result))) {
+        snprintf(app->settings_result, sizeof(app->settings_result),
                  "Shared library cache cleared. The next build compiles its libraries again.");
     }
     /* A failed removal may have cleared part of the folder. */
@@ -12818,15 +12902,16 @@ void player_app_refresh_cover_art_cache(PlayerApp *app) {
     char data_root[NK_MAX_PATH];
     char code[48];
     if (!app) return;
+    app->settings_result[0] = '\0';
     if (!nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root))) {
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
+        snprintf(app->settings_result, sizeof(app->settings_result),
                  "The app-data folder is unavailable. No cover art was removed.");
         return;
     }
     /* A failed removal may have cleared part of the folder. */
     player_app_request_storage_sizes(app, false, true);
     if (!nk_cover_art_clear_cache(data_root, code, sizeof(code),
-                                  app->settings_notice, sizeof(app->settings_notice))) {
+                                  app->settings_result, sizeof(app->settings_result))) {
         return;
     }
     memset(app->cover_art_state, 0, sizeof(app->cover_art_state));
@@ -12834,7 +12919,7 @@ void player_app_refresh_cover_art_cache(PlayerApp *app) {
     app->cover_art_generation++;
     nk_cover_art_format_size(0u, app->cover_art_cache_size_label,
                              sizeof(app->cover_art_cache_size_label));
-    snprintf(app->settings_notice, sizeof(app->settings_notice), "%s",
+    snprintf(app->settings_result, sizeof(app->settings_result), "%s",
              app->settings.download_cover_art
                  ? "Cover art cache cleared. Covers for every verified disc download again now."
                  : "Cover art cache cleared.");
