@@ -22,8 +22,9 @@ The following sources refer to PPSSPP revision `22ceb12c0afa96a801a48feb4f9f69bc
 The updater reader and both adapted tables are `derived-translated`, conveyed under GPL-3.0-or-later.
 Codex wrote the C implementation and its project-specific interface, staging and tests.
 
-- `nk_psp_psar_fonts.c` and `.h` use the archive descriptions in `docs/PsarFileFormat.md`,
+- `nk_psp_psar_fonts.c` is derived-translated from the archive descriptions in `docs/PsarFileFormat.md`,
   `Core/ELF/PBPReader.h` and `Core/Util/PSARUnpack.cpp` (PPSSPP Project, GPL-2.0-or-later).
+  `nk_psp_psar_fonts.h` is the project's own interface.
   The reader uses bounded unbuffered reads, refuses indirect names and never reads past a record for
   decryption. Only the 18 named fonts go through zlib and the project's PGF and slot checks.
 - `nk_psp_builtin_keys.c` and `.h` expose two isolated arrays via accessors. `psar_updater_key` serializes
