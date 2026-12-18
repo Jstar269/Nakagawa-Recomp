@@ -11933,6 +11933,76 @@ class NativePlayerUiTests(unittest.TestCase):
     STOP_ROUTE = "6"  # PLAYER_UI_ROUTE_STOP
     STOP_KEEP = str(0x4411)  # PLAYER_UI_ID_STOP_KEEP
 
+    def startup_stop_draws(self, events: str, *, android: bool = False) -> tuple[str, str]:
+        """The same session file receives desktop stderr or Android's title log pump."""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            path = Path(tmp) / "session.txt"
+            path.write_bytes(("BOOT_EVENT phase=window_ready backend=vulkan\n" + events).encode())
+            run = self.run_player(
+                "ready",
+                ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800", "GAME_EXIT=0",
+                 "WAIT_MS=300", "CLOSE"),
+                post_build_ready=True, wait_background=True,
+                env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006",
+                           "NK_UI_TEST_GAME_EVENTS": str(path),
+                           **({"NK_UI_TEST_ANDROID_TITLE": "1"} if android else {})},
+            )
+        draws = re.findall(r"title_draw running=(\d) (.*)", str(run["stdout"]))
+
+        def page(running: str) -> str:
+            pages = [" ".join(line.split()) for state, line in draws if state == running]
+            self.assertTrue(pages, f"No title page with running={running}")
+            return pages[-1]
+
+        return page("1"), page("0")
+
+    def test_startup_stop_notice_and_last_run(self) -> None:
+        for source, ending in (("Windows", "\r\n"), ("Android title log", "\n")):
+            with self.subTest(source=source):
+                live, ended = self.startup_stop_draws(
+                    "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail" + ending,
+                    android=source != "Windows")
+                with self.subTest(view="notice"):
+                    self.assertIn("This game needs something Nakagawa can't do yet", live)
+                    self.assertIn("DETAILS", live.upper())
+                    self.assertIn("PGD_SETUP_UNAVAILABLE", live)
+                    self.assertIn("QUIT TO LIBRARY", live.upper())
+                    self.assertNotIn("synthetic detail", live)
+                with self.subTest(view="page"):
+                    self.assertIn("STOPPED", ended.upper())
+                    self.assertNotIn("READY", ended.upper())
+                    self.assertIn("PGD_SETUP_UNAVAILABLE", ended)
+
+    def test_startup_stop_rejects_malformed_issue(self) -> None:
+        stop = "BOOT_EVENT phase=stop reason=semantic-boundary boundary=unsupported-interpreter-form"
+        for suffix in (" garbage issue=308", " issue=+308", " issue=0308", " issue=308 extra"):
+            with self.subTest(suffix=suffix):
+                live, ended = self.startup_stop_draws(stop + suffix + "\n")
+                self.assertNotIn("QUIT TO LIBRARY", live.upper())
+                self.assertIn("READY", ended.upper())
+
+    def test_startup_stop_diagnostic_is_not_a_frame(self) -> None:
+        live, ended = self.startup_stop_draws(
+            "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: diagnostic BOOT_EVENT phase=first_frame\n"
+            "BOOT_EVENT phase=first_frame source=gpu presented=1 extra\n")
+        self.assertIn("QUIT TO LIBRARY", live.upper())
+        self.assertIn("STOPPED", ended.upper())
+
+    def test_startup_stop_needs_a_named_boundary_and_no_frame(self) -> None:
+        for lines in ("unrelated SEMANTIC_BOUNDARY: FAKE: ignored\n",
+                      "SEMANTIC_BOUNDARY: bad/path: ignored\n",
+                      "BOOT_EVENT phase=first_frame source=cpu nonzero_pixels=0 total_pixels=12 t_ns=1\n"
+                      "SEMANTIC_BOUNDARY: LATE: ignored\n",
+                      "SEMANTIC_BOUNDARY: RECOVERED: ignored\n"
+                      "BOOT_EVENT phase=first_frame source=gpu presented=1 t_ns=123\r\n",
+                      "BOOT_EVENT phase=first_frame source=gpu presented=1\nSEMANTIC_BOUNDARY: LATE: ignored\n",
+                      "SEMANTIC_BOUNDARY: RECOVERED: ignored\n"
+                      "BOOT_EVENT phase=first_frame source=cpu nonzero_pixels=1 total_pixels=12\n"):
+            with self.subTest(lines=lines):
+                live, ended = self.startup_stop_draws(lines)
+                self.assertNotIn("QUIT TO LIBRARY", live.upper())
+                self.assertIn("READY", ended.upper())
+
     def test_stop_game_asks_first(self) -> None:
         """The walkthrough: STOP GAME ended the game at once. It asks first.
 

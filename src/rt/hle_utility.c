@@ -418,7 +418,7 @@ static uint32_t h_SavedataInitStart(CpuState *s) {
         char gn[16], sn[24];
         if (!guest_cstr(p+0x3c, gn, sizeof(gn))) gn[0] = '\0';
         if (!guest_cstr(p+0x4c, sn, sizeof(sn))) sn[0] = '\0';
-        fprintf(stderr, "SavedataInitStart param=0x%08x size=%u mode=%d gameName='%s' saveName='%s' result=0x%08x\n",
+        nk_guest_log("SavedataInitStart param=0x%08x size=%u mode=%d gameName='%s' saveName='%s' result=0x%08x\n",
             p, MEM_R32(p+0), (int)MEM_R32(p+0x30), gn, sn, s_dlg_result);
     }
     return 0;
@@ -1494,7 +1494,7 @@ static int osk_collect(void) {
         }
         MEM_W32(f + 0x2c, ok ? 2u : 1u);                   /* result: CHANGED / CANCELLED */
         if (getenv("SR_DLGLOG"))
-            fprintf(stderr, "osk: field %d desc='%ls' in='%ls' -> %s '%ls'\n",
+            nk_guest_log("osk: field %d desc='%ls' in='%ls' -> %s '%ls'\n",
                     i, desc, intext, ok ? "ok" : "cancel", ok ? out : intext);
     }
     MEM_W32(p + 0x1c, 0);                                  /* common result */
