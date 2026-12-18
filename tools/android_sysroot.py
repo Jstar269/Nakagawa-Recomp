@@ -17,7 +17,7 @@ nothing from the NDK ships:
   tools/android_stubgen.py.
 
 Beside bionic, android/toolchain/sysroot-inputs.json pins, by SHA-256, the rest of what the
-NDK's sysroot offers a C program: `android/log.h` and the liblog, libandroid and libvulkan
+NDK's sysroot offers a C program: `android/log.h`, `jni.h` and the liblog, libandroid and libvulkan
 symbol files from AOSP at the same tag (their stubs unversioned, as the NDK ships them), the
 Khronos Vulkan headers, and the licence texts, the kernel's GPL-2.0-only and
 Linux-syscall-note included. Every licence ships under NOTICES/.
@@ -81,7 +81,10 @@ NOTICES = ("libc/NOTICE", "libm/NOTICE", "libdl/NOTICE")
 INPUTS_FILE = Path(__file__).resolve().parent.parent / "android" / "toolchain" / "sysroot-inputs.json"
 
 #: (input path, sysroot path) for single headers, and (input folder, sysroot folder) for trees.
-EXTRA_HEADERS = (("system/logging/liblog/include/android/log.h", "usr/include/android/log.h"),)
+EXTRA_HEADERS = (
+    ("system/logging/liblog/include/android/log.h", "usr/include/android/log.h"),
+    ("libnativehelper/include_jni/jni.h", "usr/include/jni.h"),
+)
 EXTRA_HEADER_TREES = (
     ("Vulkan-Headers/include/vulkan", "usr/include/vulkan"),
     ("Vulkan-Headers/include/vk_video", "usr/include/vk_video"),
@@ -99,6 +102,7 @@ EXTRA_NOTICES = (
     ("system/logging/liblog/NOTICE", "NOTICES/liblog/NOTICE"),
     ("frameworks/base/NOTICE", "NOTICES/frameworks-base/NOTICE"),
     ("frameworks/native/NOTICE", "NOTICES/frameworks-native/NOTICE"),
+    ("libnativehelper/NOTICE", "NOTICES/libnativehelper/NOTICE"),
     ("Vulkan-Headers/LICENSE.md", "NOTICES/Vulkan-Headers/LICENSE.md"),
     ("Vulkan-Headers/LICENSES/Apache-2.0.txt", "NOTICES/Vulkan-Headers/LICENSES/Apache-2.0.txt"),
     ("Vulkan-Headers/LICENSES/MIT.txt", "NOTICES/Vulkan-Headers/LICENSES/MIT.txt"),

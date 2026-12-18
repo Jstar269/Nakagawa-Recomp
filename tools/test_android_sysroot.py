@@ -67,6 +67,8 @@ EXTRA = {
     "frameworks/base/NOTICE": b"base notice\n",
     "frameworks/native/vulkan/libvulkan/libvulkan.map.txt": b"LIBVULKAN {\n  global:\n    nk_vulkan;\n};\n",
     "frameworks/native/NOTICE": b"native notice\n",
+    "libnativehelper/include_jni/jni.h": b"/* jni */\n",
+    "libnativehelper/NOTICE": b"libnativehelper notice\n",
     "Vulkan-Headers/include/vulkan/vulkan.h": b"/* vulkan */\n",
     "Vulkan-Headers/include/vk_video/vulkan_video_codecs_common.h": b"/* video */\n",
     "Vulkan-Headers/LICENSE.md": b"licence\n",
@@ -251,6 +253,7 @@ class ExtraInputTests(unittest.TestCase):
         headers = sysroot.extra_header_entries(EXTRA)
         self.assertEqual(sorted(headers), [
             "usr/include/android/log.h",
+            "usr/include/jni.h",
             "usr/include/vk_video/vulkan_video_codecs_common.h",
             "usr/include/vulkan/vulkan.h",
         ])

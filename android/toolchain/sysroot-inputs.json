@@ -30,6 +30,12 @@
       "tag": "v3.29.0",
       "commit": "31ba1a50e5397e00a304dbadc76531740e89ee48",
       "license": "CC0-1.0 (the data); the texts are the licences themselves"
+    },
+    "libnativehelper": {
+      "url": "https://android.googlesource.com/platform/libnativehelper",
+      "tag": "android-16.0.0_r4",
+      "commit": "2d584ec2da2c5271ed1576593c6590d652806f0d",
+      "license": "Apache-2.0"
     }
   },
   "files": {
@@ -237,6 +243,16 @@
       "sha256": "6b9d47cdb25d6895ee0b65e50873eccbf75f8d07ce113145c9510c4e30153ff4",
       "size": 8908,
       "git_blob": "ffe46f7c58d233c6052ad7b97837aa0187bd7517"
+    },
+    "libnativehelper/NOTICE": {
+      "sha256": "38751245389e1e23f73e6f5384b5cbe7fa972cc4410c5adc9c04b082a0b9561a",
+      "size": 10695,
+      "git_blob": "c5b1efa7aac764ae6d8da63476a2d5cec02a6a5d"
+    },
+    "libnativehelper/include_jni/jni.h": {
+      "sha256": "2a3cea5e4306872202592406593f6465f07b848d75ed03ad07e2936479867f0a",
+      "size": 52385,
+      "git_blob": "7cbdfdaafb57ae0528db3cfabddec4cce9144384"
     },
     "license-list-data/text/GPL-2.0-only.txt": {
       "sha256": "aaf135472f81c5b4a0dca9367e5bb5e9750032b5bebe5442b36e4c0a47430df3",
