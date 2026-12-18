@@ -2387,7 +2387,7 @@ class AndroidBuildWiringTests(unittest.TestCase):
 
     def test_job_keeps_the_apk_for_a_phone(self) -> None:
         """The debug APK is kept as an artifact, so it can be installed on a phone without a PC
-        build (docs/ANDROID_DEVELOPMENT.md, "Test on a phone")."""
+        build (docs/ANDROID_DEVELOPMENT.md, "Test on a device")."""
         step = _ci_step(_ci_job_blocks()["android_build"],
                         "Keep the debug APK for installing on a phone")
         self.assertIsNotNone(step, "android_build must upload the debug APK")
@@ -2398,7 +2398,7 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertIn("path: android/app/build/outputs/apk/debug/app-debug.apk", text)
         self.assertIn("if-no-files-found: error", text)
         docs = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
-        self.assertIn("## Test on a phone", docs)
+        self.assertIn("## Test on a device", docs)
         self.assertIn("`nakagawa-android-arm64-debug`", docs)
 
     def test_job_builds_and_checks_the_showcase_for_arm64(self) -> None:

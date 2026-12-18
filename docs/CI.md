@@ -813,8 +813,8 @@ starts a new entry. `AndroidGradleDependencyStoreTests` in `tools/test_public_ci
 strict mode, the key, the save rule and the file's form. No title is
 bundled and nothing runs: running needs a device or an emulator
 ([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md)). The APK is kept for 14 days as the
-artifact `nakagawa-android-arm64-debug`, for installing on a phone
-([Test on a phone](ANDROID_DEVELOPMENT.md#test-on-a-phone)). The repository keeps no Gradle wrapper
+artifact `nakagawa-android-arm64-debug`, for installing on a device
+([Test on a device](ANDROID_DEVELOPMENT.md#test-on-a-device)). The repository keeps no Gradle wrapper
 jar or scripts, as it keeps no other generated executable (#1100).
 `tools/test_public_ci_wiring.py` (`AndroidBuildWiringTests`) fails when the job's versions,
 the Gradle files and `ANDROID_DEVELOPMENT.md` disagree.
