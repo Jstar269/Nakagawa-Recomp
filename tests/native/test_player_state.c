@@ -32678,7 +32678,8 @@ int main(int argc, char **argv) {
         assert(strcmp(rep->last_error.error_code, "RUNTIME_SEMANTIC_BOUNDARY") == 0);
         /* #1282: what the game needed, in plain words, and what happens to
            progress; the raw boundary and its tracker issue are the details. */
-        assert(strcmp(rep->last_error.title, "Game stopped early") == 0);
+        assert(strcmp(rep->last_error.title, "This game needs something Nakagawa can't do yet") == 0);
+        assert(strcmp(rep->last_error.recovery_action_label, "Quit to library") == 0);
         assert(strstr(rep->last_error.message, "a processor feature") != NULL);
         assert(strstr(rep->last_error.message, "last in-game save") != NULL);
         assert(strstr(rep->last_error.message, "unsupported-") == NULL);
@@ -33011,6 +33012,43 @@ int main(int argc, char **argv) {
         /* Final recovery launch: the session is never stuck. */
         set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
         repeat_launch_and_settle(rep, first_index, 11000, 12000, memstick1);
+
+        /* A raw diagnostic can also be the last line before the child ends. */
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "stop-events");
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS",
+                              "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail");
+        assert(player_app_launch_game(rep, first_index));
+        assert(nk_launch_wait(&rep->launch_session, 10000) == 0);
+        assert(player_app_monitor_game_session(rep, 12000));
+        assert(strcmp(rep->last_error.error_code, "RUNTIME_SEMANTIC_BOUNDARY") == 0);
+        assert(strcmp(rep->last_error.title, "This game needs something Nakagawa can't do yet") == 0);
+        assert(strstr(rep->last_error.boundary_text, "PGD_SETUP_UNAVAILABLE"));
+        assert(!strstr(rep->last_error.boundary_text, "synthetic detail"));
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS", "");
+
+        /* #4914: a real child remains alive after a named stop. Neither a
+           watchdog interval nor a nonzero exit is needed to raise the card. */
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "hold-without-boot-event");
+        const char *startup_events[] = {
+            "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail\n",
+            "BOOT_EVENT phase=stop reason=semantic-boundary boundary=unsupported-interpreter-form issue=308\n"
+        };
+        for (size_t i = 0; i < sizeof(startup_events) / sizeof(startup_events[0]); ++i) {
+            assert(player_app_launch_game(rep, first_index));
+            bool fresh = !rep->startup_stop[0] && !rep->games[first_index].last_startup_stop[0];
+            bool wrote = append_runtime_event(rep->boot_event_file_path, startup_events[i]);
+            bool ended = player_app_monitor_game_session(rep, 12000);
+            bool raised = rep->stalled_game_notice_visible && rep->stalled_game_notice_raise_requested;
+            bool live = !player_app_monitor_game_session(rep, 28000) &&
+                        rep->is_game_running && !rep->child_first_frame;
+            player_app_stop_game(rep);
+            assert(fresh && wrote && !ended && live);
+            assert(raised);
+            assert(strcmp(rep->games[first_index].last_startup_stop,
+                          i == 0 ? "PGD_SETUP_UNAVAILABLE" : "unsupported-interpreter-form") == 0);
+            assert(!rep->stalled_game_notice_visible);
+        }
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
 
         /* #1289: a live synthetic runtime presents, then stops presenting.
            Its watchdog event must surface a notice at 30 seconds, clear on a

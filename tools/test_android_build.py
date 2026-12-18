@@ -3334,6 +3334,14 @@ _TITLE_LIBRARY_PROBE ="""package io.github.jstar269.nakagawa;
 
 public final class TitleLibraryProbe {
     public static void main(String[] args) {
+        if (args[0].equals("--startup")) {
+            TitleLibrary.Startup startup = new TitleLibrary.Startup();
+            for (int i = 1; i < args.length; i++) {
+                for (char c : args[i].toCharArray()) startup.accept(c);
+                System.out.println(startup.frame ? "FRAME" : startup.stop ? "STOP" : "WAIT");
+            }
+            return;
+        }
         if (args[0].equals("--launch-file")) {
             for (int i = 2; i < args.length; i++) {
                 System.out.println(TitleLibrary.launchFile(args[i], args[1]) == null ? "REFUSED" : "OK");
@@ -3454,6 +3462,18 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         out = subprocess.run([*self.java, *args], check=True, capture_output=True, text=True,
                              timeout=120).stdout
         return out.splitlines()
+
+    def test_startup_stop_returns_to_the_launcher_only_before_a_frame(self) -> None:
+        boundary = "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail\n"
+        frame = "BOOT_EVENT phase=first_frame source=gpu presented=1\n"
+        self.assertEqual(self._probe("--startup", "BOOT_EVENT phase=window_ready\n",
+                                     boundary[:-1], "\n"), ["WAIT", "WAIT", "STOP"])
+        self.assertEqual(self._probe("--startup", frame, boundary), ["FRAME", "FRAME"])
+        self.assertEqual(self._probe("--startup", "other " + boundary,
+                                     "SEMANTIC_BOUNDARY: bad/path: ignored\n",
+                                     "BOOT_EVENT phase=stop reason=semantic-boundary "
+                                     "boundary=unsupported-interpreter-form issue=308\n"),
+                         ["WAIT", "WAIT", "STOP"])
 
     def test_only_the_launchers_status_files_are_accepted(self) -> None:
         """A debug build exports TitleActivity, so its env extra may come from any app: the exit

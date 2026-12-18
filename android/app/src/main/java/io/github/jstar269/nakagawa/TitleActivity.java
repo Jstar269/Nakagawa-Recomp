@@ -4,11 +4,18 @@
 package io.github.jstar269.nakagawa;
 
 import android.content.Context;
+import android.content.Intent;
+import android.os.FileObserver;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
 import android.util.Log;
 import android.view.WindowManager;
+
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
 
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
@@ -42,6 +49,8 @@ public class TitleActivity extends SDLActivity {
 
     /** The launcher's exit file for this launch, from the env extra, or null. */
     private String mExitFile;
+    private FileObserver mStartupObserver;
+    private boolean mStartupStopPending;
     private String mLibraryName = "";
     private String mLibraryPath = "";
     private String[] mArgs = new String[0];
@@ -113,6 +122,66 @@ public class TitleActivity extends SDLActivity {
         }
         // Back pauses the game (the runtime takes SDLK_AC_BACK as Esc); it never ends the run.
         NakagawaHost.sendBackToSdl(this);
+        if (log != null && mExitFile != null) watchStartup(new File(log));
+    }
+
+    /* Android pauses the launcher's SDL loop behind this activity. Bring that same
+       launcher forward once so it can read the event and offer Quit to library.
+       The title stays alive until the player quits it. */
+    private void watchStartup(File log) {
+        File cache = new File(NakagawaHost.dataDir(this), "cache");
+        if (!cache.equals(log.getParentFile()) || !log.getName().matches("player-boot-[0-9]+-[0-9]+\\.events")) {
+            return;
+        }
+        mStartupObserver = new FileObserver(cache, FileObserver.MODIFY) {
+            final TitleLibrary.Startup startup = new TitleLibrary.Startup();
+            long offset;
+
+            @Override
+            public void onEvent(int event, String path) {
+                if (!log.getName().equals(path) || startup.frame || startup.stop) return;
+                try (FileInputStream file = new FileInputStream(log)) {
+                    file.getChannel().position(offset);
+                    BufferedInputStream input = new BufferedInputStream(file);
+                    int c;
+                    while (!startup.frame && (c = input.read()) >= 0) {
+                        startup.accept(c);
+                        offset++;
+                    }
+                } catch (IOException e) {
+                    Log.w(NakagawaHost.TAG, "Could not read the game's startup events", e);
+                }
+                if (startup.frame || startup.stop) stopWatching();
+                if (startup.stop && !startup.frame) {
+                    runOnUiThread(() -> {
+                        mStartupStopPending = true;
+                        if (hasWindowFocus()) showStartupStop();
+                    });
+                }
+            }
+        };
+        mStartupObserver.startWatching();
+    }
+
+    /* A stop can arrive before Android first gives the title focus. */
+    @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused && mStartupStopPending) showStartupStop();
+    }
+
+    private void showStartupStop() {
+        mStartupStopPending = false;
+        if (!isFinishing() && !isDestroyed()) {
+            startActivity(new Intent(this, LauncherActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (mStartupObserver != null) mStartupObserver.stopWatching();
+        super.onDestroy();
     }
 
     /**

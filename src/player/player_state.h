@@ -1298,6 +1298,9 @@ struct PlayerApp {
     char online_play_console_note[160];
     uint64_t launch_time_ms;
     uint64_t boot_event_read_offset;
+    /* A named boundary before first_frame, while the title process can still be alive. */
+    char startup_stop[sizeof(((GameRecord *)0)->last_startup_stop)];
+    bool startup_stop_open_page;
     bool stalled_game_notice_visible;
     bool stalled_game_notice_dismissed;
     bool stalled_game_notice_raise_requested;
@@ -2907,13 +2910,15 @@ NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRec
 /* Advance the running-game session state machine one tick at `now_ms`.
  *
  * Returns true when this tick observed the child's exit and finalized the
- * session. A child that exits before 500 ms of wall time, with a non-zero
+ * session. A named stop before first_frame raises the existing stall notice
+ * while the child is live and stays on that game's page after it exits.
+ * Otherwise a child that exits before 500 ms of wall time, with a non-zero
  * code or before it presented its first frame (BOOT_EVENT phase=first_frame),
  * is reported through the structured RUNTIME_PREMATURE_EXIT error (a clean
  * exit 0 after the first frame is a short successful run, #306); a later
  * non-zero exit becomes
  * RUNTIME_ERROR_EXIT. A child still running PLAYER_GAME_START_TIMEOUT_MS
- * after launch without having written a single boot event never started: the
+ * after launch without a boot event or a named stop never started: the
  * tick stops it, reports RUNTIME_START_TIMEOUT and returns true (#1290).
  * Either way the session's process handles are released and is_game_running
  * is false before returning, so a subsequent launch starts from clean state.

@@ -3235,7 +3235,9 @@ static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
                            app->launch_session.process.process_id,
                            (unsigned long long)elapsed_ms);
     }
-    if (app->child_boot_event_seen) return false;
+    /* A runtime diagnostic also proves the child reached main. Leave Quit to
+       library to the player even when the first boot marker is missing. */
+    if (app->child_boot_event_seen || app->startup_stop[0]) return false;
     if (player_session_has_boot_event(app->boot_event_file_path)) {
         app->child_boot_event_seen = true;
         player_dev_log_add(app, "runtime", "first boot event seen after %llu ms",
@@ -7063,8 +7065,10 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                      "stopped. %s",
                      player_runtime_stop_feature(boundary), progress);
         }
-        player_app_set_error(app, code, "Game stopped early", message,
-                             "Back to library", VIEW_LIBRARY);
+        bool startup = app->startup_stop[0] && boundary && strcmp(boundary, app->startup_stop) == 0;
+        player_app_set_error(app, code, startup ? NK_UI_STR(TITLE_STARTUP_STOP) : "Game stopped early",
+                             message, startup ? NK_UI_STR(OVERLAY_MENU_QUIT) : "Back to library",
+                             VIEW_LIBRARY);
         if (boundary != NULL && strcmp(boundary, "target-not-executable") == 0 &&
             nk_disc_id_is_non_retail_key(disc_id)) {
             snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
@@ -7290,6 +7294,8 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
     if (!app) return false;
 
     app->boot_event_read_offset = 0;
+    app->startup_stop[0] = '\0';
+    app->startup_stop_open_page = false;
     player_clear_stalled_game_notice(app, false);
     app->stalled_game_restore_game_front_requested = false;
     app->render_path_known = false;
@@ -8199,6 +8205,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
         /* Its own image: another card can have the same disc ID (audit 2026-11-17). */
         game_index = player_app_find_built_game(app, work->game.disc_id, work->game.iso_path);
     }
+    if (game_index >= 0) app->games[game_index].last_startup_stop[0] = '\0';
     time_t now = time(NULL);
     struct tm *tm_info = localtime(&now);
     if (tm_info && game_index >= 0) {
@@ -8575,11 +8582,53 @@ NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRec
                                         sizeof(app->launch_session.config.input_profile_path));
 }
 
+static bool player_semantic_stop_line(const char *line, char *boundary, size_t boundary_size,
+                                      unsigned int *issue_number) {
+    static const char prefix[] =
+        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=";
+    if (strncmp(line, prefix, sizeof(prefix) - 1u) != 0) return false;
+    const char *start = line + sizeof(prefix) - 1u;
+    const char *separator = strchr(start, ' ');
+    const char *issue = separator ? strstr(separator, " issue=") : NULL;
+    if (separator && !issue) return false;
+    size_t name_len = strcspn(start, " \r\n");
+    if (!name_len || name_len >= boundary_size ||
+        strspn(start, "abcdefghijklmnopqrstuvwxyz0123456789-") != name_len) return false;
+    unsigned long parsed = 0;
+    if (issue) {
+        const char *digits = issue + 7;
+        char *digits_end = NULL;
+        parsed = strtoul(digits, &digits_end, 10);
+        if (digits_end == digits || parsed == 0 || parsed > 9999ul ||
+            (*digits_end != '\n' && *digits_end != '\r' && *digits_end != '\0')) {
+            return false;
+        }
+    }
+    memcpy(boundary, start, name_len);
+    boundary[name_len] = '\0';
+    *issue_number = (unsigned int)parsed;
+    return true;
+}
+
+/* Only the code at the start of a runtime diagnostic belongs in the UI.
+   The rest of the line can include file names and guest data. */
+static bool player_startup_stop_line(const char *line, char *code, size_t capacity) {
+    unsigned int issue;
+    if (player_semantic_stop_line(line, code, capacity, &issue)) return true;
+    static const char prefix[] = "SEMANTIC_BOUNDARY: ";
+    while (*line == ' ' || *line == '\t') ++line;
+    if (strncmp(line, prefix, sizeof(prefix) - 1u) != 0) return false;
+    const char *name = line + sizeof(prefix) - 1u;
+    size_t n = strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
+    if (!n || n >= capacity || (name[n] && name[n] != ':' && name[n] != ';')) return false;
+    memcpy(code, name, n);
+    code[n] = '\0';
+    return true;
+}
+
 static bool player_read_semantic_stop(const char *path, char *boundary,
                                      size_t boundary_size,
                                      unsigned int *issue_number) {
-    static const char prefix[] =
-        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=";
     if (boundary && boundary_size) boundary[0] = '\0';
     if (issue_number) *issue_number = 0;
     if (!path || !path[0] || !boundary || boundary_size == 0 || !issue_number) {
@@ -8598,38 +8647,8 @@ static bool player_read_semantic_stop(const char *path, char *boundary,
         bool chunk_at_start = at_line_start;
         at_line_start = chunk_len > 0 && line[chunk_len - 1u] == '\n';
         if (!chunk_at_start) continue;
-        if (strncmp(line, prefix, sizeof(prefix) - 1u) != 0) continue;
-        const char *start = line + sizeof(prefix) - 1u;
-        const char *separator = strchr(start, ' ');
-        const char *line_end = strpbrk(start, "\r\n");
-        const char *issue = separator ? strstr(separator, " issue=") : NULL;
-        if (separator && !issue) continue;
-        const char *name_end = separator ? separator : line_end;
-        if (!name_end || name_end <= start) continue;
-        size_t name_len = (size_t)(name_end - start);
-        if (name_len == 0 || name_len >= boundary_size || name_len >= 96u) continue;
-        bool valid_name = true;
-        for (size_t i = 0; i < name_len; i++) {
-            unsigned char ch = (unsigned char)start[i];
-            if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-')) {
-                valid_name = false;
-                break;
-            }
-        }
-        if (!valid_name) continue;
-        unsigned long parsed = 0;
-        if (issue) {
-            const char *digits = issue + 7;
-            char *digits_end = NULL;
-            parsed = strtoul(digits, &digits_end, 10);
-            if (digits_end == digits || parsed == 0 || parsed > 9999ul ||
-                (*digits_end != '\n' && *digits_end != '\r' && *digits_end != '\0')) {
-                continue;
-            }
-        }
-        memcpy(boundary, start, name_len);
-        boundary[name_len] = '\0';
-        *issue_number = (unsigned int)parsed;
+        if (!at_line_start && !feof(events)) continue;
+        if (!player_semantic_stop_line(line, boundary, boundary_size, issue_number)) continue;
         found = true;
     }
     fclose(events);
@@ -9212,16 +9231,27 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
         if (ch == '\n') {
             if (!overflow) {
                 line[used] = '\0';
-                if (live) player_consume_stall_event_line(app, line);
+                if (player_boot_event_is_first_frame(line)) {
+                    app->child_first_frame = true;
+                    if (app->startup_stop[0]) {
+                        app->startup_stop[0] = '\0';
+                        app->startup_stop_open_page = false;
+                        player_clear_stalled_game_notice(app, live);
+                    }
+                } else if (!app->child_first_frame && !app->startup_stop[0] &&
+                           player_startup_stop_line(line, app->startup_stop, sizeof(app->startup_stop))) {
+                    if (live) {
+                        app->stalled_game_notice_visible = true;
+                        app->stalled_game_notice_raise_requested = true;
+                        app->stalled_game_restore_game_front_requested = false;
+                        app->startup_stop_open_page = true;
+                    }
+                }
+                if (live && !app->startup_stop[0]) player_consume_stall_event_line(app, line);
                 player_app_consume_render_path_line(app, line);
                 player_consume_savedata_event_line(app, line);
                 if (live && player_app_boot_event_is_window_ready(line)) {
                     app->child_window_ready = true;
-                }
-                /* Also on the final drain: a child that presented its first
-                   frame and exited between two reads still ran the game. */
-                if (player_boot_event_is_first_frame(line)) {
-                    app->child_first_frame = true;
                 }
             }
             app->boot_event_read_offset = offset;
@@ -9239,6 +9269,13 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
    run leaves the library to say about its saves (#4584). */
 static void player_drain_boot_events(PlayerApp *app) {
     player_read_boot_events(app, false);
+    app->startup_stop_open_page = false;
+    if (app->startup_stop[0]) {
+        int index = player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path);
+        if (index >= 0) {
+            memcpy(app->games[index].last_startup_stop, app->startup_stop, strlen(app->startup_stop) + 1u);
+        }
+    }
     player_app_publish_save_refusals(app);
 }
 
@@ -9252,6 +9289,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     if (app->launch_time_ms == 0) {
         app->launch_time_ms = now_ms;
     }
+    bool already_notified = app->startup_stop[0] && app->stalled_game_notice_visible;
     player_read_boot_events(app, true);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     if (g_player_state_test_after_live_read) g_player_state_test_after_live_read(app);
@@ -9332,6 +9370,11 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
         player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", stopped_boundary,
                                        stopped_issue, code, elapsed_ms, stopped_disc_id,
                                        run_log);
+    } else if (app->startup_stop[0] && (!already_notified || code != 0)) {
+        /* A child can end between reads. Give its named stop the normal error
+           card, without a second notice after a clean quit from the game. */
+        player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", app->startup_stop,
+                                       0, code, elapsed_ms, stopped_disc_id, run_log);
     } else if (premature_exit) {
         player_app_set_game_stop_error(app, "RUNTIME_PREMATURE_EXIT", NULL, 0, code,
                                        elapsed_ms, stopped_disc_id, run_log);

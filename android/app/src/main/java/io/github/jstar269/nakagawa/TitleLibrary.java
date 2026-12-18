@@ -20,6 +20,31 @@ import java.util.regex.Pattern;
  * <p>Plain Java with no Android classes, so tools/test_android_build.py runs it on the host.
  */
 final class TitleLibrary {
+    /** The launcher's session file, up to first_frame. Only the launcher draws the notice.
+     * Ignore partial and oversized lines just as player_read_boot_events does. */
+    static final class Startup {
+        private static final Pattern STOP = Pattern.compile(
+                "[ \\t]*SEMANTIC_BOUNDARY: [A-Za-z0-9_-]{1,95}([:;].*)?"
+                + "|BOOT_EVENT phase=stop reason=semantic-boundary boundary=[a-z0-9-]{1,95}"
+                + "( issue=[1-9][0-9]{0,3})?");
+        private final StringBuilder line = new StringBuilder();
+        boolean frame;
+        boolean stop;
+
+        void accept(int c) {
+            if (frame || c == '\r') return;
+            if (c != '\n') {
+                if (line.length() < 1024) line.append((char)c);
+                return;
+            }
+            if (line.length() < 1024) {
+                frame = line.indexOf("BOOT_EVENT phase=first_frame") >= 0;
+                if (STOP.matcher(line).matches()) stop = true;
+            }
+            line.setLength(0);
+        }
+    }
+
     /** A library TitleActivity may load. */
     static final class Choice {
         /** Its canonical path, which SDL passes to dlopen(). */
