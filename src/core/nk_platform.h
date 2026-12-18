@@ -553,6 +553,13 @@ void nk_platform_single_instance_release(NkSingleInstance *instance);
    file each time this one locks it (lock->failure HELD), or the file cannot be opened or
    locked (IO). */
 bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned timeout_ms);
+/* Test once, without waiting, whether another holder keeps the lock on an existing file,
+   the same lock nk_platform_file_lock_acquire takes. Nothing is created: the file is
+   opened only when it exists (POSIX: never through a symlink), locked, and released at
+   once. True when it was free. False with *failure (may be NULL) HELD when another holder
+   keeps it, or IO when it cannot be opened or locked (a missing file included), or when
+   the name no longer opens the file that was locked (removed or replaced meanwhile). */
+bool nk_platform_file_lock_probe_existing(const char *path, NkFileLockFailure *failure);
 /* Release a lock; one not held is left alone. */
 void nk_platform_file_lock_release(NkFileLock *lock);
 /* Close this reference without unlocking: on POSIX a child that inherited the locked
@@ -893,8 +900,9 @@ bool nk_platform_bring_process_window_to_front(const NkProcessHandle *process);
 /* Ends the process and its children, then waits a bounded time for it to go, so a stopped
    process is not still writing once the caller goes on. POSIX sends SIGTERM, then SIGKILL,
    and reaps the child (up to about 3 s). Win32 terminates its job and the process and waits
-   up to NK_PLATFORM_TERMINATE_WAIT_MS; is_active stays true there when it had not ended by
-   then. The caller's thread blocks for that wait. */
+   up to NK_PLATFORM_TERMINATE_WAIT_MS. On both, is_active stays true when it had not ended
+   by then, and the handle stays valid for a later nk_platform_is_process_running. The
+   caller's thread blocks for that wait. */
 #define NK_PLATFORM_TERMINATE_WAIT_MS 2000
 void nk_platform_terminate_process(NkProcessHandle *process);
 void nk_platform_close_process(NkProcessHandle *process);

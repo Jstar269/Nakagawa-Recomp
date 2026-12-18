@@ -5913,6 +5913,29 @@ class PackageBuildFailureMessageTests(unittest.TestCase):
         self.assertIsNone(first("make: *** [Makefile:1: all] Error 2\nwarning: nothing\n"))
         self.assertEqual(len(first("x.c:1:1: error: " + "y" * 1000)), 300)
 
+    def test_longest_failure_message_fits_the_players_event(self) -> None:
+        """#4530: the player read a build's reason into 511 bytes, so a compiler message in
+        multi-byte text lost its end, and its cut could split a character. The longest reason
+        this writes (a 300-character diagnostic in four-byte characters, the lowest exit code
+        and a log path as long as the player's) fits PACKAGE_BUILD_MESSAGE_LEN whole."""
+        header = (ROOT / "src" / "player" / "package_builder.h").read_text(encoding="utf-8")
+        found = re.search(r"#define PACKAGE_BUILD_MESSAGE_LEN (\d+)", header)
+        self.assertIsNotNone(found)
+        room = int(cast(re.Match[str], found).group(1)) - 1
+        types = (ROOT / "src" / "core" / "nk_types.h").read_text(encoding="utf-8")
+        found = re.search(r"#define NK_MAX_PATH (\d+)", types)
+        self.assertIsNotNone(found)
+        path_bytes = int(cast(re.Match[str], found).group(1)) - 1
+        diagnostic = "x.c:1:1: error: " + "\U0001D11E" * 400 + "TAIL"
+        log_file = Path("logs") / ("é" * ((path_bytes - 30) // 2) + ".log")
+        while len(str(log_file).encode("utf-8")) < path_bytes:
+            log_file = log_file.with_name("x" + log_file.name)
+        self.assertEqual(len(str(log_file).encode("utf-8")), path_bytes)
+        message = nk_cli._package_build_failure_message(diagnostic, -2147483648, log_file)
+        self.assertIn("error: " + "\U0001D11E", message)
+        self.assertTrue(message.endswith(f"(exit code -2147483648; full log: {log_file})"))
+        self.assertLessEqual(len(message.encode("utf-8")), room)
+
     def test_fallback_names_log_file_when_one_was_requested(self) -> None:
         rc, message, log_file = self._build_with_failing_compile(
             "TEST00104", "make: *** [Makefile:88: all] Error 4\n", returncode=4, with_log=True)

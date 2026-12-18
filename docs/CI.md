@@ -20,7 +20,7 @@ case-insensitive `true` or `false`; missing or malformed control state is red.
 
 | Event/change | Jobs that run | Jobs intentionally skipped |
 | --- | --- | --- |
-| Pull request, quick run: a Draft, and, while `NK_CI_TIERS` is `on`, every pull request from a branch of this repository that is not a `batch/`, `carry/` or `desk/` branch and has no `ci-full-matrix` label | the quick checks: classification, hygiene/security with its Markdown step, the public export audit, `Generated files and repository lints` and `CI quick checks` (see [Quick and full checks](#quick-and-full-checks)) | Python tooling, native/translation, the GCC 16 canary, the Android launcher build, Windows, the guest fixture builds and `CI required`, whatever the changed paths |
+| Pull request, quick run: a Draft, and, while `NK_CI_TIERS` is `on`, every pull request from a branch of this repository that is not a `batch/`, `carry/` or `desk/` branch and has no `ci-full-matrix` label | the quick checks: classification, hygiene/security with its Markdown step, the public export audit, `Generated files and repository lints`, the early gates the changed paths route (`Quick Linux C compile`, `Quick Python tests (selected)`, `Quick player UI tests`) and `CI quick checks` (see [Quick and full checks](#quick-and-full-checks)) | Python tooling, native/translation, the GCC 16 canary, the Android launcher build, Windows, the guest fixture builds and `CI required`, whatever the changed paths; an early gate the paths do not route |
 | Pull request, full run, docs-only | classification, hygiene/security with its Markdown step, CI required; Python tooling (the whole suite) when a module under `tools/` names a changed document's file name, since a Python test can pin its text (`docs/SETUP.md`'s Network use list, for one), or when a changed document is a generator's output (`docs/HLE_COVERAGE.md`, for one); native/translation, Windows and Windows installer when a Python test outside `tools/` names a changed document in its code (`tests/native/test_player_ui.py` names `docs/PLAYER_UI_DESIGN.md`) | native/translation and Windows unless a Python test outside `tools/` names a changed document; Python tooling when no `tools/` module names any changed document and none is a generator's output |
 | Pull request, full run, native C/build files | classification, hygiene/security, Python tooling, native/translation, Windows, Windows installer, CI required | none of the substantive public gates |
 | Pull request, full run, recipe-only edit of phony targets in `Makefile` | classification, hygiene/security, Python tooling on the Makefile-coupled modules over five shards, native/translation, Windows, Windows installer, CI required | the Python modules that cannot observe a Makefile recipe |
@@ -100,6 +100,7 @@ The jobs:
 | `ci_required` | 1 job | unchanged on a full run; does not run on a quick one |
 | `quick_checks` ("Generated files and repository lints") | not present | 1 job, on a quick run only ([Quick and full checks](#quick-and-full-checks)) |
 | `ci_quick` ("CI quick checks") | not present | 1 job, on a quick run only, where it stands in for `ci_required` |
+| `quick_c_compile`, `quick_python`, `quick_player_ui` (the early gates) | not present | up to 3 jobs, on a quick run only and each only when the changed paths route it ([Early gates](#early-gates)); a full run has none |
 
 - **Hygiene.** The check keeps its name, which the ruleset and the
   [Trusted CI verdict](#trusted-ci-verdict) require. The main smoke steps carry
@@ -368,8 +369,9 @@ settings.
 ### Quick and full checks
 
 Hosted CI has two tiers. The **quick checks** are `Classify change`, `Hygiene and security` (with its
-Markdown step), the public export audit, `Generated files and repository lints` and their aggregate,
-`CI quick checks`, which take a few minutes. The **full checks** add the Python
+Markdown step), the public export audit, `Generated files and repository lints`, the early gates the
+changed paths route ([Early gates](#early-gates)) and their aggregate, `CI quick checks`, which take a
+few minutes. The **full checks** add the Python
 tooling gates, the native and translation gates, the GCC 16 and Linux arm64 canaries, the Android launcher build, the
 Windows runtime gate, the Windows installer job and the guest fixture builds, as the changed
 paths route them, and their aggregate, `CI required`, which take about half an hour for a change that routes
@@ -403,6 +405,56 @@ of a documentation-only change still checks it):
 `python tools/regen_all.py --check --base <the pull request's base SHA>`,
 and the tools mypy baseline (`tools/mypy_baseline.py --scope
 issue-1391`, then without `--scope`, with the Python tooling job's pinned install).
+
+#### Early gates
+
+A landing batch used to be the first run of the full checks on a pull request, so one late failure took the
+whole batch down. An audit of the 60 failed landing batches before 2026-12-17 found that most of those
+failures came from three cheap checks the full tier runs: a Linux `-Werror` or C99 error in test C (12),
+the player UI tests (13), and a Python test the change selected only by the whole suite (for example #4071
+and #4443). A quick run now runs those three early, each only when the changed paths route it, and repeats
+the full tier's own commands for it. They run as well as, never instead of, the full checks: a batch still
+runs every gate it ran before.
+
+| Job | Runs on a quick run when | What it runs | Typical time |
+| --- | --- | --- | --- |
+| `Quick Linux C compile` (`quick_c_compile`) | `run_quick_c`: a changed `.c`, `.h`, `.inc`, `.cpp` or `.hpp` file anywhere, a `CMakeLists.txt` or a `*.cmake` file | `native_tools`' own setup steps, byte for byte, then every CMake target, test executables included, in the two configurations `native_tools` builds, the default one (no build type) and Release (`-std=c99`, extensions off, `-Wall -Wextra -Werror`; Release adds `-O3`), four jobs at a time | about 4 minutes, half of it building the pinned SDL3 and SDL3_ttf |
+| `Quick Python tests (selected)` (`quick_python`) | `run_python`, the flag that routes the Python tooling job | the test modules `tools/contrib_check.py` selects for the changed paths (`python_test_modules` and the tree readers it names), planned into four parallel lanes from the measured weights by `python tools/ci_test_shards.py --quick` | 4 to 7 minutes |
+| `Quick player UI tests` (`quick_player_ui`) | `run_quick_player_ui`: a change under `src/player/` or `src/ui/`, a test file the `player-ui-regressions` and `player-ui-tests` targets build or run, or a document a native test reads | `native_tools`' setup, then its two player UI steps: `make CC=gcc player-ui-regressions` and the headless `make CC=gcc player-ui-tests` (`tests/native/test_player_ui.py`) | about 8 minutes |
+
+Each early gate is part of the quick verdict: `CI quick checks` waits for all three and fails unless each
+routed one succeeded and each unrouted one was skipped (`tools/ci_required.py --quick`; a flag that is not
+an explicit `true` or `false` is red). So `LIGHT_CI_GREEN` comes no sooner than before for a change that
+routes none of them, and later, by the slowest routed gate, for one that does. A full run starts none of
+them: its own jobs run the same commands.
+
+The quick Python lanes leave out what a quick budget cannot hold: any test unit measured over 120 seconds,
+and then the heaviest units until every lane fits in 180 planned seconds. The weights are measured one
+process to a runner, and four lanes on one four-core runner take 1.5 to 2.8 times their planned seconds,
+so a full lane runs about six minutes. The step names what it left out. Those
+units, and every module the selection does not name, run in the Python shards at batch time as before (six, or five for a recipe-only `Makefile` edit).
+The selection is a speed-up, not a gate of its own: if it misses a module, the batch still runs it.
+
+What the early gates do not cover, deliberately:
+
+- The GCC 16 canary's own compile. Three of the 12 C failures were that canary (not required) rejecting
+  an implicit `usleep` declaration in test C that only a Makefile target builds; GCC 13 warns there. The
+  canary takes about 8 minutes in its container, so it stays in the full tier.
+- `src/core/` for the player UI tests. The UI tests read the player's state through `src/core`, but routing
+  every core change to a nine-minute UI job would cost more than the two batches it would have saved.
+- The rest of `native_tools` (the runtime selftests, the translation gates) and the Windows gates.
+
+`tools/contrib_check.py` is not a CI-protected file. `tools/ci_test_shards.py`, which is, imports it only
+for the selection. A change that weakens the selection can only make the quick run test less; it cannot
+skip a gate, because the full tier does not use it.
+
+Cost per push of a quick run, on top of the existing quick checks, measured on #4865's own runs: a C change
+under `src/player/` added about 20 runner-minutes (all three gates: 4, 7 and 8 minutes) and `CI quick checks`
+finished 5 minutes after hygiene did; a Python change added about 4 runner-minutes (the Python gate alone,
+its four lanes on one runner) and 2.5 minutes of wait. Another C change routes the C and Python gates, about
+8 to 11 runner-minutes. A documentation-only change that no `tools/` module names routes none of them and
+adds nothing. The gates start together after `Classify change`, so a quick run holds at most three more of
+the account's 20 concurrent runners.
 
 A quick run is never green for landing. `CI required` does not run on it, and `tools/ci_required.py`
 fails any pull-request run whose substantive gates were suppressed, so the
@@ -678,7 +730,15 @@ for the index update and 8 for downloading the packages (`apt-get install --down
 The install that then unpacks and configures them from the local archive has no per-attempt
 bound, because a kill while dpkg works leaves it interrupted and every later attempt would fail
 on that whichever mirror it used: the step's or job's own limit ends a hung install, and attempts
-2 and 3 first run `dpkg --configure -a` (audit 2026-11-17 F-e5b6b12f). The list starts with the Azure mirror and `archive.ubuntu.com` and goes on to
+2 and 3 first run `dpkg --configure -a` (audit 2026-11-17 F-e5b6b12f). apt reads only the Ubuntu source files: the helper gives apt a private configuration
+(`APT_CONFIG`) whose source list and source folder hold copies of the image's source files that
+name the mirror list, and leaves the others, such as the image's `packages.microsoft.com` source,
+unread, saying so on standard error. The choice is by file: a file holding both an Ubuntu entry and
+another source's entry is copied whole, so that source is still read (the hosted image keeps them in
+separate files). On 2026-12-12 that host answered 403 to every attempt's index
+update and failed the native job though every Ubuntu mirror answered; no package this project
+installs comes from it. The system's own apt files are not changed for that. When no source names
+the mirror list the step fails. The list starts with the Azure mirror and `archive.ubuntu.com` and goes on to
 mirrors outside `ubuntu.com`: on 2026-11-11 the hosted runners reached none of Canonical's
 hosts, and the image's own mirror list holds only those. apt checks every index against
 the Ubuntu archive key whichever mirror serves it: the helper keeps each source's
@@ -695,7 +755,8 @@ never reach the pool's image or the next job, and every job repeats the fetch un
 image carries the package.
 
 `tools/test_public_ci_wiring.py` (`AptInstallHelperTests`) runs the helper against stubs. It
-fails if a `ci.yml` step calls `apt-get` itself, if the helper drops a source's `Signed-By`, or if
+fails if a `ci.yml` step calls `apt-get` itself, if a failing source outside Ubuntu fails the
+install, if the helper drops a source's `Signed-By`, or if
 any workflow switches apt's signature check off: `--allow-unauthenticated`,
 `--allow-insecure-repositories`, `--allow-downgrade-to-insecure-repositories`, `force-yes`
 as a flag or setting, a `trusted` source option with any value, or an `AllowInsecure*`,
@@ -1044,7 +1105,11 @@ under the same condition (`run_native`). Windows already compiles with GCC 16.2:
 ships it and `assets/prereq_manifest.json` pins it. This job adds GCC 16 against glibc.
 
 - **Image and packages.** No hosted Ubuntu image ships GCC 16, so the job runs in the
-  `fedora:45` container, pinned by digest, on a hosted `ubuntu-26.04` runner. A container job
+  `fedora:45` container, pinned by digest, on a hosted `ubuntu-26.04` runner. The image comes
+  from Docker's own official-image mirror on Amazon ECR Public
+  (`public.ecr.aws/docker/library/fedora`), which serves the same digest as Docker Hub: on
+  2026-12-16 Docker Hub refused anonymous pulls ("authentication required") and failed both
+  canaries in five landing batches. The digest pin makes the registry irrelevant to what runs. A container job
   needs Docker on the runner, so it does not use the self-hosted pool. `dnf --repo=fedora`
   installs from Fedora 45's GA repository only. That repository never changes after release,
   and the `updates` repository is never enabled.
@@ -1068,9 +1133,8 @@ ships it and `assets/prereq_manifest.json` pins it. This job adds GCC 16 against
     `test_player_state`'s #511 git-clean check can run `git status` on it. That test points
     `HOME` at its own temporary folder, so a user (`--global`) entry would not reach it. Without
     the entry the check could not run, the test exits 77, and `native-core-tests` fails.
-  - The job needs network access to the Docker registry and Fedora's mirrors. An
-    unauthenticated Docker Hub pull limit or a mirror outage can fail it without any code
-    change.
+  - The job needs network access to the image registry and Fedora's mirrors. A registry or
+    mirror outage can fail it without any code change.
 - **Not required.** `ci_required` does not need the job, so `CI required` never reads it, and the
   Trusted CI verdict, which judges `CI required`, does not judge the job either. A failure shows red
   on this job and on the run without blocking a merge. The job has no `continue-on-error`, so a
@@ -1435,7 +1499,13 @@ proves that every `tools/test_*.py` module is scheduled on exactly one shard (ev
 class of a split module on exactly one, and no split module whole), that
 the separated modules stay apart, and that the workflow captures the planner's
 output before using it (a failing planner must stop the step instead of handing
-`unittest` an empty module list, which would fall back to discovery). Refresh the
+`unittest` an empty module list, which would fall back to discovery).
+
+`python tools/ci_test_shards.py --quick <file of changed paths>` plans the quick run's
+selected tests ([Early gates](#early-gates)) from the same weights: one `LANE<TAB>UNIT`
+line per unit over four lanes, a split module by class, and on standard error the units it
+left to the full tier. It exits 2 when the file cannot be read, and prints nothing for a
+change that selects no test. Refresh the
 weights when the suite's cost moves materially, or when the shards' step times drift
 apart. The shard step runs `unittest -v`, and every hosted log line carries a
 timestamp, so each test's time on the hosted runner, under coverage, is the gap between
@@ -2164,7 +2234,8 @@ and each token's remaining budget.
 | `DRAFT_LIGHT_CI` | the pull request is a Draft, or its draft state cannot be read: CI ran only the quick checks ([Draft pull requests](#draft-pull-requests)); mark it Ready for review |
 
 `LIGHT_CI_GREEN` is not in that table because it is not a failure. The newest CI run at the head was a
-quick one: `CI required` did not run and `CI quick checks` succeeded. The verdict is then `pending`, and its
+quick one: `CI required` did not run and `CI quick checks` succeeded, which it does only after every early
+gate the change routes has passed ([Early gates](#early-gates)). The verdict is then `pending`, and its
 description starts with the code, which is how the landing desk tells a head that is ready for a batch from
 one whose checks are still running. Any other way for `CI required` not to succeed stays `JOB_FAILED`, which
 names `CI quick checks` when that is the job that failed ([Quick and full checks](#quick-and-full-checks)).
