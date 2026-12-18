@@ -3188,7 +3188,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             if (op == PLAYER_UI_REBUILD_ALL) {
                 (void)player_app_rebuild_packages(app, NULL);
             } else if (op == PLAYER_UI_REBUILD_NOW && player_app_rebuild_reminder_visible(app)) {
-                (void)player_app_rebuild_packages(app, app->outdated.reminder_disc_id);
+                (void)player_app_rebuild_packages(app, app->outdated.reminder_game.disc_id);
             } else if (op == PLAYER_UI_REBUILD_TITLE && action->title_index < (size_t)app->game_count) {
                 (void)player_app_rebuild_packages(app, app->games[action->title_index].disc_id);
             }
