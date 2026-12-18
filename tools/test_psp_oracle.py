@@ -4036,7 +4036,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         )
         # Sequential probe.c and HLE cases use distinct numbered ranges. The count and
         # the id set are exact: a probe PR bumps both, and an accidental removal fails here.
-        self.assertEqual(len(routes), 181)
+        self.assertEqual(len(routes), 182)
         names = [name for name, _ in routes]
         ids = [int(case_id) for _, case_id in routes]
         self.assertEqual(len(names), len(set(names)))
@@ -4047,7 +4047,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 207},
+                         | {204, 206, 207},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -7008,6 +7008,20 @@ def _c_code(text: str) -> str:
     return re.sub(r"//[^\n]*", "", text)
 
 
+_C_LITERAL_OR_COMMENT_RE = re.compile(
+    r"'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\"|/\*.*?\*/|//[^\n]*", re.S)
+
+
+def _c_comments_blanked(text: str) -> str:
+    """The C text with each comment's characters, except its newlines, replaced by spaces, so
+    every offset and line number is still the source's. String and character literals are kept
+    as written."""
+    def blank(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return re.sub(r"[^\n]", " ", token) if token.startswith("/") else token
+    return _C_LITERAL_OR_COMMENT_RE.sub(blank, text)
+
+
 def _c_close(text: str, open_at: int) -> int:
     """Index of the bracket that closes the one at open_at; string literals are skipped."""
     closer = {"(": ")", "{": "}", "[": "]"}[text[open_at]]
@@ -7316,6 +7330,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #279: 102 records named in a literal table, k_hle_arest_names.
         ("hle-audio-rest", 159, "hle_audio_rest", None,
          "HLE_CASE_AUDIO_REST", "PSP-HLE-AUDIO-REST-001"),
+        # #2361: 170 records named in a literal table, k_hle_ashort_names.
+        ("hle-audio-rest-short", 206, "hle_audio_rest_short", None,
+         "HLE_CASE_AUDIO_REST_SHORT", "PSP-HLE-AUDIO-REST-002"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -7512,6 +7529,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         "sceKernelStdin", "sceKernelStdout", "sceKernelStderr",
         "sceAudioChReserve", "sceAudioChRelease", "sceAudioOutputBlocking",
         "sceAudioGetChannelRestLen", "sceAudioGetChannelRestLength",
+        # hle-audio-rest-short: the Output2 blocking output and its rest query.
+        "sceAudioOutput2OutputBlocking", "sceAudioOutput2GetRestSample",
         # hle-nickname-limit: the seven read-only registry calls, linked from -lpspreg and
         # pinned by the Makefile's --exact-library sceReg gate.
         "sceRegOpenRegistry", "sceRegCloseRegistry", "sceRegOpenCategory",
@@ -7883,9 +7902,36 @@ class HleMeasureProbeTests(unittest.TestCase):
         self.assertEqual(unstepped, [f"line {copied.count(chr(10), 0, copied.rindex(clock)) + 1} "
                                      f"has no hle_step before it: {clock.strip()}"])
 
+    def test_a_comment_is_neither_a_measured_call_nor_a_step(self) -> None:
+        # An API example in a comment is prose, not a call, and needs no step ...
+        commented = (self.probe + "\n/* For example sceAudioChReserve(-1, F, stereo), then\n"
+                     "   sceKernelDelayThread(1000). */\n// sceAudioOutput2Release() too\n")
+        self.assertEqual(self._unstepped_measured_lines(commented)[0], [])
+        # ... and a step written only in a comment does not cover the call after it.
+        call = "    sceKernelDelayThread(1000);"
+        stepless = (self.probe + "\nstatic void hle_commented_step(void)\n{\n"
+                    "    /* hle_step(\"commented\"); */\n    // hle_step(\"commented\");\n" + call + "\n}\n")
+        self.assertEqual(self._unstepped_measured_lines(stepless)[0],
+                         [f"line {stepless.count(chr(10), 0, stepless.rindex(call)) + 1} "
+                          f"has no hle_step before it: {call.strip()}"])
+
+    def test_a_writer_anywhere_in_the_audio_short_measurement_is_refused(self) -> None:
+        # The hle-audio-rest-short exemption is the whole of hle_ashort_measure, its release
+        # retry included, and holds only while that function writes nothing to host0.
+        anchor = "        run->tries = t + 1u;\n"
+        self.assertEqual(self.probe.count(anchor), 1)
+        for writer in ('hle_step("retry");', 'hle_record("retry", "PASS", 0, NULL, 0);',
+                       'hle_skip("retry", 1);', 'hle_write("retry\\n", 0);'):
+            with self.subTest(writer=writer):
+                mutant = self.probe.replace(anchor, anchor + f"        {writer}\n")
+                with self.assertRaises(AssertionError):
+                    self._unstepped_measured_lines(mutant)
+
     def _unstepped_measured_lines(self, probe: str) -> tuple[list[str], int]:
         """Measured calls of probe_hle_measure.c with no hle_step in the three lines before
-        them, outside the exempt spans, and how many calls were checked."""
+        them, outside the exempt spans, and how many calls were checked. Comments are blanked
+        first (line numbers kept): a call or a step named in a comment is neither."""
+        probe = _c_comments_blanked(probe)
         lines = probe.splitlines()
         callback_start = probe.index("static void hle_timer_order_capture(")
         callback_lines = (probe.count("\n", 0, callback_start),
@@ -7905,6 +7951,22 @@ class HleMeasureProbeTests(unittest.TestCase):
             self.assertNotIn(writer, arest[reserve:release])
         arest_lines = (probe.count("\n", 0, arest_start + reserve),
                        probe.count("\n", 0, arest_start + release))
+        # hle-audio-rest-short (#2361) does the same for each of its sections, with blocks of
+        # 5.8 ms. hle_ashort_measure holds the whole measurement, from the reserve through the
+        # release retry, and writes nothing; its one caller writes the section's step right
+        # before calling it. The exempt span is that function and nothing else.
+        ashort_start = probe.index("static void hle_ashort_measure(")
+        ashort_end = probe.index("\n}\n", ashort_start)
+        ashort = probe[ashort_start:ashort_end]
+        self.assertIn("sceAudioChReserve(", ashort)
+        self.assertIn("sceAudioSRCChRelease()", ashort)
+        for writer in ("hle_step(", "hle_write(", "hle_record(", "hle_skip(", "hle_emit("):
+            self.assertNotIn(writer, ashort)
+        self.assertEqual(probe.count("hle_ashort_measure("), 2)
+        self.assertIn('snprintf(step, sizeof(step), "audio-short-%s-run", label);\n'
+                      "    hle_step(step);\n    struct hle_ashort_run run;\n"
+                      "    hle_ashort_measure(kind, frames, &run);\n", probe)
+        ashort_lines = (probe.count("\n", 0, ashort_start), probe.count("\n", 0, ashort_end))
         # hle-io-trunc's it_st() is a sceIoGetstat helper; every call to it runs inside a cell
         # that has already written its step.
         it_st_start = probe.index("static uint32_t it_st(void)")
@@ -7930,6 +7992,8 @@ class HleMeasureProbeTests(unittest.TestCase):
                 continue  # the callback samples time; host logging is unsafe there
             if arest_lines[0] <= index <= arest_lines[1]:
                 continue  # covered by the run's one step (above)
+            if ashort_lines[0] <= index <= ashort_lines[1]:
+                continue  # covered by the section's one step (above)
             if it_st_lines[0] <= index <= it_st_lines[1]:
                 continue  # called only inside a stepped hle-io-trunc cell (above)
             checked += 1
@@ -8152,6 +8216,54 @@ class HleMeasureProbeTests(unittest.TestCase):
         for name in names:
             expected = 3 if name.endswith("-reserve") else 4 if name.endswith("-drain") else 5
             self.assertEqual(counts[name], expected, name)
+
+    def test_audio_rest_short_table_follows_the_registry(self) -> None:
+        """hle-audio-rest-short (#2361) names its records in k_hle_ashort_names: the table is the
+        registry's order, five sections of a reserve, 32 blocks and a drain, and the reserve, block
+        and drain records carry 3, 5 and 5 out words."""
+        section = self._section("HLE_CASE_AUDIO_REST_SHORT")
+        table = section[section.index(
+            "k_hle_ashort_names[HLE_ASHORT_SECTIONS][HLE_ASHORT_BLOCKS + 2u] = {"):]
+        names = re.findall(r'"(audio-short-[a-z0-9-]+)"', table[:table.index("};")])
+        spec, counts = CAMPAIGN_PROBE_CASES["hle-audio-rest-short"]
+        self.assertEqual(names, list(spec.semantic_cases))
+        self.assertEqual(len(names), 170)
+        self.assertEqual(spec.terminal_case, "hle-audio-rest-short-done")
+        self.assertIn("#define HLE_ASHORT_SECTIONS 5u", section)
+        self.assertIn("#define HLE_ASHORT_BLOCKS 32u", section)
+        flat = " ".join(section.split())
+        for call, words in (('hle_record(names[0], run.reserved < 0 ? "FAIL" : "PASS", (uint32_t)run.reserved, reserve, 3);', 3),
+                            ('hle_skip(names[0], 3);', 3),
+                            ('hle_record(names[1u + b], "PASS", s_hle_ashort_rc[b], out, 5);', 5),
+                            ('hle_skip(names[1u + b], 5);', 5),
+                            ('hle_record(names[1u + HLE_ASHORT_BLOCKS], drained && released ? "PASS" : "FAIL", '
+                             '(uint32_t)run.release_rc, drain, 5);', 5),
+                            ('hle_skip(names[1u + HLE_ASHORT_BLOCKS], 5);', 5)):
+            with self.subTest(call=call):
+                self.assertIn(call, flat)
+                self.assertTrue(call.endswith(f", {words});"), call)
+        for name in names:
+            expected = 3 if name.endswith("-reserve") else 5
+            self.assertEqual(counts[name], expected, name)
+        # The sections run in the table's order, each with the shape its records name; a section
+        # left outstanding by an earlier one runs none of its calls, and the run's result is
+        # whether every reservation was released (AudioRestShortHostTests runs each path).
+        self.assertEqual(
+            re.findall(r'clean = hle_ashort_section\((\d)u, "([a-z0-9-]+)", (HLE_ASHORT_\w+), (\d+)u, '
+                       r'clean\);', section),
+            [("0", "ch256", "HLE_ASHORT_REGULAR", "256"), ("1", "ch768", "HLE_ASHORT_REGULAR", "768"),
+             ("2", "out2-256", "HLE_ASHORT_OUTPUT2", "256"), ("3", "out2-768", "HLE_ASHORT_OUTPUT2", "768"),
+             ("4", "src768", "HLE_ASHORT_SRC", "768")])
+        self.assertIn("return clean;", section)
+        # The drain and the release retry are bounded by count, not by time: at most
+        # HLE_ASHORT_DRAIN_POLLS delayed polls after the first read, and at most
+        # HLE_ASHORT_RELEASE_TRIES attempts with a 1 ms delay between two. Nothing bounds a
+        # blocking output's own wait; the source cannot establish a wall-clock limit.
+        self.assertIn("polls < HLE_ASHORT_DRAIN_POLLS; polls++)", section)
+        self.assertIn("t < HLE_ASHORT_RELEASE_TRIES; t++)", section)
+        self.assertRegex(section, r"#define HLE_ASHORT_DRAIN_POLLS 500u")
+        self.assertRegex(section, r"#define HLE_ASHORT_RELEASE_TRIES 500u")
+        self.assertNotIn("while (", section)
 
     def test_a_count_mutant_is_refused_by_the_same_comparison(self) -> None:
         """Mutant: the no-slot create record declares one out word where it writes two."""
@@ -23740,3 +23852,388 @@ int main(void)
                       "(unsigned int)c->samples, (unsigned int)c->delay); const uint32_t bytes = at3y_build(c);",
                       body)
         self.assertIn("const int set_rc = sceAtracSetData(id, s_at3y_track, bytes);", body)
+
+
+_ASHORT_HOST_PROLOGUE = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int SceUID;
+typedef unsigned int SceSize;
+#define PSP_O_RDONLY 0x0001
+#define PSP_O_WRONLY 0x0002
+#define PSP_O_APPEND 0x0100
+#define PSP_O_CREAT 0x0200
+#define PSP_O_TRUNC 0x0400
+#define PSP_AUDIO_NEXT_CHANNEL (-1)
+#define PSP_AUDIO_FORMAT_STEREO 0
+#define PSP_AUDIO_VOLUME_MAX 0x8000
+#define PROBE_BUILD_COMMIT "0000000000000000000000000000000000000000"
+#define PROBE_HLE_HARNESS_NO_LIFECYCLE 1
+#define SIM_REFUSED ((int)0x80268002u)
+#define SIM_NOT_RESERVED ((int)0x80260008u)
+
+/* The simulated console. Time is in microseconds; a reservation plays its queue at 44100
+   samples a second. The scenario picks one reservation (by the order of the reserves) and
+   refuses its releases, keeps its queue from draining, or refuses its rest query once its
+   blocks are queued. */
+enum { SIM_CLEAN, SIM_REFUSE_RELEASE, SIM_STUCK_DRAIN, SIM_REFUSE_REST };
+static int g_mode;
+static uint32_t g_target;
+static uint32_t g_refusals;
+static uint32_t g_now = 1000000u;
+static int g_live;
+static uint32_t g_kind;
+static int g_channel = -1;
+static uint32_t g_frames;
+static uint32_t g_queued;
+static uint32_t g_index;
+static uint32_t g_outputs;
+static uint32_t g_refused;
+static uint32_t g_reserves, g_releases, g_opens, g_opens_live, g_target_delays,
+    g_target_reads_after;
+
+static int sim_target(void)
+{
+    return g_reserves > 0u && g_index == g_target;
+}
+
+static void sim_advance(uint32_t us, int plays)
+{
+    g_now += us;
+    if (!g_live || !plays) {
+        return;
+    }
+    const uint32_t played = (uint32_t)(((uint64_t)us * 44100u) / 1000000u);
+    g_queued = played >= g_queued ? 0u : g_queued - played;
+}
+
+static int sim_reserve(uint32_t kind, int frames)
+{
+    if (g_live || frames <= 0) {
+        return SIM_REFUSED;
+    }
+    g_index = g_reserves++;
+    g_live = 1;
+    g_kind = kind;
+    g_frames = (uint32_t)frames;
+    g_queued = 0;
+    g_outputs = 0;
+    g_refused = 0;
+    return kind == 0u ? 3 : 0;
+}
+
+int sceAudioChReserve(int channel, int frames, int format)
+{
+    (void)channel;
+    (void)format;
+    const int rc = sim_reserve(0u, frames);
+    g_channel = rc >= 0 ? rc : g_channel;
+    return rc;
+}
+int sceAudioOutput2Reserve(int frames) { return sim_reserve(1u, frames); }
+int sceAudioSRCChReserve(int frames, int frequency, int channels)
+{
+    (void)frequency;
+    (void)channels;
+    return sim_reserve(1u, frames);
+}
+
+/* A blocking output queues one block and returns once the earlier blocks have played. */
+static int sim_output(uint32_t kind, const void *buf)
+{
+    if (!g_live || g_kind != kind || buf == NULL) {
+        return SIM_NOT_RESERVED;
+    }
+    g_outputs++;
+    g_queued += g_frames;
+    if (g_queued > g_frames) {
+        const uint64_t excess = g_queued - g_frames;
+        sim_advance((uint32_t)((excess * 1000000u + 44099u) / 44100u), 1);
+    }
+    return 0;
+}
+int sceAudioOutputBlocking(int channel, int volume, void *buf)
+{
+    (void)volume;
+    return channel == g_channel ? sim_output(0u, buf) : SIM_NOT_RESERVED;
+}
+int sceAudioOutput2OutputBlocking(int volume, void *buf) { (void)volume; return sim_output(1u, buf); }
+int sceAudioSRCOutputBlocking(int volume, void *buf) { (void)volume; return sim_output(1u, buf); }
+
+static int sim_rest(uint32_t kind)
+{
+    if (!g_live || g_kind != kind) {
+        return SIM_NOT_RESERVED;
+    }
+    if (sim_target() && g_outputs == 32u) {
+        g_target_reads_after++;
+        if (g_mode == SIM_REFUSE_REST) {
+            return SIM_NOT_RESERVED;
+        }
+    }
+    return (int)g_queued;
+}
+int sceAudioGetChannelRestLen(int channel) { return channel == g_channel ? sim_rest(0u) : SIM_NOT_RESERVED; }
+int sceAudioGetChannelRestLength(int channel) { return channel == g_channel ? sim_rest(0u) : SIM_NOT_RESERVED; }
+int sceAudioOutput2GetRestSample(void) { return sim_rest(1u); }
+
+/* Output2 (and SRC on its slot) refuses a release while samples are queued. */
+static int sim_release(uint32_t kind)
+{
+    g_releases++;
+    if (!g_live || g_kind != kind) {
+        return SIM_NOT_RESERVED;
+    }
+    if (g_mode == SIM_REFUSE_RELEASE && sim_target() && g_refused < g_refusals) {
+        g_refused++;
+        return SIM_REFUSED;
+    }
+    if (kind == 1u && g_queued > 0u) {
+        return SIM_REFUSED;
+    }
+    g_live = 0;
+    g_channel = -1;
+    return 0;
+}
+int sceAudioChRelease(int channel)
+{
+    if (channel != g_channel) {
+        g_releases++;
+        return SIM_NOT_RESERVED;
+    }
+    return sim_release(0u);
+}
+int sceAudioOutput2Release(void) { return sim_release(1u); }
+int sceAudioSRCChRelease(void) { return sim_release(1u); }
+
+uint32_t sceKernelGetSystemTimeLow(void) { return g_now; }
+int sceKernelDelayThread(unsigned int us)
+{
+    const int stuck = g_mode == SIM_STUCK_DRAIN && sim_target();
+    if (g_live && sim_target()) {
+        g_target_delays++;
+    }
+    sim_advance(us, !stuck);
+    return 0;
+}
+
+/* host0: the log goes to stdout; the round-trip file is kept in memory. */
+static uint8_t g_roundtrip[64];
+static size_t g_roundtrip_len;
+SceUID sceIoOpen(const char *path, int flags, int mode)
+{
+    (void)mode;
+    g_opens++;
+    if (g_live) {
+        g_opens_live++;
+    }
+    if (strncmp(path, "host0:/", 7) != 0) {
+        return -1;
+    }
+    if (strcmp(path + 7, "nakagawa_transport_write.bin") == 0) {
+        return (flags & PSP_O_WRONLY) ? 4 : 5;
+    }
+    return 3;
+}
+int sceIoWrite(SceUID fd, const void *data, SceSize size)
+{
+    if (fd == 3) {
+        return (int)fwrite(data, 1, size, stdout);
+    }
+    if (fd == 4 && size <= sizeof(g_roundtrip)) {
+        memcpy(g_roundtrip, data, size);
+        g_roundtrip_len = size;
+        return (int)size;
+    }
+    return -1;
+}
+int sceIoRead(SceUID fd, void *data, SceSize size)
+{
+    if (fd != 5 || size < g_roundtrip_len) {
+        return -1;
+    }
+    memcpy(data, g_roundtrip, g_roundtrip_len);
+    return (int)g_roundtrip_len;
+}
+int sceIoClose(SceUID fd) { return fd >= 3 ? 0 : -1; }
+"""
+
+_ASHORT_HOST_EPILOGUE = r"""
+int main(int argc, char **argv)
+{
+    if (argc != 4) {
+        return 2;
+    }
+    g_mode = strcmp(argv[1], "refuse-release") == 0 ? SIM_REFUSE_RELEASE
+           : strcmp(argv[1], "stuck-drain") == 0 ? SIM_STUCK_DRAIN
+           : strcmp(argv[1], "refuse-rest") == 0 ? SIM_REFUSE_REST : SIM_CLEAN;
+    g_target = (uint32_t)strtoul(argv[2], NULL, 10);
+    g_refusals = (uint32_t)strtoul(argv[3], NULL, 10);
+    hle_begin();
+    const int ok = hle_run();
+    hle_finish(ok);
+    fflush(stdout);
+    fprintf(stderr, "SIM ok=%d reserves=%u releases=%u live=%d opens_live=%u target_delays=%u "
+            "target_reads_after=%u\n", ok, (unsigned)g_reserves, (unsigned)g_releases, g_live,
+            (unsigned)g_opens_live, (unsigned)g_target_delays, (unsigned)g_target_reads_after);
+    return 0;
+}
+"""
+
+
+@unittest.skipUnless(_HOST_CC, "TOOLCHAIN_MISSING: no host C compiler on PATH")
+class AudioRestShortHostTests(unittest.TestCase):
+    """hle-audio-rest-short (case 206, #2361) run against a simulated console.
+
+    The case's section of probe_hle_measure.c and the shared record writer
+    (probe_hle_harness.h, hle_skip, hle_finish) are compiled for the host as written, except
+    that the ramp is filled through its plain address instead of the PSP's uncached mirror.
+    Stand-ins answer the audio, timing and host0 calls; the scenario refuses one reservation's
+    releases, keeps its queue from draining, or refuses its rest query once its blocks are
+    queued. The log the probe writes is read back by the case's own parser and the runner's
+    completion parser. This establishes the probe's control flow and its records only, never
+    PSP audio behaviour.
+    """
+
+    tmp: ClassVar[str]
+    exe: ClassVar[str]
+    SECTIONS = ("ch256", "ch768", "out2-256", "out2-768", "src768")
+    REFUSED = 0x80268002
+    NOT_RESERVED = 0x80260008
+    UNCACHED = "(volatile int16_t *)((uintptr_t)s_hle_ashort_ramp | 0x40000000u)"
+
+    @classmethod
+    def source(cls) -> str:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        probe = (fixture / "probe_hle_measure.c").read_text(encoding="utf-8")
+        ids = probe.index("#elif PSP_ORACLE_CASE == HLE_CASE_AUDIO_REST_SHORT\n")
+        ids_text = probe[probe.index("\n", ids) + 1:probe.index("#elif", ids + 1)]
+        common = probe[probe.index("#define HLE_DONE_ID"):
+                       probe.index("__attribute__((unused)) static void hle_prefill(")]
+        start = probe.index("#if PSP_ORACLE_CASE == HLE_CASE_AUDIO_REST_SHORT\n")
+        section = probe[probe.index("\n", start) + 1:
+                        probe.index("#endif /* HLE_CASE_AUDIO_REST_SHORT */", start)]
+        if section.count(cls.UNCACHED) != 1:
+            raise AssertionError("the ramp's uncached mirror moved; update the host harness")
+        section = section.replace(cls.UNCACHED, "(volatile int16_t *)s_hle_ashort_ramp")
+        return _ASHORT_HOST_PROLOGUE + ids_text + common + section + _ASHORT_HOST_EPILOGUE
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.mkdtemp(prefix="audio_rest_short_host_")
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, True)
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        source = Path(cls.tmp) / "ashort_host.c"
+        source.write_text(cls.source(), encoding="utf-8")
+        cls.exe = str(Path(cls.tmp) / "ashort_host.exe")
+        result = subprocess.run(
+            [cast(str, _HOST_CC), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-I", str(fixture),
+             "-o", cls.exe, str(source)], capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise AssertionError("the hle-audio-rest-short host harness did not compile:\n" + result.stderr)
+
+    def _run(self, mode: str = "clean", target: int = 0, refusals: int = 0) -> SimpleNamespace:
+        result = subprocess.run([self.exe, mode, str(target), str(refusals)], capture_output=True,
+                                text=True, check=False, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = result.stdout
+        sim = dict(field.split("=") for field in result.stderr.split()[1:])
+        completion = parse_probe_completion_sentinel(log)
+        records = parse_campaign_probe_output(log[:log.index("NAKAGAWA_PSP_COMPLETE")],
+                                              "hle-audio-rest-short")
+        steps = re.findall(r"^NAKAGAWA_PSP_STEP schema=1 case_id=hle-audio-rest-short step=(\S+)$",
+                           log, re.MULTILINE)
+        return SimpleNamespace(completion=completion, records=records, steps=steps,
+                               sim={key: int(value) for key, value in sim.items()})
+
+    @staticmethod
+    def _cell(run: SimpleNamespace, name: str) -> tuple[str, int, list[int]]:
+        record = run.records.results[f"audio-short-{name}"]
+        values = dict(record.values)
+        words = [int(values[f"out{i}"], 16) for i in range(len(values) - 1)]
+        return record.status, int(values["result"], 16), words
+
+    def _section_statuses(self, run: SimpleNamespace, section: str) -> set[str]:
+        return {self._cell(run, f"{section}-{suffix}")[0]
+                for suffix in ("reserve", *(f"b{b:02d}" for b in range(32)), "drain")}
+
+    def test_a_clean_run_passes_and_writes_nothing_while_reserved(self) -> None:
+        run = self._run()
+        self.assertEqual(run.completion, "PASS")
+        self.assertTrue(run.records.complete)
+        self.assertTrue(run.records.all_passed)
+        self.assertEqual(run.sim["opens_live"], 0)
+        self.assertEqual((run.sim["reserves"], run.sim["releases"], run.sim["live"]), (5, 5, 0))
+        self.assertEqual(run.steps, [f"audio-short-{s}-run" for s in self.SECTIONS])
+        for section in self.SECTIONS:
+            with self.subTest(section=section):
+                status, result, words = self._cell(run, f"{section}-drain")
+                self.assertEqual((status, result, words[1], words[3], words[4]), ("PASS", 0, 0, 1, 0))
+
+    def test_a_release_refused_three_times_then_accepted_is_a_clean_pass(self) -> None:
+        run = self._run("refuse-release", 2, 3)
+        self.assertEqual(run.completion, "PASS")
+        self.assertTrue(run.records.all_passed)
+        self.assertEqual(run.sim["opens_live"], 0)
+        self.assertEqual((run.sim["reserves"], run.sim["releases"], run.sim["live"]), (5, 8, 0))
+        status, result, words = self._cell(run, "out2-256-drain")
+        self.assertEqual((status, result, words[3], words[4]), ("PASS", 0, 4, 0))
+        self.assertEqual(run.steps, [f"audio-short-{s}-run" for s in self.SECTIONS])
+
+    def test_a_release_never_accepted_fails_the_run_and_reserves_nothing_more(self) -> None:
+        run = self._run("refuse-release", 0, 1_000_000)
+        self.assertEqual(run.completion, "FAIL")
+        self.assertTrue(run.records.complete)
+        self.assertFalse(run.records.all_passed)
+        status, result, words = self._cell(run, "ch256-drain")
+        self.assertEqual((status, result, words[3], words[4]), ("FAIL", self.REFUSED, 500, self.REFUSED))
+        self.assertIn("audio-short-ch256-release-exhausted", run.steps)
+        self.assertEqual((run.sim["reserves"], run.sim["releases"], run.sim["live"]), (1, 500, 1))
+        self.assertEqual(self._section_statuses(run, "ch256") - {"FAIL"}, {"PASS"})
+        for section in self.SECTIONS[1:]:
+            with self.subTest(section=section):
+                self.assertEqual(self._section_statuses(run, section), {"SKIP"})
+                self.assertIn(f"audio-short-{section}-not-run-reservation-outstanding", run.steps)
+                self.assertNotIn(f"audio-short-{section}-run", run.steps)
+
+    def test_a_refused_final_src_release_fails_the_run(self) -> None:
+        run = self._run("refuse-release", 4, 1_000_000)
+        self.assertEqual(run.completion, "FAIL")
+        self.assertFalse(run.records.all_passed)
+        status, result, words = self._cell(run, "src768-drain")
+        self.assertEqual((status, result, words[3]), ("FAIL", self.REFUSED, 500))
+        self.assertIn("audio-short-src768-release-exhausted", run.steps)
+        self.assertEqual((run.sim["reserves"], run.sim["live"]), (5, 1))
+        for section in self.SECTIONS[:4]:
+            self.assertEqual(self._section_statuses(run, section), {"PASS"}, section)
+
+    def test_a_drain_that_never_reaches_zero_is_a_named_failure(self) -> None:
+        run = self._run("stuck-drain", 0)
+        status, result, words = self._cell(run, "ch256-drain")
+        self.assertEqual((status, result, words[0], words[3], words[4]), ("FAIL", 0, 500, 1, 0))
+        self.assertGreater(words[1], 0)
+        self.assertIn("audio-short-ch256-drain-exhausted", run.steps)
+        self.assertFalse(run.records.all_passed)
+        # The bound is a count, not a deadline: one rest read before the 500 delayed polls and
+        # one after each (b31's two reads come first), and the release was accepted at once.
+        self.assertEqual(run.sim["target_delays"], 500)
+        self.assertEqual(run.sim["target_reads_after"], 2 + 1 + 500)
+        # The reservation was released, so the later sections still run and the run's cleanup
+        # passes; the failed drain record alone keeps the run from passing.
+        self.assertEqual(run.completion, "PASS")
+        self.assertEqual((run.sim["reserves"], run.sim["live"]), (5, 0))
+        for section in self.SECTIONS[1:]:
+            self.assertEqual(self._section_statuses(run, section), {"PASS"}, section)
+
+    def test_a_refused_rest_query_ends_the_drain_as_a_named_failure(self) -> None:
+        run = self._run("refuse-rest", 1)
+        status, result, words = self._cell(run, "ch768-drain")
+        self.assertEqual((status, result, words[0], words[1], words[3]),
+                         ("FAIL", 0, 0, self.NOT_RESERVED, 1))
+        self.assertIn("audio-short-ch768-drain-refused", run.steps)
+        self.assertFalse(run.records.all_passed)
+        self.assertEqual(run.completion, "PASS")
+        self.assertEqual(run.sim["live"], 0)

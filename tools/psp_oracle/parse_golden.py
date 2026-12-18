@@ -1998,6 +1998,21 @@ _register_campaign_probe(
     "hle-audio-rest", "PSP-HLE-AUDIO-REST-001", HLE_AUDIO_REST_ROWS,
 )
 
+# hle-audio-rest-short (206, probe_hle_measure.c): #2361's rest after each of 32 blocking outputs
+# on short-period shapes (regular stereo channels of 256 and 768 frames, the Output2 slot at 256
+# and 768, the SRC channel at 768), then the drain and the release.
+HLE_AUDIO_REST_SHORT_SECTIONS = ("ch256", "ch768", "out2-256", "out2-768", "src768")
+HLE_AUDIO_REST_SHORT_ROWS = tuple(
+    row
+    for section in HLE_AUDIO_REST_SHORT_SECTIONS
+    for row in ((f"audio-short-{section}-reserve", 3),
+                *((f"audio-short-{section}-b{block:02d}", 5) for block in range(HLE_AUDIO_REST_BLOCKS)),
+                (f"audio-short-{section}-drain", 5))
+)
+_register_campaign_probe(
+    "hle-audio-rest-short", "PSP-HLE-AUDIO-REST-002", HLE_AUDIO_REST_SHORT_ROWS,
+)
+
 # hle-utility-dialogs (161, probe_hle_measure.c): #1386 in game context. Three savedata GETSIZE
 # timing runs; then for the gamedata install dialog, netconf (action 0) and game sharing, each
 # after its precheck or net setup: one timing run (InitStart to NONE, each status change's

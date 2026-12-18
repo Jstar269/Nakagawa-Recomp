@@ -94,6 +94,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_UTILITY_NONE 140
 #define HLE_CASE_STD_HANDLES 156
 #define HLE_CASE_AUDIO_REST 159
+#define HLE_CASE_AUDIO_REST_SHORT 206
 #define HLE_CASE_SELF_STOP 167
 #define HLE_CASE_MODULE_NOSTART 196
 #define HLE_CASE_UTILITY_DIALOGS 161
@@ -195,6 +196,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-audio-rest"
 #define HLE_TEST_ID "PSP-HLE-AUDIO-REST-001"
 #define HLE_LOG "host0:/hle_audio_rest_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_AUDIO_REST_SHORT
+#define HLE_CAMPAIGN_ID "hle-audio-rest-short"
+#define HLE_TEST_ID "PSP-HLE-AUDIO-REST-002"
+#define HLE_LOG "host0:/hle_audio_rest_short_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_UTILITY_DIALOGS
 #define HLE_CAMPAIGN_ID "hle-utility-dialogs"
 #define HLE_TEST_ID "PSP-HLE-UTILITY-DIALOG-001"
@@ -5070,6 +5075,322 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_AUDIO_REST */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_AUDIO_REST_SHORT
+
+/* #2361: what a short-period channel holds when its blocking output returns. hle-audio-rest
+   (case 159, PSP-HLE-AUDIO-REST-001) measured regular stereo channels of 1024, 2048 and 4096
+   frames: at each return the channel holds one block (F or F - 64), never two. The titles of
+   #2361 output in shorter periods (256-frame blocks; 768-frame blocks, one title on the
+   Output2/SRC slot), where the runtime's release rule (#67) matters most. This case repeats
+   case 159's measurement for those shapes, in five sections:
+
+   - `ch256`, `ch768`: a regular stereo channel, sceAudioChReserve(-1, F, stereo), fed with
+     sceAudioOutputBlocking; the two rest reads are sceAudioGetChannelRestLen and
+     sceAudioGetChannelRestLength.
+   - `out2-256`, `out2-768`: the Output2 slot, sceAudioOutput2Reserve(F), fed with
+     sceAudioOutput2OutputBlocking; both rest reads are sceAudioOutput2GetRestSample, back to
+     back.
+   - `src768`: the SRC channel, sceAudioSRCChReserve(768, 44100, 2), fed with
+     sceAudioSRCOutputBlocking. It shares the Output2 slot, and the public NID corpus has no SRC
+     rest query, so both rest reads are sceAudioOutput2GetRestSample: what that query answers
+     for an SRC reservation is itself the observation.
+
+   Each section reserves, makes HLE_ASHORT_BLOCKS back-to-back blocking outputs of the same
+   F-frame buffer at volume 0x8000 and reads the rest and the system time right after each
+   return. Nothing is written to host0 between the reserve and the release (a host0 write can
+   take longer than a 256-frame block, 5.8 ms, and would starve the channel): hle_ashort_measure
+   does the reserve, the outputs, the drain and the release and writes nothing; the section's
+   one step comes before it and the records after it.
+
+   The drain and the release are bounded by count, not by time. After the last output the probe
+   reads the section's first rest query once, then while it reads more than 0 waits 1 ms and
+   reads it again, at most HLE_ASHORT_DRAIN_POLLS times (at most 501 reads). It then releases;
+   a refused release (Output2 refuses one while samples are queued, 0x80268002) is tried again
+   after a 1 ms wait, at most HLE_ASHORT_RELEASE_TRIES attempts in all. Each wait is one
+   sceKernelDelayThread of 1 ms, which returns no sooner than that. The blocking outputs have no
+   probe-side time limit: one that never returns stops the probe there, and the section's step
+   is then the log's last line.
+
+   A drain or a release the probe did not see finish is a named failure, never a pass:
+   - the rest still above 0 after the last poll: step `audio-short-<S>-drain-exhausted`;
+   - the rest query answering an error: step `audio-short-<S>-drain-refused`;
+   - every release attempt refused: step `audio-short-<S>-release-exhausted`.
+   In each case the drain record is FAIL and keeps the raw values. A section whose release was
+   never accepted leaves its reservation outstanding: the later sections reserve nothing, each
+   writes step `audio-short-<S>-not-run-reservation-outstanding` and SKIP for its cells, and the
+   run's completion status is FAIL.
+
+   The buffer is a project-written ramp of amplitude 64 (of 32767), as in case 159: quiet on the
+   speaker, no game data.
+
+   Cells, per section S (`audio-short-<S>-...`):
+   - `-reserve` (3 words): the reserve's return, F, the section kind (0 regular channel,
+     1 Output2, 2 SRC). result: the reserve's return; FAIL when the reserve fails.
+   - `-bNN`, NN = 00..31 (5 words): the time the call took (us), the time since the previous
+     return (us; for b00 the time since the reserve), the first and the second rest read, the
+     reserve's return. result: what the blocking output returned.
+   - `-drain` (5 words): the delayed polls taken, the rest at the last read, the time from the
+     last return to that read (us), the release attempts, the last attempt's return. result: the
+     last attempt's return. PASS only when the last read was 0 and the release was accepted;
+     FAIL otherwise (above).
+   A reserve that fails gives SKIP for that section's other cells; nothing else is called for
+   that section, and nothing is left reserved, so the next section runs. */
+
+#define HLE_ASHORT_SECTIONS 5u
+#define HLE_ASHORT_BLOCKS 32u
+#define HLE_ASHORT_MAX_FRAMES 768u
+#define HLE_ASHORT_AMPLITUDE 64
+#define HLE_ASHORT_DRAIN_POLLS 500u
+#define HLE_ASHORT_RELEASE_TRIES 500u
+#define HLE_ASHORT_POLL_US 1000u
+#define HLE_ASHORT_SRC_FREQUENCY 44100
+#define HLE_ASHORT_SRC_CHANNELS 2
+#define HLE_ASHORT_REGULAR 0u
+#define HLE_ASHORT_OUTPUT2 1u
+#define HLE_ASHORT_SRC 2u
+
+/* Every record name, literal, in record order: per section, the reserve, b00..b31 and the
+   drain. */
+static const char *const k_hle_ashort_names[HLE_ASHORT_SECTIONS][HLE_ASHORT_BLOCKS + 2u] = {
+    {"audio-short-ch256-reserve", "audio-short-ch256-b00", "audio-short-ch256-b01",
+     "audio-short-ch256-b02", "audio-short-ch256-b03", "audio-short-ch256-b04",
+     "audio-short-ch256-b05", "audio-short-ch256-b06", "audio-short-ch256-b07",
+     "audio-short-ch256-b08", "audio-short-ch256-b09", "audio-short-ch256-b10",
+     "audio-short-ch256-b11", "audio-short-ch256-b12", "audio-short-ch256-b13",
+     "audio-short-ch256-b14", "audio-short-ch256-b15", "audio-short-ch256-b16",
+     "audio-short-ch256-b17", "audio-short-ch256-b18", "audio-short-ch256-b19",
+     "audio-short-ch256-b20", "audio-short-ch256-b21", "audio-short-ch256-b22",
+     "audio-short-ch256-b23", "audio-short-ch256-b24", "audio-short-ch256-b25",
+     "audio-short-ch256-b26", "audio-short-ch256-b27", "audio-short-ch256-b28",
+     "audio-short-ch256-b29", "audio-short-ch256-b30", "audio-short-ch256-b31",
+     "audio-short-ch256-drain"},
+    {"audio-short-ch768-reserve", "audio-short-ch768-b00", "audio-short-ch768-b01",
+     "audio-short-ch768-b02", "audio-short-ch768-b03", "audio-short-ch768-b04",
+     "audio-short-ch768-b05", "audio-short-ch768-b06", "audio-short-ch768-b07",
+     "audio-short-ch768-b08", "audio-short-ch768-b09", "audio-short-ch768-b10",
+     "audio-short-ch768-b11", "audio-short-ch768-b12", "audio-short-ch768-b13",
+     "audio-short-ch768-b14", "audio-short-ch768-b15", "audio-short-ch768-b16",
+     "audio-short-ch768-b17", "audio-short-ch768-b18", "audio-short-ch768-b19",
+     "audio-short-ch768-b20", "audio-short-ch768-b21", "audio-short-ch768-b22",
+     "audio-short-ch768-b23", "audio-short-ch768-b24", "audio-short-ch768-b25",
+     "audio-short-ch768-b26", "audio-short-ch768-b27", "audio-short-ch768-b28",
+     "audio-short-ch768-b29", "audio-short-ch768-b30", "audio-short-ch768-b31",
+     "audio-short-ch768-drain"},
+    {"audio-short-out2-256-reserve", "audio-short-out2-256-b00", "audio-short-out2-256-b01",
+     "audio-short-out2-256-b02", "audio-short-out2-256-b03", "audio-short-out2-256-b04",
+     "audio-short-out2-256-b05", "audio-short-out2-256-b06", "audio-short-out2-256-b07",
+     "audio-short-out2-256-b08", "audio-short-out2-256-b09", "audio-short-out2-256-b10",
+     "audio-short-out2-256-b11", "audio-short-out2-256-b12", "audio-short-out2-256-b13",
+     "audio-short-out2-256-b14", "audio-short-out2-256-b15", "audio-short-out2-256-b16",
+     "audio-short-out2-256-b17", "audio-short-out2-256-b18", "audio-short-out2-256-b19",
+     "audio-short-out2-256-b20", "audio-short-out2-256-b21", "audio-short-out2-256-b22",
+     "audio-short-out2-256-b23", "audio-short-out2-256-b24", "audio-short-out2-256-b25",
+     "audio-short-out2-256-b26", "audio-short-out2-256-b27", "audio-short-out2-256-b28",
+     "audio-short-out2-256-b29", "audio-short-out2-256-b30", "audio-short-out2-256-b31",
+     "audio-short-out2-256-drain"},
+    {"audio-short-out2-768-reserve", "audio-short-out2-768-b00", "audio-short-out2-768-b01",
+     "audio-short-out2-768-b02", "audio-short-out2-768-b03", "audio-short-out2-768-b04",
+     "audio-short-out2-768-b05", "audio-short-out2-768-b06", "audio-short-out2-768-b07",
+     "audio-short-out2-768-b08", "audio-short-out2-768-b09", "audio-short-out2-768-b10",
+     "audio-short-out2-768-b11", "audio-short-out2-768-b12", "audio-short-out2-768-b13",
+     "audio-short-out2-768-b14", "audio-short-out2-768-b15", "audio-short-out2-768-b16",
+     "audio-short-out2-768-b17", "audio-short-out2-768-b18", "audio-short-out2-768-b19",
+     "audio-short-out2-768-b20", "audio-short-out2-768-b21", "audio-short-out2-768-b22",
+     "audio-short-out2-768-b23", "audio-short-out2-768-b24", "audio-short-out2-768-b25",
+     "audio-short-out2-768-b26", "audio-short-out2-768-b27", "audio-short-out2-768-b28",
+     "audio-short-out2-768-b29", "audio-short-out2-768-b30", "audio-short-out2-768-b31",
+     "audio-short-out2-768-drain"},
+    {"audio-short-src768-reserve", "audio-short-src768-b00", "audio-short-src768-b01",
+     "audio-short-src768-b02", "audio-short-src768-b03", "audio-short-src768-b04",
+     "audio-short-src768-b05", "audio-short-src768-b06", "audio-short-src768-b07",
+     "audio-short-src768-b08", "audio-short-src768-b09", "audio-short-src768-b10",
+     "audio-short-src768-b11", "audio-short-src768-b12", "audio-short-src768-b13",
+     "audio-short-src768-b14", "audio-short-src768-b15", "audio-short-src768-b16",
+     "audio-short-src768-b17", "audio-short-src768-b18", "audio-short-src768-b19",
+     "audio-short-src768-b20", "audio-short-src768-b21", "audio-short-src768-b22",
+     "audio-short-src768-b23", "audio-short-src768-b24", "audio-short-src768-b25",
+     "audio-short-src768-b26", "audio-short-src768-b27", "audio-short-src768-b28",
+     "audio-short-src768-b29", "audio-short-src768-b30", "audio-short-src768-b31",
+     "audio-short-src768-drain"},
+};
+
+static int16_t s_hle_ashort_ramp[HLE_ASHORT_MAX_FRAMES * 2u] __attribute__((aligned(64)));
+static uint32_t s_hle_ashort_rc[HLE_ASHORT_BLOCKS];
+static uint32_t s_hle_ashort_call_us[HLE_ASHORT_BLOCKS];
+static uint32_t s_hle_ashort_gap_us[HLE_ASHORT_BLOCKS];
+static uint32_t s_hle_ashort_rest_a[HLE_ASHORT_BLOCKS];
+static uint32_t s_hle_ashort_rest_b[HLE_ASHORT_BLOCKS];
+
+/* Written through the uncached mirror (address | 0x40000000), so the audio DMA reads it
+   without a cache write-back. */
+static void hle_ashort_fill(void)
+{
+    volatile int16_t *ramp =
+        (volatile int16_t *)((uintptr_t)s_hle_ashort_ramp | 0x40000000u);
+    for (uint32_t i = 0; i < HLE_ASHORT_MAX_FRAMES; i++) {
+        const int16_t v = (int16_t)((int)(i % 128u) - HLE_ASHORT_AMPLITUDE);
+        ramp[2u * i] = v;
+        ramp[2u * i + 1u] = v;
+    }
+}
+
+/* What hle_ashort_measure saw, for the section's records. */
+struct hle_ashort_run {
+    int reserved;      /* the reserve's return */
+    uint32_t polls;    /* the delayed drain polls taken */
+    int rest;          /* the rest at the last drain read */
+    uint32_t drain_us; /* the time from the last return to that read */
+    uint32_t tries;    /* the release attempts */
+    int release_rc;    /* the last attempt's return */
+};
+
+/* One section's reserve, blocking outputs, drain and release. It writes nothing to host0:
+   hle_ashort_section writes the section's one step before it and the records after it. */
+static void hle_ashort_measure(uint32_t kind, uint32_t frames, struct hle_ashort_run *run)
+{
+    run->polls = 0u;
+    run->rest = 0;
+    run->drain_us = 0u;
+    run->tries = 0u;
+    run->release_rc = 0;
+    int reserved;
+    if (kind == HLE_ASHORT_REGULAR) {
+        reserved = sceAudioChReserve(PSP_AUDIO_NEXT_CHANNEL, (int)frames, PSP_AUDIO_FORMAT_STEREO);
+    } else if (kind == HLE_ASHORT_OUTPUT2) {
+        reserved = sceAudioOutput2Reserve((int)frames);
+    } else {
+        reserved = sceAudioSRCChReserve((int)frames, HLE_ASHORT_SRC_FREQUENCY,
+                                        HLE_ASHORT_SRC_CHANNELS);
+    }
+    run->reserved = reserved;
+    if (reserved < 0) {
+        return;
+    }
+    uint32_t prev = sceKernelGetSystemTimeLow();
+    for (uint32_t b = 0; b < HLE_ASHORT_BLOCKS; b++) {
+        const uint32_t start = sceKernelGetSystemTimeLow();
+        int rc;
+        if (kind == HLE_ASHORT_REGULAR) {
+            rc = sceAudioOutputBlocking(reserved, PSP_AUDIO_VOLUME_MAX, s_hle_ashort_ramp);
+        } else if (kind == HLE_ASHORT_OUTPUT2) {
+            rc = sceAudioOutput2OutputBlocking(PSP_AUDIO_VOLUME_MAX, s_hle_ashort_ramp);
+        } else {
+            rc = sceAudioSRCOutputBlocking(PSP_AUDIO_VOLUME_MAX, s_hle_ashort_ramp);
+        }
+        const uint32_t end = sceKernelGetSystemTimeLow();
+        if (kind == HLE_ASHORT_REGULAR) {
+            s_hle_ashort_rest_a[b] = (uint32_t)sceAudioGetChannelRestLen(reserved);
+            s_hle_ashort_rest_b[b] = (uint32_t)sceAudioGetChannelRestLength(reserved);
+        } else {
+            s_hle_ashort_rest_a[b] = (uint32_t)sceAudioOutput2GetRestSample();
+            s_hle_ashort_rest_b[b] = (uint32_t)sceAudioOutput2GetRestSample();
+        }
+        s_hle_ashort_rc[b] = (uint32_t)rc;
+        s_hle_ashort_call_us[b] = end - start;
+        s_hle_ashort_gap_us[b] = end - prev;
+        prev = end;
+    }
+    int rest = kind == HLE_ASHORT_REGULAR ? sceAudioGetChannelRestLen(reserved)
+                                          : sceAudioOutput2GetRestSample();
+    uint32_t polls = 0;
+    for (; rest > 0 && polls < HLE_ASHORT_DRAIN_POLLS; polls++) {
+        sceKernelDelayThread(HLE_ASHORT_POLL_US);
+        rest = kind == HLE_ASHORT_REGULAR ? sceAudioGetChannelRestLen(reserved)
+                                          : sceAudioOutput2GetRestSample();
+    }
+    run->drain_us = sceKernelGetSystemTimeLow() - prev;
+    run->polls = polls;
+    run->rest = rest;
+    for (uint32_t t = 0; t < HLE_ASHORT_RELEASE_TRIES; t++) {
+        if (t > 0u) {
+            sceKernelDelayThread(HLE_ASHORT_POLL_US);
+        }
+        if (kind == HLE_ASHORT_REGULAR) {
+            run->release_rc = sceAudioChRelease(reserved);
+        } else if (kind == HLE_ASHORT_OUTPUT2) {
+            run->release_rc = sceAudioOutput2Release();
+        } else {
+            run->release_rc = sceAudioSRCChRelease();
+        }
+        run->tries = t + 1u;
+        if (run->release_rc >= 0) {
+            break;
+        }
+    }
+}
+
+/* One section: its step, hle_ashort_measure, then its records. `clean` is 0 when an earlier
+   section left its reservation outstanding; this section then reserves nothing, names why and
+   records SKIP. Returns 0 when a reservation is outstanding after this section, else 1. */
+static int hle_ashort_section(uint32_t idx, const char *label, uint32_t kind, uint32_t frames,
+                              int clean)
+{
+    const char *const *names = k_hle_ashort_names[idx];
+    static char step[64];
+    if (!clean) {
+        snprintf(step, sizeof(step), "audio-short-%s-not-run-reservation-outstanding", label);
+        hle_step(step);
+        hle_skip(names[0], 3);
+        for (uint32_t b = 0; b < HLE_ASHORT_BLOCKS; b++) {
+            hle_skip(names[1u + b], 5);
+        }
+        hle_skip(names[1u + HLE_ASHORT_BLOCKS], 5);
+        return 0;
+    }
+    snprintf(step, sizeof(step), "audio-short-%s-run", label);
+    hle_step(step);
+    struct hle_ashort_run run;
+    hle_ashort_measure(kind, frames, &run);
+
+    const uint32_t reserve[3] = {(uint32_t)run.reserved, frames, kind};
+    hle_record(names[0], run.reserved < 0 ? "FAIL" : "PASS", (uint32_t)run.reserved, reserve, 3);
+    for (uint32_t b = 0; b < HLE_ASHORT_BLOCKS; b++) {
+        if (run.reserved < 0) {
+            hle_skip(names[1u + b], 5);
+            continue;
+        }
+        const uint32_t out[5] = {s_hle_ashort_call_us[b], s_hle_ashort_gap_us[b],
+                                 s_hle_ashort_rest_a[b], s_hle_ashort_rest_b[b],
+                                 (uint32_t)run.reserved};
+        hle_record(names[1u + b], "PASS", s_hle_ashort_rc[b], out, 5);
+    }
+    if (run.reserved < 0) {
+        hle_skip(names[1u + HLE_ASHORT_BLOCKS], 5);
+        return 1;
+    }
+    const int drained = run.rest == 0;
+    const int released = run.release_rc >= 0;
+    if (!drained) {
+        snprintf(step, sizeof(step), "audio-short-%s-drain-%s", label,
+                 run.rest > 0 ? "exhausted" : "refused");
+        hle_step(step);
+    }
+    if (!released) {
+        snprintf(step, sizeof(step), "audio-short-%s-release-exhausted", label);
+        hle_step(step);
+    }
+    const uint32_t drain[5] = {run.polls, (uint32_t)run.rest, run.drain_us, run.tries,
+                               (uint32_t)run.release_rc};
+    hle_record(names[1u + HLE_ASHORT_BLOCKS], drained && released ? "PASS" : "FAIL",
+               (uint32_t)run.release_rc, drain, 5);
+    return released;
+}
+
+static int hle_run(void)
+{
+    hle_ashort_fill();
+    int clean = 1;
+    clean = hle_ashort_section(0u, "ch256", HLE_ASHORT_REGULAR, 256u, clean);
+    clean = hle_ashort_section(1u, "ch768", HLE_ASHORT_REGULAR, 768u, clean);
+    clean = hle_ashort_section(2u, "out2-256", HLE_ASHORT_OUTPUT2, 256u, clean);
+    clean = hle_ashort_section(3u, "out2-768", HLE_ASHORT_OUTPUT2, 768u, clean);
+    clean = hle_ashort_section(4u, "src768", HLE_ASHORT_SRC, 768u, clean);
+    return clean;
+}
+
+#endif /* HLE_CASE_AUDIO_REST_SHORT */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_UTILITY_DIALOGS || PSP_ORACLE_CASE == HLE_CASE_UTILITY_NETCONF_SHARING || PSP_ORACLE_CASE == HLE_CASE_UTILITY_ATTENDED_NETCONF || PSP_ORACLE_CASE == HLE_CASE_UTILITY_ATTENDED_SHARING || PSP_ORACLE_CASE == HLE_CASE_UTILITY_ATTENDED_GAMEDATA

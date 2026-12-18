@@ -717,7 +717,9 @@ the areas it names. Re-check live source before changing these; PR numbers are n
   neither PSP behavior nor independence. It never fills an unknown NID or unowned dispatch, enables save-data and
   flash writes whose behavior is unmeasured, or supplies behavior with no public reference; those stay named
   fail-closed boundaries, and [AGENTS.md section 3](../AGENTS.md#3-human-only-hard-stops) still forbids device writes.
-- HLE arguments 1-4 are `A0`-`A3`, 5-8 `t0`-`t3` (`stack_arg`), 9+ the stack; never read past the public signature.
+- HLE 32-bit integer and pointer argument slots 1-4 are `A0`-`A3`, 5-8 `t0`-`t3` (`stack_arg`), 9+ the stack
+  from `$sp`; a 64-bit argument takes an aligned register pair (`sceIoLseek`: `$a2`/`$a3`, whence in `$t0`), and
+  float arguments arrive in `$f12` onward. Never read past the public signature.
 
 ## Runtime Execution Model
 
@@ -1073,7 +1075,8 @@ At a PSP import/HLE boundary:
 
 1. the runtime identifies the NID/registered handler;
 2. the host implementation executes;
-3. the PSP-visible result is returned through `$v0` (`r[2]`);
+3. the PSP-visible integer result is returned through `$v0` (`r[2]`), the high word of a 64-bit result
+   through `$v1`, and a floating-point result through `$f0`;
 4. scheduler/HLE-specific state transitions occur according to that operation's semantics.
 
 Do not infer PSP correctness merely because a handler returns zero or because a route advances.
@@ -1329,6 +1332,7 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | Diagnostic stream drain (`src/rt/debug.c`, [#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) | A native thread, Windows only, started when stdout or stderr is redirected | Every 50 ms it writes the C runtime's buffered stdout and stderr text to the log. It reads no guest memory and writes nothing the guest reads, so a paused guest observes nothing. |
 | Android output pump (`src/core/nk_platform_posix.c`, [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)) | A native thread, Android only, started by `nk_platform_host_startup` | An app process's stdout and stderr go nowhere on Android, so it copies their text, line by line, to the system log and to the run log. It reads no guest memory and writes nothing the guest reads, so a paused guest observes nothing. |
 | Texture-scaling workers (`src/rt/gpu_sdl3vk/tex_scale.c`, [#1273](https://github.com/Jstar269/nakagawa-recomp/issues/1273)) | Two native threads, started at the first scaling job of an Enhanced or Ace run with `texscale` on | They scale a host copy of texels the renderer already decoded and write only a host buffer. The runtime thread takes a finished copy at a later texture lookup, so nothing reaches guest memory except through the GE rendering row below, and a paused guest observes nothing. |
+| Archive discovery opens (`src/rt/hle_data.c` `archive_mount_parallel`, [#4813](https://github.com/Jstar269/nakagawa-recomp/issues/4813)) | Up to 15 native helper threads, Windows only, while `sr_host_data_prepare` mounts 32 or more archives at game start; joined before it returns | Each opens a staged archive and reads its member table into host memory, writing only its own result slot. The runtime thread joins them and mounts the archives in sorted order before the scheduler or any guest thread exists (`src/rt/driver.c`), so there is no guest to observe them. |
 | RetroAchievements frame service (`src/core/nk_platform_win32.c`, [#1316](https://github.com/Jstar269/nakagawa-recomp/issues/1316)) | A native thread in the player's process, not the runtime's, Windows only, started when a game is launched with achievements on | At each delivered VBLANK the runtime signals it and waits on the runtime thread (`sched_set_vblank_host`) until it answers, so the guest is stopped while it reads the shared guest memory once for that frame through rcheevos. It writes no guest memory. When the player stops serving, the runtime's next VBLANK sees the stop and turns its hook off. |
 | Preemption timer (`src/rt/sched.c`, [#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) | A native thread, paced runs started by the driver | It sleeps until the earliest timed wait of a thread stronger than the running one runs out, then ends the running slice so the next yield point enters the scheduler. It reads no guest memory and writes only the slice counter and `sr_preempt_due`, which the runtime thread resets at every switch, so a paused guest observes nothing. A yield point counts the slice with a plain load and store, not a locked read-modify-write, and also ends it while `sr_preempt_due` is raised, so a count that overwrites the timer's store still ends the slice ([#3983](https://github.com/Jstar269/nakagawa-recomp/issues/3983)). The timer's thread and the runtime thread that starts it ask the host for high priority. On Windows that needs no privilege; on Linux it means nice -10, which an ordinary session refuses (and which threads the runtime thread creates later inherit when it is granted). A refusal leaves normal priority and is logged once, with its cause. |
 | Host worker (`src/rt/sched.c` `sched_host_work_*`, [#2361](https://github.com/Jstar269/nakagawa-recomp/issues/2361)) | A native thread, started at the first item of a paced run | It makes a host call that would block the runtime thread: today a `sceIoRead`'s read of the disc image (`io_disc_fetch_run` in `src/rt/hle_io.c`), into a host buffer. It reads and writes no guest memory. The guest thread that asked waits in the scheduler and copies the bytes itself when its wait ends, so a paused guest, whose threads do not run, takes nothing; the read's results, refusals and position are the same call's as without the worker. Under the turbo and deterministic clocks nothing is handed over. |
@@ -1341,7 +1345,7 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | GE rendering and readback (`src/rt/gpu_sdl3vk/ge_gpu.c`) | The host GPU | Results reach guest memory only through the read barrier the runtime thread takes before a guest read or a present. Its timing changes when bytes are copied, never what the guest reads. |
 
 Two source guards in `tools/test_sched_invariants.py` keep this table complete. One fails when a
-native thread creator appears outside the ad hoc relay DNS resolver, keyboard, diagnostic-stream, Android output-pump, texture-scaling and scheduler files, or a third one in the scheduler's (it has the preemption timer and the host worker). The other fails when a host callback
+native thread creator appears outside the ad hoc relay DNS resolver, keyboard, diagnostic-stream, Android output-pump, texture-scaling, archive-discovery and scheduler files, or a third one in the scheduler's (it has the preemption timer and the host worker). The other fails when a host callback
 entry appears that is not listed above: SDL audio, timer, event-watch and dialog callbacks, OS
 thread pools, waits, timers, completion routines, and Media Foundation work queues. Before new
 host work is added, its row must say how a paused guest is kept from observing it.

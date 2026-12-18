@@ -241,6 +241,10 @@ CASE_ID = 199
 # 159: #279's audio channel rest length at each blocking-output return (1024, 2048, 4096).
 else ifeq ($(CASE),hle-audio-rest)
 CASE_ID = 159
+# 206: #2361's short-period audio: the rest at each blocking-output return on 256- and 768-frame
+# stereo channels, the Output2 slot (256, 768) and the SRC channel (768 at 44100 Hz).
+else ifeq ($(CASE),hle-audio-rest-short)
+CASE_ID = 206
 # 161: #1386's utility dialog status timing and wrong-state answers, in game context.
 else ifeq ($(CASE),hle-utility-dialogs)
 CASE_ID = 161
@@ -738,6 +742,9 @@ OBJS = $(BUILD_DIR)/probe_hle_nostart_helper.o
 LDFLAGS += -nostartfiles -Wl,-e,0xffffffff
 else ifeq ($(CASE),hle-audio-rest)
 TARGET = $(BUILD_DIR)/hle_audio_rest
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-audio-rest-short)
+TARGET = $(BUILD_DIR)/hle_audio_rest_short
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-utility-dialogs)
 TARGET = $(BUILD_DIR)/hle_utility_dialogs

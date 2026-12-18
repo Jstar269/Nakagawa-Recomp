@@ -1,6 +1,7 @@
 # Release candidate scope and qualification guide
 
-Status: CURRENT. The maintained release candidate specification. The current release is v0.0.4; its [release notes](RELEASE_NOTES_v0.0.4.md) say what it holds. The release in development is v0.1.0 ([milestone](https://github.com/Jstar269/nakagawa-recomp/milestone/3)). This document does not create a Git tag, GitHub Release or release asset (AGENTS.md § 3).
+Status: CURRENT. This guide covers release candidates. The [release manifest](../assets/release_manifest.json)
+sets the version to package. This document does not create a Git tag, GitHub Release or release asset (AGENTS.md § 3).
 
 ## Release version
 
@@ -9,7 +10,7 @@ Status: CURRENT. The maintained release candidate specification. The current rel
 built from an exact, reproducible, publication-clean commit on `main`, whose release manifest and player version
 read `0.0.4`. Like `v0.0.3`, `v0.0.4` is published as the portable Windows ZIP only: the Windows installer this
 guide describes is not built or attached for it.
-After it, `main` builds `0.1.0-dev` again, and the next release, v0.1.0, follows the same procedure.
+After it, `main` builds `0.1.0-dev` again, and the next release, [v0.1.0](RELEASE_NOTES_v0.1.0.md), follows the same procedure.
 Each release follows the procedure below and updates the supported-versions table in
 [`SECURITY.md`](../SECURITY.md#supported-versions). An older proposal for a `0.1.0-preview.1` version is withdrawn.
 
@@ -88,6 +89,15 @@ mingw32-make --no-print-directory display-smoke
 
 ## Recreate the package
 
+Before freezing the candidate, match `docs/RELEASE_NOTES_v<version>.md` to the version in
+`assets/release_manifest.json`. Finish the download checks for the files being shipped, resolve and remove
+all release-day comments, and replace the draft status. Keep the licence and copyright comments.
+Stop the freeze if any of these steps is incomplete.
+
+Both Windows layouts use that version for the notes and the link in `START HERE.txt`. When a linked page
+is only in the bundled source, the packaged copy points there so it opens offline. A missing target stops
+packaging before the ZIP is written.
+
 Start from the fresh clone above. The full-history check visits every local ref, including stashes,
 so a long-lived development checkout can make it much slower.
 
@@ -155,7 +165,8 @@ The packaged player binaries and runtime closure are copied byte-for-byte from t
 At candidate freeze, the maintainer-selected trust anchor is the detailed `IMPLEMENTATION_PROVENANCE.json` from the external authority repository, never a candidate-committed public ledger. Verify the frozen main commit's admissions, commit and push truthful authority changes, then copy the ledger from that exact authority commit to an external immutable file. Record the full candidate SHA, authority commit SHA, and copied ledger SHA-256 together in #278. Set `NAKAGAWA_TRUSTED_PUBLIC_LEDGER` to that detailed copy and do not edit or regenerate it. Different source bytes require a fresh freeze and binding. The export audit consumes a hashed public `entries` projection; the commands below independently generate and verify that projection from the selected detailed authority instead of trusting the candidate's copy, which carries claims only.
 
 ```powershell
-$Version = '0.0.4'
+$Version = (Get-Content -LiteralPath 'assets/release_manifest.json' -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).version
+if ($Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$') { throw 'Invalid release manifest version.' }
 $CandidateSha = $env:NAKAGAWA_CANDIDATE_SHA
 $FrozenCandidateSha = (git rev-parse HEAD).Trim()
 if ($CandidateSha -notmatch '^[0-9a-f]{40}$' -or $FrozenCandidateSha -ne $CandidateSha) {
@@ -188,7 +199,6 @@ $DetailedLedger = $env:NAKAGAWA_TRUSTED_PUBLIC_LEDGER
 $Stage = Join-Path $ArtifactRoot "nakagawa-recomp-$Version-windows-x64"
 $Bin = Join-Path $Stage 'bin'
 $Source = Join-Path $Stage 'source'
-$PackageDocs = Join-Path $Stage 'docs'
 $Zip = Join-Path $ArtifactRoot "nakagawa-recomp-$Version-windows-x64.zip"
 $ZipRecord = Join-Path $ArtifactRoot 'portable-zip-record.json'
 
@@ -235,12 +245,11 @@ $ApprovedBundle = $AttestedBundle
 function New-WindowsReleaseLayout([string]$Layout) {
     $Bin = Join-Path $Layout 'bin'
     $Source = Join-Path $Layout 'source'
-    $PackageDocs = Join-Path $Layout 'docs'
     New-Item -ItemType Directory -Path $Source -Force | Out-Null
     python tools/build_public_export.py --public-safe-profile --export-dir $Source --trusted-ledger $TrustedLedger
     if ($LASTEXITCODE -ne 0) { throw 'Building the frozen source export failed.' }
 
-    New-Item -ItemType Directory -Path $Bin, $PackageDocs -Force | Out-Null
+    New-Item -ItemType Directory -Path $Bin -Force | Out-Null
     Get-ChildItem -LiteralPath (Join-Path $ApprovedBundle 'bin') -Force | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination $Bin -Recurse -Force
     }
@@ -260,7 +269,6 @@ function New-WindowsReleaseLayout([string]$Layout) {
     Copy-Item README.md (Join-Path $Layout '.')
     # RecompLauncher reads its setup file at the top of the ZIP, beside bin\ (docs/SETUP.md).
     Copy-Item recomplauncher.json (Join-Path $Layout '.')
-    Copy-Item docs\PREVIEW_RELEASE.md, docs\SETUP.md, docs\SMOKE_TEST.md, docs\RELEASE_NOTES_v0.0.4.md $PackageDocs
     # The pictures the root README shows, at the same relative paths, so the packaged README displays them.
     $ReadmeImages = Select-String -LiteralPath README.md -Pattern 'docs/(?:images|media)/[A-Za-z0-9._/-]+' -AllMatches |
         ForEach-Object { $_.Matches.Value } | Sort-Object -Unique
@@ -269,15 +277,6 @@ function New-WindowsReleaseLayout([string]$Layout) {
         New-Item -ItemType Directory -Path (Split-Path -Parent $Destination) -Force | Out-Null
         Copy-Item -LiteralPath $Image -Destination $Destination
     }
-    # One plain pointer at the top of the extracted folder.
-    @(
-        "Nakagawa Recomp $Version",
-        '',
-        'Extract the whole ZIP into a new folder first. This can take a few minutes.',
-        'When extraction finishes, open the bin folder and run nakagawa_player.exe.',
-        'To check the download first, see docs\RELEASE_NOTES_v0.0.4.md, "Checking your download".',
-        'You need your own copy of a PSP game; nothing in this folder contains game data.'
-    ) | Set-Content -LiteralPath (Join-Path $Layout 'START HERE.txt') -Encoding utf8NoBOM
     Copy-Item (Join-Path $Bin 'THIRD_PARTY_NOTICES') $Layout -Recurse
     Copy-Item (Join-Path $Bin 'THIRD_PARTY_NOTICES.txt'), (Join-Path $Bin 'SOURCE.txt'), (Join-Path $Bin 'RELINK.md') $Layout
     Copy-Item -LiteralPath $ApprovedPrereqs -Destination (Join-Path $Layout 'prereqs') -Recurse
@@ -310,6 +309,8 @@ function New-WindowsReleaseLayout([string]$Layout) {
         throw 'Export metadata is outside the source export folder.'
     }
     Remove-Item -LiteralPath $ExportGit -Recurse -Force
+    python tools/stage_install.py --stage-release-docs $Layout $Version
+    if ($LASTEXITCODE -ne 0) { throw 'Staging or checking the release pages failed.' }
 }
 
 # Assemble both layouts from the verified inputs. A copy of $Stage supplies no
@@ -731,7 +732,8 @@ Steps:
 4. Check the download and extract it:
 
    ```powershell
-   $Zip = Join-Path $env:USERPROFILE 'Acceptance\nakagawa-recomp-0.0.4-windows-x64.zip'
+   $Version = Read-Host 'Enter the release version without the leading v'
+   $Zip = Join-Path $env:USERPROFILE "Acceptance\nakagawa-recomp-$Version-windows-x64.zip"
    $Expected = (Get-Content -LiteralPath "$Zip.sha256" -Raw).Split(' ')[0]
    if ((Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Expected) { throw 'ZIP hash mismatch' }
    Expand-Archive -LiteralPath $Zip -DestinationPath (Join-Path $env:USERPROFILE 'Nakagawa')
@@ -762,7 +764,7 @@ engine's name and label with the release records. Report each false positive to 
 
 In the release notes, point readers who get an antivirus detection to the download's checksum and build
 attestation checks. If both checks pass, ask them to report the detection as a possible false positive to their
-antivirus vendor. [Download guidance](../README.md#download)
+antivirus vendor. [Download guidance](FIRST_GAME.md#3-extract-and-start)
 
 ## Withdraw a harmful release
 

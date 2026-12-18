@@ -311,6 +311,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `LAUNCH_TIMEOUT_PRESENTING` | report | The launch's time limit stopped the game while it was still presenting new frames: one arrived in the last 10 seconds of the launch (or the last half of a shorter limit). Nothing had stopped the game. |
 | `LOOSE_CONTENT_ROOTS_UNAVAILABLE` | report | The manifest's loose-content folders could not be resolved against the title's data folder for the launch. |
 | `MANIFEST_MISMATCH` | player | Launch preparation failed with an error about the title's manifest, profile or catalogue entry. |
+| `MEMSTICK_ROOT_REFUSED` | player | The game could not start because Nakagawa refused the Memory Stick folder. Use a separate folder on an internal drive, such as a folder inside Documents. If you set `SR_MEMSTICK`, change it to that folder or remove the setting to use the default. |
 | `MIGRATION_COPY_INCOMPLETE` | player | Named with `SAVES_NOT_MOVED`: the first save move could not complete a copy or verification step, and no more specific code was reported. The old save folders are unchanged. The next launch on the same shared stick can resume from a verified checkpoint or replan if the old saves changed. |
 | `MIGRATION_COPY_MISMATCH` | player | Named with `SAVES_NOT_MOVED`: while the first move was promoting its copies, the staging folder could not be set up, or the staged store did not match the saved plan's fingerprints (a save missing, extra or different). The staged store was not put in place as the stick and stays in the staging folder, and the old save folders are unchanged. |
 | `MIGRATION_DESTINATION_CONFLICT` | player | On its own or with `SAVES_NOT_MOVED`, the move stopped because Nakagawa could not verify the destination. A file already copied may be missing or different, or a folder may be there without a record that the move created it. Leave the original save folders and any files already copied in place. |
@@ -382,6 +383,8 @@ Do not rename, remove or rewrite modules in the original image.
 | `ANDROID_SDL3_HEADERS_MISSING` | player | Build for Android: SDL3's headers were not found beside the build tools. |
 | `BUILD_LIBRARIES_MISSING` | route | A Linux package build was asked for on a system without SDL3's or Vulkan's development files (headers and link libraries), which a game is compiled and linked against. The message names each missing piece and the package that provides it. When the check of Vulkan's files could not give an answer (no Make or compiler, a Makefile or `LIBS` that Make or the shell cannot read, or a link that reports neither a definition nor an unresolved reference of the loader's entry point `vkGetInstanceProcAddr`), the message says so and why; a check with no answer never passes. Nothing was generated or compiled. `nk_cli.py build-package` reports it as a failed `preflight`, which the player shows as "Build not started". |
 | `BUILD_TOOLCHAIN_MISSING` | player | The build tools are not installed. |
+| `BUILD_TOOLS_BLOCKED` | player | Build, or Settings > Notices, found something in the downloaded build tools folder that downloading the tools again cannot replace: a folder where a tool's file belongs, a file where a folder belongs, or a link or junction inside the folder (the whole folder may be moved and replaced by a link or junction; a link to a folder that cannot be found is reported here too). No download was offered and nothing was changed. The card names the folder and the path; moving that item away, or Remove build tools in Settings, clears it. |
+| `BUILD_TOOLS_UNCHECKED` | player | Build, or Settings > Notices, could not finish checking the downloaded build tools: a file or folder in the build tools folder could not be read (access denied, a disconnected drive), or `installed.json` lists more files than the player checks or a GCC version it cannot read. Nothing was downloaded or changed. The card names the folder and what stopped the check, and Build offers Try again. |
 | `CACHE_CLEAR_FAILED` | player | Some files in the shared-library cache could not be removed. |
 | `CANCELLED` | decrypt, disc, player | The operation was cancelled; nothing was kept. |
 | `CHEAT_DB_BAD_ARGUMENT` | player | A cheat database step was given no pinned source, file or transport. |
@@ -392,7 +395,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `CHEAT_DB_IO_ERROR` | player | The cheat database could not be read or written in the user data folder. |
 | `CHEAT_DB_LIST_INVALID` | player | The list of cheat database sources is not valid, or names a source that is not pinned. |
 | `CHEAT_DB_LIST_VERSION` | player | The list of cheat database sources is a newer version than this player reads. |
-| `CHEAT_DB_NOT_A_DATABASE` | player | The file is not a usable cheat database. It may contain a cheat outside every game or a cheat that starts enabled. |
+| `CHEAT_DB_NOT_A_DATABASE` | player | The file is not a usable cheat database: it is not a CWCheat file, it has a cheat outside every game's `_S` line, or no game in it has a cheat. A cheat's state character is not a reason: `_C1` and a typo such as `_CO` are imported off. Nothing is changed. |
 | `CHEAT_DB_NOT_REACHED` | player | The cheat database host did not answer. |
 | `CHEAT_DB_OUT_OF_MEMORY` | player | There was not enough memory to hold the cheat database. |
 | `CHEAT_DB_REDIRECT_REFUSED` | player | The cheat database answer came from a host other than `raw.githubusercontent.com`. |
@@ -403,7 +406,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `DATA_DIR_UNAVAILABLE` | route, player | Nakagawa's data folder is not available. |
 | `DESTINATION_WRITE_FAILED` | player | A verified download could not be moved into place, or its downloads folder could not be prepared. |
 | `DISC_IMPORT_FAILED` | player | The launcher could not copy the picked Android document into its library. The message names the cause. |
-| `DISC_PATH_TOO_LONG` | player | The disc image picked in the file picker is in a folder too deep to read, so it was not added. |
+| `DISC_PATH_TOO_LONG` | player | The disc image picked in the file picker, or dropped alone on the window, is in a folder too deep to read, so it was not added. |
 | `DISK_FULL` | player | The disk is full. |
 | `DISK_WRITE_FAILED` | player | The Python runtime's staging folder could not be prepared, or its files could not be moved into app data. |
 | `ERROR_UNKNOWN` | player | The player raised an error without a code. This is a defect in the player. |
@@ -505,6 +508,7 @@ name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<nam
 | Boundary | Issue | Meaning |
 | --- | --- | --- |
 | `aot-return-target-mismatch` | 1034 | A translated function returned to an address that is neither its caller's resume point nor the resume point of an enclosing call. |
+| `display-unsupported` | 4545 | The game window cannot use the display: it offers no picture mode the window can show the game, its pause menu and its HUD in (a display set to HDR only, for example), its picture modes lack a use the window draws with, or their list kept changing while it was read. At the start no window opens and the game does not start; while the game runs, the display changed or the window moved to such a display. The runtime prints `DISPLAY_UNSUPPORTED`; the launcher's card says the game can't be shown on this display and to try HDR off or another display. |
 | `graphics-device-lost` | 3741 | The graphics device was lost (the driver may have reset) or presenting could not recover, so no more frames can be shown. The runtime prints `RENDERER_LOST` and stops as a closed window does; the launcher's card says the graphics device was lost. |
 | `guest-deadlock` | 3382 | A game thread waits on a kernel object, another thread's end, the pad or the VBLANK, and nothing the runtime runs can wake one. The runtime prints `GUEST_DEADLOCK` with each thread's wait and ends with status 12; a bring-up report names it `RUNTIME_SEMANTIC_BOUNDARY` with the runtime boundary `GUEST_DEADLOCK`. |
 | `host-fiber-stack-bounds-unavailable` | 118 | The dispatcher could not measure the host fiber stack before a nested guest call. |

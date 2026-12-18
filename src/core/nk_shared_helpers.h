@@ -200,6 +200,39 @@ typedef enum {
 const char *nk_twin_refusal_event(NkTwinRefusal reason);
 NkTwinRefusal nk_twin_refusal_event_parse(const char *line);
 
+/* A save directory the runtime's save recovery refused (#4584): it kept every file but cannot
+ * use the directory, so every later load and save of it fails until it is repaired. The runtime
+ * writes one line when a directory is first refused in a run, and one when a later recovery of
+ * that directory in the same run succeeds:
+ *   BOOT_EVENT phase=savedata_recovery_refused save=<name> refused=<count>
+ *   BOOT_EVENT phase=savedata_recovered save=<name> refused=<count>
+ * <name> is the save's own folder under PSP/SAVEDATA (the game's gameName and saveName), never a
+ * host path, as one token: a byte outside printable ASCII, a space, '%', '=', '/' or '\' is
+ * written as %XX (two upper-case hex digits), so two folders never share a token and the parser
+ * gets the folder's own name back. <count> is how many save folders the run holds refused once
+ * this event has happened; a folder the runtime had no memory left to keep is counted at each of
+ * its refusals and never named as recovered (savedata.c), so the count can be too high, never too
+ * low. After the run the player's notice names up to four of the saves still refused at its end
+ * and says how many more there are. */
+#define NK_SAVEDATA_EVENT_NAME_MAX 64u  /* a folder name, its NUL included */
+#define NK_SAVEDATA_EVENT_LINE_MAX 320u /* a whole line, its NUL included */
+typedef enum {
+    NK_SAVEDATA_EVENT_NONE = 0,
+    NK_SAVEDATA_EVENT_REFUSED,
+    NK_SAVEDATA_EVENT_RECOVERED,
+} NkSavedataEvent;
+
+/* The line for kind, name and refused, without a newline, in out; its length, or 0 (out empty)
+ * when kind is NONE, name is empty or not shorter than NK_SAVEDATA_EVENT_NAME_MAX, or out is too
+ * small. */
+size_t nk_savedata_event_format(NkSavedataEvent kind, const char *name, unsigned long refused,
+                                char *out, size_t out_size);
+/* The kind of a savedata event line, with its folder's own name in name and its count in
+ * *refused (NONE, name empty and *refused 0, for any other line, or for a token that is empty,
+ * badly encoded or whose name does not fit name_size, or a line with no count). */
+NkSavedataEvent nk_savedata_event_parse(const char *line, char *name, size_t name_size,
+                                        unsigned long *refused);
+
 
 /* What the GPU GE renderer, while it runs, hands to the software renderer instead of drawing it
  * (#2151), in the order of ge_gpu.h's GEGPU_FALLBACK_* reasons (ge_gpu.h checks that they
