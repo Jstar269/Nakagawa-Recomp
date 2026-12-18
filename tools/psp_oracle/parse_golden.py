@@ -2064,6 +2064,7 @@ HLE_ADHOC_PDP_ROWS = (
     ("pdp-create", 11), ("pdp-mac", 2), ("pdp-create-args", 10), ("pdp-sockets", 6),
     ("pdp-self-group", 9), ("pdp-buf-1024x200", 12),
     ("pdp-buf-400x200", 12), ("pdp-buf-1024x4", 12), ("pdp-buf-128x200", 12),
+    ("pdp-buf-4096x4", 12), ("pdp-buf-1024x1", 12), ("pdp-buf-1024x8", 12),
     ("pdp-recv-short", 6), ("pdp-send-len", 6), ("pdp-leave", 11), ("pdp-term", 9),
     ("pdp-switch-end", 2), ("pdp-watchdog", 4),
 )

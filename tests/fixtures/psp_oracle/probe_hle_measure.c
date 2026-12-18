@@ -3520,13 +3520,19 @@ static int hle_run(void)
      source port; 1/0: source MAC equals own; 1/0: payload intact; A's rcvdData from GetPdpStat
      after HLE_PDP_QUEUE_VBLANKS and before the receive; the stale datagrams drained from A
      before the send. (Delivery before any group is not measured: there is no address then.)
-   - pdp-buf-1024x200, pdp-buf-400x200, pdp-buf-1024x4, pdp-buf-128x200 (12 each), only when
-     the self row delivered (SKIP 3 otherwise): socket C (buffer size B) gets K datagrams of S
-     bytes from B with no receive between them, each numbered in its first four bytes: C's
+   - pdp-buf-1024x200, pdp-buf-400x200, pdp-buf-1024x4, pdp-buf-128x200, pdp-buf-4096x4,
+     pdp-buf-1024x1, pdp-buf-1024x8 (12 each), only when the self row delivered (SKIP 3
+     otherwise): socket C (buffer size B) gets K datagrams of S bytes from B with no receive
+     between them, each numbered in its first four bytes (in its only byte when S is 1): C's
      create return; the sends that returned 0; the first non-zero send return and its index (0
      and K when none); GetPdpStat's return and C's rcvdData after HLE_PDP_QUEUE_VBLANKS; the
-     datagrams then received; the first and last number received; 1/0: the numbers received
-     were consecutive; the return that ended the drain; C's delete.
+     datagrams then received, by at most K + 1 receives; the first and last number received;
+     1/0: the numbers received were consecutive; the return that ended the drain; C's delete.
+     The last three cells (#4859) tell a fixed limit on the number of datagrams a socket keeps
+     from a per-datagram cost: a PSP-3000 kept 50 of 80 four-byte datagrams in 1024 bytes
+     (2026-12-17). A fixed limit keeps the same count in all three; a cost that grows with the
+     buffer keeps more in 4096 bytes; a cost per datagram plus its payload keeps more one-byte
+     than eight-byte datagrams in the same buffer.
    - pdp-recv-short (6), only when the self row delivered: one 200-byte datagram to A, then a
      receive with a 100-byte length: its return and the length word it left; a receive with a
      2048-byte length: its return, length word and 1/0 payload intact; the next receive's return.
@@ -3576,7 +3582,7 @@ static int hle_run(void)
 #define HLE_PDP_SKIP_SETUP 1u
 #define HLE_PDP_SKIP_WATCHDOG 2u
 #define HLE_PDP_SKIP_NO_LOOPBACK 3u
-#define HLE_PDP_MEASURE_ROWS 16u
+#define HLE_PDP_MEASURE_ROWS 19u
 #define HLE_PDP_WAIT_WOULD_BLOCK 0x80410709u
 
 typedef struct HlePdpRow {
@@ -3598,6 +3604,9 @@ static const HlePdpRow k_hle_pdp_rows[] = {
     {"pdp-buf-400x200", HLE_PDP_BUF_WORDS},
     {"pdp-buf-1024x4", HLE_PDP_BUF_WORDS},
     {"pdp-buf-128x200", HLE_PDP_BUF_WORDS},
+    {"pdp-buf-4096x4", HLE_PDP_BUF_WORDS},
+    {"pdp-buf-1024x1", HLE_PDP_BUF_WORDS},
+    {"pdp-buf-1024x8", HLE_PDP_BUF_WORDS},
     {"pdp-recv-short", 6u},
     {"pdp-send-len", 6u},
     {"pdp-leave", HLE_PDP_EVENT_WORDS},
@@ -3607,7 +3616,8 @@ static const HlePdpRow k_hle_pdp_rows[] = {
 };
 #define HLE_PDP_ROWS (sizeof(k_hle_pdp_rows) / sizeof(k_hle_pdp_rows[0]))
 
-/* The buffer cells: receive buffer size, datagram length, datagrams sent. */
+/* The buffer cells: receive buffer size, datagram length, datagrams sent. A cell's drain makes
+   at most count + 1 receives. */
 typedef struct HlePdpBufCell {
     uint32_t bufsize;
     uint32_t len;
@@ -3619,6 +3629,9 @@ static const HlePdpBufCell k_hle_pdp_buf_cells[] = {
     {400u, 200u, 4u},
     {1024u, 4u, 80u},
     {128u, 200u, 1u},
+    {4096u, 4u, 240u},
+    {1024u, 1u, 80u},
+    {1024u, 8u, 80u},
 };
 #define HLE_PDP_BUF_CELLS (sizeof(k_hle_pdp_buf_cells) / sizeof(k_hle_pdp_buf_cells[0]))
 
@@ -3929,7 +3942,7 @@ static void hle_pdp_buf_row(uint32_t index)
     hle_step("pdp-buf-drain");
     uint32_t got = 0u, contiguous = 1u, prev = 0u;
     w[10] = HLE_SENTINEL;
-    for (uint32_t i = 0; i < HLE_PDP_DRAIN_MAX; i++) {
+    for (uint32_t i = 0; i <= cell->count; i++) {
         uint32_t len = 0u;
         const int rc = hle_pdp_recv(id, HLE_PDP_PAYLOAD_MAX, &len, NULL);
         if (rc != 0) {

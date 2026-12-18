@@ -18428,7 +18428,11 @@ int main(int argc, char **argv)
                                              ("pdp-buf-400x200", 2, 0, 1, 400),
                                              ("pdp-buf-1024x4", 64, 0, 63, 256),
                                              ("pdp-buf-128x200", 0, 0xA5A5A5A5,
-                                              0xA5A5A5A5, 0)):
+                                              0xA5A5A5A5, 0),
+                                             # #4859's cells: the runtime keeps 64 in each.
+                                             ("pdp-buf-4096x4", 64, 0, 63, 256),
+                                             ("pdp-buf-1024x1", 64, 0, 63, 64),
+                                             ("pdp-buf-1024x8", 64, 0, 63, 512)):
             words = hexes(row)
             self.assertEqual(words[1:4], [words[1], 0, words[1]])
             self.assertEqual(words[4:12], [0, rcvd, held, first, last, 1, 0x80410709, 0], row)
@@ -18439,20 +18443,21 @@ int main(int argc, char **argv)
         self.assertEqual(runs["normal"][-1], "complete 1")
         quiet = {line.split()[1]: line.split()[2:] for line in runs["no-loopback"]
                  if line.startswith("row ")}
-        self.assertEqual(names[9:14], ["pdp-buf-1024x200", "pdp-buf-400x200", "pdp-buf-1024x4",
-                                       "pdp-buf-128x200", "pdp-recv-short"])
-        for name in names[9:14]:
+        self.assertEqual(names[9:17], ["pdp-buf-1024x200", "pdp-buf-400x200", "pdp-buf-1024x4",
+                                       "pdp-buf-128x200", "pdp-buf-4096x4", "pdp-buf-1024x1",
+                                       "pdp-buf-1024x8", "pdp-recv-short"])
+        for name in names[9:17]:
             self.assertEqual(quiet[name][:2], ["SKIP", "00000003"])
         self.assertEqual(quiet["pdp-send-len"][0], "PASS")
         failed = {line.split()[1]: line.split()[2:] for line in runs["failed-load"]
                   if line.startswith("row ")}
-        for name in names[2:16]:
+        for name in names[2:19]:
             self.assertEqual(failed[name][:2], ["SKIP", "00000001"])
         self.assertEqual(failed["pdp-term"][2:], ["a5a5a5a5"] * 8 + ["00000000"])
         hang = {line.split()[1]: line.split()[2:] for line in runs["recv-hang"]
                 if line.startswith("row ")}
         self.assertIn("terminated 1", runs["recv-hang"])
-        for name in names[8:16]:
+        for name in names[8:19]:
             self.assertEqual(hang[name][:2], ["SKIP", "00000002"])
         # The teardown deletes the two sockets the ended worker held.
         self.assertEqual(hang["pdp-term"][3:5], ["00000000", "00000000"])
@@ -18465,7 +18470,7 @@ int main(int argc, char **argv)
         lone = {line.split()[1]: line.split()[2:] for line in runs["no-group-address"]
                 if line.startswith("row ")}
         self.assertEqual(lone["pdp-mac"], ["PASS", "80410180", "80410180", "00000000"])
-        for name in names[6:15]:
+        for name in names[6:18]:
             self.assertEqual(lone[name][:2], ["SKIP", "00000001"])
         self.assertEqual(lone["pdp-leave"][:3], ["PASS", "00000000", "00000000"])
         self.assertEqual(lone["pdp-term"][0], "PASS")
@@ -18497,7 +18502,7 @@ int main(int argc, char **argv)
         # The teardown worker could not be ended: the measuring rows are out, nothing after.
         lines = runs["teardown-terminate-fails"]
         self.assertEqual([line.split()[1] for line in lines if line.startswith("row ")],
-                         names[:16])
+                         names[:19])
         self.assertEqual(lines[-3:], ["terminate failed 2", "step pdp-unsafe-teardown-worker",
                                       "parked may-unload 0"])
         # The handler is still registered with the control library running: every row is out,
@@ -18549,7 +18554,7 @@ int main(int argc, char **argv)
                 got = rows(scenario)
                 self.assertEqual(got["pdp-create-args"][2:],
                                  ["80410702", sentinel, "00000001", "80410708"] + [sentinel] * 6)
-                for name in names[7:15]:
+                for name in names[7:18]:
                     self.assertEqual(got[name][:2], ["SKIP", "00000001"])
                 self.assertEqual(got["pdp-leave"][:3], ["PASS", "00000000", "00000000"])
         once = rows("delete-fails-once")
