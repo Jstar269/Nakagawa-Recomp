@@ -4635,6 +4635,16 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         out->rebuild_offered = rebuild.can_rebuild && package_ready && !app->launch_pending &&
                                !app->is_game_running && !app->build_session.is_building;
     }
+    if (on_title_page && out->package_state == PLAYER_UI_PACKAGE_READY &&
+        !older && game->last_startup_stop[0]) {
+        out->library_status = NK_UI_STR(TITLE_STOPPED);
+        out->status_rgba = PLAYER_UI_WARNING;
+        out->status_marker = "▲";
+        int n = snprintf(player->status_text[index], sizeof(player->status_text[index]),
+                         NK_UI_STR(TITLE_LAST_STOP), game->last_startup_stop);
+        out->library_status_detail = n > 0 && (size_t)n < sizeof(player->status_text[index])
+            ? player->status_text[index] : game->last_startup_stop;
+    }
     out->art_kind = player_ui_art_kind(game);
     /* The showcase packages beside the player are the demos under TEST THIS
        PC. The --demo fixtures are the project's test programs, not a disc the
@@ -5379,6 +5389,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     player_ui_nk_follow_sounds(player, app);
     player_ui_follow_theme(player, app);
     player_ui_secret_begin(player, app, now_s);
+    /* A launch can finish while the library is showing. Bring the one page
+       with the notice forward once, leaving Back free to leave it. */
+    if (app->startup_stop_open_page && !player_ui_nk_flow_view(app->active_view)) {
+        app->startup_stop_open_page = false;
+        int index = player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path);
+        if (index >= 0 && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY) {
+            app->selected_game_index = index;
+            nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
+            (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
+        }
+    }
     {
         /* The owner's first run: one click on COPY FILES AND CONTINUE swapped
            in the copy screen, whose CANCEL sits where the button was, and the
@@ -5832,6 +5853,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->titles[index].can_build_for_android =
                 player_app_can_build_for_android(app, index);
             player_ui_title_art(player, app, (size_t)index, true);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            if (getenv("NK_UI_TEST_ANDROID_TITLE")) model.host = NK_HOST_ANDROID;
+#endif
             model.title = &player->titles[index];
             if (!can_build &&
                 player_app_cached_runtime_package_status(app, game) == NK_RUNTIME_PACKAGE_MISSING &&
@@ -5941,9 +5965,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                       ? player_app_package_build_input(app, index) : NULL,
                                   player->title_input_summary,
                                   sizeof(player->title_input_summary));
-            model.stalled_game_notice_visible =
-                player->titles[index].package_state == PLAYER_UI_PACKAGE_RUNNING &&
-                app->stalled_game_notice_visible;
+            model.startup_stop = app->is_game_running && app->startup_stop[0] &&
+                player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path) == index
+                ? app->startup_stop : NULL;
+            model.stalled_game_notice_visible = app->stalled_game_notice_visible &&
+                (model.startup_stop || (!app->startup_stop[0] &&
+                 player->titles[index].package_state == PLAYER_UI_PACKAGE_RUNNING));
             model.stalled_game_dark_picture = app->stalled_game_dark_picture;
             (void)player_app_render_notice(app, app->games[index].disc_id,
                                            &model.render_notice_heading,
@@ -6001,6 +6028,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             action = player_ui_screen_title(player->ui, &model);
             if (action.kind == PLAYER_UI_ACTION_BACK) {
                 nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
+                (void)nk_ui_router_pop(player->router);
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_STALL_STOP_GAME && model.startup_stop) {
+                player_app_stop_game(app);
                 (void)nk_ui_router_pop(player->router);
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_TOGGLE_60FPS) {
@@ -6505,6 +6536,16 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     if (draw_list == NULL) return false;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     player_ui_report_enhanced_panel(player, draw_list);
+    if (getenv("NK_UI_TEST_GAME_EVENTS") && route == PLAYER_UI_ROUTE_TITLE) {
+        printf("[PLAYER_UI_TEST] title_draw running=%d ", app->is_game_running);
+        for (uint32_t j = 0; j < draw_list->ncmd; ++j) {
+            const NkUiDrawCmd *cmd = &draw_list->cmd[j];
+            if (cmd->kind != NK_UI_DRAW_TEXT || cmd->clip[3] <= cmd->clip[1]) continue;
+            const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+            if (run && run->text) printf("%.*s ", (int)run->length, run->text);
+        }
+        printf("\n");
+    }
     /* Report only the visible lines of the warning, including any wrapping. */
     if (app->close_confirmation_pending) {
         for (uint32_t j = 0; j < draw_list->ncmd; ++j) {

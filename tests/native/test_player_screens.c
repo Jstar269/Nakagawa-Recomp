@@ -13460,6 +13460,21 @@ static void test_stalled_game_offers_stop_once(void) {
     CHECK(strstr(dump, "only a black screen") != NULL, "a dark-picture card names the black screen");
     CHECK(strstr(dump, "hasn't drawn anything new") == NULL, "a dark-picture card drops the no-frames text");
     CHECK(strstr(dump, "KEEP WAITING") != NULL, "the dark-picture card keeps Keep waiting");
+    model.stalled_game_dark_picture = false;
+    model.startup_stop = "PGD_SETUP_UNAVAILABLE";
+    model.host = NK_HOST_ANDROID;
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "PGD_SETUP_UNAVAILABLE") && strstr(dump, "DETAILS"),
+          "a named startup stop puts the code under Details");
+    CHECK(strstr(dump, "QUIT TO LIBRARY") && !strstr(dump, "KEEP WAITING") &&
+          !strstr(dump, "STOP GAME"), "only Quit to library ends a named startup stop");
+    CHECK(activate_title_button(PLAYER_UI_ID_TITLE_STALL_STOP_GAME, &model).kind ==
+              PLAYER_UI_ACTION_STALL_STOP_GAME, "Quit to library reaches the notice action");
     nk_ui_destroy(ui);
 }
 

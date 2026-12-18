@@ -35,6 +35,7 @@
 #include "pgf_api.h"
 #include "pgd_api.h"
 #include "nk_input_profile.h"
+#include "../core/nk_shared_helpers.h"
 #include "nk_platform.h"   /* per-user data directory and UTF-8 file primitives (sceReg overlay) */
 #define NK_JSON_NO_LEGACY_ALIASES
 #include "nk_json.h"       /* sceReg overlay parser */
