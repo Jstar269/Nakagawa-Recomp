@@ -3260,6 +3260,23 @@ static void test_failed_exit_reason_comes_from_progress(void) {
     longer[used] = '\0';
     assert(used > PACKAGE_BUILD_MESSAGE_LEN && whole_utf8(longer));
 
+    /* What a helper that exits 3 and says nothing is told: the log's text must change
+     * none of it. The closing words are the production code's to choose (#4883 drops
+     * "Run setup again to continue."), so the test pins the part that names the stage and
+     * the exit code and compares every log-only case with this one. */
+    static char generic[PACKAGE_BUILD_MESSAGE_LEN];
+    {
+        static const char head[] =
+            "The build helper ended unexpectedly during the build (exit 3).";
+        PackageBuildSession quiet;
+        package_builder_init_session(&quiet, "TEST80012", "Failed Exit Quiet Fixture");
+        run_failed_child(&quiet, child_argv);
+        assert(quiet.exit_code == 3 && quiet.is_failed);
+        assert(strncmp(quiet.failure_boundary, head, sizeof(head) - 1u) == 0);
+        assert(strlen(quiet.failure_boundary) < sizeof(generic));
+        snprintf(generic, sizeof(generic), "%s", quiet.failure_boundary);
+    }
+
     for (int round = 0; round < 2; ++round) {
         const char *last = round == 0 ? reason : longer;
         PackageBuildSession session;
@@ -3276,9 +3293,7 @@ static void test_failed_exit_reason_comes_from_progress(void) {
         assert(fclose(log) == 0);
         run_failed_child(&session, child_argv);
         assert(session.exit_code == 3 && session.is_failed);
-        assert(strcmp(session.failure_boundary,
-                      "The build helper ended unexpectedly during the build (exit 3). "
-                      "Run setup again to continue.") == 0);
+        assert(strcmp(session.failure_boundary, generic) == 0);
 
         (void)nk_remove_utf8(session.log_file_path);
         package_builder_init_session(&session, "TEST80012", "Failed Exit Progress Fixture");
