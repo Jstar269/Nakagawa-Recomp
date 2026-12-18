@@ -3865,6 +3865,11 @@ void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms
         session->elapsed_ms = (uint32_t)(current_time_ms - session->start_time_ms);
     }
 
+    package_builder_refresh(session);
+}
+
+void package_builder_refresh(PackageBuildSession *session) {
+    if (!session || !session->is_building) return;
     read_new_progress_lines(session);
     poll_build_exit(session);
 }

@@ -9373,14 +9373,108 @@ static void test_build_card_disk_rule(const char *self_executable) {
            "after the drive is measured PASS\n");
 }
 
-static void build_pass_before_exit(PlayerApp *app) {
+static void report_build_pass(PlayerApp *app) {
     static const char pass[] = "{\"stage\":\"package\",\"status\":\"PASS\",\"message\":\"cached\"}";
     PackageProgressEvent event;
-    package_builder_init_session(&app->build_session, "ULUS99998", "Cancel fixture");
-    app->build_session.is_building = true;
     assert(package_builder_parse_progress_line(pass, strlen(pass), &event));
     package_builder_apply_event(&app->build_session, &event);
     assert(app->build_session.is_complete && !player_app_build_ready_for_check(app));
+}
+
+static void build_pass_before_exit(PlayerApp *app) {
+    package_builder_init_session(&app->build_session, "ULUS99998", "Cancel fixture");
+    app->build_session.is_building = true;
+    report_build_pass(app);
+}
+
+static void test_download_cancel_question(void) {
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    app->game_count = 1;
+    for (int bootstrap = 0; bootstrap <= 1; ++bootstrap) {
+        assert(player_app_prereq_begin(app, 0, bootstrap, true));
+        player_app_back_from_build(app);
+        assert(!app->asking_cancel && app->prerequisites.phase == PLAYER_PREREQ_CANCELLED);
+        for (int end = 0; end < 3; ++end) {
+            assert(player_app_prereq_begin(app, 0, bootstrap, true));
+            player_app_prereq_accept(app, bootstrap);
+            PlayerPrerequisitePhase phase = app->prerequisites.phase;
+            if (!bootstrap) {
+                package_builder_init_session(&app->build_session, "TOOLS", "Download fixture");
+                app->build_session.is_building = true;
+                app->prerequisite_fetcher_started = true;
+            }
+            player_app_back_from_build(app);
+            assert(app->asking_cancel && !app->prerequisites.cancel_requested);
+            player_app_back_from_build(app);
+            assert(!app->asking_cancel && app->prerequisites.phase == phase);
+            player_app_back_from_build(app);
+            player_app_answer_cancel_job(app, false);
+            assert(!app->asking_cancel && app->active_view == VIEW_PREREQ_PROGRESS);
+            assert(!app->prerequisites.cancel_requested && app->prerequisites.phase == phase);
+            player_app_back_from_build(app);
+            assert(app->asking_cancel);
+            if (end == 1) player_app_prereq_complete(app);
+            if (end == 2) player_app_prereq_fail(app, "INSTALL_FAILED", "Synthetic failure.");
+            player_app_answer_cancel_job(app, true);
+            assert(!app->asking_cancel && app->prerequisites.cancel_requested == (end == 0));
+            if (end == 0) player_app_prereq_finish_cancel(app);
+            if (end == 1) assert(player_app_prereq_take_resume(app));
+            assert(app->active_view == (end == 2 ? VIEW_ERROR : VIEW_LIBRARY));
+        }
+    }
+    /* The fetcher can report install-complete before the launcher has
+       consumed its exit. The pending answer must not request cancellation. */
+    assert(player_app_prereq_begin(app, 0, false, true));
+    player_app_prereq_accept(app, false);
+    app->prerequisite_fetcher_started = true;
+    app->build_session.is_building = true;
+    player_app_back_from_build(app);
+    assert(app->asking_cancel);
+    app->build_session.prerequisite_install_complete = true;
+    player_app_answer_cancel_job(app, true);
+    assert(!app->asking_cancel && !app->prerequisites.cancel_requested);
+#ifdef _WIN32
+    /* A file in place of the data directory makes the real bootstrap worker
+       fail before any network access. Answer before the launcher consumes it. */
+    char blocker[NK_MAX_PATH];
+    snprintf(blocker, sizeof(blocker), "%s\\bootstrap-file", native_test_get_root());
+    write_text_file(blocker, "fixture");
+    PackagePrerequisite python = {.id = "cpython-embed-amd64", .filename = "python.zip"};
+    PackageBootstrapSession *worker = &app->bootstrap_session;
+    assert(player_app_prereq_begin(app, 0, true, true));
+    player_app_prereq_accept(app, true);
+    player_app_back_from_build(app);
+    assert(app->asking_cancel);
+    assert(package_builder_bootstrap_python_start(worker, &python, blocker));
+    app->prerequisite_job_started = true;
+    assert(WaitForSingleObject(worker->thread_handle, 30000) == WAIT_OBJECT_0);
+    assert(worker->done && !worker->succeeded && !strcmp(worker->error_code, "DISK_FULL"));
+    player_app_answer_cancel_job(app, true);
+    assert(!app->asking_cancel && !app->prerequisites.cancel_requested);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP && app->prerequisite_job_started);
+    package_builder_bootstrap_python_close(worker);
+    app->prerequisite_job_started = false;
+    player_app_prereq_fail(app, worker->error_code, worker->error_message);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_FAILED && app->active_view == VIEW_ERROR);
+    assert(!strcmp(app->last_error.error_code, "DISK_FULL"));
+    assert(!strcmp(app->last_error.recovery_action_label, "Retry download"));
+
+    /* A published success must also survive to start the remaining downloads. */
+    assert(player_app_prereq_begin(app, 0, true, true));
+    player_app_prereq_accept(app, true);
+    *worker = (PackageBootstrapSession){0};
+    app->prerequisite_job_started = true;
+    player_app_back_from_build(app);
+    assert(app->asking_cancel);
+    worker->succeeded = true;
+    worker->done = 1;
+    player_app_answer_cancel_job(app, true);
+    assert(!app->asking_cancel && !app->prerequisites.cancel_requested);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP && worker->succeeded);
+#endif
+    free(app);
+    puts("[PLAYER_STATE_TEST] download consent, Keep, cancel and late answers PASS");
 }
 
 static void test_cancel_after_package_pass(void) {
@@ -9427,7 +9521,34 @@ static void test_cancel_after_package_pass(void) {
     build->is_building = true;
     player_app_set_view(app, VIEW_BUILDING_PACKAGE);
     player_app_back_from_build(app);
-    assert(build->is_cancelled && app->active_view == VIEW_LIBRARY);
+    assert(build->is_building && !build->is_cancelled && app->active_view == VIEW_BUILDING_PACKAGE);
+    assert(app->asking_cancel);
+    player_app_back_from_build(app);
+    assert(!app->asking_cancel && build->is_building && !build->is_cancelled);
+    player_app_back_from_build(app);
+    player_app_answer_cancel_job(app, false);
+    assert(!app->asking_cancel && build->is_building && !build->is_cancelled);
+    player_app_back_from_build(app);
+    player_app_answer_cancel_job(app, true);
+    assert(!app->asking_cancel && build->is_cancelled && app->active_view == VIEW_LIBRARY);
+
+    /* PASS can precede both the child's exit and the next frame poll. Even a
+       confirmation already in flight must leave the package alone. */
+    for (int polled = 0; polled <= 1; ++polled) {
+        package_builder_init_session(build, "ULUS99998", "Cancel fixture");
+        build->is_building = true;
+        player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+        player_app_back_from_build(app);
+        assert(app->asking_cancel);
+        report_build_pass(app);
+        if (polled) {
+            player_app_poll_package_build(app, 1u);
+            assert(!app->asking_cancel);
+        }
+        player_app_answer_cancel_job(app, true);
+        assert(build->is_complete && build->is_building && !build->is_cancelled);
+        assert(!app->asking_cancel && app->active_view == VIEW_BUILDING_PACKAGE);
+    }
     free(app);
     puts("[PLAYER_STATE_TEST] Back and cancellation after package PASS passed");
 }
@@ -9485,6 +9606,10 @@ static void test_back_before_build_poll(PlayerApp *app) {
     assert(player_app_start_package_build(app, 0));
     assert(nk_platform_is_process_running(&app->build_session.process));
     player_app_back_from_build(app);
+    assert(app->build_session.is_building && !app->build_session.is_cancelled);
+    assert(nk_platform_is_process_running(&app->build_session.process));
+    assert(app->asking_cancel);
+    player_app_answer_cancel_job(app, true);
     assert(app->build_session.is_cancelled && !app->build_session.is_building);
     assert(!player_app_build_ready_for_check(app) && app->active_view == VIEW_LIBRARY);
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
@@ -26386,6 +26511,7 @@ int main(int argc, char **argv) {
         native_test_create_root("build-cancel");
         native_test_isolate_user_data_roots();
         test_cancel_after_package_pass();
+        test_download_cancel_question();
         test_build_outcome_is_shown_once_per_session();
         char self[NK_MAX_PATH];
         assert(nk_platform_absolute_path(argv[0], self, sizeof(self)));
@@ -26633,6 +26759,7 @@ int main(int argc, char **argv) {
     test_android_inbox_reads_the_staged_package();
     test_android_inbox_results_hold_only_while_read();
     test_cancel_after_package_pass();
+    test_download_cancel_question();
     test_build_outcome_is_shown_once_per_session();
     test_build_card_disk_rule(self_executable);
     test_android_export_outcome();

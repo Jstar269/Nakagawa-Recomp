@@ -634,6 +634,8 @@ NkResult package_builder_start(
 
 /* Poll for newly streamed lines and child process completion. */
 void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms);
+/* Check for a result before acting on input, without advancing the elapsed clock. */
+void package_builder_refresh(PackageBuildSession *session);
 
 /* Terminate child process cleanly and transition to CANCELLED. */
 void package_builder_cancel(PackageBuildSession *session);

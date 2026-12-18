@@ -112,7 +112,9 @@ typedef enum {
     PLAYER_UI_ACTION_OPEN_SAVE_FOLDER,
     PLAYER_UI_ACTION_START_WIZARD,
     PLAYER_UI_ACTION_OPEN_SETTINGS,
-    PLAYER_UI_ACTION_CANCEL_BUILD,     /* stop the running build, back to the library */
+    PLAYER_UI_ACTION_CANCEL_BUILD,     /* ask before stopping a running build */
+    PLAYER_UI_ACTION_KEEP_JOB,
+    PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB,
     PLAYER_UI_ACTION_LEAVE_BUILD,      /* the package is written: back to the library */
     PLAYER_UI_ACTION_PREREQ_ACCEPT,    /* download the listed build tools */
     PLAYER_UI_ACTION_PREREQ_CANCEL,
@@ -1241,6 +1243,7 @@ typedef struct {
 typedef struct {
     const char *title_line;        /* "Game name (DISC-ID)" */
     int stage;
+    bool asking_cancel;
     bool built;                    /* written; being checked before PLAY */
     float fraction;                /* compiled share of the parts, -1 when unknown */
     const char *notice;            /* compile-stage "other apps may feel slower" note */
@@ -1268,6 +1271,7 @@ typedef struct {
    (VIEW_PREREQ_PROGRESS). */
 typedef struct {
     bool in_progress;
+    bool asking_cancel;
     /* Installed tools were found incomplete: the card offers to download them again. */
     bool repair;
     const PlayerUiPrereqItem *items;
@@ -1381,6 +1385,8 @@ enum {
     PLAYER_UI_ID_LIBRARY_FIND_CANCEL = 0x1009u,   /* and its Cancel */
     PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE = 0x1080u, /* + the key's place: UI_KEYBOARD_KEY_COUNT */
     PLAYER_UI_ID_BUILD_ACTION = 0x4001u,
+    PLAYER_UI_ID_JOB_KEEP = 0x4002u,
+    PLAYER_UI_ID_JOB_CANCEL = 0x4003u,
     PLAYER_UI_ID_PREREQ_ACCEPT = 0x4101u,
     PLAYER_UI_ID_PREREQ_CANCEL = 0x4102u,
     PLAYER_UI_ID_ERROR_RECOVER = 0x4201u,
