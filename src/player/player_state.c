@@ -9887,8 +9887,11 @@ bool player_app_apply_android_export_outcome(PlayerApp *app) {
     const char *code = player_android_export_code(session->failure_boundary, &rest);
     snprintf(export_state->failure_code, sizeof(export_state->failure_code), "%s",
              code ? code : "");
-    snprintf(export_state->failure_message, sizeof(export_state->failure_message), "%s",
+    /* The build's message holds up to PACKAGE_BUILD_MESSAGE_LEN (2048) bytes and this field 512:
+       a longer one is cut at the field on purpose, not on a half character. */
+    snprintf(export_state->failure_message, sizeof(export_state->failure_message), "%.511s",
              rest && rest[0] ? rest : "The build for Android stopped.");
+    texpack_utf8_trim(export_state->failure_message);
     export_state->state = code && (strcmp(code, "ANDROID_NDK_MISSING") == 0 ||
                                    strcmp(code, "ANDROID_NDK_UNUSABLE") == 0)
         ? PLAYER_ANDROID_EXPORT_NDK_MISSING : PLAYER_ANDROID_EXPORT_FAILED;
