@@ -2852,7 +2852,7 @@ class TestPsarFonts(unittest.TestCase):
                 struct.pack_into("<I", header, 0xb0 - 0x20, size)
                 payload = block[:0x20] + aes_cbc_encrypt(key, header) + bytes(_round16(size))
                 archive, _ = synthetic_psar([(name, b"payload", 512)],
-                                            seal=lambda data: payload if data == b"payload" else seal(data))
+                                            seal=lambda data, payload=payload: payload if data == b"payload" else seal(data))
                 self.assert_result(self.run_fonts(archive), status)
                 self.assertFalse(self.data.exists())
 
