@@ -30420,8 +30420,8 @@ int main(int argc, char **argv) {
            off. The build carries the project's application ID (#4896), so a host with local
            pipes (Windows) can turn it on and any other host fails closed. While it is off the
            tick never starts a client or opens a pipe, even with a game running; a stored
-           true is read back as on everywhere. These checks use a counting transport and
-           never run a game with the switch on, so they never open Discord's own pipes. */
+           true is read back as on everywhere. A game runs with the switch on only over a counting
+           transport that never connects, so these checks never open Discord's own pipes. */
         player_app_init(s_app2);
         assert(!s_app2->settings.discord_presence);
         assert(nk_discord_application_id_valid(NK_DISCORD_APPLICATION_ID));
