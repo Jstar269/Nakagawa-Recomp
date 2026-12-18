@@ -100,7 +100,9 @@ The **Where** column of each table names the places a code can appear:
 
 The `PSAR_FONT_*` codes apply only to the [Experimental updater font import](SETUP.md#your-own-firmware).
 This explicit action reports `PSAR_FONT_OK` for all 18 fonts and `PSAR_FONT_PARTIAL` for 1 to 17.
-Both include the count. A refusal returns a nonzero exit status from `nk_decrypt psar-fonts`.
+Both include the count. `PSAR_FONT_INSTALLED_WITH_WARNING` means the cache already contains the
+reported fonts, but saving the firmware copy, syncing or cleanup needs attention. These three
+outcomes exit zero. A refusal reports zero committed fonts and exits nonzero from `nk_decrypt psar-fonts`.
 
 | Code | Where | Meaning |
 | --- | --- | --- |
@@ -117,15 +119,16 @@ Both include the count. A refusal returns a nonzero exit status from `nk_decrypt
 | `PSAR_FONT_CACHE_CONFLICT` | decrypt | The existing cache is invalid or a slot contains different bytes. Check existing imports before retrying. |
 | `PSAR_FONT_DECODE` | decrypt | An encrypted block failed authentication, uses an unsupported recipe or the font stream is invalid. |
 | `PSAR_FONT_FIRMWARE_CONFLICT` | decrypt | A prior firmware folder at this version does not have matching copies of the requested fonts. |
-| `PSAR_FONT_FORMAT` | decrypt | The PBP, archive, record or declared size is malformed, truncated or outside the supported bounds. |
+| `PSAR_FONT_FORMAT` | decrypt | A disc directory record, PBP, archive, record or declared size is malformed, truncated or outside the supported bounds. |
 | `PSAR_FONT_LAYOUT` | decrypt | The updater does not give direct paths. The reader will not try other payloads as file lists. |
 | `PSAR_FONT_MEMORY` | decrypt | The reader could not allocate space for a bounded record. |
 | `PSAR_FONT_NAME` | decrypt | A record name is unsafe, ambiguous, duplicated or resembles a system font without matching it exactly. |
 | `PSAR_FONT_NONE` | decrypt | No named font passed both the PGF and script checks. |
-| `PSAR_FONT_NO_UPDATER` | decrypt | The disc has no readable update file at the required path. |
+| `PSAR_FONT_NO_UPDATER` | decrypt | The disc lookup found no updater file at the required path. |
 | `PSAR_FONT_READ_FAILED` | decrypt | The selected file could not be opened or sized. |
+| `PSAR_FONT_RECOVERY_REQUIRED` | decrypt | No new fonts were committed. Retry the import to recover unlisted files. If recovery still fails, check the cache and its pending record. |
 | `PSAR_FONT_VERSION` | decrypt | The archive revision or declared updater version is missing, unsafe or unsupported. |
-| `PSAR_FONT_WRITE_FAILED` | decrypt | The private folders or cache could not be prepared, locked, validated, published, synced or cleaned up. Check the message and current font status. |
+| `PSAR_FONT_WRITE_FAILED` | decrypt | A folder, lock, recovery, staging or publication step failed before the cache manifest was committed. Check the message before retrying. |
 | `PSONE_CLASSIC_UNSUPPORTED` | decrypt, disc, player | The package is a PSOne Classic, a PlayStation game for the PSP's emulator, which is out of scope. |
 | `RESOURCE_LIMIT` | decrypt, player | The file on the disc is empty or over the decryption size limit, or memory for it could not be allocated. |
 | `UNSUPPORTED_SCHEME` | decrypt, player | The file uses an encryption form Nakagawa does not cover. |

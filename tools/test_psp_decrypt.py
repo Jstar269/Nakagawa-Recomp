@@ -2820,6 +2820,41 @@ class TestPsarFonts(unittest.TestCase):
                                    "PSAR_FONT_PARTIAL", ok=True)
                 self.assert_fonts(fonts)
 
+    def test_disc_rejects_malformed_records_and_mismatched_extent_copies(self):
+        archive, _ = synthetic_psar(psar_font_entries({"kr0.pgf": psar_pgfs()["kr0.pgf"]}))
+        image = build_disc_image({PSAR_DISC_MEMBER: wrap_psar(archive)})
+        root = 16 * NP_SECTOR + 156
+        directory = image.index(b"UPDATE", 18 * NP_SECTOR) - 33
+        file = image.index(b"DATA.BIN;1") - 33
+        path = self.folder / "bad.iso"
+        for offset in (directory, directory + 32, root + 6, root + 14,
+                       directory + 6, directory + 14, file + 6, file + 14):
+            with self.subTest(offset=offset):
+                bad = bytearray(image)
+                bad[offset] = 33 if offset == directory else 255
+                path.write_bytes(bad)
+                run = run_bounded([str(self.exe), "psar-fonts", "--iso", str(path),
+                                   "--user-data-root", str(self.data)], capture_output=True, text=True)
+                self.assert_result(run, "PSAR_FONT_FORMAT")
+                self.assertFalse(self.data.exists())
+
+    def test_encrypted_extent_allows_the_header_outside_the_payload_cap(self):
+        # Make the full wire extent without sealing 16 MiB in Python. A malformed
+        # authentication code must reach the decoder only at or below the cap.
+        seal = psar_sealer(type1=False)
+        key = builtin_table()[0]["psar_demangle_key"]
+        name = b"flash0:/font/ltn0.pgf"
+        for size, status in ((1 << 24, "PSAR_FONT_DECODE"), ((1 << 24) + 1, "PSAR_FONT_FORMAT")):
+            with self.subTest(size=size):
+                block = seal(bytes(16))
+                header = bytearray(aes_cbc_decrypt(key, block[0x20:0x150]))
+                struct.pack_into("<I", header, 0xb0 - 0x20, size)
+                payload = block[:0x20] + aes_cbc_encrypt(key, header) + bytes(_round16(size))
+                archive, _ = synthetic_psar([(name, b"payload", 512)],
+                                            seal=lambda data: payload if data == b"payload" else seal(data))
+                self.assert_result(self.run_fonts(archive), status)
+                self.assertFalse(self.data.exists())
+
     def test_updater_at_another_disc_path_is_ignored(self):
         psar, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": psar_pgfs()["ltn0.pgf"]}))
         iso = self.folder / "game.iso"
@@ -2869,7 +2904,18 @@ class TestPsarFonts(unittest.TestCase):
         prior.write_bytes(b"previous contents")
         self.assert_result(self.run_fonts(archive), "PSAR_FONT_FIRMWARE_CONFLICT")
         self.assertEqual(prior.read_bytes(), b"previous contents")
-        self.assertFalse((self.data / "fonts" / "v2" / "manifest.json").exists())
+        self.assertFalse((self.data / "fonts").exists())
+
+    def test_cache_conflict_leaves_no_lock_or_firmware_tree(self):
+        cache = self.data / "fonts" / "v2"
+        cache.mkdir(parents=True)
+        prior = cache / "ltn0.pgf"
+        prior.write_bytes(b"original")
+        archive, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": psar_pgfs()["ltn0.pgf"]}))
+        self.assert_result(self.run_fonts(archive), "PSAR_FONT_CACHE_CONFLICT")
+        self.assertEqual(os.listdir(cache), [prior.name])
+        self.assertEqual(prior.read_bytes(), b"original")
+        self.assertFalse((self.data / "firmware").exists())
 
     def test_archive_names_cannot_escape_or_alias_fonts(self):
         for name in (b"flash0:/font/../ltn0.pgf", b"FLASH0:/FONT/LTN0.PGF",
@@ -3062,6 +3108,119 @@ class TestPsarFontReadAndPublishBoundaries(unittest.TestCase):
                     cache = self.data / "fonts" / "v2"
                     self.assertEqual((cache / "ltn0.pgf").read_bytes(), fonts["ltn0.pgf"])
 
+    def test_failures_before_commit_restore_the_old_cache(self):
+        pgfs = psar_pgfs()
+        first, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": pgfs["ltn0.pgf"]}))
+        second, _ = synthetic_psar(psar_font_entries({f"ltn{i}.pgf": pgfs[f"ltn{i}.pgf"]
+                                                      for i in range(3)}), version=b"2.99")
+        self.assertEqual(self.run_pbp(wrap_psar(first)).returncode, 0)
+        cache = self.data / "fonts" / "v2"
+        prior = {p.name: p.read_bytes() for p in cache.iterdir()}
+        for point in ("file-sync", "journal-write", "journal-sync", "ltn1.pgf", "ltn2.pgf",
+                      "cache-sync", "manifest-rename"):
+            with self.subTest(point=point):
+                run = self.run_pbp(wrap_psar(second), NK_PSAR_FAIL=point)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn("PSAR_FONT_WRITE_FAILED", run.stderr)
+                self.assertIn("import count=0", run.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in cache.iterdir()}, prior)
+                self.assertFalse((self.data / "firmware" / "2.99").exists())
+
+    def test_failed_first_import_leaves_no_live_folders(self):
+        archive, _ = synthetic_psar(psar_font_entries({"jpn0.pgf": psar_pgfs()["jpn0.pgf"]}))
+        for point in ("lock", "source-sync", "manifest-file-sync", "journal-rename", "manifest-rename"):
+            with self.subTest(point=point):
+                self.data = self.folder / point
+                run = self.run_pbp(wrap_psar(archive), NK_PSAR_FAIL=point)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn("PSAR_FONT_WRITE_FAILED", run.stderr)
+                self.assertIn("import count=0", run.stderr)
+                self.assertEqual(os.listdir(self.data), [])
+
+    def test_rollback_failure_is_named_and_recoverable(self):
+        archive, _ = synthetic_psar(psar_font_entries({"jpn0.pgf": psar_pgfs()["jpn0.pgf"]}))
+        run = self.run_pbp(wrap_psar(archive), NK_PSAR_FAIL="manifest-rename", NK_PSAR_FAIL_ALSO="rollback")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("PSAR_FONT_RECOVERY_REQUIRED", run.stderr)
+        self.assertIn("import count=0", run.stderr)
+        cache = self.data / "fonts" / "v2"
+        self.assertFalse((cache / "manifest.json").exists())
+        self.assertTrue((cache / ".psar-fonts-pending").is_file())
+        self.assertFalse((self.data / "firmware").exists())
+        retry = self.run_pbp(wrap_psar(archive))
+        self.assertIn("PSAR_FONT_PARTIAL", retry.stderr)
+        self.assertIn("import count=1", retry.stderr)
+        self.assertFalse((cache / ".psar-fonts-pending").exists())
+
+    def test_failures_after_commit_report_the_live_count(self):
+        from tools.nk_core.fonts import inspect_font_cache
+
+        archive, _ = synthetic_psar(psar_font_entries(psar_pgfs()))
+        for point in ("manifest-sync", "firmware-mkdir", "firmware-rename", "firmware-sync",
+                      "journal-remove", "stage-remove"):
+            with self.subTest(point=point):
+                self.data = self.folder / point
+                run = self.run_pbp(wrap_psar(archive), NK_PSAR_FAIL=point)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("PSAR_FONT_INSTALLED_WITH_WARNING", run.stderr)
+                self.assertIn("import count=18", run.stderr)
+                self.assertIn("18 of 18", run.stderr)
+                self.assertEqual(inspect_font_cache(self.data)[0], "OK")
+                cache = self.data / "fonts" / "v2"
+                manifest = json.loads((cache / "manifest.json").read_bytes())
+                self.assertEqual(len(manifest["files"] | manifest["latin_indices"]), 18)
+                self.assertEqual(len(list(self.data.glob("firmware/*/flash0/font/*.pgf"))),
+                                 0 if point in ("firmware-mkdir", "firmware-rename") else 18)
+                retry = self.run_pbp(wrap_psar(archive))
+                self.assertIn("PSAR_FONT_OK", retry.stderr)
+                self.assertEqual(len(list(self.data.glob("firmware/*/flash0/font/*.pgf"))), 18)
+        self.data = self.folder / "two-warnings"
+        run = self.run_pbp(wrap_psar(archive), NK_PSAR_FAIL="firmware-rename", NK_PSAR_FAIL_ALSO="stage-remove")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("Retry to save the firmware copy", run.stderr)
+        self.assertIn("Could not remove the temporary font folder", run.stderr)
+
+    def test_interrupted_files_do_not_block_a_different_import(self):
+        from tools.nk_core.fonts import inspect_font_cache
+        from tools.test_font_provisioning import latin_strike_pgf
+
+        pgfs = psar_pgfs()
+        first, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": pgfs["ltn0.pgf"]}))
+        second, _ = synthetic_psar(psar_font_entries({"ltn1.pgf": pgfs["ltn1.pgf"],
+                                                      "kr0.pgf": pgfs["kr0.pgf"]}), version=b"2.99")
+        other = latin_strike_pgf("Different synthetic PGF", 9 * 64)
+        retry, _ = synthetic_psar(psar_font_entries({"ltn1.pgf": other}), version=b"2.99")
+        for point in ("ltn1.pgf", "manifest-rename", "manifest-sync"):
+            with self.subTest(point=point):
+                self.data = self.folder / point
+                self.assertEqual(self.run_pbp(wrap_psar(first)).returncode, 0)
+                cache = self.data / "fonts" / "v2"
+                manifest = cache / "manifest.json"
+                prior = manifest.read_bytes()
+                run = self.run_pbp(wrap_psar(second), NK_PSAR_INTERRUPT=point)
+                self.assertEqual(run.returncode, 86, run.stderr)
+                self.assertFalse((self.data / "firmware" / "2.99").exists())
+                self.assertTrue((cache / ".psar-fonts-pending").is_file())
+                self.assertEqual((cache / "nkkr.pgf").read_bytes(), pgfs["kr0.pgf"])
+                self.assertEqual(inspect_font_cache(self.data)[0], "OK")
+                if point == "manifest-sync":
+                    self.assertNotEqual(manifest.read_bytes(), prior)
+                    run = self.run_pbp(wrap_psar(retry))
+                    self.assertIn("PSAR_FONT_CACHE_CONFLICT", run.stderr)
+                    self.assertEqual((cache / "ltn1.pgf").read_bytes(), pgfs["ltn1.pgf"])
+                    self.assertEqual(self.run_pbp(wrap_psar(second)).returncode, 0)
+                else:
+                    self.assertEqual(manifest.read_bytes(), prior)
+                    run = self.run_pbp(wrap_psar(retry))
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual((cache / "ltn1.pgf").read_bytes(), other)
+                    self.assertFalse((cache / "nkkr.pgf").exists())
+                    self.assertIn(pgfs["kr0.pgf"], [p.read_bytes() for p in
+                                                   self.data.glob(".psar-fonts-*-recovered-*")])
+                self.assertFalse((cache / ".psar-fonts-pending").exists())
+                self.assertEqual((cache / "ltn0.pgf").read_bytes(), pgfs["ltn0.pgf"])
+                self.assertEqual(inspect_font_cache(self.data)[0], "OK")
+
     def test_interruption_before_manifest_publish_leaves_old_cache_valid(self):
         from tools.nk_core.fonts import inspect_font_cache
 
@@ -3077,6 +3236,8 @@ class TestPsarFontReadAndPublishBoundaries(unittest.TestCase):
         interrupted = self.run_pbp(wrap_psar(second), NK_PSAR_INTERRUPT="1")
         self.assertEqual(interrupted.returncode, 86, interrupted.stdout + interrupted.stderr)
         self.assertEqual(manifest.read_bytes(), prior)
+        self.assertFalse((self.data / "firmware" / "2.99").exists())
+        self.assertFalse((cache / "ltn1.pgf").exists())
         self.assertEqual((cache / "ltn0.pgf").read_bytes(), pgfs["ltn0.pgf"])
         self.assertEqual((old_firmware / "ltn0.pgf").read_bytes(), pgfs["ltn0.pgf"])
         self.assertEqual(inspect_font_cache(self.data)[0], "OK")

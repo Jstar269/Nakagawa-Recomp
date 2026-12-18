@@ -50,6 +50,7 @@ typedef struct {
 } Archive;
 
 static bool refuse(NkPsarFontResult *result, const char *status, const char *message) {
+    result->count = 0;
     result->status = status;
     snprintf(result->message, sizeof(result->message), "%s", message);
     return false;
@@ -287,7 +288,10 @@ static bool walk(Archive *a, FontData fonts[NK_FONT_PSP_FONT_COUNT]) {
         }
         if (fonts[index].bytes) return bad_name(a);
         uint32_t expanded = nk_read_le32(desc + 0x108);
-        if (!extent || !expanded || extent > NK_FONT_PGF_MAX_BYTES ||
+        /* The decoded payload cap excludes the encrypted header and padding. */
+        uint32_t max_extent = a->encrypted ? OVERHEAD + ((NK_FONT_PGF_MAX_BYTES + 15u) & ~15u)
+                                           : NK_FONT_PGF_MAX_BYTES;
+        if (!extent || !expanded || extent > max_extent ||
             expanded > NK_FONT_PGF_MAX_BYTES || extent > a->end - a->pos) return malformed(a);
         uint8_t *compressed;
         uint32_t size;
@@ -322,10 +326,10 @@ static bool install_directory(const char *path) {
             install_entry(path) == NK_ENTRY_DIRECTORY);
 }
 
-static bool install_write_font(const char *path, const FontData *data) {
+static bool install_write(const char *path, const void *bytes, size_t size) {
     FILE *f = nk_platform_fopen_private(path, "wbx");
     if (!f) return false;
-    bool ok = fwrite(data->bytes, 1, data->size, f) == data->size && nk_platform_sync_file(f);
+    bool ok = fwrite(bytes, 1, size, f) == size && nk_platform_sync_file(f);
     return fclose(f) == 0 && ok;
 }
 
@@ -387,6 +391,95 @@ static bool install_clone_cache(const char *live, const char *staged) {
     return true;
 }
 
+#ifdef NK_PSAR_FONT_TEST
+static bool install_fault(const char *point) {
+    const char *fail = getenv("NK_PSAR_FAIL");
+    const char *also = getenv("NK_PSAR_FAIL_ALSO");
+    const char *stop = getenv("NK_PSAR_INTERRUPT");
+    if (stop && (!strcmp(stop, point) || (!strcmp(stop, "1") && !strcmp(point, "journal-write"))))
+        _Exit(86);
+    return (fail && !strcmp(fail, point)) || (also && !strcmp(also, point));
+}
+#else
+#define install_fault(point) false
+#endif
+
+static bool install_directory_or_missing(const char *path) {
+    NkEntryKind kind = install_entry(path);
+    return kind == NK_ENTRY_DIRECTORY || kind == NK_ENTRY_MISSING;
+}
+
+static bool install_sync_file(const char *path) {
+    FILE *f = nk_fopen_utf8(path, "rb+");
+    if (!f) return false;
+    bool ok = nk_platform_sync_file(f);
+    return fclose(f) == 0 && ok;
+}
+
+/* The cache has fixed filenames. Record only missing slots, before adding
+ * any of them. No names or paths from this record are ever used. */
+typedef struct {
+    char digest[NK_FONT_PSP_FONT_COUNT][65];
+} PendingFonts;
+
+/* A hard exit can bypass rollback. Under the writer lock, recover only
+ * matching files still outside the live manifest. A changed file belongs
+ * to someone else. A listed file survived the commit and must stay. */
+static bool install_recover(const char *root, const char *cache, const char *pending,
+                            const char *manifest, const char *stage) {
+    PendingFonts record;
+    uint64_t size;
+    NkEntryKind kind = nk_platform_inspect_entry(pending, &size);
+    if (kind == NK_ENTRY_MISSING) return true;
+    if (kind != NK_ENTRY_FILE || size != sizeof(record)) return false;
+    FILE *f = nk_platform_open_regular_file(pending);
+    if (!f) return false;
+    bool ok = fread(&record, sizeof(record), 1, f) == 1;
+    if (fclose(f) || !ok) return false;
+    kind = install_entry(manifest);
+    if (kind != NK_ENTRY_MISSING && kind != NK_ENTRY_FILE) return false;
+    for (int i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i) {
+        char path[NK_MAX_PATH], reason[NK_FONT_TEXT_MAX];
+        NkFontInspection inspection;
+        if (!record.digest[i][0]) continue;
+        if (!install_path(path, cache, install_cache_name(i))) return false;
+        if (install_entry(path) == NK_ENTRY_MISSING) continue;
+        if (install_entry(path) != NK_ENTRY_FILE ||
+            !nk_font_inspect_pgf(path, &inspection, NULL, 0)) return false;
+        if (memcmp(inspection.sha256, record.digest[i], sizeof(inspection.sha256))) continue;
+        if (kind == NK_ENTRY_FILE) {
+            f = nk_platform_open_regular_file(path);
+            if (!f) return false;
+            NkFontSlotCheck check = i < 2
+                ? nk_font_check_cache_slot_file(root, i ? NK_FONT_SLOT_KOREAN : NK_FONT_SLOT_JAPANESE,
+                                                f, reason, sizeof(reason), NULL)
+                : nk_font_check_cache_latin_index_file(root, i - 2, f, reason, sizeof(reason));
+            fclose(f);
+            if (check == NK_FONT_SLOT_CHECK_OK) continue;
+            if (check != NK_FONT_SLOT_CHECK_NOT_LISTED) return false;
+        }
+        /* The marker alone cannot authorize deletion. Preserve the unlisted
+         * copy next to this run's random stage, outside both live trees. */
+        char saved[NK_MAX_PATH];
+        int n = snprintf(saved, sizeof(saved), "%s-recovered-%d", stage, i);
+        if (n < 0 || n >= NK_MAX_PATH || nk_rename_noreplace_utf8(path, saved)) return false;
+    }
+    return nk_platform_sync_dir(cache) && !nk_remove_utf8(pending);
+}
+
+static bool install_preflight(const char *cache, const char *stage, const char *stage_cache,
+                              const bool *accepted, const FontData *fonts) {
+    if (!install_clone_cache(cache, stage_cache) ||
+        nk_font_check_cache(stage, NULL, 0) == NK_FONT_STATUS_INVALID) return false;
+    for (size_t i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i) {
+        char path[NK_MAX_PATH];
+        if (!accepted[i]) continue;
+        if (!install_path(path, cache, install_cache_name(i)) ||
+            (install_entry(path) != NK_ENTRY_MISSING && !install_same_font(path, &fonts[i]))) return false;
+    }
+    return true;
+}
+
 static bool publish_fonts(const char *root, const char *version, FontData fonts[NK_FONT_PSP_FONT_COUNT],
                           NkPsarFontResult *result) {
     char data_root[NK_MAX_PATH], stage[NK_MAX_PATH], source[NK_MAX_PATH];
@@ -394,7 +487,12 @@ static bool publish_fonts(const char *root, const char *version, FontData fonts[
     char stage_fonts[NK_MAX_PATH], stage_cache[NK_MAX_PATH];
     char fw[NK_MAX_PATH], fw_version[NK_MAX_PATH], flash[NK_MAX_PATH], fw_fonts[NK_MAX_PATH];
     char live_manifest[NK_MAX_PATH], stage_manifest[NK_MAX_PATH], lock_path[NK_MAX_PATH];
-    char stage_leaf[64];
+    char stage_leaf[64], pending[NK_MAX_PATH], stage_pending[NK_MAX_PATH];
+    PendingFonts record = {0};
+    bool journaled = false, new_lock = false, new_cache = false, new_parent = false;
+    bool added[NK_FONT_PSP_FONT_COUNT] = {0};
+    bool cache_synced = false, record_removed = false;
+    const char *firmware_warning = "";
     char path[NK_MAX_PATH], from[NK_MAX_PATH];
     const char *status = "PSAR_FONT_WRITE_FAILED";
     const char *message = "Could not prepare folders for the fonts";
@@ -425,12 +523,14 @@ static bool publish_fonts(const char *root, const char *version, FontData fonts[
     message = "Could not stage the fonts";
     for (size_t i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i) {
         if (!fonts[i].bytes) continue;
-        if (!install_path(path, source, font_names[i]) || !install_write_font(path, &fonts[i])) goto done;
+        if (!install_path(path, source, font_names[i]) ||
+            !install_write(path, fonts[i].bytes, fonts[i].size)) goto done;
         NkFontInspection inspection;
         int slot = i == 0 ? NK_FONT_SLOT_JAPANESE :
                    i == 1 ? NK_FONT_SLOT_KOREAN : NK_FONT_SLOT_LATIN;
         if (nk_font_inspect_pgf(path, &inspection, NULL, 0) && inspection.slot == slot) {
             accepted[i] = true;
+            memcpy(record.digest[i], inspection.sha256, sizeof(inspection.sha256));
             ++count;
         } else if (nk_remove_utf8(path) != 0) {
             goto done;
@@ -442,52 +542,12 @@ static bool publish_fonts(const char *root, const char *version, FontData fonts[
         goto done;
     }
 
-    message = "Could not prepare the font cache";
-    if (!install_path(cache_parent, data_root, NK_FONT_CACHE_PARENT) || !install_directory(cache_parent) ||
-        !install_path(cache, cache_parent, NK_FONT_CACHE_SUBDIR) || !install_directory(cache) ||
-        !install_path(stage_fonts, stage, NK_FONT_CACHE_PARENT) || !install_directory(stage_fonts) ||
-        !install_path(stage_cache, stage_fonts, NK_FONT_CACHE_SUBDIR) || !install_directory(stage_cache) ||
-        !install_path(live_manifest, cache, NK_FONT_MANIFEST_NAME) ||
-        !install_path(stage_manifest, stage_cache, NK_FONT_MANIFEST_NAME) ||
-        !install_path(lock_path, cache, ".font-cache.lock")) goto done;
-    NkEntryKind lock_kind = install_entry(lock_path);
-    if ((lock_kind != NK_ENTRY_MISSING && lock_kind != NK_ENTRY_FILE) ||
-        !nk_platform_file_lock_acquire(&lock, lock_path, 0)) {
-        message = "Could not lock the font cache";
-        goto done;
-    }
-    locked = true;
-
-    /* The live reader only serves entries named by the manifest. This flow leaves every
-     * existing file intact, then publishes a manifest for all new fonts in a single rename.
-     * A slot with different bytes needs the existing remove or folder-import route. */
-    if (!install_clone_cache(cache, stage_cache) ||
-        nk_font_check_cache(stage, NULL, 0) == NK_FONT_STATUS_INVALID) {
-        status = "PSAR_FONT_CACHE_CONFLICT";
-        message = "Check your imported fonts before getting fonts from a disc";
-        goto done;
-    }
-    for (size_t i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i) {
-        if (!accepted[i]) continue;
-        if (!install_path(path, cache, install_cache_name(i))) goto done;
-        if (install_entry(path) != NK_ENTRY_MISSING &&
-            !install_same_font(path, &fonts[i])) {
-            status = "PSAR_FONT_CACHE_CONFLICT";
-            message = "Remove the conflicting font from the cache and try again";
-            goto done;
-        }
-    }
-    imported = calloc(1, sizeof(*imported));
-    if (!imported || !nk_font_import_folder(stage, source, NULL, imported, import_error, sizeof(import_error)) ||
-        imported->imported_count != (int)count || nk_font_check_cache(stage, NULL, 0) != NK_FONT_STATUS_OK) {
-        message = "Could not validate the staged font cache";
-        goto done;
-    }
-
+    /* Check every live component before descending into it. A refusal must
+     * not create the other tree, even on a first import. */
     message = "Could not prepare the firmware font folder";
-    if (!install_path(fw, data_root, "firmware") || !install_directory(fw) ||
-        !install_path(fw_version, fw, version) || !install_directory(fw_version) ||
-        !install_path(flash, fw_version, "flash0") || !install_directory(flash) ||
+    if (!install_path(fw, data_root, "firmware") || !install_directory_or_missing(fw) ||
+        !install_path(fw_version, fw, version) || !install_directory_or_missing(fw_version) ||
+        !install_path(flash, fw_version, "flash0") || !install_directory_or_missing(flash) ||
         !install_path(fw_fonts, flash, "font")) goto done;
     NkEntryKind fw_kind = install_entry(fw_fonts);
     if (fw_kind != NK_ENTRY_MISSING) {
@@ -500,50 +560,134 @@ static bool publish_fonts(const char *root, const char *version, FontData fonts[
             message = "The firmware font folder already contains a different set";
             goto done;
         }
-    } else if (!nk_platform_sync_dir(source) || nk_rename_utf8(source, fw_fonts) != 0 ||
-               !nk_platform_sync_dir(flash)) {
-        message = "Could not publish the firmware font folder";
+    }
+
+    message = "Could not prepare the font cache";
+    if (!install_path(cache_parent, data_root, NK_FONT_CACHE_PARENT) || !install_directory_or_missing(cache_parent) ||
+        !install_path(cache, cache_parent, NK_FONT_CACHE_SUBDIR) || !install_directory_or_missing(cache) ||
+        !install_path(stage_fonts, stage, NK_FONT_CACHE_PARENT) || !install_directory(stage_fonts) ||
+        !install_path(stage_cache, stage_fonts, NK_FONT_CACHE_SUBDIR) || !install_directory(stage_cache) ||
+        !install_path(live_manifest, cache, NK_FONT_MANIFEST_NAME) ||
+        !install_path(stage_manifest, stage_cache, NK_FONT_MANIFEST_NAME) ||
+        !install_path(pending, cache, ".psar-fonts-pending") ||
+        !install_path(stage_pending, stage, "pending") ||
+        !install_path(lock_path, cache, ".font-cache.lock")) goto done;
+
+    NkEntryKind lock_kind = install_entry(lock_path);
+    if (lock_kind == NK_ENTRY_MISSING) {
+        /* No writer lock yet. Check for conflicts without creating it, then
+         * take a fresh snapshot under the lock in case another writer won. */
+        if (install_entry(pending) != NK_ENTRY_MISSING) goto done;
+        if (!install_preflight(cache, stage, stage_cache, accepted, fonts)) {
+            status = "PSAR_FONT_CACHE_CONFLICT";
+            message = "Check your imported fonts before getting fonts from a disc";
+            goto done;
+        }
+        if (!nk_platform_remove_tree(stage_cache, NULL) || !install_directory(stage_cache)) goto done;
+        new_parent = install_entry(cache_parent) == NK_ENTRY_MISSING;
+        new_cache = install_entry(cache) == NK_ENTRY_MISSING;
+        if (!install_directory(cache_parent) || !install_directory(cache)) goto done;
+    }
+    lock_kind = install_entry(lock_path);
+    if ((lock_kind != NK_ENTRY_MISSING && lock_kind != NK_ENTRY_FILE) ||
+        install_fault("lock") || !nk_platform_file_lock_acquire(&lock, lock_path, 0)) {
+        message = "Could not lock the font cache";
+        goto done;
+    }
+    locked = true;
+    new_lock = lock_kind == NK_ENTRY_MISSING;
+    if (!install_recover(data_root, cache, pending, live_manifest, stage)) {
+        status = "PSAR_FONT_RECOVERY_REQUIRED";
+        message = "Could not finish recovering an interrupted font import";
+        goto done;
+    }
+    if (!install_preflight(cache, stage, stage_cache, accepted, fonts)) {
+        status = "PSAR_FONT_CACHE_CONFLICT";
+        message = "Check your imported fonts before getting fonts from a disc";
+        goto done;
+    }
+    imported = calloc(1, sizeof(*imported));
+    if (!imported || !nk_font_import_folder(stage, source, NULL, imported, import_error, sizeof(import_error)) ||
+        imported->imported_count != (int)count || nk_font_check_cache(stage, NULL, 0) != NK_FONT_STATUS_OK) {
+        message = "Could not validate the staged font cache";
         goto done;
     }
 
     message = "Could not publish the font cache";
+    if (install_fault("source-sync") || !nk_platform_sync_dir(source) ||
+        install_fault("manifest-file-sync") || !install_sync_file(stage_manifest)) goto done;
     for (size_t i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i) {
         if (!accepted[i]) continue;
         const char *name = install_cache_name(i);
         if (!install_path(path, cache, name) || !install_path(from, stage_cache, name)) goto done;
-        FILE *staged = nk_fopen_utf8(from, "rb+");
-        if (!staged) goto done;
-        bool synced = nk_platform_sync_file(staged);
-        if (fclose(staged) != 0 || !synced) goto done;
-        int moved = nk_rename_noreplace_utf8(from, path);
-        if (moved != 0 && (moved != 1 || !install_same_font(path, &fonts[i]))) goto done;
+        if (install_entry(path) != NK_ENTRY_MISSING) {
+            if (!install_same_font(path, &fonts[i])) goto done;
+            memset(record.digest[i], 0, sizeof(record.digest[i]));
+        } else if (install_fault("file-sync") || !install_sync_file(from)) goto done;
     }
-    if (!nk_platform_sync_dir(cache)) goto done;
-#ifdef NK_PSAR_FONT_TEST
-    if (getenv("NK_PSAR_INTERRUPT")) _Exit(86);
-#endif
-    if (nk_rename_utf8(stage_manifest, live_manifest) != 0) goto done;
-    result->count = count;
-    if (!nk_platform_sync_dir(cache)) {
-        message = "Fonts were imported but the cache could not be synced";
-        goto done;
+    if (install_fault("journal-write") || !install_write(stage_pending, &record, sizeof(record)) ||
+        install_fault("journal-rename") || nk_rename_noreplace_utf8(stage_pending, pending) != 0) goto done;
+    journaled = true;
+    if (install_fault("journal-sync") || !nk_platform_sync_dir(cache)) goto done;
+    for (size_t i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i) {
+        if (!record.digest[i][0]) continue;
+        const char *name = install_cache_name(i);
+        if (!install_path(path, cache, name) || !install_path(from, stage_cache, name) ||
+            install_fault(name) || nk_rename_noreplace_utf8(from, path) != 0) goto done;
+        added[i] = true;
     }
+    if (install_fault("cache-sync") || !nk_platform_sync_dir(cache) ||
+        install_fault("manifest-rename") || nk_rename_utf8(stage_manifest, live_manifest) != 0) goto done;
+
+    /* Commit point. The reader now sees every new slot. All subsequent
+     * failures must keep the count and tell the user what was incomplete. */
     committed = true;
+    result->count = count;
+    cache_synced = !install_fault("manifest-sync") && nk_platform_sync_dir(cache);
+    if (fw_kind == NK_ENTRY_MISSING) {
+        if (install_fault("firmware-mkdir") || !install_directory(fw) ||
+            !install_directory(fw_version) || !install_directory(flash) ||
+            install_fault("firmware-rename") || nk_rename_noreplace_utf8(source, fw_fonts) != 0)
+            firmware_warning = ". Retry to save the firmware copy";
+        else if (install_fault("firmware-sync") || !nk_platform_sync_dir(flash))
+            firmware_warning = ". Could not sync the firmware copy";
+    }
+    record_removed = !install_fault("journal-remove") && nk_remove_utf8(pending) == 0;
 
 done:
     free(imported);
-    if (locked) nk_platform_file_lock_release(&lock);
-    bool removed = nk_platform_remove_tree(stage, NULL);
-    if (!removed) {
-        return refuse(result, "PSAR_FONT_WRITE_FAILED", "Could not remove the temporary font folder");
+    if (!committed && journaled) {
+        bool restored = true;
+        for (size_t i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i) {
+            if (added[i] && (!install_path(path, cache, install_cache_name(i)) ||
+                !install_same_font(path, &fonts[i]) || install_fault("rollback") ||
+                nk_remove_utf8(path))) restored = false;
+        }
+        if (!restored || !nk_platform_sync_dir(cache) || nk_remove_utf8(pending)) {
+            status = "PSAR_FONT_RECOVERY_REQUIRED";
+            message = "Font import interrupted. Retry to recover unlisted files";
+            new_lock = false;
+        }
     }
-    if (committed) {
-        result->status = count == NK_FONT_PSP_FONT_COUNT ? "PSAR_FONT_OK" : "PSAR_FONT_PARTIAL";
-        snprintf(result->message, sizeof(result->message), "%u of %u fonts found",
-                 count, (unsigned)NK_FONT_PSP_FONT_COUNT);
-        return true;
+    if (locked) {
+        if (!committed && new_lock && nk_remove_utf8(lock_path)) message = "Could not remove the new cache lock";
+        nk_platform_file_lock_release(&lock);
     }
-    return refuse(result, status, message);
+    if (!committed && new_cache) nk_platform_remove_empty_dir(cache);
+    if (!committed && new_parent) nk_platform_remove_empty_dir(cache_parent);
+    bool removed = !install_fault("stage-remove") && nk_platform_remove_tree(stage, NULL);
+    if (!committed) {
+        if (!removed) return refuse(result, "PSAR_FONT_WRITE_FAILED", "Could not remove the temporary font folder");
+        return refuse(result, status, message);
+    }
+    result->warning = !cache_synced || *firmware_warning || !record_removed || !removed;
+    result->status = result->warning ? "PSAR_FONT_INSTALLED_WITH_WARNING" :
+                     count == NK_FONT_PSP_FONT_COUNT ? "PSAR_FONT_OK" : "PSAR_FONT_PARTIAL";
+    snprintf(result->message, sizeof(result->message), "%u of %u fonts found%s%s%s%s",
+             count, (unsigned)NK_FONT_PSP_FONT_COUNT, cache_synced ? "" : ". Could not sync the font cache",
+             firmware_warning, record_removed ? "" : ". Could not remove the font import record",
+             removed ? "" : ". Could not remove the temporary font folder");
+    return true;
 }
 
 bool nk_psp_import_fonts(const char *input_path, bool disc, const char *data_root,

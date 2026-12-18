@@ -457,6 +457,12 @@
         "decrypt"
       ]
     },
+    "PSAR_FONT_RECOVERY_REQUIRED": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
     "PSAR_FONT_VERSION": {
       "stage": "decrypt",
       "in": [

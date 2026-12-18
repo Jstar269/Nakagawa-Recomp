@@ -964,12 +964,17 @@ that need bytes from the next record. Only synthetic archives have been tested. 
 
 Only `flash0:/font/jpn0.pgf`, `kr0.pgf` and `ltn0.pgf` through `ltn15.pgf` in that same directory qualify.
 The importer skips other payloads, including the boot loader (IPL), without reading or decrypting them.
-It validates each font, stages the set locally and moves the folder into
-`<user data>/firmware/<version>/flash0/font/`. It uses the folder importer to prepare `<user data>/fonts/v2`
-and publishes the cache manifest last. An interruption can leave a temporary folder, an installed font
-folder or unlisted files. The game continues to use the previous manifest until the new one is in place.
-Retry with the same input. Existing files with different contents stop the import. Removing imported fonts
-clears the cache entries and leaves the firmware copy in place.
+It validates each font and uses the folder importer to prepare the cache in staging. Existing files with
+different contents stop the import. The game starts using the new fonts when the importer replaces
+`<user data>/fonts/v2/manifest.json`. The importer then moves the staged firmware copy into
+`<user data>/firmware/<version>/flash0/font/`. If that step fails, the fonts are already usable.
+Retry the same input to finish the copy. Removing imported fonts clears the cache entries and leaves
+the firmware copy in place.
+
+Before replacing the manifest, the importer rolls back new cache files on failure. A process exit can
+leave a temporary folder and a `.psar-fonts-pending` record in the cache. The next explicit import
+checks that record under the cache lock and moves matching unlisted files aside as
+`.psar-fonts-*-recovered-*` under the data folder. It keeps files listed by the current manifest.
 
 The result gives the number of valid fonts found. Missing fonts use the usual fallbacks.
 See [failure codes](FAILURE_CODES.md#decrypt) for refusals. Under [the firmware rule](../AGENTS.md#5-private-and-public-boundaries)

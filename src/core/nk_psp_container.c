@@ -691,11 +691,21 @@ static int disc_read(NkPspCtx *ctx, const NkPsarSource *disc, uint64_t offset,
     return NK_PSP_OK;
 }
 
+/* ISO9660 records encode both extent fields twice, in opposite byte orders. */
+static int disc_record_valid(const uint8_t *r, uint32_t available)
+{
+    if (r[0] < 34u || r[0] > available || !r[32] || 33u + r[32] > r[0]) return 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (r[2 + i] != r[9 - i] || r[10 + i] != r[17 - i]) return 0;
+    }
+    return 1;
+}
+
 /* Find one name in a directory extent. NK_PSP_OK with *found set (and the
    record's extent and kind) or a failure code. */
 static int disc_dir_find(NkPspCtx *ctx, const NkPsarSource *disc, uint32_t dir_lba,
                          uint32_t dir_size, const char *name, size_t name_len,
-                         int *found, uint32_t *lba, uint32_t *size, int *is_dir)
+                         int *found, uint32_t *lba, uint32_t *size, int *is_dir, int strict)
 {
     uint8_t *dir;
     int rc;
@@ -725,6 +735,11 @@ static int disc_dir_find(NkPspCtx *ctx, const NkPsarSource *disc, uint32_t dir_l
         if (rec_len == 0u) { /* records do not cross a sector */
             pos = (pos / NK_DISC_SECTOR + 1u) * NK_DISC_SECTOR;
             continue;
+        }
+        if (strict && (!disc_record_valid(r, dir_size - pos) ||
+                       rec_len > NK_DISC_SECTOR - pos % NK_DISC_SECTOR)) {
+            free(dir);
+            return nk_psp_fail(ctx, NK_PSP_ERR_FORMAT, NULL, "invalid disc directory record");
         }
         if (rec_len < 34u || rec_len > dir_size - pos) break;
         nlen = r[32];
@@ -761,7 +776,7 @@ static int disc_dir_find(NkPspCtx *ctx, const NkPsarSource *disc, uint32_t dir_l
 
 /* The root directory of an ISO9660 image. */
 static int disc_root(NkPspCtx *ctx, const NkPsarSource *disc, uint32_t *lba,
-                     uint32_t *size)
+                     uint32_t *size, int strict)
 {
     uint8_t pvd[NK_DISC_SECTOR];
     int rc;
@@ -775,6 +790,8 @@ static int disc_root(NkPspCtx *ctx, const NkPsarSource *disc, uint32_t *lba,
         return nk_psp_fail(ctx, NK_PSP_ERR_FORMAT, NULL,
                            "the disc image has no ISO9660 primary volume descriptor");
     }
+    if (strict && (!disc_record_valid(pvd + 156, 34) || !(pvd[156 + 25] & 2u)))
+        return nk_psp_fail(ctx, NK_PSP_ERR_FORMAT, NULL, "invalid disc root record");
     *lba = nk_read_le32(pvd + 156 + 2);
     *size = nk_read_le32(pvd + 156 + 10);
     return NK_PSP_OK;
@@ -784,16 +801,16 @@ static int disc_root(NkPspCtx *ctx, const NkPsarSource *disc, uint32_t *lba,
    every other part a directory. *found is 0 when a part is not there. */
 static int disc_lookup(NkPspCtx *ctx, const NkPsarSource *disc,
                        const char *const *part, const size_t *len, int count,
-                       int *found, uint32_t *lba, uint32_t *size)
+                       int *found, uint32_t *lba, uint32_t *size, int strict)
 {
     uint32_t at_lba = 0, at_size = 0;
-    int rc = disc_root(ctx, disc, &at_lba, &at_size);
+    int rc = disc_root(ctx, disc, &at_lba, &at_size, strict);
     *found = 0;
     if (rc != NK_PSP_OK) return rc;
     for (int i = 0; i < count; i++) {
         int is_dir = 0, here = 0;
         rc = disc_dir_find(ctx, disc, at_lba, at_size, part[i], len[i], &here,
-                           &at_lba, &at_size, &is_dir);
+                           &at_lba, &at_size, &is_dir, strict);
         if (rc != NK_PSP_OK) return rc;
         if (!here || is_dir != (i + 1 < count)) return NK_PSP_OK;
     }
@@ -813,7 +830,9 @@ int nk_disc_updater_extent(NkPspCtx *ctx, const NkPsarSource *disc,
     uint32_t lba = 0;
     int found = 0;
     if (!ctx || !disc || !disc->read_at || !offset || !length) return NK_PSP_ERR_INTERNAL;
-    int rc = disc_lookup(ctx, disc, parts, lengths, 4, &found, &lba, length);
+    int rc = disc_lookup(ctx, disc, parts, lengths, 4, &found, &lba, length, 1);
+    /* Only a successful search with a missing component means no updater. */
+    if (rc == NK_PSP_ERR_INPUT) return NK_PSP_ERR_FORMAT;
     if (rc != NK_PSP_OK) return rc;
     if (!found) return NK_PSP_ERR_INPUT;
     *offset = (uint64_t)lba * NK_DISC_SECTOR;
@@ -833,7 +852,7 @@ static int disc_is_game(const NkPsarSource *disc)
     uint8_t *sfo;
     char disc_id[16];
     nk_psp_ctx_init(&scratch, NULL);
-    if (disc_lookup(&scratch, disc, part, len, 2, &found, &lba, &size) != NK_PSP_OK ||
+    if (disc_lookup(&scratch, disc, part, len, 2, &found, &lba, &size, 0) != NK_PSP_OK ||
         !found || size == 0u || size > NK_DISC_MAX_SFO_SIZE) {
         return 0;
     }
@@ -881,7 +900,7 @@ int nk_container_decrypt_disc_member(NkPspCtx *ctx, const NkPsarSource *disc,
 
     rc = disc_path_admit(ctx, member_path, &path);
     if (rc != NK_PSP_OK) return rc;
-    rc = disc_lookup(ctx, disc, path.part, path.len, path.count, &found, &lba, &size);
+    rc = disc_lookup(ctx, disc, path.part, path.len, path.count, &found, &lba, &size, 0);
     if (rc != NK_PSP_OK) return rc;
     if (!found) {
         return nk_psp_fail(ctx, NK_PSP_ERR_INPUT, NULL,

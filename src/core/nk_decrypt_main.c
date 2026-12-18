@@ -644,6 +644,9 @@ static int run(int argc, char **argv)
             return 2;
         }
         bool ok = nk_psp_import_fonts(iso_path ? iso_path : in_path, iso_path != NULL, root, &result);
+#ifdef NK_PSAR_FONT_TEST
+        fprintf(stderr, "import count=%u\n", result.count);
+#endif
         fprintf(stderr, "%s: %s\n", result.status, result.message);
         return ok ? 0 : 1;
     }

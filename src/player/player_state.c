@@ -15800,7 +15800,7 @@ bool player_app_fonts_import_from_disc(PlayerApp *app) {
     if (ok) {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s",
                  result.message);
-        app->wizard.font_message_kind = result.count >= NK_FONT_PSP_FONT_COUNT
+        app->wizard.font_message_kind = !result.warning && result.count >= NK_FONT_PSP_FONT_COUNT
                                             ? PLAYER_NOTE_DONE : PLAYER_NOTE_WARNING;
     } else {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s (%s)",
