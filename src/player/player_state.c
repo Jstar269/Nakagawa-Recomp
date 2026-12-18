@@ -8693,7 +8693,7 @@ bool player_render_notice_text(NkRenderFallback fallback, const char **heading,
             break;
         case NK_RENDER_FALLBACK_SOFTWARE_GE:
             h = "Drawn in software";
-            t = "The GPU renderer did not start on this PC, so this game is drawn in software. "
+            t = "The GPU renderer did not start, so this game is drawn in software. "
                 "The Internal resolution setting has no effect, and the game may run slower. "
                 "Updating the graphics driver may help.";
             break;
@@ -11498,7 +11498,7 @@ static bool player_saves_copy_tree(const char *from, const char *to, unsigned de
         ok = false;
     } else if (skipped > 0u) {
         snprintf(copy->problem, sizeof(copy->problem),
-                 "%s holds a link, a junction or a cloud file that is not on this computer, "
+                 "%s holds a link, a junction or a cloud file that is not on this device, "
                  "which a save copy would leave out.", from);
         ok = false;
     }

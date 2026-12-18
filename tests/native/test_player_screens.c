@@ -5370,7 +5370,7 @@ static void test_settings_pages(void) {
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "not encrypted") != NULL && strstr(dump, "SOCOM.CC") != NULL &&
               strstr(dump, "a4:c1:b2:c3:d4:e5") != NULL &&
-              strstr(dump, "your PC's hardware address") != NULL &&
+              strstr(dump, "your device's hardware address") != NULL &&
               strstr(dump, "\"PORT OFFSET: 10000\"") != NULL &&
               strstr(dump, "\"NEW CONSOLE ID\"") != NULL &&
               player_ui_server_accepts(':', NULL) && !player_ui_server_accepts(' ', NULL) &&
@@ -12130,6 +12130,9 @@ static void check_saves_folder(NkUi *ui, PlayerUiSavesModel saves) {
         (void)player_ui_screen_saves(ui, &saves);
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, saves.has_saves ? "Backups are copies on this device."
+                                               : NK_UI_EN_REMOVE_SAVES_EMPTY),
+              "Saves describes local backups only when there are saves");
         CHECK((strstr(dump, "OPEN SAVE FOLDER") != NULL) == !android,
               "only desktop Saves cards show Open save folder");
         push_nav(ui, NK_UI_DIR_RIGHT);
@@ -14411,6 +14414,31 @@ static void test_package_actions_by_host(NkUi *ui) {
     }
 }
 
+/* These lines are shared by Android and desktop. Check the full English
+   strings, including text below the scroll area or beyond a clamp. */
+static void test_shared_device_words(void) {
+    static const char *const lines[] = {
+        NK_UI_EN_SHARED_DEVELOPER_DESCRIPTION,
+        NK_UI_EN_SHARED_NICKNAME_DESCRIPTION,
+        NK_UI_EN_SHARED_ONLINE_PLAY_CUSTOM_SERVER,
+        NK_UI_EN_FORM_SERVER_ADDRESS_HELP,
+        NK_UI_EN_SETTINGS_ONLINE_PLAY_NO_CONSOLE_ID,
+        NK_UI_EN_SETTINGS_ONLINE_PLAY_CONSOLE_ID_FORMAT,
+        NK_UI_EN_SETTINGS_ONLINE_CONSENT_CONSOLE_ID,
+        NK_UI_EN_SETTINGS_ONLINE_CONSENT_UNSHARED_DATA,
+        NK_UI_EN_DEVLOG_PRIVACY_NOTE,
+        NK_UI_EN_REMOVE_SAVES_USAGE_FORMAT,
+        NK_UI_EN_SETTINGS_UPDATE_LEAD,
+        NK_UI_EN_SETTINGS_REPORT_LEAD,
+        NK_UI_EN_SETTINGS_FACTORY_RESET_NO_USER_DATA,
+    };
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        CHECK(!strstr(lines[i], "this PC") && !strstr(lines[i], "your PC") &&
+                  !strstr(lines[i], "PC's") && !strstr(lines[i], "computer"),
+              lines[i]);
+    }
+}
+
 static void test_host_words_on_android(void) {
     NkUiTextBackend text = screen_test_text_backend();
     NkUiConfig config;
@@ -14455,7 +14483,7 @@ static void test_host_words_on_android(void) {
               strstr(frame, "\"TEST THIS DEVICE\"") != NULL,
           "on Android the empty library says this device and offers no drop");
 
-    for (step = 0; step <= 2; step += 2) { /* welcome, then choose a disc */
+    for (step = 0; step <= 2; ++step) { /* welcome, options, then choose a disc */
         memset(&wizard, 0, sizeof(wizard));
         wizard.step = step;
         wizard.logical_width = 1280.0f;
@@ -14476,6 +14504,9 @@ static void test_host_words_on_android(void) {
                       strstr(dump, "A device with a recent graphics driver") != NULL &&
                       strstr(dump, "Touch, a controller, or a keyboard and mouse") != NULL,
                   "on Android the welcome step names the device and its inputs");
+        } else if (step == 1) {
+            CHECK(dump_says(dump, NK_UI_EN_SHARED_DEVELOPER_DESCRIPTION),
+                  "the Android wizard shows the shared developer log description");
         } else {
             CHECK(strstr(dump, "\"Choose a disc image below.\"") != NULL,
                   "on Android the choose step only says to choose");
@@ -14486,10 +14517,15 @@ static void test_host_words_on_android(void) {
         (void)player_ui_screen_wizard(ui, &wizard);
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
-        CHECK(step == 0 ? strstr(dump, "Your games stay on this PC.") != NULL &&
-                              strstr(dump, "Keyboard and mouse, or a controller") != NULL
-                        : strstr(dump, "or drop an .iso file onto this window.") != NULL,
-              "a PC's wizard keeps its words");
+        if (step == 1) {
+            CHECK(dump_says(dump, NK_UI_EN_SHARED_DEVELOPER_DESCRIPTION),
+                  "the desktop wizard shows the shared developer log description");
+        } else {
+            CHECK(step == 0 ? strstr(dump, "Your games stay on this PC.") != NULL &&
+                                  strstr(dump, "Keyboard and mouse, or a controller") != NULL
+                            : strstr(dump, "or drop an .iso file onto this window.") != NULL,
+                  "a PC's wizard keeps its words");
+        }
     }
 
     memset(&title, 0, sizeof(title));
@@ -15820,6 +15856,7 @@ int main(int argc, char **argv) {
     test_disc_verify_line_badge_and_note();
     test_binding_labels_fit();
     test_input_chip_words();
+    test_shared_device_words();
     test_host_words_on_android();
     test_android_fonts_offer_no_psp_search();
     test_safe_area_pixel_rect();
