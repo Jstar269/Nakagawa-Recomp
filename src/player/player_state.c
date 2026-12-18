@@ -13368,6 +13368,19 @@ bool player_app_content_import_matches(const PlayerApp *app, const char *path) {
            player_stage_same_import_path(app->pending_content_path, path);
 }
 
+bool player_app_disc_copy_info(const PlayerApp *app, const GameRecord *game,
+                               char *copy_size, size_t copy_size_cap) {
+    if (copy_size && copy_size_cap > 0u) copy_size[0] = '\0';
+    if (!app || !game) return false;
+    const char *path = game->source_image_path[0] ? game->source_image_path : game->iso_path;
+    if (!player_app_content_import_matches(app, path)) return false;
+    if (!game->source_image_path[0] && game->iso_size_bytes > 0u &&
+        copy_size && copy_size_cap > 0u) {
+        nk_shared_format_size(copy_size, copy_size_cap, game->iso_size_bytes);
+    }
+    return true;
+}
+
 void player_app_finish_content_import(PlayerApp *app, bool committed) {
     if (!app->pending_content_import) return;
     if (!committed &&

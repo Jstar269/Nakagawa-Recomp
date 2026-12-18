@@ -1148,10 +1148,7 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
     model.fonts_hint = player_preflight_fonts_pointer(preflight);
     model.badge = nk_disc_id_is_non_retail_key(game->disc_id) ? NK_UI_STR(ADAPTER_BADGE_UNOFFICIAL) : NULL;
     model.iso_path = game->source_image_path[0] ? game->source_image_path : game->iso_path;
-    model.copied = player_app_content_import_matches(app, model.iso_path);
-    if (model.copied && !game->source_image_path[0] && game->iso_size_bytes > 0u) {
-        player_ui_format_size(model.copy_size, sizeof(model.copy_size), game->iso_size_bytes);
-    }
+    model.copied = player_app_disc_copy_info(app, game, model.copy_size, sizeof(model.copy_size));
     if (model.kind == PLAYER_UI_DISC_BLOCKED) {
         snprintf(player->disc_reason, sizeof(player->disc_reason),
                  NK_UI_STR(ADAPTER_DISC_REOPEN), player_preflight_plain_message(blocking));
