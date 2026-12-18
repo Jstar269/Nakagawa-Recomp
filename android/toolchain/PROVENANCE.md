@@ -52,13 +52,28 @@ exported name, symbol type and binding at each API level from 21 (libvulkan from
 
 | Source | Revision | Built | Licence |
 | --- | --- | --- | --- |
-| [LLVM](https://github.com/llvm/llvm-project) | `llvmorg-21.1.8`, release tarball `llvm-project-21.1.8.src.tar.xz`, SHA-256 `4633a23617fa31a3ea51242586ea7fb1da7140e426bd62fc164261fe036aa142` | clang and lld (AArch64 target only); compiler-rt builtins, libunwind, libc++abi and libc++, all static | Apache-2.0 WITH LLVM-exception |
+| [LLVM](https://github.com/llvm/llvm-project) | `llvmorg-23.1.7`, release tarball `llvm-project-23.1.7.src.tar.xz`, SHA-256 `dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c` | clang and lld (AArch64 target only); compiler-rt builtins, libunwind, libc++abi and libc++, all static | Apache-2.0 WITH LLVM-exception |
 
 `tools/android_toolchain.py` checks the tarball's SHA-256 and builds the same source three times. First it builds a
 host clang and lld with the build machine's C++ compiler (MSYS2 GCC on Windows). That host clang then builds the
 runtimes for `aarch64-linux-android29`. Last, it builds the device's clang and lld, linked against those runtimes. The
 build refuses a device binary that holds the NDK's libc++, whose symbols are in `std::__ndk1`. The device clang needs
 only `libc.so`, `libm.so` and `libdl.so`.
+
+On Windows, `--host-prebuilt` can replace that first build with LLVM's own release of the same version. The release is
+`clang+llvm-23.1.7-x86_64-pc-windows-msvc.tar.xz` from the `llvmorg-23.1.7` release page, SHA-256
+`3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0`, under Apache-2.0 WITH LLVM-exception.
+
+- The tool checks the archive's SHA-256, and checks that its `clang` and `ld.lld` report 23.1.7. It does not check
+  the release's signature file.
+- It takes the programs it runs and clang's headers from the archive.
+- It still builds the three TableGen tools (`llvm-min-tblgen`, `llvm-tblgen`, `clang-tblgen`) from the source
+  tarball with the build machine's compiler, because the release has no `llvm-min-tblgen`.
+- Nothing of the release ships in the APK. It only compiles: the runtimes, the device clang and lld, the sysroot's
+  objects, make and the Python launcher.
+- `toolchain-manifest.json` then names the release under `host_prebuilt`.
+
+Without the option, the host stage is built from the source as above.
 
 What the APK carries, from `tools/android_toolchain.py`'s staging step:
 

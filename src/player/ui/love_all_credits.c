@@ -103,7 +103,7 @@ const LoveAllCredit g_love_all_credits[] = {
      "the National Institute of Standards and Technology"},
     {LOVE_ALL_ENTRY, "Inno Setup 6.7.3",
      "Jordan Russell and Martijn Laan"},
-    {LOVE_ALL_ENTRY, "LLVM 21.1.8",
+    {LOVE_ALL_ENTRY, "LLVM 23.1.7",
      "the LLVM Project"},
     {LOVE_ALL_ENTRY, "GNU make 4.4.1",
      "the Free Software Foundation"},

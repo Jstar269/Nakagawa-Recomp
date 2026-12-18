@@ -168,14 +168,16 @@ We aim to respond promptly and will remove material where appropriate.
 - **Android on-device C toolchain (#360)** — nothing vendored; the repository holds the
   pins, the build tools and their tests ([`android/toolchain/PROVENANCE.md`](android/toolchain/PROVENANCE.md)).
   `tools/android_toolchain.py` builds clang, lld, compiler-rt builtins, libunwind,
-  libc++abi and libc++ from the LLVM 21.1.8 release tarball (Apache-2.0 WITH
+  libc++abi and libc++ from the LLVM 23.1.7 release tarball (Apache-2.0 WITH
   LLVM-exception), and `tools/android_sysroot.py` builds the sysroot from AOSP
   `android-16.0.0_r4` (bionic: BSD-style and Apache-2.0, its kernel uapi headers
   GPL-2.0-only WITH Linux-syscall-note; liblog, libandroid and libvulkan symbol files
   and `android/log.h`: Apache-2.0) and Khronos Vulkan-Headers v1.4.363 (Apache-2.0 OR
   MIT). Every input is checked by commit or SHA-256. The sysroot archive ships each of
   those licence texts under `NOTICES/`, including the GPL-2.0-only and
-  Linux-syscall-note texts. No Android NDK file is shipped. The toolchain assets ship
+  Linux-syscall-note texts. No Android NDK file is shipped. A Windows build may compile
+  with LLVM's own 23.1.7 release as its host compiler (`--host-prebuilt`); nothing of
+  that release ships. The toolchain assets ship
   each LLVM project's `LICENSE.TXT` and the notices of the third-party code inside the
   binaries: Henry Spencer's regex (BSD-3-Clause), BLAKE3 (CC0-1.0 or Apache-2.0), Ryu
   (Boost Software License 1.0), the Unicode conversion code and name tables (Unicode

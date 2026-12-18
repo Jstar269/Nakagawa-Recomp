@@ -146,6 +146,119 @@ class PinTests(unittest.TestCase):
         self.assertRegex(toolchain.LLVM_SHA256, r"^[0-9a-f]{64}$")
         self.assertIn(f"llvmorg-{toolchain.LLVM_VERSION}/", toolchain.LLVM_URL)
         self.assertTrue(toolchain.LLVM_URL.endswith(toolchain.LLVM_TARBALL))
+        # The prebuilt host compilers are the same release as the source (#4934).
+        self.assertRegex(toolchain.LLVM_HOST_PREBUILT_SHA256, r"^[0-9a-f]{64}$")
+        self.assertIn(f"llvmorg-{toolchain.LLVM_VERSION}/", toolchain.LLVM_HOST_PREBUILT_URL)
+        self.assertIn(f"-{toolchain.LLVM_VERSION}-", toolchain.LLVM_HOST_PREBUILT_TARBALL)
+        self.assertTrue(toolchain.LLVM_HOST_PREBUILT_URL.endswith(toolchain.LLVM_HOST_PREBUILT_TARBALL))
+
+
+def _prebuilt(path: Path, *, leave_out: str = "", header: bool = True) -> str:
+    """A stand-in for LLVM's Windows release; returns its SHA-256."""
+    root = toolchain.LLVM_HOST_PREBUILT
+    with tarfile.open(path, "w:xz") as tar:
+        def add(name: str, data: bytes) -> None:
+            info = tarfile.TarInfo(f"{root}/{name}")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        for program in toolchain.HOST_PREBUILT_PROGRAMS:
+            if program != leave_out:
+                add(f"bin/{program}.exe", program.encode())
+        add("bin/clang-format.exe", b"not taken")
+        if header:
+            add(f"lib/clang/{toolchain.CLANG_MAJOR}/include/stddef.h", b"h")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _versions(release: str) -> object:
+    """subprocess.run as the release's clang and ld.lld answer --version."""
+    def run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        name = Path(command[0]).stem
+        text = f"clang version {release} (https://github.com/llvm/llvm-project)\n" if name == "clang" \
+            else f"LLD {release} (compatible with GNU linkers)\n"
+        return subprocess.CompletedProcess(command, 0, text, "")
+    return run
+
+
+class HostPrebuiltTests(unittest.TestCase):
+    """--host-prebuilt: LLVM's Windows release as the host compilers (#4934)."""
+
+    def _unpack(self, tmp: Path, sha: str, release: str = toolchain.LLVM_VERSION) -> Path:
+        folder = tmp / "host"
+        with mock.patch.object(toolchain, "LLVM_HOST_PREBUILT_SHA256", sha), \
+                mock.patch.object(toolchain, "host_is_windows", lambda: True), \
+                mock.patch.object(toolchain.subprocess, "run", _versions(release)):
+            toolchain.unpack_host_prebuilt(tmp / "llvm-win.tar.xz", folder)
+        return folder
+
+    def test_the_programs_and_headers_land_where_the_source_build_puts_them(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            sha = _prebuilt(Path(tmp) / "llvm-win.tar.xz")
+            folder = self._unpack(Path(tmp), sha)
+            names = sorted(path.name for path in (folder / "bin").iterdir())
+            self.assertEqual(names, sorted(f"{name}.exe" for name in toolchain.HOST_PREBUILT_PROGRAMS))
+            self.assertEqual((folder / "bin" / "ld.lld.exe").read_bytes(), b"ld.lld")
+            self.assertTrue((folder / "lib" / "clang" / toolchain.CLANG_MAJOR / "include" / "stddef.h").is_file())
+
+    def test_another_archive_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            _prebuilt(Path(tmp) / "llvm-win.tar.xz")
+            with self.assertRaisesRegex(toolchain.ToolchainError, "pinned"):
+                self._unpack(Path(tmp), "0" * 64)
+
+    def test_a_missing_program_is_named(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            sha = _prebuilt(Path(tmp) / "llvm-win.tar.xz", leave_out="llvm-readelf")
+            with self.assertRaisesRegex(toolchain.ToolchainError, r"no llvm-readelf\.exe"):
+                self._unpack(Path(tmp), sha)
+
+    def test_an_archive_without_clang_headers_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            sha = _prebuilt(Path(tmp) / "llvm-win.tar.xz", header=False)
+            with self.assertRaisesRegex(toolchain.ToolchainError, "no clang headers"):
+                self._unpack(Path(tmp), sha)
+
+    def test_compilers_of_another_release_are_refused(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            sha = _prebuilt(Path(tmp) / "llvm-win.tar.xz")
+            with self.assertRaisesRegex(toolchain.ToolchainError, f"not clang version {toolchain.LLVM_VERSION}"):
+                self._unpack(Path(tmp), sha, release="22.1.0")
+
+    def test_it_is_refused_off_windows(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            sha = _prebuilt(Path(tmp) / "llvm-win.tar.xz")
+            with mock.patch.object(toolchain, "host_is_windows", lambda: False), \
+                    mock.patch.object(toolchain, "LLVM_HOST_PREBUILT_SHA256", sha), \
+                    self.assertRaisesRegex(toolchain.ToolchainError, "leave out --host-prebuilt"):
+                toolchain.unpack_host_prebuilt(Path(tmp) / "llvm-win.tar.xz", Path(tmp) / "host")
+            self.assertFalse((Path(tmp) / "host").exists())
+
+    def _host_targets(self, cfg: toolchain.Config) -> list[list[str]]:
+        commands: list[list[str]] = []
+        with mock.patch.object(toolchain, "_run", lambda command, *a, **k: commands.append(command)), \
+                mock.patch.object(toolchain, "unpack_host_prebuilt") as unpack:
+            toolchain.stage_host(cfg)
+        self.assertEqual(unpack.called, cfg.host_prebuilt is not None)
+        return commands
+
+    def test_with_the_release_only_the_tablegen_tools_are_built(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            source = _config(Path(tmp) / "a")
+            prebuilt = toolchain.Config(**{**_config(Path(tmp) / "b").__dict__,
+                                           "host_prebuilt": Path(tmp) / "llvm-win.tar.xz"})
+            built = self._host_targets(source)[-1]
+            taken = self._host_targets(prebuilt)[-1]
+            self.assertEqual(built[-len(toolchain.HOST_TOOLS):], list(toolchain.HOST_TOOLS))
+            self.assertEqual(taken[-len(toolchain.HOST_TABLEGEN):], list(toolchain.HOST_TABLEGEN))
+            self.assertNotIn("clang", taken)
+
+    def test_the_release_is_part_of_the_build_identity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            cfg = _config(Path(tmp))
+            prebuilt = toolchain.Config(**{**cfg.__dict__, "host_prebuilt": Path(tmp) / "llvm-win.tar.xz"})
+            self.assertNotEqual(cfg.identity(), prebuilt.identity())
+            self.assertIn(toolchain.LLVM_HOST_PREBUILT_SHA256, prebuilt.identity())
+            self.assertIn('"host_prebuilt": null', cfg.identity())
 
 
 class ConfigureTests(unittest.TestCase):

@@ -6,7 +6,9 @@ The APK ships clang, lld and a sysroot for aarch64-linux-android29, all built by
 nothing comes from the Android NDK (android/toolchain/PROVENANCE.md). One LLVM release tarball,
 checked against its pinned SHA-256, is built three times:
 
-1. host: clang, lld and the LLVM binary tools for the build machine, by its C++ compiler;
+1. host: clang, lld and the LLVM binary tools for the build machine, by its C++ compiler. With
+   --host-prebuilt (Windows), LLVM's own release of the same version supplies them instead, and
+   only the TableGen tools the device build runs are built here;
 2. sysroot: tools/android_sysroot.py, with the host clang compiling the crt objects and stubs;
 3. runtimes: compiler-rt builtins, libunwind, libc++abi and libc++, static, by the host clang;
 4. device: clang and lld for Android, by the host clang, linked against those runtimes. The
@@ -55,11 +57,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import android_sysroot  # noqa: E402
 
-LLVM_VERSION = "21.1.8"
+LLVM_VERSION = "23.1.7"
+LLVM_RELEASE = f"https://github.com/llvm/llvm-project/releases/download/llvmorg-{LLVM_VERSION}"
 LLVM_TARBALL = f"llvm-project-{LLVM_VERSION}.src.tar.xz"
-LLVM_URL = f"https://github.com/llvm/llvm-project/releases/download/llvmorg-{LLVM_VERSION}/{LLVM_TARBALL}"
-LLVM_SHA256 = "4633a23617fa31a3ea51242586ea7fb1da7140e426bd62fc164261fe036aa142"
+LLVM_URL = f"{LLVM_RELEASE}/{LLVM_TARBALL}"
+LLVM_SHA256 = "dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c"
 CLANG_MAJOR = LLVM_VERSION.split(".")[0]
+#: LLVM's own Windows release of the same version, which can stand in for the host stage's
+#: compilers (--host-prebuilt, #4934). It is checked by its SHA-256 like the source. Its clang
+#: targets x86_64-pc-windows-msvc by default, and every compile here names --target. It has no
+#: llvm-min-tblgen, which the device build runs, so the host stage still builds the three
+#: TableGen tools from the source with the host compiler.
+LLVM_HOST_PREBUILT = f"clang+llvm-{LLVM_VERSION}-x86_64-pc-windows-msvc"
+LLVM_HOST_PREBUILT_TARBALL = f"{LLVM_HOST_PREBUILT}.tar.xz"
+LLVM_HOST_PREBUILT_URL = f"{LLVM_RELEASE}/{LLVM_HOST_PREBUILT_TARBALL}"
+LLVM_HOST_PREBUILT_SHA256 = "3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0"
+#: The release's programs the kit runs (clang++ and ld.lld are copies in the release).
+HOST_PREBUILT_PROGRAMS = ("clang", "clang++", "ld.lld", "lld", "llvm-ar", "llvm-ranlib",
+                          "llvm-readobj", "llvm-objcopy", "llvm-nm", "llvm-strip", "llvm-readelf")
+#: The host programs the device build runs from LLVM_NATIVE_TOOL_DIR.
+HOST_TABLEGEN = ("llvm-min-tblgen", "llvm-tblgen", "clang-tblgen")
 
 MAKE_VERSION = "4.4.1"
 MAKE_TARBALL = f"make-{MAKE_VERSION}.tar.gz"
@@ -150,7 +167,7 @@ LLVM_THIRD_PARTY_FILES = (
 #: ... and notices that live only in a compiled source file's header: (path, first line,
 #: last line, text the excerpt must hold). They are joined into THIRD-PARTY-NOTICES.txt.
 LLVM_THIRD_PARTY_EXCERPTS = (
-    ("libcxx/src/charconv.cpp", 29, 33, "Copyright (c) Microsoft Corporation."),
+    ("libcxx/src/charconv.cpp", 33, 37, "Copyright (c) Microsoft Corporation."),
     ("libcxx/src/ryu/d2fixed.cpp", 9, 37, "Copyright 2018 Ulf Adams"),
     ("libcxx/src/ryu/d2s.cpp", 9, 37, "Copyright 2018 Ulf Adams"),
     ("libcxx/src/ryu/f2s.cpp", 9, 37, "Copyright 2018 Ulf Adams"),
@@ -188,6 +205,9 @@ class Config:
     make_tarball: Path
     sh: str
     python_tarball: Path
+    #: LLVM's Windows release (LLVM_HOST_PREBUILT_TARBALL), or None to build the host
+    #: compilers from the source.
+    host_prebuilt: Path | None = None
 
     @property
     def src(self) -> Path:
@@ -231,6 +251,9 @@ class Config:
             "runtimes": list(RUNTIMES), "device_link": DEVICE_LINK,
             "make_configure": list(MAKE_CONFIGURE), "host_cc": self.host_cc,
             "host_cxx": self.host_cxx, "python_launcher": sha256_file(PYTHON_LAUNCHER),
+            "host_prebuilt": ([LLVM_HOST_PREBUILT_TARBALL, LLVM_HOST_PREBUILT_SHA256,
+                               list(HOST_PREBUILT_PROGRAMS), list(HOST_TABLEGEN)]
+                              if self.host_prebuilt else None),
         }
         return json.dumps(document, indent=2, sort_keys=True) + "\n"
 
@@ -376,6 +399,56 @@ def check_no_ndk_runtime(data: bytes, binary: str) -> None:
         raise ToolchainError(f"{binary}: no std::__1 type names, so not linked with the project's libc++")
 
 
+def host_is_windows() -> bool:
+    return os.name == "nt"
+
+
+def unpack_host_prebuilt(archive: Path, folder: Path) -> None:
+    """LLVM's Windows release into the host stage: its programs into folder/bin and clang's
+    headers into folder/lib/clang/<major>/include, where the from-source build puts them.
+
+    The archive must be the pinned one and hold every program the kit runs, and clang and
+    ld.lld must report this LLVM release; otherwise the build stops and names what differs.
+    """
+    if not host_is_windows():
+        raise ToolchainError(f"{LLVM_HOST_PREBUILT_TARBALL} is LLVM's Windows release; "
+                             "on this system leave out --host-prebuilt and the host stage is built from the source")
+    verify_tarball(archive, LLVM_HOST_PREBUILT_SHA256, LLVM_HOST_PREBUILT_URL)
+    root = f"{LLVM_HOST_PREBUILT}/"
+    programs = {f"{root}bin/{name}.exe": Path("bin") / f"{name}.exe" for name in HOST_PREBUILT_PROGRAMS}
+    headers = f"{root}lib/clang/{CLANG_MAJOR}/include/"
+    found: set[str] = set()
+    header_count = 0
+    with tarfile.open(archive) as tar:
+        for member in tar:
+            if member.name in programs:
+                target = programs[member.name]
+            elif member.name.startswith(headers) and (member.isfile() or member.islnk()):
+                target = Path("lib") / "clang" / CLANG_MAJOR / "include" / member.name[len(headers):]
+                header_count += 1
+            else:
+                continue
+            source = tar.extractfile(member)
+            if source is None:
+                raise ToolchainError(f"{archive}: {member.name} is not a file")
+            out = folder / target
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(source.read())
+            found.add(member.name)
+    missing = sorted(Path(name).name for name in set(programs) - found)
+    if missing:
+        raise ToolchainError(f"{archive}: no {', '.join(missing)}")
+    if header_count == 0:
+        raise ToolchainError(f"{archive}: no clang headers under {headers}")
+    for name, banner in (("clang", f"clang version {LLVM_VERSION}"), ("ld.lld", f"LLD {LLVM_VERSION}")):
+        program = folder / "bin" / f"{name}.exe"
+        reported = subprocess.run([str(program), "--version"], capture_output=True, text=True,
+                                  check=False).stdout
+        if banner not in reported:
+            first = reported.splitlines()[0] if reported else "nothing"
+            raise ToolchainError(f"{program} reports {first!r}, not {banner}")
+
+
 def stage_host(cfg: Config) -> None:
     folder = cfg.build / "host"
     identity = cfg.identity()
@@ -383,7 +456,11 @@ def stage_host(cfg: Config) -> None:
         return
     _start(folder, identity)
     _run(host_configure(cfg), cfg.work / "logs" / "host-configure.log", "host configure")
-    _run([cfg.ninja, "-C", str(folder), f"-j{cfg.jobs}", *HOST_TOOLS],
+    targets = HOST_TOOLS
+    if cfg.host_prebuilt is not None:
+        unpack_host_prebuilt(cfg.host_prebuilt, folder)
+        targets = HOST_TABLEGEN
+    _run([cfg.ninja, "-C", str(folder), f"-j{cfg.jobs}", *targets],
          cfg.work / "logs" / "host-build.log", "host build")
     _mark(folder, identity)
 
@@ -766,6 +843,9 @@ def stage_output(cfg: Config, out: Path) -> dict[str, str]:
                 "make": MAKE_VERSION, "make_sha256": MAKE_SHA256,
                 "python": PYTHON_VERSION, "python_sha256": PYTHON_SHA256,
                 "bionic": android_sysroot.BIONIC_COMMIT, "api": API, "files": manifest}
+    if cfg.host_prebuilt is not None:
+        # The compilers that built these binaries were LLVM's own release, not built here.
+        document["host_prebuilt"] = [LLVM_HOST_PREBUILT_TARBALL, LLVM_HOST_PREBUILT_SHA256]
     (out / MANIFEST).write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8", newline="\n")
     return manifest
 
@@ -791,12 +871,16 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"{PYTHON_TARBALL} from {PYTHON_URL}")
     parser.add_argument("--sh", default="sh", help="the POSIX shell that runs make's configure")
     parser.add_argument("--jobs", type=int, default=4, help="compile jobs (each can take 1 GB)")
+    parser.add_argument("--host-prebuilt", type=Path,
+                        help=f"optional, Windows only: {LLVM_HOST_PREBUILT_TARBALL} from {LLVM_HOST_PREBUILT_URL}, "
+                        "used as the host compilers instead of building them")
     args = parser.parse_args(argv)
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
     cfg = Config(args.llvm_tarball.resolve(), args.bionic.resolve(), args.extra.resolve(),
                  args.work.resolve(), args.cmake, args.ninja, args.jobs, args.host_cc, args.host_cxx,
-                 args.make_tarball.resolve(), args.sh, args.python_tarball.resolve())
+                 args.make_tarball.resolve(), args.sh, args.python_tarball.resolve(),
+                 args.host_prebuilt.resolve() if args.host_prebuilt else None)
     try:
         extract_source(cfg)
         stage_host(cfg)
