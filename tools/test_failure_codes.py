@@ -210,6 +210,11 @@ PLAYER_NOT_CODES = {
     # nk_memstick_layout.c: folder names, single letters, Windows device names, success codes
     "A", "COM", "GAME", "LPT", "PSP", "SAVEDATA", "Z",
     "BRING_IN_OK", "SAVES_CLAIMS_OK", "SAVES_LAYOUT_OK", "SAVES_OWNERSHIP_OK",
+    # nk_iso.c: the disc reader's named refusals (printed as notes by the runtime reader, never a
+    # problem-report code) and the two-letter Rock Ridge / SUSP entry signatures it parses
+    "ISO_CE_CYCLE", "ISO_CE_RANGE", "ISO_CE_READ", "ISO_DESCRIPTOR_READ", "ISO_JOLIET_ROOT",
+    "ISO_MALFORMED_DESCRIPTOR", "ISO_MALFORMED_SUSP", "ISO_NO_MEMORY", "ISO_RR_NAME",
+    "ISO_SUSP_CHAIN_TOO_LONG", "CE", "ER", "NM", "SL", "SP", "ST",
 }
 #: Environment variable names.
 PLAYER_NOT_CODE_PREFIXES = ("NK_", "SR_", "XDG_", "NAKAGAWA_", "PLAYER_UI_TEST_")
