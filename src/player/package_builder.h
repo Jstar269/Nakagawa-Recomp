@@ -205,6 +205,11 @@ typedef struct {
     bool is_complete;
     bool is_failed;
     bool is_cancelled;
+    /* A cancelled build whose process had not ended after the terminate wait: the
+       session keeps its process handle, package_builder_poll reaps it once it ends,
+       and until then no build starts in this session and the build tools stay in
+       use (#4456). is_building is false meanwhile. */
+    bool stop_pending;
     int exit_code;
     /* The drive the build writes to (the user data root, else the logs folder), and
        what was measured on it when the build failed: disk_nearly_full when fewer than
@@ -552,6 +557,13 @@ void package_builder_request_prerequisite_cancel(
 bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
                                             char *error_message, size_t error_message_size);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* Test only: package_builder_remove_downloaded_tools calls hook with each build lock's path
+   after the listing and before the probe, so a test can change the file in between. NULL
+   clears it. */
+void package_builder_test_set_lock_probe_hook(void (*hook)(const char *lock_path, void *ctx),
+                                              void *ctx);
+#endif
 /* Delete the shared library cache, <data_root>/cache/shared-libraries: the compiled
  * system libraries builds share (#1306), which live only there. A missing cache
  * counts as cleared. */
@@ -622,6 +634,8 @@ NkResult package_builder_start(
 
 /* Poll for newly streamed lines and child process completion. */
 void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms);
+/* Check for a result before acting on input, without advancing the elapsed clock. */
+void package_builder_refresh(PackageBuildSession *session);
 
 /* Terminate child process cleanly and transition to CANCELLED. */
 void package_builder_cancel(PackageBuildSession *session);

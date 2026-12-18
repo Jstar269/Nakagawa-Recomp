@@ -440,7 +440,10 @@ class NativeHostBackendTests(unittest.TestCase):
         harnesses = {
             "tests/native/test_launch_resolution.c": (),
             "tests/native/test_player_state.c": ("-Isrc/player",),
-            "tests/native/test_package_builder.c": ("-Isrc/player",),
+            # Its build sets the define that declares the lock-probe test hook.
+            "tests/native/test_package_builder.c": (
+                "-Isrc/player", "-DNK_PLAYER_UI_REGRESSION_TEST",
+            ),
             "tests/native/test_pgf_public.c": ("-Isrc/rt",),
         }
         if not _WINDOWS:

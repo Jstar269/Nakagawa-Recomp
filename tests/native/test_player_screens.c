@@ -368,7 +368,8 @@ static const PlayerUiPrereqItem k_prereqs[] = {
 };
 
 typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CONSENT,
-               FLOW_PROGRESS, FLOW_ERROR, FLOW_ERROR_LONG, FLOW_ERROR_REASON_591,
+               FLOW_PROGRESS, FLOW_CANCEL_BUILD, FLOW_CANCEL_DOWNLOAD,
+               FLOW_ERROR, FLOW_ERROR_LONG, FLOW_ERROR_REASON_591,
                FLOW_ERROR_REASON_2047, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
                FLOW_WIZ_BAD_DISC, FLOW_WIZ_CHOSEN,
                FLOW_WIZ_COPYING, FLOW_WIZ_VERIFY, FLOW_WIZ_EXPERIMENTAL, FLOW_WIZ_FONTS,
@@ -1912,12 +1913,14 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
     if (which >= FLOW_SETTINGS) return draw_settings_case(ui, which);
     if (which >= FLOW_DISC_CHECKING) return draw_disc_case(ui, which);
     if (which >= FLOW_WIZ_WELCOME) return draw_wizard_case(ui, which);
-    if (which == FLOW_BUILD || which == FLOW_BUILT || which == FLOW_BUILD_PARTS) {
+    if (which == FLOW_BUILD || which == FLOW_BUILT || which == FLOW_BUILD_PARTS ||
+        which == FLOW_CANCEL_BUILD) {
         PlayerUiBuildModel build;
         memset(&build, 0, sizeof(build));
         build.title_line = "Synthetic Showcase Scene (TEST00007)";
         build.stage = which == FLOW_BUILT ? 4 : 2;
         build.built = which == FLOW_BUILT;
+        build.asking_cancel = which == FLOW_CANCEL_BUILD;
         build.fraction = which == FLOW_BUILD_PARTS ? 0.25f : -1.0f;
         build.message = which == FLOW_BUILD_PARTS
             ? "Compiling part 4 of 12"
@@ -1941,10 +1944,11 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         build.logical_height = g_flow_height;
         return player_ui_screen_build(ui, &build);
     }
-    if (which == FLOW_CONSENT || which == FLOW_PROGRESS) {
+    if (which == FLOW_CONSENT || which == FLOW_PROGRESS || which == FLOW_CANCEL_DOWNLOAD) {
         PlayerUiPrereqModel pre;
         memset(&pre, 0, sizeof(pre));
-        pre.in_progress = which == FLOW_PROGRESS;
+        pre.in_progress = which != FLOW_CONSENT;
+        pre.asking_cancel = which == FLOW_CANCEL_DOWNLOAD;
         pre.items = k_prereqs;
         pre.item_count = sizeof(k_prereqs) / sizeof(k_prereqs[0]);
         pre.total_bytes = 53481472ull;
@@ -5799,6 +5803,34 @@ static void test_settings_pages(void) {
               strstr(dump, "\"REFRESH COVER ART\"") != NULL &&
               strstr(dump, "Shared library cache cleared.") != NULL,
           "build tools and cache shows the switch, tool removal, cover cache size, refresh, and clear notice");
+    /* #4456 review: Remove build tools returns here, and its longest notice (a paused queue
+       with a game waiting) reads whole, both its facts, in the smallest window, at the text
+       sizes test_game_page_text_is_never_cut reads this page at (at 100% its rows' sentences
+       are shortened by design). The text is player_app_remove_prerequisites'. Failing before:
+       at 150% the notice's two lines ended at "may". */
+    {
+        static const int text_sizes[] = {125, 150};
+        static const int heights[] = {540, 544};
+        static const char *const ends[] = {"removed.", "them."};
+        int saved_text = g_flow_text_size_pct;
+        g_build_cache_notice =
+            "Build tools removed. The queue's next build looks for tools again and may ask to "
+            "download them.";
+        for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+            g_flow_text_size_pct = text_sizes[t];
+            for (size_t h = 0u; h < sizeof(heights) / sizeof(heights[0]); ++h) {
+                char message[160];
+                (void)snprintf(message, sizeof(message),
+                               "the tool removal's queue notice reads whole at 960 x %d, %d%% text",
+                               heights[h], text_sizes[t]);
+                CHECK(flow_case_text_whole(FLOW_SETTINGS_BUILD_CACHE, 960, heights[h],
+                                           FLOW_ID_CARD, ends, sizeof(ends) / sizeof(ends[0])),
+                      message);
+            }
+        }
+        g_build_cache_notice = NULL;
+        g_flow_text_size_pct = saved_text;
+    }
     CHECK(flow_case_fits(FLOW_SETTINGS_BUILD_CACHE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"BUILD SPEED: BACKGROUND\"") != NULL,
           "build tools and cache shows the build speed at 960 x 540");
@@ -12755,11 +12787,13 @@ static void test_build_for_android_dialog(void) {
               /* The dump escapes each backslash. */
               strstr(dump, "C:\\\\Nakagawa data\\\\exports\\\\android\\\\TEST00005") != NULL,
           "the result card says the package is ready and where it is");
+    CHECK(dump_says(dump, "Open Nakagawa on your device once to create the folder. Copy the packages"),
+          "the PC tells the player to open the app before copying the folders");
     /* Wrapped text is dumped a line at a time, so the phone folder is read from
        the card's runs, joined as the person reads it. */
     CHECK(flow_case_text_holds(FLOW_PAGE_ANDROID_READY, 1280, 800, FLOW_ID_DETAILS + 3u,
                                "Android/data/io.github.jstar269.nakagawa/files/package-import/") &&
-              strstr(dump, "choose Import and") != NULL,
+              dump_says(dump, "choose Import and play."),
           "the result card says where it goes on the phone and what to choose there");
     CHECK(strstr(dump, "BUILD AGAIN") != NULL, "a built game offers Build again");
     {
@@ -13408,6 +13442,35 @@ static PlayerUiAction activate_stop_button(NkUiId id, const PlayerUiStopModel *m
     (void)end_frame(ui);
     nk_ui_destroy(ui);
     return result;
+}
+
+static void test_cancel_job_questions(void) {
+    int saved = g_flow_text_size_pct;
+    for (int download = 0; download <= 1; ++download) {
+        FlowCase which = download ? FLOW_CANCEL_DOWNLOAD : FLOW_CANCEL_BUILD;
+        for (int small = 0; small <= 1; ++small) {
+            int width = small ? 960 : 1280;
+            int height = small ? 540 : 720;
+            NkUi *ui = NULL;
+            g_flow_text_size_pct = small ? 150 : 100;
+            CHECK(flow_case_fits(which, width, height, NULL, 0u),
+                  "the cancel question fits without covering any text");
+            const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
+            CHECK(draw_shows_whole(draw, download ? "Cancel the download?" : "Cancel the build?",
+                                   width, height), "the whole cancel question shows");
+            CHECK(draw_shows_whole(draw, download ? "Unfinished files download again."
+                                                  : "You can't resume this build.", width, height),
+                  "the explanation fits on one line");
+            CHECK(draw_shows_whole(draw, download ? "KEEP DOWNLOADING" : "KEEP BUILDING",
+                                   width, height), "the whole Keep button label shows");
+            CHECK(draw_shows_whole(draw, download ? "CANCEL DOWNLOAD" : "CANCEL BUILD",
+                                   width, height), "the whole Cancel button label shows");
+            CHECK(ui && nk_ui_focused(ui) == PLAYER_UI_ID_JOB_KEEP,
+                  "Keep has the first focus on each cancel question");
+            nk_ui_destroy(ui);
+        }
+    }
+    g_flow_text_size_pct = saved;
 }
 
 /* The walkthrough: STOP GAME ended the game at once. It asks first, as
@@ -14248,6 +14311,55 @@ static PlayerUiAction android_fonts_frame(NkUi *ui, const PlayerUiTitleModel *ti
     return result;
 }
 
+static void test_android_inbox_page(void) {
+    static const struct { NkInboxCopy copy; const char *words; } cases[] = {
+        {NK_INBOX_PENDING, "Checking the package for this game."},
+        {NK_INBOX_EMPTY, "Copy this game's packages and title-input-identities folders here."},
+        {NK_INBOX_NESTED, "Move packages and title-input-identities up one folder."},
+        {NK_INBOX_MISSING_IDENTITY, "Copy the title-input-identities folder again."},
+        {NK_INBOX_MISSING_MANIFEST, "Copy the packages folder again to include the missing manifest."},
+        {NK_INBOX_UNAVAILABLE, "This app can't import packages on this device."},
+        {NK_INBOX_READY, "Choose Import and play to check the copied package."},
+    };
+    static const char folder[] = "Android/data/io.github.jstar269.nakagawa/files/package-import/";
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    NkUiTextBackend text = screen_test_text_backend();
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create a UI for the inbox states");
+    if (!ui) return;
+    set_test_viewport(ui, 1280, 800);
+    PlayerUiTitleModel model = {0};
+    model.host = NK_HOST_ANDROID;
+    model.build_unavailable = !title_page_can_build_here(model.host);
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    CHECK(!title_page_can_build_here(model.host) && title_page_can_build_here(NK_HOST_WINDOWS),
+          "only the desktop offers a build for a missing package");
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        PlayerUiTitle game = k_titles[3];
+        model.title = &game;
+        model.inbox_folder = cases[i].copy == NK_INBOX_UNAVAILABLE ? NULL : folder;
+        bool ready = cases[i].copy == NK_INBOX_READY;
+        player_ui_package_action(&game, !model.build_unavailable, NK_RUNTIME_PACKAGE_MISSING, ready, false);
+        player_ui_title_inbox(&game, cases[i].copy);
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        const NkUiDrawList *draw = end_frame(ui);
+        CHECK(dump_frame(ui, dump, sizeof(dump)) && dump_says(dump, cases[i].words), cases[i].words);
+        CHECK(draw_text_is(draw, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x0000D6u), folder) ==
+                  (model.inbox_folder != NULL), "the inbox path is its own detail line when available");
+        CHECK(!dump_says(dump, "Use Build for Android"), "inbox advice replaces generic transfer steps");
+        CHECK(!strstr(dump, "BUILD PACKAGE") && (strstr(dump, "IMPORT AND PLAY") != NULL) == ready &&
+                  game.primary_action_enabled == ready &&
+                  game.primary_action == (ready ? PLAYER_UI_PRIMARY_PLAY : PLAYER_UI_PRIMARY_NONE),
+              "only a complete copy offers Import and play, never Build package");
+    }
+    nk_ui_destroy(ui);
+}
+
 static void test_android_fonts_offer_no_psp_search(void) {
     NkUiTextBackend text = screen_test_text_backend();
     NkUiConfig config;
@@ -14350,7 +14462,7 @@ static void test_package_actions_by_host(NkUi *ui) {
         {NK_HOST_ANDROID, true} /* same device wording with local tools */
     };
     static const char advice[] =
-        "Use Build for Android in Nakagawa on a desktop or laptop, then copy the package to this phone.";
+        "Use Build for Android in Nakagawa on a desktop or laptop, then copy the package to this device.";
     static char dump[CASE_DUMP_CAP];
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         const bool phone = cases[i].host == NK_HOST_ANDROID;
@@ -15865,6 +15977,7 @@ int main(int argc, char **argv) {
     test_android_ready_card_deep_path_and_widths();
     test_wizard_steps_match_the_route();
     test_outcome_lines_take_their_colour();
+    test_cancel_job_questions();
     test_stop_game_asks_first();
     test_rebuild_prompt_reminder_and_banner();
     test_rebuild_choice_goldens();
@@ -15872,6 +15985,7 @@ int main(int argc, char **argv) {
     test_disc_verify_line_badge_and_note();
     test_binding_labels_fit();
     test_input_chip_words();
+    test_android_inbox_page();
     test_host_words_on_android();
     test_android_fonts_offer_no_psp_search();
     test_safe_area_pixel_rect();

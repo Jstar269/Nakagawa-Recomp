@@ -149,7 +149,7 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/sched.c \
               src/rt/sr_coro.c \
               $(ISO_BACKEND_SRC) \
-              $(PGD_BACKEND_SRC) \
+              $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) \
               src/rt/mpeg.c \
               src/rt/psmf_producer.c \
               $(PGF_BACKEND_SRC) \

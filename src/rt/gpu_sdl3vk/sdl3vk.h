@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "nk_input_profile.h"
+#include "../recomp.h"   /* SrAwayPeriod */
 
 #ifdef __cplusplus
 extern "C" {
@@ -573,6 +574,15 @@ enum {
     SDL3VK_PAUSE_REQUEST_BACKGROUND = 3 /* the app moved to the background */
 };
 int sdl3vk_take_pause_request(void);
+/* Unlike a pause request, this survives polling and an overlay's input claim. */
+int sdl3vk_app_backgrounded(void);
+/* The periods the app spent away when the background and foreground events came in one poll
+ * (Android delivers both once SDL's blocking pump returns), so sdl3vk_app_backgrounded() never
+ * showed them. Each is [start_ns, end_ns) in SDL_GetTicksNS time, the clock the scheduler reads
+ * with SDL3: from the later of the background event and the end of the previous poll (the game
+ * ran until then) to the foreground event. Fills out[0..cap) and returns how many; each is
+ * returned once. */
+unsigned sdl3vk_take_away_periods(SrAwayPeriod *out, unsigned cap);
 
 /* Input claim. While a sink is set every input and window event goes to it (sdl_event is a
  * const SDL_Event *), and the game reads every button released with the stick centred.

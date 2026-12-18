@@ -185,6 +185,12 @@ typedef enum {
 
 typedef NkGameEntry GameRecord;
 
+/* A library position is valid only until the next sync. Two images can share a disc ID. */
+typedef struct {
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    char iso_path[NK_MAX_PATH];
+} PlayerGameIdentity;
+
 /* Requested client-area geometry in SDL screen/window coordinate units. */
 typedef struct {
     int x;
@@ -1094,7 +1100,7 @@ typedef struct {
     /* The reminder a launch of an outdated game shows. Play anyway is kept
        for the rest of the session, so the same game does not ask again. */
     bool reminder_visible;
-    char reminder_disc_id[MAX_DISC_ID_LEN];
+    PlayerGameIdentity reminder_game;
     int played_anyway_count;
     char played_anyway[64][MAX_DISC_ID_LEN];
 } PlayerOutdatedState;
@@ -1236,6 +1242,7 @@ struct PlayerApp {
     SetupWizardState wizard;
     PlayerPackageBuildPreflight package_build_preflight;
     PackageBuildSession build_session;
+    bool asking_cancel;  /* the question over the build or build tools progress card */
     /* The build session whose failure or cancellation has been shown, so the
        main loop shows it once and the user can leave the card (#1277). */
     uint64_t build_outcome_handled_generation;
@@ -1379,7 +1386,7 @@ struct PlayerApp {
        this flag; the event loop in main.c opens it. */
     bool request_font_folder_picker;
     bool request_cheat_db_picker;
-    /* Saves > Add a save (#1883) asks for the host folder dialog for games[saves_pick_index];
+    /* Saves > Add a save (#1883) asks for the host folder dialog for saves_pick_game;
        main.c opens it, and the folder picked waits in saves_picked (saves_pick_ready) until
        the Saves dialog takes it. A cancelled dialog leaves nothing. */
     bool request_save_folder_picker;
@@ -1415,7 +1422,7 @@ struct PlayerApp {
     char texpack_page_key[PLAYER_DISC_ID_KEY_LEN];
     char texpack_page_path[NK_MAX_PATH];
     PlayerTexturePackInfo texpack_page_info;
-    int saves_pick_index;
+    PlayerGameIdentity saves_pick_game;
     bool saves_pick_ready;
     char saves_picked[NK_MAX_PATH];
     /* The library card requests a package-status worker retry through this
@@ -1426,6 +1433,7 @@ struct PlayerApp {
        this instead of starting the game from draw code. */
     bool request_launch;
     int request_launch_index;
+    PlayerGameIdentity request_launch_game;
     /* Factory reset's Reset button asked for the reset. The event loop runs
        it, because only it knows which background jobs are still working. */
     bool request_factory_reset;
@@ -2693,6 +2701,8 @@ int player_app_count_games_with_disc_id(const PlayerApp *app, const char *disc_i
 /* The card of one image, by its disc ID and file, or -1. */
 int player_app_find_game_by_image(const PlayerApp *app, const char *disc_id,
                                   const char *iso_path);
+PlayerGameIdentity player_game_identity(const GameRecord *game);
+int player_app_resolve_game(const PlayerApp *app, const PlayerGameIdentity *identity);
 
 /* Disc ID of the selected library card, or NULL when no card is selected. The
    per-title controller mapping choice (#520) needs one to name. */
@@ -2866,6 +2876,7 @@ typedef struct {
 } PlayerLaunchWork;
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
+const char *player_package_not_ready_text(NkHostKind host);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
 /* `library` is the library file Remove reads again (player_android_inbox_library_path);
    the steps are given only where it can be read. The rule the result follows is at
@@ -3335,6 +3346,14 @@ bool player_app_rebuild_queue_paused_path(const PlayerApp *app, char *out, size_
 int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int *out_total);
 /* The library's queue line has something to show: games wait or build. */
 bool player_app_build_queue_has_waiting(const PlayerApp *app);
+/* The library index of the game of queue entry `entry` while the queue still builds it: the
+   one building or one that waits, whose game is in the library; else -1. The queue screen
+   lists these games and no others (a waiting game that left the library is dropped at the
+   queue's next step). */
+int player_app_build_queue_entry_game(const PlayerApp *app, int entry);
+/* The queue screen offers Pause: it lists a game, and the queue is neither paused nor held
+   (scr_build.c draws Pause then, and Resume when paused or held). */
+bool player_app_build_queue_offers_pause(const PlayerApp *app);
 void player_app_rebuild_queue_step(PlayerApp *app);
 bool player_app_rebuild_queue_load(PlayerApp *app);
 bool player_app_rebuild_queue_save(const PlayerApp *app);
@@ -3397,7 +3416,9 @@ void player_app_set_package_revalidation_error(PlayerApp *app, const char *reaso
    of which view is currently visible. */
 void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms);
 void player_app_cancel_package_build(PlayerApp *app);
+/* Back and the visible Cancel button on either build flow card. */
 void player_app_back_from_build(PlayerApp *app);
+void player_app_answer_cancel_job(PlayerApp *app, bool cancel);
 bool player_app_build_ready_for_check(const PlayerApp *app);
 /* Record a finished session once, even if its library entry has gone away. A session whose
    library entry exists now has its package check outstanding until
@@ -3492,6 +3513,9 @@ bool player_app_request_license_folder(PlayerApp *app);
    resolved or created it raises the DATA_DIR_UNAVAILABLE card, returning to
    Settings, and returns false. Other kinds are refused. */
 bool player_app_request_user_folder(PlayerApp *app, NkPathType kind);
+/* Settings > Build tools and cache > Remove build tools. Removed: back to that page, whose
+   notice says so. Refused: a card that says why (the rule for its sentence is above the
+   function). */
 void player_app_remove_prerequisites(PlayerApp *app);
 
 /* Factory reset: the player goes back to a first run by

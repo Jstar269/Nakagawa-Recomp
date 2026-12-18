@@ -13,7 +13,7 @@
  *     keyvault rows the recipes below and the amctrl subset use;
  *   - ext/libkirk/amctrl.c (amctrl.prx reverse engineering by tpu, shipped
  *     in PPSSPP without its own notice): the loc_1CD4, loc_1CE4 and loc_1CF4
- *     constants the DRM BB MAC and cipher use for PSN UMD images (NPUMDIMG).
+ *     constants for PSN UMD images and PGD, and dnas_key1A90 for PGD flag 2.
  * Modified for this project: written as C data in one table, recipes that
  * share a tag merged into one entry, and these entries left out (each named
  * in src/core/PROVENANCE.md):
@@ -37,8 +37,8 @@
  *     command-2 results, which need the installing console's context;
  *   - every KIRK value no game recipe or the amctrl subset uses (curve 2,
  *     the signing key, the remaining keyvault rows), and amctrl's fixed-key
- *     tables (key_357C, key_363C, dnas_key1A90, dnas_key1AA0), which only
- *     PGD data needs (a later phase).
+ *     tables for sceNpDrmGetFixedKey (key_357C, key_363C) and PGD flag 1
+ *     (dnas_key1AA0), which the disc reader never selects.
  */
 
 #include "nk_psp_builtin_keys.h"
@@ -325,6 +325,10 @@ static const u8 keyvault_6A[] = {
 };
 
 /* DRM BB MAC and cipher constants (amctrl.c). */
+static const uint8_t dnas_key1A90[16] = {
+    0xed, 0xe2, 0x5d, 0x2d, 0xbb, 0xf8, 0x12, 0xe5,
+    0x3c, 0x5c, 0x59, 0x32, 0xfa, 0xe3, 0xe2, 0x43
+};
 static const u8 loc_1CD4[] = {
     0xE3, 0x50, 0xED, 0x1D, 0x91, 0x0A, 0x1F, 0xD0, 0x29, 0xBB, 0x1C, 0x3E, 0xF3, 0x40, 0x77, 0xFB,
 };
@@ -451,6 +455,7 @@ const NkPspBuiltinValue nk_psp_builtin_values[] = {
     {"kirk.keyvault.99", keyvault_63, sizeof(keyvault_63)},
     {"kirk.keyvault.103", keyvault_67, sizeof(keyvault_67)},
     {"kirk.keyvault.106", keyvault_6A, sizeof(keyvault_6A)},
+    {NK_PSP_PGD_DNAS_KEY, dnas_key1A90, sizeof(dnas_key1A90)},
     {"amctrl.loc_1CD4", loc_1CD4, sizeof(loc_1CD4)},
     {"amctrl.loc_1CE4", loc_1CE4, sizeof(loc_1CE4)},
     {"amctrl.loc_1CF4", loc_1CF4, sizeof(loc_1CF4)},

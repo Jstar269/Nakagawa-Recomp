@@ -5,7 +5,7 @@
 #define PLAYER_UI_NK_H
 
 #include "../../ui/nk_ui.h"
-#include "../../core/nk_title_manifest.h" /* NkRuntimePackageStatus */
+#include "../../core/nk_title_manifest.h" /* NkRuntimePackageStatus, NkInboxCopy */
 #include "../../ui/nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
 #include "../../core/nk_nickname.h" /* the nickname editor's default and cap (#2197) */
 #include "../../core/nk_platform.h" /* NkHostKind: the words a screen uses for the host */
@@ -112,7 +112,9 @@ typedef enum {
     PLAYER_UI_ACTION_OPEN_SAVE_FOLDER,
     PLAYER_UI_ACTION_START_WIZARD,
     PLAYER_UI_ACTION_OPEN_SETTINGS,
-    PLAYER_UI_ACTION_CANCEL_BUILD,     /* stop the running build, back to the library */
+    PLAYER_UI_ACTION_CANCEL_BUILD,     /* ask before stopping a running build */
+    PLAYER_UI_ACTION_KEEP_JOB,
+    PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB,
     PLAYER_UI_ACTION_LEAVE_BUILD,      /* the package is written: back to the library */
     PLAYER_UI_ACTION_PREREQ_ACCEPT,    /* download the listed build tools */
     PLAYER_UI_ACTION_PREREQ_CANCEL,
@@ -446,6 +448,8 @@ typedef struct {
 static inline bool title_page_can_build_here(NkHostKind host) {
     return host != NK_HOST_ANDROID;
 }
+
+void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy);
 
 /* A checked package that is missing, stale or incompatible. */
 void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePackageStatus status,
@@ -1252,6 +1256,7 @@ typedef struct {
 typedef struct {
     const char *title_line;        /* "Game name (DISC-ID)" */
     int stage;
+    bool asking_cancel;
     bool built;                    /* written; being checked before PLAY */
     float fraction;                /* compiled share of the parts, -1 when unknown */
     const char *notice;            /* compile-stage "other apps may feel slower" note */
@@ -1279,6 +1284,7 @@ typedef struct {
    (VIEW_PREREQ_PROGRESS). */
 typedef struct {
     bool in_progress;
+    bool asking_cancel;
     /* Installed tools were found incomplete: the card offers to download them again. */
     bool repair;
     const PlayerUiPrereqItem *items;
@@ -1326,6 +1332,7 @@ typedef struct {
 
 typedef struct {
     const PlayerUiTitle *title;
+    const char *inbox_folder; /* The destination for a missing package. */
     /* The Android inbox notice (#4498), in drawing order; NULL lines are not drawn. */
     const char *android_inbox_state;
     const char *android_inbox_plays;
@@ -1395,6 +1402,8 @@ enum {
     PLAYER_UI_ID_LIBRARY_FIND_CANCEL = 0x1009u,   /* and its Cancel */
     PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE = 0x1080u, /* + the key's place: UI_KEYBOARD_KEY_COUNT */
     PLAYER_UI_ID_BUILD_ACTION = 0x4001u,
+    PLAYER_UI_ID_JOB_KEEP = 0x4002u,
+    PLAYER_UI_ID_JOB_CANCEL = 0x4003u,
     PLAYER_UI_ID_PREREQ_ACCEPT = 0x4101u,
     PLAYER_UI_ID_PREREQ_CANCEL = 0x4102u,
     PLAYER_UI_ID_ERROR_RECOVER = 0x4201u,
@@ -1467,6 +1476,9 @@ enum {
     PLAYER_UI_ID_TAB_LIBRARY = 0x0F01u,
     PLAYER_UI_ID_TAB_ABOUT = 0x0F02u,
     PLAYER_UI_ID_TAB_SETTINGS = 0x0F03u,
+    PLAYER_UI_ID_QUIT_LAYER = 0x0F04u,
+    PLAYER_UI_ID_QUIT_NOTICE = 0x0F05u,
+    PLAYER_UI_ID_QUIT_TEXT = 0x0F06u,
     PLAYER_UI_ID_ABOUT_NOTICES = 0x3001u,
     PLAYER_UI_ID_ABOUT_LOVE_ALL = 0x3002u,         /* About's Love All, once the code is found */
     PLAYER_UI_ID_LOVE_ALL_BACK = 0x3003u,          /* Love All's Back */
