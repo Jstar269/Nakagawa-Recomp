@@ -3,8 +3,9 @@
 
 /* Games an older Nakagawa built: the once-per-update prompt (Rebuild all,
    Later) or, with a title, the reminder a launch shows (Rebuild now, Play
-   anyway). The rebuild is the primary choice and holds focus first; Back is
-   the second choice, so nothing is rebuilt by accident. */
+   anyway). The rebuild is the primary choice; the second choice holds focus
+   first (the owner, 2026-12-17) and Back answers it, so nothing is rebuilt by
+   accident. A rebuild asked for on a page holds its Rebuild first. */
 
 #include "player_ui_nk.h"
 #include "nk_ui_text.h"

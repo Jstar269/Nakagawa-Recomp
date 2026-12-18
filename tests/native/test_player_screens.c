@@ -13499,7 +13499,7 @@ static void test_rebuild_prompt_reminder_and_banner(void) {
     CHECK(ui != NULL, "create the launch reminder UI");
     if (ui == NULL) return;
     set_test_viewport(ui, 1280, 800);
-    nk_ui_focus(ui, PLAYER_UI_ID_REBUILD_PRIMARY);
+    nk_ui_focus(ui, PLAYER_UI_ID_REBUILD_SECOND);
     for (int frame = 0; frame < 2; ++frame) {
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_rebuild(ui, &reminder);
@@ -13512,7 +13512,9 @@ static void test_rebuild_prompt_reminder_and_banner(void) {
     (void)snprintf(expect, sizeof(expect), "\"REBUILD NOW\"");
     CHECK(strstr(dump, expect) != NULL && strstr(dump, "\"PLAY ANYWAY\"") != NULL,
           "the reminder offers Rebuild now and Play anyway");
-    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_REBUILD_PRIMARY, "Rebuild now is the main action");
+    /* The owner, 2026-12-17: the reminder opens on Play anyway (the player sets it,
+       test_player_ui.py pins that); the screen keeps it. */
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_REBUILD_SECOND, "Play anyway keeps the first focus");
     nk_ui_destroy(ui);
     {
         NkUiRouter *router = nk_ui_router_create();

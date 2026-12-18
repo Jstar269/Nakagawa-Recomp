@@ -544,7 +544,8 @@ What the player does (it suggests a rebuild and never forces one):
 
 * At start it scans the library on a worker. With outdated games and a
   `settings.json` whose `rebuild_prompt_version` is not this player's version,
-  it shows one prompt naming the count, with Rebuild all and Later. Either
+  it shows one prompt naming the count, with Rebuild all and Later. Later
+  holds the first focus, so a bare confirm rebuilds nothing. Either
   answer records the version, so the prompt shows once per update.
   `rebuild_prompt_version` is an optional key: a file without it has never
   shown the prompt.
@@ -558,7 +559,8 @@ What the player does (it suggests a rebuild and never forces one):
   at the next start while outdated games remain.
 * Each outdated card says "Built by an older Nakagawa. Rebuild for the latest
   fixes.", and the title page offers Rebuild beside PLAY. PLAY asks once a
-  session (Rebuild now or Play anyway); Play anyway launches as before.
+  session (Rebuild now or Play anyway). Play anyway holds the first focus and
+  launches as before.
 * Rebuild all queues the outdated games in the build queue, which builds one
   game at a time, behind whatever the user is doing, through the same package
   builder as BUILD PACKAGE. On Windows, after the tools finish installing, a queued build stays in the background.

@@ -6343,7 +6343,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         PlayerUiRebuildModel model;
         memset(&model, 0, sizeof(model));
         if (player->rebuild_focus_pending) {
-            nk_ui_focus(player->ui, PLAYER_UI_ID_REBUILD_PRIMARY);
+            /* The owner, 2026-12-17: the update's prompt holds Later and a launch's
+               reminder holds Play anyway first, so a bare confirm rebuilds nothing. A
+               rebuild asked for on a page holds its Rebuild. */
+            nk_ui_focus(player->ui, player->rebuild_origin == PLAYER_UI_REBUILD_NONE
+                                        ? PLAYER_UI_ID_REBUILD_SECOND
+                                        : PLAYER_UI_ID_REBUILD_PRIMARY);
             player->rebuild_focus_pending = false;
         }
         model.origin = player->rebuild_origin;
