@@ -110,8 +110,51 @@ class RequiredNarrowingTests(unittest.TestCase):
             _required_dict({1: "value"}, "expected a string-keyed dictionary")
 
 
-# The private backends the retired PUBLIC_SAFE=0 mode compiled. No build file may name them.
-RETIRED_PRIVATE_BACKENDS = frozenset({"src/rt/pgf.c", "src/rt/pgd.c", "src/rt/iso.c", "src/rt/audio.c"})
+# The private backends the retired PUBLIC_SAFE=0 mode compiled, whose names stay reserved. No build
+# file may name them. That mode's fourth backend was src/rt/pgd.c: the public disc PGD reader has
+# that name since 2026-12-17, and PgdReaderPathTests holds the path to that reader instead.
+RETIRED_PRIVATE_BACKENDS = frozenset({"src/rt/pgf.c", "src/rt/iso.c", "src/rt/audio.c"})
+
+PGD_READER = "src/rt/pgd.c"
+# Every other path of the retired private PGD and PGF backends. The profile still excludes each.
+RETIRED_PRIVATE_PATHS = RETIRED_PRIVATE_BACKENDS | {
+    "src/rt/pgd.h", "src/rt/pgf.h", "tools/pgd_decrypt.py", "tools/pgd_e2e_harness.c",
+    "tools/pgd_test_keys.py", "tools/test_pgd_c.py", "tools/test_pgd_decrypt.py",
+    "tools/test_pgd_hardening.py", "tools/test_pgd_malformed.py",
+}
+# What assets/release_manifest.json recorded for the private backend while it excluded the path.
+RETIRED_PRIVATE_PGD_SHA256 = "95d61eeaa69ffbf2690eafafc369a68036c01b58f4c072e42e94b855caa4270a"
+
+
+def _pgd_reader_problems(source: bytes, pin: str) -> list[str]:
+    """Why ``source`` is not the admitted disc PGD reader; empty when it is.
+
+    ``pin`` is the SHA-256 the release manifest records for src/rt/pgd.c. The other checks hold
+    what the reader is whatever its bytes: it is built on the public amctrl subset, takes the key
+    from the game and never from a file or the environment, and needs no pgd.h. They still fail
+    for another file after a pin was updated without looking.
+    """
+    problems: list[str] = []
+    digest = hashlib.sha256(source).hexdigest()
+    if digest == RETIRED_PRIVATE_PGD_SHA256:
+        problems.append("it is the retired private backend, byte for byte")
+    if digest != pin.lower():
+        problems.append(f"its SHA-256 {digest} is not the one assets/release_manifest.json pins")
+    text = source.decode("utf-8", errors="replace")
+    includes = set(re.findall(r'(?m)^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', text))
+    for header in ("pgd_api.h", "nk_psp_amctrl.h"):
+        if header not in includes:
+            problems.append(f'it does not include "{header}"')
+    if "pgd.h" in {name.rsplit("/", 1)[-1] for name in includes}:
+        problems.append('it includes "pgd.h", the retired private backend\'s header')
+    for word in ("getenv", "fopen", "SR_PGD_KEYS"):
+        if re.search(rf"\b{word}\b", text):
+            problems.append(f"it names {word}: the reader takes the key from the game, never from a file")
+    head = text[:text.find("*/")] if "*/" in text else ""
+    for marker in ("SPDX-License-Identifier: GPL-3.0-or-later", "PPSSPP", "src/core/PROVENANCE.md"):
+        if marker not in head:
+            problems.append(f"its header comment does not name {marker}")
+    return problems
 
 
 def _makefile_backend_block(makefile: str) -> str:
@@ -966,7 +1009,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("ifneq ($(PUBLIC_SAFE),1)\n$(error PUBLIC_SAFE=0 was retired", block)
         public_backends = set(re.findall(r"(?m)^\w+_BACKEND_SRC := (\S+)$", block))
         self.assertEqual(public_backends, {
-            "src/rt/pgf_public.c", "src/rt/pgd_unavailable.c",
+            "src/rt/pgf_public.c", "src/rt/pgd.c",
             "src/rt/iso_public.c", "src/rt/audio_sdl3.c",
         })
         private_backends = set(RETIRED_PRIVATE_BACKENDS)
@@ -1432,6 +1475,78 @@ def _windows_matrix_entries(block: list[str]) -> dict[str, tuple[list[str], int]
 def _windows_matrix_groups(block: list[str]) -> dict[str, list[str]]:
     """windows_runtime's ``include`` entries: each group name and its part list, in order."""
     return {name: parts for name, (parts, _timeout) in _windows_matrix_entries(block).items()}
+
+
+class PgdReaderPathTests(unittest.TestCase):
+    """src/rt/pgd.c is the public disc PGD reader and nothing else.
+
+    Until 2026-12-17 the publication profile excluded that path, because a private backend had
+    lived there (retired on 2026-10-25). The exclusion stopped that file from being published by
+    accident. The reader has the name now, so these tests stop the same accident by content.
+    """
+
+    def _manifest_component(self) -> dict[str, object]:
+        manifest = json.loads((ROOT / "assets" / "release_manifest.json").read_text(encoding="utf-8"))
+        rows = [row for row in manifest["components"] if row.get("source_path") == PGD_READER]
+        self.assertEqual(len(rows), 1, f"the release manifest needs exactly one component for {PGD_READER}")
+        return _required_dict(rows[0], "a release-manifest component")
+
+    def _pin(self) -> str:
+        component = self._manifest_component()
+        hashes = _required_dict(component.get("hashes"), f"the {PGD_READER} component's hashes")
+        pin = hashes.get("sha256")
+        self.assertIsInstance(pin, str)
+        assert isinstance(pin, str)
+        self.assertRegex(pin, r"\A[0-9a-f]{64}\Z")
+        return pin
+
+    def test_manifest_component_pins_the_reader(self) -> None:
+        """The pin is checked only for a tracked_file row, so the row must stay one."""
+        component = self._manifest_component()
+        self.assertEqual(component.get("presence"), "tracked_file")
+        self.assertEqual(component.get("disposition"), "included")
+        self.assertIs(component.get("public_scope_included"), True)
+        self.assertNotEqual(self._pin(), RETIRED_PRIVATE_PGD_SHA256)
+
+    def test_path_holds_the_admitted_disc_reader(self) -> None:
+        source = (ROOT / PGD_READER).read_bytes()
+        self.assertEqual(_pgd_reader_problems(source, self._pin()), [],
+                         f"{PGD_READER} is not the admitted disc PGD reader. If you changed the reader, update "
+                         "its hashes.sha256 in assets/release_manifest.json in the same commit. If this is "
+                         "any other file, it must not be published at this path.")
+        provenance = (ROOT / "src" / "core" / "PROVENANCE.md").read_text(encoding="utf-8")
+        self.assertIn(f"`{PGD_READER}`", provenance, "src/core/PROVENANCE.md must record the reader's origin")
+
+    def test_another_file_at_the_path_is_refused(self) -> None:
+        source = (ROOT / PGD_READER).read_bytes()
+        pin = self._pin()
+        edited = _pgd_reader_problems(source + b"\n", pin)
+        self.assertEqual(len(edited), 1, edited)
+        self.assertIn("is not the one assets/release_manifest.json pins", edited[0])
+        # A file of the retired backend's shape, with the pin updated to match it without looking.
+        other = (b"/* SPDX-License-Identifier: GPL-3.0-or-later */\n"
+                 b'#include "pgd.h"\n#include <stdio.h>\n'
+                 b'static const char *keys(void) { return getenv("SR_PGD_KEYS"); }\n'
+                 b'static FILE *open_keys(void) { return fopen(keys(), "rb"); }\n')
+        problems = "\n".join(_pgd_reader_problems(other, hashlib.sha256(other).hexdigest()))
+        for expected in ('does not include "pgd_api.h"', 'does not include "nk_psp_amctrl.h"',
+                         'includes "pgd.h"', "names getenv", "names fopen", "names SR_PGD_KEYS",
+                         "does not name src/core/PROVENANCE.md"):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, problems)
+
+    def test_profile_includes_the_reader_and_excludes_every_other_retired_path(self) -> None:
+        profile = json.loads((ROOT / "assets" / "public_source_profile.json").read_text(encoding="utf-8"))
+        self.assertIn(PGD_READER, profile["include_paths"])
+        self.assertNotIn(PGD_READER, profile["exclude_paths"])
+        tracked = set(subprocess.run(
+            ["git", "ls-files", "-z", "--", "src/rt", "tools"], cwd=ROOT, capture_output=True, check=True,
+        ).stdout.decode("utf-8").split("\0")) if (ROOT / ".git").exists() else set()
+        for path in sorted(RETIRED_PRIVATE_PATHS):
+            with self.subTest(path=path):
+                self.assertIn(path, profile["exclude_paths"])
+                self.assertNotIn(path, profile["include_paths"])
+                self.assertNotIn(path, tracked, f"{path} is a retired private file and must not be tracked")
 
 
 class JobTimeLimitTests(unittest.TestCase):
@@ -5508,7 +5623,17 @@ _APT_STUBS = {
     ),
     "apt-get": (
         '#!/bin/bash\ncase "$1" in\n'
-        '  update) echo "update $(tr \'\\n\' \' \' < "$NK_APT_ROOT/etc/apt/apt-mirrors.txt")" >> "$NK_TEST_LOG" ;;\n'
+        # The sources apt reads: the system's, or those an APT_CONFIG names. NK_TEST_FORBIDDEN is a
+        # host whose index update fails (packages.microsoft.com's 403 of 2026-12-12).
+        '  update) list="$NK_APT_ROOT/etc/apt/sources.list"; parts="$NK_APT_ROOT/etc/apt/sources.list.d"\n'
+        '    if [ -n "${APT_CONFIG:-}" ]; then\n'
+        '      list="$(sed -n \'s/^Dir::Etc::SourceList "\\(.*\\)";$/\\1/p\' "$APT_CONFIG")"\n'
+        '      parts="$(sed -n \'s/^Dir::Etc::SourceParts "\\(.*\\)";$/\\1/p\' "$APT_CONFIG")"; fi\n'
+        '    echo "sources $(cd "$parts" && ls | tr \'\\n\' \' \')" >> "$NK_TEST_SOURCES_LOG"\n'
+        '    if [ -n "${NK_TEST_FORBIDDEN:-}" ] && cat "$list" "$parts"/* 2>/dev/null | grep -qF "$NK_TEST_FORBIDDEN"; then\n'
+        '      echo "E: Failed to fetch https://$NK_TEST_FORBIDDEN/ubuntu/24.04/prod/dists/noble/InRelease  403  Forbidden" >&2\n'
+        '      exit 100; fi\n'
+        '    echo "update $(tr \'\\n\' \' \' < "$NK_APT_ROOT/etc/apt/apt-mirrors.txt")" >> "$NK_TEST_LOG" ;;\n'
         '  install) case " $* " in *" --download-only "*) echo "download ${*:2}" >> "$NK_TEST_LOG"; exit 0 ;; esac\n'
         # A failed install stands for one killed while dpkg unpacked: dpkg stays interrupted,
         # and apt refuses every later install until `dpkg --configure -a` runs.
@@ -5538,7 +5663,9 @@ class AptInstallHelperTests(unittest.TestCase):
         cls.ALL_MIRRORS = _workflow_env_value("ci.yml", "NK_APT_MIRRORS").split()
 
     def run_helper(self, *args: str, up: Sequence[str] = (), installed: str = "",
-                   install_failures: int = 0) -> tuple[subprocess.CompletedProcess[str], list[str], Path]:
+                   install_failures: int = 0, forbidden: str = "",
+                   extra_sources: Mapping[str, str] | None = None, ubuntu_sources: bool = True,
+                   ) -> tuple[subprocess.CompletedProcess[str], list[str], Path]:
         bash, reason = _step_bash()
         if bash is None:
             self.skipTest(reason)
@@ -5550,13 +5677,19 @@ class AptInstallHelperTests(unittest.TestCase):
         (root / "etc" / "apt" / "sources.list.d").mkdir()
         (root / "etc" / "os-release").write_text('NAME="Ubuntu"\nVERSION_CODENAME=noble\n', encoding="utf-8")
         # The hosted image's form, and a plain Canonical URI as another image would carry it.
-        (root / "etc" / "apt" / "sources.list.d" / "ubuntu.sources").write_text(
-            "Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\nSuites: noble noble-updates\n", encoding="utf-8")
-        (root / "etc" / "apt" / "sources.list.d" / "plain.sources").write_text(
-            "Types: deb\nURIs: http://azure.archive.ubuntu.com/ubuntu/\nSuites: noble\n"
-            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n\n"
-            "Types: deb\nURIs: https://security.ubuntu.com/ubuntu\nSuites: noble-security\n"
-            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n", encoding="utf-8")
+        if ubuntu_sources:
+            (root / "etc" / "apt" / "sources.list.d" / "ubuntu.sources").write_text(
+                "Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\nSuites: noble noble-updates\n",
+                encoding="utf-8")
+            (root / "etc" / "apt" / "sources.list.d" / "plain.sources").write_text(
+                "Types: deb\nURIs: http://azure.archive.ubuntu.com/ubuntu/\nSuites: noble\n"
+                "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n\n"
+                "Types: deb\nURIs: https://security.ubuntu.com/ubuntu\nSuites: noble-security\n"
+                "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n", encoding="utf-8")
+        for name, body in (extra_sources or {}).items():
+            (root / "etc" / "apt" / "sources.list.d" / name).write_text(body, encoding="utf-8")
+        self.sources_log = scratch / "sources-log"
+        self.sources_log.write_text("", encoding="utf-8")
         stubs = scratch / "bin"
         stubs.mkdir()
         for name, body in _APT_STUBS.items():
@@ -5579,6 +5712,8 @@ class AptInstallHelperTests(unittest.TestCase):
             "NK_TEST_INSTALL_FAILURES": str(install_failures),
             "NK_TEST_TIMEOUT_LOG": _bash_path(self.timeout_log),
             "NK_TEST_DPKG_BROKEN": _bash_path(scratch / "dpkg-interrupted"),
+            "NK_TEST_SOURCES_LOG": _bash_path(self.sources_log),
+            "NK_TEST_FORBIDDEN": forbidden,
         }
         # The steps' own invocation, with the stubs first on PATH.
         wrapper = 'export PATH="$NK_TEST_STUBS:$PATH"; bash -c "$NK_APT_INSTALL" nk-apt-install "$@"'
@@ -5614,6 +5749,32 @@ class AptInstallHelperTests(unittest.TestCase):
                 self.assertIn(f"curl {mirror}dists/noble/InRelease", log)
                 if mirror not in others:
                     self.assertIn(f"{mirror} did not serve dists/noble/InRelease", done.stderr)
+
+    def test_a_failing_source_outside_ubuntu_does_not_fail_the_install(self) -> None:
+        # Failing before: on 2026-12-12 packages.microsoft.com, which the hosted image lists and no
+        # package here comes from, answered 403 to the index update of all three attempts, and the
+        # native job's install failed though every Ubuntu mirror answered.
+        microsoft = "deb [arch=amd64,signed-by=/usr/share/keyrings/microsoft.gpg] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n"
+        done, log, root = self.run_helper("libc6-dev-i386", up=self.ALL_MIRRORS, forbidden="packages.microsoft.com",
+                                          extra_sources={"microsoft-prod.list": microsoft})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([line.split()[0] for line in log if not line.startswith("curl ")],
+                         ["update", "download", "install"])
+        self.assertIn("not reading microsoft-prod.list, which names no Ubuntu mirror", done.stderr)
+        # apt read the Ubuntu sources and nothing else, and the system's own files are as they were.
+        self.assertEqual(self.sources_log.read_text(encoding="utf-8").split(),
+                         ["sources", "plain.sources", "ubuntu.sources"])
+        self.assertEqual((root / "etc" / "apt" / "sources.list.d" / "microsoft-prod.list").read_text(encoding="utf-8"),
+                         microsoft)
+        config = (root / "etc" / "apt" / "nk-apt-ubuntu-only" / "apt.conf").read_text(encoding="utf-8")
+        self.assertRegex(config, r'Dir::Etc::SourceParts ".*/nk-apt-ubuntu-only/sources.list.d";')
+        self.assertNotRegex(config, self._APT_TRUST_WEAKENERS)
+
+    def test_an_image_with_no_ubuntu_source_fails_before_apt_runs(self) -> None:
+        done, log, _root = self.run_helper("libc6-dev-i386", up=self.ALL_MIRRORS, ubuntu_sources=False)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("::error::nk-apt-install: no apt source names the Ubuntu mirror list", done.stderr)
+        self.assertEqual([line for line in log if not line.startswith("curl ")], [])
 
     def test_no_mirror_answering_fails_before_apt_runs(self) -> None:
         done, log, _ = self.run_helper("libc6-dev-i386")
@@ -5751,7 +5912,9 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
     def test_runs_in_a_digest_pinned_container_on_a_hosted_runner(self) -> None:
         self.assertIn("    name: Linux GCC 16 canary", self.text)
         self.assertIn("    runs-on: ubuntu-26.04", self.text)
-        self.assertRegex(self.text, r"(?m)^      image: fedora@sha256:[0-9a-f]{64} # fedora:45, ")
+        # Docker's official image through its public.ecr.aws mirror, by digest (InfrastructureRetryTests).
+        self.assertRegex(self.text,
+                         r"(?m)^      image: public\.ecr\.aws/docker/library/fedora@sha256:[0-9a-f]{64} # fedora:45, ")
         self.assertIn("    permissions:\n      contents: read\n    needs:", self.text)
         self.assertNotIn("id-token", self.text)
         self.assertNotIn("secrets.", self.text)
@@ -5857,7 +6020,7 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
     def test_runs_on_a_hosted_arm64_runner_in_the_gcc16_container(self) -> None:
         self.assertIn("    name: Linux arm64 canary", self.text)
         self.assertIn("    runs-on: ubuntu-24.04-arm", self.text)
-        image = re.compile(r"(?m)^      image: (fedora@sha256:[0-9a-f]{64}) # fedora:45, ")
+        image = re.compile(r"(?m)^      image: (public\.ecr\.aws/docker/library/fedora@sha256:[0-9a-f]{64}) # fedora:45, ")
         mine, theirs = image.search(self.text), image.search(self.gcc16)
         assert mine is not None and theirs is not None
         # One digest for both: a multi-architecture index, so a bump moves both canaries together.
@@ -6121,6 +6284,11 @@ class CiRunHarness(unittest.TestCase):
     #: The jobs of every run, of a light run only, and of every run that is not light.
     QUICK = frozenset({"hygiene", "public_export"})
     LIGHT_ONLY = frozenset({"quick_checks", "ci_quick"})
+    #: The light run's routed jobs, each with the classifier flag that routes it: they run on a
+    #: light run whose paths route them, and on no other run.
+    QUICK_ROUTED: ClassVar[dict[str, str]] = {
+        "quick_c_compile": "run_quick_c", "quick_python": "run_python", "quick_player_ui": "run_quick_player_ui",
+    }
     FULL_ONLY = frozenset({"ci_required"})
     #: coverage_upload is routed with the jobs whose reports it uploads (python_tools, c_coverage), and
     #: guest_fixtures with the jobs that download its fixtures (python_tools, windows_runtime).
@@ -6132,14 +6300,22 @@ class CiRunHarness(unittest.TestCase):
     NIGHTLY_EVENTS = frozenset({"schedule", "workflow_dispatch"})
     LIGHT = QUICK | LIGHT_ONLY
     FULL = QUICK | FULL_ONLY
-    JOBS = QUICK | LIGHT_ONLY | FULL_ONLY | HEAVY | NIGHTLY
+    JOBS = QUICK | LIGHT_ONLY | frozenset(QUICK_ROUTED) | FULL_ONLY | HEAVY | NIGHTLY
     RESULT_KEYS = {
         "hygiene": "HYGIENE_RESULT", "public_export": "PUBLIC_EXPORT_RESULT",
         "guest_fixtures": "GUEST_FIXTURES_RESULT",
         "python_tools": "PYTHON_RESULT", "native_tools": "NATIVE_RESULT", "android_build": "ANDROID_RESULT",
         "windows_runtime": "WINDOWS_RESULT", "windows_installer": "INSTALLER_RESULT",
         "quick_checks": "QUICK_CHECKS_RESULT",
+        "quick_c_compile": "QUICK_C_RESULT", "quick_python": "QUICK_PYTHON_RESULT",
+        "quick_player_ui": "QUICK_PLAYER_UI_RESULT",
     }
+
+    def _routed_quick(self, outputs: Mapping[str, str]) -> set[str]:
+        """The routed quick jobs a light run with these classifier outputs starts."""
+        if outputs["tier"] != "light":
+            return set()
+        return {job for job, flag in self.QUICK_ROUTED.items() if outputs[flag] == "true"}
 
     def _classify(self, event_name: str, event: Mapping[str, object], ref: str, switch: str = "",
                   paths: Sequence[str] | None = None) -> dict[str, str]:
@@ -6213,7 +6389,7 @@ class CiRunHarness(unittest.TestCase):
         routed = self._jobs_that_run(blocks, event_name, event, dict(outputs, allow_substantive="true")) & self.HEAVY
         required = self._environment(blocks["ci_required"], ran, outputs, event_name)
         for job, key in self.RESULT_KEYS.items():
-            if job not in self.LIGHT_ONLY:
+            if job not in self.LIGHT_ONLY and job not in self.QUICK_ROUTED:
                 self.assertIn(key, required, f"ci_required does not read {job}'s result")
         self.assertEqual((required["DRAFT"], required["TIER"], required["EVENT_NAME"]),
                          (outputs["draft"], outputs["tier"], event_name))
@@ -6271,7 +6447,8 @@ class DraftLightCiWiringTests(CiRunHarness):
         for action in ("opened", "synchronize", "reopened", "converted_to_draft"):
             with self.subTest(action=action):
                 ran, outputs, green = self._run("pull_request", self._pull_request(action, True))
-                self.assertEqual(ran, set(self.LIGHT))
+                self.assertEqual(ran, set(self.LIGHT) | self._routed_quick(outputs))
+                self.assertEqual(self._routed_quick(outputs), {"quick_c_compile", "quick_python"})
                 self.assertFalse(self._profile_zero(outputs))
                 self.assertFalse(green, "a Draft's light run must never be green")
 
@@ -6455,7 +6632,8 @@ class TwoTierInvariantTests(CiRunHarness):
                 self.assertEqual("ci_required" in run.ran, tier == "full")
                 self.assertEqual(self.LIGHT_ONLY <= run.ran, tier == "light")
                 self.assertEqual(bool(self.LIGHT_ONLY & run.ran), tier == "light")
-                self.assertEqual(run.ran, set(self.LIGHT) if tier == "light" else set(self.FULL | self.HEAVY))
+                self.assertEqual(run.ran, set(self.LIGHT) | self._routed_quick(run.outputs) if tier == "light"
+                                 else set(self.FULL | self.HEAVY))
                 self.assertEqual(run.quick_green, tier == "light")
                 self.assertEqual(run.green, tier == "full")
                 self.assertFalse(run.green and run.quick_green)
@@ -6568,7 +6746,7 @@ class TwoTierInvariantTests(CiRunHarness):
                 self.assertTrue(run.green)
                 self.assertTrue(self._profile_zero(run.outputs))
         light = self._evaluate("pull_request", _tier_pull_request(), switch="on")
-        self.assertEqual(light.ran, set(self.LIGHT))
+        self.assertEqual(light.ran, set(self.LIGHT) | self._routed_quick(light.outputs))
         self.assertFalse(self._profile_zero(light.outputs))
 
     def test_the_tiers_are_inert_until_the_switch_is_on(self) -> None:
@@ -6613,7 +6791,8 @@ class TwoTierInvariantTests(CiRunHarness):
         self.assertEqual(_matched(re.search(r"^    name: (.+)$", "\n".join(blocks["ci_quick"]), re.M)).group(1),
                          "CI quick checks")
         self.assertIn("run: python tools/ci_required.py --quick", "\n".join(blocks["ci_quick"]))
-        self.assertIn("    needs: [classify, hygiene, public_export, quick_checks]", blocks["ci_quick"])
+        self.assertIn("    needs: [classify, hygiene, public_export, quick_checks, quick_c_compile, quick_python, "
+                      "quick_player_ui]", blocks["ci_quick"])
 
     def test_quick_checks_runs_what_a_light_run_would_otherwise_hide(self) -> None:
         block = _workflow_job_blocks("ci.yml")["quick_checks"]
@@ -6649,6 +6828,188 @@ class TwoTierInvariantTests(CiRunHarness):
         self.assertEqual(bodies[0], bodies[1])
         self.assertIn("python tools/mypy_baseline.py --scope issue-1391", bodies[0])
         self.assertIn("python tools/mypy_baseline.py", bodies[0])
+
+
+class QuickTierJobTests(CiRunHarness):
+    """The quick tier's routed jobs (docs/CI.md, "Quick and full checks"): each runs on a light run
+    only when its flag routes it, holds the quick verdict until it succeeds, and repeats the full
+    tier's own commands for what it checks, so it can only report earlier what the full tier
+    reports at landing."""
+
+    ROUTES: ClassVar[dict[str, set[str]]] = {
+        "src/rt/driver.c": {"quick_c_compile", "quick_python"},
+        "tests/native/test_update_check.c": {"quick_c_compile", "quick_python"},
+        "src/player/player_state.c": {"quick_c_compile", "quick_python", "quick_player_ui"},
+        "tests/native/test_player_screens.c": {"quick_c_compile", "quick_python", "quick_player_ui"},
+        "tools/codegen.py": {"quick_python"},
+        "CMakeLists.txt": {"quick_c_compile", "quick_python"},
+        # A document no tools module names: no quick job, so a documentation change adds no runner.
+        "docs/UNROUTED_DOCUMENT" + ".md": set(),
+    }
+    SETUP_STEPS = (
+        "Check out repository",
+        "Set up Python",
+        "Restore the native apt package cache",
+        "Install native test dependencies",
+        "Key the pinned SDL3 install",
+        "Restore the pinned SDL3 install",
+        "Build pinned SDL3 for headless Linux runtime",
+        "Install the pinned SDL3 into the Linux prefix",
+        "Key the pinned SDL3_ttf install",
+        "Restore the pinned SDL3_ttf install",
+        "Build pinned SDL3_ttf with vendored FreeType and HarfBuzz",
+        "Install and verify pinned SDL3_ttf and shaping libraries",
+    )
+    LIMITS: ClassVar[dict[str, int]] = {"quick_c_compile": 30, "quick_python": 25, "quick_player_ui": 30}
+
+    def setUp(self) -> None:
+        self.blocks = _workflow_job_blocks("ci.yml")
+
+    def test_each_routed_job_runs_on_a_light_run_whose_paths_route_it(self) -> None:
+        for path, expected in self.ROUTES.items():
+            with self.subTest(path=path):
+                light = self._evaluate("pull_request", _tier_pull_request(), switch="on", paths=[path])
+                self.assertEqual(light.outputs["tier"], "light")
+                self.assertEqual(light.ran & set(self.QUICK_ROUTED), expected)
+                self.assertTrue(light.quick_green)
+                full = self._evaluate("pull_request", _tier_pull_request(), switch="", paths=[path])
+                self.assertEqual(full.outputs["tier"], "full")
+                self.assertEqual(full.ran & set(self.QUICK_ROUTED), set(), "a full run starts no quick job")
+        for event_name, payload in (("merge_group", {"merge_group": {"base_sha": "a" * 40, "head_sha": "b" * 40}}),
+                                    ("schedule", {}), ("workflow_dispatch", {}), ("push", {"before": "a" * 40})):
+            with self.subTest(event=event_name):
+                run = self._evaluate(event_name, payload, ref="refs/heads/main")
+                self.assertEqual(run.ran & set(self.QUICK_ROUTED), set())
+
+    def test_a_routed_job_that_did_not_succeed_holds_the_quick_verdict(self) -> None:
+        light = self._evaluate("pull_request", _tier_pull_request(), switch="on",
+                               paths=["src/player/player_state.c"])
+        quick = self._environment(self.blocks["ci_quick"], light.ran, light.outputs, "pull_request")
+        self.assertTrue(ci_required.quick_checks_pass(quick))
+        for job in sorted(self.QUICK_ROUTED):
+            for result in ("failure", "cancelled", "skipped"):
+                with self.subTest(job=job, result=result):
+                    self.assertFalse(ci_required.quick_checks_pass(dict(quick, **{self.RESULT_KEYS[job]: result})))
+        # The aggregate waits for every routed job and reads each one's result and flag.
+        block = "\n".join(self.blocks["ci_quick"])
+        for job, flag in self.QUICK_ROUTED.items():
+            with self.subTest(job=job):
+                self.assertIn(f"      {self.RESULT_KEYS[job]}: ${{{{ needs.{job}.result }}}}", block)
+                self.assertIn(f"      {flag.upper()}: ${{{{ needs.classify.outputs.{flag} }}}}", block)
+        outputs = "\n".join(self.blocks["classify"])
+        for flag in ("run_quick_c", "run_quick_player_ui"):
+            self.assertIn(f"      {flag}: ${{{{ steps.paths.outputs.{flag} }}}}", outputs)
+
+    def test_each_routed_job_is_a_read_only_hosted_job_with_its_own_limit(self) -> None:
+        for job, flag in self.QUICK_ROUTED.items():
+            with self.subTest(job=job):
+                block = self.blocks[job]
+                text = "\n".join(block)
+                self.assertEqual(_job_if(block), "always() && needs.classify.result == 'success' && "
+                                 f"needs.classify.outputs.tier == 'light' && needs.classify.outputs.{flag} == 'true'")
+                self.assertIn("    runs-on: ubuntu-24.04", block)
+                self.assertIn("    permissions:\n      contents: read\n    needs: [classify]", text)
+                self.assertIn(f"    timeout-minutes: {self.LIMITS[job]}", block)
+                for word in ("secrets.", "id-token", "continue-on-error", "linux_runner", "pull_request_target"):
+                    self.assertNotIn(word, text)
+
+    def test_the_native_quick_jobs_repeat_native_tools_setup_byte_for_byte(self) -> None:
+        native = self.blocks["native_tools"]
+        for job in ("quick_c_compile", "quick_player_ui"):
+            for name in self.SETUP_STEPS:
+                with self.subTest(job=job, step=name):
+                    ours = _ci_step(self.blocks[job], name)
+                    self.assertIsNotNone(ours, f"{job} lost the setup step {name!r}")
+                    self.assertEqual(_uncommented("\n".join(ours or [])).rstrip(),
+                                     _uncommented("\n".join(_ci_step(native, name) or [])).rstrip())
+
+    def test_the_c_compile_builds_the_full_tiers_two_cmake_configurations(self) -> None:
+        native = self.blocks["native_tools"]
+
+        def configure(step: list[str] | None) -> list[str]:
+            # Each `cmake -S` command with its continuation lines, as one line.
+            folded = _folded_run(step or [])
+            return [part.strip() for part in re.findall(r"cmake -S [^\n]*?(?=\s+cmake --build)", folded, re.S)]
+
+        full = configure(_ci_step(native, "Configure, build, and test CMake Linux player")) + configure(
+            _ci_step(native, "Build the CMake Linux Release configuration"))
+        quick = configure(_ci_step(self.blocks["quick_c_compile"],
+                                   "Build every CMake target in the default and Release configurations"))
+        self.assertEqual(len(full), 2)
+        self.assertEqual(quick, full)
+        build = _folded_run(_ci_step(self.blocks["quick_c_compile"],
+                                     "Build every CMake target in the default and Release configurations") or [])
+        self.assertIn('cmake --build "$player_build" --parallel 4', build)
+        self.assertIn('cmake --build "$release_build" --parallel 4', build)
+        self.assertIn("set -euo pipefail", build)
+        self.assertNotIn("--target", build)
+
+    def test_the_player_ui_job_runs_the_full_tiers_two_player_ui_steps(self) -> None:
+        for name in ("Run native player UI regressions headlessly", "Run Linux native player UI tests headlessly"):
+            with self.subTest(step=name):
+                ours = _ci_step(self.blocks["quick_player_ui"], name)
+                theirs = _ci_step(self.blocks["native_tools"], name)
+                assert ours is not None and theirs is not None
+                run = [line.strip() for line in ours if line.strip().startswith("run:")]
+                self.assertEqual(run, [line.strip() for line in theirs if line.strip().startswith("run:")])
+        self.assertIsNotNone(_ci_step(self.blocks["quick_player_ui"], "Create build directory"))
+
+    def test_the_python_job_runs_the_planned_lanes_and_fails_on_any_failure(self) -> None:
+        block = self.blocks["quick_python"]
+        step = _folded_run(_ci_step(block, "Run the Python tests selected for the change") or [])
+        for text in ('git diff --name-only --no-renames HEAD^1 HEAD > "$changed"',
+                     'plan="$(python tools/ci_test_shards.py --quick "$changed")"',
+                     'git worktree add --quiet --detach "$tree" HEAD',
+                     'PYTHONPATH=tools python -m unittest -v "${units[@]}"',
+                     'exit "$status"', '*" TOOLCHAIN_MISSING=0") ;;', "set -euo pipefail"):
+            with self.subTest(text=text):
+                self.assertIn(text, step)
+        # The test step is never retried, and every lane's exit status is waited for.
+        self.assertNotIn("for attempt", step)
+        self.assertIn('if ! wait "${pids[$index]}"; then', step)
+        checkout = "\n".join(_ci_step(block, "Check out repository") or [])
+        self.assertIn("fetch-depth: 2", checkout)
+        self.assertIn("fetch-tags: true", checkout)
+        self.assertIn("      NK_TEST_TIER: pr", "\n".join(block))
+
+
+class InfrastructureRetryTests(unittest.TestCase):
+    """Bounded retries for the steps that failed a landing batch for want of a network service
+    (2026-12-10 to 2026-12-17), and never for a test step."""
+
+    def setUp(self) -> None:
+        self.blocks = _workflow_job_blocks("ci.yml")
+
+    def test_the_parity_fetch_is_retried_three_times_then_fails(self) -> None:
+        for job in ("python_tools", "quick_python"):
+            with self.subTest(job=job):
+                step = _folded_run(_ci_step(self.blocks[job], "Fetch the real-history parity commits") or [])
+                self.assertIn("for attempt in 1 2 3; do", step)
+                self.assertIn("git fetch --no-tags --depth=3 origin 70a4aec365bd5ffceda504c7c003e4b38db432c2", step)
+                self.assertIn("exit 1", step)
+                self.assertNotIn("|| true", step)
+
+    def test_no_test_step_is_retried(self) -> None:
+        for job, block in self.blocks.items():
+            for line in block:
+                match = re.match(r"^      - name: (.+)$", line)
+                if not match or not re.search(r"\b(Run|run)\b.*\b(tests?|selftests?|suite|regressions)\b",
+                                              match.group(1)):
+                    continue
+                with self.subTest(job=job, step=match.group(1)):
+                    step = _ci_step(block, match.group(1)) or []
+                    self.assertNotIn("for attempt", "\n".join(step))
+
+    def test_the_canaries_pull_the_pinned_digest_from_the_docker_library_mirror(self) -> None:
+        image = re.compile(r"(?m)^      image: public\.ecr\.aws/docker/library/fedora@(sha256:[0-9a-f]{64}) # fedora:45, ")
+        digests = []
+        for job in ("linux_gcc16", "linux_arm64"):
+            with self.subTest(job=job):
+                found = image.findall("\n".join(self.blocks[job]))
+                self.assertEqual(len(found), 1)
+                digests.append(found[0])
+        self.assertEqual(digests[0], digests[1])
+        self.assertNotRegex(_workflow_text("ci.yml"), r"(?m)^      image: fedora@")
 
 
 class MergeQueueDependencyReviewWiringTests(unittest.TestCase):

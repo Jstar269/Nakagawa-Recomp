@@ -85,6 +85,7 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_EYEBROW FLOW_ID(0x000022u)
 #define FLOW_ID_TITLE FLOW_ID(0x000023u)
 #define FLOW_ID_LEAD FLOW_ID(0x000024u)
+#define FLOW_ID_BUILD_CONTENT FLOW_ID(0x000025u)
 #define FLOW_ID_STAGES FLOW_ID(0x000030u)
 #define FLOW_ID_STAGES_SPAN 0x10u
 #define FLOW_ID_STAGE_LABELS FLOW_ID(0x000130u)
@@ -186,6 +187,7 @@ typedef struct {
 #define SCR_ONLINE_PLAY_RELAY_ONLY_CAPTION NK_UI_STR(SHARED_ONLINE_PLAY_RELAY_ONLY)
 
 /* Frame and box helpers (scr_flow.c). */
+PlayerUiAction scr_cancel_job(NkUi *ui, float width, float height, bool download);
 float scr_flow_begin(NkUi *ui, float width, float height, float card_width);
 void scr_flow_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts, size_t count);
 void scr_flow_eyebrow(NkUi *ui, const char *marker, const char *text, uint32_t rgba);

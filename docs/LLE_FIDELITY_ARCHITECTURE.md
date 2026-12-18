@@ -68,7 +68,8 @@ The player decrypts a UMD disc's encrypted executable and modules locally with b
 ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). The player and CLI refuse an encrypted
 `~PSP`/`~SCE` executable or PRX that has no plain copy after that as `ENCRYPTED_EXECUTABLE`
 or `ENCRYPTED_MODULE`, and the analyzer requires plain ELF/PRX inputs. PGD-protected game data
-remains unsupported.
+on the user's disc image is decrypted in memory by the runtime's disc PGD reader (Experimental);
+console-bound PGD remains unsupported.
 
 ---
 

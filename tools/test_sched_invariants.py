@@ -881,7 +881,9 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
                        "src/core/nk_platform_posix.c",
                        "src/core/nk_platform_win32.c",  # the RetroAchievements frame service
                        "src/rt/debug.c",
-                       "src/rt/gpu_sdl3vk/tex_scale.c", "src/rt/osk_text_entry.c",
+                       "src/rt/gpu_sdl3vk/tex_scale.c",
+                       "src/rt/hle_data.c",  # archive discovery's opens (#4813)
+                       "src/rt/osk_text_entry.c",
                        "src/rt/sched.c",    # the preemption timer
                        "src/rt/sched.c"],   # the host worker (#2361)
             "native thread creation needs a documented owner and guest-state quiescence rule",
