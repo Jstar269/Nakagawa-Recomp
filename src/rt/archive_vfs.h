@@ -76,6 +76,9 @@ typedef struct {
 } SrArchiveVfs;
 
 void sr_archive_vfs_init(SrArchiveVfs *vfs);
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_archive_vfs_test_fail_adopt(int nth);
+#endif
 void sr_archive_vfs_destroy(SrArchiveVfs *vfs);
 int sr_archive_vfs_configure(SrArchiveVfs *vfs, size_t max_cache_bytes,
                              size_t max_cache_entries);

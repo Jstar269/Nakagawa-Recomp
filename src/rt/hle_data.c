@@ -276,10 +276,11 @@ static volatile LONG s_data_test_opens_active;
 static volatile LONG s_data_test_opens_peak;
 static int s_data_test_open_threads;        /* 0: chosen from the processor count */
 static int s_data_test_fail_parallel_open;  /* 1-based slot a parallel open reports as out of memory */
-static int s_data_test_fail_adopt;          /* 1-based slot whose mount of a parallel open fails */
 static int s_data_test_fail_helper_start;   /* 1: no helper thread starts */
 static long s_data_test_helpers_started;    /* helpers the last parallel open started */
 static long s_data_test_retry_held;         /* archives still held when one-at-a-time took over; -1 none */
+static long s_data_test_retry_mounts;       /* mounts in the index when it took over */
+static long s_data_test_retry_capacity;     /* mount and index slots allocated when it took over */
 #endif
 #endif
 /* Per-phase wall time of the one-time index preparation, reported on one stderr line in
@@ -1061,11 +1062,13 @@ static int archive_unpack_folder_skipped(const wchar_t *child) {
  * and then mounts them on this thread in the sorted order, one by one, exactly as the
  * single-threaded loop did: the index, its precedence and the refusal on a bad archive
  * are the same (#4813). Below ARCHIVE_OPEN_PARALLEL_MIN archives a thread costs more than
- * it saves. From the first archive in sorted order whose parallel open or mount failed,
- * every archive opened ahead of it is closed and the rest are mounted one at a time as
- * the loop before #4813 did, holding only the earlier mounts: a failure that came only
- * from several parses holding memory at once does not refuse an archive set that loop
- * accepted, and a bad archive fails again and is refused with the same message. */
+ * it saves. From the first archive in sorted order whose parallel open failed, every
+ * archive opened ahead of it is closed and the rest are mounted one at a time as the loop
+ * before #4813 did, holding only the earlier mounts. If instead adding an opened archive
+ * to the index failed, the index may have grown before the failure, so it is emptied and
+ * every archive is mounted again by that loop from the first. Either way a failure that
+ * came only from several parses holding memory at once does not refuse an archive set
+ * that loop accepted, and a bad archive fails again and is refused with the same message. */
 #define ARCHIVE_OPEN_PARALLEL_MIN 32u
 #define ARCHIVE_OPEN_THREADS_MAX 16u
 
@@ -1114,12 +1117,25 @@ static unsigned __stdcall archive_open_worker(void *arg) {
     return 0u;
 }
 
-/* Mount the sorted candidates: 1 when all mounted, 0 after the first that failed (in
- * sorted order, as before), -1 when the parallel open could not be set up (the caller
- * then mounts them one at a time). Every archive opened and not mounted is closed. */
+#ifdef SR_HLE_THREAD_SELFTEST
+static void archive_test_note_takeover(const SrArchiveVfs *vfs, const NkXbArchive *archives,
+                                       size_t count) {
+    long held = 0;
+    for (size_t i = 0; i < count; i++) held += archives[i].entries != NULL;
+    s_data_test_retry_held = held;
+    s_data_test_retry_mounts = (long)vfs->mount_count;
+    s_data_test_retry_capacity = (long)(vfs->mount_capacity + vfs->index_capacity);
+}
+#endif
+
+/* Mount the sorted candidates into an empty index: 1 when all mounted, 0 after the first
+ * that failed (in sorted order, as before), -1 when the caller is to mount them all one at
+ * a time (the parallel open could not be set up, or the index was emptied after a failed
+ * mount). Every archive opened and not mounted is closed. */
 static int archive_mount_parallel(SrArchiveVfs *vfs, const ArchiveCandidate *candidates,
                                   size_t count) {
     if (count < ARCHIVE_OPEN_PARALLEL_MIN || count > (size_t)LONG_MAX) return -1;
+    if (vfs->mount_count != 0u || vfs->index_count != 0u) return -1;
     DWORD processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     size_t threads = processors > 1u ? (size_t)processors : 1u;
     if (threads > ARCHIVE_OPEN_THREADS_MAX) threads = ARCHIVE_OPEN_THREADS_MAX;
@@ -1155,30 +1171,31 @@ static int archive_mount_parallel(SrArchiveVfs *vfs, const ArchiveCandidate *can
     s_data_test_helpers_started = (long)started;
 #endif
     size_t first_failed = 0;
+    int mount_failed = 0;
     for (; first_failed < count; first_failed++) {
         size_t i = first_failed;
         if (results[i] != NK_OK) break;
-#ifdef SR_HLE_THREAD_SELFTEST
-        if (s_data_test_fail_adopt == (int)i + 1) {
-            nk_xb_close(&archives[i]);
+        /* On failure this closes the archive and leaves the entries as they were. */
+        if (sr_archive_vfs_mount_opened(vfs, &archives[i], candidates[i].variant) != NK_OK) {
+            mount_failed = 1;
             break;
         }
-#endif
-        /* On failure this closes the archive and leaves the index as it was. */
-        if (sr_archive_vfs_mount_opened(vfs, &archives[i], candidates[i].variant) != NK_OK) break;
     }
     for (size_t i = first_failed; i < count; i++) {
         if (results[i] == NK_OK) nk_xb_close(&archives[i]);
     }
-#ifdef SR_HLE_THREAD_SELFTEST
-    if (first_failed < count) {
-        long held = 0;
-        for (size_t i = 0; i < count; i++) held += archives[i].entries != NULL;
-        s_data_test_retry_held = held;
+    if (mount_failed) {
+        size_t max_cache_bytes = vfs->max_cache_bytes;
+        size_t max_cache_entries = vfs->max_cache_entries;
+        sr_archive_vfs_destroy(vfs);
+        (void)sr_archive_vfs_configure(vfs, max_cache_bytes, max_cache_entries);
     }
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (first_failed < count) archive_test_note_takeover(vfs, archives, count);
 #endif
     free(archives);
     free(results);
+    if (mount_failed) return -1;
     for (size_t i = first_failed; i < count; i++) {
         NkResult result = sr_archive_vfs_mount_file(vfs, candidates[i].path, false,
                                                     candidates[i].variant, NULL);
@@ -2238,26 +2255,29 @@ void sr_hle_test_data_archive_open_threads(int threads, int fail_slot) {
     (void)fail_slot;
 #endif
 }
-/* Make the mount of the parallel open of the 1-based `adopt_slot` fail (0: none), and start no
- * helper thread (`no_helpers`). */
-void sr_hle_test_data_archive_open_faults(int adopt_slot, int no_helpers) {
+/* Start no helper thread (`no_helpers`). */
+void sr_hle_test_data_archive_open_faults(int no_helpers) {
 #ifdef _WIN32
-    s_data_test_fail_adopt = adopt_slot;
     s_data_test_fail_helper_start = no_helpers;
 #else
-    (void)adopt_slot;
     (void)no_helpers;
 #endif
 }
-/* The helpers the last parallel open started, and how many archives it still held when the
- * one-at-a-time mount took over (-1: it did not; both -1 on POSIX). */
-void sr_hle_test_data_archive_open_stats(long *helpers_started, long *retry_held) {
+/* The helpers the last parallel open started, and, when the one-at-a-time mount took over,
+ * how many archives it still held and how many mounts and allocated mount and index slots
+ * the index had (each -1 when it did not take over; all -1 on POSIX). */
+void sr_hle_test_data_archive_open_stats(long *helpers_started, long *retry_held,
+                                         long *retry_mounts, long *retry_capacity) {
 #ifdef _WIN32
     if (helpers_started) *helpers_started = s_data_test_helpers_started;
     if (retry_held) *retry_held = s_data_test_retry_held;
+    if (retry_mounts) *retry_mounts = s_data_test_retry_mounts;
+    if (retry_capacity) *retry_capacity = s_data_test_retry_capacity;
 #else
     if (helpers_started) *helpers_started = -1;
     if (retry_held) *retry_held = -1;
+    if (retry_mounts) *retry_mounts = -1;
+    if (retry_capacity) *retry_capacity = -1;
 #endif
 }
 long sr_hle_test_data_archive_opens_peak(void) {
@@ -2273,6 +2293,7 @@ void sr_hle_test_data_reset(int pace_ms) {
     sr_asset_index_init(&s_data_index);
     sr_archive_vfs_destroy(&s_archive_vfs);
     sr_archive_vfs_init(&s_archive_vfs);
+    sr_archive_vfs_test_fail_adopt(0);
     free(s_data_root_utf8);
     s_data_root_utf8 = NULL;
     data_loose_roots_clear();
@@ -2294,10 +2315,11 @@ void sr_hle_test_data_reset(int pace_ms) {
     s_data_test_opens_peak = 0;
     s_data_test_open_threads = 0;
     s_data_test_fail_parallel_open = 0;
-    s_data_test_fail_adopt = 0;
     s_data_test_fail_helper_start = 0;
     s_data_test_helpers_started = 0;
     s_data_test_retry_held = -1;
+    s_data_test_retry_mounts = -1;
+    s_data_test_retry_capacity = -1;
 #endif
     memset(s_data_test_phase_ms, 0, sizeof(s_data_test_phase_ms));
 }
