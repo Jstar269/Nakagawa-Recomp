@@ -34,9 +34,10 @@ some keep running on a black screen.
 **Ace mode for *Hot Shots Tennis: Get a Grip*.** This opt-in mode runs the game's own logic up to 60 times a second
 instead of 30, with selected timing values rescaled to match: more real game updates, not repeated or in-between
 frames. "60" is the nominal label: the target is one update per guest VBLANK, 60000/1001 Hz, so about 59.94 updates
-a second against about 29.97 for the stock game. It isn't a steady 60 yet: in a measured match of package
-14.0.0-pre1, on a PC busy with other work, it ran at about 57 updates a second with short dips
-([what was measured, and the known limits](ENHANCEMENT_CONTRACT.md#9101-hot-shots-tennis-ucus98701-hsttimingnative_60hz)).
+a second against about 29.97 for the stock game. On a quiet PC, a match of package 16.0.0-pre1 ran at a median
+59.94 updates a second, 59.65 averaged over the match after its start, with dips at the game's own scene changes
+(one run, [measurements](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-7830389424);
+[the known limits](ENHANCEMENT_CONTRACT.md#9101-hot-shots-tennis-ucus98701-hsttimingnative_60hz)).
 LittleBigPlanet has an Experimental Ace package.
 
 **LittleBigPlanet** is Experimental, with no tier: on disc version 2.00, a private route reaches the first tutorial
