@@ -43,6 +43,11 @@ typedef struct NkPspFirmwareTag {
     const char *what;
 } NkPspFirmwareTag;
 
+/* Experimental PSAR reader only. Raw block recipe (144 bytes) and outer AES key
+ * (16 bytes), deliberately outside the game recipes and flat KeyStore values. */
+const uint8_t *nk_psar_updater_key(void);
+const uint8_t *nk_psar_demangle_key(void);
+
 extern const NkPspBuiltinTag nk_psp_builtin_tags[];
 extern const size_t nk_psp_builtin_tag_count;
 /* Library modules on a game's own disc; every tag here is also in nk_psp_firmware_tags. */

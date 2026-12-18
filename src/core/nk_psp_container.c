@@ -704,12 +704,16 @@ static int disc_dir_find(NkPspCtx *ctx, const NkPsarSource *disc, uint32_t dir_l
         return nk_psp_fail(ctx, NK_PSP_ERR_FORMAT, NULL,
                            "a directory of the disc image has an impossible size");
     }
+    uint64_t offset = (uint64_t)dir_lba * NK_DISC_SECTOR;
+    if (offset > disc->size || dir_size > disc->size - offset)
+        return nk_psp_fail(ctx, NK_PSP_ERR_INPUT, NULL,
+                           "the disc image could not be read (it is truncated or unreadable)");
     dir = (uint8_t *)malloc(dir_size);
     if (dir == NULL) {
         return nk_psp_fail(ctx, NK_PSP_ERR_INTERNAL, NULL,
                            "out of memory reading the disc image");
     }
-    rc = disc_read(ctx, disc, (uint64_t)dir_lba * NK_DISC_SECTOR, dir, dir_size);
+    rc = disc_read(ctx, disc, offset, dir, dir_size);
     if (rc != NK_PSP_OK) {
         free(dir);
         return rc;
@@ -796,6 +800,24 @@ static int disc_lookup(NkPspCtx *ctx, const NkPsarSource *disc,
     *lba = at_lba;
     *size = at_size;
     *found = 1;
+    return NK_PSP_OK;
+}
+
+/* Metadata only. Locate the fixed updater extent without reading its contents
+ * or admitting the path to disc-member decryption. */
+int nk_disc_updater_extent(NkPspCtx *ctx, const NkPsarSource *disc,
+                           uint64_t *offset, uint32_t *length)
+{
+    static const char *const parts[] = {"PSP_GAME", "SYSDIR", "UPDATE", "DATA.BIN"};
+    static const size_t lengths[] = {8, 6, 6, 8};
+    uint32_t lba = 0;
+    int found = 0;
+    if (!ctx || !disc || !disc->read_at || !offset || !length) return NK_PSP_ERR_INTERNAL;
+    int rc = disc_lookup(ctx, disc, parts, lengths, 4, &found, &lba, length);
+    if (rc != NK_PSP_OK) return rc;
+    if (!found) return NK_PSP_ERR_INPUT;
+    *offset = (uint64_t)lba * NK_DISC_SECTOR;
+    if (*offset > disc->size || *length > disc->size - *offset) return NK_PSP_ERR_FORMAT;
     return NK_PSP_OK;
 }
 
