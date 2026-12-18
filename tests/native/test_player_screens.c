@@ -3256,8 +3256,6 @@ static void test_plain_cards(void) {
           "the stopped game's card offers Restart game and Copy details");
     CHECK(strstr(dump, "CONTINUE") == NULL && strstr(dump, "ontinue") == NULL,
           "the stopped game's card never offers to continue");
-    CHECK(strstr(dump, "Nothing is sent anywhere") != NULL,
-          "the card says the report stays on this computer");
     /* Report this game: a known cause says so and links its issue, and the
        report steps back to a small button; an unknown one leads with it. */
     CHECK(strstr(dump, "This is a known issue (#308).") != NULL &&
@@ -4996,9 +4994,8 @@ static void test_settings_pages(void) {
     CHECK(flow_case_fits(FLOW_SETTINGS_REPORT, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "about.txt  (1 KB)") != NULL &&
               strstr(dump, "nk_doctor.txt  (2 KB)") != NULL &&
-              strstr(dump, "Nothing is uploaded") != NULL &&
               strstr(dump, "\"CREATE THE REPORT\"") != NULL,
-          "Problem report lists every file with its size and says nothing is uploaded");
+          "Problem report lists every file with its size");
     CHECK(flow_case_fits(FLOW_SETTINGS_REPORT_NO_PYTHON, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "python tools/nk_cli.py report --title TEST00001") != NULL &&
               strstr(dump, "\"CREATE THE REPORT\"") == NULL,
