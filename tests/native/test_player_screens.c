@@ -12756,14 +12756,19 @@ static bool capture_scaled(const char *directory, const NkUiTextBackend *text,
 static bool capture_text_size(const char *directory, const NkUiTextBackend *text,
                               int pixel_w, int pixel_h, int text_size_pct,
                               const PlayerUiTitle *detail) {
-    static const struct { FlowCase which; const char *name; NkUiId focus; } flows[] = {
-        {FLOW_SETTINGS, "settings", PLAYER_UI_ID_SETTINGS_RESOLUTION},
-        {FLOW_SETTINGS_ACCESSIBILITY, "accessibility", PLAYER_UI_ID_SETTINGS_TEXT_SIZE},
-        {FLOW_CONTROLLER, "controls", PLAYER_UI_ID_CONTROLLER_BUTTON(0u)},
+    static const struct { FlowCase which; const char *name; NkUiId focus; bool working; } flows[] = {
+        {FLOW_SETTINGS, "settings", PLAYER_UI_ID_SETTINGS_RESOLUTION, false},
+        {FLOW_SETTINGS_ACCESSIBILITY, "accessibility", PLAYER_UI_ID_SETTINGS_TEXT_SIZE, false},
+        {FLOW_CONTROLLER, "controls", PLAYER_UI_ID_CONTROLLER_BUTTON(0u), false},
         /* Settings > Enhanced at its last rows, Texture scaling at 4x and the Smart 2D filter on. */
         {FLOW_SETTINGS_ACE, "enhanced-texture-scaling",
-         ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0)},
-        {FLOW_ERROR_REASON_2047, "error-reason-2047", PLAYER_UI_ID_ERROR_RECOVER}
+         ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0), false},
+        {FLOW_ERROR_REASON_2047, "error-reason-2047", PLAYER_UI_ID_ERROR_RECOVER, false},
+        /* #4212: an Android game's page with Choose exported file, while a file is added, and the
+           PC's Build for Android result card. */
+        {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file", PLAYER_UI_ID_TITLE_ANDROID_FILE, false},
+        {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file-working", PLAYER_UI_ID_TITLE_SAVES, true},
+        {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER, false}
     };
     SDL_Surface *surface = SDL_CreateSurface(pixel_w, pixel_h, SDL_PIXELFORMAT_RGBA32);
     SDL_Renderer *renderer = surface != NULL ? SDL_CreateSoftwareRenderer(surface) : NULL;
@@ -12826,6 +12831,7 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
         g_enhanced_value[PLAYER_PART_SMART2D] = "On";
         for (size_t i = 0u; ok && i < sizeof(flows) / sizeof(flows[0]); ++i) {
             g_flow_case = flows[i].which;
+            g_android_file_working = flows[i].working;
             nk_ui_focus(ui, flows[i].focus);
             (void)snprintf(name, sizeof(name), "text-%d-%dx%d-%s", text_size_pct, pixel_w,
                            pixel_h, flows[i].name);
@@ -12833,6 +12839,7 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
         }
         g_enhanced_value[PLAYER_PART_TEXSCALE] = NULL;
         g_enhanced_value[PLAYER_PART_SMART2D] = NULL;
+        g_android_file_working = false;
         g_flow_case = FLOW_NONE;
         g_flow_width = 1280.0f;
         g_flow_height = 800.0f;
@@ -13283,7 +13290,9 @@ static int capture_screens(const char *directory) {
     }
     /* Text size Larger (150%) in the default window and the minimum, and Large
        (125%) in the default window. */
-    if (!capture_text_size(directory, &text, 1280, 720, 150, &title_fixture) ||
+    if (!capture_text_size(directory, &text, 1280, 720, 100, &title_fixture) ||
+        !capture_text_size(directory, &text, 960, 540, 100, &title_fixture) ||
+        !capture_text_size(directory, &text, 1280, 720, 150, &title_fixture) ||
         !capture_text_size(directory, &text, 960, 540, 150, &title_fixture) ||
         !capture_text_size(directory, &text, 1280, 720, 125, &title_fixture) ||
         !capture_enhanced_panel(directory, &text, 1280, 720) ||
