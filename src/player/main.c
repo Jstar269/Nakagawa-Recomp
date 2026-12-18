@@ -9319,7 +9319,7 @@ static void player_frame_requests(PlayerRun *run) {
     content_import_poll(app);
     player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
     /* The rest of a drop, one disc image whenever the library is showing again. */
-    if (app->active_view == VIEW_LIBRARY && app->drop_next < app->drop_count) {
+    if (app->active_view == VIEW_LIBRARY && !app->drop_active && app->drop_next < app->drop_count) {
         player_open_next_dropped_disc(app);
     }
     if (app->request_font_folder_picker) {
