@@ -2444,6 +2444,7 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
                      build->disc_id);
         }
         model.title_line = player->flow_title;
+        model.on_device = build->device.cc_path[0] != '\0';
         model.built = build->is_complete && !build->is_failed;
         player->build_built = model.built ? 1 : 0;
         switch (build->current_stage) {

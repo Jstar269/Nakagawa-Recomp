@@ -434,6 +434,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_BUILD_WAITING_FOR_OUTPUT "Waiting for the first build output…"
 #define NK_UI_EN_BUILD_BACK_TO_LIBRARY "Back to library"
 #define NK_UI_EN_BUILD_BUILD_HELP "The game is translated and compiled on this PC. The first build takes a while."
+#define NK_UI_EN_BUILD_BUILD_HELP_ON_DEVICE "The game is translated and compiled on this device. The first build takes a while."
 #define NK_UI_EN_BUILD_MOVE "Move"
 #define NK_UI_EN_BUILD_QUEUE_HEADING "Build queue"
 #define NK_UI_EN_BUILD_QUEUE_TOOLS_CANCELLED "You cancelled the build tools request. Resume asks again for the same game."

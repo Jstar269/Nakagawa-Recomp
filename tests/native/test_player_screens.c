@@ -13946,6 +13946,21 @@ static void test_build_queue_screens(void) {
         (void)dump_frame(ui, dump, sizeof(dump));
         CHECK(strstr(dump, "from the build queue") == NULL,
               "a written package's card drops the queue line");
+        /* A device that builds with its own tools says so, not "this PC" (#4900). */
+        CHECK(strstr(dump, "\"The game is translated and compiled on this PC. "
+                           "The first build takes a while.\"") != NULL,
+              "a PC build's footer names this PC");
+        build.on_device = true;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_build(ui, &build);
+            (void)end_frame(ui);
+        }
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, "\"The game is translated and compiled on this device. "
+                           "The first build takes a while.\"") != NULL &&
+                  strstr(dump, "on this PC") == NULL,
+              "a build on the device names this device, never this PC");
         nk_ui_destroy(ui);
     }
 }

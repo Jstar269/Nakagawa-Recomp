@@ -1255,6 +1255,7 @@ typedef struct {
     size_t line_count;
     double now_s;                  /* drives the running bar (0 holds it still) */
     const char *queue_line;        /* "2 more games wait in the build queue.", or NULL */
+    bool on_device;                /* the device builds it with its own tools, not a PC */
     float logical_width;
     float logical_height;
 } PlayerUiBuildModel;
