@@ -252,8 +252,8 @@ adapted from or modeled on its code ([credits](../CREDITS.md)). Nakagawa takes a
   change the game's own code when it is built.
 - **60 FPS game logic.** Ace, an opt-in mode, adds a package that targets one update per guest VBLANK for the game's own
   logic ("60", nominally; about 59.94 updates per second against about 29.97 stock) and adjusts selected timing
-  values for that target. It ships for Hot Shots Tennis, short of a steady 60, and as Experimental for LittleBigPlanet
-  ([what was measured](RELEASE_NOTES_v0.0.3.md#ace-mode-60-fps-game-logic)).
+  values for that target. It ships for Hot Shots Tennis and as Experimental for LittleBigPlanet
+  ([what was measured](COMPATIBILITY.md#ace-mode-what-was-measured)).
 - **Control parts in Ace.** Two opt-in parts, both off by default: Late pad sampling can read the controller later
   in a 60 FPS update, when there is time before the next frame, so a press can reach the screen sooner, and Stick
   dead zone lets smaller pushes of the stick register in a game with a declared dead zone, such as Hot Shots
