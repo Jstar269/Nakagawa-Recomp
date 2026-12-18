@@ -1477,6 +1477,7 @@ struct PlayerApp {
     /* Settings > PSP fonts was opened from a game's page (its font note's Get fonts from my
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
+    bool fonts_page_details;
     /* A warning about the settings file or the launcher window (load, fullscreen): every
        Settings page shows it, and it stays while the cause does. */
     char settings_notice[NK_MAX_PATH + 128];
@@ -3155,6 +3156,9 @@ bool player_app_recheck_inspected_disc(PlayerApp *app);
    per-slot status and the message. Import reads the folder's .pgf files once each, checks
    them with the native reader, and copies each slot's file into the per-user cache. */
 bool player_app_fonts_import_folder(PlayerApp *app, const char *folder);
+/* The selected library card owns the source of the explicit disc font import. */
+const GameRecord *player_app_fonts_disc(const PlayerApp *app);
+bool player_app_fonts_import_from_disc(PlayerApp *app);
 /* The message for an import's result: how many of its files were imported and, for each one
    that should have been and was not, its name and why, as a warning. A file left out by
    design (NkFontFileOutcome.not_game_font: a PSP's arib.pgf) is named after that and is no

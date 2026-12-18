@@ -738,6 +738,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_KEEP_TOOLS,         /* the removal check, back to build tools and cache */
     PLAYER_UI_SETTINGS_OPEN_FONTS,         /* Settings > PSP fonts */
     PLAYER_UI_SETTINGS_IMPORT_FONTS,       /* the folder picker, then the import */
+    PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS,  /* read the selected added disc's updater */
+    PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS,
     PLAYER_UI_SETTINGS_REMOVE_FONTS,       /* remove the imported fonts */
     PLAYER_UI_SETTINGS_CHECK_UPDATES,      /* open Updates and ask GitHub now */
     PLAYER_UI_SETTINGS_OPEN_UPDATES,       /* open Updates as it is (the library notice) */
@@ -1099,8 +1101,9 @@ typedef struct {
     /* Factory reset (VIEW_CONFIRM_FACTORY_RESET): the folders that move aside */
     const char *reset_folders[PLAYER_UI_RESET_FOLDERS];
     size_t reset_folder_count;
-    const char *font_summary;       /* how many of the PSP fonts are the user's own */
-    bool fonts_all_own;
+    int font_own_count;
+    const char *font_disc_title;    /* the selected added disc, or NULL */
+    bool font_details;
     /* The display the launcher is on, in Hz; 0 when unknown (no advisory then) */
     double display_refresh_hz;
     float logical_width;
@@ -1635,6 +1638,8 @@ enum {
     PLAYER_UI_ID_CHEAT_DB_CONFIRM = 0x45B9u,
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN = 0x45BAu,
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP = 0x45BBu,
+    PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS = 0x45BCu,
+    PLAYER_UI_ID_SETTINGS_FONT_DETAILS = 0x45BDu,
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,

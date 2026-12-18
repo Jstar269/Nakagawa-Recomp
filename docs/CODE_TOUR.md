@@ -59,6 +59,12 @@ file out of the image itself and decrypts it with the other `src/core/nk_psp_*.c
 (`src/core/nk_decrypt_main.c`). The firmware refusal (by tag, by form and, in a disc image, by path) runs before any decryption step,
 and decrypted output never leaves the user's machine.
 
+The Experimental **Get fonts from a game disc** action and `nk_decrypt psar-fonts` call
+`nk_psp_import_fonts()` in `src/core/nk_psp_psar_fonts.c` ([#4314](https://github.com/Jstar269/nakagawa-recomp/issues/4314)).
+This separate reader walks the updater's descriptions, skips unrelated payloads by size, and passes the
+validated PGFs through `nk_font_import_folder()` in staging. The game reads the published cache through
+`src/rt/flash0_font.c`. [Your own firmware](SETUP.md#your-own-firmware) lists the limits.
+
 ## 3. Building the runtime package
 
 Each game becomes its own native program, called its runtime package. When the user presses
