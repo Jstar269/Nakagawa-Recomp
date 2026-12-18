@@ -535,6 +535,41 @@ layout and data roots. The app's original experimental profile does not need to 
 hand. Rebuild older exports on the PC to include this file. This route remains Experimental;
 the host import and launch-preparation tests do not establish compatibility on a device.
 
+#### The exported file
+
+The same build also writes `<DISC_ID>.nkandroid` into the export folder, beside the two folders: one
+uncompressed archive of exactly their files, the same bytes every time for the same package (no dates, nothing
+from the PC). On the game's page the app's **Choose exported file** reads it through Android's own file picker
+(`ACTION_OPEN_DOCUMENT`: no storage permission and no network), copies it to private storage with the checked
+copy a picked disc image gets, and unpacks it into `files/package-import/`. Import then runs unchanged on what
+was unpacked. If the PC cannot write the file (a link or an odd file name in the package), the build says
+`ANDROID_FILE_SKIPPED` and the two folders are still the export. This route is Experimental, like the rest of
+the Android build route; the picker round trip on a device is unverified until a device result is recorded here.
+
+The file is read as untrusted input. All integers are little-endian.
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 8 | magic `NKANDPK` and one zero byte |
+| 8 | 4 | version, 1 |
+| 12 | 4 | entry count, 1 to 16384 |
+| 16 | 16 | the disc ID (9 letters and digits), then zero bytes |
+| 32 | 8 | table size in bytes |
+| 40 | 8 | size of the whole file, at most 2 GiB |
+| 48 | 32 | SHA-256 of the table |
+| 80 | table size | per entry: 2-byte name length (1 to 200), the name, 8-byte size, 32-byte SHA-256 of its bytes |
+| after the table | sum of the sizes | each entry's bytes, back to back, in table order |
+
+Names are `packages/<DISC_ID>/<path>` or `title-input-identities/<DISC_ID>/<path>` for the file's own disc ID,
+sorted in ascending byte order with no duplicates. A path has 1 to 8 parts of 1 to 64 characters from
+`A-Z a-z 0-9 . _ + = -`, none starting with a dot: no `..`, no absolute path, no backslash. Only regular files
+are stored (no folders, no links). `packages/<DISC_ID>/completion-manifest.json` and
+`title-input-identities/<DISC_ID>/title-input-identity.json` must be there. The app checks every length against
+the real file size with overflow-safe arithmetic before it reserves memory or writes, unpacks into a private
+`.unpack` folder inside the inbox while checking each entry's SHA-256, asks the inbox's own reader whether both
+records are there, and only then moves the two folders into place (a folder already there for that disc is
+replaced, and put back if anything fails). A file that fails any check adds nothing and leaves nothing behind.
+
 #### Build the package on the PC (Experimental)
 
 A disc already in the PC player's library builds for the app with:

@@ -5677,6 +5677,474 @@ static void test_android_inbox_copy(void) {
     assert(nk_platform_remove_tree(inbox, NULL));
 }
 
+/* ---- The single exported file (#4212): the unpacker reads hostile bytes ---- */
+
+typedef struct {
+    const char *name;
+    const char *data;
+} BundleTestFile;
+
+static void bundle_test_put32(uint8_t *p, uint32_t v) {
+    for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static void bundle_test_put64(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static uint64_t bundle_test_get64(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--) v = v << 8 | p[i];
+    return v;
+}
+
+static void bundle_test_digest(const void *data, size_t size, uint8_t out[32]) {
+    char hex[65];
+    fixture_sha_bytes(data, size, hex);
+    for (size_t i = 0; i < 32; i++) {
+        unsigned v;
+        assert(sscanf(hex + 2 * i, "%2x", &v) == 1);
+        out[i] = (uint8_t)v;
+    }
+}
+
+/* Re-seal the table hash after a test changed the table on purpose. */
+static void bundle_test_seal(uint8_t *buf, size_t size) {
+    uint64_t table = bundle_test_get64(buf + 32);
+    assert(80u + table <= size);
+    bundle_test_digest(buf + 80, (size_t)table, buf + 48);
+}
+
+/* A correct archive of `files` in the order given (the caller keeps them ascending); sizes is
+   NULL when every file is text. */
+static uint8_t *bundle_test_build_sized(const BundleTestFile *files, const size_t *sizes,
+                                        size_t count, const char *disc, size_t *out_size) {
+    size_t table = 0, data = 0;
+    for (size_t i = 0; i < count; i++) {
+        table += 2 + strlen(files[i].name) + 8 + 32;
+        data += sizes ? sizes[i] : strlen(files[i].data);
+    }
+    size_t total = 80 + table + data;
+    uint8_t *buf = (uint8_t *)calloc(1, total ? total : 1);
+    assert(buf);
+    memcpy(buf, "NKANDPK\0", 8);
+    bundle_test_put32(buf + 8, 1u);
+    bundle_test_put32(buf + 12, (uint32_t)count);
+    memcpy(buf + 16, disc, 9);
+    bundle_test_put64(buf + 32, table);
+    bundle_test_put64(buf + 40, total);
+    size_t at = 80, body = 80 + table;
+    for (size_t i = 0; i < count; i++) {
+        size_t name = strlen(files[i].name), size = sizes ? sizes[i] : strlen(files[i].data);
+        buf[at] = (uint8_t)name;
+        buf[at + 1] = (uint8_t)(name >> 8);
+        memcpy(buf + at + 2, files[i].name, name);
+        bundle_test_put64(buf + at + 2 + name, size);
+        bundle_test_digest(files[i].data, size, buf + at + 10 + name);
+        at += 2 + name + 8 + 32;
+        memcpy(buf + body, files[i].data, size);
+        body += size;
+    }
+    bundle_test_seal(buf, total);
+    *out_size = total;
+    return buf;
+}
+
+/* "name:size:hash" lines of every file under root, in a fixed order, hashed: two equal
+   digests mean the same tree. */
+typedef struct {
+    char root[NK_MAX_PATH];
+    char lines[512][NK_MAX_PATH];
+    size_t count;
+} BundleTestTree;
+
+static void bundle_test_collect(BundleTestTree *tree, const char *relative);
+
+typedef struct {
+    BundleTestTree *tree;
+    const char *relative;
+} BundleTestWalk;
+
+static bool bundle_test_walk_entry(const char *name, bool is_dir, void *ctx) {
+    BundleTestWalk *walk = (BundleTestWalk *)ctx;
+    char relative[NK_MAX_PATH];
+    int n = walk->relative[0] ? snprintf(relative, sizeof(relative), "%s/%s", walk->relative, name)
+                              : snprintf(relative, sizeof(relative), "%s", name);
+    assert(n > 0 && (size_t)n < sizeof(relative));
+    if (is_dir) {
+        bundle_test_collect(walk->tree, relative);
+    } else {
+        char path[NK_MAX_PATH * 2], hash[65];
+        snprintf(path, sizeof(path), "%s/%s", walk->tree->root, relative);
+        fixture_sha_file(path, hash);
+        assert(walk->tree->count < 512);
+        int line = snprintf(walk->tree->lines[walk->tree->count], NK_MAX_PATH, "%s:%s", relative, hash);
+        assert(line > 0 && line < NK_MAX_PATH);
+        walk->tree->count++;
+    }
+    return true;
+}
+
+static void bundle_test_collect(BundleTestTree *tree, const char *relative) {
+    char path[NK_MAX_PATH * 2];
+    BundleTestWalk walk = {tree, relative};
+    snprintf(path, sizeof(path), "%s%s%s", tree->root, relative[0] ? "/" : "", relative);
+    if (nk_platform_dir_exists(path)) (void)nk_platform_list_dir(path, bundle_test_walk_entry, &walk);
+}
+
+static int bundle_test_line_order(const void *a, const void *b) {
+    return strcmp((const char *)a, (const char *)b);
+}
+
+static void bundle_test_tree_digest(const char *root, char out[65]) {
+    BundleTestTree *tree = (BundleTestTree *)calloc(1, sizeof(*tree));
+    assert(tree);
+    snprintf(tree->root, sizeof(tree->root), "%s", root);
+    bundle_test_collect(tree, "");
+    qsort(tree->lines, tree->count, sizeof(tree->lines[0]), bundle_test_line_order);
+    static char text[512 * NK_MAX_PATH];
+    text[0] = '\0';
+    for (size_t i = 0; i < tree->count; i++) {
+        strcat(text, tree->lines[i]);
+        strcat(text, "\n");
+    }
+    fixture_sha_bytes(text, strlen(text), out);
+    free(tree);
+}
+
+static uint8_t *bundle_test_build(const BundleTestFile *files, size_t count, const char *disc,
+                                  size_t *out_size) {
+    return bundle_test_build_sized(files, NULL, count, disc, out_size);
+}
+
+static const BundleTestFile bundle_test_good[] = {
+    {"packages/TEST00042/completion-manifest.json", "{}"},
+    {"packages/TEST00042/modules/a.bin", "abc"},
+    {"title-input-identities/TEST00042/title-input-identity.json", "{\"disc\":1}"},
+};
+
+/* The file is refused: false, a sentence, and the inbox exactly as it was. */
+static void bundle_test_refused(const char *label, const uint8_t *buf, size_t size,
+                                const char *disc, const char *inbox, const char *file) {
+    char before[65], after[65], error[256], unpack[NK_MAX_PATH + 16];
+    write_binary_file(file, buf, size);
+    bundle_test_tree_digest(inbox, before);
+    bool ok = nk_title_manifest_unpack_android_file(file, disc, inbox, error, sizeof(error));
+    bundle_test_tree_digest(inbox, after);
+    snprintf(unpack, sizeof(unpack), "%s/.unpack", inbox);
+    if (ok || !error[0] || strcmp(before, after) != 0 || !nk_platform_path_missing(unpack))
+        fprintf(stderr, "Exported file case '%s': ok=%d error='%s' unchanged=%d residue=%d\n", label,
+                ok, error, strcmp(before, after) == 0, !nk_platform_path_missing(unpack));
+    assert(!ok && error[0] && strcmp(before, after) == 0 && nk_platform_path_missing(unpack));
+}
+
+static void bundle_test_refused_names(const char *inbox, const char *file, const char *bad_name) {
+    BundleTestFile files[4] = {
+        {"packages/TEST00042/completion-manifest.json", "{}"},
+        {bad_name, "x"},
+        {"title-input-identities/TEST00042/title-input-identity.json", "{}"},
+        {NULL, NULL},
+    };
+    size_t size;
+    /* Keep the order ascending so the name, not the order, is what is refused. */
+    if (strcmp(bad_name, files[0].name) < 0) {
+        BundleTestFile swap = files[0];
+        files[0] = files[1];
+        files[1] = swap;
+    } else if (strcmp(bad_name, files[2].name) > 0) {
+        BundleTestFile swap = files[1];
+        files[1] = files[2];
+        files[2] = swap;
+    }
+    uint8_t *buf = bundle_test_build(files, 3, "TEST00042", &size);
+    bundle_test_refused(bad_name, buf, size, "TEST00042", inbox, file);
+    free(buf);
+}
+
+static void bundle_test_expect_unpacked(const char *file, const char *inbox, const uint8_t *buf,
+                                        size_t size) {
+    char error[256];
+    write_binary_file(file, buf, size);
+    assert(nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error)));
+    assert(nk_title_manifest_inspect_inbox(inbox, "TEST00042") == NK_INBOX_READY);
+}
+
+static void test_android_exported_file_unpacks_and_refuses(void) {
+    char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], file[NK_MAX_PATH + 32], path[NK_MAX_PATH + 128];
+    char error[256], before[65], after[65];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    snprintf(inbox, sizeof(inbox), "%s/exported-file-inbox", root);
+    snprintf(file, sizeof(file), "%s/exported-file.nkandroid", root);
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_mkdir_p_private(inbox));
+    size_t size;
+    uint8_t *good = bundle_test_build(bundle_test_good, 3, "TEST00042", &size);
+
+    /* The golden bytes the PC writer's test (tools/test_android_bundle.py) also pins. */
+    static const BundleTestFile golden[] = {
+        {"packages/ULUS10390/completion-manifest.json", "{\"status\":\"complete\"}\n"},
+        {"title-input-identities/ULUS10390/title-input-identity.json", "{\"disc\":{\"id\":\"ULUS10390\"}}\n"},
+    };
+    size_t golden_size;
+    uint8_t *golden_bytes = bundle_test_build(golden, 2, "ULUS10390", &golden_size);
+    static const char golden_hex[] =
+        "4e4b414e44504b000100000002000000554c5553313033393000000000000000"
+        "b9000000000000003b0100000000000096c420e29f551a06e2828ae644eb73c4"
+        "3c51b306c946bac2dd97f1d5338849342b007061636b616765732f554c555331"
+        "303339302f636f6d706c6574696f6e2d6d616e69666573742e6a736f6e160000"
+        "0000000000d12df96e8d922d035ca400abb39171428d8596f829f9bad5d707ef"
+        "1c145e372c3a007469746c652d696e7075742d6964656e7469746965732f554c"
+        "555331303339302f7469746c652d696e7075742d6964656e746974792e6a736f"
+        "6e1c00000000000000585d199da380bf812ed6fb89330f962c218cc98d971451"
+        "a935ccd0ad925314307b22737461747573223a22636f6d706c657465227d0a7b"
+        "2264697363223a7b226964223a22554c55533130333930227d7d0a";
+    assert(golden_size * 2 == strlen(golden_hex));
+    for (size_t i = 0; i < golden_size; i++) {
+        char two[3];
+        snprintf(two, sizeof(two), "%02x", golden_bytes[i]);
+        assert(memcmp(two, golden_hex + 2 * i, 2) == 0);
+    }
+    char golden_inbox[NK_MAX_PATH + 40];
+    snprintf(golden_inbox, sizeof(golden_inbox), "%s/golden", inbox);
+    write_binary_file(file, golden_bytes, golden_size);
+    assert(nk_title_manifest_unpack_android_file(file, "ulus10390", golden_inbox, error, sizeof(error)));
+    assert(nk_title_manifest_inspect_inbox(golden_inbox, "ULUS10390") == NK_INBOX_READY);
+    snprintf(path, sizeof(path), "%s/packages/ULUS10390/completion-manifest.json", golden_inbox);
+    char *text = read_text_file(path);
+    assert(text && strcmp(text, "{\"status\":\"complete\"}\n") == 0);
+    free(text);
+    free(golden_bytes);
+    assert(nk_platform_remove_tree(golden_inbox, NULL));
+
+    /* A good file unpacks; the staging folder is gone. */
+    bundle_test_expect_unpacked(file, inbox, good, size);
+    snprintf(path, sizeof(path), "%s/packages/TEST00042/modules/a.bin", inbox);
+    text = read_text_file(path);
+    assert(text && strcmp(text, "abc") == 0);
+    free(text);
+    snprintf(path, sizeof(path), "%s/.unpack", inbox);
+    assert(nk_platform_path_missing(path));
+    /* Unpacking it again replaces the folders already there. */
+    snprintf(path, sizeof(path), "%s/packages/TEST00042/modules/a.bin", inbox);
+    write_text_file(path, "changed");
+    bundle_test_expect_unpacked(file, inbox, good, size);
+    text = read_text_file(path);
+    assert(text && strcmp(text, "abc") == 0);
+    free(text);
+
+    /* From here the inbox holds a good copy; every hostile file leaves it exactly as it is. */
+    uint8_t *bad = (uint8_t *)malloc(size + 1);
+    assert(bad);
+    memcpy(bad, good, size);
+    bundle_test_refused("a file for another game", good, size, "TEST00043", inbox, file);
+    bad[16 + 8] = '1';
+    bundle_test_refused("a header naming another game", bad, size, "TEST00042", inbox, file);
+    memcpy(bad, good, size);
+    bad[0] ^= 1;
+    bundle_test_refused("magic", bad, size, "TEST00042", inbox, file);
+    memcpy(bad, good, size);
+    bundle_test_put32(bad + 8, 2u);
+    bundle_test_refused("version", bad, size, "TEST00042", inbox, file);
+    memcpy(bad, good, size);
+    bundle_test_put32(bad + 12, 0u);
+    bundle_test_refused("no entries", bad, size, "TEST00042", inbox, file);
+    bundle_test_put32(bad + 12, 16385u);
+    bundle_test_refused("too many entries", bad, size, "TEST00042", inbox, file);
+    bundle_test_put32(bad + 12, 3u);
+    bad[16 + 12] = 'x';
+    bundle_test_refused("disc padding", bad, size, "TEST00042", inbox, file);
+    memcpy(bad, good, size);
+    bundle_test_put64(bad + 32, 0xFFFFFFFFFFFFFFF0ull);
+    bundle_test_refused("table size huge", bad, size, "TEST00042", inbox, file);
+    bundle_test_put64(bad + 32, 1u);
+    bundle_test_refused("table size tiny", bad, size, "TEST00042", inbox, file);
+    memcpy(bad, good, size);
+    bad[48] ^= 1;
+    bundle_test_refused("table hash", bad, size, "TEST00042", inbox, file);
+    memcpy(bad, good, size);
+    bundle_test_put64(bad + 40, size + 1u);
+    bundle_test_refused("total larger than the file", bad, size, "TEST00042", inbox, file);
+    bundle_test_put64(bad + 40, size - 1u);
+    bundle_test_refused("total smaller than the file", bad, size, "TEST00042", inbox, file);
+    bundle_test_put64(bad + 40, NK_ANDROID_FILE_MAX_BYTES + 1u);
+    bundle_test_refused("total over the cap", bad, size, "TEST00042", inbox, file);
+    memcpy(bad, good, size);
+    bundle_test_refused("truncated", bad, size - 1u, "TEST00042", inbox, file);
+    bundle_test_refused("shorter than a header", bad, 40u, "TEST00042", inbox, file);
+    bad[size] = 0;
+    bundle_test_refused("a trailing byte", bad, size + 1u, "TEST00042", inbox, file);
+    bad[size - 1u] ^= 1;
+    bundle_test_refused("a changed content byte", bad, size, "TEST00042", inbox, file);
+    /* Sizes that add up to 2^64 = 0 would pass a sum that wraps. */
+    memcpy(bad, good, size);
+    {
+        uint64_t table = bundle_test_get64(bad + 32);
+        size_t at = 80;
+        for (int record = 0; record < 3; record++) {
+            size_t name = (size_t)bad[at] | (size_t)bad[at + 1] << 8;
+            bundle_test_put64(bad + at + 2 + name, record == 0 ? 0x8000000000000000ull
+                                                  : record == 1 ? 0x8000000000000000ull : 0u);
+            at += 2 + name + 8 + 32;
+        }
+        bundle_test_put64(bad + 40, 80u + table);
+        bundle_test_seal(bad, size);
+        bundle_test_refused("sizes that wrap", bad, 80u + (size_t)table, "TEST00042", inbox, file);
+    }
+    free(bad);
+    /* An archive path that is a link is not followed. */
+    snprintf(path, sizeof(path), "%s/exported-file-link.nkandroid", root);
+    (void)nk_remove_utf8(path);
+#if !defined(_WIN32)
+    write_binary_file(file, good, size);
+    if (symlink(file, path) == 0) {
+        bundle_test_tree_digest(inbox, before);
+        assert(!nk_title_manifest_unpack_android_file(path, "TEST00042", inbox, error, sizeof(error)));
+        bundle_test_tree_digest(inbox, after);
+        assert(strcmp(before, after) == 0);
+        assert(nk_remove_utf8(path) == 0);
+    }
+#endif
+
+    /* Names. */
+    static const char *const names[] = {
+        "packages/TEST00042/../x", "/packages/TEST00042/x", "packages\\TEST00042\\x",
+        "packages/TEST00042/.hidden", "packages/TEST00043/x", "other/TEST00042/x",
+        "packages/TEST00042/a/b/c/d/e/f/g/h/i", "packages/TEST00042/sp ace",
+        "packages/TEST00042/dir/", "packages/TEST00042//x", "packages/TEST00042",
+        "packages/TEST00042/caf\xc3\xa9", "packages/TEST00042/nul\x01",
+        "packages/TEST00042/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        bundle_test_refused_names(inbox, file, names[i]);
+    {
+        /* Duplicates and names out of order. */
+        BundleTestFile twice[] = {
+            {"packages/TEST00042/completion-manifest.json", "{}"},
+            {"packages/TEST00042/completion-manifest.json", "{}"},
+            {"title-input-identities/TEST00042/title-input-identity.json", "{}"},
+        };
+        uint8_t *buf = bundle_test_build(twice, 3, "TEST00042", &size);
+        bundle_test_refused("duplicate", buf, size, "TEST00042", inbox, file);
+        free(buf);
+        BundleTestFile backwards[] = {
+            {"title-input-identities/TEST00042/title-input-identity.json", "{}"},
+            {"packages/TEST00042/completion-manifest.json", "{}"},
+        };
+        buf = bundle_test_build(backwards, 2, "TEST00042", &size);
+        bundle_test_refused("not ascending", buf, size, "TEST00042", inbox, file);
+        free(buf);
+        BundleTestFile no_manifest[] = {
+            {"title-input-identities/TEST00042/title-input-identity.json", "{}"},
+        };
+        buf = bundle_test_build(no_manifest, 1, "TEST00042", &size);
+        bundle_test_refused("no completion manifest", buf, size, "TEST00042", inbox, file);
+        free(buf);
+        BundleTestFile no_identity[] = {
+            {"packages/TEST00042/completion-manifest.json", "{}"},
+        };
+        buf = bundle_test_build(no_identity, 1, "TEST00042", &size);
+        bundle_test_refused("no identity record", buf, size, "TEST00042", inbox, file);
+        free(buf);
+        /* A file that is also a folder of another entry. */
+        BundleTestFile clash[] = {
+            {"packages/TEST00042/completion-manifest.json", "{}"},
+            {"packages/TEST00042/completion-manifest.json/x", "{}"},
+            {"title-input-identities/TEST00042/title-input-identity.json", "{}"},
+        };
+        buf = bundle_test_build(clash, 3, "TEST00042", &size);
+        bundle_test_refused("file and folder clash", buf, size, "TEST00042", inbox, file);
+        free(buf);
+    }
+
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* A write or move that fails half way puts the inbox back as it was, whichever step it is. */
+    BundleTestFile changed[] = {
+        {"packages/TEST00042/completion-manifest.json", "{\"other\":true}"},
+        {"packages/TEST00042/modules/b.bin", "bbb"},
+        {"title-input-identities/TEST00042/title-input-identity.json", "{\"disc\":2}"},
+    };
+    uint8_t *other = bundle_test_build(changed, 3, "TEST00042", &size);
+    write_binary_file(file, other, size);
+    for (unsigned step = 1; step <= 8; step++) {
+        bundle_test_tree_digest(inbox, before);
+        nk_title_manifest_test_fail_android_file_step(step);
+        bool ok = nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error));
+        nk_title_manifest_test_fail_android_file_step(0);
+        bundle_test_tree_digest(inbox, after);
+        snprintf(path, sizeof(path), "%s/.unpack", inbox);
+        if (ok) {
+            assert(strcmp(before, after) != 0);
+            break; /* past the last step: it succeeded, and the inbox now holds the other build */
+        }
+        assert(error[0] && strcmp(before, after) == 0 && nk_platform_path_missing(path));
+        assert(nk_title_manifest_inspect_inbox(inbox, "TEST00042") == NK_INBOX_READY);
+        assert(step < 8);
+    }
+    free(other);
+#endif
+    free(good);
+    assert(nk_platform_remove_tree(inbox, NULL));
+    (void)nk_remove_utf8(file);
+    puts("[PLAYER_STATE_TEST] Android exported file unpack and hostile-file refusals PASS");
+}
+
+/* Pack the tree under `source` for `disc` as the PC writer does. */
+static uint8_t *bundle_test_pack(const char *source, const char *disc, size_t *out_size) {
+    BundleTestTree *tree = (BundleTestTree *)calloc(1, sizeof(*tree));
+    assert(tree);
+    static const char *const kinds[2] = {"packages", "title-input-identities"};
+    BundleTestFile files[256] = {{0}};
+    size_t sizes[256];
+    char *names[256];
+    size_t count = 0;
+    for (size_t k = 0; k < 2; k++) {
+        char relative[128];
+        snprintf(relative, sizeof(relative), "%s/%s", kinds[k], disc);
+        snprintf(tree->root, sizeof(tree->root), "%s", source);
+        tree->count = 0;
+        bundle_test_collect(tree, relative);
+        for (size_t i = 0; i < tree->count; i++) {
+            char *colon = strrchr(tree->lines[i], ':');
+            assert(colon && count < 256);
+            *colon = '\0';
+            char path[NK_MAX_PATH * 2];
+            snprintf(path, sizeof(path), "%s/%s", source, tree->lines[i]);
+            names[count] = (char *)malloc(strlen(tree->lines[i]) + 1);
+            assert(names[count]);
+            strcpy(names[count], tree->lines[i]);
+            files[count].name = names[count];
+            FILE *in = nk_fopen_utf8(path, "rb");
+            assert(in);
+            uint8_t *bytes = (uint8_t *)malloc(1u << 20);
+            assert(bytes);
+            size_t got = fread(bytes, 1u, 1u << 20, in);
+            assert(got < (1u << 20) && fgetc(in) == EOF);
+            fclose(in);
+            bytes[got] = 0;
+            files[count].data = (const char *)bytes;
+            sizes[count] = got;
+            count++;
+        }
+    }
+    free(tree);
+    /* Ascending byte order of the names. */
+    for (size_t i = 1; i < count; i++)
+        for (size_t j = i; j > 0 && strcmp(files[j - 1].name, files[j].name) > 0; j--) {
+            BundleTestFile swap = files[j];
+            size_t swap_size = sizes[j];
+            files[j] = files[j - 1];
+            sizes[j] = sizes[j - 1];
+            files[j - 1] = swap;
+            sizes[j - 1] = swap_size;
+        }
+    uint8_t *buf = bundle_test_build_sized(files, sizes, count, disc, out_size);
+    for (size_t i = 0; i < count; i++) {
+        free(names[i]);
+        free((char *)files[i].data);
+    }
+    return buf;
+}
+
 static void test_android_package_import_validates_before_publish(void) {
     const NkTitleEntry *title = NULL;
     for (int i = 0; i < nk_title_catalog_count && !title; i++) {
@@ -5808,6 +6276,33 @@ static void test_android_package_import_validates_before_publish(void) {
     assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
         false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
     puts("[PLAYER_STATE_TEST] Android package validation and no-replace import PASS");
+    {
+        /* The same package as one exported file (#4212): it unpacks to the same inbox, and
+           Import from it installs the same tree as Import from the hand-copied folders. */
+        size_t packed_size;
+        uint8_t *packed = bundle_test_pack(inbox, disc, &packed_size);
+        char file[NK_MAX_PATH + 40], inbox_two[NK_MAX_PATH + 40], destination_two[NK_MAX_PATH + 40];
+        char error[256], left[65], right[65];
+        snprintf(file, sizeof(file), "%s/android-import.nkandroid", root);
+        snprintf(inbox_two, sizeof(inbox_two), "%s/android-import-inbox-from-file", root);
+        snprintf(destination_two, sizeof(destination_two), "%s/android-import-destination-from-file", root);
+        assert(nk_platform_remove_tree(inbox_two, NULL) && nk_platform_remove_tree(destination_two, NULL));
+        assert(nk_platform_mkdir_p_private(destination_two));
+        write_binary_file(file, packed, packed_size);
+        free(packed);
+        assert(nk_title_manifest_unpack_android_file(file, disc, inbox_two, error, sizeof(error)));
+        bundle_test_tree_digest(inbox, left);
+        bundle_test_tree_digest(inbox_two, right);
+        assert(strcmp(left, right) == 0);
+        assert(nk_title_manifest_import_android_package(inbox_two, destination_two, disc, title->id,
+            false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+        bundle_test_tree_digest(destination, left);
+        bundle_test_tree_digest(destination_two, right);
+        assert(strcmp(left, right) == 0);
+        assert(nk_platform_remove_tree(inbox_two, NULL) && nk_platform_remove_tree(destination_two, NULL));
+        assert(nk_remove_utf8(file) == 0);
+        puts("[PLAYER_STATE_TEST] Android exported file imports like the copied folders PASS");
+    }
 
     GameRecord game = {0};
     snprintf(game.disc_id, sizeof(game.disc_id), "%s", disc);
@@ -27307,6 +27802,7 @@ int main(int argc, char **argv) {
         native_test_isolate_user_data_roots();
         test_android_generic_package_uses_its_build_manifest();
         test_android_inbox_copy();
+        test_android_exported_file_unpacks_and_refuses();
         test_android_package_import_validates_before_publish();
         test_android_inbox_reads_the_staged_package();
         test_android_inbox_results_hold_only_while_read();
@@ -27437,6 +27933,7 @@ int main(int argc, char **argv) {
     test_skipped_showcase_logs_its_reason();
     test_android_demo_packages_use_the_desktop_discovery();
     test_android_inbox_copy();
+    test_android_exported_file_unpacks_and_refuses();
     test_android_package_import_validates_before_publish();
     test_android_generic_package_uses_its_build_manifest();
     test_android_inbox_reads_the_staged_package();
