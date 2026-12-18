@@ -1349,6 +1349,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/sched.c
     src/rt/sr_coro.c
     src/rt/iso_public.c
+    src/rt/iso_dir_walk.c
     src/rt/pgd_unavailable.c
     src/rt/mpeg.c
     src/rt/psmf_producer.c

@@ -902,7 +902,7 @@ $(error PUBLIC_SAFE=0 was retired; the runtime builds only the public backends)
 endif
 PGF_BACKEND_SRC := src/rt/pgf_public.c
 PGD_BACKEND_SRC := src/rt/pgd_unavailable.c
-ISO_BACKEND_SRC := src/rt/iso_public.c
+ISO_BACKEND_SRC := src/rt/iso_public.c src/rt/iso_dir_walk.c
 AUDIO_BACKEND_SRC := src/rt/audio_sdl3.c
 ASSET_COPY_ARGS := -ExcludeOptionalFonts
 # `override` on purpose: a plain += is discarded when a caller passes CFLAGS on the command

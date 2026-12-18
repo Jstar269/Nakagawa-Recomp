@@ -256,6 +256,7 @@ static size_t image_read(void *dst, size_t size, size_t count, FILE *f) {
 #define fread image_read
 #define ferror(f) ((read_error && ftell(f) == short_at + 2) || ferror(f))
 #include "iso_public.c"
+#include "iso_dir_walk.c"
 #undef ferror
 #undef fread
 #undef realloc

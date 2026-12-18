@@ -220,7 +220,8 @@ expect of each code form follows PPSSPP's reading of it.
 
 | Path (under `src/`) | Lineage | Classification | PPSSPP pin | Local modifications | Notice lines in the file header | Commits here |
 | --- | --- | --- | --- | --- | --- | --- |
-| `rt/iso_public.c` | PPSSPP directory traversal and sector semantics | derived-translated | `22ceb12c0afa96a801a48feb4f9f69bcbb986d19` | C directory cache, primary-name precedence, link refusal, logical reads across sections | PPSSPP and project copyright, GPL and modification note | 1 |
+| `rt/iso_dir_walk.c` | PPSSPP sector-local record walk and physical starting sector | derived-translated | `22ceb12c0afa96a801a48feb4f9f69bcbb986d19` | Checked directory views, multi-extent section grouping, primary/RR/Joliet dispatch, physical starting sector lookup | PPSSPP and project copyright, GPL and modification note | 1 |
+| `rt/iso_public.c` | ECMA-119, Joliet and SUSP specifications | project-authored | N/A | Joliet merge, Rock Ridge system-use dispatch, section mapping, directory cache, lookup, listing and logical reads | Project copyright and SPDX | 1 |
 | `core/nk_iso.c` | ECMA-119, Joliet, SUSP and RRIP | project-authored | N/A | Descriptor, name and continuation validation for runtime use | Project copyright and SPDX | 1 |
 
 ## Ad hoc transport (`nk_adhoc_*`, issue #1139)

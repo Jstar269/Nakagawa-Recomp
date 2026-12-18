@@ -964,10 +964,14 @@ class PublicCiWiringTests(unittest.TestCase):
         makefile = read_makefile(ROOT)
         block = _makefile_backend_block(makefile)
         self.assertIn("ifneq ($(PUBLIC_SAFE),1)\n$(error PUBLIC_SAFE=0 was retired", block)
-        public_backends = set(re.findall(r"(?m)^\w+_BACKEND_SRC := (\S+)$", block))
+        public_backends = {
+            path
+            for rhs in re.findall(r"(?m)^\w+_BACKEND_SRC := (.+)$", block)
+            for path in rhs.split()
+        }
         self.assertEqual(public_backends, {
             "src/rt/pgf_public.c", "src/rt/pgd_unavailable.c",
-            "src/rt/iso_public.c", "src/rt/audio_sdl3.c",
+            "src/rt/iso_public.c", "src/rt/iso_dir_walk.c", "src/rt/audio_sdl3.c",
         })
         private_backends = set(RETIRED_PRIVATE_BACKENDS)
         for path in sorted(private_backends):
