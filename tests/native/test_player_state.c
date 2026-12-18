@@ -5880,7 +5880,7 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
     size_t size;
     uint8_t *good = bundle_test_build(bundle_test_good, 3, "TEST00042", &size);
 
-    /* The golden bytes the PC writer's test (tools/test_android_bundle.py) also pins. */
+    /* The golden bytes the PC writer's test (AndroidBundleWriterTests, tools/test_android_build.py) pins too. */
     static const BundleTestFile golden[] = {
         {"packages/ULUS10390/completion-manifest.json", "{\"status\":\"complete\"}\n"},
         {"title-input-identities/ULUS10390/title-input-identity.json", "{\"disc\":{\"id\":\"ULUS10390\"}}\n"},
