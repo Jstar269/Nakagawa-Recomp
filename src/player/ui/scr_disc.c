@@ -11,6 +11,8 @@
 #include "nk_ui_widgets.h"
 #include "scr_shared.h"
 
+#include <stdio.h>
+
 #define DISC_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_DISC, (offset))
 #define DISC_ID_CHIPS DISC_ID(0x000001u)
 #define DISC_ID_CHIPS_SPAN 0x8u
@@ -208,10 +210,22 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
            gives the room to its reason there. */
         disc_rows(ui, model, inner, height >= 680.0f ? 2 : 1);
     }
-    if (model->fonts_hint &&
-        (model->kind == PLAYER_UI_DISC_SUPPORTED || model->kind == PLAYER_UI_DISC_UNTESTED)) {
-        /* #4031: the way to the PSP's own fonts, from the card that adds the game. */
-        disc_text(ui, 6u, NK_UI_STR(DISC_FONTS_HINT), NK_UI_TYPE_CAPTION, theme->muted);
+    const char *note = "";
+    char copy_note[192];
+    if (model->kind == PLAYER_UI_DISC_SUPPORTED || model->kind == PLAYER_UI_DISC_UNTESTED) {
+        if (model->fonts_hint) {
+            disc_text(ui, 6u, NK_UI_STR(DISC_FONTS_HINT), NK_UI_TYPE_CAPTION, theme->muted);
+        }
+        note = NK_UI_STR(DISC_PRIVACY_NOTE);
+        if (model->copied) {
+            note = NK_UI_STR(DISC_COPY_NOTE);
+            if (model->copy_size[0]) {
+                int n = snprintf(copy_note, sizeof(copy_note), NK_UI_STR(DISC_COPY_NOTE_FORMAT),
+                                 model->copy_size);
+                if (n > 0 && (size_t)n < sizeof(copy_note)) note = copy_note;
+            }
+            disc_text(ui, 7u, NK_UI_STR(DISC_DELETE_ORIGINAL), NK_UI_TYPE_CAPTION, theme->muted);
+        }
     }
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
@@ -269,9 +283,6 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
             nk_ui_end_container(ui);
         }
     }
-    scr_flow_end(ui, model->kind == PLAYER_UI_DISC_SUPPORTED || model->kind == PLAYER_UI_DISC_UNTESTED
-                     ? NK_UI_STR(DISC_PRIVACY_NOTE)
-                     : "",
-             prompts, 3u);
+    scr_flow_end(ui, note, prompts, 3u);
     return result;
 }

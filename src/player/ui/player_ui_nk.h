@@ -648,6 +648,8 @@ typedef struct {
     const char *disc_id;
     const char *badge;              /* the disc's tag; NULL is "Your disc" */
     const char *iso_path;           /* checking: the file being read */
+    bool copied;
+    char copy_size[48];             /* empty when only the expanded ISO's size is known */
     const char *reason;             /* blocked: why, and what to do next */
     const char *profile_note;       /* a refused local title profile, in words */
     const char *profile_details;    /* its refusal, shown as details */

@@ -376,7 +376,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_WIZ_READY, FLOW_WIZ_STAGED, FLOW_WIZ_OPTIONS, FLOW_WIZ_OPTIONS_ON, FLOW_WIZ_BLOCKED,
                FLOW_WIZ_COPY_FAILED, FLOW_WIZ_GUIDED, FLOW_ERROR_STOP, FLOW_ERROR_CRASH,
                FLOW_DISC_CHECKING, FLOW_DISC_SUPPORTED,
-               FLOW_DISC_UNTESTED, FLOW_DISC_FONTS, FLOW_DISC_BLOCKED, FLOW_DISC_UNSUPPORTED,
+               FLOW_DISC_UNTESTED, FLOW_DISC_FONTS, FLOW_DISC_IMPORTED, FLOW_DISC_BLOCKED, FLOW_DISC_UNSUPPORTED,
                FLOW_DISC_GUIDED, FLOW_SETTINGS, FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_ONLINE_ON,
                FLOW_SETTINGS_ONLINE_PLAY, FLOW_SETTINGS_ONLINE_PLAY_CARD,
                FLOW_SETTINGS_ONLINE_PLAY_SERVERS,
@@ -536,6 +536,12 @@ static PlayerUiAction draw_disc_case(NkUi *ui, FlowCase which) {
             break;
         case FLOW_DISC_UNTESTED: disc.kind = PLAYER_UI_DISC_UNTESTED; break;
         case FLOW_DISC_FONTS:
+        case FLOW_DISC_IMPORTED:
+            if (which == FLOW_DISC_IMPORTED) {
+                disc.copied = true;
+                disc.build_unavailable = true;
+                memcpy(disc.copy_size, "1.77 GB", sizeof("1.77 GB"));
+            }
             disc.kind = PLAYER_UI_DISC_SUPPORTED;
             disc.disc_id = "TEST00001";
             rows = k_disc_rows_fonts;
@@ -4103,6 +4109,10 @@ static void test_disc_cards(void) {
         CHECK(flow_case_fits(FLOW_DISC_FONTS, 960, 540, dump, sizeof(dump)) &&
                   strstr(dump, "\"ADD TO LIBRARY\"") != NULL && strstr(dump, "\"Sound\"") != NULL,
               "every row and Add to library are on screen at 960 x 540");
+        CHECK(flow_case_fits(FLOW_DISC_IMPORTED, 960, 540, dump, sizeof(dump)) &&
+                  dump_says(dump, "ADD TO LIBRARY") && dump_says(dump, "delete the original file.") &&
+                  dump_says(dump, "Nakagawa keeps its own copy (1.77 GB). Nothing is uploaded."),
+              "a copied disc with missing fonts shows the full note and Add at 960 x 540");
         CHECK(flow_case_fits(FLOW_DISC_BLOCKED, 960, 540, dump, sizeof(dump)) &&
                   strstr(dump, "open the disc again.\"") != NULL,
               "a blocked disc's reason, with its folder, is whole at 960 x 540");
@@ -16349,6 +16359,9 @@ static void test_package_actions_by_host(NkUi *ui) {
               "an incompatible package needs a builder to replace it");
 
         disc.kind = PLAYER_UI_DISC_SUPPORTED;
+        disc.iso_path = phone ? "data/imports/Game.iso" : "D:/Games/Game.iso";
+        disc.copied = phone;
+        if (disc.copied) memcpy(disc.copy_size, "1.77 GB", sizeof("1.77 GB"));
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_disc(ui, &disc);
         (void)end_frame(ui);
@@ -16356,7 +16369,33 @@ static void test_package_actions_by_host(NkUi *ui) {
         CHECK(dump_says(dump, !can_build ? "On Nakagawa's list. Add it to your library."
               : "On Nakagawa's list. Add it to your library, then build it there to play."),
               "the disc card describes what this host can do");
+        if (phone) {
+            CHECK(!dump_says(dump, "Your disc image stays where it is."),
+                  "a picked Android import still says Your disc image stays where it is.");
+            CHECK(dump_says(dump, "Nakagawa keeps its own copy (1.77 GB).") &&
+                      dump_says(dump, "Once the game is in your library, you can delete the original file.") &&
+                      dump_says(dump, "Nothing is uploaded."),
+                  "the copied disc names its size and when the original can be deleted");
+        } else {
+            CHECK(dump_says(dump, "Your disc image stays where it is. Nothing is uploaded.") &&
+                      !dump_says(dump, "delete the original"),
+                  "a desktop file opened in place keeps the original privacy note");
+        }
         if (!can_build) check_phone_setup_text(dump);
+
+        /* A compressed import has no size for the picked file. Its expanded ISO
+           can be larger. The same card can also open a local file in place. */
+        disc.kind = PLAYER_UI_DISC_UNTESTED;
+        disc.iso_path = phone ? "data/imports/Game.cso" : "D:/Games/Game.cso";
+        disc.copy_size[0] = '\0';
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_disc(ui, &disc);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, phone ? "Nakagawa keeps its own copy. Nothing is uploaded."
+                                    : "Your disc image stays where it is. Nothing is uploaded.") &&
+                  dump_says(dump, "delete the original file.") == phone,
+              "an untested disc distinguishes a copy of unknown size from a file opened in place");
 
         if (phone && can_build) {
             (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
