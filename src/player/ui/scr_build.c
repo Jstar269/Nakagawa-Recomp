@@ -8,9 +8,130 @@
 #include "nk_ui_text.h"
 #include "nk_ui_widgets.h"
 #include "scr_shared.h"
+#include "package_builder.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+/* Output line i's row: a container around its text, so the card can find where the line
+   is (a text run has no layout rect of its own). */
+#define BUILD_LOG_ROW(i) ((NkUiId)(FLOW_ID_LOG + 9u + (NkUiId)(i)))
+
+/* What the card shows of an output line. The builder marks the lines it knows
+   (package_builder_get_output_mark): a known stage's step that starts, passes or fails,
+   and the player's own start of a build. Such a line shows its sentence after its mark, a
+   failure in the danger colour. Every other line is shown as it is: the screen never reads
+   a mark out of a line's text, so an unknown or malformed stage that looks like a known one
+   stays raw. The ring is left alone. */
+static const char *build_display_line(const char *raw, PlayerUiBuildLineMark kind,
+                                      const char *sentence, char marked[PACKAGE_BUILD_LINE_LEN],
+                                      NkUiTextStyle *text, const NkUiTheme *theme) {
+    const char *mark;
+    if (sentence == NULL || sentence[0] == '\0' || sentence[0] == ' ' || sentence[0] == '\t') {
+        return raw;
+    }
+    switch (kind) {
+    case PLAYER_UI_BUILD_LINE_PASSED: mark = FLOW_MARK_CHECK; break;
+    case PLAYER_UI_BUILD_LINE_STARTED: mark = FLOW_MARK_DIAMOND " "; break;
+    case PLAYER_UI_BUILD_LINE_FAILED: mark = FLOW_MARK_CROSS " "; break;
+    case PLAYER_UI_BUILD_LINE_RAW:
+    default: return raw;
+    }
+    int n = snprintf(marked, PACKAGE_BUILD_LINE_LEN, "%s%s", mark, sentence);
+    if (n < 0 || n >= PACKAGE_BUILD_LINE_LEN) return raw;
+    if (kind == PLAYER_UI_BUILD_LINE_FAILED) text->rgba = theme->error;
+    return marked;
+}
+
+/* The log grows with long lines, and at a small window or a large text size the card
+   scrolls. The card follows the newest line, whole when it fits, else from its start,
+   unless the player has moved it away from that line. Following is a state of its own
+   (PlayerUiBuildScroll.held), and only the player's input changes it: Page Up or Down
+   (the keys, the pad's triggers), the wheel, or a drag and its momentum
+   (nk_ui_scrolled_by_player). A move that leaves the newest line out of view holds the
+   card where the player put it, frame after frame; one that brings it into view, or
+   reaches the end of the card, follows again. Nothing else turns following off: not the
+   card pulled back inside content that got shorter, a new size or text size, a line that
+   wraps differently, several lines in one frame, focus brought into view, or the card
+   opened again. Page Up and Page Down move it a view less one line, with no control to
+   focus first.
+   Called before the card opens, so a scroll shows this frame; the rects are the last
+   layout's, laid out where the last frame left the card, so a new line's own room is
+   followed a frame later, as the developer log does. */
+static void build_card_scroll(NkUi *ui, PlayerUiBuildScroll *keep, size_t line_count) {
+    PlayerUiBuildScroll none = {0.0f, false, false};
+    PlayerUiBuildScroll *s = keep != NULL ? keep : &none;
+    NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, 0u);
+    const float margin = 10.0f; /* the log box's padding, so its edge shows too */
+    NkUiScrollState state;
+    NkUiRect view;
+    NkUiRect row;
+    NkUiNavDir page;
+    /* The newest line's row (BUILD_LOG_ROW), or the box while it waits for output. */
+    NkUiId newest = line_count == 0u ? FLOW_ID_LOG
+                  : BUILD_LOG_ROW((line_count < 4u ? line_count : 4u) - 1u);
+    float offset;
+    float laid;
+    float line;
+    bool input;
+    data.line_height = 20.0f;
+    line = nk_ui_line_height(ui, &data);
+    if (!nk_ui_scroll_state(ui, FLOW_ID_BUILD_CONTENT, &state)) {
+        /* Not laid out yet: a new card, or the card opened again. Following, it finds
+           the newest line once laid out; held, it opens where the player left it. */
+        while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page)) {
+        }
+        if (s->held) nk_ui_scroll_to(ui, FLOW_ID_BUILD_CONTENT, s->offset);
+        s->known = false;
+        return;
+    }
+    /* The last layout put the rows with the card where the last frame left it; the wheel,
+       a drag, a clamp or a focus scroll may have moved it since. */
+    laid = s->known ? s->offset : state.offset;
+    offset = state.offset;
+    input = nk_ui_scrolled_by_player(ui, FLOW_ID_BUILD_CONTENT);
+    while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page)) {
+        float step = state.viewport > 2.0f * line ? state.viewport - line : line;
+        offset += page == NK_UI_DIR_RIGHT ? step : -step;
+        input = true;
+    }
+    if (offset > state.max_offset) offset = state.max_offset;
+    if (offset < 0.0f) offset = 0.0f;
+    if (nk_ui_element_rect(ui, newest, &row) && nk_ui_element_rect(ui, FLOW_ID_BUILD_CONTENT, &view)) {
+        /* Where the newest line is with the card at `offset`: the rects were laid out
+           with it at `laid`. lowest shows its foot at the card's foot, highest its head
+           at the card's head; between them it is in view (whole, or filling the card). */
+        float top = row.y - (offset - laid);
+        float lowest = offset + (top + row.h) - (view.y + view.h - margin);
+        float highest = offset + top - (view.y + margin);
+        float low = lowest < highest ? lowest : highest;
+        float high = lowest < highest ? highest : lowest;
+        bool shown = offset >= low - 0.5f && offset <= high + 0.5f;
+        /* At the end of the card nothing newer lies below, so the player who scrolls
+           there follows again, whatever the newest line's height, and the card stays at
+           the end the player chose, frame after frame, until something else moves it (a
+           new line grows the content, and the card follows that line from there). The
+           newest line is in view there while its end is: one taller than the card, or
+           than the room above the card's own controls, shows its end above them. A card
+           that something else put at the end (pulled back inside shorter content) follows
+           the newest line as before. */
+        bool at_end = offset >= state.max_offset - 0.5f;
+        if (at_end && (input || fabsf(offset - laid) < 0.5f) &&
+            top + row.h >= view.y + margin - 0.5f) {
+            shown = true;
+        }
+        if (input) s->held = !shown && !at_end;
+        if (!s->held && !shown) offset = offset < low ? low : high;
+    }
+    if (offset > state.max_offset) offset = state.max_offset;
+    if (offset < 0.0f) offset = 0.0f;
+    if (fabsf(offset - state.offset) >= 0.5f) nk_ui_scroll_to(ui, FLOW_ID_BUILD_CONTENT, offset);
+    /* Where Clay put the card, which a scroll past the last layout's content clamps. */
+    if (nk_ui_scroll_state(ui, FLOW_ID_BUILD_CONTENT, &state)) offset = state.offset;
+    s->offset = offset;
+    s->known = true;
+}
 
 /* Back and the progress card's button open the same question. */
 PlayerUiAction scr_cancel_job(NkUi *ui, float width, float height, bool download) {
@@ -64,9 +185,27 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
     if (!model->built && model->asking_cancel)
         return scr_cancel_job(ui, model->logical_width, model->logical_height, false);
     theme = nk_ui_theme(ui);
+    build_card_scroll(ui, model->scroll, model->line_count);
+    float height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
-                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 720.0f);
+                           height, 720.0f);
     if (inner <= 0.0f) return result;
+    /* Only the progress scrolls. Reserve the action's measured height before layout so
+       even the first frame of incoming output cannot push focused Cancel out of view. */
+    uint32_t flags = model->built ? NK_UI_BUTTON_PRIMARY : NK_UI_BUTTON_DANGER;
+    NkUiLayout button;
+    NkUiStyle look;
+    nk_ui_button_configuration(ui, flags, &button, &look);
+    NkUiLayout content = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                     NK_UI_DIALOG_GAP);
+    content.scroll = true;
+    content.height.max = height - NK_UI_TOP_BAR_HEIGHT - NK_UI_PROMPT_BAR_HEIGHT -
+                         2.0f * NK_UI_SPACE_4 - NK_UI_DIALOG_PAD_TOP - NK_UI_DIALOG_PAD_BOTTOM -
+                         NK_UI_DIALOG_GAP - NK_UI_SPACE_1 - button.height.value;
+    if (!nk_ui_begin_container(ui, FLOW_ID_BUILD_CONTENT, &content, NULL)) {
+        scr_flow_end(ui, NK_UI_STR(BUILD_BUILD_HELP), model->built ? prompts_done : prompts_running, 2u);
+        return result;
+    }
     scr_flow_eyebrow(ui, model->built ? FLOW_MARK_DOT : FLOW_MARK_DIAMOND,
                  model->built ? NK_UI_STR(BUILD_PACKAGE_BUILT) : NK_UI_STR(BUILD_BUILDING_PACKAGE),
                  model->built ? theme->ready : theme->accent_dark);
@@ -146,18 +285,29 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
                    nk_ui_text_clamp(ui, model->queue_line, &text, inner, 1), &text);
     }
     {
-        NkUiLayout log = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fixed(104.0f),
+        NkUiLayout log = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
                                      2.0f);
         NkUiStyle style = scr_flow_box_style(theme, 0x080B0FFFu);
+        /* Keep the four-line box, growing inside the scrolling dialog for long output. */
+        log.height.min = 104.0f;
         log.padding_top = log.padding_bottom = 10.0f;
         log.padding_left = log.padding_right = 14.0f;
         if (nk_ui_begin_container(ui, FLOW_ID_LOG, &log, &style)) {
             NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
             text.line_height = 20.0f;
             for (size_t i = 0u; i < model->line_count && i < 4u; ++i) {
+                char marked[PACKAGE_BUILD_LINE_LEN];
+                NkUiTextStyle row = text;
+                row.wrap = true;
+                NkUiLayout cell = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                              0.0f);
+                const char *line = build_display_line(safe_text(model->lines[i], " "),
+                                                      model->marks[i], model->sentences[i],
+                                                      marked, &row, theme);
+                if (!nk_ui_begin_container(ui, BUILD_LOG_ROW(i), &cell, NULL)) continue;
                 nk_ui_text(ui, (NkUiId)(FLOW_ID_LOG + 1u + (NkUiId)i),
-                           nk_ui_text_clamp(ui, safe_text(model->lines[i], " "), &text,
-                                            inner - 28.0f, 1), &text);
+                           nk_ui_text_break(ui, line, &row, inner - 28.0f), &row);
+                nk_ui_end_container(ui);
             }
             if (model->line_count == 0u) {
                 nk_ui_text(ui, FLOW_ID_LOG + 8u, NK_UI_STR(BUILD_WAITING_FOR_OUTPUT), &text);
@@ -165,13 +315,14 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
             nk_ui_end_container(ui);
         }
     }
+    nk_ui_end_container(ui); /* scrolling progress */
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         row.padding_top = NK_UI_SPACE_1;
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
             if (nk_ui_button(ui, PLAYER_UI_ID_BUILD_ACTION,
                              model->built ? NK_UI_STR(BUILD_BACK_TO_LIBRARY) : NK_UI_STR(BUILD_CANCEL_BUILD),
-                             model->built ? NK_UI_BUTTON_PRIMARY : NK_UI_BUTTON_DANGER)) {
+                             flags)) {
                 result = action(model->built ? PLAYER_UI_ACTION_LEAVE_BUILD
                                              : PLAYER_UI_ACTION_CANCEL_BUILD,
                                 0u, PLAYER_UI_PRIMARY_NONE);

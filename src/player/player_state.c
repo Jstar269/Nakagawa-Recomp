@@ -9887,8 +9887,11 @@ bool player_app_apply_android_export_outcome(PlayerApp *app) {
     const char *code = player_android_export_code(session->failure_boundary, &rest);
     snprintf(export_state->failure_code, sizeof(export_state->failure_code), "%s",
              code ? code : "");
-    snprintf(export_state->failure_message, sizeof(export_state->failure_message), "%s",
+    /* The build's message holds up to PACKAGE_BUILD_MESSAGE_LEN (2048) bytes and this field 512:
+       a longer one is cut at the field on purpose, not on a half character. */
+    snprintf(export_state->failure_message, sizeof(export_state->failure_message), "%.511s",
              rest && rest[0] ? rest : "The build for Android stopped.");
+    texpack_utf8_trim(export_state->failure_message);
     export_state->state = code && (strcmp(code, "ANDROID_NDK_MISSING") == 0 ||
                                    strcmp(code, "ANDROID_NDK_UNUSABLE") == 0)
         ? PLAYER_ANDROID_EXPORT_NDK_MISSING : PLAYER_ANDROID_EXPORT_FAILED;
@@ -13166,16 +13169,23 @@ void player_app_set_build_error(
     bool drive_low = session->is_failed && session->disk_free_measured &&
                      session->disk_nearly_full;
     char msg[512];
+    /* The card's sentence holds at most 400 bytes of the reason (300 of a disk-full one),
+       cut at a character with "…" so a long reason never ends inside one; the whole reason
+       is the details' (boundary_text). */
+    char said[401];
     if (refused) {
-        snprintf(msg, sizeof(msg), "%.400s The build did not start.",
-                 reason ? player_plain_reason(reason) : "The build was refused before it started.");
+        (void)package_builder_copy_text(said, sizeof(said),
+                                        reason ? player_plain_reason(reason)
+                                               : "The build was refused before it started.");
+        snprintf(msg, sizeof(msg), "%s The build did not start.", said);
         player_app_set_error(app, "PACKAGE_BUILD_REFUSED", "Build not started",
                              msg, "Back to library", VIEW_LIBRARY);
     } else if (disk_full) {
         /* The driver's message, shown without its leading code (player_plain_reason). */
         if (reason) {
-            snprintf(msg, sizeof(msg), "%.300s Free space on the drive that holds Nakagawa's "
-                     "data folder, then press Try again.", player_plain_reason(reason));
+            (void)package_builder_copy_text(said, 301u, player_plain_reason(reason));
+            snprintf(msg, sizeof(msg), "%s Free space on the drive that holds Nakagawa's "
+                     "data folder, then press Try again.", said);
         } else {
             snprintf(msg, sizeof(msg), "The build ran out of disk space. Free some space on "
                      "the drive that holds Nakagawa's data folder, then press Try again.");
@@ -13217,7 +13227,8 @@ void player_app_set_build_error(
         snprintf(app->last_error.failed_stage, sizeof(app->last_error.failed_stage), "%s", failed_stage);
     }
     if (boundary_text) {
-        snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text), "%s", boundary_text);
+        package_builder_copy_text(app->last_error.boundary_text,
+                                  sizeof(app->last_error.boundary_text), boundary_text);
     }
     if (refused) {
         /* The message already carries the reason; the details name the step. */

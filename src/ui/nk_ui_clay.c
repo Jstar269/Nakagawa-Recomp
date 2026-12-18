@@ -476,8 +476,20 @@ static Clay_SizingAxis nk_ui_clay_sizing(NkUiSizing sizing) {
     case NK_UI_SIZE_FIXED:
         return CLAY_SIZING_FIXED(sizing.value > 0.0f ? sizing.value : 0.0f);
     case NK_UI_SIZE_PERCENT: {
+        /* A percent axis shares its storage with the minimum and keeps no maximum of its own, yet
+           Clay reads that maximum when it carries wrapped heights up the tree (Clay's height
+           clamp after text wrapping). CLAY_SIZING_PERCENT leaves those four bytes unspecified:
+           a build that left something there let the box's own text make its row taller, and one
+           that left zeros did not, so the same layout came out a few pixels apart between
+           compilers and optimisation levels (Settings > Enhanced's detail panel at 960 x 540 and
+           150 % text). Zero is the maximum that keeps the box out of its row's height: the row
+           is as tall as its other children. */
+        Clay_SizingAxis axis;
         float percent = isfinite(sizing.value) && sizing.value > 0.0f ? sizing.value : 0.0f;
-        return CLAY_SIZING_PERCENT(percent > 1.0f ? 1.0f : percent);
+        memset(&axis, 0, sizeof(axis));
+        axis.size.percent = percent > 1.0f ? 1.0f : percent;
+        axis.type = CLAY__SIZING_TYPE_PERCENT;
+        return axis;
     }
     case NK_UI_SIZE_GROW:
         return CLAY_SIZING_GROW(min, max);
@@ -957,14 +969,21 @@ bool nk_ui_clay_debug(void *opaque_clay) {
 /* Runs Clay's scrolling for this frame, between frames as its lifecycle asks:
    the wheel (wheel_px, positive towards the top), a drag or touch with the
    pointer held, and the momentum a drag leaves. Returns how far, in logical px,
-   the container in ids that moved most has moved. */
+   the container in ids that moved most has moved. by_player, when not NULL, gets
+   for each container in ids how far the wheel, a drag or its momentum moved it:
+   Clay also pulls a container back inside content that has become shorter, and
+   that pull is not counted there. */
 float nk_ui_clay_update_scroll(void *opaque_clay, const NkUiId *ids, size_t count,
-                               float wheel_px, float delta_s) {
+                               float wheel_px, float delta_s, float *by_player) {
     NkUiClay *clay = (NkUiClay *)opaque_clay;
     Clay_Context *restore;
     float before[NK_UI_SCROLL_MAX];
+    float inside[NK_UI_SCROLL_MAX];
     float moved = 0.0f;
     size_t i;
+    if (by_player != NULL) {
+        for (i = 0; ids != NULL && i < count && i < NK_UI_SCROLL_MAX; ++i) by_player[i] = 0.0f;
+    }
     if (clay == NULL || clay->context == NULL || clay->frame_open || ids == NULL ||
         count > NK_UI_SCROLL_MAX || !isfinite(wheel_px) || !isfinite(delta_s)) {
         return 0.0f;
@@ -974,6 +993,15 @@ float nk_ui_clay_update_scroll(void *opaque_clay, const NkUiId *ids, size_t coun
     for (i = 0; i < count; ++i) {
         Clay_ScrollContainerData data = Clay_GetScrollContainerData(nk_ui_clay_container_id(ids[i]));
         before[i] = data.found ? data.scrollPosition->y : 0.0f;
+        /* Where Clay's own clamp to the last layout's content puts it (as
+           Clay_UpdateScrollContainers clamps): the start for the player's part. */
+        inside[i] = before[i];
+        if (data.found) {
+            float room = data.contentDimensions.height - data.scrollContainerDimensions.height;
+            float lowest = -(room > 0.0f ? room : 0.0f);
+            if (inside[i] < lowest) inside[i] = lowest;
+            if (inside[i] > 0.0f) inside[i] = 0.0f;
+        }
     }
     Clay_UpdateScrollContainers(true, (Clay_Vector2){0.0f, wheel_px / NK_UI_CLAY_WHEEL_UNIT},
                                 delta_s);
@@ -981,6 +1009,9 @@ float nk_ui_clay_update_scroll(void *opaque_clay, const NkUiId *ids, size_t coun
         Clay_ScrollContainerData data = Clay_GetScrollContainerData(nk_ui_clay_container_id(ids[i]));
         if (data.found && fabsf(data.scrollPosition->y - before[i]) > moved) {
             moved = fabsf(data.scrollPosition->y - before[i]);
+        }
+        if (data.found && by_player != NULL) {
+            by_player[i] = fabsf(data.scrollPosition->y - inside[i]);
         }
     }
     Clay_SetCurrentContext(restore);
