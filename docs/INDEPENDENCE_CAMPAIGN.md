@@ -346,8 +346,8 @@ replacement by an LLE path that makes the component unnecessary ·
   Keep the `derived-translated` label and upstream notice for the code based on PPSSPP `3bc60270`.
   The reader also follows PPSSPP 2.0's source-size limit for `[hashranges]`, fallback to a range at
   address zero under `ignoreAddress` and limits on skipping DXT1 blocks. Nakagawa accepts `|`
-  between mip levels in a `[hashes]` value, which PPSSPP 2.0 rejects. Whether to keep accepting
-  it remains open in #4137. Validate with the selftest's PPSSPP hash vectors and synthetic packs.
+  between mip levels in a `[hashes]` value, which PPSSPP 2.0 rejects. Keeping it is decided
+  (#4137). Validate with the selftest's PPSSPP hash vectors and synthetic packs.
 - **G20 FSR 3 host and passes → evidence, not rewrite.** The C host is a translation of AMD's MIT
   C++, kept labelled `derived-translated` with AMD's notice; the passes themselves stay byte-identical
   imports (three recorded LOCAL DELTAs). Validate against the records of AMD's unmodified host code
