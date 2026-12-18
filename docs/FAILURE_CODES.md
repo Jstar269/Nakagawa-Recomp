@@ -129,7 +129,7 @@ outcomes exit zero. A refusal reports zero committed fonts and exits nonzero fro
 | `PSAR_FONT_RECOVERY_REQUIRED` | decrypt | No new fonts were committed. Retry the import to recover unlisted files. If recovery still fails, check the cache and its pending record. |
 | `PSAR_FONT_VERSION` | decrypt | The archive revision or declared updater version is missing, unsafe or unsupported. |
 | `PSAR_FONT_WRITE_FAILED` | decrypt | A folder, lock, recovery, staging or publication step failed before the cache manifest was committed. Check the message before retrying. |
-| `PSONE_CLASSIC_UNSUPPORTED` | decrypt, disc, player | The package is a PSOne Classic, a PlayStation game for the PSP's emulator, which is out of scope. |
+| `PSONE_CLASSIC_UNSUPPORTED` | decrypt, disc, player | The package is a PSOne Classic, a PlayStation game for the PSP's emulator, which Nakagawa does not support yet. |
 | `RESOURCE_LIMIT` | decrypt, player | The file on the disc is empty or over the decryption size limit, or memory for it could not be allocated. |
 | `UNSUPPORTED_SCHEME` | decrypt, player | The file uses an encryption form Nakagawa does not cover. |
 | `VALIDATION_FAILURE` | decrypt, player | The decrypted file failed its check, so it was not kept. |

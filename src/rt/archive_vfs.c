@@ -202,6 +202,18 @@ int sr_archive_vfs_configure(SrArchiveVfs *vfs, size_t max_cache_bytes,
     return 1;
 }
 
+#ifdef SR_HLE_THREAD_SELFTEST
+static int s_archive_test_fail_adopt_at;   /* 1-based adopt whose first name copy fails; 0: none */
+static int s_archive_test_adopt_calls;
+
+/* The `nth` adopt from now on has its first member's name copy fail after the mount and index
+ * arrays have grown, as a real allocation failure there would (#4813). 0 turns it off. */
+void sr_archive_vfs_test_fail_adopt(int nth) {
+    s_archive_test_fail_adopt_at = nth;
+    s_archive_test_adopt_calls = 0;
+}
+#endif
+
 static NkResult archive_adopt(SrArchiveVfs *vfs, NkXbArchive *archive, int variant) {
     if (!vfs || !archive || archive->entry_count == 0u || variant < -1) {
         return NK_ERROR_INVALID_XB;
@@ -212,6 +224,10 @@ static NkResult archive_adopt(SrArchiveVfs *vfs, NkXbArchive *archive, int varia
         return NK_ERROR_OUT_OF_MEMORY;
     }
     size_t first = vfs->index_count;
+#ifdef SR_HLE_THREAD_SELFTEST
+    int fail_name = s_archive_test_fail_adopt_at > 0 &&
+                    ++s_archive_test_adopt_calls == s_archive_test_fail_adopt_at;
+#endif
     for (size_t i = 0; i < archive->entry_count; i++) {
         const NkXbEntry *source = &archive->entries[i];
         if (source->expanded_size > UINT32_MAX) {
@@ -229,6 +245,12 @@ static NkResult archive_adopt(SrArchiveVfs *vfs, NkXbArchive *archive, int varia
         SrArchiveIndexEntry *target = &vfs->index[vfs->index_count];
         target->key = sr_asset_index_strdup(key);
         target->path = sr_asset_index_strdup(source->path);
+#ifdef SR_HLE_THREAD_SELFTEST
+        if (fail_name && i == 0u) {
+            free(target->key);
+            target->key = NULL;
+        }
+#endif
         if (!target->key || !target->path) {
             free(target->key);
             free(target->path);
@@ -265,6 +287,17 @@ NkResult sr_archive_vfs_mount_file(SrArchiveVfs *vfs, const char *path,
     if (result != NK_OK) return result;
     result = archive_adopt(vfs, &archive, actual_variant);
     if (result != NK_OK) nk_xb_close(&archive);
+    return result;
+}
+
+NkResult sr_archive_vfs_mount_opened(SrArchiveVfs *vfs, NkXbArchive *archive, int variant) {
+    if (!archive) return NK_ERROR_INVALID_XB;
+    if (!vfs || variant < -1) {
+        nk_xb_close(archive);
+        return NK_ERROR_INVALID_XB;
+    }
+    NkResult result = archive_adopt(vfs, archive, variant);
+    if (result != NK_OK) nk_xb_close(archive);
     return result;
 }
 

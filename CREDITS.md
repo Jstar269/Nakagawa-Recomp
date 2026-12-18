@@ -36,6 +36,9 @@ Nakagawa has since substantially extended and modified that codebase. This repos
   `ext/libkirk/amctrl.c` (amctrl.prx reverse engineering by tpu), the LZRC decoder from
   `Core/FileSystems/tlzrc.cpp` (based on benhur's code, rewritten by tpu; Copyright (c) 2012- PPSSPP Project,
   GPL-2.0-or-later) and the block reader from `Core/FileSystems/BlockDevices.cpp` (GPL-2.0-or-later).
+- **PPSSPP disc PGD reader** — [the reader and header checks](src/core/PROVENANCE.md) adapt tpu's
+  `ext/libkirk/amctrl.c` and `amctrl.h` in PPSSPP at `9e430c9729d2c0db6aeb0563d662a6f2c5a7a209`
+  (GPL-2.0-or-later, adapted under GPL-3.0-or-later).
 - **PPSSPP SAS envelope** — the sceSasCore voice envelope (ADSR) model in [`src/rt/sas_envelope.h`](src/rt/PROVENANCE.md) is adapted from PPSSPP at `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` (`Core/HW/SasAudio.cpp`, `Core/HW/SasAudio.h` and `Core/HLE/sceSas.cpp`, Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later).
 - **PPSSPP ATRAC3+ refill behavior** — the `sceAtracDecodeData` refill result in [`src/rt/hle_audio_codec.c`](src/rt/PROVENANCE.md) follows PPSSPP at `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` (`Core/HLE/AtracCtx2.cpp`, `Core/HLE/sceAtrac.cpp` and `Core/HLE/ErrorCodes.h`, GPL-2.0-or-later). The refill result is PPSSPP-derived, not PSP-measured.
 - **PPSSPP sceAtrac output channels** — the stereo output of a mono track set without a `sceAtracSetMOut*` call in [`src/rt/hle_audio_codec.c`](src/rt/PROVENANCE.md) follows PPSSPP at `22ceb12c0afa96a801a48feb4f9f69bcbb986d19` (`Core/HLE/sceAtrac.cpp`, `Core/HLE/AtracCtx2.cpp` and `Core/HW/Atrac3Standalone.cpp`, Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later). It is PPSSPP-derived, not PSP-measured.

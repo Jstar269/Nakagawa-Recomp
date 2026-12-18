@@ -27,6 +27,8 @@ const LoveAllCredit g_love_all_credits[] = {
      "PPSSPP Project and Draan"},
     {LOVE_ALL_ENTRY, "PPSSPP PSN image reader",
      NULL},
+    {LOVE_ALL_ENTRY, "PPSSPP disc PGD reader",
+     NULL},
     {LOVE_ALL_ENTRY, "PPSSPP SAS envelope",
      NULL},
     {LOVE_ALL_ENTRY, "PPSSPP ATRAC3+ refill behavior",

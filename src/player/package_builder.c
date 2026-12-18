@@ -1810,6 +1810,166 @@ static bool bootstrap_remove_tree(const char *path) {
 }
 #endif
 
+/* A build in another process (#4456): nk_cli.py build-package holds
+   <data>/locks/build-package-<DISC>.lock while it builds (flock on POSIX, a lock on
+   byte 0 on Windows: the same locks nk_platform_file_lock_acquire takes). */
+typedef enum {
+    PACKAGE_LOCK_SCAN_CLEAR = 0,
+    PACKAGE_LOCK_SCAN_LIST_FAILED,   /* the locks folder could not be listed to the end */
+    PACKAGE_LOCK_SCAN_OPEN_FAILED,   /* a build lock could not be opened and tested */
+    PACKAGE_LOCK_SCAN_NOT_EXAMINED   /* a build lock is a link, or its details cannot be read */
+} PackageBuildLockProblem;
+
+typedef struct {
+    const char *locks_dir;
+    bool held;
+    PackageBuildLockProblem problem; /* the first one; a held lock still wins */
+    bool problem_is_file;            /* problem_path is the lock itself, not its folder */
+    char problem_path[NK_MAX_PATH];
+    char disc_id[16];
+} PackageBuildLockScan;
+
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+static void (*s_lock_probe_hook)(const char *lock_path, void *ctx);
+static void *s_lock_probe_hook_ctx;
+
+void package_builder_test_set_lock_probe_hook(void (*hook)(const char *lock_path, void *ctx),
+                                              void *ctx) {
+    s_lock_probe_hook = hook;
+    s_lock_probe_hook_ctx = ctx;
+}
+#endif
+
+/* Every spelling the building side can lock through: on case-insensitive storage (Windows,
+   and macOS by default) Python's open of build-package-<DISC>.lock reaches a file stored as
+   BUILD-PACKAGE-<DISC>.LOCK, so the name is compared without case on every host. */
+static bool package_build_lock_name(const char *name, size_t *id_start, size_t *id_len) {
+    static const char prefix[] = "build-package-";
+    static const char suffix[] = ".lock";
+    const size_t pre = sizeof(prefix) - 1u;
+    const size_t suf = sizeof(suffix) - 1u;
+    size_t len = strlen(name);
+    if (len <= pre + suf) return false;
+    for (size_t i = 0; i < pre + suf; i++) {
+        char want = i < pre ? prefix[i] : suffix[i - pre];
+        char ch = i < pre ? name[i] : name[len - suf + (i - pre)];
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        if (ch != want) return false;
+    }
+    *id_start = pre;
+    *id_len = len - pre - suf;
+    return true;
+}
+
+static void package_build_lock_problem(PackageBuildLockScan *scan,
+                                       PackageBuildLockProblem problem, const char *path,
+                                       bool is_file) {
+    if (scan->problem != PACKAGE_LOCK_SCAN_CLEAR) return;
+    scan->problem = problem;
+    scan->problem_is_file = is_file;
+    snprintf(scan->problem_path, sizeof(scan->problem_path), "%s", path);
+}
+
+/* The refusal card: what failed and what to do come first and the path last, so a long
+   path can only shorten itself, never the instruction. A lock whose full path does not
+   fit is named by its folder, and the card then speaks of the lock files in that folder. */
+static void package_build_lock_card(const PackageBuildLockScan *scan, char *out, size_t size) {
+    const char *file_text;
+    const char *folder_text;
+    if (scan->problem == PACKAGE_LOCK_SCAN_LIST_FAILED) {
+        file_text = folder_text =
+            "Nakagawa could not read the list of build locks, so it cannot tell whether a "
+            "package build is running. No files were removed. Check that your account can "
+            "open this folder, then try again: ";
+    } else if (scan->problem == PACKAGE_LOCK_SCAN_OPEN_FAILED) {
+        file_text =
+            "Nakagawa could not test a build lock, so it cannot tell whether a package build "
+            "is running. No files were removed. If no build is running, delete this lock "
+            "file, then try again: ";
+        folder_text =
+            "Nakagawa could not test a lock file in this folder, so it cannot tell whether a "
+            "package build is running. No files were removed. If no build is running, delete "
+            "the build-package lock files in it, then try again: ";
+    } else {
+        file_text =
+            "Nakagawa could not look at a build lock, so it cannot tell whether a package "
+            "build is running. No files were removed. It may be a link, which Nakagawa does "
+            "not follow, or its folder may not let your account open it. When no build is "
+            "running, delete this lock file or fix its folder's permissions, then try again: ";
+        folder_text =
+            "Nakagawa could not look at a lock file in this folder, so it cannot tell whether "
+            "a package build is running. No files were removed. It may be a link, which "
+            "Nakagawa does not follow, or the folder may not let your account open it. When "
+            "no build is running, delete its build-package lock files or fix its "
+            "permissions, then try again: ";
+    }
+    bool name_file = scan->problem_is_file &&
+                     strlen(file_text) + strlen(scan->problem_path) < size;
+    snprintf(out, size, "%s%s", name_file ? file_text : folder_text,
+             name_file || !scan->problem_is_file ? scan->problem_path : scan->locks_dir);
+}
+
+/* A build lock whose entry the listing would not open: a link (Python's open follows it,
+   and probing through it could create or lock a file elsewhere), or an entry whose details
+   cannot be read (a locks folder that can be listed but not searched). It may be held, so
+   the check fails; never guess that nobody holds it. */
+static bool package_build_lock_skipped(const char *name, void *ctx) {
+    PackageBuildLockScan *scan = (PackageBuildLockScan *)ctx;
+    size_t id_start;
+    size_t id_len;
+    if (!package_build_lock_name(name, &id_start, &id_len)) return true;
+    char path[NK_MAX_PATH];
+    int n = snprintf(path, sizeof(path), "%s%c%s", scan->locks_dir,
+                     nk_platform_path_separator(), name);
+    bool fits = n >= 0 && (size_t)n < sizeof(path);
+    package_build_lock_problem(scan, PACKAGE_LOCK_SCAN_NOT_EXAMINED,
+                               fits ? path : scan->locks_dir, fits);
+    return true;
+}
+
+static bool package_build_lock_visit(const char *name, bool is_dir, void *ctx) {
+    PackageBuildLockScan *scan = (PackageBuildLockScan *)ctx;
+    size_t id_start;
+    size_t id_len;
+    /* A folder of that name cannot be opened as a lock file, by Python either. */
+    if (is_dir || !package_build_lock_name(name, &id_start, &id_len)) return true;
+    char path[NK_MAX_PATH];
+    int n = snprintf(path, sizeof(path), "%s%c%s", scan->locks_dir,
+                     nk_platform_path_separator(), name);
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        package_build_lock_problem(scan, PACKAGE_LOCK_SCAN_OPEN_FAILED, scan->locks_dir, false);
+        return true;
+    }
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (s_lock_probe_hook) s_lock_probe_hook(path, s_lock_probe_hook_ctx);
+#endif
+    /* Open existing only: the probe never makes a lock file. */
+    NkFileLockFailure failure;
+    if (nk_platform_file_lock_probe_existing(path, &failure)) {
+        /* Nobody holds it: a finished or crashed build left the file, and the OS
+           released its lock with its process. */
+        return true;
+    }
+    if (failure != NK_FILE_LOCK_HELD) {
+        /* It cannot be opened or tested, so it may still be held by a build: the check
+           fails, and the scan goes on in case another lock is held. That includes a name
+           listed above and gone now: a POSIX build keeps its lock on a file unlinked under
+           it, so a missing name proves nothing. The next try no longer lists it. */
+        package_build_lock_problem(scan, PACKAGE_LOCK_SCAN_OPEN_FAILED, path, true);
+        return true;
+    }
+    scan->held = true;
+    bool plain = id_len < sizeof(scan->disc_id);
+    for (size_t i = 0; plain && i < id_len; i++) {
+        char ch = name[id_start + i];
+        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+        plain = (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+        scan->disc_id[i] = ch;
+    }
+    scan->disc_id[plain ? id_len : 0] = '\0';
+    return false;
+}
+
 bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
                                             char *error_message, size_t error_message_size) {
@@ -1840,6 +2000,49 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
             snprintf(error_message, error_message_size,
                      "Only the link was removed. Nakagawa couldn't find the build tools folder.");
         }
+    }
+    char locks_dir[NK_MAX_PATH];
+    n = snprintf(locks_dir, sizeof(locks_dir), "%s%clocks", data_root, sep);
+    PackageBuildLockScan scan;
+    memset(&scan, 0, sizeof(scan));
+    scan.locks_dir = locks_dir;
+    if (n < 0 || (size_t)n >= sizeof(locks_dir)) {
+        package_build_lock_problem(&scan, PACKAGE_LOCK_SCAN_LIST_FAILED, data_root, false);
+    } else if (!nk_platform_list_dir_report_skipped(locks_dir, package_build_lock_visit,
+                                                   package_build_lock_skipped, &scan) &&
+               !scan.held && !nk_platform_path_missing(locks_dir)) {
+        /* The strict walk: a listing that stops on a read error, not at its normal end,
+           may have missed a held lock. No locks folder means no build has run. */
+        package_build_lock_problem(&scan, PACKAGE_LOCK_SCAN_LIST_FAILED, locks_dir, false);
+    }
+    /* What the probe measured is that something holds the lock, not who: a package build
+       holds it while it runs, so one may be running, and the card says no more. */
+    if (scan.held) {
+        if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_IN_USE");
+        if (error_message && error_message_size) {
+            if (scan.disc_id[0]) {
+                snprintf(error_message, error_message_size,
+                    "The build lock for %s is held, so a package build may be running in "
+                    "another Nakagawa window or command. No files were removed. Wait for that "
+                    "build to finish, or close that window or command, then remove the build "
+                    "tools.",
+                    scan.disc_id);
+            } else {
+                snprintf(error_message, error_message_size,
+                    "A build lock is held, so a package build may be running in another "
+                    "Nakagawa window or command. No files were removed. Wait for that build "
+                    "to finish, or close that window or command, then remove the build tools.");
+            }
+        }
+        return false;
+    }
+    /* Refused until the entry can be checked: say which one, and what the player can do. */
+    if (scan.problem != PACKAGE_LOCK_SCAN_CLEAR) {
+        if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_REMOVE_FAILED");
+        if (error_message && error_message_size) {
+            package_build_lock_card(&scan, error_message, error_message_size);
+        }
+        return false;
     }
     if (!bootstrap_remove_tree(path)) {
         if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_REMOVE_FAILED");
@@ -1974,7 +2177,7 @@ NkResult package_builder_start_prerequisite_fetch(
     if (!session || !python_path || !cli_path || !data_root || !data_root[0]) return NK_ERROR_GENERIC;
     /* The session owns its child and progress files, as in package_builder_start: a
      * start on a running session would orphan that child. */
-    if (session->is_building) return NK_ERROR_ALREADY_EXISTS;
+    if (session->is_building || session->stop_pending) return NK_ERROR_ALREADY_EXISTS;
     (void)bootstrapped_python;
     session->current_stage = PACKAGE_BUILD_STAGE_IDLE;
     session->current_stage_name[0] = '\0';
@@ -2111,6 +2314,58 @@ static const char *skip_whitespace(const char *s) {
     return s;
 }
 
+/* Copies an event's stage or status name into its field: whole when it fits, else its
+   longest start that ends at a character, so a cut name never ends inside a UTF-8 character
+   (the output line and the Build screen show it as written). */
+static void copy_event_name(char *dest, size_t dest_size, const char *src) {
+    size_t len = strlen(src);
+    if (dest_size == 0u) return;
+    if (len >= dest_size) {
+        len = dest_size - 1u;
+        while (len > 0u && ((unsigned char)src[len] & 0xC0u) == 0x80u) --len;
+    }
+    memcpy(dest, src, len);
+    dest[len] = '\0';
+}
+
+/* nk_json ends a string value at a decoded U+0000 (nk_json.h), so a stage written
+   "compile\u0000future" reads as "compile", a name the parser knows, and a status
+   "PASS\u0000x" as "PASS". Whether the stage or the status of the progress object
+   text[0..len) held one: the text is read again with each \u0000 escape made \u0001, and a
+   value that held a NUL then reads longer than `stage` or `status`. A line with no such
+   escape, as every line nk_cli.py writes, is not read again. A copy that cannot be made
+   counts both as cut, so neither is taken for a name the parser knows. */
+static void progress_names_held_nul(const char *text, size_t len, const char *stage,
+                                    const char *status, bool *stage_cut, bool *status_cut) {
+    char *again = NULL;
+    *stage_cut = false;
+    *status_cut = false;
+    for (size_t i = 0; i < len; ++i) {
+        if (text[i] != '\\') continue;
+        if (i + 5u < len && memcmp(text + i + 1u, "u0000", 5u) == 0) {
+            if (again == NULL) {
+                again = (char *)malloc(len);
+                if (again == NULL) {
+                    *stage_cut = *status_cut = true;
+                    return;
+                }
+                memcpy(again, text, len);
+            }
+            again[i + 5u] = '1';
+        }
+        ++i; /* the escaped character: "\\u0000" is a backslash, then text */
+    }
+    if (again == NULL) return;
+    char err_buf[128];
+    NkJsonNode *root = nk_json_parse(again, len, err_buf, sizeof(err_buf));
+    const char *whole_stage = nk_json_get_string(nk_json_obj_get(root, "stage"));
+    const char *whole_status = nk_json_get_string(nk_json_obj_get(root, "status"));
+    *stage_cut = whole_stage == NULL || stage == NULL || strcmp(whole_stage, stage) != 0;
+    *status_cut = whole_status == NULL || status == NULL || strcmp(whole_status, status) != 0;
+    if (root) nk_json_free(root);
+    free(again);
+}
+
 bool package_builder_parse_progress_line(
     const char *line,
     size_t line_len,
@@ -2191,7 +2446,7 @@ bool package_builder_parse_progress_line(
             return false;
         }
         safe_str_copy(out_event->error_code, sizeof(out_event->error_code), code);
-        safe_str_copy(out_event->message, sizeof(out_event->message), message);
+        package_builder_copy_text(out_event->message, sizeof(out_event->message), message);
         snprintf(out_event->stage, sizeof(out_event->stage), "preflight");
         snprintf(out_event->status, sizeof(out_event->status), "FAIL");
         out_event->stage_enum = PACKAGE_BUILD_STAGE_PREFLIGHT;
@@ -2211,9 +2466,14 @@ bool package_builder_parse_progress_line(
         return false;
     }
 
-    safe_str_copy(out_event->stage, sizeof(out_event->stage), nk_json_get_string(n_stage));
-    safe_str_copy(out_event->status, sizeof(out_event->status), nk_json_get_string(n_status));
-    safe_str_copy(out_event->message, sizeof(out_event->message), nk_json_get_string(n_message));
+    bool stage_held_nul = false;
+    bool status_held_nul = false;
+    progress_names_held_nul(start, trimmed_len, nk_json_get_string(n_stage),
+                            nk_json_get_string(n_status), &stage_held_nul, &status_held_nul);
+    copy_event_name(out_event->stage, sizeof(out_event->stage), nk_json_get_string(n_stage));
+    copy_event_name(out_event->status, sizeof(out_event->status), nk_json_get_string(n_status));
+    package_builder_copy_text(out_event->message, sizeof(out_event->message),
+                              nk_json_get_string(n_message));
     {
         /* Optional compile part count; a malformed or inconsistent pair is ignored,
            leaving the event without a count rather than refusing the line. */
@@ -2237,23 +2497,16 @@ bool package_builder_parse_progress_line(
     }
     nk_json_free(root);
 
-    /* Map stage string to enum */
-    if (strcmp(out_event->stage, "preflight") == 0) {
-        out_event->stage_enum = PACKAGE_BUILD_STAGE_PREFLIGHT;
-    } else if (strcmp(out_event->stage, "extract") == 0) {
-        out_event->stage_enum = PACKAGE_BUILD_STAGE_EXTRACT;
-    } else if (strcmp(out_event->stage, "codegen") == 0 ||
-               strcmp(out_event->stage, "compile") == 0) {
-        out_event->stage_enum = PACKAGE_BUILD_STAGE_COMPILE;
-    } else if (strcmp(out_event->stage, "package") == 0 ||
-               strcmp(out_event->stage, "build_package") == 0) {
-        out_event->stage_enum = PACKAGE_BUILD_STAGE_PACKAGE;
-    } else {
-        out_event->stage_enum = PACKAGE_BUILD_STAGE_IDLE;
-    }
+    /* Map stage string to enum: a stage that held a NUL is no name the parser knows,
+       whatever it reads as before the NUL. */
+    out_event->stage_enum = stage_held_nul
+        ? PACKAGE_BUILD_STAGE_IDLE
+        : package_builder_stage_named(out_event->stage, strlen(out_event->stage));
 
-    /* Map status string to enum */
-    if (strcmp(out_event->status, "START") == 0) {
+    /* Map status string to enum (a status that held a NUL is none of them) */
+    if (status_held_nul) {
+        out_event->status_enum = PACKAGE_PROGRESS_STATUS_UNKNOWN;
+    } else if (strcmp(out_event->status, "START") == 0) {
         out_event->status_enum = PACKAGE_PROGRESS_STATUS_START;
     } else if (strcmp(out_event->status, "RUNNING") == 0) {
         out_event->status_enum = PACKAGE_PROGRESS_STATUS_RUNNING;
@@ -2285,10 +2538,10 @@ void package_builder_init_session(
     safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), "idle");
 }
 
-void package_builder_add_output_line(
-    PackageBuildSession *session,
-    const char *line
-) {
+/* Appends line with its mark: sentence_at is where its sentence starts. A marked line whose
+   sentence did not fit whole, or is empty, is kept unmarked. */
+static void add_marked_output_line(PackageBuildSession *session, const char *line,
+                                   PackageBuildLineMark mark, size_t sentence_at) {
     if (!session || !line) return;
     int slot = (session->output_line_head + session->output_line_count) % PACKAGE_BUILD_MAX_OUTPUT_LINES;
     if (session->output_line_count < PACKAGE_BUILD_MAX_OUTPUT_LINES) {
@@ -2296,7 +2549,20 @@ void package_builder_add_output_line(
     } else {
         session->output_line_head = (session->output_line_head + 1) % PACKAGE_BUILD_MAX_OUTPUT_LINES;
     }
-    safe_str_copy(session->output_lines[slot], PACKAGE_BUILD_LINE_LEN, line);
+    bool whole = package_builder_copy_text(session->output_lines[slot], PACKAGE_BUILD_LINE_LEN,
+                                           line);
+    if (!whole || sentence_at >= strlen(session->output_lines[slot])) {
+        mark = PACKAGE_BUILD_LINE_RAW;
+    }
+    session->output_marks[slot] = mark;
+    session->output_sentence_at[slot] = mark == PACKAGE_BUILD_LINE_RAW ? 0u : sentence_at;
+}
+
+void package_builder_add_output_line(
+    PackageBuildSession *session,
+    const char *line
+) {
+    add_marked_output_line(session, line, PACKAGE_BUILD_LINE_RAW, 0u);
 }
 
 const char *package_builder_get_output_line(
@@ -2306,6 +2572,20 @@ const char *package_builder_get_output_line(
     if (!session || index < 0 || index >= session->output_line_count) return "";
     int slot = (session->output_line_head + index) % PACKAGE_BUILD_MAX_OUTPUT_LINES;
     return session->output_lines[slot];
+}
+
+PackageBuildLineMark package_builder_get_output_mark(
+    const PackageBuildSession *session,
+    int index,
+    const char **sentence
+) {
+    if (sentence) *sentence = NULL;
+    if (!session || index < 0 || index >= session->output_line_count) return PACKAGE_BUILD_LINE_RAW;
+    int slot = (session->output_line_head + index) % PACKAGE_BUILD_MAX_OUTPUT_LINES;
+    PackageBuildLineMark mark = session->output_marks[slot];
+    if (mark == PACKAGE_BUILD_LINE_RAW) return PACKAGE_BUILD_LINE_RAW;
+    if (sentence) *sentence = session->output_lines[slot] + session->output_sentence_at[slot];
+    return mark;
 }
 
 float package_builder_compile_fraction(const PackageBuildSession *session) {
@@ -2375,6 +2655,13 @@ const char *package_builder_compile_notice(const PackageBuildSession *session) {
     return session->compile_notice;
 }
 
+/* An output line has room for "[", the stage, "] ", the status, ": ", the message and the NUL
+   (each field's size counts its own NUL): fails to compile if an event field outgrows it. */
+typedef char package_build_line_holds_an_event[
+    PACKAGE_BUILD_LINE_LEN >= sizeof(((PackageProgressEvent *)0)->stage) +
+                              sizeof(((PackageProgressEvent *)0)->status) +
+                              sizeof(((PackageProgressEvent *)0)->message) + 3u ? 1 : -1];
+
 void package_builder_apply_event(
     PackageBuildSession *session,
     const PackageProgressEvent *event
@@ -2393,7 +2680,8 @@ void package_builder_apply_event(
         session->current_stage = event->stage_enum;
     }
     if (event->message[0]) {
-        safe_str_copy(session->current_message, sizeof(session->current_message), event->message);
+        package_builder_copy_text(session->current_message, sizeof(session->current_message),
+                                  event->message);
     }
     if (event->item_id[0]) {
         safe_str_copy(session->current_item_id, sizeof(session->current_item_id), event->item_id);
@@ -2417,19 +2705,43 @@ void package_builder_apply_event(
         session->compile_notice[0] = '\0';
     }
 
-    /* A part count arrives once per finished object; the card's bar and message
-       show it, so it would only push the meaningful lines out of the log. */
-    if (event->parts_total == 0) {
+    /* A part count arrives once per finished object, on a RUNNING line (nk_cli.py's compile
+       progress); the card's bar and message show it, so it would only push the meaningful
+       lines out of the log. Any other line that carries a count, a warning or a failure,
+       is still a line of the log. */
+    if (event->parts_total == 0 || event->status_enum != PACKAGE_PROGRESS_STATUS_RUNNING) {
+        /* The whole event: PACKAGE_BUILD_LINE_LEN holds the longest message an event
+           carries, so no reason is cut here (nor split inside a character). The line is
+           marked from the event itself, never read back from its text: only a stage the
+           parser names, starting, passing or failing with a message, is a step shown
+           with a mark; any other event (an unknown stage, one whose name holds "] ")
+           stays as it is written. */
         char line_buf[PACKAGE_BUILD_LINE_LEN];
-        snprintf(line_buf, sizeof(line_buf), "[%.31s] %.31s: %.180s",
-                 event->stage, event->status, event->message);
-        package_builder_add_output_line(session, line_buf);
+        PackageBuildLineMark mark = PACKAGE_BUILD_LINE_RAW;
+        int prefix = snprintf(line_buf, sizeof(line_buf), "[%.31s] %.31s: ",
+                              event->stage, event->status);
+        if (prefix < 0) prefix = 0;
+        (void)snprintf(line_buf + prefix, sizeof(line_buf) - (size_t)prefix, "%.*s",
+                       (int)(sizeof(event->message) - 1u), event->message);
+        if (event->stage_enum != PACKAGE_BUILD_STAGE_IDLE &&
+            package_builder_stage_named(event->stage, strlen(event->stage)) == event->stage_enum &&
+            event->message[0] != '\0' && event->message[0] != ' ' && event->message[0] != '\t') {
+            if (event->status_enum == PACKAGE_PROGRESS_STATUS_START) {
+                mark = PACKAGE_BUILD_LINE_STARTED;
+            } else if (event->status_enum == PACKAGE_PROGRESS_STATUS_PASS) {
+                mark = PACKAGE_BUILD_LINE_PASSED;
+            } else if (event->status_enum == PACKAGE_PROGRESS_STATUS_FAIL) {
+                mark = PACKAGE_BUILD_LINE_FAILED;
+            }
+        }
+        add_marked_output_line(session, line_buf, mark, (size_t)prefix);
     }
 
     if (event->status_enum == PACKAGE_PROGRESS_STATUS_FAIL) {
         session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
         session->is_failed = true;
-        safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary), event->message);
+        package_builder_copy_text(session->failure_boundary, sizeof(session->failure_boundary),
+                                  event->message);
         /* The failure that ended the build names its own code, or none. */
         safe_str_copy(session->failure_code, sizeof(session->failure_code), event->error_code);
     } else if (!keeps_failed_stage && event->stage_enum == PACKAGE_BUILD_STAGE_PACKAGE &&
@@ -3283,8 +3595,9 @@ NkResult package_builder_start(
         return NK_ERROR_GENERIC;
     }
     /* A running session owns its process handle and progress files. Refuse
-       before reset_run_state or path setup can replace that live state. */
-    if (session->is_building) return NK_ERROR_ALREADY_EXISTS;
+       before reset_run_state or path setup can replace that live state; a
+       cancelled build that has not ended still owns its handle. */
+    if (session->is_building || session->stop_pending) return NK_ERROR_ALREADY_EXISTS;
     if (!python_path || !cli_path || !session->disc_id[0]) return NK_ERROR_GENERIC;
 
     /* Reset before anything can fail, so a reused session never reports the
@@ -3468,9 +3781,13 @@ NkResult package_builder_start(
     snprintf(session->speed_line, sizeof(session->speed_line), "Build speed: %s",
              package_build_speed_name(session->build_speed));
 
+    /* The player's own line, so the Build screen shows it as a step that starts. */
     char spawn_msg[PACKAGE_BUILD_LINE_LEN];
-    snprintf(spawn_msg, sizeof(spawn_msg), "[build] START: Building package for %s", session->disc_id);
-    package_builder_add_output_line(session, spawn_msg);
+    static const char spawn_prefix[] = "[build] START: ";
+    snprintf(spawn_msg, sizeof(spawn_msg), "%sBuilding package for %s", spawn_prefix,
+             session->disc_id);
+    add_marked_output_line(session, spawn_msg, PACKAGE_BUILD_LINE_STARTED,
+                           sizeof(spawn_prefix) - 1u);
 
     return NK_OK;
 }
@@ -3560,6 +3877,15 @@ static void read_new_progress_lines(PackageBuildSession *session) {
     fclose(f);
 }
 
+/* A cancelled build that had not ended: reap it once it has, without waiting. */
+static void package_builder_reap_stopped(PackageBuildSession *session) {
+    if (nk_platform_is_process_running(&session->process)) return;
+    (void)nk_platform_wait_process(&session->process, 0);
+    nk_platform_close_process(&session->process);
+    session->stop_pending = false;
+    package_builder_add_output_line(session, "[build] CANCEL: the stopped build process has ended");
+}
+
 /* When a build fails, the free space of the drive it writes to is measured once
    (#4202). The card shows a low measurement as a fact on a line of its own, never as
    the reason: low space says the drive is nearly full, not why the build stopped. */
@@ -3613,8 +3939,7 @@ static void poll_build_exit(PackageBuildSession *session) {
                 const char *stage = session->current_stage_name;
                 const char *stage_name = stage[0] && strcmp(stage, "idle") != 0 ? stage : "the build";
                 snprintf(session->failure_boundary, sizeof(session->failure_boundary),
-                         "The build helper ended unexpectedly during %s (exit %d). "
-                         "Run setup again to continue.",
+                         "The build helper ended unexpectedly during %s (exit %d).",
                          stage_name, session->exit_code);
             }
         } else if (!session->is_complete && !session->prerequisite_install_complete &&
@@ -3636,7 +3961,12 @@ static void poll_build_exit(PackageBuildSession *session) {
 }
 
 void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms) {
-    if (!session || !session->is_building) return;
+    if (!session) return;
+    if (session->stop_pending) {
+        package_builder_reap_stopped(session);
+        return;
+    }
+    if (!session->is_building) return;
 
     /* The clock starts at the first poll of a running build: the start routines
      * reset start_time_ms to 0 and nothing else set it, so Elapsed stayed 0.0 s. */
@@ -3648,6 +3978,11 @@ void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms
         session->elapsed_ms = (uint32_t)(current_time_ms - session->start_time_ms);
     }
 
+    package_builder_refresh(session);
+}
+
+void package_builder_refresh(PackageBuildSession *session) {
+    if (!session || !session->is_building) return;
     read_new_progress_lines(session);
     poll_build_exit(session);
 }
@@ -3669,8 +4004,12 @@ void package_builder_cancel(PackageBuildSession *session) {
                             "stopped; it may still be writing\n");
             package_builder_add_output_line(
                 session, "[build] CANCEL: the build process had not ended after it was stopped");
+            /* Keep the handle: package_builder_poll reaps it once it ends, and the
+               build tools stay in use until then (#4456). */
+            session->stop_pending = true;
+        } else {
+            nk_platform_close_process(&session->process);
         }
-        nk_platform_close_process(&session->process);
         session->is_building = false;
         session->is_complete = false;
         session->is_cancelled = true;

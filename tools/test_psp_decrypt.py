@@ -4217,7 +4217,7 @@ class TestAmctrlAndLzrcBounds(unittest.TestCase):
             self.assertTrue(lines[name].startswith("CONTEXT_REQUIRED "), lines[name])
             self.assertIn("fuse ID", lines[name])
             self.assertIn("never uses a default", lines[name])
-        self.assertEqual(lines["mac1"], "UNSUPPORTED_SCHEME")
+        self.assertEqual(lines["mac1"], "VALIDATED_DECRYPTED")
         self.assertEqual(lines["encrypt"], "UNSUPPORTED_SCHEME")
 
     def test_malformed_lzrc_streams_stay_inside_the_buffer(self):
