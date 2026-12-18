@@ -1453,6 +1453,18 @@
         "player"
       ]
     },
+    "BUILD_TOOLS_BLOCKED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "BUILD_TOOLS_UNCHECKED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "CACHE_CLEAR_FAILED": {
       "stage": "host",
       "in": [

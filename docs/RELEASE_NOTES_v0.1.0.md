@@ -23,7 +23,8 @@ The project has no Windows code-signing certificate today
 "Windows protected your PC". SmartScreen warns about programs it does not recognize, which includes a new program
 with no publisher signature, and also about programs reported as unsafe. The warning cannot tell you whether the
 file is the one this project published; only the checks below tell you that. Don't turn SmartScreen or your
-antivirus off.
+antivirus off. Go on only if the warning says the app is unrecognized; if Windows says the file might be malicious
+or reports a threat, stop and don't run it.
 
 If your antivirus reports a detection or quarantines a file from the download, stop and don't run it, even if the
 checks below pass. Report it privately, as [`SECURITY.md`](../SECURITY.md#report-a-vulnerability) describes, and, if

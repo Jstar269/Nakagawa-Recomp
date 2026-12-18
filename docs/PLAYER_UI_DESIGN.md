@@ -34,9 +34,8 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
   (`docs/COMPATIBILITY.md`), never from layout code.
 - **Bring your own game.** No game data, art, music or fonts ship with the player; placeholders say where the
   user's own disc art will appear.
-- **Say it once, where the user decides.** The privacy promise ("Your games stay on this PC. Nakagawa only
-  goes online when you say yes, and it tells you first what it will send or download.")
-  appears on the setup wizard's Welcome step and on About, and nowhere else: not in prompt-bar corners, not on the
+- **Say it once, where the user decides.** The privacy promise ("Your games stay on this PC. Offline by default.")
+  appears on the setup wizard's Welcome step and nowhere else: not in prompt-bar corners, not on the
   Add card, not in page footers. A screen that asks for consent (the build-tool download) says exactly what it
   fetches, from where, and how big it is.
 - **No console trade dress.** No PSP system icons, sounds or names, no XMB-style horizontal category bar. The
@@ -733,8 +732,8 @@ Reached from the top bar's ABOUT tab (L / R or Q / E switch tabs; Back returns t
 
 - the N1 mark at 72 px beside `NAKAGAWA RECOMP` in `DISPLAY_XL`, with the version line under it in `LABEL_L`
   accent: `v`, then `NK_PLAYER_VERSION`, then the build date as `(MM-DD-YYYY)`, for example `v0.0.2 (11-07-2026)`;
-- a `BODY_L` `muted` line saying what it is (a PSP static recompiler: your own game, recompiled to run natively),
-  followed by the privacy promise;
+- a `BODY_L` `muted` line saying what it is, one short sentence ("A new, recompiled life for your PSP games.");
+  the privacy promise is on the Welcome step, not here;
 - a LICENCE card (GNU GPL version 3, and a THIRD-PARTY NOTICES button that opens the existing licences screen) beside
   a CREDITS card (the upstream lineage in three lines, pointing at `CREDITS.md` and `NOTICE.md`);
 - the non-affiliation notice ending "No game data is included.", the project link in `DATA`, and the short source
@@ -944,6 +943,20 @@ page) so every row fits 960 x 540. The proposed whole-Settings tabbed layout bel
   row.
 - Controls tab: a 30 px mapping header in `EYEBROW` and 38 px mapping rows; a row waiting for a press fills with
   `capture` and the prompt bar shows only CANCEL.
+
+### Cheat database page (built)
+
+Settings > Online and developer options > CHEAT DATABASE (#2639, #4755) is a settings sub-page in the order the
+Online play page uses: a SETTINGS eyebrow, the `TITLE`, a box with the status, the `BODY_S` `muted` consent text, then
+one row of buttons. The box's first line is the state before anything is pressed ("Not installed yet." or "Installed
+on 2026-12-16.", the day `cheat.db` was written) in `BODY`. Under it is the result of the last try as one line of its
+own in `BODY_S`: `ready` for "Cheats added for 1,234 games. All start off.", `error` for a refusal ("That file isn't a
+cheat database. Nothing was changed."), `muted` while a download or a check runs. A refusal's code and reason are a
+`CAPTION` `muted` line under it ("Detail: CHEAT_DB_NOT_A_DATABASE: ..."), never part of the explanation. The consent
+text sits right above the buttons it is about. The row is DOWNLOAD (the primary action, the default focus), USE MY OWN
+FILE and BACK, left to right; where the build cannot download, USE MY OWN FILE is the primary one. A result is not
+repeated on the next visit to the page. The confirmation page (source, maintainer and licence, then DOWNLOAD or IMPORT
+and CANCEL) keeps CANCEL as the default focus.
 
 ### Controller settings (built)
 

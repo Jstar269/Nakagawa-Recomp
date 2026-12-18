@@ -14,19 +14,19 @@ a browser need no online mode.
 - **Asked once, changeable anytime.** The setup wizard step offers the switches for online mode and developer
   mode, and each is a switch in Settings afterwards. Both start switched off. Until the online features exist
   the Online mode switch is not shown to anyone whose stored setting is Off (see the note under the table).
-- **One host.** Online mode talks to `nakagawa.jaycast.net` over HTTPS and nothing else. The news site (The
-  FreshWire) cross-posts to it, so the player's allowlist stays one host. (Each opt-in feature outside online
-  mode uses its own hosts, for example GitHub's for the update check, `thumbnails.libretro.com` for cover art and
-  the relay server the user turns on for Online play.) `docs/SETUP.md` Network use lists every host and
-  connection.
+- **One host.** Online mode is planned and not built, so nothing in this build talks to `nakagawa.jaycast.net`.
+  When it ships, online mode will talk only to `nakagawa.jaycast.net` over HTTPS, with The FreshWire
+  cross-posting there so the allowlist stays one host. (Each opt-in feature outside online mode uses its own
+  hosts, for example GitHub's for the update check, `thumbnails.libretro.com` for cover art and the relay server
+  the user turns on for Online play.) `docs/SETUP.md` Network use lists every host and connection.
 - **Nothing is sent on its own.** No telemetry, analytics, crash upload or identifier. The automatic traffic, each
-  part only once the user turned its feature on, is: the news feed while online mode is on; the one update check
-  at start; the cover-art download when **Download cover art** is on (Settings > Online and developer, off by
-  default), once per verified Redump disc not yet cached; RetroAchievements' requests while **Achievements** is on
-  (the sign-in at start and its retries, a running game's requests, Rich Presence every two minutes and the badge
-  pictures); and, while Online play is on, its server list when the picker opens and the relay connections of a
-  game that uses ad hoc play. Requests carry no cookie and no ID beyond what a feature's consent card names; the
-  update check's user agent is the fixed string `NakagawaRecomp/UpdateCheck`, with no version or system details.
+  part only once the user turned its feature on, is: the one update check at start; the cover-art download when
+  **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc
+  not yet cached; RetroAchievements' requests while **Achievements** is on (the sign-in at start and its retries,
+  a running game's requests, Rich Presence every two minutes and the badge pictures); and, while Online play is on,
+  its server list when the picker opens and the relay connections of a game that uses ad hoc play. Requests carry
+  no cookie and no ID beyond what a feature's consent card names; the update check's user agent is the fixed
+  string `NakagawaRecomp/UpdateCheck`, with no version or system details.
 - **Game data never leaves the PC.** No game code, game data, decrypted module, package, save, guest memory or
   capture is ever uploaded (`AGENTS.md`, section 5). A report sends only the fields the user sees in its preview.
 - **Offline stays complete.** Every feature works without online mode except news and sending a report from inside the player, and
@@ -55,10 +55,11 @@ is on. Its rows are **Developer mode**, **Discord status** in a build that can s
 ([RetroAchievements](#retroachievements), with the account row while it is on) and **Cheat database**. A user whose
 stored `online_mode` is On still gets the Online mode switch (with a sentence that it does nothing yet), so it can
 be turned off. The `online_mode`, `online_news` and `online_reports` settings are still stored, so a build that
-adds the features keeps what the user chose. Nothing goes online by default: `online_mode` starts off, and its two
-parts, `online_news` and `online_reports`, default to on as parts of online mode. Nothing reads them yet, so they
-do nothing until news and reports are built, and then only with online mode on
-(`src/player/player_state.c`). With online mode on, Settings will show the two parts again, each switchable alone.
+adds the features keeps what the user chose. Nothing goes online by default: `online_mode`, `online_news` and
+`online_reports` all start off in a new settings file (`src/player/player_state.c`), and an existing file keeps what
+it stores. Nothing reads the two parts yet, so they do nothing until news and reports are built. A stored `true` is
+not consent: each feature asks when it ships, as the opt-in checklist requires. With online mode on, Settings will
+show the two parts again, each switchable alone.
 The step is skippable; skipping keeps developer mode off.
 
 ## Update check
@@ -97,8 +98,8 @@ Hosts, the exact request and the failure cards are in [`SETUP.md`](SETUP.md#netw
 Built for v0.0.3 (#2259): Discord Rich Presence, as PPSSPP offers it,
 opt-in and off by default.
 
-- **Settings > Online and developer** has a **Discord status** switch, off by default
-  (`discord_presence` in `settings.json`; anything but `true` reads as off).
+- **Settings > Online and developer** has a **Discord status** switch in a build that has the project's Discord
+  application ID, off by default (`discord_presence` in `settings.json`; anything but `true` reads as off).
 - **No network connection.** The player writes to the Discord app on the same PC through its local
   named pipe (`discord-ipc-0` to `discord-ipc-9`; `src/player/discord_presence.c`, over
   `nk_platform_local_pipe_*`). The protocol is written from Discord's public RPC documentation: a
@@ -289,9 +290,11 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
 
 ## News
 
-- The library shows a small news strip from `https://nakagawa.jaycast.net/news.json` (title, date, one-line summary,
-  link), fetched at most every few hours and cached for offline display.
-- Text only: no remote images, HTML or scripts are rendered. **Read** opens the post in the browser.
+News is planned and not built; this build fetches no news feed.
+
+- When built, the library will show a small news strip from `https://nakagawa.jaycast.net/news.json` (title, date,
+  one-line summary, link), fetched at most every few hours and cached for offline display.
+- Text only: no remote images, HTML or scripts will be rendered, and **Read** will open the post in the browser.
 
 ## Reports
 

@@ -383,6 +383,8 @@ Do not rename, remove or rewrite modules in the original image.
 | `ANDROID_SDL3_HEADERS_MISSING` | player | Build for Android: SDL3's headers were not found beside the build tools. |
 | `BUILD_LIBRARIES_MISSING` | route | A Linux package build was asked for on a system without SDL3's or Vulkan's development files (headers and link libraries), which a game is compiled and linked against. The message names each missing piece and the package that provides it. When the check of Vulkan's files could not give an answer (no Make or compiler, a Makefile or `LIBS` that Make or the shell cannot read, or a link that reports neither a definition nor an unresolved reference of the loader's entry point `vkGetInstanceProcAddr`), the message says so and why; a check with no answer never passes. Nothing was generated or compiled. `nk_cli.py build-package` reports it as a failed `preflight`, which the player shows as "Build not started". |
 | `BUILD_TOOLCHAIN_MISSING` | player | The build tools are not installed. |
+| `BUILD_TOOLS_BLOCKED` | player | Build, or Settings > Notices, found something in the downloaded build tools folder that downloading the tools again cannot replace: a folder where a tool's file belongs, a file where a folder belongs, or a link or junction inside the folder (the whole folder may be moved and replaced by a link or junction; a link to a folder that cannot be found is reported here too). No download was offered and nothing was changed. The card names the folder and the path; moving that item away, or Remove build tools in Settings, clears it. |
+| `BUILD_TOOLS_UNCHECKED` | player | Build, or Settings > Notices, could not finish checking the downloaded build tools: a file or folder in the build tools folder could not be read (access denied, a disconnected drive), or `installed.json` lists more files than the player checks or a GCC version it cannot read. Nothing was downloaded or changed. The card names the folder and what stopped the check, and Build offers Try again. |
 | `CACHE_CLEAR_FAILED` | player | Some files in the shared-library cache could not be removed. |
 | `CANCELLED` | decrypt, disc, player | The operation was cancelled; nothing was kept. |
 | `CHEAT_DB_BAD_ARGUMENT` | player | A cheat database step was given no pinned source, file or transport. |
@@ -393,7 +395,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `CHEAT_DB_IO_ERROR` | player | The cheat database could not be read or written in the user data folder. |
 | `CHEAT_DB_LIST_INVALID` | player | The list of cheat database sources is not valid, or names a source that is not pinned. |
 | `CHEAT_DB_LIST_VERSION` | player | The list of cheat database sources is a newer version than this player reads. |
-| `CHEAT_DB_NOT_A_DATABASE` | player | The file is not a usable cheat database. It may contain a cheat outside every game or a cheat that starts enabled. |
+| `CHEAT_DB_NOT_A_DATABASE` | player | The file is not a usable cheat database: it is not a CWCheat file, it has a cheat outside every game's `_S` line, or no game in it has a cheat. A cheat's state character is not a reason: `_C1` and a typo such as `_CO` are imported off. Nothing is changed. |
 | `CHEAT_DB_NOT_REACHED` | player | The cheat database host did not answer. |
 | `CHEAT_DB_OUT_OF_MEMORY` | player | There was not enough memory to hold the cheat database. |
 | `CHEAT_DB_REDIRECT_REFUSED` | player | The cheat database answer came from a host other than `raw.githubusercontent.com`. |
@@ -404,7 +406,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `DATA_DIR_UNAVAILABLE` | route, player | Nakagawa's data folder is not available. |
 | `DESTINATION_WRITE_FAILED` | player | A verified download could not be moved into place, or its downloads folder could not be prepared. |
 | `DISC_IMPORT_FAILED` | player | The launcher could not copy the picked Android document into its library. The message names the cause. |
-| `DISC_PATH_TOO_LONG` | player | The disc image picked in the file picker is in a folder too deep to read, so it was not added. |
+| `DISC_PATH_TOO_LONG` | player | The disc image picked in the file picker, or dropped alone on the window, is in a folder too deep to read, so it was not added. |
 | `DISK_FULL` | player | The disk is full. |
 | `DISK_WRITE_FAILED` | player | The Python runtime's staging folder could not be prepared, or its files could not be moved into app data. |
 | `ERROR_UNKNOWN` | player | The player raised an error without a code. This is a defect in the player. |

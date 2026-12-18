@@ -102,10 +102,28 @@ typedef struct {
     bool installed;
 } PackagePrerequisite;
 
+/* What the check of installed build tools found, in rising order: the worst finding is
+ * the answer. INCOMPLETE is what downloading the tools again puts right (a missing or
+ * empty file, a missing folder, a damaged record). BLOCKED is something in the way that a
+ * download cannot replace, so no download is offered for it: a folder or link where a
+ * file belongs, a file or link where a folder belongs, or a link or junction below the
+ * tools folder (the tools folder itself may be one, to a folder the player moved it to).
+ * UNCHECKED is a lookup that failed or a record past the player's limits: nothing is
+ * known, so nothing is offered. */
+typedef enum {
+    PACKAGE_TOOLS_OK, PACKAGE_TOOLS_INCOMPLETE, PACKAGE_TOOLS_BLOCKED, PACKAGE_TOOLS_UNCHECKED
+} PackageToolsStatus;
+
+#define PACKAGE_TOOLS_PROBLEM_MAX (NK_MAX_PATH + 128)
+
 typedef struct {
     PackagePrerequisite items[PACKAGE_BUILDER_MAX_PREREQUISITES];
     size_t count;
     uint64_t total_bytes;
+    PackageToolsStatus status;
+    /* The first finding at that status, a path below the tools folder and what is wrong
+     * with it ("msys64/ucrt64/bin/x.dll is empty"); empty when the status is OK. */
+    char problem[PACKAGE_TOOLS_PROBLEM_MAX];
 } PackagePrerequisiteList;
 
 #define PACKAGE_BUILD_MAX_OUTPUT_LINES 8
@@ -187,6 +205,11 @@ typedef struct {
     bool is_complete;
     bool is_failed;
     bool is_cancelled;
+    /* A cancelled build whose process had not ended after the terminate wait: the
+       session keeps its process handle, package_builder_poll reaps it once it ends,
+       and until then no build starts in this session and the build tools stay in
+       use (#4456). is_building is false meanwhile. */
+    bool stop_pending;
     int exit_code;
     /* The drive the build writes to (the user data root, else the logs folder), and
        what was measured on it when the build failed: disk_nearly_full when fewer than
@@ -326,11 +349,17 @@ void package_builder_mark_prerequisites_installed(PackagePrerequisiteList *list,
                                                    const char *data_root);
 void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *list,
                                                       const char *prerequisites_root);
-/* True when <data_root>/prerequisites/installed.json exists (a per-user build-tools
- * install is present) and at least one pinned artifact is not counted as installed
- * (for example, a pre-#3457 MSYS2 record without a "package" object, #3480). */
-bool package_builder_per_user_prerequisites_incomplete(const char *cli_path,
-                                                       const char *data_root);
+/* No per-user install means the system tools may be used. problem (may be NULL) gets
+ * the list's problem line. */
+PackageToolsStatus package_builder_per_user_tools_status(const char *cli_path, const char *data_root,
+                                                         char *problem, size_t problem_size);
+/* The folder GCC keeps cc1 and collect2 in is named for the GCC version alone: "16.2.0"
+ * for the pinned package version "16.2.0-6", or for "1~16.2.0-6" with an MSYS2 epoch
+ * (which pacman writes "1:"). False for a version it cannot read. */
+bool package_builder_gcc_version_folder(const char *package_version, char *out, size_t out_size);
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+extern NkEntryKind (*package_builder_inspect_entry)(const char *, uint64_t *);
+#endif
 
 /* Bundled build prerequisites (#1285). A release zip carries the pinned tree in
  * prereqs/ beside bin/ and source/: the python/, msys64/ and notices/ layout of
@@ -528,6 +557,13 @@ void package_builder_request_prerequisite_cancel(
 bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
                                             char *error_message, size_t error_message_size);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* Test only: package_builder_remove_downloaded_tools calls hook with each build lock's path
+   after the listing and before the probe, so a test can change the file in between. NULL
+   clears it. */
+void package_builder_test_set_lock_probe_hook(void (*hook)(const char *lock_path, void *ctx),
+                                              void *ctx);
+#endif
 /* Delete the shared library cache, <data_root>/cache/shared-libraries: the compiled
  * system libraries builds share (#1306), which live only there. A missing cache
  * counts as cleared. */
@@ -598,6 +634,8 @@ NkResult package_builder_start(
 
 /* Poll for newly streamed lines and child process completion. */
 void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms);
+/* Check for a result before acting on input, without advancing the elapsed clock. */
+void package_builder_refresh(PackageBuildSession *session);
 
 /* Terminate child process cleanly and transition to CANCELLED. */
 void package_builder_cancel(PackageBuildSession *session);

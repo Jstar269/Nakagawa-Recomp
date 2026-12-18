@@ -2050,38 +2050,59 @@ class TestFlightSmokeProjection(unittest.TestCase):
                 "terminal": {"sequence": len(events)}}
 
     @staticmethod
-    def _count_bundle(frames, host_presents):
+    def _count_bundle(frames, host_presents, extra_ticks=0):
         events = [
             {"class": "ge", "kind": kind}
             for kind in (20, 25, 26, 27)
         ]
-        events.extend(
-            {"class": "present", "kind": 28,
-             "arg0": 0x04000000, "arg1": 3, "arg2": 512, "arg3": frame}
-            for frame in range(frames)
-        )
-        events.extend(
-            {"class": "present", "kind": 29}
-            for _ in range(host_presents)
-        )
+        tick = 2
+        for frame in range(frames):
+            events.append({"class": "present", "kind": 28,
+                           "arg0": 0x04000000, "arg1": 3, "arg2": 512, "arg3": tick})
+            # The next fill can span extra VBLANKs before the second SetFrameBuf.
+            for _ in range(1 + (extra_ticks if frame == 0 else 0)):
+                tick += 1
+                if host_presents:
+                    events.append({"class": "present", "kind": 29, "arg3": tick})
+                    host_presents -= 1
+        for _ in range(host_presents):
+            tick += 1
+            events.append({"class": "present", "kind": 29, "arg3": tick})
         return {"events": events}
 
-    def test_host_present_count_allows_measured_windows_timing_range(self):
-        for count in (30, 31, 60):
-            with self.subTest(count=count):
+    def test_host_present_count_allows_changed_scanout_on_extra_vblanks(self):
+        for count, extra in ((30, 0), (31, 0), (60, 0), (61, 1), (62, 2)):
+            with self.subTest(count=count, extra=extra):
                 self.assertEqual(
                     display_generator._require_flight_event_counts(
-                        self._count_bundle(60, count), 60, "measured"
+                        self._count_bundle(60, count, extra), 60, "measured"
                     ),
                     count,
                 )
-        for count in (29, 61):
-            with self.subTest(count=count), self.assertRaisesRegex(
-                RuntimeError, "outside measured range 30..60"
+        for count, extra in ((29, 0), (61, 0), (62, 1)):
+            with self.subTest(count=count, extra=extra), self.assertRaisesRegex(
+                RuntimeError, rf"outside VBLANK range 30\.\.{60 + extra}$"
             ):
                 display_generator._require_flight_event_counts(
-                    self._count_bundle(60, count), 60, "out-of-range"
+                    self._count_bundle(60, count, extra), 60, "out-of-range"
                 )
+
+    def test_spare_vblanks_cannot_cover_a_duplicate_or_an_exit_present(self):
+        bundle = self._count_bundle(60, 61, extra_ticks=2)
+        presents = [e for e in bundle["events"] if e["kind"] == 29]
+        presents[1]["arg3"] = presents[0]["arg3"]
+        with self.assertRaisesRegex(RuntimeError, "host present at VBLANK"):
+            display_generator._require_flight_event_counts(bundle, 60, "duplicate")
+
+        bundle = self._count_bundle(60, 62, extra_ticks=2)
+        events = bundle["events"]
+        # Move the first present to a new tick after the final flip.
+        first = next(e for e in events if e["kind"] == 29)
+        events.remove(first)
+        first["arg3"] = events[-1]["arg3"] + 1
+        events.append(first)
+        with self.assertRaisesRegex(RuntimeError, "after the final SetFrameBuf"):
+            display_generator._require_flight_event_counts(bundle, 60, "exit")
 
     def test_guest_event_counts_and_set_framebuf_arguments_stay_exact(self):
         bundle = self._count_bundle(60, 31)
@@ -6563,8 +6584,7 @@ class TestProductStatusCopy(unittest.TestCase):
         about = launcher_c_source(ROOT / "src/player/ui/scr_about.c")
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*ABOUT_ID_LEAD,", "ABOUT_INTRO",
-            "A PSP static recompiler: your own game, recompiled to run natively. Your games "
-            "stay on this PC, and Nakagawa only goes online when you say yes.", english,
+            "A new, recompiled life for your PSP games.", english,
         )
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*0x50000201u,", "ABOUT_LICENCE_VERSION",
@@ -6572,9 +6592,7 @@ class TestProductStatusCopy(unittest.TestCase):
         )
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*0x50000202u,", "ABOUT_LICENCE_SUMMARY",
-            "Free software. Nakagawa's own code also allows later GPL versions; two "
-            "included parts are version 3 only. Third-party parts keep their own licences.",
-            english,
+            "Free and open source. Third-party parts keep their own licences.", english,
         )
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*ABOUT_ID_NOTICE,", "ABOUT_TRADEMARK_NOTICE",
@@ -6588,24 +6606,22 @@ class TestProductStatusCopy(unittest.TestCase):
         # The note names the host: "this PC" on a desktop, "this device" on Android.
         self.assertEqual(
             english["WIZARD_PRIVACY_NOTE"],
-            '"Your games stay on this PC. Nakagawa only goes online when you say yes, and it '
-            'tells you first what it will send or download. Your disc is decrypted right '
-            'here, and firmware is refused."',
+            '"Your games stay on this PC. Offline by default."',
         )
         self._assert_ui_copy(
             wizard, r"\bwizard_text\(ui,\s*6u,\s*pc\s*\?\s*NK_UI_STR\(WIZARD_PRIVACY_NOTE\)\s*:",
             "WIZARD_PRIVACY_NOTE_DEVICE",
-            "Your games stay on this device. Nakagawa only goes online when you say yes, "
-            "and it tells you first what it will send or download. Your disc is decrypted "
-            "right here, and firmware is refused.", english,
+            "Your games stay on this device. Offline by default.", english,
         )
         # The opt-in network features upload and download more than build tools (docs/SETUP.md,
         # "Network use"), so the privacy promise names what holds in every configuration (#4089).
+        # About keeps only the one-line opening and the Welcome page carries the promise (#4754).
         for key in ("ABOUT_INTRO", "WIZARD_PRIVACY_NOTE", "WIZARD_PRIVACY_NOTE_DEVICE"):
             with self.subTest(key=key):
                 self.assertNotIn("never uploads", english[key])
                 self.assertNotIn("only the build tools", english[key])
-                self.assertIn("only goes online when you say yes", english[key])
+                if key != "ABOUT_INTRO":
+                    self.assertIn("Offline by default", english[key])
         wizard_copy = re.sub(r"\bNK_UI_STR\((\w+)\)", lambda match: english[match[1]], wizard)
         self.assertNotIn("key file", wizard_copy)
         self.assertNotIn("or create runtime packages", wizard_copy)

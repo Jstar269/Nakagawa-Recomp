@@ -7,8 +7,9 @@
 > image, or from the decrypted `EBOOT.elf` in the title's folder for an encrypted disc (the
 > player decrypts it from the user's disc, #1494), and the
 > player consumes the resulting package. The player checks each disc against Redump's PSP
-> list, and the release ZIP carries the pinned build tools in `prereqs/`. Installers and a
-> precompiled, compiler-free end-user route (#308) are not built.
+> list, and the release ZIP carries the pinned build tools in `prereqs/`. The per-user Windows
+> installer is built by `tools/build_installer.py` and checked in CI; a precompiled,
+> compiler-free end-user route (#308) is not built.
 
 ## 1. Context and Goals
 
@@ -96,7 +97,7 @@ first and each OS is a thin wrapper around them):
 
 | Target Environment | Packaging Strategy | Binary Artifacts |
 | --- | --- | --- |
-| **Windows x86-64** | Portable ZIP, and beside it an optional per-user `Setup.exe` with the same files ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208), [`SETUP.md`](SETUP.md#windows-installer-setupexe)). No MSI or MSIX | `nakagawa_player.exe`, `bin/nakagawa_core.dll` (or static), `build/<game>/<game>.exe`, SDL3.dll, SDL3_ttf.dll + resolved closure, `THIRD_PARTY_NOTICES/` |
+| **Windows x86-64** | Portable ZIP, and beside it an optional per-user `Setup.exe` with the same files ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208), [`SETUP.md`](SETUP.md#windows-installer-setupexe)). No MSI or MSIX | `nakagawa_player.exe` (`nakagawa_core` linked statically), `build/<game>/<game>.exe`, SDL3.dll, SDL3_ttf.dll + resolved closure, `THIRD_PARTY_NOTICES/` |
 | **Linux / Steam Deck** | Tarball plus a per-user `.desktop` entry, written by the same stager (`tools/stage_install.py`). No AppImage. No Flatpak: its sandbox conflicts with the host compiler the player needs | `nakagawa_player`, `bin/<game>`, `libSDL3.so` |
 | **macOS ARM64** | Not supported; an App Bundle (`Nakagawa.app`) is the intended form | `Nakagawa.app/Contents/MacOS/nakagawa_player`, helper executables in `MacOS/` |
 | **Android** | Not supported for play; a development APK holds the launcher and the showcase demos (see `ANDROID_DEVELOPMENT.md`). The user may move their own packages and saves to their own device; Experimental: `nk_cli.py build-package --target android` builds a disc's stock package on the PC into `exports/android/<disc id>/`, laid out as the app's package inbox | the APK's native libraries |
@@ -521,8 +522,8 @@ the Python digest; `tests/native/test_player_state.c` and
 values from `package.json` alone (`nk_title_manifest_aot_package_build_identity`).
 A game can have several packages (the authentic one, and one for each Ace
 variant it was built as). Each is built on its own and records its own values,
-and the player judges the one the game's settings select, which is the one
-PLAY starts and a rebuild builds.
+and the card judges the one the game's settings select. PLAY starts that
+package and a normal rebuild builds it.
 A package whose values differ is *outdated*: rebuilding it compiles this
 version's runtime, and regenerates its C when the translator changed. These
 are exactly the components the build tools compare before they reuse a
@@ -547,6 +548,11 @@ What the player does (it suggests a rebuild and never forces one):
   answer records the version, so the prompt shows once per update.
   `rebuild_prompt_version` is an optional key: a file without it has never
   shown the prompt.
+* When a game has other old builds, the update prompt and the launch reminder
+  offer to rebuild those too. Rebuild all in the library and Rebuild on the
+  game's page open the same choice. The main button still rebuilds only the
+  version selected for play. The extra choice includes every old build the
+  player can still make for those games, even if the play mode changes later.
 * After Later, a library line ("N games were built by an older Nakagawa.")
   offers Rebuild all and Hide. Hide lasts for the session; the line comes back
   at the next start while outdated games remain.
@@ -559,13 +565,14 @@ What the player does (it suggests a rebuild and never forces one):
   A build you started on its own still opens the build card. The library line counts ("Rebuilding 2 of 5", or
   "Building 2 of 5" once the queue holds a first build) and each card shows
   its state, its place in the queue and its compile progress. The line and
-  the cards count the same games: the ones this run of the queue builds, with
+  the cards count the same packages: the ones this run of the queue builds, with
   the finished ones first, so the game behind "Rebuilding 2 of 5" is followed
   by "Queued 3 of 5". A queued game that turns out to need no build (it was
   rebuilt on its own in the meantime) leaves the run and is not counted. A
-  game can be
-  played until its own rebuild starts; while it runs, that game cannot launch
-  and its card says why. A game whose disc image is missing is skipped and its
+  game can be played until a rebuild of one of its packages starts. While any
+  of them rebuilds, that game cannot launch, even when the package PLAY starts
+  is another one and is ready: PLAY shows REBUILDING… and the card says why.
+  A game whose disc image is missing is skipped and its
   card asks for the disc again; a failed or cancelled build is noted on its
   card and the queue moves on.
 * The same queue takes first builds: a game with no package offers Add to
@@ -581,26 +588,31 @@ What the player does (it suggests a rebuild and never forces one):
   If that build would have opened an error card, the card appears when you return to the Library. The build
   card says how many games follow.
 * The queue survives a restart in `rebuild-queue.json` beside `settings.json`:
-  `{"format": "nakagawa-rebuild-queue", "schema_version": 2, "titles":
+  `{"format": "nakagawa-rebuild-queue", "schema_version": 3, "titles":
   [{"disc_id": "...", "kind": "build" | "rebuild", "state": "pending" |
   "done" | "missing_disc" | "failed"}]}`, in queue order. A build that was
-  running is saved as `pending` and starts again. A schema 1 file (no `kind`,
-  every title a rebuild) is read as rebuilds and rewritten as schema 2. A file
+  running is saved as `pending` and starts again. A rebuild can also name a
+  `variant` (empty for Authentic, the package ID for Ace). Without it, the
+  build follows PLAY when its turn comes. Schemas 1 (all rebuilds) and 2
+  keep that behavior and are rewritten as schema 3. A file
   with another format or an unknown member is left in place and not resumed;
   a file with a newer `schema_version` is not resumed and is never replaced or
   removed. The file goes when nothing is pending.
 * The person's Pause is the marker file `rebuild-queue-paused` beside it, there
   only while a queue is paused; its presence is the whole record and its bytes
   are never read. A paused queue's build that was running starts again only
-  after Resume. The queue file keeps the shape every released player reads, so
-  an older player resumes the queue and ignores the pause. A marker with no
+  after Resume. An older player that understands schema 2 leaves a schema 3
+  queue and its pause marker alone. A marker with no
   queue file beside it (an older player finished the queue) is removed at
   start.
 
 A rebuild never removes the old package first. The build runs in the
 content-addressed cache entry, is validated, copied next to the package,
 validated again, and only then swapped in, with the old package moved back if
-the swap fails (`_promote_cache_entry` in `tools/nk_cli.py`). A failed or
+the swap fails (`_promote_cache_entry` in `tools/nk_cli.py`). It also stays on
+disk until the title's identity record is written, and goes back if that write
+fails or the build is cancelled during it (a process killed outright cannot run
+this step). A failed or
 cancelled build therefore leaves the old package in place and launchable. The
 one gap is a build stopped between the swap's two renames, which leaves the old
 package in `cache/packages/<DISC_ID>/previous-<package folder>-<n>`: the next

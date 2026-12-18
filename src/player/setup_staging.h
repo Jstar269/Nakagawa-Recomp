@@ -5,6 +5,7 @@
 #define NAKAGAWA_SETUP_STAGING_H
 
 #include "nk_types.h"
+#include "nk_platform.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -12,6 +13,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+const char *player_stage_extraction_text(NkHostKind host, NkResult result);
 
 typedef bool (*PlayerStageCancelCallback)(void *userdata);
 /* File counts track the stable inventory copied from the disc. They exclude
