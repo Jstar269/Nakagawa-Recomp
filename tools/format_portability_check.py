@@ -60,7 +60,7 @@ DEFAULT_CORE_SRCS = [
     "src/rt/vfpu_interp.c",
     "src/rt/iso_public.c",
     "src/rt/iso_dir_walk.c",
-    "src/rt/pgd_unavailable.c",
+    "src/rt/pgd.c",
     "src/rt/mpeg.c",
     "src/rt/pgf_public.c",
     "src/rt/savedata.c",
