@@ -2784,8 +2784,8 @@ static void test_failed_build_reason(void) {
             snprintf(expected, sizeof(expected), "Compiler missing.");
         } else {
             snprintf(expected, sizeof(expected),
-                     "The build helper ended unexpectedly during compile (exit %d). "
-                     "Run setup again to continue.", session.exit_code);
+                     "The build helper ended unexpectedly during compile (exit %d).",
+                     session.exit_code);
         }
         if (strcmp(boundary, expected) != 0 || !session.disk_free_measured ||
             session.disk_nearly_full) {
@@ -2815,8 +2815,8 @@ static void test_failed_build_reason(void) {
             snprintf(expected, sizeof(expected), "Compiler missing.");
         } else {
             snprintf(expected, sizeof(expected),
-                     "The build helper ended unexpectedly during compile (exit %d). "
-                     "Run setup again to continue.", session.exit_code);
+                     "The build helper ended unexpectedly during compile (exit %d).",
+                     session.exit_code);
         }
         ok = ok && strcmp(boundary, expected) == 0;
         if (!ok) {
@@ -2898,9 +2898,10 @@ static void test_reused_session_forgets_the_last_failure(void) {
 
     run_session_to_end(&session, "--pass-then-exit-three-build");
     assert(session.is_failed && !session.is_complete && session.exit_code == 3);
+    assert(strstr(session.failure_boundary, "Run setup") == NULL);
     if (strcmp(session.failure_boundary,
-               "The build helper ended unexpectedly during package (exit 3). "
-               "Run setup again to continue.") != 0 || session.failure_code[0]) {
+               "The build helper ended unexpectedly during package (exit 3).") != 0 ||
+        session.failure_code[0]) {
         fprintf(stderr, "  FAIL reused session: reason \"%s\", code \"%s\"\n",
                 session.failure_boundary, session.failure_code);
         assert(!"a reused session keeps no earlier reason or code");
