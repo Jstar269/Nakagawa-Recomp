@@ -9639,6 +9639,35 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["drop_notice"], "summary")
         self.assertEqual(frames[-1]["error"], "ISO_CORRUPT")  # the first image was looked at
 
+    def test_bracketed_drop_waits_for_complete_before_opening_a_disc(self) -> None:
+        # When SDL delivers a bracketed drop across multiple frames, the frame loop must not open
+        # a queued disc image before DROP_COMPLETE finishes the batch (#4808).
+        events = (
+            "DROP_BEGIN",
+            "DROP_FILE=Z:/dropped/first.iso",
+            "WAIT_MS=100",
+            "DROP_FILE=Z:/dropped/notes.txt",
+            "DROP_COMPLETE",
+            "WAIT_MS=100",
+        )
+        run = self.run_player("library", events)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        wait_step = events.index("WAIT_MS=100") + 1
+        complete_step = events.index("DROP_COMPLETE") + 1
+        wait_frames = [frame for frame in frames if int(frame["script_step"]) == wait_step]
+        self.assertGreaterEqual(len(wait_frames), 2, frames)
+        before_complete = [frame for frame in frames if int(frame["script_step"]) < complete_step]
+        self.assertTrue(before_complete, frames)
+        for frame in before_complete:
+            self.assertEqual(frame["view"], "library", frame)
+            self.assertEqual(frame["error"], "NONE", frame)
+            self.assertEqual(frame["drop_notice"], "none", frame)
+        self.assertEqual(frames[-1]["view"], "error")
+        self.assertEqual(frames[-1]["error"], "ISO_CORRUPT")
+        self.assertEqual(frames[-1]["drop_pending"], "0")
+        self.assertEqual(frames[-1]["drop_notice"], "summary")
+
     def test_a_lone_dropped_file_opens_and_gets_no_summary(self) -> None:
         run = self.run_player("library", ("DROP_FILE=Z:/dropped/only.iso", "WAIT_MS=100"))
         frames = run["frames"]
