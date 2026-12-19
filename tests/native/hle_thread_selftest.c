@@ -1033,6 +1033,14 @@ void sr_perf_vblank_latch(uint64_t gap_us, uint32_t periods, int masked) { (void
 void sr_perf_vblank_collapse(uint32_t owed, uint32_t periods) { (void)owed; (void)periods; }
 void sr_perf_vblank_coalesced(void) {}
 void sr_perf_vblank_service(uint32_t delivered) { (void)delivered; }
+/* A spy: perf.c owns the counters (profiler-selftest). Each blocked VBLANK wait reports how many
+ * VBLANKs its own service point delivered first (#4656). */
+unsigned g_vblank_wait_calls;
+uint32_t g_vblank_wait_owed[8];
+void sr_perf_vblank_wait(uint32_t owed_episodes) {
+    if (g_vblank_wait_calls < 8u) g_vblank_wait_owed[g_vblank_wait_calls] = owed_episodes;
+    g_vblank_wait_calls++;
+}
 void sr_perf_phase_report(int force) { (void)force; }
 void sr_perf_shutdown(void) {}
 /* A spy, not the mechanism: perf.c owns the real end-of-process list (profiler-selftest runs
@@ -72989,6 +72997,46 @@ static void test_pad_late_through_the_boundary(void) {
     pad_late_teardown();
 }
 
+/* #4656: a VBLANK wait reports how many VBLANKs its own service point delivered before the
+ * thread registered, so a wait that found an edge due and undelivered is told from one that did
+ * not. Counting only: the wait still blocks for the next edge either way.
+ *
+ * MUTANT: report the pending count after the service point (always 0), or count every wait as
+ * owed -- the 0 and the 3 below fail. */
+static void test_vblank_wait_reports_owed_episodes(void) {
+    reset_fixture();
+    sr_hle_init();
+    const int saved_enabled = sr_perf_enabled;
+    sr_perf_enabled = 1;
+    g_vblank_wait_calls = 0;
+    /* Nothing owed: the source is saturated, so the wait's service point has nothing to deliver. */
+    TCB *a = liveness_start_waiter(pad_other_wait_body, 0x2d21u, 30);
+    s_cur = -1;
+    expect(a && a->state == TH_WAIT_OBJ && a->wait_obj == VBLANK_WAIT_OBJ &&
+               g_vblank_wait_calls == 1u && g_vblank_wait_owed[0] == 0u,
+           "vblank wait: with nothing owed the wait reports 0 delivered");
+    liveness_finish_waiter(a);
+    /* Three periods have come due and none was delivered: the wait's own service point delivers
+     * all three, and the thread still blocks for the next edge. */
+    reset_fixture();
+    sr_hle_init();
+    g_vblank_wait_calls = 0;
+    s_pace_on = 0;
+    s_vbl_next_us = 0;
+    s_vbl_event_period_rem = 0;
+    s_vbl_count = 0;
+    s_vtime_us = (uint64_t)scheduler_vblank_delta(2u, 0u, NULL);
+    scheduler_latch_due_events();
+    expect(s_pending_vblanks == 3u, "vblank wait: three periods are owed before the wait");
+    TCB *b = liveness_start_waiter(pad_other_wait_body, 0x2d22u, 30);
+    s_cur = -1;
+    expect(b && b->state == TH_WAIT_OBJ && b->wait_obj == VBLANK_WAIT_OBJ &&
+               g_vblank_wait_calls == 1u && g_vblank_wait_owed[0] == 3u && s_vbl_count == 3u,
+           "vblank wait: the wait's service point delivers the 3 owed and reports them");
+    liveness_finish_waiter(b);
+    sr_perf_enabled = saved_enabled;
+}
+
 static void test_ctrl_sampling_contract(void) {
     reset_fixture();
     sr_hle_init();
@@ -83618,6 +83666,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_bulk_clock_reads_are_side_effect_free();
     test_display_queries_do_not_progress_display();
     test_vcount_tracks_elapsed_source_periods();
+    test_vblank_wait_reports_owed_episodes();
     test_vcount_freezes_while_cpu_interrupts_are_masked();
     test_vcount_credits_one_deferred_period_on_resume();
     test_route_observer_waits_for_guest_scanout_state();

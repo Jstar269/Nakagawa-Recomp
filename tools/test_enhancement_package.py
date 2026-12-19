@@ -10180,8 +10180,11 @@ uint64_t sched_vblank_period_ns(void) { return PERIOD_NS; }
 static int pad_refresh_possible(void) { return 1; }
 static int pad_refresh_live(void) { return 1; }
 static void vtime_refresh(void) {}
+static uint64_t s_vblank_episodes_served;
+int sr_perf_enabled;
+void sr_perf_vblank_wait(uint32_t owed_episodes) { (void)owed_episodes; }
 static void scheduler_service_pending(void) {
-    while (next_vblank <= now) { counter++; next_vblank += PERIOD_NS; }
+    while (next_vblank <= now) { counter++; s_vblank_episodes_served++; next_vblank += PERIOD_NS; }
 }
 void sched_block_on(uint32_t obj) {
     (void)obj;
