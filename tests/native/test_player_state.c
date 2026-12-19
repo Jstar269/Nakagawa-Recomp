@@ -16656,8 +16656,9 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
     }
 #endif
 
-    /* An encrypted program and a file that is not a program are refused by name, and nothing
-       is written. */
+    /* An encrypted program the decryption boundary refuses (here a ~PSP header with no
+       container behind it, #5125) and a file that is not a program are refused by name, and
+       nothing is written. */
     {
         uint8_t encrypted[256];
         memset(encrypted, 0, sizeof(encrypted));
@@ -16665,14 +16666,13 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
         pbp = homebrew_pbp("Encrypted", encrypted, sizeof(encrypted), NULL, 0, &pbp_len);
         write_binary_file(other_path, pbp, pbp_len);
         free(pbp);
-        psn_test_refused(other_path, "PBP_ENCRYPTED_EXECUTABLE_UNSUPPORTED",
-                         "holds an encrypted program");
+        psn_test_refused(other_path, "MALFORMED_INPUT", "holds an encrypted program");
 
         memset(encrypted, 0x5A, sizeof(encrypted));
         pbp = homebrew_pbp("Not a program", encrypted, sizeof(encrypted), NULL, 0, &pbp_len);
         write_binary_file(other_path, pbp, pbp_len);
         free(pbp);
-        psn_test_refused(other_path, "PBP_PACKAGE_UNSUPPORTED", "Only unencrypted homebrew");
+        psn_test_refused(other_path, "PBP_PACKAGE_UNSUPPORTED", "Only homebrew");
     }
 
     /* A homebrew program that packs extra data into its DATA.PSAR is still a program: an MG
@@ -16765,7 +16765,7 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
         /* A program too short to hold an ELF header. */
         pbp = homebrew_pbp("Tiny", tiny, sizeof(tiny), NULL, 0, &pbp_len);
         write_binary_file(other_path, pbp, pbp_len);
-        psn_test_refused(other_path, "PBP_PACKAGE_UNSUPPORTED", "Only unencrypted homebrew");
+        psn_test_refused(other_path, "PBP_PACKAGE_UNSUPPORTED", "Only homebrew");
         free(pbp);
 
         /* A program header table, section table or module-info record outside the program. */
@@ -16773,20 +16773,20 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
         psp_seal_put32le(hostile + 28, 0x00100000u); /* e_phoff */
         pbp = homebrew_pbp("Phdr outside", hostile, 88u, NULL, 0, &pbp_len);
         write_binary_file(other_path, pbp, pbp_len);
-        psn_test_refused(other_path, "PBP_PACKAGE_UNSUPPORTED", "Only unencrypted homebrew");
+        psn_test_refused(other_path, "PBP_PACKAGE_UNSUPPORTED", "Only homebrew");
         free(pbp);
         memcpy(hostile, real_user_exec, sizeof(real_user_exec));
         psp_seal_put32le(hostile + 32, 0x00100000u); /* e_shoff */
         pbp = homebrew_pbp("Section table outside", hostile, sizeof(real_user_exec), NULL, 0,
                            &pbp_len);
         write_binary_file(other_path, pbp, pbp_len);
-        psn_test_refused(other_path, "PBP_PACKAGE_UNSUPPORTED", "Only unencrypted homebrew");
+        psn_test_refused(other_path, "PBP_PACKAGE_UNSUPPORTED", "Only homebrew");
         free(pbp);
         memcpy(hostile, program, 88u);
         psp_seal_put32le(hostile + 64, 0x08800000u); /* p_paddr: a record that is not in the file */
         pbp = homebrew_pbp("Module info outside", hostile, 88u, NULL, 0, &pbp_len);
         write_binary_file(other_path, pbp, pbp_len);
-        psn_test_refused(other_path, "PBP_PACKAGE_UNSUPPORTED", "Only unencrypted homebrew");
+        psn_test_refused(other_path, "PBP_PACKAGE_UNSUPPORTED", "Only homebrew");
         free(pbp);
         /* A stripped fixed-address executable keeps no record the file can reach. */
         memcpy(hostile, real_user_exec, sizeof(real_user_exec));
@@ -16794,7 +16794,7 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
         pbp = homebrew_pbp("Stripped executable", hostile, sizeof(real_user_exec), NULL, 0,
                            &pbp_len);
         write_binary_file(other_path, pbp, pbp_len);
-        psn_test_refused(other_path, "PBP_PACKAGE_UNSUPPORTED", "Only unencrypted homebrew");
+        psn_test_refused(other_path, "PBP_PACKAGE_UNSUPPORTED", "Only homebrew");
         free(pbp);
 
         /* A bad icon (not a PNG, or over the size bound) is left out; the program still imports. */
@@ -16831,6 +16831,211 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
                                            sizeof(message)));
         assert(nk_platform_path_missing(again.iso_path) && nk_platform_path_missing(partial));
     }
+
+    assert(nk_platform_set_app_data_dir_override(NULL));
+    assert(test_remove_tree(base));
+}
+
+/* payload sealed under one built-in game tag recipe with the given module attribute
+   (0x0800 is the VSH level), as seal_with_builtin_recipe seals it otherwise. */
+static size_t seal_with_builtin_recipe_as(uint8_t *out, size_t cap, const uint8_t *payload,
+                                          size_t payload_len, uint32_t recipe_tag,
+                                          uint16_t attribute) {
+    const NkPspBuiltinTag *recipe = NULL;
+    char vault_name[32];
+    for (size_t i = 0; i < nk_psp_builtin_tag_count; i++) {
+        if (nk_psp_builtin_tags[i].tag == recipe_tag) recipe = &nk_psp_builtin_tags[i];
+    }
+    assert(recipe != NULL && recipe->key != NULL);
+    snprintf(vault_name, sizeof(vault_name), "kirk.keyvault.%d", recipe->code);
+    return psp_seal_type2_as(out, cap, payload, payload_len, 0, (uint32_t)payload_len,
+                             recipe_tag, recipe->key, builtin_value(vault_name),
+                             builtin_value("kirk.cmd1.key"), attribute, 0u);
+}
+
+/* The package homebrew_pbp builds, written to path with another PARAM.SFO category (two
+   letters, in place of PSPSDK's "MG") and extra bytes in its DATA.PSAR. */
+static void encrypted_package_write(const char *path, const char *title, const uint8_t *program,
+                                    size_t program_len, const char *category,
+                                    size_t psar_len) {
+    size_t pbp_len = 0;
+    uint8_t *pbp = homebrew_pbp(title, program, program_len, NULL, 0, &pbp_len);
+    if (category != NULL) {
+        uint32_t data_start = (uint32_t)pbp[0x28 + 12] | ((uint32_t)pbp[0x28 + 13] << 8);
+        assert(strlen(category) == 2u && memcmp(pbp + 0x28 + data_start, "MG", 2) == 0);
+        memcpy(pbp + 0x28 + data_start, category, 2);
+    }
+    if (psar_len > 0) {
+        pbp = (uint8_t *)realloc(pbp, pbp_len + psar_len);
+        assert(pbp != NULL);
+        memset(pbp + pbp_len, 0x5A, psar_len);
+    }
+    write_binary_file(path, pbp, pbp_len + psar_len);
+    free(pbp);
+}
+
+/* #5125: a package whose DATA.PSP is a ~PSP container (signed homebrew) goes through the
+   decryption boundary a disc file goes through. Its program is decrypted and checked when the
+   package is picked, the package's own encrypted program goes into the private disc image, and
+   the disc route decrypts it from there into the title's folder, as it does a disc's. One that
+   can't be decrypted, a damaged or cut-short container, system software (by tag and by the VSH
+   attribute), a kernel-mode program and a program that is no PSP program after decryption
+   each stop with a named result, and nothing is written. A package that keeps data in a
+   DATA.PSAR the route does not read stops by name before any key is read. */
+static void test_encrypted_homebrew_package_decrypts(void) {
+    const char sep = nk_platform_path_separator();
+    char cache_root[NK_MAX_PATH];
+    char base[NATIVE_TEST_PATH_MAX + 64];
+    char data_root[NATIVE_TEST_PATH_MAX + 96];
+    char folder_path[NATIVE_TEST_PATH_MAX + 96];
+    char pbp_path[NATIVE_TEST_PATH_MAX + 128];
+    char other_path[NATIVE_TEST_PATH_MAX + 128];
+    char decrypted[NATIVE_TEST_PATH_MAX + 256];
+    char code[64];
+    char message[512];
+    unsigned char program[88];
+    unsigned char changed[88];
+    uint8_t sealed[0x150 + sizeof(real_kernel_exec) + 16];
+    size_t sealed_len, elf_len = 0;
+    uint8_t *elf;
+    PlayerPsnPackage package;
+    NkIsoMetadata *meta;
+    PlayerApp *app;
+    const PlayerPreflightCheck *check;
+
+    printf("[PLAYER_STATE_TEST] Subtest: an encrypted homebrew EBOOT.PBP is decrypted\n");
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(base, sizeof(base), "%s%cencrypted-homebrew-package", cache_root, sep);
+    assert(test_remove_tree(base));
+    snprintf(data_root, sizeof(data_root), "%s%cdata", base, sep);
+    snprintf(folder_path, sizeof(folder_path), "%s%cSIGNED", base, sep);
+    snprintf(pbp_path, sizeof(pbp_path), "%s%cEBOOT.PBP", folder_path, sep);
+    snprintf(other_path, sizeof(other_path), "%s%cOTHER%cEBOOT.PBP", base, sep, sep);
+    assert(nk_platform_mkdir_p(data_root));
+    assert(nk_platform_mkdir_p(folder_path));
+    snprintf(decrypted, sizeof(decrypted), "%s%cOTHER", base, sep);
+    assert(nk_platform_mkdir_p(decrypted));
+    assert(nk_platform_set_app_data_dir_override(data_root));
+
+    build_synthetic_mips_elf(program);
+    memset(program + 64, 0, 4); /* phdr[0].p_paddr 0: the program declares no module info */
+
+    /* Signed homebrew (a user-mode program built by the real PSPSDK, see the arrays above):
+       added like an unencrypted program, under the key of its image. */
+    sealed_len = seal_with_builtin_recipe(sealed, sizeof(sealed), real_user_exec,
+                                          sizeof(real_user_exec), 0xD91613F0u, 0xD91613F0u);
+    encrypted_package_write(pbp_path, "Signed Homebrew", sealed, sealed_len, NULL, 0);
+    assert(player_psn_package_inspect(pbp_path, &package, code, sizeof(code), message,
+                                      sizeof(message)));
+    assert(package.homebrew && nk_disc_id_is_non_retail_key(package.disc_id));
+    assert(strcmp(package.title, "Signed Homebrew") == 0);
+    assert(player_psn_package_convert(&package, NULL, code, sizeof(code), message,
+                                      sizeof(message)));
+
+    /* The image holds the package's encrypted program, so the disc route decrypts it. */
+    meta = (NkIsoMetadata *)calloc(1, sizeof(*meta));
+    assert(meta != NULL);
+    assert(nk_iso_inspect(package.iso_path, meta) == NK_OK);
+    assert(meta->non_retail && strcmp(meta->disc_id, package.disc_id) == 0);
+    assert(meta->executables.eboot.kind == NK_ISO_EXEC_PSP_ENCRYPTED);
+
+    /* The disc check decrypts it with the built-in tables into the title's private folder,
+       checked as a PSP program first. */
+    app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    player_app_set_runtime_root(app, data_root);
+    snprintf(app->inspecting_game.disc_id, sizeof(app->inspecting_game.disc_id), "%s",
+             package.disc_id);
+    snprintf(app->inspecting_game.title_id, sizeof(app->inspecting_game.title_id),
+             "experimental-signed");
+    snprintf(app->inspecting_game.iso_path, sizeof(app->inspecting_game.iso_path), "%s",
+             package.iso_path);
+    app->inspecting_game.is_experimental = true;
+    snprintf(decrypted, sizeof(decrypted), "%s%ctitles%c%s%cdecrypted%cEBOOT.elf", data_root,
+             sep, sep, package.disc_id, sep, sep);
+    assert(nk_platform_path_missing(decrypted));
+    player_app_build_compatibility_preflight(app, true, true, &meta->executables);
+    check = find_preflight_check(&app->wizard.preflight, "EXECUTABLE");
+    assert(check && check->status == PREFLIGHT_OK);
+    assert(strstr(check->message, "decrypted from the disc with the built-in tables") != NULL);
+    elf = psn_test_read_file(decrypted, &elf_len);
+    assert(elf != NULL && elf_len == sizeof(real_user_exec) &&
+           memcmp(elf, real_user_exec, elf_len) == 0);
+    free(elf);
+    free(app);
+    free(meta);
+
+    /* The rest are refused by name, and nothing is written; each stops at the check it is
+       about, before the synthetic program's own layout is looked at. A damaged container:
+       one byte of the encrypted program changed. */
+    sealed_len = seal_with_builtin_recipe(sealed, sizeof(sealed), program, sizeof(program),
+                                          0xD91613F0u, 0xD91613F0u);
+    sealed[0x150 + 8] ^= 0x01u;
+    encrypted_package_write(other_path, "Damaged", sealed, sealed_len, NULL, 0);
+    sealed[0x150 + 8] ^= 0x01u;
+    psn_test_refused(other_path, "INTEGRITY_FAILURE", "looks damaged or changed");
+
+    /* Malformed sizes fail closed: a container cut short, and one declaring more bytes than
+       it has. */
+    encrypted_package_write(other_path, "Cut short", sealed, sealed_len - 16u, NULL, 0);
+    psn_test_refused(other_path, "MALFORMED_INPUT", "looks damaged or changed");
+    {
+        uint8_t oversized[0x150 + 96];
+        assert(sealed_len <= sizeof(oversized));
+        memcpy(oversized, sealed, sealed_len);
+        psp_seal_put32le(oversized + 0x2C, 0xFFFFFFF0u);
+        encrypted_package_write(other_path, "Oversized", oversized, sealed_len, NULL, 0);
+        psn_test_refused(other_path, "MALFORMED_INPUT", "looks damaged or changed");
+    }
+
+    /* A tag the game tables do not carry. */
+    for (size_t i = 0; i < nk_psp_builtin_tag_count; i++) {
+        assert(nk_psp_builtin_tags[i].tag != 0x4E4B5A01u);
+    }
+    sealed_len = seal_with_builtin_recipe(sealed, sizeof(sealed), program, sizeof(program),
+                                          0xD91613F0u, 0x4E4B5A01u);
+    encrypted_package_write(other_path, "Unknown tag", sealed, sealed_len, NULL, 0);
+    psn_test_refused(other_path, "KEY_REQUIRED", "doesn't cover yet");
+
+    /* System software: an updater's tag, and a header that declares the VSH level under a
+       game tag (the rule for a loose file or a package). */
+    sealed_len = seal_with_builtin_recipe(sealed, sizeof(sealed), program, sizeof(program),
+                                          0xD91613F0u, 0x0B000000u);
+    encrypted_package_write(other_path, "Updater tag", sealed, sealed_len, NULL, 0);
+    psn_test_refused(other_path, "FIRMWARE_OUT_OF_SCOPE", "firmware");
+    sealed_len = seal_with_builtin_recipe_as(sealed, sizeof(sealed), program, sizeof(program),
+                                             0xD91613F0u, 0x0800u);
+    encrypted_package_write(other_path, "VSH module", sealed, sealed_len, NULL, 0);
+    psn_test_refused(other_path, "FIRMWARE_OUT_OF_SCOPE", "system software");
+
+    /* After decryption: a kernel-mode program, and an ELF that is no PSP program. */
+    sealed_len = seal_with_builtin_recipe(sealed, sizeof(sealed), real_kernel_exec,
+                                          sizeof(real_kernel_exec), 0xD91613F0u, 0xD91613F0u);
+    encrypted_package_write(other_path, "Kernel program", sealed, sealed_len, NULL, 0);
+    psn_test_refused(other_path, "HOMEBREW_KERNEL_MODE_UNSUPPORTED", "kernel-mode homebrew");
+    memcpy(changed, program, sizeof(program));
+    changed[18] = 3; /* e_machine: x86, not MIPS */
+    sealed_len = seal_with_builtin_recipe(sealed, sizeof(sealed), changed, sizeof(changed),
+                                          0xD91613F0u, 0xD91613F0u);
+    encrypted_package_write(other_path, "Not MIPS", sealed, sealed_len, NULL, 0);
+    psn_test_refused(other_path, "VALIDATION_FAILURE", "not a PSP program it can run");
+    /* A MIPS program the disc route would not keep: the synthetic one declares no module
+       information, so it has no start entry under the shared ELF32/MIPS layout rule. */
+    sealed_len = seal_with_builtin_recipe(sealed, sizeof(sealed), program, sizeof(program),
+                                          0xD91613F0u, 0xD91613F0u);
+    encrypted_package_write(other_path, "No start entry", sealed, sealed_len, NULL, 0);
+    psn_test_refused(other_path, "VALIDATION_FAILURE", "not a PSP program it can run");
+
+    /* A package that is no UMD image and keeps data in its DATA.PSAR: refused by name. The
+       same program with an empty DATA.PSAR under that category is added. */
+    sealed_len = seal_with_builtin_recipe(sealed, sizeof(sealed), real_user_exec,
+                                          sizeof(real_user_exec), 0xD91613F0u, 0xD91613F0u);
+    encrypted_package_write(other_path, "Store package", sealed, sealed_len, "EG", 4096u);
+    psn_test_refused(other_path, "PBP_PACKAGE_UNSUPPORTED", "DATA.PSAR");
+    encrypted_package_write(other_path, "Store package", sealed, sealed_len, "EG", 0);
+    assert(player_psn_package_inspect(other_path, &package, code, sizeof(code), message,
+                                      sizeof(message)));
+    assert(package.homebrew);
 
     assert(nk_platform_set_app_data_dir_override(NULL));
     assert(test_remove_tree(base));
@@ -17249,6 +17454,37 @@ static void test_psn_package_imports_as_its_iso(void) {
     assert(!player_app_wizard_cancel_requested(app));
     free(app);
 
+    /* #5125: an image a packaging tool made (a block its table marks so) stays refused, by
+       name and saying what it is, and nothing is kept. */
+    {
+        char marked_path[NATIVE_TEST_PATH_MAX + 96];
+        uint32_t psar_at;
+        snprintf(marked_path, sizeof(marked_path), "%s%cMARKED.PBP", base, sep);
+        keys = nk_keystore_create();
+        assert(keys != NULL);
+        assert(nk_keystore_load_builtin(keys, key_error, sizeof(key_error)) == NK_PSP_OK);
+        nk_psp_ctx_init(&ctx, keys);
+        pbp = psp_seal_npumdimg_pbp(&ctx, "TEST80902", iso, iso_len, 4u, &pbp_len);
+        nk_keystore_free(keys);
+        psar_at = (uint32_t)pbp[0x24] | ((uint32_t)pbp[0x25] << 8) |
+                  ((uint32_t)pbp[0x26] << 16) | ((uint32_t)pbp[0x27] << 24);
+        assert((size_t)psar_at + 0x100u + 32u <= pbp_len);
+        pbp[psar_at + 0x100u + 28u] ^= 0x01u; /* block 0's packaging-tool word (unk_1c) */
+        write_binary_file(marked_path, pbp, pbp_len);
+        free(pbp);
+        assert(player_psn_package_inspect(marked_path, &again, code, sizeof(code), message,
+                                          sizeof(message)));
+        assert(!player_psn_package_convert(&again, NULL, code, sizeof(code), message,
+                                           sizeof(message)));
+        assert(strcmp(code, "UNSUPPORTED_SCHEME") == 0);
+        assert(strstr(message, "packaging tool") != NULL);
+        assert(strstr(message, "doesn't cover yet") == NULL);
+        assert(nk_platform_path_missing(again.iso_path));
+        snprintf(partial, sizeof(partial), "%s.converting", again.iso_path);
+        assert(nk_platform_path_missing(partial));
+        assert(remove(marked_path) == 0);
+    }
+
     /* PSOne Classics, updaters and other packages keep a named refusal. */
     snprintf(other_path, sizeof(other_path), "%s%cOTHER.PBP", base, sep);
     {
@@ -17258,7 +17494,7 @@ static void test_psn_package_imports_as_its_iso(void) {
                                                "PSONE_CLASSIC_UNSUPPORTED",
                                                "PBP_PACKAGE_UNSUPPORTED" };
         static const char *const texts[3] = { "is a PSOne Classic", "is a PSOne Classic",
-                                              "Only unencrypted homebrew and PSN releases of UMD games" };
+                                              "Only homebrew and PSN releases of UMD games" };
         uint8_t psar[0x400];
         for (unsigned i = 0; i < 3u; i++) {
             memset(psar, 0, sizeof(psar));
@@ -28392,6 +28628,7 @@ int main(int argc, char **argv) {
     test_psn_package_imports_as_its_iso();
     test_damaged_psn_package_card_has_a_badge();
     test_homebrew_package_becomes_a_private_disc();
+    test_encrypted_homebrew_package_decrypts();
     test_homebrew_stop_cards_name_their_limit();
     test_stage_discard_removes_a_deep_tree();
     test_tree_helpers_walk_a_deep_tree();
