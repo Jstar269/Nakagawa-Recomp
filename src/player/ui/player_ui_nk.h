@@ -10,6 +10,7 @@
 #include "../../core/nk_nickname.h" /* the nickname editor's default and cap (#2197) */
 #include "../../core/nk_platform.h" /* NkHostKind: the words a screen uses for the host */
 #include "../package_builder.h"
+#include "../news.h"
 #include "ui_keyboard.h"             /* its on-screen keyboard */
 
 #include <stdbool.h>
@@ -156,6 +157,8 @@ typedef enum {
                                            PLAYER_UI_FIND_EDITED, _DONE or _CANCEL */
     PLAYER_UI_ACTION_DISC_VERIFY,       /* the library's disc check line; .primary carries
                                            the op (PlayerUiDiscVerifyOp) */
+    PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE, /* an Android game's page: Choose exported file (#4212);
+                                             .title_index is the game */
     PLAYER_UI_ACTION_OPEN_SAVES,        /* the title page's Saves (#1883) */
     PLAYER_UI_ACTION_SAVES,             /* a Saves dialog control; .primary carries the
                                            op (PlayerUiSavesOp) */
@@ -702,8 +705,17 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD,   /* VIEW_ACHIEVEMENTS_CARD: the consent card */
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN, /* VIEW_ACHIEVEMENTS_SIGN_IN */
     PLAYER_UI_SETTINGS_PAGE_CHEAT_DB,
-    PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM
+    PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM,
+    PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC
 } PlayerUiSettingsPage;
+
+/* Project licence documents bundled with the app (#4642), matching PlayerLicenseDocument. */
+typedef enum {
+    PLAYER_UI_LICENSE_DOC_LICENSE = 0,
+    PLAYER_UI_LICENSE_DOC_NOTICE,
+    PLAYER_UI_LICENSE_DOC_CREDITS,
+    PLAYER_UI_LICENSE_DOC_COUNT
+} PlayerUiLicenseDoc;
 
 /* What a Settings control asks for (PLAYER_UI_ACTION_SETTINGS). main.c runs the
    player_state handler for each. */
@@ -815,7 +827,12 @@ typedef enum {
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL, /* its CANCEL (and Back): the form is wiped */
     PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY,        /* Local play (#4085): Off opens its card */
     PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE,     /* its card's HOST HERE: the next own address */
-    PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN           /* its card's JOIN ANOTHER DEVICE: the editor */
+    PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN,          /* its card's JOIN ANOTHER DEVICE: the editor */
+    PLAYER_UI_SETTINGS_REFRESH_NEWS,             /* the About card's Refresh button */
+    PLAYER_UI_SETTINGS_OPEN_NEWS_LINK,           /* choice_index names the item */
+    PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE,         /* notices: open bundled LICENSE in-app (#4642) */
+    PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE,          /* notices: open bundled NOTICE.md in-app */
+    PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS          /* notices: open bundled CREDITS.md in-app */
 } PlayerUiSettingsOp;
 
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
@@ -1092,6 +1109,12 @@ typedef struct {
     const char *tools[PLAYER_UI_SETTINGS_TOOLS];
     size_t tool_count;
     bool tools_incomplete;
+    /* Bundled project licence documents present on disk (LICENSE, NOTICE.md, CREDITS.md),
+       and the open document's lines when page == PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC (#4642). */
+    bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
+    PlayerUiLicenseDoc license_doc_kind;
+    const char *const *license_doc_lines;
+    size_t license_doc_line_count;
     /* PSP fonts: one status line per slot (Japanese, the 16 Latin indices,
        Korean) and the last import's result */
     const char *font_lines[18];
@@ -1371,6 +1394,10 @@ typedef struct {
     const char *android_inbox_reason;
     const char *android_inbox_before;
     const char *android_inbox_steps;
+    /* The exported file (#4212): the page offers Choose exported file beside the inbox folder
+       line. While a copy runs, android_file_working is its one line ("... 42%") and the button
+       is not drawn. */
+    const char *android_file_working;
     size_t title_index;
     const char *achievements_status; /* the signed-in game's achievement status, or NULL */
     /* Why nothing is earned now (cheats on, the 60 FPS game-logic package), or NULL: the card
@@ -1419,6 +1446,10 @@ typedef struct {
     const char *build_commit;   /* short source commit, or NULL / "" */
     const char *data_root_line; /* which data folder is in use (#1850), or NULL / "" */
     bool love_all;              /* the classic cheat code was found: About offers Love All */
+    bool news_on;
+    NkNewsState news_state;
+    const NkNewsFeed *news_feed;
+    const char *news_error;
     float logical_width;
     float logical_height;
 } PlayerUiAboutModel;
@@ -1494,6 +1525,7 @@ enum {
     PLAYER_UI_ID_STEAM_BACK = 0x4442u,
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
     PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
+    PLAYER_UI_ID_TITLE_ANDROID_FILE = 0x2025u,      /* Choose exported file (#4212) */
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,
     PLAYER_UI_ID_ANDROID_BACK = 0x4483u,
@@ -1515,6 +1547,8 @@ enum {
     PLAYER_UI_ID_ABOUT_NOTICES = 0x3001u,
     PLAYER_UI_ID_ABOUT_LOVE_ALL = 0x3002u,         /* About's Love All, once the code is found */
     PLAYER_UI_ID_LOVE_ALL_BACK = 0x3003u,          /* Love All's Back */
+    PLAYER_UI_ID_ABOUT_NEWS_REFRESH = 0x3004u,
+    PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE = 0x3005u,    /* + the visible item's index (0 to 2) */
     PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME = 0x4512u, /* Accessibility: the launcher theme */
     PLAYER_UI_ID_DISC_PRIMARY = 0x4801u,
     PLAYER_UI_ID_DISC_SECOND = 0x4802u,
@@ -1640,6 +1674,9 @@ enum {
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP = 0x45BBu,
     PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS = 0x45BCu,
     PLAYER_UI_ID_SETTINGS_FONT_DETAILS = 0x45BDu,
+    PLAYER_UI_ID_SETTINGS_DOC_LICENSE = 0x45BEu,      /* notices: open bundled LICENSE (#4642) */
+    PLAYER_UI_ID_SETTINGS_DOC_NOTICE = 0x45BFu,       /* notices: open bundled NOTICE.md */
+    PLAYER_UI_ID_SETTINGS_DOC_CREDITS = 0x45C1u,      /* notices: open bundled CREDITS.md */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,
@@ -1676,6 +1713,7 @@ enum {
 };
 
 /* The shared id families (nk_ui.h's id scheme): each holds every id made from it. */
+#define PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE_SPAN 3u /* visible news items */
 #define PLAYER_UI_ID_CONTROLLER_BUTTON_BASE_SPAN 0x20u  /* PLAYER_UI_CONTROLLER_CONTROLS */
 #define PLAYER_UI_ID_CONTROLLER_GLYPH_BASE_SPAN 0x20u
 #define PLAYER_UI_ID_LIBRARY_ITEM_BASE_SPAN 0x1000u    /* NK_MAX_GAMES */
@@ -2149,6 +2187,8 @@ bool player_ui_nk_nickname_open(const PlayerUiNk *player);
 /* True when the next UI shows the Library at the bottom of its stack (Esc
    there asks to quit, as in the existing UI). */
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);
+/* True when the latest frame drew About and its route is still current. */
+bool player_ui_nk_about_open(const PlayerUiNk *player);
 /* The most titles one frame shows: a library page's cards and its demos. */
 #define PLAYER_UI_SHOWN_TITLES_MAX 256u
 /* The library indices of the titles the last frame showed (the cards of the

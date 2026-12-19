@@ -1026,7 +1026,7 @@ int main(int argc, char **argv) {{
                 encoding="ascii",
             )
             build_harness(lite_title, ["-DSR_LITE_COMPACT_MEMORY", "-include", str(layout)],
-                          str(RT_DIR / "iso_public.c"))
+                          str(RT_DIR / "iso_public.c"), str(RT_DIR / "iso_dir_walk.c"))
             self.check_lite_disc_load(lite, lite_title, tmpdir, sample_img)
 
             # 1. Valid seed trace

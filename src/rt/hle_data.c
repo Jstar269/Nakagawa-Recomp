@@ -3507,7 +3507,7 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
     }
     case 0x01020006:  /* get start sector (ISO-backed fds; host files report 0) */
         if (!out || outlen < 4) return 0x80010016;
-        MEM_W32(out, f->host ? 0u : f->lba);
+        MEM_W32(out, f->host ? 0u : iso_physical_lba(f->lba));
         return 0;
     case 0x01020007:  /* get file size, written as 64-bit */
         if (!out || outlen < 8) return 0x80010016;

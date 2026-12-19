@@ -899,7 +899,7 @@ PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/driver.o $(HLE_OBJS) $(BUIL
 # pattern the executable HLE harness uses), so the player's source boundary stays testable
 # without mounting an image.  Kept as a second pass rather than folded into the list above
 # so the canonical filter-out tail stays byte-identical for tools/test_build_truth.py.
-PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/iso_public.o $(BUILD_DIR)/iso_unavailable.o,$(PSMF_MEDIA_RUNTIME_OBJS))
+PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/iso_public.o $(BUILD_DIR)/iso_dir_walk.o $(BUILD_DIR)/iso_unavailable.o,$(PSMF_MEDIA_RUNTIME_OBJS))
 
 # The link's object list goes through a response file. The shell silently drops the tail of a
 # command longer than about 8191 bytes, and an absolute BUILD_ROOT puts 55 object paths on the

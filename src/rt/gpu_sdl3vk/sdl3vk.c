@@ -4503,6 +4503,151 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
     return 1;
 }
 
+/* ---- what the game asks Android for: a frame rate and a performance hint (#4815, #4578) --------
+ * Two requests, both made from the presenting thread (the guest's) on each present, and both
+ * only on Android (SDL_PLATFORM_ANDROID). Neither needs a permission, and neither changes what the
+ * guest sees or when; a refusal is reported and the game goes on as before.
+ *
+ * Frame rate. The window asked for none, so a 120 Hz panel ran a 60 Hz override and frames landed
+ * on 16.7 ms steps. ANativeWindow_setFrameRate (Android 11, API 30) tells the system the rate the
+ * title shows pictures at, with FIXED_SOURCE compatibility: ace_display_rate_hz of the Ace
+ * detector's class (59.94 Hz when there is none, which is every title with Ace off). It is sent
+ * again when the rate changes and when the window changes (the surface replacement of #360 gives
+ * SDL a new ANativeWindow). SDL 3.4.22 has no call for it, so it is the NDK's, found at run time
+ * because the project's minSdk is 29. A zero return means the system took the request, not that
+ * the display switched: dumpsys shows the mode.
+ *
+ * Performance hint. An APerformanceHint session (Android 13, API 33; no permission) for this
+ * thread tells the system the thread's period and, once a present, how much CPU time it used since
+ * the one before (CLOCK_THREAD_CPUTIME_ID, which leaves out its waits), so it can place the thread
+ * on a larger core and raise the clock when it runs over the period (#4578: the game thread sat on
+ * the two smallest cores). Its period follows the frame rate above. What was granted is said once. */
+#ifdef SDL_PLATFORM_ANDROID
+#include <android/native_window.h>
+#include <dlfcn.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef int32_t (*AndroidSetFrameRateFn)(ANativeWindow *window, float frame_rate, int8_t compatibility);
+typedef void *(*AndroidHintManagerFn)(void);
+typedef void *(*AndroidHintCreateFn)(void *manager, const int32_t *thread_ids, size_t size,
+                                     int64_t target_ns);
+typedef int (*AndroidHintTimeFn)(void *session, int64_t nanos);
+
+static struct {
+    int rate_tried;                   /* the lookup of ANativeWindow_setFrameRate was made */
+    AndroidSetFrameRateFn set_rate;
+    ANativeWindow *window;            /* the window, surface generation and rate last sent */
+    uint64_t surface_gen;
+    float hz;
+    int hint_tried;
+    void *hint_session;               /* NULL until granted */
+    AndroidHintTimeFn hint_update, hint_report;
+    pid_t hint_tid;                   /* the thread the session covers; only it reports */
+    int64_t hint_target_ns;
+    int64_t hint_cpu_ns;              /* that thread's CPU time at the last report; 0 before one */
+} s_adr;
+
+static int64_t android_thread_cpu_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000000ll + (int64_t)ts.tv_nsec;
+}
+
+/* The rate the screen shows pictures at: the detector's class, with smooth motion's in-betweens
+ * counted (ace_display_rate_hz). */
+static float android_title_rate_hz(void) {
+    const AceConfig *cfg = ace_effective();
+    return ace_display_rate_hz(ace_rate_stable(), cfg && cfg->smooth != ACE_SMOOTH_OFF);
+}
+
+static void android_send_frame_rate(void) {
+    float hz = android_title_rate_hz();
+    ANativeWindow *window = (ANativeWindow *)SDL_GetPointerProperty(
+        SDL_GetWindowProperties(s_win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+    if (!window) return;
+    if (window == s_adr.window && s_surface_gen == s_adr.surface_gen && hz == s_adr.hz) return;
+    if (!s_adr.rate_tried) {
+        s_adr.rate_tried = 1;
+        void *lib = dlopen("libandroid.so", RTLD_NOW);
+        s_adr.set_rate = lib ? (AndroidSetFrameRateFn)dlsym(lib, "ANativeWindow_setFrameRate") : NULL;
+        if (!s_adr.set_rate)
+            fprintf(stderr, "sdl3vk: the frame rate request is not in this Android (needs 11); the "
+                            "display keeps the rate the system chose\n");
+    }
+    s_adr.window = window;
+    s_adr.surface_gen = s_surface_gen;
+    s_adr.hz = hz;
+    if (!s_adr.set_rate) return;
+    int32_t r = s_adr.set_rate(window, hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+    if (r == 0)
+        fprintf(stderr, "sdl3vk: asked the display for %.3f Hz (fixed source): the system accepted "
+                        "the request\n", (double)hz);
+    else
+        fprintf(stderr, "sdl3vk: asked the display for %.3f Hz (fixed source): the system refused "
+                        "it (%d)\n", (double)hz, (int)r);
+}
+
+static void android_hint_open(int64_t target_ns) {
+    s_adr.hint_tried = 1;
+    void *lib = dlopen("libandroid.so", RTLD_NOW);
+    AndroidHintManagerFn manager = lib ? (AndroidHintManagerFn)dlsym(lib, "APerformanceHint_getManager") : NULL;
+    AndroidHintCreateFn create = lib ? (AndroidHintCreateFn)dlsym(lib, "APerformanceHint_createSession") : NULL;
+    s_adr.hint_update = lib ? (AndroidHintTimeFn)dlsym(lib, "APerformanceHint_updateTargetWorkDuration") : NULL;
+    s_adr.hint_report = lib ? (AndroidHintTimeFn)dlsym(lib, "APerformanceHint_reportActualWorkDuration") : NULL;
+    if (!manager || !create || !s_adr.hint_update || !s_adr.hint_report) {
+        fprintf(stderr, "sdl3vk: the performance hint is not in this Android (needs 13); the game "
+                        "thread keeps the placement the system chose\n");
+        return;
+    }
+    void *mgr = manager();
+    s_adr.hint_tid = gettid();
+    const int32_t tid = (int32_t)s_adr.hint_tid;
+    s_adr.hint_session = mgr ? create(mgr, &tid, 1, target_ns) : NULL;
+    if (s_adr.hint_session) {
+        s_adr.hint_target_ns = target_ns;
+        fprintf(stderr, "sdl3vk: performance hint for the game thread (tid %d, period %.2f ms): "
+                        "granted\n", (int)s_adr.hint_tid, (double)target_ns / 1.0e6);
+    } else {
+        fprintf(stderr, "sdl3vk: performance hint for the game thread (tid %d, period %.2f ms): "
+                        "the system gave no session\n", (int)s_adr.hint_tid, (double)target_ns / 1.0e6);
+    }
+}
+
+static void android_hint_frame(void) {
+    const int64_t target_ns = (int64_t)(1.0e9 / (double)android_title_rate_hz());
+    if (!s_adr.hint_tried) android_hint_open(target_ns);
+    if (!s_adr.hint_session || gettid() != s_adr.hint_tid) return;
+    if (target_ns != s_adr.hint_target_ns) {
+        s_adr.hint_target_ns = target_ns;
+        (void)s_adr.hint_update(s_adr.hint_session, target_ns);
+    }
+    const int64_t cpu = android_thread_cpu_ns();
+    if (s_adr.hint_cpu_ns > 0 && cpu > s_adr.hint_cpu_ns)
+        (void)s_adr.hint_report(s_adr.hint_session, cpu - s_adr.hint_cpu_ns);
+    if (cpu > 0) s_adr.hint_cpu_ns = cpu;
+}
+
+static void present_android_requests(void) {
+    android_send_frame_rate();
+    android_hint_frame();
+}
+
+/* Renderer shutdown: the session is closed (on its own thread, which shutdown runs on or not,
+ * the system takes it back at process end either way) and the next init asks again. */
+static void android_requests_reset(void) {
+    if (s_adr.hint_session) {
+        void *lib = dlopen("libandroid.so", RTLD_NOW);
+        void (*close_session)(void *) = lib ? (void (*)(void *))dlsym(lib, "APerformanceHint_closeSession") : NULL;
+        if (close_session) close_session(s_adr.hint_session);
+    }
+    memset(&s_adr, 0, sizeof s_adr);
+}
+#else
+static void present_android_requests(void) {}
+static void android_requests_reset(void) {}
+#endif
+
 static int present_common(VkImage src, int srcw, int srch, const uint32_t *upload,
                           const OskHitMap *cpu_keyboard) {
     static OskHitMap ace_keyboard;
@@ -4548,6 +4693,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             s_surface_withheld = 0;
         }
     }
+    present_android_requests();   /* the surface is ready: frame rate and performance hint (#4815) */
     PresentFrame *f = &s_frame[s_frame_cursor];
     if (s_present_nowait) {
         /* The guest's clock must not wait for the display (sdl3vk_set_present_nowait): a frame
@@ -4582,8 +4728,10 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         /* Under no-wait, timeout 0: VK_NOT_READY (or VK_TIMEOUT) means every image is still
          * held by the presentation engine. Nothing was acquired and f->sem_acq will not be
          * signalled, so returning leaves no image or semaphore behind (#1377). */
+        const uint64_t acquire_started = sr_perf_now_ns();   /* PERF_PACING acquire_ms (#4815) */
         VkResult ar = PSTEP_VK(PSTEP_ACQUIRE, present_acquire(s_present_nowait ? 0 : UINT64_MAX,
                                                               f->sem_acq, &idx));
+        sr_perf_present_acquire(acquire_started);
         if (s_present_nowait && (ar == VK_NOT_READY || ar == VK_TIMEOUT)) {
             s_present_busy_image++;
             goto display_busy;
@@ -4871,7 +5019,9 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
                 }
             }
         } else {
+            const uint64_t queue_started = sr_perf_now_ns();   /* PERF_PACING queue_ms (#4815) */
             pr = PSTEP_VK(PSTEP_PRESENT, vkQueuePresentKHR(s_queue, &pi));
+            sr_perf_present_queue(queue_started);
         }
 
         int did_present = 0;
@@ -6340,6 +6490,7 @@ static void shutdown_on_this_stack(void *unused) {
     s_withheld_from = 0;
     s_swap_surface_lost_fault = SWAP_LOST_NONE;
     s_surface_gen = 0;
+    android_requests_reset();
     s_no_window_surface_fault = 0;
     s_surface_create_fault = 0;
     s_surface_support_fault = 0;

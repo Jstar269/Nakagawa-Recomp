@@ -1272,6 +1272,48 @@
         "report"
       ]
     },
+    "NEWS_HTTP_STATUS": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_INVALID": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_NOT_REACHED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_REDIRECT_REFUSED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_TOO_LARGE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_TRUNCATED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_VERSION": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "NO_FRAME_SUBMISSIONS": {
       "stage": "run",
       "in": [
@@ -1726,12 +1768,6 @@
         "player"
       ]
     },
-    "HASH_UNAVAILABLE": {
-      "stage": "host",
-      "in": [
-        "player"
-      ]
-    },
     "HOMEBREW_KEPT_COPY_NOT_DELETED": {
       "stage": "host",
       "in": [
@@ -1891,6 +1927,12 @@
       ]
     },
     "ANDROID_APK_PICKER_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_FILE_FAILED": {
       "stage": "host",
       "in": [
         "player"
@@ -2398,7 +2440,8 @@
   "retired": {
     "ANALYSIS_FAILED": "never emitted",
     "ANALYZER_FAILURE_UNCLASSIFIED": "replaced by named analyze-stage codes and ANALYZER_INTERNAL_ERROR",
-    "ANALYZER_VARIABLE_IMPORTS_UNSUPPORTED": "variable imports are linked at run time (#308)"
+    "ANALYZER_VARIABLE_IMPORTS_UNSUPPORTED": "variable imports are linked at run time (#308)",
+    "HASH_UNAVAILABLE": "a download's SHA-256 is the project's own, which cannot fail to start (#5102)"
   },
   "stop_boundaries": {
     "names": {

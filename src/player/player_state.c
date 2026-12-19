@@ -995,6 +995,12 @@ static void player_user_env_utf8(bool home, char *out, size_t out_size) {
     if (nk_platform_env_utf8(name, out, out_size) != 1) out[0] = '\0';
 }
 
+static void player_host_env_utf8(char *out, size_t out_size) {
+    bool windows = nk_platform_host_kind() == NK_HOST_WINDOWS;
+    const char *name = windows ? "COMPUTERNAME" : "HOSTNAME";
+    if (nk_platform_env_utf8(name, out, out_size) != 1) out[0] = '\0';
+}
+
 size_t player_display_text(const char *in, char *out, size_t out_size) {
     char home[MAX_PATH_LEN];
     player_user_env_utf8(true, home, sizeof(home));
@@ -2103,6 +2109,7 @@ typedef void (*PlayerSettingsMigration)(PlayerSettings *settings, const NkJsonNo
 
 /* The largest settings.json the reader accepts. */
 #define PLAYER_SETTINGS_MAX_BYTES (1024 * 1024)
+#define PLAYER_NEWS_AREA_VERSION 1
 
 static void settings_migrate_v1_to_v2(PlayerSettings *settings, const NkJsonNode *root) {
     /* Version 1's fps_cap 30 and 60 capped host presentation and could hide a
@@ -2345,6 +2352,15 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
             NkJsonNode *node = nk_json_obj_get(root, keys[k]);
             bool value = false;
             if (node && nk_json_get_bool(node, &value)) *fields[k] = value;
+        }
+    }
+
+    /* Older players stored online_news before the feature asked for consent. */
+    {
+        uint32_t news_area_version;
+        if (!nk_json_get_uint32(nk_json_obj_get(root, "news_area_version"), &news_area_version) ||
+            news_area_version < PLAYER_NEWS_AREA_VERSION) {
+            app->settings.online_news = false;
         }
     }
 
@@ -2794,6 +2810,7 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"network_mode\": \"offline\",\n");
     fprintf(f, "  \"online_mode\": %s,\n", app->settings.online_mode ? "true" : "false");
     fprintf(f, "  \"online_news\": %s,\n", app->settings.online_news ? "true" : "false");
+    fprintf(f, "  \"news_area_version\": %d,\n", PLAYER_NEWS_AREA_VERSION);
     fprintf(f, "  \"online_reports\": %s,\n", app->settings.online_reports ? "true" : "false");
     fprintf(f, "  \"developer_mode\": %s,\n", app->settings.developer_mode ? "true" : "false");
     fprintf(f, "  \"online_play\": %s,\n", app->settings.online_play ? "true" : "false");
@@ -5432,19 +5449,52 @@ bool player_dev_log_redact(const char *in, const char *profile, const char *user
     return fits;
 }
 
-/* The profile folder and user name the redaction takes out, read in UTF-8 as the text it
-   searches is (player_user_env_utf8), into the caller's buffers; NULL for one unset. */
+static bool player_redact_whole_word(const char *in, const char *word, const char *replacement,
+                                     char *out, size_t out_size) {
+    size_t used = 0;
+    bool fits = true;
+    size_t word_len = word ? strlen(word) : 0;
+    size_t rep_len = replacement ? strlen(replacement) : 0;
+    const char *src = in ? in : "";
+    const char *p = src;
+    if (!out || out_size == 0) return false;
+    while (*p != '\0') {
+        size_t skip = 0;
+        if (word_len >= 2 && (p == src || !player_dev_log_word_char(p[-1]))) {
+            skip = player_dev_log_match(p, word);
+            if (skip == 0 || player_dev_log_word_char(p[skip])) skip = 0;
+        }
+        if (skip > 0) {
+            if (used + rep_len >= out_size) { fits = false; break; }
+            memcpy(out + used, replacement, rep_len);
+            used += rep_len;
+            p += skip;
+        } else {
+            if (used + 1 >= out_size) { fits = false; break; }
+            out[used++] = *p++;
+        }
+    }
+    out[used] = '\0';
+    return fits;
+}
+
+/* The profile folder, user name and machine name the redaction takes out, read in UTF-8 as
+   the text it searches is (player_user_env_utf8, player_host_env_utf8), into the caller's
+   buffers; NULL for one unset. */
 typedef struct {
     char profile[MAX_PATH_LEN];
     char user[256];
+    char host[256];
 } PlayerUserIdentity;
 
 static void player_dev_log_identity(PlayerUserIdentity *identity, const char **profile,
-                                    const char **user) {
+                                    const char **user, const char **host) {
     player_user_env_utf8(true, identity->profile, sizeof(identity->profile));
     player_user_env_utf8(false, identity->user, sizeof(identity->user));
+    player_host_env_utf8(identity->host, sizeof(identity->host));
     *profile = identity->profile[0] ? identity->profile : NULL;
     *user = identity->user[0] ? identity->user : NULL;
+    if (host) *host = identity->host[0] ? identity->host : NULL;
 }
 
 void player_dev_log_add(PlayerApp *app, const char *source, const char *fmt, ...) {
@@ -5469,7 +5519,7 @@ void player_dev_log_add(PlayerApp *app, const char *source, const char *fmt, ...
         if (*c == '\r' || *c == '\n' || *c == '\t') *c = ' ';
     }
     PlayerUserIdentity identity;
-    player_dev_log_identity(&identity, &profile, &user);
+    player_dev_log_identity(&identity, &profile, &user, NULL);
     (void)player_dev_log_redact(raw, profile, user, text, sizeof(text));
     if (app->dev_log.count < PLAYER_DEV_LOG_LINES) {
         slot = (app->dev_log.head + app->dev_log.count) % PLAYER_DEV_LOG_LINES;
@@ -5539,7 +5589,7 @@ bool player_dev_log_save(PlayerApp *app) {
     if (ok) {
         char shown[sizeof(app->dev_log.notice)];
         PlayerUserIdentity identity;
-        player_dev_log_identity(&identity, &profile, &user);
+        player_dev_log_identity(&identity, &profile, &user, NULL);
         (void)player_dev_log_redact(path, profile, user, shown, sizeof(shown));
         snprintf(app->dev_log.notice, sizeof(app->dev_log.notice), "Saved to %.200s", shown);
     } else {
@@ -6638,6 +6688,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"SAVES_RESTORE_FAILED", "Not restored"},
     {"TEXTURE_PACK_PICKER_FAILED", "Picker not shown"},
     {"ANDROID_APK_PICKER_FAILED", "Picker not shown"},
+    {"ANDROID_FILE_FAILED", "File not added"},
     {"LAUNCH_DETAILS_UNAVAILABLE", "Game not started"},
     {"ENHANCEMENT_UNAVAILABLE", "Enhancement unavailable"},
     {"TEXTURE_PACK_REFUSED", "Texture pack refused"},
@@ -6815,19 +6866,273 @@ static void player_report_append(char *out, size_t out_size, size_t *used,
     *used += (size_t)written < room ? (size_t)written : room;
 }
 
-/* Copy details and the report link share one redaction: the profile folder as
-   "~" (the display rewrite the Settings paths use), then the user name, as a
-   whole word anywhere else, as "<user>" (the developer log's rewrite). */
+static bool player_report_is_sep(char c) {
+    return c == '\\' || c == '/';
+}
+
+static size_t player_report_ci_prefix(const char *p, const char *lit) {
+    size_t i = 0;
+    while (lit[i] != '\0') {
+        if (tolower((unsigned char)p[i]) != tolower((unsigned char)lit[i])) return 0;
+        ++i;
+    }
+    return i;
+}
+
+static bool player_report_is_generic_profile_name(const char *s, size_t len) {
+    static const char *const k_generic[] = {
+        "public", "default", "default user", "all users",
+        "shared", "defaultuser0", "guest"
+    };
+    for (size_t i = 0; i < sizeof(k_generic) / sizeof(k_generic[0]); ++i) {
+        size_t n = strlen(k_generic[i]);
+        if (len != n) continue;
+        bool match = true;
+        for (size_t j = 0; j < n; ++j) {
+            if (tolower((unsigned char)s[j]) != (unsigned char)k_generic[i][j]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+static bool player_report_is_profile_name_char(char c, bool allow_backslash) {
+    if (c == '\0' || c == '/' || (!allow_backslash && c == '\\')) return false;
+    return strchr("\"'<>|:*?,;(){}[]\r\n\t", c) == NULL;
+}
+
+/* Matches report_bundle._USERS_DIR at p (case-insensitive). */
+static size_t player_report_match_users_dir(const char *p, bool *is_generic_out) {
+    const char *cur = p;
+    if (cur[0] == '\\' && cur[1] == '\\' && (cur[2] == '?' || cur[2] == '.') && cur[3] == '\\') {
+        cur += 4;
+    } else if (player_report_ci_prefix(cur, "file:/")) {
+        const char *slash_start = cur + 5;
+        const char *slash_end = slash_start;
+        while (*slash_end == '/') ++slash_end;
+        if ((size_t)(slash_end - slash_start) >= 2u &&
+            player_report_ci_prefix(slash_end - 1, "/mnt/") &&
+            isalpha((unsigned char)slash_end[4])) {
+            cur = slash_end - 1;
+        } else if (isalpha((unsigned char)slash_end[0]) && slash_end[1] == ':') {
+            cur = slash_end;
+        } else if ((size_t)(slash_end - slash_start) >= 2u) {
+            cur = slash_end - 1;
+        } else if (*slash_end == '\\') {
+            cur = slash_end;
+        } else {
+            return 0;
+        }
+    }
+    if (player_report_ci_prefix(cur, "/mnt/") && isalpha((unsigned char)cur[5])) {
+        cur += 6;
+    } else if (isalpha((unsigned char)cur[0]) && cur[1] == ':') {
+        cur += 2;
+    }
+    if (!player_report_is_sep(*cur)) return 0;
+    while (player_report_is_sep(*cur)) ++cur;
+    size_t dir_len = player_report_ci_prefix(cur, "Users");
+    if (dir_len == 0) dir_len = player_report_ci_prefix(cur, "Documents and Settings");
+    if (dir_len == 0) return 0;
+    cur += dir_len;
+    if (!player_report_is_sep(*cur)) return 0;
+    while (player_report_is_sep(*cur)) ++cur;
+    const char *name_start = cur;
+    while (player_report_is_profile_name_char(*cur, false)) ++cur;
+    size_t name_len = (size_t)(cur - name_start);
+    if (name_len == 0) return 0;
+    if (is_generic_out) {
+        *is_generic_out = player_report_is_generic_profile_name(name_start, name_len);
+    }
+    return (size_t)(cur - p);
+}
+
+/* Matches report_bundle._POSIX_HOME at p (case-sensitive). */
+static size_t player_report_match_posix_home(const char *start, const char *p,
+                                             bool *is_generic_out) {
+    if (p > start) {
+        char prev = p[-1];
+        if (isalnum((unsigned char)prev) || prev == '_' || prev == '.' || prev == '-') {
+            return 0;
+        }
+    }
+    const char *cur = p;
+    if (strncmp(cur, "/var/", 5) == 0) cur += 4;
+    if (strncmp(cur, "/ho" "me/", 6) == 0) {
+        cur += 6;
+    } else if (strncmp(cur, "/Us" "ers/", 7) == 0) {
+        cur += 7;
+    } else {
+        return 0;
+    }
+    const char *name_start = cur;
+    while (player_report_is_profile_name_char(*cur, true)) ++cur;
+    size_t name_len = (size_t)(cur - name_start);
+    if (name_len == 0) return 0;
+    if (is_generic_out) {
+        *is_generic_out = player_report_is_generic_profile_name(name_start, name_len);
+    }
+    return (size_t)(cur - p);
+}
+
+/* Matches report_bundle._OUTSIDE_PATH_START at p. */
+static size_t player_report_match_outside_start(const char *start, const char *p) {
+    if (p > start) {
+        char prev = p[-1];
+        bool escaped_break = (p - start >= 2) && p[-2] == '\\' &&
+                             (prev == 'n' || prev == 'r' || prev == 't');
+        bool word_before = isalnum((unsigned char)prev) || prev == '_' ||
+                           prev == '.' || prev == '\\' || prev == '-';
+        if (word_before && !escaped_break) return 0;
+    }
+    const char *cur = p;
+    if (cur[0] == '\\' && cur[1] == '\\' && (cur[2] == '?' || cur[2] == '.') &&
+        cur[3] == '\\' && isalpha((unsigned char)cur[4]) && cur[5] == ':') {
+        cur += 6;
+    } else if (strncmp(cur, "file:/", 6) == 0) {
+        const char *q = cur + 6;
+        while (*q == '/') ++q;
+        if (!isalpha((unsigned char)q[0]) || q[1] != ':') return 0;
+        cur = q + 2;
+    } else if (isalpha((unsigned char)cur[0]) && cur[1] == ':') {
+        cur += 2;
+    } else if (strncmp(cur, "/mnt/", 5) == 0 && isalpha((unsigned char)cur[5])) {
+        cur += 6;
+    } else if (cur[0] == '\\' && cur[1] == '\\') {
+        const char *q = cur + 2;
+        if (q[0] == '\\' && q[1] == '\\') q += 2;
+        if (!(isalnum((unsigned char)*q) || *q == '_' || *q == '$')) return 0;
+        ++q;
+        while (isalnum((unsigned char)*q) || *q == '.' || *q == '_' || *q == '$' || *q == '-') {
+            ++q;
+        }
+        cur = q;
+    } else {
+        return 0;
+    }
+    if (!player_report_is_sep(*cur)) return 0;
+    while (player_report_is_sep(*cur)) ++cur;
+    return (size_t)(cur - p);
+}
+
+static bool player_report_buf_append(char *out, size_t out_size, size_t *used,
+                                     const char *data, size_t len) {
+    if (*used >= out_size || len >= out_size - *used) return false;
+    memcpy(out + *used, data, len);
+    *used += len;
+    return true;
+}
+
+static void player_report_redact_users_dir(const char *in, char *out, size_t out_size) {
+    size_t used = 0;
+    const char *p = in;
+    if (out_size == 0) return;
+    while (*p != '\0') {
+        bool is_generic = false;
+        size_t len = player_report_match_users_dir(p, &is_generic);
+        if (len > 0) {
+            if (is_generic) {
+                if (!player_report_buf_append(out, out_size, &used, p, len)) break;
+            } else {
+                if (!player_report_buf_append(out, out_size, &used, "~", 1u)) break;
+            }
+            p += len;
+            continue;
+        }
+        if (!player_report_buf_append(out, out_size, &used, p, 1u)) break;
+        ++p;
+    }
+    out[used] = '\0';
+}
+
+static void player_report_redact_posix_home(const char *in, char *out, size_t out_size) {
+    size_t used = 0;
+    const char *p = in;
+    if (out_size == 0) return;
+    while (*p != '\0') {
+        bool is_generic = false;
+        size_t len = player_report_match_posix_home(in, p, &is_generic);
+        if (len > 0) {
+            if (is_generic) {
+                if (!player_report_buf_append(out, out_size, &used, p, len)) break;
+            } else {
+                if (!player_report_buf_append(out, out_size, &used, "~", 1u)) break;
+            }
+            p += len;
+            continue;
+        }
+        if (!player_report_buf_append(out, out_size, &used, p, 1u)) break;
+        ++p;
+    }
+    out[used] = '\0';
+}
+
+static void player_report_redact_outside_paths(const char *in, char *out, size_t out_size) {
+    size_t used = 0;
+    const char *p = in;
+    if (out_size == 0) return;
+    while (*p != '\0') {
+        size_t start_len = player_report_match_outside_start(in, p);
+        if (start_len > 0) {
+            bool is_generic = false;
+            size_t shape_len = player_report_match_users_dir(p, &is_generic);
+            if (shape_len > 0 && is_generic) {
+                if (!player_report_buf_append(out, out_size, &used, p, shape_len)) break;
+                p += shape_len;
+                continue;
+            }
+            const char *end = p + start_len;
+            while (*end != '\0' && strchr("\r\n\t\"'<>|:*?,;", *end) == NULL) ++end;
+            if (!player_report_buf_append(out, out_size, &used, "<path>", 6u)) break;
+            p = end;
+            continue;
+        }
+        if (!player_report_buf_append(out, out_size, &used, p, 1u)) break;
+        ++p;
+    }
+    out[used] = '\0';
+}
+
+/* Copy details and the report link share one redaction, following the report ZIP's
+   order (tools/nk_core/report_bundle.py, redact_text): the known profile folder as
+   "~", other accounts' Windows/POSIX profile shapes as "~" (generic profile names
+   such as Public kept), any remaining drive, \\?\, file:///, WSL /mnt/<letter>/ or
+   UNC path as "<path>", then the account name as a whole word as "<user>", then the
+   machine name as a whole word as "<host>". */
 static void player_report_redact(const char *in, const char *profile, const char *user,
-                                 char *out, size_t out_size) {
-    char *homed = malloc(out_size);
-    if (!homed) {
-        if (out_size) out[0] = '\0';
+                                 const char *host, char *out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    out[0] = '\0';
+    const char *src = in ? in : "";
+    size_t src_len = strlen(src);
+    if (src_len > (SIZE_MAX - 64u) / 3u) return;
+    size_t shrink_cap = src_len + 16u;
+    size_t path_cap = src_len * 2u + 64u;
+    size_t user_cap = src_len * 3u + 64u;
+    char *buf_a = (char *)malloc(shrink_cap);
+    char *buf_b = (char *)malloc(shrink_cap);
+    char *buf_c = (char *)malloc(path_cap);
+    char *buf_d = (char *)malloc(user_cap);
+    if (!buf_a || !buf_b || !buf_c || !buf_d) {
+        free(buf_a);
+        free(buf_b);
+        free(buf_c);
+        free(buf_d);
         return;
     }
-    (void)player_display_text_with_home(in, profile, homed, out_size);
-    (void)player_dev_log_redact(homed, NULL, user, out, out_size);
-    free(homed);
+    (void)player_display_text_with_home(src, profile, buf_a, shrink_cap);
+    player_report_redact_users_dir(buf_a, buf_b, shrink_cap);
+    player_report_redact_posix_home(buf_b, buf_a, shrink_cap);
+    player_report_redact_outside_paths(buf_a, buf_c, path_cap);
+    (void)player_dev_log_redact(buf_c, NULL, user, buf_d, user_cap);
+    (void)player_redact_whole_word(buf_d, host, "<host>", out, out_size);
+    free(buf_a);
+    free(buf_b);
+    free(buf_c);
+    free(buf_d);
 }
 
 static const char *player_package_status_word(NkRuntimePackageStatus status) {
@@ -6852,14 +7157,15 @@ size_t player_app_format_error_report(const PlayerApp *app, const char *version,
                                       char *out, size_t out_size) {
     const char *profile = NULL;
     const char *user = NULL;
+    const char *host = NULL;
     PlayerUserIdentity identity;
-    player_dev_log_identity(&identity, &profile, &user);
-    return player_app_format_error_report_for(app, version, profile, user, out, out_size);
+    player_dev_log_identity(&identity, &profile, &user, &host);
+    return player_app_format_error_report_for(app, version, profile, user, host, out, out_size);
 }
 
 size_t player_app_format_error_report_for(const PlayerApp *app, const char *version,
                                           const char *profile, const char *user,
-                                          char *out, size_t out_size) {
+                                          const char *host, char *out, size_t out_size) {
     if (!out || out_size == 0) return 0;
     out[0] = '\0';
     if (!app) return 0;
@@ -6981,7 +7287,7 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
                                  events[(event_next + 8u - event_count + i) % 8u]);
         }
     }
-    player_report_redact(raw, profile, user, out, out_size);
+    player_report_redact(raw, profile, user, host, out, out_size);
     return strlen(out);
 }
 
@@ -7159,7 +7465,7 @@ static void player_report_copy_text(char *out, size_t out_size, const char *in,
    A replacement is at most five times what it replaces ("<user>" for a two-letter name). */
 static void player_report_redacted_text(char *out, size_t out_size, const char *in,
                                         const char *profile, const char *user,
-                                        size_t max_bytes) {
+                                        const char *host, size_t max_bytes) {
     size_t n = in ? strlen(in) : 0u;
     char *scratch;
     size_t scratch_size;
@@ -7169,13 +7475,14 @@ static void player_report_redacted_text(char *out, size_t out_size, const char *
     scratch_size = n * 5u + 64u;
     scratch = (char *)malloc(scratch_size);
     if (!scratch) return;
-    player_report_redact(in ? in : "", profile, user, scratch, scratch_size);
+    player_report_redact(in ? in : "", profile, user, host, scratch, scratch_size);
     player_report_copy_text(out, out_size, scratch, max_bytes);
     free(scratch);
 }
 
 bool player_report_discussion_url(const PlayerReportFacts *facts, const char *profile,
-                                  const char *user, char *out, size_t out_size) {
+                                  const char *user, const char *host,
+                                  char *out, size_t out_size) {
     /* The free text each field may take; with these the whole link stays near
        1500 characters even when every byte of the title needs an escape, so
        the final cap below only matters for text this table did not foresee. */
@@ -7191,8 +7498,8 @@ bool player_report_discussion_url(const PlayerReportFacts *facts, const char *pr
     size_t used = 0;
     if (!facts || !out || out_size == 0) return false;
     out[0] = '\0';
-    player_report_redacted_text(name, sizeof(name), facts->title_name, profile, user, 96u);
-    player_report_redacted_text(problem, sizeof(problem), facts->problem, profile, user, 96u);
+    player_report_redacted_text(name, sizeof(name), facts->title_name, profile, user, host, 96u);
+    player_report_redacted_text(problem, sizeof(problem), facts->problem, profile, user, host, 96u);
     player_report_copy_text(disc_id, sizeof(disc_id), facts->disc_id, 31u);
     player_report_copy_text(disc_version, sizeof(disc_version), facts->disc_version, 23u);
     player_report_copy_text(version, sizeof(version), facts->version, 63u);
@@ -7202,7 +7509,7 @@ bool player_report_discussion_url(const PlayerReportFacts *facts, const char *pr
     /* "<game title> (<DISC_ID>): <boundary or crash>". */
     snprintf(raw, sizeof(raw), "%s (%s)%s%s", name[0] ? name : "Unknown game", disc_id,
              problem[0] ? ": " : "", problem);
-    player_report_redact(raw, profile, user, title, sizeof(title));
+    player_report_redact(raw, profile, user, host, title, sizeof(title));
     /* The facts, then the two parts the reporter writes. GitHub renders the
        body as Markdown. A .github/DISCUSSION_TEMPLATE/compatibility-reports.yml
        form, when one is added, takes its fields by id instead of body
@@ -7220,7 +7527,7 @@ bool player_report_discussion_url(const PlayerReportFacts *facts, const char *pr
              disc_version[0] ? disc_version : "unknown",
              version[0] ? version : "unknown", platform[0] ? platform : "unknown",
              problem[0] ? "- Problem: " : "", problem, problem[0] ? "\n" : "");
-    player_report_redact(raw, profile, user, body, sizeof(body));
+    player_report_redact(raw, profile, user, host, body, sizeof(body));
 
     size_t limit = PLAYER_REPORT_URL_MAX < out_size - 1u ? PLAYER_REPORT_URL_MAX : out_size - 1u;
     static const char base[] = PLAYER_REPORT_REPO_URL "/discussions/new?category="
@@ -7259,6 +7566,7 @@ bool player_app_report_url(const PlayerApp *app, int game_index, const ErrorStat
     char problem[128] = "";
     const char *profile = NULL;
     const char *user = NULL;
+    const char *host = NULL;
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     const GameRecord *game = &app->games[game_index];
     if (error) (void)player_error_report_problem(error, problem, sizeof(problem));
@@ -7267,8 +7575,8 @@ bool player_app_report_url(const PlayerApp *app, int game_index, const ErrorStat
         player_platform_name(), problem
     };
     PlayerUserIdentity identity;
-    player_dev_log_identity(&identity, &profile, &user);
-    return player_report_discussion_url(&facts, profile, user, out, out_size);
+    player_dev_log_identity(&identity, &profile, &user, &host);
+    return player_report_discussion_url(&facts, profile, user, host, out, out_size);
 }
 
 const char *player_plain_reason(const char *text) {
@@ -8884,6 +9192,10 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
         ? NK_REDUCE_MOTION_ON
         : settings->reduce_motion_choice == PLAYER_SYSTEM_CHOICE_OFF ? NK_REDUCE_MOTION_OFF
                                                                      : NK_REDUCE_MOTION_SYSTEM;
+    config->high_contrast_focus = settings->high_contrast_choice == PLAYER_SYSTEM_CHOICE_ON
+        ? NK_HIGH_CONTRAST_FOCUS_ON
+        : settings->high_contrast_choice == PLAYER_SYSTEM_CHOICE_OFF ? NK_HIGH_CONTRAST_FOCUS_OFF
+                                                                     : NK_HIGH_CONTRAST_FOCUS_SYSTEM;
 }
 
 /* The NK_INPUT_PROFILE path `game` launches with, written to `out`; `out` is
@@ -10603,6 +10915,7 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
         if (list.items[i].installed) app->prerequisites.item_count++;
     }
     app->requested_open_path[0] = '\0';
+    player_app_close_license_document(app);
     player_app_set_view(app, VIEW_PREREQ_ABOUT);
     return true;
 }
@@ -10636,6 +10949,214 @@ bool player_app_request_license_folder(PlayerApp *app) {
                  nk_platform_path_separator(), nk_platform_path_separator());
     if (n < 0 || (size_t)n >= sizeof(path)) return false;
     return player_app_request_open_folder(app, path);
+}
+
+const char *player_license_document_filename(PlayerLicenseDocument doc) {
+    switch (doc) {
+        case PLAYER_LICENSE_DOC_LICENSE: return "LICENSE";
+        case PLAYER_LICENSE_DOC_NOTICE: return "NOTICE.md";
+        case PLAYER_LICENSE_DOC_CREDITS: return "CREDITS.md";
+        case PLAYER_LICENSE_DOC_COUNT:
+        default: return NULL;
+    }
+}
+
+static bool player_try_license_candidate(const char *candidate, char *out_path, size_t out_size) {
+    if (!candidate || !candidate[0] || !nk_platform_file_exists(candidate)) return false;
+    if (out_path && out_size > 0u) {
+        int n = snprintf(out_path, out_size, "%s", candidate);
+        if (n <= 0 || (size_t)n >= out_size) {
+            out_path[0] = '\0';
+            return false;
+        }
+    }
+    return true;
+}
+
+static size_t player_trim_trailing_seps(const char *path) {
+    size_t len = path ? strlen(path) : 0u;
+    while (len > 1u && (path[len - 1u] == '/' || path[len - 1u] == '\\')) {
+        len--;
+    }
+    return len;
+}
+
+bool player_app_bundled_license_path(const PlayerApp *app, PlayerLicenseDocument doc,
+                                     char *out_path, size_t out_size) {
+    const char *filename = player_license_document_filename(doc);
+    char sep = nk_platform_path_separator();
+    char bundled[NK_MAX_PATH];
+    char candidate[NK_MAX_PATH];
+    if (out_path && out_size > 0u) out_path[0] = '\0';
+    if (!filename) return false;
+    /* Android APK unpacks app/assets/licenses/{LICENSE,NOTICE.md,CREDITS.md} into
+       nk_platform_get_bundled_files_dir(). */
+    if (nk_platform_get_bundled_files_dir(bundled, sizeof(bundled)) && bundled[0]) {
+        size_t blen = player_trim_trailing_seps(bundled);
+        int n = snprintf(candidate, sizeof(candidate), "%.*s%cassets%clicenses%c%s",
+                         (int)blen, bundled, sep, sep, sep, filename);
+        if (n > 0 && (size_t)n < sizeof(candidate) &&
+            player_try_license_candidate(candidate, out_path, out_size)) {
+            return true;
+        }
+    }
+    if (app && app->install_root[0]) {
+        size_t rlen = player_trim_trailing_seps(app->install_root);
+        int n = snprintf(candidate, sizeof(candidate), "%.*s%cassets%clicenses%c%s",
+                         (int)rlen, app->install_root, sep, sep, sep, filename);
+        if (n > 0 && (size_t)n < sizeof(candidate) &&
+            player_try_license_candidate(candidate, out_path, out_size)) {
+            return true;
+        }
+        n = snprintf(candidate, sizeof(candidate), "%.*s%c%s",
+                     (int)rlen, app->install_root, sep, filename);
+        if (n > 0 && (size_t)n < sizeof(candidate) &&
+            player_try_license_candidate(candidate, out_path, out_size)) {
+            return true;
+        }
+        /* Desktop release ZIP / Setup.exe: bin/nakagawa_player alongside ../LICENSE. */
+        n = snprintf(candidate, sizeof(candidate), "%.*s%c..%c%s",
+                     (int)rlen, app->install_root, sep, sep, filename);
+        if (n > 0 && (size_t)n < sizeof(candidate) &&
+            player_try_license_candidate(candidate, out_path, out_size)) {
+            return true;
+        }
+        /* Source-tree build: build/<target>/nakagawa_player two levels under repo root. */
+        n = snprintf(candidate, sizeof(candidate), "%.*s%c..%c..%c%s",
+                     (int)rlen, app->install_root, sep, sep, sep, filename);
+        if (n > 0 && (size_t)n < sizeof(candidate) &&
+            player_try_license_candidate(candidate, out_path, out_size)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void player_free_license_doc_buffers(PlayerApp *app) {
+    if (!app) return;
+    free(app->license_doc.text);
+    free(app->license_doc.lines);
+    app->license_doc.text = NULL;
+    app->license_doc.lines = NULL;
+    app->license_doc.line_count = 0u;
+}
+
+void player_app_close_license_document(PlayerApp *app) {
+    if (!app) return;
+    player_free_license_doc_buffers(app);
+    app->license_doc.open = false;
+}
+
+bool player_app_open_license_document(PlayerApp *app, PlayerLicenseDocument doc) {
+    enum { MAX_DOC_BYTES = 262144u };
+    char path[NK_MAX_PATH];
+    FILE *file;
+    char *raw = NULL;
+    size_t raw_len = 0u;
+    size_t raw_cap = 0u;
+    char *out = NULL;
+    size_t out_len = 0u;
+    const char **lines = NULL;
+    size_t line_count = 0u;
+    size_t line_cap = 0u;
+    if (!app) return false;
+    if (!player_app_bundled_license_path(app, doc, path, sizeof(path))) return false;
+    file = nk_platform_open_regular_file(path);
+    if (!file) return false;
+    for (;;) {
+        char chunk[4096];
+        size_t got = fread(chunk, 1u, sizeof(chunk), file);
+        if (got == 0u) break;
+        if (raw_len + got > (size_t)MAX_DOC_BYTES) {
+            got = (size_t)MAX_DOC_BYTES - raw_len;
+        }
+        if (got > 0u) {
+            if (raw_len + got + 1u > raw_cap) {
+                size_t next_cap = raw_cap ? raw_cap * 2u : 8192u;
+                char *grown;
+                while (next_cap < raw_len + got + 1u) next_cap *= 2u;
+                grown = (char *)realloc(raw, next_cap);
+                if (!grown) {
+                    free(raw);
+                    fclose(file);
+                    return false;
+                }
+                raw = grown;
+                raw_cap = next_cap;
+            }
+            memcpy(raw + raw_len, chunk, got);
+            raw_len += got;
+        }
+        if (raw_len >= (size_t)MAX_DOC_BYTES) break;
+    }
+    fclose(file);
+    if (!raw) {
+        raw = (char *)calloc(1u, 1u);
+        if (!raw) return false;
+    } else {
+        raw[raw_len] = '\0';
+    }
+    /* Allocate output buffer for logical lines (NUL-terminated; wrapping happens at render time). */
+    out = (char *)malloc(raw_len + 2u);
+    if (!out) {
+        free(raw);
+        return false;
+    }
+    line_cap = 128u;
+    lines = (const char **)malloc(line_cap * sizeof(const char *));
+    if (!lines) {
+        free(out);
+        free(raw);
+        return false;
+    }
+    {
+        size_t pos = 0u;
+        /* Skip UTF-8 BOM if present. */
+        if (raw_len >= 3u && (unsigned char)raw[0] == 0xEFu &&
+            (unsigned char)raw[1] == 0xBBu && (unsigned char)raw[2] == 0xBFu) {
+            pos = 3u;
+        }
+        while (pos <= raw_len) {
+            size_t line_start = pos;
+            size_t line_end = pos;
+            while (line_end < raw_len && raw[line_end] != '\n' && raw[line_end] != '\r') {
+                line_end++;
+            }
+            if (line_count == line_cap) {
+                size_t next_cap = line_cap * 2u;
+                const char **grown = (const char **)realloc(lines,
+                                                            next_cap * sizeof(const char *));
+                if (!grown) {
+                    free(lines);
+                    free(out);
+                    free(raw);
+                    return false;
+                }
+                lines = grown;
+                line_cap = next_cap;
+            }
+            lines[line_count++] = out + out_len;
+            for (size_t k = line_start; k < line_end; ++k) {
+                char c = raw[k];
+                out[out_len++] = (c == '\0' || c == '\t') ? ' ' : c;
+            }
+            out[out_len++] = '\0';
+            if (line_end >= raw_len) break;
+            pos = line_end + 1u;
+            if (raw[line_end] == '\r' && pos < raw_len && raw[pos] == '\n') {
+                pos++;
+            }
+        }
+    }
+    free(raw);
+    player_free_license_doc_buffers(app);
+    app->license_doc.text = out;
+    app->license_doc.lines = lines;
+    app->license_doc.line_count = line_count;
+    app->license_doc.kind = (int)doc;
+    app->license_doc.open = true;
+    player_app_set_view(app, VIEW_PREREQ_ABOUT);
+    return true;
 }
 
 bool player_app_request_user_folder(PlayerApp *app, NkPathType kind) {
@@ -13993,7 +14514,8 @@ bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial
 }
 
 void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why) {
-    const char *name = kind == PLAYER_PICK_APK ? "APK file" : "disc";
+    const char *name = kind == PLAYER_PICK_APK ? "APK file"
+                       : kind == PLAYER_PICK_ANDROID_FILE ? "exported file" : "disc";
     fprintf(stderr, "[PLAYER] PICK_DROPPED: a late %s picker reply was not used (%s).\n", name,
             why);
     if (app) player_dev_log_add(app, "picker", "a late %s picker reply was not used (%s)", name, why);
@@ -14035,6 +14557,89 @@ PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *se
     }
     reply->state = PLAYER_PICK_REPLY_NONE;
     return state;
+}
+
+bool player_app_android_file_ask(PlayerApp *app, int index) {
+    if (!app || app->android_file.busy || index < 0 || index >= app->game_count) return false;
+    const char *disc_id = app->games[index].disc_id;
+    if (!disc_id[0]) return false;
+    snprintf(app->android_file.disc_id, sizeof(app->android_file.disc_id), "%s", disc_id);
+    app->android_file.request_picker = true;
+    return true;
+}
+
+void player_app_android_file_begin(PlayerApp *app) {
+    app->android_file.busy = true;
+    app->android_file.percent = -1;
+}
+
+void player_app_android_file_progress(PlayerApp *app, int percent) {
+    app->android_file.percent = percent > 100 ? 100 : percent;
+}
+
+void player_app_android_file_end(PlayerApp *app, bool unpacked) {
+    app->android_file.busy = false;
+    app->android_file.percent = -1;
+    if (unpacked) ++app->android_file.finished_serial;
+}
+
+/* The copy's callbacks get this, which forwards to the job's. */
+typedef struct {
+    const PlayerAndroidFileJob *job;
+} AndroidFileCopyCtx;
+
+static bool android_file_cancelled(void *ctx) {
+    const PlayerAndroidFileJob *job = ((const AndroidFileCopyCtx *)ctx)->job;
+    return job->cancelled && job->cancelled(job->ctx);
+}
+
+static void android_file_progress(void *ctx, uint64_t copied, int64_t expected) {
+    const PlayerAndroidFileJob *job = ((const AndroidFileCopyCtx *)ctx)->job;
+    if (job->progress) job->progress(job->ctx, copied, expected);
+}
+
+/* Runs under the imports lock with the checked private copy, which is deleted afterwards. */
+static bool android_file_consume(void *ctx, const char *path, const char *name, char *error,
+                                 size_t error_size) {
+    const PlayerAndroidFileJob *job = ((const AndroidFileCopyCtx *)ctx)->job;
+    (void)name;
+    if (android_file_cancelled(ctx)) {
+        if (error && error_size) error[0] = '\0';
+        return false;
+    }
+    if (job->unpack(path, job->disc_id, job->inbox, error, error_size)) return true;
+    if (error && error_size && !error[0]) {
+        snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_UNREADABLE));
+    }
+    return false;
+}
+
+bool player_android_file_run(const PlayerAndroidFileJob *job, char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!job || !job->source || !job->source[0] || !job->disc_id || !job->disc_id[0] ||
+        !job->inbox || !job->inbox[0] || !job->dest_dir || !job->dest_dir[0] || !job->copy ||
+        !job->unpack) {
+        if (error && error_size) snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_NO_INBOX));
+        return false;
+    }
+    AndroidFileCopyCtx ctx = { job };
+    if (android_file_cancelled(&ctx)) return false;
+    PlayerStageImportOptions options = {
+        .max_bytes = NK_ANDROID_FILE_MAX_BYTES,
+        .expected_bytes = -1,
+        .keep_digest = false,
+        .lease = NULL,
+        .library_path = NULL,
+        .cancelled = android_file_cancelled,
+        .progress = android_file_progress,
+        .consume = android_file_consume,
+        .callback_ctx = &ctx,
+    };
+    const bool ok = job->copy(job->source, job->dest_dir, &options, error, error_size);
+    if (!ok && error && error_size && !error[0] && !android_file_cancelled(&ctx)) {
+        snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_UNREADABLE));
+    }
+    return ok;
 }
 
 void player_app_content_import_progress(PlayerApp *app, bool font, int percent) {

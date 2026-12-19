@@ -126,7 +126,9 @@ The active public repository contains source-owned runtime/tooling, synthetic
 fixtures, public title manifests, and explicit provenance controls. It excludes decrypted
 modules, generated retail translation, title assets, saves, captures, private routes,
 private oracles, console-bound or user keys, the retired private PGF and PGD backends, the
-extended ISO/audio backends, and historical private work products. Its source does carry
+retired ISO/audio backends, and historical private work products. The public runtime's
+Joliet, Rock Ridge and multi-extent support is Experimental
+([#4918](https://github.com/Jstar269/nakagawa-recomp/issues/4918)). Its source does carry
 the public game-decryption key tables that PPSSPP also ships, in
 `src/core/nk_psp_builtin_keys.c` ([`README.md`](../README.md),
 [`AGENTS.md` section 5](../AGENTS.md#5-private-and-public-boundaries)). A public-scope build therefore

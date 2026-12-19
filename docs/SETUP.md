@@ -637,6 +637,62 @@ GPU. This confirms the Linux runtime builds and runs the showcase fixtures; gene
 consumer ISO compatibility and interactive Linux presentation are not supported
 ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
 
+## Linux portable archive (Experimental)
+
+`make linux-portable` writes a `.tar.gz` of the native player that a Linux user can unpack and
+start without a compiler ([#4257](https://github.com/Jstar269/nakagawa-recomp/issues/4257)). It is
+Experimental and not a release: the release asset contract refuses its name, and the Windows ZIP is
+still the only player release ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
+
+Build it on a Linux checkout with the pinned SDL3 3.4.22 and SDL3_ttf 3.2.2 built as in
+[`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md):
+
+```bash
+make CC=gcc linux-portable   # writes build/linux-portable/nakagawa-recomp-portable-<commit>-linux-x64.tar.gz
+```
+
+`LINUX_PORTABLE_OUT=<folder>` moves the output. `tools/linux_portable.py` stages the player with
+`tools/stage_install.py` in a temporary folder and packs it under one top-level folder that holds:
+
+- the launcher script, `nakagawa-recomp`;
+- `bin/`, with `nakagawa_player`, `libSDL3.so.0`, `libSDL3_ttf.so.0`, the UI fonts, `THIRD_PARTY_NOTICES/`
+  and `runtime-manifest.json`;
+- `source/`, the source of the commit the player was built from;
+- `LICENSE`, `NOTICE.md`, `CREDITS.md`, a short `README.txt` and `SHA256SUMS.txt`, every other file's SHA-256.
+
+Nothing is installed. Unpack the archive into any folder and run `./nakagawa-recomp`. The player
+keeps its data in the per-user folders listed in [System requirements](#system-requirements); in
+[portable mode](#portable-mode-portabletxt), an empty `bin/portable.txt` keeps it in `bin/data` instead.
+Delete the folder to remove the program.
+
+The launcher checks the system before it starts the player. A missing requirement stops it with exit
+code 125 and a `LINUX_PORTABLE_` line that names it:
+
+- `LINUX_PORTABLE_ARCH`: the machine is not the architecture the player was built for.
+- `LINUX_PORTABLE_GLIBC_MISSING`: the system has no glibc program loader (for example a musl system).
+- `LINUX_PORTABLE_GLIBC_TOO_OLD`: the system's glibc is older than the newest `GLIBC_` version the bundled
+  files need, which `objdump -p` read when the archive was written.
+- `LINUX_PORTABLE_LIBRARY_MISSING` or `LINUX_PORTABLE_LIBRARY_VERSION_MISSING`: `ldd` found a library, or a
+  symbol version, that is neither in `bin/` nor on the system.
+
+`WARNING LINUX_PORTABLE_VULKAN_LOADER_MISSING` (no `libvulkan.so.1`) and
+`WARNING LINUX_PORTABLE_VULKAN_DRIVER_MISSING` (no Vulkan driver manifest in a `vulkan/icd.d` folder) do
+not stop it: the launcher window opens, but games need both.
+
+`./nakagawa-recomp --portable-check` only reports. `./nakagawa-recomp --portable-selftest` also runs
+the player's headless checks in a temporary data folder: `--version`, `--help` and an offscreen
+`--screenshot` of the launcher page, which loads the bundled SDL3, SDL3_ttf and fonts. It prints
+`LINUX_PORTABLE_SELFTEST: PASS` when all three pass.
+
+The archive needs the glibc of the system it was built on or newer: one built on Ubuntu 24.04 needs
+glibc 2.38 and is refused on Ubuntu 22.04 (glibc 2.35). Build on an older distribution to reach older
+systems. Building a game for this PC still uses the system's build tools; the route without a
+compiler is [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057). No Steam Deck and no
+game disc has been tried with the archive. `tools/test_linux_portable.py` checks the archive and the
+launcher; its module docstring names the switch that also runs `make linux-portable` and checks every
+`ldd` need against `bin/` and the host libraries (`host_library_patterns` in
+`assets/third_party_components.json`).
+
 ## Supported development baseline
 
 The supported and tested core development environment is:
@@ -1966,6 +2022,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 | Update download | `github.com`, which redirects to `release-assets.githubusercontent.com` (HTTPS) | Only after a check finds a newer version and you select **DOWNLOAD** | That button, per download |
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
 | Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached | That switch, and **Refresh cover art** (Settings > Build tools and cache) |
+| Show news | `raw.githubusercontent.com` (HTTPS) | The first time you open About after turning **Show news** on or starting with it on, and when you select **Refresh** in the News card | **Settings > Online and developer > Show news**, off by default |
 | Online play (ad hoc relay) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
 | Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
 | Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer > Online play** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
@@ -2097,6 +2154,12 @@ then the pinned file the list names (today
 9 MB). GitHub, which runs that host, sees your IP address as any web host does. Redirects to
 another host are refused. Nothing is uploaded, and nothing repeats on its own.
 
+**Show news** fetches a short list of project news from
+`https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json`. The request is a GET
+with the fixed user agent `NakagawaRecomp/News` and no cookie, ID or information about your device or games.
+GitHub sees your IP address as any web host does. The player refuses redirects. On Windows,
+About shows the latest items as plain text. **Read more** opens the item's link in your browser.
+
 **Discord status** (Settings > Online and developer, off by default) makes no network
 connection either. While a game runs, the player passes three things to the Discord app on this
 PC through Discord's local named pipe (`discord-ipc-0` to `discord-ipc-9`): the game's title as
@@ -2111,7 +2174,7 @@ have no Discord status switch ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#discord
 Enhanced and Ace (Settings > Enhanced) make no network connection: its features run on this PC, and its per-game report
 stays in the user data folder.
 
-Links the player shows, such as a release page, **Report this game**, **See existing reports** and a
+Links the player shows, such as a release page, **Read more** in News, **Report this game**, **See existing reports** and a
 known issue's page, are not player connections: selecting one opens it in your own browser, as
 following any link does, and nothing opens on its own. A report link holds only the disc ID and
 version, the Nakagawa version, the system and the stop reason, never a path, user name, log or
@@ -2120,7 +2183,7 @@ setting ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#reports)).
 The update check asks GitHub's public Releases API which versions of
 `Jstar269/nakagawa-recomp` exist, and nothing else. The request is anonymous: it names itself
 `NakagawaRecomp/UpdateCheck` and carries no ID and no information about your PC or your games. The
-Updates page then shows this version, the newest one (pre-releases count), the release page link and the
+Updates page then shows this version, the newest full release (pre-releases such as Nightlies are skipped), the release page link and the
 first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its two signatures,
 `.sha256.minisig` and the post-quantum `.sha256.minisig2` (three small files from the same hosts), and checks
 both signatures with the project's two update-signing public keys ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)),

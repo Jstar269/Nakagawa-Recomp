@@ -824,8 +824,10 @@ list the files that have versioned backups.
 ### What players see when they check for updates
 
 The [update checker](../src/player/update_check.h) reads up to ten entries from GitHub Releases and
-chooses the highest supported version tag in that response. Drafts are skipped and pre-releases
-still count, so marking a release as a pre-release leaves it eligible. On a fresh successful check
+chooses the highest supported version tag in that response. From v0.1.0 on it skips drafts,
+pre-releases and versions named with a date (`0.1.1-20261225`, a Nightly's name), so publish an
+Early Release as a full release: marked as a pre-release, it is never offered. v0.0.x players
+still count pre-releases. On a fresh successful check
 after the release entry is gone, an older player can be offered the next eligible version above
 its own. A player already running the withdrawn version only offers an update when a higher
 version is available. It continues running its installed build and has no withdrawal alert or

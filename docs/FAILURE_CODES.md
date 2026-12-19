@@ -394,6 +394,7 @@ Do not rename, remove or rewrite modules in the original image.
 | Code | Where | Meaning |
 | --- | --- | --- |
 | `ANDROID_APK_PICKER_FAILED` | player | Build for Android: the file picker for the Nakagawa APK could not open, or returned a file too deep to read. |
+| `ANDROID_FILE_FAILED` | player | An Android game's page: the exported file could not be picked, copied or unpacked into the package inbox. Nothing was added. |
 | `ANDROID_APK_REQUIRED` | player | Build for Android: no Nakagawa APK was named, so there is no SDL3 to link the game against. |
 | `ANDROID_APK_UNREADABLE` | player | Build for Android: the file chosen as the Nakagawa APK could not be read as an APK. |
 | `ANDROID_APK_UNUSABLE` | player | Build for Android: the APK holds no whole arm64 `libSDL3.so`, so it is not a Nakagawa APK the game can be built for. |
@@ -434,13 +435,19 @@ Do not rename, remove or rewrite modules in the original image.
 | `FACTORY_RESET_UNVERIFIED_ROOT` | player | Factory reset could not establish that it can move the data folders safely. Nothing was moved. |
 | `FOLDER_OPEN_FAILED` | player | A folder could not be opened. |
 | `HASH_MISMATCH` | player | A download did not match its pinned SHA-256. |
-| `HASH_UNAVAILABLE` | player | A download's hash could not be computed. |
 | `HOMEBREW_KEPT_COPY_NOT_DELETED` | player | **Delete kept copy** could not remove a homebrew program's kept copy; the message says why. |
 | `INSTALL_CANCELLED` | player | The prerequisite install was cancelled. |
 | `INTERNAL_ERROR` | decrypt, disc, player | A C engine returned a result it has no name for. This is a defect in Nakagawa. |
 | `LIBRARY_WRITE_FAILED` | player | The library could not be saved. |
 | `LINK_OPEN_FAILED` | player | A web link could not be opened in the browser. |
 | `MANIFEST_INVALID` | player | A prerequisite's pinned download entry (URL, size or SHA-256) is invalid. |
+| `NEWS_HTTP_STATUS` | player | The news host answered with an HTTP status other than 200. |
+| `NEWS_INVALID` | player | The news feed is not a valid project news file; nothing was changed. |
+| `NEWS_NOT_REACHED` | player | The news host did not answer. |
+| `NEWS_REDIRECT_REFUSED` | player | The news answer came from a host other than the news host. |
+| `NEWS_TOO_LARGE` | player | The news feed is larger than allowed. |
+| `NEWS_TRUNCATED` | player | The news feed download broke off before its declared length. |
+| `NEWS_VERSION` | player | The news feed is a version this player does not read. |
 | `OFFLINE_OR_NETWORK_ERROR` | player | A download failed because the network is unavailable. |
 | `PATH_TOO_LONG` | player | A path is longer than the system allows. |
 | `PLATFORM_UNSUPPORTED` | player | Prerequisite downloads and their checks run on Windows only. |
