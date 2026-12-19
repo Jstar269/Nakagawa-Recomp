@@ -4,9 +4,19 @@
 package io.github.jstar269.nakagawa;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
@@ -15,7 +25,8 @@ import java.util.regex.Pattern;
  * player built on this device, named by its absolute path in the app's files folder, where
  * package builds write. Any other name is refused, so a launch never loads a library from
  * anywhere else. Paths are compared after symbolic links and ".." are resolved. It also names
- * the launcher's status files a launch may write, and writes one as the title shim does.
+ * the variables and files a launch may set (#5129), and writes a status file as the title shim
+ * does.
  *
  * <p>Plain Java with no Android classes, so tools/test_android_build.py runs it on the host.
  */
@@ -95,30 +106,123 @@ final class TitleLibrary {
     }
 
     /**
-     * {@code path} when it names one of the launcher's status files for a title launch,
-     * title-launch-[pid]-[serial].[suffix] (android_launch_file in src/core/nk_platform_posix.c),
-     * else null. A debug build lets any app start TitleActivity, and the title process records
-     * these files by renaming over them, so a launch never names any other file.
+     * The variables the launcher sets for a title: every name launch_start_child and
+     * nk_launch_format_input_profile_env in src/core/nk_launch.c put in a launch's environment
+     * (tools/test_android_build.py keeps the two lists the same), with the status files
+     * nk_platform_spawn_process_at_priority in src/core/nk_platform_posix.c adds.
      */
-    static String launchFile(String path, String suffix) {
-        if (path == null || path.isEmpty() || path.indexOf('\0') >= 0) return null;
-        String name = new File(path).getName();
-        return name.matches("title-launch-[0-9]+-[0-9]+\\." + Pattern.quote(suffix)) ? path : null;
+    private static final Set<String> LAUNCH_VARIABLES = Collections.unmodifiableSet(new HashSet<>(
+            Arrays.asList(
+                    "NK_INPUT_PROFILE", "PSP_ISO", "PSP_VFPU_TABLES", "SDL_VIDEODRIVER",
+                    "SDL_VIDEO_DRIVER", "SR_ACE", "SR_ACE_LOAD_AUTO", "SR_ACE_REPORT",
+                    "SR_ADHOC_ENABLED", "SR_ADHOC_OFF_FILE", "SR_ADHOC_PORT_OFFSET",
+                    "SR_ADHOC_SERVER", "SR_BOOT_EVENT_FILE", "SR_BOOT_PATH", "SR_CHEATS",
+                    "SR_CHEATS_CHOICES", "SR_CHEATS_FILE", "SR_CODE_CAPTURE", "SR_DATAROOT",
+                    "SR_DEBUG", "SR_DEVELOPER_MODE", "SR_DISC_ID", "SR_EXPERIMENTAL_60HZ",
+                    "SR_FONTDIR", "SR_FPS_CAP", "SR_FSDIR", "SR_FULLSCREEN", "SR_GAME_TITLE",
+                    "SR_GLYPHS", "SR_GPU_GE", "SR_GUEST_MEMORY_CHANNEL",
+                    "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "SR_HIGH_CONTRAST_FOCUS",
+                    "SR_HOST_TIME_ZONE", "SR_LAUNCHER_DISPLAY_BOUNDS", "SR_LOCAL_PLAY_HOST",
+                    "SR_LOOSE_CONTENT_ROOTS", "SR_MASTER_VOLUME", "SR_MEMSTICK", "SR_MODULE_DIR",
+                    "SR_MOVIE_UPSCALE", "SR_NICKNAME", "SR_PRESENT_SCALING", "SR_PRESENT_UPSCALE",
+                    "SR_REDUCE_MOTION", "SR_RESOLUTION_SCALE", "SR_SAVES_CLAIMS", "SR_SMART_2D",
+                    "SR_TEX_DUMP", "SR_TEX_REPLACE", "SR_TEX_SCALE", "SR_UI_ROOT",
+                    "SR_USER_DATA_ROOT", "SR_VIDEO", "SR_VSYNC")));
+
+    /**
+     * The runtime's counters a device test turns on from adb (docs/ANDROID_DEVELOPMENT.md, "Run
+     * in the emulator"). The launcher never sends them; each takes a number, so none can name a
+     * file.
+     */
+    private static final Set<String> DIAGNOSTIC_VARIABLES = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList("SR_EXIT_AT_VBLANK", "SR_GESTAT", "SR_PERF")));
+
+    private static final Pattern NUMBER = Pattern.compile("[0-9]{1,9}");
+    private static final Pattern BOOT_EVENTS = Pattern.compile("player-boot-[0-9]+-[0-9]+\\.events");
+
+    /** The launcher's variables, for tools/test_android_build.py. */
+    static Set<String> launchVariables() {
+        return LAUNCH_VARIABLES;
+    }
+
+    /**
+     * Whether a launch may set {@code name} to {@code value}: a variable the launcher sends, a
+     * status or boot-event file only in {@code cacheDir} under the launcher's own name, or one of
+     * the numeric counters. Any other name is refused, so a launch never changes the app's own
+     * folders (NK_ANDROID_DATA_DIR) or the library loader's variables.
+     */
+    static boolean launchVariable(String name, String value, String cacheDir) {
+        if (name == null || value == null || value.indexOf('\0') >= 0) return false;
+        switch (name) {
+            case "NK_ANDROID_EXIT_FILE":
+                return launchFile(value, "exit", cacheDir) != null;
+            case "NK_ANDROID_PID_FILE":
+                return launchFile(value, "pid", cacheDir) != null;
+            case "SR_BOOT_EVENT_FILE":
+                return bootEventsFile(value, cacheDir) != null;
+            default:
+                if (LAUNCH_VARIABLES.contains(name)) return true;
+                return DIAGNOSTIC_VARIABLES.contains(name) && NUMBER.matcher(value).matches();
+        }
+    }
+
+    /**
+     * {@code path} when it names one of the launcher's status files for a title launch,
+     * title-launch-[pid]-[serial].[suffix] directly in {@code cacheDir} (android_launch_file in
+     * src/core/nk_platform_posix.c), else null. The title process records these files by
+     * renaming over them, so a launch never names any other file.
+     */
+    static String launchFile(String path, String suffix, String cacheDir) {
+        Pattern name = Pattern.compile("title-launch-[0-9]+-[0-9]+\\." + Pattern.quote(suffix));
+        return inCache(path, name, cacheDir) ? path : null;
+    }
+
+    /**
+     * {@code path} when it names a run's boot-event file, player-boot-[pid]-[sequence].events
+     * directly in {@code cacheDir} (nk_shared_boot_event_format_path in
+     * src/core/nk_shared_helpers.c), else null. The title appends its log to it
+     * (NK_ANDROID_LOG_FILE) and its boot events (SR_BOOT_EVENT_FILE).
+     */
+    static String bootEventsFile(String path, String cacheDir) {
+        return inCache(path, BOOT_EVENTS, cacheDir) ? path : null;
+    }
+
+    /** Whether {@code path} is absolute, named by {@code name}, and directly in {@code cacheDir}. */
+    private static boolean inCache(String path, Pattern name, String cacheDir) {
+        if (path == null || path.isEmpty() || path.indexOf('\0') >= 0 || cacheDir == null) return false;
+        File file = new File(path);
+        File parent = file.getParentFile();
+        if (!file.isAbsolute() || parent == null || !name.matcher(file.getName()).matches()) {
+            return false;
+        }
+        try {
+            return parent.getCanonicalFile().equals(new File(cacheDir).getCanonicalFile());
+        } catch (IOException | SecurityException e) {
+            return false;
+        }
     }
 
     /**
      * Records {@code status} in {@code path} as nk_android_title.c does: written to a temporary
-     * name, then renamed, so the launcher never reads a partial number. Returns whether it is
-     * recorded.
+     * name, then renamed, so the launcher never reads a partial number. The temporary file is
+     * always a new one: a link or file left at its name is removed, never written through.
+     * Returns whether it is recorded.
      */
     static boolean writeStatus(String path, int status) {
-        File temp = new File(path + ".tmp");
-        try (FileOutputStream out = new FileOutputStream(temp)) {
-            out.write((status + "\n").getBytes(StandardCharsets.US_ASCII));
-        } catch (IOException | SecurityException e) {
-            return false;   // nothing is renamed into place: the launcher never reads it as a status
+        try {
+            Path temp = Paths.get(path + ".tmp");
+            if (Files.isSymbolicLink(temp) || Files.isRegularFile(temp, LinkOption.NOFOLLOW_LINKS)) {
+                Files.delete(temp);
+            }
+            try (OutputStream out = Files.newOutputStream(temp, StandardOpenOption.CREATE_NEW,
+                    StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                out.write((status + "\n").getBytes(StandardCharsets.US_ASCII));
+            }
+            // Nothing is renamed into place after a failed write: the launcher never reads it.
+            return temp.toFile().renameTo(new File(path));
+        } catch (IOException | SecurityException | InvalidPathException e) {
+            return false;
         }
-        return temp.renameTo(new File(path));
     }
 
     /** A library directly in the native library folder, named lib[name].so. */
