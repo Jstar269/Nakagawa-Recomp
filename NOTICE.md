@@ -420,6 +420,15 @@ pixels for the project website, under the same terms. The repository contains no
 users need their own copy of the game. Both files are listed with the SHA-256 of their exact bytes in
 assets/release_manifest.json.
 
+## Presentation screenshot of four games
+
+The PNG file docs/media/readme-four-games-960.png is a presentation screenshot, 960 by 544 pixels, of four games
+running in Nakagawa Recomp: Hot Shots Tennis: Get a Grip, God of War: Chains of Olympus, LittleBigPlanet and Guilty
+Gear XX Accent Core Plus. The games, their logos, artwork and on-screen text belong to their publishers and are not
+licensed under this repository's GPL-3.0-or-later declaration; the image is shown only to identify the games. The
+repository contains no game data files, and users need their own copy of each game. The file is listed with the SHA-256
+of its exact bytes in assets/release_manifest.json.
+
 ## Project website share card
 
 The PNG file docs/images/brand/og-card-2.png is the project-authored link-preview image of the project website:
