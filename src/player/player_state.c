@@ -4732,7 +4732,7 @@ void player_app_set_achievements_enabled(PlayerApp *app, bool enabled) {
     if (!app) return;
     if (enabled && !app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof(app->achievements_status),
-                 "Sign-in needs Windows Credential Manager, which this platform does not provide.");
+                 "Sign-in needs Windows Credential Manager, which this device doesn't have.");
         return;
     }
     if (app->settings.achievements_enabled == enabled) return;
@@ -4748,7 +4748,7 @@ bool player_app_open_achievements_card(PlayerApp *app) {
     if (!app) return false;
     if (!app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof(app->achievements_status),
-                 "Sign-in needs Windows Credential Manager, which this platform does not provide.");
+                 "Sign-in needs Windows Credential Manager, which this device doesn't have.");
         return false;
     }
     if (app->settings.achievements_enabled) return false;
@@ -14156,7 +14156,7 @@ void player_app_refresh_cover_art_cache(PlayerApp *app) {
     app->settings_result[0] = '\0';
     if (!nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root))) {
         snprintf(app->settings_result, sizeof(app->settings_result),
-                 "The app-data folder is unavailable. No cover art was removed.");
+                 "Nakagawa's data folder isn't available. No cover art was removed.");
         return;
     }
     /* A failed removal may have cleared part of the folder. */
