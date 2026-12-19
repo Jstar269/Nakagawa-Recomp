@@ -70,7 +70,7 @@ typedef char player_screens_enhanced_layout_complete[
    test_player_state.c checks the player writes exactly this. */
 static const char k_render_effects_all[] =
     "Some of this game's drawing is done in software because the GPU renderer cannot draw "
-    "it: stencil effects, colour-test effects, logic operations, partial colour writes, "
+    "it: stencil effects, color-test effects, logic operations, partial color writes, "
     "pictures drawn in main memory, wide frame buffers, mipmapped textures, lines and "
     "points. The game may run slower.";
 
@@ -247,14 +247,14 @@ static const PlayerUiTitle k_titles[] = {
      NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Showcase Breakout", "TEST00008", "Needs setup", "",
      "Showcase profile-zero acceptance remains open.", "", NULL, "",
-     "", "", "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
+     "", "", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      NK_UI_ART_SHOWCASE_BREAKOUT, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
      NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Experimental Fixture", "TEST00006", "Experimental", "",
      "Source-owned compatibility fixture.", "", NULL, "", "", "",
-     "RETRY PACKAGE CHECK", "◆", 0xC29AF4FFu,
+     NK_UI_EN_ADAPTER_TITLE_ACTION_RETRY_PACKAGE_CHECK, "◆", 0xC29AF4FFu,
      PLAYER_UI_PRIMARY_RETRY_PACKAGE_CHECK, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
@@ -262,21 +262,21 @@ static const PlayerUiTitle k_titles[] = {
      NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Untested Fixture", "TEST00005", "Untested", "",
      "No compatibility record exists.", "", NULL, "", "", "",
-     "BUILD PACKAGE", "?", 0x9AA4B2FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
+     NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "?", 0x9AA4B2FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
      NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Phase Five", "TEST00004", "Needs setup", "",
      "Player launch stops at the package boundary.", "", NULL, "",
-     "", "", "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
+     "", "", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_WONT_BOOT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
      NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
-     "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
+     NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
@@ -302,7 +302,7 @@ static const PlayerUiTitle k_demo_titles[] = {
      NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
-     "BUILD PACKAGE", "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
+     NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
@@ -603,7 +603,7 @@ static const char *font_line(size_t i) {
 
 static const char *const k_settings_tools[] = {
     "synthetic-compiler 14.2 \xC2\xB7 GPL-3.0-or-later",
-    "synthetic-headers 0.9 \xC2\xB7 licence not yet reviewed"
+    "synthetic-headers 0.9 \xC2\xB7 " NK_UI_EN_ADAPTER_TOOL_LICENSE_UNREVIEWED
 };
 
 static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
@@ -757,7 +757,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
            is player_app_graphics_preset_note's for Ultra, the longest a preset writes. */
         settings.preset = "Ultra";
         settings.preset_notice =
-            "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit colour "
+            "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color "
             "on. Authentic uses your settings.";
     }
     settings.vsync = true;
@@ -3265,6 +3265,8 @@ static bool dump_flow_case(FlowCase which, char *dump, size_t cap) {
     return draw != NULL && used > 0u && used < cap;
 }
 
+static bool dump_says(const char *dump, const char *sentence);
+
 /* #1282, #1280, #1278: the cards' actions and words. */
 static void test_plain_cards(void) {
     static char dump[CASE_DUMP_CAP];
@@ -3330,7 +3332,8 @@ static void test_plain_cards(void) {
           "a rejected file keeps its plain reason and next step visible in the wizard");
     CHECK(dump_flow_case(FLOW_WIZ_COPY_FAILED, dump, sizeof(dump)) &&
               strstr(dump, "Synthetic reason") != NULL &&
-              strstr(dump, "Nakagawa recognises this disc") == NULL,
+              !dump_says(dump, NK_UI_EN_WIZARD_DISC_KNOWN_NOTE) &&
+              !dump_says(dump, NK_UI_EN_WIZARD_DISC_UNKNOWN_NOTE),
           "a failed copy shows its reason in place of the catalog note");
     /* The fonts step says how to get the PSP's own fonts, in plain words, with its button. */
     CHECK(dump_flow_case(FLOW_WIZ_FONTS, dump, sizeof(dump)) &&
@@ -4201,7 +4204,7 @@ static void test_input_guides(void) {
         NkUiConfig config;
         NkUiTextBackend text = screen_test_text_backend();
         NkUi *ui;
-        title.primary_action_label = "BUILD PACKAGE";
+        title.primary_action_label = NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE;
         title.primary_action_enabled = false;
         title.build_preflight_message = "The game's program is encrypted, and Nakagawa "
                                         "couldn't decrypt it.";
@@ -4731,6 +4734,11 @@ static bool enhanced_row_shows(FlowCase which, NkUiId row, int part, const char 
 
 static void test_settings_pages(void) {
     static char dump[CASE_DUMP_CAP];
+    /* The first sentence of the game page's lead; the rest is read on its own line. */
+    char enhanced_title_lead[96];
+    snprintf(enhanced_title_lead, sizeof(enhanced_title_lead),
+             NK_UI_EN_SETTINGS_ENHANCED_TITLE_LEAD_FORMAT, "Test Game");
+    *strchr(enhanced_title_lead, '.') = '\0';
     static const struct { FlowCase which; NkUiId id; PlayerUiSettingsOp op; const char *what; }
         cases[] = {
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_RESOLUTION, PLAYER_UI_SETTINGS_CYCLE_RESOLUTION,
@@ -4896,7 +4904,7 @@ static void test_settings_pages(void) {
         {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
          PLAYER_UI_SETTINGS_REFRESH_COVER_ART, "Refresh cover art clears the cover cache"},
         {FLOW_SETTINGS_NOTICES, PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS,
-         PLAYER_UI_SETTINGS_OPEN_LICENSE_TEXTS, "Open licence texts opens the folder"},
+         PLAYER_UI_SETTINGS_OPEN_LICENSE_TEXTS, "Open license texts opens the folder"},
         {FLOW_SETTINGS_NOTICES, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
          "Back leaves the notices"},
         {FLOW_SETTINGS_REMOVE, PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE,
@@ -4944,7 +4952,7 @@ static void test_settings_pages(void) {
     /* With the Graphics preset row focused (the page opens there) the panel shows the row's
        value and the preset's whole note; with another row focused the note is not drawn. */
     g_enhanced_preset_note =
-        "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit colour "
+        "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color "
         "on. Authentic uses your settings.";
     g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_PRESET;
     {
@@ -5353,7 +5361,7 @@ static void test_settings_pages(void) {
                                  PLAYER_PART_FILTERING, "Texture filtering", "16x"),
           "with the library Authentic the parts keep their values");
     CHECK(dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1200, dump, sizeof(dump)) &&
-              strstr(dump, "For Test Game alone.") != NULL &&
+              dump_says(dump, enhanced_title_lead) &&
               strstr(dump, "Library (16x)") != NULL &&
               strstr(dump, "Library (Enhanced)") != NULL &&
               strstr(dump, "Texture pack folder (Experimental)") != NULL &&
@@ -5394,14 +5402,13 @@ static void test_settings_pages(void) {
           "a game's Enhanced page fits 960 x 540: its rows scroll inside their list");
     g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_ACE_MODE;
     CHECK(dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1000, dump, sizeof(dump)) &&
-              strstr(dump, "For Test Game alone.") != NULL &&
+              dump_says(dump, enhanced_title_lead) &&
               strstr(dump, "Library (Enhanced)") != NULL &&
               strstr(dump, "Library (16x)") != NULL &&
               strstr(dump, "\xE2\x80\xA6\"") == NULL &&
               enhanced_panel_reads(FLOW_SETTINGS_ACE_TITLE, 1280, 720, "Play mode",
                                    "Library (Enhanced)",
-                                   "Enhanced adds the parts below. Ace needs a package made "
-                                   "for this game.", NULL, true),
+                                   NK_UI_EN_ADAPTER_MODE_ENHANCED_DESCRIPTION, NULL, true),
           "a game's Enhanced page says whose it is, what each part follows and why it has no Ace");
     g_enhanced_focus_id = 0u;
     /* #2007: "Online mode" has nothing to switch yet, so the options step and the Online and
@@ -5424,7 +5431,7 @@ static void test_settings_pages(void) {
               strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): OFF\"") != NULL,
           "Online play carries the Experimental label on Android");
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY, 960, 540, dump, sizeof(dump)) &&
-              strstr(dump, "not encrypted") != NULL && strstr(dump, "SOCOM.CC") != NULL &&
+              strstr(dump, "isn't encrypted") != NULL && strstr(dump, "SOCOM.CC") != NULL &&
               strstr(dump, "a4:c1:b2:c3:d4:e5") != NULL &&
               strstr(dump, "your device's hardware address") != NULL &&
               strstr(dump, "\"PORT OFFSET: 10000\"") != NULL &&
@@ -5496,12 +5503,12 @@ static void test_settings_pages(void) {
         /* The picker scrolls once it lists more than a few servers: each of these shows
            somewhere as it is scrolled through. */
         static const char *const picker[] = {"Example relay", "relay.example.invalid",
-                                             "PPSSPP-derived, not PSP-measured",
+                                             NK_UI_EN_SHARED_ONLINE_PLAY_RELAY_ONLY,
                                              "REFRESH LIST"};
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 960, 540, NULL, 0u) &&
                   flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 960, 540,
                                        ONLINE_PLAY_TEST_LIST, picker, 4u),
-              "the picker lists the servers, says the relay-only reading is PPSSPP-derived, "
+              "the picker lists the servers, says which servers it lists, "
               "and offers Refresh with Online play on");
     }
     /* Discord status (#2259): off, with what it does, in a build that can show it; no row in
@@ -5626,7 +5633,7 @@ static void test_settings_pages(void) {
           "a build that can't show Discord status has no row for it");
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_DISCORD_ON, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"DISCORD STATUS: ON\"") != NULL &&
-              strstr(dump, "this build can't show it") != NULL &&
+              dump_says(dump, "Discord status is on, but this version can't show it.") &&
               settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_DISCORD,
                                                   FLOW_SETTINGS_ONLINE_DISCORD_ON),
                              PLAYER_UI_SETTINGS_TOGGLE_DISCORD),
@@ -5771,11 +5778,10 @@ static void test_settings_pages(void) {
         NkUiScrollState body;
         CHECK(flow_case_fits(FLOW_PAGE_ABOUT, 1280, 720, dump, sizeof(dump)) &&
                   strstr(dump, "\"GNU GPL version 3\"") != NULL &&
-                  strstr(dump, "Free and open source.") != NULL &&
-                  strstr(dump, "licences.") != NULL &&
+                  dump_says(dump, NK_UI_EN_ABOUT_LICENCE_SUMMARY) &&
                   strstr(dump, "GPL-3.0-or-later") == NULL,
               "the About licence card says GNU GPL version 3, free and open source, and that "
-              "third-party parts keep their own licences");
+              "third-party parts keep their own licenses");
         (void)flow_case_layout(FLOW_PAGE_ABOUT, 1280, 720, &ui);
         CHECK(ui != NULL && nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000020u),
                                                &body) &&
@@ -7513,7 +7519,7 @@ static int enhanced_rows_shown(FlowCase which, int width, int height, bool *card
 static void test_enhanced_page_fills_its_room(void) {
     static const struct { FlowCase which; int w; int h; int text; int rows; } views[] = {
         {FLOW_SETTINGS_ACE, 960, 540, 100, 3},        {FLOW_SETTINGS_ACE, 960, 540, 125, 3},
-        {FLOW_SETTINGS_ACE, 960, 540, 150, 2},        {FLOW_SETTINGS_ACE, 1280, 720, 100, 3},
+        {FLOW_SETTINGS_ACE, 960, 540, 150, 2},        {FLOW_SETTINGS_ACE, 1280, 720, 100, 4},
         {FLOW_SETTINGS_ACE, 1280, 720, 125, 3},       {FLOW_SETTINGS_ACE, 1280, 720, 150, 2},
         {FLOW_SETTINGS_ACE_TITLE, 960, 540, 100, 4},  {FLOW_SETTINGS_ACE_TITLE, 960, 540, 125, 3},
         {FLOW_SETTINGS_ACE_TITLE, 960, 540, 150, 2},  {FLOW_SETTINGS_ACE_TITLE, 1280, 720, 100, 4},
@@ -10582,7 +10588,7 @@ static void test_screen_actions(void) {
         PlayerUiTitle incompatible = k_titles[1];
         incompatible.library_status_detail =
             "Built for another player version, or its package file is unreadable.";
-        incompatible.primary_action_label = "REBUILD PACKAGE";
+        incompatible.primary_action_label = NK_UI_EN_ADAPTER_TITLE_ACTION_REBUILD_PACKAGE;
         incompatible.primary_action = PLAYER_UI_PRIMARY_REBUILD;
         detail.title = &incompatible;
         action = activate_title_button(PLAYER_UI_ID_TITLE_PRIMARY, &detail);
@@ -11458,10 +11464,10 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004515u, 304, 225, 551, 269},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 275, 551, 319},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 475, 551, 519},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 525, 551, 569},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 575, 551, 619},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 535, 551, 579},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 594, 551, 638},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
-    {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x00456Du, 304, 267, 524, 311},
+    {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x00456Du, 304, 246, 524, 290},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
     {FLOW_SETTINGS_UPDATES, -1, 1280, 720, 100, 0x004522u, 304, 437, 524, 481},
     {FLOW_SETTINGS_UPDATES, -1, 1280, 720, 100, 0x60000021u, 260, 149, 1020, 579},
@@ -11474,34 +11480,34 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004473u, 871, 618, 958, 652},
     {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x60000021u, 280, 80, 1000, 648},
     {FLOW_DEVLOG, -1, 1280, 720, 100, 0x004704u, 216, 586, 429, 630},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004543u, 124, 406, 771, 450},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004544u, 124, 856, 771, 900},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004547u, 124, 451, 771, 495},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x00454Cu, 124, 496, 771, 540},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x00454Fu, 124, 586, 771, 630},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004680u, 124, 631, 771, 675},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004681u, 124, 676, 771, 720},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004682u, 124, 541, 771, 585},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004686u, 124, 721, 771, 765},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004687u, 124, 766, 771, 810},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004688u, 124, 811, 771, 855},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x60000021u, 80, 93, 1200, 636},
-    {FLOW_SETTINGS_ACE, 1, 1280, 720, 100, 0x004548u, 124, 406, 771, 450},
-    {FLOW_SETTINGS_ACE, 1, 1280, 720, 100, 0x60000021u, 80, 93, 1200, 636},
-    {FLOW_SETTINGS_ACE, 2, 1280, 720, 100, 0x004549u, 124, 406, 771, 450},
-    {FLOW_SETTINGS_ACE, 2, 1280, 720, 100, 0x004685u, 124, 451, 771, 495},
-    {FLOW_SETTINGS_ACE, 2, 1280, 720, 100, 0x60000021u, 80, 93, 1200, 636},
-    {FLOW_SETTINGS_ACE, 3, 1280, 720, 100, 0x00454Du, 124, 406, 771, 450},
-    {FLOW_SETTINGS_ACE, 3, 1280, 720, 100, 0x60000021u, 80, 93, 1200, 636},
-    {FLOW_SETTINGS_ACE, 4, 1280, 720, 100, 0x004545u, 124, 406, 771, 450},
-    {FLOW_SETTINGS_ACE, 4, 1280, 720, 100, 0x004546u, 124, 451, 771, 495},
-    {FLOW_SETTINGS_ACE, 4, 1280, 720, 100, 0x60000021u, 80, 93, 1200, 636},
-    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x00454Au, 124, 406, 771, 450},
-    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x00454Bu, 124, 451, 771, 495},
-    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x00454Eu, 124, 496, 771, 540},
-    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x004683u, 124, 541, 771, 585},
-    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x004684u, 124, 586, 771, 630},
-    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x60000021u, 80, 93, 1200, 636},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004543u, 124, 373, 771, 417},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004544u, 124, 823, 771, 867},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004547u, 124, 418, 771, 462},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x00454Cu, 124, 463, 771, 507},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x00454Fu, 124, 553, 771, 597},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004680u, 124, 598, 771, 642},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004681u, 124, 643, 771, 687},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004682u, 124, 508, 771, 552},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004686u, 124, 688, 771, 732},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004687u, 124, 733, 771, 777},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004688u, 124, 778, 771, 822},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
+    {FLOW_SETTINGS_ACE, 1, 1280, 720, 100, 0x004548u, 124, 373, 771, 417},
+    {FLOW_SETTINGS_ACE, 1, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
+    {FLOW_SETTINGS_ACE, 2, 1280, 720, 100, 0x004549u, 124, 373, 771, 417},
+    {FLOW_SETTINGS_ACE, 2, 1280, 720, 100, 0x004685u, 124, 418, 771, 462},
+    {FLOW_SETTINGS_ACE, 2, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
+    {FLOW_SETTINGS_ACE, 3, 1280, 720, 100, 0x00454Du, 124, 373, 771, 417},
+    {FLOW_SETTINGS_ACE, 3, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
+    {FLOW_SETTINGS_ACE, 4, 1280, 720, 100, 0x004545u, 124, 373, 771, 417},
+    {FLOW_SETTINGS_ACE, 4, 1280, 720, 100, 0x004546u, 124, 418, 771, 462},
+    {FLOW_SETTINGS_ACE, 4, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
+    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x00454Au, 124, 373, 771, 417},
+    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x00454Bu, 124, 418, 771, 462},
+    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x00454Eu, 124, 463, 771, 507},
+    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x004683u, 124, 508, 771, 552},
+    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x004684u, 124, 553, 771, 597},
+    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 100, 0x00462Fu, 243, 208, 327, 241},
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 100, 0x004634u, 243, 320, 327, 353},
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 100, 0x004635u, 243, 358, 327, 391},
@@ -11514,7 +11520,7 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 394, 420, 427},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 431, 420, 464},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
-    {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x00456Du, 228, 200, 393, 233},
+    {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x00456Du, 228, 185, 393, 218},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_UPDATES, -1, 960, 540, 100, 0x004522u, 228, 328, 393, 361},
     {FLOW_SETTINGS_UPDATES, -1, 960, 540, 100, 0x60000021u, 195, 112, 765, 434},
@@ -11567,7 +11573,7 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 802, 497, 835},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 923, 497, 956},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
-    {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x00456Du, 228, 265, 430, 298},
+    {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x00456Du, 228, 241, 430, 274},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_UPDATES, -1, 960, 540, 150, 0x004522u, 228, 347, 440, 380},
     {FLOW_SETTINGS_UPDATES, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
@@ -11672,11 +11678,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_PAGE_TITLE_ACE, -1, 960, 540, 150, 0x00200Au, 453, 404, 616, 437},
     {FLOW_PAGE_TITLE_ACE, -1, 960, 540, 150, 0x00200Bu, 625, 404, 806, 437},
     {FLOW_PAGE_TITLE_ACE, -1, 960, 540, 150, 0x002009u, 453, 446, 693, 479},
-    {FLOW_PAGE_TITLE_ACE, -1, 960, 540, 150, 0x20000060u, 438, 359, 936, 735},
+    {FLOW_PAGE_TITLE_ACE, -1, 960, 540, 150, 0x20000060u, 438, 359, 936, 711},
     {FLOW_PAGE_TITLE_ACE, -1, 640, 480, 150, 0x00200Au, 302, 269, 412, 291},
     {FLOW_PAGE_TITLE_ACE, -1, 640, 480, 150, 0x00200Bu, 418, 269, 541, 291},
     {FLOW_PAGE_TITLE_ACE, -1, 640, 480, 150, 0x002009u, 302, 297, 465, 319},
-    {FLOW_PAGE_TITLE_ACE, -1, 640, 480, 150, 0x20000060u, 292, 239, 624, 490},
+    {FLOW_PAGE_TITLE_ACE, -1, 640, 480, 150, 0x20000060u, 292, 239, 624, 474},
 /* SWITCH_PAGE_PLACES_END */
 };
 
@@ -13636,8 +13642,7 @@ static void test_title_enhancement_card(void) {
               strstr(dump, "60 FPS GAME LOGIC: OFF") != NULL,
           "the card's switch says 60 FPS game logic is off");
     /* The sentence wraps; its lines are dumped one by one. */
-    CHECK(strstr(dump, "improvement made for this game") != NULL &&
-              strstr(dump, "Off plays the original") != NULL,
+    CHECK(dump_says(dump, NK_UI_EN_TITLE_ENHANCEMENT_60HZ_DETAIL),
           "the card says it is Ace's improvement for this game and that off is the original");
     CHECK(strstr(dump, "Experimental") != NULL || strstr(dump, "EXPERIMENTAL") != NULL,
           "the card is tagged experimental unless its package is released");
@@ -13731,7 +13736,7 @@ static void test_title_with_a_running_game(void) {
         }
         CHECK(running == 1u, "a running game's title page says RUNNING once");
     }
-    CHECK(strstr(dump, "Built, in use by the running game.") != NULL,
+    CHECK(dump_says(dump, NK_UI_EN_TITLE_PACKAGE_RUNNING),
           "the package card says the game runs now");
     CHECK(strstr(dump, "not ready yet") == NULL,
           "a running game's ready package is never called not ready");
@@ -13782,7 +13787,7 @@ static void test_title_with_a_running_game(void) {
     (void)player_ui_screen_title(ui, &model);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "Starting the game. Its window opens when it is ready.") != NULL &&
+    CHECK(dump_says(dump, NK_UI_EN_TITLE_PACKAGE_STARTING) &&
               strstr(dump, "decrypts this game's program") == NULL,
           "a starting game gets the starting card and no decryption note");
     /* The showcase walkthrough: the first start waited 7 to 9 s with only a
@@ -13796,7 +13801,8 @@ static void test_title_with_a_running_game(void) {
     (void)player_ui_screen_title(ui, &model);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "not ready yet") != NULL && strstr(dump, "decrypts this game's program") != NULL,
+    CHECK(dump_says(dump, NK_UI_EN_TITLE_PACKAGE_NOT_READY) &&
+              strstr(dump, "decrypts this game's program") != NULL,
           "a missing package keeps its text and the decryption note");
     running.compatibility_category = "Boots to a named boundary";
     nk_ui_begin(ui, 0.0);
@@ -13924,8 +13930,7 @@ static void test_setting_label_holds_a_long_value(void) {
    warns that disc images can be deleted, and keeps the saves unless their box is ticked. */
 static void test_remove_from_library(void) {
     static char dump[CASE_DUMP_CAP];
-    static const char disc_warning[] = "Removing this game can delete disc images. "
-                                       "Back up any image you want to keep before removing the game.";
+    static const char disc_warning[] = NK_UI_EN_REMOVE_DISC_UNTOUCHED;
     static const PlayerUiRemoveItem items[] = {
         {"Built package", 3u * 1024u * 1024u}, {"Build cache", 512u * 1024u},
         {"Disc files Nakagawa copied", 40u * 1024u * 1024u}
@@ -14346,7 +14351,9 @@ static void test_saves_dialog(void) {
     (void)player_ui_screen_saves(ui, &saves);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "FOREIGN001 does not start with this game's ID") != NULL &&
+    char foreign_ask[160];
+    snprintf(foreign_ask, sizeof(foreign_ask), NK_UI_EN_REMOVE_SAVES_OTHER_NAME_FORMAT, "FOREIGN001");
+    CHECK(dump_says(dump, foreign_ask) &&
               strstr(dump, "\"ADD ANYWAY\"") != NULL && strstr(dump, "BACK UP SAVES") == NULL,
           "a save named for another game asks before it goes on the shared stick, and holds the card");
     action = activate_saves_button(PLAYER_UI_ID_SAVES_CONFIRM, &saves);
@@ -14528,7 +14535,7 @@ static void test_add_to_steam_dialog(void) {
               strstr(dump, "nakagawa_player.exe --launch-title=TEST00005") != NULL &&
               strstr(dump, "Synthetic Player One") != NULL,
           "the dialog names the game, what the shortcut starts and the one account");
-    CHECK(strstr(dump, "after saving a copy of it, and downloads nothing") != NULL &&
+    CHECK(dump_says(dump, NK_UI_EN_REMOVE_STEAM_ADD_NOTE) &&
               strstr(dump, "Exit Steam first") != NULL,
           "it says what changes, the backup, no download, and that Steam must be closed");
     CHECK(strstr(dump, "WHICH STEAM ACCOUNT?") == NULL && strstr(dump, "portable copy") == NULL,
@@ -14691,8 +14698,7 @@ static void test_build_for_android_dialog(void) {
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Synthetic Untested Fixture") != NULL &&
-              strstr(dump, "Nakagawa sends nothing anywhere") != NULL &&
-              strstr(dump, "Enhanced and Ace aren't in it") != NULL,
+              dump_says(dump, NK_UI_EN_REMOVE_ANDROID_NOTE),
           "the dialog names the game, says nothing is sent and that it is the original game");
     /* Review of #3996: a needed build tools download comes first, after its consent card, so
        the dialog never says nothing downloads. */
@@ -14761,7 +14767,7 @@ static void test_build_for_android_dialog(void) {
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Building for Android: Compiling the game (3 of 9 parts)") != NULL &&
-              strstr(dump, "the build goes on") != NULL,
+              dump_says(dump, NK_UI_EN_REMOVE_ANDROID_BUILDING_NOTE),
           "while it builds the dialog says what it is doing and that Back doesn't stop it");
     CHECK(android_default_focus(&android) == PLAYER_UI_ID_ANDROID_BACK,
           "while it builds, Back has the focus, not Stop build");
@@ -14776,7 +14782,7 @@ static void test_build_for_android_dialog(void) {
     (void)player_ui_screen_android(ui, &android);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "ANDROID PACKAGE READY") != NULL &&
+    CHECK(strstr(dump, "ANDROID BUILD READY") != NULL &&
               /* The dump escapes each backslash. */
               strstr(dump, "C:\\\\Nakagawa data\\\\exports\\\\android\\\\TEST00005") != NULL,
           "the result card says the package is ready and where it is");
@@ -14791,10 +14797,10 @@ static void test_build_for_android_dialog(void) {
     CHECK(strstr(dump, "BUILD AGAIN") != NULL, "a built game offers Build again");
     {
         /* Review of #3996: once built the result card leads, before the APK and the buttons. */
-        const char *ready = strstr(dump, "ANDROID PACKAGE READY");
+        const char *ready = strstr(dump, "ANDROID BUILD READY");
         const char *choose = strstr(dump, "CHOOSE APK");
         CHECK(ready != NULL && choose != NULL && ready < choose &&
-                  strstr(dump, "Nakagawa sends nothing anywhere") == NULL,
+                  !dump_says(dump, NK_UI_EN_REMOVE_ANDROID_NOTE),
               "once built the result card leads the dialog");
     }
     action = activate_android_button(PLAYER_UI_ID_ANDROID_OPEN_FOLDER, &android);
@@ -14807,7 +14813,10 @@ static void test_build_for_android_dialog(void) {
     (void)player_ui_screen_android(ui, &android);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "The Android package wasn't built: the APK has no libSDL3.so") != NULL &&
+    char android_failed[160];
+    snprintf(android_failed, sizeof(android_failed), NK_UI_EN_REMOVE_ANDROID_FAILED_FORMAT,
+             "the APK has no libSDL3.so");
+    CHECK(dump_says(dump, android_failed) &&
               strstr(dump, "build_TEST00005_android.log") != NULL,
           "a failure says what the build said and where its log is");
     action = activate_android_button(PLAYER_UI_ID_ANDROID_BUILD, &android);
@@ -15880,7 +15889,7 @@ static void test_build_queue_screens(void) {
 
     CHECK(flow_case_fits(FLOW_PAGE_QUEUE_TOOLS_CANCELLED, 960, 540, dump, sizeof(dump)),
           "the cancelled tools question fits on the queue screen");
-    CHECK(dump_says(dump, "You cancelled the build tools request. Resume asks again for the same game."),
+    CHECK(dump_says(dump, NK_UI_EN_BUILD_QUEUE_TOOLS_CANCELLED),
           "the queue explains the cancelled tools request and retry for the same game");
     CHECK(!dump_says(dump, "Resume starts the next game."),
           "the cancelled tools hint does not promise the next game");
@@ -15992,13 +16001,13 @@ static void test_build_queue_screens(void) {
         }
         (void)dump_frame(ui, dump, sizeof(dump));
         {
-            const char *build = strstr(dump, "\"BUILD PACKAGE\"");
+            const char *build = strstr(dump, "\"BUILD GAME\"");
             const char *add = strstr(dump, "\"ADD TO QUEUE\"");
             CHECK(build != NULL && add != NULL && build < add,
-                  "Add to queue sits after BUILD PACKAGE");
+                  "Add to queue sits after BUILD GAME");
         }
         CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
-              "BUILD PACKAGE keeps the default focus");
+              "BUILD GAME keeps the default focus");
         title.queue_add_offered = false;
         title.queue_remove_offered = true;
         title.library_status = "Queued 2 of 3";
@@ -16183,7 +16192,7 @@ static void test_disc_verify_line_badge_and_note(void) {
         (void)player_ui_screen_remove(ui, &remove);
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
-        CHECK(strstr(dump, "image of this disc in your library uses them.") != NULL &&
+        CHECK(dump_says(dump, NK_UI_EN_REMOVE_SHARED_BUILD_NOTE) &&
                   !dump_says(dump, "No saves are listed for removal.") &&
                   !dump_says(dump, "no built files listed for removal") &&
                   !dump_says(dump, "This game has no saves.") &&
@@ -16306,7 +16315,7 @@ static PlayerUiAction android_fonts_frame(NkUi *ui, const PlayerUiTitleModel *ti
 
 static void test_android_inbox_page(void) {
     static const struct { NkInboxCopy copy; const char *words; } cases[] = {
-        {NK_INBOX_PENDING, "Checking the package for this game."},
+        {NK_INBOX_PENDING, NK_UI_EN_TITLE_PACKAGE_CHECKING},
         {NK_INBOX_EMPTY, "Copy this game's packages and title-input-identities folders here."},
         {NK_INBOX_NESTED, "Move packages and title-input-identities up one folder."},
         {NK_INBOX_MISSING_IDENTITY, "Copy the title-input-identities folder again."},
@@ -16345,7 +16354,7 @@ static void test_android_inbox_page(void) {
         CHECK(draw_text_is(draw, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x0000D6u), folder) ==
                   (model.inbox_folder != NULL), "the inbox path is its own detail line when available");
         CHECK(!dump_says(dump, "Use Build for Android"), "inbox advice replaces generic transfer steps");
-        CHECK(!strstr(dump, "BUILD PACKAGE") && (strstr(dump, "IMPORT AND PLAY") != NULL) == ready &&
+        CHECK(!strstr(dump, NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE) && (strstr(dump, "IMPORT AND PLAY") != NULL) == ready &&
                   game.primary_action_enabled == ready &&
                   game.primary_action == (ready ? PLAYER_UI_PRIMARY_PLAY : PLAYER_UI_PRIMARY_NONE),
               "only a complete copy offers Import and play, never Build package");
@@ -16436,8 +16445,8 @@ static void test_android_fonts_offer_no_psp_search(void) {
 
 static void check_phone_setup_text(const char *dump) {
     static const char *const forbidden[] = {
-        "PC", "computer", "drive", "Close other programs", "BUILD PACKAGE", "Reinstall",
-        "build it there", "build the package next"
+        "PC", "computer", "drive", "Close other programs", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE,
+        "Reinstall", "build it there", "build the game next"
     };
     for (size_t i = 0; i < sizeof(forbidden) / sizeof(forbidden[0]); ++i) {
         CHECK(!dump_says(dump, forbidden[i]), forbidden[i]);
@@ -16454,8 +16463,7 @@ static void test_package_actions_by_host(NkUi *ui) {
         {NK_HOST_ANDROID, false}, {NK_HOST_WINDOWS, true}, {NK_HOST_LINUX, true},
         {NK_HOST_ANDROID, true} /* same device wording with local tools */
     };
-    static const char advice[] =
-        "Use Build for Android in Nakagawa on a desktop or laptop, then copy the package to this device.";
+    static const char advice[] = NK_UI_EN_SHARED_PACKAGE_TO_PHONE;
     static char dump[CASE_DUMP_CAP];
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         const bool phone = cases[i].host == NK_HOST_ANDROID;
@@ -16476,7 +16484,7 @@ static void test_package_actions_by_host(NkUi *ui) {
         (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
         if (!can_build) {
             CHECK(game.primary_action == PLAYER_UI_PRIMARY_NONE && !game.primary_action_enabled &&
-                      strcmp(game.primary_action_label, "BUILD PACKAGE") != 0,
+                      strcmp(game.primary_action_label, NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE) != 0,
                   "a missing Android package has no build action or label");
             CHECK(dump_says(dump, advice) && dump_says(dump, "Status: Not prepared"),
                   "the phone explains the transfer alongside the package status");
@@ -16504,20 +16512,20 @@ static void test_package_actions_by_host(NkUi *ui) {
                   "an available package still imports without asking for a copy");
         } else {
             CHECK(game.primary_action == PLAYER_UI_PRIMARY_BUILD && game.primary_action_enabled &&
-                      dump_says(dump, "BUILD PACKAGE") && dump_says(dump, "Status: Not prepared"),
+                      dump_says(dump, NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE) && dump_says(dump, "Status: Not prepared"),
                   "an available builder keeps Build and its status detail");
             game.library_status_detail = "";
             (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
-            CHECK(dump_says(dump, "The package for this game is not ready yet."),
+            CHECK(dump_says(dump, NK_UI_EN_TITLE_PACKAGE_NOT_READY),
                   "an available builder keeps the missing package sentence");
         }
         player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_STALE, false, false);
         CHECK(game.primary_action == (can_build ? PLAYER_UI_PRIMARY_BUILD : PLAYER_UI_PRIMARY_NONE) &&
-                  !strcmp(game.primary_action_label, can_build ? "REBUILD PACKAGE" : ""),
+                  !strcmp(game.primary_action_label, can_build ? NK_UI_EN_ADAPTER_TITLE_ACTION_REBUILD_PACKAGE : ""),
               "a stale package needs a builder to rebuild");
         player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_INCOMPATIBLE, false, false);
         CHECK(game.primary_action == (can_build ? PLAYER_UI_PRIMARY_REBUILD : PLAYER_UI_PRIMARY_NONE) &&
-                  !strcmp(game.primary_action_label, can_build ? "REBUILD PACKAGE" : ""),
+                  !strcmp(game.primary_action_label, can_build ? NK_UI_EN_ADAPTER_TITLE_ACTION_REBUILD_PACKAGE : ""),
               "an incompatible package needs a builder to replace it");
 
         disc.kind = PLAYER_UI_DISC_SUPPORTED;
@@ -16568,23 +16576,21 @@ static void test_package_actions_by_host(NkUi *ui) {
         wizard.step = 3;
         wizard.recorded = wizard.supported = true;
         (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
-        CHECK(dump_says(dump, !can_build ? "On Nakagawa's list. Add it to your library."
-              : "On Nakagawa's compatibility list. Add it to your library, then build it there to play."),
+        CHECK(dump_says(dump, !can_build ? NK_UI_EN_DISC_SUPPORTED_DETAILS_DEVICE
+                                         : NK_UI_EN_WIZARD_DISC_RECORDED_NOTE),
               "Verify gives the right advice for a recorded disc");
         if (!can_build) check_phone_setup_text(dump);
         wizard.extracting = wizard.converting_package = true;
         (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
-        CHECK(dump_says(dump, phone
-              ? "Nakagawa converts the PSN package to a disc image on this device only once."
-              : "The PSN package is being turned back into its disc image on this PC. This happens once."),
+        CHECK(dump_says(dump, phone ? NK_UI_EN_WIZARD_DISC_CONVERTING_NOTE_DEVICE
+                                    : NK_UI_EN_WIZARD_DISC_CONVERTING_NOTE),
               "the conversion note names the host");
         if (phone) check_phone_setup_text(dump);
         wizard.extracting = wizard.converting_package = false;
         wizard.step = 5;
         (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
-        CHECK(dump_says(dump, !can_build ? "\"Files copied\"" : "Files copied: build the package next") &&
-                  dump_says(dump, !can_build ? advice : "The game is saved to your library. Open it there "
-                                                       "and choose BUILD PACKAGE to make it playable."),
+        CHECK(dump_says(dump, !can_build ? "\"Files copied\"" : NK_UI_EN_WIZARD_FILES_STAGED_TITLE) &&
+                  dump_says(dump, !can_build ? advice : NK_UI_EN_WIZARD_FILES_STAGED_NOTE),
               "the last setup step gives a usable next step");
         if (!can_build) check_phone_setup_text(dump);
 
@@ -16653,10 +16659,10 @@ static void test_host_words_on_android(void) {
                                                                &library.columns);
     (void)library_frame_dump(ui, &library, NULL);
     frame = library_frame_dump(ui, &library, NULL);
-    CHECK(strstr(frame, "ready to play on this PC.") != NULL &&
+    CHECK(strstr(frame, "ready to play on this device.") != NULL &&
               strstr(frame, "Or drop an .iso onto this window.") != NULL &&
               strstr(frame, "\"TEST THIS PC\"") != NULL,
-          "a PC's empty library says this PC and offers the drop");
+          "a PC's empty library shows its setup help, offers the drop and Test this PC");
     library.host = NK_HOST_ANDROID;
     (void)library_frame_dump(ui, &library, NULL);
     frame = library_frame_dump(ui, &library, NULL);
@@ -17486,11 +17492,11 @@ static void test_update_page_names_the_data_that_stays(void) {
                                 sizeof(dump)) &&
               strstr(dump, "--user-data-root=\\\"F:/NakagawaData\\\"") != NULL &&
               strstr(dump, "relative") != NULL && strstr(dump, "saves") != NULL &&
-              strstr(dump, "prepared") != NULL,
+              strstr(dump, "nothing") != NULL && strstr(dump, "inside") != NULL,
           "--user-data-root: after Install the option names the whole folder; keep the old copy");
     CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, data, true, dump,
                                 sizeof(dump)) &&
-              strstr(dump, "checked") != NULL && strstr(dump, "prepared") != NULL &&
+              strstr(dump, "checked") != NULL && strstr(dump, "nothing") != NULL &&
               strstr(dump, "shows your games") == NULL,
           "portable: keep the old copy until the saves are checked and nothing it uses is in it");
     /* A --user-data-root folder may itself be inside the old copy: the page keeps the copy
@@ -17498,7 +17504,7 @@ static void test_update_page_names_the_data_that_stays(void) {
        conditions were the saves and the games, so deleting the copy deleted the data. */
     CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, root, false, dump,
                                 sizeof(dump)) &&
-              strstr(dump, "neither") != NULL && strstr(dump, "elsewhere") != NULL,
+              strstr(dump, "inside") != NULL && strstr(dump, "elsewhere") != NULL,
           "--user-data-root: keep the old copy while the data folder is inside it");
     /* Both portable notes name the data folder itself as what to copy (an executable needn't
        be in a bin folder) and offer an empty portable.txt for a marker no longer there. */
@@ -17809,16 +17815,16 @@ static void test_achievements_card_and_sign_in(void) {
     static const char *const card_says[] = {
         "What Nakagawa sends to " NK_ACH_HOST,
         "Your RetroAchievements username and its sign-in token.",
-        "Your password, once, when you sign in, to get that token. It is never saved; the token "
+        "Your password, once at sign-in, to get that token. It is never saved; the token "
         "is kept in Windows Credential Manager.",
         "The game's RetroAchievements hash",
         "The achievements you unlock.",
         "Every two minutes while a game runs, its Rich Presence text: what the game's "
         "achievement set says you are doing.",
         "this player's name and version, your operating system and the rcheevos version.",
-        "downloaded from " NK_ACH_BADGE_HOST ", the only other host.",
+        "badge pictures download from " NK_ACH_BADGE_HOST ", the only other host.",
         "Those requests send no username, token or console ID",
-        "The pictures are kept on this PC until you sign out.",
+        "The pictures stay on this device until you sign out.",
         "Hardcore is not available. Achievements are off while cheats are on or with 60 FPS game "
         "logic.",
         "Nakagawa never sends your game files, your saves, the game's memory",
@@ -17857,7 +17863,7 @@ static void test_achievements_card_and_sign_in(void) {
     CHECK(flow_case_fits(FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"USERNAME: PLAYER_ONE\"") != NULL &&
               strstr(dump, "\"PASSWORD: *********\"") != NULL &&
-              dump_says(dump, "RetroAchievements has no sign-in web page for other apps"),
+              dump_says(dump, NK_UI_EN_SETTINGS_ACHIEVEMENTS_SIGN_IN_ACCOUNT_CREATION),
           "the sign-in form shows the username and nine stars for a nine-character password");
     CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN,
                                               FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN),

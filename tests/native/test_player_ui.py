@@ -201,6 +201,15 @@ CPU_STATE_ABI_VERSION = int(
 )
 
 
+def catalog_text(name: str) -> str:
+    """The English text of NK_UI_EN_<name> in src/ui/nk_ui_text.h, so a test names the string
+    the screen is meant to show and not a copy of its words."""
+    header = (ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8")
+    match = re.search(r"^#define NK_UI_EN_" + re.escape(name) + r" (.*)$", header, re.M)
+    assert match, f"NK_UI_EN_{name} is not in the catalog"
+    return "".join(json.loads(part) for part in re.findall(r'"(?:[^"\\]|\\.)*"', match.group(1)))
+
+
 def read_bmp(path: Path) -> tuple[int, int, int, bytes]:
     data = path.read_bytes()
     if len(data) < 54 or data[:2] != b"BM":
@@ -5620,7 +5629,7 @@ class NativePlayerUiTests(unittest.TestCase):
                          run["stdout"])
         ultra = lines[4]
         self.assertIn("Ultra is used in Enhanced and Ace", ultra["note"])
-        self.assertIn("with crisp text, FSR 1 and full 32-bit colour on", ultra["note"])
+        self.assertIn("with crisp text, FSR 1 and full 32-bit color on", ultra["note"])
         self.assertIn("Authentic uses your settings", ultra["note"])
         self.assertIn("with crisp text on and FSR 1 off", lines[3]["note"])
         self.assertEqual((lines[-1]["note"],), ("",),
@@ -5739,8 +5748,7 @@ class NativePlayerUiTests(unittest.TestCase):
         if os.name != "nt":
             self.assertNotIn(self.SETTINGS_ACHIEVEMENTS, trail)
             self.assertEqual(
-                said, ["Sign-in needs Windows Credential Manager, which this platform does "
-                       "not provide."],
+                said, [catalog_text("SHARED_ACHIEVEMENTS_CREDENTIALS_UNAVAILABLE")],
                 "no credential store here: the row is its reason, and nothing is asked")
             return
         at = trail.index(self.SETTINGS_ACHIEVEMENTS)
@@ -11723,7 +11731,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(pages[0]["af"], "Library (16x)", "a part follows the library first")
         self.assertEqual(pages[0]["load"], "Library (Automatic)",
                          "a title in Enhanced follows Automatic loading without an Ace package")
-        self.assertIn("Ace needs a package made for this game.", pages[0]["sentence"],
+        self.assertIn(catalog_text("ADAPTER_ACE_PACKAGE_REQUIRED"), pages[0]["sentence"],
                       "a game with no package of its own says why it has no Ace")
         self.assertEqual(pages[-1]["af"], "8x", "the row shows the game's own value")
         title_play = self.title_play(run)
