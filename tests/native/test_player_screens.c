@@ -18110,9 +18110,9 @@ static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const 
    bin\nakagawa_player.exe. */
 static void test_update_page_linux_words(void) {
     static char dump[CASE_DUMP_CAP];
-    static const char folder[] = "/home/player/Games/nakagawa-recomp-0.0.6-linux-x64";
-    static const char data[] = "/home/player/Games/nakagawa-recomp-0.0.5-linux-x64/bin/data";
-    static const char root[] = "/home/player/NakagawaData";
+    static const char folder[] = "/srv/games/nakagawa-recomp-0.0.6-linux-x64";
+    static const char data[] = "/srv/games/nakagawa-recomp-0.0.5-linux-x64/bin/data";
+    static const char root[] = "/srv/NakagawaData";
     static const char *const windows_words[] = { "Windows", ".exe", "ZIP", "tar.exe" };
     struct {
         PlayerUiUpdateStep step;
