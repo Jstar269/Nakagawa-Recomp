@@ -34,7 +34,6 @@
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
 #include <winhttp.h>
-#include <bcrypt.h>
 #else
 #include <dirent.h>
 #include <errno.h>
@@ -859,7 +858,6 @@ PackageBundleStatus package_builder_check_bundled_prerequisites(
     return bundle_check_inventory(bundle_root, file_count, unpacked_bytes, error, error_size);
 }
 
-#if !defined(_WIN32) && !defined(_WIN64)
 static int ascii_ncasecmp(const char *left, const char *right, size_t count) {
     for (size_t i = 0; i < count; i++) {
         unsigned char a = (unsigned char)left[i];
@@ -871,7 +869,6 @@ static int ascii_ncasecmp(const char *left, const char *right, size_t count) {
     }
     return 0;
 }
-#endif
 
 static bool allowed_url(const char *url, const char *allowed_hosts) {
     char host[128];
@@ -893,6 +890,103 @@ static bool allowed_url(const char *url, const char *allowed_hosts) {
 
 bool package_builder_url_allowed(const char *url, const char *allowed_hosts) {
     return allowed_url(url, allowed_hosts);
+}
+
+/* The answer package_http_open_following hands back: the hop it ended on, and the URL that
+   hop answered or redirected to, which response->final_url points into. */
+typedef struct {
+    PackageHttpHop hop;
+    char final_url[2048];   /* the size WinHTTP's transport keeps */
+} PackageHttpFollowed;
+
+static bool followed_read(void *context, unsigned char *buffer, size_t capacity,
+                          size_t *bytes_read) {
+    PackageHttpFollowed *followed = (PackageHttpFollowed *)context;
+    if (!followed || !followed->hop.read) {
+        if (bytes_read) *bytes_read = 0;
+        return false;
+    }
+    return followed->hop.read(followed->hop.context, buffer, capacity, bytes_read);
+}
+
+static void hop_close(PackageHttpHop *hop) {
+    if (hop->close) hop->close(hop->context);
+    memset(hop, 0, sizeof(*hop));
+}
+
+static void followed_close(void *context) {
+    PackageHttpFollowed *followed = (PackageHttpFollowed *)context;
+    if (!followed) return;
+    hop_close(&followed->hop);
+    free(followed);
+}
+
+/* Hands followed back as the response: the caller reads and closes it. */
+static bool followed_response(PackageHttpFollowed *followed, PackageHttpResponse *response,
+                              bool has_content_length) {
+    response->final_url = followed->final_url;
+    response->http_status = followed->hop.status;
+    response->has_content_length = has_content_length && followed->hop.has_content_length;
+    response->content_length = response->has_content_length ? followed->hop.content_length : 0u;
+    response->context = followed;
+    response->read = followed_read;
+    response->close = followed_close;
+    return true;
+}
+
+bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
+                                 const PackageHttpOptions *options, const char *url,
+                                 const char *allowed_hosts, PackageHttpResponse *response) {
+    static const char k_default_user_agent[] = "NakagawaRecomp/PrerequisiteBootstrap";
+    const char *user_agent = options && options->user_agent ? options->user_agent
+                                                            : k_default_user_agent;
+    PackageHttpFollowed *followed;
+    if (!response) return false;
+    memset(response, 0, sizeof(*response));
+    if (strlen(user_agent) >= NK_ACH_USER_AGENT_MAX) {
+        response->refused = "refused: the user agent is longer than the transport carries";
+        return false;
+    }
+    if (!get_once || !allowed_url(url, allowed_hosts)) return false;
+    followed = (PackageHttpFollowed *)calloc(1u, sizeof(*followed));
+    if (!followed) return false;
+    if (strlen(url) >= sizeof(followed->final_url)) {
+        free(followed);
+        return false;
+    }
+    snprintf(followed->final_url, sizeof(followed->final_url), "%s", url);
+    for (int redirects = 0; redirects <= 5; redirects++) {
+        PackageHttpHop *hop = &followed->hop;
+        int status;
+        memset(hop, 0, sizeof(*hop));
+        if (!get_once(get_context, followed->final_url, user_agent, hop)) {
+            memset(hop, 0, sizeof(*hop));   /* no answer: nothing to close */
+            break;
+        }
+        status = hop->status;
+        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+            if (!hop->location || !hop->location[0] ||
+                strlen(hop->location) >= sizeof(followed->final_url)) {
+                hop_close(hop);
+                break;
+            }
+            snprintf(followed->final_url, sizeof(followed->final_url), "%s", hop->location);
+            if (!allowed_url(followed->final_url, allowed_hosts)) {
+                /* Not followed: the redirect's own answer comes back with the target it named,
+                   so the caller's check of final_url refuses it and can name the host. */
+                return followed_response(followed, response, false);
+            }
+            hop_close(hop);
+            continue;
+        }
+        if (status != 200) {
+            hop_close(hop);
+            break;
+        }
+        return followed_response(followed, response, true);
+    }
+    free(followed);
+    return false;
 }
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -1289,23 +1383,6 @@ static bool winhttp_open(void *context, const char *url, const char *allowed_hos
     return winhttp_open_request(context, url, allowed_hosts, response, "GET", NULL, NULL, 0u,
                                 true, true);
 }
-
-static bool sha256_begin(BCRYPT_ALG_HANDLE *algorithm, BCRYPT_HASH_HANDLE *hash,
-                         unsigned char **hash_object) {
-    DWORD object_size = 0;
-    DWORD result_size = 0;
-    if (BCryptOpenAlgorithmProvider(algorithm, BCRYPT_SHA256_ALGORITHM, NULL, 0) < 0 ||
-        BCryptGetProperty(*algorithm, BCRYPT_OBJECT_LENGTH, (PUCHAR)&object_size,
-                          sizeof(object_size), &result_size, 0) < 0) return false;
-    *hash_object = (unsigned char *)malloc(object_size);
-    if (!*hash_object) return false;
-    if (BCryptCreateHash(*algorithm, hash, *hash_object, object_size, NULL, 0, 0) < 0) {
-        free(*hash_object);
-        *hash_object = NULL;
-        return false;
-    }
-    return true;
-}
 #endif
 
 /* The native senders behind the two entry points below, or none where this build has no
@@ -1392,12 +1469,10 @@ bool package_builder_download_verified(
     uint64_t received = 0;
     bool ok = false;
     bool response_open = false;
-#if defined(_WIN32) || defined(_WIN64)
-    BCRYPT_ALG_HANDLE algorithm = NULL;
-    BCRYPT_HASH_HANDLE hash = NULL;
-    unsigned char *hash_object = NULL;
-    unsigned char digest[32];
-#endif
+    /* The project's own SHA-256 (nk_shared_helpers.h), the same on every host: the download
+       no longer depends on Windows CNG (#5102). */
+    NkSha256 hash;
+    uint8_t digest[32];
     if (error_code && error_code_size) error_code[0] = '\0';
     if (error_message && error_message_size) error_message[0] = '\0';
     memset(&response, 0, sizeof(response));
@@ -1449,14 +1524,7 @@ bool package_builder_download_verified(
             "Nakagawa couldn't save the downloaded tools. Free some disk space and try again.");
         goto done;
     }
-#if defined(_WIN32) || defined(_WIN64)
-    if (!sha256_begin(&algorithm, &hash, &hash_object)) {
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "HASH_UNAVAILABLE");
-        if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Windows SHA-256 verification could not start. Restart the player and retry.");
-        goto done;
-    }
-#endif
+    nk_sha256_init(&hash);
     for (;;) {
         size_t count = 0;
         if (!response.read(response.context, buffer, sizeof(buffer), &count)) {
@@ -1478,14 +1546,7 @@ bool package_builder_download_verified(
                 "App data ran out of writable space while saving %s. Free disk space and retry.", item->name);
             goto done;
         }
-#if defined(_WIN32) || defined(_WIN64)
-        if (BCryptHashData(hash, buffer, (ULONG)count, 0) < 0) {
-            if (error_code && error_code_size) snprintf(error_code, error_code_size, "HASH_UNAVAILABLE");
-            if (error_message && error_message_size) snprintf(error_message, error_message_size,
-                "Windows SHA-256 verification failed while downloading %s.", item->name);
-            goto done;
-        }
-#endif
+        nk_sha256_update(&hash, buffer, count);
         received += count;
         if (progress && !progress(progress_context, received, item->size_bytes)) {
             if (error_code && error_code_size) snprintf(error_code, error_code_size, "INSTALL_CANCELLED");
@@ -1501,13 +1562,7 @@ bool package_builder_download_verified(
             (unsigned long long)received, (unsigned long long)item->size_bytes, item->name);
         goto done;
     }
-#if defined(_WIN32) || defined(_WIN64)
-    if (BCryptFinishHash(hash, digest, sizeof(digest), 0) < 0) {
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "HASH_UNAVAILABLE");
-        if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Windows SHA-256 verification could not finish for %s.", item->name);
-        goto done;
-    }
+    nk_sha256_finish(&hash, digest);
     {
         static const char hex[] = "0123456789abcdef";
         char actual[65];
@@ -1516,19 +1571,14 @@ bool package_builder_download_verified(
             actual[i * 2 + 1] = hex[digest[i] & 15];
         }
         actual[64] = '\0';
-        if (_stricmp(actual, item->sha256) != 0) {
+        /* The manifest's digest may be written in either case (64 characters, checked above). */
+        if (ascii_ncasecmp(actual, item->sha256, sizeof(actual)) != 0) {
             if (error_code && error_code_size) snprintf(error_code, error_code_size, "HASH_MISMATCH");
             if (error_message && error_message_size) snprintf(error_message, error_message_size,
                 "The download for %s didn't match its checksum, so it was discarded. Try again.", item->name);
             goto done;
         }
     }
-#else
-    if (error_code && error_code_size) snprintf(error_code, error_code_size, "PLATFORM_UNSUPPORTED");
-    if (error_message && error_message_size) snprintf(error_message, error_message_size,
-        "Native SHA-256 verification is supported on Windows only.");
-    goto done;
-#endif
     if (fflush(partial_file) != 0) {
         if (error_code && error_code_size) snprintf(error_code, error_code_size, "DISK_FULL");
         if (error_message && error_message_size) snprintf(error_message, error_message_size,
@@ -1554,11 +1604,6 @@ done:
     if (partial_file) fclose(partial_file);
     if (!ok) nk_remove_utf8(partial_path);
     if (response_open && response.close) response.close(response.context);
-#if defined(_WIN32) || defined(_WIN64)
-    if (hash) BCryptDestroyHash(hash);
-    free(hash_object);
-    if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
-#endif
     return ok;
 }
 

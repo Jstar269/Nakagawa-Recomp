@@ -2409,7 +2409,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # (test_package_builder runs that protocol with a fake handle).
         transport = (REPO_ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
         windows = transport[transport.index("typedef struct WinHttpDownload {"):
-                            transport.index("static bool sha256_begin(")]
+                            transport.index("/* The native senders behind the two entry points")]
         request_uses: int = sum(line.count("WINHTTP_REQUEST(state)")
                                 for line in windows.splitlines() if not line.startswith("#define"))
         self.assertGreater(request_uses, 0)

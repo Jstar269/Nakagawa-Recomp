@@ -584,6 +584,40 @@ bool package_builder_native_transport_request(
  * ';'-separated `allowed_hosts`, compared without case: the check every caller makes
  * on PackageHttpResponse.final_url after a transport followed redirects. */
 bool package_builder_url_allowed(const char *url, const char *allowed_hosts);
+
+/* One HTTPS GET that follows no redirect, as a host's HTTPS client makes it (#5102): the
+   answer's status, its Location header when it is a redirect, its Content-Length when it
+   has one, and a reader for its body. location and the reader stay valid until close. */
+typedef struct {
+    int status;               /* the HTTP status */
+    const char *location;     /* the Location header, or NULL */
+    bool has_content_length;
+    uint64_t content_length;
+    void *context;
+    bool (*read)(void *context, unsigned char *buffer, size_t capacity,
+                 size_t *bytes_read);
+    void (*close)(void *context);
+} PackageHttpHop;
+
+/* Sends one GET for url with user_agent and fills hop. False when no answer arrived (no
+   connection, a TLS failure, a timeout), and then hop has nothing to close. */
+typedef bool (*PackageHttpGetOnce)(void *context, const char *url, const char *user_agent,
+                                   PackageHttpHop *hop);
+
+/* The redirect rule the WinHTTP transport keeps, for any host's one-request client: url
+   must be allowed (package_builder_url_allowed); a 301, 302, 303, 307 or 308 is followed to
+   its Location, at most five times, each Location checked the same way; a Location outside
+   allowed_hosts is not asked for and comes back as response->final_url, with true, for the
+   caller to refuse (as every caller checks final_url); a redirect without a Location, a
+   sixth redirect and any status but 200 fail. A Location is used as it is written, so a
+   relative one is refused as outside the hosts. The user agent is options->user_agent
+   (NULL options or user agent: "NakagawaRecomp/PrerequisiteBootstrap", as WinHTTP's);
+   one of NK_ACH_USER_AGENT_MAX bytes or more is refused (response->refused) before anything
+   is sent. options->cancel is not used: ending a request is the client's own. Every answer
+   that is not handed back is closed. */
+bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
+                                 const PackageHttpOptions *options, const char *url,
+                                 const char *allowed_hosts, PackageHttpResponse *response);
 /* Opens the session the native transport would open for `options`, reads back the user
  * agent it carries into `agent`, and closes it: nothing is sent. NULL when it opened, else the
  * refusal PackageHttpResponse.refused would name (or that this build has no native transport),
