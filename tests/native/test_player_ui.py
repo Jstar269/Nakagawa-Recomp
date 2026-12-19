@@ -201,6 +201,21 @@ CPU_STATE_ABI_VERSION = int(
 )
 
 
+def catalog_text(name: str) -> str:
+    """The English text of NK_UI_EN_<name> in src/ui/nk_ui_text.h, so a test names the string
+    the screen is meant to show and not a copy of its words."""
+    header = (ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8")
+    match = re.search(r"^#define NK_UI_EN_" + re.escape(name) + r" (.*)$", header, re.M)
+    assert match, f"NK_UI_EN_{name} is not in the catalog"
+    return "".join(json.loads(part) for part in re.findall(r'"(?:[^"\\]|\\.)*"', match.group(1)))
+
+
+def primary_label_token(name: str) -> str:
+    """How the player's test hook reports a title page button: the catalog label with its spaces
+    as underscores."""
+    return catalog_text(name).replace(" ", "_")
+
+
 def read_bmp(path: Path) -> tuple[int, int, int, bytes]:
     data = path.read_bytes()
     if len(data) < 54 or data[:2] != b"BM":
@@ -5781,7 +5796,7 @@ class NativePlayerUiTests(unittest.TestCase):
                          run["stdout"])
         ultra = lines[4]
         self.assertIn("Ultra is used in Enhanced and Ace", ultra["note"])
-        self.assertIn("with crisp text, FSR 1 and full 32-bit colour on", ultra["note"])
+        self.assertIn("with crisp text, FSR 1 and full 32-bit color on", ultra["note"])
         self.assertIn("Authentic uses your settings", ultra["note"])
         self.assertIn("with crisp text on and FSR 1 off", lines[3]["note"])
         self.assertEqual((lines[-1]["note"],), ("",),
@@ -5901,8 +5916,7 @@ class NativePlayerUiTests(unittest.TestCase):
         if os.name != "nt":
             self.assertNotIn(self.SETTINGS_ACHIEVEMENTS, trail)
             self.assertEqual(
-                said, ["Sign-in needs Windows Credential Manager, which this platform does "
-                       "not provide."],
+                said, [catalog_text("SHARED_ACHIEVEMENTS_CREDENTIALS_UNAVAILABLE")],
                 "no credential store here: the row is its reason, and nothing is asked")
             return
         at = trail.index(self.SETTINGS_ACHIEVEMENTS)
@@ -8587,7 +8601,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertTrue(title_frames, run["stdout"])
                 self.assertEqual(
                     title_frames[-1]["next_primary_label"],
-                    "disabled:BUILD_PACKAGE",
+                    "disabled:" + primary_label_token("ADAPTER_TITLE_ACTION_BUILD_PACKAGE"),
                     run["stdout"],
                 )
                 self.assertEqual(title_frames[-1]["package_building"], "0")
@@ -8791,8 +8805,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertTrue(shown(option, after), after)
                     self.assertNotIn("portable.txt", before + after)
                     # Kept while the data folder is inside it, with the way to move it out.
-                    self.assertTrue(shown("neither that data folder nor any game", after), after)
-                    self.assertTrue(shown("copy the whole folder elsewhere", after), after)
+                    self.assertTrue(shown("nothing it uses is still inside it", after), after)
+                    self.assertTrue(shown("copy it elsewhere", after), after)
                     if "backslash" in name:
                         self.assertNotIn('\\"', before + after, "a backslash before the quote")
                         self.assertEqual(command_line_argument(f"nakagawa_player.exe {option}"),
@@ -9374,7 +9388,8 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         last = frames[-1]
         self.assertEqual(last["selected_package_status"], "2", shown["stdout"])
-        self.assertEqual(last["next_primary_label"], "REBUILD_PACKAGE")
+        self.assertEqual(last["next_primary_label"],
+                         primary_label_token("ADAPTER_TITLE_ACTION_REBUILD_PACKAGE"))
         self.assertEqual(last["next_detail"], self.INCOMPATIBLE_REASON)
         run = self.run_player(
             "ready",
@@ -9466,7 +9481,8 @@ class NativePlayerUiTests(unittest.TestCase):
                             for frame in failed_frames), run["stdout"])
         self.assertTrue(all(frame["next_package"] == self.NEXT_PACKAGE_CHECK_FAILED
                             for frame in failed_frames), run["stdout"])
-        self.assertTrue(any(frame["next_primary_label"] == "RETRY_PACKAGE_CHECK"
+        self.assertTrue(any(frame["next_primary_label"] ==
+                            primary_label_token("ADAPTER_TITLE_ACTION_RETRY_PACKAGE_CHECK")
                             for frame in failed_frames), run["stdout"])
         self.assertTrue(all(frame["titles_failed"] == "1" and
                             frame["titles_pending"] == "0" and
@@ -9527,7 +9543,8 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertTrue(failed_frames, run["stdout"])
         self.assertTrue(all(frame["next_package"] == self.NEXT_PACKAGE_CHECK_FAILED
                             for frame in failed_frames), run["stdout"])
-        self.assertTrue(any(frame["next_primary_label"] == "RETRY_PACKAGE_CHECK"
+        self.assertTrue(any(frame["next_primary_label"] ==
+                            primary_label_token("ADAPTER_TITLE_ACTION_RETRY_PACKAGE_CHECK")
                             for frame in failed_frames), run["stdout"])
         self.assertTrue(any(frame["package_status_thread_attempts"] == "2"
                             and frame["view"] == "library"
@@ -9604,7 +9621,8 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("[PLAYER_UI_TEST] invalidate_package_cache", run["stdout"])
         frames = run["frames"]
         assert isinstance(frames, list)
-        self.assertTrue(any(frame["next_primary_label"] == "RETRY_PACKAGE_CHECK"
+        self.assertTrue(any(frame["next_primary_label"] ==
+                            primary_label_token("ADAPTER_TITLE_ACTION_RETRY_PACKAGE_CHECK")
                             for frame in frames), run["stdout"])
         self.assertGreaterEqual(
             int(frames[-1]["package_status_thread_attempts"]), 3,
@@ -11833,15 +11851,21 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.title_play(dimmed).get("TEST00005"), {"mode": "ace"},
                          "an Ace-only row of a game with no package changes nothing")
 
+    def open_play_options_page(self, default: str) -> tuple[str, ...]:
+        """Keys that open a game's Settings > Enhanced page from the library: its Play mode
+        row is one Down below PLAY, or two when the Fonts note is there (an Authentic default,
+        without PSP fonts), and Right from it is Enhanced options."""
+        down = self.DOWN_PAST_FONTS if default == "authentic" else self.DOWN_TO_PLAY_MODE
+        return (*self.OPEN_FIRST, *down, *self.TO_PLAY_OPTIONS, "KEY_RETURN", "WAIT_MS=200")
+
     def test_deferred_enhanced_choices_belong_to_the_exposed_page(self) -> None:
         """#4478: the redraw takes Right, then navigation may precede the ordinary frame."""
-        page = (*self.OPEN_FIRST, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS,
-                "KEY_RETURN", "WAIT_MS=200")
         for row, steps, default, saved in (
             ("mode", 1, "authentic", {"mode": "authentic"}),
             ("part", 3, "enhanced", {"mode": "library", "af": "16"}),
         ):
             settings = {"fps_cap": 0, "enhanced": {"default": default, "af": "8"}}
+            page = self.open_play_options_page(default)
             focus = page + ("KEY_DOWN", "WAIT_MS=80") * steps
             before = self.next_ui_run("library", focus, wait_background=True, settings=settings)
             self.assertIsInstance(before["settings_json"], bytes)
@@ -11866,10 +11890,9 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_deferred_enhanced_cycles_belong_to_the_exposed_page(self) -> None:
         """#4555: the same page guard covers the two CYCLE choices, and a dropped choice says so."""
-        page = (*self.OPEN_FIRST, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS,
-                "KEY_RETURN", "WAIT_MS=200")
         for row, steps, default in (("mode", 1, "authentic"), ("part", 3, "enhanced")):
             settings = {"fps_cap": 0, "enhanced": {"default": default, "af": "8"}}
+            page = self.open_play_options_page(default)
             focus = page + ("KEY_DOWN", "WAIT_MS=80") * steps
             before = self.next_ui_run("library", focus, wait_background=True, settings=settings)
             self.assertIsInstance(before["settings_json"], bytes)
@@ -11915,7 +11938,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(pages[0]["af"], "Library (16x)", "a part follows the library first")
         self.assertEqual(pages[0]["load"], "Library (Automatic)",
                          "a title in Enhanced follows Automatic loading without an Ace package")
-        self.assertIn("Ace needs a package made for this game.", pages[0]["sentence"],
+        self.assertIn(catalog_text("ADAPTER_ACE_PACKAGE_REQUIRED"), pages[0]["sentence"],
                       "a game with no package of its own says why it has no Ace")
         self.assertEqual(pages[-1]["af"], "8x", "the row shows the game's own value")
         title_play = self.title_play(run)
