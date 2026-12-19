@@ -887,7 +887,7 @@ static int is_system_file(const char *n);  /* below, with FILES */
  * btrfs). FAT32/exFAT, network shares and 9p/drvfs do not order metadata: in-process failures
  * are still all or nothing there, and the content checks keep recovery from destroying data,
  * but a power loss can leave a directory that recovery refuses (every file kept) instead of
- * one it repairs.
+ * one it repairs. The run names such a directory to the player ("a refused save directory").
  *
  * The Win32 renames go through the file's own verified handle (SetFileInformationByHandle),
  * never a path-based MoveFileExW, which would resolve the names again. MOVEFILE_WRITE_THROUGH
@@ -1617,10 +1617,13 @@ static int sd_roll_forward(SavedataDir *d, const SdRecord *r, int *leftover) {
 }
 
 /* Put one save directory back to a whole save (see "the SAVE transaction"). require_empty: the
- * caller is about to SAVE, so no record, P or S may remain under a live name. */
-static int sd_recover(SavedataDir *d, int require_empty) {
+ * caller is about to SAVE, so no record, P or S may remain under a live name. *unfinished: 1
+ * when a usable directory still holds bookkeeping this recovery could not finish (leftover),
+ * which a later recovery retries and a SAVE refuses. */
+static int sd_recover_verdict(SavedataDir *d, int require_empty, int *unfinished) {
     SdRecord jr, cr;
     int leftover = 0, result = SD_RECOVER_CLEAN;
+    *unfinished = 0;
     const int jst = sd_record_read(d, SAVEDATA_JOURNAL_NAME, &jr);
     const int cst = sd_record_read(d, SAVEDATA_COMMIT_NAME, &cr);
     if (jst == SD_REC_ERROR || cst == SD_REC_ERROR) {
@@ -1695,7 +1698,82 @@ static int sd_recover(SavedataDir *d, int require_empty) {
             return SD_RECOVER_FAILED;
         }
     }
+    *unfinished = require_empty ? 0 : leftover;   /* require_empty found nothing left */
     return result;
+}
+
+/* ---- a refused save directory, for the player (#4584) -------------------------------------
+ * A directory recovery refuses keeps every file, and every later SAVE, LOAD, DELETE and SIZES of
+ * it fails with an access error until it is repaired, so the game can only report a broken save.
+ * The run names it in its boot events (nk_savedata_event_format), by the save's own folder name
+ * and never by its host path, so the player can say after the run which save it is, that its
+ * files were kept and what to do. One line when a directory is first refused in the run, one
+ * when a later recovery finishes it; the stderr lines above keep the details. A recovery for a
+ * LOAD tolerates bookkeeping it could not finish (its leftover), which a SAVE refuses
+ * (require_empty), so a LOAD that works with a leftover is no proof that saving works again.
+ * This adds no host operation, so the fault and directory-read seams count the same steps.
+ *
+ * The table of refused directories grows with the run, so every one of them can be named as
+ * recovered. Each line carries how many are refused after it, which the player keeps to say how
+ * many remain past the names it shows. Only when no memory is left to hold a name is a directory
+ * counted without one (s_sd_refused_lost): it is named at each refusal and counted each time,
+ * never named as recovered, so the count can only stay too high, never fall short. */
+static char (*s_sd_refused)[NK_SAVEDATA_EVENT_NAME_MAX];
+static size_t s_sd_refused_count, s_sd_refused_cap;
+static unsigned long s_sd_refused_lost;
+
+static void sd_boot_event(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, 0u, format, args);
+    va_end(args);
+}
+
+static void sd_note_verdict(const SavedataDir *d, int refused, int unfinished) {
+    /* save_dir's last component: the save's folder, <gameName><saveName>, which save_leaf
+     * bounds to fewer than NK_SAVEDATA_EVENT_NAME_MAX bytes. A longer name is no save a game
+     * can ask for (save_dir refuses it), only a folder a listing came across, so its SAVE and
+     * LOAD cannot fail; its stderr line is the record. */
+    const char *leaf = d->dir;
+    for (const char *p = d->dir; *p; p++)
+        if (*p == '/' || *p == '\\') leaf = p + 1;
+    const size_t leaf_len = strlen(leaf);
+    if (leaf_len >= NK_SAVEDATA_EVENT_NAME_MAX) return;
+    size_t i = 0;
+    while (i < s_sd_refused_count && strcmp(s_sd_refused[i], leaf) != 0) i++;
+    if (refused == (i < s_sd_refused_count)) return;   /* no change since the last verdict */
+    /* A refused directory a LOAD's recovery can use is recovered only once nothing is left
+     * that a SAVE would refuse. */
+    if (!refused && unfinished) return;
+    if (refused) {
+        if (s_sd_refused_count == s_sd_refused_cap) {
+            const size_t cap = s_sd_refused_cap ? s_sd_refused_cap * 2u : 8u;
+            void *grown = cap > SIZE_MAX / sizeof(*s_sd_refused)
+                ? NULL : realloc(s_sd_refused, cap * sizeof(*s_sd_refused));
+            if (grown) {
+                s_sd_refused = (char (*)[NK_SAVEDATA_EVENT_NAME_MAX])grown;
+                s_sd_refused_cap = cap;
+            }
+        }
+        if (s_sd_refused_count < s_sd_refused_cap)
+            memcpy(s_sd_refused[s_sd_refused_count++], leaf, leaf_len + 1u);
+        else
+            s_sd_refused_lost++;
+    } else if (i != --s_sd_refused_count) {
+        memcpy(s_sd_refused[i], s_sd_refused[s_sd_refused_count], NK_SAVEDATA_EVENT_NAME_MAX);
+    }
+    char line[NK_SAVEDATA_EVENT_LINE_MAX];
+    if (nk_savedata_event_format(refused ? NK_SAVEDATA_EVENT_REFUSED : NK_SAVEDATA_EVENT_RECOVERED,
+                                 leaf, (unsigned long)s_sd_refused_count + s_sd_refused_lost,
+                                 line, sizeof(line)))
+        sd_boot_event("%s", line);
+}
+
+static int sd_recover(SavedataDir *d, int require_empty) {
+    int unfinished;
+    const int r = sd_recover_verdict(d, require_empty, &unfinished);
+    sd_note_verdict(d, r == SD_RECOVER_FAILED, unfinished);
+    return r;
 }
 
 /* Recover the save directory `dir` for a read or a delete. 1 when it holds a whole save (or no
@@ -2345,7 +2423,7 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
         return ERR_SAVE_PARAM_UNMEASURED;
     }
     if (!save_dir(dir, sizeof(dir), game, save)) {
-        fprintf(stderr, "savedata: SAVE refused: '%s%s' cannot name a save directory\n", game, save);
+        nk_guest_log("savedata: SAVE refused: '%s%s' cannot name a save directory\n", game, save);
         return ERR_SAVE_PARAM_UNMEASURED;
     }
 
@@ -2550,7 +2628,7 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
     if (!save_dir(dir, sizeof(dir), game, save)) return ERR_LOAD_NO_DATA;
     const int state = save_dir_state(dir);
     if (state == 0) {
-        if (sdlog()) fprintf(stderr, "savedata: LOAD %s%s -> no data\n", game, save);
+        if (sdlog()) nk_guest_log("savedata: LOAD %s%s -> no data\n", game, save);
         return ERR_LOAD_NO_DATA;
     }
     if (state < 0) {
@@ -2558,7 +2636,7 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
         const char *name = mode == SD_AUTOLOAD ? "AUTOLOAD" : mode == SD_LISTLOAD ? "LISTLOAD"
                          : mode == SD_READDATA ? "READDATA" : mode == SD_READDATASECURE
                            ? "READDATASECURE" : "LOAD";
-        fprintf(stderr, "savedata: LOAD %s PSP/SAVEDATA/%s%s lookup failed; "
+        nk_guest_log("savedata: LOAD %s PSP/SAVEDATA/%s%s lookup failed; "
                 "the save is left exactly as it is\n", name, game, save);
         return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
     }
@@ -3740,7 +3818,7 @@ static uint32_t savedata_run(uint32_t param, uint32_t size, uint32_t mode, const
     } else {
         r = resolve_save(param, size, mode, game, save, 21, &choice);
     }
-    if (sdlog()) fprintf(stderr, "savedata: mode=%" PRIu32 " game='%s' save='%s'\n", mode, game, save);
+    if (sdlog()) nk_guest_log("savedata: mode=%" PRIu32 " game='%s' save='%s'\n", mode, game, save);
     if (!r) r = choice.cancel ? SAVEDATA_DIALOG_RESULT_CANCEL
                               : savedata_dispatch(param, size, mode, game, save, &choice);
     memset(&s_sd_flight, 0, sizeof(s_sd_flight));

@@ -30,6 +30,13 @@ static inline bool nk_pad_should_select(NkPadCandidate current, NkPadCandidate c
            (!current.id || (!nk_pad_is_controller(current) && nk_pad_is_controller(candidate)));
 }
 
+/* A button event queued by a device that is no longer the selected one (a remote a controller
+ * replaced, or a pad that has gone) is stale: the game and the launcher ignore it (#4517). Id 0
+ * is SDL's "no device", which no real device has, so an event that names none is not stale. */
+static inline bool nk_pad_event_is_stale(uint32_t selected_id, uint32_t which) {
+    return which != 0 && which != selected_id;
+}
+
 /* Schema 1 was the single global mapping written to <config>/input_profile.json.
  * Schema 2 adds the optional per_title map keyed by disc ID, so one session can
  * give two discs different host mappings without editing a global file (#520).
@@ -808,7 +815,8 @@ typedef struct {
 } NkTouchControls;
 
 void nk_touch_controls_init(NkTouchControls *tc);
-void nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float x, float y,
+/* True only for a fresh press on Pause. The host consumes that finger for the menu. */
+bool nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float x, float y,
                                    float aspect);
 void nk_touch_controls_finger_motion(NkTouchControls *tc, int64_t finger_id, float x, float y,
                                      float aspect);
@@ -844,6 +852,7 @@ typedef enum {
     NK_TOUCH_ZONE_CIRCLE,
     NK_TOUCH_ZONE_DPAD,
     NK_TOUCH_ZONE_STICK,
+    NK_TOUCH_ZONE_PAUSE,
     NK_TOUCH_ZONE_COUNT
 } NkTouchZoneId;
 
@@ -853,7 +862,7 @@ typedef struct {
 
 typedef struct {
     bool round;         /* a disc round (cx, cy) of radius r; else the rectangle x, y, w, h */
-    uint32_t buttons;   /* what it presses: the D-pad all four directions, the stick none */
+    uint32_t buttons;   /* what it presses: the D-pad all four directions, the stick and Pause none */
     float x, y, w, h;   /* its bounds; a disc's are its square */
     float cx, cy, r;    /* a disc's middle and radius */
     float dead_r;       /* the D-pad: the disc of this radius in its middle presses nothing */
@@ -919,6 +928,8 @@ static inline void nk_touch_zones(const NkTouchArea *area, NkTouchZone out[NK_TO
                                                shoulder_h * u);
     out[NK_TOUCH_ZONE_R] = nk_touch_zone_rect_(NK_PSP_BTN_RTRIGGER_BIT, right - shoulder_w * u,
                                                top, shoulder_w * u, shoulder_h * u);
+    /* Pause sits between the shoulders, clear of both thumbs and the top edge. */
+    out[NK_TOUCH_ZONE_PAUSE] = nk_touch_zone_disc_(0u, middle, top + 0.5f * shoulder_h * u, 0.065f, u);
     out[NK_TOUCH_ZONE_SELECT] = nk_touch_zone_rect_(NK_PSP_BTN_SELECT_BIT, middle - menu_far * u,
                                                     top + menu_top * u, (menu_far - menu_near) * u,
                                                     (1.0f - menu_top) * u);

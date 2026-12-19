@@ -66,10 +66,18 @@ attestation check for `nakagawa_player.exe`. That check needs the GitHub CLI; pl
 4. If **Choose a nickname** opens, choose **Skip** to keep **Player**. To use a different nickname, type it and
    choose **Done**. This is the name games see for your PSP, not an account sign-in.
 
-The player is not code-signed, so Windows SmartScreen may show a warning the first time. That warning is about the
-missing publisher signature. Do the checks in section 2 first, and do not turn SmartScreen off. If your antivirus
-program reports or quarantines a file, stop and follow the [README's guidance](../README.md#download) on a
-detection; it is not the same thing as the SmartScreen warning.
+`nakagawa_player.exe` has no Windows publisher signature, so SmartScreen may say "Windows protected your PC"
+the first time you run it. SmartScreen warns about unrecognized apps and about unsafe ones, and it cannot tell
+you whether your copy is the one this project published. Do the checks in section 2 and the
+[release notes](RELEASE_NOTES_v0.0.4.md#checking-your-download) first, and don't turn SmartScreen or your
+antivirus off.
+
+Go on only if SmartScreen says the app is unrecognized. If Windows or your antivirus says the file might be
+malicious, reports a threat, or quarantines a file, stop and don't run it, even if the checks pass. Report it
+privately through [`SECURITY.md`](../SECURITY.md#report-a-vulnerability); if every check passed, also report
+an antivirus flag to your antivirus vendor as a possible false positive. Choose **More info** and then
+**Run anyway** only when every check passed, any signature check you ran succeeded, and no antivirus flagged
+the file.
 
 **Normal or portable.** By default the library, settings and saves live in your Windows profile (section 7). To keep
 them beside this copy of the program instead, close the player and create an empty file named `portable.txt` in
@@ -90,7 +98,7 @@ and they need no game ([`SHOWCASE.md`](SHOWCASE.md)). If you opened the wizard i
 on its first page.
 
 - **Nakagawa 3D Showcase:** **I/J/K/L** or the controller's left stick turn the cube. **X** or the controller's bottom
-  face button plays a tone. **Enter** or the controller's Start button ends the demo.
+  face button plays a tone. **Enter** or the controller's Start button (Options on a PlayStation pad) ends the demo.
 - **Nakagawa Breakout Showcase:** use the left and right arrow keys, **J/L**, or the controller's D-pad or left
   stick to move the paddle. **X** plays a tone during play if audio is available, or restarts the game after you
   lose. **Enter** requests a high-score save and exits.
@@ -152,16 +160,19 @@ The default controls the game receives follow the PSP's buttons:
 | Square | **A** | Left face button |
 | Triangle | **S** | Top face button |
 | L / R | **Q** / **W** | Left / right shoulder, or the matching trigger |
-| Start / Select | **Enter** / either **Shift** | Start / Back |
+| Start / Select | **Enter** / either **Shift** | Start / Back (Options / Create on PlayStation, Plus / Minus on Switch) |
 
 The arrow keys are the D-pad; **I/K/J/L** are the analog stick. Open **Settings**, then choose
 **Controller and keyboard** to check or change the library mappings. A game can also have its own mappings. The
 pause menu's **Controls** page lists what the running game uses. The game's prompts follow the PSP's button names,
-so use the table to find the key.
+so use the table to find the key. On a PlayStation-style pad the face buttons are named Cross, Circle, Square and
+Triangle, and the shoulders L1 and R1. The touchpad click and the Mic button do nothing in a game unless you bind them
+in **Controller and keyboard**.
 
-During normal play, press **Esc**, **F1** or a controller's **Guide** button to pause. If the in-game keyboard
-has the input, finish or close it first. The controller's **Back** button is PSP Select by default, not the
-pause button. Choose **Resume** to continue. Use the game's own save feature before choosing **Quit to library**.
+During normal play, press **Esc**, **F1** or a controller's **Guide** button (**PS** on a PlayStation-style pad,
+**Home** on a Switch-style pad) to pause. If the in-game keyboard has the input, finish or close it first. The
+controller's **Back** button (**Create** on a PlayStation-style pad) is PSP Select by default, not the pause button.
+Choose **Resume** to continue. Use the game's own save feature before choosing **Quit to library**.
 If a confirmation opens, choose **Quit to library** again.
 If the game stays on a black screen, return to the player window and open the running game's page. Choose
 **Stop game** only if you are ready to lose progress since the last save. The black-screen notice's **Stop game**
@@ -204,6 +215,18 @@ hold saves from other games. If you use `SR_MEMSTICK`, look under `PSP\SAVEDATA`
 **Open save folder** does not follow that setting. Back up a custom stick outside the profile separately.
 
 ## 8. Update without leaving your data behind
+
+**Updating from v0.0.3 or older:** close the old player, then extract v0.0.4 into a new folder. It finds your
+library, saves and settings in your per-user data folder, and **Rebuild all** queues games built by an older
+version. A portable copy (one with `portable.txt` beside `nakagawa_player.exe`) keeps them in its own `bin\data`
+folder instead. A new folder does not find them: follow [portable mode](SETUP.md#portable-mode-portabletxt)
+before you start the new version. Keep the old folder and a separate backup until the new player can start your
+games without the old folder and load the saves you expect. To look for a newer release, open **Settings**. On the
+**Updates** row, choose **Check for updates** to open the Updates card and ask GitHub whether a newer release is
+available. Wait for the result. If the card says you have the newest version or the check failed, choose
+**Check again** to retry.
+
+The steps in full:
 
 With both players and games closed, make the backup above, check the ZIP (section 2), and extract it into
 a new program folder. Before opening it:

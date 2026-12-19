@@ -4,8 +4,11 @@
 
 """Exact-incident regression against preserved private evidence.
 
-This asserts the hardened gate rejects **every one** of the fifteen excluded paths
-in the real 2026-08-11 tree, not a synthetic reconstruction of it. The permanent,
+This asserts the hardened gate rejects **every one** of the fifteen incident paths
+in the real 2026-08-11 tree, not a synthetic reconstruction of it. Fourteen are
+excluded by the policy. The fifteenth, ``src/rt/pgd.c``, is the name of the public
+disc PGD reader since 2026-12-17, so the incident's file there is refused by its
+bytes instead. The permanent,
 self-contained equivalent is ``test_publication_policy_gate.py``; this module adds
 the one thing a synthetic fixture cannot provide -- proof against the actual bytes.
 
@@ -26,6 +29,8 @@ This test must never become the only proof the gate works.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -45,7 +50,6 @@ EXPECTED_EXCLUDED = (
     "font/kr0.pgf",
     "font/ltn0.pgf",
     "font/ltn8.pgf",
-    "src/rt/pgd.c",
     "src/rt/pgd.h",
     "src/rt/pgf.c",
     "src/rt/pgf.h",
@@ -57,6 +61,10 @@ EXPECTED_EXCLUDED = (
     "tools/test_pgd_hardening.py",
     "tools/test_pgd_malformed.py",
 )
+
+#: The incident path the policy now includes. The file the incident put there must not
+#: pass as the public disc PGD reader that has the name today.
+NOW_PUBLIC_PATH = "src/rt/pgd.c"
 
 
 def _incident_tar() -> Path | None:
@@ -115,7 +123,24 @@ class TestExactIncidentRejected(unittest.TestCase):
 
     def test_zero_missed_excluded_paths(self):
         """The historical result was 6 of 15 under --public-scope and 0 of 15 by default."""
-        self.assertEqual(len(self._rejected_paths() & set(EXPECTED_EXCLUDED)), 15)
+        self.assertEqual(len(EXPECTED_EXCLUDED), 14)
+        self.assertEqual(len(self._rejected_paths() & set(EXPECTED_EXCLUDED)), 14)
+
+    def test_incident_pgd_backend_is_refused_by_content(self):
+        """The fifteenth path: this repository's pin and reader checks refuse the incident's bytes."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_public_ci_wiring import _pgd_reader_problems
+
+        incident = (self.candidate / NOW_PUBLIC_PATH).read_bytes()
+        manifest = json.loads((ROOT / "assets" / "release_manifest.json").read_text(encoding="utf-8"))
+        pins = [row["hashes"]["sha256"] for row in manifest["components"]
+                if row.get("source_path") == NOW_PUBLIC_PATH]
+        self.assertEqual(len(pins), 1)
+        self.assertNotEqual(hashlib.sha256(incident).hexdigest(), pins[0])
+        problems = _pgd_reader_problems(incident, pins[0])
+        self.assertTrue(any("release_manifest.json pins" in problem for problem in problems), problems)
+        # Still refused when the pin is updated to the incident's bytes without looking.
+        self.assertNotEqual(_pgd_reader_problems(incident, hashlib.sha256(incident).hexdigest()), [])
 
     def test_stale_export_and_manifest_are_also_reported(self):
         """The incident tree carries the pre-hardening export and manifest."""

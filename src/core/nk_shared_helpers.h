@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h> /* memcpy, memset: the SHA-256 below */
 
 /* Shared file-open primitive also declared by nk_platform.h for platform callers. */
@@ -90,6 +91,48 @@ bool nk_shared_text_copy(char *out, size_t out_capacity, const char *text,
                          NkSharedTextCopyMode mode);
 
 void nk_shared_format_size(char *out, size_t out_capacity, uint64_t bytes);
+
+/* A complete diagnostic with a host-owned prefix and possibly guest-supplied
+ * fields. Only the first line can start with the diagnostic's own prefix. */
+#if defined(__MINGW_PRINTF_FORMAT)
+__attribute__((format(__MINGW_PRINTF_FORMAT, 1, 2)))
+#elif defined(__GNUC__)
+__attribute__((format(printf, 1, 2)))
+#endif
+static inline void nk_guest_log(const char *format, ...) {
+    char local[1024];
+    char *text = local;
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(local, sizeof(local), format, args);
+    va_end(args);
+    if (n < 0) return;
+    if ((size_t)n >= sizeof(local)) {
+        text = (char *)malloc((size_t)n + 1u);
+        if (text) {
+            va_start(args, format);
+            vsnprintf(text, (size_t)n + 1u, format, args);
+            va_end(args);
+        } else {
+            text = local;  /* Still report the part that fit. */
+        }
+    }
+
+    const char *p = text;
+    do {
+        const char *prefix = p == text ? "" : "GAMELOG: ";
+        size_t length = strcspn(p, "\r\n");
+        /* Leave room for the prefix and LF in the Android log pump's
+         * 1023-byte payload. It would otherwise start a new line of its own. */
+        size_t available = 1023u - strlen(prefix) - 1u;
+        if (length > available) length = available;
+        fprintf(stderr, "%s%.*s\n", prefix, (int)length, p);
+        p += length;
+        if (*p == '\r') ++p;
+        if (*p == '\n') ++p;
+    } while (*p);
+    if (text != local) free(text);
+}
 
 /* Writes the same formatted line to stderr_stream and, when path is nonempty, to an
  * append-binary event file. The caller supplies one timestamp for both records. */
@@ -199,6 +242,39 @@ typedef enum {
 
 const char *nk_twin_refusal_event(NkTwinRefusal reason);
 NkTwinRefusal nk_twin_refusal_event_parse(const char *line);
+
+/* A save directory the runtime's save recovery refused (#4584): it kept every file but cannot
+ * use the directory, so every later load and save of it fails until it is repaired. The runtime
+ * writes one line when a directory is first refused in a run, and one when a later recovery of
+ * that directory in the same run succeeds:
+ *   BOOT_EVENT phase=savedata_recovery_refused save=<name> refused=<count>
+ *   BOOT_EVENT phase=savedata_recovered save=<name> refused=<count>
+ * <name> is the save's own folder under PSP/SAVEDATA (the game's gameName and saveName), never a
+ * host path, as one token: a byte outside printable ASCII, a space, '%', '=', '/' or '\' is
+ * written as %XX (two upper-case hex digits), so two folders never share a token and the parser
+ * gets the folder's own name back. <count> is how many save folders the run holds refused once
+ * this event has happened; a folder the runtime had no memory left to keep is counted at each of
+ * its refusals and never named as recovered (savedata.c), so the count can be too high, never too
+ * low. After the run the player's notice names up to four of the saves still refused at its end
+ * and says how many more there are. */
+#define NK_SAVEDATA_EVENT_NAME_MAX 64u  /* a folder name, its NUL included */
+#define NK_SAVEDATA_EVENT_LINE_MAX 320u /* a whole line, its NUL included */
+typedef enum {
+    NK_SAVEDATA_EVENT_NONE = 0,
+    NK_SAVEDATA_EVENT_REFUSED,
+    NK_SAVEDATA_EVENT_RECOVERED,
+} NkSavedataEvent;
+
+/* The line for kind, name and refused, without a newline, in out; its length, or 0 (out empty)
+ * when kind is NONE, name is empty or not shorter than NK_SAVEDATA_EVENT_NAME_MAX, or out is too
+ * small. */
+size_t nk_savedata_event_format(NkSavedataEvent kind, const char *name, unsigned long refused,
+                                char *out, size_t out_size);
+/* The kind of a savedata event line, with its folder's own name in name and its count in
+ * *refused (NONE, name empty and *refused 0, for any other line, or for a token that is empty,
+ * badly encoded or whose name does not fit name_size, or a line with no count). */
+NkSavedataEvent nk_savedata_event_parse(const char *line, char *name, size_t name_size,
+                                        unsigned long *refused);
 
 
 /* What the GPU GE renderer, while it runs, hands to the software renderer instead of drawing it

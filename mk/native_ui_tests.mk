@@ -27,7 +27,7 @@ native-core-objects-player:
 define PLAYER_STATE_TEST_BIN_CMD
 $(CC) -std=c99 -Wall -Wextra -DNK_TITLE_MANIFEST_TEST_SEAMS -DNK_SAVES_TEST_SEAMS -DNK_PLAYER_STATE_TEST_SEAMS -Isrc/core -Isrc/core/generated -Isrc/rt -Isrc/player -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 	$(PLAYER_CORE_SOURCES) $(PLAYER_PLAT_SOURCES) src/player/input_settings.c src/player/player_state.c src/player/discord_presence.c src/player/cover_art.c src/player/iso_reader.c src/player/package_builder.c src/player/setup_staging.c \
-	tests/native/native_test_isolation.c tests/native/test_player_state.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_player_state$(EXE_EXT)
+	src/core/nk_adhoc_lan_host.c tests/native/native_test_isolation.c tests/native/test_player_state.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_player_state$(EXE_EXT)
 endef
 
 define INPUT_SETTINGS_TEST_BIN_CMD
@@ -59,17 +59,32 @@ $(CC) $(NC_CFLAGS_CORE) -O2 -DNK_SIG_TEST_SIGNER -Ithird_party/monocypher -c src
 	tests/native/native_test_isolation.c tests/native/test_update_check.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_update_check$(EXE_EXT)
 endef
 
+# The route tests of the opt-in online features run a server of their own on 127.0.0.1 (#4757);
+# Windows needs Winsock for it, Linux nothing more.
+LOOPBACK_TEST_LIBS := $(if $(filter windows,$(NK_TARGET_OS)),-lws2_32,)
+
 define COVER_ART_TEST_BIN_CMD
 $(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/cover_art.c \
-	tests/native/native_test_isolation.c tests/native/test_cover_art.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_cover_art$(EXE_EXT)
+	tests/native/native_test_isolation.c tests/native/test_cover_art.c $(PLAYER_EXTRA_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_cover_art$(EXE_EXT)
 endef
+
+define NEWS_TEST_BIN_CMD
+$(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/news.c \
+	tests/native/native_test_isolation.c tests/native/test_news.c $(PLAYER_EXTRA_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_news$(EXE_EXT)
+endef
+
+.PHONY: news-selftest
+news-selftest: native-core-objects-player
+	@$(call nk_mkdir,$(BUILD_ROOT))
+	$(call NEWS_TEST_BIN_CMD)
+	$(BUILD_ROOT_RUN)/test_news$(EXE_EXT)
 
 # The Online play server list (src/player/adhoc_servers.c, #1139): fetched only with Online play
 # on, and checked as untrusted input. The transport is an in-process fake; nothing goes online.
 # The console ID cases (New console ID) write a synthetic registry file in a temporary root.
 define ADHOC_SERVERS_TEST_BIN_CMD
 $(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/adhoc_servers.c \
-	tests/native/native_test_isolation.c tests/native/test_adhoc_servers.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_adhoc_servers$(EXE_EXT)
+	tests/native/native_test_isolation.c tests/native/test_adhoc_servers.c $(PLAYER_EXTRA_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_adhoc_servers$(EXE_EXT)
 endef
 
 .PHONY: adhoc-servers-selftest
@@ -219,6 +234,15 @@ define RELAY_CLIENT_SELFTEST_CMD
 	$(BUILD_ROOT_RUN)/test_nk_adhoc_relay_client$(EXE_EXT)
 endef
 
+# Local play's LAN host (src/core/nk_adhoc_lan_host.c, #4085): the lobby and data relay served on
+# 127.0.0.1 with system-picked ports, against the real relay client and hostile raw sockets.
+LAN_HOST_SELFTEST_SRCS := src/core/nk_adhoc_lan_host.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay.c tests/native/test_nk_adhoc_lan_host.c
+define LAN_HOST_SELFTEST_CMD
+	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -DNK_LAN_HOST_TEST_HOOKS -Isrc/core $(LAN_HOST_SELFTEST_SRCS) \
+		$(RELAY_CLIENT_SELFTEST_LIBS) -o $(BUILD_ROOT)/test_nk_adhoc_lan_host$(EXE_EXT)
+	$(BUILD_ROOT_RUN)/test_nk_adhoc_lan_host$(EXE_EXT)
+endef
+
 .PHONY: adhoc-net-selftest
 adhoc-net-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
@@ -233,6 +257,11 @@ relay-codec-selftest:
 relay-client-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call RELAY_CLIENT_SELFTEST_CMD)
+
+.PHONY: lan-host-selftest
+lan-host-selftest:
+	@$(call nk_mkdir,$(BUILD_ROOT))
+	$(call LAN_HOST_SELFTEST_CMD)
 # The console nickname rule (#2197, src/core/nk_nickname.h) that the player's Nickname setting
 # and the runtime's SR_NICKNAME share: the default, the 32-byte cap and the refused values.
 define NK_NICKNAME_SELFTEST_CMD
@@ -624,7 +653,8 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 	$(CC) $(NC_CFLAGS_CORE) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \
 		tests/native/test_manifest_parser.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_manifest_parser$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_manifest_parser$(EXE_EXT) --check
-	$(CC) $(NC_CFLAGS_CORE) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \
+	$(CC) $(NC_CFLAGS_CORE) -DNK_LAUNCH_TEST_SEAMS -c src/core/nk_launch.c -o $(BUILD_ROOT)/nk_launch_test_seams.o
+	$(CC) $(NC_CFLAGS_CORE) -DNK_LAUNCH_TEST_SEAMS -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(filter-out $(NC_OBJ_DIR)/core/nk_launch.o,$(NC_OBJS_CORE)) $(BUILD_ROOT)/nk_launch_test_seams.o \
 		tests/native/native_test_isolation.c tests/native/test_launch_resolution.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_launch_resolution$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_launch_resolution$(EXE_EXT); rc=$$?; \
 	if [ $$rc -eq 77 ]; then echo "SKIP test_launch_resolution (exit 77: a leg NOT_RUN on this host; each is named above)"; \
@@ -643,6 +673,8 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 	$(BUILD_ROOT_RUN)/test_update_check$(EXE_EXT); rc=$$?; \
 		if [ "$$rc" = 77 ]; then echo "SKIP test_update_check link-safety case (exit 77; the reason is printed above)"; \
 		elif [ "$$rc" != 0 ]; then exit "$$rc"; fi
+	$(call NEWS_TEST_BIN_CMD)
+	$(BUILD_ROOT_RUN)/test_news$(EXE_EXT)
 	$(call COVER_ART_TEST_BIN_CMD)
 	$(BUILD_ROOT_RUN)/test_cover_art$(EXE_EXT)
 	$(call ADHOC_SERVERS_TEST_BIN_CMD)
@@ -687,6 +719,7 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 	$(call RELAY_CODEC_SELFTEST_CMD)
 	$(call ADHOC_NET_SELFTEST_CMD)
 	$(call RELAY_CLIENT_SELFTEST_CMD)
+	$(call LAN_HOST_SELFTEST_CMD)
 	$(call ACHIEVEMENTS_SELFTEST_CMD)
 	$(CC) $(NC_CFLAGS_CORE) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \
 		tests/native/native_test_isolation.c tests/native/test_portable_mode.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_portable_mode$(EXE_EXT)

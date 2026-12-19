@@ -4892,6 +4892,48 @@
         "reset": "one PRX launch; a fresh boot before the next launch"
       },
       {
+        "id": "PSP-HLE-AUDIO-REST-002",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "Built as case 206 (hle-audio-rest-short). Never run on a console; no hardware run is cited.",
+        "group": "audio",
+        "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
+        "prx": "hle_audio_rest_short.prx",
+        "apis": [
+          "sceAudioChReserve",
+          "sceAudioOutputBlocking",
+          "sceAudioGetChannelRestLen",
+          "sceAudioGetChannelRestLength",
+          "sceAudioChRelease",
+          "sceAudioOutput2Reserve",
+          "sceAudioOutput2OutputBlocking",
+          "sceAudioOutput2GetRestSample",
+          "sceAudioOutput2Release",
+          "sceAudioSRCChReserve",
+          "sceAudioSRCOutputBlocking",
+          "sceAudioSRCChRelease",
+          "sceKernelGetSystemTimeLow",
+          "sceKernelDelayThread"
+        ],
+        "diagnostic_case_ids": [
+          "hle-audio-rest-short"
+        ],
+        "case_ids": [
+          "audio-short-ch256-*",
+          "audio-short-ch768-*",
+          "audio-short-out2-256-*",
+          "audio-short-out2-768-*",
+          "audio-short-src768-*",
+          "hle-audio-rest-short-done"
+        ],
+        "invariant": "#2361: case 159's measurement for short periods. For a regular stereo channel of 256 and 768 frames (sceAudioChReserve(-1, F, stereo)), the Output2 slot of 256 and 768 samples (sceAudioOutput2Reserve(F)) and the SRC channel of 768 samples at 44100 Hz stereo (sceAudioSRCChReserve), the return of each of 32 back-to-back blocking outputs at volume 0x8000, the call's duration and the time since the previous return, and two rest reads right after each return (RestLen and RestLength for a channel, sceAudioOutput2GetRestSample twice for Output2 and SRC); then the drain (one rest read, then while it reads more than 0 at most 500 more, each after a 1 ms delay) and the release (at most 500 attempts, with a 1 ms delay between two). Nothing is written to host0 between the reserve and the release. A drain record is PASS only when the last rest read was 0 and the release was accepted; a drain still above 0 after the last poll, a rest query that answers an error or a release refused on every attempt makes it FAIL with a step naming which, and a reservation left outstanding makes the later sections reserve nothing (SKIP) and the completion status FAIL",
+        "issues": [
+          2361
+        ],
+        "risk": "low; one probe-owned channel or slot at a time and a quiet project-written ramp (amplitude 64). The drain and the release retry are bounded by count, not by a deadline: per section at most 500 delayed rest polls and 500 release attempts, each delay one 1 ms sceKernelDelayThread. The 32 blocking outputs of a section have no probe-side time limit: one that never returns stops the probe, and the section's step is then the log's last line. A release refused on every attempt leaves that reservation held; the probe then reserves nothing more and its completion status is FAIL, and the fresh boot of reset clears it",
+        "reset": "one PRX launch; a fresh boot before the next launch"
+      },
+      {
         "id": "PSP-MEMEDGE-001",
         "status": "implemented",
         "hardware_evidence": "CAPTURED",
@@ -8724,6 +8766,73 @@
       ],
       "risk": "low with the WLAN switch off: no dialog, no socket, matching, game mode or access point call can be linked, the console's MAC is never read, and nothing is written outside the host0 log. RADIO with the switch on: Create, Connect and Scan use the ad hoc radio as on any lone console (a group named NKSWITCH, and one with an empty name, each left again by Disconnect); nothing is sent to an access point or any server. Unattended-safe: a call that does not return is ended by the probe's watchdog and named by the log's last step marker; such a boot may need a reset before the next launch",
       "reset": "one PRX launch per boot; the operator records the launch context (XMB or game) and the WLAN switch position, which the first and last rows also record; a switch-off launch and a switch-on launch are separate boots; after a run whose adhocsw-watchdog row is FAIL, reset the console before any further launch"
+    },
+    {
+      "id": "PSP-HLE-ADHOC-PDP-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 207 for #4740. Never run on a console; no hardware run is cited. The runtime's PDP model (src/rt/hle_network.c) is PPSSPP-derived and unmeasured.",
+      "group": "system",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
+      "prx": "hle_adhoc_pdp.prx",
+      "apis": [
+        "sceWlanGetSwitchState",
+        "sceWlanDevIsPowerOn",
+        "sceUtilityLoadNetModule",
+        "sceUtilityUnloadNetModule",
+        "sceNetInit",
+        "sceNetTerm",
+        "sceNetGetLocalEtherAddr",
+        "sceNetAdhocInit",
+        "sceNetAdhocTerm",
+        "sceNetAdhocPdpCreate",
+        "sceNetAdhocPdpDelete",
+        "sceNetAdhocPdpSend",
+        "sceNetAdhocPdpRecv",
+        "sceNetAdhocGetPdpStat",
+        "sceNetAdhocctlInit",
+        "sceNetAdhocctlTerm",
+        "sceNetAdhocctlAddHandler",
+        "sceNetAdhocctlDelHandler",
+        "sceNetAdhocctlGetState",
+        "sceNetAdhocctlCreate",
+        "sceNetAdhocctlDisconnect"
+      ],
+      "diagnostic_case_ids": [
+        "hle-adhoc-pdp"
+      ],
+      "case_ids": [
+        "pdp-switch-begin",
+        "pdp-load",
+        "pdp-init",
+        "pdp-handler",
+        "pdp-create",
+        "pdp-mac",
+        "pdp-create-args",
+        "pdp-sockets",
+        "pdp-self-group",
+        "pdp-buf-1024x200",
+        "pdp-buf-400x200",
+        "pdp-buf-1024x4",
+        "pdp-buf-128x200",
+        "pdp-buf-4096x4",
+        "pdp-buf-1024x1",
+        "pdp-buf-1024x8",
+        "pdp-recv-short",
+        "pdp-send-len",
+        "pdp-leave",
+        "pdp-term",
+        "pdp-switch-end",
+        "pdp-watchdog",
+        "hle-adhoc-pdp-done"
+      ],
+      "invariant": "Raw return words only, no value interpreted and no MAC byte recorded: the WLAN switch and power state before and after; the net module loads and the three Inits; a handler and GetState; the Create of a lone group (its events and GetState); inside it, whether sceNetGetLocalEtherAddr gave a non-zero unicast address (1/0), which a PSP gives only once a group has started; sceNetAdhocPdpCreate's return for the zero MAC, a project-made foreign unicast MAC, port 0, buffer size 0 and the fourth argument 1, each socket made deleted at once; two sockets on the console's own address and a second create on the first one's port; GetPdpStat's return and size; one 100-byte datagram to the console's own address inside the group (send return, receive return, length, source port, source-equals-own and payload-intact flags, rcvdData before the receive); only when it arrived, seven receive-buffer cells (buffer 1024 with 12 x 200 bytes, 400 with 4 x 200, 1024 with 80 x 4, 128 with 1 x 200, and for #4859's datagram limit 4096 with 240 x 4, 1024 with 80 x 1 and 1024 with 80 x 8: the sends that returned 0, rcvdData, the datagrams then received and the first and last sequence number) and a receive with a buffer shorter than the datagram; sends of 0, 1444 and 1445 bytes and to port 0; Disconnect, which every path the measuring worker finishes after the Create request reaches (a worker the watchdog ends skips it, and the teardown still runs); and the teardown's returns. Every send and receive is non-blocking, every wait is a bounded vblank loop, the calls run on a worker the main thread ends at a timeout, the teardown runs on a second bounded worker either way and deletes every socket the run still holds, and a row not reached is SKIP.",
+      "issues": [
+        4740,
+        4085
+      ],
+      "risk": "low with the WLAN switch off. RADIO with the switch on: Create uses the ad hoc radio in a lone group named NKPDPBUF, left again by Disconnect, as case 204 does; every datagram is addressed to the console's own MAC (no broadcast, no other destination) and may go on air if the stack does not deliver it locally; nothing is sent to an access point or any server. The console's MAC is read into probe memory and never written to the log. No flash, registry, idStorage or Memory Stick access; the only files written are on host0 (the PC): the log and the harness's 64-byte round-trip file. The whole import list is pinned (--only-exact-libraries; no variable import is allowed). Unattended-safe: a call that does not return is ended by the probe's watchdog and named by the log's last step marker; such a boot gets no further launch. A failed teardown step stops what depends on it and fails pdp-term. If a worker cannot be ended, or the handler stays registered (or may be: a worker ended inside AddHandler) with the control library running, the probe writes a pdp-unsafe-* step, no completion line, parks, and refuses module_stop, so nothing is unloaded and the boot waits for a power cycle",
+      "reset": "one PRX launch per boot, XMB context; the operator records the launch context and the WLAN switch position, which the first and last rows also record; a switch-off launch and a switch-on launch are separate boots; after a run whose pdp-watchdog row is FAIL, no further launch on that boot"
     },
     {
       "id": "PSP-HLE-IO-SEEK-001",

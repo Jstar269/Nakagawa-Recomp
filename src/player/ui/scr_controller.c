@@ -467,7 +467,7 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model, f
 #define PAD_AIM_ROW(k) ((NkUiId)(PAD_ID_AIM_ROWS + (uint32_t)(k) * 4u))
 #define PAD_AIM_CELL_WIDTH 112.0f
 static float controller_aim_cell_width(NkUi *ui) {
-    float word = nk_ui_button_width(ui, NK_UI_STR(CONTROLLER_OFF), 0u);
+    float word = nk_ui_toggle_width(ui, NULL);
     float steps = 2.0f * nk_ui_button_width(ui, NK_UI_STR(CONTROLLER_INCREASE), 0u) + NK_UI_SPACE_2;
     float cell = PAD_AIM_CELL_WIDTH;
     if (word > cell) cell = word;
@@ -503,13 +503,12 @@ static void controller_aim_row_end(NkUi *ui, uint32_t k, const char *words, floa
     nk_ui_end_container(ui);
 }
 
-/* A switch: On or Off on the button that changes it, filled while it is on. */
+/* The whole control cell changes the switch. */
 static void controller_aim_switch(NkUi *ui, uint32_t k, const char *name, bool on, NkUiId id,
                                   PlayerUiControllerOp op, float cell_width, float width,
                                   PlayerUiAction *result) {
     if (!controller_aim_row_begin(ui, k, cell_width)) return;
-    if (nk_ui_button(ui, id, on ? NK_UI_STR(CONTROLLER_ON) : NK_UI_STR(CONTROLLER_OFF),
-                     NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW | (on ? NK_UI_BUTTON_PRIMARY : 0u))) {
+    if (nk_ui_toggle(ui, id, NULL, on, NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW)) {
         *result = controller_op(op, 0u);
     }
     controller_aim_row_end(ui, k, name, width - cell_width - NK_UI_SPACE_3);

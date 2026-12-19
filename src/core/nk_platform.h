@@ -87,6 +87,18 @@ bool nk_platform_dir_exists(const char *path);
  * unreadable parent) is not missing, so a caller about to delete a name must not take it for
  * gone. An entry of any kind, a directory included, is not missing. */
 bool nk_platform_path_missing(const char *path);
+/* Inspect the final component without following links or junctions. Callers
+ * checking a relative path must inspect its parents first. MISSING is the
+ * nk_platform_path_missing answer; any other failed lookup (access denied, a name
+ * the file system refuses, a lost device) is UNKNOWN. A FILE fills *size. */
+typedef enum {
+    NK_ENTRY_UNKNOWN, NK_ENTRY_MISSING, NK_ENTRY_OTHER, NK_ENTRY_DIRECTORY, NK_ENTRY_FILE
+} NkEntryKind;
+NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size);
+/* The same answer for what a link or junction at the final component names: a link
+ * whose target is gone is MISSING, and a link is never OTHER here. */
+NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size);
+
 /* Call fn(name, ctx) for each regular file directly inside dir (names in UTF-8,
  * unsorted; subdirectories are skipped). Stops early when fn returns false.
  * Returns false when dir cannot be opened. */
@@ -114,6 +126,25 @@ bool nk_platform_list_dir_counted(const char *dir, NkDirEntryFn fn, void *ctx,
  * stop it early by returning false. */
 bool nk_platform_list_dir_report_skipped(const char *dir, NkDirEntryFn fn,
                                         NkDirFileFn skipped_name, void *ctx);
+/* One entry of nk_platform_list_dir_sized, read from the listing itself. */
+typedef enum { NK_DIR_ENTRY_FILE, NK_DIR_ENTRY_DIR, NK_DIR_ENTRY_LINK } NkDirEntryKind;
+typedef struct {
+    const char *name;
+    NkDirEntryKind kind;
+    /* A file's length, or a link's own length, never its target's. 0 for a directory. */
+    uint64_t bytes;
+    /* A file's identity, the same under each of its hard links: the volume serial
+       number and file ID on Win32, st_dev and st_ino on POSIX. All zero when the
+       file system gives none. */
+    uint64_t volume, id_high, id_low;
+} NkDirSizedEntry;
+typedef bool (*NkDirSizedFn)(const NkDirSizedEntry *entry, void *ctx);
+/* nk_platform_list_dir_report_skipped for a walk that adds up sizes, with no call
+   per file. A symlink or a junction is a NK_DIR_ENTRY_LINK, never followed; any
+   other reparse point, a cloud file not on this computer and any other kind of
+   entry go to skipped_name (required). */
+bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
+                                void *ctx);
 /* Flush f's buffered bytes and have the operating system put them on the disk
  * (fflush, then FlushFileBuffers or fsync). False when either fails. */
 bool nk_platform_sync_file(FILE *f);
@@ -184,6 +215,12 @@ bool nk_platform_mkdir_p(const char *dir_path);
  * any name the host gives it (on Win32 an 8.3 short name or a case-folded
  * spelling among them): NULL with errno EEXIST otherwise, never a truncation. */
 bool nk_platform_mkdir_p_private(const char *dir_path);
+/* Create a single private directory at `dir_path` only when nothing is at `dir_path` yet.
+ * The parent directory must already exist. POSIX uses owner-only permissions (0700) and
+ * refuses any existing entry (a symlink included); Win32 uses CreateDirectoryW.
+ * Returns 0 when created, 1 when an entry already exists at `dir_path`, -1 on any other
+ * failure. */
+int nk_platform_mkdir_exclusive_private(const char *dir_path);
 FILE *nk_platform_fopen_private(const char *path, const char *mode);
 
 /* The operating system's name and version for a User-Agent's system part, such as
@@ -522,6 +559,13 @@ void nk_platform_single_instance_release(NkSingleInstance *instance);
    file each time this one locks it (lock->failure HELD), or the file cannot be opened or
    locked (IO). */
 bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned timeout_ms);
+/* Test once, without waiting, whether another holder keeps the lock on an existing file,
+   the same lock nk_platform_file_lock_acquire takes. Nothing is created: the file is
+   opened only when it exists (POSIX: never through a symlink), locked, and released at
+   once. True when it was free. False with *failure (may be NULL) HELD when another holder
+   keeps it, or IO when it cannot be opened or locked (a missing file included), or when
+   the name no longer opens the file that was locked (removed or replaced meanwhile). */
+bool nk_platform_file_lock_probe_existing(const char *path, NkFileLockFailure *failure);
 /* Release a lock; one not held is left alone. */
 void nk_platform_file_lock_release(NkFileLock *lock);
 /* Close this reference without unlocking: on POSIX a child that inherited the locked
@@ -862,8 +906,9 @@ bool nk_platform_bring_process_window_to_front(const NkProcessHandle *process);
 /* Ends the process and its children, then waits a bounded time for it to go, so a stopped
    process is not still writing once the caller goes on. POSIX sends SIGTERM, then SIGKILL,
    and reaps the child (up to about 3 s). Win32 terminates its job and the process and waits
-   up to NK_PLATFORM_TERMINATE_WAIT_MS; is_active stays true there when it had not ended by
-   then. The caller's thread blocks for that wait. */
+   up to NK_PLATFORM_TERMINATE_WAIT_MS. On both, is_active stays true when it had not ended
+   by then, and the handle stays valid for a later nk_platform_is_process_running. The
+   caller's thread blocks for that wait. */
 #define NK_PLATFORM_TERMINATE_WAIT_MS 2000
 void nk_platform_terminate_process(NkProcessHandle *process);
 void nk_platform_close_process(NkProcessHandle *process);

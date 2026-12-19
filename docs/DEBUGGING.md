@@ -58,6 +58,17 @@ writing, and generated AOT per-instruction hooks are disabled. Runtime seams use
 entirely. The benchmark command measures the remaining runtime branch cost rather than assuming a
 zero-cost binary.
 
+With `SR_PERF=1` each second also writes a `PERF_PACING` line (#4815, #4656), counters only: it
+splits the present into `acquire_ms` (the swapchain acquire), `fence_ms` (the frame's and the
+swapchain image's fence waits) and `queue_ms` (`vkQueuePresentKHR`), each with its longest single
+call (`max_`), beside `present_ms` and `presents`. It also counts the VBLANK waits that blocked
+(`vblank_waits`, any guest thread), the ones whose own service point first delivered a VBLANK
+that was due and not yet delivered (`owed_waits`, with `owed_episodes` delivered and `owed_multi`
+that delivered two or more), and, on Android, the host core the guest thread was on (`cpu`, -1
+elsewhere). An owed wait is an update that reached its wait a period or more after the VBLANK it
+follows, whatever made it late; the existing `PERF_ATTRIB vblank_late` lines say which phase the
+late latches were in. Nothing here changes when a VBLANK is delivered.
+
 The CSV's `fps` and `present_submits` columns count presents, re-presents of one finished frame
 included. `new_frames` counts new game frames as the overlay does: a present of a framebuffer other
 than the previous present's, or of one the GE drew to (a clear-only draw counts), blitted into or the
@@ -709,7 +720,7 @@ observations.
 | `HLE: compatibility exception: <name> (NID 0x<nid>) keeps result 0; semantics in the works (<issue>)` | `hle_note_success_exception()` (`src/rt/hle.c`) | Once per NID, after the handler ran. The handler returns 0 so the game can go on, but the real semantics are not modelled; `<issue>` is the tracking issue. If the game misbehaves near this call, start from that issue. |
 | `HLE unimplemented summary: <name> (NID 0x<nid>) -> 0x<code>; in the works (#341)` or `HLE unimplemented summary: <name> (NID 0x<nid>) kept compatibility result 0; in the works (<issue>)` | `hle_unsupported_summary()` (`src/rt/hle.c`), registered by `hle_register_unsupported_summary()` | Printed once at process exit (registered with `atexit`), one line for each NID that earlier printed a controlled refusal or a compatibility exception. It is the same information gathered at the end of the log. A run that ends with `_Exit`, such as the stop below, does not print it. |
 | `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here (#<issue>)` | `hle_unmodelled_stop()` (`src/rt/hle.c`) | A handler met an argument shape the runtime does not model. `<issue>` is 1139 for a `sceNetAdhoc` import, 4323 for another `sceNet`, `sceHttp` or `sceSsl` import, and 308 for any other (`hle_import_stop_issue()`). Under the scheduler the run exits with code 7 and the player shows an `unsupported-import-<name>` stop card. See `UNSUPPORTED_IMPORT` in [`FAILURE_CODES.md`](FAILURE_CODES.md). Fix or model the case; do not work around the stop. |
-| `HLE: unimplemented nid 0x<nid> (<name>) (thread uid 0x<uid>)`, then an indented line `-> add a handler in src/rt/hle.c: sr_hle_register(0x<nid>u, "<name>", h_...);` | `sr_syscall()` (`src/rt/hle.c`) | The game called an import with no handler at all (`<name>` is `unknown` if the NID is not in the name table). The run stops: exit code 7 under the scheduler, an HLE-miss stop otherwise. Add a handler, or an unsupported registration, for that NID. |
+| `HLE: unimplemented nid 0x<nid> (<name>) (thread uid 0x<uid>)`, then an indented line `-> add a handler in its subsystem's src/rt/hle_<subsystem>.c: sr_hle_register(0x<nid>u, "<regname>", h_...);` | `sr_syscall()` (`src/rt/hle.c`) | The game called an import with no handler at all. Both names come from the NID name table; for a NID not in it, `<name>` is `unknown` and `<regname>` is `sceUnknown`. The run stops: exit code 7 under the scheduler, an HLE-miss stop otherwise. Add a handler, or an unsupported registration, for that NID. |
 
 Two more lines come from registration and mean a build problem, not a game problem:
 `HLE: duplicate NID 0x<nid> (<name>) rejected; first was <name>` (`sr_hle_register_entry()` in
@@ -2009,7 +2020,7 @@ capture.
 | `SR_PARTITION_TOP=HEX` | Override partition top |
 | `SR_CALLCOUNT=1` | Enable call counting |
 | `SR_CBLOG=1` | Log callback create/register/notify/dispatch to stderr |
-| `SR_PGD_KEYS=PATH` | Not read by public runtime builds: PGD-protected data is unsupported and the PGD backend is excluded; broader ISO-to-Play support is not available ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)) |
+| `SR_PGD_KEYS=PATH` | Not read by any build: the disc PGD reader (`src/rt/pgd.c`, always on) takes the per-file key from the game at run time, never from a file. Only the private backend that was retired on 2026-10-25 read this variable. Console-bound PGD is unsupported ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)) |
 
 There is no `SR_HLE_CONTINUE` switch. In a scheduled game run, an unimplemented NID is fatal;
 returning zero would turn an unknown operation into phantom success. Register the NID with real
@@ -2739,8 +2750,8 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   (`SR_PADSCRIPT`) and `SR_EXIT_AT_VBLANK`; `record.json` says `PASS` and `recording.mkv` holds picture
   and sound ([Recording a video of a run](#recording-a-video-of-a-run)).
 - **Find the first GE draw where Vulkan departs from the software GE.** Build with
-  `mingw32-make ge-replay`, then run `build/ge_replay.exe <capture.ngef> --first-bad-draw` on a GE
-  capture. It replays draw prefixes through both renderers in one process and compares every colour
+  `mingw32-make ge-replay`, then run `build/<game>/ge_replay.exe <capture.ngef> --first-bad-draw` on a
+  GE capture. It replays draw prefixes through both renderers in one process and compares every colour
   target, depth buffer and block-transfer destination the prefix used. It prints
   `GE_FIRST_BAD_DRAW result=NO_DIFFERENCE`, or `result=FIRST_BAD_DRAW index=N` followed by a
   `GE_FBD_DRAW` line with that draw's command-list address and GE state, one `GE_FBD_REGION` line
@@ -2762,7 +2773,8 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   executed Vulkan mutants and the overlapping-blend capture (#2109): a known difference on the
   snapshot destination-read path, `NO_DIFFERENCE` on the interlock path. `--dst-read
   snapshot|interlock` picks the path for a replay (`SR_GPU_DST_READ`, `src/rt/gpu_sdl3vk/README.md`).
-  `ge_replay --write-synthetic <path> [basic|overlap|wide|past|empty|many|deep|stall]` writes those captures.
+  `ge_replay --write-synthetic <path> [basic|overlap|wide|past|narrow|empty|many|deep|stall]` writes those
+  captures.
   The selftest also replays the `stall` capture with the software GE, which needs no Vulkan device: a
   list that stops at a stall address, goes on when the address moves and is left stalled in front of
   stale words must replay as the same two runs and the frame the live GE drew.
@@ -2834,25 +2846,25 @@ rebuild its images ([#2138](https://github.com/Jstar269/nakagawa-recomp/issues/2
 `gpu-capture-selftest` checks a 960x544 recording against a separate FSR 1 pass's output, byte for
 byte). As in the window, FSR 1 only enlarges: a recording no larger than the picture uses the
 scaling mode. `record.json` names the scaling that made each picture, not the setting that asked
-for it: `"filter"` is `anime4k` for a CPU-presented frame the movie upscaler
-(`SR_MOVIE_UPSCALE=anime4k`) doubled once or twice, then FSR 1 took it to the recording's size unless the
-doubled picture was already that size; `fsr1`; `sharp` (a nearest prescale to a whole multiple, then a linear
-shrink); `nearest` (one nearest-neighbour blit, which is what any mode draws at an exact multiple
-such as 960x544, and what `integer` draws when a multiple fits); `linear` (one linear blit, as
+for it: `"filter"` is `anime4k` for a CPU-presented frame, or a GE frame showing a decoded movie, that the
+movie upscaler (`SR_MOVIE_UPSCALE=anime4k`) doubled once or twice, then FSR 1 took it to the recording's size
+unless the doubled picture was already that size; `fsr1`; `sharp` (a nearest prescale to a whole multiple,
+then a linear shrink); `nearest` (one nearest-neighbour blit, which is what any mode draws at an exact
+multiple such as 960x544, and what `integer` draws when a multiple fits); `linear` (one linear blit, as
 `bilinear` draws at other sizes and every mode draws when the recording is smaller than the
 picture); `none` (a picture at its own size, as the CPU presenters record); or `mixed` when the
 written frames were made in more than one way. `"filter_frames"` counts the written frames by
 filter. When the recording's FSR 1 pass cannot be made, the log says so once and each frame is
-named by the scaling mode's blits. `gpu-capture-selftest` checks the name at 960x544, at a
-letterboxed 1000x600 and at a shrinking 320x180, in each mode. It is a clean capture:
-no host overlay reaches it, neither the HUD and its frame-rate readout nor the player's notices nor
-the pause overlay. `SR_VIDEOREC_SIZE=3840x2160` records 4K whatever the window's size. The CPU
+named by the scaling mode's blits. `gpu-capture-selftest` checks the name in each mode at 960x544 and at
+a letterboxed 1000x600, and with `sharp`, `integer` and FSR 1 at a shrinking 320x180. It is a clean
+capture: no host overlay reaches it, neither the HUD and its frame-rate readout nor the player's notices
+nor the pause overlay. `SR_VIDEOREC_SIZE=3840x2160` records 4K whatever the window's size. The CPU
 presenters (GDI, offscreen) record their 480x272 frame.
 
 The game's own frame rate is kept beside the picture instead, so footage of a 60 Hz presentation
 still says how many frames the game drew: `frames.csv` gives each video frame's count of guest flips
 (`sceDisplaySetFrameBuf` changes; Ace Mode's in-between pictures are not flips), `logic.srt` gives
-one subtitle per 60 frames (`game 29.9 fps (30 frames)`), and `record.json` gives the total.
+one subtitle per 60 frames (`game 30.0 fps (30 frames)`), and `record.json` gives the total.
 
 The folder receives `video.mkv` (FFV1, piped to FFmpeg's standard input), `audio.wav`, `frames.csv`
 (one row per frame: VBLANK, guest time, whether it is a `new` picture, a `repeat` or a `gap`, and its

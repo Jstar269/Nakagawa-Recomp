@@ -169,10 +169,11 @@ static void test_application_id(void) {
     assert(!nk_discord_application_id_valid("123456789012345678901"));   /* 21 */
     assert(!nk_discord_application_id_valid("1234567890123456a"));
     assert(!nk_discord_application_id_valid(" 12345678901234567"));
-    /* The placeholder fails closed: this build cannot turn the feature on until the
-       maintainer sets the project's application ID. */
-    assert(!nk_discord_application_id_valid(NK_DISCORD_APPLICATION_ID));
-    assert(!nk_discord_available());
+    /* The project's own application ID (#4896) is a valid Discord snowflake. */
+    assert(nk_discord_application_id_valid(NK_DISCORD_APPLICATION_ID));
+    /* This build shows the Settings switch only on a host with local pipes (Windows); the ID
+       alone is not enough. */
+    assert(nk_discord_available() == nk_platform_local_pipe_supported());
     /* Discord's own pipe names; the tests below never open them. */
     assert(strcmp(NK_DISCORD_PIPE_PREFIX, "discord-ipc-") == 0);
     assert(NK_DISCORD_PIPE_COUNT == 10);
@@ -277,14 +278,34 @@ static void test_unavailable_never_connects(void) {
     s_fake.serve[0] = true;
     NkDiscordActivity a;
     assert(nk_discord_activity_make(&a, "Test Game", "Authentic", 1));
-    /* The placeholder ID: nothing is opened, ever. */
-    nk_discord_client_init(&s_client, NK_DISCORD_APPLICATION_ID, &t, s_fake.prefix);
-    for (uint64_t now = 0; now < 5u * NK_DISCORD_RETRY_MS; now += 1000u) {
-        nk_discord_client_update(&s_client, &a, now);
+    /* An empty or malformed application ID fails closed: nothing is opened, ever. */
+    static const char *const k_bad_ids[] = {"", "1569152129984237", "15691521299842377090000",
+                                            "156915212998423770x"};
+    for (size_t i = 0; i < sizeof(k_bad_ids) / sizeof(k_bad_ids[0]); i++) {
+        nk_discord_client_init(&s_client, k_bad_ids[i], &t, s_fake.prefix);
+        for (uint64_t now = 0; now < 5u * NK_DISCORD_RETRY_MS; now += 1000u) {
+            nk_discord_client_update(&s_client, &a, now);
+        }
+        nk_discord_client_shutdown(&s_client);
+        assert(s_fake.opens == 0 && s_fake.out_used == 0);
     }
-    nk_discord_client_shutdown(&s_client);
-    assert(s_fake.opens == 0 && s_fake.out_used == 0);
     printf("[DISCORD_PRESENCE_TEST] no application id, no connection: PASS\n");
+}
+
+/* The project's own ID (#4896) is what the handshake carries, on a fake transport. */
+static void test_project_application_id(void) {
+    NkDiscordTransport t;
+    fake_init(&s_fake, &t);
+    s_fake.serve[0] = true;
+    nk_discord_client_init(&s_client, NK_DISCORD_APPLICATION_ID, &t, s_fake.prefix);
+    NkDiscordActivity a;
+    assert(nk_discord_activity_make(&a, "Test Game", "Authentic", 1));
+    nk_discord_client_update(&s_client, &a, 100u);
+    assert(s_fake.opens == 1);
+    expect_frame(&s_fake, NK_DISCORD_OP_HANDSHAKE,
+                 "{\"v\":1,\"client_id\":\"" NK_DISCORD_APPLICATION_ID "\"}");
+    nk_discord_client_shutdown(&s_client);
+    printf("[DISCORD_PRESENCE_TEST] project application id in the handshake: PASS\n");
 }
 
 static void test_retry_once_a_minute(void) {
@@ -585,6 +606,7 @@ int main(void) {
     test_activity_make();
     test_json_and_frames();
     test_unavailable_never_connects();
+    test_project_application_id();
     test_retry_once_a_minute();
     test_session();
     test_dropped_connections();

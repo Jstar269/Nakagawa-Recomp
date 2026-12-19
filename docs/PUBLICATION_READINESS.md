@@ -21,10 +21,14 @@ Private engineering/review documents are listed in the `exclude_paths` of
 `assets/public_source_profile.json`, so the publication audit fails any tree
 that tracks one.
 
-The current public source profile also excludes the lineage-sensitive PGF/font and PGD/amctrl
-surfaces, plus the sal063-derived ISO/VFS and SDL audio implementations. Public builds link the
-project-authored PGF reader, ISO backend and SDL3 audio backend; the PGD/amctrl boundary is an
-explicit unavailable stub that rejects the capability and does not fabricate success.
+The current public source profile also excludes the lineage-sensitive PGF/font surface, the retired
+private PGD/amctrl backend and its tooling, plus the sal063-derived ISO/VFS and SDL audio
+implementations. Public builds link the project-authored PGF reader, ISO backend and SDL3 audio
+backend, and the disc PGD reader `src/rt/pgd.c`. That path was excluded until 2026-12-17, while it
+was the retired backend's name. The reader has the name now, and the path is held to it by its
+bytes: the release manifest pins its SHA-256 (`tools/test_release_manifest.py`), and
+`PgdReaderPathTests` in `tools/test_public_ci_wiring.py` refuses any other file there. A commit that
+changes the reader updates the pin.
 
 ### Public channels outside the source tree
 
@@ -578,9 +582,9 @@ all of these hold:
   from" or "courtesy of" before a capitalised name; and, in any case, "based on", "from", "same cases as", "port
   of" or "courtesy of" before PPSSPP, JPCSP, uofw, PSPSDK, pspdev, FFmpeg, MAME, RPCS3, Dolphin, libretro or
   PSPLINK), matched across comment markers and line breaks;
-* it passes the encoded-data screen: no run of 200 or more base64 or hex alphabet characters, no run of 128 or more
-  `\x`, octal, `\u` or `\U` escapes, no list of 256 or more numbers (comments between them do not break the list),
-  no 400 characters without whitespace, and at most 8192 characters in all the encoded-looking runs together
+* it passes the encoded-data screen: no run of more than 200 base64 or hex alphabet characters, no run of more than
+  128 `\x`, octal, `\u` or `\U` escapes, no list of more than 256 numbers (comments between them do not break the
+  list), no 400 characters without whitespace, and at most 8192 characters in all the encoded-looking runs together
   (alphabet runs of 24 or more with a digit, `+` or `/`, runs of 32 or more letters, escape runs of 8 or more,
   number lists of 16 or more);
 * it is a plain `unittest` module, decided by parsing it (nothing runs). At module level it holds only a

@@ -389,7 +389,7 @@ Each `sites` entry names a symbolic `function`, a 4-byte-aligned `insn_offset`, 
 | Transform | Instructions with a defined rewrite | Rewrite |
 | --- | --- | --- |
 | `vblank_wait_2_to_1` | `addi`/`addiu`/`slti`/`sltiu`/`ori` with immediate 2 | immediate 2 becomes 1 |
-| `vblank_wait_test_first` | `jal` to the `sceDisplayWaitVblankStart` import stub, with `counter_site` naming the `vblank_wait_2_to_1` site of the same loop, in a package that declares `update_boundary` | the title's wait loop tests its own compare before its wait, not only after it (section 11.3.2.8). When the VBLANK counter the compare reads already passes the rewritten bound when the site is reached (a VBLANK came while the update ran), the call is skipped, `$v0` is 0, the thread blocks for 1 us so that ready threads of any priority run, as the Ace load part's skip does (section 9.8), and the loop leaves as it would after the wait. Otherwise, and on a second visit in the same logic update (counted at `update_boundary`), the call runs. The counter is read through the guest accessors. The resolver refuses the site unless, in address order: the delay slot is not a control transfer; the compare follows the `jal` in the same function within 16 words, with no branch, jump or call between the delay slot and the compare; the compare is a `slti` or `sltiu` whose source register is last written in that straight-line code by an `lw` from an absolute address (a `lui` of its base register); the next word is a `beq` or `beql` of the compare's result against `$zero` to a target after it; a branch between that word and its target goes back to the `jal`; and on the taken exit a `sw $zero` clears the same address in the delay slot or within 32 words of the target, before any control transfer. Codegen refuses a `jal` that reaches any other import. The site's evidence shows the rest: that the counter is raised by the title's VBLANK handler and by nothing else, so that each skip uses a VBLANK of its own and the loop never runs more than one update per VBLANK |
+| `vblank_wait_test_first` | `jal` to the `sceDisplayWaitVblankStart` import stub, with `counter_site` naming the `vblank_wait_2_to_1` site of the same loop, in a package that declares `update_boundary` | the title's wait loop tests its own compare before its wait, not only after it (section 11.3.2.8). When waits are permitted and the title already counts a delivered VBLANK that satisfies the rewritten compare, the call is skipped, `$v0` is 0, the thread blocks for 1 us so that ready threads of any priority run, as the Ace load part's skip does (section 9.8), and the loop leaves as it would after the wait. Otherwise, and on a second visit in the same logic update (counted at `update_boundary`), the call runs. If waiting is forbidden it returns `CAN_NOT_WAIT` without blocking. The counter is read through the guest accessors. The resolver refuses the site unless, in address order: the delay slot is not a control transfer; the compare follows the `jal` in the same function within 16 words, with no branch, jump or call between the delay slot and the compare; the compare is a `slti` or `sltiu` whose source register is last written in that straight-line code by an `lw` from an absolute address (a `lui` of its base register); the next word is a `beq` or `beql` of the compare's result against `$zero` to a target after it; a branch between that word and its target goes back to the `jal`; and on the taken exit a `sw $zero` clears the same address in the delay slot or within 32 words of the target, before any control transfer. Codegen refuses a `jal` that reaches any other import. The site's evidence shows the rest: that the counter is raised by the title's VBLANK handler and by nothing else, so that each skip uses a VBLANK of its own and the loop never runs more than one update per VBLANK |
 | `gate_30hz` | `jal`; accumulating `addiu rt, rt, imm`, `addu`/`subu`/`add`/`sub` with the destination as a source, `add.s`/`sub.s` likewise | the statement runs only on even logic updates (§9.5), so every instance runs on the same alternate updates |
 | `gate_30hz_hold` | `jal` | the call runs only on even logic updates, as `gate_30hz`; on a skipped update `f0` takes the value of `f12`. It is for a helper that returns its first float argument advanced by one update (an ease toward a target): a skipped update holds the value, so each 30 Hz value shows for two updates. The resolver refuses the site unless the callee, read from its entry to its `jr $ra` and that delay slot, makes no call, jump or trap, writes no memory, `$ra`, `$sp` or FPU control register, branches only to words up to that `jr $ra`, reads `f12` before it writes it, and writes `f0`: skipping it then drops nothing but its result. The check reads the body in address order, not along each path, and does not look at VFPU registers. The site's evidence shows the rest: that the result is stored back as the value the call advances, and that nothing reads the helper's other outputs |
 | `gate_30hz_alt` | `jal`, with `alternates` naming 1 to 4 functions | the gated call keeps its stock instants, and on the updates it skips the named functions run in its place, so work the gated function does every update (a model's pose tick) runs at 60 Hz while the rest of it keeps its 30 Hz cadence. The site keeps its own phase: it makes its alternates only in an update right after one in which it made the stock call, and otherwise the stock call, so the gated function always runs first when it is reached again. On an alternate update each alternate is called in list order with `$a0` as it was at the site after its delay slot and `$ra` set to the site + 8; nothing else is set up. The resolver refuses the site unless: the gated function calls each alternate directly, exactly once on every path that returns, in list order, and passes it its own entry `$a0` (read along every path of its graph; a table switch, `sltiu`, `beq`/`beql` to the out-of-range case, then a `lui`/`addiu` table address loaded with `lw` and `jr`, is followed, and any other jump through a register refuses); after the site, no path of the caller reads `$v0`, `$v1`, `f0`-`f3`, HI or LO before writing it, up to its next call, and a return counts as reading `$v0`, `$v1` and `f0`; no alternate reads `$a1`-`$a3`, `$t0`-`$t3`, `f12`-`f15` or the FPU condition flag as its caller left them, read along every path of the alternate and of each function it calls while one of them may still hold that value, three calls deep, and an alternate that calls through a register while one may refuses; and no function an alternate reaches through direct calls is the gated function, the caller, or a function that holds another gated site. Limits of the check: below the alternate's own body, a call through a register, and a call more than three deep, are taken to read only the arguments their caller set (the PSP ABI); the re-entry check does not follow calls through a register; VFPU registers are not tracked. The site's evidence shows the rest: that the alternates touch no state the skipped work reads or writes in a way that depends on the order (no random rolls, no shared counters), and that the state they read is what the gated function left for them |
@@ -475,7 +475,7 @@ A gated statement (a `gate_30hz`, `gate_30hz_hold` or `gate_30hz_store` site, an
 1. **Required when anything gates.** The validator refuses a package with a `gate_30hz`, `gate_30hz_hold`, `gate_30hz_alt` or `gate_30hz_store` site and no `update_boundary`, and codegen refuses one whose planned rewrites include any gate without it.
 2. **Verified like a site.** The boundary's function resolves and its stock word is checked against `stock_digest` the same way, fail-closed. It may not be a control transfer or a rewritten site, and a package whose boundary is never emitted is refused like an unemitted site.
 3. **Correct under frame drops.** The count advances once per update however many display VBLANKs that update takes, so gated statements keep alternating when an update overruns a VBLANK or a stock two-VBLANK wait still runs. `tools/test_enhancement_package.py` compiles the generated gate and runs updates of one to three VBLANKs to check it.
-4. **Slowdown is reported.** An update that takes longer than one VBLANK of host time is followed by the title's own wait for the next VBLANK, so the logic runs below 60 updates per second while every per-update step stays halved: the game plays slower than the original. A title whose wait loop waits before it tests its counter (a do-while) loses a whole extra VBLANK to every such update, so one 17 ms update costs 33.4 ms; its package's `vblank_wait_test_first` site (section 9.2) starts the next update at once instead, and the loss is only the overrun itself. The generated start-up hands `nk_enhancement_updates` to the runtime (`sr_enhancement_register_updates()`), which compares it once a second. Logic that runs but stays under 57 updates per second for three seconds in a row is logged as `ENHANCEMENT_LOGIC_SLOWED` and shown in the game window as a red `60 FPS logic: <n>/s - SLOWED` line, with or without the F3 HUD. A second with no update at all (a load or a pause) clears the count.
+4. **Slowdown is reported.** When logic runs below 60 updates per second, each per-update step stays halved and the game plays slower than the original. For example, in Hot Shots Tennis a 17 ms update starting at a VBLANK crosses one edge. Waiting before testing the counter takes it to the second edge (about 33.4 ms). Package 16.0.0-pre1 tests first (`vblank_wait_test_first`, section 9.2). With waits permitted, it skips the wait if the title's counter already shows the edge. If delivery is pending and the counter is zero, the ordinary wait takes it to the second edge (section 11.3.2.8). The generated start-up hands `nk_enhancement_updates` to the runtime (`sr_enhancement_register_updates()`), which compares it once a second. Logic that runs but stays under 57 updates per second for three seconds in a row is logged as `ENHANCEMENT_LOGIC_SLOWED` and shown in the game window as a red `60 FPS logic: <n>/s - SLOWED` line, with or without the F3 HUD. A second with no update at all (a load or a pause) clears the count.
 5. **Why it is declared, not inferred.** A `vblank_wait_2_to_1` site is the compare inside a title's wait loop, which can run several times in one update, so it does not mark where an update begins. The package names the boundary explicitly.
 
 **Checklist: replays.** A title's own replay (a race or a match re-run from recorded input) is checked before a package that gates its logic is released:
@@ -662,8 +662,9 @@ declares.
 
 - **Status.** Released from package 14.0.0-pre1 by the owner's decision of 2026-11-12 (#1732), with the known
   limits below. The release carries to package 15.0.0-pre1 (#2547), which adds four sites to 14.0.0-pre1 and
-  changes no other; the coordinator recorded this on 2026-11-13. It is short of the goal #1732 sets, true 60 logic
-  updates a second in menus, the title screen and matches.
+  changes no other; the coordinator recorded this on 2026-11-13. It carries to package 16.0.0-pre1 (#4274), which
+  adds one site to 15.0.0-pre1 and changes no other. It is short of the goal #1732 sets, true 60 logic updates a
+  second in menus, the title screen and matches.
 - **Measured, 14.0.0-pre1** (the side-by-side check of section 9.7, recorded in #2362). Package 14.0.0-pre1
   against the authentic game on a private full-match route (title screen, menus and one full match): 57.2 logic
   updates per game second in the menus (with the boot), 59.9 on the title screen and 57.1 in a match. In that run
@@ -704,8 +705,28 @@ declares.
   measured 58.99 to 59.20 logic updates per second on a host with 14 to 20 % background load. None of the
   compared events differed, but the tool returned exit code 1 because it could not resolve 74 to 76
   random-number generator steps in each pair. The comparison ran; it did not pass.
-- **Not run.** A run on a fully idle host, and a measurement of whether 15.0.0-pre1 costs more per update
-  than 13.0.0-pre1.
+- **Package 16.0.0-pre1** (#4274) adds one site to 15.0.0-pre1 and changes no other: P001_first, the
+  `vblank_wait_test_first` site (section 11.3.2.8) of the title's flip wait, whose compare is P001. The rate the
+  60 Hz logic can reach is one update per VBLANK, 60000/1001 = 59.94 updates a second; the 57.1 above is measured
+  against that. In 15.0.0-pre1 the flip wait is a do-while that waits before it tests the title's VBLANK count, so
+  even an update that crossed a VBLANK waits for the next edge. In the 14.0.0-pre1 run above 3.4 % of the match's
+  updates took longer than one VBLANK of host time. If each of them cost exactly one extra period, they alone would
+  hold the match at about 57.97 updates a second (59.94 / 1.034). The 57.1 measured needs about 5.0 % of updates to
+  cost one (59.94 / 57.1 = 1.050), so those waits are part of the shortfall, not all of it.
+- **Measured, 16.0.0-pre1** (recorded in #4278). Loaded-host figures: private runs of one match route (the
+  maintainer's copy) on a host loaded by other builds, a different load in each run, so not a same-load comparison:
+  without the site 31.20 to 34.52 logic updates a second in the match (3 runs), with it 41.90 to 54.47 (3 runs). Every
+  run with the site is above every run without it. On a quiet PC (one run, 2026-12-18, `main` at e3a4d3d17,
+  the side-serve route) the match ran at a median 59.94 logic updates a second, 59.80 averaged after its first 3 s
+  ([measurements](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-7841694021)). The runs do not show where the rest of the shortfall goes. The site skips the wait only when
+  the title's count already shows the VBLANK, that is, once the runtime has delivered it: its VBLANK handler runs at
+  a scheduler service point. A VBLANK whose time has passed but that still waits for service is not in the count
+  yet. The update then waits, the wait delivers that VBLANK before the thread registers, and the thread waits for
+  the next one (`sched_vblank_block`, PSP-DISPLAY-002), as before the site. The runs do not
+  separate those updates from updates whose own guest and GE work overran the period; putting the rest down to
+  either needs a measurement that counts each case.
+- **Not run.** A run on a fully idle host, a measurement of whether 15.0.0-pre1 costs more per update
+  than 13.0.0-pre1, and the side-by-side check of section 9.7 on 16.0.0-pre1.
 
 [hst-pre1-comparison]: https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-6883247775
 
@@ -1761,8 +1782,9 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     hash, where 2.0 clears `ignoreAddress`); a range whose source is larger than 1024 in either direction is not
     read; and the two `skipLastDXT1Blocks` counts are held to the texture's block count and applied only when they
     leave bytes to hash. What is not followed is 2.0's refusal of a `|` in a `[hashes]` value, which names several
-    mip levels here as in the PPSSPP this reader was translated from; whether to accept it stays the maintainer's
-    open decision ([#4137](https://github.com/Jstar269/nakagawa-recomp/issues/4137)).
+    mip levels here as in the PPSSPP this reader was translated from. That is decided: the line keeps working, it is a
+    superset of what 2.0 accepts, and the pack-path check still runs on every level's file
+    ([#4137](https://github.com/Jstar269/nakagawa-recomp/issues/4137)).
   - *Render targets and unreadable sources.* A texture the game renders to, or whose bytes the renderer cannot
     read directly (`tex_source_ptr`), is never hashed or replaced.
   - *Case in a folder.* PPSSPP's folder reader ignores case on every system; this reader opens a folder pack's
@@ -3435,24 +3457,25 @@ A section 9 transform admitted under this section by its own entry, as section 1
   A package leaves the transform out for its title by not naming it; its wait loop then waits before every test, as
   before.
 - **What it changes.** At the `jal` of a title's frame-pacing wait, a do-while loop around `sceDisplayWaitVblankStart`
-  whose compare is a `vblank_wait_2_to_1` site, the compare is tested before the wait as well as after it. When a
-  VBLANK has already come while the logic update ran, the wait is skipped and the next update begins at once. Before,
-  every update that took longer than one VBLANK of host time waited for a further VBLANK, so its frame took two
-  VBLANKs (33.4 ms) and the logic fell toward 30 updates a second on a slow or busy host; now it takes as long as the
-  update took.
+  whose compare is a `vblank_wait_2_to_1` site, the compare is tested before the wait as well as after it. On the
+  first visit with waits permitted, a delivered VBLANK in the title's counter lets the loop skip the wait. If the
+  edge has elapsed but delivery is pending and the counter is still zero, the ordinary wait runs.
+  `sched_vblank_block` delivers pending edges before registering the thread, so it waits for the next edge.
+  For example, starting at a VBLANK, 17 ms of work overruns one period and the ordinary wait takes the update to
+  the second edge (about 33.4 ms). With 35 ms of work it takes the update to the third edge (about 50.1 ms).
+  If dispatch or interrupts are disabled, the stock call returns `CAN_NOT_WAIT` without blocking.
 - **What does not change.** Never more than one update per VBLANK, and so never more than 59.94 updates a second: a
   skip needs the title's own VBLANK count to have reached 1 since the loop last cleared it, and a second visit in the
   same logic update always waits. Each update still advances the game by the 60 Hz step, so game time per update is
   unchanged; what changes is how many updates fit in a second of wall time when updates are late. Game time is counted
   in updates (the package's transforms rescale per-update steps; section 9.1, item 3: no guest clock runs faster), so
-  over a stretch of play the game runs at (updates per second) / 59.94 of its true speed, and a late update now costs
-  less of it. The system clock, RTC, audio sample clocks and the VBLANK count the title keeps are untouched.
+  over a stretch of play the game runs at (updates per second) / 59.94 of its true speed. The system clock, RTC,
+  audio sample clocks and the VBLANK count the title keeps are untouched.
 - **What the guest can observe.**
   - Guest registers and memory: at a skipped call `$v0` is 0, as the call returns. No memory is written; the counter is
     only read.
-  - VRAM bytes: no transform writes VRAM. A late update now starts drawing its frame within the VBLANK interval in
-    which the previous frame was handed to the display, as the stock game itself does after any update that overruns
-    its two-VBLANK budget; the frame it hands over is shown from the next VBLANK start, as before.
+  - VRAM bytes: the transform writes no VRAM. After a skip, drawing can start before the next VBLANK.
+    The effect on visible frame pacing in a retail match remains unverified.
   - Readbacks: unchanged.
   - Timing the guest can measure: on a skipped wait the thread blocks for 1 us instead of until the next VBLANK start,
     and ready threads of any priority run first, as during the wait. A lock the title releases just before the wait
@@ -3808,8 +3831,15 @@ so the pad sample it reads is younger when its frame reaches the screen.
 - **Mechanism.** The package's `update_boundary` (section 9.5) calls `sr_enhancement_update_begin()` on every update
   while 60 FPS game logic is on. Only in a run whose line carries `pad=late` does the call do anything: the runtime
   keeps the host cost of the last 64 updates, measured from the end of the update's hold (its boundary when it was not
-  held) to its next display wait (`sched_vblank_block`), and may hold an update. Once 30 updates in a row were
-  measured, an update reaching the boundary with more than its reserve left before the next VBLANK deadline waits there.
+  held) to its next display wait, and may hold an update. A display wait ends the update whether it blocks
+  (`sched_vblank_block`) or not: a `sceDisplayWaitVblank` inside the VBLANK interval, a callback wait whose callback
+  ran across a VBLANK, and a wait the runtime skips (`vblank_wait_test_first`, section 11.3.2.8, and `load=fast`,
+  section 11.3.10) end it too. The first flip wait ends measurement even when the stock
+  `sceDisplayWaitVblankStart` rejects it with `CAN_NOT_WAIT` (no block). An accepted skip ends measurement
+  before its 1 µs block lets another thread run. Both preserve the update's own cost and late verdict
+  (`test_a_skipped_wait_ends_the_late_pad_update_with_its_verdict` in `tools/test_enhancement_package.py`).
+  After 30 consecutive measurements, an update that reaches the boundary with more than its reserve left before
+  the next VBLANK deadline waits there.
   The reserve is the largest of those costs, a quarter of it again, and a 2 ms margin. The deadline is the next VBLANK
   on the host clock: the paced time left until it, moved to the host clock at the current speed, so it stays exact after
   a fast-forward span has put the paced clock ahead of the host's. It is never later than one VBLANK period after the
@@ -3857,10 +3887,12 @@ so the pad sample it reads is younger when its frame reaches the screen.
   sample when no guest call has been handed it yet. A refreshed sample's content is up to one hold newer than its
   `TimeStamp`: stamps stay monotonic, but a stamp no longer says when its content was polled. While no hold overruns,
   the guest computes the same update from the input it reads, and the number of updates, the number of controller
-  samples and every sample's timestamp are those of a run without it. A hold whose update then overruns its deadline
-  changes both counts: the next VBLANK latches its sample during the update's work, after the hold, so the update's
-  next read of two or more buffers returns two samples where a run without it returns one (a read of one buffer
-  returns the newest), and the update waits for the VBLANK after, so one update (and its frame) is lost.
+  samples and every sample's timestamp are those of a run without it. If another VBLANK latches input before the
+  next read, a read of two or more buffers can return an extra sample (a read of one returns the newest).
+  The planner judges lateness by the deadline alone. In package 16.0.0-pre1 a held overrun can skip the flip wait
+  when the counter shows a delivered edge. With delivery still pending and the counter zero, a permitted wait
+  blocks until the following edge (section 11.3.2.8). Both can be late. The verdict alone cannot establish
+  whether an update or a displayed frame was lost.
 - **VRAM bytes:** unchanged for the same input. A frame can show input from up to one period later than without it.
 - **Readbacks:** unchanged.
 - **Timing:** differs. A held update starts later in its period, by the hold, so the guest's system time read at its

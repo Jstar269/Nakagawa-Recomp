@@ -1745,8 +1745,11 @@ void sr_timing_package_activate(const char *package_id);
  * next VBLANK deadline and then refresh the newest pad sample the guest has not read
  * (docs/ENHANCEMENT_CONTRACT.md section 11.3.9). */
 void sr_enhancement_update_begin(void);
-/* From the scheduler when a thread blocks on a VBLANK wait: the update's work is done if it is
- * the thread that passed the boundary. */
+/* From each display wait a thread reaches, before it blocks (sched_vblank_block), where it returns
+ * at once (sched_wait_vblank in the VBLANK interval, sched_wait_vblank_cb met by a callback) and
+ * where the runtime skips it (sr_enhancement_wait_skip, nk_ace_load_skip_wait) or rejects the
+ * flip wait (h_DisplayWaitVblankStart returning CAN_NOT_WAIT): the update's work
+ * is done if it is the thread that passed the boundary. Only the first call per update counts. */
 void sr_enhancement_update_waits(void);
 int sr_enhancement_logic_slowed(unsigned *rate);
 /* A clip_x_widen site (section 10.8), from generated code right after the call at the site
@@ -2623,6 +2626,10 @@ void     gui_init(const char *title);
  * to open or it is open; 0 when the named channel cannot be used. It opens no network connection. */
 int      gui_guest_memory_channel_install(void);
 int      gui_on(void);
+/* 1 when gui_init refused the display the game window would open on: it offers no picture mode
+ * the window can show the game, its pause menu and its HUD in (#4545). gui_init named the stop
+ * (DISPLAY_UNSUPPORTED and its stop event); the driver then ends the run before the game starts. */
+int      gui_display_refused(void);
 int      gui_interactive(void);                  /* 1 when a person is at a real window: not offscreen, headless or acceptance */
 /* 1 when a system dialog (the message dialog, the savedata list) should wait on a person: one is
  * at a visible window that can draw it (dialog_ui.h dialog_ui_wanted; SR_DIALOG_UI). 0 in a
@@ -2697,6 +2704,11 @@ typedef enum {
     SR_PAUSE_SRC_SCRIPT,
     SR_PAUSE_SRC_BACKGROUND
 } SrPauseSource;
+/* An interval of host time, [start_ns, end_ns), the app was away (SrPauseHost.take_away_periods). */
+typedef struct SrAwayPeriod {
+    uint64_t start_ns;
+    uint64_t end_ns;
+} SrAwayPeriod;
 typedef struct SrPauseHost {
     void (*audio_enter)(void);
     void (*audio_leave)(void);
@@ -2707,6 +2719,26 @@ typedef struct SrPauseHost {
     void (*enter)(void);
     SrPauseFrame (*frame)(void);
     void (*leave)(void);
+    /* The app can be away with or without a menu. Drain events while away and
+     * once before releasing the menu's input claim, then recheck the state. */
+    int (*backgrounded)(void);
+    void (*drain)(void);
+    /* Moves the away periods whose background and foreground edges came in one poll, so
+     * backgrounded() never reported them, into out[0..cap) and returns how many (each reported
+     * once). A period is [start_ns, end_ns) on the host monotonic clock the scheduler reads
+     * (SDL_GetTicksNS with SDL3, CLOCK_MONOTONIC or the performance counter without), and never
+     * begins before the end of the poll before it, because the game ran until then. The
+     * scheduler excludes the union of these intervals and of every held pump (#4335) from guest
+     * time, so a period that overlaps a hold is counted once (#4515). */
+    unsigned (*take_away_periods)(SrAwayPeriod *out, unsigned cap);
+    /* A host pump the window system holds (#4335, sched_host_pump_held): audio_hold stops the
+     * output device where it is, from inside the held pump, and audio_release restarts it once
+     * the pump returns. Each returns 1 when the device did stop (is running again), 0 when it did
+     * not; release is called only after a hold that stopped it, and a failed restart is tried once
+     * more. Neither touches the queued audio or any guest state. Both or neither: a host that
+     * supplies only one gets neither called. */
+    int (*audio_hold)(void);
+    int (*audio_release)(void);
 } SrPauseHost;
 extern const SrPauseHost *sr_sched_pause_host;
 /* The window's pause presenter (src/rt/gui.c, C9b). gui_pause_presenter is 1 when the
@@ -2733,7 +2765,14 @@ int      sched_pause_active(void);
 SrPauseSource sched_pause_source(void);
 int      sched_pause_pending(void);
 uint64_t sched_pause_total_ns(void);
-uint64_t sched_pause_count(void);                  /* pauses that have ended */
+uint64_t sched_pause_count(void);                  /* pauses that have ended, window holds included */
+/* Host event pumps (#4335): every call that pumps the window's events is bracketed by enter and
+ * leave. held is called from inside a pump when the window system reports it holds the thread.
+ * Guest pause accounting then runs from the outermost pump's entry to its return; audio can only
+ * stop when the report arrives (SrPauseHost.audio_hold). A pump with no report is guest time. */
+void     sched_host_pump_enter(void);
+void     sched_host_pump_held(void);
+void     sched_host_pump_leave(void);
 uint32_t sr_display_vcount(void);
 
 typedef uint32_t (*HleFn)(CpuState *s);
@@ -3325,7 +3364,7 @@ int      sched_current_thread_stack_range(uint32_t *base_out, uint32_t *size_out
 /* High user-partition blocks, carved from the top of the thread-stack arena (sched.c). At most
  * SR_SCHED_ARENA_HIGH_BLOCK_MAX are live at once (hle_internal.h HLE_MAX_PARTITION_BLOCKS); the
  * arena's free-range table is sized from it. */
-#define SR_SCHED_ARENA_HIGH_BLOCK_MAX 256
+#define SR_SCHED_ARENA_HIGH_BLOCK_MAX 4096
 int      sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_out);
 /* The same, the block's low address rounded down to `align` (a power of two; 1 for none). */
 int      sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,

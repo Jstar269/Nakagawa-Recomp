@@ -397,6 +397,84 @@
         "player"
       ]
     },
+    "PSAR_FONT_CACHE_CONFLICT": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_DECODE": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_FIRMWARE_CONFLICT": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_FORMAT": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_LAYOUT": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_MEMORY": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_NAME": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_NONE": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_NO_UPDATER": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_READ_FAILED": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_RECOVERY_REQUIRED": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_VERSION": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_WRITE_FAILED": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
     "PSONE_CLASSIC_UNSUPPORTED": {
       "stage": "decrypt",
       "in": [
@@ -1092,6 +1170,12 @@
         "player"
       ]
     },
+    "MEMSTICK_ROOT_REFUSED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "MIGRATION_COPY_INCOMPLETE": {
       "stage": "run",
       "in": [
@@ -1186,6 +1270,48 @@
       "stage": "run",
       "in": [
         "report"
+      ]
+    },
+    "NEWS_HTTP_STATUS": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_INVALID": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_NOT_REACHED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_REDIRECT_REFUSED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_TOO_LARGE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_TRUNCATED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_VERSION": {
+      "stage": "host",
+      "in": [
+        "player"
       ]
     },
     "NO_FRAME_SUBMISSIONS": {
@@ -1447,6 +1573,18 @@
         "player"
       ]
     },
+    "BUILD_TOOLS_BLOCKED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "BUILD_TOOLS_UNCHECKED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "CACHE_CLEAR_FAILED": {
       "stage": "host",
       "in": [
@@ -1630,12 +1768,6 @@
         "player"
       ]
     },
-    "HASH_UNAVAILABLE": {
-      "stage": "host",
-      "in": [
-        "player"
-      ]
-    },
     "HOMEBREW_KEPT_COPY_NOT_DELETED": {
       "stage": "host",
       "in": [
@@ -1795,6 +1927,12 @@
       ]
     },
     "ANDROID_APK_PICKER_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_FILE_FAILED": {
       "stage": "host",
       "in": [
         "player"
@@ -2302,12 +2440,16 @@
   "retired": {
     "ANALYSIS_FAILED": "never emitted",
     "ANALYZER_FAILURE_UNCLASSIFIED": "replaced by named analyze-stage codes and ANALYZER_INTERNAL_ERROR",
-    "ANALYZER_VARIABLE_IMPORTS_UNSUPPORTED": "variable imports are linked at run time (#308)"
+    "ANALYZER_VARIABLE_IMPORTS_UNSUPPORTED": "variable imports are linked at run time (#308)",
+    "HASH_UNAVAILABLE": "a download's SHA-256 is the project's own, which cannot fail to start (#5102)"
   },
   "stop_boundaries": {
     "names": {
       "aot-return-target-mismatch": {
         "issue": 1034
+      },
+      "display-unsupported": {
+        "issue": 4545
       },
       "graphics-device-lost": {
         "issue": 3741

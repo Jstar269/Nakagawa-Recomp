@@ -66,10 +66,14 @@ enum {
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE = -20261208,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN = -20261211,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT = -20261215,
-    PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES = -20261216,
-    PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED = -20261217,
-    PLAYER_UI_TEST_ACTION_PRESENT_FAILS = -20261218,
-    PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK = -20261219
+    PLAYER_UI_TEST_ACTION_CLIPBOARD = -20261216,
+    PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD = -20261217,
+    PLAYER_UI_TEST_ACTION_JOB_RESULT = -20261218,
+    PLAYER_UI_TEST_ACTION_WAIT_NEWS = -20261219,
+    PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES = -20261220,
+    PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED = -20261221,
+    PLAYER_UI_TEST_ACTION_PRESENT_FAILS = -20261222,
+    PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK = -20261223
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -134,6 +138,8 @@ typedef struct PlayerUiTest {
     uint32_t wait_report_mask;   /* bit n set: PlayerReportPhase n ends the wait */
     bool waiting_for_update;     /* WAIT_UPDATE: until app->update.phase is the target */
     PlayerUpdatePhase wait_update_target;
+    bool waiting_for_news;
+    NkNewsState wait_news_target;
     bool waiting_for_layout;     /* WAIT_LAID_OUT: until a frame after it is laid out */
     /* WAIT_DISC_CHECK: until no disc check runs or waits and a frame after the last one
        ended is laid out; wait_layout_frame is the frame count when one last ran */
@@ -238,16 +244,21 @@ const char *player_ui_test_slow_start_text(void);
 void player_ui_test_slow_start(const PlayerUiTestLaunch *launch);
 /* The launch worker starts: whether the launcher held no music stream then. */
 void player_ui_test_report_launch_worker(bool launcher_audio_closed);
+/* The frame loop dropped a UI action the expose redraw held, because its game or page was
+   gone (#4555): the disc ID it named, empty when none. */
+void player_ui_test_report_held_action_dropped(const char *disc_id);
 
 /* Hooks where the UI-test build reports or answers instead of acting. */
 void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *dialog);
 bool player_ui_test_messagebox_fails(void);
+bool player_ui_test_window_fails(void);
 void player_ui_test_report_open_url(const char *url);
 void player_ui_test_report_copied_details(bool copied, const char *report);
 PackageHttpOpen player_ui_test_update_transport(void);
 PackageHttpOpen player_ui_test_cover_art_transport(void);
 PackageHttpOpen player_ui_test_adhoc_list_transport(void);
 PackageHttpOpen player_ui_test_cheat_db_transport(void);
+PackageHttpOpen player_ui_test_news_transport(void);
 bool player_ui_test_update_signing_keys(NkUpdateSigningKeys *out, bool *handled);
 
 #else /* shipped player: the hooks do nothing */
@@ -369,10 +380,14 @@ static inline void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
 static inline void player_ui_test_report_launch_worker(bool launcher_audio_closed) {
     (void)launcher_audio_closed;
 }
+static inline void player_ui_test_report_held_action_dropped(const char *disc_id) {
+    (void)disc_id;
+}
 static inline void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *dialog) {
     (void)dialog;
 }
 static inline bool player_ui_test_messagebox_fails(void) { return false; }
+static inline bool player_ui_test_window_fails(void) { return false; }
 static inline void player_ui_test_report_open_url(const char *url) { (void)url; }
 static inline void player_ui_test_report_copied_details(bool copied, const char *report) {
     (void)copied; (void)report;
@@ -381,6 +396,7 @@ static inline PackageHttpOpen player_ui_test_update_transport(void) { return NUL
 static inline PackageHttpOpen player_ui_test_cover_art_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_adhoc_list_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_cheat_db_transport(void) { return NULL; }
+static inline PackageHttpOpen player_ui_test_news_transport(void) { return NULL; }
 static inline bool player_ui_test_update_signing_keys(NkUpdateSigningKeys *out, bool *handled) {
     (void)out;
     *handled = false;

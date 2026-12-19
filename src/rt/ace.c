@@ -1040,7 +1040,7 @@ size_t ace_feature_words(char *out, size_t cap) {
         snprintf(tess, sizeof(tess), "%dx patches", s_eff.tess);
         used = words_add(out, cap, used, tess);
     }
-    if (s_eff.twin) used = words_add(out, cap, used, "full 32-bit colour");
+    if (s_eff.twin) used = words_add(out, cap, used, "full 32-bit color");
     if (s_eff.readout) used = words_add(out, cap, used, "speed readout");
     /* Last: a caption too short for every word drops this one, not a word that was there before it (#2110). */
     if (s_eff.glyphs) used = words_add(out, cap, used, "sharp game text");
@@ -1067,6 +1067,16 @@ AceRate ace_det_window_class(const AceDetector *d) {
         if (close_by >= ACE_DET_WINDOW - 4u) return (AceRate)k;
     }
     return ACE_RATE_VARIABLE;
+}
+
+/* The 60 Hz VBLANK clock is 60000/1001 (sched.c): a class's rate is that over its VBLANK count. */
+float ace_display_rate_hz(AceRate rate, int smooth) {
+    switch (rate) {
+    case ACE_RATE_K2: return smooth ? 60000.0f / 1001.0f : 30000.0f / 1001.0f;
+    case ACE_RATE_K3: return 20000.0f / 1001.0f;
+    case ACE_RATE_K4: return 15000.0f / 1001.0f;
+    default: return 60000.0f / 1001.0f;
+    }
 }
 
 const char *ace_rate_name(AceRate rate) {

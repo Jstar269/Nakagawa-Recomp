@@ -51,6 +51,8 @@ static void reg(NkUiFocusGraph *g, NkUiId id, float x, float y, float w, float h
     e.scroller = scroller;
     e.up = 0u;
     e.down = 0u;
+    e.left = 0u;
+    e.right = 0u;
     if (!nk_ui_focus_register(g, &e)) {
         fprintf(stderr, "register failed for id %u\n", (unsigned)id);
         exit(2);
@@ -163,6 +165,8 @@ static void reg_between(NkUiFocusGraph *g, NkUiId id, float x, float y, float w,
     e.scroller = 0u;
     e.up = up;
     e.down = down;
+    e.left = 0u;
+    e.right = 0u;
     if (!nk_ui_focus_register(g, &e)) {
         fprintf(stderr, "register failed for id %u\n", (unsigned)id);
         exit(2);
@@ -191,6 +195,58 @@ static void rows_and_tabs_frame(NkUiFocusGraph *g, bool named) {
     }
     reg_between(g, 50u, 0.0f, 230.0f, 100.0f, 44.0f, 0u, named ? 22u : 0u, 0u);
     nk_ui_focus_end_frame(g);
+}
+
+/* Two columns of rows, as on Settings (#4530): the right column's second name wraps, so its
+   rows sit lower than the left column's. Ids 1 to 3 on the left, 11 to 13 on the right; 12 is
+   the tall row. Left and right stay in their row (ROW_MEMBER). 3 is disabled when asked. */
+static void beside_frame(NkUiFocusGraph *g, bool named, bool disabled, uint32_t owns) {
+    nk_ui_focus_begin_frame(g);
+    reg(g, 1u, 0.0f, 0.0f, 200.0f, 34.0f, NK_UI_FOCUS_ROW_MEMBER, NK_UI_SCOPE_ROOT, 0u);
+    reg(g, 2u, 0.0f, 42.0f, 200.0f, 34.0f, NK_UI_FOCUS_ROW_MEMBER, NK_UI_SCOPE_ROOT, 0u);
+    reg(g, 3u, 0.0f, 84.0f, 200.0f, 34.0f,
+        NK_UI_FOCUS_ROW_MEMBER | owns | (disabled ? NK_UI_FOCUS_DISABLED : 0u), NK_UI_SCOPE_ROOT, 0u);
+    reg(g, 11u, 300.0f, 0.0f, 200.0f, 34.0f, NK_UI_FOCUS_ROW_MEMBER, NK_UI_SCOPE_ROOT, 0u);
+    reg(g, 12u, 300.0f, 42.0f, 200.0f, 59.0f, NK_UI_FOCUS_ROW_MEMBER, NK_UI_SCOPE_ROOT, 0u);
+    reg(g, 13u, 300.0f, 109.0f, 200.0f, 34.0f, NK_UI_FOCUS_ROW_MEMBER, NK_UI_SCOPE_ROOT, 0u);
+    if (named) {
+        for (NkUiId row = 1u; row <= 3u; ++row) {
+            if (!nk_ui_focus_link_beside(g, row, 0u, row + 10u) ||
+                !nk_ui_focus_link_beside(g, row + 10u, row, 0u)) {
+                fprintf(stderr, "link failed for row %u\n", (unsigned)row);
+                exit(2);
+            }
+        }
+    }
+    nk_ui_focus_end_frame(g);
+}
+
+static int test_named_beside(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    CHECK(g != NULL, "create graph");
+    beside_frame(g, false, false, 0u);
+    CHECK(nk_ui_focus_set(g, 3u) && nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 12u,
+          "by position, right from the third row lands on the tall second row beside it");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_LEFT) == 2u, "and left from that row is the second row");
+    beside_frame(g, true, false, 0u);
+    CHECK(nk_ui_focus_set(g, 3u) && nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 13u,
+          "a named right neighbour wins: the third row beside");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_LEFT) == 3u, "a named left neighbour comes back");
+    CHECK(nk_ui_focus_set(g, 12u) && nk_ui_focus_move(g, NK_UI_DIR_LEFT) == 2u &&
+              nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 12u,
+          "the second rows pair up the same way");
+    CHECK(nk_ui_focus_set(g, 11u) && nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 0u,
+          "a link left at 0 moves by position: nothing right of the right column");
+    beside_frame(g, true, true, 0u);
+    CHECK(nk_ui_focus_set(g, 13u) && nk_ui_focus_move(g, NK_UI_DIR_LEFT) == 0u,
+          "a disabled named neighbour is passed over, and position finds no other in the row");
+    beside_frame(g, true, false, NK_UI_FOCUS_OWNS_HORIZONTAL);
+    CHECK(nk_ui_focus_set(g, 3u) && nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 0u,
+          "a control that owns left and right keeps them, whatever it names");
+    CHECK(!nk_ui_focus_link_beside(g, 99u, 1u, 2u) && !nk_ui_focus_link_beside(NULL, 1u, 0u, 0u),
+          "only a registered entry takes links");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
 }
 
 static int test_pointer_only_and_named_neighbours(void) {
@@ -554,6 +610,8 @@ static int test_ragged_row(void) {
     list[0].scroller = list[1].scroller = list[2].scroller = 0u;
     list[0].up = list[1].up = list[2].up = 0u;
     list[0].down = list[1].down = list[2].down = 0u;
+    list[0].left = list[1].left = list[2].left = 0u;
+    list[0].right = list[1].right = list[2].right = 0u;
     CHECK(nk_ui_focus_directional(list, 3, 1u, NK_UI_DIR_RIGHT) == 3u,
           "an overlapping row beats a staggered one");
     CHECK(nk_ui_focus_directional(list, 2, 1u, NK_UI_DIR_RIGHT) == 2u,
@@ -2395,7 +2453,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!test_grid() || !test_no_default_entry() || !test_owns_horizontal() ||
-        !test_pointer_only_and_named_neighbours() ||
+        !test_pointer_only_and_named_neighbours() || !test_named_beside() ||
         !test_ragged_row() || !test_scroll_into_view() || !test_scroll_into_view_shows_the_ring() ||
         !test_place_follows_the_layout() || !test_place_follows_a_moved_focus() ||
         !test_nested_scrollers() || !test_scroller_showing_no_control() ||

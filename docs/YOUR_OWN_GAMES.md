@@ -14,12 +14,12 @@ A game the maintainer has tested on a documented route keeps exactly the status 
 - **Experimental**, if someone has seen it start or run but the maintainer hasn't checked it; or
 - **Untested**, if no one has reported on it.
 
-Importing a disc doesn't change its status. The **EXPERIMENTAL** badge on the game card only means no one knows yet how well it runs.
+Importing a disc doesn't change its status. On the library card and the title page, a game no one has reported on reads **UNTESTED** and one someone has seen start reads **EXPERIMENTAL**; the **Game found** card says **NOT TESTED YET** for both. Neither word means anyone knows yet how well it runs, and once the game's package is built its card reads **READY**.
 
 ## What you need
 
-- **Windows 11 x64** with a Vulkan-capable graphics card and current GPU drivers is the published player route
-  for v0.0.4. The [Linux x64 development player](LINUX_DEVELOPMENT.md#the-player-on-linux) and the
+- **Windows 11 x64** with a Vulkan-capable graphics card and current GPU drivers is the published player route.
+  The [Linux x64 development player](LINUX_DEVELOPMENT.md#the-player-on-linux) and the
   [Experimental Android app](ANDROID_DEVELOPMENT.md) have their own setup and limits. A Windows disc result
   does not establish compatibility on those platforms.
 - **A disc image of a game you own, as an uncompressed `.iso`, or the**
@@ -59,7 +59,7 @@ Adding an image identifies the disc and prepares it; the
 how far a game is known to run. **BUILD PACKAGE** recompiles the game while you
 watch, and **PLAY** starts it once the package checks out. For most retail discs the
 player first decrypts the game's program from your own disc, on your PC. Building needs a
-toolchain: CPython, GCC and GNU Make. The full Windows v0.0.4 ZIP carries its pinned tools.
+toolchain: CPython, GCC and GNU Make. The full Windows release ZIP carries its pinned tools.
 On Windows, a build that supports the optional tool download can ask for consent when tools are missing.
 Linux uses the system tools instead ([`SETUP.md`](SETUP.md)). Many games still stop at a
 named limit, when the package is built or when the game first starts ([whole library](COMPATIBILITY.md#whole-library),
@@ -237,8 +237,8 @@ never changed. **Remove from library** keeps the converted image in
 `<user data>/titles/<DISC_ID>/decrypted/`, so adding the game again is quick.
 To get the space back, tick **Also delete the decrypted files and disc copy**
 in its dialog. Other PSN downloads
-(PSP minis and games tied to the PSP that bought them), PSOne Classics and
-PGD-protected data aren't supported.
+(PSP minis and games tied to the PSP that bought them) and PSOne Classics
+aren't supported.
 
 ### Homebrew
 
@@ -313,6 +313,9 @@ On a game's page, inherited values are shown as `Library (value)` in muted text 
 Ace-only options carry a tag; options that cannot apply as the page stands stay visible but dimmed, with the reason
 in the panel. A game's **Texture pack folder** and **Remove texture pack** rows are the last rows of Picture.
 
+**Widescreen** shows more of a game's 3D scene on a screen wider than 16:9. Objects a game skips off screen can pop
+in at the edges. With **Smooth motion** on, Widescreen is unavailable.
+
 To speed up silent disc reads, open **Advanced > Loading speed** and choose **Automatic**. Choose it on the library
 page for all games or on a game's page for that game. Enhanced and Ace can both use it. Loading speed defaults
 to **Off**. Older game packages keep their other enhancements and need a rebuild to use Automatic.
@@ -376,6 +379,9 @@ delete it.
 An image the pack lists is read the first time the game draws its texture. An image that is missing, damaged, too
 large, linked to a place outside the pack's folder, or the wrong size is skipped on its own: that texture is drawn
 as the game made it, and the rest of the pack is used.
+
+A line in `textures.ini` can name several sizes of one texture with `|` (for example `a.png|b.png`). Nakagawa reads
+it. PPSSPP 2.0 ignores such a line, so a pack that uses it can replace textures here that PPSSPP 2.0 leaves alone.
 
 The details, including what a pack made for an emulator cannot match here, are in
 [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1012-texture-replacement).
@@ -441,17 +447,18 @@ yourself: its pictures come from your copy of the game.
 
 ## When something is not supported yet
 
-Nakagawa is built not to fake what it can't do: it doesn't pretend that
-something unsupported, missing or not built yet worked. One known exception is
-the PSP's sound reverb (SAS effect): a game that turns it on gets success, but
-no reverb is played and nothing is logged
-([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)). When a game needs something
-Nakagawa doesn't support, it usually stops and names the missing piece, but
-not always: some games end without naming a cause, and some keep running on
-a black screen.
+When a game needs something Nakagawa doesn't support, it usually stops and
+names the missing piece. Some games end without naming a cause, and some
+keep running on a black screen.
+
+If you see `SAS_REVERB_UNMODELED`, the game asked for the PSP's sound
+reverb, which Nakagawa doesn't play yet. You hear the sound without the
+echo, even if the game asked for the echo alone. The game keeps running.
+The warning appears once per run
+([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 - **Game not in the built-in list:** a valid PSP disc with no profile yet is
-  imported with the **EXPERIMENTAL** badge (see [Status of retail games](#status-of-retail-games)).
+  imported, and its card reads **UNTESTED** (see [Status of retail games](#status-of-retail-games)).
   The card says compatibility is unknown, the checklist shows what is missing,
   and **PLAY** stays unavailable until a matching runtime package exists.
   Most games stop early, usually at a named limit
@@ -473,14 +480,15 @@ a black screen.
   refuses PBP inputs. It reports `PBP_PACKAGE_UNSUPPORTED` if the package header and metadata pass its
   checks, or a specific error such as `PBP_HEADER_TRUNCATED` if the header is incomplete.
 - **Encrypted program:** the player decrypts it from your own disc
-  ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). If that stops, the checklist
-  reports `ENCRYPTED_EXECUTABLE` or `ENCRYPTED_MODULE` with the reason and names
-  the game's folder. An unencrypted `BOOT.BIN` on the disc, or a valid
-  `EBOOT.elf` already in that folder, is used as it is. PGD-protected data files are
-  not supported; the PSN release of a UMD game ([What you need](#what-you-need)) is a separate route and is.
+  ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). If that stops, the checklist's
+  **Game program** or **Game modules** row says why in plain words and names the
+  game's folder; [What an encrypted file reports](#what-an-encrypted-file-reports)
+  has the named reason behind it. An unencrypted `BOOT.BIN` on the disc, or a valid
+  `EBOOT.elf` already in that folder, is used as it is. PGD-protected data files on your disc are
+  read in memory while the game runs, with no setting; the PSN release of a UMD game ([What you need](#what-you-need)) is a separate route and is supported.
 - **No package built yet:** if a game has been identified and set up but there
   is no valid package for it in `<user data>/packages/<DISC_ID>/`, the
-  checklist marks `RUNTIME_PACKAGE` as missing and the card offers
+  checklist's **Game build** row reads **NOT BUILT YET** and the card offers
   **BUILD PACKAGE**. Play stays off until a valid package is built
   ([#465](https://github.com/Jstar269/nakagawa-recomp/pull/465)). The one
   exception is a non-experimental catalogued game whose developer runtime the
@@ -491,8 +499,8 @@ a black screen.
   for the same consent and shows the same progress as a first build, and puts
   the old package back if it fails
   ([#1147](https://github.com/Jstar269/nakagawa-recomp/issues/1147)). If the
-  package check can't start, the card shows `PACKAGE CHECK FAILED` with a
-  `RETRY PACKAGE CHECK` button; background checks try again after a short,
+  package check can't start, the title page says *Check failed:* and a reason,
+  and offers **RETRY PACKAGE CHECK**; background checks try again after a short,
   limited wait.
 - **Missing firmware fonts:** if the player reports a missing system font, use
   the import step in [What you need](#what-you-need) and the font notes there.
@@ -520,9 +528,9 @@ every part of the PSP, with the issues that track them.
 
 | Area | Today | Tracking |
 | --- | --- | --- |
-| Encrypted programs and PRX modules | The player decrypts UMD disc images (`.iso`) with built-in tables, and turns PSN releases of UMD games (`EBOOT.PBP`) into their disc image first. A file it can't decrypt is named, and a decrypted copy from your own disc can stand in. Other PSN packages and PGD data aren't decrypted. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
+| Encrypted programs and PRX modules | The player decrypts UMD disc images (`.iso`) with built-in tables, and turns PSN releases of UMD games (`EBOOT.PBP`) into their disc image first. A file it can't decrypt is named, and a decrypted copy from your own disc can stand in. PGD-protected data files on your disc are read in memory while the game runs, with no setting. Other PSN packages aren't decrypted. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
 | Commercial-game packages in public builds | Packages build with the public runtime, and public builds draw imported PGF fonts through the project-authored reader for supported inputs (PR [#474](https://github.com/Jstar269/nakagawa-recomp/pull/474)). The reader draws supported composite glyphs and uses ranges for glyph lookup when the first compressed character-map subtable has ranges ([#521](https://github.com/Jstar269/nakagawa-recomp/issues/521)). A populated shadow map requires 16-bit entries. An empty shadow map allows a declared entry width of 0 or 16 bits. | [PGF_SPEC.md §4](cleanroom/PGF_SPEC.md#4-non-requirements-and-named-boundaries) |
-| Games other than the maintainer-tested ones | Other games import with the **EXPERIMENTAL** badge and stay Untested unless someone has seen them start. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
+| Games other than the maintainer-tested ones | Other games import as **UNTESTED**, and read **EXPERIMENTAL** only once someone has seen them start. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
 
 See [`SETUP.md`](SETUP.md) for developer setup and the command-line tools.
 
@@ -539,7 +547,9 @@ any command with `--help` for its exact options. The runtime's environment switc
   Open the player there with `nakagawa_player.exe --user-data-root=<dir>`. Its library, packages, settings,
   logs and saves then stay in that folder (settings in `config`, saves in `saves`).
 - **Machine-readable output.** Commands that accept `--json` can print their results as JSON. `build-package`
-  can send progress events as JSON, to stdout or to a file, with `--progress-json [FILE]`.
+  can send progress events as JSON, to stdout or to a file, with `--progress-json [FILE]`. A failure event
+  for a package that did not fit on the drive carries `"code": "PACKAGE_DISK_FULL"`. The player says the disk is
+  full only from that field, never from the words of a message.
 - **Exit status.** Command-line argument parsing errors return `2`.
   - `inspect` returns `0` for a supported disc, `1` on an inspection error, and `2` if inspection completes
     but the disc is unsupported. An unsupported result shows `supported: false` with `--json`.
