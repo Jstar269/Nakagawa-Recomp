@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **729** (dedicated **680**, fake_success **3**, controlled_unsupported **46**).
-Semantic handler census: **657** handlers across **30** API families, covering **687** handler-associated NID registrations.
+Registered NIDs: **730** (dedicated **682**, fake_success **3**, controlled_unsupported **45**).
+Semantic handler census: **659** handlers across **30** API families, covering **689** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 23 |
-| `partial` | 430 | 443 |
+| `partial` | 432 | 445 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
 | `unreviewed` | 209 | 213 |
@@ -77,7 +77,7 @@ Semantic handler census: **657** handlers across **30** API families, covering *
 | `sceMpeg` | 0 | 12 | 0 | 2 | 26 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
 | `sceNet` | 0 | 53 | 0 | 0 | 13 | 66 | 66 |
-| `sceNp` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
+| `sceNp` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
 | `sceOpen` | 0 | 0 | 0 | 0 | 1 | 1 | 1 |
 | `scePower` | 0 | 19 | 0 | 0 | 0 | 19 | 24 |
 | `scePsmf` | 0 | 4 | 0 | 0 | 14 | 18 | 18 |
@@ -89,7 +89,7 @@ Semantic handler census: **657** handlers across **30** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 1 | 0 | 0 | 1 | 2 | 3 |
-| **Total** | **14** | **430** | **1** | **3** | **209** | **657** | **687** |
+| **Total** | **14** | **432** | **1** | **3** | **209** | **659** | **689** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -1452,8 +1452,15 @@ Semantic handler census: **657** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/net (70e72391, recorded on a PSP): sceNetTerm returns 0 after sceNetInit (net/adhoc/apctl, apctlinit, loopback)
 - **`h_NpDrmClearLicenseeKey`** (`sceNp`): `sceNpDrmClearLicenseeKey` (0x9b745542)
   - Limitation: forgets the recorded key and returns 0; not hardware measured
+- **`h_NpDrmEdataGetDataSize`** (`sceNp`): `sceNpDrmEdataGetDataSize` (0x219ef5cc)
+  - Limitation: PPSSPP-derived, not PSP-measured (#5124): sceIoIoctl 0x04100010, the decrypted size after sceNpDrmEdataSetupKey and the stored size of a plain file
+  - Evidence: tests/native/hle_thread_selftest.c:test_npdrm_edata_setup
+- **`h_NpDrmEdataSetupKey`** (`sceNp`): `sceNpDrmEdataSetupKey` (0x08d98894)
+  - Limitation: PPSSPP-derived, not PSP-measured (#5124): decrypts a PSP-EDAT data file in memory from the game's own disc member or a read-only Memory Stick file, with the version key taken from the PGD's MAC_70; a file without the PSP-EDAT magic returns 0 unchanged; an EDAT before sceNpDrmSetLicenseeKey returns 0x80550901; console-bound PGD, an EDAT that wraps no PGD, another source and every damaged header stop by name with 0x80510204
+  - Evidence: tests/native/hle_thread_selftest.c:test_npdrm_edata_setup
+  - Evidence: tests/native/test_fuzz_parsers.c:test_fuzz_edata
 - **`h_NpDrmSetLicenseeKey`** (`sceNp`): `sceNpDrmSetLicenseeKey` (0xa1336091)
-  - Limitation: records the 16-byte key and returns 0; the 0x80550902 refusal of a null or unreadable key follows PPSSPP and is not hardware measured; the key is never used because sceNpDrmEdataSetupKey is refused
+  - Limitation: records the 16-byte key and returns 0; the 0x80550902 refusal of a null or unreadable key follows PPSSPP and is not hardware measured; sceNpDrmEdataSetupKey only checks that a key was set, as PPSSPP does, and does not decrypt with its bytes
 - **`h_PowerGetBatteryChargingStatus`** (`scePower`): `scePowerGetBatteryChargingStatus` (0xb4432bc8)
   - Limitation: reports the modeled charging state, measured 0 on AC with a full battery and on battery; the status of a charging battery is not measured
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_power_battery_20261024
