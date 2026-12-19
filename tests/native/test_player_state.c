@@ -34666,9 +34666,13 @@ int main(int argc, char **argv) {
         assert(run_log_contains(run_log_last, "synthetic runtime stderr line"));
         assert(!nk_platform_file_exists(stop_event_path));
         {
+            /* Copy details shows a path outside the profile folder as "<path>" (#4489), and
+               whether this test's temporary folder is inside the profile depends on the host
+               (a hosted Windows runner keeps it on another drive). The logs folder stands in
+               for the profile, so the line keeps the run log's name on every host. */
             char report_text[PLAYER_ERROR_DETAILS_MAX + 4096];
-            assert(player_app_format_error_report(rep, "test", report_text,
-                                                  sizeof(report_text)) > 0);
+            assert(player_app_format_error_report_for(rep, "test", logs_dir, NULL, NULL,
+                                                      report_text, sizeof(report_text)) > 0);
             const char *log_line = strstr(report_text, "Log file: ");
             assert(log_line != NULL);
             const char *log_end = strchr(log_line, '\n');
