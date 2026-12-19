@@ -1979,6 +1979,28 @@ or a fifth 5xx, fails the step and names the call. An edit to this
 workflow reaches pull requests only after it lands on `main`, or through a manual
 dispatch run with `--ref` naming the branch.
 
+### One copy in the working directory
+
+Each `analyze` job checks out the default branch and downloads the candidate's copy into
+`codeql-source/`, the source root. With `build-mode: none` the CodeQL Action runs the extractor
+in the job's working directory, and the C/C++ and Python extractors index all of it, not only the
+source root. In the dispatched run 50521624738 the C/C++ leg indexed 1,116 sources and 1,070
+headers of a tree with 558 and 535, and the Python leg extracted each of the 504 modules twice.
+Every file was read twice, and a candidate source could be analysed against the checkout's copy
+of a header or module ([#5132](https://github.com/Jstar269/Nakagawa-Recomp/issues/5132)).
+
+So before CodeQL starts, the `c-cpp` and `python` legs leave two things in their working
+directory: the checkout's `.git` (`git sparse-checkout` takes the checkout's files out) and the
+candidate's copy. The step fails the leg if anything else is still there, or if the copy is
+missing or empty. No later step of the job reads a file of the checkout, and the analysis still
+reads the commit from `.git`. `tools/test_public_ci_wiring.py` (`CodeqlOneCopyTests`) runs the
+step's script on a sample checkout.
+
+The `actions` leg keeps the checkout. Its extractor reads `.github/workflows/` at the top of the
+working directory only: in the same run it read the checkout's 11 workflows and none under
+`codeql-source/`. On a pull request it therefore analyses the default branch's workflows, not
+the candidate's. That is not changed here.
+
 ## Merge-queue groups
 
 **Prepared, not enabled.** The `main` ruleset has no merge-queue rule; landings go through the landing desk's
