@@ -501,7 +501,7 @@ class TestFormatPortabilityCheck(unittest.TestCase):
         """The default set is the 23 portable core files, handed out as a copy the caller may edit."""
         sources = get_core_sources(REPO_ROOT)
         self.assertEqual(len(sources), 23)
-        for expected in ("src/rt/recomp.c", "src/rt/cpu_lle.c", "src/rt/sr_coro.c"):
+        for expected in ("src/rt/recomp.c", "src/rt/cpu_lle.c", "src/rt/sr_coro.c", "src/rt/pgd.c"):
             self.assertIn(expected, sources)
         before = list(get_core_sources(REPO_ROOT))
         sources.append("src/rt/edited_by_the_caller.c")

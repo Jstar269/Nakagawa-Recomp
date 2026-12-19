@@ -2632,6 +2632,29 @@
       }
     },
     {
+      "path": "src/core/nk_adhoc_lan_host.c",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "nk_adhoc_lan_host_lobby_ppsspp_4085_20261216",
+        "evidence_tier": "R",
+        "upstream": "documented upstream family",
+        "license": "GPL-3.0-or-later",
+        "modification_status": "modified_or_translated; see trusted record"
+      }
+    },
+    {
+      "path": "src/core/nk_adhoc_lan_host.h",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "nk_adhoc_lan_host_4085_20261216",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "src/core/nk_adhoc_net.c",
       "classification": "upstream_derived",
       "evidence": {
@@ -3408,6 +3431,29 @@
         "upstream": "documented upstream family",
         "license": "GPL-3.0-only",
         "modification_status": "modified_or_translated; see trusted record"
+      }
+    },
+    {
+      "path": "src/core/nk_psp_psar_fonts.c",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "psar_fonts_reader_ppsspp_4314_20261218",
+        "evidence_tier": "N",
+        "upstream": "documented upstream family",
+        "license": "GPL-3.0-or-later",
+        "modification_status": "modified_or_translated; see trusted record"
+      }
+    },
+    {
+      "path": "src/core/nk_psp_psar_fonts.h",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "psar_fonts_interface_4314_20261218",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
       }
     },
     {
@@ -10780,17 +10826,6 @@
       }
     },
     {
-      "path": "src/rt/pgd_unavailable.c",
-      "classification": "project_authored_attested",
-      "evidence": {
-        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
-        "record_id": "pgd-public-safe-seam",
-        "evidence_tier": "S",
-        "authorship": "project-authored-independent record",
-        "upstream_attribution": null
-      }
-    },
-    {
       "path": "src/rt/pgf_api.h",
       "classification": "project_authored_attested",
       "evidence": {
@@ -14299,6 +14334,17 @@
       "evidence": {
         "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
         "record_id": "nk-achievements-bridge-1316",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tests/native/test_nk_adhoc_lan_host.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "nk_adhoc_lan_host_4085_20261216",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null

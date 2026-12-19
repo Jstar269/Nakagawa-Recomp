@@ -1872,7 +1872,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # maintainer decision, a "Network use" entry in docs/SETUP.md, and a line here.
 # nk_adhoc_relay_client.c (#1139) implements opt-in plain-TCP ad hoc relay play,
 # active only when the user enables Online play in Settings (off by default).
+# nk_adhoc_lan_host.c (#4085) is Local play's LAN host: it listens, on the one home-network
+# address the user chose, only while Local play hosts a game (off by default), and never
+# connects out (NETWORK_LISTEN_ALLOWLIST below).
 NETWORK_EGRESS_ALLOWLIST = frozenset({
+    "src/core/nk_adhoc_lan_host.c",
     "src/core/nk_adhoc_relay_client.c",
     "src/player/package_builder.c",
     "tools/nk_core/prereq_fetcher.py",
@@ -2040,6 +2044,65 @@ def native_transport_callers(root: Path) -> set[str]:
         if "package_builder_native_transport" in text:
             callers.add(path.relative_to(root).as_posix())
     return callers
+
+
+# Listening for inbound connections (#4085; maintainer decisions of 2026-12-09 on that issue): only
+# Local play's LAN host listens, after its own consent card, on the one home-network address the
+# user chose. Another listener is a new inbound path: it needs its own maintainer decision, a
+# "Network use" row in docs/SETUP.md and a line here.
+NETWORK_LISTEN_ALLOWLIST = frozenset({"src/core/nk_adhoc_lan_host.c"})
+NETWORK_LISTEN_PATTERN = re.compile(
+    r"\blisten\s*\(\s*[A-Za-z_][\w.>-]*\s*,"
+    r"|\baccept4?\s*\(\s*[A-Za-z_][\w.>-]*\s*,\s*\(\s*struct\s+sockaddr"
+    r"|\bbind\s*\(\s*[A-Za-z_][\w.>-]*\s*,\s*\(\s*(?:const\s+)?struct\s+sockaddr"
+    r"|\bWSAAccept\b|\bAcceptEx\b|\bINADDR_ANY\b|\bin6addr_any\b|\bSO_BROADCAST\b|\bSOCK_DGRAM\b"
+)
+# What the LAN host must never do: connect out, look a name up, bind every interface, or send
+# datagrams (no broadcast discovery; maintainer decision 4 of 2026-12-09).
+LAN_HOST_FORBIDDEN = re.compile(
+    r"\bconnect\s*\(|\bgetaddrinfo\b|\bgethostbyname\w*|\bINADDR_ANY\b|\bin6addr_any\b"
+    r"|\bSO_BROADCAST\b|\bSOCK_DGRAM\b|\bsendto\s*\(|\bIP_ADD_MEMBERSHIP\b|\bfopen\b|\bnk_fopen\w*"
+)
+
+
+def network_listeners(root: Path) -> set[str]:
+    """Every C or C++ source or header under root/src that listens, binds or accepts."""
+    found = set()
+    suffixes = NETWORK_EGRESS_SCOPES[0][1]
+    for path in sorted((root / "src").rglob("*")):
+        if not path.is_file() or path.suffix not in suffixes:
+            continue
+        if NETWORK_LISTEN_PATTERN.search(path.read_text(encoding="utf-8", errors="replace")):
+            found.add(path.relative_to(root).as_posix())
+    return found
+
+
+class TestNetworkListenAllowlist(unittest.TestCase):
+    def test_only_local_play_listens(self) -> None:
+        self.assertEqual(network_listeners(REPO_ROOT), set(NETWORK_LISTEN_ALLOWLIST),
+                         "a new listener is a new inbound path (AGENTS.md section 5)")
+        for rel in NETWORK_LISTEN_ALLOWLIST:
+            self.assertIn(rel, NETWORK_EGRESS_ALLOWLIST)
+
+    def test_listen_pattern_catches_each_form(self) -> None:
+        for sample in ("listen(fd, 16)", "listen (s->fd, SOMAXCONN)",
+                       "accept(lfd, (struct sockaddr *)&sa, &len)",
+                       "bind(fd, (struct sockaddr *)&sa, sizeof sa)",
+                       "bind(fd, (const struct sockaddr *)&sa, len)", "AcceptEx(", "WSAAccept(",
+                       "sa.sin_addr.s_addr = htonl(INADDR_ANY);", "socket(AF_INET, SOCK_DGRAM, 0)",
+                       "setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof on)"):
+            self.assertIsNotNone(NETWORK_LISTEN_PATTERN.search(sample), sample)
+        for sample in ("keyboard->accept(cp, keyboard->user)", "a direct bind (below, the same",
+                       "if (accept(candidate, context))", "ops->ptp_listen(t, port, 2)"):
+            self.assertIsNone(NETWORK_LISTEN_PATTERN.search(sample), sample)
+
+    def test_lan_host_never_connects_out_or_binds_every_interface(self) -> None:
+        text = (REPO_ROOT / "src" / "core" / "nk_adhoc_lan_host.c").read_text(encoding="utf-8")
+        match = LAN_HOST_FORBIDDEN.search(text)
+        self.assertIsNone(match, match.group(0) if match else "")
+        for sample in ("connect(fd, addr, len)", "getaddrinfo(host", "htonl(INADDR_ANY)",
+                       "socket(AF_INET, SOCK_DGRAM, 0)", "sendto(fd, buf", "fopen(path"):
+            self.assertIsNotNone(LAN_HOST_FORBIDDEN.search(sample), sample)
 
 
 class TestNetworkEgressAllowlist(unittest.TestCase):

@@ -171,6 +171,9 @@ typedef enum {
     VIEW_CHEAT_DB_BUSY          /* Last value; the UI harness's view mask has 32 bits. */
 } PlayerView;
 
+/* "255.255.255.255/32" and its terminator. */
+#define PLAYER_LOCAL_PLAY_ADDRESS_MAX 20u
+
 typedef enum {
     STATUS_UNIDENTIFIED = NK_STATUS_UNIDENTIFIED,
     STATUS_IDENTIFIED = NK_STATUS_IDENTIFIED,
@@ -527,6 +530,14 @@ typedef struct {
     /* Added to the game's ports on the wire (0-65535, default NK_RELAY_PORT_OFFSET).
        Players who want to play together need the same value. */
     uint32_t online_play_port_offset;
+    /* Local play (#4085, Experimental): off by default. local_play_address names the room:
+       "a.b.c.d/nn", this device's own address and subnet prefix, when it hosts; "a.b.c.d",
+       the hosting device's address, when it joins. Local play is on only while
+       local_play_consent names local_play_address (the card's TURN ON), and never with
+       Online play: turning either on turns the other off. */
+    bool local_play;
+    char local_play_address[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
+    char local_play_consent[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
     /* The play modes (#2055): "enhanced" and the sparse "title_play" in settings.json,
        additions to schema version 2 as text_size is. A file without them is read from the
        development builds' "ace", "ace_titles" and "enhancement_60hz_discs"
@@ -1318,8 +1329,19 @@ struct PlayerApp {
     char online_play_console_id[24];
     bool online_play_console_id_ok;
     char online_play_console_note[160];
+    /* Local play (#4085): whether the consent card open now is Local play's (it shares
+       VIEW_ONLINE_PLAY_CARD and its page with Online play's), and the address it names: ""
+       while this device has no home-network address to host on and none was typed. */
+    bool local_play_card;
+    char local_play_card_address[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
+    /* Local play's last notice (what changed and when it applies), shown as the Local play
+       row's sentence on Online and developer; empty when none. */
+    char local_play_notice[256];
     uint64_t launch_time_ms;
     uint64_t boot_event_read_offset;
+    /* A named boundary before first_frame, while the title process can still be alive. */
+    char startup_stop[sizeof(((GameRecord *)0)->last_startup_stop)];
+    bool startup_stop_open_page;
     bool stalled_game_notice_visible;
     bool stalled_game_notice_dismissed;
     bool stalled_game_notice_raise_requested;
@@ -1457,6 +1479,7 @@ struct PlayerApp {
     /* Settings > PSP fonts was opened from a game's page (its font note's Get fonts from my
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
+    bool fonts_page_details;
     /* A warning about the settings file or the launcher window (load, fullscreen): every
        Settings page shows it, and it stays while the cause does. */
     char settings_notice[NK_MAX_PATH + 128];
@@ -2933,13 +2956,15 @@ NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRec
 /* Advance the running-game session state machine one tick at `now_ms`.
  *
  * Returns true when this tick observed the child's exit and finalized the
- * session. A child that exits before 500 ms of wall time, with a non-zero
+ * session. A named stop before first_frame raises the existing stall notice
+ * while the child is live and stays on that game's page after it exits.
+ * Otherwise a child that exits before 500 ms of wall time, with a non-zero
  * code or before it presented its first frame (BOOT_EVENT phase=first_frame),
  * is reported through the structured RUNTIME_PREMATURE_EXIT error (a clean
  * exit 0 after the first frame is a short successful run, #306); a later
  * non-zero exit becomes
  * RUNTIME_ERROR_EXIT. A child still running PLAYER_GAME_START_TIMEOUT_MS
- * after launch without having written a single boot event never started: the
+ * after launch without a boot event or a named stop never started: the
  * tick stops it, reports RUNTIME_START_TIMEOUT and returns true (#1290).
  * Either way the session's process handles are released and is_game_running
  * is false before returning, so a subsequent launch starts from clean state.
@@ -3133,6 +3158,9 @@ bool player_app_recheck_inspected_disc(PlayerApp *app);
    per-slot status and the message. Import reads the folder's .pgf files once each, checks
    them with the native reader, and copies each slot's file into the per-user cache. */
 bool player_app_fonts_import_folder(PlayerApp *app, const char *folder);
+/* The selected library card owns the source of the explicit disc font import. */
+const GameRecord *player_app_fonts_disc(const PlayerApp *app);
+bool player_app_fonts_import_from_disc(PlayerApp *app);
 /* The message for an import's result: how many of its files were imported and, for each one
    that should have been and was not, its name and why, as a warning. A file left out by
    design (NkFontFileOutcome.not_game_font: a PSP's arib.pgf) is named after that and is no
@@ -3610,6 +3638,31 @@ void player_app_online_play_not_now(PlayerApp *app);
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text);
 /* Whether the settings let a game launched now connect: on, with consent for the server. */
 bool player_app_online_play_consented(const PlayerSettings *settings);
+/* Local play (#4085, Experimental): a home network's devices play together, one hosting the
+   room (src/core/nk_adhoc_lan_host.h) and the others joining it by its address. Its consent
+   card (VIEW_ONLINE_PLAY_CARD with local_play_card set) is the only way to turn it on and names
+   the exact address and role. player_app_set_local_play(app, true) opens the card, hosting on
+   this device's first home-network address; false turns Local play off at once and, while a
+   game runs, ends its room (SR_ADHOC_OFF_FILE). */
+void player_app_set_local_play(PlayerApp *app, bool on);
+/* Whether `address` is a Local play address, and which role: "a.b.c.d/nn" (a private or
+   link-local address that may host, nk_relay_lan_address_ok) hosts; "a.b.c.d" (a private or
+   link-local address) joins. Loopback is refused: no other device could reach it. NULL when
+   it is one, else why not, in words a player can act on. */
+const char *player_local_play_address_problem(const char *address, bool *hosting);
+/* Why `address` cannot be joined ("a.b.c.d", a private or link-local address), or NULL. */
+const char *player_local_play_join_problem(const char *address);
+/* The card's JOIN ANOTHER DEVICE, after the editor's Done: the card names joining the room at
+   `address` ("a.b.c.d"). Refused, with the notice, for anything else. */
+bool player_app_local_play_card_join(PlayerApp *app, const char *address);
+/* The card's HOST HERE: the card names hosting on this device's next home-network address
+   (nk_lan_host_local_addresses), from the first. False, with the notice, when it has none. */
+bool player_app_local_play_card_host(PlayerApp *app);
+/* The card's TURN ON: the card's address becomes the address, the consent and the switch, and
+   Online play turns off. False when no Local play card names an address. */
+bool player_app_local_play_turn_on(PlayerApp *app);
+/* Whether a game launched now uses Local play: on, with consent for the address. */
+bool player_app_local_play_consented(const PlayerSettings *settings);
 /* The wizard's options step: skipping keeps both switches off. */
 void player_app_wizard_skip_options(PlayerApp *app);
 

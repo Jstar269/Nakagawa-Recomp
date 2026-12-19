@@ -24,6 +24,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "nk_adhoc_lan_host.h"
 #include "player_state.h"
 #include "setup_staging.h"
 #include "player_enhanced_fixture.h"
@@ -2294,7 +2295,8 @@ static int repeat_launch_child_mode(void) {
            first_frame (src/rt/gui.c). */
         FILE *events = fopen(boot_event_path, "ab");
         if (!events) return 6;
-        ok = fprintf(events, "BOOT_EVENT phase=%s source=cpu\n", window_ready) >= 0;
+        ok = fprintf(events, "BOOT_EVENT phase=%s source=cpu%s\n", window_ready,
+                     strcmp(window_ready, "first_frame") == 0 ? " nonzero_pixels=1 total_pixels=12" : "") >= 0;
         if (fclose(events) != 0) ok = 0;
         if (!ok) return 6;
     }
@@ -2481,7 +2483,7 @@ static void append_boot_event_to_session(PlayerApp *app, const char *line) {
 }
 
 static void append_first_frame_after_live_read(PlayerApp *app) {
-    append_boot_event_to_session(app, "BOOT_EVENT phase=first_frame source=cpu\n");
+    append_boot_event_to_session(app, "BOOT_EVENT phase=first_frame source=cpu nonzero_pixels=1 total_pixels=12\n");
 }
 
 static void append_window_ready_after_live_read(PlayerApp *app) {
@@ -26969,12 +26971,71 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     assert(nk_platform_set_app_data_dir_override(NULL));
 }
 
+static void test_fonts_disc_action(const char *updater_iso) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    assert(app != NULL);
+    app->game_count = 2;
+    GameRecord *selected = &app->games[0];
+    GameRecord *another = &app->games[1];
+    snprintf(selected->disc_id, sizeof(selected->disc_id), "TEST4314A");
+    snprintf(another->disc_id, sizeof(another->disc_id), "TEST4314B");
+    snprintf(another->iso_path, sizeof(another->iso_path), "%s%cmissing.iso",
+             native_test_get_root(), nk_platform_path_separator());
+
+    /* An unselected added disc cannot be read in place of the selected card. */
+    player_app_set_view(app, VIEW_PSP_FONTS);
+    assert(player_app_fonts_disc(app) == NULL);
+    assert(!player_app_fonts_import_from_disc(app));
+    assert(strstr(app->wizard.font_message, "Select a game disc") != NULL);
+    assert(app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+    snprintf(selected->iso_path, sizeof(selected->iso_path), "selected.iso");
+    assert(player_app_fonts_disc(app) == selected);
+    selected->is_sample = true;
+    assert(player_app_fonts_disc(app) == NULL);
+    selected->is_sample = false;
+    selected->is_showcase_package = true;
+    assert(player_app_fonts_disc(app) == NULL);
+
+    /* A selected added disc reaches the fonts-only reader and presents its status. */
+    app->selected_game_index = 1;
+    assert(player_app_fonts_disc(app) == another);
+    assert(!player_app_fonts_import_from_disc(app));
+    assert(strstr(app->wizard.font_message, "PSAR_FONT_READ_FAILED") != NULL);
+    if (updater_iso) {
+        /* The host harness supplies an encrypted synthetic updater on an ISO.
+           Leave the first card pointing at a missing file to catch a wrong selection. */
+        selected->is_showcase_package = false;
+        assert(strlen(updater_iso) < sizeof(another->iso_path));
+        snprintf(another->iso_path, sizeof(another->iso_path), "%s", updater_iso);
+        player_app_refresh_font_status(app);
+        assert(app->wizard.font_own_count == 0);
+        assert(player_app_fonts_import_from_disc(app));
+        assert(app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
+        assert(app->wizard.font_message_kind == PLAYER_NOTE_DONE);
+        assert(strstr(app->wizard.font_message, "18 of 18 fonts found") != NULL);
+    }
+    app->fonts_page_details = true;
+    player_app_close_fonts_page(app);
+    assert(!app->fonts_page_details);
+    app->wizard.font_message[0] = '\0';
+    assert(!player_app_fonts_import_from_disc(app));
+    assert(!app->wizard.font_message[0]);
+    free(app);
+    puts("Player disc font action PASS");
+}
+
 int main(int argc, char **argv) {
     const bool ace_declarations_only = argc == 2 && strcmp(argv[1], "--ace-declarations") == 0;
     if (argc == 2 && strcmp(argv[1], "--news-consent") == 0) {
         native_test_create_root("news-consent");
         native_test_isolate_user_data_roots();
         test_news_consent();
+        return 0;
+    }
+    if ((argc == 2 || argc == 3) && strcmp(argv[1], "--fonts-disc-action") == 0) {
+        native_test_create_root("fonts-disc-action");
+        native_test_isolate_user_data_roots();
+        test_fonts_disc_action(argc == 3 ? argv[2] : NULL);
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--build-tools") == 0) {
@@ -27179,6 +27240,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    test_fonts_disc_action(NULL);
     test_remove_moved_build_tools();
     test_versioned_user_data();
     test_setup_text_by_host();
@@ -27722,6 +27784,68 @@ int main(int argc, char **argv) {
         assert(cfg.online_play_server[0] == '\0');
         applied.online_play = false;
         snprintf(applied.online_play_server, sizeof(applied.online_play_server), "%s", "socom.cc");
+        {
+            /* Local play (#4085): the room's address becomes the server at the default offset;
+               a hosting device also gets SR_LOCAL_PLAY_HOST's address and prefix. Without the
+               card's answer for that exact address nothing connects or listens. */
+            applied.online_play_port_offset = 12345u;
+            applied.local_play = true;
+            snprintf(applied.local_play_address, sizeof(applied.local_play_address), "%s",
+                     "192.168.1.20/24");
+            applied.local_play_consent[0] = '\0';
+            player_app_apply_settings_to_session(&applied, &cfg);
+            assert(!cfg.online_play && cfg.online_play_server[0] == '\0' &&
+                   cfg.local_play_host[0] == '\0');
+            snprintf(applied.local_play_consent, sizeof(applied.local_play_consent), "%s",
+                     "192.168.1.21/24");
+            player_app_apply_settings_to_session(&applied, &cfg);
+            assert(!cfg.online_play && cfg.local_play_host[0] == '\0');
+            snprintf(applied.local_play_consent, sizeof(applied.local_play_consent), "%s",
+                     "192.168.1.20/24");
+            player_app_apply_settings_to_session(&applied, &cfg);
+            assert(cfg.online_play && strcmp(cfg.online_play_server, "192.168.1.20") == 0);
+            assert(strcmp(cfg.local_play_host, "192.168.1.20/24") == 0);
+            assert(cfg.online_play_port_offset == NK_RELAY_PORT_OFFSET);
+            snprintf(applied.local_play_address, sizeof(applied.local_play_address), "%s",
+                     "10.0.0.7");
+            snprintf(applied.local_play_consent, sizeof(applied.local_play_consent), "%s",
+                     "10.0.0.7");
+            player_app_apply_settings_to_session(&applied, &cfg);
+            assert(cfg.online_play && strcmp(cfg.online_play_server, "10.0.0.7") == 0);
+            assert(cfg.local_play_host[0] == '\0');                 /* joining: nothing listens */
+            /* An address Local play refuses never reaches the game, consented or not. */
+            static const char *const refused[] = {"8.8.8.8", "127.0.0.1", "127.0.0.1/8",
+                                                  "192.168.1.0/24", "192.168.1.255/24",
+                                                  "192.168.1.20/4", "192.168.1.20/", "host"};
+            for (size_t i = 0u; i < sizeof(refused) / sizeof(refused[0]); ++i) {
+                snprintf(applied.local_play_address, sizeof(applied.local_play_address), "%s",
+                         refused[i]);
+                snprintf(applied.local_play_consent, sizeof(applied.local_play_consent), "%s",
+                         refused[i]);
+                assert(player_local_play_address_problem(refused[i], NULL) != NULL);
+                player_app_apply_settings_to_session(&applied, &cfg);
+                assert(!cfg.online_play && cfg.online_play_server[0] == '\0' &&
+                       cfg.local_play_host[0] == '\0');
+            }
+            /* Online play consented wins; the load never leaves both on. */
+            snprintf(applied.local_play_address, sizeof(applied.local_play_address), "%s",
+                     "10.0.0.7");
+            snprintf(applied.local_play_consent, sizeof(applied.local_play_consent), "%s",
+                     "10.0.0.7");
+            applied.online_play = true;
+            snprintf(applied.online_play_consent, sizeof(applied.online_play_consent), "%s",
+                     "socom.cc");
+            player_app_apply_settings_to_session(&applied, &cfg);
+            assert(cfg.online_play && strcmp(cfg.online_play_server, "socom.cc") == 0 &&
+                   cfg.local_play_host[0] == '\0');
+            applied.online_play = false;
+            applied.local_play = false;
+            applied.local_play_address[0] = '\0';
+            applied.local_play_consent[0] = '\0';
+            applied.online_play_port_offset = NK_RELAY_PORT_OFFSET;
+            player_app_apply_settings_to_session(&applied, &cfg);
+            assert(!cfg.online_play && cfg.local_play_host[0] == '\0');
+        }
         /* The pause overlay eases or cuts as the launcher does (SR_REDUCE_MOTION). */
         assert(cfg.reduce_motion == NK_REDUCE_MOTION_ON);
         applied.reduce_motion_choice = PLAYER_SYSTEM_CHOICE_OFF;
@@ -32044,6 +32168,139 @@ int main(int argc, char **argv) {
             (void)remove(off_path);
         }
 
+        /* Local play (#4085, Experimental): off by default; only its card's TURN ON, for the
+           exact address and role it names, turns it on; never with Online play; it persists
+           with that answer, and a file on without it reads as off. */
+        {
+            NkLanHostAddress own[NK_LAN_HOST_MAX_ADDRESSES];
+            const size_t own_count = nk_lan_host_local_addresses(own, NK_LAN_HOST_MAX_ADDRESSES);
+            player_app_init(s_app2);
+            s_app2->settings_path[0] = '\0';
+            assert(!s_app2->settings.local_play && s_app2->settings.local_play_address[0] == '\0' &&
+                   s_app2->settings.local_play_consent[0] == '\0');
+            assert(!player_app_local_play_turn_on(s_app2));        /* no card is open */
+            /* The switch opens the card, hosting on this device's first home-network address,
+               or naming none (TURN ON then refuses) where it has none. */
+            player_app_set_local_play(s_app2, true);
+            assert(s_app2->active_view == VIEW_ONLINE_PLAY_CARD && s_app2->local_play_card);
+            assert(!s_app2->settings.local_play);
+            if (own_count > 0u) {
+                assert(strcmp(s_app2->local_play_card_address, own[0].text) == 0);
+                /* HOST HERE names the next address, and wraps. */
+                assert(player_app_local_play_card_host(s_app2));
+                assert(strcmp(s_app2->local_play_card_address, own[1u % own_count].text) == 0);
+            } else {
+                assert(s_app2->local_play_card_address[0] == '\0');
+                assert(!player_app_local_play_card_host(s_app2));
+                assert(!player_app_local_play_turn_on(s_app2));
+                printf("NOTE: no home-network address on this machine; Local play's hosting card "
+                       "case is covered by the launch-config checks only\n");
+            }
+            /* NOT NOW changes nothing, closes Local play's card and returns to the page its
+               switch is on. */
+            player_app_online_play_not_now(s_app2);
+            assert(!s_app2->settings.local_play && !s_app2->local_play_card &&
+                   s_app2->active_view == VIEW_ONLINE_SETTINGS);
+            /* JOIN ANOTHER DEVICE: a home-network address alone; anything else is refused by
+               name and opens no card. */
+            {
+                static const struct { const char *address; const char *why; } refused[] = {
+                    {"", "not an address"}, {"8.8.8.8", "home-network"},
+                    {"127.0.0.1", "loopback"}, {"192.168.1.20/24", "alone"},
+                    {"192.168.001.20", "not an address"}, {"192.168.1", "not an address"},
+                    {"socom.cc", "not an address"}, {"192.168.1.20:27312", "not an address"}};
+                for (size_t i = 0u; i < sizeof(refused) / sizeof(refused[0]); ++i) {
+                    s_app2->local_play_notice[0] = '\0';
+                    assert(!player_app_local_play_card_join(s_app2, refused[i].address));
+                    assert(strstr(s_app2->local_play_notice, refused[i].why) != NULL);
+                    assert(!s_app2->local_play_card &&
+                           s_app2->active_view == VIEW_ONLINE_SETTINGS);
+                }
+            }
+            /* Online play on first: Local play's TURN ON turns it off. */
+            player_app_set_online_play(s_app2, true);
+            assert(player_app_online_play_turn_on(s_app2));
+            assert(player_app_local_play_card_join(s_app2, "192.168.1.20"));
+            assert(s_app2->local_play_card && s_app2->active_view == VIEW_ONLINE_PLAY_CARD);
+            assert(strcmp(s_app2->local_play_card_address, "192.168.1.20") == 0);
+            assert(player_app_local_play_turn_on(s_app2));
+            assert(s_app2->settings.local_play && !s_app2->settings.online_play &&
+                   s_app2->settings.online_play_consent[0] == '\0');
+            assert(strcmp(s_app2->settings.local_play_address, "192.168.1.20") == 0 &&
+                   strcmp(s_app2->settings.local_play_consent, "192.168.1.20") == 0);
+            assert(player_app_local_play_consented(&s_app2->settings));
+            assert(!s_app2->local_play_card && s_app2->active_view == VIEW_ONLINE_SETTINGS);
+            assert(strstr(s_app2->local_play_notice, "joins the room at 192.168.1.20") != NULL);
+            /* Online play's card shows Online play's, never Local play's. */
+            assert(player_app_local_play_card_join(s_app2, "10.1.2.3"));
+            assert(player_app_open_online_play_card(s_app2, "socom.cc"));
+            assert(!s_app2->local_play_card && s_app2->local_play_card_address[0] == '\0');
+            player_app_online_play_not_now(s_app2);
+            /* It persists with its answer. */
+            assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(s_app2->settings.local_play && player_app_local_play_consented(&s_app2->settings));
+            assert(strcmp(s_app2->settings.local_play_address, "192.168.1.20") == 0);
+            assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
+            /* Online play's TURN ON turns Local play off. */
+            s_app2->settings_path[0] = '\0';
+            player_app_set_online_play(s_app2, true);
+            assert(player_app_online_play_turn_on(s_app2));
+            assert(s_app2->settings.online_play && !s_app2->settings.local_play &&
+                   s_app2->settings.local_play_consent[0] == '\0');
+            player_app_set_online_play(s_app2, false);
+            /* A file on without the answer, with another address's answer, with a refused
+               address, or with Online play on too, reads as off. */
+            {
+                static const char *const files[] = {
+                    "{\"schema_version\": 2, \"local_play\": true, "
+                    "\"local_play_address\": \"192.168.1.20\"}",
+                    "{\"schema_version\": 2, \"local_play\": true, "
+                    "\"local_play_address\": \"192.168.1.20\", "
+                    "\"local_play_consent\": \"192.168.1.21\"}",
+                    "{\"schema_version\": 2, \"local_play\": true, "
+                    "\"local_play_address\": \"8.8.8.8\", \"local_play_consent\": \"8.8.8.8\"}",
+                    "{\"schema_version\": 2, \"local_play\": true, "
+                    "\"local_play_address\": \"192.168.1.20\", "
+                    "\"local_play_consent\": \"192.168.1.20\", \"online_play\": true, "
+                    "\"online_play_server\": \"socom.cc\", \"online_play_consent\": \"socom.cc\"}"};
+                for (size_t i = 0u; i < sizeof(files) / sizeof(files[0]); ++i) {
+                    write_text_file(test_settings_path, files[i]);
+                    player_app_init(s_app2);
+                    assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                    assert(!s_app2->settings.local_play &&
+                           !player_app_local_play_consented(&s_app2->settings));
+                }
+            }
+            /* Turning it off while a game runs makes the file the runtime watches: the running
+               game leaves its room, and a hosting game stops serving it. */
+            {
+                char boot_path[MAX_PATH_LEN];
+                char off_path[MAX_PATH_LEN + 32u];
+                const size_t settings_len = strlen(test_settings_path);
+                static const char boot_suffix[] = ".boot-events.log";
+                assert(settings_len + sizeof(boot_suffix) <= sizeof(boot_path));
+                memcpy(boot_path, test_settings_path, settings_len);
+                memcpy(boot_path + settings_len, boot_suffix, sizeof(boot_suffix));
+                assert(nk_launch_adhoc_off_path(boot_path, off_path, sizeof(off_path)));
+                (void)remove(off_path);
+                player_app_init(s_app2);
+                s_app2->settings_path[0] = '\0';
+                assert(player_app_local_play_card_join(s_app2, "192.168.1.20"));
+                assert(player_app_local_play_turn_on(s_app2));
+                s_app2->is_game_running = true;
+                snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%s",
+                         boot_path);
+                player_app_set_local_play(s_app2, false);
+                assert(!s_app2->settings.local_play && s_app2->settings.local_play_consent[0] == '\0');
+                assert(nk_platform_file_exists(off_path));
+                assert(strstr(s_app2->local_play_notice, "left its room") != NULL);
+                s_app2->is_game_running = false;
+                (void)remove(off_path);
+            }
+        }
+
         /* Check for updates at start (AGENTS.md section 5): off by default and
            after a reset, saved and read back once the user turns it on, and a
            value that is not a boolean keeps it off. */
@@ -34275,7 +34532,8 @@ int main(int argc, char **argv) {
         assert(strcmp(rep->last_error.error_code, "RUNTIME_SEMANTIC_BOUNDARY") == 0);
         /* #1282: what the game needed, in plain words, and what happens to
            progress; the raw boundary and its tracker issue are the details. */
-        assert(strcmp(rep->last_error.title, "Game stopped early") == 0);
+        assert(strcmp(rep->last_error.title, "This game needs something Nakagawa can't do yet") == 0);
+        assert(strcmp(rep->last_error.recovery_action_label, "Quit to library") == 0);
         assert(strstr(rep->last_error.message, "a processor feature") != NULL);
         assert(strstr(rep->last_error.message, "last in-game save") != NULL);
         assert(strstr(rep->last_error.message, "unsupported-") == NULL);
@@ -34608,6 +34866,43 @@ int main(int argc, char **argv) {
         /* Final recovery launch: the session is never stuck. */
         set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
         repeat_launch_and_settle(rep, first_index, 11000, 12000, memstick1);
+
+        /* A raw diagnostic can also be the last line before the child ends. */
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "stop-events");
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS",
+                              "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail");
+        assert(player_app_launch_game(rep, first_index));
+        assert(nk_launch_wait(&rep->launch_session, 10000) == 0);
+        assert(player_app_monitor_game_session(rep, 12000));
+        assert(strcmp(rep->last_error.error_code, "RUNTIME_SEMANTIC_BOUNDARY") == 0);
+        assert(strcmp(rep->last_error.title, "This game needs something Nakagawa can't do yet") == 0);
+        assert(strstr(rep->last_error.boundary_text, "PGD_SETUP_UNAVAILABLE"));
+        assert(!strstr(rep->last_error.boundary_text, "synthetic detail"));
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS", "");
+
+        /* #4914: a real child remains alive after a named stop. Neither a
+           watchdog interval nor a nonzero exit is needed to raise the card. */
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "hold-without-boot-event");
+        const char *startup_events[] = {
+            "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail\n",
+            "BOOT_EVENT phase=stop reason=semantic-boundary boundary=unsupported-interpreter-form issue=308\n"
+        };
+        for (size_t i = 0; i < sizeof(startup_events) / sizeof(startup_events[0]); ++i) {
+            assert(player_app_launch_game(rep, first_index));
+            bool fresh = !rep->startup_stop[0] && !rep->games[first_index].last_startup_stop[0];
+            bool wrote = append_runtime_event(rep->boot_event_file_path, startup_events[i]);
+            bool ended = player_app_monitor_game_session(rep, 12000);
+            bool raised = rep->stalled_game_notice_visible && rep->stalled_game_notice_raise_requested;
+            bool live = !player_app_monitor_game_session(rep, 28000) &&
+                        rep->is_game_running && !rep->child_first_frame;
+            player_app_stop_game(rep);
+            assert(fresh && wrote && !ended && live);
+            assert(raised);
+            assert(strcmp(rep->games[first_index].last_startup_stop,
+                          i == 0 ? "PGD_SETUP_UNAVAILABLE" : "unsupported-interpreter-form") == 0);
+            assert(!rep->stalled_game_notice_visible);
+        }
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
 
         /* #1289: a live synthetic runtime presents, then stops presenting.
            Its watchdog event must surface a notice at 30 seconds, clear on a

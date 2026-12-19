@@ -146,6 +146,9 @@ typedef struct {
 typedef struct {
     float cell;
     bool stacked;
+    NkUiId down; /* 0, or the control a down move from the row's button lands on, for a page
+                    whose rows scroll in a box: the nearest control down the screen can be a
+                    button under the box, past rows the box has clipped away */
 } WizardColumn;
 
 /* The wizard and Settings show this one line, telling the user to turn on online features in
