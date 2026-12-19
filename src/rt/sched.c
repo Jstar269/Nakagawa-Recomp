@@ -40,6 +40,11 @@
 #include "ace.h"            /* Ace Mode observation counters (Ace on only) */
 #include "replay_checkpoint.h" /* sched_for_each_thread_cpu (#2147) */
 #include "cpu_lle.h"          /* sr_guest_lane_hold: the COSIM guest lane (#2201) */
+#if defined(__ANDROID__)   /* the nice value a raised host thread was granted (#4578) */
+#include <errno.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 /* Test-only scheduler liveness instrumentation (#290). Declared here, not in recomp.h, so the
  * CPU-state ABI header (and every title's generated-code build profile) stays unchanged. */
@@ -678,6 +683,9 @@ static uint64_t s_readout_old_vblanks;
 static uint64_t s_readout_old_clock_us;
 
 static void scheduler_service_pending(void);
+/* VBLANK episodes scheduler_service_pending has handed to the guest, ever. Read only by
+ * sched_vblank_block, which counts how many a wait's own service point delivered (#4656). */
+static uint64_t s_vblank_episodes_served;
 static void sched_auto_load_reset(void);
 static void sched_preempt_timer_arm(void);
 static void sched_preempt_timer_rearm(void);
@@ -1605,8 +1613,13 @@ static void sched_vblank_block(void) {
      * scheduler_progress_time(): in turbo the latter injects its fixed quantum, and an
      * observation point must not move the turbo clock. In paced mode the two are the
      * same host-clock sample and latch. */
+    const uint64_t served_before = s_vblank_episodes_served;
     vtime_refresh();
     scheduler_service_pending();
+    /* Counters only (#4656): a service point that delivered a VBLANK here found it due and not yet
+     * delivered, so the caller waits for the next edge, a period more than it would have if that
+     * edge had been delivered when it came due. The count reads no state the wait uses. */
+    if (sr_perf_enabled) sr_perf_vblank_wait((uint32_t)(s_vblank_episodes_served - served_before));
     sched_block_on(VBLANK_WAIT_OBJ);
 }
 
@@ -3192,6 +3205,7 @@ static void scheduler_service_pending(void) {
         sched_scanout_invalidate();
 #endif
         sr_perf_vblank_service(episodes);
+        s_vblank_episodes_served += episodes;
     }
     s_servicing_interrupts = 0;
 }
@@ -4345,7 +4359,18 @@ static void sched_preempt_timer_rearm(void) { sched_preempt_timer_publish(1); }
 #if SCHED_HOST_SDL3
 static void sched_host_thread_raise(const char *which) {
     static atomic_flag s_said = ATOMIC_FLAG_INIT;
-    if (SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)) return;
+    if (SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)) {
+#if defined(__ANDROID__)
+        /* What Android granted is not in SDL's return value (#4578): each thread says once, as it
+         * raises itself, the nice value it now has, so a log shows whether the raise took effect. */
+        errno = 0;
+        const int nice_now = getpriority(PRIO_PROCESS, (id_t)gettid());
+        fprintf(stderr, "sched: the host granted high priority to the %s thread (nice %d%s)\n",
+                which, nice_now, errno ? ", read back failed" : "");
+        fflush(stderr);
+#endif
+        return;
+    }
     if (atomic_flag_test_and_set(&s_said)) return;
     fprintf(stderr, "sched: the host refused high priority for the %s thread (%s); on a busy host "
                     "a timed wake can come late\n", which, SDL_GetError());

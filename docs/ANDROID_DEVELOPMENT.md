@@ -1043,6 +1043,31 @@ These are raw logs, not the launcher’s redacted report. They can include app p
 local and share only relevant lines after removing
 names, private paths, credentials and game-derived details. Do not attach app data, saves or full logs.
 
+### What the game asks Android for (#4815, #4578)
+
+On Android the presenter makes two requests, neither of which needs a permission, and logs what the
+system answered once per change (the `nakagawa-title` lines of the capture above):
+
+- **A frame rate.** `ANativeWindow_setFrameRate` (Android 11) with fixed-source compatibility, so a
+  120 Hz panel is not held to a 60 Hz override for a window that asked for nothing: 59.94 Hz, or
+  29.97, 19.98 or 14.985 Hz when Ace's detector reads the title's rate as 30, 20 or 15 Hz
+  (a title with Ace off reads as none, so it asks 59.94; a 30 Hz title with smooth motion on asks
+  59.94 too, as it shows an in-between on every other VBLANK). It is sent again when the window's
+  surface is replaced. The log line says the system accepted or refused the request; it does not
+  say the display switched. `adb shell dumpsys display` and `dumpsys SurfaceFlinger` show the mode
+  and the frame rate the system chose.
+- **A performance hint for the game thread.** An `APerformanceHint` session (Android 13) with the
+  frame period as its target, reported the thread's CPU time per picture, so the system can place
+  the thread on a larger core and raise its clock when a picture runs long. The log says once
+  whether the session was granted. The scheduler's own raise to high priority also says, once per
+  thread, the nice value it got (`sched: the host granted high priority`).
+
+With `SR_PERF=1` the `PERF_PACING` line (see [`DEBUGGING.md`](DEBUGGING.md)) carries the present's
+acquire, fence and queue time, the VBLANK waits that had a VBLANK owed first, and the core the game
+thread was on. A debug build starts a title with it by `--esa env "SR_PERF=1"` as under
+[Run in the emulator](#run-in-the-emulator). Both requests are measured, not yet proven to help:
+nothing here says a match is smoother.
+
 ## Native tests on a device
 
 The native CTest set (the core, launcher-state and UI tests, and the runtime's coroutine, FP
