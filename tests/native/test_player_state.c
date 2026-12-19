@@ -18106,6 +18106,9 @@ static void test_play_mode_settings(void) {
         const PlayerEnhancedPartInfo *info = player_enhanced_part(p);
         bool has_off = false;
         assert(info && info->key && info->name && info->sentence && info->value_count >= 2);
+        /* #5039: every row, Picture shape included, has help text for the details panel. The
+           words are the owner's, so only their presence is checked here. */
+        assert(info->sentence[0] != '\0');
         for (int i = 0; i < info->value_count; i++) has_off = has_off || info->values[i] == 0;
         assert(has_off);
         /* Audit 2026-11-17, F-bf5c0482: the table's ace_only is what tags and dims a game's

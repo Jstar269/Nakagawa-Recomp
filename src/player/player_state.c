@@ -1506,7 +1506,8 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
      "it too.",
      2, k_part_switch_values, k_part_switch_labels, k_part_depth_words, 0, false},
     /* Host presentation only (#4966, contract 10.8): shown only while Widescreen Fill is on. */
-    {"wideshape", "Picture shape", "",
+    {"wideshape", "Picture shape",
+     "Sets how wide the extra view gets. Adaptive follows your window.",
      4, k_part_wideshape_values, k_part_wideshape_labels, k_part_wideshape_words, ACE_WIDE_SHAPE_ADAPTIVE, false},
 };
 
