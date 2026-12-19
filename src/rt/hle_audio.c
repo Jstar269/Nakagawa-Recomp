@@ -264,8 +264,70 @@ extern int sr_audio_host_pull_frames(void);
 extern int sr_audio_played_dry(int ch);
 extern void sr_audio_push_silence(int ch, int nframes);
 
-/* One display period in mixer frames, rounded up (736). */
-#define AUDIO_LATE_WAKE_FRAMES ((SR_DISPLAY_PERIOD_US * 44100u + 999999u) / 1000000u)
+/* ---- how late a blocking output's wait ends (#2361) ----------------------------------------
+ *
+ * W above is how late a wait can end. One display period is the least it is taken to be: the
+ * longest the scheduler runs guest code without reaching a boundary. The scheduler's host thread
+ * also does host work that no boundary interrupts, and a guest thread due meanwhile waits for all
+ * of it: a display list the GE decodes on the CPU, a GPU submission or readback it waits for, a
+ * present, a texture decode, a pipeline the driver builds. Hot Shots Tennis plays its sound on
+ * slot 8 in 768-frame periods, whose two periods (1536 frames) cover a 441-frame pull and one
+ * display period with no hold at all, so a wait that ended more than about 25 ms late let the
+ * device play it dry.
+ *
+ * So W is what this channel's waits were measured to end late (audio_wait): the latest of them in
+ * the current window of AUDIO_LATE_WINDOW_US guest time and the one before, one display period
+ * at least and AUDIO_LATE_WAKE_MAX_US at most. A late wake raises the hold at once; the guest's
+ * next outputs then return at once and fill it, as after a channel's start. A run that has had no
+ * wake that late for one to two windows gets its old hold back: the guest waits until the queue
+ * has played down to it, and nothing is dropped. A wake later than the bound is a stall that no
+ * queue a listener would accept covers: it is counted and named (audio_late_note), not absorbed.
+ * The guest still sees its two periods, and the blocking outputs together still wait out exactly
+ * the audio they hand over, so its sound runs at the device's rate whatever the hold. */
+#define AUDIO_LATE_WINDOW_US   5000000u
+#define AUDIO_LATE_WAKE_MAX_US (6u * SR_DISPLAY_PERIOD_US)   /* 100 ms */
+
+static uint32_t s_late_us[9][2];        /* the latest wake in this window [0] and the one before [1] */
+static uint64_t s_late_window_end[9];
+static uint32_t s_late_said[9];         /* display periods of lateness the hold was last said to cover */
+static unsigned long s_late_beyond[9];  /* wakes later than AUDIO_LATE_WAKE_MAX_US */
+
+/* A wait of `ch` that ended `late` microseconds after its deadline, at guest time `now`. */
+static void audio_late_note(uint32_t ch, uint64_t now, uint64_t late) {
+    if (ch > 8u) return;
+    if (now >= s_late_window_end[ch]) {
+        /* A window that ended longer than a window ago held no wake: the previous one is empty. */
+        s_late_us[ch][1] = now - s_late_window_end[ch] < AUDIO_LATE_WINDOW_US ? s_late_us[ch][0] : 0u;
+        s_late_us[ch][0] = 0u;
+        s_late_window_end[ch] = now + AUDIO_LATE_WINDOW_US;
+    }
+    if (late > AUDIO_LATE_WAKE_MAX_US) {
+        const unsigned long n = ++s_late_beyond[ch];
+        if (!(n & (n - 1u)))
+            fprintf(stderr, "audio: a blocking output on channel %u woke %.1f ms late, more than the "
+                            "%.1f ms the host queue covers; %lu such wakes so far\n",
+                    ch, (double)late / 1000.0, (double)AUDIO_LATE_WAKE_MAX_US / 1000.0, n);
+        late = AUDIO_LATE_WAKE_MAX_US;
+    } else {
+        const uint32_t periods = (uint32_t)(late / SR_DISPLAY_PERIOD_US);
+        if (periods > s_late_said[ch]) {
+            s_late_said[ch] = periods;
+            fprintf(stderr, "audio: a blocking output on channel %u woke %.1f ms late; the host queue now "
+                            "covers that\n", ch, (double)late / 1000.0);
+        }
+    }
+    if (late > s_late_us[ch][0]) s_late_us[ch][0] = (uint32_t)late;
+}
+
+/* W for `ch` in mixer frames, rounded up: 736 frames for one display period. */
+static uint32_t audio_late_wake_frames(uint32_t ch) {
+    uint32_t us = SR_DISPLAY_PERIOD_US;
+    if (ch <= 8u) {
+        if (s_late_us[ch][0] > us) us = s_late_us[ch][0];
+        if (s_late_us[ch][1] > us) us = s_late_us[ch][1];
+    }
+    return (uint32_t)(((uint64_t)us * 44100u + 999999u) / 1000000u);
+}
 
 /* One period of `ch` in mixer frames: the reserved sample count, converted to the 44100 Hz mixer
  * rate (rounded up) for an SRC/Vaudio reservation at another rate. The hold, the queue the guest
@@ -276,11 +338,11 @@ static uint32_t audio_mixer_period(uint32_t ch) {
     return (uint32_t)(((uint64_t)n * 44100u + s_audio_src_freq - 1u) / s_audio_src_freq);
 }
 
-static uint32_t audio_host_hold_frames(uint32_t n) {
+static uint32_t audio_host_hold_frames(uint32_t ch, uint32_t n) {
     if (!n) return 0u;   /* no period reserved: nothing paces against this queue */
     const int pull = sr_audio_host_pull_frames();
     if (pull <= 0) return 0u;   /* no device takes blocks from this queue: there is nothing to cover */
-    const uint64_t need = (uint64_t)(uint32_t)pull + AUDIO_LATE_WAKE_FRAMES;
+    const uint64_t need = (uint64_t)(uint32_t)pull + audio_late_wake_frames(ch);
     const uint64_t seen = 2u * (uint64_t)n;
     return need > seen ? (uint32_t)(need - seen) : 0u;
 }
@@ -289,7 +351,7 @@ static uint32_t audio_host_hold_frames(uint32_t n) {
  * to be pushed are the first the guest sees queued. */
 static void audio_host_hold_prime(int ch, uint32_t n) {
     if (audio_vq_on(ch) || !sr_audio_played_dry(ch)) return;
-    const uint32_t hold = audio_host_hold_frames(n);
+    const uint32_t hold = audio_host_hold_frames((uint32_t)ch, n);
     if (hold) sr_audio_push_silence(ch, (int)hold);
 }
 
@@ -311,7 +373,7 @@ int hle_audio_play_lead(int ch) {
 int hle_audio_queued(int ch) {
     const int lead = hle_audio_play_lead(ch);
     if (ch < 0 || ch > 8 || lead <= 0 || audio_vq_on(ch)) return lead;
-    const uint32_t hold = audio_host_hold_frames(audio_mixer_period((uint32_t)ch));
+    const uint32_t hold = audio_host_hold_frames((uint32_t)ch, audio_mixer_period((uint32_t)ch));
     return (uint32_t)lead > hold ? (int)((uint32_t)lead - hold) : 0;
 }
 
@@ -328,7 +390,7 @@ static int audio_vq_on(int ch) {
          * of the run waits as it would have. Not through hle_audio_queued(): the epoch is
          * recorded, so that would read this model before it is seeded. */
         const int q = sr_audio_queued(ch);
-        const uint32_t hold = audio_host_hold_frames(audio_mixer_period((uint32_t)ch));
+        const uint32_t hold = audio_host_hold_frames((uint32_t)ch, audio_mixer_period((uint32_t)ch));
         s_vq_frames[ch] = q > 0 && (uint32_t)q > hold ? (uint32_t)q - hold : 0u;
         s_vq_carry[ch] = 0u;
         s_vq_last_us[ch] = now_usec();
@@ -351,7 +413,7 @@ static void audio_auto_load_transition(int active) {
         }
         audio_vq_drain((uint32_t)ch);
         const uint32_t frames = s_vq_frames[ch];
-        const uint32_t hold = frames ? audio_host_hold_frames(audio_mixer_period((uint32_t)ch)) : 0u;
+        const uint32_t hold = frames ? audio_host_hold_frames((uint32_t)ch, audio_mixer_period((uint32_t)ch)) : 0u;
         const uint64_t lead = (uint64_t)frames + hold;
         sr_audio_replace_silent_queue(ch, lead > INT_MAX ? INT_MAX : (int)lead, (int)hold);
     }
@@ -490,6 +552,10 @@ void hle_audio_guest_reset(void) {
     memset(s_vq_frames, 0, sizeof(s_vq_frames));
     memset(s_vq_last_us, 0, sizeof(s_vq_last_us));
     memset(s_vq_carry, 0, sizeof(s_vq_carry));
+    memset(s_late_us, 0, sizeof(s_late_us));
+    memset(s_late_window_end, 0, sizeof(s_late_window_end));
+    memset(s_late_said, 0, sizeof(s_late_said));
+    memset(s_late_beyond, 0, sizeof(s_late_beyond));
     memset(g_audio_bufs, 0, sizeof(g_audio_bufs));
     memset(g_audio_nbufs, 0, sizeof(g_audio_nbufs));
     s_lead_last_vbl = 0u;
@@ -533,13 +599,25 @@ void sr_hle_test_audio_wait_reset(void) { s_audio_wait_total_us = 0u; }
 uint64_t sr_hle_test_audio_wait_total_us(void) { return s_audio_wait_total_us; }
 /* The late wake the host hold covers, for a fixture that ends every wait that late. */
 uint32_t sr_hle_test_audio_late_wake_us(void) { return SR_DISPLAY_PERIOD_US; }
+/* The latest wake the hold covers, and how many wakes of `ch` came later than that. */
+uint32_t sr_hle_test_audio_late_wake_max_us(void) { return AUDIO_LATE_WAKE_MAX_US; }
+unsigned long sr_hle_test_audio_late_beyond(uint32_t ch) { return ch <= 8u ? s_late_beyond[ch] : 0u; }
 #endif
-static void audio_wait(uint32_t us) {
+/* The deadline is the guest time the wait starts at, read fresh as sched_delay_current reads it,
+ * plus `us`; the guest time the thread resumes at is what the scheduler sampled when it picked it.
+ * How much later than the deadline that was is W for the host hold (audio_late_note). Only where
+ * the guest paces against the host queue: under the deterministic clock and in fast forward the
+ * guest sees the guest-time model, and no hold is kept. */
+static void audio_wait(uint32_t ch, uint32_t us) {
+    sched_vtime_refresh();
+    const uint64_t deadline = sched_vtime_us() + us;
 #ifdef SR_HLE_THREAD_SELFTEST
     s_audio_wait_total_us += us;
     if (s_audio_wait_hook) s_audio_wait_hook(us);
 #endif
     sched_delay_current(us);
+    const uint64_t now = sched_vtime_us();
+    if (!audio_vq_on((int)ch)) audio_late_note(ch, now, now > deadline ? now - deadline : 0u);
 }
 
 /* A blocking output's wait, after its frames were pushed: until the host queue the guest sees is
@@ -548,7 +626,7 @@ static void audio_wait(uint32_t us) {
 static void audio_block_until_two_periods(uint32_t ch, uint32_t period, uint32_t pushed) {
     int q = hle_audio_queued((int)ch);
     if (q < 0 || period == 0) {
-        audio_wait(pushed ? audio_frames_to_us(ch, pushed) : 1000u);
+        audio_wait(ch, pushed ? audio_frames_to_us(ch, pushed) : 1000u);
         return;
     }
     /* hle_audio_queued() is signed only so the backend can report -1. Once that
@@ -567,7 +645,7 @@ static void audio_block_until_two_periods(uint32_t ch, uint32_t period, uint32_t
      * device's real drain; a period is bounded by the reserve/SetChannelDataLen
      * contracts (<= 65536 frames), so 2u * period cannot wrap. */
     while (q >= 0 && (uint32_t)q > 2u * period) {
-        audio_wait(audio_frames_to_us(ch, (uint32_t)q - 2u * period));
+        audio_wait(ch, audio_frames_to_us(ch, (uint32_t)q - 2u * period));
         q = hle_audio_queued((int)ch);
     }
     audio_note_lead((int)ch, q);
