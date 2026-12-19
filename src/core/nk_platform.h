@@ -891,8 +891,10 @@ bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len);
  * The launcher activity sets this environment value before starting the player. */
 const char *nk_platform_android_package_inbox(void);
 
-#if defined(__ANDROID__)
-/* One HTTPS GET through the system's own client (HttpsGet.java), for the opt-in features that
+/* Android only: the backend that defines these is nk_platform_posix.c's Android build, and only
+ * Android code calls them; other hosts declare them and never link them.
+ *
+ * One HTTPS GET through the system's own client (HttpsGet.java), for the opt-in features that
  * connect (#5102): it follows no redirect, and sends the request line, user_agent and the
  * client's own headers. True when an answer arrived: its status, its Location header (empty when
  * it has none or one of location_size bytes or more), its Content-Length when it has one, and
@@ -908,7 +910,6 @@ bool nk_platform_android_https_get(const char *url, const char *user_agent, int 
 bool nk_platform_android_https_read(NkAndroidHttps *answer, unsigned char *buffer,
                                     size_t capacity, size_t *bytes_read);
 void nk_platform_android_https_close(NkAndroidHttps *answer);
-#endif
 
 /* What AppUpdate.install answered (AppUpdate.java): the system installed the update, the player
  * was sent to the "install unknown apps" setting, the file is not this app or another certificate
@@ -922,11 +923,9 @@ enum {
     NK_ANDROID_UPDATE_FAILED = 4,
     NK_ANDROID_UPDATE_NO_WINDOW = 5
 };
-#if defined(__ANDROID__)
-/* Hands the APK at apk_path to the system installer and waits for its answer, one of the values
- * above. On the update's own thread, never the UI's. */
+/* Android only, as above: hands the APK at apk_path to the system installer and waits for its
+ * answer, one of the values above. On the update's own thread, never the UI's. */
 int nk_platform_android_install_update(const char *apk_path);
-#endif
 
 /* True when path resolves, symbolic links followed, to a regular file directly inside dir (not
  * in a folder below it): the rule nk_platform_spawn_tool applies on Android. Windows has no
