@@ -2146,7 +2146,7 @@ class CodeqlWorkflowCategoryTests(unittest.TestCase):
 
         # Verify matrix languages
         matrix_langs = re.findall(r"-\s+language:\s*([a-zA-Z0-9_-]+)", content)
-        self.assertEqual(sorted(matrix_langs), ["actions", "c-cpp", "python"])
+        self.assertEqual(sorted(matrix_langs), ["actions", "c-cpp", "java-kotlin", "python"])
 
         # Verify category input is passed to analyze. GitHub stores a run under the
         # part of automationDetails.id before its last "/", so the trailing slash is
@@ -2251,33 +2251,41 @@ class CodeqlWorkflowCategoryTests(unittest.TestCase):
             self.assertIn(message, result["failures"][0])
             self.assertEqual(result["calls"], [], "a refused upload still reached the API")
 
-        # Positive case: three distinct categories pass every check and reach the API.
+        # Positive case: four distinct categories pass every check and reach the API.
         valid = run({f"{language}.sarif": [sarif_run(f"/language:{language}/")]
-                     for language in ("actions", "c-cpp", "python")})
+                     for language in ("actions", "c-cpp", "java-kotlin", "python")})
         self.assertEqual(valid["failures"], [])
         self.assertEqual(valid["calls"], ["github.rest.pulls.get"])
 
         # A run labelled with another language's category.
         refused(run({"actions.sarif": [sarif_run("/language:python/")],
                      "c-cpp.sarif": [sarif_run("/language:c-cpp/")],
+                     "java-kotlin.sarif": [sarif_run("/language:java-kotlin/")],
                      "python.sarif": [sarif_run("/language:python/")]}),
                 'actions.sarif would be stored under SARIF category "/language:python"')
 
         # Two runs of one language share a category.
         refused(run({"actions.sarif": [sarif_run("/language:actions/")],
                      "c-cpp.sarif": [sarif_run("/language:c-cpp/")],
+                     "java-kotlin.sarif": [sarif_run("/language:java-kotlin/")],
                      "python.sarif": [sarif_run("/language:python/"), sarif_run("/language:python/")]}),
                 "duplicate SARIF analysis category: /language:python")
 
         # The pre-fix shape: no trailing slash, so every run lands in the empty category.
         refused(run({f"{language}.sarif": [sarif_run(f"/language:{language}")]
-                     for language in ("actions", "c-cpp", "python")}),
+                     for language in ("actions", "c-cpp", "java-kotlin", "python")}),
                 'would be stored under SARIF category ""')
 
         # A missing language is refused before any category is read.
         refused(run({"actions.sarif": [sarif_run("/language:actions/")],
+                     "java-kotlin.sarif": [sarif_run("/language:java-kotlin/")],
                      "python.sarif": [sarif_run("/language:python/")]}),
-                "expected SARIF for actions, c-cpp, python")
+                "expected SARIF for actions, c-cpp, java-kotlin, python")
+
+        # The three languages analysed before Java was added are no longer a complete result.
+        refused(run({f"{language}.sarif": [sarif_run(f"/language:{language}/")]
+                     for language in ("actions", "c-cpp", "python")}),
+                "expected SARIF for actions, c-cpp, java-kotlin, python")
 
     def test_codeql_starts_from_the_wake_workflow_and_not_from_ci(self) -> None:
         """The trusted analysis starts at push time (codeql-wake.yml), not after all of CI."""
@@ -2818,12 +2826,30 @@ class CodeqlScopeTests(unittest.TestCase):
             "src/gegpu/x.cpp",
             "tools/codegen.py",
             "tools/test_ci_paths.py",
+            "android/app/src/main/java/io/github/jstar269/nakagawa/TitleActivity.java",
+            "tools/ghidra_scripts/ListRefsTo.java",
+            "android/app/src/main/AndroidManifest.xml",
+            "android/app/src/debug/AndroidManifest.xml",
             ".github/workflows/ci.yml",
             ".github/actions/setup/action.yml",
             "action.yaml",
         ):
             with self.subTest(path=path):
                 self.assertTrue(self.needed([path]))
+
+    def test_files_the_java_analysis_never_reads_skip_it(self) -> None:
+        """The Java leg's copy of the tree holds Java sources and Android manifests only
+        (codeql.yml removes the rest), so a build definition, a resource or a Kotlin file
+        cannot change its result."""
+        self.assertFalse(self.needed([
+            "android/build.gradle.kts",
+            "android/settings.gradle.kts",
+            "android/app/build.gradle.kts",
+            "android/gradle/verification-metadata.xml",
+            "android/gradle/wrapper/gradle-wrapper.properties",
+            "android/app/src/main/res/values/strings.xml",
+            "android/app/src/main/kotlin/Main.kt",
+        ]))
 
     def test_a_deleted_or_renamed_source_still_runs_it(self) -> None:
         paths = ci_paths_module._parse_changed_paths("D\tsrc/rt/removed.c\nR100\tsrc/rt/old.c\tdocs/new.md\n")

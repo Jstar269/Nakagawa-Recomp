@@ -744,7 +744,7 @@ static void test_session_cancellation(void) {
     assert(session.is_cancelled);
     assert(session.current_stage == PACKAGE_BUILD_STAGE_CANCELLED);
     assert(strcmp(session.current_stage_name, "cancelled") == 0);
-    assert(strcmp(session.current_message, "Build cancelled.") == 0);
+    assert(strcmp(session.current_message, "Build canceled.") == 0);
 
     /* #4202: a child that has reported its failure still runs until it ends; neither its
        later events nor Cancel move the failed stage, which the card (a preflight refusal
@@ -4464,7 +4464,7 @@ static void test_native_transport_cancel(void) {
                                                      "r=ping", 6u, &response));
     printf("   after the cancel: %s\n", response.refused ? response.refused : "(none)");
     assert(response.refused &&
-           strcmp(response.refused, "refused: the request was cancelled") == 0);
+           strcmp(response.refused, "refused: the request was canceled") == 0);
     assert(!response.context && !response.read && !response.close && response.http_status == 0);
     package_http_cancel_destroy(cancel);
     package_http_cancel(NULL);

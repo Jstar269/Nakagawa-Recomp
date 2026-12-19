@@ -2976,7 +2976,7 @@ static void test_curl_cancel(const PackageCurlApi *api) {
     fake_curl_reset();
     (void)fake_curl_answer(OK_HEADERS, "hello");
     assert(!curl_transport_open(&transport, url, UPDATE_HOSTS, &response));
-    assert(response.refused && strcmp(response.refused, "refused: the request was cancelled") == 0);
+    assert(response.refused && strcmp(response.refused, "refused: the request was canceled") == 0);
     assert(g_curl.easy_inits == 0 && g_curl.requests == 0);
     package_http_cancel_destroy(cancel);
     /* A cancel while the body is read ends the read, and the close gives everything back. */
