@@ -791,9 +791,11 @@ typedef enum {
                                          library (player_app_delete_kept_homebrew) */
     PLAYER_ERROR_RETRY_WITHOUT_PACK,  /* "Play without the pack": launch subject_disc_id once with
                                          its texture pack left out; the stored choice is kept */
-    PLAYER_ERROR_RETRY_WITHOUT_SAVES  /* "Start without these saves" (#2744): launch
+    PLAYER_ERROR_RETRY_WITHOUT_SAVES, /* "Start without these saves" (#2744): launch
                                          subject_disc_id again, leaving the old save folders the
                                          card names (leave_out_saves) out of the first move */
+    PLAYER_ERROR_RETRY_IMPORT_PACKAGE /* "Import and play" (#5129): launch subject_disc_id once,
+                                         importing the package in a shared Android inbox */
 } PlayerErrorRetry;
 
 typedef struct {
@@ -1427,6 +1429,9 @@ struct PlayerApp {
        that launch alone (player_app_launch_begin), whether it starts or not. A new request clears
        it, and so does the event loop when it drops the request without a launch. */
     char launch_without_pack[PLAYER_DISC_ID_KEY_LEN];
+    /* The game whose requested launch may import the package in a shared Android inbox, armed
+       by the PACKAGE_IMPORT_ASK card's "Import and play" and taken like launch_without_pack. */
+    char launch_import_package[PLAYER_DISC_ID_KEY_LEN];
     /* "Start without these saves" (#2744), armed by the SAVES_NOT_MOVED card with its
        request_launch and taken by that launch alone, like launch_without_pack: the game's key
        and the old folders the user chose to leave out of the first move, one per line. */
@@ -1899,6 +1904,10 @@ typedef struct {
 } PlayerSaveUnitSummary;
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test seam: an Android package inbox and whether other apps may write to it, in place of the
+   platform's (nk_platform_android_package_inbox and _shared), while the folder is not NULL. */
+extern const char *g_player_state_test_android_inbox;
+extern bool g_player_state_test_android_inbox_shared;
 /* Test seam (player-state test build only): called in player_app_monitor_game_session
    after its live read of the session file and before it checks whether the child
    still runs, so a test can append what a child wrote between those two points. */
@@ -2882,6 +2891,10 @@ typedef struct {
        player_app_launch_finish or player_launch_work_release frees it. */
     struct PlayerStickLibraryGame *save_backup_library;
     size_t save_backup_library_count;
+    /* Whether this launch may import the game's package from the Android inbox: always where
+       other apps cannot write to it, and on Android 10 only after the PACKAGE_IMPORT_ASK card's
+       "Import and play" (#5129). */
+    bool inbox_import_allowed;
     /* Results, written by player_launch_work_run. */
     bool installed_android_package;
     PlayerLaunchStep failed_step;

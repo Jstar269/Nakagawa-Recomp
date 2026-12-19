@@ -1142,6 +1142,17 @@ const char *nk_platform_android_package_inbox(void) {
 #endif
 }
 
+bool nk_platform_android_package_inbox_shared(void) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    /* Only "0" means private: a launcher that set no value is treated as shared, so the player
+       asks rather than imports. */
+    const char *shared = getenv("NK_ANDROID_PACKAGE_INBOX_SHARED");
+    return !shared || strcmp(shared, "0") != 0;
+#else
+    return false;
+#endif
+}
+
 bool nk_platform_real_path(const char *path, char *out_path, size_t max_len) {
     return nk_platform_absolute_path(path, out_path, max_len);
 }

@@ -535,6 +535,12 @@ layout and data roots. The app's original experimental profile does not need to 
 hand. Rebuild older exports on the PC to include this file. This route remains Experimental;
 the host import and launch-preparation tests do not establish compatibility on a device.
 
+On Android 10, other apps with storage access can also write to `files/package-import/`, so
+**Import and play** first shows a card that asks whether you copied the package there yourself.
+The import runs only after you choose **Import and play** on that card, for that one launch
+([#5129](https://github.com/Jstar269/Nakagawa-Recomp/issues/5129)). From Android 11 on, only the app
+itself and a computer connected over USB can write there, and nothing is asked.
+
 #### The exported file
 
 The same build also writes `<DISC_ID>.nkandroid` into the export folder, beside the two folders: one

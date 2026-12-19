@@ -1493,6 +1493,24 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertLess(player.index('nk_platform_host_startup("nakagawa");'),
                         player.index('nk_platform_setup_standard_streams("player-output.txt");'))
 
+    def test_the_launcher_says_when_other_apps_can_write_to_the_package_inbox(self) -> None:
+        """On Android 10 an app with storage access can also write to the package inbox, so the
+        player asks before it imports from it (#5129): the launcher names the inbox shared below
+        Android 11 (API 30), and the platform takes any value but "0" as shared."""
+        java = ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+        launcher = (java / "LauncherActivity.java").read_text(encoding="utf-8")
+        inbox = launcher.index('NakagawaHost.setenv("NK_ANDROID_PACKAGE_INBOX",')
+        shared = launcher.index('NakagawaHost.setenv("NK_ANDROID_PACKAGE_INBOX_SHARED",')
+        self.assertLess(inbox, shared)
+        self.assertIn('Build.VERSION.SDK_INT < Build.VERSION_CODES.R ? "1" : "0");',
+                      launcher[shared:shared + 200])
+        self.assertLess(shared, launcher.index("super.onCreate(savedInstanceState);", shared))
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        body = posix[posix.index("bool nk_platform_android_package_inbox_shared(void) {"):]
+        body = body[:body.index("\n}\n")]
+        self.assertIn('getenv("NK_ANDROID_PACKAGE_INBOX_SHARED")', body)
+        self.assertIn('return !shared || strcmp(shared, "0") != 0;', body)
+
     def test_title_activity_runs_in_its_own_process(self) -> None:
         text = (ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
         block = re.search(r'<activity\s+android:name="\.TitleActivity"(.*?)/>', text, re.S)

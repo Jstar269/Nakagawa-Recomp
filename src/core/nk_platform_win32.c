@@ -2502,6 +2502,10 @@ const char *nk_platform_android_package_inbox(void) {
     return NULL;
 }
 
+bool nk_platform_android_package_inbox_shared(void) {
+    return false;
+}
+
 NkHostKind nk_platform_host_kind(void) {
     return NK_HOST_WINDOWS;
 }

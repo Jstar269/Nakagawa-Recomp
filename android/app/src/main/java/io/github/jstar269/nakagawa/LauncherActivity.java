@@ -11,6 +11,7 @@ import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
 import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.provider.DocumentsContract;
@@ -519,6 +520,11 @@ public class LauncherActivity extends SDLActivity {
         File packageInbox = getExternalFilesDir("package-import");
         NakagawaHost.setenv("NK_ANDROID_PACKAGE_INBOX",
                 packageInbox == null ? "" : packageInbox.getAbsolutePath());
+        // On Android 10 an app with storage access can also write to this folder; from Android 11
+        // on only this app and the device's owner (over USB) can. The player asks before it
+        // imports from a shared folder (nk_platform_android_package_inbox_shared).
+        NakagawaHost.setenv("NK_ANDROID_PACKAGE_INBOX_SHARED",
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.R ? "1" : "0");
         super.onCreate(savedInstanceState);
         String unpackFailure = NakagawaHost.bundledFilesError();
         if (unpackFailure != null && !mBrokenLibraries) showBundledFilesFailure(unpackFailure);

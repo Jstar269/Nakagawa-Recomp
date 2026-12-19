@@ -803,6 +803,12 @@
         "player"
       ]
     },
+    "PACKAGE_IMPORT_ASK": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
     "PACKAGE_AMBIENT_ENHANCEMENT": {
       "stage": "package",
       "in": [

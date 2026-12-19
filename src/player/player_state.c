@@ -6656,6 +6656,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"HOMEBREW_FOLDER_TAKEN", "Homebrew folder in use"},
     {"MEMSTICK_ROOT_REFUSED", "Save folder needed"},
     {"SAVES_NOT_MOVED", "Saves not moved"},
+    {"PACKAGE_IMPORT_ASK", "Check the package"},
     {"SAVES_LAYOUT_IO", "Saves not ready"},
     {"PACKAGE_BUILD_IN_PROGRESS", "Build running"},
     {"PACKAGE_DISK_FULL", "Disk full"},
@@ -6791,6 +6792,7 @@ const char *player_error_retry_label(const ErrorState *error) {
         case PLAYER_ERROR_RETRY_WITHOUT_PACK: return "Play without the pack";
         case PLAYER_ERROR_RETRY_WITHOUT_SAVES:
             return error->leave_out_saves[0] ? NK_UI_STR(ERROR_SAVES_START_WITHOUT) : NULL;
+        case PLAYER_ERROR_RETRY_IMPORT_PACKAGE: return NK_UI_STR(ERROR_IMPORT_ASK_IMPORT);
         case PLAYER_ERROR_RETRY_NONE:
         default: return NULL;
     }
@@ -6812,7 +6814,8 @@ bool player_app_retry_from_error(PlayerApp *app) {
                        retry == PLAYER_ERROR_RETRY_RESTART_GAME    ? "restart"
                        : retry == PLAYER_ERROR_RETRY_WITHOUT_PACK  ? "play without the texture pack"
                        : retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES ? "start without the named saves"
-                                                                   : "build again",
+                       : retry == PLAYER_ERROR_RETRY_IMPORT_PACKAGE ? "import the package and play"
+                                                                    : "build again",
                        app->last_error.subject_disc_id);
     app->selected_game_index = index;
     player_app_set_view(app, VIEW_LIBRARY);
@@ -6825,6 +6828,16 @@ bool player_app_retry_from_error(PlayerApp *app) {
         player_app_request_launch(app, index);
         if (app->request_launch && app->request_launch_index == index)
             memcpy(app->launch_without_pack, key, sizeof(app->launch_without_pack));
+        return true;
+    }
+    if (retry == PLAYER_ERROR_RETRY_IMPORT_PACKAGE) {
+        /* As "Play without the pack": this one launch may import, armed only once it is asked
+           for. */
+        char key[PLAYER_DISC_ID_KEY_LEN];
+        if (!player_disc_id_key(app->games[index].disc_id, key)) return false;
+        player_app_request_launch(app, index);
+        if (app->request_launch && app->request_launch_index == index)
+            memcpy(app->launch_import_package, key, sizeof(app->launch_import_package));
         return true;
     }
     if (retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES) {
@@ -8036,6 +8049,27 @@ void player_app_select_launch_game(const PlayerApp *app, const GameRecord *game,
 static struct PlayerStickLibraryGame *player_stick_library_copy(const PlayerApp *app,
                                                                 size_t *count);
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+const char *g_player_state_test_android_inbox = NULL;
+bool g_player_state_test_android_inbox_shared = false;
+#endif
+
+/* The Android package inbox (nk_platform_android_package_inbox), or the test's. */
+static const char *player_android_inbox_folder(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (g_player_state_test_android_inbox) return g_player_state_test_android_inbox;
+#endif
+    return nk_platform_android_package_inbox();
+}
+
+/* Whether other apps may write to that inbox (nk_platform_android_package_inbox_shared). */
+static bool player_android_inbox_is_shared(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (g_player_state_test_android_inbox) return g_player_state_test_android_inbox_shared;
+#endif
+    return nk_platform_android_package_inbox_shared();
+}
+
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work) {
     if (!app || !work || game_index < 0 || game_index >= app->game_count) return false;
     const GameRecord *game = &app->games[game_index];
@@ -8047,6 +8081,8 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     const bool have_key = player_disc_id_key(game->disc_id, game_key);
     const bool without_pack = have_key && app->launch_without_pack[0] &&
                               strcmp(app->launch_without_pack, game_key) == 0;
+    const bool import_confirmed = have_key && app->launch_import_package[0] &&
+                                  strcmp(app->launch_import_package, game_key) == 0;
     /* "Start without these saves" also covers this launch only. */
     if (have_key && app->launch_leave_out_key[0] &&
         strcmp(app->launch_leave_out_key, game_key) == 0) {
@@ -8104,6 +8140,23 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
             }
             return false;
         }
+    }
+    /* Android 10 lets other apps write to the package inbox, so a package found there is imported
+       only after the player says so (#5129). The card's "Import and play" starts this launch
+       again with the import allowed; Back to library leaves the inbox as it is. */
+    work->inbox_import_allowed = import_confirmed || !player_android_inbox_is_shared();
+    if (!work->inbox_import_allowed && player_app_android_package_available(app, game)) {
+        player_app_set_error(app, "PACKAGE_IMPORT_ASK", NK_UI_STR(ERROR_IMPORT_ASK_TITLE),
+                             NK_UI_STR(ERROR_IMPORT_ASK_MESSAGE), "Back to library", VIEW_LIBRARY);
+        app->last_error.about_launch = true;
+        if (have_key) {
+            snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id),
+                     "%s", game->disc_id);
+            snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path),
+                     "%s", game->iso_path);
+            app->last_error.retry = PLAYER_ERROR_RETRY_IMPORT_PACKAGE;
+        }
+        return false;
     }
     /* A launch initiated by the player requests a GUI child by default, even if
        package preflight rejects it before launch-session preparation. */
@@ -8186,7 +8239,7 @@ static const char *player_android_package_inbox(const char *root, const GameReco
     if (!root || !game ||
         game->is_sample || player_game_is_showcase(game) || !game->iso_path[0] ||
         game->enhancement_package_id[0]) return NULL;
-    const char *inbox = nk_platform_android_package_inbox();
+    const char *inbox = player_android_inbox_folder();
     char disc[PLAYER_DISC_ID_KEY_LEN], relative[64], path[NK_MAX_PATH];
     if (!inbox || !player_disc_id_key(game->disc_id, disc)) return NULL;
     snprintf(relative, sizeof(relative), "packages/%s", disc);
@@ -8197,7 +8250,7 @@ static const char *player_android_package_inbox(const char *root, const GameReco
 
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game) {
     char root[NK_MAX_PATH];
-    return nk_platform_android_package_inbox() && app && !app->build_session.is_building &&
+    return player_android_inbox_folder() && app && !app->build_session.is_building &&
            player_app_data_root(app, root, sizeof(root)) &&
            player_android_package_inbox(root, game) != NULL;
 }
@@ -8363,7 +8416,9 @@ void player_launch_work_run(PlayerLaunchWork *work) {
                                                  sizeof(work->package_error));
         }
     }
-    const char *inbox = player_android_package_inbox(package_root, game);
+    /* A package that reached a shared inbox after the launch began is not imported unasked. */
+    const char *inbox = work->inbox_import_allowed
+        ? player_android_package_inbox(package_root, game) : NULL;
     if (inbox) {
         if (!nk_launch_import_android_package(
                 inbox, package_root, game, work->package_error, sizeof(work->package_error))) {
@@ -8886,6 +8941,7 @@ bool player_app_launch_game(PlayerApp *app, int game_index) {
 void player_app_discard_launch_request(PlayerApp *app) {
     app->request_launch = false;
     app->launch_without_pack[0] = '\0';
+    app->launch_import_package[0] = '\0';
     app->launch_leave_out_key[0] = '\0';
     app->launch_leave_out_saves[0] = '\0';
     app->launch_leave_out_unreadable = false;

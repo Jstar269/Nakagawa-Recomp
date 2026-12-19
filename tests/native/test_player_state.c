@@ -23697,6 +23697,82 @@ static void test_launch_title_names_one_game(void) {
     free(app);
 }
 
+/* A package in a shared Android inbox (Android 10, #5129): Play asks before it imports, the card's
+ * "Import and play" starts that one launch with the import allowed, and a private inbox, or a
+ * host with none, never asks. */
+static void test_shared_inbox_import_asks_first(void) {
+    PlayerApp *app = steam_test_app();
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    char base[256], inbox[320], dir[400], file[NK_MAX_PATH];
+    const char sep = nk_platform_path_separator();
+    assert(work);
+    snprintf(base, sizeof(base), "%s%cnk-shared-inbox-%lu", SR_SELFTEST_BUILD_ROOT, sep,
+             nk_platform_process_id());
+    snprintf(inbox, sizeof(inbox), "%s%cinbox", base, sep);
+    snprintf(app->runtime_root, sizeof(app->runtime_root), "%s%cdata", base, sep);
+    snprintf(dir, sizeof(dir), "%s%cpackages%cULUS10001", inbox, sep, sep);
+    assert(nk_platform_mkdir_p(dir));
+    snprintf(file, sizeof(file), "%s%c%s", dir, sep, NK_AOT_COMPLETION_MANIFEST);
+    write_text_file(file, "{}\n");
+    snprintf(dir, sizeof(dir), "%s%ctitle-input-identities%cULUS10001", inbox, sep, sep);
+    assert(nk_platform_mkdir_p(dir));
+    snprintf(file, sizeof(file), "%s%ctitle-input-identity.json", dir, sep);
+    write_text_file(file, "{}\n");
+    for (int i = 0; i < app->game_count; ++i) {
+        snprintf(app->games[i].iso_path, sizeof(app->games[i].iso_path), "synthetic-%d.iso", i);
+    }
+    /* Without an inbox (this host) Play never asks, and the launch may import. */
+    assert(!player_app_android_package_available(app, &app->games[0]));
+    (void)player_app_launch_begin(app, 0, work);
+    assert(work->inbox_import_allowed);
+    assert(strcmp(app->last_error.error_code, "PACKAGE_IMPORT_ASK") != 0);
+
+    g_player_state_test_android_inbox = inbox;
+    g_player_state_test_android_inbox_shared = true;
+    assert(player_app_android_package_available(app, &app->games[0]));
+    memset(work, 0, sizeof(*work));
+    assert(!player_app_launch_begin(app, 0, work));
+    assert(strcmp(app->last_error.error_code, "PACKAGE_IMPORT_ASK") == 0);
+    assert(strcmp(app->last_error.subject_disc_id, "ULUS10001") == 0);
+    assert(player_error_retry_label(&app->last_error) &&
+           strcmp(player_error_retry_label(&app->last_error), "Import and play") == 0);
+    assert(!work->inbox_import_allowed);
+    /* "Import and play" arms this one launch, which takes it whether it starts or not. */
+    app->request_launch = false;
+    assert(player_app_retry_from_error(app));
+    assert(app->request_launch && app->request_launch_index == 0 &&
+           strcmp(app->launch_import_package, "ULUS10001") == 0);
+    app->last_error.error_code[0] = '\0';
+    memset(work, 0, sizeof(*work));
+    (void)player_app_launch_begin(app, 0, work);
+    assert(work->inbox_import_allowed && app->launch_import_package[0] == '\0');
+    assert(strcmp(app->last_error.error_code, "PACKAGE_IMPORT_ASK") != 0);
+    /* The next launch asks again, and a choice for another game is not this one's. */
+    snprintf(app->launch_import_package, sizeof(app->launch_import_package), "ULUS10002");
+    memset(work, 0, sizeof(*work));
+    assert(!player_app_launch_begin(app, 0, work));
+    assert(strcmp(app->last_error.error_code, "PACKAGE_IMPORT_ASK") == 0 &&
+           app->launch_import_package[0] == '\0');
+    /* A new request clears an armed import that never started. */
+    assert(player_app_retry_from_error(app));
+    player_app_request_launch(app, 0);
+    assert(app->launch_import_package[0] == '\0');
+    /* An inbox only this app can write to (Android 11 and later) never asks. */
+    g_player_state_test_android_inbox_shared = false;
+    app->last_error.error_code[0] = '\0';
+    memset(work, 0, sizeof(*work));
+    (void)player_app_launch_begin(app, 0, work);
+    assert(work->inbox_import_allowed);
+    assert(strcmp(app->last_error.error_code, "PACKAGE_IMPORT_ASK") != 0);
+
+    g_player_state_test_android_inbox = NULL;
+    g_player_state_test_android_inbox_shared = false;
+    assert(test_remove_tree(base));
+    free(work);
+    free(app);
+    printf("PASS: a package in a shared Android inbox is imported only after the player says so\n");
+}
+
 /* Build for Android (#3956; review of #3996, mutant A5 and the dialog's glue): offered for a
  * user's game on a PC and never on the Android app; the dialog's state is its own image's
  * export, so another image with the same disc ID (one export folder per disc ID, as the app
@@ -28410,6 +28486,7 @@ int main(int argc, char **argv) {
     test_automatic_launch_save_backups_shared_stick(self_executable);
     test_pending_play_follows_its_image();
     test_launch_title_names_one_game();
+    test_shared_inbox_import_asks_first();
     test_android_export_follows_its_host_and_image();
     test_add_to_steam_outcomes();
     test_add_to_steam_writes_grid_artwork();

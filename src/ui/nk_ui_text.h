@@ -120,6 +120,10 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ERROR_SAVES_CHANGING_FORMAT "These old save folders changed: %s. Need these saves? Choose Back to library. Start without these saves retries the copy and may skip them. The originals stay. Use Bring in later if offered."
 #define NK_UI_EN_ERROR_SAVES_FOLDER_COUNT_FORMAT "%u (use Copy details for the list)"
 #define NK_UI_EN_ERROR_SAVES_START_WITHOUT "Start without these saves"
+/* A package in a shared Android inbox, before it is imported (#5129). */
+#define NK_UI_EN_ERROR_IMPORT_ASK_TITLE "Import this game's package?"
+#define NK_UI_EN_ERROR_IMPORT_ASK_MESSAGE "On Android 10, other apps can put files in the folder this package came from. Import it only if you copied it there yourself."
+#define NK_UI_EN_ERROR_IMPORT_ASK_IMPORT "Import and play"
 #define NK_UI_EN_ERROR_SAVES_NOT_READY_TITLE "Your saves are not ready"
 #define NK_UI_EN_ERROR_SAVES_LAYOUT_NEWER_TITLE "Saves from a newer Nakagawa"
 #define NK_UI_EN_ERROR_SAVES_LAYOUT_NEWER_MESSAGE "The game was not started, because a newer " "version of Nakagawa set up the saves on the shared Memory Stick. Play this game with that " "version, or update this one. The saves are left as they are."

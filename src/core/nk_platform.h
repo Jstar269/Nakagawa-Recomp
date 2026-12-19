@@ -891,6 +891,11 @@ bool nk_platform_get_bundled_files_dir(char *out_path, size_t max_len);
  * The launcher activity sets this environment value before starting the player. */
 const char *nk_platform_android_package_inbox(void);
 
+/* True when other apps on the device may also write to the package inbox: on Android 10, where
+ * apps with storage access can reach another app's folder on shared storage. The launcher
+ * activity sets NK_ANDROID_PACKAGE_INBOX_SHARED from the system's version. False elsewhere. */
+bool nk_platform_android_package_inbox_shared(void);
+
 /* True when path resolves, symbolic links followed, to a regular file directly inside dir (not
  * in a folder below it): the rule nk_platform_spawn_tool applies on Android. Windows has no
  * bundled tool folder, and its backend answers false. */
