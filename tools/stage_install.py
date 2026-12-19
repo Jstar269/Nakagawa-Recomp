@@ -1428,9 +1428,9 @@ _ARCHIVE_SUFFIXES = (".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.
                      ".appimage", ".deb", ".rpm")
 
 
-#: The pages the Windows ZIP carries in its own ``docs/`` folder, beside the release notes. A player
-#: card or screen that names ``docs/<page>`` points here, so every page the player's text
-#: (``src/ui/nk_ui_text.h``) names is in the list; the rest of ``docs/`` is under ``source/docs/``.
+#: The pages the Windows ZIP carries in its own ``docs/`` folder, beside the release notes. Player
+#: text (``src/ui/nk_ui_text.h``) that names ``docs/<page>`` sends the reader here, so each page it
+#: names is listed; every other page is only under ``source/docs/``.
 RELEASE_DOCS = ("PREVIEW_RELEASE.md", "SETUP.md", "SMOKE_TEST.md", "FAILURE_CODES.md", "COMPATIBILITY.md")
 
 
