@@ -175,8 +175,7 @@ class InstallerScriptTests(unittest.TestCase):
         self.assertIn("external 'GetLongPathNameW@kernel32.dll stdcall'", self.text)
         self.assertEqual(re.findall(r"external\s+'([^']*)'", self.text),
                          ["GetLongPathNameW@kernel32.dll stdcall",
-                          "CredDeleteW@advapi32.dll stdcall",
-                          "GetLastError@kernel32.dll stdcall"])
+                          "CredDeleteW@advapi32.dll stdcall"])
         located = self.text[self.text.index("function IsSetupInstallIn"):self.text.index("procedure CurStepChanged")]
         self.assertIn("Result := SamePath(Location, Dir);", located)
 
@@ -240,7 +239,7 @@ class UninstallRuleTests(unittest.TestCase):
         credential = release[release.index("procedure RemoveAchievementsCredential"):
                              release.index("procedure CurUninstallStepChanged")]
         self.assertIn("CredDelete('NakagawaRecomp/RetroAchievements', NK_CRED_TYPE_GENERIC, 0)", credential)
-        self.assertIn("ErrorCode := GetCredentialLastError", credential)
+        self.assertIn("ErrorCode := DLLGetLastError;", credential)
         self.assertIn("ErrorCode <> NK_CRED_ERROR_NOT_FOUND", credential)
         self.assertIn("NK_CRED_TYPE_GENERIC = 1", release)
         self.assertIn("NK_CRED_ERROR_NOT_FOUND = 1168", release)

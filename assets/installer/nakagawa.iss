@@ -187,8 +187,6 @@ function GetLongPathName(ShortPath: String; LongPath: String; Size: Cardinal): C
 
 function CredDelete(Target: String; CredentialType, Flags: Cardinal): Boolean;
   external 'CredDeleteW@advapi32.dll stdcall';
-function GetCredentialLastError: Cardinal;
-  external 'GetLastError@kernel32.dll stdcall';
 
 { Path with every 8.3 short part spelt in full (a hosted runners "RUNNER~1" is "runneradmin"), or Path itself when
   it does not exist or cannot be read. }
@@ -546,13 +544,15 @@ begin
   RemoveUserDataIn(UserDataRoot);
 end;
 
+{ DLLGetLastError is the last error Inno saved right after the external call; calling GetLastError through a
+  second external could read a value the script engine set in between. }
 procedure RemoveAchievementsCredential;
 var
-  ErrorCode: Cardinal;
+  ErrorCode: Longint;
 begin
   if CredDelete('NakagawaRecomp/RetroAchievements', NK_CRED_TYPE_GENERIC, 0) then
     Exit;
-  ErrorCode := GetCredentialLastError;
+  ErrorCode := DLLGetLastError;
   if ErrorCode <> NK_CRED_ERROR_NOT_FOUND then
     Log('Could not remove the RetroAchievements credential (Windows error ' + IntToStr(ErrorCode) + ').');
 end;
@@ -621,7 +621,7 @@ begin
     Detail.Width := Form.ClientWidth - ScaleX(52);
     Detail.AutoSize := False;
     Detail.WordWrap := True;
-    Detail.Height := ScaleY(48);
+    Detail.Height := ScaleY(64);
     Detail.Caption := 'Deletes the config, data, cache, logs and saves folders and your RetroAchievements sign-in token. Saves cannot be recovered. Your disc images elsewhere are never touched.';
     Ok := TNewButton.Create(Form);
     Ok.Parent := Form;

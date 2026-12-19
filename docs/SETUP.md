@@ -505,12 +505,11 @@ and the Library shows a notice. A developer launch using a different Memory Stic
 uses its own saves and skips the automatic backup. If that folder holds files and automatic
 backups are enabled, the developer log records `SAVE_BACKUP_SKIPPED`.
 
-Your disc images on your own drives are never touched. On Windows, the Setup uninstaller keeps the
-RetroAchievements token in Credential Manager unless you tick **Also delete my games, saves and settings** and
-confirm. To remove the token without deleting your data, choose **Sign out** in the player. Factory reset also
-removes the token after it moves your data folders aside. To remove the default Windows data, uninstall the program,
-tick the delete box or delete `%LOCALAPPDATA%\Nakagawa`, and remove the token as described above. Factory reset leaves a `-backup-<time>` copy of each
-folder it moved, and those are yours to delete.
+Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote on Windows, uninstall
+the program, tick **Also delete my games, saves and settings** and confirm: that also removes the RetroAchievements
+sign-in token from Credential Manager. Without the tick, or when you delete `%LOCALAPPDATA%\Nakagawa` yourself, the
+token stays until you choose **Sign out** in the player. Factory reset removes the token too. It leaves a
+`-backup-<time>` copy of each folder it moved; those are yours to delete.
 Factory reset supports separate config and data folders. A legacy Linux profile can also be reset when config and
 data name the same existing Nakagawa folder directly. In portable mode, with `--user-data-root`, or on Android,
 the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_UNVERIFIED_ROOT` and leaves the
