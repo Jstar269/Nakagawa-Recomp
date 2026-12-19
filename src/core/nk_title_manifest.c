@@ -7,6 +7,7 @@
 #endif
 
 #include "nk_title_manifest.h"
+#include "../ui/nk_ui_text.h"
 #include "nk_iso.h"
 #include "nk_json.h"
 #include "nk_platform.h"
@@ -7052,6 +7053,393 @@ static bool package_import_install_identity(const char *root, const char *disc,
            nk_platform_sync_dir(root);
 }
 
+typedef struct {
+    const char *inbox;
+    char package[32];
+    char identity[48];
+    bool nested;
+} InboxFolders;
+
+/* Look only one level down, and require both folders for this particular disc. */
+static bool inbox_child(const char *name, bool is_dir, void *ctx) {
+    InboxFolders *folders = ctx;
+    char child[NK_MAX_PATH * 2], path[NK_MAX_PATH * 2];
+    if (is_dir && package_join_path(child, sizeof(child), folders->inbox, name) &&
+        package_join_path(path, sizeof(path), child, folders->package) &&
+        nk_platform_dir_exists(path) &&
+        package_join_path(path, sizeof(path), child, folders->identity) &&
+        nk_platform_dir_exists(path)) {
+        folders->nested = true;
+        return false;
+    }
+    return true;
+}
+
+static NkInboxCopy inbox_records(const char *inbox, const char *disc_id, bool look_for_nested) {
+    char disc[10], package[NK_MAX_PATH * 2], path[NK_MAX_PATH * 2];
+    InboxFolders folders = {.inbox = inbox};
+    if (!inbox || !*inbox || !nk_manifest_normalize_disc_id(disc_id, disc))
+        return NK_INBOX_UNAVAILABLE;
+    int p = snprintf(folders.package, sizeof(folders.package), "packages/%s", disc);
+    int i = snprintf(folders.identity, sizeof(folders.identity), "title-input-identities/%s", disc);
+    if (p < 0 || (size_t)p >= sizeof(folders.package) ||
+        i < 0 || (size_t)i >= sizeof(folders.identity) ||
+        !package_join_path(package, sizeof(package), inbox, folders.package))
+        return NK_INBOX_UNAVAILABLE;
+    bool manifest = package_direct_file(package, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path));
+    bool identity = package_local_identity_file(inbox, disc, path);
+    if (manifest && identity) return NK_INBOX_READY;
+    if (manifest) return NK_INBOX_MISSING_IDENTITY;
+    if (identity) return NK_INBOX_MISSING_MANIFEST;
+    if (!look_for_nested) return NK_INBOX_EMPTY;
+    if (!nk_platform_list_dir(inbox, inbox_child, &folders) && !folders.nested)
+        return NK_INBOX_UNAVAILABLE;
+    if (folders.nested) return NK_INBOX_NESTED;
+    if (nk_platform_dir_exists(package)) return NK_INBOX_MISSING_MANIFEST;
+    if (package_join_path(path, sizeof(path), inbox, folders.identity) && nk_platform_dir_exists(path))
+        return NK_INBOX_MISSING_IDENTITY;
+    return NK_INBOX_EMPTY;
+}
+
+NkInboxCopy nk_title_manifest_inspect_inbox(const char *inbox, const char *disc_id) {
+    return inbox_records(inbox, disc_id, true);
+}
+
+bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id) {
+    return inbox_records(inbox, disc_id, false) == NK_INBOX_READY;
+}
+
+/* ---- The single exported file (#4212): format in docs/ANDROID_DEVELOPMENT.md, "The exported
+ * file". The file is hostile input: every length is checked against the file's real size with
+ * overflow-safe arithmetic before it sizes an allocation or a read, nothing is written until the
+ * whole header and table are accepted, and the inbox only ever sees a finished tree. */
+
+#define BUNDLE_HEADER_BYTES 80u
+#define BUNDLE_MAX_ENTRIES 16384u
+#define BUNDLE_MAX_NAME 200u
+#define BUNDLE_MAX_COMPONENTS 8u
+#define BUNDLE_MAX_COMPONENT 64u
+#define BUNDLE_MIN_RECORD (2u + 1u + 8u + 32u)
+#define BUNDLE_MAX_RECORD (2u + BUNDLE_MAX_NAME + 8u + 32u)
+
+typedef struct {
+    char name[BUNDLE_MAX_NAME + 1u];
+    uint64_t size;
+    uint8_t sha[32];
+} BundleEntry;
+
+typedef enum {
+    BUNDLE_OK = 0,
+    BUNDLE_NOT_A_FILE,
+    BUNDLE_OTHER_GAME,
+    BUNDLE_TOO_LARGE,
+    BUNDLE_DAMAGED,
+    BUNDLE_WRITE_FAILED,
+    BUNDLE_CANCELLED
+} BundleResult;
+
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+static unsigned s_bundle_fail_step;
+static unsigned s_bundle_step;
+void nk_title_manifest_test_fail_android_file_step(unsigned step) {
+    s_bundle_fail_step = step;
+    s_bundle_step = 0u;
+}
+static bool bundle_step_fails(void) { return s_bundle_fail_step != 0u && ++s_bundle_step == s_bundle_fail_step; }
+#else
+static bool bundle_step_fails(void) { return false; }
+#endif
+
+static uint32_t bundle_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static uint64_t bundle_le64(const uint8_t *p) {
+    return (uint64_t)bundle_le32(p) | (uint64_t)bundle_le32(p + 4) << 32;
+}
+
+static bool bundle_component_ok(const char *text, size_t length) {
+    if (length == 0u || length > BUNDLE_MAX_COMPONENT || text[0] == '.') return false;
+    for (size_t i = 0u; i < length; i++) {
+        unsigned char ch = (unsigned char)text[i];
+        bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                  (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '+' ||
+                  ch == '=' || ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/* packages/<DISC>/<rel> or title-input-identities/<DISC>/<rel>; <rel> is 1 to 8 components of
+ * 1 to 64 characters from A-Za-z0-9._+=-, none starting with a dot. The writer
+ * (tools/nk_cli.py, _is_valid_android_file_entry_name) applies the same rule. */
+static bool bundle_name_ok(const char *name, size_t length, const char *disc) {
+    static const char *const folders[] = {"packages/", "title-input-identities/"};
+    if (length == 0u || length > BUNDLE_MAX_NAME || memchr(name, '\0', length) != NULL) return false;
+    size_t at = 0u;
+    bool folder = false;
+    for (size_t i = 0u; i < 2u && !folder; i++) {
+        size_t n = strlen(folders[i]);
+        if (length > n && memcmp(name, folders[i], n) == 0) {
+            at = n;
+            folder = true;
+        }
+    }
+    if (!folder || length < at + 9u + 2u || memcmp(name + at, disc, 9u) != 0 ||
+        name[at + 9u] != '/') return false;
+    at += 10u;
+    size_t components = 0u;
+    while (at < length) {
+        const char *slash = memchr(name + at, '/', length - at);
+        size_t part = slash ? (size_t)(slash - (name + at)) : length - at;
+        if (++components > BUNDLE_MAX_COMPONENTS || !bundle_component_ok(name + at, part)) return false;
+        at += part + (slash ? 1u : 0u);
+        if (slash && at == length) return false; /* a trailing slash */
+    }
+    return components != 0u;
+}
+
+static int bundle_name_compare(const char *a, const char *b) {
+    return strcmp(a, b); /* names hold no NUL and only ASCII: byte order */
+}
+
+static void bundle_say(char *error, size_t size, BundleResult result) {
+    if (!error || size == 0u) return;
+    const char *text =
+        result == BUNDLE_NOT_A_FILE ? NK_UI_STR(ANDROID_FILE_NOT_A_FILE)
+        : result == BUNDLE_OTHER_GAME ? NK_UI_STR(ANDROID_FILE_OTHER_GAME)
+        : result == BUNDLE_TOO_LARGE ? NK_UI_STR(ANDROID_FILE_TOO_LARGE)
+        : result == BUNDLE_WRITE_FAILED ? NK_UI_STR(ANDROID_FILE_WRITE_FAILED)
+        : result == BUNDLE_CANCELLED ? NK_UI_STR(ANDROID_FILE_CANCELLED)
+        : NK_UI_STR(ANDROID_FILE_DAMAGED);
+    snprintf(error, size, "%s", text);
+}
+
+/* Header and table of an open file of `file_size` bytes: every field checked, the entries parsed
+ * into a new array (caller frees). Nothing is written. */
+static BundleResult bundle_read_table(FILE *in, uint64_t file_size, const char *disc,
+                                      BundleEntry **out_entries, uint32_t *out_count,
+                                      uint64_t *out_data_bytes) {
+    uint8_t header[BUNDLE_HEADER_BYTES];
+    uint8_t *table = NULL;
+    BundleEntry *entries = NULL;
+    BundleResult result = BUNDLE_NOT_A_FILE;
+    *out_entries = NULL;
+    if (file_size < BUNDLE_HEADER_BYTES) return BUNDLE_NOT_A_FILE;
+    if (file_size > NK_ANDROID_FILE_MAX_BYTES) return BUNDLE_TOO_LARGE;
+    if (fread(header, 1u, sizeof(header), in) != sizeof(header)) return BUNDLE_DAMAGED;
+    if (memcmp(header, "NKANDPK\0", 8u) != 0 || bundle_le32(header + 8) != 1u) return BUNDLE_NOT_A_FILE;
+    uint32_t count = bundle_le32(header + 12);
+    uint64_t table_bytes = bundle_le64(header + 32);
+    uint64_t total = bundle_le64(header + 40);
+    if (count == 0u || count > BUNDLE_MAX_ENTRIES) return BUNDLE_DAMAGED;
+    for (size_t i = 9u; i < 16u; i++) if (header[16u + i] != 0u) return BUNDLE_DAMAGED;
+    if (memcmp(header + 16, disc, 9u) != 0) return BUNDLE_OTHER_GAME;
+    if (total > NK_ANDROID_FILE_MAX_BYTES) return BUNDLE_TOO_LARGE;
+    /* count is at most 16384, so these products fit in 64 bits. */
+    if (total != file_size || table_bytes < (uint64_t)count * BUNDLE_MIN_RECORD ||
+        table_bytes > (uint64_t)count * BUNDLE_MAX_RECORD ||
+        table_bytes > total - BUNDLE_HEADER_BYTES) return BUNDLE_DAMAGED;
+    uint64_t data_bytes = total - BUNDLE_HEADER_BYTES - table_bytes;
+    table = (uint8_t *)malloc((size_t)table_bytes);
+    entries = (BundleEntry *)calloc(count, sizeof(*entries));
+    result = BUNDLE_DAMAGED;
+    if (!table || !entries) {
+        result = BUNDLE_WRITE_FAILED;
+        goto done;
+    }
+    if (fread(table, 1u, (size_t)table_bytes, in) != (size_t)table_bytes) goto done;
+    {
+        NkSha256 ctx;
+        char have[65], want[65];
+        static const char hex[] = "0123456789abcdef";
+        nk_sha256_init(&ctx);
+        nk_sha256_update(&ctx, table, (size_t)table_bytes);
+        package_identity_finish(&ctx, have);
+        for (size_t i = 0u; i < 32u; i++) {
+            want[i * 2u] = hex[header[48u + i] >> 4];
+            want[i * 2u + 1u] = hex[header[48u + i] & 0x0fu];
+        }
+        want[64] = '\0';
+        if (strcmp(have, want) != 0) goto done;
+    }
+    char required_manifest[BUNDLE_MAX_NAME + 1u], required_identity[BUNDLE_MAX_NAME + 1u];
+    snprintf(required_manifest, sizeof(required_manifest), "packages/%s/%s", disc,
+             NK_AOT_COMPLETION_MANIFEST);
+    snprintf(required_identity, sizeof(required_identity),
+             "title-input-identities/%s/title-input-identity.json", disc);
+    bool have_manifest = false, have_identity = false;
+    uint64_t pos = 0u, used = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (table_bytes - pos < BUNDLE_MIN_RECORD) goto done;
+        size_t name_length = (size_t)table[pos] | (size_t)table[pos + 1u] << 8;
+        pos += 2u;
+        if (name_length == 0u || name_length > BUNDLE_MAX_NAME ||
+            table_bytes - pos < (uint64_t)name_length + 8u + 32u) goto done;
+        const char *name = (const char *)table + pos;
+        if (!bundle_name_ok(name, name_length, disc)) goto done;
+        memcpy(entries[i].name, name, name_length);
+        entries[i].name[name_length] = '\0';
+        pos += name_length;
+        entries[i].size = bundle_le64(table + pos);
+        pos += 8u;
+        memcpy(entries[i].sha, table + pos, 32u);
+        pos += 32u;
+        if (i != 0u && bundle_name_compare(entries[i - 1u].name, entries[i].name) >= 0) goto done;
+        if (entries[i].size > data_bytes - used) goto done; /* never added before it is known to fit */
+        used += entries[i].size;
+        if (strcmp(entries[i].name, required_manifest) == 0) have_manifest = true;
+        if (strcmp(entries[i].name, required_identity) == 0) have_identity = true;
+    }
+    if (pos != table_bytes || used != data_bytes || !have_manifest || !have_identity) goto done;
+    *out_entries = entries;
+    entries = NULL;
+    *out_count = count;
+    *out_data_bytes = data_bytes;
+    result = BUNDLE_OK;
+done:
+    free(table);
+    free(entries);
+    return result;
+}
+
+/* Write every entry into `stage` (created here), hashing the bytes as they are copied. */
+static BundleResult bundle_write_entries(FILE *in, const BundleEntry *entries, uint32_t count,
+                                         const char *stage) {
+    uint8_t buffer[32768];
+    for (uint32_t i = 0u; i < count; i++) {
+        char path[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
+        if (!package_join_path(path, sizeof(path), stage, entries[i].name)) return BUNDLE_WRITE_FAILED;
+        const char *slash = strrchr(entries[i].name, '/');
+        char folder[BUNDLE_MAX_NAME + 1u];
+        size_t folder_length = (size_t)(slash - entries[i].name);
+        memcpy(folder, entries[i].name, folder_length);
+        folder[folder_length] = '\0';
+        if (!package_join_path(parent, sizeof(parent), stage, folder) ||
+            !nk_platform_mkdir_p_private(parent)) return BUNDLE_WRITE_FAILED;
+        FILE *out = nk_platform_fopen_private(path, "wbx");
+        if (!out) return BUNDLE_DAMAGED; /* the name clashes with an earlier file or folder */
+        NkSha256 ctx;
+        nk_sha256_init(&ctx);
+        BundleResult result = BUNDLE_OK;
+        for (uint64_t left = entries[i].size; left != 0u && result == BUNDLE_OK;) {
+            size_t want = left < sizeof(buffer) ? (size_t)left : sizeof(buffer);
+            if (manifest_cancelled()) result = BUNDLE_CANCELLED;
+            else if (fread(buffer, 1u, want, in) != want) result = BUNDLE_DAMAGED;
+            else if (bundle_step_fails() || fwrite(buffer, 1u, want, out) != want) result = BUNDLE_WRITE_FAILED;
+            else {
+                nk_sha256_update(&ctx, buffer, want);
+                left -= want;
+            }
+        }
+        if (result == BUNDLE_OK) {
+            char have[65], want[65];
+            static const char hex[] = "0123456789abcdef";
+            package_identity_finish(&ctx, have);
+            for (size_t k = 0u; k < 32u; k++) {
+                want[k * 2u] = hex[entries[i].sha[k] >> 4];
+                want[k * 2u + 1u] = hex[entries[i].sha[k] & 0x0fu];
+            }
+            want[64] = '\0';
+            if (strcmp(have, want) != 0) result = BUNDLE_DAMAGED;
+        }
+        if (result == BUNDLE_OK && !nk_platform_sync_file(out)) result = BUNDLE_WRITE_FAILED;
+        if (fclose(out) != 0 && result == BUNDLE_OK) result = BUNDLE_WRITE_FAILED;
+        if (result != BUNDLE_OK) return result;
+    }
+    return fgetc(in) == EOF && !ferror(in) ? BUNDLE_OK : BUNDLE_DAMAGED;
+}
+
+/* Move the staged folders into the inbox, a folder already there for this disc aside first, and
+ * put everything back as it was when a step fails. */
+static bool bundle_publish(const char *inbox, const char *stage, const char *disc) {
+    static const char *const kinds[2] = {"title-input-identities", "packages"};
+    char staged[2][NK_MAX_PATH * 2], final[2][NK_MAX_PATH * 2], old[2][NK_MAX_PATH * 2];
+    bool aside[2] = {false, false}, placed[2] = {false, false};
+    bool ok = true;
+    for (size_t i = 0u; i < 2u && ok; i++) {
+        char relative[64], parent[NK_MAX_PATH * 2];
+        int n = snprintf(relative, sizeof(relative), "%s/%s", kinds[i], disc);
+        ok = n > 0 && (size_t)n < sizeof(relative) &&
+             package_join_path(staged[i], sizeof(staged[i]), stage, relative) &&
+             package_join_path(final[i], sizeof(final[i]), inbox, relative) &&
+             package_join_path(parent, sizeof(parent), inbox, kinds[i]) &&
+             nk_platform_mkdir_p_private(parent);
+        n = snprintf(relative, sizeof(relative), "old-%s", kinds[i]);
+        ok = ok && n > 0 && (size_t)n < sizeof(relative) &&
+             package_join_path(old[i], sizeof(old[i]), stage, relative);
+    }
+    for (size_t i = 0u; i < 2u && ok; i++) {
+        if (nk_platform_path_missing(final[i])) continue;
+        ok = !bundle_step_fails() && nk_rename_noreplace_utf8(final[i], old[i]) == 0;
+        aside[i] = ok;
+    }
+    for (size_t i = 0u; i < 2u && ok; i++) {
+        ok = !bundle_step_fails() && nk_rename_noreplace_utf8(staged[i], final[i]) == 0;
+        placed[i] = ok;
+    }
+    if (!ok) {
+        for (size_t i = 2u; i-- > 0u;) {
+            if (placed[i]) (void)nk_rename_noreplace_utf8(final[i], staged[i]);
+            if (aside[i]) (void)nk_rename_noreplace_utf8(old[i], final[i]);
+        }
+        return false;
+    }
+    for (size_t i = 0u; i < 2u; i++) {
+        char parent[NK_MAX_PATH * 2];
+        if (package_join_path(parent, sizeof(parent), inbox, kinds[i])) (void)nk_platform_sync_dir(parent);
+    }
+    (void)nk_platform_sync_dir(inbox);
+    return true;
+}
+
+bool nk_title_manifest_unpack_android_file(const char *file_path, const char *disc_id,
+                                           const char *inbox, char *error, size_t error_size) {
+    char disc[10], unpack[NK_MAX_PATH * 2] = "", stage[NK_MAX_PATH * 2];
+    BundleEntry *entries = NULL;
+    uint32_t count = 0u;
+    uint64_t data_bytes = 0u;
+    FILE *in = NULL;
+    bool staged = false;
+    BundleResult result = BUNDLE_NOT_A_FILE;
+    if (error && error_size) error[0] = '\0';
+    if (!file_path || !*file_path || !inbox || !*inbox ||
+        !nk_manifest_normalize_disc_id(disc_id, disc)) goto done;
+    int64_t size = nk_platform_get_file_size(file_path);
+    in = size >= 0 ? nk_platform_open_regular_file(file_path) : NULL;
+    if (!in) goto done;
+    result = bundle_read_table(in, (uint64_t)size, disc, &entries, &count, &data_bytes);
+    if (result != BUNDLE_OK) goto done;
+    result = BUNDLE_WRITE_FAILED;
+    uint8_t nonce[8];
+    char leaf[24];
+    if (!package_join_path(unpack, sizeof(unpack), inbox, ".unpack") ||
+        !nk_platform_mkdir_p_private(inbox) || !nk_platform_remove_tree(unpack, NULL) ||
+        !nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
+    int n = snprintf(leaf, sizeof(leaf), "%02x%02x%02x%02x%02x%02x%02x%02x",
+                     (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
+                     (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
+    if (n <= 0 || (size_t)n >= sizeof(leaf) || !package_join_path(stage, sizeof(stage), unpack, leaf) ||
+        !nk_platform_mkdir_p_private(stage)) goto done;
+    staged = true;
+    result = bundle_write_entries(in, entries, count, stage);
+    if (result != BUNDLE_OK) goto done;
+    /* The inbox's own reader decides that both records are there; Import's checks do the rest. */
+    if (nk_title_manifest_inspect_inbox(stage, disc) != NK_INBOX_READY) {
+        result = BUNDLE_DAMAGED;
+        goto done;
+    }
+    result = bundle_publish(inbox, stage, disc) ? BUNDLE_OK : BUNDLE_WRITE_FAILED;
+done:
+    if (in) fclose(in);
+    free(entries);
+    /* Whatever happened, the staging folder goes: a good run has moved its trees out already. */
+    if (staged && !nk_platform_remove_tree(unpack, NULL))
+        fprintf(stderr, "[PLAYER] The exported file's staging folder could not be removed.\n");
+    if (result != BUNDLE_OK) bundle_say(error, error_size, result);
+    return result == BUNDLE_OK;
+}
+
 bool nk_title_manifest_import_android_package(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -7084,10 +7472,11 @@ bool nk_title_manifest_import_android_package(
     snprintf(leaf, sizeof(leaf), ".android-import-%02x%02x%02x%02x%02x%02x%02x%02x",
              (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
              (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
+    failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
     if (!package_join_path(staging, sizeof(staging), user_data_root, leaf) ||
         !nk_platform_path_missing(staging) || !nk_platform_mkdir_p_private(staging)) goto done;
     created = true;
-    failure = "Could not stage the inbox package and its title input identity.";
+    failure = NK_UI_STR(ADAPTER_IMPORT_COPY);
     if (!package_join_path(staged_package, sizeof(staged_package), staging, package_relative) ||
         !package_join_path(staged_identity, sizeof(staged_identity), staging, identity_relative) ||
         !package_import_artifacts(source, staged_package) ||
@@ -7095,7 +7484,7 @@ bool nk_title_manifest_import_android_package(
     if (is_experimental) {
         char profile[48];
         snprintf(profile, sizeof(profile), "experimental/%s/profile.json", disc);
-        failure = "Could not stage the existing library disc's experimental profile.";
+        failure = NK_UI_STR(ADAPTER_IMPORT_PROFILE);
         if (!package_import_copy(user_data_root, staging, profile)) goto done;
     }
     NkRuntimePackageInfo info;
@@ -7109,12 +7498,12 @@ bool nk_title_manifest_import_android_package(
         if (reason && reason_size) snprintf(reason, reason_size, "%s", check_reason);
         goto done;
     }
-    failure = "The inbox identity could not be installed or conflicts with the library identity.";
+    failure = NK_UI_STR(ADAPTER_IMPORT_IDENTITY);
     if (!package_join_path(target_identity, sizeof(target_identity), user_data_root, identity_relative) ||
         !package_join_path(identity_parent, sizeof(identity_parent), user_data_root, identity_parent_relative) ||
         !package_import_install_identity(user_data_root, disc, staged_identity,
                                          target_identity, identity_parent)) goto done;
-    failure = "The verified Android package could not be installed without replacing a library package.";
+    failure = NK_UI_STR(ADAPTER_IMPORT_INSTALL);
     if (!package_join_path(packages, sizeof(packages), user_data_root, "packages") ||
         !nk_platform_mkdir_p_private(packages) || !package_path_is_within(user_data_root, packages) ||
         !nk_platform_sync_dir(user_data_root) ||

@@ -780,6 +780,14 @@ bool nk_platform_mkdir_p_private(const char *dir_path) {
     return nk_platform_mkdir_p(dir_path);
 }
 
+int nk_platform_mkdir_exclusive_private(const char *dir_path) {
+    if (!dir_path || !*dir_path) return -1;
+    WCHAR wpath[32768];
+    if (!utf8_to_wide(dir_path, wpath, sizeof(wpath) / sizeof(wpath[0]))) return -1;
+    if (CreateDirectoryW(wpath, NULL)) return 0;
+    return GetLastError() == ERROR_ALREADY_EXISTS ? 1 : -1;
+}
+
 FILE *nk_platform_fopen_private(const char *path, const char *mode) {
     if (!path || !mode || mode[0] != 'w' || strchr(mode, '+') != NULL) return NULL;
     WCHAR wpath[32768];
@@ -1277,6 +1285,39 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
     lock->native_handle = handle;
     lock->held = true;
     lock->failure = NK_FILE_LOCK_OK;
+    return true;
+}
+
+bool nk_platform_file_lock_probe_existing(const char *path, NkFileLockFailure *failure) {
+    NkFileLockFailure unused;
+    if (!failure) failure = &unused;
+    *failure = NK_FILE_LOCK_IO;
+    WCHAR wpath[32768];
+    if (!path || !*path || !utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
+        return false;
+    }
+    /* OPEN_EXISTING: a name that is gone is not a lock that was let go, and nothing is
+       created here. */
+    HANDLE handle = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    OVERLAPPED at_zero;
+    memset(&at_zero, 0, sizeof(at_zero));
+    if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
+                    &at_zero)) {
+        if (GetLastError() == ERROR_LOCK_VIOLATION) *failure = NK_FILE_LOCK_HELD;
+        CloseHandle(handle);
+        return false;
+    }
+    FILE_STANDARD_INFO standard;
+    bool same = GetFileInformationByHandleEx(handle, FileStandardInfo, &standard,
+                                             sizeof(standard)) &&
+                !standard.DeletePending && standard.NumberOfLinks != 0;
+    UnlockFileEx(handle, 0, 1, 0, &at_zero);
+    CloseHandle(handle);
+    if (!same) return false;
+    *failure = NK_FILE_LOCK_OK;
     return true;
 }
 

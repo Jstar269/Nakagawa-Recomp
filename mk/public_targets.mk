@@ -34,6 +34,7 @@ PUBLIC_TARGETS := \
 	format-portability-check \
 	atrac3p-objects \
 	player \
+	linux-portable \
 	public-safe-verify \
 	production-smoke \
 	production-smoke-staged \
@@ -106,8 +107,10 @@ PUBLIC_TARGETS := \
 	relay-codec-selftest \
 	adhoc-net-selftest \
 	relay-client-selftest \
+	lan-host-selftest \
 	adhoc-servers-selftest \
 	achievements-selftest \
+	news-selftest \
 	nk-nickname-selftest \
 	nk-cheats-selftest \
 	nk-ui-core-selftest \
@@ -273,6 +276,7 @@ HELP_DESCRIPTION_portable-core-objects := build host-neutral runtime objects
 HELP_DESCRIPTION_format-portability-check := compile the portable core against a 32-bit newlib-shaped stdint shim with -Werror=format
 HELP_DESCRIPTION_atrac3p-objects := build ATRAC decoder objects
 HELP_DESCRIPTION_player := build the native player
+HELP_DESCRIPTION_linux-portable := write a portable Linux tar.gz of the player with its SDL3, fonts, notices and launcher (Experimental)
 HELP_DESCRIPTION_player-ui-tests := build and run native player UI tests (needs SDL3)
 HELP_DESCRIPTION_player-ui-regressions := run scripted native player UI event and recovery flows (needs SDL3)
 HELP_DESCRIPTION_public-safe-verify := build public-safe host-neutral core objects
@@ -350,8 +354,10 @@ HELP_DESCRIPTION_clay-layout-selftest := build and run the vendored Clay layout 
 HELP_DESCRIPTION_adhoc-net-selftest := check the ad hoc transport seam on simulated consoles in one process, with no network
 HELP_DESCRIPTION_relay-codec-selftest := check the ad hoc relay's lobby and relay packets byte by byte, with no network
 HELP_DESCRIPTION_relay-client-selftest := check the ad hoc TCP relay client against an in-process 127.0.0.1 loopback server, with no internet
+HELP_DESCRIPTION_lan-host-selftest := check Local play's LAN host on 127.0.0.1 against the real relay client and hostile peers, with no network
 HELP_DESCRIPTION_adhoc-servers-selftest := check the Online play server list (downloaded only with Online play on, read as untrusted input) and New console ID against an in-process fake transport, with no network
 HELP_DESCRIPTION_achievements-selftest := run the RetroAchievements bridge (vendored rcheevos) against an in-process fake server, with no network
+HELP_DESCRIPTION_news-selftest := check the About news feed parser and download against a loopback server, with no internet
 HELP_DESCRIPTION_ed25519-verify-selftest := check nk_ed25519_verify (vendored Monocypher) against the RFC 8032 vectors and nk_minisign_verify against real minisign output
 HELP_DESCRIPTION_nk-nickname-selftest := check the console nickname rule (src/core/nk_nickname.h): the Player default, the 32-byte cap and the refused values
 HELP_DESCRIPTION_nk-cheats-selftest := check cheat files (src/core/nk_cheats.h): the CWCheat reader, each code form on a synthetic guest, and the refusals by name

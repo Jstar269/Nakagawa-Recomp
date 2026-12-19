@@ -58,6 +58,17 @@ writing, and generated AOT per-instruction hooks are disabled. Runtime seams use
 entirely. The benchmark command measures the remaining runtime branch cost rather than assuming a
 zero-cost binary.
 
+With `SR_PERF=1` each second also writes a `PERF_PACING` line (#4815, #4656), counters only: it
+splits the present into `acquire_ms` (the swapchain acquire), `fence_ms` (the frame's and the
+swapchain image's fence waits) and `queue_ms` (`vkQueuePresentKHR`), each with its longest single
+call (`max_`), beside `present_ms` and `presents`. It also counts the VBLANK waits that blocked
+(`vblank_waits`, any guest thread), the ones whose own service point first delivered a VBLANK
+that was due and not yet delivered (`owed_waits`, with `owed_episodes` delivered and `owed_multi`
+that delivered two or more), and, on Android, the host core the guest thread was on (`cpu`, -1
+elsewhere). An owed wait is an update that reached its wait a period or more after the VBLANK it
+follows, whatever made it late; the existing `PERF_ATTRIB vblank_late` lines say which phase the
+late latches were in. Nothing here changes when a VBLANK is delivered.
+
 The CSV's `fps` and `present_submits` columns count presents, re-presents of one finished frame
 included. `new_frames` counts new game frames as the overlay does: a present of a framebuffer other
 than the previous present's, or of one the GE drew to (a clear-only draw counts), blitted into or the
@@ -2009,7 +2020,7 @@ capture.
 | `SR_PARTITION_TOP=HEX` | Override partition top |
 | `SR_CALLCOUNT=1` | Enable call counting |
 | `SR_CBLOG=1` | Log callback create/register/notify/dispatch to stderr |
-| `SR_PGD_KEYS=PATH` | Not read by public runtime builds: PGD-protected data is unsupported and the PGD backend is excluded; broader ISO-to-Play support is not available ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)) |
+| `SR_PGD_KEYS=PATH` | Not read by any build: the disc PGD reader (`src/rt/pgd.c`, always on) takes the per-file key from the game at run time, never from a file. Only the private backend that was retired on 2026-10-25 read this variable. Console-bound PGD is unsupported ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)) |
 
 There is no `SR_HLE_CONTINUE` switch. In a scheduled game run, an unimplemented NID is fatal;
 returning zero would turn an unknown operation into phantom success. Register the NID with real

@@ -173,6 +173,7 @@ PLAYER_NOT_CODES = {
     "AC_BACK", "TOUCH_DOWN", "TOUCH_UP",
     "ASSERT_GAME_RUNNING", "DROP_BEGIN", "DROP_COMPLETE", "FOCUS_GAINED", "FOCUS_LOST",
     "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET", "WINDOW_EXPOSED", "MODAL_EXPOSE",
+    "FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN",
     "DISPLAY_SCALE_CHANGED", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
     "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD", "END_OTHER_PACKAGE_BUILD",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
@@ -182,6 +183,8 @@ PLAYER_NOT_CODES = {
     # error code, which the Refresh notice replaces with its own text; neither reaches the problem report
     "COVER_ART_CLEAR_FAILED", "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "REDIRECT_REFUSED",
     "TOO_LARGE",
+    # the bundled licence document the licence viewer opens (player_state.c); a file name, not a code
+    "LICENSE",
     # single words. Keyboard keys, gamepad buttons and labels, and the UI test harness's tokens
     "ALT", "BACK", "BACKSPACE", "BKSP", "CLOSE", "CREATE", "CTRL", "DEL", "DOWN", "EAST", "END",
     "ESCAPE", "EXTRA", "F1", "F12", "GUIDE", "HOME", "INS", "L2", "L3", "LEFT", "LS", "LT", "NONE",
@@ -197,7 +200,7 @@ PLAYER_NOT_CODES = {
     # Discord RPC event names and the HTTP methods (RetroAchievements' requests are POSTs)
     "READY", "ERROR", "GET", "POST",
     # environment variables without a project prefix
-    "APPDATA", "PATH", "PYTHON", "USER", "USERNAME", "USERPROFILE",
+    "APPDATA", "COMPUTERNAME", "HOSTNAME", "PATH", "PYTHON", "USER", "USERNAME", "USERPROFILE",
     # the second half of an environment variable's name: nk_launch.c writes SR_CHEATS_FILE and
     # SR_CHEATS_CHOICES as two adjacent literals, the markers it looks for in a package's
     # executable
@@ -210,6 +213,11 @@ PLAYER_NOT_CODES = {
     # nk_memstick_layout.c: folder names, single letters, Windows device names, success codes
     "A", "COM", "GAME", "LPT", "PSP", "SAVEDATA", "Z",
     "BRING_IN_OK", "SAVES_CLAIMS_OK", "SAVES_LAYOUT_OK", "SAVES_OWNERSHIP_OK",
+    # nk_iso.c: the disc reader's named refusals (printed as notes by the runtime reader, never a
+    # problem-report code) and the two-letter Rock Ridge / SUSP entry signatures it parses
+    "ISO_CE_CYCLE", "ISO_CE_RANGE", "ISO_CE_READ", "ISO_DESCRIPTOR_READ", "ISO_JOLIET_ROOT",
+    "ISO_MALFORMED_DESCRIPTOR", "ISO_MALFORMED_SUSP", "ISO_NO_MEMORY", "ISO_RR_NAME",
+    "ISO_SUSP_CHAIN_TOO_LONG", "CE", "ER", "NM", "SL", "SP", "ST",
 }
 #: Environment variable names.
 PLAYER_NOT_CODE_PREFIXES = ("NK_", "SR_", "XDG_", "NAKAGAWA_", "PLAYER_UI_TEST_")

@@ -98,19 +98,38 @@ The **Where** column of each table names the places a code can appear:
 
 ## decrypt
 
+The `PSAR_FONT_*` codes apply only to the [Experimental updater font import](SETUP.md#your-own-firmware).
+This explicit action reports `PSAR_FONT_OK` for all 18 fonts and `PSAR_FONT_PARTIAL` for 1 to 17.
+Both include the count. `PSAR_FONT_INSTALLED_WITH_WARNING` means the cache already contains the
+reported fonts, but saving the firmware copy, syncing or cleanup needs attention. These three
+outcomes exit zero. A refusal reports zero committed fonts and exits nonzero from `nk_decrypt psar-fonts`.
+
 | Code | Where | Meaning |
 | --- | --- | --- |
 | `CONTEXT_REQUIRED` | decrypt, player | The file is bound to the console that installed it (its fuse ID), which Nakagawa cannot take, so it is refused. |
 | `DECOMPRESS_FAILURE` | decrypt, player | The decrypted payload does not decompress; the file looks damaged or changed. |
 | `DISC_DECRYPT_MEMBER_MISSING` | decrypt | An encrypted file found on the disc image was gone when the tools came to decrypt it: the image changed or was cut short during the run. The disc's other files are still decrypted. |
-| `FIRMWARE_OUT_OF_SCOPE` | decrypt, player | The file is PSP system software, is read from the `PSP_GAME/SYSDIR/UPDATE` folder of a disc image, is a loose file or package whose module header declares the VSH (system menu) attribute, or carries a tag firmware uses and is not one of the game's own library modules read from `PSP_GAME/USRDIR` of its disc image ([Encrypted executables](SETUP.md#encrypted-executables)). Nakagawa refuses such a file before any key is read. The user's own firmware is planned through a separate route, never this one ([Your own firmware](SETUP.md#your-own-firmware)). |
+| `FIRMWARE_OUT_OF_SCOPE` | decrypt, player | The file is PSP system software, is read from the `PSP_GAME/SYSDIR/UPDATE` folder of a disc image, is a loose file or package whose module header declares the VSH (system menu) attribute, or carries a tag firmware uses and is not one of the game's own library modules read from `PSP_GAME/USRDIR` of its disc image ([Encrypted executables](SETUP.md#encrypted-executables)). Nakagawa refuses such a file before any key is read. The Experimental updater font importer runs separately ([Your own firmware](SETUP.md#your-own-firmware)). |
 | `INTEGRITY_FAILURE` | decrypt, player | The file's signature or hash check failed; the file looks damaged or changed. |
 | `IO_FAILURE` | decrypt, disc, player | The input could not be read or the output could not be written; for a disc image added from the command line, the library that chooses its folder could not be read. |
 | `KEY_FILE_INVALID` | decrypt, player | The supplied key file is missing or invalid. |
 | `KEY_REQUIRED` | decrypt, player | The file needs a key the built-in table does not carry; `nk_decrypt` names the entry. |
 | `MALFORMED_INPUT` | decrypt, player | The encrypted container is malformed. |
 | `OUTPUT_EXISTS` | decrypt, player | A file is already where the decrypted copy would go. |
-| `PSONE_CLASSIC_UNSUPPORTED` | decrypt, disc, player | The package is a PSOne Classic, a PlayStation game for the PSP's emulator, which is out of scope. |
+| `PSAR_FONT_CACHE_CONFLICT` | decrypt | The existing cache is invalid or a slot contains different bytes. Check existing imports before retrying. |
+| `PSAR_FONT_DECODE` | decrypt | An encrypted block failed authentication, uses an unsupported recipe or the font stream is invalid. |
+| `PSAR_FONT_FIRMWARE_CONFLICT` | decrypt | A prior firmware folder at this version does not have matching copies of the requested fonts. |
+| `PSAR_FONT_FORMAT` | decrypt | A disc directory record, PBP, archive, record or declared size is malformed, truncated or outside the supported bounds. |
+| `PSAR_FONT_LAYOUT` | decrypt | The updater does not give direct paths. The reader will not try other payloads as file lists. |
+| `PSAR_FONT_MEMORY` | decrypt | The reader could not allocate space for a bounded record. |
+| `PSAR_FONT_NAME` | decrypt | A record name is unsafe, ambiguous, duplicated or resembles a system font without matching it exactly. |
+| `PSAR_FONT_NONE` | decrypt | No named font passed both the PGF and script checks. |
+| `PSAR_FONT_NO_UPDATER` | decrypt | The disc lookup found no updater file at the required path. |
+| `PSAR_FONT_READ_FAILED` | decrypt | The selected file could not be opened or sized. |
+| `PSAR_FONT_RECOVERY_REQUIRED` | decrypt | No new fonts were committed. Retry the import to recover unlisted files. If recovery still fails, check the cache and its pending record. |
+| `PSAR_FONT_VERSION` | decrypt | The archive revision or declared updater version is missing, unsafe or unsupported. |
+| `PSAR_FONT_WRITE_FAILED` | decrypt | A folder, lock, recovery, staging or publication step failed before the cache manifest was committed. Check the message before retrying. |
+| `PSONE_CLASSIC_UNSUPPORTED` | decrypt, disc, player | The package is a PSOne Classic, a PlayStation game for the PSP's emulator, which Nakagawa does not support yet. |
 | `RESOURCE_LIMIT` | decrypt, player | The file on the disc is empty or over the decryption size limit, or memory for it could not be allocated. |
 | `UNSUPPORTED_SCHEME` | decrypt, player | The file uses an encryption form Nakagawa does not cover. |
 | `VALIDATION_FAILURE` | decrypt, player | The decrypted file failed its check, so it was not kept. |
@@ -375,6 +394,7 @@ Do not rename, remove or rewrite modules in the original image.
 | Code | Where | Meaning |
 | --- | --- | --- |
 | `ANDROID_APK_PICKER_FAILED` | player | Build for Android: the file picker for the Nakagawa APK could not open, or returned a file too deep to read. |
+| `ANDROID_FILE_FAILED` | player | An Android game's page: the exported file could not be picked, copied or unpacked into the package inbox. Nothing was added. |
 | `ANDROID_APK_REQUIRED` | player | Build for Android: no Nakagawa APK was named, so there is no SDL3 to link the game against. |
 | `ANDROID_APK_UNREADABLE` | player | Build for Android: the file chosen as the Nakagawa APK could not be read as an APK. |
 | `ANDROID_APK_UNUSABLE` | player | Build for Android: the APK holds no whole arm64 `libSDL3.so`, so it is not a Nakagawa APK the game can be built for. |
@@ -415,13 +435,19 @@ Do not rename, remove or rewrite modules in the original image.
 | `FACTORY_RESET_UNVERIFIED_ROOT` | player | Factory reset could not establish that it can move the data folders safely. Nothing was moved. |
 | `FOLDER_OPEN_FAILED` | player | A folder could not be opened. |
 | `HASH_MISMATCH` | player | A download did not match its pinned SHA-256. |
-| `HASH_UNAVAILABLE` | player | A download's hash could not be computed. |
 | `HOMEBREW_KEPT_COPY_NOT_DELETED` | player | **Delete kept copy** could not remove a homebrew program's kept copy; the message says why. |
 | `INSTALL_CANCELLED` | player | The prerequisite install was cancelled. |
 | `INTERNAL_ERROR` | decrypt, disc, player | A C engine returned a result it has no name for. This is a defect in Nakagawa. |
 | `LIBRARY_WRITE_FAILED` | player | The library could not be saved. |
 | `LINK_OPEN_FAILED` | player | A web link could not be opened in the browser. |
 | `MANIFEST_INVALID` | player | A prerequisite's pinned download entry (URL, size or SHA-256) is invalid. |
+| `NEWS_HTTP_STATUS` | player | The news host answered with an HTTP status other than 200. |
+| `NEWS_INVALID` | player | The news feed is not a valid project news file; nothing was changed. |
+| `NEWS_NOT_REACHED` | player | The news host did not answer. |
+| `NEWS_REDIRECT_REFUSED` | player | The news answer came from a host other than the news host. |
+| `NEWS_TOO_LARGE` | player | The news feed is larger than allowed. |
+| `NEWS_TRUNCATED` | player | The news feed download broke off before its declared length. |
+| `NEWS_VERSION` | player | The news feed is a version this player does not read. |
 | `OFFLINE_OR_NETWORK_ERROR` | player | A download failed because the network is unavailable. |
 | `PATH_TOO_LONG` | player | A path is longer than the system allows. |
 | `PLATFORM_UNSUPPORTED` | player | Prerequisite downloads and their checks run on Windows only. |

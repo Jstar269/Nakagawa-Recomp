@@ -66,6 +66,8 @@ static inline const char *safe_text(const char *text, const char *fallback) {
    that fits leaves nothing to scroll, so the page looks and behaves as before. */
 #define SCR_PAGE_BODY_SCROLLS true
 
+PlayerUiAction player_ui_news_card(NkUi *ui, const PlayerUiAboutModel *model, float width);
+
 /* An outcome line's colour: only a warning is amber, and only a failure red. */
 static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) {
     switch (kind) {
@@ -85,6 +87,7 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_EYEBROW FLOW_ID(0x000022u)
 #define FLOW_ID_TITLE FLOW_ID(0x000023u)
 #define FLOW_ID_LEAD FLOW_ID(0x000024u)
+#define FLOW_ID_BUILD_CONTENT FLOW_ID(0x000025u)
 #define FLOW_ID_STAGES FLOW_ID(0x000030u)
 #define FLOW_ID_STAGES_SPAN 0x10u
 #define FLOW_ID_STAGE_LABELS FLOW_ID(0x000130u)
@@ -143,6 +146,9 @@ typedef struct {
 typedef struct {
     float cell;
     bool stacked;
+    NkUiId down; /* 0, or the control a down move from the row's button lands on, for a page
+                    whose rows scroll in a box: the nearest control down the screen can be a
+                    button under the box, past rows the box has clipped away */
 } WizardColumn;
 
 /* The wizard and Settings show this one line, telling the user to turn on online features in
@@ -182,6 +188,7 @@ typedef struct {
 #define SCR_ONLINE_PLAY_RELAY_ONLY_CAPTION NK_UI_STR(SHARED_ONLINE_PLAY_RELAY_ONLY)
 
 /* Frame and box helpers (scr_flow.c). */
+PlayerUiAction scr_cancel_job(NkUi *ui, float width, float height, bool download);
 float scr_flow_begin(NkUi *ui, float width, float height, float card_width);
 void scr_flow_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts, size_t count);
 void scr_flow_eyebrow(NkUi *ui, const char *marker, const char *text, uint32_t rgba);

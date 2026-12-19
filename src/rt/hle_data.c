@@ -11,6 +11,7 @@
  * the /DATA/FONT list. Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "nk_psp_keystore.h"
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "ge_scene.h"
 #include "nk_memstick_layout.h"   /* the saves claims record (#2744) */
@@ -2702,7 +2703,7 @@ void sr_hle_test_saves_claims_reset(void) {
  * without PSP_O_TRUNC. PSP_O_EXCL without PSP_O_CREAT opens the existing file. */
 static uint32_t io_open_exclusive_existing(const char *path) {
     if (data_io_log_on())
-        fprintf(stderr, "sceIoOpen: %s exists; PSP_O_CREAT|PSP_O_EXCL answers EEXIST\n", path);
+        nk_guest_log("sceIoOpen: %s exists; PSP_O_CREAT|PSP_O_EXCL answers EEXIST\n", path);
     return 0x80010011u;
 }
 
@@ -2774,7 +2775,7 @@ int io_restore_truncated_gap(Fd *f) {
 static uint32_t io_open_read_only_create_boundary(const char *path) {
     static atomic_flag reported = ATOMIC_FLAG_INIT;
     if (!atomic_flag_test_and_set_explicit(&reported, memory_order_acq_rel))
-        fprintf(stderr,
+        nk_guest_log(
                 "SEMANTIC_BOUNDARY: IO_OPEN_READ_ONLY_CREATE: sceIoOpen(%s) with PSP_O_CREAT and "
                 "without write access, in a case no PSP cell measures (an existing fatms0: file, "
                 "PSP_O_APPEND, PSP_O_TRUNC on a missing file, PSP_O_EXCL on an existing file or "
@@ -2791,7 +2792,7 @@ static uint32_t io_open_read_only_create_boundary(const char *path) {
 static uint32_t io_open_trunc_boundary(const char *path) {
     static atomic_flag reported = ATOMIC_FLAG_INIT;
     if (!atomic_flag_test_and_set_explicit(&reported, memory_order_acq_rel))
-        fprintf(stderr,
+        nk_guest_log(
                 "SEMANTIC_BOUNDARY: IO_OPEN_TRUNC_UNMEASURED: sceIoOpen(%s) with PSP_O_TRUNC "
                 "without write access or with PSP_O_APPEND, in a case no PSP cell measures, is "
                 "not supported yet (0x80010086)\n", path);
@@ -2816,7 +2817,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
     /* PSP flags: WRONLY=2, RDWR=3, APPEND=0x100, CREAT=0x200, TRUNC=0x400. */
     if (!path) return 0x80010016u;
     if (data_io_log_on())
-        fprintf(stderr, "HLE_IoOpen: opening '%s' flags=0x%x\n", path, flags);
+        nk_guest_log("HLE_IoOpen: opening '%s' flags=0x%x\n", path, flags);
     IoRawDevicePath raw_device = io_raw_device_path(path);
     if (raw_device != IO_RAW_DEVICE_NONE && flags != 0x00000001u &&
         flags != 0x000f0001u)
@@ -2993,7 +2994,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
          * append and read-only streams on their existing policy. */
         const int write_counted = fp && (writing || creating) && !(flags & 0x0100u);
         if (write_counted && setvbuf(fp, NULL, _IONBF, 0u) != 0) {
-            fprintf(stderr, "sceIoOpen: cannot configure counted host writes: %s\n", path);
+            nk_guest_log("sceIoOpen: cannot configure counted host writes: %s\n", path);
             fclose(fp);
             return 0x80010005u;
         }
@@ -3014,7 +3015,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                  * other refusal keeps its code. */
                 if (open_status == SR_CD_INVALID_PATH && sr_cd_ms0_guest_has_dos_device(path))
                     return 0x80010002u;
-                fprintf(stderr, "sceIoOpen: contained Memory Stick path refused (%s): %s\n",
+                nk_guest_log("sceIoOpen: contained Memory Stick path refused (%s): %s\n",
                         path, sr_cd_status_name(open_status));
                 return ms0_posix_psp_error(open_status);
             }
@@ -3029,7 +3030,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                     uint32_t loose_size = 0;
                     int loose_result = data_loose_file_open(key, &loose, &loose_size);
                     if (loose_result < 0) {
-                        fprintf(stderr, "host_data: loose override is unsafe for %s\n", path);
+                        nk_guest_log("host_data: loose override is unsafe for %s\n", path);
                         free(key);
                         return 0x80010005;
                     }
@@ -3038,7 +3039,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                         s_fds[slot].size = loose_size; s_fds[slot].off = 0;
                         s_fds[slot].writable = writing || creating;
                         s_fds[slot].on_umd = 1;
-                        if (data_io_log_on()) fprintf(stderr, "Open(%s) -> loose archive override size=%u\n",
+                        if (data_io_log_on()) nk_guest_log("Open(%s) -> loose archive override size=%u\n",
                                                         path, (unsigned)loose_size);
                         free(key);
                         return (uint32_t)slot;
@@ -3055,12 +3056,12 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                 if (dfp) {
                     uint32_t actual_size = 0;
                     if (!sr_stream_size_u32(dfp, &actual_size)) {
-                        fprintf(stderr, "host_data: indexed asset size is unavailable or exceeds guest limit for %s\n",
+                        nk_guest_log("host_data: indexed asset size is unavailable or exceeds guest limit for %s\n",
                                 path);
                         fclose(dfp);
                         return 0x80010005;
                     }
-                    if (data_io_log_on()) fprintf(stderr, "Open(%s) -> data-root %s size=%u\n",
+                    if (data_io_log_on()) nk_guest_log("Open(%s) -> data-root %s size=%u\n",
                                                     path, entry->host, (unsigned)actual_size);
                     s_fds[slot].used = 1; s_fds[slot].host = dfp; s_fds[slot].lba = 0;
                     s_fds[slot].size = actual_size;
@@ -3072,7 +3073,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                 /* An indexed extracted asset must not silently fall through to an
                  * unrelated ISO or synthetic host path.  Enumeration was complete;
                  * an access-time open failure is a hard, attributed VFS error. */
-                fprintf(stderr, "host_data: indexed asset open failed for %s (errno=%d)\n",
+                nk_guest_log("host_data: indexed asset open failed for %s (errno=%d)\n",
                         path, errno);
                 if (in_iso) goto from_iso;
                 return 0x80010002;
@@ -3091,7 +3092,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                         s_fds[slot].archive_mount = archive_file.mount_index;
                         s_fds[slot].archive_entry = archive_file.entry_index;
                         s_fds[slot].on_umd = 1;
-                        if (data_io_log_on()) fprintf(stderr, "Open(%s) -> XB member size=%u\n",
+                        if (data_io_log_on()) nk_guest_log("Open(%s) -> XB member size=%u\n",
                                                         path, (unsigned)archive_file.size);
                         free(key);
                         return (uint32_t)slot;
@@ -3100,21 +3101,21 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                 }
             }
             if (in_iso) goto from_iso;
-            fprintf(stderr, "sceIoOpen: not found: %s\n", path);
+            nk_guest_log("sceIoOpen: not found: %s\n", path);
             return 0x80010002;
         }
         /* Count an append's progress at fwrite, before a later flush can hide
          * an accepted prefix. Ordinary files keep their existing stream policy. */
         if ((writing || creating) && (flags & 0x0100u) &&
             setvbuf(fp, NULL, _IONBF, 0u) != 0) {
-            fprintf(stderr, "sceIoOpen: cannot configure counted append: %s\n", path);
+            nk_guest_log("sceIoOpen: cannot configure counted append: %s\n", path);
             fclose(fp);
             return 0x80010005u;
         }
         uint32_t host_size = 0;
         if (!sr_stream_size_u32(fp, &host_size)) {
             fclose(fp);
-            fprintf(stderr, "sceIoOpen: host file size is unavailable or exceeds guest limit: %s\n",
+            nk_guest_log("sceIoOpen: host file size is unavailable or exceeds guest limit: %s\n",
                     path);
             return 0x80010005;
         }
@@ -3124,7 +3125,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
             truncated_bytes = io_truncate_keeping_bytes(fp, host_size);
             if (!truncated_bytes) {
                 fclose(fp);
-                fprintf(stderr, "sceIoOpen: PSP_O_TRUNC failed on the host file: %s\n", path);
+                nk_guest_log("sceIoOpen: PSP_O_TRUNC failed on the host file: %s\n", path);
                 return 0x80010005;
             }
             host_size = 0;
@@ -3258,11 +3259,11 @@ static int hle_enhancement_attach(int slot, const char *path, uint32_t flags) {
         f->off = 0;
         entry->served = 1;
         if (data_io_log_on())
-            fprintf(stderr, "Open(%s) -> enhancement data file size=%u\n", path, entry->size);
+            nk_guest_log("Open(%s) -> enhancement data file size=%u\n", path, entry->size);
         free(key);
         return 1;
     }
-    fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: %s (%s) does not hold the stock bytes the "
+    nk_guest_log("ENHANCEMENT_DATA_MISMATCH: %s (%s) does not hold the stock bytes the "
                     "enhancement package rewrites\n",
             path, read_ok ? "digest differs" : "read failed");
     free(key);
@@ -3404,38 +3405,21 @@ static uint32_t io_ms0_file_ioctl_boundary(uint32_t cmd, int asynchronous) {
 static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen,
                                    uint32_t out, uint32_t outlen, int asynchronous);
 
-/* Whether the PGD setup (ioctl 0x04100001) may go on to the descriptor: the backend reports its
- * keys available. Every public build links pgd_unavailable.c, so the checks after this one are
- * reached only through the selftest seam below, which answers "available" and nothing else: no
- * key, no backend call. */
-#ifdef SR_HLE_THREAD_SELFTEST
-static int s_test_pgd_keys_available;
-void sr_hle_test_set_pgd_keys_available(int available) { s_test_pgd_keys_available = available; }
-#endif
-static int pgd_setup_keys_available(void) {
-#ifdef SR_HLE_THREAD_SELFTEST
-    if (s_test_pgd_keys_available) return 1;
-#endif
-    return sr_pgd_keys_available();
-}
-
-#ifdef SR_HLE_THREAD_SELFTEST
-/* Test-only count of PGD header reads from a host file, so a test can tell that a setup with
- * no host file read nothing. */
-static unsigned s_test_pgd_host_header_reads;
-unsigned sr_hle_test_pgd_host_header_reads(void) { return s_test_pgd_host_header_reads; }
-#endif
-/* The PGD header from the start of a descriptor's host file, its position kept: 1 when all
- * 0x90 bytes were read. */
-static int pgd_read_host_header(FILE *host, uint8_t header[0x90]) {
-#ifdef SR_HLE_THREAD_SELFTEST
-    s_test_pgd_host_header_reads++;
-#endif
-    long save = ftell(host);
-    fseek(host, 0, SEEK_SET);
-    size_t got = fread(header, 1, 0x90, host);
-    if (save >= 0) fseek(host, save, SEEK_SET);
-    return got == 0x90;
+/* Every PGD setup failure, a failed MAC or a wrong key included, reaches the guest as the
+ * invalid-header error, as PPSSPP's sceIoIoctl does (PPSSPP-derived, not PSP-measured). The
+ * named SEMANTIC_BOUNDARY line keeps the distinct cause. */
+static uint32_t pgd_setup_error(SrPgdError cause, int asynchronous) {
+    static const char *const names[SR_PGD_ERROR_COUNT] = {
+        "PGD_HEADER_INVALID", "PGD_MAC_MISMATCH", "PGD_KEY_WRONG", "PGD_TRUNCATED",
+        "PGD_CONTEXT_REQUIRED", "PGD_SETUP_UNAVAILABLE", "PGD_DISC_REQUIRED", "PGD_KEY_INVALID"
+    };
+    static atomic_uint reported;
+    const uint32_t error = 0x80510204u;
+    unsigned bit = 1u << cause;
+    if (!(atomic_fetch_or_explicit(&reported, bit, memory_order_relaxed) & bit))
+        fprintf(stderr, "SEMANTIC_BOUNDARY: %s: %s command 0x04100001 (0x%08x)\n",
+                names[cause], asynchronous ? "sceIoIoctlAsync" : "sceIoIoctl", error);
+    return error;
 }
 
 /* sceIoIoctl (NID 0x63632449): device control on an open fd. First hit live
@@ -3443,9 +3427,7 @@ static int pgd_read_host_header(FILE *host, uint8_t header[0x90]) {
  * takes the save-read path). Reference semantics: PPSSPP Core/HLE/sceIo.cpp
  * __IoIoctl (pinned sparse clone, optional local reverse-engineering notes).
  * Implements the plain-file
- * command set the flat Fd model supports 1:1; the PGD/DRM trio implements only
- * the "file is not actually encrypted" path (PPSSPP proceeds identically for
- * plaintext files, and retail HST savedata is plaintext). Unknown commands
+ * command set and PGD setup at the start of a disc member. Unknown commands
  * print one loud line per unique cmd and return FUNCTION_NOT_SUPPORTED
  * (0x80010086) exactly like the reference fallback. */
 uint32_t h_io_ioctl_args(uint32_t fd, uint32_t cmd, uint32_t in,
@@ -3525,7 +3507,7 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
     }
     case 0x01020006:  /* get start sector (ISO-backed fds; host files report 0) */
         if (!out || outlen < 4) return 0x80010016;
-        MEM_W32(out, f->host ? 0u : f->lba);
+        MEM_W32(out, f->host ? 0u : iso_physical_lba(f->lba));
         return 0;
     case 0x01020007:  /* get file size, written as 64-bit */
         if (!out || outlen < 8) return 0x80010016;
@@ -3555,35 +3537,31 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
         MEM_W32(out, f->off);
         return 0;
     case 0x04100001: { /* PGD protected-file setup */
-        if (!in || inlen < 16u) return 0x80510204u;
-        if (!pgd_setup_keys_available()) {
-            static atomic_flag announced = ATOMIC_FLAG_INIT;
-            if (!atomic_flag_test_and_set_explicit(&announced, memory_order_relaxed)) {
-                fprintf(stderr,
-                        "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: %s command "
-                        "0x04100001 requires a PGD backend and valid key context (0x80510204)\n",
-                        asynchronous ? "sceIoIoctlAsync" : "sceIoIoctl");
-            }
-            return 0x80510204u; /* SCE_ERROR_PGD_INVALID_HEADER */
-        }
-        if (!f->host) return 0x80510204u;
-        uint8_t vkey[16];
-        for (int i = 0; i < 16; i++) vkey[i] = (uint8_t)MEM_R8(in + (uint32_t)i);
-        uint8_t header[0x90];
-        if (!pgd_read_host_header(f->host, header)) return 0x80510204;
-        SrPgd *p = sr_pgd_open(header, vkey);
-        if (!p) {
-            /* Wrong key, corrupt header, or a DRM type that needs a per-console
-             * fuse key. Fail exactly like before so the game streams from UMD. */
-            fprintf(stderr, "sceIoIoctl: fd=%u PGD open failed; game will stream from UMD\n", fd);
-            return 0x80510204;  /* SCE_ERROR_PGD_INVALID_HEADER */
-        }
-        if (f->pgd) sr_pgd_free(f->pgd);
+        if (!in || inlen != 16u || !sr_guest_span_readable(in, 16u))
+            return pgd_setup_error(SR_PGD_KEY_INVALID, asynchronous);
+        if (!sr_pgd_keys_available())
+            return pgd_setup_error(SR_PGD_SETUP_UNAVAILABLE, asynchronous);
+        /* on_umd includes host replacements and archives for drive timing.
+         * Only an actual ISO member can supply PGD ciphertext. */
+        if (!f->on_umd || f->host || f->archive_vfs || f->enhancement_data ||
+            f->flash0 || f->raw_umd || f->kind != FD_KIND_FILE)
+            return pgd_setup_error(SR_PGD_DISC_REQUIRED, asynchronous);
+        uint8_t header[0x90], vkey[16];
+        uint32_t size = f->pgd ? sr_pgd_member_size(f->pgd) : f->size;
+        if (size < sizeof(header) || iso_read(f->lba, 0, header, sizeof(header)) != sizeof(header))
+            return pgd_setup_error(SR_PGD_TRUNCATED, asynchronous);
+        for (uint32_t i = 0; i < sizeof(vkey); i++) vkey[i] = (uint8_t)MEM_R8(in + i);
+        SrPgdError error;
+        SrPgd *p = sr_pgd_open(header, vkey, size, &error);
+        nk_secure_zero(vkey, sizeof(vkey));
+        if (!p) return pgd_setup_error(error, asynchronous);
+        sr_pgd_free(f->pgd);
         f->pgd = p;
-        f->size = sr_pgd_data_size(p);   /* switch fd to the logical decrypted view */
+        f->size = sr_pgd_data_size(p);
         f->off = 0;
-        fprintf(stderr, "sceIoIoctl: fd=%u PGD decryption active (logical size=%u, block=%u)\n",
-                fd, sr_pgd_data_size(p), sr_pgd_block_size(p));
+        static atomic_flag announced = ATOMIC_FLAG_INIT;
+        if (!atomic_flag_test_and_set_explicit(&announced, memory_order_relaxed))
+            fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: disc PGD setup (0x04100001)\n");
         return 0;
     }
     case 0x04100002:  /* set PGD offset: header is at file offset 0 for this title */

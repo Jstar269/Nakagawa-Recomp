@@ -17,30 +17,30 @@
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2F6FD0.svg)](LICENSE)
 [![Platform: Windows 11 x64](https://img.shields.io/badge/platform-Windows%2011%20x64-2F6FD0.svg)](docs/SETUP.md)
 
-<img src="docs/media/hst-title-screen-960.png" width="49%" alt="The title screen of Hot Shots Tennis: Get a Grip, running in Nakagawa Recomp"> <img src="docs/media/hst-rally-poster.png" width="49%" alt="A serve on a clay court in Hot Shots Tennis: Get a Grip, running in Nakagawa Recomp">
+<img src="docs/media/readme-four-games-960.png" width="100%" alt="Four PSP games running in Nakagawa Recomp: Hot Shots Tennis, God of War: Chains of Olympus, LittleBigPlanet and Guilty Gear XX Accent Core Plus">
 
 **[Watch the showcase video](https://youtu.be/mddOVOH1U6g)** (2:53) · [A 28-second rally with sound](https://jstar269.github.io/Nakagawa-Recomp/media/hst-rally.mp4)
 
-<sub>Hot Shots Tennis: Get a Grip, running in Nakagawa. The games shown belong to their publishers. This repository contains no game data: you need your own copy of a game, and nothing here downloads one.</sub>
+<sub>Hot Shots Tennis, God of War: Chains of Olympus, LittleBigPlanet and Guilty Gear XX Accent Core Plus, running in Nakagawa Recomp. The games belong to their publishers. This repository contains no game data: you need your own copy of each game, and nothing here downloads one.</sub>
 
 </div>
 
 ## What you get
 
-- **60 FPS.** Ace mode plays a Hot Shots Tennis match at 60 FPS instead of 30 on a Windows PC. Experimental
+- **60 FPS.** Ace mode plays a Hot Shots Tennis match at 60 FPS instead of 30 on a Windows PC
   ([measured at 60](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-7799761393);
   [at 30](https://github.com/Jstar269/Nakagawa-Recomp/issues/1296#issuecomment-7799760928)).
-- **Higher resolution and widescreen.** Enhanced mode draws a game sharper, takes texture packs, and can show more
-  of a 3D scene on an ultrawide screen ([options and limits](docs/YOUR_OWN_GAMES.md#graphics-presets)).
+- **Higher resolution and widescreen.** Enhanced mode draws a game sharper, takes texture packs (Experimental), and
+  can show more of a 3D scene on an ultrawide screen ([options and limits](docs/YOUR_OWN_GAMES.md#graphics-presets)).
 - **Faster loading.** Games are compiled before you play, and an optional setting fast-forwards silent disc loads.
   Experimental, and not measured yet ([the setting](docs/YOUR_OWN_GAMES.md#graphics-presets)).
 
-Every game starts in Authentic mode, as released, and each extra is opt-in
+Games start in Authentic mode, as released, until you choose Enhanced or Ace
 ([play modes](docs/ENHANCEMENT_CONTRACT.md#10-play-modes-authentic-enhanced-and-ace)).
 
 ## What to expect today
 
-Nakagawa is an experimental pre-release, and you bring your own game.
+Nakagawa is a work in progress, and you bring your own game.
 
 - **Games.** One retail game is fully playable so far: Hot Shots Tennis: Get a Grip, tested on its North American
   disc (UCUS-98701). Most others are untested or stop early ([which games work](docs/COMPATIBILITY.md)).

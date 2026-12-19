@@ -1,60 +1,60 @@
 # Online features and developer mode (design)
 
-Status: the switches, the wizard step and the developer log panel are built. The update check is built as its own
-opt-in feature (see [Update check](#update-check)), as are [Discord status](#discord-status) and
-[RetroAchievements](#retroachievements), each with its own opt-in. News and sending a report from inside the player
-are not built; the report links that open a browser are ([Reports](#reports)). The player is offline unless the user
-asks ([`SETUP.md`](SETUP.md#network-use)). This page is the contract the implementation follows. There is no master
-"online mode" switch (removed in #4834, v0.1.0): every online feature asks for itself, and a **developer mode** shows
-a developer log for diagnosing new issues. The update check and the report links that open a browser need no switch
-beyond their own.
+The setup wizard and developer log are built. [Update check](#update-check), [Discord status](#discord-status),
+[RetroAchievements](#retroachievements) and [News](#news) each have their own opt-in. The launcher can open a
+report in your browser. Sending a report from inside the player is planned. See [Network use](SETUP.md#network-use)
+for the hosts and data each feature uses.
 
 ## Principles
 
-- **Asked once, changeable anytime.** The setup wizard step offers the Developer mode switch, which is also a switch
-  in Settings afterwards. It starts switched off.
-- **Each feature has its own host.** Nothing in this build talks to `nakagawa.jaycast.net`. Each opt-in feature uses
-  its own hosts, for example GitHub's for the update check, `thumbnails.libretro.com` for cover art and the relay
-  server the user turns on for Online play. `docs/SETUP.md` Network use lists every host and connection.
+- **Separate switches.** The wizard offers Developer mode. Each network feature has its own control in Settings
+  and starts off. There is no master Online mode switch: it gated nothing and was removed (#4834).
+- **Documented hosts.** Each opt-in feature uses its own hosts. Network use in `docs/SETUP.md` lists every host
+  and connection.
 - **Nothing is sent on its own.** No telemetry, analytics, crash upload or identifier. The automatic traffic, each
   part only once the user turned its feature on, is: the one update check at start; the cover-art download when
   **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc
-  not yet cached; RetroAchievements' requests while **Achievements** is on (the sign-in at start and its retries,
+  not yet cached; the news request on the first visit to About after enabling **Show news** or starting with it on;
+  RetroAchievements' requests while **Achievements** is on (the sign-in at start and its retries,
   a running game's requests, Rich Presence every two minutes and the badge pictures); and, while Online play is on,
   its server list when the picker opens and the relay connections of a game that uses ad hoc play. Requests carry
   no cookie and no ID beyond what a feature's consent card names; the update check's user agent is the fixed
   string `NakagawaRecomp/UpdateCheck`, with no version or system details.
 - **Game data never leaves the PC.** No game code, game data, decrypted module, package, save, guest memory or
   capture is ever uploaded (`AGENTS.md`, section 5). A report sends only the fields the user sees in its preview.
-- **Offline stays complete.** Every feature works without a network except news and sending a report from inside the
-  player, and neither is built yet. The report links that open a browser, and the local problem report, need no
-  network. A network failure is shown once, quietly, and never blocks the library or a game.
+- **Offline stays complete.** The library, local problem reports and games work with the opt-in features off.
+  Network failures never block the library or a game.
 - **Games stay offline.** The PSP network services a game calls stay fail-closed. Only the separate opt-in
   [Online play](#online-play) feature connects a game's ad hoc networking, and only to the server its card names.
 
 ## Setup wizard step: "Online and developer options"
 
-Shown right after Welcome, before the game step, so every first run sees it (it needs no game). It has one switch
-with one plain sentence:
+Shown right after Welcome, before the game step. The wizard says "Turn on online features in Settings." The
+Developer mode switch starts off. Skipping the step keeps developer mode off.
 
-| Switch | Default | Sentence |
+## Settings > Online and developer
+
+The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**, **Online play**,
+**Download cover art**, **Show news**, **Cheats**, **Achievements** where it can run, and **Cheat database**. The
+page says "Turn on online features in Settings." Where RetroAchievements can run, it instead says
+"RetroAchievements stays off until you turn it on and agree to what is sent." When **Achievements** is on,
+the page shows the account row and skips the hint.
+
+| Switch or setting | Default | What it does |
 | --- | --- | --- |
-| Developer mode | Off | "Show a developer log on screen to help track down problems. Stays on this PC." |
+| Developer mode (`developer_mode`) | Off | Shows a local developer log. |
+| Show news (`online_news`) | Off | "Reads news from raw.githubusercontent.com when you open About. Nothing about you is sent." |
+| `online_reports` | Off | Reserved for in-player reports. |
+| `news_area_version` | Written as `1` | Records the version of the news consent in this file. |
 
-The wizard step says "Turn on online features in Settings." and has only the Developer mode switch. Settings >
-Online and developer shows that line too, or, where RetroAchievements can run, "RetroAchievements stays off until
-you turn it on and agree to what is sent.", and neither once **Achievements** is on. Its rows are **Developer
-mode**, **Discord status** in a build that can show it ([Discord status](#discord-status)), **Nickname**, **Online
-play** ([Online play](#online-play)), **Download cover art**, **Cheats**, **Achievements**
-([RetroAchievements](#retroachievements), with the account row while it is on) and **Cheat database**.
-The `online_news` and `online_reports` settings are stored, so a build that adds those features keeps what the
-user chose. Nothing goes online by default: both start off in a new settings file (`src/player/player_state.c`),
-and an existing file keeps what it stores. Nothing reads them yet, so they do nothing until news and reports are
-built. A stored `true` is not consent: each feature asks when it ships, as the opt-in checklist requires. The
-`online_mode` setting that earlier versions stored is gone (#4834): it gated nothing, a settings file that still
-has the key loads without error, the key is ignored, and the next save leaves it out. A single switch that turns
-every online feature off is proposed in #4959.
-The step is skippable; skipping keeps developer mode off.
+A stored `online_news: true` from a build before the News card is not consent. Show news loads as off unless
+`news_area_version` is a positive unsigned 32-bit integer. The next settings save writes the setting's
+current value and `"news_area_version": 1`. Turn on Show news in Settings to opt in.
+
+The `online_mode` setting that earlier versions stored is gone (#4834): it gated nothing, a settings file that
+still has the key loads without error, the key is ignored, and the next save leaves it out. A single switch that
+turns every online feature off is proposed in #4959.
+
 ## Update check
 
 Built for v0.0.2: a way for users to check for updates and, when they choose, download and unpack the newer
@@ -63,8 +63,9 @@ replaces the signed `updates.json` design this section held before: the update c
 already are.
 
 - **Settings > Updates.** CHECK FOR UPDATES asks GitHub's public Releases API for this repository once
-  (`src/player/update_check.c`), anonymously. The page shows this version, the newest one (pre-releases count,
-  since every v0.0.x release is one), its date, the release page link and the first lines of its notes.
+  (`src/player/update_check.c`), anonymously. The page shows this version, the newest full release (from
+  v0.1.0 on, pre-releases such as Nightlies are skipped, and so is a version named with a date, such as
+  `0.1.1-20261225`), its date, the release page link and the first lines of its notes.
 - **Check at start** is a switch on that page, off by default (`check_updates_at_start` in `settings.json`).
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
@@ -89,7 +90,8 @@ Hosts, the exact request and the failure cards are in [`SETUP.md`](SETUP.md#netw
 ## Discord status
 
 Built for v0.0.3 (#2259): Discord Rich Presence, as PPSSPP offers it,
-opt-in and off by default.
+opt-in and off by default. The project's Discord application ID has been set since #4896, so a
+Windows build shows the switch.
 
 - **Settings > Online and developer** has a **Discord status** switch in a build that has the project's Discord
   application ID, off by default (`discord_presence` in `settings.json`; anything but `true` reads as off).
@@ -106,15 +108,22 @@ opt-in and off by default.
 - **Quiet failure.** If Discord isn't running, the player tries each pipe once, at most once a
   minute, and logs nothing. A write gives up after 250 ms and no read waits, so the launcher never
   stalls. The status clears when the game exits and when the player closes.
+- **What you see.** With the switch on and Discord running, your Discord profile shows
+  "Playing" under the project's Discord application name, the game's title on the first line, the
+  play mode (Authentic, Enhanced or Ace) on the second and the time since the game started. Turning
+  the switch off, ending the game or closing the player clears it.
 - **Application ID.** The project's Discord application ID is one constant,
   `NK_DISCORD_APPLICATION_ID` in `src/player/discord_presence.h`. It is public, not a secret. An
   empty or malformed value fails closed: the build cannot show Discord status, and the player never
   opens the pipe.
-- **Which builds show it.** Windows builds with an application ID. Other builds (no application ID,
-  or Linux and macOS, which have no local pipes here) have no Discord status row; one whose stored
+- **Which builds show it.** Builds that carry a valid application ID and run on a host with local
+  pipes, which today is Windows. Linux and macOS builds have no Discord status row; one whose stored
   setting is On still shows the row, saying the build can't show it, so it can be turned off.
 - **Tests** (`tests/native/test_discord_presence.c`) drive the client against a fake transport and,
-  on Windows, a fake pipe server with a test-only name; they never reach Discord.
+  on Windows, a fake pipe server with a test-only name; they never reach Discord. They check that the
+  project's application ID is a valid Discord ID and is what the handshake carries, that an empty or
+  malformed one never connects, and (with `tests/native/test_player_state.c`) that the switch is off
+  by default and nothing connects while it is off.
 
 ## RetroAchievements
 
@@ -283,11 +292,19 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
 
 ## News
 
-News is planned and not built; this build fetches no news feed.
+Built for v0.1.0 (#4897). **Show news** is off by default and has its own switch in Settings > Online and developer.
 
-- When built, the library will show a small news strip from `https://nakagawa.jaycast.net/news.json` (title, date,
-  one-line summary, link), fetched at most every few hours and cached for offline display.
-- Text only: no remote images, HTML or scripts will be rendered, and **Read** will open the post in the browser.
+- The first visit to **About** after turning Show news on or starting with it on starts one request.
+  **Refresh** asks again. Turning the switch off clears the card and cancels any active fetch.
+  The player keeps the feed in memory for the session.
+- The Windows HTTPS transport sends one GET to
+  `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json` with the fixed user agent
+  `NakagawaRecomp/News`. The request has no body, cookie or identifier. GitHub sees your IP address as any
+  web host does. The player refuses redirects.
+- The file uses format `nakagawa-news` and schema version 1. The player reads up to 16 KiB, skips items of
+  unknown kinds, and retains the first five news items in file order. About shows up to three, with a date,
+  title and plain text. **Read more** opens an optional link to this repository in your browser.
+- An unreachable host or invalid feed shows one line in the card. The developer log records the status name.
 
 ## Reports
 
@@ -457,17 +474,51 @@ default 10000).
 - **Hardware evidence:** ad hoc behaviour is measured on PSP hardware (two consoles where the test needs a peer)
   before it is claimed, as for every other runtime behaviour.
 
+### Local play
+
+Status: Experimental, opt-in ([#4085](https://github.com/Jstar269/nakagawa-recomp/issues/4085)), off by default
+(`local_play: false` in `settings.json`). Devices on one home network play ad hoc games together with no internet
+server: one device hosts the room and the others join it by its address. The host speaks the protocol the relay
+client already speaks, so the same client serves Local play and Online play.
+
+- **Consent.** Its own switch (Settings > Online and developer, under Online play) opens its own card, the only
+  way to turn it on. The card names the exact role and address (`local_play_address`: `a.b.c.d/nn` to host on this
+  device's address and subnet, `a.b.c.d` to join); Local play is on only while `local_play_consent` names that
+  address. **Host here** offers this device's private
+  or link-local IPv4 addresses one at a time; **Join another device** opens the address editor. No broadcast
+  discovery. Turning Local play on turns Online play off, and the other way round.
+- **The host** (`src/core/nk_adhoc_lan_host.c`; its lobby adapted from PPSSPP's `proAdhocServer.cpp` at
+  `3bc60270`, `derived-translated`; its data relay written from the wire format the project's own client
+  implements) runs inside the hosting game, from the game's ad hoc start (`sceNetAdhocctlInit`) to its end (Term,
+  the end of the run, or Local play turned off), on the address the card named and the ports `27312` and `27313`.
+  It binds that address only and accepts only loopback and private or link-local peers in that address's subnet.
+  Every byte from a socket is hostile: a state machine per connection, bounded packet sizes, peers (16 players),
+  connections, queued bytes and rates, handshake, idle and slow-reader timeouts, and no path from a packet to a
+  file, a host call, guest memory or an outbound connection.
+- **Pauses.** The host is pumped with the game's own ad hoc threads, and its clock advances at most 250 ms a pump,
+  so while the hosting game is paused the room waits and nobody is timed out for it. A joining player whose game
+  stays paused longer than the idle limit (15 seconds) leaves the room, as a PSP that stops answering does.
+- **Unencrypted.** The traffic is plain TCP: devices on the network can read it, and any program that speaks this
+  protocol can join the room. The card says so.
+- **Launch.** The launcher exports `SR_LOCAL_PLAY_HOST` (`a.b.c.d/nn`) beside `SR_ADHOC_ENABLED=1` and
+  `SR_ADHOC_SERVER` (that address), empty unless this launch hosts; the runtime hosts only when the two name the
+  same address. `network_mode` stays `"offline"`.
+
 ## Testing online features
 
 - **The default test suite and hosted CI stay offline.** The update check's tests answer from an in-process fake
   transport, with a recorded GitHub release list and synthetic ones signed by TEST-ONLY keys
   (`tests/native/test_update_check.c`); the cover-art, server-list and RetroAchievements tests also use fake
-  transports or a fake server in the test's own process. Ad hoc play is tested on the in-process medium
+  transports or a fake server in the test's own process. The news tests use a loopback HTTP server
+  (`tests/native/test_news.c`) and a file-backed UI transport (`tests/native/test_player_ui.py`).
+  Settings migration and card layout are covered by `tests/native/test_player_state.c` and
+  `tests/native/test_player_screens.c`. Ad hoc play is tested on the in-process medium
   (`adhoc-net-selftest`) and against a relay server on `127.0.0.1` (`relay-client-selftest` and the real-TCP cases
-  of `hle-thread-selftest`), never the internet.
+  of `hle-thread-selftest`), never the internet. Local play's host is tested on `127.0.0.1` with the real relay
+  client and hostile peers (`lan-host-selftest`), and in the runtime (`hle-thread-selftest`).
 - **One labelled online smoke check may use the internet,** opt-in only: it runs when the maintainer starts it or on a
-  schedule the maintainer sets, talks only to the project's own host, checks the live update notice's signature,
-  fetches the news feed and joins the relay. It is never part of the default suite; without network it reports
+  schedule the maintainer sets, talks only to the project's own host, checks the live update notice's signature
+  and joins the relay. It is never part of the default suite. Without network it reports
   `NOT_RUN`, not a failure.
 - If the labelled online smoke check is built, the `AGENTS.md` rule that tests never touch the internet becomes:
   "The default test suite and hosted CI never touch the internet; the labelled online smoke check may, opt-in, and
@@ -475,23 +526,17 @@ default 10000).
 
 ## Policy and code changes this needs
 
-1. `AGENTS.md`, section 5: if news and user-sent reports ship through `nakagawa.jaycast.net`, they each get their own
-   opt-in and a section 5 entry. The update check and the other opt-in features need
-   no entry of their own: section 5 already allows a documented opt-in feature.
-2. Until the first network feature ships, `network_mode` in `settings.json` stays `"offline"` (the only value
-   `AGENTS.md` section 5 accepts) and the user's choices live in separate keys: the per-feature
-   switches (`online_news`, `online_reports`) and `developer_mode`. The update check has its own key,
-   `check_updates_at_start`. `network_mode` gains
-   `"online"` when step 2 ships, together with the section 5 change in item 1; any unknown value still reads as
-   offline.
-3. `docs/SETUP.md` "Network use" gains one row per feature when each ships; the egress allowlist test
-   (`tools/test_prereq_fetcher.py`) gains the one host and the one module allowed to use it.
-4. Tests never touch the internet: fake transports and servers in the test's own process, with recorded and
-   synthetic answers, cover each client.
+1. The player is offline by default. Each documented feature has its own opt-in under section 5 of
+   `AGENTS.md`. In-player reports will need their own consent and data boundaries before they ship.
+2. `network_mode` in `settings.json` only accepts `"offline"`. The opt-ins use separate keys, such as
+   `online_news` for Show news and `check_updates_at_start` for the startup update check.
+3. Network use in `docs/SETUP.md` and the egress allowlist test (`tools/test_prereq_fetcher.py`) record each
+   opt-in feature's hosts and connection rules.
+4. Tests use fake transports and servers in the test's own process, with recorded and synthetic answers.
 
 ## Maintainer tasks
 
-- DNS and hosting for `nakagawa.jaycast.net`, serving `updates.json`, `news.json` and a privacy page.
+- If in-player reports are built, DNS and hosting for the proposed `nakagawa.jaycast.net` endpoint and a privacy page.
 - Generating and keeping the two update-signing keys offline and signing each release's checksum file with
   both; committing their public keys as `assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub`
   ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)).
@@ -499,12 +544,9 @@ default 10000).
 ## Implementation order
 
 1. Settings fields, the wizard step and the developer log panel (no network). **Built.**
-   - The settings keys are as item 2 of [Policy and code changes this needs](#policy-and-code-changes-this-needs)
-     describes.
-   - The switches live on Settings > Online and developer and on the wizard step "Online and developer options"
-     (right after Welcome), both telling the user to turn on online features in Settings
-     (#4259); neither offers a news or reports switch, which isn't built yet. CONTINUE is the step's
-     default focus, so Enter never flips a switch; SKIP turns both off.
+   - Developer mode can be set in Settings > Online and developer and on the wizard step "Online and developer
+     options" (right after Welcome). The wizard tells the user to turn on online features in Settings (#4259).
+     CONTINUE is the default focus, so Enter never flips a switch. SKIP turns off developer mode.
    - The developer log (F12, or Select + R on a controller, with developer mode on) holds the player's errors,
      launches, setting changes, a stopped run's named boundary and, when a game exits on its own, its exit code and
      the first 48 lines of its output (the runtime's log lines and boot events), redacted as they are added. COPY puts it on the clipboard; SAVE writes `developer-log.txt` in
@@ -512,7 +554,7 @@ default 10000).
      `tests/native/test_player_ui.py`.
 2. A small HTTPS client behind a host allowlist. **Built** on Windows: the WinHTTP transport the build-tool download
    uses (`src/player/package_builder.c`) takes each caller's own allowed hosts and serves the update check, cover
-   art, RetroAchievements, the Online play server list and the cheat database; their tests use fake transports or a fake server.
+   art, RetroAchievements, the Online play server list, the cheat database and news. Their tests use fake transports or a fake server.
    Not built: a backend for other systems, where the player has no HTTPS transport.
 3. Update check. **Built** as its own opt-in feature on GitHub's Releases API, with a SHA-256 check of the
    download ([Update check](#update-check)); tests: `tests/native/test_update_check.c` and
@@ -531,7 +573,7 @@ default 10000).
      project's SHA-256, against `assets/update_signing_key_pq.pub`. The build needs both public key files or
      neither. Tests: `ed25519-verify-selftest` also runs NIST's ACVP SLH-DSA-SHA2-128s known answers and
      minisign 2 format files made with a TEST-ONLY key.
-4. News strip.
+4. News card in About. **Built** as its own opt-in ([News](#news)).
 5. Reports, browser hand-off first (**built**: [Reports](#reports), the links in `src/player/player_state.c`), then
    the endpoint.
 6. Online play: ad-hoc relay first (**built**: [Online play](#online-play), `src/core/nk_adhoc_relay_client.c`),

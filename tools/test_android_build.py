@@ -853,6 +853,9 @@ class AndroidAppContractTests(unittest.TestCase):
         # state stays on the library view. Only the actual title page may probe.
         title_fill = ui.split("static PlayerUiPrimaryAction player_ui_fill_title(", 1)[1]
         self.assertIn("player_ui_package_action(out, can_build, package_status, android_import_ready,", title_fill)
+        self.assertIn("!can_build && on_title_page && package_status == NK_RUNTIME_PACKAGE_MISSING", title_fill)
+        self.assertIn("player_ui_inbox_copy(player, game, android_import_ready)", title_fill)
+        self.assertIn("player_ui_title_inbox(out, copy)", title_fill)
         title = (ROOT / "src/player/ui/scr_title.c").read_text(encoding="utf-8")
         action = title.split("void player_ui_package_action(", 1)[1].split("\n}", 1)[0]
         self.assertIn("ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY", action)
@@ -1384,7 +1387,8 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("player_host_import_content_uri(", worker)
         self.assertIn("player_font_import_documents(job->fonts, content_import_font_document,", worker)
         self.assertIn("player_host_import_content_uri(", document)
-        self.assertEqual(source.count("player_host_import_content_uri("), 2)
+        # The third caller is the exported-file job (#4212): one private copy, unpacked by the consume step.
+        self.assertEqual(source.count("player_host_import_content_uri("), 3)
 
     def test_saves_use_a_transient_directory_grant(self) -> None:
         java = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
@@ -2704,6 +2708,7 @@ class AndroidPackageExportTests(unittest.TestCase):
         refusals = set(re.findall(r'f?"(ANDROID_[A-Z0-9_]+): ', cli))
         refusals.discard("ANDROID_EXPORT")  # the success line, not a refusal
         refusals.discard("ANDROID_EXPORT_ENV")
+        refusals.discard("ANDROID_FILE_SKIPPED")  # a warning: the two folders are still the export
         state = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
         table = re.search(r"k_android_export_codes\[\] = \{(.*?)\};", state, re.S)
         self.assertIsNotNone(table)
@@ -3357,10 +3362,84 @@ class AndroidApkLicenceTextTests(unittest.TestCase):
         self.assertEqual(apk_licence_problems(Path(apk), expected), [])
 
 
+# Compile the real activity callbacks with a controllable UI queue and a real run file.
+_STARTUP_ACTIVITY = r"""package io.github.jstar269.nakagawa;
+import java.io.*;
+import java.nio.file.*;
+import java.util.function.BooleanSupplier;
+
+class Host {
+    void onWindowFocusChanged(boolean focused) {}
+    static class Intent {
+        static final int FLAG_ACTIVITY_REORDER_TO_FRONT = 1;
+        Intent(Object owner, Class<?> target) {}
+        Intent addFlags(int flags) { return this; }
+    }
+    static class LauncherActivity {}
+    static class NakagawaHost {
+        static final String TAG = "test";
+        static File dataDir(TitleActivity activity) { return activity.data; }
+    }
+    static class Log {
+        static void w(String tag, String text, Throwable error) { throw new AssertionError(error); }
+    }
+    abstract static class FileObserver {
+        static final int MODIFY = 2;
+        FileObserver(File file, int mask) {}
+        void startWatching() {}
+        void stopWatching() {}
+        abstract void onEvent(int event, String path);
+    }
+}
+
+class TitleActivity extends Host {
+    File data;
+    boolean focus;
+    int requests;
+    Runnable queued;
+    void runOnUiThread(Runnable task) { queued = task; }
+    boolean hasWindowFocus() { return focus; }
+    boolean isFinishing() { return false; }
+    boolean isDestroyed() { return false; }
+    void startActivity(Intent intent) { requests++; }
+
+    // ACTIVITY
+    public static void main(String[] args) throws IOException {
+        TitleActivity a = new TitleActivity();
+        a.data = new File(args[0]);
+        File log = new File(a.data, "cache/player-boot-1-2.events");
+        Files.createDirectories(log.getParentFile().toPath());
+        Files.writeString(log.toPath(), "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: detail\n");
+        a.watchStartup(log);
+        a.mStartupObserver.onEvent(FileObserver.MODIFY, log.getName());
+        a.focus = args[1].equals("queued");
+        if (!a.focus) a.queued.run();
+        if (!args[1].equals("live")) {
+            Files.writeString(log.toPath(), "BOOT_EVENT phase=first_frame source=gpu presented=1\n",
+                              StandardOpenOption.APPEND);
+        }
+        if (a.focus) a.queued.run();
+        a.focus = true;
+        a.onWindowFocusChanged(true);
+        a.onWindowFocusChanged(true);
+        System.out.println(a.requests);
+    }
+}
+"""
+
+
 _TITLE_LIBRARY_PROBE ="""package io.github.jstar269.nakagawa;
 
 public final class TitleLibraryProbe {
     public static void main(String[] args) {
+        if (args[0].equals("--startup")) {
+            TitleLibrary.Startup startup = new TitleLibrary.Startup();
+            for (int i = 1; i < args.length; i++) {
+                for (char c : args[i].toCharArray()) startup.accept(c);
+                System.out.println(startup.frame ? "FRAME" : startup.stop ? "STOP" : "WAIT");
+            }
+            return;
+        }
         if (args[0].equals("--launch-file")) {
             for (int i = 2; i < args.length; i++) {
                 System.out.println(TitleLibrary.launchFile(args[i], args[1]) == null ? "REFUSED" : "OK");
@@ -3405,11 +3484,18 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         package = cls.work / "src" / "io" / "github" / "jstar269" / "nakagawa"
         package.mkdir(parents=True)
         (package / "TitleLibraryProbe.java").write_text(_TITLE_LIBRARY_PROBE, encoding="utf-8")
+        source = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa"
+        activity = (source / "TitleActivity.java").read_text(encoding="utf-8")
+        fields = activity[activity.index("    private FileObserver"):activity.index("    private String mLibraryName")]
+        methods = activity[activity.index("    private void watchStartup"):
+                           activity.index("    protected void onDestroy")]
+        (package / "TitleActivity.java").write_text(
+            _STARTUP_ACTIVITY.replace("// ACTIVITY", fields + methods[:methods.rindex("@Override")]),
+            encoding="utf-8")
         classes = cls.work / "classes"
         subprocess.run([javac, "-d", str(classes), "-encoding", "UTF-8",
-                        str(ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
-                            "nakagawa" / "TitleLibrary.java"),
-                        str(package / "TitleLibraryProbe.java")],
+                        str(source / "TitleLibrary.java"),
+                        str(package / "TitleLibraryProbe.java"), str(package / "TitleActivity.java")],
                        check=True, capture_output=True, text=True, timeout=300)
         cls.java = [cast_str(java), "-cp", str(classes), "io.github.jstar269.nakagawa.TitleLibraryProbe"]
         # The app's two folders, as Android lays them out, and a folder outside both.
@@ -3481,6 +3567,40 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         out = subprocess.run([*self.java, *args], check=True, capture_output=True, text=True,
                              timeout=120).stdout
         return out.splitlines()
+
+    def test_startup_stop_returns_to_the_launcher_only_before_a_frame(self) -> None:
+        boundary = "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail\n"
+        frame = "BOOT_EVENT phase=first_frame source=gpu presented=1\n"
+        self.assertEqual(self._probe("--startup", "BOOT_EVENT phase=window_ready\n",
+                                     boundary[:-1], "\n"), ["WAIT", "WAIT", "STOP"])
+        self.assertEqual(self._probe("--startup", frame, boundary), ["FRAME", "FRAME"])
+        self.assertEqual(self._probe("--startup", "other " + boundary,
+                                     "SEMANTIC_BOUNDARY: bad/path: ignored\n",
+                                     "BOOT_EVENT phase=stop reason=semantic-boundary "
+                                     "boundary=unsupported-interpreter-form issue=308\n"),
+                         ["WAIT", "WAIT", "STOP"])
+
+    def test_startup_stop_handoff_rechecks_recovery(self) -> None:
+        for sequence, requests in (("live", "1"), ("focus", "0"), ("queued", "0")):
+            with self.subTest(sequence=sequence):
+                run = subprocess.run([*self.java[:-1], "io.github.jstar269.nakagawa.TitleActivity",
+                                      str(self.work), sequence], check=True, capture_output=True,
+                                     text=True, timeout=120)
+                self.assertEqual(run.stdout.strip(), requests)
+
+    def test_startup_stop_rejects_malformed_issue(self) -> None:
+        stop = "BOOT_EVENT phase=stop reason=semantic-boundary boundary=unsupported-interpreter-form"
+        for suffix in (" garbage issue=308", " issue=+308", " issue=0308", " issue=308 extra"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self._probe("--startup", stop + suffix + "\n"), ["WAIT"])
+
+    def test_startup_stop_diagnostic_is_not_a_frame(self) -> None:
+        self.assertEqual(self._probe(
+            "--startup",
+            "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: diagnostic BOOT_EVENT phase=first_frame\n",
+            "BOOT_EVENT phase=first_frame source=gpu presented=1 extra\n",
+            "BOOT_EVENT phase=first_frame source=cpu nonzero_pixels=0 total_pixels=12 t_ns=1\r\n"),
+            ["STOP", "STOP", "FRAME"])
 
     def test_only_the_launchers_status_files_are_accepted(self) -> None:
         """A debug build exports TitleActivity, so its env extra may come from any app: the exit
@@ -5193,6 +5313,278 @@ class AndroidDeviceFacingResourceTests(unittest.TestCase):
                 self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
                 self.assertEqual(data[12:16], b"IHDR")
                 self.assertEqual(struct.unpack(">II", data[16:24]), size)
+
+
+# The single exported file (#4212): the PC writer's format, pinned by the same golden bytes as the
+# C reader's test (tests/native/test_player_state.c).
+GOLDEN_DISC_ID = "ULUS10390"
+GOLDEN_COMPLETION = b'{"status":"complete"}\n'
+GOLDEN_IDENTITY = b'{"disc":{"id":"ULUS10390"}}\n'
+GOLDEN_HEX = (
+    "4e4b414e44504b000100000002000000554c5553313033393000000000000000"
+    "b9000000000000003b0100000000000096c420e29f551a06e2828ae644eb73c4"
+    "3c51b306c946bac2dd97f1d5338849342b007061636b616765732f554c555331"
+    "303339302f636f6d706c6574696f6e2d6d616e69666573742e6a736f6e160000"
+    "0000000000d12df96e8d922d035ca400abb39171428d8596f829f9bad5d707ef"
+    "1c145e372c3a007469746c652d696e7075742d6964656e7469746965732f554c"
+    "555331303339302f7469746c652d696e7075742d6964656e746974792e6a736f"
+    "6e1c00000000000000585d199da380bf812ed6fb89330f962c218cc98d971451"
+    "a935ccd0ad925314307b22737461747573223a22636f6d706c657465227d0a7b"
+    "2264697363223a7b226964223a22554c55533130333930227d7d0a"
+)
+
+
+def _independent_read_bundle(raw: bytes) -> tuple[str, dict[str, bytes]]:
+    """Small independent v1 reader used only by tests to verify the writer's output."""
+    if len(raw) < 80:
+        raise ValueError("short header")
+    magic = raw[0:8]
+    if magic != b"NKANDPK\x00":
+        raise ValueError(f"bad magic: {magic!r}")
+    version, entry_count = struct.unpack_from("<II", raw, 8)
+    if version != 1:
+        raise ValueError(f"bad version: {version}")
+    if not (1 <= entry_count <= 16384):
+        raise ValueError(f"bad entry_count: {entry_count}")
+    disc_raw = raw[16:32]
+    if disc_raw[9:] != b"\x00" * 7:
+        raise ValueError("non-zero disc padding")
+    disc_id = disc_raw[:9].decode("ascii")
+    table_bytes, total_bytes = struct.unpack_from("<QQ", raw, 32)
+    table_sha = raw[48:80]
+    if total_bytes != len(raw):
+        raise ValueError(f"total_bytes {total_bytes} != file size {len(raw)}")
+    if 80 + table_bytes > len(raw):
+        raise ValueError("table out of bounds")
+    table = raw[80:80 + table_bytes]
+    if hashlib.sha256(table).digest() != table_sha:
+        raise ValueError("table sha256 mismatch")
+
+    pos = 0
+    records: list[tuple[str, int, bytes]] = []
+    prev_name: bytes | None = None
+    for _ in range(entry_count):
+        if pos + 2 > len(table):
+            raise ValueError("truncated table record")
+        (name_len,) = struct.unpack_from("<H", table, pos)
+        pos += 2
+        if not (1 <= name_len <= 200) or pos + name_len + 40 > len(table):
+            raise ValueError("invalid table record length")
+        name_bytes = table[pos:pos + name_len]
+        pos += name_len
+        if prev_name is not None and not (prev_name < name_bytes):
+            raise ValueError("entry names not strictly ascending")
+        prev_name = name_bytes
+        (size,) = struct.unpack_from("<Q", table, pos)
+        pos += 8
+        digest = table[pos:pos + 32]
+        pos += 32
+        records.append((name_bytes.decode("ascii"), size, digest))
+    if pos != len(table):
+        raise ValueError("trailing table bytes")
+
+    data_pos = 80 + table_bytes
+    files: dict[str, bytes] = {}
+    for name, size, digest in records:
+        if data_pos + size > len(raw):
+            raise ValueError("truncated data")
+        chunk = raw[data_pos:data_pos + size]
+        data_pos += size
+        if hashlib.sha256(chunk).digest() != digest:
+            raise ValueError(f"digest mismatch for {name}")
+        files[name] = chunk
+    if data_pos != len(raw):
+        raise ValueError("trailing data bytes")
+    return disc_id, files
+
+
+def _write_tree(export_root: Path, disc_id: str, files: dict[str, bytes]) -> None:
+    for rel, content in files.items():
+        path = export_root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+
+
+
+class AndroidBundleWriterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        import nk_cli  # noqa: PLC0415
+
+        self.nk_cli = nk_cli
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_golden_two_file_bundle(self) -> None:
+        export_root = self.root / "golden"
+        _write_tree(export_root, GOLDEN_DISC_ID, {
+            f"packages/{GOLDEN_DISC_ID}/completion-manifest.json": GOLDEN_COMPLETION,
+            f"title-input-identities/{GOLDEN_DISC_ID}/title-input-identity.json": GOLDEN_IDENTITY,
+        })
+        out = self.nk_cli.write_android_file(export_root, GOLDEN_DISC_ID)
+        self.assertEqual(out, export_root / f"{GOLDEN_DISC_ID}.nkandroid")
+        raw = out.read_bytes()
+        self.assertEqual(raw.hex(), GOLDEN_HEX)
+        disc, files = _independent_read_bundle(raw)
+        self.assertEqual(disc, GOLDEN_DISC_ID)
+        self.assertEqual(files, {
+            f"packages/{GOLDEN_DISC_ID}/completion-manifest.json": GOLDEN_COMPLETION,
+            f"title-input-identities/{GOLDEN_DISC_ID}/title-input-identity.json": GOLDEN_IDENTITY,
+        })
+
+    def test_round_trip_multiple_files_including_empty_and_subdir(self) -> None:
+        disc = "UCUS98744"
+        export_root = self.root / "rt"
+        expected = {
+            f"packages/{disc}/completion-manifest.json": b'{"status":"complete"}\n',
+            f"packages/{disc}/package.json": b'{"schema_version":3}\n',
+            f"packages/{disc}/libgame_v1+2=3.so": b"\x7fELF" + bytes(range(64)),
+            f"packages/{disc}/modules/empty.prx": b"",
+            f"packages/{disc}/modules/sub/guest-mod_1.prx": b"PRXDATA" * 123,
+            f"title-input-identities/{disc}/title-input-identity.json": b'{"disc":{"id":"UCUS98744"}}\n',
+        }
+        _write_tree(export_root, disc, expected)
+        out = self.nk_cli.write_android_file(export_root, disc.lower())
+        self.assertEqual(out, export_root / f"{disc}.nkandroid")
+        parsed_disc, files = _independent_read_bundle(out.read_bytes())
+        self.assertEqual(parsed_disc, disc)
+        self.assertEqual(files, expected)
+
+    def test_deterministic_ignoring_mtimes(self) -> None:
+        disc = GOLDEN_DISC_ID
+        tree_a = self.root / "det_a"
+        tree_b = self.root / "det_b"
+        content = {
+            f"packages/{disc}/completion-manifest.json": GOLDEN_COMPLETION,
+            f"packages/{disc}/data.bin": b"0123456789abcdef" * 10,
+            f"title-input-identities/{disc}/title-input-identity.json": GOLDEN_IDENTITY,
+        }
+        _write_tree(tree_a, disc, content)
+        _write_tree(tree_b, disc, content)
+        os.utime(tree_a / f"packages/{disc}/data.bin", (1_600_000_000, 1_600_000_000))
+        os.utime(tree_b / f"packages/{disc}/data.bin", (1_700_000_000, 1_700_000_000))
+        bytes_a = self.nk_cli.write_android_file(tree_a, disc).read_bytes()
+        bytes_b = self.nk_cli.write_android_file(tree_b, disc).read_bytes()
+        self.assertEqual(bytes_a, bytes_b)
+
+    def test_refuses_symlink(self) -> None:
+        disc = GOLDEN_DISC_ID
+        export_root = self.root / "sym"
+        _write_tree(export_root, disc, {
+            f"packages/{disc}/completion-manifest.json": GOLDEN_COMPLETION,
+            f"title-input-identities/{disc}/title-input-identity.json": GOLDEN_IDENTITY,
+        })
+        target = self.root / "outside.bin"
+        target.write_bytes(b"secret")
+        link = export_root / f"packages/{disc}/linked.bin"
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"host cannot create symlinks: {exc}")
+        with self.assertRaises(ValueError):
+            self.nk_cli.write_android_file(export_root, disc)
+        self.assertFalse((export_root / f"{disc}.nkandroid").exists())
+
+    def test_refuses_bad_names_and_dotdot(self) -> None:
+        disc = GOLDEN_DISC_ID
+        bad_rel_paths = [
+            ".hidden.json",
+            "bad name.bin",
+            "a" * 65 + ".bin",
+            "a/b/c/d/e/f/g/h/i.bin",  # 9 components
+        ]
+        for idx, rel in enumerate(bad_rel_paths):
+            with self.subTest(rel=rel):
+                export_root = self.root / f"bad_{idx}"
+                _write_tree(export_root, disc, {
+                    f"packages/{disc}/completion-manifest.json": GOLDEN_COMPLETION,
+                    f"packages/{disc}/{rel}": b"x",
+                    f"title-input-identities/{disc}/title-input-identity.json": GOLDEN_IDENTITY,
+                })
+                with self.assertRaises(ValueError):
+                    self.nk_cli.write_android_file(export_root, disc)
+                self.assertFalse((export_root / f"{disc}.nkandroid").exists())
+        # Direct check of the shared name validator for traversal and invalid roots.
+        for bad_name in (
+            f"packages/{disc}/../other.bin",
+            f"packages/{disc}/sub/../x.bin",
+            f"/packages/{disc}/completion-manifest.json",
+            f"packages\\{disc}\\completion-manifest.json",
+            f"other/{disc}/completion-manifest.json",
+            "packages/ULUS00001/completion-manifest.json",
+        ):
+            with self.subTest(bad_name=bad_name):
+                self.assertFalse(self.nk_cli._is_valid_android_file_entry_name(bad_name, disc))
+
+    def test_refuses_missing_required_entries(self) -> None:
+        disc = GOLDEN_DISC_ID
+        only_pkg = self.root / "no_id"
+        _write_tree(only_pkg, disc, {
+            f"packages/{disc}/completion-manifest.json": GOLDEN_COMPLETION,
+        })
+        with self.assertRaises(ValueError):
+            self.nk_cli.write_android_file(only_pkg, disc)
+
+        only_id = self.root / "no_manifest"
+        _write_tree(only_id, disc, {
+            f"title-input-identities/{disc}/title-input-identity.json": GOLDEN_IDENTITY,
+        })
+        with self.assertRaises(ValueError):
+            self.nk_cli.write_android_file(only_id, disc)
+
+    def test_announce_writes_file_and_falls_back_on_refusal(self) -> None:
+        disc = GOLDEN_DISC_ID
+        export_root = self.root / "exports" / "android" / disc
+        target_dir = export_root / "packages" / disc
+        _write_tree(export_root, disc, {
+            f"packages/{disc}/completion-manifest.json": GOLDEN_COMPLETION,
+            f"title-input-identities/{disc}/title-input-identity.json": GOLDEN_IDENTITY,
+        })
+        reporter = mock.Mock(is_json_stdout=False)
+        stdout = io.StringIO()
+        with mock.patch("sys.stdout", stdout):
+            self.nk_cli._announce_android_export(target_dir, reporter)
+        self.assertTrue((export_root / f"{disc}.nkandroid").is_file())
+        logged = [call.args[0] for call in reporter.log.call_args_list]
+        self.assertTrue(any(f"{disc}.nkandroid" in line for line in logged))
+        self.assertIn(f"{disc}.nkandroid", stdout.getvalue())
+
+        # Refusal logs ANDROID_FILE_SKIPPED to console and log, and still finishes the folder announcement.
+        bad_root = self.root / "bad_user" / "exports" / "android" / disc
+        bad_target = bad_root / "packages" / disc
+        bad_target.mkdir(parents=True)
+        reporter2 = mock.Mock(is_json_stdout=False)
+        stdout2 = io.StringIO()
+        with mock.patch("sys.stdout", stdout2):
+            self.nk_cli._announce_android_export(bad_target, reporter2)
+        logged2 = [call.args[0] for call in reporter2.log.call_args_list]
+        self.assertTrue(any(line.startswith("ANDROID_FILE_SKIPPED: ") for line in logged2))
+        self.assertIn("ANDROID_FILE_SKIPPED: ", stdout2.getvalue())
+        self.assertTrue(logged2[-1].startswith("ANDROID_EXPORT: "))
+
+    def test_a_refused_rewrite_removes_the_older_file(self) -> None:
+        disc = GOLDEN_DISC_ID
+        export_root = self.root / "exports" / "android" / disc
+        target_dir = export_root / "packages" / disc
+        _write_tree(export_root, disc, {
+            f"packages/{disc}/completion-manifest.json": GOLDEN_COMPLETION,
+            f"title-input-identities/{disc}/title-input-identity.json": GOLDEN_IDENTITY,
+        })
+        reporter = mock.Mock(is_json_stdout=False)
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.nk_cli._announce_android_export(target_dir, reporter)
+        written = export_root / f"{disc}.nkandroid"
+        self.assertTrue(written.is_file())
+        # The next build puts a file in the package that the format refuses.
+        (target_dir / "bad name.bin").write_bytes(b"x")
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.nk_cli._announce_android_export(target_dir, reporter)
+        self.assertFalse(written.exists())
+        logged = [call.args[0] for call in reporter.log.call_args_list]
+        self.assertTrue(any(line.startswith("ANDROID_FILE_SKIPPED: ") for line in logged))
 
 
 if __name__ == "__main__":

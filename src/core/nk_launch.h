@@ -66,6 +66,13 @@ enum {
     NK_REDUCE_MOTION_OFF = 2,     /* SR_REDUCE_MOTION=off */
 };
 
+/* High-contrast focus follows the same Automatic/On/Off contract as Reduce motion. */
+enum {
+    NK_HIGH_CONTRAST_FOCUS_SYSTEM = 0,
+    NK_HIGH_CONTRAST_FOCUS_ON = 1,
+    NK_HIGH_CONTRAST_FOCUS_OFF = 2,
+};
+
 /* Typed runtime provider configuration */
 typedef struct {
     int resolution_scale;
@@ -76,6 +83,7 @@ typedef struct {
     bool vsync;
     bool developer_mode;    /* exports SR_DEVELOPER_MODE=1: the runtime's developer HUD and pages (#314) */
     int reduce_motion;      /* NK_REDUCE_MOTION_*, exported as SR_REDUCE_MOTION for the overlay */
+    int high_contrast_focus; /* NK_HIGH_CONTRAST_FOCUS_*, exported as SR_HIGH_CONTRAST_FOCUS */
     bool benchmark_mode;
     bool gui_mode;        /* launch with --gui (interactive GUI) or --sched (headless scheduler) */
     uint32_t headless_accept_presented_frames; /* 0 disables the windowed acceptance checkpoint */
@@ -121,6 +129,11 @@ typedef struct {
        NK_RELAY_PORT_OFFSET (10000, PPSSPP's) as prepare_session leaves it. A value past 65535
        keeps online play off for the launch. */
     uint32_t online_play_port_offset;
+    /* Local play (#4085): when this device hosts, its address and subnet prefix
+       ("192.168.1.20/24"), and online_play_server is that address. Always exported as
+       SR_LOCAL_PLAY_HOST, empty unless online play is on for this launch and the address is
+       the server's and may host, so nothing listens otherwise. Empty when not hosting. */
+    char local_play_host[20];
     /* Optional local shared guest-memory channel, empty unless the player enabled
        its per-frame memory service for this launch. It never carries network data. */
     char guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX];

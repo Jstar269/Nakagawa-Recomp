@@ -192,6 +192,12 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
         recipes=("$(PLAYER_UI_TEST_EXE)",),
         defines=("NK_PLAYER_UI_REGRESSION_TEST",),
     ),
+    # The package builder's test reaches a test-only hook that the header declares
+    # under the same define its build sets.
+    "tests/native/test_package_builder.c": StrictUnit(
+        recipes=("package-builder-test-bin",),
+        defines=("NK_PLAYER_UI_REGRESSION_TEST",),
+    ),
     # The RA bridge uses pinned player-only rcheevos headers. Those include roots come from
     # the player recipe, not the generic native-core include set.
     "src/core/nk_achievements.c": StrictUnit(
@@ -1793,6 +1799,194 @@ def _source_tests_for_paths(paths: list[str], root: Path | None = None) -> set[s
     return set(_source_test_classes(paths, root))
 
 
+#: An import statement at the start of a line, in any block: ``import a.b as c, d`` or
+#: ``from .a import b, c`` (a parenthesised name list may span lines).  A line of a string that
+#: reads like an import can only add a module, never hide one.
+_IMPORT_STATEMENT = re.compile(
+    r"^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)|import[ \t]+([^\n#;]+))", re.M)
+
+
+def _imported_names(text: str) -> list[tuple[str, list[str]]]:
+    """``(module, names)`` for each import in *text*: ``("", ["a.b", "d"])`` for ``import a.b as c, d``
+    and ``(".a", ["b", "c"])`` for ``from .a import b, c``."""
+
+    def names(listing: str) -> list[str]:
+        cleaned = listing.replace("(", " ").replace(")", " ").replace("\\", " ")
+        return [item.split()[0] for item in cleaned.split(",") if item.split()]
+
+    found: list[tuple[str, list[str]]] = []
+    for match in _IMPORT_STATEMENT.finditer(text):
+        source, listing, plain = match.groups()
+        found.append((source, names(listing)) if plain is None else ("", names(plain)))
+    return found
+
+
+def _import_targets(tools_dir: Path, module_path: Path, text: str) -> set[str]:
+    """The ``tools/`` Python files *module_path* imports, as strings: ``import x``, ``import pkg.mod``,
+    ``from x import y``, ``from pkg import mod`` (a submodule), ``from tools import x`` and the
+    relative imports of a package module.  A name that is not a file under *tools_dir* is left out."""
+
+    def candidates(parts: list[str], base: Path) -> list[Path]:
+        if parts and parts[0] == "tools" and base == tools_dir:
+            parts = parts[1:]
+        if not parts or not all(part.isidentifier() for part in parts):
+            return []
+        stem = base.joinpath(*parts)
+        return [stem.with_name(stem.name + ".py"), stem / "__init__.py"]
+
+    found: set[Path] = set()
+    for source, listed in _imported_names(text):
+        if not source:
+            for name in listed:
+                found.update(candidates(name.split("."), tools_dir))
+            continue
+        level = len(source) - len(source.lstrip("."))
+        base = tools_dir
+        if level:
+            base = module_path.parent
+            for _ in range(level - 1):
+                base = base.parent
+        parts = [part for part in source[level:].split(".") if part]
+        found.update(candidates(parts, base))
+        for name in listed:
+            found.update(candidates([*parts, name], base))
+    own = str(module_path)
+    return {str(path) for path in found if str(path) != own and path.is_file()}
+
+
+@lru_cache(maxsize=4096)
+def _helper_text(path: str) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+@lru_cache(maxsize=4)
+def _imported_helpers(root: Path) -> dict[str, frozenset[str]]:
+    """For each ``tools/test_*.py`` module, the ``tools/`` Python files it imports, directly or
+    through another such file (#4071): ``test_native_gate_stub_link`` links the driver through
+    ``codegen_gate``, and ``test_insn_trace`` reaches it through ``psp_oracle.insn_trace``, so the
+    sources ``codegen_gate`` compiles are read by both though neither names them."""
+
+    tools_dir = root / "tools"
+    edges: dict[str, set[str]] = {}
+
+    def imports_of(path: str) -> set[str]:
+        if path not in edges:
+            edges[path] = _import_targets(tools_dir, Path(path), _helper_text(path))
+        return edges[path]
+
+    closures: dict[str, frozenset[str]] = {}
+    for module_name, module_path, _text in _test_module_texts(root):
+        own = str(module_path)
+        seen: set[str] = set()
+        pending = list(imports_of(own))
+        while pending:
+            helper = pending.pop()
+            if helper in seen or helper == own:
+                continue
+            seen.add(helper)
+            pending.extend(imports_of(helper))
+        closures[module_name] = frozenset(seen)
+    return closures
+
+
+def _helper_source_tests(targets: set[str], root: Path) -> set[str]:
+    """The test modules whose imported ``tools/`` helpers (``_imported_helpers``) reference a
+    changed ``src/`` or ``tests/native/`` file in *targets*, read as ``_module_source_paths``
+    reads a test module.  A helper can serve any class, so such a module runs whole."""
+
+    helpers_by_module = _imported_helpers(root)
+    names = {PurePosixPath(target).name for target in targets}
+    # Each helper is read once per call, not once per module that imports it, and parsed only
+    # when it names a changed file's name.
+    matching = {
+        helper for helper in _all_helpers(root)
+        if any(name in _helper_text(helper) for name in names) and _helper_source_paths(root, helper) & targets
+    }
+    return {
+        module_name for module_name, helpers in helpers_by_module.items()
+        if module_name not in SOURCE_TEST_EXCLUSIONS and helpers & matching
+    }
+
+
+@lru_cache(maxsize=4)
+def _all_helpers(root: Path) -> tuple[str, ...]:
+    """Every ``tools/`` file some test module imports (``_imported_helpers``), in a stable order."""
+
+    return tuple(sorted(set().union(*_imported_helpers(root).values())))
+
+
+@lru_cache(maxsize=4096)
+def _helper_source_paths(root: Path, helper: str) -> frozenset[str]:
+    """The ``src/`` and ``tests/native/`` files *helper* references, read as
+    ``_module_source_paths`` reads a test module."""
+
+    try:
+        return _module_source_paths(root, Path(helper), _helper_text(helper))
+    except (SyntaxError, ValueError):
+        return frozenset()
+
+
+#: The C sources and headers under ``tools/`` (``tools/gate_stub.c``) that tools compile.
+_TOOLS_C_SUFFIXES = (".c", ".h", ".inc")
+
+
+def _tools_source_tests_for_paths(paths: list[str], root: Path | None = None) -> set[str]:
+    """Select the test modules that compile a changed C file under ``tools/`` (#4071).
+
+    ``tools/gate_stub.c`` is linked into the gate's driver by ``codegen_gate``
+    (``os.path.join(ROOT, "tools", "gate_stub.c")``), so a change to it must run the modules that
+    link that driver.  A module is selected when a quoted string in it, or in a ``tools/`` file it
+    imports (``_imported_helpers``), is the changed file's name or ends with ``/`` and that name.
+    The source exclusions hold here too."""
+
+    active_root = ROOT if root is None else root
+    names = {
+        PurePosixPath(path).name for path in (_normalise_repo_path(raw) for raw in paths)
+        if path.startswith("tools/") and path.endswith(_TOOLS_C_SUFFIXES)
+    }
+    if not names:
+        return set()
+    quoted = re.compile(r"[\"'](?:[^\"'\n]*[/\\])?(?:" + "|".join(sorted(map(re.escape, names))) + r")[\"']")
+    helpers = _imported_helpers(active_root)
+    selected: set[str] = set()
+    for module_name, _module_path, text in _test_module_texts(active_root):
+        if module_name in SOURCE_TEST_EXCLUSIONS:
+            continue
+        if quoted.search(text) or any(quoted.search(_helper_text(path))
+                                      for path in sorted(helpers.get(module_name, ()))):
+            selected.add(module_name)
+    return selected
+
+
+#: The module that checks this file's registries of test modules (``NARROWABLE_MODULES``,
+#: ``TREE_READER_TESTS``, ``TREE_READER_HOSTED_ONLY``, ``SOURCE_TEST_EXCLUSIONS`` and the
+#: rest) against the test modules they name.
+REGISTRY_TEST = "tools.test_contrib_check"
+
+
+def _registry_tests_for_paths(paths: list[str], root: Path | None = None) -> set[str]:
+    """Select ``REGISTRY_TEST`` when a changed ``tools/test_*.py`` module is one this file names
+    (#4443): a class added to a module ``NARROWABLE_MODULES`` reviews fails the check that every
+    class of a listed module is reviewed, which only ``REGISTRY_TEST`` runs."""
+
+    active_root = ROOT if root is None else root
+    try:
+        registry = (active_root / "tools" / "contrib_check.py").read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    for raw in paths:
+        path = _normalise_repo_path(raw)
+        name = PurePosixPath(path).name
+        if not (path == f"tools/{name}" and name.startswith("test_") and name.endswith(".py")):
+            continue
+        if re.search(r"[\"']tools\." + re.escape(name[:-3]) + r"[\"'.]", registry):
+            return {REGISTRY_TEST}
+    return set()
+
+
 def _source_test_classes(paths: list[str], root: Path | None = None) -> dict[str, tuple[str, ...] | None]:
     """The modules ``_source_tests_for_paths`` selects, each with the classes that must run
     (``_narrowed_classes``), or ``None`` for the whole module."""
@@ -1806,8 +2000,13 @@ def _source_test_classes(paths: list[str], root: Path | None = None) -> dict[str
         return {}
     basenames = {PurePosixPath(path).name for path in targets}
     modules: dict[str, tuple[str, ...] | None] = {}
+    # A module whose imported helpers read a changed source runs whole (#4071).
+    through_helpers = _helper_source_tests(targets, active_root)
     for module_name, module_path, text in _test_module_texts(active_root):
         if module_name in SOURCE_TEST_EXCLUSIONS:
+            continue
+        if module_name in through_helpers:
+            modules[module_name] = None
             continue
         if not any(name in text for name in basenames):
             continue
@@ -2078,6 +2277,8 @@ def _python_test_modules_without_sources(paths: list[str], *, documents: bool = 
             modules.add(f"tools.test_{name[:-3]}")
     modules.update(_tree_reader_tests_for_paths(paths))
     modules.update(_tools_data_tests_for_paths(paths, ROOT))
+    modules.update(_tools_source_tests_for_paths(paths, ROOT))
+    modules.update(_registry_tests_for_paths(paths, ROOT))
     if documents:
         modules.update(_doc_reader_tests_for_paths(paths, ROOT))
     return sorted(modules)

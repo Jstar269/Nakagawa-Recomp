@@ -613,7 +613,7 @@ unsigned register_prx_exports(const char *host_path, uint32_t base) {
                     const char *why = target <= UINT32_MAX - base
                         ? var_export_add(lib, pairs[nfuncs + j], base + target, base) : NULL;
                     if (why) {
-                        fprintf(stderr, "SEMANTIC_BOUNDARY: VARIABLE_IMPORT_INVALID: %s exports %s "
+                        nk_guest_log("SEMANTIC_BOUNDARY: VARIABLE_IMPORT_INVALID: %s exports %s "
                                         "0x%08x, but %s\n", host_path, lib, pairs[nfuncs + j], why);
                         fflush(stderr);
                         exit(1);
@@ -772,7 +772,7 @@ static void var_link_one(SrVarLink *link, const SrVarExport *e) {
     link->value = e->addr;
     link->exporter = e->owner;
     link->linked = 1;
-    fprintf(stderr, "VAR_IMPORT: linked %s 0x%08x at 0x%08x (%u reference(s))\n",
+    nk_guest_log("VAR_IMPORT: linked %s 0x%08x at 0x%08x (%u reference(s))\n",
             link->imp->library, link->imp->nid, e->addr, link->imp->nrefs);
 }
 
@@ -807,7 +807,7 @@ static const char *var_export_add(const char *lib, uint32_t nid, uint32_t addr, 
         const char *why = var_import_check(link->imp, link->base, &bad_site);
         if (why) {
             /* Checked when the importer loaded; its image is still loaded, so this is a fault. */
-            fprintf(stderr, "SEMANTIC_BOUNDARY: VARIABLE_IMPORT_INVALID: the import of %s "
+            nk_guest_log("SEMANTIC_BOUNDARY: VARIABLE_IMPORT_INVALID: the import of %s "
                             "0x%08x has %s (0x%08x); refusing to link it\n",
                     lib, nid, why, bad_site);
             fflush(stderr);
@@ -823,7 +823,7 @@ void sr_main_var_imports_register(const SrVarImport *imports, uint32_t count) {
         uint32_t bad_site = 0u;
         const char *why = var_import_add(&imports[i], 0u, SR_VAR_OWNER_MAIN, &bad_site);
         if (!why) continue;
-        fprintf(stderr, "SEMANTIC_BOUNDARY: VARIABLE_IMPORT_INVALID: the executable's import of "
+        nk_guest_log("SEMANTIC_BOUNDARY: VARIABLE_IMPORT_INVALID: the executable's import of "
                         "%s 0x%08x has %s (0x%08x); refusing to run it unlinked\n",
                 imports[i].library, imports[i].nid, why, bad_site);
         fflush(stderr);
@@ -836,7 +836,7 @@ void sr_main_var_exports_register(const SrVarExportDecl *exports, uint32_t count
         const char *why = var_export_add(exports[i].library, exports[i].nid, exports[i].addr,
                                          SR_VAR_OWNER_MAIN);
         if (!why) continue;
-        fprintf(stderr, "SEMANTIC_BOUNDARY: VARIABLE_IMPORT_INVALID: the executable exports %s "
+        nk_guest_log("SEMANTIC_BOUNDARY: VARIABLE_IMPORT_INVALID: the executable exports %s "
                         "0x%08x, but %s\n", exports[i].library, exports[i].nid, why);
         fflush(stderr);
         exit(1);
@@ -1010,7 +1010,7 @@ int load_prx_image(const char *host_path, uint32_t base, const char *name) {
         const char *why = var_fixed_imports_link(name, base, &bad_site, &bad);
         if (why) {
             free_block(alloc_uid);
-            fprintf(stderr, "GUEST_MODULE_BOUNDARY: guest-module-variable-import-refused module=%s: "
+            nk_guest_log("GUEST_MODULE_BOUNDARY: guest-module-variable-import-refused module=%s: "
                             "variable import %s 0x%08x has %s (0x%08x); in the works (#704)\n",
                     name, bad->library, bad->nid, why, bad_site);
             sr_prx_image_free(&img);
@@ -1085,7 +1085,7 @@ typedef struct {
 } GuestModuleLoadOption;
 
 static uint32_t guest_module_boundary(const char *boundary, const char *file, const char *detail) {
-    fprintf(stderr, "GUEST_MODULE_BOUNDARY: %s module=%s: %s; in the works (#704)\n",
+    nk_guest_log("GUEST_MODULE_BOUNDARY: %s module=%s: %s; in the works (#704)\n",
             boundary, file, detail);
     return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
 }
@@ -1441,7 +1441,7 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
             const char *why = e->lib[0] != '\0'
                 ? var_export_add(e->lib, e->nid, e->addr, image) : NULL;
             if (why) {
-                fprintf(stderr, "SEMANTIC_BOUNDARY: VARIABLE_IMPORT_INVALID: %s exports %s "
+                nk_guest_log("SEMANTIC_BOUNDARY: VARIABLE_IMPORT_INVALID: %s exports %s "
                                 "0x%08x, but %s\n", file, e->lib, e->nid, why);
                 fflush(stderr);
                 exit(1);
@@ -1524,7 +1524,7 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
         uint32_t error = load_guest_placed_module(file, required, option, mod);
         if (error) {
             retire_loaded_module(mod);
-            fprintf(stderr, "sceKernelLoadModule(\"%s\") -> 0x%08x\n", path, error);
+            nk_guest_log("sceKernelLoadModule(\"%s\") -> 0x%08x\n", path, error);
             /* A named boundary refused libfont's translated image: its module_start can
              * never run, so the run stops by name rather than leave the game waiting. */
             if (error == HLE_KERNEL_ERROR_NOT_IMPLEMENTED && module_path_is(path, "libfont.prx"))
@@ -1533,7 +1533,7 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
         }
     } else if (declared && !populate_guest_module(file, base, required)) {
         retire_loaded_module(mod);
-        fprintf(stderr,
+        nk_guest_log(
                 "sceKernelLoadModule(\"%s\") failed closed at its manifest address\n",
                 path);
         return 0x80020190u;  /* SCE_KERNEL_ERROR_NO_MEMORY */
@@ -1545,7 +1545,7 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
         (void)prx_image_bounds(mod->image_base, NULL, &mod->image_end);
     }
     uint32_t uid = sr_alloc_uid();
-    fprintf(stderr, "sceKernelLoadModule(\"%s\") -> uid=0x%x\n", path, uid);
+    nk_guest_log("sceKernelLoadModule(\"%s\") -> uid=0x%x\n", path, uid);
     mod->uid = uid;
     snprintf(mod->path, sizeof(mod->path), "%s", path);
     mod->state = MODULE_STATE_LOADED;
@@ -2087,7 +2087,7 @@ static uint32_t h_SelfStopUnloadModule(CpuState *s) {
     if (unknown > 1u || (unknown == 1u && (arglen != 0u || argp != 0u)) || !mod ||
         current_uid == 0u || !mod->start_entry_ran ||
         mod->state != MODULE_STATE_STARTED) {
-        fprintf(stderr, "PRX_SELFSTOP_UNAVAILABLE_SYNTHETIC: unknown=0x%x module=%s "
+        nk_guest_log("PRX_SELFSTOP_UNAVAILABLE_SYNTHETIC: unknown=0x%x module=%s "
                         "thread=0x%x; refusing unsupported caller state\n",
                 unknown, mod ? mod->path : "none", current_uid);
         return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
@@ -2355,7 +2355,7 @@ static uint32_t h_LoadModule(CpuState *s) {
             (module_path_on_device(resolved, "ms0:") || module_path_on_device(resolved, "fatms0:")))
             rc = SCE_KERNEL_ERROR_PROHIBIT_LOADMODULE_DEVICE;
         if (rc != 0u) {
-            fprintf(stderr, "sceKernelLoadModule(\"%s\") -> 0x%08x (%s)\n", resolved, rc,
+            nk_guest_log("sceKernelLoadModule(\"%s\") -> 0x%08x (%s)\n", resolved, rc,
                     rc == SCE_KERNEL_ERROR_PROHIBIT_LOADMODULE_DEVICE
                         ? "a disc title may not load from the Memory Stick"
                         : "the file does not open");
@@ -2457,7 +2457,7 @@ static uint32_t h_StartModule(CpuState *s) {
         }
         /* One module_start per live module record: a repeated StartModule would re-run
          * the guest entry (and its one-shot init side effects) over an initialised module. */
-        fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s') -> already started, "
+        nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s') -> already started, "
                         "refusing re-entry\n", uid, mod->path);
         return reject_module_transition("sceKernelStartModule", uid, mod,
                                         SCE_KERNEL_ERROR_ALREADY_STARTED);
@@ -2492,14 +2492,14 @@ static uint32_t h_StartModule(CpuState *s) {
      * look-alike file name changes nothing (#1385). */
     if (!allow_entry && !refuse_unavailable_libfont) {
         if (policy == MODULE_START_NONE) {
-            fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s') -> "
+            nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s') -> "
                             "SR_REAL_MODULE_START=0, module_start not executed\n",
                     uid, path ? path : "");
         } else if (mod->runtime_placed) {
-            fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s') -> host HLE serves "
+            nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s') -> host HLE serves "
                             "this module's exports; module_start not executed\n", uid, path);
         } else if (mod->host_served) {
-            fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s') -> host HLE serves this "
+            nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s') -> host HLE serves this "
                             "module's exports; module_start not executed\n", uid, path ? path : "");
         } else {
             fprintf(stderr, "sceKernelStartModule(uid=0x%x) -> unknown module path, skipping entry\n", uid);
@@ -2514,7 +2514,7 @@ static uint32_t h_StartModule(CpuState *s) {
          * making its exports linkable; no guest code runs. Its stop entry, if any, runs at
          * stop. The status word reads 0 (PSP-HLE-MODULE-NOSTART-001 nostart-start and
          * nostart-lib-load-start, PSP-3000 6.61). */
-        fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s') -> module declares no "
+        nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s') -> module declares no "
                         "start routine; exports linked\n", uid, mod->path);
         if (status_ptr && sr_guest_span_writable(status_ptr, 4u)) {
             MEM_W32(status_ptr, 0u);
@@ -2540,7 +2540,7 @@ static uint32_t h_StartModule(CpuState *s) {
 
     if (allow_entry && mod->module_start != 0 && sr_lookup(mod->module_start) != NULL) {
         mod->state = MODULE_STATE_STARTING;
-        fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s', entry=0x%08x): executing module_start\n",
+        nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s', entry=0x%08x): executing module_start\n",
                 uid, mod->path, mod->module_start);
         /* module_start runs on a SceModmgrStart thread of its own, which the caller joins and
          * deletes; the status is that thread's exit status (PSP-MODULE-START-001). */
@@ -2578,11 +2578,11 @@ static uint32_t h_StartModule(CpuState *s) {
      * first one in a run: a second untranslated module marked STARTED with no line would
      * hide its missing entry. */
     if (mod->host_served) {
-        fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s', entry=0x%08x) -> host HLE "
+        nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s', entry=0x%08x) -> host HLE "
                         "serves this module's exports; module_start not executed\n",
                 uid, mod->path, mod->module_start);
     } else {
-        fprintf(stderr, "sceKernelStartModule(uid=0x%x, path='%s', entry=0x%08x) -> unknown or "
+        nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s', entry=0x%08x) -> unknown or "
                         "untranslated entry; module_start not executed\n",
                 uid, mod->path, mod->module_start);
     }

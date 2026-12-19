@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "nk_input_profile.h"
+#include "../recomp.h"   /* SrAwayPeriod */
 
 #ifdef __cplusplus
 extern "C" {
@@ -573,6 +574,15 @@ enum {
     SDL3VK_PAUSE_REQUEST_BACKGROUND = 3 /* the app moved to the background */
 };
 int sdl3vk_take_pause_request(void);
+/* Unlike a pause request, this survives polling and an overlay's input claim. */
+int sdl3vk_app_backgrounded(void);
+/* The periods the app spent away when the background and foreground events came in one poll
+ * (Android delivers both once SDL's blocking pump returns), so sdl3vk_app_backgrounded() never
+ * showed them. Each is [start_ns, end_ns) in SDL_GetTicksNS time, the clock the scheduler reads
+ * with SDL3: from the later of the background event and the end of the previous poll (the game
+ * ran until then) to the foreground event. Fills out[0..cap) and returns how many; each is
+ * returned once. */
+unsigned sdl3vk_take_away_periods(SrAwayPeriod *out, unsigned cap);
 
 /* Input claim. While a sink is set every input and window event goes to it (sdl_event is a
  * const SDL_Event *), and the game reads every button released with the stick centred.
@@ -604,7 +614,19 @@ int  sdl3vk_present_overlay(const void *px, int pitch);
  * swapchain on the GPU with linear filtering, an image of the extent's size is copied as it is.
  * Only those pixels are uploaded. w and h are read only with px. */
 int  sdl3vk_present_overlay_scaled(const void *px, int pitch, int w, int h);
-/* Frees the overlay image when the pause ends. */
+/* Shows the pause overlay from two canvas-sized layers (w x h, at most the current extent, #5041):
+ * base_px is the opaque frozen frame under the scrim and menu_px is a transparent-background,
+ * premultiplied-alpha menu layer (both in the byte order sdl3vk_overlay_extent reported). Either
+ * pointer may be NULL to reuse that layer's last uploaded image; both NULL re-presents the last
+ * composite without uploading. When either layer changes, the GPU composites menu over base
+ * (ONE / ONE_MINUS_SRC_ALPHA) at canvas size and then copies or linearly blits the composite to
+ * the swapchain. Returns match sdl3vk_present_overlay: 1 presented, 2 compose/upload again
+ * (extent/format/swapchain changed, canvas larger than extent, or a reused layer is missing),
+ * 0 window closed, -1 failure or no window surface now. */
+int  sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
+                                   const void *menu_px, int menu_pitch,
+                                   int w, int h);
+/* Frees the overlay images (single-image and layered) when the pause ends. */
 void sdl3vk_overlay_release(void);
 int  sdl3vk_window_minimized(void);
 /* The game window's fullscreen state: 1 fullscreen, 0 windowed, -1 when it cannot change mode

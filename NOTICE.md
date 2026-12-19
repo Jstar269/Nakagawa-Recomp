@@ -350,8 +350,10 @@ package, which is what lets a user modify and relink it (issue #421).
 ## Public-safe exclusions
 
 The public source profile excludes the legacy PGF parser, all firmware font data
-and any PGD implementation; the project-authored PGF reader `src/rt/pgf_public.c`
-is public and reads only fonts the user supplies. It also excludes the sal063-
+and the retired private PGD backend; the project-authored PGF reader `src/rt/pgf_public.c`
+is public and reads only fonts the user supplies, and the disc PGD reader `src/rt/pgd.c`,
+adapted from PPSSPP (`src/core/PROVENANCE.md`), is public and takes its key from the
+game at run time. It also excludes the sal063-
 derived ISO/VFS and SDL audio implementations until their separate public review
 is complete. These exclusions are enforced by
 `assets/public_source_profile.json`, not by a disclaimer. The unavailable seams
@@ -417,6 +419,15 @@ only to identify the game. docs/media/hst-title-screen-960.png is the same captu
 pixels for the project website, under the same terms. The repository contains no game data files, and
 users need their own copy of the game. Both files are listed with the SHA-256 of their exact bytes in
 assets/release_manifest.json.
+
+## Presentation screenshot of four games
+
+The PNG file docs/media/readme-four-games-960.png is a presentation screenshot, 960 by 544 pixels, of four games
+running in Nakagawa Recomp: Hot Shots Tennis: Get a Grip, God of War: Chains of Olympus, LittleBigPlanet and Guilty
+Gear XX Accent Core Plus. The games, their logos, artwork and on-screen text belong to their publishers and are not
+licensed under this repository's GPL-3.0-or-later declaration; the image is shown only to identify the games. The
+repository contains no game data files, and users need their own copy of each game. The file is listed with the SHA-256
+of its exact bytes in assets/release_manifest.json.
 
 ## Project website share card
 

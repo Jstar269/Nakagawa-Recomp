@@ -49,6 +49,10 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
     static const SDL_DialogFileFilter apk_filters[] = {
         { "Android app (*.apk)", "apk" }
     };
+    static const SDL_DialogFileFilter android_file_filters[] = {
+        { "Android game files (*.nkandroid)", "nkandroid" },
+        { "All Files (*.*)", "*" }
+    };
     /* The fonts import shows the .pgf files themselves, which a folder picker
        hides, so the user can see they are in the right folder. */
     if (what == PLAYER_HOST_PICK_SAVE || what == PLAYER_HOST_PICK_TEXPACK) {
@@ -62,6 +66,9 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
                                start_folder, false);
     } else if (what == PLAYER_HOST_PICK_APK) {
         SDL_ShowOpenFileDialog(callback, userdata, window, apk_filters, 1,
+                               start_folder, false);
+    } else if (what == PLAYER_HOST_PICK_ANDROID_FILE) {
+        SDL_ShowOpenFileDialog(callback, userdata, window, android_file_filters, 2,
                                start_folder, false);
     } else {
         SDL_ShowOpenFileDialog(callback, userdata, window, disc_filters, 2,
