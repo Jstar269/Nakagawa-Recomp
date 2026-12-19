@@ -4991,10 +4991,15 @@ class NativePlayerUiTests(unittest.TestCase):
             click(self.ONLINE_PLAY_TURN_ON) + ("WAIT_MS=300",), **self.TALL)
         last = turned_on["frames"][-1]  # type: ignore[index]
         self.assertEqual((last["online_play"], last["online_play_consented"]), ("1", "1"))
-        for name, control in (("cover_art", focus["cover_art"]), ("news", self.SETTINGS_NEWS),
-                              ("cheats", self.SETTINGS_CHEATS)):
+        # Cheats is under the fold at 1280x720 below the Local play and Show news rows: the
+        # wheel brings it into view first.
+        to_foot = ("MOUSE_MOVE=640,300", "MOUSE_WHEEL=-8", "WAIT_MS=200", "WAIT_LAID_OUT=5000")
+        for name, control, scroll in (("cover_art", focus["cover_art"], ()),
+                                      ("news", self.SETTINGS_NEWS, ()),
+                                      ("cheats", self.SETTINGS_CHEATS, to_foot)):
             with self.subTest(name):
-                run = self.next_ui_run("online-settings", ("WAIT_LAID_OUT=5000",) + click(control))
+                run = self.next_ui_run("online-settings",
+                                       ("WAIT_LAID_OUT=5000",) + scroll + click(control))
                 self.assertEqual(run["frames"][-1][name], "1")  # type: ignore[index]
 
     def test_next_ui_a_click_that_began_on_the_cheat_database_page_confirms_nothing(self) -> None:
