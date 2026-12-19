@@ -373,7 +373,7 @@ bool nk_overlay_host_due(const NkOverlayHost *host, double now_s) {
     return nk_ui_input_next_wake(&host->input.input, &at) && now_s >= at;
 }
 
-bool nk_overlay_reduce_motion(const char *choice, bool system) {
+bool nk_overlay_system_choice(const char *choice, bool system) {
     if (choice != NULL && strcmp(choice, "on") == 0) return true;
     if (choice != NULL && strcmp(choice, "off") == 0) return false;
     return system;
@@ -411,8 +411,10 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
     memset(&prefs, 0, sizeof(prefs));
     prefs.prompt_style = nk_ui_input_prompt_style(&host->input.input);
     /* The player's choice, or with it on Automatic the system's setting as it is now. */
-    prefs.reduce_motion = nk_overlay_reduce_motion(getenv("SR_REDUCE_MOTION"),
+    prefs.reduce_motion = nk_overlay_system_choice(getenv("SR_REDUCE_MOTION"),
                                                    nk_platform_prefers_reduced_motion());
+    prefs.high_contrast_focus = nk_overlay_system_choice(getenv("SR_HIGH_CONTRAST_FOCUS"),
+                                                         nk_platform_high_contrast());
     nk_ui_set_prefs(host->ui, &prefs);
     nk_ui_sdl_input_set_event_scale(&host->input,
                                     (pixels_per_point > 0.0f ? pixels_per_point

@@ -974,6 +974,7 @@ static bool files_identical(const char *left, const char *right) {
 typedef struct {
     char memstick[1024];
     char display[256];  /* "SR_RESOLUTION_SCALE=1;SR_PRESENT_SCALING=sharp;..." (#2150) */
+    char contrast[16];  /* SR_HIGH_CONTRAST_FOCUS */
     char ace[256];      /* SR_ACE */
     char logic_60[16];
     char acceptance_frames[16];
@@ -1007,6 +1008,8 @@ static RepeatLaunchReport read_repeat_launch_report(const char *path) {
             copy_report_value(report.memstick, sizeof(report.memstick), line + 12);
         } else if (strncmp(line, "DISPLAY=", 8) == 0) {
             copy_report_value(report.display, sizeof(report.display), line + 8);
+        } else if (strncmp(line, "CONTRAST=", 9) == 0) {
+            copy_report_value(report.contrast, sizeof(report.contrast), line + 9);
         } else if (strncmp(line, "ACE=", 4) == 0) {
             copy_report_value(report.ace, sizeof(report.ace), line + 4);
         } else if (strncmp(line, "LOGIC_60=", 9) == 0) {
@@ -2250,6 +2253,8 @@ static int repeat_launch_child_mode(void) {
             ok = ok && fprintf(report, "%s%s=%s", i ? ";" : "", display_keys[i],
                                value ? value : "<unset>") >= 0;
         }
+        const char *contrast = getenv("SR_HIGH_CONTRAST_FOCUS");
+        ok = ok && fprintf(report, "\nCONTRAST=%s", contrast ? contrast : "<unset>") >= 0;
         const char *ace = getenv("SR_ACE");
         const char *logic_60 = getenv("SR_EXPERIMENTAL_60HZ");
         const char *acceptance_frames = getenv("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES");
@@ -34066,6 +34071,39 @@ int main(int argc, char **argv) {
         /* Recovery: restore the executable and launch again. */
         copy_executable_file(self_path, package_exe);
         repeat_launch_and_settle(rep, 0, 3000, 3500, memstick1);
+
+        /* #4572: save through the launcher, reload, then read the choice in the child.
+           A setting left in the parent must never override the player's choice. */
+        {
+            static PlayerSettings kept;
+            static const char *const choices[] = {"on", "off", "system"};
+            char path[760];
+            bool had_contrast;
+            char *old_contrast = capture_environment_value("SR_HIGH_CONTRAST_FOCUS", &had_contrast);
+            set_environment_value("SR_HIGH_CONTRAST_FOCUS", "inherited");
+            snprintf(path, sizeof(path), "%s%cfocus.json", scratch, sep);
+            kept = rep->settings;
+            (void)nk_remove_utf8(path);
+            assert(player_app_load_settings(rep, path) == NK_OK);
+            for (size_t i = 0; i < sizeof(choices) / sizeof(choices[0]); ++i) {
+                player_app_cycle_high_contrast_focus(rep);  /* saves to path */
+                player_app_settings_init_default(&rep->settings);
+                assert(player_app_load_settings(rep, path) == NK_OK);
+                repeat_launch_and_settle(rep, 0, 3000, 3500, memstick1);
+                RepeatLaunchReport report = read_repeat_launch_report(report_path);
+                assert(report.valid);
+                if (strcmp(report.contrast, choices[i]) != 0) {
+                    fprintf(stderr, "High-contrast focus: child got %s, expected %s\n",
+                            report.contrast, choices[i]);
+                    assert(false);
+                }
+            }
+            rep->settings = kept;
+            rep->settings_path[0] = '\0';
+            restore_environment_value("SR_HIGH_CONTRAST_FOCUS", old_contrast, had_contrast);
+            free(old_contrast);
+            printf("[PLAYER_STATE_TEST] saved high-contrast focus reaches the game PASS\n");
+        }
 
         /* #2150: a graphics preset reaches the launch environment of an Enhanced session
            only. An Authentic launch exports the user's own display rows under every preset,
