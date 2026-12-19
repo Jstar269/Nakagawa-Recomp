@@ -85,6 +85,43 @@ bool nk_semver_parse(const char *text, NkSemver *out);
 /* <0, 0 or >0 as a has lower, equal or higher precedence than b. */
 int nk_semver_compare(const NkSemver *a, const NkSemver *b);
 
+/* True when one of version's dot-separated pre-release identifiers is an eight-digit date
+   (YYYYMMDD, month 01-12, day 01-31), as in a Nightly's name "0.1.1-20261225". */
+bool nk_semver_is_date_stamped(const NkSemver *version);
+
+/* Which release file a player downloads and which releases count for it (#5102). Each
+   release carries one file per platform, named as tools/stage_install.py names them; a
+   platform without one is offered the release page only. */
+typedef enum {
+    NK_UPDATE_PLATFORM_NONE = 0,       /* no release file (Linux arm64, Android x86_64, ...) */
+    NK_UPDATE_PLATFORM_WINDOWS_X64,    /* nakagawa-recomp-<version>-windows-x64.zip */
+    NK_UPDATE_PLATFORM_LINUX_X64,      /* nakagawa-recomp-<version>-linux-x64.tar.gz */
+    NK_UPDATE_PLATFORM_ANDROID_ARM64   /* nakagawa-recomp-<version>-android-arm64.apk */
+} NkUpdatePlatform;
+
+typedef enum {
+    /* Full releases only, as decided on #5102: Early Releases are full GitHub releases and
+       Nightlies are pre-releases in the same repository, so a release GitHub marks
+       "prerelease" is skipped, and so is a date-stamped version (nk_semver_is_date_stamped),
+       a Nightly's name, should one be published as a full release. Until a Nightly channel
+       exists every value is read this way, so a stray value never offers a Nightly. */
+    NK_UPDATE_CHANNEL_EARLY_RELEASE = 0
+} NkUpdateChannel;
+
+typedef struct {
+    NkUpdatePlatform platform;
+    NkUpdateChannel channel;
+} NkUpdateTarget;
+
+/* This build's target: the platform it was built for, on the Early Release channel. */
+NkUpdateTarget nk_update_host_target(void);
+
+/* The name of platform's release file for version ("0.0.2"): "nakagawa-recomp-0.0.2-
+   windows-x64.zip". False, with out empty, for NK_UPDATE_PLATFORM_NONE, a version that is
+   not a tag's (NULL, empty, or holding a path), or a name that does not fit. */
+bool nk_update_asset_name(NkUpdatePlatform platform, const char *version, char *out,
+                          size_t out_size);
+
 typedef struct {
     char code[48];
     char title[96];
@@ -99,7 +136,9 @@ typedef struct {
     char page_url[256];       /* the release page on github.com */
     char published[16];       /* "2026-10-28", or "" */
     char notes[480];          /* the first lines of the release notes, as plain text */
-    bool has_zip;             /* the release lists the Windows ZIP */
+    /* The zip_ fields describe the target's release file (nk_update_asset_name), which is
+       the Windows ZIP on Windows; the names stay from when it was the only one. */
+    bool has_zip;             /* the release lists the target's file */
     char zip_name[128];       /* "nakagawa-recomp-0.0.2-windows-x64.zip" */
     char zip_url[512];
     uint64_t zip_size;
@@ -132,11 +171,13 @@ typedef struct {
    (the repository part in any case) followed by a tag. */
 bool nk_update_is_release_page(const char *url);
 
-/* Picks the newest release in a GitHub Releases API answer (a JSON array).
-   Drafts and tags that are not versions are skipped; pre-releases count. Fails
-   closed when a release names a page or an asset outside this repository. */
-bool nk_update_parse_releases(const char *json, size_t length, NkUpdateRelease *newest,
-                              NkUpdateError *error);
+/* Picks the newest release for target (NULL: nk_update_host_target()) in a GitHub
+   Releases API answer (a JSON array), with target's release file. Drafts and tags that are
+   not versions are skipped, and so are the releases target's channel does not take (the
+   Early Release channel: pre-releases and date-stamped versions). Fails closed when a
+   release names a page or an asset outside this repository. */
+bool nk_update_parse_releases(const NkUpdateTarget *target, const char *json, size_t length,
+                              NkUpdateRelease *newest, NkUpdateError *error);
 
 /* Release notes (Markdown) to a few plain sentences: quotes, headings, HTML
    comments, fenced code blocks and formatting are dropped, links keep their text.
@@ -175,16 +216,17 @@ bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkUpdateSig
                                const char *signature_pq_text, size_t signature_pq_length,
                                char out_sha256[65], NkUpdateError *error);
 
-/* Asks GitHub for the release list and compares the newest with current_version. */
-bool nk_update_check(PackageHttpOpen transport, void *transport_context,
-                     const char *current_version, NkUpdateCheckResult *result,
-                     NkUpdateError *error);
+/* Asks GitHub for the release list and compares the newest for target (NULL:
+   nk_update_host_target()) with current_version. */
+bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
+                     void *transport_context, const char *current_version,
+                     NkUpdateCheckResult *result, NkUpdateError *error);
 
-/* Downloads the release's Windows ZIP into downloads_dir and verifies it: the
-   checksum file and its two signatures first (nk_update_expected_sha256, with
-   keys; NULL asks for nothing and fails with UPDATE_NO_SIGNING_KEY), then
-   the ZIP. On success out_zip_path names the verified file; on any failure nothing
-   is left behind. progress may cancel by returning false. */
+/* Downloads the release's file for its target (release->zip_name) into downloads_dir and
+   verifies it: the checksum file and its two signatures first (nk_update_expected_sha256,
+   with keys; NULL asks for nothing and fails with UPDATE_NO_SIGNING_KEY), then the file.
+   On success out_zip_path names the verified file; on any failure nothing is left behind.
+   progress may cancel by returning false. */
 bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,
