@@ -1428,6 +1428,12 @@ _ARCHIVE_SUFFIXES = (".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.
                      ".appimage", ".deb", ".rpm")
 
 
+#: The pages the Windows ZIP carries in its own ``docs/`` folder, beside the release notes. A player
+#: card or screen that names ``docs/<page>`` points here, so every page the player's text
+#: (``src/ui/nk_ui_text.h``) names is in the list; the rest of ``docs/`` is under ``source/docs/``.
+RELEASE_DOCS = ("PREVIEW_RELEASE.md", "SETUP.md", "SMOKE_TEST.md", "FAILURE_CODES.md", "COMPATIBILITY.md")
+
+
 def stage_release_docs(layout: Path, version: str) -> None:
     """Stage the Windows ZIP's reader pages and check their links before either layout is sealed."""
     if not re.fullmatch(_VERSION, version):
@@ -1438,7 +1444,7 @@ def stage_release_docs(layout: Path, version: str) -> None:
     docs = layout / "docs"
     docs.mkdir(exist_ok=True)
     notes = f"RELEASE_NOTES_v{version}.md"
-    for name in ("PREVIEW_RELEASE.md", "SETUP.md", "SMOKE_TEST.md", notes):
+    for name in (*RELEASE_DOCS, notes):
         shutil.copyfile(source / "docs" / name, docs / name)
     copies = [*layout.glob("*.md"), *docs.rglob("*.md")]
     for page in copies:
