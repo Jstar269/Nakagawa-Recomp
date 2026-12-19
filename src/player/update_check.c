@@ -1311,11 +1311,40 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error) {
 }
 
 bool nk_update_install_supported(void) {
-#if defined(_WIN32) || defined(_WIN64)
+#if defined(_WIN32) || defined(_WIN64) || defined(__ANDROID__)
     return true;
 #else
     return false;
 #endif
+}
+
+bool nk_update_android_install_outcome(int outcome, NkUpdateError *error) {
+    clear_error(error);
+    switch (outcome) {
+        case NK_ANDROID_UPDATE_INSTALLED:
+            return true;
+        case NK_ANDROID_UPDATE_NEEDS_PERMISSION:
+            set_error(error, "UPDATE_INSTALL_PERMISSION", NK_UI_STR(UPDATE_INSTALL_PERMISSION_TITLE),
+                      NK_UI_STR(UPDATE_INSTALL_PERMISSION_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_CANCELLED:
+            set_error(error, "UPDATE_INSTALL_CANCELLED", NK_UI_STR(UPDATE_INSTALL_CANCELLED_TITLE),
+                      NK_UI_STR(UPDATE_INSTALL_CANCELLED_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_NOT_THIS_APP:
+            set_error(error, "UPDATE_INSTALL_NOT_THIS_APP", NK_UI_STR(UPDATE_INSTALL_NOT_THIS_APP_TITLE),
+                      NK_UI_STR(UPDATE_INSTALL_NOT_THIS_APP_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_NO_WINDOW:
+            set_error(error, "UPDATE_INSTALL_REFUSED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                      NK_UI_STR(UPDATE_INSTALL_NO_WINDOW_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_FAILED:
+        default:
+            set_error(error, "UPDATE_INSTALL_REFUSED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                      NK_UI_STR(UPDATE_INSTALL_REFUSED_BODY));
+            return false;
+    }
 }
 
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
@@ -1431,6 +1460,15 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
         return false;
     }
     return true;
+#elif defined(__ANDROID__)
+    (void)target_dir;
+    (void)log_path;
+    if (!zip_path || !zip_path[0] || !nk_platform_file_exists(zip_path)) {
+        set_error(error, "UPDATE_DOWNLOAD_REMOVED", NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_TITLE),
+                  NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_DEVICE_BODY));
+        return false;
+    }
+    return nk_update_android_install_outcome(nk_platform_android_install_update(zip_path), error);
 #else
     (void)zip_path;
     (void)target_dir;

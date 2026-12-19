@@ -241,10 +241,12 @@ The Android app is released as an APK
 ([#4004](https://github.com/Jstar269/Nakagawa-Recomp/issues/4004)), signed with the owner's Android
 signing key: a third key, apart from the two minisign keys, made and kept the same way. Android reads
 the APK's signature, not minisign's: it installs only a signed APK, and it installs an update only
-when the update is signed with the certificate of the installed copy. The in-app update check does
-not apply on Android: the app has no network permission
-([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)), so an update is installed by hand or
-through a tool such as Obtainium, which reads the release's assets and checks the same certificate.
+when the update is signed with the certificate of the installed copy. The in-app update check on
+Android (Experimental, [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)) downloads the APK only
+after the release's `.sha256` file verifies against both update-signing keys and the APK matches it, and
+hands it to the system installer only when it is signed with the installed app's certificate. An update
+can also be installed by hand or through a tool such as Obtainium, which reads the release's assets and
+checks the same certificate.
 
 **The same certificate signs every release, forever.** An APK signed with another key does not
 install over the old one: the user has to uninstall the app, and its data (the user's saves,

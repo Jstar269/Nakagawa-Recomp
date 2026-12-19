@@ -632,6 +632,11 @@ public class LauncherActivity extends SDLActivity {
         return new String[0];
     }
 
+    /** The launcher window that is open now, or null: AppUpdate asks Android from it. */
+    static LauncherActivity current() {
+        return sCurrent;
+    }
+
     /**
      * Starts one title's runtime in the ":title" process (TitleActivity). Called from native code
      * (nk_platform_spawn_process) with what a desktop launch passes to its child: the runtime's

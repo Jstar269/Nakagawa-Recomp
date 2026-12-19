@@ -11,7 +11,8 @@ it shares with the desktop build are checked here, without an SDK:
   import and bridge, the FFmpeg H.264 subset), so a source added to one is not missing from the
   other;
 - SDL3 and SDL3_ttf are pinned to the commits hosted CI builds;
-- only opt-in Online play needs a permission (INTERNET, AGENTS.md section 5);
+- only opt-in Online play and the update check need INTERNET (AGENTS.md section 5), and only
+  the player's INSTALL button uses REQUEST_INSTALL_PACKAGES;
 - the names the native and Java halves use to find each other agree;
 - machine-local Android state stays out of the repository.
 
@@ -1251,7 +1252,10 @@ class AndroidAppContractTests(unittest.TestCase):
             # Include SDK-specific declarations and reject a version cap on INTERNET.
             permissions = [(node.tag, node.attrib) for node in root if node.tag.startswith("uses-permission")]
             internet = ("uses-permission", {ANDROID_NS + "name": "android.permission.INTERNET"})
-            self.assertEqual(permissions, [internet] if manifest == main else [], manifest)
+            # The update installer (#5102 part 5) hands a verified APK to the system installer,
+            # which shows its own prompt; no other install permission is declared.
+            install = ("uses-permission", {ANDROID_NS + "name": "android.permission.REQUEST_INSTALL_PACKAGES"})
+            self.assertEqual(permissions, [internet, install] if manifest == main else [], manifest)
             app = root.find("application")
             if manifest == main:
                 self.assertIsNotNone(app)
@@ -3458,6 +3462,198 @@ public final class TitleLibraryProbe {
     }
 }
 """
+
+
+_HTTPS_GET_PROBE = """package io.github.jstar269.nakagawa;
+
+import java.io.*;
+import java.net.*;
+import java.util.*;
+
+public final class HttpsGetProbe {
+    /** A connection that answers from the test's script and records what it was asked. */
+    static final class Fake extends HttpURLConnection {
+        final List<String> log;
+        final int status;
+        final String location;
+        final long length;
+        final byte[] body;
+        final boolean failConnect;
+        final boolean failRead;
+        Fake(URL url, List<String> log, int status, String location, long length, byte[] body,
+             boolean failConnect, boolean failRead) {
+            super(url);
+            this.log = log; this.status = status; this.location = location; this.length = length;
+            this.body = body; this.failConnect = failConnect; this.failRead = failRead;
+        }
+        @Override public void connect() {}
+        @Override public void disconnect() { log.add("disconnect"); }
+        @Override public boolean usingProxy() { return false; }
+        @Override public void setRequestProperty(String key, String value) { log.add("header " + key + "=" + value); }
+        @Override public int getResponseCode() throws IOException {
+            log.add("follow=" + getInstanceFollowRedirects() + " cache=" + getUseCaches()
+                    + " connect=" + getConnectTimeout() + " read=" + getReadTimeout()
+                    + " method=" + getRequestMethod());
+            if (failConnect) throw new IOException("no route");
+            return status;
+        }
+        @Override public String getHeaderField(String name) { return name.equals("Location") ? location : null; }
+        @Override public long getContentLengthLong() { return length; }
+        private InputStream stream() {
+            return new ByteArrayInputStream(body) {
+                @Override public synchronized int read(byte[] b, int off, int len) {
+                    if (failRead) throw new UncheckedIOException(new IOException("reset"));
+                    return super.read(b, off, len);
+                }
+            };
+        }
+        @Override public InputStream getInputStream() { log.add("body"); return stream(); }
+        @Override public InputStream getErrorStream() { log.add("error-body"); return stream(); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        // args: url status location length body failConnect failRead readSize
+        List<String> log = new ArrayList<>();
+        int[] opened = {0};
+        HttpsGet get = HttpsGet.open(args[0], "NakagawaRecomp/Test", url -> {
+            opened[0]++;
+            return new Fake(url, log, Integer.parseInt(args[1]), args[2].isEmpty() ? null : args[2],
+                            Long.parseLong(args[3]), args[4].getBytes("UTF-8"),
+                            args[5].equals("1"), args[6].equals("1"));
+        });
+        System.out.println("opened=" + opened[0]);
+        if (get == null) {
+            System.out.println("answer=none");
+        } else {
+            System.out.println("status=" + get.status + " location=" + get.location + " length=" + get.contentLength);
+            byte[] buffer = new byte[8];
+            StringBuilder text = new StringBuilder();
+            int size = Integer.parseInt(args[7]);
+            for (int n; (n = get.read(buffer, size)) > 0; ) text.append(new String(buffer, 0, n, "UTF-8")).append('|');
+            System.out.println("read=" + text + " last=" + get.read(buffer, size));
+            get.close();
+        }
+        for (String line : log) System.out.println(line);
+    }
+}
+"""
+
+
+class AndroidHttpsGetTests(unittest.TestCase):
+    """HttpsGet, the Android player's one-request HTTPS client (#5102), run with the host JDK
+    against a scripted connection: nothing touches the network."""
+
+    java: list[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            raise unittest.SkipTest("a JDK (javac) is required")
+        java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
+        scratch = tempfile.TemporaryDirectory(prefix="nk-https-get-")
+        cls.addClassCleanup(scratch.cleanup)
+        work = Path(scratch.name)
+        package = work / "src" / "io" / "github" / "jstar269" / "nakagawa"
+        package.mkdir(parents=True)
+        (package / "HttpsGetProbe.java").write_text(_HTTPS_GET_PROBE, encoding="utf-8")
+        source = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/HttpsGet.java"
+        classes = work / "classes"
+        subprocess.run([javac, "-d", str(classes), "-encoding", "UTF-8", str(source),
+                        str(package / "HttpsGetProbe.java")],
+                       check=True, capture_output=True, text=True, timeout=300)
+        cls.java = [cast_str(java), "-cp", str(classes), "io.github.jstar269.nakagawa.HttpsGetProbe"]
+
+    def _get(self, url: str, status: int = 200, location: str = "", length: int = -1,
+             body: str = "", fail_connect: bool = False, fail_read: bool = False,
+             read_size: int = 8) -> list[str]:
+        run = subprocess.run([*self.java, url, str(status), location, str(length), body,
+                              "1" if fail_connect else "0", "1" if fail_read else "0", str(read_size)],
+                             check=True, capture_output=True, text=True, timeout=120)
+        return run.stdout.splitlines()
+
+    def test_a_get_sends_only_the_agent_and_follows_no_redirect(self) -> None:
+        out = self._get("https://api.github.com/repos/x/y/releases", length=11, body="hello world")
+        self.assertEqual(out[0], "opened=1")
+        self.assertEqual(out[1], "status=200 location=null length=11")
+        self.assertEqual(out[2], "read=hello wo|rld| last=0")
+        self.assertIn("header User-Agent=NakagawaRecomp/Test", out)
+        self.assertIn("header Accept-Encoding=identity", out)
+        self.assertIn("follow=false cache=false connect=15000 read=30000 method=GET", out)
+        self.assertEqual([line for line in out if line.startswith("header ")],
+                         ["header User-Agent=NakagawaRecomp/Test", "header Accept-Encoding=identity"])
+        self.assertEqual(out[-1], "disconnect")
+
+    def test_a_redirect_comes_back_with_its_location(self) -> None:
+        out = self._get("https://github.com/x/y/releases/download/v1/a.apk", status=302,
+                        location="https://objects.githubusercontent.com/a")
+        self.assertEqual(out[1], "status=302 location=https://objects.githubusercontent.com/a length=-1")
+
+    def test_a_read_takes_no_more_than_the_caller_asks_for(self) -> None:
+        out = self._get("https://api.github.com/r", body="abcdef", read_size=1)
+        self.assertEqual(out[2], "read=a|b|c|d|e|f| last=0")
+        self.assertEqual(self._get("https://api.github.com/r", body="abc", read_size=9)[2],
+                         "read= last=-1")   # more than the buffer holds is refused
+
+    def test_an_error_status_reads_the_error_body(self) -> None:
+        out = self._get("https://api.github.com/r", status=404, body="missing")
+        self.assertEqual(out[1], "status=404 location=null length=-1")
+        self.assertIn("error-body", out)
+        self.assertNotIn("body", out)
+
+    def test_no_answer_and_a_failed_read(self) -> None:
+        self.assertEqual(self._get("https://api.github.com/r", fail_connect=True)[:2],
+                         ["opened=1", "answer=none"])
+        self.assertIn("disconnect", self._get("https://api.github.com/r", fail_connect=True))
+        self.assertEqual(self._get("https://api.github.com/r", body="x", fail_read=True)[2],
+                         "read= last=-1")
+
+    def test_only_https_is_asked_for(self) -> None:
+        for url in ("http://api.github.com/r", "ftp://api.github.com/r", "not a url"):
+            with self.subTest(url=url):
+                self.assertEqual(self._get(url)[:2], ["opened=0", "answer=none"])
+
+    def test_the_native_side_calls_what_https_get_declares(self) -> None:
+        """nk_platform_posix.c looks HttpsGet's members up by name and signature in JNI_OnLoad."""
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        source = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/HttpsGet.java").read_text(
+            encoding="utf-8")
+        self.assertIn('FindClass(env, "io/github/jstar269/nakagawa/HttpsGet")', posix)
+        self.assertIn('"open", "(Ljava/lang/String;Ljava/lang/String;)Lio/github/jstar269/nakagawa/HttpsGet;"', posix)
+        self.assertIn("static HttpsGet open(String url, String userAgent) {", source)
+        self.assertIn('"read", "([BI)I"', posix)
+        self.assertIn("int read(byte[] buffer, int length) {", source)
+        self.assertIn('"close", "()V"', posix)
+        self.assertIn("void close() {", source)
+        self.assertIn('"status", "I"', posix)
+        self.assertIn("final int status;", source)
+        self.assertIn('"location", "Ljava/lang/String;"', posix)
+        self.assertIn("final String location;", source)
+        self.assertIn('"contentLength", "J"', posix)
+        self.assertIn("final long contentLength;", source)
+        builder = (ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
+        android = builder[builder.index("#elif defined(__ANDROID__)"):]
+        android = android[:android.index("#else")]
+        self.assertIn("static const PackageHttpOpen k_native_open = android_open;", android)
+        self.assertIn("package_http_open_following(android_get_once,", android)
+
+    def test_the_installer_checks_the_signer_and_leaves_the_choice_to_the_player(self) -> None:
+        """AppUpdate (#5102 part 5) refuses an APK not signed like this app before it opens a
+        session, asks for install permission instead of assuming it, and always lets Android's own
+        prompt ask the player; its status receiver is not reachable from other apps."""
+        source = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/AppUpdate.java").read_text(
+            encoding="utf-8")
+        install = source[source.index("static int install("):source.index("private static boolean commit(")]
+        self.assertLess(install.index("sameApp(packages, self, path)"), install.index("commit(launcher"))
+        self.assertLess(install.index("canRequestPackageInstalls()"), install.index("commit(launcher"))
+        self.assertIn("STATUS_PENDING_USER_ACTION", install)
+        self.assertIn("Context.RECEIVER_NOT_EXPORTED", install)
+        self.assertIn("setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)", source)
+        self.assertNotIn("INSTALL_PACKAGES\"", source)
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        self.assertIn('FindClass(env, "io/github/jstar269/nakagawa/AppUpdate")', posix)
+        self.assertIn("static int install(String path) {", source)
 
 
 class AndroidTitleLibraryTests(unittest.TestCase):

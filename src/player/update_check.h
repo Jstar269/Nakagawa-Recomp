@@ -266,7 +266,9 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
    release's SHA256SUMS.txt lists arrived, removes the staging mark, then renames it into
    place. Until that rename the running version's folder is untouched, so an interrupted
    install leaves it working. log_path takes the unpacker's output. Windows only
-   (Windows' own tar.exe unpacks). */
+   (Windows' own tar.exe unpacks). On Android zip_path is the verified APK, which goes to the
+   system installer (nk_platform_android_install_update): Android asks the player to confirm,
+   and target_dir and log_path are not used. */
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
                        NkUpdateError *error);
 /* Whether the running player was put in place by the Windows installer (Setup.exe):
@@ -282,9 +284,14 @@ bool nk_update_installed_by_setup(const char *exe_dir);
    page for such a copy, so this is reached only if something starts a step anyway. Returns false and
    clears error otherwise. */
 bool nk_update_refuse_for_setup_copy(const char *exe_dir, NkUpdateError *error);
-/* Whether nk_update_install can work on this host: Windows only. Elsewhere the
-   Settings page offers the release page, not a download. */
+/* Whether nk_update_install can work on this host: Windows, and Android through the system
+   installer. Elsewhere the Settings page offers the release page, not a download. */
 bool nk_update_install_supported(void);
+/* The result of an Android install, one of NK_ANDROID_UPDATE_* (nk_platform.h), as
+   nk_update_install reports it: true only for INSTALLED; otherwise error says what happened in
+   the player's words (UPDATE_INSTALL_PERMISSION, UPDATE_INSTALL_CANCELLED,
+   UPDATE_INSTALL_NOT_THIS_APP, UPDATE_INSTALL_REFUSED). Any host, so it is tested off Android. */
+bool nk_update_android_install_outcome(int outcome, NkUpdateError *error);
 
 #ifdef __cplusplus
 }

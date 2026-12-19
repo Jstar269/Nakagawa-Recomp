@@ -1055,6 +1055,11 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_UPDATE_UNSIGNED "This release isn't fully signed, so Nakagawa won't download it. " "Its page on GitHub has the download."
 #define NK_UI_EN_SETTINGS_UPDATE_VERIFIED_FORMAT "Version %s is downloaded and checked."
 #define NK_UI_EN_SETTINGS_UPDATES "Updates"
+/* Settings > Updates on Android (#5102), where Android installs the update. */
+#define NK_UI_EN_SETTINGS_UPDATE_NO_DOWNLOAD_DEVICE "This release has no download for this device. Its page on GitHub lists what it offers."
+#define NK_UI_EN_SETTINGS_UPDATE_DOWNLOAD_COMPLETE_DEVICE "Its SHA-256 matches the release's signed checksum. Installing on Android is experimental: Install hands it to Android, which asks you to confirm. Your library, saves and settings stay."
+#define NK_UI_EN_SETTINGS_UPDATE_INSTALLING_DEVICE_FORMAT "Waiting for Android to install version %s…"
+#define NK_UI_EN_SETTINGS_UPDATE_INSTALL_COMPLETE_DEVICE "Android installed it. If Nakagawa doesn't start again by itself, open it from your device's app list."
 #define NK_UI_EN_SETTINGS_USERNAME "Username"
 #define NK_UI_EN_SETTINGS_VSYNC "VSync"
 #define NK_UI_EN_SETTINGS_YOUR_SYSTEM "your system"
@@ -1673,6 +1678,16 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_UPDATE_INSTALL_FINISH_FAILED_BODY "Nakagawa couldn't finish the folder for the new version (%.300s). Close any " "window showing it and try again."
 #define NK_UI_EN_UPDATE_INSTALL_MOVE_FAILED_BODY "Nakagawa couldn't move the unpacked files into %.300s. Close any window " "showing that folder and try again."
 #define NK_UI_EN_UPDATE_INSTALL_UNSUPPORTED_BODY "Installing updates from Nakagawa works on Windows only for now."
+/* Install on Android (#5102): the system installer's answers. */
+#define NK_UI_EN_UPDATE_INSTALL_PERMISSION_TITLE "Allow installs first"
+#define NK_UI_EN_UPDATE_INSTALL_PERMISSION_BODY "Android needs your permission before Nakagawa can install its update. Turn it on in the page that opened, then choose Install again."
+#define NK_UI_EN_UPDATE_INSTALL_CANCELLED_TITLE "Install cancelled"
+#define NK_UI_EN_UPDATE_INSTALL_CANCELLED_BODY "You declined the update on Android's prompt. Nothing was changed. Choose Install to try again."
+#define NK_UI_EN_UPDATE_INSTALL_NOT_THIS_APP_TITLE "Can't update this copy"
+#define NK_UI_EN_UPDATE_INSTALL_NOT_THIS_APP_BODY "This copy of Nakagawa is signed with a different key than the release, as a debug or self-built copy is, so Android won't install the release over it. Nothing was changed."
+#define NK_UI_EN_UPDATE_INSTALL_REFUSED_BODY "Android didn't install the update. Nothing was changed. Try again, or get it from the release page."
+#define NK_UI_EN_UPDATE_INSTALL_NO_WINDOW_BODY "Nakagawa's window wasn't open, so Android couldn't ask you. Open Nakagawa and choose Install again."
+#define NK_UI_EN_UPDATE_DOWNLOAD_REMOVED_DEVICE_BODY "The checked download is no longer on this device. Download it again."
 #define NK_UI_EN_UPDATE_INSTALL_LEFT_OUT_BODY "Unpacking left out %.200s." " Windows Security may have removed a file; Protection history in " "Windows Security names the detection. Don't turn Windows Security off."
 #define NK_UI_EN_UPDATE_INSTALL_NO_FILE_LIST_BODY "The ZIP has no file list (SHA256SUMS.txt)." " Windows Security may have removed a file; Protection history in " "Windows Security names the detection. Don't turn Windows Security off."
 

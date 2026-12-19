@@ -1395,9 +1395,60 @@ typedef bool (*PackageNativeRequest)(void *context, const char *url, const char 
 #if defined(_WIN32) || defined(_WIN64)
 static const PackageHttpOpen k_native_open = winhttp_open;
 static const PackageNativeRequest k_native_request = winhttp_open_request;
+#elif defined(__ANDROID__)
+/* The system's own HTTPS client (HttpsGet.java through nk_platform_android_https_get), one GET
+   at a time, under the redirect rule every host keeps (package_http_open_following). It serves
+   the GET-only features (#5102): the update check and download, cover art, the server list and
+   the cheat database, each behind its own switch. Nothing that sends a body uses it. */
+typedef struct {
+    NkAndroidHttps *answer;
+    char location[2048];   /* the size package_http_open_following keeps */
+} AndroidHop;
+
+static bool android_hop_read(void *context, unsigned char *buffer, size_t capacity,
+                             size_t *bytes_read) {
+    return nk_platform_android_https_read(((AndroidHop *)context)->answer, buffer, capacity,
+                                          bytes_read);
+}
+
+static void android_hop_close(void *context) {
+    AndroidHop *hop = (AndroidHop *)context;
+    nk_platform_android_https_close(hop->answer);
+    free(hop);
+}
+
+static bool android_get_once(void *context, const char *url, const char *user_agent,
+                             PackageHttpHop *hop) {
+    (void)context;
+    AndroidHop *state = (AndroidHop *)calloc(1u, sizeof(*state));
+    if (!state) return false;
+    if (!nk_platform_android_https_get(url, user_agent, &hop->status, state->location,
+                                       sizeof(state->location), &hop->has_content_length,
+                                       &hop->content_length, &state->answer)) {
+        free(state);
+        return false;
+    }
+    hop->location = state->location[0] ? state->location : NULL;
+    hop->context = state;
+    hop->read = android_hop_read;
+    hop->close = android_hop_close;
+    return true;
+}
+
+static bool android_open(void *context, const char *url, const char *allowed_hosts,
+                         PackageHttpResponse *response) {
+    return package_http_open_following(android_get_once, NULL, (const PackageHttpOptions *)context,
+                                       url, allowed_hosts, response);
+}
+
+static const PackageHttpOpen k_native_open = android_open;
+static const PackageNativeRequest k_native_request = NULL;
 #else
 static const PackageHttpOpen k_native_open = NULL;
 static const PackageNativeRequest k_native_request = NULL;
+#endif
+
+#if !defined(_WIN32) && !defined(_WIN64)
 
 /* No native transport, so no request to end. */
 PackageHttpCancel *package_http_cancel_create(void) {
@@ -1433,9 +1484,21 @@ void package_http_call_release(PackageHttpCancel *cancel, PackageHttpCallSlot *s
 
 const char *package_builder_native_session_user_agent(const PackageHttpOptions *options,
                                                       char *agent, size_t agent_size) {
-    (void)options;
     if (agent && agent_size) agent[0] = '\0';
+#if defined(__ANDROID__)
+    /* The agent each request of package_http_open_following sends, refused the same way. */
+    const char *user_agent = options && options->user_agent ? options->user_agent
+                                                            : "NakagawaRecomp/PrerequisiteBootstrap";
+    if (strlen(user_agent) >= NK_ACH_USER_AGENT_MAX) {
+        return "refused: the user agent is longer than the transport carries";
+    }
+    if (!agent || agent_size <= strlen(user_agent)) return "refused: no room for the user agent";
+    snprintf(agent, agent_size, "%s", user_agent);
+    return NULL;
+#else
+    (void)options;
     return "refused: this build has no native HTTPS transport";
+#endif
 }
 #endif
 

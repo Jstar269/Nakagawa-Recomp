@@ -2788,7 +2788,11 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                         break;
                     case PLAYER_UPDATE_DOWNLOADING: focus = PLAYER_UI_ID_UPDATE_CANCEL; break;
                     case PLAYER_UPDATE_DOWNLOADED: focus = PLAYER_UI_ID_UPDATE_INSTALL; break;
-                    case PLAYER_UPDATE_INSTALLED: focus = PLAYER_UI_ID_UPDATE_FOLDER; break;
+                    case PLAYER_UPDATE_INSTALLED:
+                        /* Android installs the APK itself: there is no folder to open. */
+                        focus = player_ui_host_is_pc(nk_platform_host_kind())
+                            ? PLAYER_UI_ID_UPDATE_FOLDER : PLAYER_UI_ID_SETTINGS_BACK;
+                        break;
                     case PLAYER_UPDATE_CHECKING:
                     case PLAYER_UPDATE_INSTALLING: focus = PLAYER_UI_ID_SETTINGS_BACK; break;
                     default: focus = PLAYER_UI_ID_UPDATE_CHECK; break;

@@ -2185,6 +2185,41 @@ static void test_install_folder(void) {
     printf("[UPDATE_CHECK_TEST] install folder: PASS\n");
 }
 
+/* Install on Android (part 5 of #5102): what the system installer answered becomes the page's
+   result. Only an install Android finished succeeds; the player's own Cancel on Android's prompt,
+   the permission still to give, another certificate and a refusal each name what happened, and
+   an answer the app does not know is a refusal, never a success. */
+static void test_android_install_outcomes(void) {
+    static const struct {
+        int outcome;
+        bool ok;
+        const char *code;
+    } cases[] = {
+        {NK_ANDROID_UPDATE_INSTALLED, true, ""},
+        {NK_ANDROID_UPDATE_NEEDS_PERMISSION, false, "UPDATE_INSTALL_PERMISSION"},
+        {NK_ANDROID_UPDATE_CANCELLED, false, "UPDATE_INSTALL_CANCELLED"},
+        {NK_ANDROID_UPDATE_NOT_THIS_APP, false, "UPDATE_INSTALL_NOT_THIS_APP"},
+        {NK_ANDROID_UPDATE_FAILED, false, "UPDATE_INSTALL_REFUSED"},
+        {NK_ANDROID_UPDATE_NO_WINDOW, false, "UPDATE_INSTALL_REFUSED"},
+        {42, false, "UPDATE_INSTALL_REFUSED"},
+        {-1, false, "UPDATE_INSTALL_REFUSED"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        NkUpdateError error;
+        snprintf(error.code, sizeof(error.code), "STALE");
+        assert(nk_update_android_install_outcome(cases[i].outcome, &error) == cases[i].ok);
+        assert(strcmp(error.code, cases[i].code) == 0);
+        assert(cases[i].ok ? error.message[0] == '\0' : error.message[0] != '\0');
+        assert(cases[i].ok ? error.title[0] == '\0' : error.title[0] != '\0');
+    }
+    {
+        NkUpdateError error;
+        assert(!nk_update_android_install_outcome(NK_ANDROID_UPDATE_CANCELLED, &error));
+        assert(strstr(error.message, "Nothing was changed") != NULL);
+    }
+    printf("[UPDATE_CHECK_TEST] android install outcomes: PASS\n");
+}
+
 /* An install interrupted mid-unpack leaves "<target>.partial" behind; the next try must
    work without the person deleting it, and must never remove a folder Nakagawa did not
    make (#324). */
@@ -2449,6 +2484,7 @@ int main(void) {
     test_redirect_rule();
     test_install_folder();
     test_interrupted_install_staging();
+    test_android_install_outcomes();
 #if defined(_WIN32) || defined(_WIN64)
     test_install_listed_names();
 #endif
