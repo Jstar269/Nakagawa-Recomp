@@ -268,6 +268,10 @@ struct PlayerUiNk {
     char reset_folders[PLAYER_UI_RESET_FOLDERS][NK_MAX_PATH];
     size_t reset_folder_count;
     bool reset_folders_ready;
+    /* Bundled project licence documents present on disk, cached while on VIEW_PREREQ_ABOUT. */
+    bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
+    bool bundled_license_docs_ready;
+    bool last_license_doc_open;
     char update_folder[NK_MAX_PATH];
     char update_data_folder[NK_MAX_PATH];
     char report_path[NK_MAX_PATH];
@@ -1633,7 +1637,26 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             break;
         case VIEW_ACCESSIBILITY_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY; break;
         case VIEW_ACE_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ACE; break;
-        case VIEW_PREREQ_ABOUT: model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES; break;
+        case VIEW_PREREQ_ABOUT:
+            if (app->license_doc.open) {
+                model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+                model.license_doc_kind = (PlayerUiLicenseDoc)app->license_doc.kind;
+                model.license_doc_lines = app->license_doc.lines;
+                model.license_doc_line_count = app->license_doc.line_count;
+            } else {
+                model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+                if (!player->bundled_license_docs_ready) {
+                    for (size_t doc = 0u; doc < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++doc) {
+                        player->bundled_license_docs[doc] = player_app_bundled_license_path(
+                            app, (PlayerLicenseDocument)doc, NULL, 0u);
+                    }
+                    player->bundled_license_docs_ready = true;
+                }
+                for (size_t doc = 0u; doc < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++doc) {
+                    model.bundled_license_docs[doc] = player->bundled_license_docs[doc];
+                }
+            }
+            break;
         case VIEW_CONFIRM_REMOVE_TOOLS: model.page = PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS; break;
         case VIEW_BUILD_CACHE: model.page = PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE; break;
         case VIEW_UPDATES: model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES; break;
@@ -2825,6 +2848,28 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
     }
     player->last_view = app->active_view;
     if (app->active_view != VIEW_CONFIRM_FACTORY_RESET) player->reset_folders_ready = false;
+    if (app->active_view != VIEW_PREREQ_ABOUT) {
+        player->bundled_license_docs_ready = false;
+        player->last_license_doc_open = false;
+        if (nk_ui_screen_cache(player->ui) != NULL) {
+            nk_ui_set_screen_cache(player->ui, NULL, NULL);
+        }
+    } else if (app->license_doc.open != player->last_license_doc_open) {
+        player->last_license_doc_open = app->license_doc.open;
+        if (app->license_doc.open) {
+            nk_ui_focus(player->ui, PLAYER_UI_ID_SETTINGS_BACK);
+        } else {
+            if (nk_ui_screen_cache(player->ui) != NULL) {
+                nk_ui_set_screen_cache(player->ui, NULL, NULL);
+            }
+            NkUiId doc_btn = app->license_doc.kind == PLAYER_LICENSE_DOC_NOTICE
+                ? PLAYER_UI_ID_SETTINGS_DOC_NOTICE
+                : app->license_doc.kind == PLAYER_LICENSE_DOC_CREDITS
+                    ? PLAYER_UI_ID_SETTINGS_DOC_CREDITS
+                    : PLAYER_UI_ID_SETTINGS_DOC_LICENSE;
+            nk_ui_focus(player->ui, doc_btn);
+        }
+    }
     if (screen == player->flow_screen) return;
     if (app->asking_cancel && (app->active_view == VIEW_BUILDING_PACKAGE ||
                                app->active_view == VIEW_PREREQ_PROGRESS)) {

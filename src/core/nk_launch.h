@@ -66,6 +66,13 @@ enum {
     NK_REDUCE_MOTION_OFF = 2,     /* SR_REDUCE_MOTION=off */
 };
 
+/* High-contrast focus follows the same Automatic/On/Off contract as Reduce motion. */
+enum {
+    NK_HIGH_CONTRAST_FOCUS_SYSTEM = 0,
+    NK_HIGH_CONTRAST_FOCUS_ON = 1,
+    NK_HIGH_CONTRAST_FOCUS_OFF = 2,
+};
+
 /* Typed runtime provider configuration */
 typedef struct {
     int resolution_scale;
@@ -76,6 +83,7 @@ typedef struct {
     bool vsync;
     bool developer_mode;    /* exports SR_DEVELOPER_MODE=1: the runtime's developer HUD and pages (#314) */
     int reduce_motion;      /* NK_REDUCE_MOTION_*, exported as SR_REDUCE_MOTION for the overlay */
+    int high_contrast_focus; /* NK_HIGH_CONTRAST_FOCUS_*, exported as SR_HIGH_CONTRAST_FOCUS */
     bool benchmark_mode;
     bool gui_mode;        /* launch with --gui (interactive GUI) or --sched (headless scheduler) */
     uint32_t headless_accept_presented_frames; /* 0 disables the windowed acceptance checkpoint */

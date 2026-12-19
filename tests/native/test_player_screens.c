@@ -221,6 +221,18 @@ static NkUiTextBackend screen_test_text_backend(void) {
     return backend;
 }
 
+typedef struct {
+    NkUiTextBackend inner;
+    size_t measure_calls;
+} ScreenCountingTextBackend;
+
+static NkUiTextSize screen_counting_measure(void *user, int font, int px,
+                                            const char *s, size_t n) {
+    ScreenCountingTextBackend *ctx = (ScreenCountingTextBackend *)user;
+    ctx->measure_calls++;
+    return ctx->inner.measure(ctx->inner.user, font, px, s, n);
+}
+
 static void set_test_viewport(NkUi *ui, int width, int height) {
     NkUiViewport viewport = {width, height, 1.0f, 100, 100, 0.0f, 0.0f};
     nk_ui_set_viewport(ui, &viewport);
@@ -5802,6 +5814,402 @@ static void test_settings_pages(void) {
               dump_flow_case(FLOW_CONSENT, dump, sizeof(dump)) &&
               (strstr(dump, "ne-time") || strstr(dump, "NE-TIME")),
           "the repair card says the installed tools are incomplete and will be downloaded again");
+    /* #4642: the notices page offers the bundled project documents (LICENSE, NOTICE.md,
+       CREDITS.md) on Android and on desktop even with no downloaded tools, and opens each in
+       the in-app text viewer; when tools exist, Open licence texts stays as before. */
+    {
+        static const struct {
+            NkHostKind host;
+            bool with_tools;
+            const char *name;
+        } hosts[] = {
+            {NK_HOST_ANDROID, false, "Android with no tools"},
+            {NK_HOST_WINDOWS, false, "desktop with no tools"},
+            {NK_HOST_WINDOWS, true, "desktop with tools"}
+        };
+        static const struct {
+            PlayerUiLicenseDoc doc;
+            NkUiId button_id;
+            PlayerUiSettingsOp expected_op;
+            const char *button_label;
+            const char *title_label;
+            const char *sample_line;
+        } docs[PLAYER_UI_LICENSE_DOC_COUNT] = {
+            {PLAYER_UI_LICENSE_DOC_LICENSE, PLAYER_UI_ID_SETTINGS_DOC_LICENSE,
+             PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE, "\"LICENCE\"", "\"Licence\"",
+             "GNU GENERAL PUBLIC LICENSE"},
+            {PLAYER_UI_LICENSE_DOC_NOTICE, PLAYER_UI_ID_SETTINGS_DOC_NOTICE,
+             PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE, "\"NOTICES\"", "\"Notices\"",
+             "Nakagawa Recomp third-party notices"},
+            {PLAYER_UI_LICENSE_DOC_CREDITS, PLAYER_UI_ID_SETTINGS_DOC_CREDITS,
+             PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS, "\"CREDITS\"", "\"Credits\"",
+             "Nakagawa Recomp credits"}
+        };
+        for (size_t h = 0u; h < sizeof(hosts) / sizeof(hosts[0]); ++h) {
+            PlayerUiSettingsModel model;
+            NkUiConfig config;
+            NkUi *ui;
+            memset(&model, 0, sizeof(model));
+            model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+            model.host = hosts[h].host;
+            model.logical_width = 1280.0f;
+            model.logical_height = 720.0f;
+            if (hosts[h].with_tools) {
+                model.tools[0] = "synthetic-compiler 14.2 · GPL-3.0-or-later";
+                model.tool_count = 1u;
+            }
+            for (size_t d = 0u; d < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++d) {
+                model.bundled_license_docs[d] = true;
+            }
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "notices bundled-docs ui created");
+            if (ui != NULL) {
+                set_test_viewport(ui, 1280, 720);
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                (void)end_frame(ui);
+                (void)dump_frame(ui, dump, sizeof(dump));
+                for (size_t d = 0u; d < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++d) {
+                    CHECK(strstr(dump, docs[d].button_label) != NULL,
+                          "notices page lists each bundled project document");
+                }
+                if (hosts[h].with_tools) {
+                    CHECK(strstr(dump, "\"OPEN LICENCE TEXTS\"") != NULL,
+                          "notices page keeps Open licence texts when tools exist");
+                } else {
+                    CHECK(strstr(dump, "\"OPEN LICENCE TEXTS\"") == NULL,
+                          "notices page hides Open licence texts when no tools are downloaded");
+                }
+                nk_ui_destroy(ui);
+            }
+            for (size_t d = 0u; d < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++d) {
+                NkUiEvent activate;
+                PlayerUiAction act;
+                ui = screen_ui_create(&config);
+                CHECK(ui != NULL, "notices doc-activate ui created");
+                if (ui == NULL) continue;
+                set_test_viewport(ui, 1280, 720);
+                nk_ui_focus(ui, docs[d].button_id);
+                memset(&activate, 0, sizeof(activate));
+                activate.type = NK_UI_EV_ACTIVATE;
+                activate.down = true;
+                nk_ui_push_event(ui, &activate);
+                nk_ui_begin(ui, 0.0);
+                act = player_ui_screen_settings(ui, &model);
+                (void)end_frame(ui);
+                CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
+                          (PlayerUiSettingsOp)act.primary == docs[d].expected_op,
+                      "activating a bundled document button requests opening it");
+                nk_ui_destroy(ui);
+            }
+            if (hosts[h].with_tools) {
+                NkUiEvent activate;
+                PlayerUiAction act;
+                ui = screen_ui_create(&config);
+                if (ui != NULL) {
+                    set_test_viewport(ui, 1280, 720);
+                    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS);
+                    memset(&activate, 0, sizeof(activate));
+                    activate.type = NK_UI_EV_ACTIVATE;
+                    activate.down = true;
+                    nk_ui_push_event(ui, &activate);
+                    nk_ui_begin(ui, 0.0);
+                    act = player_ui_screen_settings(ui, &model);
+                    (void)end_frame(ui);
+                    CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
+                              (PlayerUiSettingsOp)act.primary ==
+                                  PLAYER_UI_SETTINGS_OPEN_LICENSE_TEXTS,
+                          "Open licence texts still opens the tools notices folder when tools exist");
+                    nk_ui_destroy(ui);
+                }
+            }
+            (void)hosts[h].name;
+        }
+        /* In-app viewer renders each bundled document's title and lines, and Back leaves it. */
+        for (size_t d = 0u; d < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++d) {
+            const char *lines[2];
+            PlayerUiSettingsModel model;
+            NkUiConfig config;
+            NkUiEvent activate;
+            NkUi *ui;
+            PlayerUiAction act;
+            lines[0] = docs[d].sample_line;
+            lines[1] = "Second line of bundled document.";
+            memset(&model, 0, sizeof(model));
+            model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+            model.host = NK_HOST_ANDROID;
+            model.license_doc_kind = docs[d].doc;
+            model.license_doc_lines = lines;
+            model.license_doc_line_count = 2u;
+            model.logical_width = 1280.0f;
+            model.logical_height = 720.0f;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "license doc viewer ui created");
+            if (ui == NULL) continue;
+            set_test_viewport(ui, 1280, 720);
+            nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_BACK);
+            memset(&activate, 0, sizeof(activate));
+            activate.type = NK_UI_EV_ACTIVATE;
+            activate.down = true;
+            nk_ui_push_event(ui, &activate);
+            nk_ui_begin(ui, 0.0);
+            act = player_ui_screen_settings(ui, &model);
+            (void)end_frame(ui);
+            (void)dump_frame(ui, dump, sizeof(dump));
+            CHECK(strstr(dump, docs[d].title_label) != NULL &&
+                      strstr(dump, docs[d].sample_line) != NULL,
+                  "in-app document viewer displays the document title and text");
+            CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
+                      (PlayerUiSettingsOp)act.primary == PLAYER_UI_SETTINGS_BACK,
+                  "Back leaves the in-app document viewer");
+            nk_ui_destroy(ui);
+        }
+        /* #4642: long licence lines wrap by measured width at Large (125%) and Larger (150%)
+           text sizes on 1280x720 without ellipsis truncation, and continuation rows are
+           reachable in the virtualized scroll range. */
+        {
+            static const int text_sizes[] = {125, 150};
+            const char *long_lines[36];
+            char filler[32][48];
+            long_lines[0] =
+                "Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/> Everyone "
+                "is permitted to copy and distribute verbatim copies of this license document.";
+            long_lines[1] =
+                "https://www.gnu.org/licenses/gpl-3.0-very-long-unbroken-reference-segment/"
+                "with/suffix/UNBROKEN_TAIL_TOKEN";
+            for (size_t i = 0u; i < 32u; ++i) {
+                int n = snprintf(filler[i], sizeof(filler[i]), "Filler licence line %02zu",
+                                 i + 1u);
+                CHECK(n > 0 && (size_t)n < sizeof(filler[i]), "filler licence line formatted");
+                long_lines[2u + i] = filler[i];
+            }
+            long_lines[34] =
+                "Final long line of the licence document that wraps across multiple visual rows "
+                "and ends with FINAL_LINE_REACHABLE_SUFFIX";
+            long_lines[35] = "END_OF_DOCUMENT_MARKER";
+            for (size_t s = 0u; s < sizeof(text_sizes) / sizeof(text_sizes[0]); ++s) {
+                NkUiConfig config;
+                NkUiViewport viewport = {1280, 720, 1.0f, 100, text_sizes[s], 0.0f, 0.0f};
+                PlayerUiSettingsModel model;
+                NkUi *ui;
+                bool saw_fsf = false;
+                bool saw_tail = false;
+                bool saw_unbroken = false;
+                bool saw_final_tail = false;
+                bool saw_end_marker = false;
+                bool saw_ellipsis = false;
+                memset(&config, 0, sizeof(config));
+                config.host = NK_UI_HOST_LAUNCHER;
+                ui = screen_ui_create(&config);
+                CHECK(ui != NULL, "license doc wrap regression ui created");
+                if (ui == NULL) continue;
+                nk_ui_set_viewport(ui, &viewport);
+                memset(&model, 0, sizeof(model));
+                model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+                model.host = NK_HOST_ANDROID;
+                model.license_doc_kind = PLAYER_UI_LICENSE_DOC_LICENSE;
+                model.license_doc_lines = long_lines;
+                model.license_doc_line_count = sizeof(long_lines) / sizeof(long_lines[0]);
+                model.logical_width = 1280.0f;
+                model.logical_height = 720.0f;
+                for (int page = 0; page < 20; ++page) {
+                    NkUiScrollState scroll;
+                    if (page > 0) {
+                        NkUiEvent ev;
+                        memset(&ev, 0, sizeof(ev));
+                        ev.type = NK_UI_EV_PAGE;
+                        ev.dir = NK_UI_DIR_RIGHT;
+                        ev.down = true;
+                        nk_ui_push_event(ui, &ev);
+                    }
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_settings(ui, &model);
+                    (void)end_frame(ui);
+                    (void)dump_frame(ui, dump, sizeof(dump));
+                    if (strstr(dump, "<https://fsf.org/>") != NULL) saw_fsf = true;
+                    if (strstr(dump, "license document.") != NULL) saw_tail = true;
+                    if (strstr(dump, "UNBROKEN_TAIL_TOKEN") != NULL) saw_unbroken = true;
+                    if (strstr(dump, "FINAL_LINE_REACHABLE_SUFFIX") != NULL) {
+                        saw_final_tail = true;
+                    }
+                    if (strstr(dump, "END_OF_DOCUMENT_MARKER") != NULL) saw_end_marker = true;
+                    if (strstr(dump, "\xE2\x80\xA6") != NULL) saw_ellipsis = true;
+                    if (page > 0 &&
+                        nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x002001u),
+                                           &scroll) &&
+                        scroll.offset >= scroll.max_offset - 0.5f) {
+                        break;
+                    }
+                }
+                CHECK(!saw_ellipsis && saw_fsf && saw_tail && saw_unbroken && saw_final_tail &&
+                          saw_end_marker,
+                      "in-app document viewer wraps long lines at Large/Larger text sizes and "
+                      "reaches every suffix by scrolling");
+                nk_ui_destroy(ui);
+            }
+        }
+        /* #4642: wrapped licence rows are cached for the active document, width and font
+           metrics so stationary frames and paging never re-wrap the document from line 0,
+           while text size or width changes rebuild the cache and closing frees it. */
+        {
+            const NkUiId doc_box_id = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x002001u);
+            ScreenCountingTextBackend counter;
+            NkUiTextBackend backend;
+            NkUiConfig config;
+            NkUiViewport viewport = {1280, 720, 1.0f, 100, 100, 0.0f, 0.0f};
+            PlayerUiSettingsModel model;
+            NkUi *ui;
+            const char *doc_lines[400];
+            char doc_buf[400][160];
+            size_t frame1_calls = 0u;
+            size_t frame2_calls = 0u;
+            size_t max_page_calls = 0u;
+            size_t bottom_stationary_calls = 0u;
+            bool reached_bottom = false;
+            size_t scale_rebuild_calls = 0u;
+            size_t scale_cached_calls = 0u;
+            size_t width_rebuild_calls = 0u;
+            size_t width_cached_calls = 0u;
+            NkUiScrollState scroll_wide;
+            NkUiScrollState scroll_narrow;
+            for (size_t i = 0u; i < 399u; ++i) {
+                int n = snprintf(doc_buf[i], sizeof(doc_buf[i]),
+                                 "Licence line %03zu: Copyright (C) 2026 Nakagawa Recomp "
+                                 "contributors, redistributed under the GNU General Public "
+                                 "License version 3 or later.",
+                                 i + 1u);
+                CHECK(n > 0 && (size_t)n < sizeof(doc_buf[i]), "cached doc line formatted");
+                doc_lines[i] = doc_buf[i];
+            }
+            {
+                int n = snprintf(doc_buf[399], sizeof(doc_buf[399]),
+                                 "Final wrapped line of the document ending with "
+                                 "CACHED_TAIL_REACHABLE_MARKER");
+                CHECK(n > 0 && (size_t)n < sizeof(doc_buf[399]), "cached doc tail formatted");
+                doc_lines[399] = doc_buf[399];
+            }
+            memset(&counter, 0, sizeof(counter));
+            counter.inner = nk_ui_text_fixed();
+            backend = counter.inner;
+            backend.user = &counter;
+            backend.measure = screen_counting_measure;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            config.text = &backend;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "license doc cache regression ui created");
+            if (ui != NULL) {
+                nk_ui_set_viewport(ui, &viewport);
+                memset(&model, 0, sizeof(model));
+                model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+                model.host = NK_HOST_ANDROID;
+                model.license_doc_kind = PLAYER_UI_LICENSE_DOC_CREDITS;
+                model.license_doc_lines = doc_lines;
+                model.license_doc_line_count = 400u;
+                model.logical_width = 1280.0f;
+                model.logical_height = 720.0f;
+
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                frame1_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                frame2_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                for (int page = 0; page < 100; ++page) {
+                    NkUiEvent ev;
+                    NkUiScrollState scroll;
+                    memset(&ev, 0, sizeof(ev));
+                    ev.type = NK_UI_EV_PAGE;
+                    ev.dir = NK_UI_DIR_RIGHT;
+                    ev.down = true;
+                    nk_ui_push_event(ui, &ev);
+                    counter.measure_calls = 0u;
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_settings(ui, &model);
+                    if (counter.measure_calls > max_page_calls) {
+                        max_page_calls = counter.measure_calls;
+                    }
+                    (void)end_frame(ui);
+                    if (nk_ui_scroll_state(ui, doc_box_id, &scroll) &&
+                        scroll.max_offset > 0.0f &&
+                        scroll.offset >= scroll.max_offset - 0.5f) {
+                        reached_bottom = true;
+                        break;
+                    }
+                }
+
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                bottom_stationary_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                viewport.text_size_pct = 150;
+                nk_ui_set_viewport(ui, &viewport);
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                scale_rebuild_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                scale_cached_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                memset(&scroll_wide, 0, sizeof(scroll_wide));
+                (void)nk_ui_scroll_state(ui, doc_box_id, &scroll_wide);
+
+                viewport.pixel_w = 640;
+                model.logical_width = 640.0f;
+                nk_ui_set_viewport(ui, &viewport);
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                width_rebuild_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                width_cached_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                memset(&scroll_narrow, 0, sizeof(scroll_narrow));
+                (void)nk_ui_scroll_state(ui, doc_box_id, &scroll_narrow);
+
+                CHECK(frame1_calls >= 400u && frame2_calls == 0u &&
+                          reached_bottom && max_page_calls < frame1_calls / 4u &&
+                          bottom_stationary_calls == 0u,
+                      "in-app document viewer caches wrapped rows across stationary and paged "
+                      "frames without re-measuring the document");
+                CHECK(scale_rebuild_calls >= 400u && scale_cached_calls == 0u &&
+                          width_rebuild_calls >= 400u && width_cached_calls == 0u &&
+                          scroll_narrow.max_offset > scroll_wide.max_offset,
+                      "in-app document viewer rebuilds wrapped row cache when text size or "
+                      "available width changes");
+
+                model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                (void)end_frame(ui);
+                CHECK(nk_ui_screen_cache(ui) == NULL,
+                      "leaving the in-app document viewer frees its wrapped row cache");
+                nk_ui_destroy(ui);
+            }
+        }
+    }
     /* The About page's licence card: the program is GNU GPL version 3. The maintainer decided on
        2026-12-16 (#4754) that the detail (two included parts are version 3 only, Nakagawa's own
        code also allows later versions) lives in the linked notices and NOTICE.md, not on the

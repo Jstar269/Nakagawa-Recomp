@@ -45,11 +45,10 @@ bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event);
    still easing. */
 bool nk_overlay_host_due(const NkOverlayHost *host, double now_s);
 
-/* Whether the pages cut instead of easing: the player's Reduce motion choice, which the
-   launcher exports as SR_REDUCE_MOTION ("on", "off", or "system" for its Automatic).
-   "system", unset (a run started by hand) or anything else follows `system`, the
-   system's own setting, which the host reads again for every frame it draws. */
-bool nk_overlay_reduce_motion(const char *choice, bool system);
+/* The launcher exports Reduce motion and High contrast as "on", "off" or
+   "system" for Automatic. An unset or unknown choice also follows the system
+   preference, which the host reads again for every frame it draws. */
+bool nk_overlay_system_choice(const char *choice, bool system);
 
 /* The image the pause presenter composes the pages in, for a window of window_w x window_h
    pixels at display_scale (#4621). SDL's software renderer draws the pages, and its cost grows

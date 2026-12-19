@@ -703,8 +703,17 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD,   /* VIEW_ACHIEVEMENTS_CARD: the consent card */
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN, /* VIEW_ACHIEVEMENTS_SIGN_IN */
     PLAYER_UI_SETTINGS_PAGE_CHEAT_DB,
-    PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM
+    PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM,
+    PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC
 } PlayerUiSettingsPage;
+
+/* Project licence documents bundled with the app (#4642), matching PlayerLicenseDocument. */
+typedef enum {
+    PLAYER_UI_LICENSE_DOC_LICENSE = 0,
+    PLAYER_UI_LICENSE_DOC_NOTICE,
+    PLAYER_UI_LICENSE_DOC_CREDITS,
+    PLAYER_UI_LICENSE_DOC_COUNT
+} PlayerUiLicenseDoc;
 
 /* What a Settings control asks for (PLAYER_UI_ACTION_SETTINGS). main.c runs the
    player_state handler for each. */
@@ -818,7 +827,10 @@ typedef enum {
     PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE,     /* its card's HOST HERE: the next own address */
     PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN,          /* its card's JOIN ANOTHER DEVICE: the editor */
     PLAYER_UI_SETTINGS_REFRESH_NEWS,             /* the About card's Refresh button */
-    PLAYER_UI_SETTINGS_OPEN_NEWS_LINK            /* choice_index names the item */
+    PLAYER_UI_SETTINGS_OPEN_NEWS_LINK,           /* choice_index names the item */
+    PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE,         /* notices: open bundled LICENSE in-app (#4642) */
+    PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE,          /* notices: open bundled NOTICE.md in-app */
+    PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS          /* notices: open bundled CREDITS.md in-app */
 } PlayerUiSettingsOp;
 
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
@@ -1095,6 +1107,12 @@ typedef struct {
     const char *tools[PLAYER_UI_SETTINGS_TOOLS];
     size_t tool_count;
     bool tools_incomplete;
+    /* Bundled project licence documents present on disk (LICENSE, NOTICE.md, CREDITS.md),
+       and the open document's lines when page == PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC (#4642). */
+    bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
+    PlayerUiLicenseDoc license_doc_kind;
+    const char *const *license_doc_lines;
+    size_t license_doc_line_count;
     /* PSP fonts: one status line per slot (Japanese, the 16 Latin indices,
        Korean) and the last import's result */
     const char *font_lines[18];
@@ -1649,6 +1667,9 @@ enum {
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP = 0x45BBu,
     PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS = 0x45BCu,
     PLAYER_UI_ID_SETTINGS_FONT_DETAILS = 0x45BDu,
+    PLAYER_UI_ID_SETTINGS_DOC_LICENSE = 0x45BEu,      /* notices: open bundled LICENSE (#4642) */
+    PLAYER_UI_ID_SETTINGS_DOC_NOTICE = 0x45BFu,       /* notices: open bundled NOTICE.md */
+    PLAYER_UI_ID_SETTINGS_DOC_CREDITS = 0x45C1u,      /* notices: open bundled CREDITS.md */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,

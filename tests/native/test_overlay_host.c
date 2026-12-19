@@ -30,6 +30,7 @@ int main(void) {
 #else
 
 #include "backend/nk_ui_sdlr.h"
+#include "nk_platform.h"
 #include "nk_ui_theme.h"
 
 #include <SDL3/SDL.h>
@@ -435,18 +436,52 @@ static void set_test_env(const char *name, const char *value) {
 #endif
 }
 
+/* At 1:1 a straight edge of the focused button has a four-pixel white band
+   between two black keylines. Look for a long run, independent of menu position. */
+static bool has_high_contrast_ring(void) {
+    for (int y = 0; y + 8 <= g_canvas.surface->h; ++y) {
+        int run = 0;
+        for (int x = 0; x < g_canvas.surface->w; ++x) {
+            int i = 0;
+            for (; i < 8; ++i) {
+                uint32_t expected = i >= 2 && i < 6 ? 0xFFFFFFFFu : 0x000000FFu;
+                if (pixel(&g_canvas, x, y + i) != expected) break;
+            }
+            run = i == 8 ? run + 1 : 0;
+            if (run >= 32) return true;
+        }
+    }
+    return false;
+}
+
+static void test_high_contrast_focus(void) {
+    set_test_env("SR_HIGH_CONTRAST_FOCUS", "on");
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    CHECK(settle(), "high contrast: menu draws");
+    CHECK(has_high_contrast_ring(), "high contrast on: white ring between black keylines");
+    set_test_env("SR_HIGH_CONTRAST_FOCUS", "off");
+    CHECK(settle(), "high contrast: menu redraws");
+    CHECK(!has_high_contrast_ring(), "high contrast off: no black and white ring");
+    set_test_env("SR_HIGH_CONTRAST_FOCUS", "system");
+    CHECK(settle(), "high contrast: automatic redraws");
+    CHECK(has_high_contrast_ring() == nk_platform_high_contrast(),
+          "high contrast automatic: ring follows the system");
+    nk_overlay_host_close(g_host);
+    set_test_env("SR_HIGH_CONTRAST_FOCUS", NULL);
+}
+
 static void set_reduce_motion(const char *value) { set_test_env("SR_REDUCE_MOTION", value); }
 
 /* The pages ease or cut as the player chose (SR_REDUCE_MOTION, which the launcher
    exports): with motion a focus move eases, and the host keeps drawing until it ends;
    under Reduce motion the move is a cut and nothing is left to draw. */
 static void test_reduce_motion_follows_the_player(void) {
-    CHECK(nk_overlay_reduce_motion("on", false), "reduce motion: on cuts");
-    CHECK(!nk_overlay_reduce_motion("off", true), "reduce motion: off eases");
-    CHECK(nk_overlay_reduce_motion("system", true) && !nk_overlay_reduce_motion("system", false),
+    CHECK(nk_overlay_system_choice("on", false), "reduce motion: on cuts");
+    CHECK(!nk_overlay_system_choice("off", true), "reduce motion: off eases");
+    CHECK(nk_overlay_system_choice("system", true) && !nk_overlay_system_choice("system", false),
           "reduce motion: system follows the system's setting");
-    CHECK(!nk_overlay_reduce_motion(NULL, false) && nk_overlay_reduce_motion(NULL, true) &&
-              nk_overlay_reduce_motion("", true) && !nk_overlay_reduce_motion("bogus", false),
+    CHECK(!nk_overlay_system_choice(NULL, false) && nk_overlay_system_choice(NULL, true) &&
+              nk_overlay_system_choice("", true) && !nk_overlay_system_choice("bogus", false),
           "reduce motion: a run started by hand, or an unknown value, follows the system");
 
     set_reduce_motion("off");
@@ -728,6 +763,7 @@ int main(int argc, char **argv) {
     test_menu_to_settings_and_back();
     test_f1_resumes_and_queue_is_dropped();
     test_render_device_reset_drops_the_textures();
+    test_high_contrast_focus();
     test_pad_lost_and_resize();
     test_reduce_motion_follows_the_player();
     test_canvas_composes_fewer_pixels();

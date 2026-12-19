@@ -1260,6 +1260,14 @@ struct PlayerApp {
     bool prerequisite_cancel_sent;
     bool request_open_folder;
     char requested_open_path[NK_MAX_PATH];
+    /* Bundled licence document open in the in-app viewer on VIEW_PREREQ_ABOUT (#4642). */
+    struct {
+        bool open;
+        int kind;          /* PlayerLicenseDocument */
+        char *text;        /* heap buffer of normalized, wrapped NUL-terminated lines */
+        const char **lines;
+        size_t line_count;
+    } license_doc;
     PlayerUpdateState update;
     NkNewsState news_state;
     NkNewsFeed news_feed;
@@ -2078,16 +2086,17 @@ bool player_app_retry_from_error(PlayerApp *app);
 /* The report Copy details puts on the clipboard: version, problem, code, game,
    disc ID and version, stage, details, log file, the system, the renderer,
    the package check and the last runtime boot events. The user's profile
-   folder is shown as "~" and the user name as "<user>". Only
-   the clipboard sees it; nothing is sent anywhere. Returns its length. */
+   folder is shown as "~", outside paths as "<path>", the user name as
+   "<user>", and the machine name as "<host>". Only the clipboard sees it;
+   nothing is sent anywhere. Returns its length. */
 size_t player_app_format_error_report(const PlayerApp *app, const char *version,
                                       char *out, size_t out_size);
-/* The same report with the profile folder given explicitly: it is shown as
-   "~" (player_display_text_with_home) and the user name, wherever else it
-   appears, as "<user>" (player_dev_log_redact). */
+/* The same report with the profile folder, user name and machine name given
+   explicitly: the profile folder is shown as "~" (player_display_text_with_home),
+   the user name as "<user>" and the machine name as "<host>". */
 size_t player_app_format_error_report_for(const PlayerApp *app, const char *version,
                                           const char *profile, const char *user,
-                                          char *out, size_t out_size);
+                                          const char *host, char *out, size_t out_size);
 
 /* Report this game (docs/ONLINE_FEATURES.md "Reports"). These are links the user
    opens in their own browser; the player makes no network call for them. */
@@ -2117,10 +2126,11 @@ bool player_url_encode_append(const char *in, char *out, size_t out_size, size_t
                               size_t limit);
 /* The new-discussion link in Compatibility reports, title and body filled in
    (at most PLAYER_REPORT_URL_MAX characters). The text passes through the
-   same redaction as Copy details, with this profile folder and user name,
-   before it is encoded. Returns false when out is too small. */
+   same redaction as Copy details, with this profile folder, user name and
+   machine name, before it is encoded. Returns false when out is too small. */
 bool player_report_discussion_url(const PlayerReportFacts *facts, const char *profile,
-                                  const char *user, char *out, size_t out_size);
+                                  const char *user, const char *host,
+                                  char *out, size_t out_size);
 /* The Compatibility reports search for a disc ID. */
 bool player_report_search_url(const char *disc_id, char *out, size_t out_size);
 /* An issue's page. */
@@ -3523,6 +3533,23 @@ bool player_app_open_prerequisite_about(PlayerApp *app);
    nothing, and returns false, when the per-user data folder can't be found. */
 bool player_app_request_open_folder(PlayerApp *app, const char *path);
 bool player_app_request_license_folder(PlayerApp *app);
+/* Project licence documents bundled with the app (APK assets/licenses/ or desktop install,
+   #4642): LICENSE, NOTICE.md and CREDITS.md. */
+typedef enum {
+    PLAYER_LICENSE_DOC_LICENSE = 0,
+    PLAYER_LICENSE_DOC_NOTICE,
+    PLAYER_LICENSE_DOC_CREDITS,
+    PLAYER_LICENSE_DOC_COUNT
+} PlayerLicenseDocument;
+const char *player_license_document_filename(PlayerLicenseDocument doc);
+/* Resolves the bundled file for `doc` (Android bundled assets/licenses/, or beside
+   install_root on desktop). `out_path` may be NULL to only test presence. */
+bool player_app_bundled_license_path(const PlayerApp *app, PlayerLicenseDocument doc,
+                                     char *out_path, size_t out_size);
+/* Reads `doc` into the in-app viewer on VIEW_PREREQ_ABOUT; leaves the view unchanged on error. */
+bool player_app_open_license_document(PlayerApp *app, PlayerLicenseDocument doc);
+/* Closes the in-app document viewer and frees its buffer. */
+void player_app_close_license_document(PlayerApp *app);
 /* Settings > Open data folder / Open logs (#2007): asks the main loop to show the
    per-user data folder (kind NK_PATH_DATA) or the logs folder (NK_PATH_LOGS),
    creating it first so there is something to show. When the folder can't be

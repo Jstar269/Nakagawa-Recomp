@@ -974,6 +974,7 @@ static bool files_identical(const char *left, const char *right) {
 typedef struct {
     char memstick[1024];
     char display[256];  /* "SR_RESOLUTION_SCALE=1;SR_PRESENT_SCALING=sharp;..." (#2150) */
+    char contrast[16];  /* SR_HIGH_CONTRAST_FOCUS */
     char ace[256];      /* SR_ACE */
     char logic_60[16];
     char acceptance_frames[16];
@@ -1007,6 +1008,8 @@ static RepeatLaunchReport read_repeat_launch_report(const char *path) {
             copy_report_value(report.memstick, sizeof(report.memstick), line + 12);
         } else if (strncmp(line, "DISPLAY=", 8) == 0) {
             copy_report_value(report.display, sizeof(report.display), line + 8);
+        } else if (strncmp(line, "CONTRAST=", 9) == 0) {
+            copy_report_value(report.contrast, sizeof(report.contrast), line + 9);
         } else if (strncmp(line, "ACE=", 4) == 0) {
             copy_report_value(report.ace, sizeof(report.ace), line + 4);
         } else if (strncmp(line, "LOGIC_60=", 9) == 0) {
@@ -2250,6 +2253,8 @@ static int repeat_launch_child_mode(void) {
             ok = ok && fprintf(report, "%s%s=%s", i ? ";" : "", display_keys[i],
                                value ? value : "<unset>") >= 0;
         }
+        const char *contrast = getenv("SR_HIGH_CONTRAST_FOCUS");
+        ok = ok && fprintf(report, "\nCONTRAST=%s", contrast ? contrast : "<unset>") >= 0;
         const char *ace = getenv("SR_ACE");
         const char *logic_60 = getenv("SR_EXPERIMENTAL_60HZ");
         const char *acceptance_frames = getenv("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES");
@@ -2689,6 +2694,107 @@ static void test_license_folder_request(void) {
     free(app);
 }
 
+/* Bundled project licence documents (#4642): found in both the Android unpacked
+   assets/licenses/ layout and the desktop bin/../ layout, opened into the in-app
+   viewer without needing downloaded build tools, and closed cleanly. */
+static void test_bundled_license_documents(void) {
+    char base[NK_MAX_PATH];
+    char android_dir[NK_MAX_PATH];
+    char desktop_dir[NK_MAX_PATH];
+    char desktop_bin[NK_MAX_PATH];
+    char empty_dir[NK_MAX_PATH];
+    char file_path[NK_MAX_PATH];
+    char resolved[NK_MAX_PATH];
+    char sep = nk_platform_path_separator();
+    static const struct {
+        PlayerLicenseDocument doc;
+        const char *filename;
+        const char *body;
+    } docs[PLAYER_LICENSE_DOC_COUNT] = {
+        {PLAYER_LICENSE_DOC_LICENSE, "LICENSE", "GNU GENERAL PUBLIC LICENSE\nVersion 3\n"},
+        {PLAYER_LICENSE_DOC_NOTICE, "NOTICE.md", "# Notices\nProject third-party notices.\n"},
+        {PLAYER_LICENSE_DOC_CREDITS, "CREDITS.md", "# Credits\nThe Nakagawa Recomp authors.\n"}
+    };
+    int n = snprintf(base, sizeof(base), "%s%ctest_bundled_licenses_%lu",
+                     SR_SELFTEST_BUILD_ROOT, sep, (unsigned long)time(NULL));
+    assert(n > 0 && (size_t)n < sizeof(base));
+    n = snprintf(android_dir, sizeof(android_dir), "%s%candroid_app%cassets%clicenses",
+                 base, sep, sep, sep);
+    assert(n > 0 && (size_t)n < sizeof(android_dir));
+    assert(nk_platform_mkdir_p(android_dir));
+    n = snprintf(desktop_dir, sizeof(desktop_dir), "%s%cdesktop_pkg", base, sep);
+    assert(n > 0 && (size_t)n < sizeof(desktop_dir));
+    n = snprintf(desktop_bin, sizeof(desktop_bin), "%s%cbin", desktop_dir, sep);
+    assert(n > 0 && (size_t)n < sizeof(desktop_bin));
+    assert(nk_platform_mkdir_p(desktop_bin));
+    /* Two levels under base, so the lookup's ../ and ../../ candidates stay inside this
+       test's own folder and never reach build/, where a package step stages NOTICE.md. */
+    n = snprintf(empty_dir, sizeof(empty_dir), "%s%cempty%cinstall", base, sep, sep);
+    assert(n > 0 && (size_t)n < sizeof(empty_dir));
+    assert(nk_platform_mkdir_p(empty_dir));
+
+    for (size_t i = 0u; i < (size_t)PLAYER_LICENSE_DOC_COUNT; ++i) {
+        FILE *f;
+        n = snprintf(file_path, sizeof(file_path), "%s%c%s", android_dir, sep, docs[i].filename);
+        assert(n > 0 && (size_t)n < sizeof(file_path));
+        f = fopen(file_path, "wb");
+        assert(f != NULL);
+        assert(fwrite(docs[i].body, 1u, strlen(docs[i].body), f) == strlen(docs[i].body));
+        fclose(f);
+
+        n = snprintf(file_path, sizeof(file_path), "%s%c%s", desktop_dir, sep, docs[i].filename);
+        assert(n > 0 && (size_t)n < sizeof(file_path));
+        f = fopen(file_path, "wb");
+        assert(f != NULL);
+        assert(fwrite(docs[i].body, 1u, strlen(docs[i].body), f) == strlen(docs[i].body));
+        fclose(f);
+    }
+
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+
+    /* (a) Android-style unpacked assets/licenses/ layout with no downloaded tools. */
+    n = snprintf(app->install_root, sizeof(app->install_root), "%s%candroid_app", base, sep);
+    assert(n > 0 && (size_t)n < sizeof(app->install_root));
+    for (size_t i = 0u; i < (size_t)PLAYER_LICENSE_DOC_COUNT; ++i) {
+        assert(player_app_bundled_license_path(app, docs[i].doc, resolved, sizeof(resolved)));
+        assert(strstr(resolved, docs[i].filename) != NULL);
+        assert(player_app_open_license_document(app, docs[i].doc));
+        assert(app->active_view == VIEW_PREREQ_ABOUT);
+        assert(app->license_doc.open);
+        assert(app->license_doc.kind == (int)docs[i].doc);
+        assert(app->license_doc.line_count >= 2u);
+        assert(strncmp(app->license_doc.lines[0], docs[i].body, 8u) == 0);
+        player_app_close_license_document(app);
+        assert(!app->license_doc.open);
+        assert(app->license_doc.line_count == 0u);
+    }
+
+    /* (b) Desktop release layout (bin/ beside ../LICENSE, ../NOTICE.md, ../CREDITS.md). */
+    n = snprintf(app->install_root, sizeof(app->install_root), "%s", desktop_bin);
+    assert(n > 0 && (size_t)n < sizeof(app->install_root));
+    for (size_t i = 0u; i < (size_t)PLAYER_LICENSE_DOC_COUNT; ++i) {
+        assert(player_app_bundled_license_path(app, docs[i].doc, resolved, sizeof(resolved)));
+        assert(player_app_open_license_document(app, docs[i].doc));
+        assert(app->license_doc.open);
+        assert(app->license_doc.line_count >= 2u);
+        player_app_close_license_document(app);
+    }
+
+    /* Missing documents return false without opening the viewer. */
+    app->active_view = VIEW_SETTINGS;
+    n = snprintf(app->install_root, sizeof(app->install_root), "%s", empty_dir);
+    assert(n > 0 && (size_t)n < sizeof(app->install_root));
+    for (size_t i = 0u; i < (size_t)PLAYER_LICENSE_DOC_COUNT; ++i) {
+        assert(!player_app_bundled_license_path(app, docs[i].doc, resolved, sizeof(resolved)));
+        assert(!player_app_open_license_document(app, docs[i].doc));
+        assert(!app->license_doc.open);
+        assert(app->active_view == VIEW_SETTINGS);
+    }
+
+    free(app);
+}
+
 /* Decodes one query value of a report link (up to the next '&'), or returns
    false on a malformed escape. */
 static bool report_query_value(const char *url, const char *key, char *out, size_t out_size) {
@@ -2787,7 +2893,7 @@ static void test_report_this_game(void) {
         "v0.0.2-dev (commit 3efc890)", "Windows (x86-64)",
         "stopped at unsupported-import-scenetadhocinit"
     };
-    assert(player_report_discussion_url(&facts, RP_HOME, user, url, sizeof(url)));
+    assert(player_report_discussion_url(&facts, RP_HOME, user, NULL, url, sizeof(url)));
     assert(strncmp(url, "https://github.com/Jstar269/nakagawa-recomp/discussions/new"
                         "?category=compatibility-reports&title=", 97) == 0);
     assert(strlen(url) <= PLAYER_REPORT_URL_MAX);
@@ -2819,7 +2925,7 @@ static void test_report_this_game(void) {
         PlayerReportFacts big = facts;
         big.title_name = long_title;
         big.problem = long_title;
-        assert(player_report_discussion_url(&big, RP_HOME, user, url, sizeof(url)));
+        assert(player_report_discussion_url(&big, RP_HOME, user, NULL, url, sizeof(url)));
         assert(strlen(url) <= PLAYER_REPORT_URL_MAX);
         assert(report_url_is_encoded(url));
         assert(report_query_value(url, "title", value, sizeof(value)));
@@ -2829,7 +2935,7 @@ static void test_report_this_game(void) {
         assert(strstr(value, "### What I saw") != NULL);
         /* A buffer smaller than the cap still ends on a whole escape. */
         char small[300];
-        assert(player_report_discussion_url(&big, RP_HOME, user, small, sizeof(small)));
+        assert(player_report_discussion_url(&big, RP_HOME, user, NULL, small, sizeof(small)));
         assert(strlen(small) < sizeof(small) && report_url_is_encoded(small));
     }
 
@@ -2866,7 +2972,7 @@ static void test_report_this_game(void) {
             app->games[0].title_name, app->games[0].disc_id, app->games[0].disc_version,
             "v0.0.2-dev", player_platform_name(), value
         };
-        assert(player_report_discussion_url(&from_card, RP_HOME, user, url, sizeof(url)));
+        assert(player_report_discussion_url(&from_card, RP_HOME, user, NULL, url, sizeof(url)));
         assert(strstr(url, "Synthetic") == NULL && strstr(url, "synthetic") == NULL);
         assert(strstr(url, "%5C") == NULL && strstr(url, "%2Fsrv") == NULL);
         assert(strstr(url, "path") == NULL && strstr(url, "AppData") == NULL);
@@ -2876,7 +2982,7 @@ static void test_report_this_game(void) {
         /* A user name that is also part of the game's own title is still redacted. */
         PlayerReportFacts named = from_card;
         named.title_name = "Synthetic Example Tennis";
-        assert(player_report_discussion_url(&named, RP_HOME, user, url, sizeof(url)));
+        assert(player_report_discussion_url(&named, RP_HOME, user, NULL, url, sizeof(url)));
         assert(strstr(url, "Synthetic") == NULL);
         assert(strstr(url, "%3Cuser%3E%20Tennis") != NULL);
         /* The fields the link does read: a profile path in the problem or the title goes out
@@ -2890,7 +2996,7 @@ static void test_report_this_game(void) {
             PlayerReportFacts pathy = from_card;
             pathy.problem = "stopped at " RP_HOME RP_SEP "x";
             pathy.title_name = RP_HOME RP_SEP "Game";
-            assert(player_report_discussion_url(&pathy, RP_HOME, user, url, sizeof(url)));
+            assert(player_report_discussion_url(&pathy, RP_HOME, user, NULL, url, sizeof(url)));
             const char *first = strstr(url, "~" RP_SEP_ENCODED "x");
             assert(first != NULL && strstr(first + 1, "~" RP_SEP_ENCODED "x") != NULL);
             first = strstr(url, "~" RP_SEP_ENCODED "Game");
@@ -2909,7 +3015,7 @@ static void test_report_this_game(void) {
             PlayerReportFacts cut = from_card;
             cut.title_name = straddle;
             cut.problem = straddle;
-            assert(player_report_discussion_url(&cut, RP_HOME, user, url, sizeof(url)));
+            assert(player_report_discussion_url(&cut, RP_HOME, user, NULL, url, sizeof(url)));
             assert(strstr(url, "Synth") == NULL);
             assert(report_query_value(url, "title", value, sizeof(value)));
             assert(report_utf8_valid(value));
@@ -2921,7 +3027,7 @@ static void test_report_this_game(void) {
         assert(player_error_known_issue(&app->last_error) == 1139u);
         static char report[PLAYER_ERROR_DETAILS_MAX + 4096];
         assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
-                                                  RP_HOME, user, report, sizeof(report)) > 0);
+                                                  RP_HOME, user, NULL, report, sizeof(report)) > 0);
         assert(strstr(report, "Nakagawa Recomp v0.0.2-dev (commit 3efc890)\n") != NULL);
         assert(strstr(report, "Disc version: 1.00\n") != NULL);
         assert(strstr(report, "Boundary: unsupported-import-scenetadhocinit\n") != NULL);
@@ -2933,6 +3039,157 @@ static void test_report_this_game(void) {
         assert(strstr(report, "Synthetic") == NULL && strstr(report, "synthetic-example") == NULL);
         assert(strstr(report, "%USERPROFILE%") == NULL);
         assert(strstr(report, "Runtime source: ") == NULL);
+
+        /* #4489: Copy details and the report link mask paths outside the profile folder
+           with the same rule as tools/nk_core/report_bundle.py (redact_text): drive,
+           file:///, \\?\, WSL /mnt/<letter>/ and UNC paths become "<path>", other
+           accounts' Windows/POSIX profile shapes become "~", and generic profile names
+           such as Public stay readable. Expected strings below match what
+           report_bundle.redact_text returns for the same inputs. */
+        {
+#define RP_USERS "Us" "ers"
+#define RP_HOMEDIR "ho" "me"
+            ErrorState saved_error = app->last_error;
+            const char *outside_log = SR_SELFTEST_BUILD_ROOT "/player_state_outside_mask-last.txt";
+            char long_event[PLAYER_DEV_LOG_LINE_MAX + 96];
+            size_t prefix_len = (size_t)snprintf(long_event, sizeof(long_event),
+                                                 "BOOT_EVENT phase=long path=D:\\MorganVale\\");
+            assert(prefix_len > 0 && prefix_len + 260u < sizeof(long_event));
+            memset(long_event + prefix_len, 'a', 260u);
+            long_event[prefix_len + 260u] = '\n';
+            long_event[prefix_len + 261u] = '\0';
+
+            char log_body[1024];
+            int log_n = snprintf(
+                log_body, sizeof(log_body),
+                "BOOT_EVENT phase=mount iso=D:\\MorganVale\\Games\\disc.iso, "
+                "unc=\\\\NASBOX\\MorganVale\\psp, wsl=/mnt/d/MorganVale/isos\n"
+                "BOOT_EVENT phase=profile other=C:\\" RP_USERS "\\MorganVale\\AppData, "
+                "posix=/" RP_HOMEDIR "/morganvale/.local\n"
+                "%s",
+                long_event);
+            assert(log_n > 0 && (size_t)log_n < sizeof(log_body));
+            write_text_file(outside_log, log_body);
+
+            snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
+                     "Cannot open D:\\MorganVale\\Games\\disc.iso, "
+                     "file:///E:/MorganVale/alt.iso, or \\\\?\\F:\\MorganVale\\raw.iso; "
+                     "see C:\\" RP_USERS "\\Public\\Documents");
+            snprintf(app->last_error.details, sizeof(app->last_error.details),
+                     "Share \\\\NASBOX\\MorganVale\\psp, wsl /mnt/d/MorganVale/isos; "
+                     "other C:\\" RP_USERS "\\MorganVale\\AppData and "
+                     "/" RP_HOMEDIR "/morganvale/.local; "
+                     "self " RP_HOME RP_SEP "x (Synthetic Example)");
+            snprintf(app->last_error.log_file_path, sizeof(app->last_error.log_file_path),
+                     "%s", outside_log);
+
+            assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
+                                                      RP_HOME, user, NULL, report,
+                                                      sizeof(report)) > 0);
+            assert(strstr(report, "Morgan") == NULL && strstr(report, "morgan") == NULL);
+            assert(strstr(report, "Vale") == NULL && strstr(report, "vale") == NULL);
+            assert(strstr(report, "Synthetic") == NULL && strstr(report, "synthetic-example") == NULL);
+            assert(strstr(report, "%USERPROFILE%") == NULL);
+            assert(strstr(report,
+                          "Reason: Cannot open <path>, <path>, or <path>; "
+                          "see C:\\" RP_USERS "\\Public\\Documents" "\n") != NULL);
+            assert(strstr(report,
+                          "Details: Share <path>, wsl <path>; "
+                          "other ~\\AppData and ~/.local; "
+                          "self ~" RP_SEP "x (<user>)\n") != NULL);
+            assert(strstr(report,
+                          "  BOOT_EVENT phase=mount iso=<path>, unc=<path>, wsl=<path>\n") != NULL);
+            assert(strstr(report,
+                          "  BOOT_EVENT phase=profile other=~\\AppData, posix=~/.local\n") != NULL);
+            assert(strstr(report, "  BOOT_EVENT phase=long path=<path>\n") != NULL);
+
+            /* An outside data root in Log file: itself is masked to <path>. */
+            snprintf(app->last_error.log_file_path, sizeof(app->last_error.log_file_path),
+                     "D:\\MorganVale\\Data\\logs\\game-TEST00042-last.txt");
+            assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
+                                                      RP_HOME, user, NULL, report,
+                                                      sizeof(report)) > 0);
+            assert(strstr(report, "Morgan") == NULL && strstr(report, "Vale") == NULL);
+            assert(strstr(report, "Log file: <path>\n") != NULL);
+
+            /* Report link: an outside path in the problem text leaves no trace of the name. */
+            PlayerReportFacts outside_link = from_card;
+            outside_link.problem = "Cannot open D:\\MorganVale\\Games\\disc.iso";
+            assert(player_report_discussion_url(&outside_link, RP_HOME, user, NULL,
+                                                url, sizeof(url)));
+            assert(strstr(url, "Morgan") == NULL && strstr(url, "morgan") == NULL);
+            assert(strstr(url, "Vale") == NULL && strstr(url, "vale") == NULL);
+            assert(strstr(url, "%3Cpath%3E") != NULL);
+
+            /* #4489: machine name redaction matches report_bundle.redact_text: replaced as a
+               whole word with <host> after the account name pass, leaving words that merely
+               contain it alone, and ignoring 1-character names. */
+            {
+                static const char host[] = "ZEBRA-QUILL-42";
+                snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
+                         "Node ZEBRA-QUILL-42 saw ZEBRA-QUILL-420 and D:\\MorganVale\\disc.iso");
+                snprintf(app->last_error.details, sizeof(app->last_error.details),
+                         "On ZEBRA-QUILL-42 for Synthetic Example (tag MYZEBRA-QUILL-42, "
+                         "self " RP_HOME RP_SEP "x)");
+                snprintf(app->last_error.log_file_path, sizeof(app->last_error.log_file_path),
+                         "%s", outside_log);
+                assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
+                                                          RP_HOME, user, host, report,
+                                                          sizeof(report)) > 0);
+                assert(strstr(report,
+                              "Reason: Node <host> saw ZEBRA-QUILL-420 and <path>\n") != NULL);
+                assert(strstr(report,
+                              "Details: On <host> for <user> (tag MYZEBRA-QUILL-42, "
+                              "self ~" RP_SEP "x)\n") != NULL);
+                assert(strstr(report, "ZEBRA-QUILL-42 ") == NULL);
+                assert(strstr(report, "Morgan") == NULL && strstr(report, "Synthetic") == NULL);
+
+                /* A single-character host name is left alone, like the account name. */
+                snprintf(app->last_error.details, sizeof(app->last_error.details),
+                         "Drive Z and token Z stay");
+                assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
+                                                          RP_HOME, user, "Z", report,
+                                                          sizeof(report)) > 0);
+                assert(strstr(report, "Details: Drive Z and token Z stay\n") != NULL);
+                assert(strstr(report, "<host>") == NULL);
+
+                if (nk_platform_host_kind() == NK_HOST_WINDOWS) {
+                    snprintf(app->last_error.details, sizeof(app->last_error.details),
+                             "Lowercase zebra-quill-42 masked on Windows");
+                    assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
+                                                              RP_HOME, user, host, report,
+                                                              sizeof(report)) > 0);
+                    assert(strstr(report, "Details: Lowercase <host> masked on Windows\n") != NULL);
+                    assert(strstr(report, "zebra-quill-42") == NULL);
+                }
+
+                /* Report link masks the host name as a whole word too. */
+                PlayerReportFacts host_link = from_card;
+                host_link.problem = "Host ZEBRA-QUILL-42 vs ZEBRA-QUILL-420";
+                assert(player_report_discussion_url(&host_link, RP_HOME, user, host,
+                                                    url, sizeof(url)));
+                assert(strstr(url, "%3Chost%3E") != NULL);
+                assert(strstr(url, "ZEBRA-QUILL-420") != NULL);
+                assert(strstr(url, "ZEBRA-QUILL-42%20") == NULL);
+
+                /* Production wrappers read COMPUTERNAME / HOSTNAME from the environment. */
+                const bool windows = nk_platform_host_kind() == NK_HOST_WINDOWS;
+                const char *host_var = windows ? "COMPUTERNAME" : "HOSTNAME";
+                char saved_host[256];
+                int had_host = nk_platform_env_utf8(host_var, saved_host, sizeof(saved_host));
+                native_test_set_env(host_var, host);
+                snprintf(app->last_error.details, sizeof(app->last_error.details),
+                         "Env host ZEBRA-QUILL-42 and ZEBRA-QUILL-420");
+                assert(player_app_format_error_report(app, "v0.0.2-dev", report,
+                                                      sizeof(report)) > 0);
+                native_test_set_env(host_var, had_host == 1 ? saved_host : NULL);
+                assert(strstr(report, "Details: Env host <host> and ZEBRA-QUILL-420\n") != NULL);
+            }
+
+            app->last_error = saved_error;
+#undef RP_USERS
+#undef RP_HOMEDIR
+        }
 
         /* #2875: the report names the runtime source commit the package records, beside
            the player commit; an unknown one says why; a package without the record shows
@@ -2950,7 +3207,8 @@ static void test_report_this_game(void) {
             player_app_runtime_package_cache_set_runtime_source(
                 app, subject, "89abcdef0123456789abcdef0123456789abcdef", "install-record", "");
             assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
-                                                      RP_HOME, user, report, sizeof(report)) > 0);
+                                                      RP_HOME, user, NULL, report,
+                                                      sizeof(report)) > 0);
             assert(strstr(report, "Package: ") == NULL);
             assert(strstr(report, "Runtime source: ") == NULL);
             ErrorState stop_card = app->last_error;
@@ -2963,35 +3221,40 @@ static void test_report_this_game(void) {
             app->build_session.iso_path[0] = '\0';
             assert(player_app_error_subject_index(app, &app->last_error) == subject);
             assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
-                                                      RP_HOME, user, report, sizeof(report)) > 0);
+                                                      RP_HOME, user, NULL, report,
+                                                      sizeof(report)) > 0);
             assert(strstr(report, "Package: ready, identity 0123456789ab\n") != NULL);
             assert(strstr(report, "Runtime source: 89abcdef0123456789abcdef0123456789abcdef"
                                   " (install record)\n") != NULL);
             player_app_runtime_package_cache_store(app, subject, &app->games[subject], true,
                                                    NULL, NK_RUNTIME_PACKAGE_OK, true, 2u);
             assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
-                                                      RP_HOME, user, report, sizeof(report)) > 0);
+                                                      RP_HOME, user, NULL, report,
+                                                      sizeof(report)) > 0);
             assert(strstr(report, "Runtime source: 89abcdef0123456789abcdef0123456789abcdef"
                                   " (install record)\n") != NULL);
             player_app_runtime_package_cache_set_runtime_source(
                 app, subject, "", "unknown",
                 "the source tree has no install record and no git metadata");
             assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
-                                                      RP_HOME, user, report, sizeof(report)) > 0);
+                                                      RP_HOME, user, NULL, report,
+                                                      sizeof(report)) > 0);
             assert(strstr(report, "Runtime source: unknown (the source tree has no install "
                                   "record and no git metadata)\n") != NULL);
             /* A reason never adds a report line of its own. */
             player_app_runtime_package_cache_set_runtime_source(
                 app, subject, "", "unknown", "none\nPackage: forged\r\nReason: forged");
             assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
-                                                      RP_HOME, user, report, sizeof(report)) > 0);
+                                                      RP_HOME, user, NULL, report,
+                                                      sizeof(report)) > 0);
             assert(strstr(report, "Runtime source: unknown (none Package: forged  Reason: "
                                   "forged)\n") != NULL);
             assert(strstr(report, "\nPackage: forged") == NULL &&
                    strstr(report, "\nReason: forged") == NULL);
             player_app_runtime_package_cache_set_runtime_source(app, subject, "", "", "");
             assert(player_app_format_error_report_for(app, "v0.0.2-dev (commit 3efc890)",
-                                                      RP_HOME, user, report, sizeof(report)) > 0);
+                                                      RP_HOME, user, NULL, report,
+                                                      sizeof(report)) > 0);
             assert(strstr(report, "Runtime source: ") == NULL);
             app->last_error = stop_card;
         }
@@ -4437,7 +4700,7 @@ static void test_every_error_code_has_a_friendly_card(void) {
     assert(strstr(app->last_error.details, "artifacts list is missing") != NULL);
     {
         char report[4096];
-        (void)player_app_format_error_report_for(app, "0.0.0", NULL, NULL, report,
+        (void)player_app_format_error_report_for(app, "0.0.0", NULL, NULL, NULL, report,
                                                  sizeof(report));
         assert(strstr(report, "Code: PREREQUISITE_MANIFEST_INVALID") != NULL);
         assert(strstr(report, "artifacts list is missing") != NULL);
@@ -4504,7 +4767,7 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
         /* The launcher's reasons do not all say what to change: the card does not promise it. */
         assert(strstr(app->last_error.message, "what to change") == NULL);
         assert(strcmp(app->last_error.boundary_text, prepare[i].reason) == 0);
-        (void)player_app_format_error_report_for(app, "0.0.0", NULL, NULL, report,
+        (void)player_app_format_error_report_for(app, "0.0.0", NULL, NULL, NULL, report,
                                                  sizeof(report));
         assert(strstr(report, prepare[i].code) != NULL);
         assert(strstr(report, prepare[i].reason) != NULL);
@@ -4543,7 +4806,7 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
         assert(strstr(app->last_error.message, "moved") == NULL);
         assert(strstr(app->last_error.message, "put it back") == NULL);
         assert(strstr(app->last_error.message, "Copy details") != NULL);
-        (void)player_app_format_error_report_for(app, "0.0.0", profile, NULL, report,
+        (void)player_app_format_error_report_for(app, "0.0.0", profile, NULL, NULL, report,
                                                  sizeof(report));
         assert(strstr(report, fix) != NULL);
         assert(strstr(report, profile) == NULL);
@@ -4563,7 +4826,8 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
     assert(strstr(app->last_error.message, "TEST00042") == NULL);
     assert(strstr(app->last_error.message, "Copy details") != NULL);
     assert(strcmp(app->last_error.boundary_text, spawn_reason) == 0);
-    (void)player_app_format_error_report_for(app, "0.0.0", NULL, NULL, report, sizeof(report));
+    (void)player_app_format_error_report_for(app, "0.0.0", NULL, NULL, NULL, report,
+                                             sizeof(report));
     assert(strstr(report, "PROCESS_SPAWN_FAILED") != NULL);
     assert(strstr(report, spawn_reason) != NULL);
     free(work);
@@ -5101,24 +5365,103 @@ static void test_error_cards_are_plain(void) {
         const bool windows = nk_platform_host_kind() == NK_HOST_WINDOWS;
         char profile[MAX_PATH_LEN];
         char user[256];
+        char host[256];
         char shown_home[NATIVE_TEST_PATH_MAX + 128];
+        char shown_shape[NATIVE_TEST_PATH_MAX + 128];
+        char shown_user[NATIVE_TEST_PATH_MAX + 128];
         char shown[NATIVE_TEST_PATH_MAX + 128];
         char expected[NATIVE_TEST_PATH_MAX + 160];
         if (nk_platform_env_utf8(windows ? "USERPROFILE" : "HOME", profile, sizeof(profile)) != 1)
             profile[0] = '\0';
         if (nk_platform_env_utf8(windows ? "USERNAME" : "USER", user, sizeof(user)) != 1)
             user[0] = '\0';
+        if (nk_platform_env_utf8(windows ? "COMPUTERNAME" : "HOSTNAME", host, sizeof(host)) != 1)
+            host[0] = '\0';
         (void)player_display_text_with_home(report_run_log, profile, shown_home,
                                             sizeof(shown_home));
-        assert(player_dev_log_redact(shown_home, NULL, user, shown, sizeof(shown)));
-        snprintf(expected, sizeof(expected), "Log file: %s\n", shown);
+        /* When the build root sits under a real POSIX/Windows home folder while test
+           isolation points HOME/USERPROFILE at a temp folder, player_report_redact's
+           profile-shape pass masks that prefix to "~" before outside-path masking. */
+        snprintf(shown_shape, sizeof(shown_shape), "%s", shown_home);
+        {
+            const char *rest = NULL;
+            if (strncmp(shown_home, "/var/ho" "me/", 10) == 0) rest = shown_home + 10;
+            else if (strncmp(shown_home, "/var/Us" "ers/", 11) == 0) rest = shown_home + 11;
+            else if (strncmp(shown_home, "/ho" "me/", 6) == 0) rest = shown_home + 6;
+            else if (strncmp(shown_home, "/Us" "ers/", 7) == 0) rest = shown_home + 7;
+            else if (isalpha((unsigned char)shown_home[0]) && shown_home[1] == ':' &&
+                     (shown_home[2] == '/' || shown_home[2] == '\\')) {
+                const char *q = shown_home + 3;
+                while (*q == '/' || *q == '\\') ++q;
+                if ((q[0] == 'U' || q[0] == 'u') && (q[1] == 'S' || q[1] == 's') &&
+                    (q[2] == 'E' || q[2] == 'e') && (q[3] == 'R' || q[3] == 'r') &&
+                    (q[4] == 'S' || q[4] == 's') && (q[5] == '/' || q[5] == '\\')) {
+                    rest = q + 6;
+                    while (*rest == '/' || *rest == '\\') ++rest;
+                }
+            }
+            if (rest != NULL && *rest != '\0' && *rest != '/' && *rest != '\\') {
+                const char *end = rest;
+                while (*end != '\0' && *end != '/' && *end != '\\') ++end;
+                size_t nlen = (size_t)(end - rest);
+                bool generic =
+                    (nlen == 6 && strncmp(rest, "Public", 6) == 0) ||
+                    (nlen == 7 && strncmp(rest, "Default", 7) == 0) ||
+                    (nlen == 6 && strncmp(rest, "Shared", 6) == 0) ||
+                    (nlen == 5 && strncmp(rest, "Guest", 5) == 0);
+                if (!generic) {
+                    snprintf(shown_shape, sizeof(shown_shape), "~%s", end);
+                }
+            }
+        }
+        bool masked_outside =
+            (isalpha((unsigned char)shown_shape[0]) && shown_shape[1] == ':' &&
+             (shown_shape[2] == '/' || shown_shape[2] == '\\')) ||
+            (shown_shape[0] == '\\' && shown_shape[1] == '\\') ||
+            (strncmp(shown_shape, "/mnt/", 5) == 0 && isalpha((unsigned char)shown_shape[5]) &&
+             (shown_shape[6] == '/' || shown_shape[6] == '\\'));
+        assert(player_dev_log_redact(shown_shape, NULL, user, shown_user, sizeof(shown_user)));
+        {
+            size_t hlen = strlen(host);
+            size_t out_used = 0;
+            const char *p = shown_user;
+            while (*p != '\0' && out_used + 1 < sizeof(shown)) {
+                bool match = false;
+                if (hlen >= 2u &&
+                    (p == shown_user || !(isalnum((unsigned char)p[-1]) || p[-1] == '_' ||
+                                          p[-1] == '-' || p[-1] == '.'))) {
+                    size_t k = 0;
+                    while (k < hlen && p[k] != '\0' && nk_platform_path_chars_equal(p[k], host[k])) {
+                        ++k;
+                    }
+                    if (k == hlen && !(isalnum((unsigned char)p[k]) || p[k] == '_' ||
+                                       p[k] == '-' || p[k] == '.')) {
+                        match = true;
+                    }
+                }
+                if (match) {
+                    assert(out_used + 6u < sizeof(shown));
+                    memcpy(shown + out_used, "<host>", 6u);
+                    out_used += 6u;
+                    p += hlen;
+                } else {
+                    shown[out_used++] = *p++;
+                }
+            }
+            shown[out_used] = '\0';
+        }
+        int expected_n = snprintf(expected, sizeof(expected), "Log file: %s\n",
+                                  masked_outside ? "<path>" : shown);
+        assert(expected_n > 0 && (size_t)expected_n < sizeof(expected));
         char *log_line = strstr(report, "\nLog file: ");
         assert(log_line != NULL);
         assert(strncmp(log_line + 1, expected, strlen(expected)) == 0);
         /* Start at the checked line's trailing newline to include the next line. */
         const char *log_end = log_line + strlen(expected);
         assert(strstr(log_end, "\nLog file: ") == NULL);
-        assert(strstr(log_line, "/player_state_report_TEST00042-last.txt\n") != NULL);
+        if (!masked_outside) {
+            assert(strstr(log_line, "/player_state_report_TEST00042-last.txt\n") != NULL);
+        }
         if (strlen(profile) > 3u) assert(strstr(report, profile) == NULL);
 
         /* Keep rejecting unrelated Windows paths before and after the checked line. */
@@ -5138,7 +5481,7 @@ static void test_error_cards_are_plain(void) {
         static const char user[] = "nk-fixture-user";
         snprintf(app->last_error.details, sizeof(app->last_error.details),
                  "Opened %s/cache for %s", profile, user);
-        assert(player_app_format_error_report_for(app, "v0.0.1", profile, user,
+        assert(player_app_format_error_report_for(app, "v0.0.1", profile, user, NULL,
                                                   report, sizeof(report)) > 0);
         assert(strstr(report, "Details: Opened ~/cache for <user>\n") != NULL);
         assert(strstr(report, profile) == NULL);
@@ -9767,7 +10110,8 @@ static void test_build_outcome_is_shown_once_per_session(void) {
     assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0);
     assert(strcmp(app->last_error.failed_stage, "compile") == 0);
     char report[PLAYER_ERROR_DETAILS_MAX + 4096];
-    assert(player_app_format_error_report_for(app, "test", NULL, NULL, report, sizeof(report)) > 0);
+    assert(player_app_format_error_report_for(app, "test", NULL, NULL, NULL, report,
+                                              sizeof(report)) > 0);
     assert(strstr(report, "Stage: compile\nReason: [extract] FAIL: Synthetic compile failure.\n"));
     player_app_set_view(app, app->last_error.return_view);
     for (int frame = 0; frame < 3; frame++) {
@@ -9834,7 +10178,8 @@ static void test_build_failure_reason_reaches_copy_details_whole(void) {
     player_app_set_view(app, VIEW_BUILDING_PACKAGE);
     assert(player_app_apply_build_outcome(app));
     assert(strcmp(app->last_error.boundary_text, reason) == 0);
-    assert(player_app_format_error_report_for(app, "test", NULL, NULL, report, sizeof(report)) > 0);
+    assert(player_app_format_error_report_for(app, "test", NULL, NULL, NULL, report,
+                                              sizeof(report)) > 0);
     snprintf(want, sizeof(want), "Reason: %s\n", reason);
     assert(strstr(report, want) != NULL);
     assert(nk_json_validate_utf8((const uint8_t *)report, strlen(report)));
@@ -12750,7 +13095,7 @@ static void test_error_card_names_its_own_image(void) {
     player_app_set_game_stop_error(app, "RUNTIME_ERROR_EXIT", NULL, 0, 1, 9000u, "TEST00071",
                                    NULL);
     assert(player_app_error_subject_index(app, &app->last_error) == 1);
-    assert(player_app_format_error_report_for(app, "v0.0.0-test", NULL, NULL, report,
+    assert(player_app_format_error_report_for(app, "v0.0.0-test", NULL, NULL, NULL, report,
                                               sizeof(report)) > 0);
     assert(strstr(report, "Game: Synthetic Translation\n") != NULL);
     assert(strstr(report, "Synthetic Retail") == NULL);
@@ -15416,7 +15761,7 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
                     assert(strstr(lib->last_error.message, home) == NULL);
                     assert(strstr(lib->last_error.message, "\"~") != NULL);
                 }
-                assert(player_app_format_error_report_for(lib, "0.0.0", home, NULL, report,
+                assert(player_app_format_error_report_for(lib, "0.0.0", home, NULL, NULL, report,
                                                           sizeof(report)) > 0u);
                 assert(strstr(report, "HOMEBREW_ALREADY_ADDED") != NULL);
                 assert(strstr(report, "MYHB") == NULL && strstr(report, base) == NULL);
@@ -26374,11 +26719,11 @@ static void test_memstick_refusal_cards(const char *self) {
         assert(card->retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES);
         assert(strcmp(card->leave_out_saves, many) == 0);
         char report[PLAYER_ERROR_DETAILS_MAX + 4096];
-        assert(player_app_format_error_report_for(app, "test", "", "", report, sizeof(report)));
+        assert(player_app_format_error_report_for(app, "test", "", "", "", report, sizeof(report)));
         assert(strstr(report, many) != NULL);
         /* Copy details is a shareable report. Keep its account-name redaction even
            when a stock ID matches the name. The local retry still uses the actual ID. */
-        assert(player_app_format_error_report_for(app, "test", "", "TEST00063",
+        assert(player_app_format_error_report_for(app, "test", "", "TEST00063", "",
                                                   report, sizeof(report)));
         assert(strstr(report, "TEST00063") == NULL);
         assert(strstr(report, "TEST00062\n<user>") != NULL);
@@ -27332,6 +27677,7 @@ int main(int argc, char **argv) {
     test_display_path_hides_profile_folder();
     test_report_this_game();
     test_license_folder_request();
+    test_bundled_license_documents();
     test_library_card_status_text();
     test_enhanced_package_variants();
     test_live_ace_declarations();
@@ -34132,6 +34478,39 @@ int main(int argc, char **argv) {
         copy_executable_file(self_path, package_exe);
         repeat_launch_and_settle(rep, 0, 3000, 3500, memstick1);
 
+        /* #4572: save through the launcher, reload, then read the choice in the child.
+           A setting left in the parent must never override the player's choice. */
+        {
+            static PlayerSettings kept;
+            static const char *const choices[] = {"on", "off", "system"};
+            char path[760];
+            bool had_contrast;
+            char *old_contrast = capture_environment_value("SR_HIGH_CONTRAST_FOCUS", &had_contrast);
+            set_environment_value("SR_HIGH_CONTRAST_FOCUS", "inherited");
+            snprintf(path, sizeof(path), "%s%cfocus.json", scratch, sep);
+            kept = rep->settings;
+            (void)nk_remove_utf8(path);
+            assert(player_app_load_settings(rep, path) == NK_OK);
+            for (size_t i = 0; i < sizeof(choices) / sizeof(choices[0]); ++i) {
+                player_app_cycle_high_contrast_focus(rep);  /* saves to path */
+                player_app_settings_init_default(&rep->settings);
+                assert(player_app_load_settings(rep, path) == NK_OK);
+                repeat_launch_and_settle(rep, 0, 3000, 3500, memstick1);
+                RepeatLaunchReport report = read_repeat_launch_report(report_path);
+                assert(report.valid);
+                if (strcmp(report.contrast, choices[i]) != 0) {
+                    fprintf(stderr, "High-contrast focus: child got %s, expected %s\n",
+                            report.contrast, choices[i]);
+                    assert(false);
+                }
+            }
+            rep->settings = kept;
+            rep->settings_path[0] = '\0';
+            restore_environment_value("SR_HIGH_CONTRAST_FOCUS", old_contrast, had_contrast);
+            free(old_contrast);
+            printf("[PLAYER_STATE_TEST] saved high-contrast focus reaches the game PASS\n");
+        }
+
         /* #2150: a graphics preset reaches the launch environment of an Enhanced session
            only. An Authentic launch exports the user's own display rows under every preset,
            exactly as with Custom; an Enhanced launch exports the preset's values. */
@@ -34593,9 +34972,13 @@ int main(int argc, char **argv) {
         assert(run_log_contains(run_log_last, "synthetic runtime stderr line"));
         assert(!nk_platform_file_exists(stop_event_path));
         {
+            /* Copy details shows a path outside the profile folder as "<path>" (#4489), and
+               whether this test's temporary folder is inside the profile depends on the host
+               (a hosted Windows runner keeps it on another drive). The logs folder stands in
+               for the profile, so the line keeps the run log's name on every host. */
             char report_text[PLAYER_ERROR_DETAILS_MAX + 4096];
-            assert(player_app_format_error_report(rep, "test", report_text,
-                                                  sizeof(report_text)) > 0);
+            assert(player_app_format_error_report_for(rep, "test", logs_dir, NULL, NULL,
+                                                      report_text, sizeof(report_text)) > 0);
             const char *log_line = strstr(report_text, "Log file: ");
             assert(log_line != NULL);
             const char *log_end = strchr(log_line, '\n');
