@@ -729,6 +729,17 @@ typedef struct {
     bool resume_after_tools;
 } PlayerAndroidExport;
 
+/* The single exported file (#4212): a game's page asks main.c for Android's file picker, and a
+   worker copies the picked file and unpacks it into the package inbox. `disc_id` is the game the
+   page asked for; the file is unpacked for that game alone. */
+typedef struct {
+    bool request_picker;               /* the page asked for the picker; main.c clears it */
+    bool busy;                         /* a copy and unpack is running: no second one starts */
+    int percent;                       /* of the copy, 0 to 100; -1 when the size is not known */
+    unsigned finished_serial;          /* counts the jobs that put a package in the inbox */
+    char disc_id[NK_MAX_DISC_ID_LEN];  /* the game the request or the running job is for */
+} PlayerAndroidFile;
+
 /* The host's file pickers answer when the user is done, which can be after the player moved on
    (SDL cannot cancel a dialog). Each request therefore gets a number and remembers the screen
    it was asked on; a reply that is not the latest request's, or whose screen was left, is
@@ -736,6 +747,7 @@ typedef struct {
 typedef enum {
     PLAYER_PICK_DISC = 0,      /* Add disc, Choose another disc, the wizard's Choose */
     PLAYER_PICK_APK,           /* Build for Android > Choose APK */
+    PLAYER_PICK_ANDROID_FILE,  /* an Android game's page > Choose exported file (#4212) */
     PLAYER_PICK_KIND_COUNT
 } PlayerPickKind;
 
@@ -1255,6 +1267,7 @@ struct PlayerApp {
     uint64_t prerequisite_session_generation;
     PlayerPrerequisiteState prerequisites;
     PlayerAndroidExport android_export;
+    PlayerAndroidFile android_file;
     PackageBootstrapSession bootstrap_session;
     bool prerequisite_job_started;
     bool prerequisite_fetcher_started;
@@ -3122,6 +3135,40 @@ bool player_pick_reply_put(PlayerPickReply *reply, unsigned serial, PlayerPickRe
    text copied into `text`. */
 PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *serial,
                                             char *text, size_t text_size);
+/* The single exported file (#4212). The page's Choose exported file asks for the picker for the
+   game at `index` (false: a copy is running, or no such game); main.c then opens the picker, runs
+   the job below on a worker and reports each step with the functions after it. */
+bool player_app_android_file_ask(PlayerApp *app, int index);
+void player_app_android_file_begin(PlayerApp *app);
+void player_app_android_file_progress(PlayerApp *app, int percent);
+void player_app_android_file_end(PlayerApp *app, bool unpacked);
+
+/* What a worker runs once a document was picked. `copy` reads `source` (a content:// URI, or on a
+   host that has none a file path) into a private temporary file in `dest_dir` under the options
+   it is given, and returns false with a sentence when it could not. `unpack` is
+   nk_title_manifest_unpack_android_file or a fake in a test. */
+typedef bool (*PlayerAndroidFileCopyFn)(const char *source, const char *dest_dir,
+                                        const PlayerStageImportOptions *options,
+                                        char *error, size_t error_size);
+typedef bool (*PlayerAndroidFileUnpackFn)(const char *file_path, const char *disc_id,
+                                          const char *inbox, char *error, size_t error_size);
+typedef struct {
+    const char *source;                /* the picked document */
+    const char *disc_id;               /* the game the page was for: the only one it may hold */
+    const char *inbox;                 /* nk_platform_android_package_inbox() */
+    const char *dest_dir;              /* <app data>/imports/android-file */
+    PlayerAndroidFileCopyFn copy;
+    PlayerAndroidFileUnpackFn unpack;
+    bool (*cancelled)(void *ctx);      /* optional */
+    void (*progress)(void *ctx, uint64_t copied, int64_t expected); /* optional */
+    void *ctx;
+} PlayerAndroidFileJob;
+/* Copies the picked file (at most NK_ANDROID_FILE_MAX_BYTES) under the imports lock, unpacks the
+   checked private copy for job->disc_id and deletes the copy, whatever the outcome. True: both of
+   the game's folders are in the inbox. False: nothing was added and `error` holds one sentence
+   (not worth showing when the job was cancelled). The unpacker is never called for a copy that was refused
+   or cancelled. */
+bool player_android_file_run(const PlayerAndroidFileJob *job, char *error, size_t error_size);
 bool player_app_content_import_matches(const PlayerApp *app, const char *path);
 /* True when the disc's picked file matches the pending content import copy.
  * Formats its size into copy_size for a direct ISO; leaves copy_size empty for
