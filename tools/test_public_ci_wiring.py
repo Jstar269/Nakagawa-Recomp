@@ -7088,43 +7088,88 @@ class ThirdPartyActionPinTests(unittest.TestCase):
 
 
 class CodeqlJavaLegTests(unittest.TestCase):
-    """The Java leg analyses Java sources and Android manifests only, so no build tool runs.
+    """The Java leg analyses the candidate's Java sources and Android manifests only, and no build tool runs.
 
     With build-mode none the Java extractor still runs Gradle or Maven on each build
     definition it finds, to ask for the dependencies. A build definition is code, and this
-    workflow never executes a candidate file, so the leg's copy of the tree must hold no
-    build definition before CodeQL starts.
+    workflow never executes a candidate file. The extractor also scans the whole working
+    directory, which holds the default-branch checkout beside the candidate's copy: the
+    dispatched run 50521624738 ran that checkout's Gradle project and dropped one of each
+    pair of same-named classes. So before CodeQL starts the working directory must hold no
+    build definition and no Java source but the candidate's.
     """
 
     STEP = "Keep only Java sources and Android manifests for the Java analysis"
+    #: What the default-branch checkout tracks in this sample.
+    CHECKOUT = (
+        ".github/workflows/codeql.yml",
+        "Makefile",
+        "android/settings.gradle.kts",
+        "android/build.gradle.kts",
+        "android/app/build.gradle.kts",
+        "android/app/src/main/AndroidManifest.xml",
+        "android/app/src/main/java/io/example/Main.java",
+        "tools/ghidra_scripts/List.java",
+        "tools/ci_paths.py",
+    )
 
     def setUp(self) -> None:
         self.analyze = _workflow_job_blocks("codeql.yml")["analyze"]
 
     def _step(self) -> list[str]:
         step = _ci_step(self.analyze, self.STEP)
-        self.assertIsNotNone(step, "the Java leg must reduce its copy of the tree before CodeQL starts")
+        self.assertIsNotNone(step, "the Java leg must reduce its working directory before CodeQL starts")
         assert step is not None
         return step
 
-    def _program(self) -> str:
-        """The Python the step runs, taken from the workflow."""
-        script = _step_script("\n".join(self._step()))
-        self.assertTrue(script.startswith("set -euo pipefail\npython - <<'PY'\n"), script)
-        self.assertTrue(script.endswith("\nPY\n"), script)
-        return script[len("set -euo pipefail\npython - <<'PY'\n"): -len("PY\n")]
+    def _run(self, copy: Sequence[str], *, checkout: Sequence[str] = CHECKOUT, untracked: Sequence[str] = (),
+             ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """Run the step's own script where the job runs it; return what it left there.
 
-    def _run(self, files: Sequence[str]) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        The working directory is a checkout that tracks ``checkout``, holding ``copy``
+        under codeql-source/ and ``untracked`` beside it, neither known to git.
+        """
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        script = _step_script("\n".join(self._step()))
+        # No variable of an enclosing git command (a hook runs these tests) may point this
+        # run at another repository.
+        env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+        env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
+        # Git for Windows' bash rewrites an argument that starts with "/" into a Windows path;
+        # the hosted bash passes the sparse pattern to git as written.
+        env.update({"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"})
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            for relative in files:
-                target = root / "codeql-source" / relative
+            root = Path(temporary) / "work"
+            root.mkdir()
+            env["GIT_CEILING_DIRECTORIES"] = _bash_path(temporary)
+
+            def write(relative: str) -> None:
+                target = root / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("x\n", encoding="utf-8")
-            done = subprocess.run([sys.executable, "-I", "-c", self._program()], cwd=root, capture_output=True,
-                                  text=True, encoding="utf-8", timeout=60, check=False)
-            left = sorted(path.relative_to(root / "codeql-source").as_posix()
-                          for path in (root / "codeql-source").rglob("*"))
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                "-c", "commit.gpgsign=false", *args], cwd=root, env=env, check=True, capture_output=True)
+
+            git("init", "-q", "-b", "main")
+            for relative in checkout:
+                write(relative)
+            git("add", "-A")
+            git("commit", "-q", "--allow-empty", "-m", "the default branch")
+            for relative in untracked:
+                write(relative)
+            for relative in copy:
+                write(f"codeql-source/{relative}")
+            step = Path(temporary) / "step.sh"
+            step.write_text(script, encoding="utf-8", newline="\n")
+            done = subprocess.run([bash, _bash_path(step)], cwd=root, env=env, capture_output=True, text=True,
+                                  encoding="utf-8", timeout=120, check=False)
+            left = sorted(path.relative_to(root).as_posix() + ("/" if path.is_dir() else "")
+                          for path in root.rglob("*") if ".git" not in path.relative_to(root).parts[:1])
+            self.assertTrue((root / ".git" / "HEAD").is_file(), "the checkout's .git must stay")
             return done, left
 
     def test_java_is_a_matrix_leg_with_no_build(self) -> None:
@@ -7148,7 +7193,7 @@ class CodeqlJavaLegTests(unittest.TestCase):
             ["Check out trusted default branch", "Download materialized source data", self.STEP, "Initialize CodeQL"],
         )
 
-    def test_only_java_sources_and_android_manifests_are_left(self) -> None:
+    def test_only_the_candidates_java_sources_and_android_manifests_are_left(self) -> None:
         done, left = self._run([
             "android/settings.gradle.kts",
             "android/build.gradle.kts",
@@ -7171,37 +7216,49 @@ class CodeqlJavaLegTests(unittest.TestCase):
             "Main.java.txt",
         ])
         self.assertEqual(done.returncode, 0, done.stderr)
+        # Nothing of the checkout is left beside its .git: no build definition, no Java source.
+        # In the copy, every directory that is left leads to a kept file.
         self.assertEqual(
-            [path for path in left if "." in path.rsplit("/", 1)[-1]],
+            left,
             [
-                "android/app/src/main/AndroidManifest.xml",
-                "android/app/src/main/java/io/example/Main.java",
-                "tools/ghidra_scripts/List.java",
+                "codeql-source/",
+                "codeql-source/android/",
+                "codeql-source/android/app/",
+                "codeql-source/android/app/src/",
+                "codeql-source/android/app/src/main/",
+                "codeql-source/android/app/src/main/AndroidManifest.xml",
+                "codeql-source/android/app/src/main/java/",
+                "codeql-source/android/app/src/main/java/io/",
+                "codeql-source/android/app/src/main/java/io/example/",
+                "codeql-source/android/app/src/main/java/io/example/Main.java",
+                "codeql-source/tools/",
+                "codeql-source/tools/ghidra_scripts/",
+                "codeql-source/tools/ghidra_scripts/List.java",
             ],
         )
-        # No emptied directory is left either: every remaining directory leads to a kept file.
-        self.assertEqual(
-            [path for path in left if "." not in path.rsplit("/", 1)[-1]],
-            [
-                "android", "android/app", "android/app/src", "android/app/src/main",
-                "android/app/src/main/java", "android/app/src/main/java/io", "android/app/src/main/java/io/example",
-                "tools", "tools/ghidra_scripts",
-            ],
-        )
-        self.assertIn("kept 3 Java sources and Android manifests, removed 16 other files", done.stdout)
+        self.assertIn("kept 3 Java sources and Android manifests, removed 16 other files of the copy", done.stdout)
 
-    def test_a_tree_with_nothing_to_analyse_fails_the_leg(self) -> None:
+    def test_a_copy_with_nothing_to_analyse_fails_the_leg(self) -> None:
+        # The checkout's own Java sources do not count: they are not the candidate's.
         done, left = self._run(["android/build.gradle.kts", "src/core/a.c"])
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("no Java source or Android manifest is left to analyse", done.stderr)
-        self.assertEqual(left, [])
+        self.assertEqual(left, ["codeql-source/"])
 
-    def test_a_missing_source_directory_fails_the_leg(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            done = subprocess.run([sys.executable, "-I", "-c", self._program()], cwd=temporary, capture_output=True,
-                                  text=True, encoding="utf-8", timeout=60, check=False)
+    def test_a_missing_copy_fails_the_leg(self) -> None:
+        done, left = self._run([])
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("the materialized source directory is missing", done.stderr)
+
+    def test_a_file_the_checkout_does_not_track_fails_the_leg_before_the_copy_is_touched(self) -> None:
+        # A leftover of an earlier job on a runner that keeps its working directory: git
+        # does not know it, so it is still there, and the leg must not analyse beside it.
+        copy = ["android/build.gradle.kts", "android/app/src/main/java/io/example/Main.java"]
+        done, left = self._run(copy, untracked=["stale/build.gradle", "stale/src/Old.java"])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the working directory still holds other files: stale", done.stderr)
+        self.assertEqual([path for path in left if not path.endswith("/")],
+                         sorted([*(f"codeql-source/{path}" for path in copy), "stale/build.gradle", "stale/src/Old.java"]))
 
 
 class MergeQueueCodeqlWiringTests(unittest.TestCase):

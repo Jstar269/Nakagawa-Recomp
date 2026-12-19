@@ -385,15 +385,22 @@ jobs:
           path: codeql-source
 
       # With build-mode none the Java extractor still runs Gradle or Maven on every build
-      # definition it finds, to ask for the dependencies, and a build definition is code: that
-      # would execute candidate files in this job. The Java leg therefore analyses a copy
-      # that holds only what the analysis reads without a build, Java sources and Android
-      # manifests, so no build tool has anything to run. Kotlin needs a build and is not
-      # analysed. The other languages keep the whole tree.
+      # definition it finds, to ask for the dependencies, and a build definition is code. It
+      # also scans the whole working directory, not only the source root: beside the copy it
+      # would read the default-branch checkout, run that checkout's Gradle project, and keep
+      # one file of each pair that defines the same class, the checkout's or the candidate's.
+      # The Java leg therefore leaves two things in its working directory: the checkout's
+      # .git, and in the copy only what the analysis reads without a build, Java sources and
+      # Android manifests. No build tool has anything to run, and the sources analysed are
+      # the candidate's. Kotlin needs a build and is not analysed. The other languages keep
+      # the whole tree.
       - name: Keep only Java sources and Android manifests for the Java analysis
         if: ${{ matrix.language == 'java-kotlin' }}
         run: |
           set -euo pipefail
+          # The checkout tracks no path under codeql-source/, so this pattern takes every
+          # file of the default branch out of the working directory and leaves its .git.
+          git sparse-checkout set --no-cone '/codeql-source/'
           python - <<'PY'
           import os
           from pathlib import Path
@@ -401,6 +408,9 @@ jobs:
           root = Path("codeql-source")
           if root.is_symlink() or not root.is_dir():
               raise SystemExit("the materialized source directory is missing")
+          others = sorted(entry.name for entry in Path.cwd().iterdir() if entry.name not in {".git", "codeql-source"})
+          if others:
+              raise SystemExit("the working directory still holds other files: " + ", ".join(others))
           kept = 0
           removed = 0
           for directory, subdirectories, names in os.walk(root, topdown=False):
@@ -421,7 +431,7 @@ jobs:
                       path.rmdir()
           if kept == 0:
               raise SystemExit("no Java source or Android manifest is left to analyse")
-          print(f"kept {kept} Java sources and Android manifests, removed {removed} other files")
+          print(f"kept {kept} Java sources and Android manifests, removed {removed} other files of the copy")
           PY
 
       - name: Initialize CodeQL

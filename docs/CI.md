@@ -1985,13 +1985,22 @@ dispatch run with `--ref` naming the branch.
 
 The `java-kotlin` leg analyses the Java sources of the Android app (`android/`) and of the
 Ghidra helper scripts (`tools/ghidra_scripts/`) with `build-mode: none`, like the other legs.
-For Java that mode alone does not keep the rule above: the extractor still runs Gradle or
-Maven on every build definition it finds, to ask for the dependencies, and a build definition
-is code. So before CodeQL starts, the leg removes from its own copy of the tree every file
-that is not a Java source (`*.java`) or an `AndroidManifest.xml`. With no build definition
-left, no build tool runs, and the extractor infers the libraries from the package names the
-sources import. `tools/test_public_ci_wiring.py` (`CodeqlJavaLegTests`) runs that step on a
-sample tree.
+For Java that mode alone does not keep the rule above, for two reasons:
+
+- The extractor still runs Gradle or Maven on every build definition it finds, to ask for the
+  dependencies, and a build definition is code.
+- The extractor scans the job's whole working directory, not only the source root. That
+  directory also holds the default-branch checkout, so the extractor would read both trees,
+  run the checkout's Gradle project, and keep one file of each pair that defines the same
+  class, the checkout's or the candidate's.
+
+So before CodeQL starts, the leg leaves two things in its working directory: the checkout's
+`.git` (`git sparse-checkout` takes the checkout's files out), and the candidate's copy reduced
+to its Java sources (`*.java`) and `AndroidManifest.xml` files. With no build definition left,
+no build tool runs, and the extractor infers the libraries from the package names the sources
+import. The step fails the leg if anything else is still in the working directory, or if no
+source is left to analyse. `tools/test_public_ci_wiring.py` (`CodeqlJavaLegTests`) runs the
+step's script on a sample checkout.
 
 What this costs: the analysis sees no generated code and resolves the Android and library
 types less exactly than a real Gradle build would, so a query that needs a precise type can
