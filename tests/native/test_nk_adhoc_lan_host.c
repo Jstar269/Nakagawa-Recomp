@@ -1378,6 +1378,211 @@ static void test_stream_drain(bool reads) {
     rig_stop(&r);
 }
 
+/* ---- many small packets: the host's work per pump (#5062) ----------------------------------- */
+
+/* A and B log in; B listens, A connects, B accepts: snd is A's end of the stream, rcv is B's. */
+static bool open_stream(Rig *r, Raw *a, Raw *b, Raw *lb, Raw *snd, Raw *rcv) {
+    if (!raw_login(r, a, MAC_A, "Sender", PRODUCT, 0u) || !raw_login(r, b, MAC_B, "Reader", PRODUCT, 0u))
+        return false;
+    raw_data(r, lb, NK_RELAY_INIT_PTP_LISTEN, MAC_B, 0x3000u, NULL, 0u, 0u, 0);
+    rig_spin(r, 50u);
+    raw_data(r, snd, NK_RELAY_INIT_PTP_CONNECT, MAC_A, 0x4002u, MAC_B, 0x3000u, 0u, 0);
+    SPIN_UNTIL(r, raw_has(lb, NK_RELAY_PTP_CONNECT_SIZE), 2000u);
+    raw_consume(lb, lb->in_len);
+    raw_data(r, rcv, NK_RELAY_INIT_PTP_ACCEPT, MAC_B, 0x3000u, MAC_A, 0x4002u, 0u, 0);
+    SPIN_UNTIL(r, raw_has(snd, NK_RELAY_PTP_CONNECT_SIZE) && raw_has(rcv, NK_RELAY_PTP_CONNECT_SIZE), 2000u);
+    const bool ok = snd->in_len == NK_RELAY_PTP_CONNECT_SIZE && rcv->in_len == NK_RELAY_PTP_CONNECT_SIZE;
+    raw_consume(snd, snd->in_len);
+    raw_consume(rcv, rcv->in_len);
+    return ok;
+}
+
+static long raw_send_some(Raw *x, const uint8_t *p, size_t n) {
+#ifdef _WIN32
+    return (long)send(x->fd, (const char *)p, (int)n, TSND);
+#else
+    return (long)send(x->fd, p, n, TSND);
+#endif
+}
+
+/* A full 64 KiB of PTP blocks of size 0 (4 bytes each, 16384 of them): no pump relays more than
+ * its budget, the bytes moved inside the host's receive buffer stay within the bytes it relayed
+ * instead of a shift of the buffer per block (hundreds of megabytes before), the blocks under the
+ * rate limit reach the other end, and the sender is still closed as a flood. */
+static void test_tiny_blocks(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    Raw a, b, lb, snd, rcv;
+    CHECK(open_stream(&r, &a, &b, &lb, &snd, &rcv), "tiny blocks: the stream opens");
+    static uint8_t tiny[16384u * NK_RELAY_PTP_DATA_HEADER_SIZE];
+    for (size_t i = 0u; i < sizeof tiny; i += NK_RELAY_PTP_DATA_HEADER_SIZE)
+        (void)nk_relay_ptp_data_header(tiny + i, 0u);
+    NkLanHostWorkForTest w0, w;
+    nk_lan_host_work_for_test(r.h, &w0);
+    const uint32_t flood0 = stats(&r).closed_flood;
+    const size_t got0 = rcv.in_total;
+    size_t off = 0u;
+    uint32_t most = 0u;
+    const uint64_t end = test_now_ms() + 5000u;
+    while (stats(&r).closed_flood == flood0 && test_now_ms() < end) {
+        if (off < sizeof tiny) {
+            const long n = raw_send_some(&snd, tiny + off, sizeof tiny - off);
+            if (n > 0) off += (size_t)n;
+        }
+        nk_lan_host_pump(r.h);
+        nk_lan_host_work_for_test(r.h, &w);
+        if (w.frames_last_pump > most) most = w.frames_last_pump;
+        raw_poll(&rcv);
+    }
+    nk_lan_host_work_for_test(r.h, &w);
+    CHECK(most > 0u && most <= NK_LAN_HOST_FRAMES_PER_PUMP,
+          "tiny blocks: no pump relays more than %u blocks (at most %u)", NK_LAN_HOST_FRAMES_PER_PUMP,
+          (unsigned)most);
+    CHECK(stats(&r).closed_flood == flood0 + 1u && raw_closed(&snd), "tiny blocks: the sender is closed as a flood");
+    SPIN_UNTIL(&r, raw_closed(&rcv), 2000u);
+    const size_t relayed = rcv.in_total - got0;
+    CHECK(relayed == 4096u * NK_RELAY_PTP_DATA_HEADER_SIZE,
+          "tiny blocks: the 4096 blocks under the rate limit reach the other end (%u bytes)", (unsigned)relayed);
+    CHECK(w.rx_bytes_moved - w0.rx_bytes_moved <= relayed,
+          "tiny blocks: the host moves no more bytes inside its buffer than it relayed (%llu moved)",
+          (unsigned long long)(w.rx_bytes_moved - w0.rx_bytes_moved));
+    raw_close(&rcv);
+    raw_close(&snd);
+    raw_close(&lb);
+    raw_close(&a);
+    raw_close(&b);
+    rig_stop(&r);
+}
+
+/* A stream of blocks of many sizes, sent in pieces that cut headers and blocks anywhere, reaches
+ * the other end whole and in order. It opens with 20000 bytes of small blocks and the first bytes
+ * of a 51200-byte block: the host has read the small ones, so the big block can complete only if
+ * the host makes room for it at the front of its buffer. */
+static uint8_t g_split[512u * 1024u];
+
+static size_t split_build(void) {
+    static const uint32_t sizes[] = {0u, 1u, 2u, 3u, 7u, 100u, 4093u, NK_RELAY_PTP_MAX, 12345u, 5u, 40000u, 0u};
+    size_t at = 0u;
+    for (unsigned i = 0u; i < 20u; i++) { /* 20 frames of 1000 bytes */
+        (void)nk_relay_ptp_data_header(g_split + at, 996u);
+        for (unsigned k = 0u; k < 996u; k++) g_split[at + 4u + k] = (uint8_t)((at + k) % 251u);
+        at += 1000u;
+    }
+    for (unsigned i = 0u;; i++) {
+        const uint32_t n = i == 0u ? NK_RELAY_PTP_MAX : sizes[i % (sizeof sizes / sizeof sizes[0])];
+        if (at + NK_RELAY_PTP_DATA_HEADER_SIZE + n > sizeof g_split) break;
+        (void)nk_relay_ptp_data_header(g_split + at, n);
+        for (uint32_t k = 0u; k < n; k++) g_split[at + 4u + k] = (uint8_t)((at + k * 7u) % 253u);
+        at += NK_RELAY_PTP_DATA_HEADER_SIZE + n;
+    }
+    return at;
+}
+
+static void split_read(Raw *x, size_t *got, size_t *wrong, size_t total) {
+    uint8_t tmp[8192];
+    for (;;) {
+#ifdef _WIN32
+        const int n = recv(x->fd, (char *)tmp, (int)sizeof tmp, 0);
+#else
+        const ssize_t n = recv(x->fd, tmp, sizeof tmp, 0);
+#endif
+        if (n <= 0) return;
+        for (size_t i = 0u; i < (size_t)n; i++)
+            if (*got + i >= total || tmp[i] != g_split[*got + i]) (*wrong)++;
+        *got += (size_t)n;
+    }
+}
+
+static void test_split_blocks(void) {
+    NkLanHostLimits lim;
+    memset(&lim, 0, sizeof lim);
+    lim.data_frames_per_s = 1000000u;
+    lim.data_bytes_per_s = 0x7fffffffu;
+    Rig r;
+    if (!rig_start(&r, &lim)) return;
+    Raw a, b, lb, snd, rcv;
+    CHECK(open_stream(&r, &a, &b, &lb, &snd, &rcv), "split blocks: the stream opens");
+    const size_t total = split_build();
+    NkLanHostWorkForTest w0, w;
+    nk_lan_host_work_for_test(r.h, &w0);
+    size_t got = 0u, wrong = 0u;
+    CHECK(raw_send(&r, &snd, g_split, 20010u), "split blocks: the small blocks go");
+    const uint64_t first_end = test_now_ms() + 2000u;
+    while (got < 20000u && test_now_ms() < first_end) {
+        nk_lan_host_pump(r.h);
+        split_read(&rcv, &got, &wrong, total);
+        test_sleep_ms(1u);
+    }
+    CHECK(got == 20000u, "split blocks: the small blocks arrive before the big one is sent (%u)", (unsigned)got);
+    static const size_t pieces[] = {1u, 3u, 4103u, 30011u, 65536u, 2u, 51203u, 9u};
+    size_t off = 20010u;
+    unsigned turn = 0u;
+    const uint64_t end = test_now_ms() + 10000u;
+    while ((off < total || got < total) && test_now_ms() < end) {
+        if (off < total) {
+            size_t want = pieces[turn++ % (sizeof pieces / sizeof pieces[0])];
+            if (want > total - off) want = total - off;
+            const long n = raw_send_some(&snd, g_split + off, want);
+            if (n > 0) off += (size_t)n;
+        }
+        nk_lan_host_pump(r.h);
+        split_read(&rcv, &got, &wrong, total);
+    }
+    nk_lan_host_work_for_test(r.h, &w);
+    CHECK(off == total && got == total && wrong == 0u,
+          "split blocks: all %u bytes arrive whole and in order (%u sent, %u read, %u wrong)", (unsigned)total,
+          (unsigned)off, (unsigned)got, (unsigned)wrong);
+    CHECK(w.rx_bytes_moved - w0.rx_bytes_moved <= 2u * total,
+          "split blocks: the host moves at most twice the bytes sent inside its buffer (%llu)",
+          (unsigned long long)(w.rx_bytes_moved - w0.rx_bytes_moved));
+    CHECK(stats(&r).closed_bad_packet == 0u && stats(&r).closed_flood == 0u && stats(&r).closed_slow == 0u &&
+              !raw_closed(&rcv) && !raw_closed(&snd),
+          "split blocks: nothing is closed");
+    raw_close(&rcv);
+    raw_close(&snd);
+    raw_close(&lb);
+    raw_close(&a);
+    raw_close(&b);
+    rig_stop(&r);
+}
+
+/* 3000 empty datagrams, more than one pump relays, then the sender closes at once: the ones the
+ * budget left waiting are still relayed in the next pumps before the connection closes. */
+static void test_pdp_over_budget_then_close(void) {
+    NkLanHostLimits lim;
+    memset(&lim, 0, sizeof lim);
+    lim.data_frames_per_s = 1000000u;
+    lim.data_bytes_per_s = 0x7fffffffu;
+    Rig r;
+    if (!rig_start(&r, &lim)) return;
+    Raw a, b, pa, pb;
+    CHECK(raw_login(&r, &a, MAC_A, "Sender", PRODUCT, 0u) && raw_login(&r, &b, MAC_B, "Reader", PRODUCT, 0u),
+          "datagrams over the budget: both log in");
+    raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 0);
+    raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 2u, 2000u);
+    rig_spin(&r, 20u);
+    enum { COUNT = 3000 };
+    static uint8_t burst[COUNT * NK_RELAY_PDP_HEADER_SIZE];
+    for (unsigned i = 0u; i < COUNT; i++)
+        (void)nk_relay_pdp_header(burst + i * NK_RELAY_PDP_HEADER_SIZE, MAC_B, 0x5000u, 0u);
+    const uint32_t delivered0 = stats(&r).pdp_delivered;
+    CHECK(raw_send(&r, &pa, burst, sizeof burst), "datagrams over the budget: they are sent");
+    raw_close(&pa);
+    SPIN_UNTIL(&r, (raw_poll(&pb), pb.in_total >= (size_t)COUNT * NK_RELAY_PDP_HEADER_SIZE) &&
+                       stats(&r).data_conns == 1u,
+               3000u);
+    CHECK(stats(&r).pdp_delivered - delivered0 == (uint32_t)COUNT &&
+              pb.in_total == (size_t)COUNT * NK_RELAY_PDP_HEADER_SIZE,
+          "datagrams over the budget: all %u reach the receiver (%u)", (unsigned)COUNT,
+          (unsigned)(stats(&r).pdp_delivered - delivered0));
+    CHECK(stats(&r).data_conns == 1u && !raw_closed(&pb), "datagrams over the budget: then the sender's end closes");
+    raw_close(&pb);
+    raw_close(&a);
+    raw_close(&b);
+    rig_stop(&r);
+}
+
 /* ---- bounds and sources -------------------------------------------------------------------- */
 
 static void test_limits(void) {
@@ -1516,6 +1721,9 @@ int main(void) {
     test_slow_pdp_reader();
     test_stream_drain(true);
     test_stream_drain(false);
+    test_tiny_blocks();
+    test_split_blocks();
+    test_pdp_over_budget_then_close();
     test_limits();
     test_sources_outside_the_network();
     test_stop_ends_everything();
