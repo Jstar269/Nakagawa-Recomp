@@ -7536,8 +7536,9 @@ class NativePlayerUiTests(unittest.TestCase):
         # ends at the window's foot bar, so (322, 600) is on it at 100% and at 150% text.
         click_back = ("MOUSE_MOVE=322,600", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
                       "WAIT_MS=500")
-        rows_below = 7 if os.name == "nt" else 6  # the rows under Developer mode; the switch for
-        # Achievements is disabled off Windows
+        # The rows under Developer mode; the switch for Achievements is disabled off Windows, and
+        # a Windows build has the Discord status row (#4896).
+        rows_below = (7 if os.name == "nt" else 6) + len(self.DISCORD_ROW_FOCUS)
         to_last_row = ("KEY_DOWN", "WAIT_MS=40") * rows_below
         for text_size in (100, 150):
             settings = {"text_size": text_size} if text_size != 100 else None
