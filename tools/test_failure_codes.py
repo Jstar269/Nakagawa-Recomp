@@ -183,6 +183,8 @@ PLAYER_NOT_CODES = {
     # error code, which the Refresh notice replaces with its own text; neither reaches the problem report
     "COVER_ART_CLEAR_FAILED", "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "REDIRECT_REFUSED",
     "TOO_LARGE",
+    # the bundled licence document the licence viewer opens (player_state.c); a file name, not a code
+    "LICENSE",
     # single words. Keyboard keys, gamepad buttons and labels, and the UI test harness's tokens
     "ALT", "BACK", "BACKSPACE", "BKSP", "CLOSE", "CREATE", "CTRL", "DEL", "DOWN", "EAST", "END",
     "ESCAPE", "EXTRA", "F1", "F12", "GUIDE", "HOME", "INS", "L2", "L3", "LEFT", "LS", "LT", "NONE",
@@ -198,7 +200,7 @@ PLAYER_NOT_CODES = {
     # Discord RPC event names and the HTTP methods (RetroAchievements' requests are POSTs)
     "READY", "ERROR", "GET", "POST",
     # environment variables without a project prefix
-    "APPDATA", "PATH", "PYTHON", "USER", "USERNAME", "USERPROFILE",
+    "APPDATA", "COMPUTERNAME", "HOSTNAME", "PATH", "PYTHON", "USER", "USERNAME", "USERPROFILE",
     # the second half of an environment variable's name: nk_launch.c writes SR_CHEATS_FILE and
     # SR_CHEATS_CHOICES as two adjacent literals, the markers it looks for in a package's
     # executable

@@ -149,8 +149,9 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
   across over `NK_UI_MOTION_FAST`. A control that was not on screen in the last frame, a new page's, gets a new ring
   at once rather than one flying in from the last page (`test_focus_ring_moves`).
 - High-contrast focus (`NkUiPrefs.high_contrast_focus`): a 4 px white ring between 2 px black keylines. The
-  launcher draws it when Settings > Accessibility > High contrast is On, or Automatic while Windows uses a contrast
-  theme.
+  launcher and the in-game menu draw it when Settings > Accessibility > Contrast is On, or Automatic while
+  Windows uses a contrast theme. The launcher passes the choice to the game as `SR_HIGH_CONTRAST_FOCUS`
+  (`on`, `off` or `system` for Automatic).
 - While touch is the active input (`NkUiPrefs.touch`) no ring is drawn, the high-contrast one included: a tap moves
   no focus a person follows. Focus itself stays where it is, and the first key or pad press draws its ring again
   (`test_focus_ring_waits_for_keys_after_touch` in `tests/native/test_nk_ui_core.c`).
@@ -696,9 +697,9 @@ card shows again when it is opened. The build never shows the PC build's card, c
 or joins the build queue; a build tools download it needs comes first, and the build for Android starts when it ends.
 When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
 build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID PACKAGE READY in `LABEL_S`
-`ready`, the export's folder in `DATA`, how to put it on the device (copy its `packages` and `title-input-identities`
-folders into `Android/data/io.github.jstar269.nakagawa/files/package-import/`, then choose Import and play on the game
-there), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
+`ready`, the export's folder in `DATA`, how to put it on the device (copy its `.nkandroid` file there and choose
+Choose exported file on the game's page, then Import and play; or copy its `packages` and `title-input-identities`
+folders into `Android/data/io.github.jstar269.nakagawa/files/package-import/`), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
 where its log is (`logs/build_<DISC_ID>_android.log`), with BUILD focused to try again.
 
 Without the Android NDK (`ANDROID_NDK_MISSING`, or `ANDROID_NDK_UNUSABLE` for one that doesn't run) the card is one

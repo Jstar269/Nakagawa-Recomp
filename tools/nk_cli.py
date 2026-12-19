@@ -4823,11 +4823,148 @@ def _write_title_input_identity(user_root: Path, identity: Mapping[str, Any],
         package_cache.write_local_title_input_identity(target_dir.parents[1], identity)
 
 
+ANDROID_FILE_MAGIC = b"NKANDPK\x00"
+ANDROID_FILE_VERSION = 1
+ANDROID_FILE_HEADER_BYTES = 80
+ANDROID_FILE_MAX_ENTRIES = 16384
+ANDROID_FILE_MAX_NAME = 200
+ANDROID_FILE_MAX_COMPONENTS = 8
+ANDROID_FILE_MAX_COMPONENT = 64
+ANDROID_FILE_MAX_BYTES = 2 * 1024 * 1024 * 1024
+ANDROID_FILE_SUFFIX = ".nkandroid"
+ANDROID_FILE_COMPONENT = re.compile(r"[A-Za-z0-9_+=-][A-Za-z0-9._+=-]*")
+ANDROID_FILE_FOLDERS = ("packages", "title-input-identities")
+ANDROID_FILE_REQUIRED = ("packages/{disc}/completion-manifest.json",
+                         "title-input-identities/{disc}/title-input-identity.json")
+
+
+def _is_valid_android_file_entry_name(name: str, disc_id: str) -> bool:
+    """The one name rule of the exported file (docs/ANDROID_DEVELOPMENT.md, "The exported file").
+
+    packages/<DISC>/<rel> or title-input-identities/<DISC>/<rel>: 1 to 8 components of
+    1 to 64 characters from A-Za-z0-9._+=-, none starting with a dot. The C reader
+    (nk_title_manifest_unpack_android_file) applies the same rule.
+    """
+    if not name.isascii() or not 1 <= len(name) <= ANDROID_FILE_MAX_NAME:
+        return False
+    parts = name.split("/")
+    if len(parts) < 3 or parts[0] not in ANDROID_FILE_FOLDERS or parts[1] != disc_id:
+        return False
+    relative = parts[2:]
+    if len(relative) > ANDROID_FILE_MAX_COMPONENTS:
+        return False
+    return all(len(part) <= ANDROID_FILE_MAX_COMPONENT and ANDROID_FILE_COMPONENT.fullmatch(part)
+               for part in relative)
+
+
+def write_android_file(export_root: Path, disc_id: str) -> Path:
+    """Write <export_root>/<DISC>.nkandroid, one archive of the export's two folders (#4212).
+
+    Deterministic: entries in ascending byte order of their names, nothing from the machine
+    or the clock. Raises ValueError for a link, a name the rule refuses, a missing required
+    entry or a size over the limits; nothing is written then.
+    """
+    disc = disc_id.upper()
+    if re.fullmatch(r"[A-Z0-9]{9}", disc) is None:
+        raise ValueError(f"{disc_id!r} is not a disc ID")
+    names: dict[str, Path] = {}
+    for folder in ANDROID_FILE_FOLDERS:
+        base = export_root / folder / disc
+        if base.is_symlink() or not base.is_dir():
+            continue
+        for current, dirs, files in os.walk(base, followlinks=False):
+            for entry in dirs + files:
+                path = Path(current) / entry
+                if path.is_symlink():
+                    raise ValueError(f"{path.relative_to(export_root).as_posix()} is a link")
+            for entry in files:
+                path = Path(current) / entry
+                if not path.is_file():
+                    raise ValueError(f"{path.relative_to(export_root).as_posix()} is not a regular file")
+                name = path.relative_to(export_root).as_posix()
+                if not _is_valid_android_file_entry_name(name, disc):
+                    raise ValueError(f"the name {name} is not allowed in the exported file")
+                names[name] = path
+    for required in ANDROID_FILE_REQUIRED:
+        if required.format(disc=disc) not in names:
+            raise ValueError(f"{required.format(disc=disc)} is missing")
+    if len(names) > ANDROID_FILE_MAX_ENTRIES:
+        raise ValueError("too many files for the exported file")
+    ordered = sorted(names, key=lambda item: item.encode("ascii"))
+    table = bytearray()
+    total = 0
+    digests: list[bytes] = []
+    for name in ordered:
+        size = names[name].stat().st_size
+        hasher = hashlib.sha256()
+        with names[name].open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                hasher.update(chunk)
+        digests.append(hasher.digest())
+        table += struct.pack("<H", len(name)) + name.encode("ascii")
+        table += struct.pack("<Q", size) + digests[-1]
+        total += size
+    total_bytes = ANDROID_FILE_HEADER_BYTES + len(table) + total
+    if total_bytes > ANDROID_FILE_MAX_BYTES:
+        raise ValueError("the game is too large for the exported file")
+    header = (ANDROID_FILE_MAGIC + struct.pack("<II", ANDROID_FILE_VERSION, len(ordered)) +
+              disc.encode("ascii").ljust(16, b"\0") +
+              struct.pack("<QQ", len(table), total_bytes) + hashlib.sha256(table).digest())
+    assert len(header) == ANDROID_FILE_HEADER_BYTES
+    final = export_root / f"{disc}{ANDROID_FILE_SUFFIX}"
+    partial = export_root / f".{disc}{ANDROID_FILE_SUFFIX}.partial"
+    try:
+        with partial.open("wb") as out:
+            out.write(header)
+            out.write(table)
+            copied = 0
+            for name, digest in zip(ordered, digests, strict=True):
+                hasher = hashlib.sha256()
+                with names[name].open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(1 << 20), b""):
+                        hasher.update(chunk)
+                        copied += len(chunk)
+                        out.write(chunk)
+                if hasher.digest() != digest:
+                    raise ValueError(f"{name} changed while the file was written")
+            out.flush()
+            os.fsync(out.fileno())
+        if partial.stat().st_size != total_bytes or copied != total:
+            raise ValueError("an entry changed size while the file was written")
+        os.replace(partial, final)
+    finally:
+        partial.unlink(missing_ok=True)
+    return final
+
+
 def _announce_android_export(target_dir: Path, reporter: Any) -> None:
     if _is_android_export_package(target_dir):
-        message = (f"ANDROID_EXPORT: {target_dir.parents[1]} holds packages/ and "
-                   "title-input-identities/; copy both into the Nakagawa app's "
-                   "files/package-import/ folder")
+        root = target_dir.parents[1]
+        disc = target_dir.name
+        written: Path | None = None
+        try:
+            written = write_android_file(root, disc)
+        except (ValueError, OSError) as exc:
+            # A file an earlier build wrote no longer matches the folders: never leave it to be picked.
+            stale = root / f"{disc.upper()}{ANDROID_FILE_SUFFIX}"
+            try:
+                stale.unlink(missing_ok=True)
+                note = "the two folders are still the export"
+            except OSError as unlink_exc:
+                note = f"an older {stale.name} could not be removed ({unlink_exc}); do not use it"
+            skipped = f"ANDROID_FILE_SKIPPED: {exc}; {note}"
+            if not reporter.is_json_stdout:
+                print(skipped)
+            reporter.log(skipped)
+        if written is not None:
+            message = (f"ANDROID_EXPORT: {written} is the whole export in one file: copy it to "
+                       "your device and choose it on the game's page in the Nakagawa app. "
+                       f"Or copy {root}/packages and title-input-identities into the app's "
+                       "files/package-import/ folder")
+        else:
+            message = (f"ANDROID_EXPORT: {root} holds packages/ and "
+                       "title-input-identities/; copy both into the Nakagawa app's "
+                       "files/package-import/ folder")
         if not reporter.is_json_stdout:
             print(message)
         reporter.log(message)
