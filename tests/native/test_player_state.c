@@ -23697,6 +23697,7 @@ static void test_launch_title_names_one_game(void) {
     free(app);
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
 /* A package in a shared Android inbox (Android 10, #5129): Play asks before it imports, the card's
  * "Import and play" starts that one launch with the import allowed, and a private inbox, or a
  * host with none, never asks. */
@@ -23772,6 +23773,7 @@ static void test_shared_inbox_import_asks_first(void) {
     free(app);
     printf("PASS: a package in a shared Android inbox is imported only after the player says so\n");
 }
+#endif
 
 /* Build for Android (#3956; review of #3996, mutant A5 and the dialog's glue): offered for a
  * user's game on a PC and never on the Android app; the dialog's state is its own image's
@@ -28486,7 +28488,9 @@ int main(int argc, char **argv) {
     test_automatic_launch_save_backups_shared_stick(self_executable);
     test_pending_play_follows_its_image();
     test_launch_title_names_one_game();
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
     test_shared_inbox_import_asks_first();
+#endif
     test_android_export_follows_its_host_and_image();
     test_add_to_steam_outcomes();
     test_add_to_steam_writes_grid_artwork();
