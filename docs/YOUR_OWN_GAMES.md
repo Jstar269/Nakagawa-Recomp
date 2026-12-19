@@ -485,7 +485,7 @@ The warning appears once per run
   game's folder; [What an encrypted file reports](#what-an-encrypted-file-reports)
   has the named reason behind it. An unencrypted `BOOT.BIN` on the disc, or a valid
   `EBOOT.elf` already in that folder, is used as it is. PGD-protected data files on your disc are
-  read in memory while the game runs (Experimental); the PSN release of a UMD game ([What you need](#what-you-need)) is a separate route and is supported.
+  read in memory while the game runs, with no setting; the PSN release of a UMD game ([What you need](#what-you-need)) is a separate route and is supported.
 - **No package built yet:** if a game has been identified and set up but there
   is no valid package for it in `<user data>/packages/<DISC_ID>/`, the
   checklist's **Game build** row reads **NOT BUILT YET** and the card offers
@@ -528,7 +528,7 @@ every part of the PSP, with the issues that track them.
 
 | Area | Today | Tracking |
 | --- | --- | --- |
-| Encrypted programs and PRX modules | The player decrypts UMD disc images (`.iso`) with built-in tables, and turns PSN releases of UMD games (`EBOOT.PBP`) into their disc image first. A file it can't decrypt is named, and a decrypted copy from your own disc can stand in. PGD-protected data files on your disc are read in memory while the game runs (Experimental). Other PSN packages aren't decrypted. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
+| Encrypted programs and PRX modules | The player decrypts UMD disc images (`.iso`) with built-in tables, and turns PSN releases of UMD games (`EBOOT.PBP`) into their disc image first. A file it can't decrypt is named, and a decrypted copy from your own disc can stand in. PGD-protected data files on your disc are read in memory while the game runs, with no setting. Other PSN packages aren't decrypted. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
 | Commercial-game packages in public builds | Packages build with the public runtime, and public builds draw imported PGF fonts through the project-authored reader for supported inputs (PR [#474](https://github.com/Jstar269/nakagawa-recomp/pull/474)). The reader draws supported composite glyphs and uses ranges for glyph lookup when the first compressed character-map subtable has ranges ([#521](https://github.com/Jstar269/nakagawa-recomp/issues/521)). A populated shadow map requires 16-bit entries. An empty shadow map allows a declared entry width of 0 or 16 bits. | [PGF_SPEC.md §4](cleanroom/PGF_SPEC.md#4-non-requirements-and-named-boundaries) |
 | Games other than the maintainer-tested ones | Other games import as **UNTESTED**, and read **EXPERIMENTAL** only once someone has seen them start. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
 
