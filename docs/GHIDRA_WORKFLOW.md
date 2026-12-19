@@ -49,7 +49,7 @@ name a new file. From WSL, work in your Windows checkout (`/mnt/c/...`) so the W
 same `build/cube.elf`.
 
 `gu-cube` is a fixed-address program: it runs at the addresses in its ELF headers, from `0x08804000` up. That
-matters for addresses in steps 4 to 6.
+matters for addresses in steps 5 and 6.
 
 ## 2. See what the analyzer finds
 
@@ -142,7 +142,9 @@ decompile:        -process EBOOT.elf -noanalysis -scriptPath tools/ghidra_script
 refs:             -process EBOOT.elf -noanalysis -scriptPath tools/ghidra_scripts -postScript ListRefsTo.java <address>...
 ```
 
-The addresses here are in Ghidra's address space. Running Ghidra this way off Windows was not tested.
+`-process` opens the program by the name it was imported under, the file's name, so keep the input named
+`EBOOT.elf` or change `-process` to match. The addresses here are in Ghidra's address space. Running Ghidra
+this way off Windows was not tested.
 
 ## 5. Decompile and list references
 
