@@ -186,6 +186,8 @@
     .video .play rect { fill: rgba(20, 24, 30, 0.82); }
     .video:hover .play rect, .video:focus-visible .play rect { fill: var(--accent); }
     .video .play polygon { fill: #ffffff; }
+    /* On the accent the triangle takes the accent's own text colour: white is 2.7:1 on the dark theme's accent. */
+    .video:hover .play polygon, .video:focus-visible .play polygon { fill: var(--accent-fg); }
 
     /* What's new and Why Nakagawa: a short list, in the same measure as a paragraph. */
     ul.new { margin: 0; padding-left: 1.25em; max-width: 64ch; display: grid; gap: 10px; }
