@@ -1612,6 +1612,10 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     PlayerUiSettingsModel model;
     memset(&model, 0, sizeof(model));
     model.host = nk_platform_host_kind();
+    /* Settings > Online and developer builds its Discord status row from these (#4896); they
+       are set for every page, not only Updates. */
+    model.discord_presence = app->settings.discord_presence;
+    model.discord_available = nk_discord_available();
     model.build_unavailable = !title_page_can_build_here(model.host);
     switch (app->active_view) {
         case VIEW_ONLINE_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE; break;
@@ -1949,8 +1953,6 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         model.update_step = (PlayerUiUpdateStep)update->phase;
         model.update_failed_step = (PlayerUiUpdateStep)update->failed_step;
         model.check_updates_at_start = app->settings.check_updates_at_start;
-        model.discord_presence = app->settings.discord_presence;
-        model.discord_available = nk_discord_available();
         model.current_version = NK_PLAYER_VERSION;
         if (checked) {
             model.update_version = newest->version;
@@ -4030,6 +4032,8 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
             return true;
         }
     } else if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
+               /* A queued build can ask for tools over the library route. */
+               player->last_view != VIEW_PREREQ_CONSENT && player->last_view != VIEW_PREREQ_PROGRESS &&
                nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY &&
                player->library_game_total > 0u &&
                (event->key.key == SDLK_SLASH ||

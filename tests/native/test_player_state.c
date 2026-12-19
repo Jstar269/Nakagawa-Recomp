@@ -405,6 +405,16 @@ static bool font_cache_holds_only(const char *cache_dir, const char *const *expe
  * so the preflight checks can prove it is ignored. */
 static char g_decoy_key_path[NATIVE_TEST_PATH_MAX + 32];
 
+/* Discord status tests (#4896): a transport that counts connection attempts and never
+   connects, so no test opens Discord's own pipes. */
+static int s_discord_test_opens;
+static bool discord_counting_open(void *ctx, const char *pipe_name) {
+    (void)ctx;
+    (void)pipe_name;
+    s_discord_test_opens++;
+    return false;
+}
+
 static void write_text_file(const char *path, const char *text) {
     FILE *file = fopen(path, "wb");
     if (!file) fprintf(stderr, "write_text_file: cannot create %s: %s\n", path, strerror(errno));
@@ -32337,20 +32347,50 @@ int main(int argc, char **argv) {
         }
 
         /* Discord status (#2259; owner decision 2026-11-08): off by default and written as
-           off; this build has no Discord application ID, so the switch fails closed and the
-           tick never starts a client, even with a stored true. */
+           off. The build carries the project's application ID (#4896), so a host with local
+           pipes (Windows) can turn it on and any other host fails closed. While it is off the
+           tick never starts a client or opens a pipe, even with a game running; a stored
+           true is read back as on everywhere. A game runs with the switch on only over a counting
+           transport that never connects, so these checks never open Discord's own pipes. */
         player_app_init(s_app2);
         assert(!s_app2->settings.discord_presence);
-        assert(!nk_discord_available());
+        assert(nk_discord_application_id_valid(NK_DISCORD_APPLICATION_ID));
+        assert(nk_discord_available() == nk_platform_local_pipe_supported());
         assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
         {
             char *saved = read_text_file(test_settings_path);
             assert(saved && strstr(saved, "\"discord_presence\": false") != NULL);
             free(saved);
         }
-        s_app2->settings_path[0] = '\0';
-        player_app_toggle_discord_presence(s_app2);
-        assert(!s_app2->settings.discord_presence);
+        /* Off with a game running: nothing is started, nothing opens. */
+        {
+            NkDiscordTransport counting;
+            memset(&counting, 0, sizeof(counting));
+            counting.open = discord_counting_open;
+            s_discord_test_opens = 0;
+            s_app2->is_game_running = true;
+            snprintf(s_app2->running_title, sizeof(s_app2->running_title), "%s",
+                     "Synthetic Tennis: Test Grip");
+            player_app_discord_tick(s_app2, 1000u);
+            assert(!s_app2->discord_ready && s_app2->discord.attempts == 0);
+            nk_discord_client_init(&s_app2->discord, NK_DISCORD_APPLICATION_ID, &counting, NULL);
+            s_app2->discord_ready = true;
+            player_app_discord_tick(s_app2, 2000u);
+            assert(s_discord_test_opens == 0 && s_app2->discord.attempts == 0);
+            /* The same client, switched on, does try (only on a host that can). */
+            s_app2->settings_path[0] = '\0';
+            player_app_toggle_discord_presence(s_app2);
+            assert(s_app2->settings.discord_presence == nk_discord_available());
+            player_app_discord_tick(s_app2, 3000u);
+            assert((s_discord_test_opens > 0) == nk_discord_available());
+            /* Back off: the next tick opens nothing more. */
+            if (s_app2->settings.discord_presence) player_app_toggle_discord_presence(s_app2);
+            assert(!s_app2->settings.discord_presence);
+            s_discord_test_opens = 0;
+            player_app_discord_tick(s_app2, 70000u);
+            assert(s_discord_test_opens == 0);
+            s_app2->is_game_running = false;
+        }
         write_text_file(test_settings_path,
                         "{\"schema_version\": 2, \"discord_presence\": \"yes\"}");
         player_app_init(s_app2);
@@ -32361,9 +32401,10 @@ int main(int argc, char **argv) {
         player_app_init(s_app2);
         assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
         assert(s_app2->settings.discord_presence);
-        s_app2->is_game_running = true;
+        /* Stored on, no game running: nothing to show, so no connection even where it is on. */
         player_app_discord_tick(s_app2, 1000u);
-        assert(!s_app2->discord_ready);
+        assert(s_app2->discord.attempts == 0);
+        player_app_discord_shutdown(s_app2);
         /* A stored On can still be turned off. */
         s_app2->settings_path[0] = '\0';
         player_app_toggle_discord_presence(s_app2);

@@ -949,7 +949,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_REMOVE_TOOLS "Remove tools"
 #define NK_UI_EN_SETTINGS_REMOVE_TOOLS_LEAD "This deletes the downloaded build tools folder and everything in it. Nakagawa asks before downloading build tools again."
 #define NK_UI_EN_SETTINGS_REMOVE_TOOLS_TITLE "Remove the downloaded build tools?"
-#define NK_UI_EN_SETTINGS_REPORT_LEAD "Writes a ZIP on this device with logs and settings. Your user name and PC name " "are masked; game files, saves and keys are left out. Look it over before " "you share it."
+#define NK_UI_EN_SETTINGS_REPORT_LEAD "Writes a ZIP on this device with logs and settings. Your user name and device name " "are masked; game files, saves and keys are left out. Look it over before " "you share it."
 #define NK_UI_EN_SETTINGS_REPORT_LISTING "Listing what the report would hold…"
 #define NK_UI_EN_SETTINGS_REPORT_MORE_FORMAT "and %zu more"
 #define NK_UI_EN_SETTINGS_REPORT_NO_PYTHON "Nakagawa couldn't find Python. If the python command works in your terminal, run the command below from the folder that contains tools/nk_cli.py."

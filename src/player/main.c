@@ -657,9 +657,11 @@ static void player_open_next_dropped_disc(PlayerApp *app) {
 
 /* The end of a drop, whether SDL bracketed it with begin and complete or sent a lone file: a
    worker that owns the current game's files ignores it, as a dropped file always was then
-   (nothing waits to open later); otherwise the first disc image opens now. */
+   (nothing waits to open later). During build tools setup even the first image
+   or a long-path refusal waits for the library. */
 static void player_finish_drop(PlayerApp *app) {
     player_app_drop_finish(app);
+    if (app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS) return;
     if (app->wizard.is_extracting || app->psn_conversion_active) {
         player_app_drop_discard(app, "a game is being set up");
         return;
@@ -1364,7 +1366,8 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
                letters are typed, and Esc closes them instead of asking to quit. */
             return player_ui_nk_handle_event(next_ui, event);
         } else if (use_next_ui && !event->key.repeat && event->key.key == SDLK_O &&
-                   !app->wizard.is_extracting) {
+                   !app->wizard.is_extracting && player_view_is_library(app->active_view) &&
+                   player_ui_nk_at_library_root(next_ui)) {
             /* The library's shortcuts work the same in the next UI: O adds a
                disc image, S opens Settings, Esc at the library asks to quit. */
             app->request_file_picker = true;
@@ -9458,8 +9461,10 @@ static void player_frame_requests(PlayerRun *run) {
     }
     content_import_poll(app);
     player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
-    /* The rest of a drop, one disc image whenever the library is showing again. */
-    if (app->active_view == VIEW_LIBRARY && !app->drop_active && app->drop_next < app->drop_count) {
+    /* A held drop, or the rest of a batch, when the library is showing again. */
+    if (player_view_is_library(app->active_view) && !app->drop_active &&
+        (app->drop_long_pending || app->drop_next < app->drop_count)) {
+        player_app_drop_show_refusal(app);
         player_open_next_dropped_disc(app);
     }
     if (app->request_font_folder_picker) {

@@ -2287,6 +2287,7 @@ class NativePlayerUiTests(unittest.TestCase):
         art_iso: str | None = None,
         stale_package: bool = False,
         incompatible_package: bool = False,
+        rebuildable_package: bool = False,
         wait_background: bool = False,
         catalog_reload_count: int = 0,
         build_ready_test: bool = False,
@@ -2510,27 +2511,28 @@ class NativePlayerUiTests(unittest.TestCase):
                     runtime_root, source_executable,
                     disc_id="TEST00009", title_id="experimental-test00009",
                 )
-            elif post_build_ready or incompatible_package:
-                source_executable = (
-                    build_plain_mips_elf() if incompatible_package
-                    else b"synthetic input executable\n"
-                )
+            elif post_build_ready or incompatible_package or rebuildable_package:
                 ready_source_iso = scratch / "ready-source.iso"
-                if incompatible_package:
+                if incompatible_package or rebuildable_package:
+                    source_executable = build_plain_mips_elf()
                     create_test_iso_with_executables(
                         ready_source_iso, source_executable, disc_id="TEST00006",
-                        title="Synthetic Incompatible Package",
+                        title="Synthetic Rebuild" if rebuildable_package
+                        else "Synthetic Incompatible Package",
                     )
+                else:
+                    source_executable = b"synthetic input executable\n"
+                    synthetic_art_iso(
+                        ready_source_iso, source_executable=source_executable,
+                        clip=synthetic_snd0_at3() if ready_source_has_clip else None,
+                    )
+                if incompatible_package:
                     synthetic_ready_package(
                         runtime_root, source_executable,
                         disc_id="TEST00006", title_id="experimental-test00006",
                         data_root_present=data_root_present,
                     )
                 else:
-                    synthetic_art_iso(
-                        ready_source_iso, source_executable=source_executable,
-                        clip=synthetic_snd0_at3() if ready_source_has_clip else None,
-                    )
                     synthetic_ready_package(
                         runtime_root, source_executable,
                         data_root_present=data_root_present,
@@ -2648,7 +2650,7 @@ class NativePlayerUiTests(unittest.TestCase):
             env.pop("NK_INSTALL_ROOT", None)
             if env_extra:
                 env.update(env_extra)
-            if incompatible_package:
+            if incompatible_package or rebuildable_package:
                 env["NK_UI_TEST_BIND_EBOOT"] = "1"
             if build_ready_test:
                 view = "build-ready"
@@ -3023,6 +3025,36 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["next_focus"], self.SETTINGS_FOCUS["developer"])
         self.assertEqual(frames[-1]["developer_mode"], "1",
                          "the Enter on the page's first frame reached Developer mode")
+
+    @unittest.skipUnless(sys.platform == "win32",
+                         "Discord status needs local pipes, which only Windows has here")
+    def test_online_settings_discord_status_switch_is_on_the_page_and_works(self) -> None:
+        """#4896: with the project's Discord application ID set, a Windows build shows the
+        Discord status switch on Settings > Online and developer. It is off by default, a
+        click turns it on and a second click turns it off, and the setting is saved each time.
+        No game runs, so nothing is shown and no pipe is opened. Failing-before: the page's
+        model took the switch's two fields only on the Updates page, so the page never drew
+        the row and a stored On had no way to be turned off."""
+        discord = int(self.SETTINGS_DISCORD)
+
+        def click() -> tuple[str, ...]:
+            return ("WAIT_LAID_OUT=5000", f"MOUSE_ON={discord}", "WAIT_MS=60", "MOUSE_DOWN",
+                    "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=400")
+
+        untouched = self.next_ui_run("online-settings", ("WAIT_LAID_OUT=5000", "WAIT_MS=100"))
+        before = untouched["settings"]
+        if isinstance(before, dict):
+            self.assertIsNot(before.get("discord_presence"), True, "Discord status is off by default")
+        turned_on = self.next_ui_run("online-settings", click())
+        saved_on = turned_on["settings"]
+        assert isinstance(saved_on, dict)
+        self.assertIs(saved_on.get("discord_presence"), True, "a click on the switch turns it on")
+        turned_off = self.next_ui_run("online-settings", click(),
+                                      settings={"discord_presence": True})
+        saved_off = turned_off["settings"]
+        assert isinstance(saved_off, dict)
+        self.assertIs(saved_off.get("discord_presence"), False,
+                      "a click on the switch turns a stored On off")
 
     def test_build_cache_page_leads_to_tool_removal_and_back(self) -> None:
         """#1306: Settings > Build tools and cache holds the shared-library switch, the
@@ -4764,6 +4796,12 @@ class NativePlayerUiTests(unittest.TestCase):
     NICKNAME_SAVE = str(0x4560)
     NICKNAME_SKIP = str(0x4561)
     SETTINGS_NICKNAME = str(0x4562)
+    # A Windows build (#4896) has a Discord status row between Developer mode and Nickname on
+    # Settings > Online and developer: one more Down to pass it, and one more control in a
+    # focus trail. Hosts without local pipes have no such row.
+    SETTINGS_DISCORD = str(0x4556)
+    DISCORD_ROW_DOWNS = ("KEY_DOWN", "WAIT_MS=50") if sys.platform == "win32" else ()
+    DISCORD_ROW_FOCUS = (str(0x4556),) if sys.platform == "win32" else ()
 
     def test_next_ui_first_launch_nickname_prompt(self) -> None:
         """#2197: the first launch asks for a nickname once. Skip (Esc) keeps the neutral
@@ -4797,13 +4835,15 @@ class NativePlayerUiTests(unittest.TestCase):
         had no Nickname row."""
         run = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100", "TEXT=Kai", "KEY_RETURN",
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
+            ("KEY_DOWN", "KEY_RETURN", "WAIT_MS=100", "TEXT=Kai", "KEY_RETURN",
              "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_BACKSPACE", "KEY_RETURN",
              "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
             settings={"nickname": "Old name", "nickname_asked": True})
         trail = self.focus_trail(run)
-        self.assertEqual(trail[:4], [self.SETTINGS_FOCUS["developer"], self.SETTINGS_NICKNAME,
-                                     self.NICKNAME_KEY_Q, self.NICKNAME_SAVE], trail)
+        self.assertEqual(trail[:4 + len(self.DISCORD_ROW_FOCUS)],
+                         [self.SETTINGS_FOCUS["developer"], *self.DISCORD_ROW_FOCUS,
+                          self.SETTINGS_NICKNAME, self.NICKNAME_KEY_Q, self.NICKNAME_SAVE], trail)
         self.assertEqual(trail[-1], self.SETTINGS_NICKNAME, "Cancel returns to the row")
         self.assertNotIn("refused=1", str(run["stdout"]),
                          "empty Done does not show a refusal")
@@ -4816,7 +4856,8 @@ class NativePlayerUiTests(unittest.TestCase):
         # Typing stops at the 32-byte cap: 33 letters save as 32.
         capped = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100", "TEXT=" + "x" * 33,
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
+            ("KEY_DOWN", "KEY_RETURN", "WAIT_MS=100", "TEXT=" + "x" * 33,
              "KEY_RETURN", "WAIT_MS=100"),
             settings={"nickname": "Old name", "nickname_asked": True})
         saved = capped["settings"]
@@ -5110,8 +5151,9 @@ class NativePlayerUiTests(unittest.TestCase):
         the pad button's own repeat (after 400 ms) do not press the control the new page has
         focused (here the Online play switch, which opens the consent card), and letting go does
         not either. The player's own second press does."""
-        row = ("WAIT_LAID_OUT=5000", "KEY_DOWN", "KEY_DOWN")
-        pad_row = ("WAIT_LAID_OUT=5000", "PAD_DPAD_DOWN", "PAD_DPAD_DOWN")
+        row = ("WAIT_LAID_OUT=5000",) + self.DISCORD_ROW_DOWNS + ("KEY_DOWN", "KEY_DOWN")
+        pad_row = (("WAIT_LAID_OUT=5000",) + self.DISCORD_ROW_DOWNS +
+                   ("PAD_DPAD_DOWN", "PAD_DPAD_DOWN"))
         key = self.next_ui_run(
             "online-settings",
             row + ("KEY_RETURN_HOLD", "WAIT_MS=100", "KEY_RETURN_REPEAT", "WAIT_MS=50",
@@ -5148,7 +5190,8 @@ class NativePlayerUiTests(unittest.TestCase):
         focus = self.SETTINGS_FOCUS
         nav = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100", "KEY_DOWN", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100",
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
+            ("KEY_DOWN", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100",
              "KEY_ESCAPE", "WAIT_MS=100"),
             settings={"nickname": "Player", "nickname_asked": True},
         )
@@ -5247,20 +5290,20 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(stale_frames, list)
         self.assertEqual(stale_frames[0]["online_play"], "0")
 
-        # Focus moves Developer -> Nickname -> Online play -> Local play -> Download cover art
-        # -> News -> Cheats.
+        # Focus moves Developer -> (Discord status, on Windows) -> Nickname -> Online play ->
+        # Local play -> Download cover art -> News -> Cheats.
         order = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN",
-             "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN",
-             "WAIT_MS=100"),
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
+            ("KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50",
+             "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=100"),
             settings={"nickname": "Player", "nickname_asked": True},
         )
         self.assertEqual(
             self.focus_trail(order),
-            [focus["developer"], self.SETTINGS_NICKNAME, focus["online_play"],
-             focus["local_play_toggle"], focus["cover_art"], self.SETTINGS_NEWS,
-             self.SETTINGS_CHEATS],
+            [focus["developer"], *self.DISCORD_ROW_FOCUS, self.SETTINGS_NICKNAME,
+             focus["online_play"], focus["local_play_toggle"], focus["cover_art"],
+             self.SETTINGS_NEWS, self.SETTINGS_CHEATS],
         )
 
     # The nickname editor's on-screen keyboard (#2197): its first letter, q, is where it opens.
@@ -5353,7 +5396,8 @@ class NativePlayerUiTests(unittest.TestCase):
         keyboard's own Cancel key) leaves the nickname as it was before the editor opened, and
         focus returns to the row. Failing-before: the editor had no keys to type with."""
         old = {"nickname": "Old name", "nickname_asked": True}
-        open_editor = ("WAIT_MS=100", "PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100")
+        open_editor = (("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
+                       ("PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100"))
         typed = ("PAD_SOUTH", "PAD_DPAD_RIGHT", "PAD_SOUTH")
         back = self.next_ui_run("online-settings",
                                 open_editor + typed + ("PAD_EAST", "WAIT_MS=100"),
@@ -5388,7 +5432,8 @@ class NativePlayerUiTests(unittest.TestCase):
         old = {"nickname": "Old name", "nickname_asked": True}
         run = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100", "PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100",
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
+            ("PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100",
              "CLIPBOARD_HEX=" + "Kai".encode().hex()) + ("PAD_DPAD_DOWN",) * 4 +
             ("PAD_DPAD_RIGHT",) * 3 +
             ("PAD_SOUTH", "WAIT_MS=100",
@@ -5412,7 +5457,8 @@ class NativePlayerUiTests(unittest.TestCase):
         editor had no keys."""
         run = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100", "PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100") + ("PAD_SOUTH",) * 33 +
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
+            ("PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100") + ("PAD_SOUTH",) * 33 +
             ("WAIT_MS=100", "PAD_START", "WAIT_MS=100"),
             settings={"nickname": "Old name", "nickname_asked": True})
         states = self.nickname_states(run)
@@ -5429,7 +5475,8 @@ class NativePlayerUiTests(unittest.TestCase):
         filtered text the test could read."""
         run = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100", "PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100", "TEXT=Ab",
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
+            ("PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100", "TEXT=Ab",
              "WAIT_MS=50", "TEXT=\x01", "WAIT_MS=50", "TEXT=\x7f", "WAIT_MS=50", "TEXT=\x1b",
              "WAIT_MS=50", "TEXT=c", "WAIT_MS=50", "KEY_RETURN", "WAIT_MS=100"),
             settings={"nickname": "Old name", "nickname_asked": True})
@@ -5447,7 +5494,8 @@ class NativePlayerUiTests(unittest.TestCase):
         on-screen Space key (Y). Failing-before: "   " passed the rule and was saved, and
         "  Kai  " was saved with its spaces."""
         old = {"nickname": "Old name", "nickname_asked": True}
-        open_editor = ("WAIT_MS=100", "PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100")
+        open_editor = (("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
+                       ("PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100"))
         trimmed = self.next_ui_run(
             "online-settings", open_editor + ("TEXT=  Kai  ", "KEY_RETURN", "WAIT_MS=100"),
             settings=dict(old))
@@ -5498,7 +5546,7 @@ class NativePlayerUiTests(unittest.TestCase):
         old = {"nickname": "Old name", "nickname_asked": True}
         settings_run = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100", "PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100",
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS + ("PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100",
              "PAD_START", "WAIT_MS=200"),
             settings=dict(old))
         self.assertNotIn("refused=1", str(settings_run["stdout"]),
@@ -5554,7 +5602,8 @@ class NativePlayerUiTests(unittest.TestCase):
         and A then types a lowercase letter."""
         run = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100", "PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100", "KEY_TAB", "WAIT_MS=50",
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
+            ("PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100", "KEY_TAB", "WAIT_MS=50",
              "PAD_SOUTH", "WAIT_MS=50", "TEXT=qe", "WAIT_MS=100"),
             settings={"nickname": "Old name", "nickname_asked": True})
         trail = self.focus_trail(run)
@@ -5812,7 +5861,8 @@ class NativePlayerUiTests(unittest.TestCase):
         focus = self.SETTINGS_FOCUS
         to_switch = (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
                      ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-                     ("KEY_DOWN",) * 7 + ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
+                     ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS)) +
+                     ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
         not_now = self.next_ui_run("settings", to_switch + ("KEY_RETURN", "WAIT_MS=200"))
         said = self.achievements_said(not_now)
         trail = self.focus_trail(not_now)
@@ -5825,10 +5875,10 @@ class NativePlayerUiTests(unittest.TestCase):
             return
         at = trail.index(self.SETTINGS_ACHIEVEMENTS)
         self.assertEqual(
-            trail[at - 7:at + 2],
-            [focus["developer"], self.SETTINGS_NICKNAME, focus["online_play"],
-             focus["local_play_toggle"], self.SETTINGS_COVER_ART, self.SETTINGS_NEWS,
-             self.SETTINGS_CHEATS, self.SETTINGS_ACHIEVEMENTS,
+            trail[at - 7 - len(self.DISCORD_ROW_FOCUS):at + 2],
+            [focus["developer"], *self.DISCORD_ROW_FOCUS, self.SETTINGS_NICKNAME,
+             focus["online_play"], focus["local_play_toggle"], self.SETTINGS_COVER_ART,
+             self.SETTINGS_NEWS, self.SETTINGS_CHEATS, self.SETTINGS_ACHIEVEMENTS,
              self.ACHIEVEMENTS_NOT_NOW],
             "the keyboard reaches the Achievements switch, and the card opens on NOT NOW")
         views = [view for view, _ in self.screens(not_now)]
@@ -7493,11 +7543,13 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIs(off_settings.get("download_cover_art"), False)
 
             # 2. Opt-in switch on Online and developer persists download_cover_art == True
-            #    (Developer -> Nickname -> Online play -> Local play -> Download cover art).
+            #    (Developer -> Discord status on Windows -> Nickname -> Online play ->
+            #    Local play -> Download cover art).
             opt_in = self.next_ui_run(
                 "online-settings",
-                ("WAIT_MS=100", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_RETURN",
-                 "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=100"),
+                ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
+                ("KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=200",
+                 "KEY_ESCAPE", "WAIT_MS=100"),
             )
             self.assertIn(self.SETTINGS_FOCUS["cover_art"], self.focus_trail(opt_in))
             saved = opt_in["settings"]
@@ -7591,11 +7643,11 @@ class NativePlayerUiTests(unittest.TestCase):
         )
         if isinstance(untouched["settings"], dict):
             self.assertIsNot(untouched["settings"].get("cheats"), True)
-        # Developer -> Nickname -> Online play -> Local play -> Download cover art -> News
-        # -> Cheats.
+        # Developer -> Discord status (Windows) -> Nickname -> Online play -> Local play
+        # -> Download cover art -> News -> Cheats.
         turned_on = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100",) + ("KEY_DOWN",) * 6
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS + ("KEY_DOWN",) * 6
             + ("KEY_RETURN", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=100"),
         )
         saved = turned_on["settings"]
@@ -7615,8 +7667,9 @@ class NativePlayerUiTests(unittest.TestCase):
         # ends at the window's foot bar, so (322, 600) is on it at 100% and at 150% text.
         click_back = ("MOUSE_MOVE=322,600", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
                       "WAIT_MS=500")
-        rows_below = 8 if os.name == "nt" else 7  # the rows under Developer mode; the switch for
-        # Achievements is disabled off Windows
+        # The rows under Developer mode; the switch for Achievements is disabled off Windows, and
+        # a Windows build has the Discord status row (#4896).
+        rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
         to_last_row = ("KEY_DOWN", "WAIT_MS=40") * rows_below
         for text_size in (100, 150):
             settings = {"text_size": text_size} if text_size != 100 else None
@@ -7673,10 +7726,12 @@ class NativePlayerUiTests(unittest.TestCase):
                 "NK_UI_TEST_CHEAT_DB_FILE": str(folder / "database.db"),
                 "NK_UI_TEST_CHEAT_DB_URL": database_url,
             }
-            # Developer, Nickname, Online play, Local play, Cover art, News, Cheats, the Windows
-            # Achievements switch (disabled on other hosts), then Cheat database.
+            # Developer, Discord status (Windows), Nickname, Online play, Local play, Cover art,
+            # News, Cheats, the Windows Achievements switch (disabled on other hosts), then Cheat
+            # database.
             open_page = (
-                ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (8 if os.name == "nt" else 7)
+                ("WAIT_LAID_OUT=5000",)
+                + ("KEY_DOWN",) * ((8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS))
                 + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
             )
             first_click = ("KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000")
@@ -7773,6 +7828,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
         open_page = (
             ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (8 if os.name == "nt" else 7)
+            + self.DISCORD_ROW_DOWNS
             + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
         )
         confirm_download = (
@@ -10320,6 +10376,46 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = quit_run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["running"], "0")
+
+    @unittest.skipUnless(os.name == "nt", "Windows build tools download")
+    def test_build_tools_question_keeps_focus(self) -> None:
+        # Rebuild all starts the queue over the library, where Find is available.
+        # A title-page rebuild alone would miss Find opening behind the question.
+        rebuild = (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "WAIT_LAID_OUT=5000",
+                   "KEY_RETURN", "WAIT_VIEW=prereq_consent,5000", "WAIT_LAID_OUT=5000")
+        drop = "DROP_FILE=Z:/dropped/missing.iso"
+        long_drop = "DROP_FILE=Z:/" + "folder/" * 80 + "missing.iso"
+
+        def question(*events: str) -> dict[str, object]:
+            # Hide the host tools so the real queue asks before downloading any.
+            return self.next_ui_run(
+                "ready", rebuild + events, rebuildable_package=True, package_built_by="v0.0.1",
+                wait_background=True,
+                env_extra={**self.CLI_INSTALL_ROOT, "PATH": "",
+                           "NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON": "1"},
+            )
+
+        for event in ("KEY_O", drop, long_drop, "KEY_SLASH"):
+            with self.subTest(event=event):
+                run = question(event, "WAIT_MS=100")
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                last = frames[-1]
+                self.assertEqual(last["view"], "prereq_consent")
+                self.assertEqual(last["next_focus"], str(0x4101))  # Download
+                self.assertEqual(last["picker"], "0")
+                self.assertEqual(last["drop_pending"], "1" if event == drop else "0")
+                self.assertEqual(self.find_states(run), [])
+
+        # Back answers the question. Only then may the library open the held file
+        # or show why it could not take it.
+        for event, error in ((drop, "ISO_CORRUPT"), (long_drop, "DISC_PATH_TOO_LONG")):
+            with self.subTest(after_back=error):
+                run = question(event, "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=200")
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["error"], error)
+                self.assertEqual(frames[-1]["drop_pending"], "0")
 
     # The next UI draws the setup wizard too, with the existing wizard's handlers.
     def test_next_ui_wizard_options_step_switches_and_skip(self) -> None:
