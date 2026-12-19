@@ -1521,6 +1521,16 @@ void nk_launch_test_set_title_holds_lock(int holds) {
 }
 #endif
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static NkLaunchSpawnGuardFn s_test_spawn_guard = NULL;
+static void *s_test_spawn_guard_ctx = NULL;
+
+void nk_launch_test_set_spawn_guard(NkLaunchSpawnGuardFn fn, void *ctx) {
+    s_test_spawn_guard = fn;
+    s_test_spawn_guard_ctx = ctx;
+}
+#endif
+
 /* nk_platform_title_holds_launch_lock (#2744); a saves test build can stand in for a platform
    whose game runs in a process of its own (nk_launch_test_set_title_holds_lock). */
 static bool launch_title_holds_stick_lock(void) {
@@ -3174,6 +3184,15 @@ static NkResult launch_start_child(NkLaunchSession *session) {
 
     const char *cwd = session->working_directory[0] ? session->working_directory : NULL;
     const char *output = boot_event_path && *boot_event_path ? boot_event_path : NULL;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (s_test_spawn_guard && !s_test_spawn_guard(session->executable_path, s_test_spawn_guard_ctx)) {
+        snprintf(session->last_error, sizeof(session->last_error),
+                 "The test's spawn guard refused to start %.*s (#4854).",
+                 (int)(sizeof(session->last_error) - 64), session->executable_path);
+        session->is_running = false;
+        return NK_ERROR_PROCESS_SPAWN;
+    }
+#endif
     bool ok = session->shared_stick_lock.held
         ? nk_platform_spawn_locked_process(session->executable_path, argv, envp, cwd, output,
                                            &session->shared_stick_lock, &session->process)
