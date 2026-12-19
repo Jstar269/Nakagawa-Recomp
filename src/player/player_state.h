@@ -1262,6 +1262,14 @@ struct PlayerApp {
     bool prerequisite_cancel_sent;
     bool request_open_folder;
     char requested_open_path[NK_MAX_PATH];
+    /* Bundled licence document open in the in-app viewer on VIEW_PREREQ_ABOUT (#4642). */
+    struct {
+        bool open;
+        int kind;          /* PlayerLicenseDocument */
+        char *text;        /* heap buffer of normalized, wrapped NUL-terminated lines */
+        const char **lines;
+        size_t line_count;
+    } license_doc;
     PlayerUpdateState update;
     PlayerReportState report;
     /* Live RetroAchievements status; credentials and the rc_client stay in PlayerRun, never in
@@ -3523,6 +3531,23 @@ bool player_app_open_prerequisite_about(PlayerApp *app);
    nothing, and returns false, when the per-user data folder can't be found. */
 bool player_app_request_open_folder(PlayerApp *app, const char *path);
 bool player_app_request_license_folder(PlayerApp *app);
+/* Project licence documents bundled with the app (APK assets/licenses/ or desktop install,
+   #4642): LICENSE, NOTICE.md and CREDITS.md. */
+typedef enum {
+    PLAYER_LICENSE_DOC_LICENSE = 0,
+    PLAYER_LICENSE_DOC_NOTICE,
+    PLAYER_LICENSE_DOC_CREDITS,
+    PLAYER_LICENSE_DOC_COUNT
+} PlayerLicenseDocument;
+const char *player_license_document_filename(PlayerLicenseDocument doc);
+/* Resolves the bundled file for `doc` (Android bundled assets/licenses/, or beside
+   install_root on desktop). `out_path` may be NULL to only test presence. */
+bool player_app_bundled_license_path(const PlayerApp *app, PlayerLicenseDocument doc,
+                                     char *out_path, size_t out_size);
+/* Reads `doc` into the in-app viewer on VIEW_PREREQ_ABOUT; leaves the view unchanged on error. */
+bool player_app_open_license_document(PlayerApp *app, PlayerLicenseDocument doc);
+/* Closes the in-app document viewer and frees its buffer. */
+void player_app_close_license_document(PlayerApp *app);
 /* Settings > Open data folder / Open logs (#2007): asks the main loop to show the
    per-user data folder (kind NK_PATH_DATA) or the logs folder (NK_PATH_LOGS),
    creating it first so there is something to show. When the folder can't be
