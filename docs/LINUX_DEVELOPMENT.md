@@ -229,6 +229,12 @@ rebuild with SDL3_ttf installed.
   page on GitHub lists every version.
 - The launcher does not bring the game window to the front: X11 and Wayland leave focus to the
   window manager.
+- **Install** of a checked update is built for Linux x86-64 too (Experimental until it has run on a real
+  Linux desktop, [#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)), for when the check and
+  download reach Linux. It unpacks the release's `linux-x64.tar.gz` with the system's tar, `/usr/bin/tar` or
+  else `/bin/tar` (never one found on `PATH`), into a new folder beside the running copy, and tells you to
+  start `bin/nakagawa_player` from there. The running copy is not touched. Without tar the page says so
+  (`UPDATE_UNPACK_UNAVAILABLE`); install it from your system's packages, or unpack the archive yourself.
 
 ### If a qualified Linux archive is available
 

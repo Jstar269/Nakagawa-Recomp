@@ -732,11 +732,15 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                 /* Holds any folder whole (NK_MAX_PATH): a shorter buffer cut the
                    folder's own name off its end with no mark. */
                 char folder[600];
-                char summary[sizeof(folder) + sizeof(NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT))];
+                char summary[sizeof(folder) + sizeof(NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_LINUX_FORMAT))];
                 settings_shorten_words(ui, safe_text(model->update_folder, NK_UI_STR(SETTINGS_THE_DOWNLOADS_FOLDER)),
                                        folder, sizeof(folder), 72u);
+                /* Install has not yet run on a real Linux desktop: Experimental there (#5102). */
                 (void)snprintf(summary, sizeof(summary),
-                               NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT), folder);
+                               model->host == NK_HOST_LINUX
+                                   ? NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_LINUX_FORMAT)
+                                   : NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT),
+                               folder);
                 nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
                            nk_ui_text_clamp(ui, summary, &text, inner - 32.0f, 4), &text);
                 if (settings_update_data_stays(model)) {
@@ -765,6 +769,10 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                 break;
             }
             case PLAYER_UI_UPDATE_INSTALLED: {
+                /* The new version's player, as this host names it in the release folder. */
+                const char *program = model->host == NK_HOST_WINDOWS
+                                          ? NK_UI_STR(SETTINGS_UPDATE_PLAYER_PROGRAM)
+                                          : NK_UI_STR(SETTINGS_UPDATE_PLAYER_PROGRAM_LINUX);
                 if (settings_update_data_stays(model)) {
                     /* After Install: the step that brings the data along, in place of the
                        per-user copy's "carry over". Both folders whole, never shortened:
@@ -773,25 +781,31 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                     char steps[2u * NK_MAX_PATH +
                                sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT)) +
                                sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT)) +
+                               sizeof(NK_UI_STR(SETTINGS_UPDATE_PLAYER_PROGRAM)) +
                                sizeof(NK_UI_STR(SETTINGS_UPDATE_TILDE_IS_HOME))];
                     NkUiTextStyle step = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
                     char option[NK_MAX_PATH + 2u];
                     settings_update_root_option(model->update_data_folder, option, sizeof(option));
-                    (void)snprintf(steps, sizeof(steps),
-                                   model->update_data_portable
-                                       ? NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT)
-                                       : NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT),
-                                   folder, model->update_data_portable ? model->update_data_folder : option);
+                    if (model->update_data_portable) {
+                        (void)snprintf(steps, sizeof(steps),
+                                       NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT), folder,
+                                       model->update_data_folder, program);
+                    } else {
+                        (void)snprintf(steps, sizeof(steps),
+                                       NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT), folder,
+                                       program, option);
+                    }
                     settings_update_tilde_note(model, steps, sizeof(steps));
                     nk_ui_text(ui, SET_ID_TEXT + 0xD2u, nk_ui_text_break(ui, steps, &step, inner - 32.0f),
                                &step);
                 } else {
                     char folder[600];
-                    char summary[sizeof(folder) + sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT))];
+                    char summary[sizeof(folder) + sizeof(NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT)) +
+                                 sizeof(NK_UI_STR(SETTINGS_UPDATE_PLAYER_PROGRAM))];
                     settings_shorten_words(ui, safe_text(model->update_folder, NK_UI_STR(SETTINGS_A_NEW_FOLDER)),
                                            folder, sizeof(folder), 72u);
                     (void)snprintf(summary, sizeof(summary),
-                                   NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT), folder);
+                                   NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT), folder, program);
                     nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
                                nk_ui_text_clamp(ui, summary, &text, inner - 32.0f, 5), &text);
                 }

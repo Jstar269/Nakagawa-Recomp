@@ -490,7 +490,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_INCOMPLETE_DOWNLOAD` | player | The download is not the size the release lists. |
 | `UPDATE_INSTALLED_BY_SETUP` | player | This copy was installed with Setup, so it updates by running the new release's Setup. |
 | `UPDATE_INSTALL_EXISTS` | player | The new version is already unpacked. |
-| `UPDATE_INSTALL_INCOMPLETE` | player | Unpacking the new version did not finish. |
+| `UPDATE_INSTALL_INCOMPLETE` | player | Unpacking the new version did not finish, or what it unpacked is not a whole release (a listed file missing, a link, or on Linux an entry outside the archive's one folder) and was removed. |
 | `UPDATE_INSTALL_LEFTOVER` | player | A folder Nakagawa did not make is where the new version unpacks. (Nakagawa's own unpack left by an interrupted install is removed on the next try.) |
 | `UPDATE_INSTALL_LEFTOVER_IN_USE` | player | An interrupted install's unpack folder could not be removed; something has it open. |
 | `UPDATE_INSTALL_MOVE_FAILED` | player | The new version could not be moved into place. |
@@ -509,7 +509,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_SIGNATURE_UNREADABLE` | player | The release's signature file is not in the expected form. |
 | `UPDATE_START_FAILED` | player | An update step could not start. |
 | `UPDATE_UNPACK_FAILED` | player | Windows' archive tool did not start. |
-| `UPDATE_UNPACK_UNAVAILABLE` | player | Windows' archive tool was not found. |
+| `UPDATE_UNPACK_UNAVAILABLE` | player | The archive tool was not found: Windows' `tar.exe`, or on Linux the system's tar in `/usr/bin` or `/bin`. |
 | `UPDATE_VERSION_UNKNOWN` | player | This build carries no version to compare. |
 | `ARCHIVE_INVALID` | player | A verified build-tool archive has a file entry with no readable payload. Keep the archive unchanged and report the tool name and reviewed error; retrying the same pinned archive may repeat the failure. |
 | `ARCHIVE_LINK_REJECTED` | player | A link in the tool archive is not safe to install. Leave the archive unchanged and report the reviewed error. |

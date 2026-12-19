@@ -234,8 +234,10 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         NkUpdateError *error);
 
 /* The folder Install unpacks zip_name into: beside the running version's folder
-   when the player runs from a release ZIP's bin folder (exe_dir), otherwise in
-   downloads_dir. The folder is named after the ZIP without ".zip". */
+   when the player runs from a release folder's bin folder (exe_dir: <install>/bin, with
+   the Windows ZIP's START HERE.txt in <install>, or on Linux the SHA256SUMS.txt every
+   release folder holds), otherwise in downloads_dir. The folder is named after the
+   release file without ".zip" (the Windows ZIP) or ".tar.gz" (the Linux archive). */
 bool nk_update_install_folder(const char *exe_dir, const char *downloads_dir,
                               const char *zip_name, char *out, size_t out_size);
 
@@ -261,12 +263,20 @@ bool nk_update_portable_install_folder(const char *exe_dir, const char *zip_name
    UPDATE_INSTALL_LEFTOVER. Any host. */
 bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
 
-/* Unpacks the verified ZIP into target_dir, which must not exist yet: first into
+/* Unpacks the verified release file into target_dir, which must not exist yet: first into
    "<target_dir>.partial" (nk_update_claim_staging), then checks that every file the
-   release's SHA256SUMS.txt lists arrived, removes the staging mark, then renames it into
-   place. Until that rename the running version's folder is untouched, so an interrupted
-   install leaves it working. log_path takes the unpacker's output. Windows only
-   (Windows' own tar.exe unpacks). */
+   release's SHA256SUMS.txt lists arrived, then renames it into place. Until that rename
+   the running version's folder is untouched, so an interrupted install leaves it working.
+   log_path takes the unpacker's output.
+   Windows: Windows' own tar.exe (System32) unpacks the ZIP; the staging folder, its mark
+   removed, becomes target_dir.
+   Linux (#5102): the system's tar (/usr/bin/tar, then /bin/tar; never a PATH lookup)
+   unpacks the archive, whose files sit under one folder named like target_dir's last
+   component. Before anything in it is read, staging must hold only its mark and that
+   folder, and nothing under it may be a link (symbolic or hard), a device, a pipe or a
+   socket (UPDATE_INSTALL_INCOMPLETE otherwise); bin/nakagawa_player must be a program.
+   That folder then becomes target_dir and the staging folder, holding only its mark, is
+   removed. Elsewhere UPDATE_PLATFORM_UNSUPPORTED. */
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
                        NkUpdateError *error);
 /* Whether the running player was put in place by the Windows installer (Setup.exe):
@@ -282,8 +292,9 @@ bool nk_update_installed_by_setup(const char *exe_dir);
    page for such a copy, so this is reached only if something starts a step anyway. Returns false and
    clears error otherwise. */
 bool nk_update_refuse_for_setup_copy(const char *exe_dir, NkUpdateError *error);
-/* Whether nk_update_install can work on this host: Windows only. Elsewhere the
-   Settings page offers the release page, not a download. */
+/* Whether nk_update_install can work on this host: Windows and, Experimental until it
+   has run on a real Linux desktop (#5102), Linux x86-64, the hosts with a release file to
+   unpack. Elsewhere the Settings page offers the release page, not a download. */
 bool nk_update_install_supported(void);
 
 #ifdef __cplusplus

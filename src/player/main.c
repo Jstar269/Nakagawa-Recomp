@@ -2084,9 +2084,13 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                                            job->install_dir, sizeof(job->install_dir))) {
         free(job);
         player_update_fail(app, step, "UPDATE_INSTALL_PATH", "Couldn't install",
-                           "Nakagawa couldn't choose a folder beside this portable copy for the "
-                           "new version. Unpack the ZIP yourself, outside this copy's data "
-                           "folder.");
+                           nk_platform_host_kind() == NK_HOST_WINDOWS
+                               ? "Nakagawa couldn't choose a folder beside this portable copy for "
+                                 "the new version. Unpack the ZIP yourself, outside this copy's "
+                                 "data folder."
+                               : "Nakagawa couldn't choose a folder beside this portable copy for "
+                                 "the new version. Unpack the archive yourself, outside this "
+                                 "copy's data folder.");
         return;
     }
     if (kind == PLAYER_UPDATE_JOB_INSTALL && !player_app_uses_portable_data(app) &&
@@ -2095,8 +2099,11 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                                   sizeof(job->install_dir))) {
         free(job);
         player_update_fail(app, step, "UPDATE_INSTALL_PATH", "Couldn't install",
-                           "The folder for the new version has too long a path. Unpack the "
-                           "ZIP yourself.");
+                           nk_platform_host_kind() == NK_HOST_WINDOWS
+                               ? "The folder for the new version has too long a path. Unpack the "
+                                 "ZIP yourself."
+                               : "The folder for the new version has too long a path. Unpack the "
+                                 "archive yourself.");
         return;
     }
     job->thread = SDL_CreateThread(player_update_thread_main, "nakagawa-update", job);

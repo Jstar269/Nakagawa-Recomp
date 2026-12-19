@@ -2194,9 +2194,14 @@ ZIP in the `downloads` folder of Nakagawa's data folder (`%LOCALAPPDATA%\Nakagaw
 if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the ZIP when GitHub lists
 one; on any mismatch the file is deleted. A release without both signatures, a signature that doesn't
 match, or a build without both signing keys gets no download from the player: the Updates page offers the release
-page instead. **INSTALL** is a separate click: it unpacks the checked ZIP into a new folder
+page instead. **INSTALL** is a separate click: it unpacks the checked file into a new folder
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
-tells you to start the new `bin\nakagawa_player.exe` yourself. It never replaces the running version.
+tells you to start the new `bin\nakagawa_player.exe` (on Linux, `bin/nakagawa_player`) yourself. It never
+replaces the running version. Windows' own `tar.exe` unpacks the ZIP. On Linux x86-64 (Experimental until it
+has run on a real Linux desktop) the system's tar, `/usr/bin/tar` or else `/bin/tar`, unpacks the
+`linux-x64.tar.gz`; the player refuses an archive that leaves a link, a special file or anything beside its
+one top folder, or loses a file its `SHA256SUMS.txt` lists, and removes what it unpacked
+([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check) has the details).
 The new version finds your library, saves and settings in the per-user folders by default. In portable mode,
 follow the [copy and verification steps](#portable-mode-portabletxt) before removing the old version.
 The player checks when asked or at startup if **Check at start** is on. The Updates page shows manual check

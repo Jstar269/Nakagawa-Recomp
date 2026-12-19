@@ -17,7 +17,11 @@ attached to the release beside it:
 - `nakagawa-recomp-<version>-windows-x64.zip.sha256.minisig`, made with the Ed25519 key;
 - `nakagawa-recomp-<version>-windows-x64.zip.sha256.minisig2`, made with the SLH-DSA key.
 
-The ZIP itself is not signed directly; its SHA-256 is in the signed file.
+The ZIP itself is not signed directly; its SHA-256 is in the signed file. A release with the Linux archive
+signs its checksum file, `nakagawa-recomp-<version>-linux-x64.tar.gz.sha256`, the same way, with both keys
+(`.tar.gz.sha256.minisig` and `.tar.gz.sha256.minisig2`): the Linux player checks it exactly as the Windows
+player checks the ZIP's before it downloads and installs an update
+([#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)).
 
 **Why two.** The player needs both signatures to hold (#3949). A forger must then break Ed25519 *and* SLH-DSA.
 SLH-DSA rests only on SHA-256, so a future quantum computer that breaks Ed25519 does not let anyone sign an
@@ -139,6 +143,9 @@ After the package step in [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md#recreate-the
    Expected: a verified message and the trusted comment from each.
 4. Attach the `.sha256`, the `.sha256.minisig` and the `.sha256.minisig2` to the release next to the ZIP. Do
    not change the `.sha256` after signing, not even its line ends: both signatures cover its exact bytes.
+5. With the Linux archive, repeat steps 1 to 4 for `nakagawa-recomp-<version>-linux-x64.tar.gz.sha256`, with
+   the trusted comment `nakagawa-recomp <version> linux-x64 tar.gz checksum`, and attach its three files next
+   to the archive.
 
 ## Replace a key
 

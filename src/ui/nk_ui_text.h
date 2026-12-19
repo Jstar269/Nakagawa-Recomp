@@ -1020,9 +1020,15 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_UPDATE_CURRENT_VERSION_FORMAT "This version: %s"
 #define NK_UI_EN_SETTINGS_UPDATE_DATE_FORMAT " (%s)"
 #define NK_UI_EN_SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT "Its SHA-256 matches the release's signed checksum. Saved in " "%s. Install unpacks it into a new folder of its own; this " "version stays as it is."
+/* Linux (#5102): Install has not yet run on a real Linux desktop, so it is Experimental there. */
+#define NK_UI_EN_SETTINGS_UPDATE_DOWNLOAD_COMPLETE_LINUX_FORMAT "Its SHA-256 matches the release's signed checksum. Saved " "in %s. Installing on Linux is experimental: Install unpacks it " "into a new folder of its own; this version stays as it is."
 #define NK_UI_EN_SETTINGS_UPDATE_DOWNLOAD_INSTRUCTIONS_FORMAT "Download fetches %s (%s) and checks it against the " "release's signed SHA-256. Nothing is installed until you " "choose Install."
 #define NK_UI_EN_SETTINGS_UPDATE_DOWNLOADING_FORMAT "Downloading version %s…"
-#define NK_UI_EN_SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT "It is in %s. Close Nakagawa, then start bin\\nakagawa_player.exe " "from that folder. Your library, saves and settings stay where " "they are and carry over."
+/* The finished texts name the new version's player as the second %s (the data-root one) or
+ * the last (the others): this host's program in the release folder. */
+#define NK_UI_EN_SETTINGS_UPDATE_PLAYER_PROGRAM "bin\\nakagawa_player.exe"
+#define NK_UI_EN_SETTINGS_UPDATE_PLAYER_PROGRAM_LINUX "bin/nakagawa_player"
+#define NK_UI_EN_SETTINGS_UPDATE_INSTALL_COMPLETE_FORMAT "It is in %s. Close Nakagawa, then start %s " "from that folder. Your library, saves and settings stay where " "they are and carry over."
 /* A portable copy, or one started with --user-data-root, keeps its data where a new version
  * started from its own folder doesn't look (#4583): the page names the data folder and the
  * step to take before Install (the _DATA_ notes) and after it (folder, then data folder).
@@ -1036,9 +1042,9 @@ NkUiTextBackend nk_ui_text_fixed(void);
  * the saves are checked and nothing the library uses, a --user-data-root folder included,
  * is still inside it (docs/SETUP.md). */
 #define NK_UI_EN_SETTINGS_UPDATE_PORTABLE_DATA_FORMAT "This is a portable copy: your library, saves and settings are " "in %s. Install doesn't copy them. After it, copy that data folder " "into the new version's bin folder, and a portable.txt beside it: " "this copy's, or an empty file with that name."
-#define NK_UI_EN_SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT "It is in %s. Close Nakagawa, copy this copy's data folder, %s, " "into that folder's bin folder, put a portable.txt beside it (this " "copy's, or an empty file with that name), then start " "bin\\nakagawa_player.exe there. The new version starts without your " "library, saves and settings until you copy them. Keep this copy " "until you have checked your saves in the new one and no game or " "prepared file it uses is still inside this copy."
+#define NK_UI_EN_SETTINGS_UPDATE_INSTALL_COMPLETE_PORTABLE_FORMAT "It is in %s. Close Nakagawa, copy this copy's data folder, %s, " "into that folder's bin folder, put a portable.txt beside it (this " "copy's, or an empty file with that name), then start " "%s there. The new version starts without your " "library, saves and settings until you copy them. Keep this copy " "until you have checked your saves in the new one and no game or " "prepared file it uses is still inside this copy."
 #define NK_UI_EN_SETTINGS_UPDATE_DATA_ROOT_FORMAT "Nakagawa was started with --user-data-root, so your library, " "saves and settings are in %s. Install doesn't change that: start " "the new version with --user-data-root=\"%s\", this whole folder, " "or it starts without them."
-#define NK_UI_EN_SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT "It is in %s. Close Nakagawa, then start " "bin\\nakagawa_player.exe from that folder with " "--user-data-root=\"%s\", this whole folder, not a shorter or " "relative one: without it, the new version starts without your " "library, saves and settings. Keep this copy until you have checked " "your saves in the new one and neither that data folder nor any game " "or prepared file it uses is still inside this copy. To move that data " "folder out of it, copy the whole folder elsewhere, start the new " "version with --user-data-root set to the copy and check your saves " "there first."
+#define NK_UI_EN_SETTINGS_UPDATE_INSTALL_COMPLETE_DATA_ROOT_FORMAT "It is in %s. Close Nakagawa, then start " "%s from that folder with " "--user-data-root=\"%s\", this whole folder, not a shorter or " "relative one: without it, the new version starts without your " "library, saves and settings. Keep this copy until you have checked " "your saves in the new one and neither that data folder nor any game " "or prepared file it uses is still inside this copy. To move that data " "folder out of it, copy the whole folder elsewhere, start the new " "version with --user-data-root set to the copy and check your saves " "there first."
 /* The page shows the user's own folder as "~" (player_display_text), which a command line
  * doesn't read: after a data folder under it, the data-root notes say so (#4583). */
 #define NK_UI_EN_SETTINGS_UPDATE_TILDE_IS_HOME " Here ~ stands for your user folder: type its full path in its place."
@@ -1656,25 +1662,39 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_UPDATE_INSTALLED_BY_SETUP_BODY "This copy was installed with Setup, so it updates by running the new release's Setup, " "not by unpacking a ZIP beside it. Download the new Setup from the release page and " "run it; it keeps your games, saves and settings."
 #define NK_UI_EN_UPDATE_TITLE_INSTALL_FAILED "Couldn't install"
 #define NK_UI_EN_UPDATE_INSTALL_PATH_TOO_LONG_BODY "The folder for the new version has too long a path. Move Nakagawa to a " "shorter folder, or unpack the ZIP yourself."
+/* Each _LINUX install message is its Windows message's wording for the Linux archive and the
+ * system's tar (update_check.c, UPDATE_INSTALL_TEXT). */
+#define NK_UI_EN_UPDATE_INSTALL_PATH_TOO_LONG_BODY_LINUX "The folder for the new version has too long a path. Move Nakagawa " "to a shorter folder, or unpack the archive yourself."
 #define NK_UI_EN_UPDATE_INSTALL_LEFTOVER_BODY "%.300s is in the way and Nakagawa did not make it. Delete it, then try again."
 #define NK_UI_EN_UPDATE_INSTALL_LEFTOVER_IN_USE_BODY "%.300s is left from an earlier try and could not be removed. Close any " "window showing that folder, then try again."
 #define NK_UI_EN_UPDATE_INSTALL_CREATE_FAILED_BODY "Nakagawa couldn't create a folder for the new version (%.300s). Unpack the " "ZIP yourself, or move Nakagawa to a folder you can write to."
+#define NK_UI_EN_UPDATE_INSTALL_CREATE_FAILED_BODY_LINUX "Nakagawa couldn't create a folder for the new version (%.300s). " "Unpack the archive yourself, or move Nakagawa to a folder you can " "write to."
 #define NK_UI_EN_UPDATE_INSTALL_MARK_FAILED_BODY "Nakagawa couldn't write in the folder for the new version (%.300s). Unpack " "the ZIP yourself, or move Nakagawa to a folder you can write to."
+#define NK_UI_EN_UPDATE_INSTALL_MARK_FAILED_BODY_LINUX "Nakagawa couldn't write in the folder for the new version (%.300s). " "Unpack the archive yourself, or move Nakagawa to a folder you can " "write to."
 #define NK_UI_EN_UPDATE_INSTALL_EXISTS_BODY "%.300s already exists, so Nakagawa left it alone. If it holds this version, " "start it from there."
 #define NK_UI_EN_UPDATE_INSTALL_EXISTS_TITLE "Already unpacked"
 #define NK_UI_EN_UPDATE_UNPACK_UNAVAILABLE_BODY "Windows' own archive tool (tar.exe) was not found. Unpack the ZIP yourself."
+#define NK_UI_EN_UPDATE_UNPACK_UNAVAILABLE_BODY_LINUX "This system's tar was not found in /usr/bin or /bin. Install tar " "from your system's packages, or unpack the archive yourself."
 #define NK_UI_EN_UPDATE_ARCHIVE_TOOL_NAME "Windows' archive tool (tar.exe)"
 #define NK_UI_EN_UPDATE_ARCHIVE_TOOL_SHORT_NAME "archive tool"
 #define NK_UI_EN_UPDATE_UNPACK_NOT_STARTED_BODY "Windows' archive tool (tar.exe) did not start. Unpack the ZIP " "yourself."
+#define NK_UI_EN_UPDATE_UNPACK_NOT_STARTED_BODY_LINUX "This system's tar did not start. Unpack the archive yourself."
 #define NK_UI_EN_UPDATE_UNPACK_FAILED_BODY "Windows' archive tool stopped with code %d while unpacking. Its output is in " "%.300s."
+#define NK_UI_EN_UPDATE_UNPACK_FAILED_BODY_LINUX "This system's tar stopped with code %d while unpacking. Its output " "is in %.300s."
 #define NK_UI_EN_UPDATE_LOGS_FOLDER "the logs folder"
 #define NK_UI_EN_UPDATE_INSTALL_LISTED_PATH_TOO_LONG_BODY "The release lists %.200s, whose path is too long for the folder of the new " "version. Move Nakagawa to a shorter folder, or unpack the ZIP yourself."
+#define NK_UI_EN_UPDATE_INSTALL_LISTED_PATH_TOO_LONG_BODY_LINUX "The release lists %.200s, whose path is too long for the folder " "of the new version. Move Nakagawa to a shorter folder, or unpack the " "archive yourself."
 #define NK_UI_EN_UPDATE_INSTALL_INCOMPLETE_TITLE "Install incomplete"
 #define NK_UI_EN_UPDATE_INSTALL_FINISH_FAILED_BODY "Nakagawa couldn't finish the folder for the new version (%.300s). Close any " "window showing it and try again."
 #define NK_UI_EN_UPDATE_INSTALL_MOVE_FAILED_BODY "Nakagawa couldn't move the unpacked files into %.300s. Close any window " "showing that folder and try again."
-#define NK_UI_EN_UPDATE_INSTALL_UNSUPPORTED_BODY "Installing updates from Nakagawa works on Windows only for now."
+#define NK_UI_EN_UPDATE_INSTALL_UNSUPPORTED_BODY "Nakagawa can't install updates on this device yet."
 #define NK_UI_EN_UPDATE_INSTALL_LEFT_OUT_BODY "Unpacking left out %.200s." " Windows Security may have removed a file; Protection history in " "Windows Security names the detection. Don't turn Windows Security off."
 #define NK_UI_EN_UPDATE_INSTALL_NO_FILE_LIST_BODY "The ZIP has no file list (SHA256SUMS.txt)." " Windows Security may have removed a file; Protection history in " "Windows Security names the detection. Don't turn Windows Security off."
+#define NK_UI_EN_UPDATE_INSTALL_LEFT_OUT_BODY_LINUX "Unpacking left out %.200s. Try again, or download the new " "version from the release page."
+#define NK_UI_EN_UPDATE_INSTALL_NO_FILE_LIST_BODY_LINUX "The archive has no file list (SHA256SUMS.txt). Download the new " "version from the release page."
+/* Linux: what tar left in the staging folder is checked before it is read (update_check.c). */
+#define NK_UI_EN_UPDATE_INSTALL_FOREIGN_ENTRY_BODY "The archive holds %.200s, which a Nakagawa release never holds, so " "Nakagawa removed what it unpacked. Nothing was installed."
+#define NK_UI_EN_UPDATE_INSTALL_NOT_A_PROGRAM_BODY "The archive's bin/nakagawa_player is not marked as a program, so " "Nakagawa removed what it unpacked. Nothing was installed."
 
 #ifdef NK_UI_TRANSLATION_HEADER
 #include NK_UI_TRANSLATION_HEADER
