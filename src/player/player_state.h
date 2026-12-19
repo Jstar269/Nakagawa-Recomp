@@ -729,6 +729,17 @@ typedef struct {
     bool resume_after_tools;
 } PlayerAndroidExport;
 
+/* The single exported file (#4212): a game's page asks main.c for Android's file picker, and a
+   worker copies the picked file and unpacks it into the package inbox. `disc_id` is the game the
+   page asked for; the file is unpacked for that game alone. */
+typedef struct {
+    bool request_picker;               /* the page asked for the picker; main.c clears it */
+    bool busy;                         /* a copy and unpack is running: no second one starts */
+    int percent;                       /* of the copy, 0 to 100; -1 when the size is not known */
+    unsigned finished_serial;          /* counts the jobs that put a package in the inbox */
+    char disc_id[NK_MAX_DISC_ID_LEN];  /* the game the request or the running job is for */
+} PlayerAndroidFile;
+
 /* The host's file pickers answer when the user is done, which can be after the player moved on
    (SDL cannot cancel a dialog). Each request therefore gets a number and remembers the screen
    it was asked on; a reply that is not the latest request's, or whose screen was left, is
@@ -736,6 +747,7 @@ typedef struct {
 typedef enum {
     PLAYER_PICK_DISC = 0,      /* Add disc, Choose another disc, the wizard's Choose */
     PLAYER_PICK_APK,           /* Build for Android > Choose APK */
+    PLAYER_PICK_ANDROID_FILE,  /* an Android game's page > Choose exported file (#4212) */
     PLAYER_PICK_KIND_COUNT
 } PlayerPickKind;
 
@@ -1255,6 +1267,7 @@ struct PlayerApp {
     uint64_t prerequisite_session_generation;
     PlayerPrerequisiteState prerequisites;
     PlayerAndroidExport android_export;
+    PlayerAndroidFile android_file;
     PackageBootstrapSession bootstrap_session;
     bool prerequisite_job_started;
     bool prerequisite_fetcher_started;
@@ -1262,6 +1275,14 @@ struct PlayerApp {
     bool prerequisite_cancel_sent;
     bool request_open_folder;
     char requested_open_path[NK_MAX_PATH];
+    /* Bundled licence document open in the in-app viewer on VIEW_PREREQ_ABOUT (#4642). */
+    struct {
+        bool open;
+        int kind;          /* PlayerLicenseDocument */
+        char *text;        /* heap buffer of normalized, wrapped NUL-terminated lines */
+        const char **lines;
+        size_t line_count;
+    } license_doc;
     PlayerUpdateState update;
     PlayerReportState report;
     /* Live RetroAchievements status; credentials and the rc_client stay in PlayerRun, never in
@@ -2076,16 +2097,17 @@ bool player_app_retry_from_error(PlayerApp *app);
 /* The report Copy details puts on the clipboard: version, problem, code, game,
    disc ID and version, stage, details, log file, the system, the renderer,
    the package check and the last runtime boot events. The user's profile
-   folder is shown as "~" and the user name as "<user>". Only
-   the clipboard sees it; nothing is sent anywhere. Returns its length. */
+   folder is shown as "~", outside paths as "<path>", the user name as
+   "<user>", and the machine name as "<host>". Only the clipboard sees it;
+   nothing is sent anywhere. Returns its length. */
 size_t player_app_format_error_report(const PlayerApp *app, const char *version,
                                       char *out, size_t out_size);
-/* The same report with the profile folder given explicitly: it is shown as
-   "~" (player_display_text_with_home) and the user name, wherever else it
-   appears, as "<user>" (player_dev_log_redact). */
+/* The same report with the profile folder, user name and machine name given
+   explicitly: the profile folder is shown as "~" (player_display_text_with_home),
+   the user name as "<user>" and the machine name as "<host>". */
 size_t player_app_format_error_report_for(const PlayerApp *app, const char *version,
                                           const char *profile, const char *user,
-                                          char *out, size_t out_size);
+                                          const char *host, char *out, size_t out_size);
 
 /* Report this game (docs/ONLINE_FEATURES.md "Reports"). These are links the user
    opens in their own browser; the player makes no network call for them. */
@@ -2115,10 +2137,11 @@ bool player_url_encode_append(const char *in, char *out, size_t out_size, size_t
                               size_t limit);
 /* The new-discussion link in Compatibility reports, title and body filled in
    (at most PLAYER_REPORT_URL_MAX characters). The text passes through the
-   same redaction as Copy details, with this profile folder and user name,
-   before it is encoded. Returns false when out is too small. */
+   same redaction as Copy details, with this profile folder, user name and
+   machine name, before it is encoded. Returns false when out is too small. */
 bool player_report_discussion_url(const PlayerReportFacts *facts, const char *profile,
-                                  const char *user, char *out, size_t out_size);
+                                  const char *user, const char *host,
+                                  char *out, size_t out_size);
 /* The Compatibility reports search for a disc ID. */
 bool player_report_search_url(const char *disc_id, char *out, size_t out_size);
 /* An issue's page. */
@@ -3112,6 +3135,40 @@ bool player_pick_reply_put(PlayerPickReply *reply, unsigned serial, PlayerPickRe
    text copied into `text`. */
 PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *serial,
                                             char *text, size_t text_size);
+/* The single exported file (#4212). The page's Choose exported file asks for the picker for the
+   game at `index` (false: a copy is running, or no such game); main.c then opens the picker, runs
+   the job below on a worker and reports each step with the functions after it. */
+bool player_app_android_file_ask(PlayerApp *app, int index);
+void player_app_android_file_begin(PlayerApp *app);
+void player_app_android_file_progress(PlayerApp *app, int percent);
+void player_app_android_file_end(PlayerApp *app, bool unpacked);
+
+/* What a worker runs once a document was picked. `copy` reads `source` (a content:// URI, or on a
+   host that has none a file path) into a private temporary file in `dest_dir` under the options
+   it is given, and returns false with a sentence when it could not. `unpack` is
+   nk_title_manifest_unpack_android_file or a fake in a test. */
+typedef bool (*PlayerAndroidFileCopyFn)(const char *source, const char *dest_dir,
+                                        const PlayerStageImportOptions *options,
+                                        char *error, size_t error_size);
+typedef bool (*PlayerAndroidFileUnpackFn)(const char *file_path, const char *disc_id,
+                                          const char *inbox, char *error, size_t error_size);
+typedef struct {
+    const char *source;                /* the picked document */
+    const char *disc_id;               /* the game the page was for: the only one it may hold */
+    const char *inbox;                 /* nk_platform_android_package_inbox() */
+    const char *dest_dir;              /* <app data>/imports/android-file */
+    PlayerAndroidFileCopyFn copy;
+    PlayerAndroidFileUnpackFn unpack;
+    bool (*cancelled)(void *ctx);      /* optional */
+    void (*progress)(void *ctx, uint64_t copied, int64_t expected); /* optional */
+    void *ctx;
+} PlayerAndroidFileJob;
+/* Copies the picked file (at most NK_ANDROID_FILE_MAX_BYTES) under the imports lock, unpacks the
+   checked private copy for job->disc_id and deletes the copy, whatever the outcome. True: both of
+   the game's folders are in the inbox. False: nothing was added and `error` holds one sentence
+   (not worth showing when the job was cancelled). The unpacker is never called for a copy that was refused
+   or cancelled. */
+bool player_android_file_run(const PlayerAndroidFileJob *job, char *error, size_t error_size);
 bool player_app_content_import_matches(const PlayerApp *app, const char *path);
 /* True when the disc's picked file matches the pending content import copy.
  * Formats its size into copy_size for a direct ISO; leaves copy_size empty for
@@ -3521,6 +3578,23 @@ bool player_app_open_prerequisite_about(PlayerApp *app);
    nothing, and returns false, when the per-user data folder can't be found. */
 bool player_app_request_open_folder(PlayerApp *app, const char *path);
 bool player_app_request_license_folder(PlayerApp *app);
+/* Project licence documents bundled with the app (APK assets/licenses/ or desktop install,
+   #4642): LICENSE, NOTICE.md and CREDITS.md. */
+typedef enum {
+    PLAYER_LICENSE_DOC_LICENSE = 0,
+    PLAYER_LICENSE_DOC_NOTICE,
+    PLAYER_LICENSE_DOC_CREDITS,
+    PLAYER_LICENSE_DOC_COUNT
+} PlayerLicenseDocument;
+const char *player_license_document_filename(PlayerLicenseDocument doc);
+/* Resolves the bundled file for `doc` (Android bundled assets/licenses/, or beside
+   install_root on desktop). `out_path` may be NULL to only test presence. */
+bool player_app_bundled_license_path(const PlayerApp *app, PlayerLicenseDocument doc,
+                                     char *out_path, size_t out_size);
+/* Reads `doc` into the in-app viewer on VIEW_PREREQ_ABOUT; leaves the view unchanged on error. */
+bool player_app_open_license_document(PlayerApp *app, PlayerLicenseDocument doc);
+/* Closes the in-app document viewer and frees its buffer. */
+void player_app_close_license_document(PlayerApp *app);
 /* Settings > Open data folder / Open logs (#2007): asks the main loop to show the
    per-user data folder (kind NK_PATH_DATA) or the logs folder (NK_PATH_LOGS),
    creating it first so there is something to show. When the folder can't be

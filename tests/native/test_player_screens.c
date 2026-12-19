@@ -221,6 +221,18 @@ static NkUiTextBackend screen_test_text_backend(void) {
     return backend;
 }
 
+typedef struct {
+    NkUiTextBackend inner;
+    size_t measure_calls;
+} ScreenCountingTextBackend;
+
+static NkUiTextSize screen_counting_measure(void *user, int font, int px,
+                                            const char *s, size_t n) {
+    ScreenCountingTextBackend *ctx = (ScreenCountingTextBackend *)user;
+    ctx->measure_calls++;
+    return ctx->inner.measure(ctx->inner.user, font, px, s, n);
+}
+
 static void set_test_viewport(NkUi *ui, int width, int height) {
     NkUiViewport viewport = {width, height, 1.0f, 100, 100, 0.0f, 0.0f};
     nk_ui_set_viewport(ui, &viewport);
@@ -437,10 +449,14 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                /* A game's page listing the largest set the player keeps (256 rows, #1316),
                   checked by its own test rather than by every sweep. */
                FLOW_PAGE_TITLE_ACH_256,
-               FLOW_PAGE_TITLE_INBOX } FlowCase;
+               FLOW_PAGE_TITLE_INBOX,
+               /* #4212: an Android game's page with Choose exported file, or its working line. */
+               FLOW_PAGE_TITLE_ANDROID_FILE } FlowCase;
 
 /* Which notice state FLOW_PAGE_TITLE_INBOX draws (0: the steps; 1 to 7: the others). */
 static int g_inbox_case = 0;
+/* FLOW_PAGE_TITLE_ANDROID_FILE: the page while an exported file is being added. */
+static bool g_android_file_working = false;
 #define INBOX_CASES 8
 
 static NkHostKind g_notices_host = NK_HOST_WINDOWS;
@@ -1686,6 +1702,28 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         steam.logical_width = g_flow_width;
         steam.logical_height = g_flow_height;
         return player_ui_screen_steam(ui, &steam);
+    }
+    if (which == FLOW_PAGE_TITLE_ANDROID_FILE) {
+        static PlayerUiTitle fixture;
+        static char working[96];
+        PlayerUiTitleModel title;
+        fixture = k_titles[3];
+        fixture.can_build_for_android = false;
+        player_ui_package_action(&fixture, false, NK_RUNTIME_PACKAGE_MISSING, false, false);
+        player_ui_title_inbox(&fixture, NK_INBOX_EMPTY);
+        memset(&title, 0, sizeof(title));
+        title.title = &fixture;
+        title.title_index = 3u;
+        title.host = NK_HOST_ANDROID;
+        title.build_unavailable = true;
+        title.inbox_folder = "Android/data/io.github.jstar269.nakagawa/files/package-import";
+        if (g_android_file_working) {
+            (void)snprintf(working, sizeof(working), NK_UI_STR(TITLE_ANDROID_FILE_WORKING_FORMAT), 42);
+            title.android_file_working = working;
+        }
+        title.logical_width = g_flow_width;
+        title.logical_height = g_flow_height;
+        return player_ui_screen_title(ui, &title);
     }
     if (which == FLOW_PAGE_TITLE_ANDROID) {
         /* #3956: a disc's title page with Add to Steam, Build for Android, Report a problem
@@ -3726,6 +3764,10 @@ static int pseudo_layout_report(bool pseudo) {
             g_enhanced_mode_count = 3;
             pseudo_check_flow(FLOW_SETTINGS_ACE_TITLE, report_case);
             pseudo_check_flow(FLOW_PAGE_TITLE_INBOX, report_case + 1);
+            pseudo_check_flow(FLOW_PAGE_TITLE_ANDROID_FILE, report_case + 3);
+            g_android_file_working = true;
+            pseudo_check_flow(FLOW_PAGE_TITLE_ANDROID_FILE, report_case + 4);
+            g_android_file_working = false;
             /* Build tools and cache with its sizes still being measured (#4313). */
             g_storage_measuring = true;
             pseudo_check_flow(FLOW_SETTINGS_BUILD_CACHE, report_case + 2);
@@ -5769,6 +5811,402 @@ static void test_settings_pages(void) {
               dump_flow_case(FLOW_CONSENT, dump, sizeof(dump)) &&
               (strstr(dump, "ne-time") || strstr(dump, "NE-TIME")),
           "the repair card says the installed tools are incomplete and will be downloaded again");
+    /* #4642: the notices page offers the bundled project documents (LICENSE, NOTICE.md,
+       CREDITS.md) on Android and on desktop even with no downloaded tools, and opens each in
+       the in-app text viewer; when tools exist, Open licence texts stays as before. */
+    {
+        static const struct {
+            NkHostKind host;
+            bool with_tools;
+            const char *name;
+        } hosts[] = {
+            {NK_HOST_ANDROID, false, "Android with no tools"},
+            {NK_HOST_WINDOWS, false, "desktop with no tools"},
+            {NK_HOST_WINDOWS, true, "desktop with tools"}
+        };
+        static const struct {
+            PlayerUiLicenseDoc doc;
+            NkUiId button_id;
+            PlayerUiSettingsOp expected_op;
+            const char *button_label;
+            const char *title_label;
+            const char *sample_line;
+        } docs[PLAYER_UI_LICENSE_DOC_COUNT] = {
+            {PLAYER_UI_LICENSE_DOC_LICENSE, PLAYER_UI_ID_SETTINGS_DOC_LICENSE,
+             PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE, "\"LICENCE\"", "\"Licence\"",
+             "GNU GENERAL PUBLIC LICENSE"},
+            {PLAYER_UI_LICENSE_DOC_NOTICE, PLAYER_UI_ID_SETTINGS_DOC_NOTICE,
+             PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE, "\"NOTICES\"", "\"Notices\"",
+             "Nakagawa Recomp third-party notices"},
+            {PLAYER_UI_LICENSE_DOC_CREDITS, PLAYER_UI_ID_SETTINGS_DOC_CREDITS,
+             PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS, "\"CREDITS\"", "\"Credits\"",
+             "Nakagawa Recomp credits"}
+        };
+        for (size_t h = 0u; h < sizeof(hosts) / sizeof(hosts[0]); ++h) {
+            PlayerUiSettingsModel model;
+            NkUiConfig config;
+            NkUi *ui;
+            memset(&model, 0, sizeof(model));
+            model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+            model.host = hosts[h].host;
+            model.logical_width = 1280.0f;
+            model.logical_height = 720.0f;
+            if (hosts[h].with_tools) {
+                model.tools[0] = "synthetic-compiler 14.2 · GPL-3.0-or-later";
+                model.tool_count = 1u;
+            }
+            for (size_t d = 0u; d < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++d) {
+                model.bundled_license_docs[d] = true;
+            }
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "notices bundled-docs ui created");
+            if (ui != NULL) {
+                set_test_viewport(ui, 1280, 720);
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                (void)end_frame(ui);
+                (void)dump_frame(ui, dump, sizeof(dump));
+                for (size_t d = 0u; d < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++d) {
+                    CHECK(strstr(dump, docs[d].button_label) != NULL,
+                          "notices page lists each bundled project document");
+                }
+                if (hosts[h].with_tools) {
+                    CHECK(strstr(dump, "\"OPEN LICENCE TEXTS\"") != NULL,
+                          "notices page keeps Open licence texts when tools exist");
+                } else {
+                    CHECK(strstr(dump, "\"OPEN LICENCE TEXTS\"") == NULL,
+                          "notices page hides Open licence texts when no tools are downloaded");
+                }
+                nk_ui_destroy(ui);
+            }
+            for (size_t d = 0u; d < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++d) {
+                NkUiEvent activate;
+                PlayerUiAction act;
+                ui = screen_ui_create(&config);
+                CHECK(ui != NULL, "notices doc-activate ui created");
+                if (ui == NULL) continue;
+                set_test_viewport(ui, 1280, 720);
+                nk_ui_focus(ui, docs[d].button_id);
+                memset(&activate, 0, sizeof(activate));
+                activate.type = NK_UI_EV_ACTIVATE;
+                activate.down = true;
+                nk_ui_push_event(ui, &activate);
+                nk_ui_begin(ui, 0.0);
+                act = player_ui_screen_settings(ui, &model);
+                (void)end_frame(ui);
+                CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
+                          (PlayerUiSettingsOp)act.primary == docs[d].expected_op,
+                      "activating a bundled document button requests opening it");
+                nk_ui_destroy(ui);
+            }
+            if (hosts[h].with_tools) {
+                NkUiEvent activate;
+                PlayerUiAction act;
+                ui = screen_ui_create(&config);
+                if (ui != NULL) {
+                    set_test_viewport(ui, 1280, 720);
+                    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS);
+                    memset(&activate, 0, sizeof(activate));
+                    activate.type = NK_UI_EV_ACTIVATE;
+                    activate.down = true;
+                    nk_ui_push_event(ui, &activate);
+                    nk_ui_begin(ui, 0.0);
+                    act = player_ui_screen_settings(ui, &model);
+                    (void)end_frame(ui);
+                    CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
+                              (PlayerUiSettingsOp)act.primary ==
+                                  PLAYER_UI_SETTINGS_OPEN_LICENSE_TEXTS,
+                          "Open licence texts still opens the tools notices folder when tools exist");
+                    nk_ui_destroy(ui);
+                }
+            }
+            (void)hosts[h].name;
+        }
+        /* In-app viewer renders each bundled document's title and lines, and Back leaves it. */
+        for (size_t d = 0u; d < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++d) {
+            const char *lines[2];
+            PlayerUiSettingsModel model;
+            NkUiConfig config;
+            NkUiEvent activate;
+            NkUi *ui;
+            PlayerUiAction act;
+            lines[0] = docs[d].sample_line;
+            lines[1] = "Second line of bundled document.";
+            memset(&model, 0, sizeof(model));
+            model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+            model.host = NK_HOST_ANDROID;
+            model.license_doc_kind = docs[d].doc;
+            model.license_doc_lines = lines;
+            model.license_doc_line_count = 2u;
+            model.logical_width = 1280.0f;
+            model.logical_height = 720.0f;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "license doc viewer ui created");
+            if (ui == NULL) continue;
+            set_test_viewport(ui, 1280, 720);
+            nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_BACK);
+            memset(&activate, 0, sizeof(activate));
+            activate.type = NK_UI_EV_ACTIVATE;
+            activate.down = true;
+            nk_ui_push_event(ui, &activate);
+            nk_ui_begin(ui, 0.0);
+            act = player_ui_screen_settings(ui, &model);
+            (void)end_frame(ui);
+            (void)dump_frame(ui, dump, sizeof(dump));
+            CHECK(strstr(dump, docs[d].title_label) != NULL &&
+                      strstr(dump, docs[d].sample_line) != NULL,
+                  "in-app document viewer displays the document title and text");
+            CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
+                      (PlayerUiSettingsOp)act.primary == PLAYER_UI_SETTINGS_BACK,
+                  "Back leaves the in-app document viewer");
+            nk_ui_destroy(ui);
+        }
+        /* #4642: long licence lines wrap by measured width at Large (125%) and Larger (150%)
+           text sizes on 1280x720 without ellipsis truncation, and continuation rows are
+           reachable in the virtualized scroll range. */
+        {
+            static const int text_sizes[] = {125, 150};
+            const char *long_lines[36];
+            char filler[32][48];
+            long_lines[0] =
+                "Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/> Everyone "
+                "is permitted to copy and distribute verbatim copies of this license document.";
+            long_lines[1] =
+                "https://www.gnu.org/licenses/gpl-3.0-very-long-unbroken-reference-segment/"
+                "with/suffix/UNBROKEN_TAIL_TOKEN";
+            for (size_t i = 0u; i < 32u; ++i) {
+                int n = snprintf(filler[i], sizeof(filler[i]), "Filler licence line %02zu",
+                                 i + 1u);
+                CHECK(n > 0 && (size_t)n < sizeof(filler[i]), "filler licence line formatted");
+                long_lines[2u + i] = filler[i];
+            }
+            long_lines[34] =
+                "Final long line of the licence document that wraps across multiple visual rows "
+                "and ends with FINAL_LINE_REACHABLE_SUFFIX";
+            long_lines[35] = "END_OF_DOCUMENT_MARKER";
+            for (size_t s = 0u; s < sizeof(text_sizes) / sizeof(text_sizes[0]); ++s) {
+                NkUiConfig config;
+                NkUiViewport viewport = {1280, 720, 1.0f, 100, text_sizes[s], 0.0f, 0.0f};
+                PlayerUiSettingsModel model;
+                NkUi *ui;
+                bool saw_fsf = false;
+                bool saw_tail = false;
+                bool saw_unbroken = false;
+                bool saw_final_tail = false;
+                bool saw_end_marker = false;
+                bool saw_ellipsis = false;
+                memset(&config, 0, sizeof(config));
+                config.host = NK_UI_HOST_LAUNCHER;
+                ui = screen_ui_create(&config);
+                CHECK(ui != NULL, "license doc wrap regression ui created");
+                if (ui == NULL) continue;
+                nk_ui_set_viewport(ui, &viewport);
+                memset(&model, 0, sizeof(model));
+                model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+                model.host = NK_HOST_ANDROID;
+                model.license_doc_kind = PLAYER_UI_LICENSE_DOC_LICENSE;
+                model.license_doc_lines = long_lines;
+                model.license_doc_line_count = sizeof(long_lines) / sizeof(long_lines[0]);
+                model.logical_width = 1280.0f;
+                model.logical_height = 720.0f;
+                for (int page = 0; page < 20; ++page) {
+                    NkUiScrollState scroll;
+                    if (page > 0) {
+                        NkUiEvent ev;
+                        memset(&ev, 0, sizeof(ev));
+                        ev.type = NK_UI_EV_PAGE;
+                        ev.dir = NK_UI_DIR_RIGHT;
+                        ev.down = true;
+                        nk_ui_push_event(ui, &ev);
+                    }
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_settings(ui, &model);
+                    (void)end_frame(ui);
+                    (void)dump_frame(ui, dump, sizeof(dump));
+                    if (strstr(dump, "<https://fsf.org/>") != NULL) saw_fsf = true;
+                    if (strstr(dump, "license document.") != NULL) saw_tail = true;
+                    if (strstr(dump, "UNBROKEN_TAIL_TOKEN") != NULL) saw_unbroken = true;
+                    if (strstr(dump, "FINAL_LINE_REACHABLE_SUFFIX") != NULL) {
+                        saw_final_tail = true;
+                    }
+                    if (strstr(dump, "END_OF_DOCUMENT_MARKER") != NULL) saw_end_marker = true;
+                    if (strstr(dump, "\xE2\x80\xA6") != NULL) saw_ellipsis = true;
+                    if (page > 0 &&
+                        nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x002001u),
+                                           &scroll) &&
+                        scroll.offset >= scroll.max_offset - 0.5f) {
+                        break;
+                    }
+                }
+                CHECK(!saw_ellipsis && saw_fsf && saw_tail && saw_unbroken && saw_final_tail &&
+                          saw_end_marker,
+                      "in-app document viewer wraps long lines at Large/Larger text sizes and "
+                      "reaches every suffix by scrolling");
+                nk_ui_destroy(ui);
+            }
+        }
+        /* #4642: wrapped licence rows are cached for the active document, width and font
+           metrics so stationary frames and paging never re-wrap the document from line 0,
+           while text size or width changes rebuild the cache and closing frees it. */
+        {
+            const NkUiId doc_box_id = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x002001u);
+            ScreenCountingTextBackend counter;
+            NkUiTextBackend backend;
+            NkUiConfig config;
+            NkUiViewport viewport = {1280, 720, 1.0f, 100, 100, 0.0f, 0.0f};
+            PlayerUiSettingsModel model;
+            NkUi *ui;
+            const char *doc_lines[400];
+            char doc_buf[400][160];
+            size_t frame1_calls = 0u;
+            size_t frame2_calls = 0u;
+            size_t max_page_calls = 0u;
+            size_t bottom_stationary_calls = 0u;
+            bool reached_bottom = false;
+            size_t scale_rebuild_calls = 0u;
+            size_t scale_cached_calls = 0u;
+            size_t width_rebuild_calls = 0u;
+            size_t width_cached_calls = 0u;
+            NkUiScrollState scroll_wide;
+            NkUiScrollState scroll_narrow;
+            for (size_t i = 0u; i < 399u; ++i) {
+                int n = snprintf(doc_buf[i], sizeof(doc_buf[i]),
+                                 "Licence line %03zu: Copyright (C) 2026 Nakagawa Recomp "
+                                 "contributors, redistributed under the GNU General Public "
+                                 "License version 3 or later.",
+                                 i + 1u);
+                CHECK(n > 0 && (size_t)n < sizeof(doc_buf[i]), "cached doc line formatted");
+                doc_lines[i] = doc_buf[i];
+            }
+            {
+                int n = snprintf(doc_buf[399], sizeof(doc_buf[399]),
+                                 "Final wrapped line of the document ending with "
+                                 "CACHED_TAIL_REACHABLE_MARKER");
+                CHECK(n > 0 && (size_t)n < sizeof(doc_buf[399]), "cached doc tail formatted");
+                doc_lines[399] = doc_buf[399];
+            }
+            memset(&counter, 0, sizeof(counter));
+            counter.inner = nk_ui_text_fixed();
+            backend = counter.inner;
+            backend.user = &counter;
+            backend.measure = screen_counting_measure;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            config.text = &backend;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "license doc cache regression ui created");
+            if (ui != NULL) {
+                nk_ui_set_viewport(ui, &viewport);
+                memset(&model, 0, sizeof(model));
+                model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+                model.host = NK_HOST_ANDROID;
+                model.license_doc_kind = PLAYER_UI_LICENSE_DOC_CREDITS;
+                model.license_doc_lines = doc_lines;
+                model.license_doc_line_count = 400u;
+                model.logical_width = 1280.0f;
+                model.logical_height = 720.0f;
+
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                frame1_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                frame2_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                for (int page = 0; page < 100; ++page) {
+                    NkUiEvent ev;
+                    NkUiScrollState scroll;
+                    memset(&ev, 0, sizeof(ev));
+                    ev.type = NK_UI_EV_PAGE;
+                    ev.dir = NK_UI_DIR_RIGHT;
+                    ev.down = true;
+                    nk_ui_push_event(ui, &ev);
+                    counter.measure_calls = 0u;
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_settings(ui, &model);
+                    if (counter.measure_calls > max_page_calls) {
+                        max_page_calls = counter.measure_calls;
+                    }
+                    (void)end_frame(ui);
+                    if (nk_ui_scroll_state(ui, doc_box_id, &scroll) &&
+                        scroll.max_offset > 0.0f &&
+                        scroll.offset >= scroll.max_offset - 0.5f) {
+                        reached_bottom = true;
+                        break;
+                    }
+                }
+
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                bottom_stationary_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                viewport.text_size_pct = 150;
+                nk_ui_set_viewport(ui, &viewport);
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                scale_rebuild_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                scale_cached_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                memset(&scroll_wide, 0, sizeof(scroll_wide));
+                (void)nk_ui_scroll_state(ui, doc_box_id, &scroll_wide);
+
+                viewport.pixel_w = 640;
+                model.logical_width = 640.0f;
+                nk_ui_set_viewport(ui, &viewport);
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                width_rebuild_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                counter.measure_calls = 0u;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                width_cached_calls = counter.measure_calls;
+                (void)end_frame(ui);
+
+                memset(&scroll_narrow, 0, sizeof(scroll_narrow));
+                (void)nk_ui_scroll_state(ui, doc_box_id, &scroll_narrow);
+
+                CHECK(frame1_calls >= 400u && frame2_calls == 0u &&
+                          reached_bottom && max_page_calls < frame1_calls / 4u &&
+                          bottom_stationary_calls == 0u,
+                      "in-app document viewer caches wrapped rows across stationary and paged "
+                      "frames without re-measuring the document");
+                CHECK(scale_rebuild_calls >= 400u && scale_cached_calls == 0u &&
+                          width_rebuild_calls >= 400u && width_cached_calls == 0u &&
+                          scroll_narrow.max_offset > scroll_wide.max_offset,
+                      "in-app document viewer rebuilds wrapped row cache when text size or "
+                      "available width changes");
+
+                model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                (void)end_frame(ui);
+                CHECK(nk_ui_screen_cache(ui) == NULL,
+                      "leaving the in-app document viewer frees its wrapped row cache");
+                nk_ui_destroy(ui);
+            }
+        }
+    }
     /* The About page's licence card: the program is GNU GPL version 3. The maintainer decided on
        2026-12-16 (#4754) that the detail (two included parts are version 3 only, Nakagawa's own
        code also allows later versions) lives in the linked notices and NOTICE.md, not on the
@@ -12846,14 +13284,19 @@ static bool capture_scaled(const char *directory, const NkUiTextBackend *text,
 static bool capture_text_size(const char *directory, const NkUiTextBackend *text,
                               int pixel_w, int pixel_h, int text_size_pct,
                               const PlayerUiTitle *detail) {
-    static const struct { FlowCase which; const char *name; NkUiId focus; } flows[] = {
-        {FLOW_SETTINGS, "settings", PLAYER_UI_ID_SETTINGS_RESOLUTION},
-        {FLOW_SETTINGS_ACCESSIBILITY, "accessibility", PLAYER_UI_ID_SETTINGS_TEXT_SIZE},
-        {FLOW_CONTROLLER, "controls", PLAYER_UI_ID_CONTROLLER_BUTTON(0u)},
+    static const struct { FlowCase which; const char *name; NkUiId focus; bool working; } flows[] = {
+        {FLOW_SETTINGS, "settings", PLAYER_UI_ID_SETTINGS_RESOLUTION, false},
+        {FLOW_SETTINGS_ACCESSIBILITY, "accessibility", PLAYER_UI_ID_SETTINGS_TEXT_SIZE, false},
+        {FLOW_CONTROLLER, "controls", PLAYER_UI_ID_CONTROLLER_BUTTON(0u), false},
         /* Settings > Enhanced at its last rows, Texture scaling at 4x and the Smart 2D filter on. */
         {FLOW_SETTINGS_ACE, "enhanced-texture-scaling",
-         ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0)},
-        {FLOW_ERROR_REASON_2047, "error-reason-2047", PLAYER_UI_ID_ERROR_RECOVER}
+         ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0), false},
+        {FLOW_ERROR_REASON_2047, "error-reason-2047", PLAYER_UI_ID_ERROR_RECOVER, false},
+        /* #4212: an Android game's page with Choose exported file, while a file is added, and the
+           PC's Build for Android result card. */
+        {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file", PLAYER_UI_ID_TITLE_ANDROID_FILE, false},
+        {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file-working", PLAYER_UI_ID_TITLE_SAVES, true},
+        {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER, false}
     };
     SDL_Surface *surface = SDL_CreateSurface(pixel_w, pixel_h, SDL_PIXELFORMAT_RGBA32);
     SDL_Renderer *renderer = surface != NULL ? SDL_CreateSoftwareRenderer(surface) : NULL;
@@ -12916,6 +13359,7 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
         g_enhanced_value[PLAYER_PART_SMART2D] = "On";
         for (size_t i = 0u; ok && i < sizeof(flows) / sizeof(flows[0]); ++i) {
             g_flow_case = flows[i].which;
+            g_android_file_working = flows[i].working;
             nk_ui_focus(ui, flows[i].focus);
             (void)snprintf(name, sizeof(name), "text-%d-%dx%d-%s", text_size_pct, pixel_w,
                            pixel_h, flows[i].name);
@@ -12923,6 +13367,7 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
         }
         g_enhanced_value[PLAYER_PART_TEXSCALE] = NULL;
         g_enhanced_value[PLAYER_PART_SMART2D] = NULL;
+        g_android_file_working = false;
         g_flow_case = FLOW_NONE;
         g_flow_width = 1280.0f;
         g_flow_height = 800.0f;
@@ -13373,7 +13818,9 @@ static int capture_screens(const char *directory) {
     }
     /* Text size Larger (150%) in the default window and the minimum, and Large
        (125%) in the default window. */
-    if (!capture_text_size(directory, &text, 1280, 720, 150, &title_fixture) ||
+    if (!capture_text_size(directory, &text, 1280, 720, 100, &title_fixture) ||
+        !capture_text_size(directory, &text, 960, 540, 100, &title_fixture) ||
+        !capture_text_size(directory, &text, 1280, 720, 150, &title_fixture) ||
         !capture_text_size(directory, &text, 960, 540, 150, &title_fixture) ||
         !capture_text_size(directory, &text, 1280, 720, 125, &title_fixture) ||
         !capture_enhanced_panel(directory, &text, 1280, 720) ||
@@ -14786,13 +15233,13 @@ static void test_build_for_android_dialog(void) {
               /* The dump escapes each backslash. */
               strstr(dump, "C:\\\\Nakagawa data\\\\exports\\\\android\\\\TEST00005") != NULL,
           "the result card says the package is ready and where it is");
-    CHECK(dump_says(dump, "Open Nakagawa on your device once to create the folder. Copy the packages"),
-          "the PC tells the player to open the app before copying the folders");
+    CHECK(dump_says(dump, "Copy the .nkandroid file from here to your device"),
+          "the PC tells the player to copy the one exported file to the device");
     /* Wrapped text is dumped a line at a time, so the phone folder is read from
        the card's runs, joined as the person reads it. */
     CHECK(flow_case_text_holds(FLOW_PAGE_ANDROID_READY, 1280, 800, FLOW_ID_DETAILS + 3u,
                                "Android/data/io.github.jstar269.nakagawa/files/package-import/") &&
-              dump_says(dump, "choose Import and play."),
+              dump_says(dump, "then Import and play."),
           "the result card says where it goes on the phone and what to choose there");
     CHECK(strstr(dump, "BUILD AGAIN") != NULL, "a built game offers Build again");
     {
@@ -16316,7 +16763,7 @@ static PlayerUiAction android_fonts_frame(NkUi *ui, const PlayerUiTitleModel *ti
 static void test_android_inbox_page(void) {
     static const struct { NkInboxCopy copy; const char *words; } cases[] = {
         {NK_INBOX_PENDING, NK_UI_EN_TITLE_PACKAGE_CHECKING},
-        {NK_INBOX_EMPTY, "Copy this game's packages and title-input-identities folders here."},
+        {NK_INBOX_EMPTY, "Choose the exported file, or copy this game's packages and title-input-identities folders here."},
         {NK_INBOX_NESTED, "Move packages and title-input-identities up one folder."},
         {NK_INBOX_MISSING_IDENTITY, "Copy the title-input-identities folder again."},
         {NK_INBOX_MISSING_MANIFEST, "Copy the packages folder again to include the missing manifest."},
@@ -16359,6 +16806,108 @@ static void test_android_inbox_page(void) {
                   game.primary_action == (ready ? PLAYER_UI_PRIMARY_PLAY : PLAYER_UI_PRIMARY_NONE),
               "only a complete copy offers Import and play, never Build package");
     }
+    nk_ui_destroy(ui);
+}
+
+/* #4212: an Android game's page with no package offers Choose exported file beside the inbox
+   folder line; a PC's page does not; while a file is being added the button gives way to one
+   line with the percent; the page and the PC's Build for Android card fit small windows and big
+   text. Failing before: neither the button, the action nor the line existed, and the card's steps
+   told the user to copy the two folders only. */
+static void test_android_exported_file_page(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    NkUiTextBackend text = screen_test_text_backend();
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create a UI for the exported file page");
+    if (!ui) return;
+    set_test_viewport(ui, 1280, 800);
+    PlayerUiTitleModel model = {0};
+    PlayerUiTitle game = k_titles[3];
+    model.title = &game;
+    model.title_index = 3u;
+    model.host = NK_HOST_ANDROID;
+    model.build_unavailable = true;
+    model.inbox_folder = "Android/data/io.github.jstar269.nakagawa/files/package-import/";
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    player_ui_package_action(&game, false, NK_RUNTIME_PACKAGE_MISSING, false, false);
+    player_ui_title_inbox(&game, NK_INBOX_EMPTY);
+    PlayerUiAction act = android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+    act = android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"CHOOSE EXPORTED FILE\"") != NULL,
+          "an Android page with a missing package offers Choose exported file");
+    act = android_fonts_frame(ui, &model, NULL, PLAYER_UI_ID_TITLE_ANDROID_FILE, dump, sizeof(dump));
+    CHECK(act.kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE && act.title_index == 3u,
+          "pressing it asks for the picker for that game");
+
+    /* While a file is being added: the line with its percent, and no button to press again. */
+    model.android_file_working = "Adding the exported file: 42%";
+    (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+    act = android_fonts_frame(ui, &model, NULL, PLAYER_UI_ID_TITLE_ANDROID_FILE, dump, sizeof(dump));
+    CHECK(strstr(dump, "42%") != NULL && strstr(dump, "CHOOSE EXPORTED FILE") == NULL,
+          "while a file is added the page shows its percent and no second button");
+    CHECK(act.kind != PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE,
+          "the button cannot be pressed while a file is added");
+    model.android_file_working = NULL;
+
+    /* A PC's page, and an Android page with no inbox line, never offer it. */
+    model.host = NK_HOST_WINDOWS;
+    model.build_unavailable = false;
+    (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+    (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+    CHECK(strstr(dump, "CHOOSE EXPORTED FILE") == NULL, "a PC's page has no Choose exported file");
+    model.host = NK_HOST_ANDROID;
+    model.build_unavailable = true;
+    model.inbox_folder = NULL;
+    (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+    (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+    CHECK(strstr(dump, "CHOOSE EXPORTED FILE") == NULL,
+          "an Android page that has no inbox folder line offers no file either");
+    nk_ui_destroy(ui);
+
+    /* The page fits: the button whole at the small window and at 150 % text, and the working
+       line whole. */
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 100}, {960, 540, 150}, {640, 480, 150}};
+    const int saved = g_flow_text_size_pct;
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        g_flow_text_size_pct = sizes[i].pct;
+        g_android_file_working = false;
+        CHECK(flow_case_shows_whole(FLOW_PAGE_TITLE_ANDROID_FILE, sizes[i].w, sizes[i].h,
+                                    "CHOOSE EXPORTED FILE"),
+              "Choose exported file is whole on screen at rest");
+        g_android_file_working = true;
+        CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_TITLE_ANDROID_FILE, sizes[i].w, sizes[i].h,
+                                             "Adding the exported file: 42%"),
+              "the working line is whole when scrolled to");
+    }
+    g_android_file_working = false;
+    g_flow_text_size_pct = saved;
+
+    /* The PC's Build for Android card tells the user about the one file. */
+    PlayerUiAndroidModel android;
+    memset(&android, 0, sizeof(android));
+    android.title = "Synthetic Untested Fixture";
+    android.title_index = 3u;
+    android.apk_name = "nakagawa.apk";
+    android.stage = PLAYER_UI_ANDROID_READY;
+    android.folder = "D:\\Nakagawa data\\exports\\android\\TEST00005";
+    android.logical_width = 1280.0f;
+    android.logical_height = 800.0f;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create a UI for the result card");
+    if (!ui) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_android(ui, &android);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, ".nkandroid") != NULL, "the result card names the exported file to copy");
     nk_ui_destroy(ui);
 }
 
@@ -18219,6 +18768,7 @@ int main(int argc, char **argv) {
     test_input_chip_words();
     test_shared_device_words();
     test_android_inbox_page();
+    test_android_exported_file_page();
     test_host_words_on_android();
     test_android_fonts_offer_no_psp_search();
     test_safe_area_pixel_rect();

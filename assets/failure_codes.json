@@ -1896,6 +1896,12 @@
         "player"
       ]
     },
+    "ANDROID_FILE_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "ANDROID_APK_REQUIRED": {
       "stage": "host",
       "in": [
