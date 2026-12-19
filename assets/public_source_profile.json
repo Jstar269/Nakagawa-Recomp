@@ -1063,6 +1063,8 @@
     "src/rt/hle_videocodec.c",
     "src/rt/intr_conformance.h",
     "src/rt/iso.h",
+    "src/rt/iso_dir_walk.c",
+    "src/rt/iso_internal.h",
     "src/rt/iso_public.c",
     "src/rt/iso_unavailable.c",
     "src/rt/llvm_abi.c",

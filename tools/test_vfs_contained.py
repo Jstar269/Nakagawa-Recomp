@@ -404,6 +404,7 @@ int main(int argc, char **argv) {
         cmd = [
             CC, "-std=c11", "-O0", "-Wall", "-Wextra", "-Werror",
             f"-I{RT}", "-o", cls.exe, str(cls.c_src), str(ROOT / "src" / "rt" / "iso_public.c"),
+            str(ROOT / "src" / "rt" / "iso_dir_walk.c"),
             str(ROOT / "src" / "core" / "nk_shared_helpers.c"), str(ROOT / "src" / "rt" / "perf.c")
         ]
         result = subprocess.run(cmd, capture_output=True, text=True)

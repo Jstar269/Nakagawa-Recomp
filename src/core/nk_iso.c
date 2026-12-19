@@ -89,6 +89,12 @@ static inline uint16_t read_le16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
+/* ECMA-119 7.2.3. Zero cannot identify a volume in a set. */
+static uint16_t nk_iso_volume_sequence(const uint8_t *p) {
+    uint16_t sequence = read_le16(p);
+    return sequence == ((uint16_t)p[2] << 8 | p[3]) ? sequence : 0;
+}
+
 /* Safe helper to read uint32 big-endian */
 static inline uint32_t read_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
@@ -115,6 +121,7 @@ struct NkIsoReader {
     uint64_t file_size;
     uint32_t root_lba;
     uint32_t root_size;
+    uint16_t volume_sequence;
     char volume_id[33];
     uint64_t directory_bytes_read;
 };
@@ -199,6 +206,8 @@ NkIsoReader *nk_iso_reader_open(const char *iso_path) {
     reader->file_size = file_size;
     reader->root_lba = root_lba_le;
     reader->root_size = root_sz_le;
+    /* Only split files require a usable volume sequence. */
+    reader->volume_sequence = nk_iso_volume_sequence(pvd + 124);
 
     memcpy(reader->volume_id, &pvd[40], 32);
     reader->volume_id[32] = '\0';
@@ -240,7 +249,9 @@ int nk_iso_reader_read(NkIsoReader *reader, uint32_t lba, uint64_t offset, void 
         return -1;
     }
 
+    clearerr(reader->f);
     size_t got = fread(dst, 1, bytes, reader->f);
+    if (got < bytes && ferror(reader->f)) return -1;
     return (int)got;
 }
 
@@ -254,6 +265,239 @@ static size_t nk_iso_name_without_version(const char *name, size_t length) {
     if (digits < length && digits > 0 && name[digits - 1] == ';') return digits - 1;
     return length;
 }
+
+#ifdef NK_ISO_NO_PLAYER_EXTRAS
+/* Runtime directory extensions. Inspection, module discovery and extraction keep
+ * their primary-volume contract and never use these names as host paths. */
+typedef struct {
+    uint32_t lba, size;
+} NkIsoExtent;
+
+static bool nk_iso_refuse(const char *reason) {
+    fprintf(stderr, "%s: disc operation refused\n", reason);
+    return false;
+}
+
+static bool nk_iso_span(const NkIsoReader *reader, NkIsoExtent extent) {
+    uint64_t start = (uint64_t)extent.lba * SECTOR_SIZE;
+    return start <= reader->file_size && extent.size <= reader->file_size - start;
+}
+
+/* ECMA-119 volume descriptor sequence. Old primary-only images need not have
+ * a terminator. Once Joliet is advertised require a complete descriptor set. */
+static bool nk_iso_joliet_root(NkIsoReader *reader, NkIsoExtent *root) {
+    uint8_t vd[SECTOR_SIZE];
+    unsigned level = 0;
+    for (uint64_t pos = (PVD_SECTOR + 1u) * SECTOR_SIZE; pos < reader->file_size; pos += SECTOR_SIZE) {
+        size_t n = reader->file_size - pos < SECTOR_SIZE ? (size_t)(reader->file_size - pos) : SECTOR_SIZE;
+        if (nk_iso_fseek64(reader->f, (int64_t)pos, SEEK_SET) || fread(vd, 1, n, reader->f) != n)
+            return nk_iso_refuse("ISO_DESCRIPTOR_READ");
+        if (n < 6 || memcmp(vd + 1, "CD001", 5)) {
+            if (vd[0] == 2 && (n < 6 || (n >= 91 && vd[88] == '%' && vd[89] == '/')))
+                return nk_iso_refuse("ISO_MALFORMED_DESCRIPTOR");
+            break;
+        }
+        if (n < SECTOR_SIZE) return nk_iso_refuse("ISO_MALFORMED_DESCRIPTOR");
+        if (vd[0] == 255) return !level || vd[6] == 1 || nk_iso_refuse("ISO_MALFORMED_DESCRIPTOR");
+        /* An enhanced ISO 9660 descriptor can also have type 2. Only
+         * apply the Joliet version check after identifying its escapes. */
+        if (vd[0] != 2 || vd[88] != '%' || vd[89] != '/') continue;
+        unsigned rank = vd[90] == '@' ? 1 : vd[90] == 'C' ? 2 : vd[90] == 'E' ? 3 : 0;
+        if (!rank || vd[6] != 1 || (vd[7] & 1)) return nk_iso_refuse("ISO_MALFORMED_DESCRIPTOR");
+        NkIsoExtent extent;
+        if (vd[156] != 34 || vd[157] || vd[181] != 2 || vd[188] != 1 || vd[189] ||
+            !nk_iso_pvd_root_extent(vd, reader->file_size, &extent.lba, &extent.size))
+            return nk_iso_refuse("ISO_JOLIET_ROOT");
+        if (rank > level) {
+            level = rank;
+            *root = extent;
+        }
+    }
+    return !level || nk_iso_refuse("ISO_MALFORMED_DESCRIPTOR");
+}
+
+static bool nk_iso_component(const char *name, size_t len) {
+    if (!len || (len == 1 && name[0] == '.') || (len == 2 && !memcmp(name, "..", 2))) return false;
+    for (size_t i = 0; i < len;) {
+        const unsigned char *p = (const unsigned char *)name + i;
+        size_t n = nk_utf8_char_len(p, len - i, NK_UTF8_REJECT_C1);
+        if (!n || *p < 32 || *p == 127 || *p == '/' || *p == '\\' || *p == ':') return false;
+        i += n;
+    }
+    return true;
+}
+
+static bool nk_iso_joliet_name(const uint8_t *p, size_t bytes, char *out, size_t cap) {
+    size_t len = 0;
+    if (bytes % 2) return false;
+    for (size_t i = 0; i < bytes; i += 2) {
+        uint32_t c = ((uint32_t)p[i] << 8) | p[i + 1];
+        if (c >= 0xd800 && c <= 0xdbff) {
+            i += 2;
+            if (i == bytes) return false;
+            uint32_t low = ((uint32_t)p[i] << 8) | p[i + 1];
+            if (low < 0xdc00 || low > 0xdfff) return false;
+            c = 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00;
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+            return false;
+        }
+        if (c == 0xfffe || c == 0xffff || c == '*' || c == '?') return false;
+        size_t n = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+        if (n >= cap - len) return false;
+        for (size_t j = n - 1; j; j--) {
+            out[len + j] = (char)(0x80 | (c & 63));
+            c >>= 6;
+        }
+        out[len] = (char)(c | (n == 1 ? 0 : n == 2 ? 0xc0 : n == 3 ? 0xe0 : 0xf0));
+        len += n;
+    }
+    len = nk_iso_name_without_version(out, len);
+    if (len && out[len - 1] == '.') len--;
+    out[len] = '\0';
+    return nk_iso_component(out, len);
+}
+
+typedef struct {
+    char name[256];
+    size_t len;
+    bool more_name, link, more_link, more_component;
+} NkIsoRockRidge;
+
+/* RRIP SL describes a link, never a string to resolve. Validate both the
+ * continuation of a component and the continuation of the field itself. */
+static bool nk_iso_sl(const uint8_t *p, size_t len, NkIsoRockRidge *rr) {
+    if (len < 7 || p[4] > 1 || (rr->link && !rr->more_link)) return false;
+    rr->link = true;
+    rr->more_link = p[4] != 0;
+    for (size_t i = 5; i < len;) {
+        if (len - i < 2) return false;
+        unsigned flag = p[i], n = p[i + 1];
+        i += 2;
+        if (n > len - i) return false;
+        if (flag <= 1) {
+            if (!n || memchr(p + i, 0, n) || memchr(p + i, '/', n)) return false;
+        } else if (rr->more_component || n || (flag & (flag - 1)) || flag > 32) {
+            return false;
+        }
+        rr->more_component = flag == 1;
+        i += n;
+    }
+    return !rr->more_component || rr->more_link;
+}
+
+typedef struct {
+    uint64_t start;
+    uint32_t size;
+} NkIsoContinuation;
+
+static bool nk_iso_susp_indicator(const uint8_t *p, size_t size) {
+    return size >= 7 && !memcmp(p, "SP\x07\x01\xbe\xef", 6);
+}
+
+/* Charge each SUSP continuation at least one sector of the directory budget.
+ * This bounds both seeks and total bytes, even for many tiny, disjoint areas
+ * in a single sector. The sorted ranges retain byte-granular cycle detection. */
+static bool nk_iso_susp(NkIsoReader *reader, const uint8_t *data, uint32_t size,
+                        bool dot, NkIsoRockRidge *rr) {
+    NkIsoContinuation seen[NK_ISO_MAX_DIR_BYTES / SECTOR_SIZE];
+    uint64_t remaining = reader->file_size < NK_ISO_MAX_DIR_BYTES ? reader->file_size : NK_ISO_MAX_DIR_BYTES;
+    uint8_t *area = NULL;
+    uint32_t capacity = 0;
+    size_t count = 0;
+    const char *error = "ISO_MALFORMED_SUSP";
+    for (;;) {
+        NkIsoContinuation next = {0};
+        for (uint32_t pos = 0; pos < size;) {
+            const uint8_t *p = data + pos;
+            uint32_t left = size - pos;
+            if (left == 1 && !p[0]) break; /* alignment byte */
+            if (left < 4 || p[2] < 4 || p[2] > left) goto fail;
+            unsigned n = p[2];
+            pos += n;
+            if (!memcmp(p, "ST", 2)) {
+                if (p[3] != 1 || n != 4) goto fail;
+                break;
+            } else if (!memcmp(p, "SP", 2)) {
+                if (!dot || !nk_iso_susp_indicator(p, n)) goto fail;
+            } else if (!memcmp(p, "ER", 2)) {
+                if (n < 8 || p[3] != 1 || 8u + p[4] + p[5] + p[6] != n) goto fail;
+            } else if (!memcmp(p, "CE", 2)) {
+                if (next.size || n != 28 || p[3] != 1) goto fail;
+                for (int j = 4; j < 28; j += 8)
+                    if (read_le32(p + j) != read_be32(p + j + 4)) goto fail;
+                uint32_t offset = read_le32(p + 12);
+                next.start = (uint64_t)read_le32(p + 4) * SECTOR_SIZE + offset;
+                next.size = read_le32(p + 20);
+                if (offset >= SECTOR_SIZE || !next.size || next.start > reader->file_size ||
+                    next.size > reader->file_size - next.start) {
+                    error = "ISO_CE_RANGE";
+                    goto fail;
+                }
+            } else if (!memcmp(p, "NM", 2)) {
+                if (n < 5 || p[3] != 1) goto fail;
+                if (dot && (p[4] == 2 || p[4] == 4) && n == 5) continue;
+                if (p[4] > 1 || n == 5 || (rr->len && !rr->more_name)) goto fail;
+                if (n - 5 >= sizeof(rr->name) - rr->len) {
+                    error = "ISO_RR_NAME";
+                    goto fail;
+                }
+                memcpy(rr->name + rr->len, p + 5, n - 5);
+                rr->len += n - 5;
+                rr->more_name = p[4] != 0;
+            } else if (!memcmp(p, "SL", 2)) {
+                if (dot || p[3] != 1 || !nk_iso_sl(p, n, rr)) goto fail;
+            }
+        }
+        if (!next.size) break;
+        size_t lo = 0, hi = count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (seen[mid].start < next.start) lo = mid + 1;
+            else hi = mid;
+        }
+        if ((lo && seen[lo - 1].start + seen[lo - 1].size > next.start) ||
+            (lo < count && next.start + next.size > seen[lo].start)) {
+            error = "ISO_CE_CYCLE";
+            goto fail;
+        }
+        uint32_t charge = next.size < SECTOR_SIZE ? SECTOR_SIZE : next.size;
+        if (charge > remaining) {
+            error = "ISO_SUSP_CHAIN_TOO_LONG";
+            goto fail;
+        }
+        remaining -= charge;
+        if (lo < count) memmove(seen + lo + 1, seen + lo, (count - lo) * sizeof(*seen));
+        seen[lo] = next;
+        count++;
+        if (next.size > capacity) {
+            free(area);
+            capacity = charge;
+            area = malloc(capacity);
+            if (!area) {
+                error = "ISO_NO_MEMORY";
+                goto fail;
+            }
+        }
+        if (nk_iso_fseek64(reader->f, (int64_t)next.start, SEEK_SET) ||
+            fread(area, 1, next.size, reader->f) != next.size) {
+            error = "ISO_CE_READ";
+            goto fail;
+        }
+        data = area;
+        size = next.size;
+    }
+    if (rr->more_name || rr->more_link) goto fail;
+    if (rr->len && !nk_iso_component(rr->name, rr->len)) {
+        error = "ISO_RR_NAME";
+        goto fail;
+    }
+    free(area);
+    return true;
+fail:
+    free(area);
+    return nk_iso_refuse(error);
+}
+#endif
 
 static bool nk_iso_name_matches(const char *token, const uint8_t *name_bytes, uint8_t name_len) {
     if (!token || !name_bytes || name_len == 0) return false;

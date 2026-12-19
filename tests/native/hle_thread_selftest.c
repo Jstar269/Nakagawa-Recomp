@@ -1188,6 +1188,11 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
         return 0;
     }
     if (s_umd_io_synthetic_enabled && guest_path) {
+        if (strcmp(guest_path, "disc0:/split.bin") == 0) {
+            if (out_lba) *out_lba = UINT32_MAX;
+            if (out_size) *out_size = 2052u;
+            return 0;
+        }
         static const char *const paths[] = {
             "disc0:/PSP_GAME",
             "disc0:/PSP_GAME/SYSDIR",
@@ -1244,6 +1249,7 @@ int iso_sector_count(uint32_t *out_sectors) {
 
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     if (s_umd_io_synthetic_enabled && dst) {
+        if (lba == UINT32_MAX) return -1; /* synthetic split file has a host I/O failure */
         atomic_fetch_add(&s_umd_synthetic_reads, 1u);
         if (atomic_load(&s_umd_synthetic_gate) == 1) {
             int waited_ms = 0;
@@ -1288,7 +1294,7 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
     return guest_path && strcmp(guest_path, "disc0:/") == 0 ? 0 : -1;
 }
 uint32_t iso_physical_lba(uint32_t lba_or_token) {
-    return lba_or_token; /* selftest ISO stub: tokens are their own LBA */
+    return lba_or_token == UINT32_MAX ? 30u : lba_or_token;
 }
 
 /* recomp.c is not linked here. The #88 conformance matrix registers the pool
@@ -6113,6 +6119,18 @@ static void test_io_ioctl_disc0_seek_range_and_position(void) {
                "seek, the size after the accepted one (runtime check, not a published value)");
     }
     expect(ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u, "disc0 ioctl: the disc0: file closes");
+    const uint32_t split = ms_cell_path_call(MS_CELL_OPEN, "disc0:/split.bin", 1u);
+    expect(split >= 3u && split < 64u, "disc0 ioctl: open the split file");
+    if (split >= 3u && split < 64u) {
+        MEM_W32(MS_CELL_IOCTL_OUT, IOCTL_DISC0_SENTINEL);
+        expect(ms_cell_ioctl(split, 0x01020006u, 0u, 0u, MS_CELL_IOCTL_OUT, 4u) == 0u &&
+                   MEM_R32(MS_CELL_IOCTL_OUT) == 30u,
+               "disc0 ioctl: return the first physical sector of a split file");
+        expect(ms_cell_fd_call(MS_CELL_READ, split, MS_CELL_BACK, 4u) == 0x80010005u &&
+                   ms_cell_fd_call(MS_CELL_LSEEK32, split, 0u, 1u) == 0u,
+               "disc0 read: a failed ISO read returns EIO and preserves the position");
+        expect(ms_cell_fd_call(MS_CELL_CLOSE, split, 0u, 0u) == 0u, "disc0 ioctl: close the split file");
+    }
     s_umd_io_synthetic_enabled = 0;
 }
 

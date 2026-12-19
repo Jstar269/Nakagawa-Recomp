@@ -237,6 +237,27 @@ tests are project-authored on synthetic guests, with made-up disc IDs and addres
 a harness in `tests/native/test_fuzz_parsers.c` and cases in `tests/native/hle_thread_selftest.c`; what they
 expect of each code form follows PPSSPP's reading of it.
 
+## Runtime ISO directory extensions ([#4918](https://github.com/Jstar269/nakagawa-recomp/issues/4918))
+
+- Upstream: PPSSPP, `https://github.com/hrydgard/ppsspp`, revision
+  `22ceb12c0afa96a801a48feb4f9f69bcbb986d19`, `Core/FileSystems/ISOFileSystem.cpp`,
+  Copyright (c) 2012- PPSSPP Project. GPL-2.0-or-later, conveyed as GPL-3.0-or-later.
+- LOCAL DELTA: The runtime follows the sector-local record walk in `ISOFileSystem::ReadDirectory`
+  and the physical starting sector in `GetFileInfo` and `GetDirListing`. It retains the project's
+  strict raw-extent spelling check (`parseLBN` is the behavior reference). It checks byte spans
+  and refuses malformed directories. No upstream code was copied verbatim.
+- The pin has no Joliet, Rock Ridge or multi-extent implementation. The extension decoders and
+  section mapping follow ECMA-119 (volume descriptors, directory records and file sections),
+  the Joliet supplementary volume descriptor and IEEE P1281/P1282 (SUSP and RRIP).
+  The name selection and refusal to traverse links are project choices.
+  Evidence is synthetic and Experimental. Any trusted ledger reclassification remains with the maintainer.
+
+| Path (under `src/`) | Lineage | Classification | PPSSPP pin | Local modifications | Notice lines in the file header | Commits here |
+| --- | --- | --- | --- | --- | --- | --- |
+| `rt/iso_dir_walk.c` | PPSSPP sector-local record walk and physical starting sector | derived-translated | `22ceb12c0afa96a801a48feb4f9f69bcbb986d19` | Checked directory views, multi-extent section grouping, primary/RR/Joliet dispatch, physical starting sector lookup | PPSSPP and project copyright, GPL and modification note | 1 |
+| `rt/iso_public.c` | ECMA-119, Joliet and SUSP specifications | project-authored | N/A | Joliet merge, Rock Ridge system-use dispatch, section mapping, directory cache, lookup, listing and logical reads | Project copyright and SPDX | 1 |
+| `core/nk_iso.c` | ECMA-119, Joliet, SUSP and RRIP | project-authored | N/A | Descriptor, name and continuation validation for runtime use | Project copyright and SPDX | 1 |
+
 ## Ad hoc transport (`nk_adhoc_*`, issue #1139)
 
 The transport seam of the PSP's ad hoc services, its in-process loopback medium, the relay wire
