@@ -2678,7 +2678,7 @@ static void test_source_iso_member_path_validation(void) {
  * "~" (the stored path is untouched). The profile folder is matched on whole
  * path components only, so a profile name that is a prefix of another folder
  * name is left alone. */
-/* Open licence texts asks for <data root>/prerequisites/notices, from the same
+/* Open license texts asks for <data root>/prerequisites/notices, from the same
    data root the rest of the player uses, and asks for nothing without an app. */
 static void test_license_folder_request(void) {
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));

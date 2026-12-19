@@ -5813,7 +5813,7 @@ static void test_settings_pages(void) {
           "the repair card says the installed tools are incomplete and will be downloaded again");
     /* #4642: the notices page offers the bundled project documents (LICENSE, NOTICE.md,
        CREDITS.md) on Android and on desktop even with no downloaded tools, and opens each in
-       the in-app text viewer; when tools exist, Open licence texts stays as before. */
+       the in-app text viewer; when tools exist, Open license texts stays as before. */
     {
         static const struct {
             NkHostKind host;
@@ -5873,11 +5873,11 @@ static void test_settings_pages(void) {
                           "notices page lists each bundled project document");
                 }
                 if (hosts[h].with_tools) {
-                    CHECK(strstr(dump, "\"OPEN LICENCE TEXTS\"") != NULL,
-                          "notices page keeps Open licence texts when tools exist");
+                    CHECK(strstr(dump, "\"OPEN LICENSE TEXTS\"") != NULL,
+                          "notices page keeps Open license texts when tools exist");
                 } else {
-                    CHECK(strstr(dump, "\"OPEN LICENCE TEXTS\"") == NULL,
-                          "notices page hides Open licence texts when no tools are downloaded");
+                    CHECK(strstr(dump, "\"OPEN LICENSE TEXTS\"") == NULL,
+                          "notices page hides Open license texts when no tools are downloaded");
                 }
                 nk_ui_destroy(ui);
             }
@@ -5918,7 +5918,7 @@ static void test_settings_pages(void) {
                     CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
                               (PlayerUiSettingsOp)act.primary ==
                                   PLAYER_UI_SETTINGS_OPEN_LICENSE_TEXTS,
-                          "Open licence texts still opens the tools notices folder when tools exist");
+                          "Open license texts still opens the tools notices folder when tools exist");
                     nk_ui_destroy(ui);
                 }
             }
