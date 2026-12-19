@@ -2694,6 +2694,107 @@ static void test_license_folder_request(void) {
     free(app);
 }
 
+/* Bundled project licence documents (#4642): found in both the Android unpacked
+   assets/licenses/ layout and the desktop bin/../ layout, opened into the in-app
+   viewer without needing downloaded build tools, and closed cleanly. */
+static void test_bundled_license_documents(void) {
+    char base[NK_MAX_PATH];
+    char android_dir[NK_MAX_PATH];
+    char desktop_dir[NK_MAX_PATH];
+    char desktop_bin[NK_MAX_PATH];
+    char empty_dir[NK_MAX_PATH];
+    char file_path[NK_MAX_PATH];
+    char resolved[NK_MAX_PATH];
+    char sep = nk_platform_path_separator();
+    static const struct {
+        PlayerLicenseDocument doc;
+        const char *filename;
+        const char *body;
+    } docs[PLAYER_LICENSE_DOC_COUNT] = {
+        {PLAYER_LICENSE_DOC_LICENSE, "LICENSE", "GNU GENERAL PUBLIC LICENSE\nVersion 3\n"},
+        {PLAYER_LICENSE_DOC_NOTICE, "NOTICE.md", "# Notices\nProject third-party notices.\n"},
+        {PLAYER_LICENSE_DOC_CREDITS, "CREDITS.md", "# Credits\nThe Nakagawa Recomp authors.\n"}
+    };
+    int n = snprintf(base, sizeof(base), "%s%ctest_bundled_licenses_%lu",
+                     SR_SELFTEST_BUILD_ROOT, sep, (unsigned long)time(NULL));
+    assert(n > 0 && (size_t)n < sizeof(base));
+    n = snprintf(android_dir, sizeof(android_dir), "%s%candroid_app%cassets%clicenses",
+                 base, sep, sep, sep);
+    assert(n > 0 && (size_t)n < sizeof(android_dir));
+    assert(nk_platform_mkdir_p(android_dir));
+    n = snprintf(desktop_dir, sizeof(desktop_dir), "%s%cdesktop_pkg", base, sep);
+    assert(n > 0 && (size_t)n < sizeof(desktop_dir));
+    n = snprintf(desktop_bin, sizeof(desktop_bin), "%s%cbin", desktop_dir, sep);
+    assert(n > 0 && (size_t)n < sizeof(desktop_bin));
+    assert(nk_platform_mkdir_p(desktop_bin));
+    /* Two levels under base, so the lookup's ../ and ../../ candidates stay inside this
+       test's own folder and never reach build/, where a package step stages NOTICE.md. */
+    n = snprintf(empty_dir, sizeof(empty_dir), "%s%cempty%cinstall", base, sep, sep);
+    assert(n > 0 && (size_t)n < sizeof(empty_dir));
+    assert(nk_platform_mkdir_p(empty_dir));
+
+    for (size_t i = 0u; i < (size_t)PLAYER_LICENSE_DOC_COUNT; ++i) {
+        FILE *f;
+        n = snprintf(file_path, sizeof(file_path), "%s%c%s", android_dir, sep, docs[i].filename);
+        assert(n > 0 && (size_t)n < sizeof(file_path));
+        f = fopen(file_path, "wb");
+        assert(f != NULL);
+        assert(fwrite(docs[i].body, 1u, strlen(docs[i].body), f) == strlen(docs[i].body));
+        fclose(f);
+
+        n = snprintf(file_path, sizeof(file_path), "%s%c%s", desktop_dir, sep, docs[i].filename);
+        assert(n > 0 && (size_t)n < sizeof(file_path));
+        f = fopen(file_path, "wb");
+        assert(f != NULL);
+        assert(fwrite(docs[i].body, 1u, strlen(docs[i].body), f) == strlen(docs[i].body));
+        fclose(f);
+    }
+
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+
+    /* (a) Android-style unpacked assets/licenses/ layout with no downloaded tools. */
+    n = snprintf(app->install_root, sizeof(app->install_root), "%s%candroid_app", base, sep);
+    assert(n > 0 && (size_t)n < sizeof(app->install_root));
+    for (size_t i = 0u; i < (size_t)PLAYER_LICENSE_DOC_COUNT; ++i) {
+        assert(player_app_bundled_license_path(app, docs[i].doc, resolved, sizeof(resolved)));
+        assert(strstr(resolved, docs[i].filename) != NULL);
+        assert(player_app_open_license_document(app, docs[i].doc));
+        assert(app->active_view == VIEW_PREREQ_ABOUT);
+        assert(app->license_doc.open);
+        assert(app->license_doc.kind == (int)docs[i].doc);
+        assert(app->license_doc.line_count >= 2u);
+        assert(strncmp(app->license_doc.lines[0], docs[i].body, 8u) == 0);
+        player_app_close_license_document(app);
+        assert(!app->license_doc.open);
+        assert(app->license_doc.line_count == 0u);
+    }
+
+    /* (b) Desktop release layout (bin/ beside ../LICENSE, ../NOTICE.md, ../CREDITS.md). */
+    n = snprintf(app->install_root, sizeof(app->install_root), "%s", desktop_bin);
+    assert(n > 0 && (size_t)n < sizeof(app->install_root));
+    for (size_t i = 0u; i < (size_t)PLAYER_LICENSE_DOC_COUNT; ++i) {
+        assert(player_app_bundled_license_path(app, docs[i].doc, resolved, sizeof(resolved)));
+        assert(player_app_open_license_document(app, docs[i].doc));
+        assert(app->license_doc.open);
+        assert(app->license_doc.line_count >= 2u);
+        player_app_close_license_document(app);
+    }
+
+    /* Missing documents return false without opening the viewer. */
+    app->active_view = VIEW_SETTINGS;
+    n = snprintf(app->install_root, sizeof(app->install_root), "%s", empty_dir);
+    assert(n > 0 && (size_t)n < sizeof(app->install_root));
+    for (size_t i = 0u; i < (size_t)PLAYER_LICENSE_DOC_COUNT; ++i) {
+        assert(!player_app_bundled_license_path(app, docs[i].doc, resolved, sizeof(resolved)));
+        assert(!player_app_open_license_document(app, docs[i].doc));
+        assert(!app->license_doc.open);
+        assert(app->active_view == VIEW_SETTINGS);
+    }
+
+    free(app);
+}
+
 /* Decodes one query value of a report link (up to the next '&'), or returns
    false on a malformed escape. */
 static bool report_query_value(const char *url, const char *key, char *out, size_t out_size) {
@@ -27510,6 +27611,7 @@ int main(int argc, char **argv) {
     test_display_path_hides_profile_folder();
     test_report_this_game();
     test_license_folder_request();
+    test_bundled_license_documents();
     test_library_card_status_text();
     test_enhanced_package_variants();
     test_live_ace_declarations();

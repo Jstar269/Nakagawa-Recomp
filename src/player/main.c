@@ -1215,6 +1215,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_achievements_card_not_now(app);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
         player_app_close_achievements_sign_in(app);
+    } else if (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open) {
+        player_app_close_license_document(app);
     } else if (app->active_view == VIEW_PREREQ_ABOUT ||
                app->active_view == VIEW_BUILD_CACHE ||
                app->active_view == VIEW_UPDATES ||
@@ -2888,6 +2890,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
                 player_app_achievements_card_not_now(app);
             } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
                 player_app_close_achievements_sign_in(app);
+            } else if (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open) {
+                player_app_close_license_document(app);
             } else player_app_set_view(app, VIEW_SETTINGS);
             break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY: player_online_play_open_page(app); break;
@@ -2930,6 +2934,15 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_OPEN_DEVELOPER_LOG: (void)player_app_open_developer_log(app); break;
         case PLAYER_UI_SETTINGS_OPEN_LICENSE_TEXTS:
             (void)player_app_request_license_folder(app);
+            break;
+        case PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE:
+            (void)player_app_open_license_document(app, PLAYER_LICENSE_DOC_LICENSE);
+            break;
+        case PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE:
+            (void)player_app_open_license_document(app, PLAYER_LICENSE_DOC_NOTICE);
+            break;
+        case PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS:
+            (void)player_app_open_license_document(app, PLAYER_LICENSE_DOC_CREDITS);
             break;
         case PLAYER_UI_SETTINGS_REMOVE_TOOLS: player_app_remove_prerequisites(app); break;
         case PLAYER_UI_SETTINGS_OPEN_FACTORY_RESET:
@@ -3378,6 +3391,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     }
     if (action->kind == PLAYER_UI_ACTION_OPEN_NOTICES) {
         /* The third-party notices are the existing licences screen. */
+        player_app_close_license_document(app);
         player_app_set_view(app, VIEW_PREREQ_ABOUT);
         return;
     }
@@ -9856,6 +9870,7 @@ static int player_shutdown(PlayerRun *run) {
     player_online_play_list_shutdown();
     player_cheat_db_shutdown();
     player_report_shutdown();
+    player_app_close_license_document(app);
     player_app_discord_shutdown(app);
     destroy_staging_job(&run->staging_job);
     destroy_psn_job(&run->psn_job);
