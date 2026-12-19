@@ -551,8 +551,10 @@ What the player does (it suggests a rebuild and never forces one):
 * When a game has other old builds, the update prompt and the launch reminder
   offer to rebuild those too. Rebuild all in the library and Rebuild on the
   game's page open the same choice. The main button still rebuilds only the
-  version selected for play. The extra choice includes every old build the
-  player can still make for those games, even if the play mode changes later.
+  version selected for play; beside that offer, the update prompt's main button
+  reads Rebuild current versions instead of Rebuild all (#5053). The extra choice
+  includes every old build the player can still make for those games, even if
+  the play mode changes later.
 * After Later, a library line ("N games were built by an older Nakagawa.")
   offers Rebuild all and Hide. Hide lasts for the session; the line comes back
   at the next start while outdated games remain.
