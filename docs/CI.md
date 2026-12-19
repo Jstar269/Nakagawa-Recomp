@@ -1981,7 +1981,7 @@ or a fifth 5xx, fails the step and names the call. An edit to this
 workflow reaches pull requests only after it lands on `main`, or through a manual
 dispatch run with `--ref` naming the branch.
 
-#### The Java analysis
+### The Java analysis
 
 The `java-kotlin` leg analyses the Java sources of the Android app (`android/`) and of the
 Ghidra helper scripts (`tools/ghidra_scripts/`) with `build-mode: none`, like the other legs.
