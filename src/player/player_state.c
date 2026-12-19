@@ -222,8 +222,7 @@ void player_app_init(PlayerApp *app) {
     snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
              app->achievements_store_available
                  ? "Sign in to connect."
-                 : "Sign-in needs Windows Credential Manager, which this platform does not "
-                   "provide.");
+                 : "Sign-in needs Windows Credential Manager, which this device doesn't have.");
 
     nk_library_init(&app->library);
     NkResult lib_res = nk_library_load(&app->library, NULL);
