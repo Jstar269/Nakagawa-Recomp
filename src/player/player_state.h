@@ -2076,16 +2076,17 @@ bool player_app_retry_from_error(PlayerApp *app);
 /* The report Copy details puts on the clipboard: version, problem, code, game,
    disc ID and version, stage, details, log file, the system, the renderer,
    the package check and the last runtime boot events. The user's profile
-   folder is shown as "~" and the user name as "<user>". Only
-   the clipboard sees it; nothing is sent anywhere. Returns its length. */
+   folder is shown as "~", outside paths as "<path>", the user name as
+   "<user>", and the machine name as "<host>". Only the clipboard sees it;
+   nothing is sent anywhere. Returns its length. */
 size_t player_app_format_error_report(const PlayerApp *app, const char *version,
                                       char *out, size_t out_size);
-/* The same report with the profile folder given explicitly: it is shown as
-   "~" (player_display_text_with_home) and the user name, wherever else it
-   appears, as "<user>" (player_dev_log_redact). */
+/* The same report with the profile folder, user name and machine name given
+   explicitly: the profile folder is shown as "~" (player_display_text_with_home),
+   the user name as "<user>" and the machine name as "<host>". */
 size_t player_app_format_error_report_for(const PlayerApp *app, const char *version,
                                           const char *profile, const char *user,
-                                          char *out, size_t out_size);
+                                          const char *host, char *out, size_t out_size);
 
 /* Report this game (docs/ONLINE_FEATURES.md "Reports"). These are links the user
    opens in their own browser; the player makes no network call for them. */
@@ -2115,10 +2116,11 @@ bool player_url_encode_append(const char *in, char *out, size_t out_size, size_t
                               size_t limit);
 /* The new-discussion link in Compatibility reports, title and body filled in
    (at most PLAYER_REPORT_URL_MAX characters). The text passes through the
-   same redaction as Copy details, with this profile folder and user name,
-   before it is encoded. Returns false when out is too small. */
+   same redaction as Copy details, with this profile folder, user name and
+   machine name, before it is encoded. Returns false when out is too small. */
 bool player_report_discussion_url(const PlayerReportFacts *facts, const char *profile,
-                                  const char *user, char *out, size_t out_size);
+                                  const char *user, const char *host,
+                                  char *out, size_t out_size);
 /* The Compatibility reports search for a disc ID. */
 bool player_report_search_url(const char *disc_id, char *out, size_t out_size);
 /* An issue's page. */
