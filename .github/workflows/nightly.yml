@@ -1,0 +1,294 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 the Nakagawa Recomp authors
+#
+# Nightly builds (#5104): DRAFT, NOT ENABLED. It runs only when the maintainer starts it by hand
+# from main AND the repository variable NK_NIGHTLY_ENABLED is "true", which nobody has set. It
+# creates a tag and a pre-release, which only the maintainer may approve, and it needs his
+# Nightly signing secrets. docs/PREVIEW_RELEASE.md, "Nightly builds", lists every decision it
+# still needs from him.
+#
+# A Nightly is named with the next version and the build date: tag v<X.Y.Z>-<YYYYMMDD>, version
+# name <X.Y.Z>-<YYYYMMDD> (Obtainium compares the two, ignoring only the leading v). It is a
+# pre-release, so the player's update check never offers it on the Early Release channel
+# (update_check.c skips pre-releases and date-named versions).
+#
+# Windows and Linux: the binaries come from a candidate dispatch of provenance-attestation.yml for
+# the same main commit, the attested Build L2 bundles the releases use; each file's attestation is
+# verified before it is packaged. Android: the release APK is built here with the Nightly
+# application ID and signed with the Nightly key (never the release key).
+name: Nightly
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Name the Nightly
+    if: ${{ github.ref == 'refs/heads/main' && vars.NK_NIGHTLY_ENABLED == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      name: ${{ steps.name.outputs.name }}
+      tag: ${{ steps.name.outputs.tag }}
+      sha: ${{ steps.name.outputs.sha }}
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Name the build from the next version and today's date
+        id: name
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^[ \t]*#[ \t]*define[ \t]\+NK_PLAYER_VERSION[ \t]\+"\([^"]*\)".*/\1/p' \
+            src/player/ui/player_ui_nk.h)
+          # X.Y.Z-dev and X.Y.Z-rc.N are on their way to X.Y.Z; a release X.Y.Z is followed by X.Y.(Z+1).
+          next=$(python3 - "$version" <<'EOF'
+          import re, sys
+          m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(-dev|-rc\.[1-9]\d*)?", sys.argv[1])
+          if not m:
+              sys.exit(f"NK_PLAYER_VERSION {sys.argv[1]!r} is not X.Y.Z, X.Y.Z-dev or X.Y.Z-rc.N")
+          major, minor, patch = (int(part) for part in m.groups()[:3])
+          print(f"{major}.{minor}.{patch if m.group(4) else patch + 1}")
+          EOF
+          )
+          name="$next-$(date -u +%Y%m%d)"
+          tag="v$name"
+          if git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag" > /dev/null; then
+            echo "::error::$tag already exists: one Nightly a day"
+            exit 1
+          fi
+          {
+            echo "name=$name"
+            echo "tag=$tag"
+            echo "sha=$GITHUB_SHA"
+          } >> "$GITHUB_OUTPUT"
+
+  desktop_binaries:
+    name: Attested Windows and Linux binaries
+    needs: [plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      actions: write
+      contents: read
+    outputs:
+      run_id: ${{ steps.dispatch.outputs.run_id }}
+    steps:
+      - name: Build the candidate binaries for this commit
+        id: dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          gh workflow run provenance-attestation.yml --repo "$GITHUB_REPOSITORY" --ref main -f candidate_sha="$SHA"
+          run_id=""
+          for _ in $(seq 1 30); do
+            sleep 10
+            run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow provenance-attestation.yml \
+              --event workflow_dispatch --commit "$SHA" --created ">=$started" --limit 1 \
+              --json databaseId --jq '.[0].databaseId // empty')
+            [ -n "$run_id" ] && break
+          done
+          if [ -z "$run_id" ]; then
+            echo "::error::the candidate dispatch for $SHA did not start"
+            exit 1
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --exit-status --interval 60
+
+  package_desktop:
+    name: Package Windows and Linux
+    needs: [plan, desktop_binaries]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Download and verify the attested bundles
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          RUN_ID: ${{ needs.desktop_binaries.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          signer="$GITHUB_REPOSITORY/.github/workflows/provenance-attestation.yml"
+          for os in windows linux; do
+            dir="$RUNNER_TEMP/bundle-$os"
+            gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "nakagawa-$os-x64-binaries-$SHA" --dir "$dir"
+            find "$dir" -type f -print0 | while IFS= read -r -d '' file; do
+              gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --signer-workflow "$signer" \
+                --source-ref refs/heads/main --source-digest "$SHA" > /dev/null
+            done
+            python3 -c 'import json, sys
+          record = json.load(open(sys.argv[1]))["candidate"]
+          sys.exit(0 if record["commit"] == sys.argv[2] and record["working_tree_clean"] else "toolchain.json names another commit")' \
+              "$dir/toolchain.json" "$SHA"
+          done
+          # A workflow artifact keeps no file modes (docs/PREVIEW_RELEASE.md, "Linux archive").
+          find "$RUNNER_TEMP/bundle-linux" -type f -exec chmod 0644 {} +
+          find "$RUNNER_TEMP/bundle-linux/bin" -type f -exec sh -c 'for f; do
+            if [ "$(head -c 4 "$f" | od -An -tx1 | tr -d "[:space:]")" = 7f454c46 ]; then chmod 0755 "$f"; fi
+          done' sh {} +
+
+      - name: Write the Windows ZIP and the Linux archive
+        env:
+          NAME: ${{ needs.plan.outputs.name }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          for os in windows linux; do
+            folder="nakagawa-recomp-$NAME-$os-x64"
+            mkdir -p "$RUNNER_TEMP/stage-$os"
+            cp -R "$RUNNER_TEMP/bundle-$os" "$RUNNER_TEMP/stage-$os/$folder"
+          done
+          export SOURCE_DATE_EPOCH="$(date -u +%s)"
+          (cd "$RUNNER_TEMP/stage-windows" && find . -type f | LC_ALL=C sort | zip -X -q "$out/nakagawa-recomp-$NAME-windows-x64.zip" -@)
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --format=pax \
+            -C "$RUNNER_TEMP/stage-linux" -cf - . | gzip -n > "$out/nakagawa-recomp-$NAME-linux-x64.tar.gz"
+
+      - name: Keep the desktop packages for the release job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-desktop
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+          retention-days: 3
+
+  android:
+    name: Android Nightly APK
+    needs: [plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the planned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install the pinned Android SDK packages and Gradle
+        run: |
+          set -euo pipefail
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          { yes || true; } | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" --install "platforms;android-37.2" "build-tools;37.0.0" \
+            "ndk;30.0.16248370" "cmake;4.1.2" > /dev/null
+          properties=android/gradle/wrapper/gradle-wrapper.properties
+          url=$(sed -n 's/^distributionUrl=//p' "$properties" | sed 's/\\:/:/g')
+          sha256=$(sed -n 's/^distributionSha256Sum=//p' "$properties")
+          test -n "$url" && test -n "$sha256"
+          curl --fail --location --retry 3 "$url" --output "$RUNNER_TEMP/gradle.zip"
+          printf '%s  %s\n' "$sha256" "$RUNNER_TEMP/gradle.zip" | sha256sum --check --strict
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP/gradle"
+          gradle_bin=$(find "$RUNNER_TEMP/gradle" -maxdepth 2 -type d -name bin -print -quit)
+          echo "$gradle_bin" >> "$GITHUB_PATH"
+
+      - name: Build the unsigned release APK with the Nightly name and ID
+        env:
+          NAME: ${{ needs.plan.outputs.name }}
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          grep -Fq '<verify-metadata>true</verify-metadata>' android/gradle/verification-metadata.xml
+          gradle --no-daemon -p android assembleRelease -Pnk.abis=arm64-v8a --dependency-verification strict \
+            "-Pnk.depsDir=$RUNNER_TEMP/android-deps" "-Pnk.nightly.versionName=$NAME"
+          test -f android/app/build/outputs/apk/release/app-release-unsigned.apk
+
+      - name: Sign it with the Nightly key
+        env:
+          NAME: ${{ needs.plan.outputs.name }}
+          NIGHTLY_KEYSTORE_BASE64: ${{ secrets.NK_NIGHTLY_ANDROID_KEYSTORE_BASE64 }}
+          NIGHTLY_KEY_ALIAS: ${{ secrets.NK_NIGHTLY_ANDROID_KEY_ALIAS }}
+          NIGHTLY_KEYSTORE_PASSWORD: ${{ secrets.NK_NIGHTLY_ANDROID_KEYSTORE_PASSWORD }}
+          NIGHTLY_CERT_SHA256: ${{ vars.NK_NIGHTLY_ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          for value in NIGHTLY_KEYSTORE_BASE64 NIGHTLY_KEY_ALIAS NIGHTLY_KEYSTORE_PASSWORD NIGHTLY_CERT_SHA256; do
+            if [ -z "${!value}" ]; then echo "::error::$value is not set"; exit 1; fi
+          done
+          umask 077
+          keystore="$RUNNER_TEMP/nightly.keystore"
+          base64 -d <<<"$NIGHTLY_KEYSTORE_BASE64" > "$keystore"
+          apksigner="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          mkdir -p "$RUNNER_TEMP/out"
+          apk="$RUNNER_TEMP/out/nakagawa-recomp-$NAME-android-arm64.apk"
+          "$apksigner" sign --ks "$keystore" --ks-key-alias "$NIGHTLY_KEY_ALIAS" \
+            --ks-pass env:NIGHTLY_KEYSTORE_PASSWORD --out "$apk" \
+            android/app/build/outputs/apk/release/app-release-unsigned.apk
+          rm -f "$keystore"
+          # The signer must be the Nightly certificate, never the release one.
+          "$apksigner" verify --print-certs "$apk" | grep -Fiq "SHA-256 digest: $NIGHTLY_CERT_SHA256"
+
+      - name: Keep the APK for the release job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-android
+          path: ${{ runner.temp }}/out/*.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    name: Publish the Nightly pre-release
+    needs: [plan, package_desktop, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: nightly
+    permissions:
+      contents: write
+    steps:
+      - name: Collect the packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nightly-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/assets
+
+      - name: Write and sign the checksums
+        env:
+          NIGHTLY_MINISIGN_KEY: ${{ secrets.NK_NIGHTLY_MINISIGN_SECRET_KEY }}
+          NIGHTLY_MINISIGN_PASSWORD: ${{ secrets.NK_NIGHTLY_MINISIGN_PASSWORD }}
+          NAME: ${{ needs.plan.outputs.name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$NIGHTLY_MINISIGN_KEY" ]; then echo "::error::NK_NIGHTLY_MINISIGN_SECRET_KEY is not set"; exit 1; fi
+          sudo apt-get install -y --no-install-recommends minisign > /dev/null
+          umask 077
+          key="$RUNNER_TEMP/nightly.minisign.key"
+          printf '%s\n' "$NIGHTLY_MINISIGN_KEY" > "$key"
+          cd "$RUNNER_TEMP/assets"
+          for file in *.zip *.tar.gz *.apk; do
+            sha256sum "$file" > "$file.sha256"
+            printf '%s\n' "$NIGHTLY_MINISIGN_PASSWORD" | minisign -S -s "$key" -m "$file.sha256" \
+              -t "nakagawa-recomp $NAME nightly checksum"
+          done
+          rm -f "$key"
+
+      - name: Tag the commit and publish it as a pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ needs.plan.outputs.name }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          notes="Nightly build of main at $SHA. Untested: it was built automatically and nobody has played it. It installs beside the Early Release on Android and is signed with the Nightly key, not the release key."
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --prerelease \
+            --title "Nightly $NAME" --notes "$notes" "$RUNNER_TEMP"/assets/*

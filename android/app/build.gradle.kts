@@ -192,6 +192,21 @@ fun playerVersionFrom(header: String, source: String): String {
 
 val playerVersion: String = playerVersionFrom(playerVersionHeader.readText(), playerVersionHeader.path)
 
+// A Nightly build (#5104, Draft): -Pnk.nightly.versionName=X.Y.Z-YYYYMMDD names the next version and
+// the build date, as the Nightly's tag does without its leading v (Obtainium compares the two). It
+// installs beside the Early Release, never over it, under its own application ID, and its
+// versionCode is the date, so each night's build updates the last one. Without the property the
+// build is the Early Release one, unchanged.
+val nightlyVersionName: String? = providers.gradleProperty("nk.nightly.versionName").orNull
+
+/** The versionCode of a Nightly version name (above), or a refusal naming it. */
+fun nightlyVersionCode(name: String): Int {
+    val parts = Regex("""(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(20[0-9]{2})(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])""")
+        .matchEntire(name)?.groupValues
+        ?: throw IllegalArgumentException("nk.nightly.versionName '$name' is not X.Y.Z-YYYYMMDD")
+    return (parts[4] + parts[5] + parts[6]).toInt()
+}
+
 /** The versionCode of a player version (above), or a refusal naming the version. */
 fun androidVersionCode(version: String): Int {
     val parts = Regex("""(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(dev|rc\.([1-9][0-9]*)))?""")
@@ -492,13 +507,14 @@ android {
     buildToolsVersion = "37.0.0"
 
     defaultConfig {
-        applicationId = "io.github.jstar269.nakagawa"
+        applicationId = if (nightlyVersionName == null) "io.github.jstar269.nakagawa"
+                        else "io.github.jstar269.nakagawa.nightly"
         // API 29: ELF TLS for the runtime's _Thread_local state, Vulkan 1.1 on 64-bit devices,
         // scoped storage. 32-bit ABIs are out of scope (#360).
         minSdk = 29
         targetSdk = 37
-        versionCode = androidVersionCode(playerVersion)
-        versionName = playerVersion
+        versionCode = nightlyVersionName?.let { nightlyVersionCode(it) } ?: androidVersionCode(playerVersion)
+        versionName = nightlyVersionName ?: playerVersion
         ndk {
             abiFilters += abis
         }
