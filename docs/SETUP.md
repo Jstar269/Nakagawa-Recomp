@@ -965,7 +965,7 @@ Git history.
 ### Per-title decrypted input folder (standalone player and CLI)
 
 For the standalone player (`nakagawa_player.exe`) and `tools/nk_cli.py`:
-When an imported ISO contains an encrypted executable (`EBOOT.BIN`), the player's disc check decrypts it and the disc's encrypted modules into a per-title folder under the per-user data directory, and `nk_cli inspect` and `nk_cli build-package` read them from there (those two decrypt nothing themselves). `nk_cli bringup --decrypt-with-disc-check` runs the same disc check first, with the same engine and the same refusals, into that folder of the data folder the bring-up builds into; a file the check refuses is named and stays encrypted:
+When an imported ISO contains an encrypted executable (`EBOOT.BIN`), the player's disc check decrypts it and the disc's encrypted modules into a per-title folder under the per-user data directory. `nk_cli inspect`, `nk_cli build-package` and `nk_cli bringup` run the same disc check first, by default, with the same engine and the same refusals, into that folder of the data folder the run uses ([#5127](https://github.com/Jstar269/Nakagawa-Recomp/issues/5127)). A plain copy already there, one you placed yourself included, is used and never overwritten. A file the check refuses is named and stays encrypted. `bringup --decrypt-with-disc-check` is still accepted for v0.1.x and does nothing more:
 
 ```text
 <user data>/titles/<DISC_ID>/decrypted/

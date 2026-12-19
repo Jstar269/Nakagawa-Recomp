@@ -146,7 +146,7 @@ def _run_tool_member(tool: Path, iso: Path, member: str, destination: Path) -> t
 
 
 def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], disc_id: str,
-                 tool: Union[Path, str, None] = None, *,
+                 tool: Union[Path, str, Callable[[], Path], None] = None, *,
                  runner: Optional[Callable[[Path, Path], tuple[int, str]]] = None) -> list[dict]:
     """Decrypt a disc's encrypted executable and guest modules into its per-title folder.
 
@@ -161,8 +161,11 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
     ``DISC_DECRYPT_MEMBER_MISSING``; the other members are still decrypted.
 
     With ``tool``, the engine reads each member out of the image itself (``nk_decrypt
-    disc-member``), so no encrypted copy is written anywhere. A ``runner`` (the tests' seam)
-    is instead handed a staged copy of the member under the per-title folder.
+    disc-member``), so no encrypted copy is written anywhere. ``tool`` may be a function that
+    returns the tool's path (``find_or_build_tool``): it is called only when a file has to be
+    decrypted, so a plain disc, or one whose decrypted copies are all there, needs no compiler.
+    A ``runner`` (the tests' seam) is instead handed a staged copy of the member under the
+    per-title folder.
     """
     from . import iso_inspect as ii
 
@@ -176,11 +179,14 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
     if runner is None:
         if tool is None:
             raise ValueError("decrypt_disc needs the nk_decrypt tool or a runner")
-        tool_path = Path(tool)
+        resolved: list[Path] = []
+        engine = tool
 
         def decrypt_member(member: str, _blob: Optional[bytes], _encrypted: Path,
                            destination: Path) -> tuple[int, str]:
-            return _run_tool_member(tool_path, iso, member, destination)
+            if not resolved:
+                resolved.append(Path(engine() if callable(engine) else engine))
+            return _run_tool_member(resolved[0], iso, member, destination)
     else:
         staged_runner = runner
 
