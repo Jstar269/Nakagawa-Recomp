@@ -1004,7 +1004,14 @@ print on every `git commit`, `git push` and `python -m pre_commit run`. Those fi
 Everything else still fails the hook:
 
 * any other finding of the path, such as a forbidden name, extension or format magic, a key, or a private local
-  path; the path's admission findings then fail with it;
+  path; the path's admission findings then fail with it. A release-manifest pin in the branch's own tree does not
+  clear format magic before admission: the hooks hold every binary waiver to `merge-base(HEAD, origin/main)`, as
+  the trusted attestation does, so a replacement of bytes the base approves fails as `APPROVED_BINARY_CHANGED`,
+  and a binary the base does not hold passes only as a clean PNG under `docs/media/` or `docs/images/` (a valid
+  signature and CRCs, only the chunks a screenshot needs, image data that inflates to exactly its rows, nothing
+  after `IEND`, at most 8 MiB and 4096 pixels a side). Any other new binary fails as `BINARY_NOT_ADMITTED` with
+  its `MAGIC`, and waits for the maintainer's admission
+  ([#5111](https://github.com/Jstar269/Nakagawa-Recomp/issues/5111));
 * `UNRESOLVED_PUBLIC` without `POLICY_UNCLASSIFIED`;
 * a name that `tools/policy_sync.py --apply` never adds on its own: fonts, binary and game formats, PGF/PGD, key,
   secret and token names, and the oracle and private-input names;
