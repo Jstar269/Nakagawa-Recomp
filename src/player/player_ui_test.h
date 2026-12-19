@@ -68,7 +68,8 @@ enum {
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT = -20261215,
     PLAYER_UI_TEST_ACTION_CLIPBOARD = -20261216,
     PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD = -20261217,
-    PLAYER_UI_TEST_ACTION_JOB_RESULT = -20261218
+    PLAYER_UI_TEST_ACTION_JOB_RESULT = -20261218,
+    PLAYER_UI_TEST_ACTION_WAIT_NEWS = -20261219
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -133,6 +134,8 @@ typedef struct PlayerUiTest {
     uint32_t wait_report_mask;   /* bit n set: PlayerReportPhase n ends the wait */
     bool waiting_for_update;     /* WAIT_UPDATE: until app->update.phase is the target */
     PlayerUpdatePhase wait_update_target;
+    bool waiting_for_news;
+    NkNewsState wait_news_target;
     bool waiting_for_layout;     /* WAIT_LAID_OUT: until a frame after it is laid out */
     bool waiting_for_music;      /* WAIT_MUSIC: until the launcher music is in a state */
     int wait_music_state;        /* the PlayerUiMusicState that ends the wait */
@@ -243,6 +246,7 @@ PackageHttpOpen player_ui_test_update_transport(void);
 PackageHttpOpen player_ui_test_cover_art_transport(void);
 PackageHttpOpen player_ui_test_adhoc_list_transport(void);
 PackageHttpOpen player_ui_test_cheat_db_transport(void);
+PackageHttpOpen player_ui_test_news_transport(void);
 bool player_ui_test_update_signing_keys(NkUpdateSigningKeys *out, bool *handled);
 
 #else /* shipped player: the hooks do nothing */
@@ -376,6 +380,7 @@ static inline PackageHttpOpen player_ui_test_update_transport(void) { return NUL
 static inline PackageHttpOpen player_ui_test_cover_art_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_adhoc_list_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_cheat_db_transport(void) { return NULL; }
+static inline PackageHttpOpen player_ui_test_news_transport(void) { return NULL; }
 static inline bool player_ui_test_update_signing_keys(NkUpdateSigningKeys *out, bool *handled) {
     (void)out;
     *handled = false;

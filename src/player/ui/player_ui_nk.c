@@ -317,6 +317,7 @@ struct PlayerUiNk {
     PlayerLauncherShown shown;
     bool present_requested;
     bool last_presented;
+    bool about_drawn;                 /* About was visible in this frame */
     uint32_t presented_count;        /* frames presented since the window opened */
     /* The title page and every dialog it opens share the same image (#4811). */
     PlayerGameIdentity title_game;
@@ -3737,6 +3738,11 @@ bool player_ui_nk_at_library_root(const PlayerUiNk *player) {
            nk_ui_router_depth(player->router) == 1u;
 }
 
+bool player_ui_nk_about_open(const PlayerUiNk *player) {
+    return player != NULL && player->ready && player->about_drawn &&
+           nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_ABOUT;
+}
+
 size_t player_ui_nk_shown_titles(const PlayerUiNk *player, int *out, size_t cap) {
     size_t count;
     if (player == NULL || out == NULL) return 0u;
@@ -5449,6 +5455,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         return false;
     }
     player->last_presented = false;
+    player->about_drawn = false;
     player->build_built = -1;
     if (!SDL_GetRenderOutputSize(renderer, &pixel_w, &pixel_h) ||
         pixel_w <= 0 || pixel_h <= 0) {
@@ -6624,9 +6631,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.build_commit = NK_PLAYER_BUILD_COMMIT;
         model.data_root_line = player->data_root_line;
         model.love_all = player_app_has_theme_unlock(app, LAUNCHER_THEME_UNLOCK_WAVE);
+        model.news_on = app->settings.online_news;
+        model.news_state = app->news_state;
+        model.news_feed = &app->news_feed;
+        model.news_error = app->news_error;
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
         action = player_ui_screen_about(player->ui, &model);
+        player->about_drawn = !app->close_confirmation_pending;
         if (action.kind == PLAYER_UI_ACTION_OPEN_LOVE_ALL) {
             player_ui_love_all_open(player, player_app_reduce_motion(app), now_s);
             action.kind = PLAYER_UI_ACTION_NONE;

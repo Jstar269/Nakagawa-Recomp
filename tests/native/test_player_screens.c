@@ -412,6 +412,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_DEVLOG, FLOW_DEVLOG_EMPTY,
                /* Whole pages for the window-fit sweep only. */
                FLOW_PAGE_LIBRARY, FLOW_PAGE_LIBRARY_FIND, FLOW_PAGE_TITLE, FLOW_PAGE_ABOUT,
+               FLOW_ABOUT_NEWS_LOADING, FLOW_ABOUT_NEWS_READY, FLOW_ABOUT_NEWS_FAILED,
+               FLOW_ABOUT_NEWS_EMPTY,
                FLOW_PAGE_REMOVE,
                FLOW_PAGE_STOP, FLOW_PAGE_TITLE_ACE, FLOW_PAGE_TITLE_ENHANCED,
                FLOW_PAGE_TITLE_AUTHENTIC, FLOW_PAGE_TITLE_RENDER,
@@ -1446,13 +1448,42 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.logical_height = g_flow_height;
         return player_ui_screen_title(ui, &title);
     }
-    if (which == FLOW_PAGE_ABOUT) {
+    if (which == FLOW_PAGE_ABOUT || which == FLOW_ABOUT_NEWS_LOADING ||
+        which == FLOW_ABOUT_NEWS_READY || which == FLOW_ABOUT_NEWS_FAILED ||
+        which == FLOW_ABOUT_NEWS_EMPTY) {
+        static const NkNewsFeed feed = {
+            .count = 4u,
+            .items = {
+                {"2026-12-18", "A new card", "Find the latest news here.",
+                 "https://github.com/Jstar269/Nakagawa-Recomp/releases"},
+                {"2026-12-17", "A release", "The launcher is ready.", ""},
+                {"2026-12-16",
+                 "WideWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW TitleEnd",
+                 "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"
+                 "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW "
+                 "A long news item wraps the text across multiple lines in the same card. "
+                 "Keep reading to the final sentence. BodyEnd", ""},
+                {"2026-12-15", "Hidden fourth item", "The card only shows three items.",
+                 "https://github.com/Jstar269/Nakagawa-Recomp/releases"}
+            }
+        };
+        static const NkNewsFeed empty_feed = {0};
         static char line[64];
         PlayerUiAboutModel about;
         player_ui_version_line(NK_PLAYER_VERSION, 1792713600LL, line, sizeof(line));
         memset(&about, 0, sizeof(about));
         about.version_line = line;
         about.build_commit = "0123abc";
+        about.news_on = which != FLOW_PAGE_ABOUT;
+        if (which == FLOW_ABOUT_NEWS_READY || which == FLOW_ABOUT_NEWS_EMPTY) {
+            about.news_state = NK_NEWS_READY;
+            about.news_feed = which == FLOW_ABOUT_NEWS_READY ? &feed : &empty_feed;
+        } else if (which == FLOW_ABOUT_NEWS_FAILED) {
+            about.news_state = NK_NEWS_FAILED;
+            about.news_error = "Couldn't load the news. Try Refresh later.";
+        } else if (which == FLOW_ABOUT_NEWS_LOADING) {
+            about.news_state = NK_NEWS_LOADING;
+        }
         about.logical_width = g_flow_width;
         about.logical_height = g_flow_height;
         return player_ui_screen_about(ui, &about);
@@ -4880,6 +4911,10 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS, "Remove build tools asks first"},
         {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
          "Back returns to Settings from build tools and cache"},
+        {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_NEWS,
+         PLAYER_UI_SETTINGS_TOGGLE_NEWS, "Show news toggles the news opt-in"},
+        {FLOW_ABOUT_NEWS_READY, PLAYER_UI_ID_ABOUT_NEWS_REFRESH,
+         PLAYER_UI_SETTINGS_REFRESH_NEWS, "Refresh asks for the news feed again"},
         {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_DEVELOPER,
          PLAYER_UI_SETTINGS_TOGGLE_DEVELOPER, "the developer switch toggles developer mode"},
         {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG,
@@ -5446,13 +5481,14 @@ static void test_settings_pages(void) {
                                    "for this game.", NULL, true),
           "a game's Enhanced page says whose it is, what each part follows and why it has no Ace");
     g_enhanced_focus_id = 0u;
-    /* #2007: "Online mode" has nothing to switch yet, so the options step and the Online and
-       developer page offer no switch, News or Reports button. #4259: their one line tells the
-       player to turn on online features in Settings, never that none are built. */
+    CHECK(flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "SHOW NEWS: OFF"),
+          "Show news is off by default");
+    /* #2007: Online mode and its Reports switch stay hidden by default. #4259: the
+       options step and the Online and developer page point to the opt-ins in Settings. */
     CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
               strstr(dump, "Turn on online features in Settings.") != NULL &&
               strstr(dump, "aren't built") == NULL &&
-              strstr(dump, "ONLINE MODE") == NULL && strstr(dump, "NEWS:") == NULL &&
+              strstr(dump, "ONLINE MODE") == NULL &&
               strstr(dump, "REPORTS:") == NULL && strstr(dump, "\"DEVELOPER MODE: ") != NULL &&
               strstr(dump, "\"ONLINE PLAY: ") != NULL &&
               activate_flow_button(PLAYER_UI_ID_SETTINGS_ONLINE_MODE, FLOW_SETTINGS_ONLINE).kind ==
@@ -5567,6 +5603,7 @@ static void test_settings_pages(void) {
             PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
             PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE,
             PLAYER_UI_ID_SETTINGS_COVER_ART,
+            PLAYER_UI_ID_SETTINGS_NEWS,
             PLAYER_UI_ID_SETTINGS_CHEATS,
             PLAYER_UI_ID_SETTINGS_CHEAT_DB,
             PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG
@@ -5608,6 +5645,7 @@ static void test_settings_pages(void) {
             PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
             PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE,
             PLAYER_UI_ID_SETTINGS_COVER_ART,
+            PLAYER_UI_ID_SETTINGS_NEWS,
             PLAYER_UI_ID_SETTINGS_CHEATS,
             PLAYER_UI_ID_SETTINGS_CHEAT_DB,
             PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG
@@ -5629,6 +5667,7 @@ static void test_settings_pages(void) {
             six.online_play = true;
             six.online_play_row_value = "On (socom.cc)";
             six.download_cover_art = true;
+            six.online_news = true;
             six.logical_width = 1280.0f;
             six.logical_height = 800.0f;
             for (int frame = 0; frame < 2; ++frame) {
@@ -5640,6 +5679,7 @@ static void test_settings_pages(void) {
                       strstr(dump, "\"ONLINE MODE: ON\"") != NULL &&
                       strstr(dump, "\"ONLINE PLAY: ON (SOCOM.CC)\"") != NULL &&
                       strstr(dump, "\"DOWNLOAD COVER ART: ON\"") != NULL &&
+                      strstr(dump, "\"SHOW NEWS: ON\"") != NULL &&
                       strstr(dump, "\"CHEAT DATABASE: OPEN\"") != NULL,
                   "the optional and standard Online and developer rows fit together");
             for (size_t step = 0u; step < sizeof(full_order) / sizeof(full_order[0]); ++step) {
@@ -10333,6 +10373,79 @@ static void test_online_play_own_server_shown(void) {
     g_flow_text_size_pct = saved;
 }
 
+/* Read the News card at the same window and text sizes as the other About cards. */
+static void test_news_card(void) {
+    static const struct { int w; int h; } sizes[] = {
+        {1280, 720}, {960, 540}, {1366, 705}, {853, 480}
+    };
+    static const int text_sizes[] = {90, 100, 125, 150};
+    const NkUiId about_body = NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000020u);
+    const char *const ready[] = {"NEWS", "2026-12-18", "2026-12-17", "2026-12-16",
+                                 "TitleEnd", "BodyEnd", "READ MORE", "REFRESH"};
+    const char *const loading[] = {"NEWS", "Loading news.", "REFRESH"};
+    const char *const failed[] = {"NEWS", "Couldn't load the news.", "later.", "REFRESH"};
+    const char *const empty[] = {"NEWS", "No news right now.", "REFRESH"};
+    const char *const consent[] = {"SHOW NEWS: OFF", "Reads news from",
+                                   "raw.githubusercontent.com", "sent."};
+    const int saved = g_flow_text_size_pct;
+
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+            const int width = sizes[z].w;
+            const int height = sizes[z].h;
+            NkUi *ui = NULL;
+            NkUiScrollState body;
+            const NkUiDrawList *draw = flow_case_layout(FLOW_ABOUT_NEWS_READY, width, height, &ui);
+            CHECK(draw != NULL && !draw_shows(draw, "2026-12-15") &&
+                      !draw_shows(draw, "Hidden fourth item") &&
+                      (text_sizes[t] < 150 ||
+                       (nk_ui_scroll_state(ui, about_body, &body) && body.max_offset > 0.0f)),
+                  "About shows three items and its body scrolls at 150% text");
+            nk_ui_destroy(ui);
+            CHECK(!flow_case_shows(FLOW_PAGE_ABOUT, width, height, "NEWS") &&
+                      !flow_case_shows(FLOW_PAGE_ABOUT, width, height, "REFRESH"),
+                  "About keeps its existing layout when news is off");
+            CHECK(flow_case_fits(FLOW_ABOUT_NEWS_READY, width, height, NULL, 0u) &&
+                      flow_case_text_whole(FLOW_ABOUT_NEWS_READY, width, height, about_body,
+                                           ready, sizeof(ready) / sizeof(ready[0])),
+                  "the News card wraps long items and shows dates, link and Refresh as it scrolls");
+            CHECK(flow_case_text_whole(FLOW_ABOUT_NEWS_LOADING, width, height, about_body,
+                                       loading, sizeof(loading) / sizeof(loading[0])),
+                  "the loading state shows its line and Refresh");
+            CHECK(flow_case_text_whole(FLOW_ABOUT_NEWS_FAILED, width, height, about_body,
+                                       failed, sizeof(failed) / sizeof(failed[0])),
+                  "the failed state shows its line and Refresh");
+            CHECK(flow_case_text_whole(FLOW_ABOUT_NEWS_EMPTY, width, height, about_body,
+                                       empty, sizeof(empty) / sizeof(empty[0])),
+                  "the empty state shows its line and Refresh");
+            /* At design text size some other rows deliberately elide their own copy.
+               The News row must draw all of its consent text even at that size. The page's
+               rows scroll in their own box (SET_ID_ONLINE_ROWS), not in the card. */
+            CHECK(flow_case_lines_drawn_whole(FLOW_SETTINGS_ONLINE, width, height,
+                                              NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000560u),
+                                              consent, sizeof(consent) / sizeof(consent[0])),
+                  "Show news and its full consent sentence are reachable");
+        }
+    }
+    g_flow_text_size_pct = saved;
+    {
+        const PlayerUiAction link = activate_flow_button(PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE,
+                                                         FLOW_ABOUT_NEWS_READY);
+        CHECK(settings_op_is(link, PLAYER_UI_SETTINGS_OPEN_NEWS_LINK) && link.choice_index == 0,
+              "Read more opens the first item's link");
+        CHECK(activate_flow_button(PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE + 1u,
+                                   FLOW_ABOUT_NEWS_READY).kind == PLAYER_UI_ACTION_NONE,
+              "an item with no link has no Read more button");
+        CHECK(activate_flow_button(PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE + 3u,
+                                   FLOW_ABOUT_NEWS_READY).kind == PLAYER_UI_ACTION_NONE,
+              "the fourth item has no link action on the card");
+        CHECK(activate_flow_button(PLAYER_UI_ID_ABOUT_NEWS_REFRESH,
+                                   FLOW_ABOUT_NEWS_LOADING).kind == PLAYER_UI_ACTION_NONE,
+              "Refresh is disabled while the feed loads");
+    }
+}
+
 /* #1139: in the Online play server picker and on the consent card nothing is cut, at the
    960 x 540 minimum and at 1280 x 720, at every text size: no run ends in an ellipsis, scrolled
    through to the end (flow_case_text_whole), and the picker shows every server's whole name and
@@ -11885,8 +11998,9 @@ static void test_settings_switch_held_press(int w, int h, int pct, bool touch) {
 typedef struct { FlowCase which; int tab, w, h, pct; NkUiId id; int x0, y0, x1, y1; } SwitchPagePlace;
 static const SwitchPagePlace k_switch_page_places[] = {
 /* SWITCH_PAGE_PLACES_BEGIN (generated by the probe of origin/main) */
-/* The Online page rows 0x455C, 0x4563 and 0x4565 sit one row lower than on origin/main: the Local play
-   switch (#4085) is a new row above them. Every other place is origin/main's. */
+/* The Online page rows 0x455C, 0x4563 and 0x4565 sit one row lower than before the Local play
+   switch (#4085), a row above them; 0x455C and 0x4565 sit lower again than on origin/main: the
+   news switch (#4897) is a new row above them. Every other place is origin/main's. */
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x00462Fu, 324, 277, 436, 321},
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x004634u, 324, 427, 436, 471},
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x004635u, 324, 477, 436, 521},
@@ -11896,8 +12010,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004515u, 304, 225, 551, 269},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 275, 551, 319},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 475, 551, 519},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 525, 551, 569},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 575, 551, 619},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 633, 551, 677},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 683, 551, 727},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x00456Du, 304, 267, 524, 311},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
@@ -11949,8 +12063,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004515u, 228, 169, 420, 202},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004556u, 228, 206, 420, 239},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 356, 420, 389},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 394, 420, 427},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 431, 420, 464},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 475, 420, 508},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 512, 420, 545},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x00456Du, 228, 200, 393, 233},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
@@ -12002,8 +12116,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004515u, 228, 193, 497, 226},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004556u, 228, 290, 497, 323},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 704, 497, 737},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 802, 497, 835},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 923, 497, 956},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 899, 497, 932},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 1021, 497, 1054},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x00456Du, 228, 265, 430, 298},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
@@ -12055,8 +12169,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004515u, 152, 129, 335, 151},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004556u, 152, 194, 335, 216},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 470, 335, 492},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 535, 335, 557},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 616, 335, 638},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 600, 335, 622},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 681, 335, 703},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x00456Du, 152, 177, 289, 199},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
@@ -18705,6 +18819,7 @@ int main(int argc, char **argv) {
     test_prompt_bar_stays_whole();
     test_game_page_text_is_never_cut();
     test_online_play_text_is_never_cut();
+    test_news_card();
     test_build_cache_moved_tools_folder_is_whole();
     test_online_play_picker_rows();
     test_online_play_picker_cut_row_click();

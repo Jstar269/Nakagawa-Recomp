@@ -2990,9 +2990,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
         nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_ONLINE_AND_DEVELOPER_OPTIONS), NK_UI_TYPE_TITLE,
                         theme->paper);
-        /* RetroAchievements is its own opt-in; the news/reports online mode remains unbuilt.
-           The warning says the feature stays off only while it is off: once the player has
-           turned it on and agreed, the line would be wrong, so it goes. */
+        /* Show the RetroAchievements consent reminder only until the player agrees. */
         const char *online_line = model->achievements_enabled ? NULL
             : model->achievements_available
             ? NK_UI_STR(SETTINGS_ACHIEVEMENTS_OFF_PENDING_CONSENT)
@@ -3049,7 +3047,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                opens its card, as Online play's switch does. */
             const char *local_play_sentence =
                 safe_text(model->local_play_sentence, NK_UI_STR(SETTINGS_LOCAL_PLAY_OFF_SENTENCE));
-            WizardRow rows[11];
+            WizardRow rows[12]; /* includes Online mode, Discord status, Show news and the account row */
             size_t row_count = 0u;
             if (model->online_mode) {
                 rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_ONLINE_MODE), NK_UI_STR(SETTINGS_ON),
@@ -3071,6 +3069,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART),
                                             settings_on_off(model->download_cover_art),
                                             k_cover_art_sentence};
+            rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_SHOW_NEWS),
+                                            settings_on_off(model->online_news), ""};
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_CHEATS), settings_on_off(model->cheats),
                                             k_cheats_sentence};
             /* RetroAchievements (#1316): where it can run it adds a switch, and the
@@ -3109,6 +3109,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
+            nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NEWS;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_CHEATS;
             if (model->achievements_available || model->achievements_enabled) {
                 nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS;
@@ -3171,6 +3172,18 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                   NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART), k_cover_art_sentence,
                                   model->download_cover_art, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_COVER_ART);
+            }
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_NEWS);
+            {
+                /* The consent sentence must always have the full row to wrap. */
+                WizardColumn news = column;
+                news.stacked = true;
+                if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_NEWS, SET_ID_TEXT + 0xBB0u,
+                                      NK_UI_STR(SETTINGS_SHOW_NEWS),
+                                      NK_UI_STR(SETTINGS_SHOW_NEWS_SENTENCE),
+                                      model->online_news, inner - 32.0f, &news)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_NEWS);
+                }
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_CHEATS);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_CHEATS, SET_ID_TEXT + 0xBCu,
