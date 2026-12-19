@@ -4540,6 +4540,52 @@ static void test_native_transport_cancel_ordering(void) {
  * into its process slot, orphaning the live child, where package_builder_start refuses.
  * Failing before: the start cleared is_building and returned a manifest error. It now
  * refuses a running session and leaves it untouched. */
+/* #5103: the host keeps a running build going (Android: a foreground service whose notification
+ * shows the title and percent) and stops when it ends. It is told the build's state only when
+ * something it shows changes, and a session that is not building reads as no build at all. */
+static void test_host_state_follows_the_build(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: the host is told when a build starts, moves and ends\n");
+    PackageBuildSession session;
+    PackageBuildHostState idle, state, again;
+    package_builder_init_session(&session, "TEST80012", "Host State Fixture");
+    package_builder_host_state(&session, &idle);
+    assert(!idle.running && idle.percent == 0 && idle.process_id == 0 && idle.title[0] == '\0');
+    package_builder_host_state(NULL, &state);
+    assert(!package_builder_host_state_changed(&idle, &state));
+
+    /* Running, before the compile stage counts its parts: no percent yet. */
+    session.is_building = true;
+    session.process.process_id = 4242;
+    package_builder_host_state(&session, &state);
+    assert(state.running && state.percent == -1 && state.process_id == 4242);
+    assert(strcmp(state.title, "Host State Fixture") == 0);
+    assert(package_builder_host_state_changed(&idle, &state));
+
+    /* Parts done move the percent; the same state is no change. */
+    session.parts_total = 8u;
+    session.parts_completed = 6u;
+    package_builder_host_state(&session, &again);
+    assert(again.percent == 75);
+    assert(package_builder_host_state_changed(&state, &again));
+    package_builder_host_state(&session, &state);
+    assert(!package_builder_host_state_changed(&again, &state));
+    /* A count past the total reads as done, never more. */
+    session.parts_completed = 9u;
+    package_builder_host_state(&session, &state);
+    assert(state.percent == 100);
+
+    /* Any end (done, failed, cancelled, or a cancelled child still ending) is one change to
+       idle. */
+    session.is_building = false;
+    session.stop_pending = true;
+    session.is_cancelled = true;
+    package_builder_host_state(&session, &again);
+    assert(!again.running && again.process_id == 0 && again.title[0] == '\0');
+    assert(package_builder_host_state_changed(&state, &again));
+    assert(!package_builder_host_state_changed(&idle, &again));
+    printf("[PACKAGE_BUILDER_TEST] the host is told when a build starts, moves and ends PASS\n");
+}
+
 static void test_prerequisite_fetch_refuses_a_running_session(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: build tools fetch refuses a running session\n");
     PackageBuildSession session;
@@ -4692,6 +4738,7 @@ int main(int argc, char *argv[]) {
     test_prereq_package_record_required();
     test_prereq_lookup_refused_is_not_missing();
     test_gcc_folder_reads_the_pinned_version();
+    test_host_state_follows_the_build();
 #if defined(_WIN32) || defined(_WIN64)
     test_native_download_verification();
     test_native_transport_user_agent_limit();

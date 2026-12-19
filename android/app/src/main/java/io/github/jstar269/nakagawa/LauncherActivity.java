@@ -7,10 +7,13 @@ import android.app.AlertDialog;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
 import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.provider.DocumentsContract;
@@ -491,6 +494,95 @@ public class LauncherActivity extends SDLActivity {
             }
         }
         super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    /** Android 13 (API 33) asks the user for notifications at run time. */
+    static final String NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS";
+    /** Android 17 (API 37) blocks the home network for an app that targets it until the user
+     *  allows Nearby devices (developer.android.com, "Local network permission"). */
+    static final String LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK";
+    private static final int ASK_NOTIFICATIONS = 0x5103;
+    private static final int ASK_LOCAL_NETWORK = 0x5104;
+    private static final String ASKED = "permissions-asked";
+
+    /** The first Android version on which `permission` is asked for at run time. */
+    static int firstAskedOn(String permission) {
+        return NOTIFICATIONS.equals(permission) ? 33 : 37;
+    }
+
+    /**
+     * Whether to show the sentence and Android's prompt: never yet asked here, or Android says a
+     * reason would help. After a second refusal Android answers no at once without a prompt, and
+     * shouldShowRequestPermissionRationale is false, so the sentence is not shown for nothing.
+     */
+    static boolean shouldAsk(boolean askedBefore, boolean rationale) {
+        return !askedBefore || rationale;
+    }
+
+    boolean allowed(String permission) {
+        return Build.VERSION.SDK_INT < firstAskedOn(permission)
+            || checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /**
+     * On the UI thread, at the moment a feature needs `permission`: one sentence why, then
+     * Android's prompt on Continue. The feature goes on whatever the answer.
+     */
+    private void ask(String permission) {
+        if (allowed(permission) || sCurrent != this || isFinishing() || isDestroyed()) return;
+        SharedPreferences asked = getSharedPreferences(ASKED, MODE_PRIVATE);
+        if (!shouldAsk(asked.getBoolean(permission, false),
+                       shouldShowRequestPermissionRationale(permission))) {
+            return;
+        }
+        boolean notifications = NOTIFICATIONS.equals(permission);
+        new AlertDialog.Builder(this)
+            .setMessage(notifications ? R.string.ask_notifications : R.string.ask_local_network)
+            .setPositiveButton(R.string.ask_continue, (dialog, which) -> {
+                asked.edit().putBoolean(permission, true).apply();
+                requestPermissions(new String[] { permission },
+                                   notifications ? ASK_NOTIFICATIONS : ASK_LOCAL_NETWORK);
+            })
+            .setNegativeButton(R.string.ask_not_now, null)
+            .show();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if (requestCode == ASK_NOTIFICATIONS || requestCode == ASK_LOCAL_NETWORK) {
+            // The player reads the answer itself (localNetworkAllowed); a refused notification
+            // leaves the build's service running without one.
+            boolean granted = grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            Log.i(NakagawaHost.TAG, "PERMISSION_ANSWERED "
+                + (requestCode == ASK_NOTIFICATIONS ? "notifications" : "local network")
+                + (granted ? " allowed" : " refused"));
+            return;
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+    }
+
+    /**
+     * Called by player_host_build_state on SDL's thread (#5103) when a package build starts,
+     * moves or ends: BuildService keeps it going with the screen off. The first start asks for
+     * notifications, for the service's progress; the build runs whatever the answer.
+     */
+    private void buildState(boolean running, byte[] title, int percent, int process) {
+        String name = new String(title, StandardCharsets.UTF_8);
+        runOnUiThread(() -> {
+            if (running && sCurrent == this) ask(NOTIFICATIONS);
+            BuildService.update(getApplicationContext(), running, name, percent, process);
+        });
+    }
+
+    /** Called by player_host_ask_local_network on SDL's thread when Local play is turned on. */
+    private void askLocalNetwork() {
+        runOnUiThread(() -> ask(LOCAL_NETWORK));
+    }
+
+    /** Called by player_host_local_network_allowed on SDL's thread. */
+    private boolean localNetworkAllowed() {
+        return allowed(LOCAL_NETWORK);
     }
 
     private UnpackPanel mUnpackPanel;

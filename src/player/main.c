@@ -6699,6 +6699,10 @@ struct PlayerRun {
     uint64_t build_check_session_generation;
     uint64_t build_check_cache_generation;
     bool build_check_pending;
+    /* What the host was last told about the package build, and when it was last asked
+       whether Local play may reach the home network (#5103). */
+    PackageBuildHostState build_host_state;
+    uint64_t local_network_checked_ms;
     bool running;
     uint64_t last_tick;
     /* This frame's clock step (player_frame_begin): the one clock the Controls page's
@@ -9667,6 +9671,41 @@ static void player_frame_events(PlayerRun *run) {
     }
 }
 
+/* Tell the host when the package build starts, moves or ends (#5103): Android keeps it going in
+   a foreground service with its progress. Only a change is sent. */
+static void player_build_host_tick(PlayerRun *run) {
+    PackageBuildHostState now;
+    package_builder_host_state(&run->app.build_session, &now);
+    if (!package_builder_host_state_changed(&run->build_host_state, &now)) return;
+    player_host_build_state(now.running, now.title, now.percent, now.process_id);
+    run->build_host_state = now;
+}
+
+/* While Local play is on, ask the host at most once a second whether its sockets may reach the
+   home network (#5103), so Local play's row says so when Android refuses. The answer changes
+   only in Android's own prompt or settings. */
+#define PLAYER_LOCAL_NETWORK_CHECK_MS 1000u
+
+static void player_local_network_tick(PlayerRun *run) {
+    PlayerApp *app = &run->app;
+    if (player_app_take_local_network_ask(app)) {
+        player_host_ask_local_network();
+        run->local_network_checked_ms = 0;
+    }
+    if (!player_app_local_play_consented(&app->settings)) {
+        app->local_network_refused = false;
+        run->local_network_checked_ms = 0;
+        return;
+    }
+    const uint64_t now = SDL_GetTicks();
+    if (run->local_network_checked_ms != 0 &&
+        now - run->local_network_checked_ms < PLAYER_LOCAL_NETWORK_CHECK_MS) {
+        return;
+    }
+    run->local_network_checked_ms = now ? now : 1u;
+    app->local_network_refused = !player_host_local_network_allowed();
+}
+
 /* Services what the UI asked for and the background jobs: dialogs, staging, disc
    checks, package status and builds. */
 static void player_frame_requests(PlayerRun *run) {
@@ -9782,6 +9821,7 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_take_texpack_folder_pick(app);
+    player_local_network_tick(run);
     if (app->request_open_folder) {
         app->request_open_folder = false;
         if (app->requested_open_path[0] &&
@@ -9931,6 +9971,7 @@ static void player_frame_requests(PlayerRun *run) {
        visible. Completion is keyed to the build session's disc, not the
        current library selection. */
     player_app_poll_package_build(app, SDL_GetTicks());
+    player_build_host_tick(run);
     player_storage_tick(app, &run->storage);
     int build_game_index;
     /* nk_cli.py reports the package PASS before it has finished writing, so the
@@ -10225,6 +10266,8 @@ static int player_shutdown(PlayerRun *run) {
         player_app_cancel_package_build(app);
         fprintf(stderr, "[PLAYER] Closing: the package build was stopped.\n");
     }
+    /* The host's service ends with the build (#5103). */
+    player_build_host_tick(run);
 
     player_update_shutdown();
     player_news_shutdown(app);

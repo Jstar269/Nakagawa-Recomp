@@ -5230,6 +5230,20 @@ bool player_app_local_play_consented(const PlayerSettings *settings) {
            player_local_play_address_problem(settings->local_play_address, NULL) == NULL;
 }
 
+bool player_app_take_local_network_ask(PlayerApp *app) {
+    if (!app || !app->local_network_ask) return false;
+    app->local_network_ask = false;
+    return true;
+}
+
+const char *player_app_local_play_blocked_text(const PlayerApp *app) {
+    if (!app || !app->local_network_refused ||
+        !player_app_local_play_consented(&app->settings)) {
+        return NULL;
+    }
+    return NK_UI_STR(SETTINGS_LOCAL_PLAY_NETWORK_REFUSED);
+}
+
 static void player_local_play_open_card(PlayerApp *app, const char *address) {
     app->local_play_card = true;
     app->online_play_card_server[0] = '\0';
@@ -5364,6 +5378,8 @@ bool player_app_local_play_turn_on(PlayerApp *app) {
                               "joins the room at %s."
                             : "Local play is on: this device joins the room at %s."),
              shown);
+    /* The moment Local play is needed: Android 17 asks the player for the home network here. */
+    app->local_network_ask = true;
     player_dev_log_add(app, "settings", "local play on: TURN ON for %s %s",
                        hosting ? "hosting at" : "joining", app->settings.local_play_address);
     maybe_persist_settings(app);
