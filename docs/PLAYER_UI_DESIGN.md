@@ -739,7 +739,10 @@ Reached from the top bar's ABOUT tab (L / R or Q / E switch tabs; Back returns t
 - a LICENCE card (GNU GPL version 3, and a THIRD-PARTY NOTICES button that opens the existing licences screen) beside
   a CREDITS card (the upstream lineage in three lines, pointing at `CREDITS.md` and `NOTICE.md`);
 - the non-affiliation notice ending "No game data is included.", the project link in `DATA`, and the short source
-  commit as a `FOOTNOTE`.
+  commit as a `FOOTNOTE`;
+- a **News** card when **Show news** is on. It lists up to three items with their dates, titles and wrapped text.
+  **Read more** appears only on linked items. **Refresh** requests the feed again. The About body scrolls when
+  its contents exceed the viewport.
 
 The version is written once, `NK_PLAYER_VERSION` in `src/player/ui/player_ui_nk.h`. The date is the build's
 `SOURCE_DATE_EPOCH` when set, else the source commit's time (Makefile and CMake both), formatted in UTC as
@@ -1067,7 +1070,7 @@ Built now: the setup wizard's four steps (Welcome, Options, Game, Verify) on the
 dialog card the build and error screens use. Copying the disc's files at Verify ends on the library card, where the
 game is built and played, and the PSP fonts are imported in Settings > PSP fonts, so the step chips name only those
 four steps. The older Fonts and Ready step states remain only for state-only callers.
-Options ("Online and developer options", [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md)) comes right after Welcome because it needs no game: one plain line that online features aren't built (an Online mode switch shows only when a stored setting has online mode on), one switch row (Developer mode, with its sentence beside it), then CONTINUE (the default focus, so Enter never flips a switch), SKIP and BACK. A strip of step chips sits at the top (current: accent fill; done:
+Options ("Online and developer options", [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md)) comes right after Welcome because it needs no game: one line saying "Turn on online features in Settings." (an Online mode switch shows only when a stored setting has online mode on), one switch row (Developer mode, with its sentence beside it), then CONTINUE (the default focus, so Enter never flips a switch), SKIP and BACK. A strip of step chips sits at the top (current: accent fill; done:
 `ready` edge and a check); each step has one primary action first, then Back and Cancel. Every control returns
 `PLAYER_UI_ACTION_WIZARD` with an op that `main.c` runs through the handlers the existing wizard calls. The Welcome
 step says the privacy promise once. The left rail below is a design that is not built:

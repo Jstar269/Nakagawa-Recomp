@@ -99,6 +99,10 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
             nk_ui_text_role(ui, ABOUT_ID_LEAD,
                             NK_UI_STR(ABOUT_INTRO),
                             NK_UI_TYPE_BODY_L, theme->muted);
+            if (model->news_on) {
+                PlayerUiAction news = player_ui_news_card(ui, model, column);
+                if (news.kind != PLAYER_UI_ACTION_NONE) result = news;
+            }
             row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
             if (nk_ui_begin_container(ui, ABOUT_ID_CARDS, &row, NULL)) {
                 /* Each card is as tall as its own words, so neither is left half empty beside the

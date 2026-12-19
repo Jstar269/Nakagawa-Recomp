@@ -1,0 +1,12 @@
+{
+  "format": "nakagawa-news",
+  "schema_version": 1,
+  "items": [
+    {
+      "kind": "news",
+      "date": "2026-12-18",
+      "title": "Project news",
+      "text": "You can now read project news in About."
+    }
+  ]
+}
