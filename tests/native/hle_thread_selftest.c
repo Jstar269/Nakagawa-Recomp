@@ -14618,7 +14618,20 @@ static void test_local_play_host_lifecycle(void) {
 
     /* Refused: the host address is not the server's. Nothing listens and the game's client is
      * never made, so nothing connects. */
+    remove(HLE_BUILD_ROOT "/local_play_refused_events.txt");
+    hle_test_setenv("SR_BOOT_EVENT_FILE", HLE_BUILD_ROOT "/local_play_refused_events.txt");
     lp_run("1", spec, "127.0.0.2/8", 0);
+    hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
+    {
+        FILE *ev = fopen(HLE_BUILD_ROOT "/local_play_refused_events.txt", "rb");
+        char text[512] = "";
+        size_t got = ev ? fread(text, 1u, sizeof(text) - 1u, ev) : 0u;
+        if (ev) fclose(ev);
+        text[got] = '\0';
+        expect(!strstr(text, NK_LOCAL_PLAY_ROOM_OPEN_EVENT),
+               "local play: a refused host address reports no open room");
+        remove(HLE_BUILD_ROOT "/local_play_refused_events.txt");
+    }
     expect(nk_lan_host_listeners_opened() == opened,
            "local play: a host address that is not SR_ADHOC_SERVER's opens no listener");
     expect(!lp_inbound(watch),
@@ -14645,7 +14658,25 @@ static void test_local_play_host_lifecycle(void) {
     s_lp_ports[0] = lp;
     s_lp_ports[1] = dp;
     s_lp_freed_at_term = 0;
+    /* The runtime tells the player when its room opens and closes (#4747). */
+    const char *room_events = HLE_BUILD_ROOT "/local_play_room_events.txt";
+    remove(room_events);
+    hle_test_setenv("SR_BOOT_EVENT_FILE", room_events);
     lp_run("1", spec, "127.0.0.1/8", 1);
+    hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
+    {
+        char text[512] = "";
+        FILE *ev = fopen(room_events, "rb");
+        size_t got = ev ? fread(text, 1u, sizeof(text) - 1u, ev) : 0u;
+        if (ev) fclose(ev);
+        text[got] = '\0';
+        const char *open_line = strstr(text, NK_LOCAL_PLAY_ROOM_OPEN_EVENT);
+        const char *closed_line = strstr(text, NK_LOCAL_PLAY_ROOM_CLOSED_EVENT);
+        expect(open_line && closed_line && open_line < closed_line &&
+               !strstr(open_line + 1, NK_LOCAL_PLAY_ROOM_OPEN_EVENT),
+               "local play: the room's open event comes once, before its closed event");
+        remove(room_events);
+    }
     expect(nk_lan_host_listeners_opened() == opened + 2u,
            "local play: SR_LOCAL_PLAY_HOST naming the server's address opens the two listeners");
     expect(s_lp_connected,

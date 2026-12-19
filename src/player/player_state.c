@@ -3297,6 +3297,14 @@ static bool player_boot_event_is_first_frame(const char *line) {
     return !*p || (player_event_decimal(&p, " t_ns=") && !*p);
 }
 
+bool player_app_local_play_hosting(const PlayerApp *app) {
+    /* The launch asked to host, and the runtime said its room is open and has not said it
+       closed (#4747): turning Local play off, or the game ending its ad hoc session, closes it
+       while the game runs. */
+    return app && app->is_game_running && app->launch_session.config.local_play_host[0] != '\0' &&
+           app->local_play_room_open;
+}
+
 bool player_app_child_window_ready(PlayerApp *app) {
     if (!app || app->child_window_ready || !app->boot_event_file_path[0]) {
         return app && app->child_window_ready;
@@ -3375,6 +3383,7 @@ static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
     app->child_first_frame = false;
+    app->local_play_room_open = false;
     char kept_log[NK_MAX_PATH] = "";
     if (app->boot_event_file_path[0]) {
         /* The run's output stays in the logs folder (#1303). */
@@ -8140,6 +8149,7 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
        thread that owns the app; the work only reads the resulting paths. */
     app->child_window_ready = false;
     app->child_first_frame = false;
+    app->local_play_room_open = false;
     app->launch_running_check_logged = false;
     app->child_boot_event_seen = false;
     app->child_boot_wait_noted = false;
@@ -9065,6 +9075,7 @@ void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size) {
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
     app->child_first_frame = false;
+    app->local_play_room_open = false;
     player_clear_stalled_game_notice(app, true);
     if (app->boot_event_file_path[0]) {
         /* The run's output stays in the logs folder (#1303). */
@@ -9120,6 +9131,7 @@ void player_app_stop_stalled_game(PlayerApp *app) {
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
     app->child_first_frame = false;
+    app->local_play_room_open = false;
 
     char kept_log[NK_MAX_PATH] = "";
     if (app->boot_event_file_path[0]) {
@@ -9903,6 +9915,8 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
                 if (live && !app->startup_stop[0]) player_consume_stall_event_line(app, line);
                 player_app_consume_render_path_line(app, line);
                 player_consume_savedata_event_line(app, line);
+                const int room = nk_local_play_room_event_parse(line);
+                if (room >= 0) app->local_play_room_open = room == 1;
                 if (live && player_app_boot_event_is_window_ready(line)) {
                     app->child_window_ready = true;
                 }
@@ -9980,6 +9994,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     nk_launch_stop(&app->launch_session);
     app->child_window_ready = false;
     app->child_first_frame = false;
+    app->local_play_room_open = false;
     player_dev_log_add(app, "runtime", "game exited with code %d after %llu ms", code,
                        (unsigned long long)elapsed_ms);
     if (app->boot_event_file_path[0]) {

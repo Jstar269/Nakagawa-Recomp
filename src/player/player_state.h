@@ -1602,6 +1602,9 @@ struct PlayerApp {
        running launch. Decides whether a short clean exit ran the game (#306);
        child_window_ready, set earlier by window_ready, drives the start watch. */
     bool child_first_frame;
+    /* The running launch's Local play room is open: the runtime wrote
+       NK_LOCAL_PLAY_ROOM_OPEN_EVENT and not yet the closed line (#4747). */
+    bool local_play_room_open;
     /* Start watch for the running launch (#1290): the first running check was
        logged, the child wrote its first boot event, and the "still no boot
        event" developer-log note was written. Cleared by each launch. */
@@ -2432,6 +2435,9 @@ bool player_app_take_close_confirmation_fallback(PlayerApp *app);
 bool player_app_quit_confirmation_message(const PlayerApp *app, char *out,
                                           size_t out_size);
 bool player_app_boot_event_is_window_ready(const char *line);
+/* True while the running game hosts an open Local play room: its launch asked to host and the
+   runtime has reported the room open and not closed (#4747). */
+bool player_app_local_play_hosting(const PlayerApp *app);
 bool player_app_child_window_ready(PlayerApp *app);
 /* Fit a requested client rectangle into a display. `usable` is the display's
  * usable bounds and `frame` the window decoration, so the client area is
