@@ -20,7 +20,9 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
    [`good first issue`](https://github.com/Jstar269/nakagawa-recomp/labels/good%20first%20issue) (small,
    self-contained, no PSP or retail game needed) or
    [`help wanted`](https://github.com/Jstar269/nakagawa-recomp/labels/help%20wanted) (a contributor can take
-   it). The maintainer reserves unclaimed starter tasks for contributors. Check the issue's comments, assignees
+   it). The maintainer reserves unclaimed starter tasks for contributors, except that in the last week before a
+   milestone's release date (its due date on GitHub) the maintainer's agents may pick up small issues on that milestone
+   that nobody has claimed. Check the issue's comments, assignees
    and linked pull requests for a claim on the task you want. If it is free, comment with the task name to take it.
    Issues labelled `needs-psp-hardware` need a physical PSP run, and `needs-owner-decision` waits on a
    maintainer. Search existing issues before you open a new one. Title an issue `Area: summary`, for example
