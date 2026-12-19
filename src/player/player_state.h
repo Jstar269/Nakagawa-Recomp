@@ -2001,6 +2001,9 @@ void player_app_bring_in_words(const NkMemstickPlanUnit *offer, char *question,
 void player_app_check_older_saves(PlayerApp *app, bool announce);
 /* The game's entry in app->older_saves, or NULL. */
 const PlayerOlderSave *player_app_older_save(const PlayerApp *app, int game_index);
+/* The older-saves notice's sentence for the games it does not name: "1 more game has one
+   too." or "<n> more games have one too.". */
+void player_older_saves_more_text(unsigned long extra, char *out, size_t size);
 /* `when` as a date in local time, such as "December 15, 2025". False, with out empty, when it
    cannot be told. */
 bool player_app_save_date_text(int64_t when, char *out, size_t out_size);

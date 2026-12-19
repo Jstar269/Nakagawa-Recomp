@@ -26534,6 +26534,15 @@ static NkMemstickSourceStatus older_saves_status(const StickFixture *s, const ch
     return status;
 }
 
+/* #4585: the notice names at most three games; one more is "game", not "games". */
+static void test_older_saves_more_text(void) {
+    char text[96];
+    player_older_saves_more_text(1u, text, sizeof(text));
+    assert(strstr(text, "1 more game has") && !strstr(text, "games"));
+    player_older_saves_more_text(2u, text, sizeof(text));
+    assert(strstr(text, "2 more games have"));
+}
+
 /* #4585: after the move, an older Nakagawa (v0.0.4, from a pinned shortcut) still saves into
    the game's old folder. The player finds it at start and names the game with the date on the
    library, marks the game until the save is brought in, records "changed-after-move", and the
@@ -28572,6 +28581,7 @@ int main(int argc, char **argv) {
     test_saves_ready_stick_restore_stops_part_way();
 #endif
     test_older_saves_after_move();
+    test_older_saves_more_text();
     test_single_instance_per_data_folder();
     test_build_identity_matches_the_python_digest();
     test_git_snapshot_sees_a_second_change();

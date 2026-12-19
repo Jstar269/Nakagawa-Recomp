@@ -13146,6 +13146,16 @@ const PlayerOlderSave *player_app_older_save(const PlayerApp *app, int game_inde
     return NULL;
 }
 
+/* The notice's closing sentence for the `extra` games it does not name (#4585). */
+void player_older_saves_more_text(unsigned long extra, char *out, size_t size) {
+    if (!out || !size) return;
+    if (extra == 1u)
+        snprintf(out, size, "%s", NK_UI_STR(OLDER_SAVES_NOTICE_ONE_MORE));
+    else
+        snprintf(out, size, NK_UI_STR(OLDER_SAVES_NOTICE_MORE_FORMAT), extra);
+}
+
+
 /* The notice after the player starts: up to PLAYER_OLDER_SAVES_NOTICE_GAMES library games by
    title and date, then how many more. A folder no library game uses is not named: there is no
    Saves page to send the player to. */
@@ -13174,7 +13184,7 @@ static void player_app_set_older_saves_notice(PlayerApp *app) {
     if (games > named && named) {
         char more[96];
         size_t used = strlen(notice);
-        snprintf(more, sizeof(more), NK_UI_STR(OLDER_SAVES_NOTICE_MORE_FORMAT), games - named);
+        player_older_saves_more_text(games - named, more, sizeof(more));
         if (strlen(more) + 1u < size - used) snprintf(notice + used, size - used, " %s", more);
     }
     app->older_saves_notice_visible = notice[0] && app->active_view == VIEW_LIBRARY;

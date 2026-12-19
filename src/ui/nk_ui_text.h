@@ -632,6 +632,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_REMOVE_SAVES_BRING_IN_BUSY "The Memory Stick is in use. Stop the game and try again (STICK_IN_USE)."
 #define NK_UI_EN_OLDER_SAVES_NOTICE_LINE_FORMAT "%s has a save in its old folder, saved by the older Nakagawa on %s. Open the game's Saves page to bring it in."
 #define NK_UI_EN_OLDER_SAVES_NOTICE_MORE_FORMAT "%lu more games have one too."
+#define NK_UI_EN_OLDER_SAVES_NOTICE_ONE_MORE "1 more game has one too."
 #define NK_UI_EN_OLDER_SAVES_DATE_FORMAT "%s %d, %d"
 #define NK_UI_EN_REMOVE_SAVES_OPEN_FOLDER "Open save folder"
 #define NK_UI_EN_REMOVE_SAVES_NO_BACKUPS "No backups yet"
