@@ -1045,7 +1045,8 @@ typedef struct {
     const char *update_notes;
     const char *update_page_url;
     bool update_has_zip;
-    bool update_can_download;       /* a Windows ZIP and a Windows build */
+    bool update_can_download;       /* this host's release file, checkable, on a host that offers Download */
+    bool update_download_only;      /* no Install on this host: the downloaded file's folder is offered */
     bool update_unverifiable;       /* this build lacks the update-signing keys */
     bool update_unsigned;           /* the release lists not both signatures */
     bool update_installed_by_setup; /* put here by the installer: update by running its Setup.exe */

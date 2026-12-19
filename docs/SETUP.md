@@ -2157,7 +2157,7 @@ another host are refused. Nothing is uploaded, and nothing repeats on its own.
 **Show news** fetches a short list of project news from
 `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json`. The request is a GET
 with the fixed user agent `NakagawaRecomp/News` and no cookie, ID or information about your device or games.
-GitHub sees your IP address as any web host does. The player refuses redirects. On Windows,
+GitHub sees your IP address as any web host does. The player refuses redirects. On Windows and Linux,
 About shows the latest items as plain text. **Read more** opens the item's link in your browser.
 
 **Discord status** (Settings > Online and developer, off by default) makes no network
@@ -2180,8 +2180,8 @@ following any link does, and nothing opens on its own. A report link holds only 
 version, the Nakagawa version, the system and the stop reason, never a path, user name, log or
 setting ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#reports)).
 
-The update check asks GitHub's public Releases API which versions of
-`Jstar269/nakagawa-recomp` exist, and nothing else. The request is anonymous: it names itself
+The update check asks GitHub's public Releases API for the latest full release of
+`Jstar269/nakagawa-recomp` (`releases/latest`), and nothing else. The request is anonymous: it names itself
 `NakagawaRecomp/UpdateCheck` and carries no ID and no information about your PC or your games. The
 Updates page then shows this version, the newest full release (pre-releases such as Nightlies are skipped), the release page link and the
 first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its two signatures,
@@ -2189,8 +2189,9 @@ first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` fil
 both signatures with the project's two update-signing public keys ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)),
 which a build embeds from `assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub` when those files
 are present at build time (committing them is an owner step, tracked in
-[#2743](https://github.com/Jstar269/nakagawa-recomp/issues/2743)). Only then does it fetch the Windows ZIP, and it keeps the
-ZIP in the `downloads` folder of Nakagawa's data folder (`%LOCALAPPDATA%\Nakagawa\data\downloads`) only
+[#2743](https://github.com/Jstar269/nakagawa-recomp/issues/2743)). Only then does it fetch the release file for this system (the Windows ZIP, or on Linux the
+`linux-x64.tar.gz` archive), and it keeps the
+file in the `downloads` folder of Nakagawa's data folder (on Windows `%LOCALAPPDATA%\Nakagawa\data\downloads`) only
 if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the ZIP when GitHub lists
 one; on any mismatch the file is deleted. A release without both signatures, a signature that doesn't
 match, or a build without both signing keys gets no download from the player: the Updates page offers the release
@@ -2201,6 +2202,18 @@ The new version finds your library, saves and settings in the per-user folders b
 follow the [copy and verification steps](#portable-mode-portabletxt) before removing the old version.
 The player checks when asked or at startup if **Check at start** is on. The Updates page shows manual check
 errors. Failures returned by the startup check worker go to the developer log.
+
+On Linux (Experimental until it has run on a real Linux desktop) the check and the download make the same
+requests to the same hosts through the system's libcurl, which the player loads when the first request is made
+(`libcurl.so.4`, or Debian's `libcurl-gnutls.so.4`). The player does not ship libcurl and builds without it. libcurl
+checks the server's certificate and host name against the system's trust store, and nothing turns that off;
+only HTTPS is allowed; redirects are followed by the player's own rule, to the listed hosts only; the limits
+are those of Windows (15 seconds to connect, 30 seconds without a byte, the same size caps); and a proxy is used
+only when libcurl's usual environment variables name one, as WinHTTP uses the proxy Windows is set to. When
+libcurl is missing the player starts as usual, and the Updates page says so and offers the release page. There is no **INSTALL** on Linux yet: after a
+download the page opens the folder that holds the checked archive, and you unpack it yourself. The same
+transport carries **Download cover art**, the Online play server list, **Download cheat database** and
+**Show news** on Linux, each under the control the table names; it sends no POST, so RetroAchievements stays on Windows.
 
 There is no telemetry or crash upload. The `network_mode` entry in
 `settings.json` is reserved and always reads `"offline"`; a build treats any other value as

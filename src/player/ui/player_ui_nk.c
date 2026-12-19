@@ -1988,8 +1988,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             /* A copy the Windows installer put in place updates through the next
                release's Setup.exe: the release page, never a ZIP unpacked beside it. */
             model.update_installed_by_setup = nk_update_installed_by_setup(app->install_root);
-            if (nk_update_install_supported() && !model.update_installed_by_setup) {
-                /* Download is offered only when the ZIP can be checked: both keys in
+            if (nk_update_download_supported() && !model.update_installed_by_setup) {
+                /* Download is offered only when the file can be checked: both keys in
                    this build and both signatures in the release (update_check.h). */
                 model.update_unverifiable = !update->can_verify;
                 model.update_unsigned = !nk_update_release_signed(newest);
@@ -1999,6 +1999,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             model.update_zip_name = newest->zip_name;
             model.update_zip_bytes = newest->zip_size;
         }
+        model.update_download_only = !nk_update_install_supported();
         model.update_received_bytes = update->received_bytes;
         /* The folder the last step left something in: the new version, or the
            downloaded ZIP's folder. */
@@ -2779,7 +2780,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                    focuses CHECK FOR UPDATES. */
                 switch (app->update.phase) {
                     case PLAYER_UPDATE_AVAILABLE:
-                        focus = nk_update_install_supported() &&
+                        focus = nk_update_download_supported() &&
                                 !nk_update_installed_by_setup(app->install_root) &&
                                 app->update.check.newest.has_zip &&
                                 nk_update_release_signed(&app->update.check.newest) &&
@@ -2787,7 +2788,10 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                             ? PLAYER_UI_ID_UPDATE_DOWNLOAD : PLAYER_UI_ID_UPDATE_PAGE;
                         break;
                     case PLAYER_UPDATE_DOWNLOADING: focus = PLAYER_UI_ID_UPDATE_CANCEL; break;
-                    case PLAYER_UPDATE_DOWNLOADED: focus = PLAYER_UI_ID_UPDATE_INSTALL; break;
+                    case PLAYER_UPDATE_DOWNLOADED:
+                        focus = nk_update_install_supported() ? PLAYER_UI_ID_UPDATE_INSTALL
+                                                              : PLAYER_UI_ID_UPDATE_FOLDER;
+                        break;
                     case PLAYER_UPDATE_INSTALLED: focus = PLAYER_UI_ID_UPDATE_FOLDER; break;
                     case PLAYER_UPDATE_CHECKING:
                     case PLAYER_UPDATE_INSTALLING: focus = PLAYER_UI_ID_SETTINGS_BACK; break;

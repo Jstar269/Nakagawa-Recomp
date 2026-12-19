@@ -383,6 +383,9 @@ target_compile_definitions(test_player_state PRIVATE
 target_link_libraries(test_player_state PRIVATE nakagawa_core)
 if(WIN32)
     target_link_libraries(test_player_state PRIVATE winhttp bcrypt ws2_32)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_player_state PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME player_state_test COMMAND test_player_state)
 # The sample player state uses a source-relative fixture path, so this CTest
@@ -708,6 +711,9 @@ target_compile_definitions(test_package_builder PRIVATE
 )
 if(WIN32)
     target_link_libraries(test_package_builder PRIVATE winhttp bcrypt)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_package_builder PRIVATE ${CMAKE_DL_LIBS})
 endif()
 # The test resolves the CLI relative to the working directory, so it must run
 # from the repository root (where tools/nk_cli.py lives), not from the build dir.
@@ -814,6 +820,9 @@ if(NK_UPDATE_KEY_DEFINITIONS)
 endif()
 if(WIN32)
     target_link_libraries(test_update_check PRIVATE winhttp bcrypt)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_update_check PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME update_check_test COMMAND test_update_check)
 set_tests_properties(update_check_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -833,6 +842,9 @@ target_include_directories(test_cover_art PRIVATE
 target_link_libraries(test_cover_art PRIVATE nakagawa_core)
 if(WIN32)
     target_link_libraries(test_cover_art PRIVATE winhttp bcrypt ws2_32)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_cover_art PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME cover_art_test COMMAND test_cover_art)
 set_tests_properties(cover_art_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -851,6 +863,8 @@ target_include_directories(test_news PRIVATE
 target_link_libraries(test_news PRIVATE nakagawa_core)
 if(WIN32)
     target_link_libraries(test_news PRIVATE winhttp bcrypt ws2_32)
+else()
+    target_link_libraries(test_news PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME news_test COMMAND test_news)
 set_tests_properties(news_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -869,6 +883,9 @@ target_include_directories(test_adhoc_servers PRIVATE
 target_link_libraries(test_adhoc_servers PRIVATE nakagawa_core)
 if(WIN32)
     target_link_libraries(test_adhoc_servers PRIVATE winhttp bcrypt ws2_32)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_adhoc_servers PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME adhoc_servers_test COMMAND test_adhoc_servers)
 
@@ -886,6 +903,9 @@ target_include_directories(test_cheat_db PRIVATE
 target_link_libraries(test_cheat_db PRIVATE nakagawa_core)
 if(WIN32)
     target_link_libraries(test_cheat_db PRIVATE winhttp bcrypt)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_cheat_db PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME cheat_db_test COMMAND test_cheat_db)
 set_tests_properties(cheat_db_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -1167,7 +1187,8 @@ if(BUILD_PLAYER)
     if(WIN32)
         target_link_libraries(nakagawa_player PRIVATE winhttp bcrypt ws2_32)
     else()
-        target_link_libraries(nakagawa_player PRIVATE m)
+        # dl: package_builder.c looks for the system's libcurl at run time (dlopen).
+        target_link_libraries(nakagawa_player PRIVATE m ${CMAKE_DL_LIBS})
     endif()
 
     if(TARGET SDL3::SDL3)

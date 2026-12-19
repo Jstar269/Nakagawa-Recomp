@@ -2179,6 +2179,107 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         setup = (REPO_ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
         for host in sorted(UPDATE_CHECK_HOSTS):
             self.assertIn(f"`{host}`", setup)
+        # GitHub's "latest release" is its newest full release, so no number of Nightlies
+        # (pre-releases) hides an Early Release, as they could in a list of the ten newest (#5102).
+        self.assertTrue(macro("NK_UPDATE_RELEASES_URL").endswith(
+            f"/repos/{UPDATE_CHECK_REPOSITORY}/releases/latest"))
+
+    def test_linux_transport_is_the_system_libcurl_found_at_run_time_with_tls_on(self) -> None:
+        """#5102: on Linux the native transport is the system's libcurl, loaded when a request is
+        made. No build links it or reads its headers, the certificate and host-name checks are
+        asked for and never turned off, only HTTPS is allowed, and libcurl follows no redirect
+        of its own: the host list stays the player's rule."""
+        impl = (REPO_ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r"\bdlopen\s*\(", impl)), 1)
+        names = re.search(r"k_names\[\]\s*=\s*\{([^}]*)\}", impl)
+        self.assertIsNotNone(names)
+        assert names is not None
+        self.assertEqual(re.findall(r'"([^"]*)"', names.group(1)),
+                         ["libcurl.so.4", "libcurl-gnutls.so.4"])
+        # A bare name: the system's library folders, never a path a file or a setting could name.
+        self.assertRegex(impl, r"dlopen\(k_names\[i\],\s*RTLD_NOW\s*\|\s*RTLD_LOCAL\)")
+        for path in sorted((REPO_ROOT / "src").rglob("*")):
+            if path.is_file() and path.suffix in NETWORK_EGRESS_SCOPES[0][1]:
+                self.assertNotRegex(path.read_text(encoding="utf-8", errors="replace"),
+                                    r"#\s*include\s*[<\"]curl/", path.as_posix())
+        builds = [REPO_ROOT / "CMakeLists.txt", REPO_ROOT / "Makefile",
+                  *sorted((REPO_ROOT / "mk").glob("*.mk"))]
+        for path in builds:
+            self.assertNotRegex(path.read_text(encoding="utf-8"),
+                                r"-lcurl\b|CURL::libcurl|find_package\(\s*CURL|pkg-config[^\n]*curl",
+                                path.as_posix())
+        # Each option the transport sets, by libcurl's own number. A new one (a proxy, a CA
+        # file, a header list) is a change to what is sent or trusted and belongs in review.
+        options = dict(re.findall(r"\bNK_CURLOPT_(\w+)\s*=\s*(\d+)", impl))
+        self.assertEqual(options, {
+            "WRITEDATA": "10001", "URL": "10002", "USERAGENT": "10018", "LOW_SPEED_LIMIT": "19",
+            "LOW_SPEED_TIME": "20", "HEADERDATA": "10029", "FOLLOWLOCATION": "52",
+            "SSL_VERIFYPEER": "64", "SSL_VERIFYHOST": "81", "NOSIGNAL": "99",
+            "CONNECTTIMEOUT_MS": "156", "PROTOCOLS": "181", "SUPPRESS_CONNECT_HEADERS": "265",
+            "PROTOCOLS_STR": "10318", "WRITEFUNCTION": "20011", "HEADERFUNCTION": "20079"})
+
+        def set_to(option: str) -> list[str]:
+            return re.findall(rf"easy_setopt\(easy,\s*NK_CURLOPT_{option},\s*([^)]*)\)", impl)
+
+        self.assertEqual(set_to("SSL_VERIFYPEER"), ["1L"])
+        self.assertEqual(set_to("SSL_VERIFYHOST"), ["2L"])
+        self.assertEqual(set_to("FOLLOWLOCATION"), ["0L"])
+        self.assertEqual(set_to("PROTOCOLS_STR"), ['"https"'])
+        self.assertEqual(set_to("PROTOCOLS"), ["(long"])   # (long)NK_CURLPROTO_HTTPS
+        self.assertRegex(impl, r"NK_CURLPROTO_HTTPS\s*=\s*2\b")
+        # GET only, in the two shapes its callers use; anything else sends nothing.
+        request = impl.split("static bool curl_open_request(", 1)[1].split("\n}\n", 1)[0]
+        self.assertRegex(request, r'strcmp\(method,\s*"GET"\)\s*!=\s*0\s*\|\|\s*body_size\s*!=\s*0u')
+        setup = (REPO_ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
+        network_use = setup.split("### Network use", 1)[1].split("\n#### ", 1)[0]
+        for words in ("libcurl", "`libcurl.so.4`", "nothing turns that off"):
+            self.assertIn(words, network_use)
+
+    def test_linux_transport_serves_each_feature_only_behind_its_own_control(self) -> None:
+        """#5102, owner decision 4: the Linux transport also carries cover art, the Online play
+        server list, the cheat database and news. Each keeps its own switch or button in front of
+        the request, off by default, on every host; nothing else gains a route to it."""
+        impl = (REPO_ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
+        main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        pstate = (REPO_ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        servers = (REPO_ROOT / "src" / "player" / "adhoc_servers.c").read_text(encoding="utf-8")
+        # Desktop Linux only: Android's client is the player host's, not this one.
+        self.assertRegex(impl, r"#if defined\(__linux__\) && !defined\(__ANDROID__\)\n"
+                               r"#include <dlfcn\.h>")
+        self.assertRegex(impl, r"#elif PACKAGE_HTTP_SYSTEM_CURL\n(?:.*\n)*?"
+                               r"static const PackageHttpOpen k_native_open = curl_open;")
+        # Cover art: off by default, and a tick with the switch off returns before any batch.
+        self.assertIn("settings->download_cover_art = false;", pstate)
+        tick = main.split("static void player_cover_art_tick(", 1)[1]
+        off = tick.index("if (!app->settings.download_cover_art) {")
+        self.assertIn("        return;\n    }\n", tick[off:tick.index("\n    }\n", off) + 7])
+        self.assertLess(off, tick.index("batch->transport = player_ui_test_cover_art_transport();"))
+        # The server list: Online play is off by default, and its consent comes before the
+        # one thread that downloads the list.
+        self.assertIn("settings->online_play = false;", pstate)
+        fetch = servers.split("NkAdhocListStatus nk_adhoc_list_fetch(", 1)[1]
+        self.assertLess(fetch.index("if (!online_play_on) return NK_ADHOC_LIST_OFF;"),
+                        fetch.index("package_builder_native_transport()"))
+        start = main.split("static void player_online_play_list_start(", 1)[1]
+        self.assertLess(start.index("if (!player_app_online_play_consented(&app->settings)) {"),
+                        start.index("SDL_CreateThread(player_adhoc_list_thread_main"))
+        self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_adhoc_list_thread_main", main)), 1)
+        # The cheat database: no switch to leave on. A request starts only from its two buttons.
+        calls = [found.start() for found in re.finditer(r"\bplayer_cheat_db_start\(app,", main)]
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            label = re.findall(r"case (PLAYER_UI_SETTINGS_\w+):", main[:call])[-1]
+            self.assertIn(label, {"PLAYER_UI_SETTINGS_FETCH_CHEAT_DB_SOURCES",
+                                  "PLAYER_UI_SETTINGS_CONFIRM_CHEAT_DB"})
+        self.assertEqual(len(re.findall(r"\bplayer_cheat_db_native_get\b", main)), 2)
+        # News: off by default, and the one place that starts its thread returns first when the
+        # switch is off.
+        self.assertIn("settings->online_news = false;", pstate)
+        news = main.split("static void player_news_start(", 1)[1]
+        self.assertLess(news.index("if (!app->settings.online_news ||"),
+                        news.index("SDL_CreateThread(player_news_thread"))
+        self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_news_thread", main)), 1)
+        self.assertEqual(len(re.findall(r"\bplayer_news_native_get\b", main)), 2)
 
     def test_adhoc_relay_defaults_stay_opt_in_and_documented(self) -> None:
         header = (REPO_ROOT / "src" / "core" / "nk_adhoc_relay.h").read_text(encoding="utf-8")

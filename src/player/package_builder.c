@@ -26,6 +26,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,11 +35,25 @@
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
 #include <winhttp.h>
+#define PACKAGE_HTTP_WINHTTP 1
 #else
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#define PACKAGE_HTTP_WINHTTP 0
+#endif
+
+/* Desktop Linux reaches HTTPS through the system's libcurl, looked for at run time
+   (package_http_curl_system): nothing links it, so the player builds and starts without it. */
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <dlfcn.h>
+#include <sched.h>
+#include <signal.h>
+#include <time.h>
+#define PACKAGE_HTTP_SYSTEM_CURL 1
+#else
+#define PACKAGE_HTTP_SYSTEM_CURL 0
 #endif
 
 static uint64_t s_package_build_session_generation;
@@ -877,11 +892,7 @@ static bool allowed_url(const char *url, const char *allowed_hosts) {
     while (*cur) {
         const char *end = strchr(cur, ';');
         size_t len = end ? (size_t)(end - cur) : strlen(cur);
-#if defined(_WIN32) || defined(_WIN64)
-        if (len == strlen(host) && _strnicmp(cur, host, len) == 0) return true;
-#else
         if (len == strlen(host) && ascii_ncasecmp(cur, host, len) == 0) return true;
-#endif
         if (!end) break;
         cur = end + 1;
     }
@@ -934,13 +945,18 @@ static bool followed_response(PackageHttpFollowed *followed, PackageHttpResponse
     return true;
 }
 
-bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
-                                 const PackageHttpOptions *options, const char *url,
-                                 const char *allowed_hosts, PackageHttpResponse *response) {
+/* The rule of package_http_open_following (follow) and of package_http_open_once. */
+static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
+                           const PackageHttpOptions *options, const char *url,
+                           const char *allowed_hosts, PackageHttpResponse *response,
+                           bool follow) {
     static const char k_default_user_agent[] = "NakagawaRecomp/PrerequisiteBootstrap";
     const char *user_agent = options && options->user_agent ? options->user_agent
                                                             : k_default_user_agent;
     PackageHttpFollowed *followed;
+    const char *refused = NULL;
+    const char *failure = NULL;
+    int failed_status = 0;
     if (!response) return false;
     memset(response, 0, sizeof(*response));
     if (strlen(user_agent) >= NK_ACH_USER_AGENT_MAX) {
@@ -955,15 +971,21 @@ bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
         return false;
     }
     snprintf(followed->final_url, sizeof(followed->final_url), "%s", url);
-    for (int redirects = 0; redirects <= 5; redirects++) {
+    for (int redirects = 0; redirects <= (follow ? 5 : 0); redirects++) {
         PackageHttpHop *hop = &followed->hop;
         int status;
         memset(hop, 0, sizeof(*hop));
         if (!get_once(get_context, followed->final_url, user_agent, hop)) {
+            refused = hop->refused;
+            failure = hop->failure;
+            failed_status = 0;
             memset(hop, 0, sizeof(*hop));   /* no answer: nothing to close */
             break;
         }
         status = hop->status;
+        /* The single request hands back whatever answered, a redirect included. */
+        if (!follow) return followed_response(followed, response, true);
+        failed_status = status;
         if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
             if (!hop->location || !hop->location[0] ||
                 strlen(hop->location) >= sizeof(followed->final_url)) {
@@ -986,8 +1008,25 @@ bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
         return followed_response(followed, response, true);
     }
     free(followed);
+    response->http_status = failed_status;
+    response->refused = refused;
+    response->failure = failure;
     return false;
 }
+
+bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
+                                 const PackageHttpOptions *options, const char *url,
+                                 const char *allowed_hosts, PackageHttpResponse *response) {
+    return http_open_hops(get_once, get_context, options, url, allowed_hosts, response, true);
+}
+
+bool package_http_open_once(PackageHttpGetOnce get_once, void *get_context,
+                            const PackageHttpOptions *options, const char *url,
+                            const char *allowed_hosts, PackageHttpResponse *response) {
+    return http_open_hops(get_once, get_context, options, url, allowed_hosts, response, false);
+}
+
+static const char k_request_cancelled[] = "refused: the request was cancelled";
 
 #if defined(_WIN32) || defined(_WIN64)
 /* One lock guards whether a cancel came and which slot is in a call: package_http_cancel closes
@@ -998,8 +1037,6 @@ struct PackageHttpCancel {
     bool cancelled;
     PackageHttpCallSlot *in_call; /* the slot whose handle a call is using now, or NULL */
 };
-
-static const char k_request_cancelled[] = "refused: the request was cancelled";
 
 PackageHttpCancel *package_http_cancel_create(void) {
     PackageHttpCancel *cancel = (PackageHttpCancel *)calloc(1u, sizeof *cancel);
@@ -1060,7 +1097,7 @@ void package_http_call_release(PackageHttpCancel *cancel, PackageHttpCallSlot *s
     slot->closed_by_cancel = false;
 }
 
-static bool winhttp_cancelled(PackageHttpCancel *cancel) {
+static bool http_cancel_requested(PackageHttpCancel *cancel) {
     if (!cancel) return false;
     AcquireSRWLockShared(&cancel->lock);
     const bool cancelled = cancel->cancelled;
@@ -1224,7 +1261,7 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
     response->refused = winhttp_user_agent(options, user_agent);
     if (response->refused) return false;
     PackageHttpCancel *cancel = options ? options->cancel : NULL;
-    if (winhttp_cancelled(cancel)) {
+    if (http_cancel_requested(cancel)) {
         response->refused = k_request_cancelled;
         return false;
     }
@@ -1311,7 +1348,7 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
                                              WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
                                              WINHTTP_NO_HEADER_INDEX))) {
             winhttp_close(state);
-            if (winhttp_cancelled(cancel)) response->refused = k_request_cancelled;
+            if (http_cancel_requested(cancel)) response->refused = k_request_cancelled;
             return false;
         }
         if (follow_redirects &&
@@ -1323,7 +1360,7 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
                                                  &location_size, WINHTTP_NO_HEADER_INDEX)) ||
                 !location[0]) {
                 winhttp_close(state);
-                if (winhttp_cancelled(cancel)) response->refused = k_request_cancelled;
+                if (http_cancel_requested(cancel)) response->refused = k_request_cancelled;
                 return false;
             }
             int converted = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, location,
@@ -1352,6 +1389,7 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
         }
         if (status != 200 && require_success) {
             winhttp_close(state);
+            response->http_status = (int)status;
             return false;
         }
         response->http_status = (int)status;
@@ -1385,42 +1423,37 @@ static bool winhttp_open(void *context, const char *url, const char *allowed_hos
 }
 #endif
 
-/* The native senders behind the two entry points below, or none where this build has no
-   native HTTPS client: one host conditional names both. */
-typedef bool (*PackageNativeRequest)(void *context, const char *url, const char *allowed_hosts,
-                                     PackageHttpResponse *response, const char *method,
-                                     const char *content_type, const void *body,
-                                     size_t body_size, bool follow_redirects,
-                                     bool require_success);
-#if defined(_WIN32) || defined(_WIN64)
-static const PackageHttpOpen k_native_open = winhttp_open;
-static const PackageNativeRequest k_native_request = winhttp_open_request;
-#else
-static const PackageHttpOpen k_native_open = NULL;
-static const PackageNativeRequest k_native_request = NULL;
+#if !PACKAGE_HTTP_WINHTTP
+/* Off Windows a cancel is a flag the libcurl client reads between its short waits: no handle is
+   closed from another thread. Read and written whole (the compiler's atomic built-ins; this
+   file is also built as C99, which has no <stdatomic.h>). */
+struct PackageHttpCancel {
+    int cancelled;
+};
 
-/* No native transport, so no request to end. */
 PackageHttpCancel *package_http_cancel_create(void) {
-    return NULL;
+    return (PackageHttpCancel *)calloc(1u, sizeof(PackageHttpCancel));
 }
 
 void package_http_cancel(PackageHttpCancel *cancel) {
-    (void)cancel;
+    if (cancel) __atomic_store_n(&cancel->cancelled, 1, __ATOMIC_SEQ_CST);
 }
 
 void package_http_cancel_destroy(PackageHttpCancel *cancel) {
-    (void)cancel;
+    free(cancel);
 }
 
-/* The cancel is always NULL here, so a slot's handle is only ever its own to close. */
+static bool http_cancel_requested(PackageHttpCancel *cancel) {
+    return cancel && __atomic_load_n(&cancel->cancelled, __ATOMIC_SEQ_CST) != 0;
+}
+
+/* The slot's handle is only ever its own to close here; a cancel stops further calls. */
 bool package_http_call_begin(PackageHttpCancel *cancel, PackageHttpCallSlot *slot) {
-    (void)cancel;
-    return slot && slot->handle && !slot->closed_by_cancel;
+    return slot && slot->handle && !slot->closed_by_cancel && !http_cancel_requested(cancel);
 }
 
 bool package_http_call_end(PackageHttpCancel *cancel, PackageHttpCallSlot *slot) {
-    (void)cancel;
-    return slot && !slot->closed_by_cancel;
+    return slot && !slot->closed_by_cancel && !http_cancel_requested(cancel);
 }
 
 void package_http_call_release(PackageHttpCancel *cancel, PackageHttpCallSlot *slot) {
@@ -1435,8 +1468,545 @@ const char *package_builder_native_session_user_agent(const PackageHttpOptions *
                                                       char *agent, size_t agent_size) {
     (void)options;
     if (agent && agent_size) agent[0] = '\0';
-    return "refused: this build has no native HTTPS transport";
+    return "refused: this build's transport has no session to read back";
 }
+#endif
+
+/* ---- The one-request client over libcurl (package_builder.h) ---------------------------
+   libcurl's own numbers, as its public header curl/curl.h defines them; its ABI ("libcurl.so.4")
+   keeps them. Written here because nothing of libcurl is present at build time. */
+enum {
+    NK_CURLOPT_WRITEDATA = 10001,
+    NK_CURLOPT_URL = 10002,
+    NK_CURLOPT_USERAGENT = 10018,
+    NK_CURLOPT_LOW_SPEED_LIMIT = 19,
+    NK_CURLOPT_LOW_SPEED_TIME = 20,
+    NK_CURLOPT_HEADERDATA = 10029,
+    NK_CURLOPT_FOLLOWLOCATION = 52,
+    NK_CURLOPT_SSL_VERIFYPEER = 64,
+    NK_CURLOPT_SSL_VERIFYHOST = 81,
+    NK_CURLOPT_NOSIGNAL = 99,
+    NK_CURLOPT_CONNECTTIMEOUT_MS = 156,
+    NK_CURLOPT_PROTOCOLS = 181,
+    NK_CURLOPT_SUPPRESS_CONNECT_HEADERS = 265,
+    NK_CURLOPT_PROTOCOLS_STR = 10318,
+    NK_CURLOPT_WRITEFUNCTION = 20011,
+    NK_CURLOPT_HEADERFUNCTION = 20079,
+    NK_CURLINFO_RESPONSE_CODE = 0x200002,
+    NK_CURLINFO_CONTENT_LENGTH_DOWNLOAD_T = 0x60000F,
+    NK_CURLPROTO_HTTPS = 2,
+    NK_CURLPAUSE_CONT = 0,
+    NK_CURLMSG_DONE = 1,
+    NK_CURL_GLOBAL_DEFAULT = 3,
+    NK_CURLE_UNKNOWN_OPTION = 48
+};
+/* What a write callback returns to keep its bytes for later (CURL_WRITEFUNC_PAUSE). */
+#define NK_CURL_WRITEFUNC_PAUSE ((size_t)0x10000001u)
+/* The most one body callback may hand over: libcurl's own receive buffer is far smaller. */
+#define NK_CURL_CHUNK_MAX ((size_t)1024u * 1024u)
+/* How long one wait for the network lasts before a cancel is looked at again. */
+#define NK_CURL_WAIT_MS 100
+
+/* libcurl's CURLMsg, read only: what a finished transfer reports. */
+typedef struct {
+    int msg;
+    void *easy_handle;
+    union {
+        void *whatever;
+        int result;
+    } data;
+} PackageCurlMessage;
+
+typedef struct {
+    const PackageCurlApi *api;
+    PackageHttpCancel *cancel;
+    void *multi;
+    void *easy;
+    bool added;             /* easy is in multi */
+    bool answered;          /* the hop was handed out: later header lines are not its headers */
+    bool headers_ended;     /* a header block ended since the last look */
+    bool body_started;
+    bool paused;            /* the body callback kept a chunk back until the last one is read */
+    bool done;              /* the transfer ended, with result */
+    int result;             /* libcurl's code for it; 0 is success */
+    unsigned char *chunk;   /* the body bytes not yet read */
+    size_t chunk_size;
+    size_t chunk_capacity;
+    size_t chunk_taken;
+    bool has_location;
+    char location[2048];    /* the size the redirect rule carries; "" when it was longer */
+} PackageCurlRequest;
+
+typedef char package_curl_pointer_sizes_match[sizeof(void *) == sizeof(void (*)(void)) ? 1 : -1];
+
+bool package_http_curl_bind(PackageCurlApi *api,
+                            void *(*lookup)(void *context, const char *symbol), void *context) {
+    static const struct {
+        const char *name;
+        size_t offset;
+    } k_symbols[] = {
+        {"curl_global_init", offsetof(PackageCurlApi, global_init)},
+        {"curl_easy_init", offsetof(PackageCurlApi, easy_init)},
+        {"curl_easy_setopt", offsetof(PackageCurlApi, easy_setopt)},
+        {"curl_easy_getinfo", offsetof(PackageCurlApi, easy_getinfo)},
+        {"curl_easy_pause", offsetof(PackageCurlApi, easy_pause)},
+        {"curl_easy_cleanup", offsetof(PackageCurlApi, easy_cleanup)},
+        {"curl_easy_strerror", offsetof(PackageCurlApi, easy_strerror)},
+        {"curl_multi_init", offsetof(PackageCurlApi, multi_init)},
+        {"curl_multi_add_handle", offsetof(PackageCurlApi, multi_add_handle)},
+        {"curl_multi_remove_handle", offsetof(PackageCurlApi, multi_remove_handle)},
+        {"curl_multi_perform", offsetof(PackageCurlApi, multi_perform)},
+        {"curl_multi_poll", offsetof(PackageCurlApi, multi_poll)},
+        {"curl_multi_info_read", offsetof(PackageCurlApi, multi_info_read)},
+        {"curl_multi_cleanup", offsetof(PackageCurlApi, multi_cleanup)},
+    };
+    if (!api) return false;
+    memset(api, 0, sizeof(*api));
+    if (!lookup) return false;
+    for (size_t i = 0; i < sizeof(k_symbols) / sizeof(k_symbols[0]); i++) {
+        void *symbol = lookup(context, k_symbols[i].name);
+        if (!symbol) {
+            memset(api, 0, sizeof(*api));
+            return false;
+        }
+        memcpy((char *)api + k_symbols[i].offset, &symbol, sizeof(symbol));
+    }
+    return true;
+}
+
+#if PACKAGE_HTTP_SYSTEM_CURL
+static void *curl_system_symbol(void *library, const char *symbol) {
+    return dlsym(library, symbol);
+}
+#endif
+
+const PackageCurlApi *package_http_curl_system(void) {
+#if PACKAGE_HTTP_SYSTEM_CURL
+    /* 0: not looked for yet; 1: one thread is loading it; 2: bound; 3: missing. */
+    static int state;
+    static PackageCurlApi api;
+    int untried = 0;
+    if (__atomic_compare_exchange_n(&state, &untried, 1, false, __ATOMIC_SEQ_CST,
+                                    __ATOMIC_SEQ_CST)) {
+        /* The name every distribution's libcurl 4 answers to, then Debian's GnuTLS build.
+           A bare name is searched in the system's library folders, never the current one. */
+        static const char *const k_names[] = {"libcurl.so.4", "libcurl-gnutls.so.4"};
+        bool bound = false;
+        for (size_t i = 0; i < sizeof(k_names) / sizeof(k_names[0]) && !bound; i++) {
+            void *library = dlopen(k_names[i], RTLD_NOW | RTLD_LOCAL);
+            if (!library) continue;
+            bound = package_http_curl_bind(&api, curl_system_symbol, library) &&
+                    api.global_init((long)NK_CURL_GLOBAL_DEFAULT) == 0;
+            if (!bound) {
+                memset(&api, 0, sizeof(api));
+                dlclose(library);
+            }
+        }
+        __atomic_store_n(&state, bound ? 2 : 3, __ATOMIC_SEQ_CST);
+    } else {
+        while (__atomic_load_n(&state, __ATOMIC_SEQ_CST) == 1) sched_yield();
+    }
+    return __atomic_load_n(&state, __ATOMIC_SEQ_CST) == 2 ? &api : NULL;
+#else
+    return NULL;
+#endif
+}
+
+static size_t curl_on_header(char *data, size_t size, size_t count, void *userdata) {
+    PackageCurlRequest *request = (PackageCurlRequest *)userdata;
+    size_t length = size * count;
+    size_t start = 9u;
+    size_t end = length;
+    /* Lines after the answer was handed out are a body's trailers, not its headers. */
+    if (request->answered) return length;
+    if (length >= 5u && memcmp(data, "HTTP/", 5u) == 0) {
+        /* A new status line: what an interim answer (a 1xx) said is not this answer's. */
+        request->has_location = false;
+        request->location[0] = '\0';
+        return length;
+    }
+    if (length == 0u || data[0] == '\r' || data[0] == '\n') {
+        request->headers_ended = true;
+        return length;
+    }
+    if (length <= start || ascii_ncasecmp(data, "location:", start) != 0) return length;
+    while (start < end && (data[start] == ' ' || data[start] == '\t')) start++;
+    while (end > start && (data[end - 1u] == '\r' || data[end - 1u] == '\n' ||
+                           data[end - 1u] == ' ' || data[end - 1u] == '\t')) end--;
+    request->has_location = true;
+    request->location[0] = '\0';   /* one too long to carry stays empty, and so is refused */
+    if (end - start < sizeof(request->location)) {
+        memcpy(request->location, data + start, end - start);
+        request->location[end - start] = '\0';
+    }
+    return length;
+}
+
+static size_t curl_on_body(char *data, size_t size, size_t count, void *userdata) {
+    PackageCurlRequest *request = (PackageCurlRequest *)userdata;
+    size_t length = size * count;
+    request->body_started = true;
+    if (request->chunk_taken < request->chunk_size) {
+        /* The last chunk is not read yet: libcurl keeps this one and gives it again. */
+        request->paused = true;
+        return NK_CURL_WRITEFUNC_PAUSE;
+    }
+    if (length == 0u) return 0u;
+    if (length > request->chunk_capacity) {
+        unsigned char *grown;
+        if (length > NK_CURL_CHUNK_MAX) return 0u;   /* not the whole chunk: the transfer fails */
+        grown = (unsigned char *)realloc(request->chunk, length);
+        if (!grown) return 0u;
+        request->chunk = grown;
+        request->chunk_capacity = length;
+    }
+    memcpy(request->chunk, data, length);
+    request->chunk_size = length;
+    request->chunk_taken = 0u;
+    return length;
+}
+
+static void curl_request_fail(PackageCurlRequest *request) {
+    request->done = true;
+    request->result = -1;
+}
+
+/* Lets libcurl work on the transfer once, without waiting, and notes when it ended. */
+static void curl_request_step(PackageCurlRequest *request) {
+    const PackageCurlApi *api = request->api;
+    int running = 0;
+    int queued = 0;
+    /* A positive code is an error; -1 (call again) is a libcurl of long ago, and harmless. */
+    if (api->multi_perform(request->multi, &running) > 0) {
+        curl_request_fail(request);
+        return;
+    }
+    for (;;) {
+        const PackageCurlMessage *message =
+            (const PackageCurlMessage *)api->multi_info_read(request->multi, &queued);
+        if (!message) break;
+        if (message->msg == NK_CURLMSG_DONE && message->easy_handle == request->easy) {
+            request->done = true;
+            request->result = message->data.result;
+        }
+    }
+    /* Nothing running and no result: never read as a finished answer. */
+    if (!request->done && running == 0) curl_request_fail(request);
+}
+
+/* Waits for the network a moment, so that a cancel is seen soon. */
+static void curl_request_wait(PackageCurlRequest *request) {
+    if (request->api->multi_poll(request->multi, NULL, 0u, NK_CURL_WAIT_MS, NULL) > 0) {
+        curl_request_fail(request);
+    }
+}
+
+static bool curl_request_read(PackageCurlRequest *request, unsigned char *buffer,
+                              size_t capacity, size_t *bytes_read) {
+    if (bytes_read) *bytes_read = 0u;
+    if (!request || !buffer || !bytes_read || capacity == 0u) return false;
+    for (;;) {
+        if (request->chunk_taken < request->chunk_size) {
+            size_t left = request->chunk_size - request->chunk_taken;
+            size_t take = left < capacity ? left : capacity;
+            memcpy(buffer, request->chunk + request->chunk_taken, take);
+            request->chunk_taken += take;
+            *bytes_read = take;
+            return true;
+        }
+        /* The end of the body, or libcurl's failure: a body cut short, a stall, a TLS error. */
+        if (request->done) return request->result == 0;
+        if (http_cancel_requested(request->cancel)) return false;
+        if (request->paused) {
+            request->paused = false;
+            if (request->api->easy_pause(request->easy, NK_CURLPAUSE_CONT) != 0) {
+                curl_request_fail(request);
+            }
+            continue;
+        }
+        curl_request_step(request);
+        if (!request->done && !request->paused && request->chunk_taken == request->chunk_size) {
+            curl_request_wait(request);
+        }
+    }
+}
+
+static void curl_request_free(PackageCurlRequest *request) {
+    if (!request) return;
+    if (request->added) request->api->multi_remove_handle(request->multi, request->easy);
+    if (request->easy) request->api->easy_cleanup(request->easy);
+    if (request->multi) request->api->multi_cleanup(request->multi);
+    free(request->chunk);
+    free(request);
+}
+
+/* https only, and no space or control character: the text is a server's (a Location). */
+static bool curl_url_sendable(const char *url) {
+    if (!url || strncmp(url, "https://", 8u) != 0) return false;
+    for (const unsigned char *p = (const unsigned char *)url; *p; p++) {
+        if (*p <= 0x20u || *p == 0x7fu) return false;
+    }
+    return true;
+}
+
+static bool curl_user_agent_sendable(const char *user_agent) {
+    if (!user_agent || !user_agent[0]) return false;
+    for (const unsigned char *p = (const unsigned char *)user_agent; *p; p++) {
+        if (*p < 0x20u || *p == 0x7fu) return false;   /* a line break would start a header */
+    }
+    return true;
+}
+
+/* Every option must be taken: one libcurl refuses is a request that is not made. */
+static bool curl_request_configure(PackageCurlRequest *request, const char *url,
+                                   const char *user_agent) {
+    const PackageCurlApi *api = request->api;
+    void *easy = request->easy;
+    int protocols;
+    if (api->easy_setopt(easy, NK_CURLOPT_URL, url) != 0 ||
+        api->easy_setopt(easy, NK_CURLOPT_USERAGENT, user_agent) != 0 ||
+        /* The redirect rule is the caller's (package_http_open_following), never libcurl's. */
+        api->easy_setopt(easy, NK_CURLOPT_FOLLOWLOCATION, 0L) != 0 ||
+        /* libcurl's defaults, asked for by name: the certificate chain and the host name are
+           checked against the system's trust store. Nothing here turns either off. */
+        api->easy_setopt(easy, NK_CURLOPT_SSL_VERIFYPEER, 1L) != 0 ||
+        api->easy_setopt(easy, NK_CURLOPT_SSL_VERIFYHOST, 2L) != 0 ||
+        /* No signal handler in a threaded program: libcurl leaves signals alone, and the
+           calling thread holds SIGPIPE back itself (curl_sigpipe_hold). */
+        api->easy_setopt(easy, NK_CURLOPT_NOSIGNAL, 1L) != 0 ||
+        /* WinHTTP's limits: 15 s to connect, 30 s without a byte. */
+        api->easy_setopt(easy, NK_CURLOPT_CONNECTTIMEOUT_MS, 15000L) != 0 ||
+        api->easy_setopt(easy, NK_CURLOPT_LOW_SPEED_LIMIT, 1L) != 0 ||
+        api->easy_setopt(easy, NK_CURLOPT_LOW_SPEED_TIME, 30L) != 0 ||
+        /* A proxy's own answer to CONNECT is not the server's: its headers stay out. */
+        api->easy_setopt(easy, NK_CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L) != 0 ||
+        api->easy_setopt(easy, NK_CURLOPT_HEADERFUNCTION, curl_on_header) != 0 ||
+        api->easy_setopt(easy, NK_CURLOPT_HEADERDATA, (void *)request) != 0 ||
+        api->easy_setopt(easy, NK_CURLOPT_WRITEFUNCTION, curl_on_body) != 0 ||
+        api->easy_setopt(easy, NK_CURLOPT_WRITEDATA, (void *)request) != 0) {
+        return false;
+    }
+    /* HTTPS and nothing else: by name where libcurl has that option (7.85), by bit before. */
+    protocols = api->easy_setopt(easy, NK_CURLOPT_PROTOCOLS_STR, "https");
+    if (protocols == NK_CURLE_UNKNOWN_OPTION) {
+        protocols = api->easy_setopt(easy, NK_CURLOPT_PROTOCOLS, (long)NK_CURLPROTO_HTTPS);
+    }
+    return protocols == 0;
+}
+
+static bool curl_read(void *context, unsigned char *buffer, size_t capacity,
+                      size_t *bytes_read);
+static void curl_close(void *context);
+
+static bool curl_request_open(const PackageCurlClient *client, const char *url,
+                              const char *user_agent, PackageHttpHop *hop) {
+    const PackageCurlApi *api = client ? client->api : NULL;
+    PackageCurlRequest *request;
+    long status = 0;
+    long long announced = -1;
+    if (!hop) return false;
+    memset(hop, 0, sizeof(*hop));
+    if (client && http_cancel_requested(client->cancel)) {
+        hop->refused = k_request_cancelled;
+        return false;
+    }
+    if (!api) {
+        hop->refused = PACKAGE_HTTP_REFUSED_NO_CLIENT;
+        return false;
+    }
+    if (!curl_url_sendable(url)) {
+        hop->refused = "refused: the address is not one to send";
+        return false;
+    }
+    if (!curl_user_agent_sendable(user_agent)) {
+        hop->refused = "refused: the user agent holds a control character";
+        return false;
+    }
+    request = (PackageCurlRequest *)calloc(1u, sizeof(*request));
+    if (!request) return false;
+    request->api = api;
+    request->cancel = client->cancel;
+    request->easy = api->easy_init();
+    request->multi = api->multi_init();
+    if (!request->easy || !request->multi || !curl_request_configure(request, url, user_agent) ||
+        api->multi_add_handle(request->multi, request->easy) != 0) {
+        hop->failure = "libcurl did not take the request";
+        curl_request_free(request);
+        return false;
+    }
+    request->added = true;
+    /* Until the answer's headers are whole: a status of 200 or more, body bytes, or the end. */
+    for (;;) {
+        curl_request_step(request);
+        if (request->done || request->body_started) break;
+        if (request->headers_ended) {
+            long interim = 0;
+            request->headers_ended = false;
+            if (api->easy_getinfo(request->easy, NK_CURLINFO_RESPONSE_CODE, &interim) != 0) {
+                curl_request_fail(request);
+                break;
+            }
+            if (interim >= 200) break;
+        }
+        if (http_cancel_requested(request->cancel)) {
+            hop->failure = "the request was cancelled";
+            curl_request_free(request);
+            return false;
+        }
+        curl_request_wait(request);
+        if (request->done) break;
+    }
+    if (request->done && request->result != 0) {
+        /* No answer: no connection, a timeout, or a certificate libcurl did not accept. */
+        const char *words = request->result > 0 ? api->easy_strerror(request->result) : NULL;
+        hop->failure = words && words[0] ? words : "libcurl ended the request without an answer";
+        curl_request_free(request);
+        return false;
+    }
+    if (api->easy_getinfo(request->easy, NK_CURLINFO_RESPONSE_CODE, &status) != 0 ||
+        status < 200 || status > 599) {
+        hop->failure = "libcurl gave no HTTP status";
+        curl_request_free(request);
+        return false;
+    }
+    if (api->easy_getinfo(request->easy, NK_CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &announced) != 0) {
+        announced = -1;
+    }
+    request->answered = true;
+    hop->status = (int)status;
+    hop->location = request->has_location ? request->location : NULL;
+    hop->has_content_length = announced >= 0;
+    hop->content_length = announced >= 0 ? (uint64_t)announced : 0u;
+    hop->context = request;
+    hop->read = curl_read;
+    hop->close = curl_close;
+    return true;
+}
+
+#if PACKAGE_HTTP_SYSTEM_CURL
+/* A TLS library may write to a connection the server has already closed, which raises SIGPIPE
+   in the writing thread, and a SIGPIPE nobody handles ends the player. libcurl is told to
+   leave signals alone (NOSIGNAL), so the thread that calls it holds SIGPIPE back for the
+   length of the call and takes the one the call raised before it lets signals through again.
+   On Linux the mask is the calling thread's own: no other thread and no handler is touched. */
+typedef struct {
+    sigset_t saved;
+    bool held;
+    bool pending_before;
+} CurlSigpipeHold;
+
+static void curl_sigpipe_hold(CurlSigpipeHold *hold) {
+    sigset_t only_pipe;
+    sigset_t pending;
+    sigemptyset(&only_pipe);
+    sigaddset(&only_pipe, SIGPIPE);
+    hold->pending_before = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1;
+    hold->held = sigprocmask(SIG_BLOCK, &only_pipe, &hold->saved) == 0;
+}
+
+static void curl_sigpipe_release(CurlSigpipeHold *hold) {
+    if (!hold->held) return;
+    if (!hold->pending_before) {
+        const struct timespec at_once = {0, 0};
+        sigset_t only_pipe;
+        sigemptyset(&only_pipe);
+        sigaddset(&only_pipe, SIGPIPE);
+        while (sigtimedwait(&only_pipe, NULL, &at_once) == SIGPIPE) {
+        }
+    }
+    (void)sigprocmask(SIG_SETMASK, &hold->saved, NULL);
+}
+#else
+typedef struct {
+    char unused;
+} CurlSigpipeHold;
+
+static void curl_sigpipe_hold(CurlSigpipeHold *hold) {
+    hold->unused = 0;
+}
+
+static void curl_sigpipe_release(CurlSigpipeHold *hold) {
+    (void)hold;
+}
+#endif
+
+static bool curl_read(void *context, unsigned char *buffer, size_t capacity,
+                      size_t *bytes_read) {
+    CurlSigpipeHold hold;
+    bool ok;
+    curl_sigpipe_hold(&hold);
+    ok = curl_request_read((PackageCurlRequest *)context, buffer, capacity, bytes_read);
+    curl_sigpipe_release(&hold);
+    return ok;
+}
+
+static void curl_close(void *context) {
+    CurlSigpipeHold hold;
+    curl_sigpipe_hold(&hold);
+    curl_request_free((PackageCurlRequest *)context);
+    curl_sigpipe_release(&hold);
+}
+
+bool package_http_curl_get_once(void *context, const char *url, const char *user_agent,
+                                PackageHttpHop *hop) {
+    CurlSigpipeHold hold;
+    bool ok;
+    curl_sigpipe_hold(&hold);
+    ok = curl_request_open((const PackageCurlClient *)context, url, user_agent, hop);
+    curl_sigpipe_release(&hold);
+    return ok;
+}
+
+/* The native senders behind the two entry points below, or none where this build has no
+   native HTTPS client. */
+typedef bool (*PackageNativeRequest)(void *context, const char *url, const char *allowed_hosts,
+                                     PackageHttpResponse *response, const char *method,
+                                     const char *content_type, const void *body,
+                                     size_t body_size, bool follow_redirects,
+                                     bool require_success);
+#if PACKAGE_HTTP_WINHTTP
+static const PackageHttpOpen k_native_open = winhttp_open;
+static const PackageNativeRequest k_native_request = winhttp_open_request;
+#elif PACKAGE_HTTP_SYSTEM_CURL
+static bool curl_native(void *context, const char *url, const char *allowed_hosts,
+                        PackageHttpResponse *response, bool follow) {
+    const PackageHttpOptions *options = (const PackageHttpOptions *)context;
+    PackageCurlClient client;
+    client.api = package_http_curl_system();
+    client.cancel = options ? options->cancel : NULL;
+    return follow ? package_http_open_following(package_http_curl_get_once, &client, options,
+                                                url, allowed_hosts, response)
+                  : package_http_open_once(package_http_curl_get_once, &client, options, url,
+                                           allowed_hosts, response);
+}
+
+static bool curl_open(void *context, const char *url, const char *allowed_hosts,
+                      PackageHttpResponse *response) {
+    return curl_native(context, url, allowed_hosts, response, true);
+}
+
+/* GET only, in the two shapes its callers use: followed and 200 (the download transport), or
+   one request whose answer comes back whatever its status. Anything else sends nothing. */
+static bool curl_open_request(void *context, const char *url, const char *allowed_hosts,
+                              PackageHttpResponse *response, const char *method,
+                              const char *content_type, const void *body, size_t body_size,
+                              bool follow_redirects, bool require_success) {
+    (void)content_type;
+    (void)body;
+    if (!response) return false;
+    memset(response, 0, sizeof(*response));
+    if (!method || strcmp(method, "GET") != 0 || body_size != 0u ||
+        follow_redirects != require_success) {
+        return false;
+    }
+    return curl_native(context, url, allowed_hosts, response, follow_redirects);
+}
+
+static const PackageHttpOpen k_native_open = curl_open;
+static const PackageNativeRequest k_native_request = curl_open_request;
+#else
+static const PackageHttpOpen k_native_open = NULL;
+static const PackageNativeRequest k_native_request = NULL;
 #endif
 
 PackageHttpOpen package_builder_native_transport(void) {

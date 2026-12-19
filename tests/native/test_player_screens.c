@@ -18057,6 +18057,9 @@ static size_t test_display_home(const char *in, char *out, size_t out_size) {
 /* One Settings > Updates frame at `step`, with the folder or error message given,
    drawn by a context that applies test_display_home. data_folder and portable say
    where this copy keeps its data when a new version would not find it (#4583). */
+/* A host with Download and no Install (Linux, #5102): the model of the next page drawn. */
+static bool g_update_page_download_only;
+
 static bool dump_update_page_data(PlayerUiUpdateStep step, const char *folder, const char *message,
                                   const char *data_folder, bool portable, char *dump, size_t cap) {
     NkUiConfig config;
@@ -18082,6 +18085,15 @@ static bool dump_update_page_data(PlayerUiUpdateStep step, const char *folder, c
     settings.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
     settings.update_error_title = "Couldn't install the update";
     settings.update_error_message = message;
+    if (g_update_page_download_only) {
+        settings.update_download_only = true;
+        settings.update_has_zip = true;
+        settings.update_can_download = true;
+        settings.update_zip_name = "nakagawa-recomp-0.0.6-linux-x64.tar.gz";
+        settings.update_zip_bytes = 284758051ull;
+        settings.update_page_url =
+            "https://github.com/Jstar269/nakagawa-recomp/releases/tag/v0.0.6";
+    }
     settings.logical_width = 1280.0f;
     settings.logical_height = 800.0f;
     for (int frame = 0; frame < 2; ++frame) {
@@ -18228,6 +18240,45 @@ static void test_update_page_shows_a_long_data_folder_whole(void) {
                              : "a long data folder is whole after Install");
         }
     }
+}
+
+/* #5102: where Download works and Install is not built (Linux), the page offers the
+   download, then the folder that holds the checked file, and never Install: no Install
+   button, no step that needs one, and nothing that names Windows, a ZIP or an .exe.
+   Failing-before: the page had one text for every host, so a downloaded update offered
+   Install and told a portable copy to make a portable.txt in a bin folder. */
+static void test_update_page_without_install(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char folder[] = "/opt/games/nakagawa/data/downloads";
+    static const char data[] = "/opt/games/nakagawa/data";
+    /* A button's label is drawn in capitals. */
+    static const char *const windows_words[] = {
+        "Install", "INSTALL", "Windows", "ZIP", ".exe", "portable.txt", "bin folder", "Setup"
+    };
+    g_update_page_download_only = true;
+    for (int portable = 0; portable < 2; ++portable) {
+        bool ok = dump_update_page_data(PLAYER_UI_UPDATE_AVAILABLE, folder, NULL,
+                                        portable ? data : NULL, portable != 0, dump, sizeof(dump));
+        for (size_t i = 0u; ok && i < sizeof(windows_words) / sizeof(windows_words[0]); ++i) {
+            ok = strstr(dump, windows_words[i]) == NULL;
+        }
+        CHECK(ok && strstr(dump, "\"DOWNLOAD\"") != NULL && strstr(dump, "linux-x64.tar.gz") != NULL &&
+                  strstr(dump, "unpack") != NULL,
+              "download only: the newer version offers Download and says nothing is installed");
+        ok = dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL,
+                                   portable ? data : NULL, portable != 0, dump, sizeof(dump));
+        for (size_t i = 0u; ok && i < sizeof(windows_words) / sizeof(windows_words[0]); ++i) {
+            ok = strstr(dump, windows_words[i]) == NULL;
+        }
+        CHECK(ok && strstr(dump, "\"OPEN FOLDER\"") != NULL && strstr(dump, "Unpack") != NULL &&
+                  strstr(dump, "downloads") != NULL,
+              "download only: the checked file's folder is the next step, with no Install");
+    }
+    g_update_page_download_only = false;
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, NULL, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "\"INSTALL\"") != NULL && strstr(dump, "Install unpacks") != NULL,
+          "where Install is built, the downloaded update still offers it");
 }
 
 /* Audit 2026-11-17: the Updates page names the update's folder whole, shows
@@ -18860,6 +18911,7 @@ int main(int argc, char **argv) {
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();
     test_update_page_names_the_data_that_stays();
+    test_update_page_without_install();
     test_update_page_shows_a_long_data_folder_whole();
     test_wizard_refused_pick_is_not_chosen();
     test_add_to_steam_dialog();
