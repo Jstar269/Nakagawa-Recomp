@@ -2194,7 +2194,9 @@ def write_update_fixture(
         "tag_name": tag,
         "html_url": f"https://github.com/Jstar269/nakagawa-recomp/releases/tag/{tag}",
         "draft": False,
-        "prerelease": True,
+        # A full release, as an Early Release is published: a pre-release is a Nightly,
+        # which the player never offers (decision on #5102).
+        "prerelease": False,
         "published_at": "2026-11-04T12:00:00Z",
         "body": "Second preview. Faster builds.",
         "assets": [

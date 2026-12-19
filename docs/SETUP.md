@@ -2176,7 +2176,7 @@ setting ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#reports)).
 The update check asks GitHub's public Releases API which versions of
 `Jstar269/nakagawa-recomp` exist, and nothing else. The request is anonymous: it names itself
 `NakagawaRecomp/UpdateCheck` and carries no ID and no information about your PC or your games. The
-Updates page then shows this version, the newest one (pre-releases count), the release page link and the
+Updates page then shows this version, the newest full release (pre-releases such as Nightlies are skipped), the release page link and the
 first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its two signatures,
 `.sha256.minisig` and the post-quantum `.sha256.minisig2` (three small files from the same hosts), and checks
 both signatures with the project's two update-signing public keys ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)),

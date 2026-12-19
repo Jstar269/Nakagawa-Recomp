@@ -543,6 +543,7 @@ bool nk_update_parse_releases(const NkUpdateTarget *target, const char *json, si
     for (size_t i = 0; i < nk_json_array_count(root); i++) {
         const NkJsonNode *release = nk_json_array_get(root, i);
         bool draft = false;
+        bool prerelease = false;
         NkSemver version;
         const char *tag;
         if (!nk_json_is_object(release)) continue;
@@ -554,12 +555,11 @@ bool nk_update_parse_releases(const NkUpdateTarget *target, const char *json, si
             nk_json_free(root);
             return unexpected_release(error);
         }
-        /* A date-stamped version is a Nightly's (#5102): by SemVer "0.1.1-20261225" is
-           newer than "0.1.0", and an Early Release player is never offered one. */
-        if (target->channel == NK_UPDATE_CHANNEL_EARLY_RELEASE &&
-            nk_semver_is_date_stamped(&version)) {
-            continue;
-        }
+        /* The Early Release channel, the only one so far, whatever target->channel holds
+           (update_check.h): a GitHub pre-release is a Nightly's, and by SemVer
+           "0.1.1-20261225" is newer than "0.1.0", so a date-stamped name is skipped too. */
+        (void)nk_json_get_bool(nk_json_obj_get(release, "prerelease"), &prerelease);
+        if (prerelease || nk_semver_is_date_stamped(&version)) continue;
         if (!best || nk_semver_compare(&version, &best_version) > 0) {
             best = release;
             best_version = version;

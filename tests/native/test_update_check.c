@@ -365,15 +365,43 @@ static void test_versions(void) {
 
 /* ---- The recorded release list --------------------------------------------------- */
 
+/* json with its one `"prerelease": true` made `"prerelease": false`, in a new buffer. */
+static char *as_full_release(const char *json, size_t length, size_t *out_length) {
+    static const char flag[] = "\"prerelease\": true";
+    static const char full[] = "\"prerelease\": false";
+    const char *at = strstr(json, flag);
+    size_t head;
+    char *out;
+    assert(at && !strstr(at + 1, flag));
+    head = (size_t)(at - json);
+    *out_length = length - (sizeof(flag) - 1) + (sizeof(full) - 1);
+    out = (char *)malloc(*out_length + 1);
+    assert(out);
+    memcpy(out, json, head);
+    memcpy(out + head, full, sizeof(full) - 1);
+    memcpy(out + head + sizeof(full) - 1, at + sizeof(flag) - 1, length - head - (sizeof(flag) - 1));
+    out[*out_length] = '\0';
+    return out;
+}
+
 static void test_recorded_release_list(void) {
+    size_t recorded_length = 0;
     size_t length = 0;
-    char *json = read_fixture("tests/fixtures/update_check/github_releases_20261028.json", &length);
+    char *recorded = read_fixture("tests/fixtures/update_check/github_releases_20261028.json",
+                                  &recorded_length);
+    char *json;
     NkUpdateRelease release;
     NkUpdateError error;
+    /* v0.0.1 is a GitHub pre-release, which the Early Release channel never offers. */
+    assert(!nk_update_parse_releases(&k_windows, recorded, recorded_length, &release, &error));
+    assert(strcmp(error.code, "UPDATE_NO_RELEASES") == 0);
+    /* Read as a full release, as an Early Release is published. */
+    json = as_full_release(recorded, recorded_length, &length);
+    free(recorded);
     assert(nk_update_parse_releases(&k_windows, json, length, &release, &error));
     assert(strcmp(release.tag, "v0.0.1") == 0);
     assert(strcmp(release.version, "0.0.1") == 0);
-    assert(release.prerelease);
+    assert(!release.prerelease);
     assert(strcmp(release.page_url,
                   "https://github.com/Jstar269/nakagawa-recomp/releases/tag/v0.0.1") == 0);
     assert(strcmp(release.published, "2026-10-28") == 0);
@@ -443,13 +471,13 @@ static void test_synthetic_release_lists(void) {
     assert(parse("[{\"tag_name\":\"v0.0.1\",\"html_url\":\"" PAGE "v0.0.1\",\"assets\":[]},"
                  "{\"tag_name\":\"v0.0.3\",\"draft\":true,\"html_url\":\"" PAGE "v0.0.3\"},"
                  "{\"tag_name\":\"nightly\",\"html_url\":\"https://example.com/\"},"
-                 "{\"tag_name\":\"v0.0.2-rc.1\",\"prerelease\":true,\"html_url\":\"" PAGE
+                 "{\"tag_name\":\"v0.0.2-rc.1\",\"prerelease\":false,\"html_url\":\"" PAGE
                  "v0.0.2-rc.1\",\"body\":\"## Notes\\n\\nSecond **candidate**.\","
                  "\"assets\":[{\"name\":\"nakagawa-recomp-0.0.2-rc.1-windows-x64.zip\","
                  "\"state\":\"uploaded\",\"size\":10,\"browser_download_url\":\"" DOWNLOAD
                  "v0.0.2-rc.1/nakagawa-recomp-0.0.2-rc.1-windows-x64.zip\"}]}]",
                  &release, &error));
-    assert(strcmp(release.tag, "v0.0.2-rc.1") == 0 && release.prerelease);
+    assert(strcmp(release.tag, "v0.0.2-rc.1") == 0 && !release.prerelease);
     assert(release.has_zip && !release.has_checksum && release.zip_digest[0] == '\0');
     assert(strcmp(release.notes, "Second candidate.") == 0);
     /* A release with no Windows ZIP is still the newest release. */
@@ -677,17 +705,57 @@ static void test_nightly_versions(void) {
         assert(!date_stamped(undated[i]));
     }
     assert(!nk_semver_is_date_stamped(NULL));
-    /* By SemVer the Nightly v0.1.1-20261225 is newer than v0.1.0; the Early Release
-       player is offered v0.1.0, in either order. */
-    assert(parse("[{\"tag_name\":\"v0.1.1-20261225\",\"prerelease\":true,\"html_url\":\"" PAGE
+    /* Decision on #5102: Nightlies are GitHub pre-releases. Every pre-release is skipped,
+       whatever its name, including the names the date test misses (a hyphen inside the
+       identifier, no separator, a date in the build metadata); the full release is offered,
+       wherever it stands in the list. */
+    {
+        static const char nightlies[] =
+            "{\"tag_name\":\"v0.2.0-nightly-20261231\",\"prerelease\":true,\"html_url\":\"" PAGE
+            "v0.2.0-nightly-20261231\"},"
+            "{\"tag_name\":\"v0.1.1-20261225-1\",\"prerelease\":true,\"html_url\":\"" PAGE
+            "v0.1.1-20261225-1\"},"
+            "{\"tag_name\":\"v1.0.0-rc20261225\",\"prerelease\":true,\"html_url\":\"" PAGE
+            "v1.0.0-rc20261225\"},"
+            "{\"tag_name\":\"v0.1.1+20261225\",\"prerelease\":true,\"html_url\":\"" PAGE
+            "v0.1.1+20261225\"},"
+            "{\"tag_name\":\"v0.1.2-rc.1\",\"prerelease\":true,\"html_url\":\"" PAGE "v0.1.2-rc.1\"}";
+        static const char full[] =
+            "{\"tag_name\":\"v0.1.0\",\"prerelease\":false,\"html_url\":\"" PAGE "v0.1.0\"}";
+        char list[2048];
+        static const NkUpdateTarget stray = { NK_UPDATE_PLATFORM_WINDOWS_X64,
+                                              (NkUpdateChannel)7 };
+        assert(!date_stamped("v0.2.0-nightly-20261231") && !date_stamped("v0.1.1-20261225-1") &&
+               !date_stamped("v1.0.0-rc20261225") && !date_stamped("v0.1.1+20261225"));
+        snprintf(list, sizeof(list), "[%s,%s]", nightlies, full);
+        assert(parse(list, &release, &error));
+        assert(strcmp(release.tag, "v0.1.0") == 0 && !release.prerelease);
+        snprintf(list, sizeof(list), "[%s,%s]", full, nightlies);
+        assert(parse(list, &release, &error));
+        assert(strcmp(release.tag, "v0.1.0") == 0);
+        /* A channel value that is not one reads as Early Release: no Nightly. */
+        assert(nk_update_parse_releases(&stray, list, strlen(list), &release, &error));
+        assert(strcmp(release.tag, "v0.1.0") == 0);
+        /* Pre-releases only: no release for this player. */
+        snprintf(list, sizeof(list), "[%s]", nightlies);
+        assert(!parse(list, &release, &error) && strcmp(error.code, "UPDATE_NO_RELEASES") == 0);
+    }
+    /* The second guard: a date-stamped name published as a full release is still a
+       Nightly's. By SemVer v0.1.1-20261225 is newer than v0.1.0; v0.1.0 is offered. */
+    assert(parse("[{\"tag_name\":\"v0.1.1-20261225\",\"prerelease\":false,\"html_url\":\"" PAGE
                  "v0.1.1-20261225\"},{\"tag_name\":\"v0.1.0\",\"html_url\":\"" PAGE "v0.1.0\"}]",
                  &release, &error));
     assert(strcmp(release.tag, "v0.1.0") == 0);
+    /* Full releases otherwise count, a release candidate published as one included. */
     assert(parse("[{\"tag_name\":\"v0.1.0\",\"html_url\":\"" PAGE "v0.1.0\"},"
                  "{\"tag_name\":\"v0.2.0-nightly.20261231\",\"html_url\":\"" PAGE
-                 "v0.2.0-nightly.20261231\"},{\"tag_name\":\"v0.1.1-rc.1\",\"html_url\":\"" PAGE
-                 "v0.1.1-rc.1\"}]", &release, &error));
+                 "v0.2.0-nightly.20261231\"},{\"tag_name\":\"v0.1.1-rc.1\",\"prerelease\":false,"
+                 "\"html_url\":\"" PAGE "v0.1.1-rc.1\"}]", &release, &error));
     assert(strcmp(release.tag, "v0.1.1-rc.1") == 0);
+    assert(parse("[{\"tag_name\":\"v0.1.0\",\"html_url\":\"" PAGE "v0.1.0\"},"
+                 "{\"tag_name\":\"v0.1.1\",\"prerelease\":false,\"html_url\":\"" PAGE "v0.1.1\"}]",
+                 &release, &error));
+    assert(strcmp(release.tag, "v0.1.1") == 0);
     /* Nightlies only: no release for this player. */
     assert(!parse("[{\"tag_name\":\"v0.1.1-20261225\",\"html_url\":\"" PAGE "v0.1.1-20261225\"}]",
                   &release, &error));
@@ -1767,20 +1835,99 @@ static void test_redirect_rule(void) {
     assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
                                         &response));
     assert(script.requests == 6 && script.closed == script.opened);
+    /* A sixth redirect that leaves the hosts is handed back like any other, as WinHTTP's
+       transport does: the off-list check comes before the count. */
+    memset(&script, 0, sizeof(script));
+    for (size_t i = 0; i < 5; i++) script_hop(&script, 302, hops[i], NULL);
+    script_hop(&script, 302, "https://example.com/sixth", NULL);
+    assert(package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                       &response));
+    assert(script.requests == 6 && strcmp(response.final_url, "https://example.com/sixth") == 0);
+    assert(response.http_status == 302 && script.closed == 5);
+    response.close(response.context);
+    assert(script.closed == 6);
 
     /* A redirect off the allowed hosts is not followed: it comes back for the caller's
-       check of final_url to refuse. */
+       check of final_url to refuse, without the redirect body's length. */
     memset(&script, 0, sizeof(script));
-    script_hop(&script, 302, "https://example.com/nakagawa-recomp.zip", NULL);
+    script_hop(&script, 302, "https://example.com/nakagawa-recomp.zip", "moved");
     script_hop(&script, 200, NULL, "hello");
     assert(package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
                                        &response));
     assert(script.requests == 1);
     assert(strcmp(response.final_url, "https://example.com/nakagawa-recomp.zip") == 0);
     assert(!package_builder_url_allowed(response.final_url, UPDATE_HOSTS));
-    assert(response.http_status == 302 && !response.has_content_length);
+    assert(response.http_status == 302);
+    assert(!response.has_content_length && response.content_length == 0u);
     response.close(response.context);
     assert(script.closed == 1);
+    /* Hosts that only look like an allowed one, as redirect targets: never asked for. The
+       host is compared whole, in any case, with no user part and no port. */
+    {
+        static const char *const look_alikes[] = {
+            "https://evilgithub.com/x", "https://github.com.example.com/x",
+            "https://github.com@example.com/x", "https://github.com:8443/x",
+            "https://release-assets.githubusercontent.com.example.com/x",
+            "https://githubusercontent.com/x"
+        };
+        for (size_t i = 0; i < sizeof(look_alikes) / sizeof(look_alikes[0]); i++) {
+            memset(&script, 0, sizeof(script));
+            script_hop(&script, 302, look_alikes[i], NULL);
+            script_hop(&script, 200, NULL, "hello");
+            assert(package_http_open_following(scripted_get_once, &script, NULL, start,
+                                               UPDATE_HOSTS, &response));
+            assert(script.requests == 1 && strcmp(response.final_url, look_alikes[i]) == 0);
+            assert(!package_builder_url_allowed(response.final_url, UPDATE_HOSTS));
+            response.close(response.context);
+            /* Nor as the first URL. */
+            memset(&script, 0, sizeof(script));
+            script_hop(&script, 200, NULL, "hello");
+            assert(!package_http_open_following(scripted_get_once, &script, NULL,
+                                                look_alikes[i], UPDATE_HOSTS, &response));
+            assert(script.requests == 0);
+        }
+        /* The same host in capitals is the same host: followed. */
+        memset(&script, 0, sizeof(script));
+        script_hop(&script, 302, "https://GITHUB.COM/x", NULL);
+        script_hop(&script, 200, NULL, "hello");
+        assert(package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                           &response));
+        assert(script.requests == 2 && strcmp(script.requested[1], "https://GITHUB.COM/x") == 0);
+        assert(response.http_status == 200 && strcmp(response.final_url, "https://GITHUB.COM/x") == 0);
+        response.close(response.context);
+    }
+    /* A URL of 2048 characters or more, as Location or as the first URL, fails before it is
+       asked for; 2047 is the longest the transports carry. */
+    {
+        static char url[2100];
+        static const char prefix[] = "https://github.com/";
+        for (size_t length = 2047; length <= 2048; length++) {
+            bool fits = length < 2048;
+            memset(url, 'a', length);
+            memcpy(url, prefix, sizeof(prefix) - 1);
+            url[length] = '\0';
+            memset(&script, 0, sizeof(script));
+            script_hop(&script, 302, url, NULL);
+            script_hop(&script, 200, NULL, "hello");
+            assert(package_http_open_following(scripted_get_once, &script, NULL, start,
+                                               UPDATE_HOSTS, &response) == fits);
+            assert(script.requests == (fits ? 2u : 1u) && script.closed == 1);
+            if (fits) {
+                assert(strcmp(response.final_url, url) == 0);
+                response.close(response.context);
+                assert(script.closed == 2);
+            }
+            memset(&script, 0, sizeof(script));
+            script_hop(&script, 200, NULL, "hello");
+            assert(package_http_open_following(scripted_get_once, &script, NULL, url,
+                                               UPDATE_HOSTS, &response) == fits);
+            assert(script.requests == (fits ? 1u : 0u));
+            if (fits) {
+                assert(strlen(response.final_url) == length);
+                response.close(response.context);
+            }
+        }
+    }
     /* So is a plain-HTTP or relative one. */
     memset(&script, 0, sizeof(script));
     script_hop(&script, 301, "http://github.com/x", NULL);
@@ -1825,11 +1972,18 @@ static void test_redirect_rule(void) {
     assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
                                         &response));
     assert(script.closed == 1);
-    memset(&script, 0, sizeof(script));
-    script_hop(&script, 404, NULL, "not found");
-    assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
-                                        &response));
-    assert(script.closed == 1);
+    {
+        /* Only 200 is an answer: not another success, a partial body or "not modified". */
+        static const int statuses[] = { 404, 204, 206, 304, 300 };
+        for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); i++) {
+            memset(&script, 0, sizeof(script));
+            script_hop(&script, statuses[i], "https://github.com/elsewhere", "body");
+            script_hop(&script, 200, NULL, "hello");
+            assert(!package_http_open_following(scripted_get_once, &script, NULL, start,
+                                                UPDATE_HOSTS, &response));
+            assert(script.requests == 1 && script.closed == 1);
+        }
+    }
     memset(&script, 0, sizeof(script));
     script_hop(&script, 0, NULL, NULL);
     assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,

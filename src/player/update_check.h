@@ -100,8 +100,11 @@ typedef enum {
 } NkUpdatePlatform;
 
 typedef enum {
-    /* Every published version except a date-stamped one (nk_semver_is_date_stamped), which
-       is a Nightly's name: a Nightly is never offered to an Early Release player. */
+    /* Full releases only, as decided on #5102: Early Releases are full GitHub releases and
+       Nightlies are pre-releases in the same repository, so a release GitHub marks
+       "prerelease" is skipped, and so is a date-stamped version (nk_semver_is_date_stamped),
+       a Nightly's name, should one be published as a full release. Until a Nightly channel
+       exists every value is read this way, so a stray value never offers a Nightly. */
     NK_UPDATE_CHANNEL_EARLY_RELEASE = 0
 } NkUpdateChannel;
 
@@ -170,9 +173,9 @@ bool nk_update_is_release_page(const char *url);
 
 /* Picks the newest release for target (NULL: nk_update_host_target()) in a GitHub
    Releases API answer (a JSON array), with target's release file. Drafts and tags that are
-   not versions are skipped, and so are the versions target's channel does not take;
-   pre-releases count. Fails closed when a release names a page or an asset outside this
-   repository. */
+   not versions are skipped, and so are the releases target's channel does not take (the
+   Early Release channel: pre-releases and date-stamped versions). Fails closed when a
+   release names a page or an asset outside this repository. */
 bool nk_update_parse_releases(const NkUpdateTarget *target, const char *json, size_t length,
                               NkUpdateRelease *newest, NkUpdateError *error);
 
@@ -219,11 +222,11 @@ bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error);
 
-/* Downloads the release's Windows ZIP into downloads_dir and verifies it: the
-   checksum file and its two signatures first (nk_update_expected_sha256, with
-   keys; NULL asks for nothing and fails with UPDATE_NO_SIGNING_KEY), then
-   the ZIP. On success out_zip_path names the verified file; on any failure nothing
-   is left behind. progress may cancel by returning false. */
+/* Downloads the release's file for its target (release->zip_name) into downloads_dir and
+   verifies it: the checksum file and its two signatures first (nk_update_expected_sha256,
+   with keys; NULL asks for nothing and fails with UPDATE_NO_SIGNING_KEY), then the file.
+   On success out_zip_path names the verified file; on any failure nothing is left behind.
+   progress may cancel by returning false. */
 bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,

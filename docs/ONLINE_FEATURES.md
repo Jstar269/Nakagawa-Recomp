@@ -70,8 +70,9 @@ replaces the signed `updates.json` design this section held before: the update c
 already are.
 
 - **Settings > Updates.** CHECK FOR UPDATES asks GitHub's public Releases API for this repository once
-  (`src/player/update_check.c`), anonymously. The page shows this version, the newest one (pre-releases count,
-  since every v0.0.x release is one), its date, the release page link and the first lines of its notes.
+  (`src/player/update_check.c`), anonymously. The page shows this version, the newest full release (from
+  v0.1.0 on, pre-releases such as Nightlies are skipped, and so is a version named with a date, such as
+  `0.1.1-20261225`), its date, the release page link and the first lines of its notes.
 - **Check at start** is a switch on that page, off by default (`check_updates_at_start` in `settings.json`).
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
