@@ -657,9 +657,11 @@ static void player_open_next_dropped_disc(PlayerApp *app) {
 
 /* The end of a drop, whether SDL bracketed it with begin and complete or sent a lone file: a
    worker that owns the current game's files ignores it, as a dropped file always was then
-   (nothing waits to open later); otherwise the first disc image opens now. */
+   (nothing waits to open later). During build tools setup even the first image
+   or a long-path refusal waits for the library. */
 static void player_finish_drop(PlayerApp *app) {
     player_app_drop_finish(app);
+    if (app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS) return;
     if (app->wizard.is_extracting || app->psn_conversion_active) {
         player_app_drop_discard(app, "a game is being set up");
         return;
@@ -1195,8 +1197,9 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
             player_app_set_view(app, VIEW_SETTINGS);
         }
     } else if (app->active_view == VIEW_PREREQ_CONSENT ||
-               app->active_view == VIEW_PREREQ_PROGRESS) {
-        player_app_prereq_cancel(app);
+               app->active_view == VIEW_PREREQ_PROGRESS ||
+               app->active_view == VIEW_BUILDING_PACKAGE) {
+        player_app_back_from_build(app);
     } else if (app->active_view == VIEW_CONFIRM_REMOVE_TOOLS) {
         player_app_set_view(app, VIEW_BUILD_CACHE);
     } else if (app->active_view == VIEW_CHEAT_DB || app->active_view == VIEW_CHEAT_DB_BUSY ||
@@ -1226,8 +1229,6 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_close_enhanced_page(app);
     } else if (app->active_view == VIEW_DEVELOPER_LOG) {
         player_app_close_developer_log(app);
-    } else if (app->active_view == VIEW_BUILDING_PACKAGE) {
-        player_app_back_from_build(app);
     } else if (!player_view_is_library(app->active_view)) {
         player_app_set_view(app, VIEW_LIBRARY);
     } else if (from_keyboard) {
@@ -1365,7 +1366,8 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
                letters are typed, and Esc closes them instead of asking to quit. */
             return player_ui_nk_handle_event(next_ui, event);
         } else if (use_next_ui && !event->key.repeat && event->key.key == SDLK_O &&
-                   !app->wizard.is_extracting) {
+                   !app->wizard.is_extracting && player_view_is_library(app->active_view) &&
+                   player_ui_nk_at_library_root(next_ui)) {
             /* The library's shortcuts work the same in the next UI: O adds a
                disc image, S opens Settings, Esc at the library asks to quit. */
             app->request_file_picker = true;
@@ -2859,7 +2861,10 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_OPEN_CONTROLLER:
             player_app_set_view(app, VIEW_CONTROLLER_SETTINGS);
             break;
-        case PLAYER_UI_SETTINGS_OPEN_ONLINE: player_app_set_view(app, VIEW_ONLINE_SETTINGS); break;
+        case PLAYER_UI_SETTINGS_OPEN_ONLINE:
+            app->local_play_notice[0] = '\0';
+            player_app_set_view(app, VIEW_ONLINE_SETTINGS);
+            break;
         case PLAYER_UI_SETTINGS_OPEN_NOTICES: (void)player_app_open_prerequisite_about(app); break;
         case PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS:
             player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
@@ -2902,7 +2907,16 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_REFRESH_ONLINE_PLAY_SERVERS:
             player_online_play_list_start(app, true);
             break;
-        case PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON: (void)player_app_online_play_turn_on(app); break;
+        case PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON:
+            /* The card page shows one card: Local play's while local_play_card is set. */
+            if (app->local_play_card) (void)player_app_local_play_turn_on(app);
+            else (void)player_app_online_play_turn_on(app);
+            break;
+        case PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY:
+            /* Off: the card. On: off at once (#4085). */
+            player_app_set_local_play(app, !app->settings.local_play);
+            break;
+        case PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE: (void)player_app_local_play_card_host(app); break;
         case PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW: player_app_online_play_not_now(app); break;
         case PLAYER_UI_SETTINGS_NEW_CONSOLE_ID: player_online_play_new_console_id(app); break;
         case PLAYER_UI_SETTINGS_TOGGLE_ONLINE:
@@ -2939,6 +2953,16 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_set_view(app, VIEW_PSP_FONTS);
             break;
         case PLAYER_UI_SETTINGS_IMPORT_FONTS: app->request_font_folder_picker = true; break;
+        case PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS:
+            if (s_content_import && s_content_import->font) {
+                content_import_refused(app, true, "Wait for the current font import to finish.");
+            } else {
+                (void)player_app_fonts_import_from_disc(app);
+            }
+            break;
+        case PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS:
+            if (app->active_view == VIEW_PSP_FONTS) app->fonts_page_details = !app->fonts_page_details;
+            break;
         case PLAYER_UI_SETTINGS_REMOVE_FONTS: player_app_fonts_remove_imports(app); break;
         case PLAYER_UI_SETTINGS_PSP_FONTS: (void)player_app_fonts_import_from_psp(app); break;
         case PLAYER_UI_SETTINGS_NONE:
@@ -3189,7 +3213,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             if (op == PLAYER_UI_REBUILD_ALL) {
                 (void)player_app_rebuild_packages(app, NULL);
             } else if (op == PLAYER_UI_REBUILD_NOW && player_app_rebuild_reminder_visible(app)) {
-                (void)player_app_rebuild_packages(app, app->outdated.reminder_disc_id);
+                (void)player_app_rebuild_packages(app, app->outdated.reminder_game.disc_id);
             } else if (op == PLAYER_UI_REBUILD_TITLE && action->title_index < (size_t)app->game_count) {
                 (void)player_app_rebuild_packages(app, app->games[action->title_index].disc_id);
             }
@@ -3288,9 +3312,14 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     /* The build, build tool download and error screens. */
-    if (action->kind == PLAYER_UI_ACTION_CANCEL_BUILD) {
-        player_app_cancel_package_build(app);
-        player_app_set_view(app, VIEW_LIBRARY);
+    if (action->kind == PLAYER_UI_ACTION_CANCEL_BUILD ||
+        action->kind == PLAYER_UI_ACTION_PREREQ_CANCEL) {
+        player_app_back_from_build(app);
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_KEEP_JOB ||
+        action->kind == PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB) {
+        player_app_answer_cancel_job(app, action->kind == PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_LEAVE_BUILD) {
@@ -3299,10 +3328,6 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     }
     if (action->kind == PLAYER_UI_ACTION_PREREQ_ACCEPT) {
         player_app_prereq_accept(app, app->prerequisites.bootstrap_python);
-        return;
-    }
-    if (action->kind == PLAYER_UI_ACTION_PREREQ_CANCEL) {
-        player_app_prereq_cancel(app);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_RECOVER) {
@@ -8496,9 +8521,25 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             snprintf(app->build_session.current_message, sizeof(app->build_session.current_message),
                      "Compiling the translated code");
             app->build_session.elapsed_ms = 1420;
-            package_builder_add_output_line(&app->build_session, "[preflight] PASS: The game and its title file are in order");
-            package_builder_add_output_line(&app->build_session, "[extract] PASS: The game's program files are ready");
-            package_builder_add_output_line(&app->build_session, "[compile] START: Compiling the translated code");
+            {
+                /* The log's lines as nk_cli writes them, through the parser, so the card
+                   marks them as it marks a real build's. */
+                static const char *const steps[] = {
+                    "{\"stage\":\"preflight\",\"status\":\"PASS\","
+                    "\"message\":\"The game and its title file are in order\"}",
+                    "{\"stage\":\"extract\",\"status\":\"PASS\","
+                    "\"message\":\"The game's program files are ready\"}",
+                    "{\"stage\":\"compile\",\"status\":\"START\","
+                    "\"message\":\"Compiling the translated code\"}",
+                };
+                for (size_t step = 0; step < sizeof(steps) / sizeof(steps[0]); ++step) {
+                    PackageProgressEvent step_event;
+                    if (package_builder_parse_progress_line(steps[step], strlen(steps[step]),
+                                                            &step_event)) {
+                        package_builder_apply_event(&app->build_session, &step_event);
+                    }
+                }
+            }
             if (strcmp(test_view, "building-parts") == 0) {
                 /* The compile stage's part count, through the same parser and state
                    machine as a line nk_cli writes. */
@@ -9302,8 +9343,10 @@ static void player_frame_requests(PlayerRun *run) {
     }
     content_import_poll(app);
     player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
-    /* The rest of a drop, one disc image whenever the library is showing again. */
-    if (app->active_view == VIEW_LIBRARY && app->drop_next < app->drop_count) {
+    /* A held drop, or the rest of a batch, when the library is showing again. */
+    if (player_view_is_library(app->active_view) && !app->drop_active &&
+        (app->drop_long_pending || app->drop_next < app->drop_count)) {
+        player_app_drop_show_refusal(app);
         player_open_next_dropped_disc(app);
     }
     if (app->request_font_folder_picker) {

@@ -170,6 +170,9 @@ typedef enum {
     VIEW_CHEAT_DB_BUSY          /* Last value; the UI harness's view mask has 32 bits. */
 } PlayerView;
 
+/* "255.255.255.255/32" and its terminator. */
+#define PLAYER_LOCAL_PLAY_ADDRESS_MAX 20u
+
 typedef enum {
     STATUS_UNIDENTIFIED = NK_STATUS_UNIDENTIFIED,
     STATUS_IDENTIFIED = NK_STATUS_IDENTIFIED,
@@ -181,6 +184,12 @@ typedef enum {
 } GameSupportStatus;
 
 typedef NkGameEntry GameRecord;
+
+/* A library position is valid only until the next sync. Two images can share a disc ID. */
+typedef struct {
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    char iso_path[NK_MAX_PATH];
+} PlayerGameIdentity;
 
 /* Requested client-area geometry in SDL screen/window coordinate units. */
 typedef struct {
@@ -523,6 +532,14 @@ typedef struct {
     /* Added to the game's ports on the wire (0-65535, default NK_RELAY_PORT_OFFSET).
        Players who want to play together need the same value. */
     uint32_t online_play_port_offset;
+    /* Local play (#4085, Experimental): off by default. local_play_address names the room:
+       "a.b.c.d/nn", this device's own address and subnet prefix, when it hosts; "a.b.c.d",
+       the hosting device's address, when it joins. Local play is on only while
+       local_play_consent names local_play_address (the card's TURN ON), and never with
+       Online play: turning either on turns the other off. */
+    bool local_play;
+    char local_play_address[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
+    char local_play_consent[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
     /* The play modes (#2055): "enhanced" and the sparse "title_play" in settings.json,
        additions to schema version 2 as text_size is. A file without them is read from the
        development builds' "ace", "ace_titles" and "enhancement_60hz_discs"
@@ -778,9 +795,9 @@ typedef struct {
     PlayerView return_view;
     bool pick_again; /* Open the disc picker after returning to return_view. */
     char failed_stage[64];
-    /* As long as the launcher's own reason (NkLaunchSession.last_error), which can end with
-       the step that fixes it: Copy details carries it whole. */
-    char boundary_text[2048];
+    /* Copy details carries the whole build failure or launcher reason (2048 bytes
+       including the terminator, as in NkLaunchSession.last_error). */
+    char boundary_text[PACKAGE_BUILD_MESSAGE_LEN];
     char log_file_path[MAX_PATH_LEN];
     /* The game the card is about, for its retry action; "" for none. */
     char subject_disc_id[32];
@@ -1083,7 +1100,7 @@ typedef struct {
     /* The reminder a launch of an outdated game shows. Play anyway is kept
        for the rest of the session, so the same game does not ask again. */
     bool reminder_visible;
-    char reminder_disc_id[MAX_DISC_ID_LEN];
+    PlayerGameIdentity reminder_game;
     int played_anyway_count;
     char played_anyway[64][MAX_DISC_ID_LEN];
 } PlayerOutdatedState;
@@ -1225,6 +1242,7 @@ struct PlayerApp {
     SetupWizardState wizard;
     PlayerPackageBuildPreflight package_build_preflight;
     PackageBuildSession build_session;
+    bool asking_cancel;  /* the question over the build or build tools progress card */
     /* The build session whose failure or cancellation has been shown, so the
        main loop shows it once and the user can leave the card (#1277). */
     uint64_t build_outcome_handled_generation;
@@ -1309,8 +1327,19 @@ struct PlayerApp {
     char online_play_console_id[24];
     bool online_play_console_id_ok;
     char online_play_console_note[160];
+    /* Local play (#4085): whether the consent card open now is Local play's (it shares
+       VIEW_ONLINE_PLAY_CARD and its page with Online play's), and the address it names: ""
+       while this device has no home-network address to host on and none was typed. */
+    bool local_play_card;
+    char local_play_card_address[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
+    /* Local play's last notice (what changed and when it applies), shown as the Local play
+       row's sentence on Online and developer; empty when none. */
+    char local_play_notice[256];
     uint64_t launch_time_ms;
     uint64_t boot_event_read_offset;
+    /* A named boundary before first_frame, while the title process can still be alive. */
+    char startup_stop[sizeof(((GameRecord *)0)->last_startup_stop)];
+    bool startup_stop_open_page;
     bool stalled_game_notice_visible;
     bool stalled_game_notice_dismissed;
     bool stalled_game_notice_raise_requested;
@@ -1360,7 +1389,7 @@ struct PlayerApp {
        this flag; the event loop in main.c opens it. */
     bool request_font_folder_picker;
     bool request_cheat_db_picker;
-    /* Saves > Add a save (#1883) asks for the host folder dialog for games[saves_pick_index];
+    /* Saves > Add a save (#1883) asks for the host folder dialog for saves_pick_game;
        main.c opens it, and the folder picked waits in saves_picked (saves_pick_ready) until
        the Saves dialog takes it. A cancelled dialog leaves nothing. */
     bool request_save_folder_picker;
@@ -1396,7 +1425,7 @@ struct PlayerApp {
     char texpack_page_key[PLAYER_DISC_ID_KEY_LEN];
     char texpack_page_path[NK_MAX_PATH];
     PlayerTexturePackInfo texpack_page_info;
-    int saves_pick_index;
+    PlayerGameIdentity saves_pick_game;
     bool saves_pick_ready;
     char saves_picked[NK_MAX_PATH];
     /* The library card requests a package-status worker retry through this
@@ -1407,6 +1436,7 @@ struct PlayerApp {
        this instead of starting the game from draw code. */
     bool request_launch;
     int request_launch_index;
+    PlayerGameIdentity request_launch_game;
     /* Factory reset's Reset button asked for the reset. The event loop runs
        it, because only it knows which background jobs are still working. */
     bool request_factory_reset;
@@ -1447,6 +1477,7 @@ struct PlayerApp {
     /* Settings > PSP fonts was opened from a game's page (its font note's Get fonts from my
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
+    bool fonts_page_details;
     /* A warning about the settings file or the launcher window (load, fullscreen): every
        Settings page shows it, and it stays while the cause does. */
     char settings_notice[NK_MAX_PATH + 128];
@@ -2674,6 +2705,8 @@ int player_app_count_games_with_disc_id(const PlayerApp *app, const char *disc_i
 /* The card of one image, by its disc ID and file, or -1. */
 int player_app_find_game_by_image(const PlayerApp *app, const char *disc_id,
                                   const char *iso_path);
+PlayerGameIdentity player_game_identity(const GameRecord *game);
+int player_app_resolve_game(const PlayerApp *app, const PlayerGameIdentity *identity);
 
 /* Disc ID of the selected library card, or NULL when no card is selected. The
    per-title controller mapping choice (#520) needs one to name. */
@@ -2847,6 +2880,7 @@ typedef struct {
 } PlayerLaunchWork;
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
+const char *player_package_not_ready_text(NkHostKind host);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
 /* `library` is the library file Remove reads again (player_android_inbox_library_path);
    the steps are given only where it can be read. The rule the result follows is at
@@ -2920,13 +2954,15 @@ NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRec
 /* Advance the running-game session state machine one tick at `now_ms`.
  *
  * Returns true when this tick observed the child's exit and finalized the
- * session. A child that exits before 500 ms of wall time, with a non-zero
+ * session. A named stop before first_frame raises the existing stall notice
+ * while the child is live and stays on that game's page after it exits.
+ * Otherwise a child that exits before 500 ms of wall time, with a non-zero
  * code or before it presented its first frame (BOOT_EVENT phase=first_frame),
  * is reported through the structured RUNTIME_PREMATURE_EXIT error (a clean
  * exit 0 after the first frame is a short successful run, #306); a later
  * non-zero exit becomes
  * RUNTIME_ERROR_EXIT. A child still running PLAYER_GAME_START_TIMEOUT_MS
- * after launch without having written a single boot event never started: the
+ * after launch without a boot event or a named stop never started: the
  * tick stops it, reports RUNTIME_START_TIMEOUT and returns true (#1290).
  * Either way the session's process handles are released and is_game_running
  * is false before returning, so a subsequent launch starts from clean state.
@@ -3077,6 +3113,11 @@ bool player_pick_reply_put(PlayerPickReply *reply, unsigned serial, PlayerPickRe
 PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *serial,
                                             char *text, size_t text_size);
 bool player_app_content_import_matches(const PlayerApp *app, const char *path);
+/* True when the disc's picked file matches the pending content import copy.
+ * Formats its size into copy_size for a direct ISO; leaves copy_size empty for
+ * an expanded compressed image or when no size is known. */
+bool player_app_disc_copy_info(const PlayerApp *app, const GameRecord *game,
+                               char *copy_size, size_t copy_size_cap);
 void player_app_finish_content_import(PlayerApp *app, bool committed);
 void player_app_content_import_inspected(PlayerApp *app);
 void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
@@ -3115,6 +3156,9 @@ bool player_app_recheck_inspected_disc(PlayerApp *app);
    per-slot status and the message. Import reads the folder's .pgf files once each, checks
    them with the native reader, and copies each slot's file into the per-user cache. */
 bool player_app_fonts_import_folder(PlayerApp *app, const char *folder);
+/* The selected library card owns the source of the explicit disc font import. */
+const GameRecord *player_app_fonts_disc(const PlayerApp *app);
+bool player_app_fonts_import_from_disc(PlayerApp *app);
 /* The message for an import's result: how many of its files were imported and, for each one
    that should have been and was not, its name and why, as a warning. A file left out by
    design (NkFontFileOutcome.not_game_font: a PSP's arib.pgf) is named after that and is no
@@ -3316,6 +3360,14 @@ bool player_app_rebuild_queue_paused_path(const PlayerApp *app, char *out, size_
 int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int *out_total);
 /* The library's queue line has something to show: games wait or build. */
 bool player_app_build_queue_has_waiting(const PlayerApp *app);
+/* The library index of the game of queue entry `entry` while the queue still builds it: the
+   one building or one that waits, whose game is in the library; else -1. The queue screen
+   lists these games and no others (a waiting game that left the library is dropped at the
+   queue's next step). */
+int player_app_build_queue_entry_game(const PlayerApp *app, int entry);
+/* The queue screen offers Pause: it lists a game, and the queue is neither paused nor held
+   (scr_build.c draws Pause then, and Resume when paused or held). */
+bool player_app_build_queue_offers_pause(const PlayerApp *app);
 void player_app_rebuild_queue_step(PlayerApp *app);
 bool player_app_rebuild_queue_load(PlayerApp *app);
 bool player_app_rebuild_queue_save(const PlayerApp *app);
@@ -3378,7 +3430,9 @@ void player_app_set_package_revalidation_error(PlayerApp *app, const char *reaso
    of which view is currently visible. */
 void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms);
 void player_app_cancel_package_build(PlayerApp *app);
+/* Back and the visible Cancel button on either build flow card. */
 void player_app_back_from_build(PlayerApp *app);
+void player_app_answer_cancel_job(PlayerApp *app, bool cancel);
 bool player_app_build_ready_for_check(const PlayerApp *app);
 /* Record a finished session once, even if its library entry has gone away. A session whose
    library entry exists now has its package check outstanding until
@@ -3473,6 +3527,9 @@ bool player_app_request_license_folder(PlayerApp *app);
    resolved or created it raises the DATA_DIR_UNAVAILABLE card, returning to
    Settings, and returns false. Other kinds are refused. */
 bool player_app_request_user_folder(PlayerApp *app, NkPathType kind);
+/* Settings > Build tools and cache > Remove build tools. Removed: back to that page, whose
+   notice says so. Refused: a card that says why (the rule for its sentence is above the
+   function). */
 void player_app_remove_prerequisites(PlayerApp *app);
 
 /* Factory reset: the player goes back to a first run by
@@ -3579,6 +3636,31 @@ void player_app_online_play_not_now(PlayerApp *app);
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text);
 /* Whether the settings let a game launched now connect: on, with consent for the server. */
 bool player_app_online_play_consented(const PlayerSettings *settings);
+/* Local play (#4085, Experimental): a home network's devices play together, one hosting the
+   room (src/core/nk_adhoc_lan_host.h) and the others joining it by its address. Its consent
+   card (VIEW_ONLINE_PLAY_CARD with local_play_card set) is the only way to turn it on and names
+   the exact address and role. player_app_set_local_play(app, true) opens the card, hosting on
+   this device's first home-network address; false turns Local play off at once and, while a
+   game runs, ends its room (SR_ADHOC_OFF_FILE). */
+void player_app_set_local_play(PlayerApp *app, bool on);
+/* Whether `address` is a Local play address, and which role: "a.b.c.d/nn" (a private or
+   link-local address that may host, nk_relay_lan_address_ok) hosts; "a.b.c.d" (a private or
+   link-local address) joins. Loopback is refused: no other device could reach it. NULL when
+   it is one, else why not, in words a player can act on. */
+const char *player_local_play_address_problem(const char *address, bool *hosting);
+/* Why `address` cannot be joined ("a.b.c.d", a private or link-local address), or NULL. */
+const char *player_local_play_join_problem(const char *address);
+/* The card's JOIN ANOTHER DEVICE, after the editor's Done: the card names joining the room at
+   `address` ("a.b.c.d"). Refused, with the notice, for anything else. */
+bool player_app_local_play_card_join(PlayerApp *app, const char *address);
+/* The card's HOST HERE: the card names hosting on this device's next home-network address
+   (nk_lan_host_local_addresses), from the first. False, with the notice, when it has none. */
+bool player_app_local_play_card_host(PlayerApp *app);
+/* The card's TURN ON: the card's address becomes the address, the consent and the switch, and
+   Online play turns off. False when no Local play card names an address. */
+bool player_app_local_play_turn_on(PlayerApp *app);
+/* Whether a game launched now uses Local play: on, with consent for the address. */
+bool player_app_local_play_consented(const PlayerSettings *settings);
 /* The wizard's options step: skipping keeps both switches off. */
 void player_app_wizard_skip_options(PlayerApp *app);
 

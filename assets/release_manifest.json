@@ -479,21 +479,22 @@
       "comment": "Private development backend. The public-safe profile uses pgf_unavailable.c and does not redistribute this file."
     },
     {
-      "id": "pgd-amctrl-private-backend",
-      "name": "PGD/amctrl interoperability implementation",
-      "type": "library",
-      "relationship": "OPTIONAL_DEPENDENCY_OF",
+      "id": "pgd-disc-reader",
+      "name": "Disc PGD reader",
+      "type": "source",
+      "relationship": "CONTAINS",
       "presence": "tracked_file",
       "source_path": "src/rt/pgd.c",
-      "license": "NOASSERTION",
+      "upstream_origin": "https://github.com/hrydgard/ppsspp",
+      "license": "GPL-3.0-or-later",
       "notice_path": "NOTICE.md",
-      "disposition": "excluded_pending_qualified_review",
-      "public_scope_included": false,
-      "optional": true,
+      "disposition": "included",
+      "public_scope_included": true,
+      "optional": false,
       "hashes": {
-        "sha256": "95d61eeaa69ffbf2690eafafc369a68036c01b58f4c072e42e94b855caa4270a"
+        "sha256": "dc4e36dae22e434bf62d380d46c4e10a4a4a968717ee4569727a119fd75148ce"
       },
-      "comment": "Private development backend. The public-safe profile uses pgd_unavailable.c and does not redistribute this file."
+      "comment": "The public disc PGD reader, adapted from PPSSPP ext/libkirk/amctrl.c (src/core/PROVENANCE.md). Until 2026-12-17 this path was reserved for a private backend that was retired on 2026-10-25 and is not this file. The pin binds the path to the reviewed bytes: a commit that changes src/rt/pgd.c updates it, so any other file at this path fails tools/test_release_manifest.py."
     },
     {
       "id": "vfpu-lut-tables",
@@ -541,7 +542,7 @@
       "hashes": {
         "sha256": "d4c343248ca7e16a71d00410a882624b90b9339ac44bc93b6cca310613193355"
       },
-      "comment": "Declarations for the excluded PGD/amctrl implementation. Excluded with src/rt/pgd.c; the public-safe profile builds pgd_unavailable.c."
+      "comment": "Declarations of the private PGD/amctrl backend that was retired on 2026-10-25. Stays excluded; the public disc PGD reader src/rt/pgd.c uses src/rt/pgd_api.h instead."
     },
     {
       "id": "pgf-runtime-header",
@@ -575,7 +576,7 @@
       "hashes": {
         "sha256": "026353d488f1e8a8ddef08ed8e920b3052306251c30d28af1f13750fe427299a"
       },
-      "comment": "Python reference implementation from which src/rt/pgd.c was ported. Same unresolved distribution and anti-circumvention questions."
+      "comment": "Python reference implementation from which the retired private backend was ported. Its distribution and anti-circumvention questions were never resolved; the public disc PGD reader src/rt/pgd.c does not come from it."
     },
     {
       "id": "pgd-e2e-harness",

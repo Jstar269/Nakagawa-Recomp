@@ -516,6 +516,12 @@ bool nk_platform_mkdir_p_private(const char *dir_path) {
     return true;
 }
 
+int nk_platform_mkdir_exclusive_private(const char *dir_path) {
+    if (!dir_path || !*dir_path) return -1;
+    if (mkdir(dir_path, 0700) == 0) return 0;
+    return errno == EEXIST ? 1 : -1;
+}
+
 FILE *nk_platform_fopen_private(const char *path, const char *mode) {
     if (!path || !mode || mode[0] != 'w' || strchr(mode, '+') != NULL) return NULL;
     bool exclusive = strchr(mode, 'x') != NULL;
@@ -710,6 +716,42 @@ bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned 
     lock->fd = fd;
     lock->held = true;
     lock->failure = NK_FILE_LOCK_OK;
+    return true;
+}
+
+bool nk_platform_file_lock_probe_existing(const char *path, NkFileLockFailure *failure) {
+    NkFileLockFailure unused;
+    if (!failure) failure = &unused;
+    *failure = NK_FILE_LOCK_IO;
+    if (!path || !*path) return false;
+    /* No O_CREAT: a name that is gone is not a lock that was let go. An unlinked file keeps
+       its holder's flock, and a file made again here would be another one. */
+    int flags = O_RDWR;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = open(path, flags);
+    if (fd < 0) return false;
+    int rc;
+    do {
+        rc = flock(fd, LOCK_EX | LOCK_NB);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        if (errno == EWOULDBLOCK) *failure = NK_FILE_LOCK_HELD;
+        close(fd);
+        return false;
+    }
+    struct stat held;
+    struct stat named;
+    bool same = fstat(fd, &held) == 0 && held.st_nlink != 0 && lstat(path, &named) == 0 &&
+                named.st_dev == held.st_dev && named.st_ino == held.st_ino;
+    flock(fd, LOCK_UN);
+    close(fd);
+    if (!same) return false;
+    *failure = NK_FILE_LOCK_OK;
     return true;
 }
 
@@ -1627,7 +1669,10 @@ static void posix_child_terminate(NkProcessHandle *process) {
             posix_child_wait(process, NK_KILL_GRACE_MS);
         }
     }
-    process->is_active = false;
+    /* is_active stays as the waits left it: true when the child was not reaped, as on
+       Win32. Clearing it here reported a child that outlived the kill (one that left its
+       process group, or is stuck in the kernel) as ended, and its caller dropped the
+       handle while it ran on (#4456). */
 }
 
 static void posix_child_close(NkProcessHandle *process) {

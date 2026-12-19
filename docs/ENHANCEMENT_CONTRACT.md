@@ -713,10 +713,12 @@ declares.
   updates took longer than one VBLANK of host time. If each of them cost exactly one extra period, they alone would
   hold the match at about 57.97 updates a second (59.94 / 1.034). The 57.1 measured needs about 5.0 % of updates to
   cost one (59.94 / 57.1 = 1.050), so those waits are part of the shortfall, not all of it.
-- **Measured, 16.0.0-pre1** (recorded in #4278). Private runs of one match route (the maintainer's copy) on a host
-  loaded by other builds, a different load in each run, so not a same-load comparison: without the site 31.2 to
-  34.5 logic updates a second in the match (3 runs), with it 41.9 to 54.5 (3 runs). Every run with the site is above
-  every run without it. The runs do not show where the rest of the shortfall goes. The site skips the wait only when
+- **Measured, 16.0.0-pre1** (recorded in #4278). Loaded-host figures: private runs of one match route (the
+  maintainer's copy) on a host loaded by other builds, a different load in each run, so not a same-load comparison:
+  without the site 31.20 to 34.52 logic updates a second in the match (3 runs), with it 41.90 to 54.47 (3 runs). Every
+  run with the site is above every run without it. On a quiet PC (one run, 2026-12-18, `main` at e3a4d3d17,
+  the side-serve route) the match ran at a median 59.94 logic updates a second, 59.80 averaged after its first 3 s
+  ([measurements](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-7841694021)). The runs do not show where the rest of the shortfall goes. The site skips the wait only when
   the title's count already shows the VBLANK, that is, once the runtime has delivered it: its VBLANK handler runs at
   a scheduler service point. A VBLANK whose time has passed but that still waits for service is not in the count
   yet. The update then waits, the wait delivers that VBLANK before the thread registers, and the thread waits for
@@ -1778,8 +1780,9 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     hash, where 2.0 clears `ignoreAddress`); a range whose source is larger than 1024 in either direction is not
     read; and the two `skipLastDXT1Blocks` counts are held to the texture's block count and applied only when they
     leave bytes to hash. What is not followed is 2.0's refusal of a `|` in a `[hashes]` value, which names several
-    mip levels here as in the PPSSPP this reader was translated from; whether to accept it stays the maintainer's
-    open decision ([#4137](https://github.com/Jstar269/nakagawa-recomp/issues/4137)).
+    mip levels here as in the PPSSPP this reader was translated from. That is decided: the line keeps working, it is a
+    superset of what 2.0 accepts, and the pack-path check still runs on every level's file
+    ([#4137](https://github.com/Jstar269/nakagawa-recomp/issues/4137)).
   - *Render targets and unreadable sources.* A texture the game renders to, or whose bytes the renderer cannot
     read directly (`tex_source_ptr`), is never hashed or replaced.
   - *Case in a folder.* PPSSPP's folder reader ignores case on every system; this reader opens a folder pack's

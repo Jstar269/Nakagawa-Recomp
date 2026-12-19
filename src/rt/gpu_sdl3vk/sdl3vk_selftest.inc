@@ -913,6 +913,13 @@ static void pause_test_guide_release(SDL_Joystick *joy) {
 }
 
 /* One host poll followed by one game sample, the order a VBLANK sees them in. */
+/* The away periods sdl3vk_take_away_periods hands over; out may be NULL when only the count matters. */
+static unsigned pause_test_take_periods(SrAwayPeriod *out, unsigned cap) {
+    SrAwayPeriod scratch[16];
+    if (!out) { out = scratch; cap = 16u; }
+    return sdl3vk_take_away_periods(out, cap);
+}
+
 static uint32_t pause_test_sample(void) {
     int quit = 0;
     poll_input(&quit);
@@ -1205,11 +1212,18 @@ int sdl3vk_pause_input_selftest(void) {
     (void)pause_test_sample();
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_BACKGROUND,
                 "entering background did not ask for a pause");
+    PAUSE_CHECK(sdl3vk_app_backgrounded(), "taking the request released the background hold");
     PAUSE_CHECK(sdl3vk_window_minimized() == 1,
                 "backgrounded app did not report window minimized");
+    sdl3vk_set_text_claim(1);
+    pause_test_key(SDLK_F1, false);
+    pause_test_back(false);
     bg.type = SDL_EVENT_DID_ENTER_BACKGROUND;
     SDL_PushEvent(&bg);
     (void)pause_test_sample();
+    Sdl3VkKeyEvent key;
+    PAUSE_CHECK(sdl3vk_take_key_events(&key, 1) == 0, "background Back cancelled text entry");
+    sdl3vk_set_text_claim(0);
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
                 "a second background event asked for a second pause");
     bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
@@ -1217,6 +1231,120 @@ int sdl3vk_pause_input_selftest(void) {
     (void)pause_test_sample();
     PAUSE_CHECK(sdl3vk_window_minimized() == 0,
                 "returning to foreground left window minimized");
+    PAUSE_CHECK(!sdl3vk_app_backgrounded(), "foreground left the background hold set");
+    PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 0,
+                "a background seen in its own poll was also reported as missed time");
+
+    /* #4515: both edges in one poll, as Android delivers a Home trip once SDL's blocking pump
+     * returns. The background state never shows, so the time away is reported, once. It runs
+     * from the later of the background event and the end of the last poll to the foreground
+     * event. */
+    const uint64_t left_ns = SDL_GetTicksNS();
+    bg.common.timestamp = left_ns;
+    bg.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+    SDL_PushEvent(&bg);
+    bg.type = SDL_EVENT_DID_ENTER_BACKGROUND;
+    SDL_PushEvent(&bg);
+    bg.common.timestamp = left_ns + 2000000000ull;
+    bg.type = SDL_EVENT_WILL_ENTER_FOREGROUND;
+    SDL_PushEvent(&bg);
+    bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+    SDL_PushEvent(&bg);
+    (void)pause_test_sample();
+    SrAwayPeriod away_period;
+    const unsigned away_count = pause_test_take_periods(&away_period, 1);
+    const uint64_t away_ns = away_count == 1 ? away_period.end_ns - away_period.start_ns : 0u;
+    PAUSE_CHECK(!sdl3vk_app_backgrounded() && away_count == 1 && away_ns > 1900000000ull &&
+                away_ns <= 2000000000ull && away_period.end_ns == left_ns + 2000000000ull &&
+                away_period.start_ns + 1000000000ull >= left_ns,
+                "both edges in one poll reported %u period(s), %llu ns away (want one, about 2 s, "
+                "ending at the foreground event)", away_count, (unsigned long long)away_ns);
+    PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 0, "the time away was reported twice");
+    PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                "a finished away period left a pause request");
+    bg.common.timestamp = 0;
+
+    /* #4515: both edges were queued and the app was already back before this poll began (the
+     * game did not poll while away). Both event times are before the poll's start and after
+     * the last poll's end, so the whole interval between them is the time away, not zero. */
+    {
+        const uint64_t left_before_poll_ns = SDL_GetTicksNS();
+        bg.common.timestamp = left_before_poll_ns;
+        bg.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+        SDL_PushEvent(&bg);
+        bg.type = SDL_EVENT_DID_ENTER_BACKGROUND;
+        SDL_PushEvent(&bg);
+        bg.common.timestamp = left_before_poll_ns + 20000000ull;
+        bg.type = SDL_EVENT_WILL_ENTER_FOREGROUND;
+        SDL_PushEvent(&bg);
+        bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+        SDL_PushEvent(&bg);
+        /* Real time passes before the game polls again, as it does while the app is away. */
+        SDL_Delay(60);
+        (void)pause_test_sample();
+        SrAwayPeriod late_period;
+        const unsigned late_count = pause_test_take_periods(&late_period, 1);
+        const uint64_t late_away_ns = late_count == 1 ? late_period.end_ns - late_period.start_ns : 0u;
+        PAUSE_CHECK(!sdl3vk_app_backgrounded() && late_away_ns > 15000000ull &&
+                    late_away_ns <= 20000000ull,
+                    "both edges queued before the poll reported %llu ns away (want about 20 ms)",
+                    (unsigned long long)late_away_ns);
+        PAUSE_CHECK(late_count == 1 && late_period.start_ns == left_before_poll_ns &&
+                    late_period.end_ns == left_before_poll_ns + 20000000ull,
+                    "an away period queued wholly before the poll is its own two timestamps");
+        PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                    "a finished away period queued before the poll left a pause request");
+        bg.common.timestamp = 0;
+    }
+
+    /* One poll receives alternating 1 ms away and 1 ms foreground intervals. */
+    for (unsigned pairs = 16; pairs <= 17; pairs++) {
+        const uint64_t base = SDL_GetTicksNS(), ms = 1000000ull;
+        for (unsigned i = 0; i < pairs; i++) {
+            bg.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+            bg.common.timestamp = base + (2u * i + 1u) * ms;
+            PAUSE_CHECK(SDL_PushEvent(&bg), "could not queue background %u", i);
+            bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+            bg.common.timestamp = base + (2u * i + 2u) * ms;
+            PAUSE_CHECK(SDL_PushEvent(&bg), "could not queue foreground %u", i);
+        }
+        (void)pause_test_sample();
+        SrAwayPeriod periods[17];
+        const unsigned count = pause_test_take_periods(periods, pairs);
+        uint64_t total = 0;
+        for (unsigned i = 0; i < count && i < pairs; i++) {
+            PAUSE_CHECK(periods[i].start_ns == base + (2u * i + 1u) * ms &&
+                        periods[i].end_ns == base + (2u * i + 2u) * ms,
+                        "pair %u of %u has wrong boundaries", i + 1u, pairs);
+            total += periods[i].end_ns - periods[i].start_ns;
+        }
+        PAUSE_CHECK(count == pairs && total == pairs * ms && !sdl3vk_app_backgrounded(),
+                    "%u pairs reported %u periods and %llu ns away", pairs, count,
+                    (unsigned long long)total);
+        PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 0, "batch was reported twice");
+        bg.common.timestamp = 0;
+    }
+
+    /* Home under a menu has no request edge. Back while away must neither
+     * resume it nor reach the game, even during the return transition. */
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    const int escapes = sink.escapes;
+    bg.type = SDL_EVENT_DID_ENTER_BACKGROUND;
+    SDL_PushEvent(&bg);
+    bg.type = SDL_EVENT_WILL_ENTER_FOREGROUND;
+    SDL_PushEvent(&bg);
+    pause_test_back(false);
+    (void)pause_test_sample();
+    PAUSE_CHECK(sdl3vk_app_backgrounded() && sink.escapes == escapes &&
+                sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                "background Back reached the menu or requested a pause");
+    bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+    SDL_PushEvent(&bg);
+    pause_test_back(false);
+    (void)pause_test_sample();
+    PAUSE_CHECK(!sdl3vk_app_backgrounded() && sdl3vk_input_claimed() && sink.escapes == escapes + 1,
+                "the same menu did not get Back on return");
+    sdl3vk_set_input_claim(NULL, NULL);
 
     if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
     SDL_DetachVirtualJoystick(extra_id);
@@ -5062,6 +5190,56 @@ static int sdl3vk_unsupported_display_selftest(void) {
 }
 #endif
 
+static int selftest_readback_overlay_comp(uint32_t w, uint32_t h, uint32_t *out) {
+    if (!wait_all_present_frames()) return 0;
+    VkBuffer rbuf = VK_NULL_HANDLE;
+    VkDeviceMemory rmem = VK_NULL_HANDLE;
+    void *rmap = NULL;
+    const VkDeviceSize rbytes = (VkDeviceSize)w * (VkDeviceSize)h * 4u;
+    int got = 0;
+    if (overlay_create_host_buf(rbytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rbuf, &rmem, &rmap)) {
+        VkCommandBufferBeginInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        };
+        VkBufferImageCopy bic = {0};
+        bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        bic.imageSubresource.layerCount = 1;
+        bic.imageExtent.width = w;
+        bic.imageExtent.height = h;
+        bic.imageExtent.depth = 1;
+        VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &s_cmd;
+        if (vkResetCommandBuffer(s_cmd, 0) == VK_SUCCESS &&
+            vkBeginCommandBuffer(s_cmd, &bi) == VK_SUCCESS) {
+            vkCmdCopyImageToBuffer(s_cmd, s_ovl_layer_comp_img,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbuf, 1, &bic);
+            VkBufferMemoryBarrier bb = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = rbuf, .offset = 0, .size = rbytes,
+            };
+            vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                 0, 0, NULL, 1, &bb, 0, NULL);
+            if (vkEndCommandBuffer(s_cmd) == VK_SUCCESS &&
+                vkResetFences(s_dev, 1, &s_fence) == VK_SUCCESS &&
+                vkQueueSubmit(s_queue, 1, &si, s_fence) == VK_SUCCESS &&
+                vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS) {
+                memcpy(out, rmap, (size_t)rbytes);
+                got = 1;
+            }
+        }
+    }
+    if (rmap) vkUnmapMemory(s_dev, rmem);
+    if (rbuf) vkDestroyBuffer(s_dev, rbuf, NULL);
+    if (rmem) vkFreeMemory(s_dev, rmem, NULL);
+    return got;
+}
+
 static int sdl3vk_capture_selftest_body(void) {
     int ok = 1;
     int surface_failed = 0;
@@ -5385,6 +5563,149 @@ static int sdl3vk_capture_selftest_body(void) {
                      shown_blit.dstOffsets[0].z != 0 || shown_blit.dstOffsets[1].x != ow ||
                      shown_blit.dstOffsets[1].y != oh || shown_blit.dstOffsets[1].z != 1)) {
             fprintf(stderr, "overlay canvas: a %dx%d image is blitted from %d,%d-%d,%d to "
+                            "%d,%d-%d,%d with filter %d (want 0,0-%d,%d to 0,0-%d,%d, linear)\n",
+                    cw, ch, shown_blit.srcOffsets[0].x, shown_blit.srcOffsets[0].y,
+                    shown_blit.srcOffsets[1].x, shown_blit.srcOffsets[1].y,
+                    shown_blit.dstOffsets[0].x, shown_blit.dstOffsets[0].y,
+                    shown_blit.dstOffsets[1].x, shown_blit.dstOffsets[1].y, (int)shown_filter, cw,
+                    ch, ow, oh);
+            ok = 0;
+        }
+    }
+
+    /* ---- layered pause overlay composite (#5041) --------------------------------------
+     * Base (opaque) and menu (transparent premultiplied-alpha) layers uploaded separately,
+     * composited on the GPU at canvas size (menu + base*(1 - menu.a)), scaled up linearly
+     * when smaller than the swapchain, re-presented with both NULL without uploading,
+     * updated with menu-only (base NULL, preserving base), and checked by GPU readback. */
+    {
+        int ow = 0, oh = 0, orgba = 0, have = 0;
+        int both_r = -9, again_r = -9, menu_only_r = -9, base2_r = -9, stale_r = -9, full_r = -9;
+        uint32_t up_w = 0, up_h = 0, full_w = 0, full_h = 0;
+        VkImageBlit shown_blit;
+        VkFilter shown_filter = VK_FILTER_NEAREST;
+        memset(&shown_blit, 0, sizeof(shown_blit));
+        const int verr0 = sdl3vk_validation_error_count();
+        int cw = 0, ch = 0;
+        int rb_ok = 0, rb2_ok = 0, rb3_ok = 0;
+        if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 && ow >= 6 && oh >= 6) {
+            cw = ow * 2 / 3;
+            ch = oh * 2 / 3;
+            const size_t n = (size_t)(ow + 1) * (size_t)oh;
+            uint32_t *base_px = (uint32_t *)malloc(n * 4u);
+            uint32_t *menu_px = (uint32_t *)malloc(n * 4u);
+            uint32_t *rb_px = (uint32_t *)malloc((size_t)cw * (size_t)ch * 4u);
+            if (base_px && menu_px && rb_px) {
+                have = 1;
+                /* Pixel bytes (c0, c1, c2, a) in memory: same per-byte blend for RGBA and BGRA. */
+                const uint8_t base_c[4] = { 0x30, 0x60, 0x90, 0xFF };
+                const uint8_t opq_c[4]  = { 0xC8, 0x78, 0x28, 0xFF };
+                const uint8_t semi_c[4] = { 0x50, 0x28, 0x14, 0x80 }; /* premultiplied, a=128 */
+                const uint8_t opq2_c[4] = { 0x20, 0xE0, 0x40, 0xFF };
+                const uint8_t base2_c[4] = { 0x70, 0x10, 0xA0, 0xFF };
+                uint32_t base_word = 0, opq_word = 0, semi_word = 0, opq2_word = 0, base2_word = 0;
+                memcpy(&base_word, base_c, 4);
+                memcpy(&opq_word, opq_c, 4);
+                memcpy(&semi_word, semi_c, 4);
+                memcpy(&opq2_word, opq2_c, 4);
+                memcpy(&base2_word, base2_c, 4);
+                for (size_t i = 0; i < n; i++) {
+                    base_px[i] = base_word;
+                    menu_px[i] = 0u;
+                }
+                /* Place opaque pixel at (1, 1) and semi-transparent pixel at (2, 1); (0, 0) stays transparent. */
+                menu_px[(size_t)1 * (size_t)cw + 1u] = opq_word;
+                menu_px[(size_t)1 * (size_t)cw + 2u] = semi_word;
+
+                both_r = sdl3vk_present_overlay_layers(base_px, cw * 4, menu_px, cw * 4, cw, ch);
+                up_w = s_ovl_layer_w;
+                up_h = s_ovl_layer_h;
+                shown_filter = overlay_scale_blit_for(s_ovl_layer_w, s_ovl_layer_h, &shown_blit);
+
+                /* Read back the composite image after waiting present frames. */
+                if (both_r == 1 && selftest_readback_overlay_comp((uint32_t)cw, (uint32_t)ch, rb_px)) {
+                    const uint32_t p_bg = rb_px[0];
+                    const uint32_t p_opq = rb_px[(size_t)1 * (size_t)cw + 1u];
+                    const uint32_t p_semi = rb_px[(size_t)1 * (size_t)cw + 2u];
+                    uint8_t got[4];
+                    memcpy(got, &p_semi, 4);
+                    int semi_ok = 1;
+                    for (int c = 0; c < 4; c++) {
+                        int exp = (int)semi_c[c] +
+                                  ((int)base_c[c] * (255 - (int)semi_c[3]) + 127) / 255;
+                        if (exp > 255) exp = 255;
+                        int diff = (int)got[c] - exp;
+                        if (diff < -1 || diff > 1) semi_ok = 0;
+                    }
+                    rb_ok = (p_bg == base_word && p_opq == opq_word && semi_ok);
+                    if (!rb_ok) {
+                        fprintf(stderr, "overlay layers: readback mismatch bg=0x%08x (want 0x%08x) "
+                                        "opq=0x%08x (want 0x%08x) semi=0x%08x\n",
+                                p_bg, base_word, p_opq, opq_word, p_semi);
+                    }
+                }
+
+                /* Repeat with both NULL (no upload), then menu-only update (base NULL). */
+                again_r = sdl3vk_present_overlay_layers(NULL, 0, NULL, 0, 0, 0);
+                menu_px[(size_t)1 * (size_t)cw + 1u] = opq2_word;
+                menu_only_r = sdl3vk_present_overlay_layers(NULL, 0, menu_px, cw * 4, cw, ch);
+                if (menu_only_r == 1 &&
+                    selftest_readback_overlay_comp((uint32_t)cw, (uint32_t)ch, rb_px)) {
+                    rb2_ok = (rb_px[0] == base_word &&
+                              rb_px[(size_t)1 * (size_t)cw + 1u] == opq2_word);
+                    if (!rb2_ok) {
+                        fprintf(stderr, "overlay layers: menu-only readback mismatch "
+                                        "bg=0x%08x (want 0x%08x) opq2=0x%08x (want 0x%08x)\n",
+                                rb_px[0], base_word, rb_px[(size_t)1 * (size_t)cw + 1u], opq2_word);
+                    }
+                }
+
+                /* A second base at the same canvas size (the Scaling row recomposes the frozen
+                 * frame): it must replace the first, and the menu layer must stay as it was. */
+                for (size_t i = 0; i < (size_t)cw * (size_t)ch; i++) base_px[i] = base2_word;
+                base2_r = sdl3vk_present_overlay_layers(base_px, cw * 4, NULL, 0, cw, ch);
+                if (base2_r == 1 &&
+                    selftest_readback_overlay_comp((uint32_t)cw, (uint32_t)ch, rb_px)) {
+                    rb3_ok = (rb_px[0] == base2_word &&
+                              rb_px[(size_t)1 * (size_t)cw + 1u] == opq2_word);
+                    if (!rb3_ok) {
+                        fprintf(stderr, "overlay layers: new-base readback mismatch "
+                                        "bg=0x%08x (want 0x%08x) opq2=0x%08x (want 0x%08x)\n",
+                                rb_px[0], base2_word, rb_px[(size_t)1 * (size_t)cw + 1u], opq2_word);
+                    }
+                }
+                for (size_t i = 0; i < n; i++) base_px[i] = base_word;
+
+                stale_r = sdl3vk_present_overlay_layers(base_px, (ow + 1) * 4, menu_px, (ow + 1) * 4,
+                                                        ow + 1, oh);
+                full_r = sdl3vk_present_overlay_layers(base_px, ow * 4, menu_px, ow * 4, ow, oh);
+                full_w = s_ovl_layer_w;
+                full_h = s_ovl_layer_h;
+            }
+            free(base_px);
+            free(menu_px);
+            free(rb_px);
+            sdl3vk_overlay_release();
+        }
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        if (!have || both_r != 1 || up_w != (uint32_t)cw || up_h != (uint32_t)ch || !rb_ok ||
+            again_r != 1 || menu_only_r != 1 || !rb2_ok || base2_r != 1 || !rb3_ok || stale_r != 2 || full_r != 1 ||
+            full_w != (uint32_t)ow || full_h != (uint32_t)oh || verrors != 0) {
+            fprintf(stderr, "overlay layers: a %dx%d window: %dx%d both=%d (want 1), uploaded %ux%u, "
+                            "readback=%d, repeat=%d (want 1), menu_only=%d (want 1) readback2=%d, "
+                            "new_base=%d (want 1) readback3=%d, larger=%d (want 2), full=%d (want 1) uploaded %ux%u, %d validation error(s)\n",
+                    ow, oh, cw, ch, both_r, up_w, up_h, rb_ok, again_r, menu_only_r, rb2_ok,
+                    base2_r, rb3_ok, stale_r, full_r, full_w, full_h, verrors);
+            ok = 0;
+        }
+        if (have && (shown_filter != VK_FILTER_LINEAR ||
+                     shown_blit.srcOffsets[0].x != 0 || shown_blit.srcOffsets[0].y != 0 ||
+                     shown_blit.srcOffsets[0].z != 0 || shown_blit.srcOffsets[1].x != cw ||
+                     shown_blit.srcOffsets[1].y != ch || shown_blit.srcOffsets[1].z != 1 ||
+                     shown_blit.dstOffsets[0].x != 0 || shown_blit.dstOffsets[0].y != 0 ||
+                     shown_blit.dstOffsets[0].z != 0 || shown_blit.dstOffsets[1].x != ow ||
+                     shown_blit.dstOffsets[1].y != oh || shown_blit.dstOffsets[1].z != 1)) {
+            fprintf(stderr, "overlay layers: a %dx%d composite is blitted from %d,%d-%d,%d to "
                             "%d,%d-%d,%d with filter %d (want 0,0-%d,%d to 0,0-%d,%d, linear)\n",
                     cw, ch, shown_blit.srcOffsets[0].x, shown_blit.srcOffsets[0].y,
                     shown_blit.srcOffsets[1].x, shown_blit.srcOffsets[1].y,
