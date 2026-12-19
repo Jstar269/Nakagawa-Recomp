@@ -35,7 +35,7 @@ summary names none of it.
   does not establish compatibility with another title. Analyzer executable
   spans and manifest-derived build settings now have one explicit owner
   ([`docs/TITLE_CODEGEN_PLAN.md`](TITLE_CODEGEN_PLAN.md)).
-- PGD-protected files on a disc image you added are read in memory (Experimental; [#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)):
+- PGD-protected files on a disc image you added are read in memory, automatically, with no setting ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)):
   every runtime build links the disc PGD reader `src/rt/pgd.c`, which takes the per-file key from the
   game at run time and writes no decrypted file; console-bound PGD stays refused. Of amctrl,
   the public tree carries a decrypt-only subset,
