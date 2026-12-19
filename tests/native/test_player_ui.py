@@ -8645,8 +8645,10 @@ class NativePlayerUiTests(unittest.TestCase):
         outlasts the 1.5 s the old script gave it) keeps the script honest. On Linux the
         same steps unpack the Linux archive with the system's tar (#5102): its one folder
         becomes the new version's, the player still a program."""
+        # The page draws the downloaded text before Install is pressed (WAIT_MS), as in
+        # test_update_page_names_the_data_of_each_kind_of_copy, so the run reports it.
         events = self.UPDATE_TO_DOWNLOAD + (
-            f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "KEY_RETURN",
+            f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=300", "KEY_RETURN",
             f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=300")
         run, steps, requests = self.update_run(
             "updates", events, {}, env_extra={"NK_UI_TEST_UPDATE_REQUEST_DELAY_MS": "600"})

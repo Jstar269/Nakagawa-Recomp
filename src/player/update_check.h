@@ -274,7 +274,7 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
    unpacks the archive, whose files sit under one folder named like target_dir's last
    component. Before anything in it is read, staging must hold only its mark and that
    folder, and nothing under it may be a link (symbolic or hard), a device, a pipe or a
-   socket (UPDATE_INSTALL_INCOMPLETE otherwise); bin/nakagawa_player must be a program.
+   socket, else UPDATE_INSTALL_INCOMPLETE; bin/nakagawa_player must be a program.
    That folder then becomes target_dir and the staging folder, holding only its mark, is
    removed. Elsewhere UPDATE_PLATFORM_UNSUPPORTED. */
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
