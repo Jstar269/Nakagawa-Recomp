@@ -1726,12 +1726,6 @@
         "player"
       ]
     },
-    "HASH_UNAVAILABLE": {
-      "stage": "host",
-      "in": [
-        "player"
-      ]
-    },
     "HOMEBREW_KEPT_COPY_NOT_DELETED": {
       "stage": "host",
       "in": [
@@ -2398,7 +2392,8 @@
   "retired": {
     "ANALYSIS_FAILED": "never emitted",
     "ANALYZER_FAILURE_UNCLASSIFIED": "replaced by named analyze-stage codes and ANALYZER_INTERNAL_ERROR",
-    "ANALYZER_VARIABLE_IMPORTS_UNSUPPORTED": "variable imports are linked at run time (#308)"
+    "ANALYZER_VARIABLE_IMPORTS_UNSUPPORTED": "variable imports are linked at run time (#308)",
+    "HASH_UNAVAILABLE": "a download's SHA-256 is the project's own, which cannot fail to start (#5102)"
   },
   "stop_boundaries": {
     "names": {

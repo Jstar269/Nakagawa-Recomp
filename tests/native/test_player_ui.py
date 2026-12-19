@@ -2155,7 +2155,11 @@ def write_update_fixture(
     import io
     import zipfile
 
-    name = f"nakagawa-recomp-{version}-windows-x64.zip"
+    # The release file a player on this host takes (update_check.h, nk_update_asset_name):
+    # the Windows ZIP on Windows, the Linux archive on Linux. Only Windows downloads it, so
+    # its bytes are the ZIP's on every host.
+    platform_file = "windows-x64.zip" if sys.platform == "win32" else "linux-x64.tar.gz"
+    name = f"nakagawa-recomp-{version}-{platform_file}"
     files = {"bin/nakagawa_player.exe": b"synthetic player\n", "START HERE.txt": b"synthetic\n"}
     listed = dict(files)
     if missing_file:
@@ -8495,7 +8499,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("available", names)
         self.assertEqual(requests[0], UPDATE_RELEASES_URL)
         if sys.platform != "win32":
-            # No native download or SHA-256 check off Windows: the release page only.
+            # No install off Windows yet (#5102): the release page only.
             self.assertEqual(names, ["available"], steps)
             self.assertEqual(len(requests), 1)
             self.assertIn(f"open_url=https://github.com/Jstar269/nakagawa-recomp/releases/tag/v{UPDATE_NEWER_VERSION}",
@@ -13759,7 +13763,8 @@ class PlayerUiStringSourceTests(unittest.TestCase):
     })
     # File names and download fields the update check formats, never shown as words.
     UPDATE_CHECK_FILE_NAMES = frozenset({
-        '"nakagawa-recomp-%s-windows-x64.zip"', '"%s.sha256"', '"%s.minisig"', '"%s.minisig2"',
+        '"nakagawa-recomp-%s-windows-x64.zip"', '"nakagawa-recomp-%s-linux-x64.tar.gz"',
+        '"nakagawa-recomp-%s-android-arm64.apk"', '"%s.sha256"', '"%s.minisig"', '"%s.minisig2"',
         '"%s.partial"',
         '"%.*s%cSTART HERE.txt"', '"%.*s%cunins000.exe"', '"%s\\\\SHA256SUMS.txt"', '"SHA256SUMS.txt"',
         '"%s\\\\tar.exe"', '"%s\\\\bin\\\\nakagawa_player.exe"', '"bin\\\\nakagawa_player.exe"',

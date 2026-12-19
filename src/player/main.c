@@ -1789,8 +1789,9 @@ static int SDLCALL player_update_thread_main(void *userdata) {
     PlayerUpdateJob *job = (PlayerUpdateJob *)userdata;
     switch (job->kind) {
         case PLAYER_UPDATE_JOB_CHECK:
-            job->ok = nk_update_check(job->transport, job->transport_context, NK_PLAYER_VERSION,
-                                      &job->check, &job->error);
+            /* NULL: this build's platform, on the Early Release channel. */
+            job->ok = nk_update_check(NULL, job->transport, job->transport_context,
+                                      NK_PLAYER_VERSION, &job->check, &job->error);
             break;
         case PLAYER_UPDATE_JOB_DOWNLOAD:
             job->ok = nk_update_download(job->transport, job->transport_context, &job->release,

@@ -24,6 +24,7 @@
 #include "nk_platform.h"
 #include "native_test_isolation.h"
 #include "nk_shared_helpers.h"   /* NkSha256 */
+#include "nk_achievements.h"     /* NK_ACH_USER_AGENT_MAX */
 #include "monocypher.h"
 #include "monocypher-ed25519.h"
 
@@ -40,6 +41,7 @@
 #include <string.h>
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
+#include <bcrypt.h>   /* the download's SHA-256 before #5102, compared below */
 #else
 #include <unistd.h>
 #endif
@@ -52,6 +54,11 @@ static int g_skipped = 0;
 /* The v0.0.1 ZIP's published .sha256 asset, byte for byte. */
 static const char k_recorded_checksum[] =
     RECORDED_ZIP_SHA256 "  nakagawa-recomp-0.0.1-windows-x64.zip\r\n";
+
+/* The release lists below name the Windows ZIP: a Windows player's target, given on every
+   host so the same answers are read the same way wherever the test runs. */
+static const NkUpdateTarget k_windows = { NK_UPDATE_PLATFORM_WINDOWS_X64,
+                                          NK_UPDATE_CHANNEL_EARLY_RELEASE };
 
 /* ---- minisign signatures by a TEST-ONLY key --------------------------------------- */
 
@@ -363,7 +370,7 @@ static void test_recorded_release_list(void) {
     char *json = read_fixture("tests/fixtures/update_check/github_releases_20261028.json", &length);
     NkUpdateRelease release;
     NkUpdateError error;
-    assert(nk_update_parse_releases(json, length, &release, &error));
+    assert(nk_update_parse_releases(&k_windows, json, length, &release, &error));
     assert(strcmp(release.tag, "v0.0.1") == 0);
     assert(strcmp(release.version, "0.0.1") == 0);
     assert(release.prerelease);
@@ -406,7 +413,7 @@ static void test_recorded_release_list(void) {
             NkUpdateCheckResult result;
             memset(&net, 0, sizeof(net));
             add_answer(&net, NK_UPDATE_RELEASES_URL, json, length);
-            assert(nk_update_check(fake_open, &net, versions[i], &result, &error));
+            assert(nk_update_check(&k_windows, fake_open, &net, versions[i], &result, &error));
             assert(result.newer == newer[i]);
             assert(strcmp(result.newest.tag, "v0.0.1") == 0);
             assert(net.request_count == 1 && net.closes == 1);
@@ -425,7 +432,7 @@ static void test_recorded_release_list(void) {
 #define DOWNLOAD "https://github.com/Jstar269/nakagawa-recomp/releases/download/"
 
 static bool parse(const char *json, NkUpdateRelease *release, NkUpdateError *error) {
-    return nk_update_parse_releases(json, strlen(json), release, error);
+    return nk_update_parse_releases(&k_windows, json, strlen(json), release, error);
 }
 
 static void test_synthetic_release_lists(void) {
@@ -542,6 +549,166 @@ static void test_synthetic_release_lists(void) {
     assert(!parse("not json", &release, &error));
     assert(strcmp(error.code, "UPDATE_ANSWER_UNREADABLE") == 0);
     printf("[UPDATE_CHECK_TEST] synthetic release lists: PASS\n");
+}
+
+/* ---- Targets: the file each platform takes (#5102) ------------------------------- */
+
+/* One uploaded asset of release v<version>, named as tools/stage_install.py names them. */
+#define ASSET(version, file)                                                              \
+    "{\"name\":\"nakagawa-recomp-" version "-" file "\",\"state\":\"uploaded\",\"size\":10,"  \
+    "\"browser_download_url\":\"" DOWNLOAD "v" version "/nakagawa-recomp-" version "-" file "\"}"
+
+/* A release with every platform's file and checksum, the Windows installer and the
+   prerequisite sources beside them. */
+static const char k_every_platform[] =
+    "[{\"tag_name\":\"v1.0.0\",\"html_url\":\"" PAGE "v1.0.0\",\"assets\":["
+    ASSET("1.0.0", "windows-x64-setup.exe") "," ASSET("1.0.0", "prerequisite-sources.zip") ","
+    ASSET("1.0.0", "android-arm64.apk") "," ASSET("1.0.0", "android-arm64.apk.sha256") ","
+    ASSET("1.0.0", "linux-x64.tar.gz") "," ASSET("1.0.0", "linux-x64.tar.gz.sha256") ","
+    ASSET("1.0.0", "windows-x64.zip") "," ASSET("1.0.0", "windows-x64.zip.sha256") "]}]";
+
+/* A release with the Linux archive only. */
+static const char k_linux_only[] =
+    "[{\"tag_name\":\"v1.0.0\",\"html_url\":\"" PAGE "v1.0.0\",\"assets\":["
+    ASSET("1.0.0", "linux-x64.tar.gz") "," ASSET("1.0.0", "linux-x64.tar.gz.sha256") "]}]";
+
+static void test_release_targets(void) {
+    static const struct {
+        NkUpdatePlatform platform;
+        const char *file;
+    } platforms[] = {
+        { NK_UPDATE_PLATFORM_WINDOWS_X64, "nakagawa-recomp-1.0.0-windows-x64.zip" },
+        { NK_UPDATE_PLATFORM_LINUX_X64, "nakagawa-recomp-1.0.0-linux-x64.tar.gz" },
+        { NK_UPDATE_PLATFORM_ANDROID_ARM64, "nakagawa-recomp-1.0.0-android-arm64.apk" },
+    };
+    NkUpdateRelease release;
+    NkUpdateError error;
+    char name[128];
+    char url[256];
+    for (size_t i = 0; i < sizeof(platforms) / sizeof(platforms[0]); i++) {
+        NkUpdateTarget target = { platforms[i].platform, NK_UPDATE_CHANNEL_EARLY_RELEASE };
+        assert(nk_update_asset_name(platforms[i].platform, "1.0.0", name, sizeof(name)));
+        assert(strcmp(name, platforms[i].file) == 0);
+        /* Each target takes its own platform's file and checksum, and no other. */
+        assert(nk_update_parse_releases(&target, k_every_platform, strlen(k_every_platform),
+                                        &release, &error));
+        assert(strcmp(release.tag, "v1.0.0") == 0);
+        assert(release.has_zip && release.has_checksum);
+        assert(strcmp(release.zip_name, platforms[i].file) == 0);
+        snprintf(url, sizeof(url), DOWNLOAD "v1.0.0/%s", platforms[i].file);
+        assert(strcmp(release.zip_url, url) == 0);
+        snprintf(url, sizeof(url), DOWNLOAD "v1.0.0/%s.sha256", platforms[i].file);
+        assert(strcmp(release.checksum_url, url) == 0);
+        /* A release without this platform's file is still the newest one, with its page
+           and no download. */
+        assert(nk_update_parse_releases(&target, k_linux_only, strlen(k_linux_only), &release,
+                                        &error));
+        assert(strcmp(release.tag, "v1.0.0") == 0);
+        assert(release.has_zip == (platforms[i].platform == NK_UPDATE_PLATFORM_LINUX_X64));
+        assert(release.has_checksum == release.has_zip);
+    }
+    /* A platform no release builds for: the newest release, never a file. */
+    {
+        NkUpdateTarget none = { NK_UPDATE_PLATFORM_NONE, NK_UPDATE_CHANNEL_EARLY_RELEASE };
+        assert(nk_update_parse_releases(&none, k_every_platform, strlen(k_every_platform),
+                                        &release, &error));
+        assert(strcmp(release.tag, "v1.0.0") == 0 && !release.has_zip && !release.has_checksum);
+        assert(release.zip_name[0] == '\0' && release.zip_url[0] == '\0');
+    }
+    /* No name without a platform, a version, a version that is a tag's, or the room. */
+    memset(name, 'X', sizeof(name));
+    assert(!nk_update_asset_name(NK_UPDATE_PLATFORM_NONE, "1.0.0", name, sizeof(name)));
+    assert(name[0] == '\0');
+    assert(!nk_update_asset_name(NK_UPDATE_PLATFORM_LINUX_X64, NULL, name, sizeof(name)));
+    assert(!nk_update_asset_name(NK_UPDATE_PLATFORM_LINUX_X64, "", name, sizeof(name)));
+    assert(!nk_update_asset_name(NK_UPDATE_PLATFORM_LINUX_X64, "1.0.0/../x", name, sizeof(name)));
+    assert(name[0] == '\0');
+    assert(!nk_update_asset_name(NK_UPDATE_PLATFORM_WINDOWS_X64, "1.0.0", name,
+                                 sizeof("nakagawa-recomp-1.0.0-windows-x64.zip") - 1));
+    assert(name[0] == '\0');
+    assert(nk_update_asset_name(NK_UPDATE_PLATFORM_WINDOWS_X64, "1.0.0", name,
+                                sizeof("nakagawa-recomp-1.0.0-windows-x64.zip")));
+    /* This build's own target, which a NULL target means. */
+    {
+        NkUpdateTarget host = nk_update_host_target();
+        NkUpdatePlatform expected = NK_UPDATE_PLATFORM_NONE;
+#if (defined(_WIN32) || defined(_WIN64)) && (defined(__x86_64__) || defined(_M_X64))
+        expected = NK_UPDATE_PLATFORM_WINDOWS_X64;
+#elif defined(__ANDROID__) && defined(__aarch64__)
+        expected = NK_UPDATE_PLATFORM_ANDROID_ARM64;
+#elif defined(__linux__) && !defined(__ANDROID__) && defined(__x86_64__)
+        expected = NK_UPDATE_PLATFORM_LINUX_X64;
+#endif
+        assert(host.platform == expected);
+        assert(host.channel == NK_UPDATE_CHANNEL_EARLY_RELEASE);
+        assert(nk_update_parse_releases(NULL, k_every_platform, strlen(k_every_platform),
+                                        &release, &error));
+        assert(release.has_zip == (expected != NK_UPDATE_PLATFORM_NONE));
+        if (release.has_zip) {
+            assert(nk_update_asset_name(expected, "1.0.0", name, sizeof(name)));
+            assert(strcmp(release.zip_name, name) == 0);
+        }
+    }
+    printf("[UPDATE_CHECK_TEST] release file per platform: PASS\n");
+}
+
+/* ---- Nightly versions: never offered to an Early Release player (#5102) ----------- */
+
+static bool date_stamped(const char *text) {
+    NkSemver version;
+    assert(nk_semver_parse(text, &version));
+    return nk_semver_is_date_stamped(&version);
+}
+
+static void test_nightly_versions(void) {
+    static const char *const dated[] = {
+        "0.1.1-20261225", "v0.1.1-20261225", "0.2.0-nightly.20261231", "1.0.0-20260101.2",
+        "0.1.1-20261225+build.4"
+    };
+    static const char *const undated[] = {
+        "0.1.0", "0.1.1-rc.1", "0.1.1-dev", "0.1.1-2026122", "0.1.1-202612250",
+        "0.1.1-20261325", "0.1.1-20261200", "0.1.1-20261232", "0.1.1-20260001",
+        "0.1.1-x20261225", "0.1.1-rc.20261325", "20261225.0.0"
+    };
+    NkUpdateRelease release;
+    NkUpdateError error;
+    for (size_t i = 0; i < sizeof(dated) / sizeof(dated[0]); i++) assert(date_stamped(dated[i]));
+    for (size_t i = 0; i < sizeof(undated) / sizeof(undated[0]); i++) {
+        assert(!date_stamped(undated[i]));
+    }
+    assert(!nk_semver_is_date_stamped(NULL));
+    /* By SemVer the Nightly v0.1.1-20261225 is newer than v0.1.0; the Early Release
+       player is offered v0.1.0, in either order. */
+    assert(parse("[{\"tag_name\":\"v0.1.1-20261225\",\"prerelease\":true,\"html_url\":\"" PAGE
+                 "v0.1.1-20261225\"},{\"tag_name\":\"v0.1.0\",\"html_url\":\"" PAGE "v0.1.0\"}]",
+                 &release, &error));
+    assert(strcmp(release.tag, "v0.1.0") == 0);
+    assert(parse("[{\"tag_name\":\"v0.1.0\",\"html_url\":\"" PAGE "v0.1.0\"},"
+                 "{\"tag_name\":\"v0.2.0-nightly.20261231\",\"html_url\":\"" PAGE
+                 "v0.2.0-nightly.20261231\"},{\"tag_name\":\"v0.1.1-rc.1\",\"html_url\":\"" PAGE
+                 "v0.1.1-rc.1\"}]", &release, &error));
+    assert(strcmp(release.tag, "v0.1.1-rc.1") == 0);
+    /* Nightlies only: no release for this player. */
+    assert(!parse("[{\"tag_name\":\"v0.1.1-20261225\",\"html_url\":\"" PAGE "v0.1.1-20261225\"}]",
+                  &release, &error));
+    assert(strcmp(error.code, "UPDATE_NO_RELEASES") == 0);
+    /* A Nightly's page outside this repository still fails the whole answer closed. */
+    assert(!parse("[{\"tag_name\":\"v0.1.1-20261225\",\"html_url\":\"https://example.com/\"},"
+                  "{\"tag_name\":\"v0.1.0\",\"html_url\":\"" PAGE "v0.1.0\"}]", &release, &error));
+    assert(strcmp(error.code, "UPDATE_ANSWER_UNEXPECTED") == 0);
+    /* The check: a v0.1.0 player sees no newer release while a Nightly is the newest. */
+    {
+        static const char list[] =
+            "[{\"tag_name\":\"v0.1.1-20261225\",\"html_url\":\"" PAGE "v0.1.1-20261225\"},"
+            "{\"tag_name\":\"v0.1.0\",\"html_url\":\"" PAGE "v0.1.0\"}]";
+        FakeNet net;
+        NkUpdateCheckResult result;
+        memset(&net, 0, sizeof(net));
+        add_answer(&net, NK_UPDATE_RELEASES_URL, list, strlen(list));
+        assert(nk_update_check(&k_windows, fake_open, &net, "0.1.0", &result, &error));
+        assert(!result.newer && strcmp(result.newest.tag, "v0.1.0") == 0);
+    }
+    printf("[UPDATE_CHECK_TEST] Nightly versions: PASS\n");
 }
 
 static void test_short_notes(void) {
@@ -935,7 +1102,7 @@ static void test_check_failures(void) {
     memset(&net, 0, sizeof(net));
     add_answer(&net, NK_UPDATE_RELEASES_URL, big, 2);
     net.answers[0].reachable = false;
-    assert(!nk_update_check(fake_open, &net, "0.0.1", &result, &error));
+    assert(!nk_update_check(NULL, fake_open, &net, "0.0.1", &result, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
     assert(strcmp(error.title, "Couldn't reach GitHub") == 0);
     assert(net.request_count == 1);   /* no retry */
@@ -943,7 +1110,7 @@ static void test_check_failures(void) {
     memset(&net, 0, sizeof(net));
     add_answer(&net, NK_UPDATE_RELEASES_URL, big, 2);
     net.answers[0].final_url = "https://example.com/releases";
-    assert(!nk_update_check(fake_open, &net, "0.0.1", &result, &error));
+    assert(!nk_update_check(NULL, fake_open, &net, "0.0.1", &result, &error));
     assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.closes == 1);
     /* A redirect that names an allowed host as userinfo, or adds a port: still another
        host, refused, and nothing more is asked. */
@@ -956,7 +1123,7 @@ static void test_check_failures(void) {
             memset(&net, 0, sizeof(net));
             add_answer(&net, NK_UPDATE_RELEASES_URL, big, 2);
             net.answers[0].final_url = disguised[i];
-            assert(!nk_update_check(fake_open, &net, "0.0.1", &result, &error));
+            assert(!nk_update_check(NULL, fake_open, &net, "0.0.1", &result, &error));
             assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0);
             assert(net.request_count == 1 && net.closes == 1);
         }
@@ -968,7 +1135,7 @@ static void test_check_failures(void) {
         add_answer(&net, NK_UPDATE_RELEASES_URL, big, 2);
         net.answers[0].misdeclared = true;
         net.answers[0].declared_length = declared;
-        assert(!nk_update_check(fake_open, &net, "0.0.1", &result, &error));
+        assert(!nk_update_check(NULL, fake_open, &net, "0.0.1", &result, &error));
         assert(strcmp(error.code, "UPDATE_NO_RELEASES") == 0 && net.closes == 1);
     }
     /* An answer larger than any release list. */
@@ -978,13 +1145,13 @@ static void test_check_failures(void) {
         unsigned char *huge = (unsigned char *)calloc(size, 1);
         assert(huge);
         add_answer(&net, NK_UPDATE_RELEASES_URL, huge, size);
-        assert(!nk_update_check(fake_open, &net, "0.0.1", &result, &error));
+        assert(!nk_update_check(NULL, fake_open, &net, "0.0.1", &result, &error));
         assert(strcmp(error.code, "UPDATE_ANSWER_TOO_LARGE") == 0 && net.closes == 1);
         free(huge);
     }
     /* A build without a comparable version asks nothing. */
     memset(&net, 0, sizeof(net));
-    assert(!nk_update_check(fake_open, &net, "dev", &result, &error));
+    assert(!nk_update_check(NULL, fake_open, &net, "dev", &result, &error));
     assert(strcmp(error.code, "UPDATE_VERSION_UNKNOWN") == 0 && net.request_count == 0);
     printf("[UPDATE_CHECK_TEST] check failures: PASS\n");
 }
@@ -1100,7 +1267,8 @@ static void test_download(void) {
         for (size_t i = 0; i < 4; i++) {
             assert(strcmp(net.hosts[i], "github.com;release-assets.githubusercontent.com") == 0);
         }
-#if defined(_WIN32) || defined(_WIN64)
+        /* On every host (#5102): the download's SHA-256 is the project's own, so a given
+           transport's download is verified and kept off Windows too. */
         assert(ok && strcmp(zip, expected_zip) == 0);
         {
             char saved[8] = { 0 };
@@ -1109,12 +1277,6 @@ static void test_download(void) {
             fclose(file);
             assert(memcmp(saved, "hello", 5) == 0);
         }
-#else
-        /* Linux has no native transport or SHA-256 check yet: the download is
-           refused and leaves nothing behind. */
-        assert(!ok && strcmp(error.code, "UPDATE_PLATFORM_UNSUPPORTED") == 0);
-        assert(!nk_platform_file_exists(expected_zip));
-#endif
     }
 
     /* A tampered checksum file under a good signature: stop before the ZIP. */
@@ -1223,11 +1385,7 @@ static void test_download(void) {
     add_answer(&net, release.zip_url, "hello", 5);
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), &error));
-#if defined(_WIN32) || defined(_WIN64)
     assert(strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0);
-#else
-    assert(strcmp(error.code, "UPDATE_PLATFORM_UNSUPPORTED") == 0);
-#endif
     assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
     {
         char partial[NATIVE_TEST_PATH_MAX + 200];
@@ -1343,6 +1501,382 @@ static void test_download(void) {
                                zip, sizeof(zip), &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
     printf("[UPDATE_CHECK_TEST] download verification: PASS\n");
+}
+
+/* ---- The download's SHA-256, the same on every host (#5102) ----------------------- */
+
+/* package_builder_download_verified over size bytes served by the fake transport, against
+   the pinned digest sha256. The code it fails with goes to code. */
+static bool verify_bytes(const unsigned char *bytes, size_t size, const char *sha256,
+                         char *code, size_t code_size) {
+    PackagePrerequisite item;
+    FakeNet net;
+    char destination[NATIVE_TEST_PATH_MAX + 32];
+    char message[512];
+    bool ok;
+    memset(&item, 0, sizeof(item));
+    snprintf(item.name, sizeof(item.name), "hash vector");
+    snprintf(item.host, sizeof(item.host), "github.com");
+    snprintf(item.allowed_hosts, sizeof(item.allowed_hosts), "github.com");
+    snprintf(item.url, sizeof(item.url), DOWNLOAD "v0.0.2/vector.bin");
+    snprintf(item.sha256, sizeof(item.sha256), "%s", sha256);
+    item.size_bytes = size;
+    snprintf(destination, sizeof(destination), "%s%cvector.bin", native_test_get_root(),
+             nk_platform_path_separator());
+    (void)nk_remove_utf8(destination);
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, item.url, bytes, size);
+    ok = package_builder_download_verified(&item, destination, fake_open, &net, NULL, NULL,
+                                           code, code_size, message, sizeof(message));
+    assert(net.request_count == 1 && net.closes == 1);
+    /* Kept only when it matched; never a .part left behind. */
+    assert(nk_platform_file_exists(destination) == ok);
+    {
+        char partial[NATIVE_TEST_PATH_MAX + 40];
+        snprintf(partial, sizeof(partial), "%s.part", destination);
+        assert(!nk_platform_file_exists(partial));
+    }
+    (void)nk_remove_utf8(destination);
+    return ok;
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+/* The digest as the download computed it before #5102: Windows CNG, in the same calls. */
+static void cng_sha256_hex(const unsigned char *bytes, size_t size, char hex_out[65]) {
+    static const char hex[] = "0123456789abcdef";
+    BCRYPT_ALG_HANDLE algorithm = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    unsigned char *object = NULL;
+    unsigned char digest[32];
+    DWORD object_size = 0;
+    DWORD result_size = 0;
+    assert(BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, NULL, 0) >= 0);
+    assert(BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH, (PUCHAR)&object_size,
+                             sizeof(object_size), &result_size, 0) >= 0);
+    object = (unsigned char *)malloc(object_size);
+    assert(object);
+    assert(BCryptCreateHash(algorithm, &hash, object, object_size, NULL, 0, 0) >= 0);
+    for (size_t done = 0; done < size;) {   /* in the download's 64 KiB reads */
+        size_t count = size - done < 65536u ? size - done : 65536u;
+        assert(BCryptHashData(hash, (PUCHAR)(bytes + done), (ULONG)count, 0) >= 0);
+        done += count;
+    }
+    assert(BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0);
+    BCryptDestroyHash(hash);
+    free(object);
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+    for (size_t i = 0; i < 32; i++) {
+        hex_out[i * 2] = hex[digest[i] >> 4];
+        hex_out[i * 2 + 1] = hex[digest[i] & 15];
+    }
+    hex_out[64] = '\0';
+}
+#endif
+
+static void test_download_hash(void) {
+    /* FIPS 180-2 appendix B: "abc", the 448-bit message, and a million "a". */
+    static const char two_block[] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    const size_t million = 1000000u;
+    unsigned char *a_million = (unsigned char *)malloc(million);
+    unsigned char *noise;
+    const size_t noise_size = 200003u;   /* odd, and over three 64 KiB reads */
+    uint32_t state = 0x5102u;
+    char code[64];
+    char vector[65];
+    assert(a_million);
+    memset(a_million, 'a', million);
+    assert(verify_bytes((const unsigned char *)"abc", 3,
+                        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                        code, sizeof(code)));
+    assert(verify_bytes((const unsigned char *)two_block, strlen(two_block),
+                        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+                        code, sizeof(code)));
+    assert(verify_bytes(a_million, million,
+                        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+                        code, sizeof(code)));
+    /* A digest written in capitals is the same digest. */
+    assert(verify_bytes((const unsigned char *)"abc", 3,
+                        "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+                        code, sizeof(code)));
+    /* One digit off: the download is discarded. */
+    snprintf(vector, sizeof(vector), "%s",
+             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd1");
+    assert(!verify_bytes(a_million, million, vector, code, sizeof(code)));
+    assert(strcmp(code, "HASH_MISMATCH") == 0);
+    noise = (unsigned char *)malloc(noise_size);
+    assert(noise);
+    for (size_t i = 0; i < noise_size; i++) {   /* xorshift32 */
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        noise[i] = (unsigned char)state;
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    /* The digest Windows CNG gives the same bytes is the one the download accepts. */
+    cng_sha256_hex((const unsigned char *)"abc", 3, vector);
+    assert(strcmp(vector, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+    cng_sha256_hex(a_million, million, vector);
+    assert(verify_bytes(a_million, million, vector, code, sizeof(code)));
+    cng_sha256_hex(noise, noise_size, vector);
+    assert(verify_bytes(noise, noise_size, vector, code, sizeof(code)));
+#endif
+    /* The same digest from the helper the download now uses, on every host. */
+    {
+        static const char hex[] = "0123456789abcdef";
+        uint8_t digest[32];
+        sha256_of(noise, noise_size, digest);
+        for (size_t i = 0; i < 32; i++) {
+            vector[i * 2] = hex[digest[i] >> 4];
+            vector[i * 2 + 1] = hex[digest[i] & 15];
+        }
+        vector[64] = '\0';
+        assert(verify_bytes(noise, noise_size, vector, code, sizeof(code)));
+        noise[noise_size / 2] ^= 1u;
+        assert(!verify_bytes(noise, noise_size, vector, code, sizeof(code)));
+        assert(strcmp(code, "HASH_MISMATCH") == 0);
+    }
+    free(noise);
+    free(a_million);
+    printf("[UPDATE_CHECK_TEST] download SHA-256 on every host: PASS\n");
+}
+
+/* ---- The redirect rule a host's one-request client shares (#5102) ------------------ */
+
+typedef struct {
+    int status;             /* 0: no answer */
+    const char *location;
+    const char *body;
+} ScriptedHop;
+
+typedef struct {
+    ScriptedHop hops[8];
+    size_t hop_count;
+    size_t requests;
+    char requested[8][512];
+    char user_agent[160];
+    int opened;
+    int closed;
+    const char *body;
+    size_t offset;
+} HopScript;
+
+static bool hop_read(void *context, unsigned char *buffer, size_t capacity, size_t *bytes_read) {
+    HopScript *script = (HopScript *)context;
+    size_t left = strlen(script->body) - script->offset;
+    size_t count = left < capacity ? left : capacity;
+    memcpy(buffer, script->body + script->offset, count);
+    script->offset += count;
+    *bytes_read = count;
+    return true;
+}
+
+static void hop_closed(void *context) {
+    ((HopScript *)context)->closed++;
+}
+
+static bool scripted_get_once(void *context, const char *url, const char *user_agent,
+                              PackageHttpHop *hop) {
+    HopScript *script = (HopScript *)context;
+    const ScriptedHop *answer;
+    assert(script->requests < 8);
+    snprintf(script->requested[script->requests], sizeof(script->requested[0]), "%s", url);
+    snprintf(script->user_agent, sizeof(script->user_agent), "%s", user_agent);
+    if (script->requests >= script->hop_count) {
+        script->requests++;
+        return false;
+    }
+    answer = &script->hops[script->requests++];
+    if (answer->status == 0) return false;
+    hop->status = answer->status;
+    hop->location = answer->location;
+    hop->has_content_length = answer->body != NULL;
+    hop->content_length = answer->body ? strlen(answer->body) : 0u;
+    hop->context = script;
+    hop->read = hop_read;
+    hop->close = hop_closed;
+    script->body = answer->body ? answer->body : "";
+    script->offset = 0;
+    script->opened++;
+    return true;
+}
+
+static void script_hop(HopScript *script, int status, const char *location, const char *body) {
+    assert(script->hop_count < 8);
+    script->hops[script->hop_count].status = status;
+    script->hops[script->hop_count].location = location;
+    script->hops[script->hop_count].body = body;
+    script->hop_count++;
+}
+
+/* A PackageHttpOpen over the script, as a host's transport is built on the rule. */
+static bool following_open(void *context, const char *url, const char *allowed_hosts,
+                           PackageHttpResponse *response) {
+    return package_http_open_following(scripted_get_once, context, NULL, url, allowed_hosts,
+                                       response);
+}
+
+#define UPDATE_HOSTS "github.com;release-assets.githubusercontent.com"
+#define ASSET_HOST "https://release-assets.githubusercontent.com/"
+
+static void test_redirect_rule(void) {
+    static const char start[] = DOWNLOAD "v0.0.2/nakagawa-recomp-0.0.2-windows-x64.zip";
+    static const char *const hops[] = {
+        ASSET_HOST "1", DOWNLOAD "2", ASSET_HOST "3", ASSET_HOST "4", ASSET_HOST "5",
+        ASSET_HOST "6"
+    };
+    static const int redirect_codes[] = { 301, 302, 303, 307, 308 };
+    PackageHttpOptions options;
+    PackageHttpResponse response;
+    HopScript script;
+    unsigned char body[16];
+    size_t got = 0;
+
+    /* No redirect: the answer itself, with the default user agent. */
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 200, NULL, "hello");
+    assert(package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                       &response));
+    assert(strcmp(response.final_url, start) == 0 && response.http_status == 200);
+    assert(response.has_content_length && response.content_length == 5u);
+    assert(response.read(response.context, body, sizeof(body), &got) && got == 5u);
+    assert(memcmp(body, "hello", 5) == 0);
+    assert(strcmp(script.user_agent, "NakagawaRecomp/PrerequisiteBootstrap") == 0);
+    response.close(response.context);
+    assert(script.requests == 1 && script.opened == 1 && script.closed == 1);
+
+    /* Five redirects, each code that redirects, each target allowed: followed, and each
+       answer it leaves is closed. */
+    memset(&script, 0, sizeof(script));
+    for (size_t i = 0; i < 5; i++) script_hop(&script, redirect_codes[i], hops[i], NULL);
+    script_hop(&script, 200, NULL, "hello");
+    options.user_agent = "NakagawaRecomp/0.0.2 (test)";
+    options.cancel = NULL;
+    assert(package_http_open_following(scripted_get_once, &script, &options, start,
+                                       UPDATE_HOSTS, &response));
+    assert(strcmp(response.final_url, hops[4]) == 0 && response.http_status == 200);
+    assert(script.requests == 6 && script.closed == 5);
+    for (size_t i = 0; i < 5; i++) assert(strcmp(script.requested[i + 1], hops[i]) == 0);
+    assert(strcmp(script.user_agent, "NakagawaRecomp/0.0.2 (test)") == 0);
+    response.close(response.context);
+    assert(script.closed == 6);
+
+    /* A sixth redirect fails, and nothing more is asked for. */
+    memset(&script, 0, sizeof(script));
+    for (size_t i = 0; i < 6; i++) script_hop(&script, 302, hops[i], NULL);
+    script_hop(&script, 200, NULL, "hello");
+    assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                        &response));
+    assert(script.requests == 6 && script.closed == script.opened);
+
+    /* A redirect off the allowed hosts is not followed: it comes back for the caller's
+       check of final_url to refuse. */
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 302, "https://example.com/nakagawa-recomp.zip", NULL);
+    script_hop(&script, 200, NULL, "hello");
+    assert(package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                       &response));
+    assert(script.requests == 1);
+    assert(strcmp(response.final_url, "https://example.com/nakagawa-recomp.zip") == 0);
+    assert(!package_builder_url_allowed(response.final_url, UPDATE_HOSTS));
+    assert(response.http_status == 302 && !response.has_content_length);
+    response.close(response.context);
+    assert(script.closed == 1);
+    /* So is a plain-HTTP or relative one. */
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 301, "http://github.com/x", NULL);
+    assert(package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                       &response));
+    assert(script.requests == 1 && !package_builder_url_allowed(response.final_url, UPDATE_HOSTS));
+    response.close(response.context);
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 307, "/x", NULL);
+    assert(package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                       &response));
+    assert(script.requests == 1 && strcmp(response.final_url, "/x") == 0);
+    response.close(response.context);
+
+    /* A start outside the hosts, or not HTTPS, is never asked for. */
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 200, NULL, "hello");
+    assert(!package_http_open_following(scripted_get_once, &script, NULL,
+                                        "https://example.com/x", UPDATE_HOSTS, &response));
+    assert(!package_http_open_following(scripted_get_once, &script, NULL,
+                                        "http://github.com/x", UPDATE_HOSTS, &response));
+    assert(script.requests == 0);
+    /* Nor is anything with a user agent longer than a transport carries. */
+    {
+        char long_agent[NK_ACH_USER_AGENT_MAX + 1];
+        memset(long_agent, 'a', sizeof(long_agent) - 1);
+        long_agent[sizeof(long_agent) - 1] = '\0';
+        options.user_agent = long_agent;
+        assert(!package_http_open_following(scripted_get_once, &script, &options, start,
+                                            UPDATE_HOSTS, &response));
+        assert(response.refused && script.requests == 0);
+    }
+
+    /* A redirect without a Location, any status but 200, and no answer all fail. */
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 302, NULL, NULL);
+    assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                        &response));
+    assert(script.closed == 1);
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 302, "", NULL);
+    assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                        &response));
+    assert(script.closed == 1);
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 404, NULL, "not found");
+    assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                        &response));
+    assert(script.closed == 1);
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 0, NULL, NULL);
+    assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                        &response));
+    assert(script.requests == 1 && script.opened == 0 && script.closed == 0);
+
+    /* The update's own download on the rule: verified through GitHub's redirects to its
+       asset host, and refused when one leaves the hosts. */
+    {
+        TestSigner signer = test_key(TEST_SIGNER_LABEL);
+        NkUpdateRelease release = synthetic_release();
+        NkUpdateError error;
+        char sig[512];
+        const char *sig2;
+        char downloads[NATIVE_TEST_PATH_MAX];
+        char zip[NATIVE_TEST_PATH_MAX + 64];
+        char expected_zip[NATIVE_TEST_PATH_MAX + 192];
+        sign_minisig(&signer, k_good_checksum, strlen(k_good_checksum), false,
+                     TEST_TRUSTED_COMMENT, sig, sizeof(sig));
+        sig2 = sign_minisig2(&signer, k_good_checksum, strlen(k_good_checksum),
+                             TEST_TRUSTED_COMMENT);
+        snprintf(downloads, sizeof(downloads), "%s%cdownloads", native_test_get_root(),
+                 nk_platform_path_separator());
+        snprintf(expected_zip, sizeof(expected_zip), "%s%c%s", downloads,
+                 nk_platform_path_separator(), release.zip_name);
+        (void)nk_remove_utf8(expected_zip);
+        memset(&script, 0, sizeof(script));
+        script_hop(&script, 302, ASSET_HOST "checksum", NULL);
+        script_hop(&script, 200, NULL, k_good_checksum);
+        script_hop(&script, 200, NULL, sig);
+        script_hop(&script, 200, NULL, sig2);
+        script_hop(&script, 302, ASSET_HOST "zip", NULL);
+        script_hop(&script, 200, NULL, "hello");
+        assert(nk_update_download(following_open, &script, &release, &signer.keys, downloads,
+                                  NULL, NULL, zip, sizeof(zip), &error));
+        assert(strcmp(zip, expected_zip) == 0 && script.requests == 6);
+        assert(script.closed == script.opened);
+        (void)nk_remove_utf8(expected_zip);
+        memset(&script, 0, sizeof(script));
+        script_hop(&script, 302, "https://example.com/checksum", NULL);
+        assert(!nk_update_download(following_open, &script, &release, &signer.keys, downloads,
+                                   NULL, NULL, zip, sizeof(zip), &error));
+        assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0);
+        assert(script.requests == 1 && script.closed == 1);
+        assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
+    }
+    printf("[UPDATE_CHECK_TEST] redirect rule: PASS\n");
 }
 
 /* ---- The install folder ---------------------------------------------------------- */
@@ -1750,11 +2284,15 @@ int main(void) {
     test_versions();
     test_recorded_release_list();
     test_synthetic_release_lists();
+    test_release_targets();
+    test_nightly_versions();
     test_short_notes();
     test_checksums();
     test_signatures();
     test_check_failures();
     test_download();
+    test_download_hash();
+    test_redirect_rule();
     test_install_folder();
     test_interrupted_install_staging();
 #if defined(_WIN32) || defined(_WIN64)
