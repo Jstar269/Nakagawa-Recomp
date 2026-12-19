@@ -1156,6 +1156,10 @@ static int s_umd_io_synthetic_enabled;
 static const uint32_t s_pgd_fixture_lba = 47u;
 static uint8_t s_pgd_fixture[0x90 + 80];
 static uint32_t s_pgd_size = sizeof(s_pgd_fixture);
+/* #5124: a synthetic PSP-EDAT disc member, "disc0:/synthetic.edat", in the next sector. */
+static const uint32_t s_edata_fixture_lba = 48u;
+static uint8_t s_edata_fixture[0x120 + 80];
+static uint32_t s_edata_size = sizeof(s_edata_fixture);
 static int s_umd_io_ms0_alias_enabled;
 static const char *const s_psmf_synthetic_path = "disc0:/media/synthetic.psmf";
 /* Disc files the module-identity test loads by path, present only while it asks: the
@@ -1185,6 +1189,12 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
         strcmp(guest_path, "disc0:/synthetic-pgd.bin") == 0) {
         if (out_lba) *out_lba = s_pgd_fixture_lba;
         if (out_size) *out_size = s_pgd_size;
+        return 0;
+    }
+    if (s_umd_io_synthetic_enabled && guest_path &&
+        strcmp(guest_path, "disc0:/synthetic.edat") == 0) {
+        if (out_lba) *out_lba = s_edata_fixture_lba;
+        if (out_size) *out_size = s_edata_size;
         return 0;
     }
     if (s_umd_io_synthetic_enabled && guest_path) {
@@ -1237,6 +1247,8 @@ static uint8_t umd_synthetic_byte(uint64_t position) {
     const uint64_t sector = position / 2048u, offset = position % 2048u;
     if (sector == s_pgd_fixture_lba && offset < sizeof(s_pgd_fixture))
         return s_pgd_fixture[offset];
+    if (sector == s_edata_fixture_lba && offset < sizeof(s_edata_fixture))
+        return s_edata_fixture[offset];
     if (sector == 16u && offset < sizeof(pvd)) return pvd[offset];
     return (uint8_t)(sector * 31u + offset * 7u + 1u);
 }
@@ -6065,6 +6077,234 @@ finish:
     s_umd_io_synthetic_enabled = 0;
 }
 
+/* #5124: sceNpDrmEdataSetupKey and sceNpDrmEdataGetDataSize on a synthetic PSP-EDAT file, from
+ * the disc and from the Memory Stick. Every key is made up here (the reader takes them through
+ * sr_pgd_test_use_keys): the DNAS key, the three amctrl constants and the three KIRK rows of the
+ * DRM BB MAC and cipher. The file is a "\0PSPEDAT" header and a flag-2 PGD whose version key is
+ * only in its MAC_70, as a game's EDAT carries it. */
+enum {
+    NID_NPDRM_EDATA_SETUP_KEY = 0x08d98894u,
+    NID_NPDRM_EDATA_GET_DATA_SIZE = 0x219ef5ccu,
+    NID_NPDRM_EDATA_SET_LICENSEE = 0xa1336091u,
+    NID_NPDRM_EDATA_CLEAR_LICENSEE = 0x9b745542u,
+    EDATA_TEST_PLAIN = 69u,
+};
+
+static NkKeystore *edata_test_keys(unsigned dnas_seed) {
+    static const char *const names[7] = {
+        "kirk.keyvault.56", "kirk.keyvault.57", "kirk.keyvault.99", "amctrl.loc_1CD4",
+        "amctrl.loc_1CE4", "amctrl.loc_1CF4", "amctrl.dnas_key1A90"};
+    char json[1024];
+    size_t at = (size_t)snprintf(json, sizeof(json),
+                                 "{\"format\":\"nakagawa-psp-keystore-1\",\"entries\":{");
+    for (unsigned i = 0; i < 7u; i++) {
+        unsigned seed = i == 6u ? dnas_seed : 0x30u + i;
+        at += (size_t)snprintf(json + at, sizeof(json) - at, "%s\"%s\":\"", i ? "," : "", names[i]);
+        for (unsigned b = 0; b < 16u; b++)
+            at += (size_t)snprintf(json + at, sizeof(json) - at, "%02x",
+                                   (unsigned)(uint8_t)(0x5au ^ (seed * 29u + b * 13u)));
+        at += (size_t)snprintf(json + at, sizeof(json) - at, "\"");
+    }
+    at += (size_t)snprintf(json + at, sizeof(json) - at, "}}");
+    NkKeystore *ks = nk_keystore_create();
+    char err[160];
+    if (!ks || at >= sizeof(json) || nk_keystore_load_json(ks, json, at, err, sizeof(err))) {
+        nk_keystore_free(ks);
+        return NULL;
+    }
+    return ks;
+}
+
+static int edata_fixture_mac(NkPspCtx *ctx, uint8_t *h, int type, int end, const uint8_t *key) {
+    MAC_KEY mac;
+    if (sceDrmBBMacInit(ctx, &mac, type) || sceDrmBBMacUpdate(ctx, &mac, h, end) ||
+        sceDrmBBMacFinal(ctx, &mac, h + end, key)) return 0;
+    return type == 1 || kirk4(ctx, h + end, h + end, 16, 0x63) == KIRK_OPERATION_SUCCESS;
+}
+
+/* The EDAT in s_edata_fixture: 69 bytes of 3i+7 in blocks of 32, under version key vkey. */
+static int edata_fixture_make(NkPspCtx *ctx, int type, const uint8_t vkey[16]) {
+    const uint8_t *fixed = NULL;
+    size_t len = 0;
+    CIPHER_KEY cipher;
+    uint8_t *h = s_edata_fixture + 0x90;
+    memset(s_edata_fixture, 0, sizeof(s_edata_fixture));
+    memcpy(s_edata_fixture, "\0PSPEDAT", 8);
+    memcpy(s_edata_fixture + 0x10, "EP0000-TEST00000_00-SYNTHETICEDAT000", 36);
+    memcpy(h, "\0PGD", 4);
+    h[4] = type == 1 ? 1 : 2;
+    h[8] = 1;
+    for (unsigned i = 0; i < 16; i++) {
+        h[0x10 + i] = (uint8_t)(42 + i);
+        h[0x30 + i] = (uint8_t)(90 - i);
+    }
+    h[0x44] = EDATA_TEST_PLAIN;
+    h[0x48] = 32;
+    h[0x4c] = 0x90;
+    for (unsigned i = 0; i < EDATA_TEST_PLAIN; i++) h[0x90 + i] = (uint8_t)(3 * i + 7);
+    return !sceDrmBBCipherInit(ctx, &cipher, 1, 2, h + 0x30, vkey, 0) &&
+           !sceDrmBBCipherUpdate(ctx, &cipher, h + 0x90, 80) &&
+           !sceDrmBBCipherFinal(&cipher) &&
+           !sceDrmBBCipherInit(ctx, &cipher, 1, 2, h + 0x10, vkey, 0) &&
+           !sceDrmBBCipherUpdate(ctx, &cipher, h + 0x30, 0x30) &&
+           !sceDrmBBCipherFinal(&cipher) &&
+           edata_fixture_mac(ctx, h, type, 0x70, vkey) &&
+           !nk_psp_need(ctx, "amctrl.dnas_key1A90", &fixed, &len) && len == 16 &&
+           edata_fixture_mac(ctx, h, type, 0x80, fixed);
+}
+
+static uint32_t edata_call(uint32_t nid, uint32_t fd) {
+    CpuState cpu = {0};
+    cpu.r[4] = fd;
+    return sr_syscall(&cpu, nid);
+}
+
+/* One setup call that returns error; cause, when given, is the named line it prints. */
+static void edata_refusal(uint32_t fd, uint32_t error, const char *cause, const char *what) {
+    FILE *capture = NULL;
+    int saved = -1;
+    char output[2048] = "";
+    int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+    uint32_t got = edata_call(NID_NPDRM_EDATA_SETUP_KEY, fd);
+    if (capturing) hle_data_stderr_capture_end(capture, saved, output, sizeof(output));
+    expect(got == error && (!cause || strstr(output, cause)), what);
+}
+
+static int edata_reads_plain(uint32_t fd, uint32_t from, uint32_t count) {
+    if (ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, count) != count) return 0;
+    for (uint32_t i = 0; i < count; i++)
+        if (MEM_R8(MS_CELL_BACK + i) != (uint8_t)(3u * (from + i) + 7u)) return 0;
+    return 1;
+}
+
+static void test_npdrm_edata_setup(void) {
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_umd_io_synthetic_enabled = 1;
+    const uint32_t invalid = 0x80510204u;
+    uint32_t high = 0, fd = 0;
+    uint8_t vkey[16];
+    for (unsigned i = 0; i < sizeof(vkey); i++) vkey[i] = (uint8_t)(5 * i + 1);
+    NkKeystore *ks = edata_test_keys(0x40u), *other = edata_test_keys(0x41u);
+    NkPspCtx ctx;
+    expect(ks && other, "EDAT: the made-up KeyStores load");
+    if (!ks || !other) goto finish;
+    nk_psp_ctx_init(&ctx, ks);
+    sr_pgd_test_use_keys(ks);
+    expect(sr_hle_test_is_registered(NID_NPDRM_EDATA_SETUP_KEY) &&
+               sr_hle_test_is_registered(NID_NPDRM_EDATA_GET_DATA_SIZE),
+           "EDAT: sceNpDrmEdataSetupKey and sceNpDrmEdataGetDataSize are registered");
+    expect(edata_fixture_make(&ctx, 1, vkey), "EDAT: the type 1 fixture is sealed");
+    s_edata_size = sizeof(s_edata_fixture);
+    (void)edata_call(NID_NPDRM_EDATA_CLEAR_LICENSEE, 0u);
+
+    fd = ms_cell_path_call(MS_CELL_OPEN, "disc0:/synthetic.edat", 0x40000001u);
+    expect(fd >= 3 && fd < 64, "EDAT: the synthetic disc member opens");
+    expect(ms_cell_seek64(fd, 8, 0, &high) == 8, "EDAT: seek before setup");
+    edata_refusal(fd, 0x80550901u, "SEMANTIC_BOUNDARY: EDATA_LICENSEE_KEY_UNSET",
+                  "EDAT: setup before sceNpDrmSetLicenseeKey returns 0x80550901 by name");
+    uint8_t licensee[16];
+    for (unsigned i = 0; i < sizeof(licensee); i++) licensee[i] = (uint8_t)(0xc0u + i);
+    fd_guest_copy(MS_CELL_IOCTL_OUT, licensee, sizeof(licensee));
+    {
+        CpuState cpu = {0};
+        cpu.r[4] = MS_CELL_IOCTL_OUT;
+        expect(sr_syscall(&cpu, NID_NPDRM_EDATA_SET_LICENSEE) == 0u, "EDAT: the licensee key is set");
+    }
+
+    /* The wrong key: the file was sealed under another DNAS key than the reader holds. */
+    sr_pgd_test_use_keys(other);
+    edata_refusal(fd, invalid, "SEMANTIC_BOUNDARY: EDATA_MAC_MISMATCH",
+                  "EDAT: a file sealed under another key is refused by name");
+    sr_pgd_test_use_keys(ks);
+    /* Damaged headers. */
+    s_edata_fixture[0x90] ^= 1;
+    edata_refusal(fd, invalid, "SEMANTIC_BOUNDARY: EDATA_NOT_DATA",
+                  "EDAT: an EDAT that wraps no PGD is refused by name, not read as plain bytes");
+    s_edata_fixture[0x90] ^= 1;
+    s_edata_fixture[0x98] ^= 3;
+    edata_refusal(fd, invalid, "SEMANTIC_BOUNDARY: EDATA_CONTEXT_REQUIRED",
+                  "EDAT: console-bound PGD stops by name");
+    s_edata_fixture[0x98] ^= 3;
+    s_edata_fixture[0x100] ^= 1;
+    edata_refusal(fd, invalid, NULL, "EDAT: a damaged MAC_70 is refused");
+    s_edata_fixture[0x100] ^= 1;
+    expect(ms_cell_seek64(fd, 0, 1, &high) == 8 &&
+               ms_cell_seek64(fd, 0, 2, &high) == sizeof(s_edata_fixture) &&
+               edata_call(NID_NPDRM_EDATA_GET_DATA_SIZE, fd) == sizeof(s_edata_fixture),
+           "EDAT: a refused setup keeps the stored view, its size and position");
+
+    /* The right key: decrypted in memory, through a block boundary to the short last block. */
+    expect(edata_call(NID_NPDRM_EDATA_SETUP_KEY, fd) == 0u, "EDAT: setup accepts the file");
+    expect(edata_call(NID_NPDRM_EDATA_GET_DATA_SIZE, fd) == EDATA_TEST_PLAIN &&
+               ms_cell_seek64(fd, 0, 1, &high) == 0u,
+           "EDAT: the decrypted size, read from the start");
+    expect(edata_reads_plain(fd, 0, EDATA_TEST_PLAIN) &&
+               !ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 1),
+           "EDAT: the whole plaintext, then the end of the data");
+    expect(ms_cell_seek64(fd, 29, 0, &high) == 29 && edata_reads_plain(fd, 29, 40),
+           "EDAT: a read across a block boundary");
+    expect(edata_call(NID_NPDRM_EDATA_SETUP_KEY, fd) == 0u &&
+               edata_call(NID_NPDRM_EDATA_GET_DATA_SIZE, fd) == EDATA_TEST_PLAIN &&
+               edata_reads_plain(fd, 0, 16),
+           "EDAT: a second setup reads the stored header again");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+
+    /* A stored size shorter than both headers, or than the data the header names. */
+    s_edata_size = SR_EDATA_PROBE_BYTES - 1u;
+    fd = ms_cell_path_call(MS_CELL_OPEN, "disc0:/synthetic.edat", 0x40000001u);
+    edata_refusal(fd, invalid, "SEMANTIC_BOUNDARY: EDATA_TRUNCATED",
+                  "EDAT: a file shorter than its headers stops by name");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    s_edata_size = sizeof(s_edata_fixture) - 1u;
+    fd = ms_cell_path_call(MS_CELL_OPEN, "disc0:/synthetic.edat", 0x40000001u);
+    edata_refusal(fd, invalid, NULL, "EDAT: data that runs past the stored file is refused");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    s_edata_size = sizeof(s_edata_fixture);
+
+    /* A file without the EDAT magic (here a disc PGD file) is left as it is (PPSSPP-derived). */
+    memset(s_pgd_fixture, 0, sizeof(s_pgd_fixture));
+    memcpy(s_pgd_fixture, "\0PGD", 4);
+    s_pgd_fixture[4] = 0x5au;
+    s_pgd_size = sizeof(s_pgd_fixture);
+    fd = ms_cell_path_call(MS_CELL_OPEN, "disc0:/synthetic-pgd.bin", 0x40000001u);
+    expect(edata_call(NID_NPDRM_EDATA_SETUP_KEY, fd) == 0u &&
+               edata_call(NID_NPDRM_EDATA_GET_DATA_SIZE, fd) == sizeof(s_pgd_fixture) &&
+               ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 8) == 8u &&
+               MEM_R8(MS_CELL_BACK + 1u) == 'P' && MEM_R8(MS_CELL_BACK + 4u) == 0x5au,
+           "EDAT: a file without the EDAT magic returns 0 and reads unchanged");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    fd = 0;
+    expect(edata_call(NID_NPDRM_EDATA_SETUP_KEY, 63u) == 0x80020323u,
+           "EDAT: a descriptor that is not open is refused");
+
+    /* The Memory Stick: refused while open for writing, decrypted read-only. */
+    fd = ms_cell_path_call(MS_CELL_OPEN, "ms0:/EDATTEST.EDAT", 0x0603u);
+    expect(fd >= 3 && fd < 64, "EDAT: the Memory Stick fixture opens for writing");
+    fd_guest_copy(MS_CELL_BACK, s_edata_fixture, sizeof(s_edata_fixture));
+    expect(ms_cell_fd_call(MS_CELL_WRITE, fd, MS_CELL_BACK, sizeof(s_edata_fixture)) ==
+               sizeof(s_edata_fixture), "EDAT: the Memory Stick fixture is written");
+    edata_refusal(fd, invalid, "SEMANTIC_BOUNDARY: EDATA_SOURCE_UNSUPPORTED",
+                  "EDAT: a Memory Stick file open for writing is not decrypted");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    fd = ms_cell_path_call(MS_CELL_OPEN, "ms0:/EDATTEST.EDAT", 0x0001u);
+    expect(fd >= 3 && fd < 64, "EDAT: the Memory Stick fixture opens read-only");
+    expect(edata_call(NID_NPDRM_EDATA_SETUP_KEY, fd) == 0u &&
+               edata_call(NID_NPDRM_EDATA_GET_DATA_SIZE, fd) == EDATA_TEST_PLAIN &&
+               edata_reads_plain(fd, 0, EDATA_TEST_PLAIN),
+           "EDAT: a Memory Stick EDAT reads back its plaintext");
+    expect(ms_cell_seek64(fd, 33, 0, &high) == 33 && edata_reads_plain(fd, 33, 36),
+           "EDAT: a Memory Stick read from the second block to the end");
+finish:
+    if (fd >= 3 && fd < 64) (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    (void)ms_cell_path_call(MS_CELL_REMOVE, "ms0:/EDATTEST.EDAT", 0);
+    (void)edata_call(NID_NPDRM_EDATA_CLEAR_LICENSEE, 0u);
+    sr_pgd_test_use_keys(NULL);
+    nk_keystore_free(other);
+    nk_keystore_free(ks);
+    s_umd_io_synthetic_enabled = 0;
+}
+
 static void test_io_ioctl_disc0_seek_range_and_position(void) {
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
@@ -7459,6 +7699,7 @@ static void test_fd_namespace(void) {
     test_io_memory_stick_cells_through_syscall();
     test_io_ioctl_disc0_seek_range_and_position();
     test_io_ioctl_pgd();
+    test_npdrm_edata_setup();
     test_io_open_async_notifies_later_callback();
     test_io_enhancement_data_file();
     test_io_pgd_read_checks();
@@ -9953,7 +10194,6 @@ static void test_kernel_import_sweep_explicit_refusals(void) {
         {NID_SCE_GE_RESTORE_CONTEXT, 0x80020002u, "sceGeRestoreContext"},
         {NID_SCE_KERNEL_LOAD_EXEC, 0x80020002u, "sceKernelLoadExec outside the declared package"},
         {NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE, 0x80020002u, "sceKernelSelfStopUnloadModule"},
-        {0x08d98894u, 0x80020002u, "sceNpDrmEdataSetupKey"},
         {0xf9275d98u, 0x80020002u, "sceKernelLoadModuleBufferUsbWlan"},
     };
     reset_fixture();
@@ -83244,6 +83484,7 @@ static int hle_selftest_main(int argc, char **argv) {
         hle_test_setenv("SR_MEMSTICK", HLE_BUILD_ROOT "/hle_fd_namespace_ms");
         test_io_ioctl_pgd();
         test_io_pgd_read_checks();
+        test_npdrm_edata_setup();
         fprintf(stderr, "io-pgd: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
