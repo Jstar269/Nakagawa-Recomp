@@ -130,7 +130,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ERROR_SAVES_JOURNAL_DAMAGED_TITLE "Nakagawa could not resume the move"
 #define NK_UI_EN_ERROR_SAVES_JOURNAL_DAMAGED_MESSAGE "The game was not started. Nakagawa could not verify the record of the save " "move. Leave your save folders in place. Choose Copy details when you ask for " "help."
 #define NK_UI_EN_ERROR_SAVES_CONFLICT_TITLE "The save move stopped"
-#define NK_UI_EN_ERROR_SAVES_CONFLICT_MESSAGE "The game was not started. Nakagawa could not verify the destination for your " "saves. Leave the original folders and any files already copied in place. " "Choose Copy details when you ask for help."
+#define NK_UI_EN_ERROR_SAVES_CONFLICT_MESSAGE "The game was not started, and it will not start until this is cleared by hand. " "Nakagawa could not verify the destination for your saves. Leave the original " "save folders in place: docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT, " "has the steps. Choose Copy details when you ask for help."
 #define NK_UI_EN_ERROR_STICK_FOLDER_TITLE "Can't use this Memory Stick folder"
 #define NK_UI_EN_ERROR_STICK_FOLDER_MESSAGE "The game didn't start. Use a separate folder on this computer's internal drive for your saves, then try again."
 #define NK_UI_EN_ERROR_SAVES_PATH_TOO_LONG_TITLE "The saves folder path is too long"
