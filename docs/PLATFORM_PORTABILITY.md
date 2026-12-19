@@ -56,6 +56,25 @@ primitives that `nk_platform.h` lists for units built without the platform layer
 `settings.json` writer is on the seam: it uses `nk_platform_sync_file` and `nk_rename_utf8`.
 The `ALLOWLIST` in `tools/test_platform_seam.py` holds the complete list, with each reason.
 
+### Device form (#5109)
+
+Beside the host kind, `nk_platform_device_form()` says what kind of device the player runs on: desktop, handheld,
+phone or tablet, TV, or unknown. A Steam Deck is a Linux PC to the host kind, and a phone and a TV box are both
+Android. The answer is decided once, from what the system reports locally: on Linux the DMI board vendor and
+product name in `/sys/devices/virtual/dmi/id/` (Valve's `Jupiter` and `Galileo` are the Steam Deck), and Steam's
+own `SteamDeck=1` on any desktop system; on Android `NK_ANDROID_DEVICE_FORM` from the launcher (`tv`), else a phone
+or tablet. Nothing is sent anywhere. The rule is `nk_device_form_from` in `nk_shared_helpers.c`, so it compiles and
+is tested on every host (`shared-helpers-selftest`). Unknown keeps today's behaviour.
+
+Today it names a handheld or TV beside the system in a compatibility report (`player_platform_name`). The plan,
+one small change at a time:
+
+1. the Android launcher sets `NK_ANDROID_DEVICE_FORM=tv` from `UiModeManager` (leanback devices);
+2. Windows handhelds from their SMBIOS strings, read by the Windows backend;
+3. defaults by form: UI scale, whether touch controls show, and whether controller or keyboard hints lead;
+4. wording: "this PC" on a desktop and "this device" elsewhere, from the form instead of one string pair per system;
+5. the updater's choice of release file, where a form needs its own.
+
 ## Port steps and status
 
 ### 1. Keep Windows green and expose portable code

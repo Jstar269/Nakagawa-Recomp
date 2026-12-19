@@ -936,6 +936,21 @@ typedef enum {
 
 NkHostKind nk_platform_host_kind(void);
 
+/* What kind of device this is, beside which system it runs (#5109): a Steam Deck is a Linux PC
+   and a TV box runs Android, but neither is used like a desk computer. Decided once, from what
+   the system reports locally (nothing is sent anywhere), by nk_device_form_from's rule
+   (nk_shared_helpers.h), so the rule compiles and is tested on every host. NK_DEVICE_UNKNOWN
+   means "keep today's behaviour"; callers treat it like the host kind alone. */
+typedef enum {
+    NK_DEVICE_UNKNOWN = 0,
+    NK_DEVICE_DESKTOP,
+    NK_DEVICE_HANDHELD,
+    NK_DEVICE_PHONE_OR_TABLET,
+    NK_DEVICE_TV
+} NkDeviceForm;
+
+NkDeviceForm nk_platform_device_form(void);
+
 /* Linux Steam integration: discover the common per-user Steam root and conservatively check
    `$HOME/.steam/steam.pid`. The supplied account check distinguishes usable roots from ones
    containing only a userdata directory. These POSIX helpers return false on non-Linux hosts. */

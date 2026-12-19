@@ -2506,6 +2506,13 @@ NkHostKind nk_platform_host_kind(void) {
     return NK_HOST_WINDOWS;
 }
 
+NkDeviceForm nk_platform_device_form(void) {
+    /* Windows handhelds report themselves only through SMBIOS strings this backend does not
+       read yet (#5109); the rule then calls the machine a desktop, today's behaviour. */
+    NkDeviceFacts facts = {NK_HOST_WINDOWS, NULL, NULL, getenv("SteamDeck"), NULL};
+    return (NkDeviceForm)nk_device_form_from(&facts);
+}
+
 bool nk_platform_is_path_separator(char c) {
     return c == '\\' || c == '/';
 }
