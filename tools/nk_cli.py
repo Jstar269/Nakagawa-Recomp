@@ -5340,7 +5340,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                            user_data_root=user_data_root)
         # Its lines go to stderr, so --json keeps stdout to the JSON alone.
         _disc_check(Path(args.iso), user_data_root, meta.disc_id,
-                    lambda line: sys.stderr.write(line + "\n"))
+                    lambda line: print(line, file=sys.stderr))
         profile_validation = registry.profile_refusal_for_disc(meta.disc_id)
         preflight = inspect_compatibility_preflight(
             args.iso, metadata=meta, runtime_root=user_data_root
