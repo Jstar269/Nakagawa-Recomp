@@ -872,6 +872,7 @@ class BuildSystemParityTests(unittest.TestCase):
             "src/player/update_check.c",
             "src/player/discord_presence.c",
             "src/player/cover_art.c",
+            "src/player/news.c",
         ]
         self.assertLessEqual(set(expected_player), make_set)
 
@@ -1087,6 +1088,7 @@ class BuildSystemParityTests(unittest.TestCase):
             "test_manifest_parser",
             "test_win32_process",
             "test_pgf_public",
+            "test_news",
         ]
         for target in test_targets:
             # Built and run by each system, not merely named somewhere in its text.

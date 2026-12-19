@@ -14933,6 +14933,65 @@ static void versioned_remove(const char *path) {
     if (nk_platform_file_exists(path)) assert(remove(path) == 0);
 }
 
+static void test_news_consent(void) {
+    static const char fixture[] = "tests/fixtures/user_data/v0.0.1/settings.json";
+    char path[NATIVE_TEST_PATH_MAX + 64];
+    int written = snprintf(path, sizeof(path), "%s%cnews-settings.json",
+                           native_test_get_root(), nk_platform_path_separator());
+    assert(written > 0 && (size_t)written < sizeof(path));
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    assert(app != NULL);
+    player_app_init(app);
+
+    char *saved = read_text_file(fixture);
+    assert(strstr(saved, "\"online_news\": true") != NULL);
+    assert(strstr(saved, "\"news_area_version\"") == NULL);
+    free(saved);
+    versioned_copy_fixture(fixture, path);
+
+    assert(player_app_load_settings(app, path) == NK_OK);
+    assert(!app->settings.online_news && "v0.0.1 stored news does not grant consent");
+    assert(!app->settings.online_mode && app->settings.online_reports);
+    assert(versioned_file_equals(path, fixture));
+
+    assert(player_app_save_settings(app, path) == NK_OK);
+    saved = read_text_file(path);
+    assert(strstr(saved, "\"online_news\": false") != NULL);
+    assert(strstr(saved, "\"news_area_version\": 1,") != NULL);
+    free(saved);
+
+    player_app_toggle_online_feature(app, 0);
+    assert(app->settings.online_news);
+    saved = read_text_file(path);
+    assert(strstr(saved, "\"online_news\": true") != NULL);
+    assert(strstr(saved, "\"news_area_version\": 1,") != NULL);
+    free(saved);
+    player_app_init(app);
+    assert(player_app_load_settings(app, path) == NK_OK);
+    assert(app->settings.online_news);
+
+    static const char *const invalid_markers[] = {
+        "0", "-1", "\"1\"", "true", "1.5", "18446744073709551616",
+    };
+    for (size_t i = 0; i < sizeof(invalid_markers) / sizeof(invalid_markers[0]); ++i) {
+        char json[160];
+        written = snprintf(json, sizeof(json),
+                           "{\"schema_version\": 2, \"online_mode\": true, "
+                           "\"online_reports\": true, \"online_news\": true, \"news_area_version\": %s}",
+                           invalid_markers[i]);
+        assert(written > 0 && (size_t)written < sizeof(json));
+        write_text_file(path, json);
+        assert(player_app_load_settings(app, path) == NK_OK);
+        assert(!app->settings.online_news);
+        assert(app->settings.online_mode && app->settings.online_reports);
+    }
+    write_text_file(path, "{\"schema_version\": 2, \"online_news\": true, \"news_area_version\": 2}");
+    assert(player_app_load_settings(app, path) == NK_OK && app->settings.online_news);
+    free(app);
+    versioned_remove(path);
+    printf("[PLAYER_STATE_TEST] news consent: legacy and invalid markers stay off, explicit consent round-trips PASS\n");
+}
+
 static void versioned_release_fixture(char *out, size_t size, const char *release, const char *name) {
     int written = snprintf(out, size, "tests/fixtures/user_data/%s/%s", release, name);
     assert(written > 0 && (size_t)written < size);
@@ -15000,8 +15059,8 @@ static void test_versioned_settings(PlayerApp *app) {
     versioned_path(v2_backup, sizeof(v2_backup), "settings.json.v2.bak");
     versioned_path(v3_backup, sizeof(v3_backup), "settings.json.v3.bak");
 
-    /* v0.0.1 wrote schema 2: every value loads as it was saved, and a save
-       writes the same version again with no backup. */
+    /* v0.0.1 wrote schema 2: a save writes the same schema version with no backup.
+       test_news_consent covers the consent reset within schema 2. */
     versioned_copy_fixture("tests/fixtures/user_data/v0.0.1/settings.json", path);
     app->settings_path[0] = '\0';
     assert(player_app_load_settings(app, path) == NK_OK);
@@ -15216,6 +15275,7 @@ static void test_versioned_user_data(void) {
     test_preview_settings(app, "v0.0.3", true);
     test_versioned_library(app);
     free(app);
+    test_news_consent();
 }
 
 /* Real PSPSDK output (pspdev psp-gcc 15.2.0), built from this module with and without
@@ -28095,6 +28155,12 @@ static void test_fonts_disc_action(const char *updater_iso) {
 
 int main(int argc, char **argv) {
     const bool ace_declarations_only = argc == 2 && strcmp(argv[1], "--ace-declarations") == 0;
+    if (argc == 2 && strcmp(argv[1], "--news-consent") == 0) {
+        native_test_create_root("news-consent");
+        native_test_isolate_user_data_roots();
+        test_news_consent();
+        return 0;
+    }
     if ((argc == 2 || argc == 3) && strcmp(argv[1], "--fonts-disc-action") == 0) {
         native_test_create_root("fonts-disc-action");
         native_test_isolate_user_data_roots();
@@ -33003,10 +33069,8 @@ int main(int argc, char **argv) {
         assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
         assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
 
-        /* Online and developer options: all off by default (#4834); each round-trips when set to
-           a non-default value, so a stored true is kept as the user's file says (nothing is
-           migrated), a non-boolean keeps the default, and none of them moves network_mode off
-           offline. */
+        /* Online and developer options: all off by default (#4834). Settings saved by this
+           build keep each option's value, and none of them moves network_mode off offline. */
         player_app_init(s_app2);
         assert(!s_app2->settings.online_mode && !s_app2->settings.developer_mode);
         assert(!s_app2->settings.online_news && !s_app2->settings.online_reports);
@@ -33054,6 +33118,7 @@ int main(int argc, char **argv) {
             assert(s_app2->settings.online_play_consent[0] == '\0');
             assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
             char *fresh_file = read_text_file(test_settings_path);
+            assert(strstr(fresh_file, "\"news_area_version\": 1,") != NULL);
             for (size_t k = 0; k < sizeof(network_options) / sizeof(network_options[0]); ++k) {
                 char want[96];
                 int wrote = snprintf(want, sizeof(want), "\"%s\": false", network_options[k].key);

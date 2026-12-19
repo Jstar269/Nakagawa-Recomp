@@ -2175,6 +2175,106 @@ static void player_update_shutdown(void) {
     s_update_job = NULL;
 }
 
+/* About news (#4897). The worker owns its response and never touches the app.
+ * A detached worker and the UI each release one reference, so even shutdown
+ * during DNS or a blocked read needs no join. */
+typedef struct PlayerNewsJob {
+    SDL_AtomicInt refs;
+    SDL_AtomicInt done;
+    PackageHttpCancel *cancel;
+    PackageHttpOpen transport;
+    NkNewsFeed feed;
+    NkNewsStatus status;
+} PlayerNewsJob;
+
+static void player_news_release(PlayerNewsJob *job) {
+    if (SDL_AtomicDecRef(&job->refs)) {
+        package_http_cancel_destroy(job->cancel);
+        free(job);
+    }
+}
+
+/* Like the cheat list, make exactly one anonymous GET. Do not follow a
+ * redirect, even within the allowed host. */
+static bool player_news_native_get(void *options, const char *url, const char *allowed_host,
+                                   PackageHttpResponse *response) {
+    return allowed_host && strcmp(allowed_host, NK_NEWS_HOST) == 0 &&
+           package_builder_native_transport_request(options, url, NK_NEWS_HOST,
+                                                    "GET", NULL, NULL, 0u, response);
+}
+
+static int SDLCALL player_news_thread(void *context) {
+    PlayerNewsJob *job = context;
+    PackageHttpOptions options = {NK_NEWS_USER_AGENT, job->cancel};
+    job->status = nk_news_fetch(job->transport, &options, &job->feed, NULL, 0);
+    SDL_SetAtomicInt(&job->done, 1);
+    player_news_release(job);
+    return 0;
+}
+
+static void player_news_failed(PlayerApp *app, NkNewsStatus status) {
+    app->news_state = NK_NEWS_FAILED;
+    SDL_strlcpy(app->news_error, NK_UI_STR(ABOUT_NEWS_FAILED), sizeof(app->news_error));
+    player_dev_log_add(app, "news", "%s", nk_news_status_name(status));
+}
+
+static void player_news_start(PlayerApp *app) {
+    if (!app->settings.online_news || app->news_state != NK_NEWS_IDLE || app->news_job) return;
+    PlayerNewsJob *job = calloc(1, sizeof(*job));
+    SDL_Thread *thread = NULL;
+    if (job) {
+        job->transport = player_ui_test_news_transport();
+        if (!job->transport) {
+            job->cancel = package_http_cancel_create();
+            if (job->cancel) job->transport = player_news_native_get;
+        }
+        if (job->transport) {
+            SDL_SetAtomicInt(&job->refs, 2);
+            thread = SDL_CreateThread(player_news_thread, "nakagawa-news", job);
+        }
+    }
+    if (!thread) {
+        if (job) package_http_cancel_destroy(job->cancel);
+        free(job);
+        player_news_failed(app, NK_NEWS_NOT_REACHED);
+        return;
+    }
+    SDL_DetachThread(thread);
+    app->news_job = job;
+    app->news_error[0] = '\0';
+    app->news_state = NK_NEWS_LOADING;
+}
+
+static void player_news_clear(PlayerApp *app) {
+    if (app->news_job) package_http_cancel(app->news_job->cancel);
+    memset(&app->news_feed, 0, sizeof(app->news_feed));
+    app->news_error[0] = '\0';
+    app->news_state = NK_NEWS_IDLE;
+}
+
+static void player_news_poll(PlayerApp *app) {
+    PlayerNewsJob *job = app->news_job;
+    if (!job || !SDL_GetAtomicInt(&job->done)) return;
+    /* Off leaves a cancelled job in the slot until it finishes. Even a quick
+     * off/on cannot publish its result or start a second concurrent request. */
+    if (app->news_state == NK_NEWS_LOADING && app->settings.online_news) {
+        if (job->status == NK_NEWS_OK) {
+            app->news_feed = job->feed;
+            app->news_state = NK_NEWS_READY;
+        } else {
+            player_news_failed(app, job->status);
+        }
+    }
+    app->news_job = NULL;
+    player_news_release(job);
+}
+
+static void player_news_shutdown(PlayerApp *app) {
+    player_news_clear(app);
+    if (app->news_job) player_news_release(app->news_job);
+    app->news_job = NULL;
+}
+
 /* Cheat database (#2639). Opening the page performs no HTTP. Each button owns
    one job; the first job can only prepare the confirmation for the second. */
 typedef enum {
@@ -3139,7 +3239,20 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_TOGGLE_ONLINE:
             player_app_set_online_mode(app, !app->settings.online_mode);
             break;
-        case PLAYER_UI_SETTINGS_TOGGLE_NEWS: player_app_toggle_online_feature(app, 0); break;
+        case PLAYER_UI_SETTINGS_TOGGLE_NEWS:
+            player_app_toggle_online_feature(app, 0);
+            if (!app->settings.online_news) player_news_clear(app);
+            break;
+        case PLAYER_UI_SETTINGS_REFRESH_NEWS:
+            if (app->settings.online_news && !app->news_job) app->news_state = NK_NEWS_IDLE;
+            break;
+        case PLAYER_UI_SETTINGS_OPEN_NEWS_LINK:
+            if (app->settings.online_news && choice_index >= 0 &&
+                (size_t)choice_index < app->news_feed.count) {
+                const char *url = app->news_feed.items[choice_index].link;
+                if (nk_news_link_allowed(url)) player_open_link(app, NK_UI_STR(ABOUT_NEWS), url);
+            }
+            break;
         case PLAYER_UI_SETTINGS_TOGGLE_REPORTS: player_app_toggle_online_feature(app, 1); break;
         case PLAYER_UI_SETTINGS_TOGGLE_DEVELOPER:
             player_app_set_developer_mode(app, !app->settings.developer_mode);
@@ -3673,6 +3786,10 @@ static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerA
     if (drawn || action.kind != PLAYER_UI_ACTION_NONE) {
         player_ui_nk_apply_action(run, app, &action);
     }
+    /* Settings can cover About without popping its route. Require an About
+     * frame that is still visible after applying the action. */
+    if (drawn && player_view_is_library(app->active_view) && player_ui_nk_about_open(next_ui))
+        player_news_start(app);
     if (!drawn) {
         /* The launcher draws every view (player_ui_nk_draws_view); a frame it
            could not draw is cleared. */
@@ -9320,6 +9437,7 @@ static void player_frame_begin(PlayerRun *run) {
         }
     }
     player_update_poll(app);
+    player_news_poll(app);
     player_online_play_list_poll(app);
     player_cheat_db_poll(app);
     player_report_poll(app);
@@ -10106,6 +10224,7 @@ static int player_shutdown(PlayerRun *run) {
     }
 
     player_update_shutdown();
+    player_news_shutdown(app);
     player_online_play_list_shutdown();
     player_cheat_db_shutdown();
     player_report_shutdown();

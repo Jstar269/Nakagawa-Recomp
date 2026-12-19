@@ -2022,6 +2022,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 | Update download | `github.com`, which redirects to `release-assets.githubusercontent.com` (HTTPS) | Only after a check finds a newer version and you select **DOWNLOAD** | That button, per download |
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
 | Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached | That switch, and **Refresh cover art** (Settings > Build tools and cache) |
+| Show news | `raw.githubusercontent.com` (HTTPS) | The first time you open About after turning **Show news** on or starting with it on, and when you select **Refresh** in the News card | **Settings > Online and developer > Show news**, off by default |
 | Online play (ad hoc relay) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
 | Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
 | Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer > Online play** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
@@ -2153,6 +2154,12 @@ then the pinned file the list names (today
 9 MB). GitHub, which runs that host, sees your IP address as any web host does. Redirects to
 another host are refused. Nothing is uploaded, and nothing repeats on its own.
 
+**Show news** fetches a short list of project news from
+`https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json`. The request is a GET
+with the fixed user agent `NakagawaRecomp/News` and no cookie, ID or information about your device or games.
+GitHub sees your IP address as any web host does. The player refuses redirects. On Windows,
+About shows the latest items as plain text. **Read more** opens the item's link in your browser.
+
 **Discord status** (Settings > Online and developer, off by default) makes no network
 connection either. While a game runs, the player passes three things to the Discord app on this
 PC through Discord's local named pipe (`discord-ipc-0` to `discord-ipc-9`): the game's title as
@@ -2167,7 +2174,7 @@ have no Discord status switch ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#discord
 Enhanced and Ace (Settings > Enhanced) make no network connection: its features run on this PC, and its per-game report
 stays in the user data folder.
 
-Links the player shows, such as a release page, **Report this game**, **See existing reports** and a
+Links the player shows, such as a release page, **Read more** in News, **Report this game**, **See existing reports** and a
 known issue's page, are not player connections: selecting one opens it in your own browser, as
 following any link does, and nothing opens on its own. A report link holds only the disc ID and
 version, the Nakagawa version, the system and the stop reason, never a path, user name, log or

@@ -1,66 +1,59 @@
 # Online mode and developer mode (design)
 
-Status: step 1 of the implementation order is built (the switches, the wizard step and the developer log panel).
-The update check is built too, as its own opt-in feature outside online mode (see
-[Update check](#update-check)), as are [Discord status](#discord-status) and
-[RetroAchievements](#retroachievements), each with its own opt-in. News and sending a report from inside the player are not built; the report links that open a browser are ([Reports](#reports)). The player is offline unless the user asks
-([`SETUP.md`](SETUP.md#network-use)). This page is the contract the implementation follows. In the design, a news
-feed and sending reports from the player sit behind an **online mode** that the setup wizard asks about, and a
-**developer mode** shows a developer log for diagnosing new issues. The update check and the report links that open
-a browser need no online mode.
+The setup wizard and developer log are built. [Update check](#update-check), [Discord status](#discord-status),
+[RetroAchievements](#retroachievements) and [News](#news) each have their own opt-in. The launcher can open a
+report in your browser. Sending a report from inside the player is planned. See [Network use](SETUP.md#network-use)
+for the hosts and data each feature uses.
 
 ## Principles
 
-- **Asked once, changeable anytime.** The setup wizard step offers the switches for online mode and developer
-  mode, and each is a switch in Settings afterwards. Both start switched off. Until the online features exist
-  the Online mode switch is not shown to anyone whose stored setting is Off (see the note under the table).
-- **One host.** Online mode is planned and not built, so nothing in this build talks to `nakagawa.jaycast.net`.
-  When it ships, online mode will talk only to `nakagawa.jaycast.net` over HTTPS, with The FreshWire
-  cross-posting there so the allowlist stays one host. (Each opt-in feature outside online mode uses its own
-  hosts, for example GitHub's for the update check, `thumbnails.libretro.com` for cover art and the relay server
-  the user turns on for Online play.) `docs/SETUP.md` Network use lists every host and connection.
+- **Separate switches.** The wizard offers Developer mode. Each network feature has its own control in Settings
+  and starts off. The legacy Online mode switch appears only when its stored value is On, so it can be turned off.
+- **Documented hosts.** Each opt-in feature uses its own hosts. Network use in `docs/SETUP.md` lists every host
+  and connection. The legacy Online mode switch makes no connections.
 - **Nothing is sent on its own.** No telemetry, analytics, crash upload or identifier. The automatic traffic, each
   part only once the user turned its feature on, is: the one update check at start; the cover-art download when
   **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc
-  not yet cached; RetroAchievements' requests while **Achievements** is on (the sign-in at start and its retries,
+  not yet cached; the news request on the first visit to About after enabling **Show news** or starting with it on;
+  RetroAchievements' requests while **Achievements** is on (the sign-in at start and its retries,
   a running game's requests, Rich Presence every two minutes and the badge pictures); and, while Online play is on,
   its server list when the picker opens and the relay connections of a game that uses ad hoc play. Requests carry
   no cookie and no ID beyond what a feature's consent card names; the update check's user agent is the fixed
   string `NakagawaRecomp/UpdateCheck`, with no version or system details.
 - **Game data never leaves the PC.** No game code, game data, decrypted module, package, save, guest memory or
   capture is ever uploaded (`AGENTS.md`, section 5). A report sends only the fields the user sees in its preview.
-- **Offline stays complete.** Every feature works without online mode except news and sending a report from inside the player, and
-  neither is built yet. The report links that open a browser, and the local problem report, need no online mode. A network failure is
-  shown once, quietly, and never blocks the library or a game.
+- **Offline stays complete.** The library, local problem reports and games work with the opt-in features off.
+  Network failures never block the library or a game.
 - **Games stay offline.** Online mode is a launcher feature. The PSP network services a game calls stay fail-closed
   whatever this setting says. Only the separate opt-in [Online play](#online-play) feature connects a game's ad hoc
   networking, and only to the server its card names.
 
 ## Setup wizard step: "Online and developer options"
 
-Shown right after Welcome, before the game step, so every first run sees it (it needs no game). The design is two
-switches, each with one plain sentence (today the Online mode row is hidden, as the note below the table says):
+Shown right after Welcome, before the game step. The wizard says "Turn on online features in Settings." The
+Developer mode switch starts off. A stored On value for Online mode shows its legacy switch so it can be turned
+off. Skipping the step keeps developer mode off.
 
-| Switch | Default | Sentence |
+## Settings > Online and developer
+
+The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**, **Online play**,
+**Download cover art**, **Show news**, **Cheats**, **Achievements** where it can run, and **Cheat database**. The
+page says "Turn on online features in Settings." Where RetroAchievements can run, it instead says
+"RetroAchievements stays off until you turn it on and agree to what is sent." When **Achievements** is on,
+the page shows the account row and skips the hint. A stored On value for Online mode also shows its legacy
+switch here.
+
+| Switch or setting | Default | What it does |
 | --- | --- | --- |
-| Online mode | Off | "When on, Nakagawa checks nakagawa.jaycast.net for news and lets you send reports. Nothing is sent without you." |
-| Developer mode | Off | "Show a developer log on screen to help track down problems. Stays on this PC." |
+| Developer mode (`developer_mode`) | Off | Shows a local developer log. |
+| Show news (`online_news`) | Off | "Reads news from raw.githubusercontent.com when you open About. Nothing about you is sent." |
+| Online mode (`online_mode`) | Off | Legacy setting that does nothing. |
+| `online_reports` | Off | Reserved for in-player reports. |
+| `news_area_version` | Written as `1` | Records the version of the news consent in this file. |
 
-Until news and reports exist, the wizard step and Settings > Online and developer do not show the Online mode
-switch or its two parts (news, reports). The wizard step says "Turn on online features in Settings." and has only
-the Developer mode switch. Settings > Online and developer shows that line too, or, where RetroAchievements can
-run, "RetroAchievements stays off until you turn it on and agree to what is sent.", and neither once **Achievements**
-is on. Its rows are **Developer mode**, **Discord status** in a build that can show it ([Discord status](#discord-status)),
-**Nickname**, **Online play** ([Online play](#online-play)), **Download cover art**, **Cheats**, **Achievements**
-([RetroAchievements](#retroachievements), with the account row while it is on) and **Cheat database**. A user whose
-stored `online_mode` is On still gets the Online mode switch (with a sentence that it does nothing yet), so it can
-be turned off. The `online_mode`, `online_news` and `online_reports` settings are still stored, so a build that
-adds the features keeps what the user chose. Nothing goes online by default: `online_mode`, `online_news` and
-`online_reports` all start off in a new settings file (`src/player/player_state.c`), and an existing file keeps what
-it stores. Nothing reads the two parts yet, so they do nothing until news and reports are built. A stored `true` is
-not consent: each feature asks when it ships, as the opt-in checklist requires. With online mode on, Settings will
-show the two parts again, each switchable alone.
-The step is skippable; skipping keeps developer mode off.
+A stored `online_news: true` from a build before the News card is not consent. Show news loads as off unless
+`news_area_version` is a positive unsigned 32-bit integer. The next settings save writes the setting's
+current value and `"news_area_version": 1`. Turn on Show news in Settings to opt in.
 
 ## Update check
 
@@ -298,11 +291,19 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
 
 ## News
 
-News is planned and not built; this build fetches no news feed.
+Built for v0.1.0 (#4897). **Show news** is off by default and has its own switch in Settings > Online and developer.
 
-- When built, the library will show a small news strip from `https://nakagawa.jaycast.net/news.json` (title, date,
-  one-line summary, link), fetched at most every few hours and cached for offline display.
-- Text only: no remote images, HTML or scripts will be rendered, and **Read** will open the post in the browser.
+- The first visit to **About** after turning Show news on or starting with it on starts one request.
+  **Refresh** asks again. Turning the switch off clears the card and cancels any active fetch.
+  The player keeps the feed in memory for the session.
+- The Windows HTTPS transport sends one GET to
+  `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json` with the fixed user agent
+  `NakagawaRecomp/News`. The request has no body, cookie or identifier. GitHub sees your IP address as any
+  web host does. The player refuses redirects.
+- The file uses format `nakagawa-news` and schema version 1. The player reads up to 16 KiB, skips items of
+  unknown kinds, and retains the first five news items in file order. About shows up to three, with a date,
+  title and plain text. **Read more** opens an optional link to this repository in your browser.
+- An unreachable host or invalid feed shows one line in the card. The developer log records the status name.
 
 ## Reports
 
@@ -507,13 +508,16 @@ client already speaks, so the same client serves Local play and Online play.
 - **The default test suite and hosted CI stay offline.** The update check's tests answer from an in-process fake
   transport, with a recorded GitHub release list and synthetic ones signed by TEST-ONLY keys
   (`tests/native/test_update_check.c`); the cover-art, server-list and RetroAchievements tests also use fake
-  transports or a fake server in the test's own process. Ad hoc play is tested on the in-process medium
+  transports or a fake server in the test's own process. The news tests use a loopback HTTP server
+  (`tests/native/test_news.c`) and a file-backed UI transport (`tests/native/test_player_ui.py`).
+  Settings migration and card layout are covered by `tests/native/test_player_state.c` and
+  `tests/native/test_player_screens.c`. Ad hoc play is tested on the in-process medium
   (`adhoc-net-selftest`) and against a relay server on `127.0.0.1` (`relay-client-selftest` and the real-TCP cases
   of `hle-thread-selftest`), never the internet. Local play's host is tested on `127.0.0.1` with the real relay
   client and hostile peers (`lan-host-selftest`), and in the runtime (`hle-thread-selftest`).
 - **One labelled online smoke check may use the internet,** opt-in only: it runs when the maintainer starts it or on a
-  schedule the maintainer sets, talks only to the project's own host, checks the live update notice's signature,
-  fetches the news feed and joins the relay. It is never part of the default suite; without network it reports
+  schedule the maintainer sets, talks only to the project's own host, checks the live update notice's signature
+  and joins the relay. It is never part of the default suite. Without network it reports
   `NOT_RUN`, not a failure.
 - If the labelled online smoke check is built, the `AGENTS.md` rule that tests never touch the internet becomes:
   "The default test suite and hosted CI never touch the internet; the labelled online smoke check may, opt-in, and
@@ -521,23 +525,17 @@ client already speaks, so the same client serves Local play and Online play.
 
 ## Policy and code changes this needs
 
-1. `AGENTS.md`, section 5: offline by default becomes "offline until the user turns on online mode; then only
-   news and user-sent reports, only to `nakagawa.jaycast.net`". The update check and the other opt-in features need
-   no entry of their own: section 5 already allows a documented opt-in feature.
-2. Until the first network feature ships, `network_mode` in `settings.json` stays `"offline"` (the only value
-   `AGENTS.md` section 5 accepts) and the user's choice lives in a separate `online_mode` key, with the per-feature
-   switches (`online_news`, `online_reports`) and `developer_mode` beside it. The update check has its own key,
-   `check_updates_at_start`, outside online mode. `network_mode` gains
-   `"online"` when step 2 ships, together with the section 5 change in item 1; any unknown value still reads as
-   offline.
-3. `docs/SETUP.md` "Network use" gains one row per feature when each ships; the egress allowlist test
-   (`tools/test_prereq_fetcher.py`) gains the one host and the one module allowed to use it.
-4. Tests never touch the internet: fake transports and servers in the test's own process, with recorded and
-   synthetic answers, cover each client.
+1. The player is offline by default. Each documented feature has its own opt-in under section 5 of
+   `AGENTS.md`. In-player reports will need their own consent and data boundaries before they ship.
+2. `network_mode` in `settings.json` only accepts `"offline"`. The opt-ins use separate keys, such as
+   `online_news` for Show news and `check_updates_at_start` for the startup update check.
+3. Network use in `docs/SETUP.md` and the egress allowlist test (`tools/test_prereq_fetcher.py`) record each
+   opt-in feature's hosts and connection rules.
+4. Tests use fake transports and servers in the test's own process, with recorded and synthetic answers.
 
 ## Maintainer tasks
 
-- DNS and hosting for `nakagawa.jaycast.net`, serving `updates.json`, `news.json` and a privacy page.
+- If in-player reports are built, DNS and hosting for the proposed `nakagawa.jaycast.net` endpoint and a privacy page.
 - Generating and keeping the two update-signing keys offline and signing each release's checksum file with
   both; committing their public keys as `assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub`
   ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)).
@@ -545,12 +543,9 @@ client already speaks, so the same client serves Local play and Online play.
 ## Implementation order
 
 1. Settings fields, the wizard step and the developer log panel (no network). **Built.**
-   - The settings keys are as item 2 of [Policy and code changes this needs](#policy-and-code-changes-this-needs)
-     describes.
-   - The switches live on Settings > Online and developer and on the wizard step "Online and developer options"
-     (right after Welcome), both telling the user to turn on online features in Settings
-     (#4259); neither offers a news or reports switch, which isn't built yet. CONTINUE is the step's
-     default focus, so Enter never flips a switch; SKIP turns both off.
+   - Developer mode can be set in Settings > Online and developer and on the wizard step "Online and developer
+     options" (right after Welcome). The wizard tells the user to turn on online features in Settings (#4259).
+     CONTINUE is the default focus, so Enter never flips a switch. SKIP turns off developer mode and legacy online mode.
    - The developer log (F12, or Select + R on a controller, with developer mode on) holds the player's errors,
      launches, setting changes, a stopped run's named boundary and, when a game exits on its own, its exit code and
      the first 48 lines of its output (the runtime's log lines and boot events), redacted as they are added. COPY puts it on the clipboard; SAVE writes `developer-log.txt` in
@@ -558,7 +553,7 @@ client already speaks, so the same client serves Local play and Online play.
      `tests/native/test_player_ui.py`.
 2. A small HTTPS client behind a host allowlist. **Built** on Windows: the WinHTTP transport the build-tool download
    uses (`src/player/package_builder.c`) takes each caller's own allowed hosts and serves the update check, cover
-   art, RetroAchievements, the Online play server list and the cheat database; their tests use fake transports or a fake server.
+   art, RetroAchievements, the Online play server list, the cheat database and news. Their tests use fake transports or a fake server.
    Not built: a backend for other systems, where the player has no HTTPS transport.
 3. Update check. **Built** as its own opt-in feature on GitHub's Releases API, with a SHA-256 check of the
    download ([Update check](#update-check)); tests: `tests/native/test_update_check.c` and
@@ -577,7 +572,7 @@ client already speaks, so the same client serves Local play and Online play.
      project's SHA-256, against `assets/update_signing_key_pq.pub`. The build needs both public key files or
      neither. Tests: `ed25519-verify-selftest` also runs NIST's ACVP SLH-DSA-SHA2-128s known answers and
      minisign 2 format files made with a TEST-ONLY key.
-4. News strip.
+4. News card in About. **Built** as its own opt-in ([News](#news)).
 5. Reports, browser hand-off first (**built**: [Reports](#reports), the links in `src/player/player_state.c`), then
    the endpoint.
 6. Online play: ad-hoc relay first (**built**: [Online play](#online-play), `src/core/nk_adhoc_relay_client.c`),
