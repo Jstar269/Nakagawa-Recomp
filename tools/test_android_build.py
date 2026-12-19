@@ -1242,6 +1242,24 @@ class AndroidAppContractTests(unittest.TestCase):
                          r"\"sdl3vk: swapchain %ux%u.*?#endif", source, re.S)
         self.assertIsNotNone(line, "the swapchain line is printed on every desktop replacement")
 
+    def test_a_nightly_build_has_its_own_id_and_a_dated_version(self) -> None:
+        """#5104 (Draft): -Pnk.nightly.versionName gives the APK the Nightly application ID, so it never
+        installs over the Early Release, the name the tag carries, and the date as its versionCode."""
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        self.assertIn('providers.gradleProperty("nk.nightly.versionName").orNull', gradle)
+        self.assertIn('applicationId = if (nightlyVersionName == null) "io.github.jstar269.nakagawa"\n'
+                      '                        else "io.github.jstar269.nakagawa.nightly"', gradle)
+        self.assertIn("versionName = nightlyVersionName ?: playerVersion", gradle)
+        pattern = re.search(r'fun nightlyVersionCode\(name: String\): Int \{\n\s+val parts = Regex\("""(.+?)"""\)',
+                            gradle).group(1)
+        for name, ok in (("0.1.1-20261225", True), ("0.1.1-20261325", False), ("0.1.1", False),
+                         ("v0.1.1-20261225", False), ("0.1.1-2026122", False)):
+            self.assertEqual(re.fullmatch(pattern, name) is not None, ok, name)
+        workflow = (ROOT / ".github" / "workflows" / "nightly.yml").read_text(encoding="utf-8")
+        self.assertIn('"-Pnk.nightly.versionName=$NAME"', workflow)
+        self.assertIn("vars.NK_NIGHTLY_ENABLED == 'true'", workflow)
+        self.assertNotIn("schedule:", workflow)
+
     def test_manifest_requests_only_internet_for_online_play(self) -> None:
         manifests = sorted(ANDROID.glob("app/src/*/AndroidManifest.xml"))
         main = ANDROID / "app" / "src" / "main" / "AndroidManifest.xml"

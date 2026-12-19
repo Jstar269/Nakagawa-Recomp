@@ -696,6 +696,41 @@ Do both checks before attaching files to a release. The check validates names on
 Wine and Proton: the Windows ZIP is the build used there. The smoke run and its known limits are in
 [`SETUP.md`](SETUP.md#wine-and-proton).
 
+## Nightly builds
+
+Draft, not enabled ([#5104](https://github.com/Jstar269/Nakagawa-Recomp/issues/5104)). Nightly builds are untested:
+they are built from `main` automatically, and nobody has played them. `.github/workflows/nightly.yml` runs only when
+the maintainer starts it by hand from `main` and the repository variable `NK_NIGHTLY_ENABLED` is `true`. It:
+
+1. names the build `<next version>-<YYYYMMDD>` and refuses a tag that already exists;
+2. dispatches the candidate binaries of [provenance-attestation.yml](../.github/workflows/provenance-attestation.yml)
+   for that commit, and verifies every file's attestation and `toolchain.json`;
+3. packages the Windows bundle as a ZIP and the Linux bundle as a `.tar.gz`, each under one folder named after it;
+4. builds the release APK with `-Pnk.nightly.versionName=<name>`, which gives it the application ID
+   `io.github.jstar269.nakagawa.nightly` (so it installs beside the Early Release, never over it) and the date as its
+   `versionCode`, and signs it with the Nightly key;
+5. writes each package's `.sha256`, signs it with the Nightly minisign key, and publishes the tag as a pre-release
+   from the `nightly` environment.
+
+The player's update check never offers a pre-release or a date-named version, so a player on the Early Release
+channel never sees a Nightly.
+
+What it needs from the maintainer before it can run:
+
+* the decision to create tags and releases from a workflow, and a CI-change approval of the workflow;
+* a `nightly` environment with the reviewers who approve each publish;
+* the Nightly Android keystore, apart from the release keystore, as the secrets `NK_NIGHTLY_ANDROID_KEYSTORE_BASE64`,
+  `NK_NIGHTLY_ANDROID_KEY_ALIAS` and `NK_NIGHTLY_ANDROID_KEYSTORE_PASSWORD`, and its certificate's SHA-256 as the
+  variable `NK_NIGHTLY_ANDROID_CERT_SHA256`;
+* a Nightly minisign key, apart from the two update-signing keys, as `NK_NIGHTLY_MINISIGN_SECRET_KEY` and
+  `NK_NIGHTLY_MINISIGN_PASSWORD` (no post-quantum second signature yet);
+* how long old Nightlies are kept, and whether they run every night (a `schedule`) or on every merge;
+* whether a Nightly's packages carry the `source/` export and the stage audit the release ZIP has (they do not yet:
+  that route needs the external authority ledger);
+* whether the player's About page shows the Nightly name (the binaries still report `NK_PLAYER_VERSION`).
+
+The in-app channel choice (Settings > Updates, Early Release by default) is a separate change.
+
 ## Record the candidate performance baseline
 
 From v0.1.0 onward, measure the frozen candidate on the reference PC using the
