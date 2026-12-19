@@ -408,6 +408,12 @@ class DecryptTests(unittest.TestCase):
         self.assertIsNone(decrypt_tool.status_code(0))
         self.assertEqual(decrypt_tool.status_code(2), "INTERNAL_ERROR")
 
+    def test_key_file_diagnostic_uses_registered_decrypt_code(self) -> None:
+        diagnostic = _c_function("src/core/nk_decrypt_main.c", "load_keys")
+        emitted = set(re.findall(r'"([A-Z_]+) %s\\n"', diagnostic))
+        self.assertIn("KEY_FILE_INVALID", codes_in("decrypt"))
+        self.assertIn("KEY_FILE_INVALID", emitted)
+
 
 class DiscTests(unittest.TestCase):
     def test_every_disc_refusal_is_a_disc_code(self) -> None:
