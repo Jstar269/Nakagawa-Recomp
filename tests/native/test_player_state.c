@@ -13363,6 +13363,17 @@ static void test_saves_interrupted_swaps(void) {
                                                    : PLAYER_SAVE_UNITS_RECOVERY_SHARED) &&
                    strstr(summary.recovery_path, stamp) != NULL &&
                    strstr(summary.recovery_path, "Nakagawa") != NULL);
+            /* #5028: while another holder has the stick's lock, recovery has not run, so the
+               lock's own reason stays the problem and no failed recovery path is shown. */
+            NkFileLock other;
+            assert(nk_platform_file_lock_acquire(&other, s.paths.lock, 0u));
+            assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
+            assert(summary.place == PLAYER_SAVES_REFUSED);
+            assert(strstr(summary.problem, "STICK_IN_USE") != NULL);
+            assert(summary.problem_kind == PLAYER_SAVE_UNITS_PROBLEM_OTHER);
+            assert(summary.recovery_path[0] == '\0');
+            nk_platform_file_lock_release(&other);
+            assert(nk_platform_file_exists(marker));
             assert(!player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
                                                       sizeof(error)));
             assert(strstr(error, stamp) && nk_platform_path_missing(live));
