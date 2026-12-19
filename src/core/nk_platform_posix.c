@@ -18,7 +18,6 @@
 #define _FILE_OFFSET_BITS 64
 
 #include "nk_platform.h"
-#include "nk_shared_helpers.h"
 #include "nk_data_migrate.h"
 #include "nk_types.h"
 #include <errno.h>

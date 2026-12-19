@@ -63,7 +63,7 @@ phone or tablet, TV, or unknown. A Steam Deck is a Linux PC to the host kind, an
 Android. The answer is decided once, from what the system reports locally: on Linux the DMI board vendor and
 product name in `/sys/devices/virtual/dmi/id/` (Valve's `Jupiter` and `Galileo` are the Steam Deck), and Steam's
 own `SteamDeck=1` on any desktop system; on Android `NK_ANDROID_DEVICE_FORM` from the launcher (`tv`), else a phone
-or tablet. Nothing is sent anywhere. The rule is `nk_device_form_from` in `nk_shared_helpers.c`, so it compiles and
+or tablet. Nothing is sent anywhere. The rule is `nk_device_form_from`, inline in `nk_platform.h`, so it compiles and
 is tested on every host (`shared-helpers-selftest`). Unknown keeps today's behaviour.
 
 Today it names a handheld or TV beside the system in a compatibility report (`player_platform_name`). The plan,

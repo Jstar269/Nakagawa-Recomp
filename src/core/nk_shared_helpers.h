@@ -572,22 +572,4 @@ static inline void nk_sha256_finish(NkSha256 *ctx, uint8_t digest[32]) {
     }
 }
 
-/* What the platform layer read about the device, each NULL when the system did not say
- * (nk_platform_device_form, #5109). host is an NkHostKind (nk_platform.h). */
-typedef struct {
-    int host;
-    const char *board_vendor;  /* Linux: /sys/devices/virtual/dmi/id/board_vendor */
-    const char *product_name;  /* Linux: /sys/devices/virtual/dmi/id/product_name */
-    const char *steam_deck;    /* SteamDeck, which Steam sets to 1 on a Steam Deck */
-    const char *android_form;  /* NK_ANDROID_DEVICE_FORM from the launcher: "tv" or "touch" */
-} NkDeviceFacts;
-
-/* The device form (an NkDeviceForm) for facts: a Steam Deck (Valve's board, product Jupiter or
- * Galileo, or SteamDeck=1) is a handheld; another Windows, Linux or macOS machine a desktop; an
- * Android device a TV when the launcher says so, else a phone or tablet; anything else unknown.
- * Trailing whitespace in a fact is ignored, as /sys files end with a newline. */
-int nk_device_form_from(const NkDeviceFacts *facts);
-/* "desktop", "handheld", "phone or tablet", "TV" or "unknown". */
-const char *nk_device_form_name(int form);
-
 #endif
