@@ -2423,7 +2423,7 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
         return ERR_SAVE_PARAM_UNMEASURED;
     }
     if (!save_dir(dir, sizeof(dir), game, save)) {
-        fprintf(stderr, "savedata: SAVE refused: '%s%s' cannot name a save directory\n", game, save);
+        nk_guest_log("savedata: SAVE refused: '%s%s' cannot name a save directory\n", game, save);
         return ERR_SAVE_PARAM_UNMEASURED;
     }
 
@@ -2628,7 +2628,7 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
     if (!save_dir(dir, sizeof(dir), game, save)) return ERR_LOAD_NO_DATA;
     const int state = save_dir_state(dir);
     if (state == 0) {
-        if (sdlog()) fprintf(stderr, "savedata: LOAD %s%s -> no data\n", game, save);
+        if (sdlog()) nk_guest_log("savedata: LOAD %s%s -> no data\n", game, save);
         return ERR_LOAD_NO_DATA;
     }
     if (state < 0) {
@@ -2636,7 +2636,7 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
         const char *name = mode == SD_AUTOLOAD ? "AUTOLOAD" : mode == SD_LISTLOAD ? "LISTLOAD"
                          : mode == SD_READDATA ? "READDATA" : mode == SD_READDATASECURE
                            ? "READDATASECURE" : "LOAD";
-        fprintf(stderr, "savedata: LOAD %s PSP/SAVEDATA/%s%s lookup failed; "
+        nk_guest_log("savedata: LOAD %s PSP/SAVEDATA/%s%s lookup failed; "
                 "the save is left exactly as it is\n", name, game, save);
         return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
     }
@@ -3818,7 +3818,7 @@ static uint32_t savedata_run(uint32_t param, uint32_t size, uint32_t mode, const
     } else {
         r = resolve_save(param, size, mode, game, save, 21, &choice);
     }
-    if (sdlog()) fprintf(stderr, "savedata: mode=%" PRIu32 " game='%s' save='%s'\n", mode, game, save);
+    if (sdlog()) nk_guest_log("savedata: mode=%" PRIu32 " game='%s' save='%s'\n", mode, game, save);
     if (!r) r = choice.cancel ? SAVEDATA_DIALOG_RESULT_CANCEL
                               : savedata_dispatch(param, size, mode, game, save, &choice);
     memset(&s_sd_flight, 0, sizeof(s_sd_flight));

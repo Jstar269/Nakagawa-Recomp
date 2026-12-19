@@ -2067,6 +2067,26 @@ _register_campaign_probe(
     "hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", HLE_ADHOCCTL_SWITCH_ROWS,
 )
 
+# hle-adhoc-pdp (207, probe_hle_measure.c): #4740's lone-console ad hoc PDP sockets, built on
+# case 204's two workers. The group is created before the address is read: a PSP has no local
+# address before a group. A row a worker did not reach is SKIP with result 1 (a setup call
+# failed), 2 (the probe's watchdog ended the worker) or 3 (no datagram sent to the console's own
+# address arrived, so the buffer rows cannot be measured); pdp-term is FAIL when the teardown
+# left a socket, the handler, a library or a module; pdp-watchdog is FAIL when either worker was
+# ended that way or pdp-term is FAIL. No row carries a MAC byte.
+HLE_ADHOC_PDP_ROWS = (
+    ("pdp-switch-begin", 2), ("pdp-load", 2), ("pdp-init", 3), ("pdp-handler", 3),
+    ("pdp-create", 11), ("pdp-mac", 2), ("pdp-create-args", 10), ("pdp-sockets", 6),
+    ("pdp-self-group", 9), ("pdp-buf-1024x200", 12),
+    ("pdp-buf-400x200", 12), ("pdp-buf-1024x4", 12), ("pdp-buf-128x200", 12),
+    ("pdp-buf-4096x4", 12), ("pdp-buf-1024x1", 12), ("pdp-buf-1024x8", 12),
+    ("pdp-recv-short", 6), ("pdp-send-len", 6), ("pdp-leave", 11), ("pdp-term", 9),
+    ("pdp-switch-end", 2), ("pdp-watchdog", 4),
+)
+_register_campaign_probe(
+    "hle-adhoc-pdp", "PSP-HLE-ADHOC-PDP-001", HLE_ADHOC_PDP_ROWS,
+)
+
 # hle-utility-attended-netconf, -sharing and -gamedata (189-191, probe_hle_measure.c): #1386's
 # ATTENDED runs, one dialog type per launch. A person at the console dismisses the dialog by hand,
 # so the run can reach FINISHED, which no unattended run did (boots 204, 206 and 211 each stuck

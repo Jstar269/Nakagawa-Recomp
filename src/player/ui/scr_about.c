@@ -133,7 +133,7 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
                                 theme->paper);
                     nk_ui_text_role(ui, 0x500003F0u,
                                     NK_UI_STR(ABOUT_CREDITS_FILES),
-                                    NK_UI_TYPE_FOOTNOTE, theme->dim);
+                                    NK_UI_TYPE_FOOTNOTE, theme->muted);
                     nk_ui_end_container(ui);
                 }
                 nk_ui_end_container(ui);
@@ -152,13 +152,13 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
                     char build[64];
                     (void)snprintf(build, sizeof(build), NK_UI_STR(ABOUT_SOURCE_COMMIT_FORMAT),
                                    model->build_commit);
-                    nk_ui_text_role(ui, ABOUT_ID_BUILD, build, NK_UI_TYPE_FOOTNOTE, theme->dim);
+                    nk_ui_text_role(ui, ABOUT_ID_BUILD, build, NK_UI_TYPE_FOOTNOTE, theme->muted);
                 }
                 nk_ui_end_container(ui);
             }
             if (model->data_root_line != NULL && model->data_root_line[0] != '\0') {
                 nk_ui_text_role(ui, ABOUT_ID_DATA_ROOT, model->data_root_line,
-                                NK_UI_TYPE_FOOTNOTE, theme->dim);
+                                NK_UI_TYPE_FOOTNOTE, theme->muted);
             }
             nk_ui_end_container(ui);
         }

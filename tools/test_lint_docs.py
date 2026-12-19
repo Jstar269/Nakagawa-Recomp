@@ -2057,6 +2057,30 @@ class TestPlayerExitCodeGuide(unittest.TestCase):
         self.assertEqual(listed, [str(code) for code, _ in table])
 
 
+class TestReleaseCutPageChecklist(unittest.TestCase):
+    def test_the_release_checklist_names_every_page_that_names_the_latest_release(self) -> None:
+        recipe = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
+        heading = "### Release-cut page checklist"
+        self.assertIn(heading, recipe)
+        section = recipe.split(heading, 1)[1].split("\n### ", 1)[0]
+        pages = (
+            "docs/FIRST_GAME.md",
+            "docs/README.md",
+            "docs/index.html",
+            "SECURITY.md",
+            ".github/ISSUE_TEMPLATE/bug_report.yml",
+            ".github/ISSUE_TEMPLATE/smoke_test_report.yml",
+            "docs/STATUS.md",
+            "docs/RELEASE_NOTES_v0.0.4.md",
+            "docs/RELEASE_NOTES_v0.0.1.md",
+            "docs/RELEASE_NOTES_v0.0.2.md",
+            "docs/RELEASE_NOTES_v0.0.3.md",
+        )
+        for page in pages:
+            with self.subTest(page=page):
+                self.assertIn(page, section)
+
+
 class TestMainGuard(unittest.TestCase):
     def test_the_main_guard_is_the_last_statement(self) -> None:
         """`python tools/test_lint_docs.py` runs unittest.main(), which runs the classes defined so

@@ -3,8 +3,8 @@
 
 /* The in-game overlay's runtime host (#1159, C9c) on its production path: SDL3_ttf
    and the bundled UI fonts, real SDL key and pad events through nk_ui's SDL input,
-   and the pages drawn by the SDL_Renderer backend into a software surface laid over
-   a composed base, as the pause presenter (src/rt/gui.c) draws them.
+   and the pages drawn by the SDL_Renderer backend into a transparent software surface that
+   is composited over a base, as the pause presenter (src/rt/gui.c) draws them.
 
    Exit 77 means SKIP with the reason printed: a build without the SDL3 or SDL3_ttf
    headers, or a host where the SDL3_ttf library cannot be loaded. */
@@ -253,8 +253,8 @@ static void test_pad_lost_and_resize(void) {
    1080p Android handheld at 420 dpi, or at 2) and a 4K window at display scale 2 are composed
    on a canvas the GPU scales up, not at the window's size: fewer pixels composed per changed
    menu frame, with the window's own layout. A window at display scale 1 keeps its own size.
-   Each case draws the menu as the pause presenter does (its base copied under the pages without
-   blending, gui_pause_compose), moves the highlight down and draws again, at the window's size
+   Each case draws the menu as the pause presenter does (the pages on a transparent layer, composited over
+   the base, gui_pause_compose), moves the highlight down and draws again, at the window's size
    (as before #4621) and on the canvas, checks the highlight moved, and prints both frames'
    time; the checks are on pixels and layout sizes, which do not depend on the machine.
    Failing-before: composed at the window's size, every case at a display scale above 1
@@ -279,27 +279,21 @@ static bool canvas_frame(int w, int h, float display_scale, float share,
     Canvas canvas = {NULL, NULL};
     NkOverlayModel model;
     NkOverlayAction action;
-    SDL_Surface *base;
     SDL_Surface *before = NULL;
     Uint64 t0;
     int warm = 0;
     bool ok = canvas_make(&canvas, w, h);
-    base = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_RGBA32);
     memset(&model, 0, sizeof(model));
     model.title_name = "Overlay Host Fixture";
     model.disc_id = "TEST00001";
-    /* The presenter copies its base under the pages as it is, without blending. */
-    ok = ok && base != NULL && SDL_SetSurfaceBlendMode(base, SDL_BLENDMODE_NONE) &&
-         SDL_FillSurfaceRect(base, NULL, SDL_MapSurfaceRGBA(base, (Uint8)(BASE_RGBA >> 24),
-                                                            (Uint8)(BASE_RGBA >> 16),
-                                                            (Uint8)(BASE_RGBA >> 8),
-                                                            (Uint8)BASE_RGBA));
     out->changed_ms = 0.0;
     out->moved_pixels = 0;
     nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
     /* The frames that lay the page out and fill the glyph atlas, until nothing is due: the page
        can then be navigated (it moves focus by the rectangles of the frame before). Then the
-       highlight moves down, and that changed frame is the one measured. */
+       highlight moves down, and that changed frame is the one measured. As in gui_pause_compose
+       (#5041), each changed frame clears the menu surface to transparent and draws only the
+       pages; the GPU composites it over the frozen base. */
     for (int i = 0; ok && i < 2; ++i) {
         const bool changed = i == 1;
         if (changed) {
@@ -309,7 +303,7 @@ static bool canvas_frame(int w, int h, float display_scale, float share,
         }
         do {
             t0 = SDL_GetTicksNS();
-            ok = SDL_BlitSurface(base, NULL, canvas.surface, NULL) &&
+            ok = SDL_FillSurfaceRect(canvas.surface, NULL, 0) &&
                  nk_overlay_host_draw(g_host, canvas.renderer, display_scale, display_scale * share,
                                       layout, &model, &action) &&
                  SDL_RenderPresent(canvas.renderer);
@@ -334,7 +328,7 @@ static bool canvas_frame(int w, int h, float display_scale, float share,
             }
         }
         for (int x = 0; x < w; ++x) {
-            if (pixel(&canvas, x, y) == BASE_RGBA) continue;
+            if (pixel(&canvas, x, y) == 0u) continue;
             if (x < out->frame_x0) out->frame_x0 = x;
             if (y < out->frame_y0) out->frame_y0 = y;
             if (x > out->frame_x1) out->frame_x1 = x;
@@ -342,7 +336,6 @@ static bool canvas_frame(int w, int h, float display_scale, float share,
         }
     }
     if (before) SDL_DestroySurface(before);
-    SDL_DestroySurface(base);
     canvas_free(&canvas);
     return ok && warm < 8 && out->frame_x1 >= out->frame_x0;
 }

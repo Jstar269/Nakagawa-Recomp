@@ -212,6 +212,24 @@ bool nk_adhoc_relay_parse_server(const char *spec, char *host_out, size_t host_c
  * Static text, never NULL for a refused spec. */
 const char *nk_adhoc_relay_server_problem(const char *spec);
 
+/* Local play's address rules (#4085; this project's own). Addresses are host-order IPv4. */
+
+/* Dotted-decimal IPv4 (four parts 0-255, no leading zero, nothing else). False for NULL. */
+bool nk_relay_parse_ipv4(const char *text, uint32_t *out);
+/* "a.b.c.d/nn": an address and its subnet prefix (0-32). False for anything else. */
+bool nk_relay_parse_ipv4_prefix(const char *text, uint32_t *address, unsigned *prefix_len);
+/* Whether a Local play host may serve on this address with this subnet prefix: a loopback
+ * address (any prefix), or a private (10/8, 172.16/12, 192.168/16) or link-local (169.254/16)
+ * address with a prefix of 8 to 32 that is neither the subnet's network nor its broadcast
+ * address (prefixes below 31). When false, *why (if not NULL) gets a static reason a player can
+ * read. */
+bool nk_relay_lan_address_ok(uint32_t address, unsigned prefix_len, const char **why);
+/* Whether a peer may use a host serving on `served`/`prefix_len`: a loopback peer, or a private
+ * or link-local peer inside the served subnet. */
+bool nk_relay_lan_peer_ok(uint32_t served, unsigned prefix_len, uint32_t peer);
+/* Whether Local play may join a host at this address: loopback, private or link-local. */
+bool nk_relay_lan_join_ok(uint32_t address);
+
 #ifdef __cplusplus
 }
 #endif

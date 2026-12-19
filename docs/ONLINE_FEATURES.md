@@ -472,6 +472,36 @@ default 10000).
 - **Hardware evidence:** ad hoc behaviour is measured on PSP hardware (two consoles where the test needs a peer)
   before it is claimed, as for every other runtime behaviour.
 
+### Local play
+
+Status: Experimental, opt-in ([#4085](https://github.com/Jstar269/nakagawa-recomp/issues/4085)), off by default
+(`local_play: false` in `settings.json`). Devices on one home network play ad hoc games together with no internet
+server: one device hosts the room and the others join it by its address. The host speaks the protocol the relay
+client already speaks, so the same client serves Local play and Online play.
+
+- **Consent.** Its own switch (Settings > Online and developer, under Online play) opens its own card, the only
+  way to turn it on. The card names the exact role and address (`local_play_address`: `a.b.c.d/nn` to host on this
+  device's address and subnet, `a.b.c.d` to join); Local play is on only while `local_play_consent` names that
+  address. **Host here** offers this device's private
+  or link-local IPv4 addresses one at a time; **Join another device** opens the address editor. No broadcast
+  discovery. Turning Local play on turns Online play off, and the other way round.
+- **The host** (`src/core/nk_adhoc_lan_host.c`; its lobby adapted from PPSSPP's `proAdhocServer.cpp` at
+  `3bc60270`, `derived-translated`; its data relay written from the wire format the project's own client
+  implements) runs inside the hosting game, from the game's ad hoc start (`sceNetAdhocctlInit`) to its end (Term,
+  the end of the run, or Local play turned off), on the address the card named and the ports `27312` and `27313`.
+  It binds that address only and accepts only loopback and private or link-local peers in that address's subnet.
+  Every byte from a socket is hostile: a state machine per connection, bounded packet sizes, peers (16 players),
+  connections, queued bytes and rates, handshake, idle and slow-reader timeouts, and no path from a packet to a
+  file, a host call, guest memory or an outbound connection.
+- **Pauses.** The host is pumped with the game's own ad hoc threads, and its clock advances at most 250 ms a pump,
+  so while the hosting game is paused the room waits and nobody is timed out for it. A joining player whose game
+  stays paused longer than the idle limit (15 seconds) leaves the room, as a PSP that stops answering does.
+- **Unencrypted.** The traffic is plain TCP: devices on the network can read it, and any program that speaks this
+  protocol can join the room. The card says so.
+- **Launch.** The launcher exports `SR_LOCAL_PLAY_HOST` (`a.b.c.d/nn`) beside `SR_ADHOC_ENABLED=1` and
+  `SR_ADHOC_SERVER` (that address), empty unless this launch hosts; the runtime hosts only when the two name the
+  same address. `network_mode` stays `"offline"`.
+
 ## Testing online features
 
 - **The default test suite and hosted CI stay offline.** The update check's tests answer from an in-process fake
@@ -479,7 +509,8 @@ default 10000).
   (`tests/native/test_update_check.c`); the cover-art, server-list and RetroAchievements tests also use fake
   transports or a fake server in the test's own process. Ad hoc play is tested on the in-process medium
   (`adhoc-net-selftest`) and against a relay server on `127.0.0.1` (`relay-client-selftest` and the real-TCP cases
-  of `hle-thread-selftest`), never the internet.
+  of `hle-thread-selftest`), never the internet. Local play's host is tested on `127.0.0.1` with the real relay
+  client and hostile peers (`lan-host-selftest`), and in the runtime (`hle-thread-selftest`).
 - **One labelled online smoke check may use the internet,** opt-in only: it runs when the maintainer starts it or on a
   schedule the maintainer sets, talks only to the project's own host, checks the live update notice's signature,
   fetches the news feed and joins the relay. It is never part of the default suite; without network it reports

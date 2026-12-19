@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 #include "flash0_font.h"
+#include "../core/nk_shared_helpers.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -93,7 +94,7 @@ static int ascii_ci_prefix(const char *s, const char *prefix) {
 }
 
 static uint32_t flash0_refuse(uint32_t rc, const char *reason, const char *detail) {
-    fprintf(stderr, "flash0: refused (0x%08x): %s: %s\n", rc, reason, detail ? detail : "");
+    nk_guest_log("flash0: refused (0x%08x): %s: %s\n", rc, reason, detail ? detail : "");
     return rc;
 }
 

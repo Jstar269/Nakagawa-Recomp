@@ -48,6 +48,7 @@
 #define TITLE_ID_BUILD_FOLDER TITLE_ID(0x000031u)
 #define TITLE_ID_INPUT_ACTIONS TITLE_ID(0x000032u)
 #define TITLE_ID_INPUT_GUIDE TITLE_ID(0x000100u)
+#define TITLE_ID_STALL_CODE TITLE_ID(0x000034u)
 #define TITLE_ID_STALL_NOTICE TITLE_ID(0x000035u)
 #define TITLE_ID_STALL_EYEBROW TITLE_ID(0x000036u)
 #define TITLE_ID_STALL_TEXT TITLE_ID(0x000037u)
@@ -57,6 +58,7 @@
 #define TITLE_ID_RENDER_EYEBROW TITLE_ID(0x000072u)
 #define TITLE_ID_RENDER_PILL TITLE_ID(0x000073u)
 #define TITLE_ID_RENDER_TEXT TITLE_ID(0x000074u)
+#define TITLE_ID_LOCAL_PLAY TITLE_ID(0x000075u) /* Local play: this game hosts the room */
 #define TITLE_ID_FONT_NOTE TITLE_ID(0x000078u)
 #define TITLE_ID_FONT_EYEBROW TITLE_ID(0x000079u)
 #define TITLE_ID_FONT_TEXT TITLE_ID(0x00007Au)
@@ -771,23 +773,38 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             if (model->stalled_game_notice_visible &&
                 nk_ui_card_begin(ui, TITLE_ID_STALL_NOTICE, sizing_grow(), sizing_fit(),
                                  NK_UI_SPACE_2)) {
-                nk_ui_eyebrow(ui, TITLE_ID_STALL_EYEBROW,
-                              model->stalled_game_dark_picture ? NK_UI_STR(TITLE_BLACK_SCREEN) : NK_UI_STR(TITLE_NO_NEW_FRAMES));
-                nk_ui_text_role(ui, TITLE_ID_STALL_TEXT,
-                                model->stalled_game_dark_picture
-                                    ? NK_UI_STR(TITLE_BLACK_SCREEN_DETAIL)
-                                    : NK_UI_STR(TITLE_NO_NEW_FRAMES_DETAIL),
-                                NK_UI_TYPE_BODY_S, theme->paper);
+                if (model->startup_stop) {
+                    nk_ui_text_role(ui, TITLE_ID_STALL_TEXT, NK_UI_STR(TITLE_STARTUP_STOP),
+                                    NK_UI_TYPE_HEADING, theme->paper);
+                    nk_ui_eyebrow(ui, TITLE_ID_STALL_EYEBROW, NK_UI_STR(ERROR_DETAILS));
+                    NkUiTextStyle code = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+                    code.wrap = true;
+                    float inner = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside - 2.0f * NK_UI_SPACE_5;
+                    nk_ui_text(ui, TITLE_ID_STALL_CODE,
+                               nk_ui_text_break(ui, model->startup_stop, &code, inner), &code);
+                } else {
+                    nk_ui_eyebrow(ui, TITLE_ID_STALL_EYEBROW,
+                                  model->stalled_game_dark_picture ? NK_UI_STR(TITLE_BLACK_SCREEN)
+                                                                   : NK_UI_STR(TITLE_NO_NEW_FRAMES));
+                    nk_ui_text_role(ui, TITLE_ID_STALL_TEXT,
+                                    model->stalled_game_dark_picture
+                                        ? NK_UI_STR(TITLE_BLACK_SCREEN_DETAIL)
+                                        : NK_UI_STR(TITLE_NO_NEW_FRAMES_DETAIL),
+                                    NK_UI_TYPE_BODY_S, theme->paper);
+                }
                 row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
                 row.align_y = NK_UI_ALIGN_CENTER;
                 if (nk_ui_begin_container(ui, TITLE_ID_STALL_ACTIONS, &row, NULL)) {
-                    if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_STALL_KEEP_WAITING,
+                    if (!model->startup_stop &&
+                        nk_ui_button(ui, PLAYER_UI_ID_TITLE_STALL_KEEP_WAITING,
                                      NK_UI_STR(TITLE_KEEP_WAITING), NK_UI_BUTTON_LARGE)) {
                         result = action(PLAYER_UI_ACTION_STALL_KEEP_WAITING,
                                         model->title_index, PLAYER_UI_PRIMARY_NONE);
                     }
                     if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_STALL_STOP_GAME,
-                                     NK_UI_STR(TITLE_STOP_GAME), NK_UI_BUTTON_LARGE | NK_UI_BUTTON_DANGER)) {
+                                     model->startup_stop ? NK_UI_STR(OVERLAY_MENU_QUIT)
+                                                         : NK_UI_STR(TITLE_STOP_GAME),
+                                     NK_UI_BUTTON_LARGE | NK_UI_BUTTON_DANGER)) {
                         result = action(PLAYER_UI_ACTION_STALL_STOP_GAME,
                                         model->title_index, PLAYER_UI_PRIMARY_NONE);
                     }
@@ -818,6 +835,12 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                     PLAYER_UI_PRIMARY_NONE);
                 }
                 nk_ui_end_container(ui);
+            }
+            /* Local play (#4085): while this game hosts the room, the page says so and names the
+               address the others join, in the brand blue; it is a fact, not a control. */
+            if (model->local_play_line != NULL && model->local_play_line[0] != '\0') {
+                nk_ui_text_role(ui, TITLE_ID_LOCAL_PLAY, model->local_play_line, NK_UI_TYPE_BODY_S,
+                                theme->accent_dark);
             }
             /* One action row on the column's left edge, every button the same
                52 px height; the focus ring may spill into the column gap. */
@@ -964,7 +987,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                opened (v0.0.1 walkthrough); a chip and one line in the package
                card are easy to miss in that wait, so a card says what is
                happening, with a moving bar. */
-            if (title->package_state == PLAYER_UI_PACKAGE_STARTING &&
+            if (!model->startup_stop && title->package_state == PLAYER_UI_PACKAGE_STARTING &&
                 nk_ui_card_begin(ui, TITLE_ID_START_CARD, sizing_grow(), sizing_fit(),
                                  NK_UI_SPACE_3)) {
                 float bar = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -

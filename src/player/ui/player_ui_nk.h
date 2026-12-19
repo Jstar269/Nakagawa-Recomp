@@ -246,6 +246,7 @@ typedef struct {
     bool port_mode;         /* Online play's port offset (#1139): digits, 0 to 65535 */
     bool ra_username_mode;  /* RetroAchievements' sign-in form: the username (#1316) */
     bool ra_password_mode;  /* its password: shown as one '*' per character, no count */
+    bool local_play_mode;   /* with server_mode: Local play's host address (#4085) */
     UiKeyboard *keyboard;   /* what is typed, its cap and filter, and the letter case */
     const char *current;    /* the nickname or server in use, shown while nothing is typed */
     bool refused;           /* the last Done was refused */
@@ -737,6 +738,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_KEEP_TOOLS,         /* the removal check, back to build tools and cache */
     PLAYER_UI_SETTINGS_OPEN_FONTS,         /* Settings > PSP fonts */
     PLAYER_UI_SETTINGS_IMPORT_FONTS,       /* the folder picker, then the import */
+    PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS,  /* read the selected added disc's updater */
+    PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS,
     PLAYER_UI_SETTINGS_REMOVE_FONTS,       /* remove the imported fonts */
     PLAYER_UI_SETTINGS_CHECK_UPDATES,      /* open Updates and ask GitHub now */
     PLAYER_UI_SETTINGS_OPEN_UPDATES,       /* open Updates as it is (the library notice) */
@@ -809,7 +812,10 @@ typedef enum {
     PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_USERNAME, /* the sign-in form's Username: the editor */
     PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_PASSWORD, /* its Password: the editor, masked */
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT,      /* its SIGN IN: the password is sent once */
-    PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL /* its CANCEL (and Back): the form is wiped */
+    PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL, /* its CANCEL (and Back): the form is wiped */
+    PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY,        /* Local play (#4085): Off opens its card */
+    PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE,     /* its card's HOST HERE: the next own address */
+    PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN           /* its card's JOIN ANOTHER DEVICE: the editor */
 } PlayerUiSettingsOp;
 
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
@@ -1075,6 +1081,13 @@ typedef struct {
     const char *online_play_list_status;
     bool online_play_list_busy;           /* a download is running: Refresh waits */
     bool online_play_list_live;           /* the list was downloaded, not the shipped copy */
+    /* Local play (#4085, Experimental): its switch on the Online and developer page, and its card,
+       which the card page shows instead of Online play's while local_play_card is set. */
+    bool local_play;
+    const char *local_play_sentence;      /* the switch's sentence: off, hosting or joining */
+    bool local_play_card;
+    const char *local_play_card_line;     /* what TURN ON turns on: the role and the address */
+    bool local_play_card_ready;           /* the card names an address: TURN ON is enabled */
     /* Third-party notices: "name version · licence" per downloaded tool */
     const char *tools[PLAYER_UI_SETTINGS_TOOLS];
     size_t tool_count;
@@ -1088,8 +1101,9 @@ typedef struct {
     /* Factory reset (VIEW_CONFIRM_FACTORY_RESET): the folders that move aside */
     const char *reset_folders[PLAYER_UI_RESET_FOLDERS];
     size_t reset_folder_count;
-    const char *font_summary;       /* how many of the PSP fonts are the user's own */
-    bool fonts_all_own;
+    int font_own_count;
+    const char *font_disc_title;    /* the selected added disc, or NULL */
+    bool font_details;
     /* The display the launcher is on, in Hz; 0 when unknown (no advisory then) */
     double display_refresh_hz;
     float logical_width;
@@ -1372,12 +1386,16 @@ typedef struct {
     /* With more in the set than the page lists: how many it shows and where to see the rest. */
     char achievements_more[160];
     bool stalled_game_notice_visible;
+    const char *startup_stop;
     /* The notice is for frames that show nothing, not for frames that stopped. */
     bool stalled_game_dark_picture;
     /* The render notice (#2151): the slower path this game's latest launch draws with, in
        a heading and a sentence (player_render_notice_text), with Hide; NULL hides it. */
     const char *render_notice_heading;
     const char *render_notice_text;
+    /* Local play (#4085): while this title's running game hosts the room, the sentence that
+       says so and names the address the others join; NULL otherwise. */
+    const char *local_play_line;
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
        stand-in fonts, with Get fonts from my PSP and Hide; NULL hides it. */
     const char *font_note_text;
@@ -1620,6 +1638,8 @@ enum {
     PLAYER_UI_ID_CHEAT_DB_CONFIRM = 0x45B9u,
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN = 0x45BAu,
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP = 0x45BBu,
+    PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS = 0x45BCu,
+    PLAYER_UI_ID_SETTINGS_FONT_DETAILS = 0x45BDu,
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,
@@ -1649,6 +1669,9 @@ enum {
     PLAYER_UI_ID_DEVELOPER_LOG_SAVE = 0x4702u,
     PLAYER_UI_ID_DEVELOPER_LOG_CLOSE = 0x4703u,
     PLAYER_UI_ID_DEVELOPER_LOG_INSPECT = 0x4704u,
+    PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE = 0x4710u, /* Online play page: Local play switch */
+    PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE = 0x4711u,       /* the Local play card's HOST HERE */
+    PLAYER_UI_ID_LOCAL_PLAY_JOIN = 0x4712u,            /* its JOIN ANOTHER DEVICE */
     PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE = 0x4B00u    /* + the picker's row */
 };
 
