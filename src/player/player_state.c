@@ -11568,7 +11568,9 @@ static bool player_saves_sync_dir(const char *path) {
 static bool player_swap_begin(const char *root, bool shared, const char *live, const char *aside,
                               char *marker, size_t size);
 static void player_swap_finish(const char *marker);
-static bool player_swap_recover_locked(const char *root, char *error, size_t error_size);
+static bool player_swap_recover_locked(const char *root, char *error, size_t error_size,
+                                       char *failed_path, size_t failed_path_size,
+                                       PlayerSaveUnitsProblemKind *problem_kind);
 
 /* The Saves page on a READY shared stick (#2744), defined with Add a save below. */
 static void player_saves_place_refusal(PlayerSavesPlace place, const char *code,
@@ -12778,7 +12780,7 @@ static bool player_stick_open_library(PlayerApp *log_app, const PlayerStickLibra
             return false;
         }
         stick->locked = true;
-        if (!player_swap_recover_locked(stick->paths.saves, error, error_size)) {
+        if (!player_swap_recover_locked(stick->paths.saves, error, error_size, NULL, 0u, NULL)) {
             if (code_out) *code_out = nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_IO);
             player_stick_close(stick);
             return false;
@@ -13041,7 +13043,9 @@ static NkEntryKind player_swap_entry(char *path, size_t start) {
     return nk_platform_inspect_entry(path, &bytes);
 }
 
-static bool player_swap_recover_locked(const char *root, char *error, size_t error_size) {
+static bool player_swap_recover_locked(const char *root, char *error, size_t error_size,
+                                       char *failed_path, size_t failed_path_size,
+                                       PlayerSaveUnitsProblemKind *problem_kind) {
     char marker[NK_MAX_PATH + 64];
     if (!player_stick_join(root, PLAYER_SWAP_MARKER, marker, sizeof(marker))) return false;
     char record[NK_MAX_PATH * 2], relative[NK_MAX_PATH * 2];
@@ -13057,6 +13061,8 @@ static bool player_swap_recover_locked(const char *root, char *error, size_t err
     record[n - 1u] = '\0';
     bool shared = strncmp(record, NK_MEMSTICK_KEPT_COPIES_NAME "/",
                           sizeof(NK_MEMSTICK_KEPT_COPIES_NAME)) == 0;
+    if (problem_kind) *problem_kind = shared ? PLAYER_SAVE_UNITS_RECOVERY_SHARED
+                                            : PLAYER_SAVE_UNITS_RECOVERY_OLD;
     if (!player_swap_live(record, shared, relative, sizeof(relative)) ||
         !player_stick_join(root, record, aside, sizeof(aside)) ||
         !player_stick_join(root, relative, live, sizeof(live))) goto failed;
@@ -13081,26 +13087,37 @@ static bool player_swap_recover_locked(const char *root, char *error, size_t err
     return true;
 failed:
     fprintf(stderr, "[PLAYER] Save recovery failed. Check %s\n", where);
+    if (failed_path && failed_path_size) snprintf(failed_path, failed_path_size, "%s", where);
     player_saves_error(error, error_size, "Couldn't recover your save. Check %s", where);
     return false;
 }
 
-static bool player_saves_recover(char *error, size_t error_size) {
+static bool player_saves_recover_detail(char *error, size_t error_size,
+                                        char *failed_path, size_t failed_path_size,
+                                        PlayerSaveUnitsProblemKind *problem_kind) {
     char marker[NK_MAX_PATH + 64];
     NkMemstickPaths paths;
     NkFileLock lock;
     bool io;
+    if (failed_path && failed_path_size) failed_path[0] = '\0';
+    if (problem_kind) *problem_kind = PLAYER_SAVE_UNITS_RECOVERY_UNKNOWN;
     if (!nk_memstick_layout_resolve_paths(&paths) ||
         !player_stick_join(paths.saves, PLAYER_SWAP_MARKER, marker, sizeof(marker)) ||
         nk_platform_path_missing(marker)) return true;
     if (!player_stick_take_lock(&paths, &lock, &io)) {
         player_stick_lock_refusal(io, "", error, error_size);
         fprintf(stderr, "[PLAYER] Save recovery waiting for the lock. Check %s\n", marker);
+        if (failed_path && failed_path_size) snprintf(failed_path, failed_path_size, "%s", marker);
         return false;
     }
-    bool ok = player_swap_recover_locked(paths.saves, error, error_size);
+    bool ok = player_swap_recover_locked(paths.saves, error, error_size, failed_path,
+                                         failed_path_size, problem_kind);
     nk_platform_file_lock_release(&lock);
     return ok;
+}
+
+static bool player_saves_recover(char *error, size_t error_size) {
+    return player_saves_recover_detail(error, error_size, NULL, 0u, NULL);
 }
 
 
@@ -13342,7 +13359,9 @@ size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSa
     size_t written = 0u;
     if (!summary) summary = &local;
     memset(summary, 0, sizeof(*summary));
-    if (!player_saves_recover(summary->problem, sizeof(summary->problem))) {
+    if (!player_saves_recover_detail(summary->problem, sizeof(summary->problem),
+                                     summary->recovery_path, sizeof(summary->recovery_path),
+                                     &summary->problem_kind)) {
         summary->place = PLAYER_SAVES_REFUSED;
         return 0u;
     }
@@ -14067,7 +14086,7 @@ static bool player_saves_hold_old_folder(NkFileLock *lock, bool *held, const cha
     if (player_app_saves_place(NULL) != PLAYER_SAVES_OLD_FOLDER) {
         nk_platform_file_lock_release(lock);
         *held = false;
-    } else if (!player_swap_recover_locked(real, error, error_size)) {
+    } else if (!player_swap_recover_locked(real, error, error_size, NULL, 0u, NULL)) {
         nk_platform_file_lock_release(lock);
         *held = false;
         return false;

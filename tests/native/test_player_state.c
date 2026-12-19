@@ -13356,6 +13356,13 @@ static void test_saves_interrupted_swaps(void) {
                                            error, sizeof(error)) == PLAYER_SAVES_FAILED);
             }
             assert(nk_platform_path_missing(live) && nk_platform_file_exists(marker));
+            PlayerSaveUnitSummary summary;
+            assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
+            assert(summary.place == PLAYER_SAVES_REFUSED &&
+                   summary.problem_kind == (i < 2u ? PLAYER_SAVE_UNITS_RECOVERY_OLD
+                                                   : PLAYER_SAVE_UNITS_RECOVERY_SHARED) &&
+                   strstr(summary.recovery_path, stamp) != NULL &&
+                   strstr(summary.recovery_path, "Nakagawa") != NULL);
             assert(!player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
                                                       sizeof(error)));
             assert(strstr(error, stamp) && nk_platform_path_missing(live));

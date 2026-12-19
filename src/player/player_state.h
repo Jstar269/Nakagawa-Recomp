@@ -1888,6 +1888,13 @@ typedef struct {
     bool shared;             /* another library game claims it too */
 } PlayerSaveUnit;
 
+typedef enum {
+    PLAYER_SAVE_UNITS_PROBLEM_OTHER = 0,
+    PLAYER_SAVE_UNITS_RECOVERY_OLD,
+    PLAYER_SAVE_UNITS_RECOVERY_SHARED,
+    PLAYER_SAVE_UNITS_RECOVERY_UNKNOWN
+} PlayerSaveUnitsProblemKind;
+
 typedef struct {
     PlayerSavesPlace place;
     size_t unit_count;       /* the game's units, its own and shared */
@@ -1896,6 +1903,8 @@ typedef struct {
     uint64_t own_bytes;      /* the size of its own ones: what Remove with saves deletes */
     size_t unclaimed_count;  /* units on the stick no library game claims */
     char problem[160];       /* why the units could not be read ("SAVES_CLAIMS_DAMAGED"), or "" */
+    PlayerSaveUnitsProblemKind problem_kind;
+    char recovery_path[NK_MAX_PATH * 2]; /* full failed swap path; UI shortens it if needed */
 } PlayerSaveUnitSummary;
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)

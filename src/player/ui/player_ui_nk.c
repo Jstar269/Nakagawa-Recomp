@@ -3067,6 +3067,23 @@ static void player_ui_saves_bytes(char *out, size_t cap, uint64_t bytes) {
     }
 }
 
+/* Keep both ends of a long UTF-8 path, with an explicit middle omission. */
+static void player_ui_saves_recovery_path(char *out, size_t cap, const char *path) {
+    size_t length = strlen(path);
+    if (length < cap) {
+        memcpy(out, path, length + 1u);
+        return;
+    }
+    size_t tail = (cap - 4u) / 2u;
+    size_t head = cap - 4u - tail;
+    size_t from = length - tail;
+    while (head && ((unsigned char)path[head] & 0xC0u) == 0x80u) --head;
+    while (from < length && ((unsigned char)path[from] & 0xC0u) == 0x80u) ++from;
+    memcpy(out, path, head);
+    memcpy(out + head, "...", 3u);
+    memcpy(out + head + 3u, path + from, length - from + 1u);
+}
+
 static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int index) {
     static const char *const kinds[PLAYER_SAVE_BACKUP_KIND_COUNT] = {
         NK_UI_STR(ADAPTER_SAVES_BACKUP_REGULAR), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_RESTORE),
@@ -3129,8 +3146,21 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
         player->saves_kept_more = kept_total > player->saves_kept_count
             ? kept_total - player->saves_kept_count : 0u;
     } else if (summary.place == PLAYER_SAVES_REFUSED) {
-        (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
-                       NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
+        if (summary.problem_kind != PLAYER_SAVE_UNITS_PROBLEM_OTHER &&
+            summary.recovery_path[0] != '\0') {
+            char path[176];
+            const char *format = NK_UI_STR(REMOVE_SAVES_RECOVERY_UNKNOWN_FORMAT);
+            player_ui_saves_recovery_path(path, sizeof(path), summary.recovery_path);
+            if (summary.problem_kind == PLAYER_SAVE_UNITS_RECOVERY_OLD)
+                format = NK_UI_STR(REMOVE_SAVES_RECOVERY_OLD_FORMAT);
+            else if (summary.problem_kind == PLAYER_SAVE_UNITS_RECOVERY_SHARED)
+                format = NK_UI_STR(REMOVE_SAVES_RECOVERY_SHARED_FORMAT);
+            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
+                           format, path);
+        } else {
+            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
+                           NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
+        }
     } else if (player_app_save_folder(&app->games[index], folder, sizeof(folder)) &&
                !nk_platform_path_missing(folder) && nk_platform_tree_size(folder, NULL, &bytes) &&
                bytes > 0u) {
