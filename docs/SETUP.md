@@ -505,8 +505,11 @@ and the Library shows a notice. A developer launch using a different Memory Stic
 uses its own saves and skips the automatic backup. If that folder holds files and automatic
 backups are enabled, the developer log records `SAVE_BACKUP_SKIPPED`.
 
-Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote, uninstall the
-program as above and then delete `%LOCALAPPDATA%\Nakagawa`. Factory reset leaves a `-backup-<time>` copy of each
+Your disc images on your own drives are never touched. On Windows, the Setup uninstaller keeps the
+RetroAchievements token in Credential Manager unless you tick **Also delete my games, saves and settings** and
+confirm. To remove the token without deleting your data, choose **Sign out** in the player. Factory reset also
+removes the token after it moves your data folders aside. To remove the default Windows data, uninstall the program,
+tick the delete box or delete `%LOCALAPPDATA%\Nakagawa`, and remove the token as described above. Factory reset leaves a `-backup-<time>` copy of each
 folder it moved, and those are yours to delete.
 Factory reset supports separate config and data folders. A legacy Linux profile can also be reset when config and
 data name the same existing Nakagawa folder directly. In portable mode, with `--user-data-root`, or on Android,
@@ -1124,7 +1127,8 @@ an entry under Apps & features. It makes no network call.
 - **Uninstall:** Apps & features, or `unins000.exe` in the install folder. It removes the program and keeps
   `%LOCALAPPDATA%\Nakagawa` (the `config`, `data`, `cache`, `logs` and `saves` folders) unless you tick "Also delete my
   games, saves and settings" on the uninstall page and confirm a second time; a silent uninstall never deletes them. A
-  junction or symbolic link inside those folders is removed as a link and what it points to is left alone. Close the
+  RetroAchievements sign-in token in Windows Credential Manager also stays unless you tick the box; the box removes
+  that token too. A junction or symbolic link inside those folders is removed as a link and what it points to is left alone. Close the
   player first: the uninstaller does not close it, and stops without changing anything while it runs.
 - **One copy per shortcut name:** the installer and `tools/stage_install.py` write the same Start-menu shortcut, so
   Setup refuses to install while a shortcut of that name starts another copy (for example one made by

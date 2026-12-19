@@ -10148,7 +10148,11 @@ static void player_frame_render(PlayerRun *run) {
             if (!local || strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", local) == 0) {
                 snprintf(stamp, sizeof(stamp), "%lld", (long long)now);
             }
-            (void)player_app_factory_reset(app, stamp);
+            if (player_app_factory_reset(app, stamp) &&
+                nk_platform_credential_store_available() &&
+                !nk_platform_credential_delete(k_ach_credential_target)) {
+                fprintf(stderr, "[PLAYER] Factory reset could not remove the RetroAchievements token from Credential Manager.\n");
+            }
         }
     }
     if (app->request_package_status_retry) {

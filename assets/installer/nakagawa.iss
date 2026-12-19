@@ -11,13 +11,13 @@
 ;   - Writes the program files, a Start-menu shortcut (and an optional desktop shortcut) with the player's
 ;     taskbar identity, and Inno's own per-user uninstall entry. No other registry value, no file
 ;     association, no PATH entry, no service, no scheduled task.
-;   - Uses no network: no download, no plugin, no web request. The one DLL function it calls is kernel32's
-;     GetLongPathNameW, a local file-system lookup.
+;   - Uses no network: no download, no plugin, no web request. DLL calls are local file-system
+;     and credential-store operations.
 ;   - An upgrade in place also deletes the files the previous install's own SHA256SUMS.txt lists, the new one does
 ;     not, and that are unchanged since Setup installed them; nothing else in the folder is touched.
 ;   - The uninstaller removes what Setup installed. It never touches %LOCALAPPDATA%\Nakagawa (settings,
 ;     games, saves, per-title folders) unless the person ticks the box on the uninstall page; a silent
-;     uninstall never deletes it.
+;     uninstall never deletes it. That opt-in also removes the RetroAchievements token.
 
 #ifndef PackageDir
   #error PackageDir is required: the folder a release ZIP unpacks to
@@ -119,6 +119,8 @@ const
   { The uninstall entry Inno writes for this AppId (tools/verify_installer.py, UNINSTALL_KEY). }
   UNINSTALL_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{{#AppIdGuid}}_is1';
   MANIFEST_NAME = 'SHA256SUMS.txt';
+  NK_CRED_TYPE_GENERIC = 1;
+  NK_CRED_ERROR_NOT_FOUND = 1168;
 
 var
   DeleteUserData: Boolean;
@@ -182,6 +184,11 @@ end;
 { Windows' own GetLongPathNameW (kernel32, a local file-system call; the only DLL function the script uses). }
 function GetLongPathName(ShortPath: String; LongPath: String; Size: Cardinal): Cardinal;
   external 'GetLongPathNameW@kernel32.dll stdcall';
+
+function CredDelete(Target: String; CredentialType, Flags: Cardinal): Boolean;
+  external 'CredDeleteW@advapi32.dll stdcall';
+function GetCredentialLastError: Cardinal;
+  external 'GetLastError@kernel32.dll stdcall';
 
 { Path with every 8.3 short part spelt in full (a hosted runners "RUNNER~1" is "runneradmin"), or Path itself when
   it does not exist or cannot be read. }
@@ -539,6 +546,17 @@ begin
   RemoveUserDataIn(UserDataRoot);
 end;
 
+procedure RemoveAchievementsCredential;
+var
+  ErrorCode: Cardinal;
+begin
+  if CredDelete('NakagawaRecomp/RetroAchievements', NK_CRED_TYPE_GENERIC, 0) then
+    Exit;
+  ErrorCode := GetCredentialLastError;
+  if ErrorCode <> NK_CRED_ERROR_NOT_FOUND then
+    Log('Could not remove the RetroAchievements credential (Windows error ' + IntToStr(ErrorCode) + ').');
+end;
+
 { True while the player is running from this install. Only the player's own program file is probed: a running
   program's file cannot be opened for writing. Inno's uninstaller does not close programs the way Setup does, so it would remove the
   shortcut and the uninstall entry and leave the locked files behind. }
@@ -604,7 +622,7 @@ begin
     Detail.AutoSize := False;
     Detail.WordWrap := True;
     Detail.Height := ScaleY(48);
-    Detail.Caption := 'Deletes the config, data, cache, logs and saves folders. Saves cannot be recovered. Your disc images elsewhere are never touched.';
+    Detail.Caption := 'Deletes the config, data, cache, logs and saves folders and your RetroAchievements sign-in token. Saves cannot be recovered. Your disc images elsewhere are never touched.';
     Ok := TNewButton.Create(Form);
     Ok.Parent := Form;
     Ok.Caption := 'Uninstall';
@@ -640,7 +658,10 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if (CurUninstallStep = usPostUninstall) and DeleteUserData and (not UninstallSilent) then
+  begin
     RemoveUserData;
+    RemoveAchievementsCredential;
+  end;
 end;
 
 #ifdef TestProbe

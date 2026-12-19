@@ -173,7 +173,10 @@ class InstallerScriptTests(unittest.TestCase):
         self.assertIn("CompareText(LongPathName(RemoveBackslashUnlessRoot(ExpandFileName(A))),", same)
         self.assertIn("LongPathName(RemoveBackslashUnlessRoot(ExpandFileName(B)))) = 0", same)
         self.assertIn("external 'GetLongPathNameW@kernel32.dll stdcall'", self.text)
-        self.assertEqual(re.findall(r"external\s+'([^']*)'", self.text), ["GetLongPathNameW@kernel32.dll stdcall"])
+        self.assertEqual(re.findall(r"external\s+'([^']*)'", self.text),
+                         ["GetLongPathNameW@kernel32.dll stdcall",
+                          "CredDeleteW@advapi32.dll stdcall",
+                          "GetLastError@kernel32.dll stdcall"])
         located = self.text[self.text.index("function IsSetupInstallIn"):self.text.index("procedure CurStepChanged")]
         self.assertIn("Result := SamePath(Location, Dir);", located)
 
@@ -228,6 +231,19 @@ class UninstallRuleTests(unittest.TestCase):
         # Silent returns before any form is built, with the flag still False.
         self.assertLess(init.index("if UninstallSilent then"), init.index("CreateCustomForm"))
         self.assertLess(init.index("DeleteUserData := False;"), init.index("if UninstallSilent then"))
+
+    def test_opted_in_uninstall_deletes_the_generic_achievements_credential(self):
+        release = _release(self.text)
+        step = release[release.index("procedure CurUninstallStepChanged"):]
+        self.assertIn("DeleteUserData and (not UninstallSilent)", step)
+        self.assertRegex(step, r"begin\s+RemoveUserData;\s+RemoveAchievementsCredential;\s+end;")
+        credential = release[release.index("procedure RemoveAchievementsCredential"):
+                             release.index("procedure CurUninstallStepChanged")]
+        self.assertIn("CredDelete('NakagawaRecomp/RetroAchievements', NK_CRED_TYPE_GENERIC, 0)", credential)
+        self.assertIn("ErrorCode := GetCredentialLastError", credential)
+        self.assertIn("ErrorCode <> NK_CRED_ERROR_NOT_FOUND", credential)
+        self.assertIn("NK_CRED_TYPE_GENERIC = 1", release)
+        self.assertIn("NK_CRED_ERROR_NOT_FOUND = 1168", release)
 
     def test_the_delete_follows_no_link_and_names_only_the_per_user_root(self):
         body = self.text[self.text.index("function DeleteTreeNoLinks"):self.text.index("{ True while the player")]

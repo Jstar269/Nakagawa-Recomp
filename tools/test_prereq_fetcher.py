@@ -2603,7 +2603,9 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # delete's own result: a token still stored keeps its account's records.
         self.assertNotIn("(void)nk_platform_credential_delete(k_ach_credential_target)", main)
         self.assertNotIn("player_achievements_end_account(run, true)", main)
-        self.assertEqual(main.count("nk_platform_credential_delete(k_ach_credential_target))"), 2)
+        sign_out = main[main.index("static void player_achievements_sign_out(PlayerRun *run) {"):]
+        sign_out = sign_out[:sign_out.index("static void player_achievements_settings_action(")]
+        self.assertEqual(sign_out.count("nk_platform_credential_delete(k_ach_credential_target)"), 1)
         # Turning the switch off completes a pending Sign out instead of cancelling it.
         action = main[main.index("static void player_achievements_settings_action(PlayerRun *run, "
                                  "PlayerUiSettingsOp op) {"):]
@@ -2614,6 +2616,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                                         r"signout_pending = false")
         self.assertLess(toggle_off.index("if (run->achievements_signout_pending) {"),
                         toggle_off.index("player_achievements_end_account(run, removed);"))
+        self.assertEqual(action.count("nk_platform_credential_delete(k_ach_credential_target))"), 1)
         # After a factory reset no queue file is written: every save goes through the guard.
         guard = main[main.index("static bool player_achievements_queue_saves_allowed("):]
         guard = guard[:guard.index("\n}\n")]
