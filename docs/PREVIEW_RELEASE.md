@@ -717,17 +717,17 @@ channel never sees a Nightly.
 
 What it needs from the maintainer before it can run:
 
-* the decision to create tags and releases from a workflow, and a CI-change approval of the workflow;
-* a `nightly` environment with the reviewers who approve each publish;
-* the Nightly Android keystore, apart from the release keystore, as the secrets `NK_NIGHTLY_ANDROID_KEYSTORE_BASE64`,
+- the decision to create tags and releases from a workflow, and a CI-change approval of the workflow;
+- a `nightly` environment with the reviewers who approve each publish;
+- the Nightly Android keystore, apart from the release keystore, as the secrets `NK_NIGHTLY_ANDROID_KEYSTORE_BASE64`,
   `NK_NIGHTLY_ANDROID_KEY_ALIAS` and `NK_NIGHTLY_ANDROID_KEYSTORE_PASSWORD`, and its certificate's SHA-256 as the
   variable `NK_NIGHTLY_ANDROID_CERT_SHA256`;
-* a Nightly minisign key, apart from the two update-signing keys, as `NK_NIGHTLY_MINISIGN_SECRET_KEY` and
+- a Nightly minisign key, apart from the two update-signing keys, as `NK_NIGHTLY_MINISIGN_SECRET_KEY` and
   `NK_NIGHTLY_MINISIGN_PASSWORD` (no post-quantum second signature yet);
-* how long old Nightlies are kept, and whether they run every night (a `schedule`) or on every merge;
-* whether a Nightly's packages carry the `source/` export and the stage audit the release ZIP has (they do not yet:
+- how long old Nightlies are kept, and whether they run every night (a `schedule`) or on every merge;
+- whether a Nightly's packages carry the `source/` export and the stage audit the release ZIP has (they do not yet:
   that route needs the external authority ledger);
-* whether the player's About page shows the Nightly name (the binaries still report `NK_PLAYER_VERSION`).
+- whether the player's About page shows the Nightly name (the binaries still report `NK_PLAYER_VERSION`).
 
 The in-app channel choice (Settings > Updates, Early Release by default) is a separate change.
 
