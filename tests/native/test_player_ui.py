@@ -2286,6 +2286,7 @@ class NativePlayerUiTests(unittest.TestCase):
         art_iso: str | None = None,
         stale_package: bool = False,
         incompatible_package: bool = False,
+        rebuildable_package: bool = False,
         wait_background: bool = False,
         catalog_reload_count: int = 0,
         build_ready_test: bool = False,
@@ -2509,27 +2510,28 @@ class NativePlayerUiTests(unittest.TestCase):
                     runtime_root, source_executable,
                     disc_id="TEST00009", title_id="experimental-test00009",
                 )
-            elif post_build_ready or incompatible_package:
-                source_executable = (
-                    build_plain_mips_elf() if incompatible_package
-                    else b"synthetic input executable\n"
-                )
+            elif post_build_ready or incompatible_package or rebuildable_package:
                 ready_source_iso = scratch / "ready-source.iso"
-                if incompatible_package:
+                if incompatible_package or rebuildable_package:
+                    source_executable = build_plain_mips_elf()
                     create_test_iso_with_executables(
                         ready_source_iso, source_executable, disc_id="TEST00006",
-                        title="Synthetic Incompatible Package",
+                        title="Synthetic Rebuild" if rebuildable_package
+                        else "Synthetic Incompatible Package",
                     )
+                else:
+                    source_executable = b"synthetic input executable\n"
+                    synthetic_art_iso(
+                        ready_source_iso, source_executable=source_executable,
+                        clip=synthetic_snd0_at3() if ready_source_has_clip else None,
+                    )
+                if incompatible_package:
                     synthetic_ready_package(
                         runtime_root, source_executable,
                         disc_id="TEST00006", title_id="experimental-test00006",
                         data_root_present=data_root_present,
                     )
                 else:
-                    synthetic_art_iso(
-                        ready_source_iso, source_executable=source_executable,
-                        clip=synthetic_snd0_at3() if ready_source_has_clip else None,
-                    )
                     synthetic_ready_package(
                         runtime_root, source_executable,
                         data_root_present=data_root_present,
@@ -2647,7 +2649,7 @@ class NativePlayerUiTests(unittest.TestCase):
             env.pop("NK_INSTALL_ROOT", None)
             if env_extra:
                 env.update(env_extra)
-            if incompatible_package:
+            if incompatible_package or rebuildable_package:
                 env["NK_UI_TEST_BIND_EBOOT"] = "1"
             if build_ready_test:
                 view = "build-ready"
@@ -10187,6 +10189,46 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = quit_run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["running"], "0")
+
+    @unittest.skipUnless(os.name == "nt", "Windows build tools download")
+    def test_build_tools_question_keeps_focus(self) -> None:
+        # Rebuild all starts the queue over the library, where Find is available.
+        # A title-page rebuild alone would miss Find opening behind the question.
+        rebuild = (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "WAIT_LAID_OUT=5000",
+                   "KEY_RETURN", "WAIT_VIEW=prereq_consent,5000", "WAIT_LAID_OUT=5000")
+        drop = "DROP_FILE=Z:/dropped/missing.iso"
+        long_drop = "DROP_FILE=Z:/" + "folder/" * 80 + "missing.iso"
+
+        def question(*events: str) -> dict[str, object]:
+            # Hide the host tools so the real queue asks before downloading any.
+            return self.next_ui_run(
+                "ready", rebuild + events, rebuildable_package=True, package_built_by="v0.0.1",
+                wait_background=True,
+                env_extra={**self.CLI_INSTALL_ROOT, "PATH": "",
+                           "NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON": "1"},
+            )
+
+        for event in ("KEY_O", drop, long_drop, "KEY_SLASH"):
+            with self.subTest(event=event):
+                run = question(event, "WAIT_MS=100")
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                last = frames[-1]
+                self.assertEqual(last["view"], "prereq_consent")
+                self.assertEqual(last["next_focus"], str(0x4101))  # Download
+                self.assertEqual(last["picker"], "0")
+                self.assertEqual(last["drop_pending"], "1" if event == drop else "0")
+                self.assertEqual(self.find_states(run), [])
+
+        # Back answers the question. Only then may the library open the held file
+        # or show why it could not take it.
+        for event, error in ((drop, "ISO_CORRUPT"), (long_drop, "DISC_PATH_TOO_LONG")):
+            with self.subTest(after_back=error):
+                run = question(event, "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=200")
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["error"], error)
+                self.assertEqual(frames[-1]["drop_pending"], "0")
 
     # The next UI draws the setup wizard too, with the existing wizard's handlers.
     def test_next_ui_wizard_options_step_switches_and_skip(self) -> None:
