@@ -264,7 +264,7 @@ class SiteStaticTests(unittest.TestCase):
         assert allow_match
         allow_tokens = [part.strip() for part in allow_match.group(1).split(";")]
         self.assertIn("autoplay", allow_tokens, "the click handler's frame.allow must permit autoplay")
-        text_without_scripts = re.sub(r"<script\b[^>]*>.*?</script>", "", _page_text(), flags=re.S | re.I)
+        text_without_scripts = re.sub(r"<script\b[^>]*>.*?</script\b[^>]*>", "", _page_text(), flags=re.S | re.I)
         self.assertNotIn(VIDEO_EMBED, text_without_scripts, "YouTube player address must appear only in the click handler")
         self.assertEqual(len(collector.poster_links), 1, f"expected one video poster link to {VIDEO_LINK}")
         self.assertGreaterEqual(len(collector.plain_video_links), 1, f"expected a plain link to {VIDEO_LINK}")
