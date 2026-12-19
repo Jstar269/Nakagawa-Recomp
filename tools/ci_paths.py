@@ -1037,11 +1037,14 @@ def _gate_executed_tests(sources: str) -> frozenset[str]:
     return frozenset(executed)
 
 
-#: Languages Trusted CodeQL analyses (.github/workflows/codeql.yml). ``c-cpp`` and
-#: ``python`` build nothing (``build-mode: none``), so only their own source files and the
-#: workflow definitions the ``actions`` language reads can change a result.
+#: Languages Trusted CodeQL analyses (.github/workflows/codeql.yml). ``c-cpp``,
+#: ``java-kotlin`` and ``python`` build nothing (``build-mode: none``), so only their own
+#: source files and the workflow definitions the ``actions`` language reads can change a
+#: result. The Java leg reads Java sources and Android manifests and nothing else: the
+#: workflow removes every other file from its copy, build definitions and Kotlin included.
 _CODEQL_SOURCE_SUFFIXES = frozenset(
     {".c", ".cc", ".cpp", ".cxx", ".c++", ".h", ".hh", ".hpp", ".hxx", ".h++", ".inc", ".inl", ".tcc",
+     ".java",
      ".py", ".pyi", ".pyw"}
 )
 
@@ -1052,14 +1055,14 @@ def _is_codeql_relevant(path: str) -> bool:
     return (
         PurePosixPath(normalised).suffix.lower() in _CODEQL_SOURCE_SUFFIXES
         or normalised.startswith((".github/workflows/", ".github/actions/", ".github/codeql/"))
-        or name in {"action.yml", "action.yaml"}
+        or name in {"action.yml", "action.yaml", "AndroidManifest.xml"}
     )
 
 
 def codeql_scan_needed(paths: Iterable[str]) -> bool:
     """Whether a pull request's changed paths can change a Trusted CodeQL result.
 
-    Fails closed: no paths, an unreadable history, any C/C++, Python or workflow path
+    Fails closed: no paths, an unreadable history, any C/C++, Java, Python or workflow path
     (a deleted or renamed one included), or a path this function cannot classify with
     confidence (a quoted, escaped or control-character name, or one with leading or
     trailing whitespace) means a full analysis. Only a change made wholly of plainly named
