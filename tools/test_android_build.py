@@ -3637,6 +3637,9 @@ class AndroidHttpsGetTests(unittest.TestCase):
         android = android[:android.index("#else")]
         self.assertIn("static const PackageHttpOpen k_native_open = android_open;", android)
         self.assertIn("package_http_open_following(android_get_once,", android)
+        # The news and cheat database ask through the request form: GET only, no body.
+        self.assertIn("static const PackageNativeRequest k_native_request = android_request;", android)
+        self.assertIn('strcmp(method, "GET") != 0 || body || body_size != 0u', android)
 
     def test_the_installer_checks_the_signer_and_leaves_the_choice_to_the_player(self) -> None:
         """AppUpdate (#5102 part 5) refuses an APK not signed like this app before it opens a

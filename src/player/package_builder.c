@@ -1398,11 +1398,12 @@ static const PackageNativeRequest k_native_request = winhttp_open_request;
 #elif defined(__ANDROID__)
 /* The system's own HTTPS client (HttpsGet.java through nk_platform_android_https_get), one GET
    at a time, under the redirect rule every host keeps (package_http_open_following). It serves
-   the GET-only features (#5102): the update check and download, cover art, the server list and
-   the cheat database, each behind its own switch. Nothing that sends a body uses it. */
+   the GET-only features (#5102): the update check and download, cover art, the server list, news
+   and the cheat database, each behind its own switch. A request with a body is refused. */
 typedef struct {
     NkAndroidHttps *answer;
     char location[2048];   /* the size package_http_open_following keeps */
+    char url[2048];        /* final_url of a single-hop request */
 } AndroidHop;
 
 static bool android_hop_read(void *context, unsigned char *buffer, size_t capacity,
@@ -1441,8 +1442,50 @@ static bool android_open(void *context, const char *url, const char *allowed_hos
                                        url, allowed_hosts, response);
 }
 
+/* The request form the news and cheat database use: GET only, since this transport sends no
+   body. Without follow_redirects it is one hop, whose 3xx answer comes back as it is, as WinHTTP's
+   does. */
+static bool android_request(void *context, const char *url, const char *allowed_hosts,
+                            PackageHttpResponse *response, const char *method,
+                            const char *content_type, const void *body, size_t body_size,
+                            bool follow_redirects, bool require_success) {
+    const PackageHttpOptions *options = (const PackageHttpOptions *)context;
+    char agent[NK_ACH_USER_AGENT_MAX];
+    PackageHttpHop hop;
+    (void)content_type;
+    if (!response) return false;
+    memset(response, 0, sizeof(*response));
+    response->refused = package_builder_native_session_user_agent(options, agent, sizeof(agent));
+    if (response->refused) return false;
+    if (!method || strcmp(method, "GET") != 0 || body || body_size != 0u ||
+        !allowed_url(url, allowed_hosts)) {
+        return false;
+    }
+    if (follow_redirects) {
+        if (!android_open(context, url, allowed_hosts, response)) return false;
+    } else {
+        memset(&hop, 0, sizeof(hop));
+        if (!android_get_once(NULL, url, agent, &hop)) return false;
+        AndroidHop *state = (AndroidHop *)hop.context;
+        snprintf(state->url, sizeof(state->url), "%s", url);
+        response->final_url = state->url;
+        response->http_status = hop.status;
+        response->has_content_length = hop.has_content_length;
+        response->content_length = hop.content_length;
+        response->context = hop.context;
+        response->read = hop.read;
+        response->close = hop.close;
+    }
+    if (require_success && response->http_status != 200) {
+        if (response->close) response->close(response->context);
+        memset(response, 0, sizeof(*response));
+        return false;
+    }
+    return true;
+}
+
 static const PackageHttpOpen k_native_open = android_open;
-static const PackageNativeRequest k_native_request = NULL;
+static const PackageNativeRequest k_native_request = android_request;
 #else
 static const PackageHttpOpen k_native_open = NULL;
 static const PackageNativeRequest k_native_request = NULL;
