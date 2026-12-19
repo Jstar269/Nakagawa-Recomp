@@ -159,6 +159,7 @@ struct PlayerUiNk {
         bool report_valid;            /* `report` is a finished check of `game` */
         bool checked_this_visit;      /* a check started on this title-page visit finished */
         bool visit;                   /* the title page is open */
+        unsigned file_serial;         /* the exported-file jobs this page already looked after */
         uint64_t next_ms;             /* when to look at the inbox again */
     } inbox_check;
     NkUiViewport viewport;
@@ -268,6 +269,10 @@ struct PlayerUiNk {
     char reset_folders[PLAYER_UI_RESET_FOLDERS][NK_MAX_PATH];
     size_t reset_folder_count;
     bool reset_folders_ready;
+    /* Bundled project licence documents present on disk, cached while on VIEW_PREREQ_ABOUT. */
+    bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
+    bool bundled_license_docs_ready;
+    bool last_license_doc_open;
     char update_folder[NK_MAX_PATH];
     char update_data_folder[NK_MAX_PATH];
     char report_path[NK_MAX_PATH];
@@ -312,6 +317,7 @@ struct PlayerUiNk {
     PlayerLauncherShown shown;
     bool present_requested;
     bool last_presented;
+    bool about_drawn;                 /* About was visible in this frame */
     uint32_t presented_count;        /* frames presented since the window opened */
     /* The title page and every dialog it opens share the same image (#4811). */
     PlayerGameIdentity title_game;
@@ -1614,6 +1620,10 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     PlayerUiSettingsModel model;
     memset(&model, 0, sizeof(model));
     model.host = nk_platform_host_kind();
+    /* Settings > Online and developer builds its Discord status row from these (#4896); they
+       are set for every page, not only Updates. */
+    model.discord_presence = app->settings.discord_presence;
+    model.discord_available = nk_discord_available();
     model.build_unavailable = !title_page_can_build_here(model.host);
     switch (app->active_view) {
         case VIEW_ONLINE_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE; break;
@@ -1631,7 +1641,26 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             break;
         case VIEW_ACCESSIBILITY_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY; break;
         case VIEW_ACE_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ACE; break;
-        case VIEW_PREREQ_ABOUT: model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES; break;
+        case VIEW_PREREQ_ABOUT:
+            if (app->license_doc.open) {
+                model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+                model.license_doc_kind = (PlayerUiLicenseDoc)app->license_doc.kind;
+                model.license_doc_lines = app->license_doc.lines;
+                model.license_doc_line_count = app->license_doc.line_count;
+            } else {
+                model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+                if (!player->bundled_license_docs_ready) {
+                    for (size_t doc = 0u; doc < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++doc) {
+                        player->bundled_license_docs[doc] = player_app_bundled_license_path(
+                            app, (PlayerLicenseDocument)doc, NULL, 0u);
+                    }
+                    player->bundled_license_docs_ready = true;
+                }
+                for (size_t doc = 0u; doc < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++doc) {
+                    model.bundled_license_docs[doc] = player->bundled_license_docs[doc];
+                }
+            }
+            break;
         case VIEW_CONFIRM_REMOVE_TOOLS: model.page = PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS; break;
         case VIEW_BUILD_CACHE: model.page = PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE; break;
         case VIEW_UPDATES: model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES; break;
@@ -1650,16 +1679,20 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                 model.reset_folders[model.reset_folder_count++] = player->reset_folders[i];
             }
             break;
-        case VIEW_PSP_FONTS:
+        case VIEW_PSP_FONTS: {
+            const GameRecord *disc = player_app_fonts_disc(app);
             model.page = PLAYER_UI_SETTINGS_PAGE_FONTS;
             if (app->wizard.font_slot_detail[0][0] == '\0') player_app_refresh_font_status(app);
             model.font_line_count = player_ui_font_lines(
                 app, model.font_lines, sizeof(model.font_lines) / sizeof(model.font_lines[0]));
             model.font_message = app->wizard.font_message;
             model.font_message_kind = player_ui_note_kind(app->wizard.font_message_kind);
-            model.font_summary = app->wizard.font_summary;
-            model.fonts_all_own = app->wizard.font_own_count >= NK_FONT_PSP_FONT_COUNT;
+            model.font_own_count = app->wizard.font_own_count;
+            model.font_disc_title = disc ? (disc->title_name[0] ? disc->title_name : disc->disc_id)
+                                         : NULL;
+            model.font_details = app->fonts_page_details;
             break;
+        }
         case VIEW_SETTINGS:
         default: model.page = PLAYER_UI_SETTINGS_PAGE_MAIN; break;
     }
@@ -1947,8 +1980,6 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         model.update_step = (PlayerUiUpdateStep)update->phase;
         model.update_failed_step = (PlayerUiUpdateStep)update->failed_step;
         model.check_updates_at_start = app->settings.check_updates_at_start;
-        model.discord_presence = app->settings.discord_presence;
-        model.discord_available = nk_discord_available();
         model.current_version = NK_PLAYER_VERSION;
         if (checked) {
             model.update_version = newest->version;
@@ -2740,9 +2771,9 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
             }
             case VIEW_DEVELOPER_LOG: focus = PLAYER_UI_ID_DEVELOPER_LOG_CLOSE; break;
             case VIEW_PSP_FONTS:
-                /* A device has no Get fonts from my PSP (#4031). */
-                focus = player_ui_host_is_pc(nk_platform_host_kind())
-                    ? PLAYER_UI_ID_SETTINGS_PSP_FONTS : PLAYER_UI_ID_SETTINGS_IMPORT_FONTS;
+                focus = player_app_fonts_disc(app) ? PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS
+                    : player_ui_host_is_pc(nk_platform_host_kind()) ? PLAYER_UI_ID_SETTINGS_PSP_FONTS
+                                                                   : PLAYER_UI_ID_SETTINGS_IMPORT_FONTS;
                 break;
             case VIEW_UPDATES:
                 /* Each step's result is a screen of its own, focused on what comes
@@ -2821,6 +2852,28 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
     }
     player->last_view = app->active_view;
     if (app->active_view != VIEW_CONFIRM_FACTORY_RESET) player->reset_folders_ready = false;
+    if (app->active_view != VIEW_PREREQ_ABOUT) {
+        player->bundled_license_docs_ready = false;
+        player->last_license_doc_open = false;
+        if (nk_ui_screen_cache(player->ui) != NULL) {
+            nk_ui_set_screen_cache(player->ui, NULL, NULL);
+        }
+    } else if (app->license_doc.open != player->last_license_doc_open) {
+        player->last_license_doc_open = app->license_doc.open;
+        if (app->license_doc.open) {
+            nk_ui_focus(player->ui, PLAYER_UI_ID_SETTINGS_BACK);
+        } else {
+            if (nk_ui_screen_cache(player->ui) != NULL) {
+                nk_ui_set_screen_cache(player->ui, NULL, NULL);
+            }
+            NkUiId doc_btn = app->license_doc.kind == PLAYER_LICENSE_DOC_NOTICE
+                ? PLAYER_UI_ID_SETTINGS_DOC_NOTICE
+                : app->license_doc.kind == PLAYER_LICENSE_DOC_CREDITS
+                    ? PLAYER_UI_ID_SETTINGS_DOC_CREDITS
+                    : PLAYER_UI_ID_SETTINGS_DOC_LICENSE;
+            nk_ui_focus(player->ui, doc_btn);
+        }
+    }
     if (screen == player->flow_screen) return;
     if (app->asking_cancel && (app->active_view == VIEW_BUILDING_PACKAGE ||
                                app->active_view == VIEW_PREREQ_PROGRESS)) {
@@ -3688,6 +3741,11 @@ bool player_ui_nk_at_library_root(const PlayerUiNk *player) {
            nk_ui_router_depth(player->router) == 1u;
 }
 
+bool player_ui_nk_about_open(const PlayerUiNk *player) {
+    return player != NULL && player->ready && player->about_drawn &&
+           nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_ABOUT;
+}
+
 size_t player_ui_nk_shown_titles(const PlayerUiNk *player, int *out, size_t cap) {
     size_t count;
     if (player == NULL || out == NULL) return 0u;
@@ -4023,6 +4081,8 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
             return true;
         }
     } else if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
+               /* A queued build can ask for tools over the library route. */
+               player->last_view != VIEW_PREREQ_CONSENT && player->last_view != VIEW_PREREQ_PROGRESS &&
                nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY &&
                player->library_game_total > 0u &&
                (event->key.key == SDLK_SLASH ||
@@ -4515,6 +4575,12 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     bool same = player->inbox_check.report_valid &&
                 player_android_inbox_same_game(&player->inbox_check.game, game);
     if (!same) player->inbox_check.checked_this_visit = false;
+    /* An exported file was just unpacked into the inbox (#4212): look again at once, not at the
+       next two-second turn, so the page reaches its ready notice without waiting. */
+    if (player->inbox_check.file_serial != app->android_file.finished_serial) {
+        player->inbox_check.file_serial = app->android_file.finished_serial;
+        player->inbox_check.next_ms = 0u;
+    }
     if (player->inbox_check.visit && player->inbox_check.checked_this_visit &&
         now < player->inbox_check.next_ms) return;
     player->inbox_check.visit = true;
@@ -5393,6 +5459,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         return false;
     }
     player->last_presented = false;
+    player->about_drawn = false;
     player->build_built = -1;
     if (!SDL_GetRenderOutputSize(renderer, &pixel_w, &pixel_h) ||
         pixel_w <= 0 || pixel_h <= 0) {
@@ -5957,6 +6024,27 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 player_app_cached_runtime_package_status(app, game) == NK_RUNTIME_PACKAGE_MISSING &&
                 model.title->package_state == PLAYER_UI_PACKAGE_MISSING)
                 model.inbox_folder = nk_platform_android_package_inbox();
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            /* A PC has no inbox: the regression run's Android page gets a stand-in path, so the
+               page's inbox line and its Choose exported file can be looked at. */
+            if (model.host == NK_HOST_ANDROID && !model.inbox_folder &&
+                model.title->package_state == PLAYER_UI_PACKAGE_MISSING)
+                model.inbox_folder = "Android/data/test/files/package-import";
+#endif
+            {
+                /* The exported file being added for this game: one line with its percent. */
+                static char working[96];
+                if (app->android_file.busy && strcmp(app->android_file.disc_id, game->disc_id) == 0) {
+                    if (app->android_file.percent >= 0) {
+                        (void)snprintf(working, sizeof(working),
+                                       NK_UI_STR(TITLE_ANDROID_FILE_WORKING_FORMAT),
+                                       app->android_file.percent);
+                        model.android_file_working = working;
+                    } else {
+                        model.android_file_working = NK_UI_STR(TITLE_ANDROID_FILE_WORKING);
+                    }
+                }
+            }
             PlayerAndroidInboxNotice inbox_notice;
             if (player->inbox_check.checked_this_visit &&
                 player_android_inbox_notice(
@@ -6547,9 +6635,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.build_commit = NK_PLAYER_BUILD_COMMIT;
         model.data_root_line = player->data_root_line;
         model.love_all = player_app_has_theme_unlock(app, LAUNCHER_THEME_UNLOCK_WAVE);
+        model.news_on = app->settings.online_news;
+        model.news_state = app->news_state;
+        model.news_feed = &app->news_feed;
+        model.news_error = app->news_error;
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
         action = player_ui_screen_about(player->ui, &model);
+        player->about_drawn = !app->close_confirmation_pending;
         if (action.kind == PLAYER_UI_ACTION_OPEN_LOVE_ALL) {
             player_ui_love_all_open(player, player_app_reduce_motion(app), now_s);
             action.kind = PLAYER_UI_ACTION_NONE;

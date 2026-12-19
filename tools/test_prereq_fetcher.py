@@ -1956,8 +1956,8 @@ DISCORD_PRESENCE_PATHS = ("src/player/discord_presence.c", "src/player/discord_p
 DISCORD_PIPE_PREFIX = "discord-ipc-"
 # The native transport callers: the prerequisite bootstrap (in package_builder.c), the
 # update check, opt-in RetroAchievements requests from main.c, opt-in cover art (#2632), and
-# the Online play server list (#1139). Another caller is a new egress and must name its
-# documented host and opt-in.
+# the Online play server list (#1139) and About news (#4897). Another caller is a new egress
+# and must name its documented host and opt-in.
 COVER_ART_HOSTS = frozenset({"thumbnails.libretro.com"})
 NATIVE_TRANSPORT_CALLERS = frozenset({
     "src/player/package_builder.c",
@@ -1965,6 +1965,7 @@ NATIVE_TRANSPORT_CALLERS = frozenset({
     "src/player/main.c",
     "src/player/cover_art.c",
     "src/player/adhoc_servers.c",
+    "src/player/news.c",
 })
 
 # Shipped code: everything under src/ and the Python the player runs. The player runs
@@ -2378,13 +2379,14 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         source = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
         self.assertIn("package_builder_native_transport_request", source)
         self.assertIn("NK_ACH_HOST", source)
-        # The achievements request has an exact API or badge host. The cheat database's
-        # single-request transport has its own tested host and consent actions.
+        # The achievements request has an exact API or badge host. The cheat database
+        # and news each have their own tested single-request GET and consent action.
         uses = re.findall(r"package_builder_native_transport\w*", source)
         calls = re.findall(
             r"package_builder_native_transport_request\(\s*&options,\s*job->url,\s*"
             r"job->badge \? NK_ACH_BADGE_HOST : NK_ACH_HOST,", source)
         self.assertCountEqual(uses, ["package_builder_native_transport_request",
+                                     "package_builder_native_transport_request",
                                      "package_builder_native_transport_request",
                                      "package_builder_native_transport"])
         self.assertEqual(len(calls), 1)
@@ -2407,7 +2409,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # (test_package_builder runs that protocol with a fake handle).
         transport = (REPO_ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
         windows = transport[transport.index("typedef struct WinHttpDownload {"):
-                            transport.index("static bool sha256_begin(")]
+                            transport.index("/* The native senders behind the two entry points")]
         request_uses: int = sum(line.count("WINHTTP_REQUEST(state)")
                                 for line in windows.splitlines() if not line.startswith("#define"))
         self.assertGreater(request_uses, 0)
@@ -2933,6 +2935,39 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
 # passes the native one from the click.
 CHEAT_DB_HOST = "raw.githubusercontent.com"
 CHEAT_DB_SOURCES_PATH = "Jstar269/nakagawa-recomp/main/assets/cheat_db_sources.json"
+
+
+class TestNewsEgress(unittest.TestCase):
+    def test_player_news_get_has_no_body_or_identifier(self) -> None:
+        main = (REPO_ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        self.assertRegex(main, r'package_builder_native_transport_request\(\s*options,\s*url,\s*'
+                               r'NK_NEWS_HOST,\s*"GET",\s*NULL,\s*NULL,\s*0u,\s*response\)')
+        self.assertIn("PackageHttpOptions options = {NK_NEWS_USER_AGENT, job->cancel};", main)
+        self.assertIn("job->transport = player_news_native_get;", main)
+        strings = (REPO_ROOT / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+        self.assertIn('NK_UI_EN_SETTINGS_SHOW_NEWS "Show news"', strings)
+        self.assertIn("Reads news from raw.githubusercontent.com "
+                      "when you open About. Nothing about you is sent.", strings)
+
+    def test_news_uses_only_the_documented_get(self) -> None:
+        header = (REPO_ROOT / "src/player/news.h").read_text(encoding="utf-8")
+        impl = (REPO_ROOT / "src/player/news.c").read_text(encoding="utf-8")
+        host = re.findall(r'^#define NK_NEWS_HOST\s+"([^"]+)"$', header, re.M)
+        self.assertEqual(host, ["raw.githubusercontent.com"])
+        self.assertEqual(re.findall(r'^#define NK_NEWS_USER_AGENT\s+"([^"]+)"$', header, re.M),
+                         ["NakagawaRecomp/News"])
+        path = "/Jstar269/nakagawa-recomp/main/assets/news.json"
+        self.assertEqual(re.findall(r'^#define NK_NEWS_URL\s+"https://"\s+NK_NEWS_HOST\s+"([^"]+)"$',
+                                    header, re.M), [path])
+        self.assertEqual(re.findall(r'\b(?:[\w-]+\.)+[a-zA-Z]{2,}\b', header),
+                         [host[0], "news.json"])
+        self.assertIsNone(NETWORK_EGRESS_PATTERN.search(impl))
+        self.assertIn("transport(ctx, NK_NEWS_URL, NK_NEWS_HOST, &response)", impl)
+        self.assertIn("PackageHttpOptions options = {NK_NEWS_USER_AGENT, NULL}", impl)
+        setup = (REPO_ROOT / "docs/SETUP.md").read_text(encoding="utf-8")
+        network = setup.split("### Network use", 1)[1].split("\n### ", 1)[0]
+        for value in ("Show news", "https://" + host[0] + path, "NakagawaRecomp/News"):
+            self.assertIn(value, network)
 
 
 class TestCheatDatabaseEgress(unittest.TestCase):

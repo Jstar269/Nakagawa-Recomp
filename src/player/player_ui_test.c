@@ -389,6 +389,25 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.timestamp = timeout;
         return 1;
     }
+    if (strncmp(token, "WAIT_NEWS=", 10) == 0) {
+        char *comma = strchr(token + 10, ',');
+        uint64_t timeout = 0;
+        if (!comma) return -1;
+        *comma = '\0';
+        if (strcmp(token + 10, "ready") == 0) {
+            event->user.windowID = NK_NEWS_READY;
+        } else if (strcmp(token + 10, "failed") == 0) {
+            event->user.windowID = NK_NEWS_FAILED;
+        } else {
+            return -1;
+        }
+        if (!player_ui_test_parse_positive_u64(comma + 1, &timeout) ||
+            timeout > UINT32_MAX) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_NEWS;
+        event->user.timestamp = timeout;
+        return 1;
+    }
     if (strncmp(token, "WAIT_REPORT=", 12) == 0) {
         char *comma = strchr(token + 12, ',');
         uint32_t mask = 0;
@@ -1003,7 +1022,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "input_class=%s input_files=%zu next_input_class=%s next_input_files=%zu "
            "backdrop=%d backdrop_shown=%d disc_check=%d drop_pending=%zu drop_notice=%s "
            "music=%s game_music=%s inspect_layout=%d script_step=%u presented=%d font_bytes=%zu "
-           "online_play_consented=%d cover_art=%d cheats=%d achievements=%d\n",
+           "online_play_consented=%d cover_art=%d cheats=%d achievements=%d "
+           "news=%d news_count=%zu\n",
            frame_number, (unsigned long long)SDL_GetTicks(),
            player_ui_test_view_name(app->active_view),
            app->selected_game_index,
@@ -1098,7 +1118,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            player_ui_nk_test_font_bytes(g_ui_test_next_ui),
            player_app_online_play_consented(&app->settings) ? 1 : 0,
            app->settings.download_cover_art ? 1 : 0, app->settings.cheats ? 1 : 0,
-           app->settings.achievements_enabled ? 1 : 0);
+           app->settings.achievements_enabled ? 1 : 0, app->settings.online_news ? 1 : 0,
+           app->news_feed.count);
 
     /* RetroAchievements (#1316): its status line each time it changes, in hex so every byte
        reads back exactly. A UI regression run refuses the feature's actions, and this is where
@@ -1853,6 +1874,20 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             ui_test_block_script = true;
         }
     }
+    if (t->waiting_for_news) {
+        if (app->news_state == t->wait_news_target) {
+            printf("[PLAYER_UI_TEST] wait_news result=PASS target=%d\n", (int)t->wait_news_target);
+            t->waiting_for_news = false;
+        } else if (ui_test_now >= t->wait_deadline) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_news result=FAIL target=%d actual=%d\n",
+                    (int)t->wait_news_target, (int)app->news_state);
+            t->failed = true;
+            t->quit_queued = true;
+            *running = false;
+        } else {
+            ui_test_block_script = true;
+        }
+    }
     if (t->waiting_for_layout) {
         if (t->frame > t->wait_layout_frame && g_ui_test_next_ui != NULL &&
             player_ui_nk_test_laid_out(g_ui_test_next_ui)) {
@@ -2111,6 +2146,11 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             printf("[PLAYER_UI_TEST] wait_update target=%s started\n",
                    player_update_phase_name(t->wait_update_target));
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_NEWS) {
+            t->wait_news_target = (NkNewsState)scripted_event.user.windowID;
+            t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
+            t->waiting_for_news = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_REPORT) {
             t->wait_report_mask = scripted_event.user.windowID;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
@@ -2321,22 +2361,13 @@ void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *
         ? player_app_ui_test_validation_calls() : 0;
 }
 
-/* #4583: once an update is downloaded or installed, the text the frame drew, each line
-   of text a run joined by one space, printed when it changes: a run asserts what the
-   Updates page told the player about the data, through the real adapter. */
-static void player_ui_test_report_update_text(const PlayerApp *app) {
+/* The text a frame drew, with each text run joined by a space. */
+static const char *player_ui_test_drawn_text(uint64_t *out_hash) {
     static char dump[256u * 1024u];
     static char text[64u * 1024u];
-    static PlayerUpdatePhase last_phase = PLAYER_UPDATE_IDLE;
-    static uint64_t last_hash = 0u;
     uint64_t hash = UINT64_C(1469598103934665603);
     size_t used = 0u;
     const char *line;
-    if (g_ui_test_next_ui == NULL ||
-        (app->update.phase != PLAYER_UPDATE_DOWNLOADED &&
-         app->update.phase != PLAYER_UPDATE_INSTALLED)) {
-        return;
-    }
     (void)player_ui_nk_test_dump(g_ui_test_next_ui, dump, sizeof(dump));
     /* nk_ui_dump: `<id> <KIND> <x> <y> <w> <h> <rgba> "<escaped text>"` per command. */
     for (line = dump; *line != '\0';) {
@@ -2365,6 +2396,21 @@ static void player_ui_test_report_update_text(const PlayerApp *app) {
     for (size_t i = 0u; i < used; ++i) {
         hash = (hash ^ (unsigned char)text[i]) * UINT64_C(1099511628211);
     }
+    *out_hash = hash;
+    return text;
+}
+
+/* #4583: a run asserts what the Updates page told the player about the data. */
+static void player_ui_test_report_update_text(const PlayerApp *app) {
+    static PlayerUpdatePhase last_phase = PLAYER_UPDATE_IDLE;
+    static uint64_t last_hash = 0u;
+    uint64_t hash;
+    if (g_ui_test_next_ui == NULL ||
+        (app->update.phase != PLAYER_UPDATE_DOWNLOADED &&
+         app->update.phase != PLAYER_UPDATE_INSTALLED)) {
+        return;
+    }
+    const char *text = player_ui_test_drawn_text(&hash);
     if (app->update.phase == last_phase && hash == last_hash) return;
     last_phase = app->update.phase;
     last_hash = hash;
@@ -2373,10 +2419,26 @@ static void player_ui_test_report_update_text(const PlayerApp *app) {
     fflush(stdout);
 }
 
+static void player_ui_test_report_about_text(void) {
+    static uint64_t last_hash;
+    uint64_t hash;
+    if (g_ui_test_next_ui == NULL ||
+        player_ui_nk_test_route(g_ui_test_next_ui) != PLAYER_UI_ROUTE_ABOUT) {
+        last_hash = 0u;
+        return;
+    }
+    const char *text = player_ui_test_drawn_text(&hash);
+    if (hash == last_hash) return;
+    last_hash = hash;
+    printf("[PLAYER_UI_TEST] about_text text=%s\n", text);
+    fflush(stdout);
+}
+
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
                               bool running, const char *invalid_disc_message) {
     if (t->mode) {
         player_ui_test_report_update_text(app);
+        player_ui_test_report_about_text();
         t->frame++;
         player_ui_test_report_list_order(app);
         uint64_t validations = player_app_ui_test_validation_calls();
@@ -2894,6 +2956,29 @@ static bool player_cheat_db_test_open(void *context, const char *url, const char
 
 PackageHttpOpen player_ui_test_cheat_db_transport(void) {
     return player_cheat_db_test_open;
+}
+
+/* Every news request in a regression build stays in this file-backed transport. */
+static bool player_news_test_open(void *context, const char *url, const char *allowed_host,
+                                  PackageHttpResponse *out) {
+    const PackageHttpOptions *options = (const PackageHttpOptions *)context;
+    const char *user_agent = options && options->user_agent ? options->user_agent : "(none)";
+    const char *path = getenv("NK_UI_TEST_NEWS_FILE");
+    printf("[PLAYER_UI_TEST] news_get url=%s allow=%s user_agent=%s\n",
+           url ? url : "(none)", allowed_host ? allowed_host : "(none)", user_agent);
+    fflush(stdout);
+    if (!url || strcmp(url, NK_NEWS_URL) != 0 || !allowed_host ||
+        strcmp(allowed_host, NK_NEWS_HOST) != 0 ||
+        strcmp(user_agent, NK_NEWS_USER_AGENT) != 0 ||
+        !path || !path[0] || !player_ui_test_file_response(path, url, out)) {
+        return false;
+    }
+    out->http_status = 200;
+    return true;
+}
+
+PackageHttpOpen player_ui_test_news_transport(void) {
+    return player_news_test_open;
 }
 
 /* One key file of NK_UI_TEST_UPDATE_DIR, read whole. False when it is absent or

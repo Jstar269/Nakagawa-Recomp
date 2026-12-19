@@ -40,7 +40,7 @@ The package also includes the public documentation selected by the packaging com
 This is the limitations section, not a footnote:
 
 - **Not every disc goes from image to Play.** This release is an experimental preview. The player takes a disc image you own through setup, **BUILD PACKAGE** and **PLAY**, and few titles are playable yet. Going from any disc to Play in one step is tracked in [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308).
-- **Generic raw-ISO to Play coverage is limited.** The player decrypts the encrypted executable and modules of a UMD disc image you own, locally ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)); one it can't decrypt fails closed by name. PGD-protected data files on that disc are read in memory while the game runs (Experimental; [#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)), and console-bound PGD remains unavailable within the broader ISO-to-Play work ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). The in-product staging wizard and **BUILD PACKAGE** action are connected ([#487](https://github.com/Jstar269/nakagawa-recomp/pull/487)). The release ZIP carries the build tools under `prereqs/`, so **BUILD PACKAGE** downloads nothing. A source build without them offers one consent to download and verify the pinned build prerequisites from their declared official hosts ([#547](https://github.com/Jstar269/nakagawa-recomp/pull/547)); unsupported title profiles and imports stop at named boundaries ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
+- **Generic raw-ISO to Play coverage is limited.** The player decrypts the encrypted executable and modules of a UMD disc image you own, locally ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)); one it can't decrypt fails closed by name. PGD-protected data files on that disc are read in memory while the game runs, automatically and with no setting ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)), and console-bound PGD remains unavailable within the broader ISO-to-Play work ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). The in-product staging wizard and **BUILD PACKAGE** action are connected ([#487](https://github.com/Jstar269/nakagawa-recomp/pull/487)). The release ZIP carries the build tools under `prereqs/`, so **BUILD PACKAGE** downloads nothing. A source build without them offers one consent to download and verify the pinned build prerequisites from their declared official hosts ([#547](https://github.com/Jstar269/nakagawa-recomp/pull/547)); unsupported title profiles and imports stop at named boundaries ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
 - **Audio output requires a connected audio device.** Public builds drive one SDL3 audio stream per sceAudio channel ([#301](https://github.com/Jstar269/nakagawa-recomp/issues/301), [#411](https://github.com/Jstar269/nakagawa-recomp/pull/411)); with no audio device the game runs silently after one message.
 - **Windows 11 x64 only.** Verified on Windows 11 x64 only. It makes no Linux ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)), macOS ([#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)), or Android ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)) support claim.
 - **Synthetic executables prove synthetic contracts only.** They do not prove commercial-title compatibility, complete Allegrex interpreter coverage, software/Vulkan agreement with a PSP, or physical PSP correctness.
@@ -120,6 +120,20 @@ The public-safe export command filters the source with `assets/public_source_pro
 The attested `toolchain.json` records the full source commit, clean-tree status, release-manifest version and SHA-256, and hashes for the compiler, Make, Python, SDL3 link/runtime files, and optional `glslc`. `glslc` is not a standard release-build input because checked-in shader embeddings are used; its absence is acceptable only when checked-in shader verification passes and no shader regeneration is required. This record binds an environment snapshot to the candidate; it does not by itself prove reproducible builds or hosted/private acceptance.
 
 An SLSA Build L3 isolated builder is not part of this Build L2 procedure.
+
+### Release-cut page checklist
+
+In the release commit, update every page that names the latest release (keep download-check names in step with `tools/test_release_notes_download_checks.py`):
+
+- `docs/FIRST_GAME.md`: update the latest release name, ZIP and `.sha256` names, `Get-FileHash` command and published hash, release-notes links, build-tools and update wording, and any `On main` or draft-notes references.
+- `docs/README.md`: point the current-release and latest-notes entries to the new release, and update the status table (`DRAFT` to `CURRENT`, previous release to `HISTORICAL`).
+- `docs/index.html`: update the meta descriptions, hero status and download button, download table's `Latest` row (version, date, size, tag link), ZIP/installer and update notes, "What's new" section, release-notes links, and next-release line.
+- `SECURITY.md`: add the new supported release row with its release-notes link, and mark the previous release superseded with no fixes.
+- `.github/ISSUE_TEMPLATE/bug_report.yml`: update the example version and placeholder in the `Version` field.
+- `.github/ISSUE_TEMPLATE/smoke_test_report.yml`: update the example version and placeholder in the `Version` field.
+- `docs/STATUS.md`: update the latest release name and its release-notes link.
+- `docs/RELEASE_NOTES_v0.0.4.md`: change `Status: CURRENT` to `Status: HISTORICAL` and link the new release notes.
+- `docs/RELEASE_NOTES_v0.0.1.md`, `docs/RELEASE_NOTES_v0.0.2.md`, `docs/RELEASE_NOTES_v0.0.3.md`: update the header's "The current release is ..." line and notes link.
 
 ### Download and verify the Build L2 bundle
 
@@ -810,8 +824,10 @@ list the files that have versioned backups.
 ### What players see when they check for updates
 
 The [update checker](../src/player/update_check.h) reads up to ten entries from GitHub Releases and
-chooses the highest supported version tag in that response. Drafts are skipped and pre-releases
-still count, so marking a release as a pre-release leaves it eligible. On a fresh successful check
+chooses the highest supported version tag in that response. From v0.1.0 on it skips drafts,
+pre-releases and versions named with a date (`0.1.1-20261225`, a Nightly's name), so publish an
+Early Release as a full release: marked as a pre-release, it is never offered. v0.0.x players
+still count pre-releases. On a fresh successful check
 after the release entry is gone, an older player can be offered the next eligible version above
 its own. A player already running the withdrawn version only offers an update when a higher
 version is available. It continues running its installed build and has no withdrawal alert or

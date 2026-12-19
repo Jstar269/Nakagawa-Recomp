@@ -917,6 +917,80 @@ static void test_index_forms(void) {
     nk_texrepl_close(p);
 }
 
+/* A '|' value names several mip levels, and the ini-read check (path_inside_pack on the whole value)
+ * cannot see a later level that leaves the pack by "..": "a.png|../x.png" passes it, since no path
+ * component of the whole value is "..". The load of each level checks its own file name again (#5072),
+ * so that level is refused there while the in-pack level 0 still loads. An absolute name is the same
+ * where it starts with '/' (a later level passes the ini check); a drive colon anywhere in the value
+ * (Windows) refuses the whole line at ini read instead. A real 4x4 image sits at each outside path, so
+ * a read of it would show. */
+static void test_mip_level_escape(void) {
+    char dir[512], path[600], abs[700], ini[2048], err[256];
+    make_pack(dir, sizeof(dir), "texrepl_pack_escape");
+    uint32_t *l0 = solid(8, 8, 0xff000001u), *out = solid(4, 4, 0xff0000eeu);
+    pack_path(path, sizeof(path), "texrepl_pack_escape", "a.png");
+    write_png(path, 8, 8, l0);
+    snprintf(path, sizeof(path), "%s/x_outside.png", s_root);               /* what "../x_outside.png" reaches */
+    write_png(path, 4, 4, out);
+    snprintf(path, sizeof(path), "%s/abs_outside.png", s_root);
+    write_png(path, 4, 4, out);
+#if defined(_WIN32)
+    CHECK(_fullpath(abs, path, sizeof(abs)) != NULL, "no absolute name for %s", path);   /* "C:\..." */
+    for (char *c = abs; *c; c++) if (*c == '\\') *c = '/';
+#else
+    char *rp = realpath(path, NULL);                                        /* "/..." */
+    CHECK(rp != NULL, "no absolute name for %s", path);
+    snprintf(abs, sizeof(abs), "%s", rp ? rp : "");
+    free(rp);
+#endif
+    CHECK(abs[0] == '/' || abs[1] == ':', "the absolute name is not absolute: %s", abs);
+    snprintf(ini, sizeof(ini),
+        "[options]\nhash = quick\n"
+        "[hashes]\n"
+        "0880e00000000202000000e1 = a.png|../x_outside.png\n"
+        "0880e00000000202000000e2 = a.png|%s\n",
+        abs);
+    pack_path(path, sizeof(path), "texrepl_pack_escape", "textures.ini");
+    write_text(path, ini);
+    NkTexRepl *p = nk_texrepl_open(dir, 0, err, sizeof(err));
+    CHECK(p != NULL, "open: %s", err);
+    free(l0); free(out);
+    if (!p) return;
+    NkTexReplId id = { 0x0880e000u, 3u, 0x0202u, 0u, 0x000000e1u };
+    NkTexReplHit hit;
+    uint32_t loaded_lines = 1;   /* e1: kept at ini read, its level 1 refused at load */
+    CHECK(nk_texrepl_level_count(p, &id) == 2, "'|' line with a '..' level: both levels are listed: %d", nk_texrepl_level_count(p, &id));
+    CHECK(nk_texrepl_lookup_level(p, &id, 0, &hit) == 1 && hit.w == 8 && hit.rgba[0] == 0xff000001u,
+          "'|' line with a '..' level: the in-pack level 0 did not load");
+    nk_texrepl_unpin(p, &hit);
+    CHECK(nk_texrepl_lookup_level(p, &id, 1, &hit) == 0 && hit.rgba == NULL,
+          "'|' line with a '..' level: a level outside the pack was read");
+    id.hash = 0xe2u;
+#if defined(_WIN32)
+    CHECK(has_diag(p, "which is outside the pack; not read"), "a drive name in a '|' line was not refused at ini read");
+    CHECK(nk_texrepl_level_count(p, &id) == 0 && nk_texrepl_lookup_level(p, &id, 0, &hit) == 0,
+          "'|' line with a drive name was read, its in-pack level included");
+#else
+    loaded_lines++;   /* e2: kept at ini read, its level 1 refused at load */
+    CHECK(nk_texrepl_level_count(p, &id) == 2, "'|' line with an absolute level: both levels are listed: %d", nk_texrepl_level_count(p, &id));
+    CHECK(nk_texrepl_lookup_level(p, &id, 0, &hit) == 1 && hit.w == 8 && hit.rgba[0] == 0xff000001u,
+          "'|' line with an absolute level: the in-pack level 0 did not load");
+    nk_texrepl_unpin(p, &hit);
+    CHECK(nk_texrepl_lookup_level(p, &id, 1, &hit) == 0 && hit.rgba == NULL,
+          "'|' line with an absolute level: a level outside the pack was read");
+#endif
+    /* The level's own path check (path_inside_pack) turns it away, quietly: the ZIP reader's file-name
+     * rules after it would name it in a note, and are not what is pinned here. */
+    CHECK(!has_diag(p, "not a file name this module opens") && !has_diag(p, "x_outside.png"),
+          "an outside '|' level was left to the file-name rules, not refused by the pack-path check");
+    NkTexReplStats st;
+    nk_texrepl_stats(p, &st);
+    CHECK(st.load_failed == loaded_lines && st.loaded == 1,
+          "load refused for the outside levels only: failed %llu of %u, loaded %llu (the one in-pack image)",
+          (unsigned long long)st.load_failed, loaded_lines, (unsigned long long)st.loaded);
+    nk_texrepl_close(p);
+}
+
 /* ---------------------------------------------------------------------------------- ZIP packs */
 
 /* A ZIP writer for the tests: stored entries, DEFLATE entries made of stored blocks (what zlib writes
@@ -3839,6 +3913,7 @@ int main(int argc, char **argv) {
     test_texture_hash();
     test_budget();
     test_index_forms();
+    test_mip_level_escape();
     test_zip_packs();
 #ifdef NK_TEXREPL_TEST_HOOKS
     test_open_wall_time();

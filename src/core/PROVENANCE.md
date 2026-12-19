@@ -6,15 +6,37 @@ in PR #1187, and restored with built-in key tables after the maintainer's decisi
 PPSSPP does. The boundary is built to refuse PSP system software (`AGENTS.md` section 5), before any decryption step
 runs: updater PSAR archives and the IPL's bare KIRK form by form, the tags on its refusal list,
 `nk_psp_firmware_tags` (those of the Media Engine image, the system-menu index, updater files and the `flash0`
-module tags that list names), by tag, and the disc's own `PSP_GAME/SYSDIR/UPDATE` folder by path; it carries no
+module tags that list names), by tag, and the disc's own `PSP_GAME/SYSDIR/UPDATE` folder by path. The game table carries no
 key for the kernel, VSH, updater, Media Engine or system-menu tags on its refusal list. A library module a game ships on its own disc is opened only when the boundary reads it itself from
 `PSP_GAME/USRDIR` of the user's game disc image and its header declares a user module (issue #3235). Only for
 the two tags such a library carries (`0x457B05F0`, `0x457B06F0`) does the header count: the three older game-table
 tags `0x00000000`, `0x02000000` and `0x4467415D` decrypt from any source whatever the header declares
 ([Encrypted executables](../../docs/SETUP.md#encrypted-executables)).
 
-Every derived file below is labelled `derived-translated` in the trusted provenance record
+Derived work below uses the `derived-translated` classification
 (`docs/provenance/INDEPENDENCE_MODEL.md`); none is "independent". The project-authored files are listed last.
+
+## Experimental updater fonts (`LOCAL DELTA`, [#4314](https://github.com/Jstar269/nakagawa-recomp/issues/4314))
+
+The following sources refer to PPSSPP revision `22ceb12c0afa96a801a48feb4f9f69bcbb986d19`.
+The updater reader and both adapted tables are `derived-translated`, conveyed under GPL-3.0-or-later.
+Codex wrote the C implementation and its project-specific interface, staging and tests.
+
+- `nk_psp_psar_fonts.c` is derived-translated from the archive descriptions in `docs/PsarFileFormat.md`,
+  `Core/ELF/PBPReader.h` and `Core/Util/PSARUnpack.cpp` (PPSSPP Project, GPL-2.0-or-later).
+  `nk_psp_psar_fonts.h` is the project's own interface.
+  The reader uses bounded unbuffered reads, refuses indirect names and never reads past a record for
+  decryption. Only the 18 named fonts go through zlib and the project's PGF and slot checks.
+- `nk_psp_builtin_keys.c` and `.h` expose two isolated arrays via accessors. `psar_updater_key` serializes
+  the raw words of `g_keyUPDATER_PSAR` from `Core/ELF/PrxDecrypter.cpp` (PPSSPP Project, GPL-2.0-or-later)
+  in little-endian order. The reader expands this block recipe using the existing KIRK row 0x51.
+  `psar_demangle_key` is the outer AES-CBC header key from row 0x55 of `ext/libkirk/kirk_engine.c`
+  (KIRK-ENGINE by Draan and contributors, GPL-3.0-or-later), selected by `Core/Util/PSARUnpack.cpp`.
+  Neither array is in the game recipes, key-file schema or flat KeyStore values.
+- `nk_psp_prx.c` and `.h` expose the existing authenticated type 0/1 operation for one bounded block.
+  `nk_psp_container.c` and `.h` expose only the fixed disc updater's extent to this reader.
+  The game route still refuses updater paths, tags and forms. No version-1 recipe, name-list tables,
+  console values or firmware bytes were added.
 
 ## Built-in key tables (`LOCAL DELTA`)
 
@@ -35,11 +57,11 @@ Every derived file below is labelled `derived-translated` in the trusted provena
   header.
 - LOCAL DELTA: the values and array names are unchanged. The file is C data in one table; a tag that appears in both
   upstream tables (a 144-byte and a 16-byte recipe with the same code) is one entry; the 144-byte keys keep upstream's
-  32-bit words and the KeyStore serialises them little-endian, as upstream's byte view does on the PSP. Left out:
+  32-bit words and the KeyStore serialises them little-endian, as upstream's byte view does on the PSP. Left out of the game tables:
   - every firmware container tag: `0x0B000000` (updater executable), `0x06000000` and `0x0E000000` (updater DATA.PSAR
     blocks), `0x0F000000` and `0x862648D1` (Media Engine image), `0x07000000` and the eighteen `sceResmgr_9DC14891`
     index.dat tags (`0x0B2B05F0` to `0x0B2B92F0`, `0x495BE403`). They are listed in `nk_psp_firmware_tags` only, so the
-    boundary can refuse them by name; their keys are not carried. `0x06000000` (the 1.00 updater) and `0x0B2B10F0` (the
+    game boundary can refuse them by name. Only the separate Experimental reader has the PSAR block recipe described above. `0x06000000` (the 1.00 updater) and `0x0B2B10F0` (the
     3.60 index.dat) are the two tags PPSSPP added after the pin, in `fb371af6bb7d13406fdfe7f23b6bbad6c47629a0` and `6a9b84a714e2e03470dcfebb223c8c4688e61e99`; a review on 2026-11-05 of
     the five upstream commits to `Core/ELF/PrxDecrypter.*` and `ext/libkirk` between the pin and
     `5b3ddcc0628585b7b091c9a9904dba58bb4118c8` found no new or changed game key, tag recipe or cipher fix missing here;
@@ -214,6 +236,27 @@ The runtime's side, `src/rt/cheats.c` and `src/rt/cheats.h`, is project-authored
 tests are project-authored on synthetic guests, with made-up disc IDs and addresses: `tests/native/test_nk_cheats.c`,
 a harness in `tests/native/test_fuzz_parsers.c` and cases in `tests/native/hle_thread_selftest.c`; what they
 expect of each code form follows PPSSPP's reading of it.
+
+## Runtime ISO directory extensions ([#4918](https://github.com/Jstar269/nakagawa-recomp/issues/4918))
+
+- Upstream: PPSSPP, `https://github.com/hrydgard/ppsspp`, revision
+  `22ceb12c0afa96a801a48feb4f9f69bcbb986d19`, `Core/FileSystems/ISOFileSystem.cpp`,
+  Copyright (c) 2012- PPSSPP Project. GPL-2.0-or-later, conveyed as GPL-3.0-or-later.
+- LOCAL DELTA: The runtime follows the sector-local record walk in `ISOFileSystem::ReadDirectory`
+  and the physical starting sector in `GetFileInfo` and `GetDirListing`. It retains the project's
+  strict raw-extent spelling check (`parseLBN` is the behavior reference). It checks byte spans
+  and refuses malformed directories. No upstream code was copied verbatim.
+- The pin has no Joliet, Rock Ridge or multi-extent implementation. The extension decoders and
+  section mapping follow ECMA-119 (volume descriptors, directory records and file sections),
+  the Joliet supplementary volume descriptor and IEEE P1281/P1282 (SUSP and RRIP).
+  The name selection and refusal to traverse links are project choices.
+  Evidence is synthetic and Experimental. Any trusted ledger reclassification remains with the maintainer.
+
+| Path (under `src/`) | Lineage | Classification | PPSSPP pin | Local modifications | Notice lines in the file header | Commits here |
+| --- | --- | --- | --- | --- | --- | --- |
+| `rt/iso_dir_walk.c` | PPSSPP sector-local record walk and physical starting sector | derived-translated | `22ceb12c0afa96a801a48feb4f9f69bcbb986d19` | Checked directory views, multi-extent section grouping, primary/RR/Joliet dispatch, physical starting sector lookup | PPSSPP and project copyright, GPL and modification note | 1 |
+| `rt/iso_public.c` | ECMA-119, Joliet and SUSP specifications | project-authored | N/A | Joliet merge, Rock Ridge system-use dispatch, section mapping, directory cache, lookup, listing and logical reads | Project copyright and SPDX | 1 |
+| `core/nk_iso.c` | ECMA-119, Joliet, SUSP and RRIP | project-authored | N/A | Descriptor, name and continuation validation for runtime use | Project copyright and SPDX | 1 |
 
 ## Ad hoc transport (`nk_adhoc_*`, issue #1139)
 

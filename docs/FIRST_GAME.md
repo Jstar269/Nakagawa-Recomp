@@ -98,7 +98,7 @@ and they need no game ([`SHOWCASE.md`](SHOWCASE.md)). If you opened the wizard i
 on its first page.
 
 - **Nakagawa 3D Showcase:** **I/J/K/L** or the controller's left stick turn the cube. **X** or the controller's bottom
-  face button plays a tone. **Enter** or the controller's Start button ends the demo.
+  face button plays a tone. **Enter** or the controller's Start button (Options on a PlayStation pad) ends the demo.
 - **Nakagawa Breakout Showcase:** use the left and right arrow keys, **J/L**, or the controller's D-pad or left
   stick to move the paddle. **X** plays a tone during play if audio is available, or restarts the game after you
   lose. **Enter** requests a high-score save and exits.
@@ -160,16 +160,19 @@ The default controls the game receives follow the PSP's buttons:
 | Square | **A** | Left face button |
 | Triangle | **S** | Top face button |
 | L / R | **Q** / **W** | Left / right shoulder, or the matching trigger |
-| Start / Select | **Enter** / either **Shift** | Start / Back |
+| Start / Select | **Enter** / either **Shift** | Start / Back (Options / Create on PlayStation, Plus / Minus on Switch) |
 
 The arrow keys are the D-pad; **I/K/J/L** are the analog stick. Open **Settings**, then choose
 **Controller and keyboard** to check or change the library mappings. A game can also have its own mappings. The
 pause menu's **Controls** page lists what the running game uses. The game's prompts follow the PSP's button names,
-so use the table to find the key.
+so use the table to find the key. On a PlayStation-style pad the face buttons are named Cross, Circle, Square and
+Triangle, and the shoulders L1 and R1. The touchpad click and the Mic button do nothing in a game unless you bind them
+in **Controller and keyboard**.
 
-During normal play, press **Esc**, **F1** or a controller's **Guide** button to pause. If the in-game keyboard
-has the input, finish or close it first. The controller's **Back** button is PSP Select by default, not the
-pause button. Choose **Resume** to continue. Use the game's own save feature before choosing **Quit to library**.
+During normal play, press **Esc**, **F1** or a controller's **Guide** button (**PS** on a PlayStation-style pad,
+**Home** on a Switch-style pad) to pause. If the in-game keyboard has the input, finish or close it first. The
+controller's **Back** button (**Create** on a PlayStation-style pad) is PSP Select by default, not the pause button.
+Choose **Resume** to continue. Use the game's own save feature before choosing **Quit to library**.
 If a confirmation opens, choose **Quit to library** again.
 If the game stays on a black screen, return to the player window and open the running game's page. Choose
 **Stop game** only if you are ready to lose progress since the last save. The black-screen notice's **Stop game**

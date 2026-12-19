@@ -1251,7 +1251,11 @@ class PortableCoreSdl3AuditTests(unittest.TestCase):
                          r"(?m)^portable-core-objects: portable-core-sdl3-audit \$\(PORTABLE_CORE_OBJS\)$")
         proc = self._audit()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        count = len(PortableCoreSourceSetTests.EXPECTED_PORTABLE_SRCS)
+        # $(ISO_BACKEND_SRC) is one entry that expands to the reader and its directory walk.
+        iso_backend = re.search(r"(?m)^ISO_BACKEND_SRC := (.+)$", read_makefile(ROOT))
+        if iso_backend is None:
+            self.fail("the Makefile defines no ISO_BACKEND_SRC")
+        count = len(PortableCoreSourceSetTests.EXPECTED_PORTABLE_SRCS) - 1 + len(iso_backend.group(1).split())
         self.assertIn(f"portable-core-sdl3-audit: PASS: {count} no-SDL3 sources reach no SDL3 header",
                       proc.stdout)
 

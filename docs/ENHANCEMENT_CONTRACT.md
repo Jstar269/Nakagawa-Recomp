@@ -1782,8 +1782,9 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     hash, where 2.0 clears `ignoreAddress`); a range whose source is larger than 1024 in either direction is not
     read; and the two `skipLastDXT1Blocks` counts are held to the texture's block count and applied only when they
     leave bytes to hash. What is not followed is 2.0's refusal of a `|` in a `[hashes]` value, which names several
-    mip levels here as in the PPSSPP this reader was translated from; whether to accept it stays the maintainer's
-    open decision ([#4137](https://github.com/Jstar269/nakagawa-recomp/issues/4137)).
+    mip levels here as in the PPSSPP this reader was translated from. That is decided: the line keeps working, it is a
+    superset of what 2.0 accepts, and the pack-path check still runs on every level's file
+    ([#4137](https://github.com/Jstar269/nakagawa-recomp/issues/4137)).
   - *Render targets and unreadable sources.* A texture the game renders to, or whose bytes the renderer cannot
     read directly (`tex_source_ptr`), is never hashed or replaced.
   - *Case in a folder.* PPSSPP's folder reader ignores case on every system; this reader opens a folder pack's

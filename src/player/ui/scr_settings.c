@@ -16,6 +16,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define SET_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, (offset))
@@ -42,6 +43,11 @@ static PlayerUiAction settings_op(PlayerUiSettingsOp op) {
     result.title_index = 0u;
     result.choice_index = -1;
     return result;
+}
+
+static const char *settings_online_play_name(const PlayerUiSettingsModel *model) {
+    return player_ui_host_is_pc(model->host) ? NK_UI_STR(SETTINGS_ONLINE_PLAY)
+                                             : NK_UI_STR(SETTINGS_ONLINE_PLAY_DEVICE);
 }
 
 /* Keep each size next to the action that changes it. An unfinished or
@@ -1427,6 +1433,279 @@ typedef struct {
 
 /* A thin thumb beside a list (or the panel's column) that scrolls: where the window on its
    content is. `id` is the track's, the thumb's ids its children. */
+/* Measure a byte slice of a licence document line at the active text scale. */
+static float settings_license_doc_measure_slice(const NkUi *ui, const NkUiTextStyle *style,
+                                                const char *s, size_t n) {
+    char buf[2048];
+    if (n == 0u) return 0.0f;
+    if (n >= sizeof(buf)) n = sizeof(buf) - 1u;
+    memcpy(buf, s, n);
+    buf[n] = '\0';
+    return nk_ui_text_width(ui, buf, style);
+}
+
+/* Advance one wrapped visual row from line[seg..len) using the active font metrics.
+   Returns the byte length of this row (without any consumed break space) and stores
+   the start offset of the next row in *out_next_seg. */
+static size_t settings_license_doc_wrap_next(const NkUi *ui, const NkUiTextStyle *style,
+                                             float max_width, const char *line, size_t len,
+                                             size_t seg, size_t *out_next_seg) {
+    enum { MAX_SLICE = 2047u };
+    size_t rem = len - seg;
+    size_t end;
+    size_t fits;
+    size_t over;
+    if (rem <= (size_t)MAX_SLICE &&
+        settings_license_doc_measure_slice(ui, style, line + seg, rem) <= max_width) {
+        *out_next_seg = len;
+        return rem;
+    }
+    end = rem <= (size_t)MAX_SLICE ? len : seg + (size_t)MAX_SLICE;
+    while (end > seg && (((unsigned char)line[end]) & 0xC0u) == 0x80u) --end;
+    if (end == seg) {
+        end = seg + 1u;
+        while (end < len && (((unsigned char)line[end]) & 0xC0u) == 0x80u) ++end;
+    }
+    fits = seg;
+    over = end;
+    for (;;) {
+        size_t mid = fits + (over - fits) / 2u;
+        while (mid > fits && (((unsigned char)line[mid]) & 0xC0u) == 0x80u) --mid;
+        if (mid == fits) {
+            mid = fits + 1u;
+            while (mid < over && (((unsigned char)line[mid]) & 0xC0u) == 0x80u) ++mid;
+            if (mid >= over) break;
+        }
+        if (settings_license_doc_measure_slice(ui, style, line + seg, mid - seg) <= max_width) {
+            fits = mid;
+        } else {
+            over = mid;
+        }
+    }
+    if (over == end &&
+        settings_license_doc_measure_slice(ui, style, line + seg, end - seg) <= max_width) {
+        fits = end;
+    }
+    if (fits == seg) {
+        fits = seg + 1u;
+        while (fits < end && (((unsigned char)line[fits]) & 0xC0u) == 0x80u) ++fits;
+    }
+    if (fits < len && line[fits] == ' ') {
+        *out_next_seg = fits + 1u;
+        return fits - seg;
+    }
+    if (fits < len) {
+        size_t break_at = 0u;
+        for (size_t at = fits; at > seg + 1u; --at) {
+            if (line[at - 1u] == ' ') {
+                size_t probe = at - 1u;
+                while (probe > seg && line[probe - 1u] == ' ') --probe;
+                if (probe > seg) {
+                    break_at = at;
+                    break;
+                }
+            }
+        }
+        if (break_at > 0u) {
+            *out_next_seg = break_at;
+            return (break_at - 1u) - seg;
+        }
+        /* No word break fits: prefer a URL/path separator in the second half of the row. */
+        {
+            size_t cut = fits;
+            for (size_t at = fits; at > seg + 1u; --at) {
+                char c = line[at - 1u];
+                if (c == '/' || c == '\\' || c == '_' || c == '-' || c == '.') {
+                    if (2u * (at - seg) >= fits - seg) {
+                        cut = at;
+                    }
+                    break;
+                }
+            }
+            *out_next_seg = cut;
+            return cut - seg;
+        }
+    }
+    *out_next_seg = fits;
+    return fits - seg;
+}
+
+/* Bounded wrapped-row cache for PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC (#4642).
+   The loader caps documents at 262,144 bytes (player_app_open_license_document),
+   so at most 262,145 visual rows can exist even at 1 byte per row. */
+#define SETTINGS_LICENSE_DOC_MAX_ROWS 262145u
+
+typedef struct {
+    uint32_t line_index;
+    uint32_t offset;
+    uint32_t length;
+} SettingsLicenseDocRow;
+
+typedef struct {
+    bool valid;
+    PlayerUiLicenseDoc doc_kind;
+    const char *const *lines_ptr;
+    size_t line_count;
+    const char *first_line_ptr;
+    const char *last_line_ptr;
+    uint64_t content_hash;
+    float text_width;
+    float text_scale;
+    float density;
+    int font;
+    int size_px;
+    float letter_spacing;
+    float line_height;
+    float total_height;
+    SettingsLicenseDocRow *rows;
+    size_t row_count;
+    size_t row_cap;
+} SettingsLicenseDocCache;
+
+static void settings_license_doc_cache_destroy(void *ptr) {
+    SettingsLicenseDocCache *cache = (SettingsLicenseDocCache *)ptr;
+    if (cache == NULL) return;
+    free(cache->rows);
+    free(cache);
+}
+
+static uint64_t settings_license_doc_hash(const char *const *lines, size_t count) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0u; i < count; ++i) {
+        const char *line = lines[i];
+        if (line != NULL) {
+            for (const unsigned char *p = (const unsigned char *)line; *p != '\0'; ++p) {
+                h ^= (uint64_t)(*p);
+                h *= 1099511628211ULL;
+            }
+        }
+        h ^= 0xFFu;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool settings_license_doc_cache_push(SettingsLicenseDocCache *cache,
+                                            size_t line_index, size_t offset, size_t length) {
+    if (cache->row_count >= (size_t)SETTINGS_LICENSE_DOC_MAX_ROWS) {
+        return false;
+    }
+    if (line_index > (size_t)UINT32_MAX || offset > (size_t)UINT32_MAX ||
+        length > (size_t)UINT32_MAX) {
+        return false;
+    }
+    if (cache->row_count == cache->row_cap) {
+        size_t next_cap = cache->row_cap > 0u ? cache->row_cap * 2u : 256u;
+        SettingsLicenseDocRow *grown;
+        if (next_cap > (size_t)SETTINGS_LICENSE_DOC_MAX_ROWS) {
+            next_cap = (size_t)SETTINGS_LICENSE_DOC_MAX_ROWS;
+        }
+        if (next_cap <= cache->row_cap ||
+            next_cap > SIZE_MAX / sizeof(SettingsLicenseDocRow)) {
+            return false;
+        }
+        grown = (SettingsLicenseDocRow *)realloc(cache->rows,
+                                                 next_cap * sizeof(SettingsLicenseDocRow));
+        if (grown == NULL) {
+            return false;
+        }
+        cache->rows = grown;
+        cache->row_cap = next_cap;
+    }
+    cache->rows[cache->row_count].line_index = (uint32_t)line_index;
+    cache->rows[cache->row_count].offset = (uint32_t)offset;
+    cache->rows[cache->row_count].length = (uint32_t)length;
+    cache->row_count++;
+    return true;
+}
+
+static SettingsLicenseDocCache *settings_license_doc_cache_get(
+    NkUi *ui, const PlayerUiSettingsModel *model, const NkUiTextStyle *style,
+    float text_width, float line_h) {
+    size_t logical_count = model->license_doc_lines != NULL ? model->license_doc_line_count : 0u;
+    const char *first_line = logical_count > 0u ? model->license_doc_lines[0] : NULL;
+    const char *last_line = logical_count > 0u ? model->license_doc_lines[logical_count - 1u] : NULL;
+    uint64_t content_hash = logical_count > 0u
+        ? settings_license_doc_hash(model->license_doc_lines, logical_count)
+        : 0u;
+    float text_scale = nk_ui_text_scale(ui);
+    float density = nk_ui_density(ui);
+    SettingsLicenseDocCache *cache = (SettingsLicenseDocCache *)nk_ui_screen_cache(ui);
+    if (cache != NULL && cache->valid &&
+        cache->doc_kind == model->license_doc_kind &&
+        cache->lines_ptr == model->license_doc_lines &&
+        cache->line_count == logical_count &&
+        cache->first_line_ptr == first_line &&
+        cache->last_line_ptr == last_line &&
+        cache->content_hash == content_hash &&
+        cache->text_width == text_width &&
+        cache->text_scale == text_scale &&
+        cache->density == density &&
+        cache->font == style->font &&
+        cache->size_px == style->size_px &&
+        cache->letter_spacing == style->letter_spacing &&
+        cache->line_height == style->line_height) {
+        return cache;
+    }
+    if (cache == NULL) {
+        cache = (SettingsLicenseDocCache *)calloc(1u, sizeof(*cache));
+        if (cache == NULL) {
+            nk_ui_report_screen_cache_error(ui);
+            return NULL;
+        }
+        nk_ui_set_screen_cache(ui, cache, settings_license_doc_cache_destroy);
+    }
+    cache->valid = false;
+    cache->row_count = 0u;
+    cache->total_height = 0.0f;
+    for (size_t i = 0u; i < logical_count; ++i) {
+        const char *line = model->license_doc_lines[i];
+        if (line == NULL || line[0] == '\0') {
+            if (!settings_license_doc_cache_push(cache, i, 0u, 0u)) {
+                free(cache->rows);
+                cache->rows = NULL;
+                cache->row_cap = 0u;
+                cache->row_count = 0u;
+                nk_ui_report_screen_cache_error(ui);
+                return NULL;
+            }
+        } else {
+            size_t len = strlen(line);
+            size_t seg = 0u;
+            while (seg < len) {
+                size_t next_seg = len;
+                size_t take = settings_license_doc_wrap_next(ui, style, text_width, line, len, seg,
+                                                             &next_seg);
+                if (!settings_license_doc_cache_push(cache, i, seg, take)) {
+                    free(cache->rows);
+                    cache->rows = NULL;
+                    cache->row_cap = 0u;
+                    cache->row_count = 0u;
+                    nk_ui_report_screen_cache_error(ui);
+                    return NULL;
+                }
+                seg = next_seg;
+            }
+        }
+    }
+    cache->doc_kind = model->license_doc_kind;
+    cache->lines_ptr = model->license_doc_lines;
+    cache->line_count = logical_count;
+    cache->first_line_ptr = first_line;
+    cache->last_line_ptr = last_line;
+    cache->content_hash = content_hash;
+    cache->text_width = text_width;
+    cache->text_scale = text_scale;
+    cache->density = density;
+    cache->font = style->font;
+    cache->size_px = style->size_px;
+    cache->letter_spacing = style->letter_spacing;
+    cache->line_height = style->line_height;
+    cache->total_height = (float)cache->row_count * line_h;
+    cache->valid = true;
+    return cache;
+}
+
 static void settings_enhanced_scrollbar(NkUi *ui, NkUiId id, NkUiId list) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout track = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(ENHANCED_SCROLLBAR_ROOM),
@@ -2724,9 +3003,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
         nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_ONLINE_AND_DEVELOPER_OPTIONS), NK_UI_TYPE_TITLE,
                         theme->paper);
-        /* RetroAchievements is its own opt-in; the news/reports online mode remains unbuilt.
-           The warning says the feature stays off only while it is off: once the player has
-           turned it on and agreed, the line would be wrong, so it goes. */
+        /* Show the RetroAchievements consent reminder only until the player agrees. */
         const char *online_line = model->achievements_enabled ? NULL
             : model->achievements_available
             ? NK_UI_STR(SETTINGS_ACHIEVEMENTS_OFF_PENDING_CONSENT)
@@ -2743,7 +3020,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         if (model->online_play && model->online_play_server && model->online_play_server[0]) {
             char label[320];
             (void)snprintf(label, sizeof label, NK_UI_STR(FORM_NAME_VALUE_FORMAT),
-                NK_UI_STR(SETTINGS_ONLINE_PLAY), online_play_value);
+                settings_online_play_name(model), online_play_value);
             if (nk_ui_button_width(ui, label, 0u) > (inner - 32.0f) * 0.5f) {
                 char sentence[512];
                 (void)snprintf(sentence, sizeof sentence, NK_UI_STR(SETTINGS_ONLINE_PLAY_ON_WITH_HOST_FORMAT),
@@ -2783,7 +3060,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                opens its card, as Online play's switch does. */
             const char *local_play_sentence =
                 safe_text(model->local_play_sentence, NK_UI_STR(SETTINGS_LOCAL_PLAY_OFF_SENTENCE));
-            WizardRow rows[11];
+            WizardRow rows[12]; /* includes Online mode, Discord status, Show news and the account row */
             size_t row_count = 0u;
             if (model->online_mode) {
                 rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_ONLINE_MODE), NK_UI_STR(SETTINGS_ON),
@@ -2798,13 +3075,15 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                                 discord_sentence};
             }
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_NICKNAME), "", SCR_NICKNAME_SENTENCE};
-            rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_ONLINE_PLAY), online_play_value,
+            rows[row_count++] = (WizardRow){settings_online_play_name(model), online_play_value,
                                             online_play_sentence};
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_LOCAL_PLAY),
                                             settings_on_off(model->local_play), local_play_sentence};
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART),
                                             settings_on_off(model->download_cover_art),
                                             k_cover_art_sentence};
+            rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_SHOW_NEWS),
+                                            settings_on_off(model->online_news), ""};
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_CHEATS), settings_on_off(model->cheats),
                                             k_cheats_sentence};
             /* RetroAchievements (#1316): where it can run it adds a switch, and the
@@ -2843,6 +3122,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
+            nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NEWS;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_CHEATS;
             if (model->achievements_available || model->achievements_enabled) {
                 nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS;
@@ -2890,7 +3170,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY);
             if (scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY, SET_ID_TEXT + 0xA8u,
-                                 NK_UI_STR(SETTINGS_ONLINE_PLAY), online_play_value, online_play_sentence,
+                                 settings_online_play_name(model), online_play_value, online_play_sentence,
                                  model->online_play, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY);
             }
@@ -2905,6 +3185,18 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                   NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART), k_cover_art_sentence,
                                   model->download_cover_art, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_COVER_ART);
+            }
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_NEWS);
+            {
+                /* The consent sentence must always have the full row to wrap. */
+                WizardColumn news = column;
+                news.stacked = true;
+                if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_NEWS, SET_ID_TEXT + 0xBB0u,
+                                      NK_UI_STR(SETTINGS_SHOW_NEWS),
+                                      NK_UI_STR(SETTINGS_SHOW_NEWS_SENTENCE),
+                                      model->online_news, inner - 32.0f, &news)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_NEWS);
+                }
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_CHEATS);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_CHEATS, SET_ID_TEXT + 0xBCu,
@@ -3732,7 +4024,19 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     case PLAYER_UI_SETTINGS_PAGE_ACE:
         settings_ace(ui, model, inner, height, result);
         break;
-    case PLAYER_UI_SETTINGS_PAGE_NOTICES:
+    case PLAYER_UI_SETTINGS_PAGE_NOTICES: {
+        static const struct {
+            NkUiId id;
+            const char *label;
+            PlayerUiSettingsOp op;
+        } docs[PLAYER_UI_LICENSE_DOC_COUNT] = {
+            {PLAYER_UI_ID_SETTINGS_DOC_LICENSE, NK_UI_STR(SETTINGS_DOC_LICENCE),
+             PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE},
+            {PLAYER_UI_ID_SETTINGS_DOC_NOTICE, NK_UI_STR(SETTINGS_DOC_NOTICES),
+             PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE},
+            {PLAYER_UI_ID_SETTINGS_DOC_CREDITS, NK_UI_STR(SETTINGS_DOC_CREDITS),
+             PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS}
+        };
         scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_THIRD_PARTY_NOTICES), theme->accent_dark);
         nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_BUILD_TOOLS_AND_THEIR_LICENCES), NK_UI_TYPE_TITLE,
                         theme->paper);
@@ -3758,20 +4062,137 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_3);
+            NkUiFlowRow flow;
             row.padding_top = NK_UI_SPACE_1;
-            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), NK_UI_BUTTON_PRIMARY)) {
+            if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
+                nk_ui_flow_item(ui, &flow,
+                                nk_ui_button_width(ui, NK_UI_STR(SETTINGS_BACK), NK_UI_BUTTON_PRIMARY));
+                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
+                                 NK_UI_BUTTON_PRIMARY)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_BACK);
                 }
-                if (model->tool_count > 0u &&
-                    nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS, NK_UI_STR(SETTINGS_OPEN_LICENCE_TEXTS),
-                                 0u)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_OPEN_LICENSE_TEXTS);
+                if (model->tool_count > 0u) {
+                    nk_ui_flow_item(ui, &flow,
+                                    nk_ui_button_width(ui, NK_UI_STR(SETTINGS_OPEN_LICENCE_TEXTS), 0u));
+                    if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS,
+                                     NK_UI_STR(SETTINGS_OPEN_LICENCE_TEXTS), 0u)) {
+                        *result = settings_op(PLAYER_UI_SETTINGS_OPEN_LICENSE_TEXTS);
+                    }
+                }
+                for (size_t i = 0u; i < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++i) {
+                    if (!model->bundled_license_docs[i]) continue;
+                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, docs[i].label, 0u));
+                    if (nk_ui_button(ui, docs[i].id, docs[i].label, 0u)) {
+                        *result = settings_op(docs[i].op);
+                    }
+                }
+                nk_ui_flow_end(ui, &flow);
+            }
+        }
+        break;
+    }
+    case PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC: {
+        const NkUiId doc_row_id = SET_ID(0x002000u);
+        const NkUiId doc_box_id = SET_ID(0x002001u);
+        const NkUiId doc_track_id = SET_ID(0x002002u);
+        const NkUiId doc_top_spacer = SET_ID(0x002003u);
+        const NkUiId doc_bot_spacer = SET_ID(0x002004u);
+        const NkUiId doc_lines_base = SET_ID(0x002100u);
+        const char *title = model->license_doc_kind == PLAYER_UI_LICENSE_DOC_NOTICE
+            ? NK_UI_STR(SETTINGS_DOC_NOTICES)
+            : model->license_doc_kind == PLAYER_UI_LICENSE_DOC_CREDITS
+                ? NK_UI_STR(SETTINGS_DOC_CREDITS)
+                : NK_UI_STR(SETTINGS_DOC_LICENCE);
+        NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+        NkUiStyle style = scr_flow_box_style(theme, theme->surface);
+        float text_width = inner - NK_UI_SPACE_2 - ENHANCED_SCROLLBAR_ROOM - 28.0f -
+                           2.0f * style.border_width;
+        float line_h;
+        float box_h;
+        float end;
+        float offset = 0.0f;
+        NkUiScrollState scroll;
+        NkUiNavDir page_dir;
+        SettingsLicenseDocCache *cache;
+        size_t total_rows = 0u;
+        size_t first;
+        size_t last;
+        if (text_width < 64.0f) text_width = 64.0f;
+        data.line_height = 18.0f;
+        line_h = nk_ui_line_height(ui, &data);
+        box_h = height - NK_UI_TOP_BAR_HEIGHT - NK_UI_PROMPT_BAR_HEIGHT - 220.0f;
+        if (box_h < 6.0f * line_h) box_h = 6.0f * line_h;
+        if (box_h > 460.0f) box_h = 460.0f;
+        cache = settings_license_doc_cache_get(ui, model, &data, text_width, line_h);
+        if (cache == NULL) break;
+        total_rows = cache->row_count;
+        end = cache->total_height > box_h ? cache->total_height - box_h : 0.0f;
+        if (nk_ui_scroll_state(ui, doc_box_id, &scroll)) offset = scroll.offset;
+        while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page_dir)) {
+            offset += page_dir == NK_UI_DIR_RIGHT ? box_h - line_h : line_h - box_h;
+            if (offset > end) offset = end;
+            if (offset < 0.0f) offset = 0.0f;
+            nk_ui_scroll_to(ui, doc_box_id, offset);
+        }
+        if (nk_ui_scroll_state(ui, doc_box_id, &scroll)) offset = scroll.offset;
+        if (offset < 0.0f) offset = 0.0f;
+        if (offset > end) offset = end;
+        first = (size_t)(offset / line_h);
+        last = (size_t)ceilf((offset + box_h) / line_h) + 1u;
+        if (first > total_rows) first = total_rows;
+        if (last > total_rows) last = total_rows;
+        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_THIRD_PARTY_NOTICES), theme->accent_dark);
+        nk_ui_text_role(ui, FLOW_ID_TITLE, title, NK_UI_TYPE_TITLE, theme->paper);
+        {
+            NkUiLayout pair = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
+                                          NK_UI_SPACE_2);
+            if (nk_ui_begin_container(ui, doc_row_id, &pair, NULL)) {
+                NkUiLayout box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(),
+                                             sizing_fixed(box_h + 20.0f), 0.0f);
+                box.padding_top = box.padding_bottom = 10.0f;
+                box.padding_left = box.padding_right = 14.0f;
+                box.scroll = true;
+                if (nk_ui_begin_container(ui, doc_box_id, &box, &style)) {
+                    nk_ui_spacer(ui, doc_top_spacer, sizing_fixed(1.0f),
+                                 sizing_fixed((float)first * line_h));
+                    for (size_t row_idx = first; row_idx < last; ++row_idx) {
+                        const SettingsLicenseDocRow *row = &cache->rows[row_idx];
+                        const char *line = model->license_doc_lines[row->line_index];
+                        char row_buf[2048];
+                        size_t copy_len = row->length < sizeof(row_buf) - 1u
+                            ? (size_t)row->length : sizeof(row_buf) - 1u;
+                        if (line == NULL || copy_len == 0u) {
+                            nk_ui_text(ui, (NkUiId)(doc_lines_base + (NkUiId)row_idx), " ",
+                                       &data);
+                        } else {
+                            memcpy(row_buf, line + row->offset, copy_len);
+                            row_buf[copy_len] = '\0';
+                            nk_ui_text(ui, (NkUiId)(doc_lines_base + (NkUiId)row_idx),
+                                       row_buf, &data);
+                        }
+                    }
+                    nk_ui_spacer(ui, doc_bot_spacer, sizing_fixed(1.0f),
+                                 sizing_fixed((float)(total_rows - last) * line_h));
+                    nk_ui_end_container(ui);
+                }
+                settings_enhanced_scrollbar(ui, doc_track_id, doc_box_id);
+                nk_ui_end_container(ui);
+            }
+        }
+        {
+            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                         NK_UI_SPACE_3);
+            row.padding_top = NK_UI_SPACE_1;
+            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
+                                 NK_UI_BUTTON_PRIMARY)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_BACK);
                 }
                 nk_ui_end_container(ui);
             }
         }
         break;
+    }
     case PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE:
         /* #1306: the shared library switch, its clear button and tool removal. */
         scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
@@ -3845,89 +4266,116 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     case PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT:
         settings_problem_report(ui, model, inner, result);
         break;
-    case PLAYER_UI_SETTINGS_PAGE_FONTS:
-        /* Walkthrough blocker: the wizard's Fonts step is not on the Add to
-           library path, so the import lives here, with each slot's status. */
-        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
-        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_PSP_FONTS), NK_UI_TYPE_TITLE, theme->paper);
-        nk_ui_text_role(ui, FLOW_ID_LEAD,
-                        /* #2005: what the stand-in fonts change, as font/README.md
-                           describes them: letter shapes, Latin line widths within 3 %, and the
-                           characters they lack. The Latin stand-ins have every character
-                           of the PSP's Latin fonts, Cyrillic included (--latin-cyrillic-text
-                           in mk/housekeeping.mk); the Japanese one lacks about 2,200 of the
-                           PSP font's characters, all outside code page 932, and the Korean
-                           one 512, none of them Hangul. A device copies the files to
-                           itself (#4031). */
-                        player_ui_host_is_pc(model->host)
-                            ? NK_UI_STR(SETTINGS_PSP_FONTS_LEAD)
-                            : NK_UI_STR(SETTINGS_PSP_FONTS_LEAD_DEVICE),
-                        NK_UI_TYPE_BODY_S, theme->muted);
-        if (model->font_summary != NULL && model->font_summary[0] != '\0') {
-            nk_ui_text_role(ui, SET_ID_TEXT + 0xDDu, model->font_summary, NK_UI_TYPE_BODY_S,
-                            model->fonts_all_own ? theme->ready : theme->warning);
+    case PLAYER_UI_SETTINGS_PAGE_FONTS: {
+        const bool pc = player_ui_host_is_pc(model->host);
+        const bool all_own = model->font_own_count >= NK_FONT_PSP_FONT_COUNT;
+        char summary[128];
+        char source[NK_MAX_TITLE_LEN + 128];
+        NkUiTextStyle source_text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
+        NkUiLayout front = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                       NK_UI_SPACE_3);
+        if (all_own) {
+            snprintf(summary, sizeof(summary), "%s", NK_UI_STR(SETTINGS_PSP_FONTS_OWN));
+        } else if (model->font_own_count > 0) {
+            snprintf(summary, sizeof(summary), NK_UI_STR(SETTINGS_PSP_FONTS_MIXED),
+                     model->font_own_count, NK_FONT_PSP_FONT_COUNT);
+        } else {
+            snprintf(summary, sizeof(summary), "%s", NK_UI_STR(SETTINGS_PSP_FONTS_STAND_INS));
         }
-        if (scr_wizard_box_begin(ui, 0u)) {
-            NkUiLayout cols = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
-                                          NK_UI_SPACE_4);
-            if (nk_ui_begin_container(ui, SET_ID_TEXT + 0xD0u, &cols, NULL)) {
-                float column = (inner - 32.0f - 2.0f * NK_UI_SPACE_4) / 3.0f;
-                for (int c = 0; c < 3; ++c) {
-                    NkUiLayout col = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(column),
-                                                 sizing_fit(), 2.0f);
-                    if (!nk_ui_begin_container(ui, (NkUiId)(SET_ID_TEXT + 0xD1u + (NkUiId)c),
-                                               &col, NULL)) {
-                        continue;
-                    }
-                    for (size_t r = 0u; r < 6u; ++r) {
-                        size_t item = (size_t)c * 6u + r;
-                        NkUiTextStyle font = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
-                        if (item >= model->font_line_count) break;
-                        nk_ui_text(ui, (NkUiId)(SET_ID_TEXT + 0xE0u + (NkUiId)item),
-                                   safe_text(model->font_lines[item], ""), &font);
-                    }
-                    nk_ui_end_container(ui);
-                }
-                nk_ui_end_container(ui);
-            }
-            if (model->font_message != NULL && model->font_message[0] != '\0') {
-                NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION,
-                                                note_rgba(theme, model->font_message_kind));
-                nk_ui_text(ui, SET_ID_TEXT + 0xDCu,
-                           nk_ui_text_clamp(ui, model->font_message, &text, inner - 32.0f, 2),
-                           &text);
+        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
+        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_PSP_FONTS), NK_UI_TYPE_TITLE,
+                        theme->paper);
+        nk_ui_text_role(ui, SET_ID_TEXT + 0xDDu, summary, NK_UI_TYPE_BODY_S,
+                        all_own ? theme->ready : theme->warning);
+        if (!all_own) {
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x21Au, NK_UI_STR(SETTINGS_PSP_FONTS_DIFFERENCES),
+                            NK_UI_TYPE_BODY_S, theme->muted);
+        }
+        nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_PSP_FONTS_EXPERIMENTAL),
+                        NK_UI_TYPE_BODY_S, theme->muted);
+        if (model->font_disc_title) {
+            snprintf(source, sizeof(source), NK_UI_STR(SETTINGS_PSP_FONTS_DISC_FORMAT),
+                     model->font_disc_title);
+        } else {
+            snprintf(source, sizeof(source), "%s", NK_UI_STR(SETTINGS_PSP_FONTS_SELECT_DISC));
+        }
+        nk_ui_text(ui, SET_ID_TEXT + 0x214u, nk_ui_text_break(ui, source, &source_text, inner),
+                   &source_text);
+        if (nk_ui_begin_container(ui, SET_ID_TEXT + 0x215u, &front, NULL)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS,
+                             NK_UI_STR(SETTINGS_PSP_FONTS_FROM_DISC),
+                             model->font_disc_title ? NK_UI_BUTTON_PRIMARY : NK_UI_BUTTON_DISABLED)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS);
             }
             nk_ui_end_container(ui);
         }
-        {
-            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                         NK_UI_SPACE_3);
-            row.padding_top = NK_UI_SPACE_1;
-            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                /* Get fonts from my PSP looks for a PSP among a PC's drives
-                   (nk_font_find_psp_folder); a device has none it can read, so
-                   there Choose font files is the way in (#4031). */
-                const bool pc = player_ui_host_is_pc(model->host);
-                if (pc && nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_PSP_FONTS,
-                                       NK_UI_STR(SETTINGS_GET_FONTS_FROM_MY_PSP),
-                                       NK_UI_BUTTON_PRIMARY)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_PSP_FONTS);
-                }
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_IMPORT_FONTS, NK_UI_STR(SETTINGS_CHOOSE_FONT_FILES),
-                                 pc ? 0u : NK_UI_BUTTON_PRIMARY)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_IMPORT_FONTS);
-                }
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_REMOVE_FONTS, NK_UI_STR(SETTINGS_REMOVE_IMPORTED_FONTS),
-                                 0u)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_REMOVE_FONTS);
-                }
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), 0u)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_BACK);
-                }
-                nk_ui_end_container(ui);
+        if (model->font_message != NULL && model->font_message[0] != '\0') {
+            NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION,
+                                            note_rgba(theme, model->font_message_kind));
+            nk_ui_text(ui, SET_ID_TEXT + 0xDCu,
+                       nk_ui_text_break(ui, model->font_message, &text, inner), &text);
+        }
+        if (nk_ui_begin_container(ui, SET_ID_TEXT + 0x216u, &front, NULL)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_FONT_DETAILS,
+                             model->font_details ? NK_UI_STR(SETTINGS_PSP_FONTS_HIDE_DETAILS)
+                                                 : NK_UI_STR(SETTINGS_PSP_FONTS_SHOW_DETAILS),
+                             NK_UI_BUTTON_NOT_DEFAULT)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS);
             }
+            nk_ui_end_container(ui);
+        }
+        if (model->font_details && scr_wizard_box_begin(ui, 0u)) {
+            for (size_t item = 0; item < model->font_line_count && item < NK_FONT_PSP_FONT_COUNT;
+                 ++item) {
+                char filename[16];
+                char line[NK_FONT_TEXT_MAX + 20];
+                NkUiTextStyle font = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
+                if (item == 0u) {
+                    snprintf(filename, sizeof(filename), "%s", NK_UI_STR(SETTINGS_PSP_FONT_FILE_JAPANESE));
+                } else if (item == NK_FONT_PSP_FONT_COUNT - 1u) {
+                    snprintf(filename, sizeof(filename), "%s", NK_UI_STR(SETTINGS_PSP_FONT_FILE_KOREAN));
+                } else {
+                    snprintf(filename, sizeof(filename), NK_UI_STR(SETTINGS_PSP_FONT_FILE_LATIN_FORMAT),
+                             (unsigned)(item - 1u));
+                }
+                snprintf(line, sizeof(line), "%s  %s", filename,
+                         safe_text(model->font_lines[item], ""));
+                nk_ui_text(ui, (NkUiId)(SET_ID_TEXT + 0xE0u + (NkUiId)item),
+                           nk_ui_text_break(ui, line, &font, inner - 32.0f), &font);
+            }
+            nk_ui_end_container(ui);
+        }
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x217u, NK_UI_STR(SETTINGS_PSP_FONTS_OTHER_WAYS),
+                        NK_UI_TYPE_LABEL, theme->paper);
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x218u,
+                        pc ? NK_UI_STR(SETTINGS_PSP_FONTS_OTHER_PC)
+                           : NK_UI_STR(SETTINGS_PSP_FONTS_OTHER_DEVICE),
+                        NK_UI_TYPE_BODY_S, theme->muted);
+        if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &front, NULL)) {
+            if (pc && nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_PSP_FONTS,
+                                   NK_UI_STR(SETTINGS_GET_FONTS_FROM_MY_PSP),
+                                   model->font_disc_title ? 0u : NK_UI_BUTTON_PRIMARY)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_PSP_FONTS);
+            }
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_IMPORT_FONTS,
+                             NK_UI_STR(SETTINGS_CHOOSE_FONT_FILES),
+                             pc || model->font_disc_title ? 0u : NK_UI_BUTTON_PRIMARY)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_IMPORT_FONTS);
+            }
+            nk_ui_end_container(ui);
+        }
+        if (nk_ui_begin_container(ui, SET_ID_TEXT + 0x219u, &front, NULL)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_REMOVE_FONTS,
+                             NK_UI_STR(SETTINGS_REMOVE_IMPORTED_FONTS), 0u)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_REMOVE_FONTS);
+            }
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), 0u)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_BACK);
+            }
+            nk_ui_end_container(ui);
         }
         break;
+    }
     case PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET:
         /* Factory reset: back to a first run, with the user data moved
            aside (player_app_factory_reset), never deleted. */
@@ -4023,6 +4471,9 @@ PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *
     float width;
     float height;
     if (ui == NULL || model == NULL) return result;
+    if (model->page != PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC && nk_ui_screen_cache(ui) != NULL) {
+        nk_ui_set_screen_cache(ui, NULL, NULL);
+    }
     width = model->logical_width > 80.0f ? model->logical_width : 1280.0f;
     height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
     if (model->page != PLAYER_UI_SETTINGS_PAGE_MAIN) {

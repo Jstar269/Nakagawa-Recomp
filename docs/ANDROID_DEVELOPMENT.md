@@ -43,8 +43,11 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    Nakagawa does not download the NDK. If it asks for its Windows build tools, **Download** approves that
    separate download and **Cancel** stops it. This makes the stock Android package, not the PC package or an
    Enhanced or Ace build. On **Android package ready**, choose **Open folder**.
-4. **Copy both exported folders.** From the export folder (`exports/android/<DISC_ID>/` in the PC's Nakagawa
-   data folder), copy `packages` and `title-input-identities`, with their contents and names intact, into
+4. **Copy the exported file.** From the export folder (`exports/android/<DISC_ID>/` in the PC's Nakagawa
+   data folder), copy `<DISC_ID>.nkandroid` to the handheld, for example by USB. On the game's page in the app,
+   choose **Choose exported file** and pick that file. The app adds the package to its inbox itself; the page
+   then shows **IMPORT AND PLAY** as below. The folder copy in this step still works instead:
+   copy `packages` and `title-input-identities`, with their contents and names intact, into
    `Android/data/io.github.jstar269.nakagawa/files/package-import/` on the handheld's primary Android profile.
    For example, the result should contain `package-import/packages/<DISC_ID>/completion-manifest.json` and
    `package-import/title-input-identities/<DISC_ID>/title-input-identity.json`. Don't copy the whole
@@ -532,6 +535,41 @@ layout and data roots. The app's original experimental profile does not need to 
 hand. Rebuild older exports on the PC to include this file. This route remains Experimental;
 the host import and launch-preparation tests do not establish compatibility on a device.
 
+#### The exported file
+
+The same build also writes `<DISC_ID>.nkandroid` into the export folder, beside the two folders: one
+uncompressed archive of exactly their files, the same bytes every time for the same package (no dates, nothing
+from the PC). On the game's page the app's **Choose exported file** reads it through Android's own file picker
+(`ACTION_OPEN_DOCUMENT`: no storage permission and no network), copies it to private storage with the checked
+copy a picked disc image gets, and unpacks it into `files/package-import/`. Import then runs unchanged on what
+was unpacked. If the PC cannot write the file (a link or an odd file name in the package), the build says
+`ANDROID_FILE_SKIPPED` and the two folders are still the export. This route is Experimental, like the rest of
+the Android build route; the picker round trip on a device is unverified until a device result is recorded here.
+
+The file is read as untrusted input. All integers are little-endian.
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 8 | magic `NKANDPK` and one zero byte |
+| 8 | 4 | version, 1 |
+| 12 | 4 | entry count, 1 to 16384 |
+| 16 | 16 | the disc ID (9 letters and digits), then zero bytes |
+| 32 | 8 | table size in bytes |
+| 40 | 8 | size of the whole file, at most 2 GiB |
+| 48 | 32 | SHA-256 of the table |
+| 80 | table size | per entry: 2-byte name length (1 to 200), the name, 8-byte size, 32-byte SHA-256 of its bytes |
+| after the table | sum of the sizes | each entry's bytes, back to back, in table order |
+
+Names are `packages/<DISC_ID>/<path>` or `title-input-identities/<DISC_ID>/<path>` for the file's own disc ID,
+sorted in ascending byte order with no duplicates. A path has 1 to 8 parts of 1 to 64 characters from
+`A-Z a-z 0-9 . _ + = -`, none starting with a dot: no `..`, no absolute path, no backslash. Only regular files
+are stored (no folders, no links). `packages/<DISC_ID>/completion-manifest.json` and
+`title-input-identities/<DISC_ID>/title-input-identity.json` must be there. The app checks every length against
+the real file size with overflow-safe arithmetic before it reserves memory or writes, unpacks into a private
+`.unpack` folder inside the inbox while checking each entry's SHA-256, asks the inbox's own reader whether both
+records are there, and only then moves the two folders into place (a folder already there for that disc is
+replaced, and put back if anything fails). A file that fails any check adds nothing and leaves nothing behind.
+
 #### Build the package on the PC (Experimental)
 
 A disc already in the PC player's library builds for the app with:
@@ -1004,6 +1042,31 @@ adb exec-out run-as io.github.jstar269.nakagawa cat files/Nakagawa/logs/player-o
 These are raw logs, not the launcher’s redacted report. They can include app paths and titles you added. Keep them
 local and share only relevant lines after removing
 names, private paths, credentials and game-derived details. Do not attach app data, saves or full logs.
+
+### What the game asks Android for (#4815, #4578)
+
+On Android the presenter makes two requests, neither of which needs a permission, and logs what the
+system answered once per change (the `nakagawa-title` lines of the capture above):
+
+- **A frame rate.** `ANativeWindow_setFrameRate` (Android 11) with fixed-source compatibility, so a
+  120 Hz panel is not held to a 60 Hz override for a window that asked for nothing: 59.94 Hz, or
+  29.97, 19.98 or 14.985 Hz when Ace's detector reads the title's rate as 30, 20 or 15 Hz
+  (a title with Ace off reads as none, so it asks 59.94; a 30 Hz title with smooth motion on asks
+  59.94 too, as it shows an in-between on every other VBLANK). It is sent again when the window's
+  surface is replaced. The log line says the system accepted or refused the request; it does not
+  say the display switched. `adb shell dumpsys display` and `dumpsys SurfaceFlinger` show the mode
+  and the frame rate the system chose.
+- **A performance hint for the game thread.** An `APerformanceHint` session (Android 13) with the
+  frame period as its target, reported the thread's CPU time per picture, so the system can place
+  the thread on a larger core and raise its clock when a picture runs long. The log says once
+  whether the session was granted. The scheduler's own raise to high priority also says, once per
+  thread, the nice value it got (`sched: the host granted high priority`).
+
+With `SR_PERF=1` the `PERF_PACING` line (see [`DEBUGGING.md`](DEBUGGING.md)) carries the present's
+acquire, fence and queue time, the VBLANK waits that had a VBLANK owed first, and the core the game
+thread was on. A debug build starts a title with it by `--esa env "SR_PERF=1"` as under
+[Run in the emulator](#run-in-the-emulator). Both requests are measured, not yet proven to help:
+nothing here says a match is smoother.
 
 ## Native tests on a device
 

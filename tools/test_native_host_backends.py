@@ -70,6 +70,7 @@ CORE_SOURCES = [
     "src/core/nk_psp_amctrl.c",
     "src/core/nk_psp_lzrc.c",
     "src/core/nk_psp_npumdimg.c",
+    "src/core/nk_psp_psar_fonts.c",
     "src/core/nk_pbp_homebrew.c",
     "src/core/nk_disc_expand.c",
     "src/core/nk_disc_verify.c",
@@ -463,10 +464,18 @@ class NativeHostBackendTests(unittest.TestCase):
 
     def test_player_state(self) -> None:
         """Library entry lookup and honest add results, with no SDL involved."""
+        from tools.test_psp_decrypt import (
+            PSAR_DISC_MEMBER, build_disc_image, psar_font_entries, psar_pgfs,
+            psar_sealer, synthetic_psar, wrap_psar,
+        )
+
         # The package-validator mode, which the production smoke and player package
         # route tests run, must leave the developer's profile alone too.
         runtime_root = self.enterContext(
             scratch_dir.TemporaryDirectory(prefix="nk_backend_runtime_"))
+        disc = Path(runtime_root) / "fonts.iso"
+        archive, _ = synthetic_psar(psar_font_entries(psar_pgfs()), seal=psar_sealer(type1=True))
+        disc.write_bytes(build_disc_image({PSAR_DISC_MEMBER: wrap_psar(archive)}))
         stdout = _build_and_run(
             self, "tests/native/test_player_state.c", "test_player_state",
             extra_sources=(
@@ -481,6 +490,7 @@ class NativeHostBackendTests(unittest.TestCase):
                 "src/rt/texrepl.c",
             ),
             extra_runs=(
+                ("--fonts-disc-action", str(disc)),
                 ("--validate-package", runtime_root, "ULUS99998", "SYNTH00001", "1",
                  "EBOOT.BIN"),
             ),
@@ -916,17 +926,46 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertLess(compose.index(choice), compose.index(made),
                         "the pause image is made before its size is picked")
         self.assertIn("gui_pause_compose_base(canvas.w, canvas.h, format, w, h)", compose)
+        self.assertNotIn("SDL_BlitSurface(s_pause_base,", compose,
+                         "gui_pause_compose still copies the whole base surface on the CPU")
+        self.assertIn("s_pause_base_dirty = 0;\n        s_pause_base_upload = 1;", compose,
+                      "a recomposed base is not marked for upload")
+        self.assertLess(compose.index("SDL_SetSurfaceClipRect(s_pause_surface, NULL);"),
+                        compose.index("SDL_FillSurfaceRect(s_pause_surface, NULL, 0)"),
+                        "the menu layer is cleared inside the last clip, not the whole layer")
+        clear_menu = "SDL_FillSurfaceRect(s_pause_surface, NULL, 0)"
+        self.assertIn(clear_menu, compose, "the menu surface is not cleared to transparent")
+        self.assertLess(compose.index(clear_menu), compose.index("if (s_pause_host) {"),
+                        "the menu surface must be cleared before drawing")
         self.assertIn("nk_overlay_host_draw(s_pause_host, s_pause_ren, canvas.display_scale,\n"
                       "                                          pixels_per_point * canvas.share, &canvas, &model,",
                       compose, "the pages are drawn for another image than the canvas")
         frame = _function_body(gui, "SrPauseFrame gui_pause_frame(void) {")
-        failed = frame[frame.index("if (!gui_pause_compose(w, h, rgba)) {"):]
-        failed = failed[:failed.index("px = s_pause_surface->pixels;")]
+        failed = frame[frame.index("gui_pause_compose(w, h, rgba)"):]
+        failed = failed[failed.index("if (!composed) {"):failed.index("menu_px = s_pause_surface->pixels;")]
         self.assertIn("return s_pause_resume ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;",
                       failed)
-        for size in ("pw = s_pause_surface->w;", "ph = s_pause_surface->h;",
-                     "sdl3vk_present_overlay_scaled(px, pitch, pw, ph);"):
-            self.assertIn(size, frame, "the presenter is not told the composed image's size")
+        for layered in ("base_px = s_pause_base_upload ? s_pause_base->pixels : NULL;",
+                        "pw = s_pause_surface->w;", "ph = s_pause_surface->h;",
+                        "sdl3vk_present_overlay_layers(base_px, base_pitch, menu_px, menu_pitch, pw, ph);"):
+            self.assertIn(layered, frame, "the presenter is not given both pause layers and their size")
+        self.assertEqual(frame.count("s_pause_base_upload = 0;"), 1,
+                         "the base upload flag is cleared in more than one place")
+        after_present = frame[frame.index("sdl3vk_present_overlay_layers("):]
+        self.assertLess(after_present.index("if (presented == 1) {"),
+                        after_present.index("s_pause_base_upload = 0;"))
+        self.assertLess(after_present.index("s_pause_base_upload = 0;"),
+                        after_present.index("if (presented == 0)"),
+                        "the base upload flag is cleared only after a successful present")
+
+        leave = _function_body(gui, "void gui_pause_leave(void) {")
+        self.assertIn("gui_pause_stats_log();", leave,
+                      "pause stats summary is not logged once on pause leave")
+        stats_log = _function_body(gui, "static void gui_pause_stats_log(void) {")
+        self.assertIn("SR_PAUSE: stats canvas=%dx%d display=%dx%d", stats_log)
+        for private_field in ("SR_GAME_TITLE", "SR_DISC_ID", "game_title"):
+            self.assertNotIn(private_field, stats_log,
+                             "pause stats line must print numbers and dimensions only")
 
         release = _function_body(gui, "static void gui_release_presenter(void) {")
         destroy = release.find("nk_overlay_host_destroy(s_pause_host);")
@@ -985,8 +1024,10 @@ class NativeHostExitSourceTests(unittest.TestCase):
         notice = compose.split(pages_end, 1)[1]
         self.assertIn("pause_notice_layout(&notice, w, h, display_scale, s_pause_host_error)", notice)
         self.assertIn("if (!pause_notice_paint(s_pause_ren, &notice)) {", notice)
-        self.assertIn("SDL_BlitSurface(s_pause_base, NULL, s_pause_surface, NULL)) return 0;\n"
-                      "            return 1;", notice)
+        self.assertNotIn("SDL_BlitSurface(s_pause_base,", notice,
+                         "notice failure fallback still re-blits the base surface")
+        self.assertIn("SDL_FillSurfaceRect(s_pause_surface, NULL, 0)) return 0;\n            return 1;", notice,
+                      "notice failure fallback does not clear the menu layer to transparent and go on")
 
         enter = _function_body(gui, "void gui_pause_enter(void) {")
         create = enter.index("nk_overlay_host_create(")
