@@ -1942,6 +1942,35 @@ class AndroidDeviceMetadataTests(unittest.TestCase):
     def _gradle(self) -> str:
         return self.GRADLE.read_text(encoding="utf-8")
 
+    def test_the_app_needs_android_11(self) -> None:
+        """#5129: the minimum is Android 11 (API 30). Lowering it is a decision, not an edit."""
+        min_sdk = re.findall(r"(?m)^\s*minSdk = (\d+)$", self._gradle())
+        self.assertEqual(min_sdk, ["30"], "the app's minSdk is Android 11 (API 30)")
+        manifests = sorted((ANDROID / "app" / "src").rglob("AndroidManifest.xml"))
+        self.assertIn(self.MANIFEST, manifests)
+        for manifest in manifests:
+            for attribute in ("requestLegacyExternalStorage", "preserveLegacyExternalStorage"):
+                with self.subTest(manifest=manifest.relative_to(ROOT).as_posix(), attribute=attribute):
+                    self.assertNotIn(attribute, manifest.read_text(encoding="utf-8"))
+        # No version check at or below the minimum is left in the app's own Java: it would be dead code.
+        below = re.compile(r"VERSION_CODES\.(?:R|Q|P|O_MR1|O|N_MR1|N|M|LOLLIPOP_MR1|LOLLIPOP|KITKAT)\b|SDK_INT\s*(?:<|>|<=|>=|==)\s*(?:1\d|2\d|30)\b")
+        for source in sorted((ANDROID / "app" / "src").rglob("*.java")):
+            with self.subTest(source=source.relative_to(ROOT).as_posix()):
+                self.assertIsNone(below.search(source.read_text(encoding="utf-8")))
+
+    def test_every_minimum_a_reader_sees_is_android_11(self) -> None:
+        """The store text, README and docs name the Gradle build's minimum. The v0.1.0 release
+        notes belong to another change and are left out here."""
+        fastlane = ROOT / "fastlane" / "metadata" / "android"
+        texts = sorted(fastlane.rglob("*.txt")) + [ROOT / "README.md"]
+        texts += [path for path in sorted((ROOT / "docs").glob("*.md")) if path.name != "RELEASE_NOTES_v0.1.0.md"]
+        old = re.compile(r"Android (?:10|Q)(?: or later| or newer| and later|\+)", re.IGNORECASE)
+        for path in texts:
+            with self.subTest(path=path.relative_to(ROOT).as_posix()):
+                self.assertIsNone(old.search(path.read_text(encoding="utf-8")))
+        description = (fastlane / "en-US" / "full_description.txt").read_text(encoding="utf-8")
+        self.assertIn("Android 11 or later", description)
+
     def _kotlin_function(self, name: str) -> str:
         match = re.search(rf"(?ms)^fun {name}\(.*?^\}}$", self._gradle())
         self.assertIsNotNone(match, name)
@@ -2698,7 +2727,11 @@ class AndroidPackageExportTests(unittest.TestCase):
     def test_the_pinned_ndk_is_the_gradle_builds(self) -> None:
         gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
         self.assertIn(f'ndkVersion = "{self.nk_cli.ANDROID_NDK_VERSION}"', gradle)
-        self.assertIn(f"minSdk = {self.nk_cli.ANDROID_TITLE_API}", gradle)
+        min_sdk = re.search(r"(?m)^\s*minSdk = (\d+)$", gradle)
+        self.assertIsNotNone(min_sdk, "minSdk")
+        assert min_sdk is not None
+        # A title library links for an API level every device the app installs on provides.
+        self.assertLessEqual(self.nk_cli.ANDROID_TITLE_API, int(min_sdk.group(1)))
 
     def test_the_player_knows_every_refusal_and_names_the_pinned_ndk(self) -> None:
         # The player's Build for Android dialog reads the code a refusal starts with: its
