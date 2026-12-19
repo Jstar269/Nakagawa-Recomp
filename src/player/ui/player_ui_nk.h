@@ -889,6 +889,7 @@ typedef struct {
     bool disabled;              /* shown, dimmed and inert: it cannot apply as the page stands */
     const char *disabled_reason;
     const char *tag;            /* a condition tag ("Ace only"), or NULL */
+    bool experimental;          /* an Experimental part: "Experimental" tag beside the name */
     /* Every value the row offers: the part's own words ("16x" ... "Off") and, on a title's
        page, the library's ("Library (16x)") before them. */
     const char *const *labels;

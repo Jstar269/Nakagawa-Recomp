@@ -2539,6 +2539,9 @@ bool player_game_has_timing_package(const GameRecord *game);
 
 /* Enhanced's part `part` (PLAYER_PART_*), or NULL past the last. */
 const PlayerEnhancedPartInfo *player_enhanced_part(int part);
+/* Whether part `part` is Experimental: its row carries the "Experimental" tag beside its name,
+   as an Ace-only part's carries "Ace only" (#5067). */
+bool player_enhanced_part_experimental(int part);
 /* The row's word for a part's value ("16x", "On", "Off"); "Off" for a value the part does not
  * have. */
 const char *player_enhanced_part_label(int part, int value);

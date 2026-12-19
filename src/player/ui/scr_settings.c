@@ -1063,11 +1063,13 @@ static float settings_enhanced_stepper_width(const NkUi *ui, const char *const *
     return ceilf(widest) + 2.0f * ENHANCED_STEP_ARROW + 2.0f * NK_UI_SPACE_2;
 }
 
-/* Opens one option row, the focus stop: its name, and its tag beside the name, on the left. The
-   caller adds the value on the right and closes the row. A blank row is in the list and in the
-   walk with nothing drawn in it (settings_enhanced_row_blank). */
+/* Opens one option row, the focus stop: its name, and its tags beside the name (an Experimental
+   part's "Experimental", then a condition such as "Ace only"), on the left. The caller adds the
+   value on the right and closes the row. A blank row is in the list and in the walk with nothing
+   drawn in it (settings_enhanced_row_blank). */
 static bool settings_enhanced_row_begin(NkUi *ui, NkUiId id, const char *name, const char *tag,
-                                        bool dimmed, uint32_t flags, float name_limit,
+                                        bool experimental, bool dimmed, uint32_t flags,
+                                        float name_limit,
                                         NkUiId up, NkUiId down, bool blank, float height) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     bool focused = nk_ui_button_focused(ui, id);
@@ -1090,6 +1092,7 @@ static bool settings_enhanced_row_begin(NkUi *ui, NkUiId id, const char *name, c
         nk_ui_text(ui, nk_ui_child_id(id, 2u),
                    nk_ui_text_clamp(ui, safe_text(name, ""), &name_style, name_limit, 1),
                    &name_style);
+        if (experimental) nk_ui_tag(ui, nk_ui_child_id(id, 9u), NK_UI_STR(ADAPTER_EXPERIMENTAL));
         if (tag != NULL) nk_ui_tag(ui, nk_ui_child_id(id, 3u), tag);
     }
     nk_ui_spacer(ui, nk_ui_child_id(id, 1u), sizing_grow(), sizing_fixed(1.0f));
@@ -1186,7 +1189,8 @@ static bool settings_enhanced_step_row(NkUi *ui, NkUiId id, const char *name, co
     int keys;
     *step = 0;
     *activated = false;
-    if (!settings_enhanced_row_begin(ui, id, name, NULL, false, NK_UI_BUTTON_OWNS_HORIZONTAL,
+    if (!settings_enhanced_row_begin(ui, id, name, NULL, false, false,
+                                     NK_UI_BUTTON_OWNS_HORIZONTAL,
                                      width - box_width - 3.0f * NK_UI_SPACE_3, up, down,
                                      blank, height)) {
         return false;
@@ -1262,7 +1266,22 @@ static const char *settings_enhanced_part_label(const PlayerUiEnhancedRow *row, 
                                 : safe_text(row->labels[choice - (title ? 1 : 0)], NK_UI_STR(SETTINGS_OFF));
 }
 
-/* A part's row: name, tag, then a switch or a list of choices. When
+/* The room a row's tags take beside its name (settings_enhanced_row_begin): each tag, its caps
+   and 10 px either side as nk_ui_tag draws it, and the gap before it. The tags are never cut;
+   the name gives up the room. */
+static float settings_enhanced_tags_width(NkUi *ui, const char *tag, bool experimental) {
+    const char *tags[2] = {experimental ? NK_UI_STR(ADAPTER_EXPERIMENTAL) : NULL, tag};
+    NkUiTextStyle style = nk_ui_type(NK_UI_TYPE_LABEL_S, 0u);
+    float width = 0.0f;
+    for (int i = 0; i < 2; ++i) {
+        if (tags[i] == NULL) continue;
+        width += ceilf(nk_ui_text_width(ui, nk_ui_caps(ui, tags[i]), &style)) + 20.0f +
+                 NK_UI_SPACE_3;
+    }
+    return width;
+}
+
+/* A part's row: name, tags, then a switch or a list of choices. When
    the values do not fit beside the name (a larger text size), or the part has more of them
    than PLAYER_ENHANCED_PART_MAX_CHOICES, the row shows "< value >" instead. Returns whether
    the row has focus. */
@@ -1280,12 +1299,9 @@ static bool settings_enhanced_part_row(NkUi *ui, const PlayerUiSettingsModel *mo
     const NkUiId id = PLAYER_UI_ID_ENHANCED_PART(row->part);
     const char *labels[PLAYER_ENHANCED_PART_MAX_CHOICES];
     NkUiTextStyle name_style = nk_ui_type(NK_UI_TYPE_BODY, theme->paper);
-    NkUiTextStyle tag_style = nk_ui_type(NK_UI_TYPE_LABEL_S, theme->muted);
     float inner = width - 2.0f * NK_UI_SPACE_3;
     float choices_width = 0.0f;
-    float tag_width = row->tag != NULL
-        ? ceilf(nk_ui_text_width(ui, nk_ui_caps(ui, row->tag), &tag_style)) + 20.0f + NK_UI_SPACE_3
-        : 0.0f;
+    float tag_width = settings_enhanced_tags_width(ui, row->tag, row->experimental);
     float name_width = ceilf(nk_ui_text_width(ui, safe_text(row->name, ""), &name_style));
     int selected = row->selected_index;
     int step = 0;
@@ -1319,8 +1335,8 @@ static bool settings_enhanced_part_row(NkUi *ui, const PlayerUiSettingsModel *mo
         }
     }
     if (compact && choices_width > inner * 0.6f) choices_width = inner * 0.6f;
-    if (!settings_enhanced_row_begin(ui, id, row->name, row->tag, row->disabled,
-                                     NK_UI_BUTTON_OWNS_HORIZONTAL,
+    if (!settings_enhanced_row_begin(ui, id, row->name, row->tag, row->experimental,
+                                     row->disabled, NK_UI_BUTTON_OWNS_HORIZONTAL,
                                      inner - NK_UI_SPACE_3 - tag_width - choices_width, up, 0u,
                                      blank, height)) {
         return false;
@@ -1391,8 +1407,8 @@ static bool settings_enhanced_action_row(NkUi *ui, NkUiId id, const char *name,
     value_text.wrap = false;
     button.align_x = NK_UI_ALIGN_CENTER;
     button.align_y = NK_UI_ALIGN_CENTER;
-    if (!settings_enhanced_row_begin(ui, id, name, NULL, false, 0u, name_width + 1.0f, up, 0u,
-                                     blank, height)) {
+    if (!settings_enhanced_row_begin(ui, id, name, NULL, false, false, 0u, name_width + 1.0f,
+                                     up, 0u, blank, height)) {
         return false;
     }
     focused = nk_ui_button_focused(ui, id);
@@ -1427,6 +1443,7 @@ typedef struct {
     const char *sentence;
     const char *note;      /* why the row is dimmed, or the preset's note; NULL for none */
     const char *tag;       /* the row's tag ("Ace only"); NULL for none */
+    bool experimental;     /* an Experimental part: the panel tags it "Experimental" too */
     const char *scope;     /* on a game's page, whose value it is; NULL for none */
     bool value_muted;      /* the library's value on a game's page, or a dimmed row's */
 } SettingsEnhancedDetail;
@@ -1831,21 +1848,23 @@ static void settings_enhanced_details(NkUi *ui, const SettingsEnhancedDetail *de
             nk_ui_text(ui, SET_ID_TEXT + 0x703u,
                        nk_ui_text_break(ui, detail->value, &value, column), &value);
         }
-        if (detail->tag != NULL || detail->scope != NULL) {
-            /* The tags wrap onto a second row where both do not fit (a larger text size). */
-            const char *tags[2] = {detail->tag, detail->scope};
+        if (detail->experimental || detail->tag != NULL || detail->scope != NULL) {
+            /* The tags wrap onto a second row where they do not fit (a larger text size). */
+            const char *tags[3] = {detail->experimental ? NK_UI_STR(ADAPTER_EXPERIMENTAL) : NULL,
+                                   detail->tag, detail->scope};
+            static const uint32_t tag_ids[3] = {0x709u, 0x704u, 0x705u};
             NkUiTextStyle label = nk_ui_type(NK_UI_TYPE_LABEL_S, 0u);
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_2);
             NkUiFlowRow flow;
             if (nk_ui_flow_begin(ui, &flow, SET_ID_TEXT + 0x708u, &row, column)) {
-                for (int i = 0; i < 2; ++i) {
+                for (int i = 0; i < 3; ++i) {
                     if (tags[i] == NULL) continue;
                     /* nk_ui_tag: its caps and 10 px either side. */
                     nk_ui_flow_item(ui, &flow,
                                     ceilf(nk_ui_text_width(ui, nk_ui_caps(ui, tags[i]), &label)) +
                                         20.0f);
-                    nk_ui_tag(ui, SET_ID_TEXT + 0x704u + (uint32_t)i, tags[i]);
+                    nk_ui_tag(ui, SET_ID_TEXT + tag_ids[i], tags[i]);
                 }
                 nk_ui_flow_end(ui, &flow);
             }
@@ -1874,6 +1893,7 @@ static void settings_enhanced_row_detail(SettingsEnhancedDetail *detail,
     detail->sentence = row->sentence;
     detail->note = row->disabled ? row->disabled_reason : NULL;
     detail->tag = row->tag;
+    detail->experimental = row->experimental;
     /* Whose value it is; a value the page forces (a dimmed row's Off) is nobody's choice. */
     detail->scope = !title ? NULL
                     : row->inherited ? NK_UI_STR(SETTINGS_LIBRARY_DEFAULT)

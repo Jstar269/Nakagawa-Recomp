@@ -1506,6 +1506,12 @@ const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
     return part >= 0 && part < PLAYER_PART_COUNT ? &k_enhanced_parts[part] : NULL;
 }
 
+/* The Experimental parts (#5067): their rows carry the "Experimental" tag beside the name. A new
+   Experimental part is added here, not named in its row's name or sentence. */
+bool player_enhanced_part_experimental(int part) {
+    return part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
+}
+
 /* The index of `value` in the part's list, or -1. */
 static int enhanced_part_value_index(int part, int value) {
     const PlayerEnhancedPartInfo *info = player_enhanced_part(part);

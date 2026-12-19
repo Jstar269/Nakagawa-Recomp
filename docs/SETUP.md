@@ -89,9 +89,10 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   option is one row with all of its values. Up and Down move from row to row, Left and Right change the focused
   row's value, and a click picks a value; Q and E, or a controller's shoulder buttons, change tabs. A panel on the
   right shows the focused option's value, description and caveats, and the graphics preset's note. On a game's page,
-  inherited values appear as `Library (value)` and a game's own value is highlighted. Ace-only options carry a tag,
-  and options that cannot apply as the page stands stay visible but dimmed, with the reason in the panel. Frame
-  pacing is on Motion. A game's Texture pack folder and Remove texture pack rows are the last rows of Picture.
+  inherited values appear as `Library (value)` and a game's own value is highlighted. Ace-only and Experimental
+  options carry a tag beside their names, and options that cannot apply as the page stands stay visible but dimmed,
+  with the reason in the panel. Frame pacing is on Motion. A game's Texture pack folder and Remove texture pack rows
+  are the last rows of Picture.
 - **Loading speed.** Under **Settings > Enhanced > Advanced**, choose **Automatic** to fast-forward through
   detected silent disc loads. You can set it for the library or override it for one game. It works in Enhanced
   and Ace without an Ace package for the game. Rebuild older game packages to enable Automatic. They keep

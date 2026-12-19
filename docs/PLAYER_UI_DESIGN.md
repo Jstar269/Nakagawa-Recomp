@@ -833,7 +833,8 @@ LOADING SPEED, LATE PAD SAMPLING and SOFT SHADOWS. Loading speed offers Automati
 Automatic works in Enhanced or Ace without an Ace package. Older game packages need rebuilding to use Automatic.
 Short waits requires Ace and a package with declared loading waits. On a game's page TEXTURE PACK FOLDER and, with a folder chosen,
 REMOVE TEXTURE PACK are the last rows of Picture.
-Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. A library
+Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. An Experimental
+option (LOADING SPEED and TEXTURE PACK, #5067) carries an EXPERIMENTAL tag the same way, and the panel repeats it. A library
 row with just On and Off uses the shared switch. A game also offers Library, so it keeps the value boxes.
 Other choices, including FSR 1 and Off, keep their 34 px boxes. The current choice uses the accent with
 `ink` text when on or chosen (16X, ON, FSR 1).

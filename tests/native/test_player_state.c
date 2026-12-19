@@ -18111,8 +18111,18 @@ static void test_play_mode_settings(void) {
         /* Audit 2026-11-17, F-bf5c0482: the table's ace_only is what tags and dims a game's
            row, and the part's sentence says it (the screen test's fixture reads the sentence). */
         assert(info->ace_only == (strncmp(info->sentence, "Ace only", 8) == 0));
+        /* #5067 (owner decision): an Experimental part says so by the tag beside its row's name
+           (player_enhanced_part_experimental), not in its name or at the start of its sentence.
+           Loading speed and the library's Texture pack switch are the Experimental parts; the
+           screen test's fixture tags the same two. */
+        assert(player_enhanced_part_experimental(p) ==
+               (p == PLAYER_PART_LOAD || p == PLAYER_PART_TEXPACK));
+        assert(strstr(info->name, "Experimental") == NULL &&
+               strncmp(info->sentence, "Experimental", 12) != 0);
     }
     assert(player_enhanced_part(PLAYER_PART_COUNT) == NULL);
+    assert(!player_enhanced_part_experimental(-1) &&
+           !player_enhanced_part_experimental(PLAYER_PART_COUNT));
     /* The screen test's fixture is the page a new settings file shows: same names, fresh-value
        words and sentences as the shipped table. */
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
