@@ -25,7 +25,7 @@ on:
         required: true
         type: number
       force_scan:
-        description: Analyse the pull request even when no C/C++, Python or workflow file changed
+        description: Analyse the pull request even when no C/C++, Java, Python or workflow file changed
         required: false
         default: false
         type: boolean
@@ -316,9 +316,10 @@ jobs:
           PY
 
       # Whether the change can alter an analysis result. Only a pull request target (a batch
-      # head, or a dispatched pull request) whose diff touches no C/C++, Python or workflow
-      # file skips the three analyses; the upload job then posts empty results under the same
-      # categories, so the required "CodeQL" check still reports on this exact merge commit
+      # head, or a dispatched pull request) whose diff touches no C/C++, Java, Python or
+      # workflow file and no AndroidManifest.xml skips the four analyses; the upload job then
+      # posts empty results under the same categories, so the required "CodeQL" check still
+      # reports on this exact merge commit
       # (docs/CI.md, "Trusted CodeQL on pull requests"). A pull request head that this job's
       # if: skipped is not scanned and gets no check at all, never an empty result. The
       # classifier is the default branch's copy, like this definition, and reads the diff of
@@ -368,6 +369,7 @@ jobs:
         include:
           - language: actions
           - language: c-cpp
+          - language: java-kotlin
           - language: python
     steps:
       - name: Check out trusted default branch
@@ -381,6 +383,46 @@ jobs:
         with:
           name: codeql-source-${{ github.run_id }}-${{ github.run_attempt }}
           path: codeql-source
+
+      # With build-mode none the Java extractor still runs Gradle or Maven on every build
+      # definition it finds, to ask for the dependencies, and a build definition is code: that
+      # would execute candidate files in this job. The Java leg therefore analyses a copy
+      # that holds only what the analysis reads without a build, Java sources and Android
+      # manifests, so no build tool has anything to run. Kotlin needs a build and is not
+      # analysed. The other languages keep the whole tree.
+      - name: Keep only Java sources and Android manifests for the Java analysis
+        if: ${{ matrix.language == 'java-kotlin' }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          root = Path("codeql-source")
+          if root.is_symlink() or not root.is_dir():
+              raise SystemExit("the materialized source directory is missing")
+          kept = 0
+          removed = 0
+          for directory, subdirectories, names in os.walk(root, topdown=False):
+              here = Path(directory)
+              for name in names:
+                  path = here / name
+                  if not path.is_symlink() and path.is_file() and (
+                          name.endswith(".java") or name == "AndroidManifest.xml"):
+                      kept += 1
+                  else:
+                      path.unlink()
+                      removed += 1
+              for name in subdirectories:
+                  path = here / name
+                  if path.is_symlink():
+                      path.unlink()
+                  elif not any(path.iterdir()):
+                      path.rmdir()
+          if kept == 0:
+              raise SystemExit("no Java source or Android manifest is left to analyse")
+          print(f"kept {kept} Java sources and Android manifests, removed {removed} other files")
+          PY
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
@@ -464,7 +506,7 @@ jobs:
       pull-requests: read
       security-events: write
     steps:
-      - name: Download all three completed language results
+      - name: Download all four completed language results
         if: ${{ needs.prepare.outputs.scan == 'true' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -473,7 +515,7 @@ jobs:
           merge-multiple: true
 
       # No analysed file changed: empty results, in the shape the analyses produce, under the
-      # same three categories. They say so in a notification instead of claiming a scan.
+      # same four categories. They say so in a notification instead of claiming a scan.
       - name: Write empty results for a change that cannot affect the analysis
         if: ${{ needs.prepare.outputs.scan == 'false' }}
         run: |
@@ -484,11 +526,11 @@ jobs:
           destination = Path("codeql-sarif")
           destination.mkdir()
           message = (
-              "Analysis skipped: this pull request changes no C/C++, Python or GitHub Actions "
+              "Analysis skipped: this pull request changes no C/C++, Java, Python or GitHub Actions "
               "workflow file, so it cannot alter a CodeQL result for them. "
               "The default branch is analysed in full on every push."
           )
-          for language in ("actions", "c-cpp", "python"):
+          for language in ("actions", "c-cpp", "java-kotlin", "python"):
               document = {
                   "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
                   "version": "2.1.0",
@@ -511,7 +553,7 @@ jobs:
               (destination / f"{language}.sarif").write_text(json.dumps(document), encoding="utf-8")
           PY
 
-      # One upload happens only after all three language analyses succeeded.
+      # One upload happens only after all four language analyses succeeded.
       # The SARIF API binds the result to the exact PR merge ref/commit; the
       # CodeQL Action's upload-sarif input intentionally ignores ref overrides
       # for fork PRs, so it is not used for this trusted workflow_run route.
@@ -557,7 +599,7 @@ jobs:
               }
             }
             // END API retry
-            const expected = ["actions", "c-cpp", "python"];
+            const expected = ["actions", "c-cpp", "java-kotlin", "python"];
             const dir = "codeql-sarif";
             const files = fs.readdirSync(dir).filter((name) => name.endsWith(".sarif")).sort();
             const expectedFiles = expected.map((language) => `${language}.sarif`).sort();

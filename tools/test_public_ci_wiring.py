@@ -7087,6 +7087,123 @@ class ThirdPartyActionPinTests(unittest.TestCase):
         self.assertGreater(checked, 0, "no workflow uses an action: the scan reads nothing")
 
 
+class CodeqlJavaLegTests(unittest.TestCase):
+    """The Java leg analyses Java sources and Android manifests only, so no build tool runs.
+
+    With build-mode none the Java extractor still runs Gradle or Maven on each build
+    definition it finds, to ask for the dependencies. A build definition is code, and this
+    workflow never executes a candidate file, so the leg's copy of the tree must hold no
+    build definition before CodeQL starts.
+    """
+
+    STEP = "Keep only Java sources and Android manifests for the Java analysis"
+
+    def setUp(self) -> None:
+        self.analyze = _workflow_job_blocks("codeql.yml")["analyze"]
+
+    def _step(self) -> list[str]:
+        step = _ci_step(self.analyze, self.STEP)
+        self.assertIsNotNone(step, "the Java leg must reduce its copy of the tree before CodeQL starts")
+        assert step is not None
+        return step
+
+    def _program(self) -> str:
+        """The Python the step runs, taken from the workflow."""
+        script = _step_script("\n".join(self._step()))
+        self.assertTrue(script.startswith("set -euo pipefail\npython - <<'PY'\n"), script)
+        self.assertTrue(script.endswith("\nPY\n"), script)
+        return script[len("set -euo pipefail\npython - <<'PY'\n"): -len("PY\n")]
+
+    def _run(self, files: Sequence[str]) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for relative in files:
+                target = root / "codeql-source" / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("x\n", encoding="utf-8")
+            done = subprocess.run([sys.executable, "-I", "-c", self._program()], cwd=root, capture_output=True,
+                                  text=True, encoding="utf-8", timeout=60, check=False)
+            left = sorted(path.relative_to(root / "codeql-source").as_posix()
+                          for path in (root / "codeql-source").rglob("*"))
+            return done, left
+
+    def test_java_is_a_matrix_leg_with_no_build(self) -> None:
+        text = "\n".join(self.analyze)
+        legs = re.findall(r"(?m)^          - language: (\S+)$", text)
+        self.assertEqual(legs, ["actions", "c-cpp", "java-kotlin", "python"])
+        # One init for every leg: the Java leg has no build mode, action or query set of its own.
+        self.assertEqual(text.count("uses: github/codeql-action/init@"), 1)
+        self.assertEqual(text.count("build-mode:"), 1)
+        self.assertIn("          build-mode: none", text)
+        for word in ("gradle", "gradlew", "mvn", "setup-java", "autobuild"):
+            with self.subTest(word=word):
+                self.assertIsNone(re.search(rf"(?m)^\s*(run|uses):.*\b{word}\b", text))
+
+    def test_the_reduction_runs_only_on_the_java_leg_and_before_codeql_starts(self) -> None:
+        step = "\n".join(self._step())
+        self.assertIn("        if: ${{ matrix.language == 'java-kotlin' }}", step)
+        names = [line.strip()[len("- name: "):] for line in self.analyze if line.strip().startswith("- name: ")]
+        self.assertEqual(
+            names[: names.index("Initialize CodeQL") + 1],
+            ["Check out trusted default branch", "Download materialized source data", self.STEP, "Initialize CodeQL"],
+        )
+
+    def test_only_java_sources_and_android_manifests_are_left(self) -> None:
+        done, left = self._run([
+            "android/settings.gradle.kts",
+            "android/build.gradle.kts",
+            "android/app/build.gradle.kts",
+            "android/gradlew",
+            "android/gradle/wrapper/gradle-wrapper.properties",
+            "android/gradle/wrapper/gradle-wrapper.jar",
+            "android/app/src/main/AndroidManifest.xml",
+            "android/app/src/main/java/io/example/Main.java",
+            "android/app/src/main/java/io/example/Other.kt",
+            "android/app/src/main/res/values/strings.xml",
+            "tools/ghidra_scripts/List.java",
+            "legacy/pom.xml",
+            "legacy/build.xml",
+            "legacy/build.gradle",
+            "legacy/settings.gradle",
+            ".mvn/extensions.xml",
+            "src/core/a.c",
+            "Makefile",
+            "Main.java.txt",
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(
+            [path for path in left if "." in path.rsplit("/", 1)[-1]],
+            [
+                "android/app/src/main/AndroidManifest.xml",
+                "android/app/src/main/java/io/example/Main.java",
+                "tools/ghidra_scripts/List.java",
+            ],
+        )
+        # No emptied directory is left either: every remaining directory leads to a kept file.
+        self.assertEqual(
+            [path for path in left if "." not in path.rsplit("/", 1)[-1]],
+            [
+                "android", "android/app", "android/app/src", "android/app/src/main",
+                "android/app/src/main/java", "android/app/src/main/java/io", "android/app/src/main/java/io/example",
+                "tools", "tools/ghidra_scripts",
+            ],
+        )
+        self.assertIn("kept 3 Java sources and Android manifests, removed 16 other files", done.stdout)
+
+    def test_a_tree_with_nothing_to_analyse_fails_the_leg(self) -> None:
+        done, left = self._run(["android/build.gradle.kts", "src/core/a.c"])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("no Java source or Android manifest is left to analyse", done.stderr)
+        self.assertEqual(left, [])
+
+    def test_a_missing_source_directory_fails_the_leg(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            done = subprocess.run([sys.executable, "-I", "-c", self._program()], cwd=temporary, capture_output=True,
+                                  text=True, encoding="utf-8", timeout=60, check=False)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the materialized source directory is missing", done.stderr)
+
+
 class MergeQueueCodeqlWiringTests(unittest.TestCase):
     """Merge groups reach the trusted CodeQL route through the wake; the route itself is unchanged.
 
@@ -7113,7 +7230,7 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
                 "        required: true",
                 "        type: number",
                 "      force_scan:",
-                "        description: Analyse the pull request even when no C/C++, Python or workflow file changed",
+                "        description: Analyse the pull request even when no C/C++, Java, Python or workflow file changed",
                 "        required: false",
                 "        default: false",
                 "        type: boolean",
@@ -7164,12 +7281,12 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
         assert step is not None
         step_text = "\n".join(step)
         self.assertIn("if: ${{ needs.prepare.outputs.scan == 'false' }}", step_text)
-        self.assertIn('for language in ("actions", "c-cpp", "python"):', step_text)
+        self.assertIn('for language in ("actions", "c-cpp", "java-kotlin", "python"):', step_text)
         self.assertIn('"results": []', step_text)
         self.assertIn('"id": f"/language:{language}/"', step_text)
         # Both routes end in the one validating, stale-checking upload.
         self.assertEqual(self.text.count("codeScanning.uploadSarif("), 1)
-        self.assertEqual(self.text.count('const expected = ["actions", "c-cpp", "python"];'), 1)
+        self.assertEqual(self.text.count('const expected = ["actions", "c-cpp", "java-kotlin", "python"];'), 1)
 
     def _upload_script(self) -> str:
         step = _ci_step(_workflow_job_blocks("codeql.yml")["upload"], "Upload exact-head CodeQL results")
