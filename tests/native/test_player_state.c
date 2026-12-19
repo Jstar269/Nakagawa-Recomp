@@ -6137,7 +6137,8 @@ static uint8_t *bundle_test_pack(const char *source, const char *disc, size_t *o
     for (size_t k = 0; k < 2; k++) {
         char relative[128];
         snprintf(relative, sizeof(relative), "%s/%s", kinds[k], disc);
-        snprintf(tree->root, sizeof(tree->root), "%s", source);
+        int root_written = snprintf(tree->root, sizeof(tree->root), "%s", source);
+        assert(root_written > 0 && (size_t)root_written < sizeof(tree->root));
         tree->count = 0;
         bundle_test_collect(tree, relative);
         for (size_t i = 0; i < tree->count; i++) {
