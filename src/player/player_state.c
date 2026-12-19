@@ -13100,19 +13100,21 @@ static bool player_saves_recover_detail(char *error, size_t error_size,
     NkFileLock lock;
     bool io;
     if (failed_path && failed_path_size) failed_path[0] = '\0';
-    if (problem_kind) *problem_kind = PLAYER_SAVE_UNITS_RECOVERY_UNKNOWN;
+    if (problem_kind) *problem_kind = PLAYER_SAVE_UNITS_PROBLEM_OTHER;
     if (!nk_memstick_layout_resolve_paths(&paths) ||
         !player_stick_join(paths.saves, PLAYER_SWAP_MARKER, marker, sizeof(marker)) ||
         nk_platform_path_missing(marker)) return true;
+    /* A busy lock is not a failed recovery: its own reason (STICK_IN_USE) stays the problem. */
     if (!player_stick_take_lock(&paths, &lock, &io)) {
         player_stick_lock_refusal(io, "", error, error_size);
         fprintf(stderr, "[PLAYER] Save recovery waiting for the lock. Check %s\n", marker);
-        if (failed_path && failed_path_size) snprintf(failed_path, failed_path_size, "%s", marker);
         return false;
     }
+    if (problem_kind) *problem_kind = PLAYER_SAVE_UNITS_RECOVERY_UNKNOWN;
     bool ok = player_swap_recover_locked(paths.saves, error, error_size, failed_path,
                                          failed_path_size, problem_kind);
     nk_platform_file_lock_release(&lock);
+    if (ok && problem_kind) *problem_kind = PLAYER_SAVE_UNITS_PROBLEM_OTHER;
     return ok;
 }
 

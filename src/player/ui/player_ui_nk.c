@@ -353,7 +353,7 @@ struct PlayerUiNk {
     size_t saves_unit_count;
     size_t saves_units_more;
     char saves_units_note[160];
-    char saves_units_problem[256];
+    char saves_units_problem[NK_MAX_PATH * 2 + 128]; /* holds a whole recovery path */
     char saves_kept_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH]; /* the first move's kept copies */
     const char *saves_kept[PLAYER_UI_SAVES_UNIT_CAP];
     size_t saves_kept_count;
@@ -3067,23 +3067,6 @@ static void player_ui_saves_bytes(char *out, size_t cap, uint64_t bytes) {
     }
 }
 
-/* Keep both ends of a long UTF-8 path, with an explicit middle omission. */
-static void player_ui_saves_recovery_path(char *out, size_t cap, const char *path) {
-    size_t length = strlen(path);
-    if (length < cap) {
-        memcpy(out, path, length + 1u);
-        return;
-    }
-    size_t tail = (cap - 4u) / 2u;
-    size_t head = cap - 4u - tail;
-    size_t from = length - tail;
-    while (head && ((unsigned char)path[head] & 0xC0u) == 0x80u) --head;
-    while (from < length && ((unsigned char)path[from] & 0xC0u) == 0x80u) ++from;
-    memcpy(out, path, head);
-    memcpy(out + head, "...", 3u);
-    memcpy(out + head + 3u, path + from, length - from + 1u);
-}
-
 static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int index) {
     static const char *const kinds[PLAYER_SAVE_BACKUP_KIND_COUNT] = {
         NK_UI_STR(ADAPTER_SAVES_BACKUP_REGULAR), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_RESTORE),
@@ -3148,15 +3131,13 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
     } else if (summary.place == PLAYER_SAVES_REFUSED) {
         if (summary.problem_kind != PLAYER_SAVE_UNITS_PROBLEM_OTHER &&
             summary.recovery_path[0] != '\0') {
-            char path[176];
             const char *format = NK_UI_STR(REMOVE_SAVES_RECOVERY_UNKNOWN_FORMAT);
-            player_ui_saves_recovery_path(path, sizeof(path), summary.recovery_path);
             if (summary.problem_kind == PLAYER_SAVE_UNITS_RECOVERY_OLD)
                 format = NK_UI_STR(REMOVE_SAVES_RECOVERY_OLD_FORMAT);
             else if (summary.problem_kind == PLAYER_SAVE_UNITS_RECOVERY_SHARED)
                 format = NK_UI_STR(REMOVE_SAVES_RECOVERY_SHARED_FORMAT);
             (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
-                           format, path);
+                           format, summary.recovery_path);
         } else {
             (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
                            NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);

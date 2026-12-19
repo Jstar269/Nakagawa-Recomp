@@ -1904,7 +1904,7 @@ typedef struct {
     size_t unclaimed_count;  /* units on the stick no library game claims */
     char problem[160];       /* why the units could not be read ("SAVES_CLAIMS_DAMAGED"), or "" */
     PlayerSaveUnitsProblemKind problem_kind;
-    char recovery_path[NK_MAX_PATH * 2]; /* full failed swap path; UI shortens it if needed */
+    char recovery_path[NK_MAX_PATH * 2]; /* the whole path of a failed swap recovery, or "" */
 } PlayerSaveUnitSummary;
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
