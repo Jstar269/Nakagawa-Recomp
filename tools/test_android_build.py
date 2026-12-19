@@ -3740,8 +3740,8 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         refused = [
             f"NK_ANDROID_DATA_DIR={self.outside.as_posix()}", f"NK_ANDROID_APP_DIR={c}",
             f"NK_ANDROID_NATIVE_LIB_DIR={c}", f"NK_ANDROID_LOG_FILE={c}/player-boot-1-1.events",
-            f"NK_ANDROID_PACKAGE_INBOX={c}", "LD_PRELOAD=libx.so",
-            "LD_LIBRARY_PATH=lib", "SR_NOT_SENT=1", "sr_gpu_ge=1",
+            f"NK_ANDROID_PACKAGE_INBOX={c}", "HOME=home",
+            "TMPDIR=tmp", "SR_NOT_SENT=1", "sr_gpu_ge=1",
             f"SR_BOOT_EVENT_FILE={self.outside.as_posix()}/player-boot-1-1.events",
             f"NK_ANDROID_EXIT_FILE={self.outside.as_posix()}/title-launch-1-1.exit",
             f"NK_ANDROID_PID_FILE={c}/title-launch-1-1.exit",
