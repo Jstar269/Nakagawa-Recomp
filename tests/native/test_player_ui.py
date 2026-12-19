@@ -6689,6 +6689,29 @@ class NativePlayerUiTests(unittest.TestCase):
                          [self.ENHANCED_PART_KEYS[part] for part in flattened],
                          "the page reports a value for every part, in the same order")
 
+    def test_next_ui_enhanced_wide_picture_shape_row_only_when_wide_on(self) -> None:
+        """#4966: Picture shape appears right under Widescreen only when Widescreen is on."""
+        off_run = self.next_ui_run(
+            "settings", self.OPEN_ENHANCED,
+            settings={"enhanced": {"default": "enhanced", "wide": "off"}},
+        )
+        self.assertNotIn("wideshape", self.enhanced_layouts(off_run)[-1]["groups"])
+        self.assertNotIn("wideshape", self.enhanced_pages(off_run)[-1])
+        on_run = self.next_ui_run(
+            "settings",
+            self.OPEN_ENHANCED + ("KEY_DOWN", "WAIT_MS=50") * 5 +
+            ("KEY_RIGHT", "WAIT_MS=80", "KEY_RIGHT", "WAIT_MS=80", "KEY_ESCAPE", "WAIT_MS=120"),
+            settings={"enhanced": {"default": "enhanced", "wide": "fill"}},
+        )
+        self.assertIn("Picture:af,wide,wideshape,", self.enhanced_layouts(on_run)[-1]["groups"])
+        pages = self.enhanced_pages(on_run)
+        self.assertEqual([page["wideshape"] for page in pages], ["Adaptive", "16:9", "21:9"])
+        saved = on_run["settings"]
+        assert isinstance(saved, dict)
+        enhanced = saved.get("enhanced")
+        assert isinstance(enhanced, dict)
+        self.assertEqual(enhanced.get("wideshape"), "21:9")
+
     def test_next_ui_enhanced_focus_reaches_every_option_and_changes_left_right(self) -> None:
         """Each row of a tab is one stop. With the keyboard, Down from Graphics preset is Play
         mode, then the active tab, then that tab's rows from the top, each once and in the order
@@ -6749,7 +6772,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "fps_cap": -1,
             "graphics_preset": "custom",
             "enhanced": {
-                "default": "enhanced", "af": "16", "wide": "off", "upscale": "off",
+                "default": "enhanced", "af": "16", "wide": "off", "wideshape": "adaptive", "upscale": "off",
                 "texpack": "off", "twin": "off", "ssaa": "off", "mips": "off",
                 "texscale": "off", "smart2d": "off", "depth": "off", "text": "off",
                 "smooth": "off",

@@ -1351,9 +1351,11 @@ the Vulkan picture), `src/rt/gui.c` (the setting, the wing width and the softwar
   keeps its wings. `ge_wide_drawn` is true only when a wing primitive was really drawn since that clear; the
   presenter shows black wings otherwise.
 - **Presentation.** With `wide=fill` (Settings > Enhanced > Widescreen, off by default and never in Authentic), each
-  present sets the wing width from the window's shape and shows one (480 + 2D) x 272 picture: the left wing, the frame
+  present sets the wing width from the window's shape (Adaptive, the default) or from a chosen fixed shape
+  (`wideshape=16:9`, `21:9` or `32:9`, #4966) and shows one (480 + 2D) x 272 picture: the left wing, the frame
   and the right wing. The Vulkan renderer composes it on the GPU (`gegpu_present`), the software renderer in
-  `src/rt/gui.c`, and the window fits it by its own shape, so the upscaler and window captures see one picture. Only
+  `src/rt/gui.c`, and the window fits it by its own shape (pillarboxed with black side bars when the window is
+  wider, letterboxed when narrower, never cropped), so the upscaler and window captures see one picture. Only
   the SDL3/Vulkan presenter shows wings; the headless sink shows the frame alone. In this build Fill and Smooth motion
   (section 10.6) are exclusive: Smooth motion's HUD mask and depth are sized to the 480-wide frame, so with both on,
   Fill reports itself unavailable (`ACE_MODE: wide unavailable (...)`) and the run has Smooth motion only.

@@ -88,6 +88,14 @@
 #define ACE_HAS_SMART2D 1       /* smart2d=on: nearest sampling for 1:1 2D draws above 1x (10.10, 11.3.3) */
 
 typedef enum { ACE_WIDE_OFF = 0, ACE_WIDE_FILL = 1 } AceWide;
+/* Widescreen Fill picture shape (#4966, contract 10.8): 0 adaptive (follow the window),
+ * 1 = 16:9, 2 = 21:9, 3 = 32:9. Carried as optional wideshape=<shape> only when fixed. */
+typedef enum {
+    ACE_WIDE_SHAPE_ADAPTIVE = 0,
+    ACE_WIDE_SHAPE_16_9 = 1,
+    ACE_WIDE_SHAPE_21_9 = 2,
+    ACE_WIDE_SHAPE_32_9 = 3
+} AceWideShape;
 typedef enum { ACE_SMOOTH_OFF = 0, ACE_SMOOTH_MATCH = 1, ACE_SMOOTH_X2 = 2 } AceSmooth;
 /* Widescreen Fill has no effective output while Smooth motion owns the HUD mask and depth.
  * Keep this rule shared by the presenter and the player's effective-settings row. */
@@ -134,6 +142,7 @@ typedef struct {
                         guest textures by (guest-visible, 10.10 and 11.3.3) */
     int smart2d;     /* smart2d=on: a textured draw that maps one texel to one pixel samples nearest at a
                         render scale above 1x (guest-visible, 10.10 and 11.3.3) */
+    int wide_shape;  /* AceWideShape (#4966): 0 adaptive (follow the window), else 16:9, 21:9 or 32:9 */
 } AceConfig;
 
 typedef enum {
@@ -859,7 +868,7 @@ int ace_pad_requested(void);
  * characters, is about 6 KB; ace_selftest's cell_report_worst checks that it fits with room for
  * eight more features of its average size. The player reads the report into a buffer of this size
  * (player_ace_last_session_line) and refuses a longer file. */
-#define ACE_REPORT_MAX 12288u
+#define ACE_REPORT_MAX 16384u
 /* The report's JSON for the run so far; 0 when it would not fit. */
 size_t ace_report_json(char *out, size_t cap);
 /* Settles the features that never ran (ace_confirm), then writes the report (SR_ACE_REPORT,

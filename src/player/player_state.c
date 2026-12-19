@@ -1385,6 +1385,11 @@ static const int k_part_texscale_values[] = {2, 3, 4, 5, 6, 0};
 static const char *const k_part_texscale_labels[] = {"2x", "3x", "4x", "5x", "6x", "Off"};
 static const char *const k_part_texscale_words[] = {"2", "3", "4", "5", "6", "off"};
 static const char *const k_part_depth_words[] = {"32", "off"};
+static const int k_part_wideshape_values[] = {
+    ACE_WIDE_SHAPE_ADAPTIVE, ACE_WIDE_SHAPE_16_9, ACE_WIDE_SHAPE_21_9, ACE_WIDE_SHAPE_32_9
+};
+static const char *const k_part_wideshape_labels[] = {"Adaptive", "16:9", "21:9", "32:9"};
+static const char *const k_part_wideshape_words[] = {"adaptive", "16:9", "21:9", "32:9"};
 
 static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"af", "Texture filtering",
@@ -1494,6 +1499,9 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
      "Far surfaces flicker less, but decals can speckle. Uses more GPU memory. Save pictures show "
      "it too.",
      2, k_part_switch_values, k_part_switch_labels, k_part_depth_words, 0, false},
+    /* Host presentation only (#4966, contract 10.8): shown only while Widescreen Fill is on. */
+    {"wideshape", "Picture shape", "",
+     4, k_part_wideshape_values, k_part_wideshape_labels, k_part_wideshape_words, ACE_WIDE_SHAPE_ADAPTIVE, false},
 };
 
 const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
@@ -2961,7 +2969,8 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
     X(FILTERING, -1) X(TEXT, (text)) X(READOUT, -1) X(NOTICE, -1) X(WIDE, -1) X(SMOOTH, -1) \
     X(SAS, -1) X(TESS, -1) X(CULL, -1) X(UPSCALE, (upscale)) X(STICK, -1) X(LOAD, -1)    \
     X(TWIN, (twin)) X(SSAA, -1) X(MIPS, -1) X(TEXPACK, -1)                                \
-    X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)
+    X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)      \
+    X(WIDE_SHAPE, -1)
 #define PRESET_PART_SET(part, value) [PLAYER_PART_##part] = value,
 #define PRESET_PART_ONE(part, value) + 1
 #define PRESET_PARTS(text, upscale, twin) {PRESET_PART_LIST(PRESET_PART_SET, text, upscale, twin)}
@@ -4120,7 +4129,7 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
         if (p == PLAYER_PART_UPSCALE || p == PLAYER_PART_STICK || p == PLAYER_PART_LOAD ||
             p == PLAYER_PART_DEPTH || p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK ||
             p == PLAYER_PART_SHADOW || p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
-            p == PLAYER_PART_CULL) continue;
+            p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_CULL) continue;
         /* Unclipped sound comes after ssaa, before texpack, below. */
         if (p == PLAYER_PART_PEAK) continue;
         /* A missing mips is off (contract 11.3.8): the key is written only when the part is on,
@@ -4195,6 +4204,18 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
     }
     if (play->part[PLAYER_PART_SMART2D] == 1) {
         if (!launch_line_append_on(out, cap, &used, PLAYER_PART_SMART2D)) return false;
+    }
+    /* Picture shape for Widescreen Fill (#4966, contract 10.8): carried only when Widescreen is on
+       and a fixed shape is chosen, so Adaptive and Widescreen off keep the line byte-identical. */
+    if (play->part[PLAYER_PART_WIDE] == 1 &&
+        play->part[PLAYER_PART_WIDE_SHAPE] >= ACE_WIDE_SHAPE_16_9 &&
+        play->part[PLAYER_PART_WIDE_SHAPE] <= ACE_WIDE_SHAPE_32_9) {
+        if (!launch_line_append(out, cap, &used, ";%s=%s",
+                                k_enhanced_parts[PLAYER_PART_WIDE_SHAPE].key,
+                                enhanced_part_word(PLAYER_PART_WIDE_SHAPE,
+                                                   play->part[PLAYER_PART_WIDE_SHAPE]))) {
+            return false;
+        }
     }
     if (play->mode == PLAYER_PLAY_ACE && play->part[PLAYER_PART_CULL] == 1) {
         if (!launch_line_append_on(out, cap, &used, PLAYER_PART_CULL)) return false;
