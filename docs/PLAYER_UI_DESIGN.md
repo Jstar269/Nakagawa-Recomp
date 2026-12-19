@@ -620,9 +620,13 @@ backups above the limit. Backups stay on this device. Prompt bar: MOVE, SELECT, 
 
 With a ready shared Memory Stick (#2744), the title's Saves card offers BRING IN for a
 new or changed save found in that title's legacy folder. The question names the whole
-save folder and focuses CANCEL first. If the shared stick already holds a different
-save of that name, its progress stays active and the older version goes to Kept copies.
-An interrupted copy can be confirmed again. BRING IN leaves the older player's folder
+save folder, with the date the older Nakagawa saved it, and focuses CANCEL first. If the
+shared stick already holds a different save of that name, the stick's save stays active
+and the legacy folder's copy goes to Kept copies; the note gives the stick save's date and
+says which of the two copies is the later one (#4585). An interrupted copy can be confirmed
+again. When an older Nakagawa saved into a title's legacy folder after the first move, the
+library says so once after the player starts, naming the title and the date, and the
+title's card shows "Save to bring in" until that save is brought in (#4585). BRING IN leaves the older player's folder
 in place. This action requires a ready stick. First migration and the switch to shared
 storage for ordinary launches are separate.
 

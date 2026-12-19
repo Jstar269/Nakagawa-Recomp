@@ -26489,13 +26489,11 @@ static void memstick_join(char *out, size_t size, const char *base, const char *
     }
 }
 
-/* A file whose write time is `seconds` after 1970, so the move's newer-copy rule is fixed. */
-static void memstick_aged_file(MemstickOldFile *file, const char *folder, const char *relative,
-                               const char *text, uint32_t seconds) {
-    memstick_old_file(file, folder, relative, text);
+/* Set the write time of the file at `path` to `seconds` after 1970. */
+static void memstick_age_path(const char *path, uint32_t seconds) {
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR wide[NK_MAX_PATH + 96];
-    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, file->path, -1, wide,
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
                                (int)(sizeof(wide) / sizeof(wide[0]))) > 0);
     HANDLE handle = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                                 FILE_ATTRIBUTE_NORMAL, NULL);
@@ -26506,8 +26504,151 @@ static void memstick_aged_file(MemstickOldFile *file, const char *folder, const 
     assert(CloseHandle(handle));
 #else
     struct timespec times[2] = {{(time_t)seconds, 0}, {(time_t)seconds, 0}};
-    assert(utimensat(AT_FDCWD, file->path, times, 0) == 0);
+    assert(utimensat(AT_FDCWD, path, times, 0) == 0);
 #endif
+}
+
+/* A file whose write time is `seconds` after 1970, so the move's newer-copy rule is fixed. */
+static void memstick_aged_file(MemstickOldFile *file, const char *folder, const char *relative,
+                               const char *text, uint32_t seconds) {
+    memstick_old_file(file, folder, relative, text);
+    memstick_age_path(file->path, seconds);
+}
+
+/* The status the layout record gives the old folder `slot`, and where its record of the move
+   is (the file the source's record names). */
+static NkMemstickSourceStatus older_saves_status(const StickFixture *s, const char *slot,
+                                                 char *record, size_t record_size) {
+    NkMemstickLayout layout;
+    assert(nk_memstick_layout_read(s->f.saves_root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    const NkMemstickSource *source = nk_memstick_layout_find_source(&layout, slot);
+    assert(source && source->record[0]);
+    if (record) {
+        const char *name = source->record + strlen(NK_MEMSTICK_MIGRATION_NAME "/");
+        assert(!strncmp(source->record, NK_MEMSTICK_MIGRATION_NAME "/",
+                        strlen(NK_MEMSTICK_MIGRATION_NAME "/")) && !strchr(name, '/'));
+        removal_test_path(record, record_size, s->paths.migration, name, NULL, NULL);
+    }
+    NkMemstickSourceStatus status = source->status;
+    nk_memstick_layout_free(&layout);
+    return status;
+}
+
+/* #4585: after the move, an older Nakagawa (v0.0.4, from a pinned shortcut) still saves into
+   the game's old folder. The player finds it at start and names the game with the date on the
+   library, marks the game until the save is brought in, records "changed-after-move", and the
+   Bring In question names the copies by date, never "the older version". Nothing moves on its
+   own. */
+static void test_older_saves_after_move(void) {
+    const uint32_t moved = 1765000000u;  /* 2025-12-06, the time of the move's record */
+    const uint32_t saved = 1765800000u;  /* 2025-12-15 12:00 UTC */
+    const uint32_t resaved = 1765900000u;
+    StickFixture s;
+    char record[NK_MAX_PATH * 2], other_record[NK_MAX_PATH * 2], date[64], other_date[64];
+    char joined[4096], question[NK_MAX_PATH + 160], note[320], expected[320];
+    stick_fixture_make(&s, "SVO04585");
+    PlayerApp *app = s.app;
+    app->active_view = VIEW_LIBRARY;
+    assert(older_saves_status(&s, "SVO04585", record, sizeof(record)) == NK_MEMSTICK_SOURCE_MOVED);
+    assert(older_saves_status(&s, "RMV01305", other_record, sizeof(other_record)) ==
+           NK_MEMSTICK_SOURCE_MOVED);
+    memstick_age_path(record, moved);
+    memstick_age_path(other_record, moved);
+
+    /* Nothing written since the move: no notice, no mark, and the record is left alone. */
+    char *ready = read_text_file(s.paths.record);
+    assert(ready);
+    player_app_check_older_saves(app, true);
+    assert(app->older_save_count == 0u && !app->older_saves_notice[0] &&
+           !player_app_older_save(app, 0) && !player_app_older_save(app, 1));
+    assert(saves_test_has_text(s.paths.record, ready));
+    free(ready);
+
+    /* The older Nakagawa saves a new save into this game's old folder. */
+    MemstickOldFile late;
+    memstick_aged_file(&late, s.f.saves, "PSP/SAVEDATA/SVO04585DATA09/DATA.BIN",
+                       "older player's progress", saved);
+    player_app_check_older_saves(app, true);
+    assert(app->older_save_count == 1u);
+    const PlayerOlderSave *older = player_app_older_save(app, 0);
+    assert(older && older->saved_at == (int64_t)saved && !player_app_older_save(app, 1));
+    assert(player_app_save_date_text(older->saved_at, date, sizeof(date)));
+    assert(strstr(date, "December 1") && strstr(date, ", 2025"));
+    assert(strstr(app->older_saves_notice, "Removal Fixture") &&
+           strstr(app->older_saves_notice, date) &&
+           !strstr(app->older_saves_notice, "Next Fixture"));
+    assert(app->older_saves_notice_visible);
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    assert(strstr(joined, app->older_saves_notice));
+    assert(older_saves_status(&s, "SVO04585", NULL, 0u) == NK_MEMSTICK_SOURCE_CHANGED_AFTER_MOVE);
+    assert(older_saves_status(&s, "RMV01305", NULL, 0u) == NK_MEMSTICK_SOURCE_MOVED);
+    memstick_old_files_unchanged(&late, 1u);
+    assert(!stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SVO04585DATA09/DATA.BIN",
+                                "older player's progress"));
+
+    /* The library names it once; the mark stays until the save is brought in. A busy stick
+       keeps the record as it is and still finds the save. */
+    player_app_set_view(app, VIEW_SETTINGS);
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(!app->older_saves_notice[0] && !app->older_saves_notice_visible);
+    NkFileLock lock;
+    assert(nk_platform_file_lock_acquire(&lock, s.paths.lock, 0u));
+    player_app_check_older_saves(app, false);
+    nk_platform_file_lock_release(&lock);
+    assert(player_app_older_save(app, 0) && !app->older_saves_notice[0]);
+
+    /* Bring In asks with the date the older Nakagawa saved it. */
+    NkMemstickPlanUnit offer;
+    assert(player_app_bring_in_offer(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "SVO04585DATA09") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
+    player_app_bring_in_words(&offer, question, sizeof(question), note, sizeof(note));
+    assert(strstr(question, offer.name) && strstr(question, date));
+    assert(!strcmp(note, NK_UI_STR(REMOVE_SAVES_BRING_IN_ACTIVE)));
+    assert(player_app_bring_in(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    player_app_check_older_saves(app, false);
+    assert(app->older_save_count == 0u && !player_app_older_save(app, 0));
+    assert(older_saves_status(&s, "SVO04585", NULL, 0u) == NK_MEMSTICK_SOURCE_MOVED);
+
+    /* It saves over the game's own save, which the stick also holds: Bring In keeps the stick's
+       save active and says which copy is the later one, by date. */
+    char own_file[64], stick_own[NK_MAX_PATH * 3], old_param[NK_MAX_PATH * 3], param_file[64];
+    snprintf(own_file, sizeof(own_file), "%s/DATA.BIN", s.own);
+    snprintf(param_file, sizeof(param_file), "%s/PARAM.SFO", s.own);
+    stick_test_path(old_param, sizeof(old_param), s.f.saves, param_file);
+    memstick_age_path(old_param, moved - 86400u); /* the fixture wrote it now, before the move */
+    memstick_aged_file(&late, s.f.saves, own_file, "older player's later progress", resaved);
+    player_app_check_older_saves(app, false);
+    older = player_app_older_save(app, 0);
+    assert(older && older->saved_at == (int64_t)resaved);
+    assert(player_app_save_date_text(resaved, date, sizeof(date)));
+    assert(player_app_bring_in_offer(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, s.own + strlen("PSP/SAVEDATA/")) &&
+           offer.decision == NK_MEMSTICK_PLAN_KEEP);
+    /* The stick's copy was written by the move, today: it is the later one. */
+    player_app_bring_in_words(&offer, question, sizeof(question), note, sizeof(note));
+    assert(strstr(question, date));
+    assert(!strstr(question, "older version") && !strstr(note, "older version"));
+    stick_test_path(stick_own, sizeof(stick_own), s.paths.stick, own_file);
+    time_t now = time(NULL);
+    assert(player_app_save_date_text((int64_t)now, other_date, sizeof(other_date)));
+    snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_BRING_IN_KEEP_LATER_STICK),
+             other_date);
+    assert(!strcmp(note, expected));
+    /* With the stick's copy from before, the older Nakagawa's copy is the later one. */
+    memstick_age_path(stick_own, moved);
+    char stick_param[NK_MAX_PATH * 3];
+    stick_test_path(stick_param, sizeof(stick_param), s.paths.stick, param_file);
+    memstick_age_path(stick_param, moved);
+    player_app_bring_in_words(&offer, question, sizeof(question), note, sizeof(note));
+    assert(player_app_save_date_text(moved, other_date, sizeof(other_date)));
+    snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_BRING_IN_KEEP_LATER_HERE),
+             other_date);
+    assert(!strcmp(note, expected));
+    memstick_old_files_unchanged(&late, 1u);
+    assert(stick_test_has_text(s.paths.stick, own_file, "own old"));
+
+    stick_fixture_free(&s);
+    puts("[PLAYER_STATE_TEST] OLDER SAVES AFTER THE MOVE PASSED");
 }
 
 /* The step callback that changes an old folder during the copy: at its `s_change_call`th call
@@ -28430,6 +28571,7 @@ int main(int argc, char **argv) {
     test_saves_interrupted_swaps();
     test_saves_ready_stick_restore_stops_part_way();
 #endif
+    test_older_saves_after_move();
     test_single_instance_per_data_folder();
     test_build_identity_matches_the_python_digest();
     test_git_snapshot_sees_a_second_change();

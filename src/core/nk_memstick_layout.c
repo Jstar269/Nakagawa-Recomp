@@ -3763,6 +3763,25 @@ static NkMemstickCollisionResult bring_receipt(const char *directory,
     return result;
 }
 
+/* The first move's frozen plan, which names every unit the move copied from each old folder. */
+static NkMemstickCollisionResult bring_read_history(const NkMemstickPaths *paths,
+                                                    NkMemstickSavePlan *history) {
+    char directory[NK_MAX_PATH], path[NK_MAX_PATH];
+    if (!layout_join(paths->migration, SAVEDATA_MOVE_JOURNAL, directory) ||
+        !layout_join(directory, SAVEDATA_MOVE_PLAN, path))
+        return NK_MEMSTICK_COLLISION_IO;
+    if (nk_platform_path_missing(directory)) return NK_MEMSTICK_COLLISION_JOURNAL_MISSING;
+    if (!unit_plain_directory(directory)) return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
+    unsigned char *bytes;
+    size_t length;
+    NkMemstickCollisionResult result = move_read(path, NK_MEMSTICK_LAYOUT_MAX_BYTES,
+                                                &bytes, &length);
+    if (result == NK_MEMSTICK_COLLISION_COPIED && !move_parse_plan(bytes, length, history))
+        result = NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
+    free(bytes);
+    return result;
+}
+
 static NkMemstickCollisionResult bring_history(const NkMemstickPaths *paths,
                                                const NkMemstickLayout *layout, const char *slot,
                                                NkMemstickSavePlan *history) {
@@ -3772,20 +3791,9 @@ static NkMemstickCollisionResult bring_history(const NkMemstickPaths *paths,
         if (source->status != NK_MEMSTICK_SOURCE_MOVED &&
             source->status != NK_MEMSTICK_SOURCE_CHANGED_AFTER_MOVE)
             break;
-        char directory[NK_MAX_PATH], path[NK_MAX_PATH];
-        if (!layout_join(paths->migration, SAVEDATA_MOVE_JOURNAL, directory) ||
-            !layout_join(directory, SAVEDATA_MOVE_PLAN, path))
-            return NK_MEMSTICK_COLLISION_IO;
-        if (nk_platform_path_missing(directory)) return NK_MEMSTICK_COLLISION_JOURNAL_MISSING;
-        if (!unit_plain_directory(directory)) return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
-        unsigned char *bytes;
-        size_t length;
-        NkMemstickCollisionResult result = move_read(path, NK_MEMSTICK_LAYOUT_MAX_BYTES,
-                                                    &bytes, &length);
-        if (result == NK_MEMSTICK_COLLISION_COPIED &&
-            (!move_parse_plan(bytes, length, history) || !move_known_source(history, source->slot)))
+        NkMemstickCollisionResult result = bring_read_history(paths, history);
+        if (result == NK_MEMSTICK_COLLISION_COPIED && !move_known_source(history, source->slot))
             result = NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
-        free(bytes);
         return result;
     }
     return NK_MEMSTICK_COLLISION_COPIED;
@@ -3951,6 +3959,233 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
         result = bring_new_offer(&paths, &layout, slot, directory, unit);
     nk_memstick_layout_free(&layout);
     return result;
+}
+
+/* ---- Saves an older Nakagawa wrote after the first move (#4585) ---- */
+
+/* When the move finished with `source`: the write time of the record it names under
+ * .nakagawa-migration/, which the move writes once, at the promotion, and never rewrites. */
+static NkMemstickCollisionResult changed_moved_at(const NkMemstickPaths *paths,
+                                                  const NkMemstickSource *source,
+                                                  NkFileWriteTime *moved_at) {
+    char path[NK_MAX_PATH], next[NK_MAX_PATH], name[NK_MAX_PATH];
+    memcpy(path, paths->migration, sizeof(path));
+    /* The layout's parser held the record to MIGRATION_PREFIX and plain components. */
+    for (const char *part = source->record + sizeof(MIGRATION_PREFIX) - 1u; *part;) {
+        size_t length = strcspn(part, "/");
+        if (length >= sizeof(name)) return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+        memcpy(name, part, length);
+        name[length] = '\0';
+        if (!layout_join(path, name, next)) return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+        memcpy(path, next, sizeof(path));
+        part += length + (part[length] == '/');
+    }
+    if (nk_platform_path_missing(path)) return NK_MEMSTICK_COLLISION_JOURNAL_MISSING;
+    FILE *file = nk_platform_open_regular_file(path);
+    if (!file) return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
+    bool ok = nk_platform_file_write_time(file, moved_at);
+    ok = fclose(file) == 0 && ok;
+    return ok ? NK_MEMSTICK_COLLISION_COPIED : NK_MEMSTICK_COLLISION_IO;
+}
+
+/* The latest write of any file in the unit, or none for an empty folder. */
+static bool changed_unit_written(const NkMemstickPaths *paths, const NkMemstickPlanUnit *unit,
+                                 UnitWriteTime *latest) {
+    char path[NK_MAX_PATH];
+    uint8_t digest[32];
+    *latest = (UnitWriteTime){{0, 0u}, false};
+    if (!plan_unit_source(paths, unit, path)) return false;
+    return unit->kind == NK_MEMSTICK_UNIT_TREE ? unit_tree_fingerprint(path, NULL, digest, latest)
+                                               : unit_file_digest(path, NULL, digest, latest);
+}
+
+/* One moved old folder: its saves that the move did not copy, that Bring In has not taken, and
+ * that were written after the move. *changed is false when it has none. */
+static NkMemstickCollisionResult changed_source(const NkMemstickPaths *paths,
+                                                const NkMemstickSource *source,
+                                                const NkMemstickSavePlan *history,
+                                                NkMemstickChangedSource *entry, bool *changed) {
+    *changed = false;
+    memset(entry, 0, sizeof(*entry));
+    if (strlen(source->slot) >= sizeof(entry->slot)) return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+    if (!move_known_source(history, source->slot)) return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
+    NkFileWriteTime moved_at, newest = {0, 0u};
+    NkMemstickCollisionResult result = changed_moved_at(paths, source, &moved_at);
+    if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
+    char root[NK_MAX_PATH], directory[NK_MAX_PATH];
+    if (!bring_directory_name(paths, source->slot, root, directory))
+        return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+    if (!bring_directory(paths, source->slot, false, directory))
+        return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
+    NkMemstickSavePlan current = {0};
+    const NkMemstickPlanInput input = {.slot = source->slot};
+    if (!nk_memstick_plan_savedata(paths->saves, &input, 1u, &current) ||
+        current.sources[0].status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE) {
+        nk_memstick_save_plan_free(&current);
+        return NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
+    }
+    for (size_t i = 0u; i < current.unit_count; ++i) {
+        const NkMemstickPlanUnit *unit = &current.units[i];
+        if (bring_was_moved(history, unit)) continue;
+        result = bring_receipt(directory, unit, false);
+        if (result == NK_MEMSTICK_COLLISION_COPIED) continue;
+        if (result != NK_MEMSTICK_COLLISION_JOURNAL_MISSING) break;
+        result = NK_MEMSTICK_COLLISION_COPIED;
+        UnitWriteTime latest;
+        if (!changed_unit_written(paths, unit, &latest)) {
+            result = NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
+            break;
+        }
+        /* Other bytes with an earlier time are not a later save (a copy that kept its time):
+           Bring In still offers them, but nothing here calls them saved after the move. */
+        if (!latest.present || unit_compare_times(latest.value, moved_at) <= 0) continue;
+        ++entry->count;
+        if (*changed && unit_compare_times(latest.value, newest) <= 0) continue;
+        newest = latest.value;
+        *changed = true;
+        memcpy(entry->name, unit->name, sizeof(entry->name));
+    }
+    nk_memstick_save_plan_free(&current);
+    if (result != NK_MEMSTICK_COLLISION_COPIED) {
+        *changed = false;
+        return result;
+    }
+    if (*changed) {
+        memcpy(entry->slot, source->slot, strlen(source->slot) + 1u);
+        entry->saved_at = newest.seconds;
+    }
+    return NK_MEMSTICK_COLLISION_COPIED;
+}
+
+NkMemstickCollisionResult nk_memstick_find_changed_after_move(const char *saves_root,
+                                                              NkMemstickChangedSource **out,
+                                                              size_t *count,
+                                                              bool *record_current) {
+    if (!out || !count) return NK_MEMSTICK_COLLISION_INVALID;
+    *out = NULL;
+    *count = 0u;
+    if (record_current) *record_current = true;
+    NkMemstickPaths paths;
+    NkMemstickLayout layout;
+    NkMemstickCollisionResult result = bring_open(saves_root, &paths, &layout);
+    if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
+    NkMemstickSavePlan history = {0};
+    bool history_read = false;
+    NkMemstickChangedSource *found = NULL;
+    size_t found_count = 0u;
+    bool current = true;
+    for (size_t i = 0u; result == NK_MEMSTICK_COLLISION_COPIED && i < layout.source_count; ++i) {
+        const NkMemstickSource *source = &layout.sources[i];
+        if (source->status != NK_MEMSTICK_SOURCE_MOVED &&
+            source->status != NK_MEMSTICK_SOURCE_CHANGED_AFTER_MOVE)
+            continue;
+        if (!history_read) {
+            result = bring_read_history(&paths, &history);
+            history_read = true;
+            if (result != NK_MEMSTICK_COLLISION_COPIED) break;
+        }
+        NkMemstickChangedSource entry;
+        bool changed;
+        result = changed_source(&paths, source, &history, &entry, &changed);
+        if (result != NK_MEMSTICK_COLLISION_COPIED) break;
+        if (changed != (source->status == NK_MEMSTICK_SOURCE_CHANGED_AFTER_MOVE)) current = false;
+        if (!changed) continue;
+        NkMemstickChangedSource *grown = realloc(found, (found_count + 1u) * sizeof(*found));
+        if (!grown) {
+            result = NK_MEMSTICK_COLLISION_IO;
+            break;
+        }
+        found = grown;
+        found[found_count++] = entry;
+    }
+    nk_memstick_save_plan_free(&history);
+    nk_memstick_layout_free(&layout);
+    if (result != NK_MEMSTICK_COLLISION_COPIED) {
+        free(found);
+        return result;
+    }
+    *out = found;
+    *count = found_count;
+    if (record_current) *record_current = current;
+    return NK_MEMSTICK_COLLISION_COPIED;
+}
+
+NkMemstickLayoutResult nk_memstick_mark_changed_after_move(const char *saves_root,
+                                                           const NkMemstickChangedSource *changed,
+                                                           size_t count, char *err,
+                                                           size_t err_size) {
+    if (count && !changed) {
+        layout_error(err, err_size, "SAVES_LAYOUT_INVALID: no list of changed folders");
+        return NK_MEMSTICK_LAYOUT_INVALID;
+    }
+    NkMemstickLayout layout;
+    NkMemstickLayoutResult result = nk_memstick_layout_read(saves_root, &layout, err, err_size);
+    if (result != NK_MEMSTICK_LAYOUT_OK) return result;
+    if (layout.state != NK_MEMSTICK_STATE_READY) {
+        nk_memstick_layout_free(&layout);
+        layout_error(err, err_size, "SAVES_LAYOUT_INVALID: the shared Memory Stick is not ready");
+        return NK_MEMSTICK_LAYOUT_INVALID;
+    }
+    bool dirty = false;
+    for (size_t i = 0u; i < layout.source_count; ++i) {
+        NkMemstickSource *source = &layout.sources[i];
+        if (source->status != NK_MEMSTICK_SOURCE_MOVED &&
+            source->status != NK_MEMSTICK_SOURCE_CHANGED_AFTER_MOVE)
+            continue;
+        bool listed = false;
+        for (size_t c = 0u; !listed && c < count; ++c)
+            listed = ascii_equal_ignoring_case(changed[c].slot, source->slot);
+        /* Both statuses name the same record of the move, so only the status changes. */
+        NkMemstickSourceStatus status = listed ? NK_MEMSTICK_SOURCE_CHANGED_AFTER_MOVE
+                                               : NK_MEMSTICK_SOURCE_MOVED;
+        if (source->status != status) {
+            source->status = status;
+            dirty = true;
+        }
+    }
+    if (dirty) result = nk_memstick_layout_write(saves_root, &layout, err, err_size);
+    nk_memstick_layout_free(&layout);
+    return result;
+}
+
+/* The unit's latest write, in Unix seconds; 0 for an empty folder. */
+static bool bring_written_seconds(const char *path, NkMemstickUnitKind kind, int64_t *seconds) {
+    uint8_t digest[32];
+    UnitWriteTime latest = {{0, 0u}, false};
+    bool ok = kind == NK_MEMSTICK_UNIT_TREE ? unit_tree_fingerprint(path, NULL, digest, &latest)
+                                            : unit_file_digest(path, NULL, digest, &latest);
+    *seconds = ok && latest.present ? latest.value.seconds : 0;
+    return ok;
+}
+
+NkMemstickCollisionResult nk_memstick_bring_in_times(const char *saves_root,
+                                                     const NkMemstickPlanUnit *offer,
+                                                     int64_t *offered_at, int64_t *stick_at) {
+    if (!offer || !offered_at || !stick_at || !offer->name[0])
+        return NK_MEMSTICK_COLLISION_INVALID;
+    *offered_at = 0;
+    *stick_at = 0;
+    NkMemstickPaths paths;
+    NkMemstickLayout layout;
+    NkMemstickCollisionResult result = bring_open(saves_root, &paths, &layout);
+    if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
+    nk_memstick_layout_free(&layout);
+    char path[NK_MAX_PATH], psp[NK_MAX_PATH], saves[NK_MAX_PATH];
+    if (!plan_unit_source(&paths, offer, path) ||
+        !bring_written_seconds(path, offer->kind, offered_at))
+        return NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
+    /* The stick's save of the same name, found as bring_choose_destination finds it. */
+    if (!unit_directory(paths.stick, "PSP", false, psp) ||
+        (!nk_platform_path_missing(psp) && !unit_directory(psp, "SAVEDATA", false, saves)))
+        return NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT;
+    if (nk_platform_path_missing(psp) || nk_platform_path_missing(saves))
+        return NK_MEMSTICK_COLLISION_COPIED;
+    if (!unit_directory(saves, offer->name, false, path))
+        return NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT;
+    if (nk_platform_path_missing(path)) return NK_MEMSTICK_COLLISION_COPIED;
+    return bring_written_seconds(path, NK_MEMSTICK_UNIT_TREE, stick_at)
+               ? NK_MEMSTICK_COLLISION_COPIED
+               : NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT;
 }
 
 /* Every folder and file this Bring In would create or publish, at its final path and in
