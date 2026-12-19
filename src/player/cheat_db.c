@@ -229,7 +229,7 @@ static NkCheatDbStatus fetch_body(PackageHttpOpen transport, void *transport_con
     *out_size = 0u;
     if (!transport) return fail(NK_CHEAT_DB_BAD_ARGUMENT, error, error_size, "no transport");
     if (should_cancel && should_cancel(cancel_context)) {
-        return fail(NK_CHEAT_DB_CANCELLED, error, error_size, "cancelled");
+        return fail(NK_CHEAT_DB_CANCELLED, error, error_size, "canceled");
     }
     memset(&response, 0, sizeof(response));
     if (!transport(transport_context, url, NK_CHEAT_DB_HOST, &response)) {
@@ -262,7 +262,7 @@ static NkCheatDbStatus fetch_body(PackageHttpOpen transport, void *transport_con
         size_t got = 0u;
         size_t room = capacity - used;
         if (should_cancel && should_cancel(cancel_context)) {
-            status = fail(NK_CHEAT_DB_CANCELLED, error, error_size, "cancelled");
+            status = fail(NK_CHEAT_DB_CANCELLED, error, error_size, "canceled");
             goto cleanup;
         }
         if (room == 0u) {
@@ -577,7 +577,7 @@ NkCheatDbStatus nk_cheat_db_download(PackageHttpOpen transport, void *transport_
     (void)nk_cheat_db_turn_off(body, size);
     status = nk_cheat_db_check_text(body, size, counts, error, error_size);
     if (status == NK_CHEAT_DB_OK && should_cancel && should_cancel(cancel_context)) {
-        status = fail(NK_CHEAT_DB_CANCELLED, error, error_size, "cancelled");
+        status = fail(NK_CHEAT_DB_CANCELLED, error, error_size, "canceled");
     }
     if (status == NK_CHEAT_DB_OK) {
         status = write_atomic(dest_path, body, size, overwrite, error, error_size);
@@ -740,7 +740,7 @@ static void panel_load(NkCheatPanel *panel, const char *disc_id) {
         if (nk_read_file_bounded(panel->choices, NK_CHEATS_MAX_CHOICES_BYTES, &choices, &choices_size) !=
             NK_READ_FILE_OK) {
             snprintf(panel->problem, sizeof(panel->problem),
-                     "The saved choices for this game cannot be read. A game started now applies no "
+                     "Couldn't read the saved choices for this game. A game started now applies no "
                      "cheats. Change a cheat here to save new choices.");
         } else {
             config.choices = (const char *)choices;
@@ -753,7 +753,7 @@ static void panel_load(NkCheatPanel *panel, const char *disc_id) {
         /* The choices are not a text this version reads: the list is the cheat file's own, and
            the next change here writes choices that are. */
         snprintf(panel->problem, sizeof(panel->problem),
-                 "The saved choices for this game cannot be used (%s). A game started now applies no "
+                 "Couldn't use the saved choices for this game (%s). A game started now applies no "
                  "cheats. Change a cheat here to save new choices.", error);
         config.choices = NULL;
         config.choices_size = 0u;
@@ -761,7 +761,7 @@ static void panel_load(NkCheatPanel *panel, const char *disc_id) {
     }
     free(choices);
     if (!panel->set) {
-        snprintf(panel->problem, sizeof(panel->problem), "The cheat file cannot be used: %s.", error);
+        snprintf(panel->problem, sizeof(panel->problem), "Can't use the cheat file: %s.", error);
         return;
     }
     panel->chosen = config.choices != NULL;
@@ -772,7 +772,7 @@ static void panel_load(NkCheatPanel *panel, const char *disc_id) {
             nk_cheats_free(panel->set);
             panel->set = NULL;
             panel->count = 0u;
-            snprintf(panel->problem, sizeof(panel->problem), "The cheat file cannot be used: out of memory.");
+            snprintf(panel->problem, sizeof(panel->problem), "Can't use the cheat file: out of memory.");
             return;
         }
     }

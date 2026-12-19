@@ -1065,7 +1065,7 @@ size_t ace_feature_words(char *out, size_t cap) {
         snprintf(tess, sizeof(tess), "%dx patches", s_eff.tess);
         used = words_add(out, cap, used, tess);
     }
-    if (s_eff.twin) used = words_add(out, cap, used, "full 32-bit colour");
+    if (s_eff.twin) used = words_add(out, cap, used, "full 32-bit color");
     if (s_eff.readout) used = words_add(out, cap, used, "speed readout");
     /* Last: a caption too short for every word drops this one, not a word that was there before it (#2110). */
     if (s_eff.glyphs) used = words_add(out, cap, used, "sharp game text");

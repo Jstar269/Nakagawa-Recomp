@@ -1441,7 +1441,7 @@ static void cell_switch(void) {
     CHECK(strcmp(ace_spec_text(), "v1;tier=ace;af=0;text=off;readout=off;notice=off;wide=off;"
                                   "smooth=off;sas=off;tess=off;twin=on") == 0,
           "the run's line carries twin=on: '%s'", ace_spec_text());
-    CHECK(ace_feature_words(words, sizeof(words)) > 0 && strcmp(words, "full 32-bit colour") == 0,
+    CHECK(ace_feature_words(words, sizeof(words)) > 0 && strcmp(words, "full 32-bit color") == 0,
           "twin feature words: '%s'", words);
     CHECK(ace_report_json(json, sizeof(json)) > 0 && strstr(json, "\"twin\": true") != NULL &&
           strstr(json, "twin=on\"") != NULL, "the report names twin=on:\n%s", json);

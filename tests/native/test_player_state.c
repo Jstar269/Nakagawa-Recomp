@@ -2678,7 +2678,7 @@ static void test_source_iso_member_path_validation(void) {
  * "~" (the stored path is untouched). The profile folder is matched on whole
  * path components only, so a profile name that is a prefix of another folder
  * name is left alone. */
-/* Open licence texts asks for <data root>/prerequisites/notices, from the same
+/* Open license texts asks for <data root>/prerequisites/notices, from the same
    data root the rest of the player uses, and asks for nothing without an app. */
 static void test_license_folder_request(void) {
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
@@ -5033,7 +5033,7 @@ static void test_dropped_file_with_long_path_is_refused_by_name(void) {
     assert(strcmp(app->last_error.error_code, "DISC_PATH_TOO_LONG") == 0);
     assert(strcmp(app->last_error.title, "Disc not added") == 0);
     assert(strstr(app->last_error.message, "long_game.iso") != NULL);
-    assert(strstr(app->last_error.message, "too deep in other folders") != NULL);
+    assert(strstr(app->last_error.message, "folder too deep for Nakagawa to read") != NULL);
     assert(app->last_error.return_view == VIEW_LIBRARY);
     /* Said once: a second finish of the same drop adds no second card. */
     app->active_view = VIEW_LIBRARY;
@@ -5131,7 +5131,7 @@ static void test_dropped_file_with_long_path_is_refused_by_name(void) {
     assert(strstr(app->drop_notice, "3 files were dropped") != NULL);
     assert(strstr(app->drop_notice, "The disc image opens now") != NULL);
     assert(strstr(app->drop_notice, "Skipped long_game.iso") != NULL);
-    assert(strstr(app->drop_notice, "too deep in other folders") != NULL);
+    assert(strstr(app->drop_notice, "its folder path is too long") != NULL);
     assert(strstr(app->drop_notice, "notes.txt") != NULL);
     assert(strstr(app->drop_notice, "Only the first") == NULL);
     assert(app->drop_count == 1u);
@@ -5853,50 +5853,40 @@ static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidI
         bool steps = result == NK_ANDROID_INBOX_DIFFERENT && !kept;
         assert((notice.steps != NULL) == steps && (notice.before != NULL) == steps);
         if (steps) {
-            assert(strstr(notice.before, "deletes the old build before the new one is checked") &&
-                   strstr(notice.before, "copy of the disc") &&
-                   strstr(notice.before, "keep the original disc image file") &&
-                   strstr(notice.before, "Your saves are kept."));
-            assert(strstr(notice.steps, "stop the game") && strstr(notice.steps, "Remove from library") &&
-                   strstr(notice.steps, "every delete option unticked") &&
-                   strstr(notice.steps, "original disc image again") &&
-                   strstr(notice.steps, "Import and play"));
+            assert(strcmp(notice.before, NK_UI_EN_TITLE_INBOX_BEFORE) == 0);
+            assert(strcmp(notice.steps, NK_UI_EN_TITLE_INBOX_STEPS) == 0);
             assert(!strstr(notice.steps, "both") && !strstr(notice.before, "both"));
         }
         switch (result) {
         case NK_ANDROID_INBOX_DIFFERENT:
-            assert(strstr(notice.state, "different build") &&
-                   strstr(notice.state, "has not changed"));
-            assert(kept ? notice.reason && strstr(notice.reason, "same disc ID") : !notice.reason);
+            assert(strcmp(notice.state, NK_UI_EN_TITLE_INBOX_DIFFERENT) == 0);
+            assert(kept ? notice.reason && strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_BLOCKED_SHARED) == 0
+                        : !notice.reason);
             break;
         case NK_ANDROID_INBOX_BLOCKED:
             /* Only the record's formatting may differ: the build is not called different. */
-            assert(strstr(notice.state, "A build of this game is waiting") &&
+            assert(strcmp(notice.state, NK_UI_EN_TITLE_INBOX_BLOCKED) == 0 &&
                    !strstr(notice.state, "different") && notice.reason &&
-                   strstr(notice.reason, "cannot replace the installed build from here") &&
-                   strstr(notice.reason, "record of your disc does not match"));
+                   strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_BLOCKED_RECORD) == 0);
             break;
         case NK_ANDROID_INBOX_ARRIVING:
             assert(strstr(notice.state, "missing or still changing") && !notice.reason);
             break;
         case NK_ANDROID_INBOX_UNUSABLE:
-            assert(strstr(notice.state, "it cannot be used") &&
-                   strstr(notice.state, "damaged or incomplete, or made for a different disc or app version") &&
+            assert(strcmp(notice.state, NK_UI_EN_TITLE_INBOX_UNUSABLE) == 0 &&
                    !strstr(notice.state, "this version of the app cannot use it") && !notice.reason);
             break;
         case NK_ANDROID_INBOX_UNKNOWN:
             /* Any doubt: one wording that asks for nothing, and why. */
-            assert(strstr(notice.state, "could not confirm") && strstr(notice.state, "no steps are shown") &&
+            assert(strcmp(notice.state, NK_UI_EN_TITLE_INBOX_UNKNOWN) == 0 &&
                    !strstr(notice.state, "Remove") && notice.reason);
             if (report->doubt == NK_ANDROID_INBOX_DOUBT_AFTER)
-                assert(strstr(notice.reason, "adding the disc again") &&
-                       strstr(notice.reason, "experimental"));
+                assert(strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_UNKNOWN_AFTER) == 0);
             else if (report->doubt == NK_ANDROID_INBOX_DOUBT_INSTALLED)
-                assert(strstr(notice.reason, "list of its files is missing or damaged"));
+                assert(strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_UNKNOWN_INSTALLED) == 0);
             else
                 assert(report->doubt == NK_ANDROID_INBOX_DOUBT_READ &&
-                       strstr(notice.reason, "changed or could not be read") &&
-                       strstr(notice.reason, "checks again"));
+                       strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_UNKNOWN_READ) == 0);
             break;
         default:
             assert(false);
@@ -8979,7 +8969,7 @@ static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, c
                        "Authentic must keep its place while Ace rebuilds");
                 assert(strcmp(card.word, "Queued") == 0 && card.fraction < 0.0f &&
                        "Ace's progress must not look like Authentic's");
-                assert(strcmp(card.detail, "You can play when all rebuilds for this game finish.") == 0);
+                assert(strcmp(card.detail, NK_UI_STR(ADAPTER_LIBRARY_WAIT_FOR_REBUILDS)) == 0);
             } else {
                 assert(card.queue_place == 0 && strcmp(card.word, "Rebuilding") == 0 &&
                        strstr(card.detail, "Another version of this game is rebuilding") &&
@@ -9212,7 +9202,7 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
         assert(player_app_rebuild_card(app, game, &card) && card.rebuilding);
         if (i == 0) {
             assert(queue->entries[1].state == PLAYER_REBUILD_PENDING);
-            assert(strcmp(card.detail, "You can play when all rebuilds for this game finish.") == 0);
+            assert(strcmp(card.detail, NK_UI_STR(ADAPTER_LIBRARY_WAIT_FOR_REBUILDS)) == 0);
         } else {
             assert(strcmp(card.detail, single_rebuild_detail) == 0);
         }
@@ -13108,8 +13098,11 @@ static void test_saves_on_a_ready_shared_stick(void) {
     assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/STRAY00001/DATA.BIN",
                                "restored stray"));
     assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/FOREIGN001/DATA.BIN", "foreign"));
-    assert(strstr(app->library_notice, "1 of this game's") != NULL &&
-           strstr(app->library_notice, "2 saves that belong to no game") != NULL);
+    {
+        char stayed[256];
+        snprintf(stayed, sizeof(stayed), NK_UI_STR(REMOVE_SAVES_STICK_STAYED), 1ul, 2ul);
+        assert(strstr(app->library_notice, stayed) != NULL);
+    }
     /* The stick's before-remove backup holds the three units the title had there. */
     {
         StickTestFind find;
@@ -15813,7 +15806,7 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
         late_cancel.userdata = &progress;
         assert(!player_psn_package_convert(&package, &late_cancel, code, sizeof(code), message,
                                            sizeof(message)));
-        assert(progress.calls > 0 && strstr(message, "cancelled") != NULL);
+        assert(progress.calls > 0 && strstr(message, "canceled") != NULL);
         assert(nk_platform_path_missing(package.iso_path) && nk_platform_path_missing(partial));
         assert(nk_platform_path_missing(view_root));
         snprintf(view_path, sizeof(view_path), "%s", view_root);
@@ -16080,7 +16073,7 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
             late_cancel.userdata = &progress;
             assert(!player_psn_package_convert(&again, &late_cancel, code, sizeof(code), message,
                                                sizeof(message)));
-            assert(progress.calls > 0 && strstr(message, "cancelled") != NULL);
+            assert(progress.calls > 0 && strstr(message, "canceled") != NULL);
             assert(nk_platform_path_missing(again.iso_path));
             assert(!nk_platform_path_missing(record_path) && !nk_platform_path_missing(view_root));
             assert(strstr(message, "record of where it was added from stay") != NULL);
@@ -16841,7 +16834,8 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
 static bool setup_text_matches(NkHostKind host, const char *actual, const char *desktop,
                                const char *phone) {
     static const char *const forbidden[] = {
-        "PC", "computer", "drive", "Close other programs", "BUILD PACKAGE", "Reinstall"
+        "PC", "computer", "drive", "Close other programs", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE,
+        "Reinstall"
     };
     bool android = host == NK_HOST_ANDROID;
     bool ok = strcmp(actual, android ? phone : desktop) == 0;
@@ -16854,8 +16848,8 @@ static bool setup_text_matches(NkHostKind host, const char *actual, const char *
 
 static void test_setup_text_by_host(void) {
     static const NkHostKind hosts[] = {NK_HOST_ANDROID, NK_HOST_WINDOWS, NK_HOST_LINUX};
-    static const char advice[] =
-        "Use Build for Android in Nakagawa on a desktop or laptop, then copy the package to this device.";
+    static const char advice[] = NK_UI_EN_SHARED_PACKAGE_TO_PHONE;
+    char desktop_text[512], phone_text[512];
     PlayerApp *app = calloc(1, sizeof(*app));
     bool ok = true;
     assert(app != NULL);
@@ -16864,10 +16858,7 @@ static void test_setup_text_by_host(void) {
         PlayerPsnPackage package = {0};
         PlayerPreflightCheck check = {0};
         ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_ERROR_IO),
-            "[STAGE_STORAGE_IO] The game's files could not be written. Check that the drive has "
-            "free space and that Nakagawa's data folder is writable, then try again.",
-            "[STAGE_STORAGE_IO] Couldn't save the game files. Check that this device has free "
-            "space and Nakagawa can write to its data folder, then try again.");
+            NK_UI_EN_WIZARD_STORAGE_IO, NK_UI_EN_WIZARD_STORAGE_IO_DEVICE);
         ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_ERROR_OUT_OF_MEMORY),
             "[STAGE_MEMORY] The computer ran out of memory while setting up the game. "
             "Close other programs and try again.",
@@ -16886,28 +16877,27 @@ static void test_setup_text_by_host(void) {
         check.status = PREFLIGHT_MISSING;
         ok &= setup_text_matches(host, player_preflight_plain_message_for_host(&check, host),
             "Nakagawa checks the game's files again after you build it.",
-            "Nakagawa checks the game files again when you import the package.");
+            NK_UI_EN_WIZARD_DATA_CHECK_DEVICE);
 
         strcpy(package.title, "Sample");
         strcpy(package.disc_id, "TEST00001");
         strcpy(package.pbp_path, "Sample.cso");
         package.disc_format = NK_DISC_FORMAT_CSO;
         player_app_psn_conversion_begin_for_host(app, &package, host);
-        ok &= setup_text_matches(host, app->wizard.status_message,
-            "Reading Sample.cso, then expanding it into a plain disc image on this PC unless it "
-            "was added before. That needs as much free space as the game's .iso.",
-            "Reading Sample.cso. If the game is new, this device needs enough free space for the full .iso.");
+        snprintf(desktop_text, sizeof(desktop_text), NK_UI_EN_WIZARD_EXPAND_FORMAT, "Sample.cso");
+        snprintf(phone_text, sizeof(phone_text), NK_UI_EN_WIZARD_EXPAND_DEVICE_FORMAT, "Sample.cso");
+        ok &= setup_text_matches(host, app->wizard.status_message, desktop_text, phone_text);
         package.disc_format = NK_DISC_FORMAT_NONE;
         package.homebrew = true;
         player_app_psn_conversion_begin_for_host(app, &package, host);
-        ok &= setup_text_matches(host, app->wizard.status_message,
-            "Adding Sample from its package as a disc image on this PC…",
-            "Adding Sample as a disc image on this device…");
+        snprintf(desktop_text, sizeof(desktop_text), NK_UI_EN_WIZARD_HOMEBREW_FORMAT, "Sample");
+        snprintf(phone_text, sizeof(phone_text), NK_UI_EN_WIZARD_HOMEBREW_DEVICE_FORMAT, "Sample");
+        ok &= setup_text_matches(host, app->wizard.status_message, desktop_text, phone_text);
         package.homebrew = false;
         player_app_psn_conversion_begin_for_host(app, &package, host);
-        ok &= setup_text_matches(host, app->wizard.status_message,
-            "Converting Sample (TEST00001) from its PSN package into a disc image on this PC…",
-            "Converting Sample (TEST00001) to a disc image on this device…");
+        snprintf(desktop_text, sizeof(desktop_text), NK_UI_EN_WIZARD_PSN_FORMAT, "Sample", "TEST00001");
+        snprintf(phone_text, sizeof(phone_text), NK_UI_EN_WIZARD_PSN_DEVICE_FORMAT, "Sample", "TEST00001");
+        ok &= setup_text_matches(host, app->wizard.status_message, desktop_text, phone_text);
     }
     free(app);
     assert(ok);
@@ -17242,7 +17232,7 @@ static void test_psn_package_imports_as_its_iso(void) {
     assert(app->wizard.extraction_percent == 50);
     player_app_wizard_cancel(app);
     assert(player_app_wizard_cancel_requested(app));
-    assert(strcmp(app->wizard.status_message, "Cancelling the conversion…") == 0);
+    assert(strcmp(app->wizard.status_message, "Canceling the conversion…") == 0);
     player_app_psn_conversion_finish(app);
     assert(app->active_view == VIEW_LIBRARY);
     assert(!app->wizard.is_extracting && !app->psn_conversion_active);
@@ -19532,7 +19522,7 @@ static void test_play_mode_load_settings(void) {
     assert(player_enhanced_part(PLAYER_PART_LOAD)->fresh == 0);
     assert(strcmp(player_enhanced_part(PLAYER_PART_LOAD)->key, "load") == 0);
     assert(strcmp(player_enhanced_part(PLAYER_PART_LOAD)->name, "Loading speed") == 0);
-    assert(strstr(player_enhanced_part(PLAYER_PART_LOAD)->sentence, "Ace package") != NULL);
+    assert(strcmp(player_enhanced_part(PLAYER_PART_LOAD)->sentence, NK_UI_STR(ADAPTER_LOADING_DESCRIPTION)) == 0);
     assert(strstr(player_enhanced_part(PLAYER_PART_LOAD)->sentence, "changes the game's timing") != NULL);
     app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
     for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; preset++) {
@@ -19617,7 +19607,7 @@ static void test_auto_load_player_path(void) {
     assert(load->values[automatic] == ACE_LOAD_AUTO && load->values[ace_waits] == ACE_LOAD_FAST &&
            load->values[off] == ACE_LOAD_OFF);
     assert(strcmp(load->labels[automatic], "Automatic") == 0);
-    assert(strstr(load->sentence, "Rebuild older game packages") != NULL);
+    assert(strstr(load->sentence, "Rebuild older builds") != NULL);
     assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
     snprintf(root, sizeof(root), "%s%cauto_load_player_probe", cache_root, sep);
     assert(nk_platform_mkdir_p(root));
@@ -20961,7 +20951,7 @@ static void test_save_recovery_refused_notice(void) {
 
 static void test_graphics_preset_twin_refusal(const char *event_path) {
     const char *normal =
-        "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit colour on. Authentic uses your settings.";
+        "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color on. Authentic uses your settings.";
     const char *refusal =
         "BOOT_EVENT phase=twin_refused reason=format_blit t_ns=90\n";
     char producer_event[1024];
@@ -20974,15 +20964,10 @@ static void test_graphics_preset_twin_refusal(const char *event_path) {
         producer_event[n] = '\0';
         refusal = producer_event;
     }
-#if NK_UI_ALTERNATE_CATALOG
     char expected[512];
     const int expected_len = snprintf(expected, sizeof(expected), NK_UI_STR(SETTINGS_PRESET_TWIN_REFUSED),
                                      "Ultra", NK_UI_STR(SETTINGS_PRESET_TWIN_FORMAT_REFUSED));
     assert(expected_len > 0 && (size_t)expected_len < sizeof(expected));
-#else
-    const char *expected =
-        "Ultra stays selected. Full 32-bit colour is off: this GPU cannot copy its colour and depth buffers. This session uses native colour.";
-#endif
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
     PlayerApp *loaded = (PlayerApp *)calloc(1, sizeof(*loaded));
     PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
@@ -21072,7 +21057,7 @@ static void test_graphics_preset_twin_refusal(const char *event_path) {
     }
 
     /* A title's explicit off beats Ultra; a stray boot event cannot claim the preset's
-       Full 32-bit colour was refused when the actual launch did not request it. */
+       Full 32-bit color was refused when the actual launch did not request it. */
     PlayerTitlePlay *title = &app->settings.title_play[0];
     memset(title, 0, sizeof(*title));
     snprintf(title->key, sizeof(title->key), "%s", "TEST92150");
@@ -21155,7 +21140,7 @@ static void test_graphics_presets(void) {
             assert(strcmp(note + strlen(row->label),
                           row->part[PLAYER_PART_TWIN] == 1
                               ? " is used in Enhanced and Ace, with crisp text, FSR 1 and full "
-                                "32-bit colour on. Authentic uses your settings."
+                                "32-bit color on. Authentic uses your settings."
                           : row->part[PLAYER_PART_UPSCALE] == 1
                               ? " is used in Enhanced and Ace, with crisp text and FSR 1 on. "
                                 "Authentic uses your settings."
@@ -21164,7 +21149,7 @@ static void test_graphics_presets(void) {
 
             /* Authentic: the session's config and launch line equal Custom's with the same
                rows, under every preset. The library's parts are the opposite of the preset's,
-               so the Enhanced session below shows which one it took. Full 32-bit colour is on in
+               so the Enhanced session below shows which one it took. Full 32-bit color is on in
                the library, so a preset that wrote 0 for it instead of leaving it to the library
                would show as off. */
             app->settings.enhanced.part[PLAYER_PART_TEXT] = !row->part[PLAYER_PART_TEXT];
@@ -21209,7 +21194,7 @@ static void test_graphics_presets(void) {
                     assert(r.part[part] == custom_r.part[part]);
                 }
             }
-            /* Finer patches is in no preset; Full 32-bit colour (#2280) is turned on only by
+            /* Finer patches is in no preset; Full 32-bit color (#2280) is turned on only by
                Ultra, and the other presets leave it to the library (off by default). */
             assert(row->part[PLAYER_PART_TESS] == -1);
             assert(row->part[PLAYER_PART_TWIN] == (p == PLAYER_PRESET_ULTRA ? 1 : -1));
@@ -21242,7 +21227,7 @@ static void test_graphics_presets(void) {
                 t->mode = PLAYER_PLAY_LIBRARY;
                 for (int part = 0; part < PLAYER_PART_COUNT; part++) t->part[part] = -1;
                 t->part[PLAYER_PART_UPSCALE] = !row->part[PLAYER_PART_UPSCALE];
-                /* The game's own Full 32-bit colour, off, wins over Ultra's on and over the
+                /* The game's own Full 32-bit color, off, wins over Ultra's on and over the
                    library's on under the other presets (#2280). */
                 t->part[PLAYER_PART_TWIN] = 0;
                 t->logic_60 = -1;
@@ -21258,7 +21243,7 @@ static void test_graphics_presets(void) {
     }
 
     /* The table (docs/PLAYER_UI_DESIGN.md): Crisp system text on in every preset; Sharper
-       enlarging on in Medium, Ultra and Handheld, off in Low and High; Full 32-bit colour (#2280)
+       enlarging on in Medium, Ultra and Handheld, off in Low and High; Full 32-bit color (#2280)
        on only in Ultra, left to the library in every other preset. */
     for (int p = PLAYER_PRESET_LOW; p < PLAYER_PRESET_COUNT; p++) {
         const PlayerGraphicsPresetRow *row = player_graphics_preset_row(p);
@@ -21269,7 +21254,7 @@ static void test_graphics_presets(void) {
         assert(row->part[PLAYER_PART_TWIN] == (p == PLAYER_PRESET_ULTRA ? 1 : -1));
     }
 
-    /* #2280: selecting Ultra turns Full 32-bit colour on for Enhanced and Ace sessions, the Settings
+    /* #2280: selecting Ultra turns Full 32-bit color on for Enhanced and Ace sessions, the Settings
        row and the launch line; the other presets leave a fresh library off; editing Full 32-bit
        colour afterwards switches Ultra to Custom, while Custom and the other presets leave hand
        edits behaving as before. */
@@ -21294,7 +21279,7 @@ static void test_graphics_presets(void) {
                 assert(pr.part[PLAYER_PART_TWIN] == 1 && strstr(pline, ";twin=on") != NULL);
             }
         }
-        /* Ace mode with Ultra chosen sets twin=on; editing Full 32-bit colour switches to Custom. */
+        /* Ace mode with Ultra chosen sets twin=on; editing Full 32-bit color switches to Custom. */
         player_app_settings_init_default(&app->settings);
         app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
         player_app_apply_graphics_preset(app, PLAYER_PRESET_ULTRA);
@@ -21511,7 +21496,7 @@ static void test_graphics_presets(void) {
     assert(back->settings.resolution_scale == 1);
     assert(strcmp(player_app_graphics_preset_label(back), "Ultra") == 0);
     assert(player_app_graphics_preset_note(back, note, sizeof(note)) &&
-           strstr(note, "FSR 1 and full 32-bit colour on") != NULL);
+           strstr(note, "FSR 1 and full 32-bit color on") != NULL);
 
     /* The rows a file holds are kept as they are beside its preset. */
     write_text_file(path,
@@ -21554,7 +21539,7 @@ static void test_graphics_presets(void) {
            "Custom on an edit, save and load\n");
 }
 
-/* Full 32-bit colour (contract 10.11, 11.2 item 2) at both levels: a library "twin" and a
+/* Full 32-bit color (contract 10.11, 11.2 item 2) at both levels: a library "twin" and a
  * title's own "twin" are read, the title's wins either way, and both survive a save and a
  * load; a file from before the play modes leaves it off. */
 static void test_play_mode_twin_settings(void) {
@@ -21645,7 +21630,7 @@ static void test_play_mode_twin_settings(void) {
     (void)test_rmdir(root);
     free(back);
     free(app);
-    printf("PASS: full 32-bit colour is read, resolved and saved at both levels\n");
+    printf("PASS: full 32-bit color is read, resolved and saved at both levels\n");
 }
 
 /* Smooth motion (#1272) as an Enhanced part: off by default, x2 on the launch line and never
@@ -21711,7 +21696,7 @@ static void test_play_mode_smooth_motion(void) {
     assert(r.part[PLAYER_PART_SAS] == 1 && player_play_launch_line(&r, line, sizeof(line)) &&
            strstr(line, "tier=ace;") != NULL && strstr(line, "sas=sinc") != NULL);
     settings.enhanced.part[PLAYER_PART_SAS] = 0;
-    /* Full 32-bit colour (contract 10.11) is off by default, reaches the line as on when the
+    /* Full 32-bit color (contract 10.11) is off by default, reaches the line as on when the
        library turns it on, and the 60 FPS game logic leaves it alone. */
     settings.enhanced.part[PLAYER_PART_TWIN] = 1;
     player_play_resolve(&settings, "TEST90001", &r);
@@ -24771,10 +24756,10 @@ static void test_content_uri_utf8(void) {
     char name[256], error[256];
     assert(!player_stage_content_uri_filename("content://com.example/document/bad%FF.iso",
         NULL, name, sizeof(name), error, sizeof(error)));
-    assert(!name[0] && strstr(error, "invalid UTF-8"));
+    assert(!name[0] && strstr(error, "characters Nakagawa can't read"));
     assert(!player_stage_content_uri_filename("content://com.example/document/%C0%AF.iso",
         NULL, name, sizeof(name), error, sizeof(error)));
-    assert(strstr(error, "invalid UTF-8"));
+    assert(strstr(error, "characters Nakagawa can't read"));
 }
 
 static void test_content_uri_long_names(void) {
@@ -27338,7 +27323,7 @@ static void memstick_refusal_card_is(const PlayerApp *app, const char *raw, cons
     assert(card->return_view == VIEW_LIBRARY);
     assert(card->retry == PLAYER_ERROR_RETRY_NONE && !card->leave_out_saves[0]);
     assert(player_error_retry_label(card) == NULL);
-    assert(strstr(card->message, "was not started") != NULL);
+    assert(strstr(card->message, "wasn't started") != NULL);
     assert(!strstr(card->message, "Nothing was lost or changed"));
     assert(!app->is_game_running);
 }
@@ -27389,7 +27374,7 @@ static void test_memstick_refusal_cards(const char *self) {
         assert(app->active_view == VIEW_ERROR && !app->is_game_running);
         assert(strcmp(card->error_code, "MEMSTICK_ROOT_REFUSED") == 0);
         assert(strcmp(card->title, "Can't use this Memory Stick folder") == 0);
-        assert(strstr(card->message, "a separate folder on this computer's internal drive"));
+        assert(strstr(card->message, NK_UI_STR(ERROR_STICK_FOLDER_MESSAGE)));
         assert(!strstr(card->message, "SR_MEMSTICK"));
         assert(strstr(card->boundary_text, "top folder of a whole drive"));
         assert(strstr(card->boundary_text, "Unset SR_MEMSTICK"));
@@ -27538,11 +27523,11 @@ static void test_memstick_refusal_cards(const char *self) {
         assert(!player_app_launch_finish(app, work));
         const ErrorState *card = &app->last_error;
         assert(strcmp(card->title, "The saves folder path is too long") == 0);
-        assert(strstr(card->message, "The game was not started."));
-        assert(strstr(card->message, "longer than the system allows"));
+        assert(strstr(card->message, "The game wasn't started"));
+        assert(strstr(card->message, "would exceed the system limit"));
         assert(strstr(card->message, "Your saves were not changed."));
-        assert(strstr(card->message, "has to move to a shorter path"));
-        assert(strstr(card->message, "docs/FAILURE_CODES.md, MIGRATION_PATH_TOO_LONG"));
+        assert(strstr(card->message, "Move Nakagawa to a shorter path"));
+        assert(strstr(card->message, "docs/FAILURE_CODES.md (MIGRATION_PATH_TOO_LONG)"));
         assert(!strstr(card->message, "could not resume"));
     }
 
@@ -31515,7 +31500,7 @@ int main(int argc, char **argv) {
         assert(!player_font_import_documents(pick, font_pick_test_import, font_pick_test_cancelled,
                                              &test, merged, err, sizeof(err)));
         assert(test.calls == 2 && test.imports == 0);
-        assert(strstr(err, "cancelled") != NULL);
+        assert(strstr(err, "canceled") != NULL);
         assert(merged->file_count == 0 && merged->imported_count == 0);
         memset(&test, 0, sizeof(test));
         test.user_root = per_user;
@@ -31524,7 +31509,7 @@ int main(int argc, char **argv) {
         assert(!player_font_import_documents(pick, font_pick_test_import, font_pick_test_cancelled,
                                              &test, merged, err, sizeof(err)));
         assert(test.checks == 6 && test.imports == 0);
-        assert(strstr(err, "cancelled") != NULL);
+        assert(strstr(err, "canceled") != NULL);
         player_font_pick_free(pick);
 
         /* 6. More documents than one import holds are refused whole, by count, not cut short. */
@@ -35449,7 +35434,7 @@ int main(int argc, char **argv) {
                                 enhanced ? "Enhanced" : "Authentic", report.display, expected);
                     }
                     assert(strcmp(report.display, expected) == 0);
-                    /* Full 32-bit colour (#2280): on under Ultra, the library's (off) otherwise. */
+                    /* Full 32-bit color (#2280): on under Ultra, the library's (off) otherwise. */
                     if (enhanced) {
                         assert(strstr(report.ace,
                                       p == PLAYER_PRESET_ULTRA ? ";twin=on" : ";twin=off") != NULL);
@@ -36495,7 +36480,7 @@ int main(int argc, char **argv) {
                 if (f == 1u) {
                     assert(rep->render_path.fallback == NK_RENDER_FALLBACK_VULKAN_CPU);
                     assert(strstr(text, "Vulkan is running on the CPU") != NULL);
-                    assert(strstr(text, "precise shader maths") != NULL);
+                    assert(strstr(text, "precise shader math") != NULL);
                 } else {
                     assert(rep->render_path.fallback == NK_RENDER_FALLBACK_NONE);
                     assert(strcmp(heading, "Graphics features unavailable") == 0);
@@ -36596,8 +36581,8 @@ int main(int argc, char **argv) {
         {
             static const char all_effects[] =
                 "Some of this game's drawing is done in software because the GPU renderer "
-                "cannot draw it: stencil effects, colour-test effects, logic operations, "
-                "partial colour writes, pictures drawn in main memory, wide frame buffers, "
+                "cannot draw it: stencil effects, color-test effects, logic operations, "
+                "partial color writes, pictures drawn in main memory, wide frame buffers, "
                 "mipmapped textures, lines and points. The game may run slower.";
             static const char two_effects[] =
                 "Some of this game's drawing is done in software because the GPU renderer "
