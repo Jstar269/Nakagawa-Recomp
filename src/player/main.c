@@ -217,7 +217,7 @@ static void player_take_picked_disc_from(PlayerApp *app, const char *selected_pa
         const bool named_boundary = res.boundary_code[0] != '\0';
         const char *message = res.error_message[0]
             ? res.error_message
-            : "The selected file is not a valid ISO9660 disc image.";
+            : "The selected file isn't a valid disc image.";
         if (app->active_view == VIEW_SETUP_WIZARD && !named_boundary) {
             player_app_wizard_reset_extraction(app);
             app->wizard.iso_selected = false;
@@ -639,8 +639,8 @@ static void player_take_disc_pick(PlayerApp *app, unsigned nav_serial) {
     } else if (!app->wizard.is_extracting && !app->psn_conversion_active) {
         player_show_picked_refusal(
             app, "DISC_PATH_TOO_LONG", "Disc not added",
-            "The file you picked is too deep in other folders for Nakagawa to read, so it "
-            "wasn't added. Move it somewhere shorter and choose it from there.");
+            "The file is in a folder too deep for Nakagawa to read, so it wasn't added. Move it to "
+            "a shorter path and choose it again.");
     }
     free(picked);
 }
@@ -813,8 +813,8 @@ static void player_take_texpack_folder_pick(PlayerApp *app) {
     } else if (state == 4) {
         player_app_set_error(
             app, "TEXTURE_PACK_PICKER_FAILED", "Texture pack not used",
-            "The folder you picked is too deep in other folders for Nakagawa to read, so no "
-            "texture pack was chosen. Move it somewhere shorter and choose it from there.",
+            "The folder is too deep for Nakagawa to read, so no texture pack was chosen. Move it "
+            "to a shorter path and choose it again.",
             "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
     }
 }
@@ -888,8 +888,8 @@ static void player_take_apk_pick(PlayerApp *app, unsigned nav_serial) {
     } else if (state == PLAYER_PICK_REPLY_TOO_LONG) {
         player_app_set_error(
             app, "ANDROID_APK_PICKER_FAILED", "APK not chosen",
-            "The APK you picked is too deep in other folders for Nakagawa to read. Move it "
-            "somewhere shorter, such as your Desktop, and choose it from there.",
+            "The APK's folder is too deep for Nakagawa to read. Move it to a shorter path, such as "
+            "your Desktop, and choose it again.",
             "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
     }
 }
@@ -1161,16 +1161,16 @@ static void player_take_save_folder_pick(PlayerUiNk *ui, PlayerApp *app) {
             app, "SAVES_PICKER_FAILED", "The folder picker didn't open",
             nk_platform_host_kind() == NK_HOST_ANDROID
                 ? "No save was added. Choose Back to return to your saves. If you report "
-                  "the problem, use Copy details to include the picker error."
+                  "this, use Copy details to include the picker error."
                 : "Nakagawa couldn't show a folder picker, so no save was added. Copy the save's "
-                  "folder into PSP/SAVEDATA in the save folder yourself: Open save folder shows it.",
+                  "folder into PSP/SAVEDATA in the save folder yourself. Open save folder shows where.",
             s_save_pick.error, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
                                                                      : app->active_view);
     } else if (state == 4) {
         player_app_set_error(
             app, "SAVES_ADD_FAILED", "Save not added",
-            "The folder you picked is too deep in other folders for Nakagawa to read, so no "
-            "save was added. Copy it somewhere shorter, such as your Desktop, and add it from "
+            "The folder is too deep for Nakagawa to read, so no save was added. Copy it to a "
+            "shorter path, such as your Desktop, and add it from "
             "there.",
             "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
     }
@@ -2065,8 +2065,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                  nk_platform_path_separator()) >= (int)sizeof(job->downloads_dir)) {
         free(job);
         player_update_fail(app, step, "DATA_DIR_UNAVAILABLE", "Couldn't start",
-                           "Nakagawa's data folder is not available, so there is nowhere to "
-                           "save the download.");
+                           "Nakagawa's data folder isn't available, so the download can't be saved.");
         return;
     }
     if (!nk_platform_get_path(NK_PATH_LOGS, log_dir, sizeof(log_dir)) ||
@@ -2092,7 +2091,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                                   sizeof(job->install_dir))) {
         free(job);
         player_update_fail(app, step, "UPDATE_INSTALL_PATH", "Couldn't install",
-                           "The folder for the new version has too long a path. Unpack the "
+                           "The new version's folder path is too long. Unpack the "
                            "ZIP yourself.");
         return;
     }
@@ -2610,8 +2609,7 @@ static void player_online_play_list_start(PlayerApp *app, bool refresh) {
     }
     if (!job || !job->thread) {
         free(job);
-        player_online_play_load_shipped(app, "The list could not be downloaded: Nakagawa "
-                                             "could not start the download.");
+        player_online_play_load_shipped(app, "Couldn't start the download.");
         return;
     }
     s_adhoc_list_job = job;
@@ -4508,7 +4506,7 @@ static void finish_staging_job(PlayerApp *app, PlayerStagingJob *job) {
         (result == NK_ERROR_CANCELLED || player_app_wizard_cancel_requested(app))) {
         player_app_finish_content_import(app, false);
         app->wizard.step = WIZARD_STEP_SELECT_GAME;
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "Import cancelled.");
+        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "Import canceled.");
         job->completion_handled = true;
         return;
     }
@@ -4645,9 +4643,9 @@ static void start_psn_job(PlayerApp *app, PlayerPsnJob **job_slot) {
         player_app_psn_conversion_finish(app);
         player_app_finish_content_import(app, false);
         player_show_picked_refusal(app, "INTERNAL_ERROR",
-                                   disc_image ? "Disc image not expanded" : "Package not converted",
+                                   disc_image ? "Disc image not expanded" : "Couldn't convert the PSN file",
                                    disc_image ? "Nakagawa could not start expanding the disc image. Try again."
-                                              : "Nakagawa could not start converting the package. Try again.");
+                                              : "Nakagawa couldn't start converting the PSN file. Try again.");
         return;
     }
     *job_slot = job;
@@ -4675,7 +4673,7 @@ static void finish_psn_job(PlayerApp *app, PlayerPsnJob *job) {
     if (cancelled_import) {
         player_app_finish_content_import(app, false);
         app->wizard.step = WIZARD_STEP_SELECT_GAME;
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "Import cancelled.");
+        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "Import canceled.");
         return;
     }
     if (job->ok && job->package.disc_format != NK_DISC_FORMAT_NONE) {
@@ -4700,7 +4698,7 @@ static void finish_psn_job(PlayerApp *app, PlayerPsnJob *job) {
         player_show_picked_refusal(app, job->code, player_disc_refusal_title(job->code),
                                    job->message);
     } else {
-        player_show_picked_refusal(app, job->code, "Package not converted", job->message);
+        player_show_picked_refusal(app, job->code, "Couldn't convert the PSN file", job->message);
     }
     player_app_content_import_inspected(app);
 }
@@ -7401,7 +7399,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
             run->achievements_login_abandoned = true;
             nk_ach_logout(run->achievements);
             snprintf(app->achievements_status, sizeof app->achievements_status,
-                     "Sign-in cancelled.");
+                     "Sign-in canceled.");
         }
     }
     NkAchEvent events[NK_ACH_EVENT_QUEUE];
@@ -7420,7 +7418,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
                     app->achievements_signed_in = false;
                     app->achievements_account[0] = '\0';
                     snprintf(app->achievements_status, sizeof app->achievements_status,
-                             "Sign-in cancelled.");
+                             "Sign-in canceled.");
                     break;
                 }
                 if (run->achievements_signout_pending) {
@@ -7475,7 +7473,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
             case NK_ACH_EVENT_LOGIN_UNREACHABLE:
                 run->achievements_login_pending = false;
                 if (run->achievements_login_abandoned) {
-                    /* Its own nk_ach_logout ended it: "Sign-in cancelled." stays. */
+                    /* Its own nk_ach_logout ended it: "Sign-in canceled." stays. */
                     run->achievements_login_abandoned = false;
                 } else if (run->achievements_signout_pending) {
                     run->achievements_signout_pending = false;
@@ -7641,7 +7639,7 @@ static void player_achievements_start(PlayerRun *run) {
     if (!app->settings.achievements_enabled) return;
     if (!app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof app->achievements_status,
-                 "Sign-in needs Windows Credential Manager, which this platform does not provide.");
+                 "Sign-in needs Windows Credential Manager, which this device doesn't have.");
         return;
     }
     if (!player_achievements_create(run)) {
@@ -8567,7 +8565,7 @@ static int player_load_library(PlayerRun *run) {
             const bool named_boundary = res.boundary_code[0] != '\0';
             const char *message = res.error_message[0]
                 ? res.error_message
-                : "The selected file is not a valid ISO9660 disc image.";
+                : "The selected file isn't a valid disc image.";
             player_app_set_pick_again_error(
                 app,
                 named_boundary ? res.boundary_code : "ISO_CORRUPT",

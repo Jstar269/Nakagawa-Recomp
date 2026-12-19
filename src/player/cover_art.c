@@ -213,7 +213,7 @@ bool nk_cover_art_clear_cache(const char *data_root,
         if (error_code && error_code_size > 0u) snprintf(error_code, error_code_size, "DATA_DIR_UNAVAILABLE");
         if (error_message && error_message_size > 0u) {
             snprintf(error_message, error_message_size,
-                     "The app-data folder is unavailable. No cover art was removed.");
+                     "Nakagawa's data folder isn't available. No cover art was removed.");
         }
         return false;
     }

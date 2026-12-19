@@ -222,8 +222,7 @@ void player_app_init(PlayerApp *app) {
     snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
              app->achievements_store_available
                  ? "Sign in to connect."
-                 : "Sign-in needs Windows Credential Manager, which this platform does not "
-                   "provide.");
+                 : "Sign-in needs Windows Credential Manager, which this device doesn't have.");
 
     nk_library_init(&app->library);
     NkResult lib_res = nk_library_load(&app->library, NULL);
@@ -1442,8 +1441,8 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
        has no package dependency. Both values change guest timing and stay out of presets. */
     {"load", NK_UI_STR(ADAPTER_LOADING_SPEED), NK_UI_STR(ADAPTER_LOADING_DESCRIPTION),
      3, k_part_load_values, k_part_load_labels, k_part_load_words, ACE_LOAD_OFF, false},
-    {"twin", "Full 32-bit colour",
-     "Shows 16-bit games in full colour, without dither. Uses more memory.",
+    {"twin", "Full 32-bit color",
+     "Shows 16-bit games in full color, without dither. Uses more memory.",
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
     /* Host presentation only (contract 10.21): the picture the window shows, never guest memory.
        Off by default and in every preset: it multiplies the GPU's work by 4 or 16. At a render
@@ -1738,8 +1737,8 @@ static bool player_app_title_play_store(PlayerApp *app, const PlayerTitlePlay *e
     }
     if (title_play_store(&app->settings, entry)) return true;
     player_app_set_error(app, "INTERNAL_ERROR", "Setting not saved",
-                         "Nakagawa could not keep this game's play setting: its table of "
-                         "per-game settings is full. Nothing was changed.",
+                         "Nakagawa couldn't save this game's play setting: the list of game "
+                         "settings is full. Nothing was changed.",
                          "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
                                                                 : app->active_view);
     return false;
@@ -3083,7 +3082,7 @@ bool player_app_graphics_preset_note(const PlayerApp *app, char *out, size_t cap
         int bucket = row->part[p] != 0 ? 0 : 1;
         const char *word = p == PLAYER_PART_TEXT      ? "crisp text"
                          : p == PLAYER_PART_UPSCALE ? "FSR 1"
-                         : p == PLAYER_PART_TWIN    ? "full 32-bit colour"
+                         : p == PLAYER_PART_TWIN    ? "full 32-bit color"
                                                     : player_enhanced_part(p)->name;
         words[bucket][counts[bucket]++] = word;
     }
@@ -4361,9 +4360,9 @@ bool player_app_set_title_pack(PlayerApp *app, int game_index, const char *path)
     }
     if (!title_pack_store(&app->settings, entry.key, path)) {
         player_app_set_error(app, "TEXTURE_PACK_REFUSED", "Texture pack not used",
-                             "Nakagawa keeps a texture pack for up to 256 games, and the folder "
-                             "path must be shorter than 512 characters. Remove a pack from "
-                             "another game, or move this one to a shorter path.",
+                             "Nakagawa keeps texture packs for up to 256 games, and the folder "
+                             "path must be under 512 characters. Remove another game's pack, or "
+                             "move this one to a shorter path.",
                              "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
                                                                     : app->active_view);
         return false;
@@ -4741,7 +4740,7 @@ void player_app_set_achievements_enabled(PlayerApp *app, bool enabled) {
     if (!app) return;
     if (enabled && !app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof(app->achievements_status),
-                 "Sign-in needs Windows Credential Manager, which this platform does not provide.");
+                 "Sign-in needs Windows Credential Manager, which this device doesn't have.");
         return;
     }
     if (app->settings.achievements_enabled == enabled) return;
@@ -4757,7 +4756,7 @@ bool player_app_open_achievements_card(PlayerApp *app) {
     if (!app) return false;
     if (!app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof(app->achievements_status),
-                 "Sign-in needs Windows Credential Manager, which this platform does not provide.");
+                 "Sign-in needs Windows Credential Manager, which this device doesn't have.");
         return false;
     }
     if (app->settings.achievements_enabled) return false;
@@ -8058,9 +8057,8 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
            is not started in its place. */
         player_app_set_error(
             app, "ENHANCEMENT_UNAVAILABLE", "60 FPS enhancement unavailable",
-            "60 FPS game logic is on for this game, but its enhancement package is missing "
-            "or not valid. Turn the enhancement off on the game's page to play the original "
-            "game, or put the package back.",
+            "60 FPS game logic is on for this game, but its Ace build is missing or isn't valid. "
+            "Turn it off on the game's page to play the original game, or put the build back.",
             "Back to library", VIEW_LIBRARY);
         return false;
     }
@@ -8578,7 +8576,7 @@ static bool player_stick_reason_names(const char *reason, const char *code) {
 static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWork *work) {
     const char *reason = app->launch_session.last_error;
     if (player_launch_code_is(reason, "SAVES_MOVE_CANCELLED")) {
-        player_dev_log_add(app, "launch", "%s: the first move of the saves was cancelled; the "
+        player_dev_log_add(app, "launch", "%s: the first move of the saves was canceled; the "
                            "next start carries on", work->game.disc_id);
         player_app_set_view(app, VIEW_LIBRARY);
         return true;
@@ -8710,7 +8708,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
                              player_package_not_ready_text(nk_platform_host_kind()),
                              "Back to library", VIEW_LIBRARY);
         player_set_boundary_text(app, work->package_error[0] ? work->package_error :
-                                     "Runtime package is missing or incompatible.");
+                                     "The game build is missing or incompatible.");
         return false;
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_DATA_ROOT) {
@@ -8792,8 +8790,8 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
             app,
             "PROCESS_SPAWN_FAILED",
             "Couldn't launch the game",
-            "Nakagawa couldn't start the game's program, so the game did not run. Try again; if "
-            "it happens again, use Copy details when you report it.",
+            "Nakagawa couldn't start the game. Try again; if it keeps happening, use Copy details "
+            "to report it.",
             "Back to library",
             VIEW_LIBRARY
         );
@@ -9339,7 +9337,7 @@ bool player_render_notice_text(NkRenderFallback fallback, const char **heading,
 
 /* The effects in words, in NkRenderEffect order. */
 static const char *const player_render_effect_words[NK_RENDER_EFFECT_COUNT] = {
-    "stencil effects", "colour-test effects", "logic operations", "partial colour writes",
+    "stencil effects", "color-test effects", "logic operations", "partial color writes",
     "pictures drawn in main memory", "wide frame buffers", "mipmapped textures", "lines",
     "points"
 };
@@ -10108,8 +10106,8 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     }
     if (app->build_session.is_building) {
         player_app_set_error(
-            app, "PACKAGE_BUILD_IN_PROGRESS", "Package build already running",
-            "A package build is already running. Wait for it to finish before starting another.",
+            app, "PACKAGE_BUILD_IN_PROGRESS", "Build already running",
+            "A build is already running. Wait for it to finish before starting another.",
             "Back to build", VIEW_BUILDING_PACKAGE);
         return false;
     }
@@ -10118,7 +10116,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     if (app->build_session.stop_pending) {
         player_app_set_error(
             app, "PACKAGE_BUILD_IN_PROGRESS", "Package build still stopping",
-            "A package build you cancelled has not stopped yet. Wait a moment, then start "
+            "A package build you canceled has not stopped yet. Wait a moment, then start "
             "the build again.",
             "Back to library", VIEW_LIBRARY);
         return false;
@@ -10323,8 +10321,8 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     if (res != NK_OK) {
         if (res == NK_ERROR_ALREADY_EXISTS) {
             player_app_set_error(
-                app, "PACKAGE_BUILD_IN_PROGRESS", "Package build already running",
-                "A package build is already running. Wait for it to finish before starting another.",
+                app, "PACKAGE_BUILD_IN_PROGRESS", "Build already running",
+                "A build is already running. Wait for it to finish before starting another.",
                 "Back to build", VIEW_BUILDING_PACKAGE);
             return false;
         }
@@ -14158,7 +14156,7 @@ void player_app_refresh_cover_art_cache(PlayerApp *app) {
     app->settings_result[0] = '\0';
     if (!nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root))) {
         snprintf(app->settings_result, sizeof(app->settings_result),
-                 "The app-data folder is unavailable. No cover art was removed.");
+                 "Nakagawa's data folder isn't available. No cover art was removed.");
         return;
     }
     /* A failed removal may have cleared part of the folder. */
@@ -14713,8 +14711,8 @@ void player_app_wizard_back(PlayerApp *app) {
                 app->wizard.extraction_cancel_requested = true;
                 snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
                          "%s", app->psn_conversion_active
-                                   ? "Cancelling the conversion…"
-                                   : "Cancelling the copy…");
+                                   ? "Canceling the conversion…"
+                                   : "Canceling the copy…");
                 break;
             }
             player_app_finish_content_import(app, false);
@@ -14744,8 +14742,8 @@ void player_app_wizard_cancel(PlayerApp *app) {
     if (app->wizard.is_extracting) {
         app->wizard.extraction_cancel_requested = true;
         snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "%s", app->psn_conversion_active ? "Cancelling the conversion…"
-                                                  : "Cancelling the copy…");
+                 "%s", app->psn_conversion_active ? "Canceling the conversion…"
+                                                  : "Canceling the copy…");
         return;
     }
     player_app_finish_content_import(app, false);
@@ -15978,7 +15976,7 @@ static bool player_homebrew_package_convert(const PlayerPsnPackage *package,
                              callbacks->is_cancelled(callbacks->userdata);
             if (cancelled) {
                 player_psn_result(code, code_size, "CANCELLED", message, message_size,
-                                  "The import was cancelled, and nothing was kept.");
+                                  "The import was canceled, and nothing was kept.");
             } else {
                 fprintf(stderr, "[PLAYER] homebrew folder copy stopped: %s\n", problem);
                 player_psn_result(code, code_size, "HOMEBREW_FOLDER_UNSUPPORTED", message,
@@ -16013,7 +16011,7 @@ static bool player_homebrew_package_convert(const PlayerPsnPackage *package,
     /* With an earlier image, the new folder copy stays with it (review of #2426, N5). */
     if (rc == NK_PSP_ERR_CANCELLED) {
         player_psn_result(code, code_size, nk_psp_status_name(rc), message, message_size,
-                          "The conversion was cancelled, and the partial disc image was "
+                          "The conversion was canceled, and the partial disc image was "
                           "removed.%s", had_image ? " The earlier disc image stays, with the "
                           "new copy of the program's folder."
                           : fresh ? "" : " The copy of the program's folder and the record of "
@@ -16037,9 +16035,9 @@ static void player_psn_identity_failed(const NkDiscExpandStatus *status, bool im
                                        char *message, size_t message_size) {
     if (strcmp(status->code, NK_DISC_CANCELLED) == 0) {
         player_psn_result(code, code_size, "CANCELLED", message, message_size,
-                          image_removed ? "The conversion was cancelled, and the disc image it "
+                          image_removed ? "The conversion was canceled, and the disc image it "
                                           "made was removed."
-                                        : "The conversion was cancelled before anything was "
+                                        : "The conversion was canceled before anything was "
                                           "written.");
         return;
     }
@@ -16140,7 +16138,7 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
     status = nk_psp_status_name(rc);
     if (rc == NK_PSP_ERR_CANCELLED) {
         player_psn_result(code, code_size, status, message, message_size,
-                          "The conversion was cancelled, and the partial disc image was "
+                          "The conversion was canceled, and the partial disc image was "
                           "removed.");
         return false;
     }
@@ -17476,7 +17474,7 @@ bool player_font_import_documents(const PlayerFontPick *pick, PlayerFontDocument
     free(one);
     if (stopped) {
         memset(merged, 0, sizeof(*merged));
-        if (error && error_size) snprintf(error, error_size, "the import was cancelled");
+        if (error && error_size) snprintf(error, error_size, "the import was canceled");
         return false;
     }
     merged->file_count = pick->count;
@@ -17821,7 +17819,7 @@ static void player_build_compatibility_preflight_for_game(
                              "Unknown or malformed executable; this game isn't supported yet.",
                              issues, 1);
         player_preflight_set_plain(preflight,
-                                   "Nakagawa doesn't recognise the game's program on this "
+                                   "Nakagawa doesn't recognize the game's program on this "
                                    "disc.");
     }
 
