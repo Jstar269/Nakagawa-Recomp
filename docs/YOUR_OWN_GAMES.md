@@ -380,6 +380,9 @@ An image the pack lists is read the first time the game draws its texture. An im
 large, linked to a place outside the pack's folder, or the wrong size is skipped on its own: that texture is drawn
 as the game made it, and the rest of the pack is used.
 
+A line in `textures.ini` can name several sizes of one texture with `|` (for example `a.png|b.png`). Nakagawa reads
+it. PPSSPP 2.0 ignores such a line, so a pack that uses it can replace textures here that PPSSPP 2.0 leaves alone.
+
 The details, including what a pack made for an emulator cannot match here, are in
 [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1012-texture-replacement).
 

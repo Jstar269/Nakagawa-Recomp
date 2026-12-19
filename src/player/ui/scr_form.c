@@ -88,7 +88,7 @@ static const char *scr_wizard_label(NkUi *ui, char *out, size_t cap, const char 
 WizardColumn scr_wizard_column(NkUi *ui, const WizardRow *rows, size_t count, float width,
                               bool stack_at_design_size) {
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
-    WizardColumn column = {WIZARD_VALUE_CELL, false};
+    WizardColumn column = {WIZARD_VALUE_CELL, false, 0u};
     char label[SCR_WIZARD_LABEL_MAX];
     float room;
     for (size_t i = 0u; i < count; ++i) {
@@ -178,8 +178,8 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
                                       0.0f);
         if (nk_ui_begin_container(ui, text_id + 1u, &cell, NULL)) {
             uint32_t flags = NK_UI_BUTTON_GROW | (disabled ? NK_UI_BUTTON_DISABLED : 0u);
-            pressed = toggle ? nk_ui_toggle(ui, id, label, on, flags)
-                             : nk_ui_button(ui, id, label, flags);
+            pressed = toggle ? nk_ui_toggle_between(ui, id, label, on, flags, 0u, column->down)
+                             : nk_ui_button_between(ui, id, label, flags, 0u, column->down);
             nk_ui_end_container(ui);
         }
     }
@@ -334,12 +334,14 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
                      model->ra_username_mode || model->ra_password_mode ? NK_UI_STR(FORM_RETROACHIEVEMENTS)
+                     : model->local_play_mode ? NK_UI_STR(FORM_LOCAL_PLAY)
                      : model->server_mode || model->port_mode ? NK_UI_STR(FORM_ONLINE_PLAY) : NK_UI_STR(FORM_NICKNAME),
                      theme->info);
     nk_ui_text_role(ui, FLOW_ID_TITLE,
                     model->ra_username_mode ? NK_UI_STR(FORM_USERNAME)
                     : model->ra_password_mode ? NK_UI_STR(FORM_PASSWORD)
                     : model->port_mode ? NK_UI_STR(FORM_PORT_OFFSET)
+                    : model->local_play_mode ? NK_UI_STR(FORM_HOST_ADDRESS)
                     : model->server_mode
                         ? NK_UI_STR(FORM_OTHER_SERVER)
                         : model->first_launch ? NK_UI_STR(FORM_CHOOSE_A_NICKNAME)
@@ -352,6 +354,8 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                         ? NK_UI_STR(FORM_PASSWORD_HELP)
                     : model->port_mode
                         ? NK_UI_STR(FORM_PORT_OFFSET_HELP)
+                        : model->local_play_mode
+                        ? NK_UI_STR(FORM_HOST_ADDRESS_HELP)
                         : model->server_mode
                         ? NK_UI_STR(FORM_SERVER_ADDRESS_HELP)
                         : model->first_launch
@@ -391,6 +395,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                                          model->ra_password_mode ? NK_UI_STR(FORM_TYPE_YOUR_PASSWORD)
                                          : model->ra_username_mode ? NK_UI_STR(FORM_TYPE_YOUR_USERNAME)
                                          : model->port_mode ? "10000"
+                                         : model->local_play_mode ? "192.168.1.20"
                                          : model->server_mode ? NK_ADHOC_DEFAULT_SERVER
                                                               : NK_NICKNAME_DEFAULT));
             }
@@ -412,10 +417,17 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     if (model->refused) {
         char server_note[320];
         /* A refused server says why first, by name; the server in use stays. */
-        (void)snprintf(server_note, sizeof(server_note),
-                       NK_UI_STR(FORM_SERVER_ADDRESS_REFUSED_FORMAT),
-                       model->refused_reason ? model->refused_reason
-                                             : NK_UI_STR(FORM_IT_IS_NOT_A_SERVER_ADDRESS));
+        if (model->local_play_mode) {
+            (void)snprintf(server_note, sizeof(server_note),
+                           NK_UI_STR(FORM_HOST_ADDRESS_REFUSED_FORMAT),
+                           model->refused_reason ? model->refused_reason
+                                                 : NK_UI_STR(FORM_IT_IS_NOT_A_SERVER_ADDRESS));
+        } else {
+            (void)snprintf(server_note, sizeof(server_note),
+                           NK_UI_STR(FORM_SERVER_ADDRESS_REFUSED_FORMAT),
+                           model->refused_reason ? model->refused_reason
+                                                 : NK_UI_STR(FORM_IT_IS_NOT_A_SERVER_ADDRESS));
+        }
         nk_ui_text_role(ui, FLOW_ID_NICKNAME_NOTE,
                         model->port_mode
                             ? NK_UI_STR(FORM_PORT_OFFSET_REFUSED)

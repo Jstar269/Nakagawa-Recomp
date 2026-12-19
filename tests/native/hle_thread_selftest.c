@@ -94,6 +94,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "../core/nk_adhoc_net.h"
 #include "../core/nk_adhoc_relay.h"
 #include "../core/nk_adhoc_relay_client.h"
+#include "../core/nk_adhoc_lan_host.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -280,6 +281,7 @@ extern uint32_t sr_hle_test_io_dclose(CpuState *s);
 extern uint32_t sr_hle_test_vfs_initial_find_error(unsigned long error, int *found);
 extern uint32_t sr_hle_test_io_ioctl(CpuState *s);
 extern void sr_hle_test_register_iofilemgr(void);
+extern void hle_fd_init(void);
 extern void sr_hle_test_io_write_fault(uint32_t fd, uint32_t limit, int refuse_seek);
 extern uint32_t sr_hle_test_io_devctl_callback_count(void);
 extern uint32_t sr_hle_test_io_devctl_callback_at(uint32_t index);
@@ -14494,6 +14496,155 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
     if (pt_ok) pthread_join(th, NULL);
 #endif
     s_adh_p2_tcp_srv = NULL;
+}
+
+/* ---- #4085 Local play: a game hosts the room only when the launcher says so ---------------- */
+static int s_lp_wait_connected;
+static int s_lp_connected;
+static int s_lp_freed_at_term;
+static uint16_t s_lp_ports[2];
+
+/* Whether nothing has 127.0.0.1:port bound: a bind of it succeeds. */
+static bool lp_port_free(uint16_t port) {
+    adh_p2_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa;
+    if (s == ADH_P2_BAD_SOCK) return false;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(port);
+    const bool ok = bind(s, (struct sockaddr *)&sa, sizeof(sa)) == 0;
+    adh_p2_close_sock(s);
+    return ok;
+}
+
+
+/* The game's ad hoc session as a game opens it: Net, Adhocctl, a handler and Create; with
+ * s_lp_wait_connected, the wait for CONNECTED; then Term, which ends the session. */
+static void lp_main_fn(CpuState *cpu) {
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    s_adh_events = 0u;
+    s_lp_connected = 0;
+    const bool started = net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+                         adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+                         adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
+                         adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
+                         adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u;
+    if (started && s_lp_wait_connected) adh_p2_wait_state(cpu, 1u, 1u);
+    s_lp_connected = started && adh_state() == 1u && s_adh_events >= 1u &&
+                     ADH_AT(0).event == 1 && ADH_AT(0).error == 0u;
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    /* Term ends the session, and the room with it. */
+    s_lp_freed_at_term = lp_port_free(s_lp_ports[0]) && lp_port_free(s_lp_ports[1]);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+}
+
+/* A listener on 127.0.0.1 and an ephemeral port, its port in *port. */
+static adh_p2_sock_t lp_listen(uint16_t *port) {
+    adh_p2_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa;
+    socklen_t len = sizeof(sa);
+    if (s == ADH_P2_BAD_SOCK) return s;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(s, 4) != 0 ||
+        getsockname(s, (struct sockaddr *)&sa, &len) != 0) {
+        adh_p2_close_sock(s);
+        return ADH_P2_BAD_SOCK;
+    }
+    *port = ntohs(sa.sin_port);
+    return s;
+}
+
+/* Whether a connection waits on the listener (select, no wait). */
+static bool lp_inbound(adh_p2_sock_t lsn) {
+    fd_set set;
+    struct timeval tv = {0, 0};
+    FD_ZERO(&set);
+    FD_SET(lsn, &set);
+    return select((int)lsn + 1, &set, NULL, NULL, &tv) > 0;
+}
+
+static void lp_run(const char *enabled, const char *server, const char *host, int wait) {
+    const uint32_t loaded_end = adh_fixture_begin();
+    hle_test_setenv("SR_ADHOC_ENABLED", enabled);
+    hle_test_setenv("SR_ADHOC_SERVER", server);
+    hle_test_setenv("SR_LOCAL_PLAY_HOST", host);
+    hle_net_reset();
+    s_lp_wait_connected = wait;
+    adh_run(ADH_P2_MAIN, lp_main_fn);
+    hle_net_reset();
+    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+    hle_test_setenv("SR_ADHOC_SERVER", NULL);
+    hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL);
+    adh_fixture_end(loaded_end);
+}
+
+static void test_local_play_host_lifecycle(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "local play: WSAStartup");
+#endif
+    char spec[64];
+    uint16_t seen = 0u, other = 0u;
+    adh_p2_sock_t watch = lp_listen(&seen);
+    adh_p2_sock_t spare = lp_listen(&other);
+    expect(watch != ADH_P2_BAD_SOCK && spare != ADH_P2_BAD_SOCK, "local play: test listeners bound");
+    if (watch == ADH_P2_BAD_SOCK || spare == ADH_P2_BAD_SOCK) return;
+    snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)seen, (unsigned)other);
+    unsigned opened = nk_lan_host_listeners_opened();
+
+    /* Off: ad hoc play not opted in. The host address alone neither listens nor connects; the
+     * game plays alone as before (its Create completes offline, so Term ends no request in
+     * flight and the library's thread ends with it). */
+    lp_run(NULL, spec, "127.0.0.1/8", 1);
+    expect(s_lp_connected, "local play: off, the game's group still completes offline");
+    expect(nk_lan_host_listeners_opened() == opened,
+           "local play: without SR_ADHOC_ENABLED=1 the host address opens no listener");
+    expect(!lp_inbound(watch), "local play: without SR_ADHOC_ENABLED=1 nothing connects");
+
+    /* Refused: the host address is not the server's. Nothing listens and the game's client is
+     * never made, so nothing connects. */
+    lp_run("1", spec, "127.0.0.2/8", 0);
+    expect(nk_lan_host_listeners_opened() == opened,
+           "local play: a host address that is not SR_ADHOC_SERVER's opens no listener");
+    expect(!lp_inbound(watch),
+           "local play: a refused host address leaves the game's client unmade (nothing connects)");
+    lp_run("1", spec, "127.0.0.1", 0);
+    expect(nk_lan_host_listeners_opened() == opened && !lp_inbound(watch),
+           "local play: a host address without its prefix is refused the same way");
+
+    /* Not hosting: Online play as before; no listener of the runtime's. */
+    lp_run("1", spec, NULL, 0);
+    expect(nk_lan_host_listeners_opened() == opened,
+           "local play: SR_LOCAL_PLAY_HOST unset or empty opens no listener");
+    adh_p2_close_listener(watch);
+    adh_p2_close_listener(spare);
+
+    /* On: the game hosts on the server's address and its own client joins there. */
+    uint16_t lp = 0u, dp = 0u;
+    adh_p2_sock_t a = lp_listen(&lp);
+    adh_p2_sock_t b = lp_listen(&dp);
+    expect(a != ADH_P2_BAD_SOCK && b != ADH_P2_BAD_SOCK, "local play: two free ports found");
+    if (a != ADH_P2_BAD_SOCK) adh_p2_close_listener(a);
+    if (b != ADH_P2_BAD_SOCK) adh_p2_close_listener(b);
+    snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)lp, (unsigned)dp);
+    s_lp_ports[0] = lp;
+    s_lp_ports[1] = dp;
+    s_lp_freed_at_term = 0;
+    lp_run("1", spec, "127.0.0.1/8", 1);
+    expect(nk_lan_host_listeners_opened() == opened + 2u,
+           "local play: SR_LOCAL_PLAY_HOST naming the server's address opens the two listeners");
+    expect(s_lp_connected,
+           "local play: the game's own client creates its group on its own host (CONNECTED)");
+    expect(s_lp_freed_at_term,
+           "local play: sceNetAdhocctlTerm stops the host and frees both ports");
+#ifdef _WIN32
+    WSACleanup();
+#endif
 }
 
 /* ---- D2 & D12.{2,3,4,5} regressions -------------------------------------------------------- */
@@ -62469,6 +62620,102 @@ static uint32_t std_handle_call(uint32_t nid, uint32_t fd, uint32_t a1, uint32_t
     return sr_syscall(&cpu, nid);
 }
 
+/* Guest output shares stderr with the player's startup events. Exercise each
+ * registered writer, including completion of queued standard-stream writes. */
+static void test_guest_log_framing(void) {
+    static const char text[] = "diagnostic\nSEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail"
+                               "\nBOOT_EVENT phase=first_frame source=gpu presented=1\r\n";
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    char *saved = hle_test_env_save("SR_HLELOG");
+    hle_test_setenv("SR_HLELOG", "1");
+    const uint32_t buf = FIXTURE_LOW_RAM(0x00240c00u);
+    fd_guest_copy(buf, text, sizeof(text));
+    const uint32_t out = std_handle_call(0xa6bab2e9u, 0, 0, 0);
+    const uint32_t err = std_handle_call(0xf78ba90au, 0, 0, 0);
+    const struct { uint32_t nid, arg; const char *prefix, *name; } writers[] = {
+        {0x13a5abefu, buf, "GAMELOG: ", "sceKernelPrintf"},
+        {0xcab439dfu, buf, "GAMELOG: ", "printf"},
+        {0x00061e74u, buf, "MODULE_LOG: ", "newlibModuleStreamWrite"},
+        {0x42ec03acu, out, "SCETYPEWRITE[1]: ", "sceIoWrite stdout"},
+        {0x42ec03acu, err, "SCETYPEWRITE[2]: ", "sceIoWrite stderr"},
+        {0x0facab19u, out, "SCETYPEWRITE[1]: ", "sceIoWriteAsync stdout"},
+        {0x0facab19u, err, "SCETYPEWRITE[2]: ", "sceIoWriteAsync stderr"},
+    };
+    for (size_t i = 0; i < sizeof(writers) / sizeof(writers[0]); ++i) {
+        rt_capture_begin();
+        uint32_t rc = std_handle_call(writers[i].nid, writers[i].arg, buf, sizeof(text) - 1u);
+        if (writers[i].nid == 0x0facab19u) {
+            expect(rc == 0, "guest log: queued the standard stream write");
+            sr_hle_test_io_async_import_boundary();
+            const uint32_t result = buf + 0x400u;
+            expect(std_handle_call(0x3251ea56u, writers[i].arg, result, 0u) == 0u &&
+                   MEM_R32(result) == sizeof(text) - 1u && MEM_R32(result + 4u) == 0u,
+                   "guest log: collect the queued write's unchanged byte count");
+        } else {
+            expect(rc == sizeof(text) - 1u, "guest log: unchanged guest byte count");
+        }
+        const char *log = rt_capture_end();
+        expect(strstr(log, writers[i].prefix) && strstr(log, "diagnostic") &&
+               strstr(log, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE") &&
+               strstr(log, "BOOT_EVENT phase=first_frame") &&
+               !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT "), writers[i].name);
+    }
+    /* A full printf buffer plus its prefix crosses the Android pump's line limit. */
+    char long_line[1024];
+    memset(long_line, 'x', sizeof(long_line) - 1u);
+    long_line[sizeof(long_line) - 1u] = '\0';
+    fd_guest_copy(buf, long_line, sizeof(long_line));
+    rt_capture_begin();
+    expect(std_handle_call(0xcab439dfu, buf, 0, 0) == sizeof(long_line) - 1u,
+           "guest log: full printf count");
+    const char *full = rt_capture_end();
+    expect(count_occurrences(full, "GAMELOG: ") == 2 &&
+           strcspn(full, "\r\n") < 1023u, "guest log: Android pump cannot split off a bare continuation");
+
+    /* A diagnostic argument such as a missing guest path also shares the stream. */
+    fd_guest_copy(buf, text, sizeof(text));
+    rt_capture_begin();
+    expect(std_handle_call(0x109f50bcu, buf, 1u, 0) == 0x80010002u, "guest log: missing path");
+    const char *log = rt_capture_end();
+    expect(strstr(log, "sceIoOpen: not found:") && strstr(log, "PGD_SETUP_UNAVAILABLE") &&
+           !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT "),
+           "guest log: sceIoOpen path stays diagnostic text");
+    char path[256];
+    snprintf(path, sizeof(path), "flash0:/%s", text);
+    fd_guest_copy(buf, path, strlen(path) + 1u);
+    rt_capture_begin();
+    (void)std_handle_call(0x109f50bcu, buf, 1u, 0);
+    log = rt_capture_end();
+    expect(strstr(log, "flash0: refused") && strstr(log, "PGD_SETUP_UNAVAILABLE") &&
+           !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT "),
+           "guest log: flash0 refusal keeps the guest path framed");
+
+    uint32_t rc, reg = sysreg_open_registry(1u, &rc);
+    rt_capture_begin();
+    (void)sysreg_open_category(reg, text, 1u, &rc);
+    log = rt_capture_end();
+    expect(rc && strstr(log, "sceRegOpenCategory: refused") && strstr(log, "PGD_SETUP_UNAVAILABLE") &&
+           !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT "),
+           "guest log: rejected registry path stays diagnostic text");
+    sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, reg, 0u, 0u, 0u, 0u);
+
+    /* Kernel object names fit only the shorter raw boundary. */
+    const char name[] = "x\nSEMANTIC_BOUNDARY: X: test";
+    fd_guest_copy(buf, name, sizeof(name));
+    rt_capture_begin();
+    uint32_t pipe = selftest_msgpipe_create(buf, 0u, 0u);
+    log = rt_capture_end();
+    expect(strstr(log, "CreateMsgPipe") && strstr(log, "SEMANTIC_BOUNDARY: X: test") &&
+           !strstr(log, "\nSEMANTIC_BOUNDARY:"), "guest log: Message Pipe name stays diagnostic text");
+    std_handle_call(NID_SCE_KERNEL_DELETE_MSG_PIPE, pipe, 0u, 0u);
+    hle_test_env_restore("SR_HLELOG", saved);
+    /* Poll leaves the completed result on a still-open descriptor. Restore
+     * fresh standard streams for the no-request assertions in other fixtures. */
+    hle_fd_init();
+}
+
 /* PSP-HLE-STDIO-001 (docs/HARDWARE_ORACLE.md, hle-std-handles, PSP-3000), measured in two launch
  * contexts: from the XMB (boots 135 and 222) and in the game context (boot 200).
  * Both contexts agree, and the cells marked "both contexts" hold for each: sceKernelStdin,
@@ -82880,6 +83127,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_audit_20261117_u02();
         test_adhoc_audit_20261117_u02_scan();
         test_adhoc_online_real_tcp_loopback_e2e();
+        test_local_play_host_lifecycle();
         test_adhoc_d2_d12_regressions();
         test_adhoc_d1_lifetime_across_term();
         test_adhoc_d4_ptp_open_connect_regression();
@@ -83124,6 +83372,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_audit_20261117_u02();
     test_adhoc_audit_20261117_u02_scan();
     test_adhoc_online_real_tcp_loopback_e2e();
+    test_local_play_host_lifecycle();
     test_adhoc_d2_d12_regressions();
     test_adhoc_d1_lifetime_across_term();
     test_adhoc_d4_ptp_open_connect_regression();
@@ -83604,6 +83853,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_pool_delete_tears_down_before_waking();
     test_pool_priority_attribute_orders_waiters();
     test_fpl_calls_are_quiet_without_trace();
+    test_guest_log_framing();
     test_std_handles_measured();
     test_std_handles_unmeasured_are_named();
     test_kernel_pool_bounds_measured();

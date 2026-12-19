@@ -16,6 +16,7 @@
 
 
 #include "player_state.h"
+#include "nk_adhoc_lan_host.h"
 #include "ui/player_ui_nk.h" /* title_page_can_build_here */
 #include "setup_staging.h"
 #include "../ui/nk_ui_text.h"
@@ -30,6 +31,7 @@
 #include "nk_psp_container.h"
 #include "nk_psp_keystore.h"
 #include "nk_psp_npumdimg.h"
+#include "nk_psp_psar_fonts.h"
 #include "nk_pbp_homebrew.h"
 #include "iso_reader.h"
 #include "nk_title_manifest.h"
@@ -1604,6 +1606,9 @@ void player_app_settings_init_default(PlayerSettings *settings) {
              NK_ADHOC_DEFAULT_SERVER);
     settings->online_play_consent[0] = '\0';
     settings->online_play_port_offset = NK_RELAY_PORT_OFFSET;
+    settings->local_play = false;
+    settings->local_play_address[0] = '\0';
+    settings->local_play_consent[0] = '\0';
     snprintf(settings->nickname, sizeof(settings->nickname), "%s", NK_NICKNAME_DEFAULT);
     settings->nickname_asked = false;
     /* Authentic until the player chooses Enhanced; the parts keep their values while it
@@ -2474,6 +2479,41 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
                                (unsigned)NK_RELAY_PORT_OFFSET);
         }
     }
+    {
+        /* Local play (#4085): on only with the card's answer for the exact address and role,
+           and never with Online play. An address it would refuse is dropped. */
+        NkJsonNode *local_node = nk_json_obj_get(root, "local_play");
+        bool local_val = false;
+        const char *text;
+        if (local_node && nk_json_get_bool(local_node, &local_val)) {
+            app->settings.local_play = local_val;
+        }
+        local_node = nk_json_obj_get(root, "local_play_address");
+        text = local_node ? nk_json_get_string(local_node) : NULL;
+        if (text && player_local_play_address_problem(text, NULL) == NULL) {
+            snprintf(app->settings.local_play_address, sizeof(app->settings.local_play_address),
+                     "%s", text);
+        } else {
+            app->settings.local_play_address[0] = '\0';
+        }
+        local_node = nk_json_obj_get(root, "local_play_consent");
+        text = local_node ? nk_json_get_string(local_node) : NULL;
+        if (text && player_local_play_address_problem(text, NULL) == NULL) {
+            snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent),
+                     "%s", text);
+        } else {
+            app->settings.local_play_consent[0] = '\0';
+        }
+        if (app->settings.local_play && (!player_app_local_play_consented(&app->settings) ||
+                                         app->settings.online_play)) {
+            app->settings.local_play = false;
+            app->settings.local_play_consent[0] = '\0';
+            player_dev_log_add(app, "settings", "local play read as off: %s",
+                               app->settings.online_play
+                                   ? "Online play is on"
+                                   : "the consent card was not answered for this address");
+        }
+    }
 
     /* RetroAchievements is independent of the reserved network_mode switch and is off unless
        the file explicitly stores true. */
@@ -2761,6 +2801,9 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     player_settings_write_string(f, "online_play_consent", app->settings.online_play_consent);
     fprintf(f, "  \"online_play_port_offset\": %u,\n",
             (unsigned)app->settings.online_play_port_offset);
+    fprintf(f, "  \"local_play\": %s,\n", app->settings.local_play ? "true" : "false");
+    player_settings_write_string(f, "local_play_address", app->settings.local_play_address);
+    player_settings_write_string(f, "local_play_consent", app->settings.local_play_consent);
     play_settings_write(f, &app->settings);
     fprintf(f, "  \"reduce_motion\": %s,\n",
             app->settings.reduce_motion_choice == PLAYER_SYSTEM_CHOICE_ON ? "true" : "false");
@@ -3211,11 +3254,30 @@ static void player_read_boot_events(PlayerApp *app, bool live);
 static void player_drain_boot_events(PlayerApp *app);
 static void player_save_refusals_clear(PlayerApp *app);
 
+static bool player_event_decimal(const char **cursor, const char *field) {
+    size_t n = strlen(field);
+    if (strncmp(*cursor, field, n) != 0) return false;
+    size_t digits = strspn(*cursor + n, "0123456789");
+    if (!digits) return false;
+    *cursor += n + digits;
+    return true;
+}
+
 /* The runtime writes this at the first guest frame or the first GPU present
    (src/rt/gui.c), after guest code has run; window_ready comes from gui_init
    before the guest starts and proves no game ran. */
 static bool player_boot_event_is_first_frame(const char *line) {
-    return line && strstr(line, "BOOT_EVENT phase=first_frame") != NULL;
+    static const char prefix[] = "BOOT_EVENT phase=first_frame source=";
+    static const char gpu[] = "gpu presented=1";
+    if (strncmp(line, prefix, sizeof(prefix) - 1u) != 0) return false;
+    const char *p = line + sizeof(prefix) - 1u;
+    if (strncmp(p, gpu, sizeof(gpu) - 1u) == 0) {
+        p += sizeof(gpu) - 1u;
+    } else if (!player_event_decimal(&p, "cpu nonzero_pixels=") ||
+               !player_event_decimal(&p, " total_pixels=")) {
+        return false;
+    }
+    return !*p || (player_event_decimal(&p, " t_ns=") && !*p);
 }
 
 bool player_app_child_window_ready(PlayerApp *app) {
@@ -3264,7 +3326,9 @@ static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
                            app->launch_session.process.process_id,
                            (unsigned long long)elapsed_ms);
     }
-    if (app->child_boot_event_seen) return false;
+    /* A runtime diagnostic also proves the child reached main. Leave Quit to
+       library to the player even when the first boot marker is missing. */
+    if (app->child_boot_event_seen || app->startup_stop[0]) return false;
     if (player_session_has_boot_event(app->boot_event_file_path)) {
         app->child_boot_event_seen = true;
         player_dev_log_add(app, "runtime", "first boot event seen after %llu ms",
@@ -5049,6 +5113,8 @@ bool player_app_open_online_play_card(PlayerApp *app, const char *server) {
         return false;
     }
     snprintf(app->online_play_card_server, sizeof(app->online_play_card_server), "%s", server);
+    app->local_play_card = false;   /* the page shows Online play's card */
+    app->local_play_card_address[0] = '\0';
     player_dev_log_add(app, "settings", "online play consent card opened for %s", server);
     player_app_set_view(app, VIEW_ONLINE_PLAY_CARD);
     return true;
@@ -5059,6 +5125,8 @@ bool player_app_online_play_turn_on(PlayerApp *app) {
         !nk_adhoc_relay_parse_server(app->online_play_card_server, NULL, 0u, NULL, NULL)) {
         return false;
     }
+    /* Never both: Local play turns off first, ending a running game's room. */
+    if (app->settings.local_play) player_app_set_local_play(app, false);
     snprintf(app->settings.online_play_server, sizeof(app->settings.online_play_server), "%s",
              app->online_play_card_server);
     snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "%s",
@@ -5080,8 +5148,12 @@ bool player_app_online_play_turn_on(PlayerApp *app) {
 void player_app_online_play_not_now(PlayerApp *app) {
     if (!app) return;
     app->online_play_card_server[0] = '\0';
-    player_dev_log_add(app, "settings", "online play consent card: NOT NOW");
-    player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
+    player_dev_log_add(app, "settings", "%s consent card: NOT NOW",
+                       app->local_play_card ? "local play" : "online play");
+    /* Back to the page whose switch opened the card. */
+    player_app_set_view(app, app->local_play_card ? VIEW_ONLINE_SETTINGS : VIEW_ONLINE_PLAY_SETTINGS);
+    app->local_play_card = false;
+    app->local_play_card_address[0] = '\0';
 }
 
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text) {
@@ -5104,6 +5176,182 @@ bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text) {
 refused:
     player_dev_log_add(app, "settings", "online play port offset refused: not 0 to 65535");
     return false;
+}
+
+/* Local play (#4085, Experimental): the same consent rule as Online play's, for an address
+   and role instead of a server. Notices share the Online play page's status line. */
+const char *player_local_play_address_problem(const char *address, bool *hosting) {
+    static const char not_address[] = "it is not an address like 192.168.1.20";
+    static const char loopback[] =
+        "it is this device's loopback address, which no other device can reach";
+    uint32_t ip = 0u;
+    unsigned prefix = 0u;
+    const char *why = NULL;
+    if (hosting) *hosting = false;
+    if (!address || !address[0] || strlen(address) >= PLAYER_LOCAL_PLAY_ADDRESS_MAX) {
+        return not_address;
+    }
+    if (strchr(address, '/') != NULL) {
+        if (!nk_relay_parse_ipv4_prefix(address, &ip, &prefix)) return not_address;
+        if ((ip >> 24) == 127u) return loopback;
+        if (!nk_relay_lan_address_ok(ip, prefix, &why)) return why;
+        if (hosting) *hosting = true;
+        return NULL;
+    }
+    if (!nk_relay_parse_ipv4(address, &ip)) return not_address;
+    if ((ip >> 24) == 127u) return loopback;
+    if (!nk_relay_lan_join_ok(ip)) {
+        return "it is not a home-network address (those start 10., 172.16. to 172.31., "
+               "192.168. or 169.254.)";
+    }
+    return NULL;
+}
+
+bool player_app_local_play_consented(const PlayerSettings *settings) {
+    return settings != NULL && settings->local_play && settings->local_play_consent[0] != '\0' &&
+           strcmp(settings->local_play_consent, settings->local_play_address) == 0 &&
+           player_local_play_address_problem(settings->local_play_address, NULL) == NULL;
+}
+
+static void player_local_play_open_card(PlayerApp *app, const char *address) {
+    app->local_play_card = true;
+    app->online_play_card_server[0] = '\0';
+    snprintf(app->local_play_card_address, sizeof(app->local_play_card_address), "%s",
+             address ? address : "");
+    player_dev_log_add(app, "settings", "local play consent card opened for %s",
+                       app->local_play_card_address[0] ? app->local_play_card_address
+                                                       : "no address");
+    player_app_set_view(app, VIEW_ONLINE_PLAY_CARD);
+}
+
+bool player_app_local_play_card_host(PlayerApp *app) {
+    NkLanHostAddress list[NK_LAN_HOST_MAX_ADDRESSES];
+    size_t count;
+    size_t next = 0u;
+    if (!app) return false;
+    count = nk_lan_host_local_addresses(list, NK_LAN_HOST_MAX_ADDRESSES);
+    if (count == 0u) {
+        snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
+                 "This device has no home-network address to host on. Join another device's "
+                 "room instead.");
+        player_dev_log_add(app, "settings", "local play: no home-network address to host on");
+        player_local_play_open_card(app, "");
+        return false;
+    }
+    /* From the first address, or the one after the address the card names now. */
+    for (size_t i = 0u; app->local_play_card && i < count; ++i) {
+        if (strcmp(list[i].text, app->local_play_card_address) == 0) {
+            next = (i + 1u) % count;
+            break;
+        }
+    }
+    player_local_play_open_card(app, list[next].text);
+    return true;
+}
+
+const char *player_local_play_join_problem(const char *address) {
+    bool hosting = false;
+    const char *why = player_local_play_address_problem(address, &hosting);
+    if (why == NULL && hosting) why = "type the hosting device's address alone, like 192.168.1.20";
+    return why;
+}
+
+bool player_app_local_play_card_join(PlayerApp *app, const char *address) {
+    const char *why;
+    if (!app) return false;
+    why = player_local_play_join_problem(address);
+    if (why != NULL) {
+        snprintf(app->local_play_notice, sizeof(app->local_play_notice),
+                 "That address was not used: %s. Local play was not changed.", why);
+        player_dev_log_add(app, "settings", "local play card refused a join address: %s", why);
+        return false;
+    }
+    player_local_play_open_card(app, address);
+    return true;
+}
+
+void player_app_set_local_play(PlayerApp *app, bool on) {
+    if (!app) return;
+    if (on) {
+        /* The switch never turns Local play on by itself: it opens the card, for the address
+           stored while it is still this device's (hosting) or a home-network one (joining). */
+        NkLanHostAddress list[NK_LAN_HOST_MAX_ADDRESSES];
+        bool hosting = false;
+        const char *stored = app->settings.local_play_address;
+        bool usable = stored[0] != '\0' &&
+                      player_local_play_address_problem(stored, &hosting) == NULL;
+        if (usable && hosting) {
+            const size_t count = nk_lan_host_local_addresses(list, NK_LAN_HOST_MAX_ADDRESSES);
+            usable = false;
+            for (size_t i = 0u; i < count; ++i) {
+                if (strcmp(list[i].text, stored) == 0) usable = true;
+            }
+        }
+        if (usable) {
+            player_local_play_open_card(app, stored);
+        } else {
+            app->local_play_card = false;
+            (void)player_app_local_play_card_host(app);
+        }
+        return;
+    }
+    app->settings.local_play = false;
+    app->settings.local_play_consent[0] = '\0';
+    app->local_play_card = false;
+    app->local_play_card_address[0] = '\0';
+    if (app->is_game_running) {
+        /* The same file Online play's switch uses: the running game leaves its room, and a
+           hosting game stops serving it. */
+        if (player_online_play_end_running(app)) {
+            snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
+                     "Local play is off. The running game has left its room.");
+        } else {
+            snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
+                     "Local play is off from the next game; the running game keeps its room "
+                     "until it closes.");
+        }
+    } else {
+        snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
+                 "Local play is off. Nothing listens or connects.");
+    }
+    player_dev_log_add(app, "settings", "local play off (%s)", app->local_play_notice);
+    maybe_persist_settings(app);
+}
+
+bool player_app_local_play_turn_on(PlayerApp *app) {
+    bool hosting = false;
+    char shown[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
+    if (!app || !app->local_play_card || !app->local_play_card_address[0] ||
+        player_local_play_address_problem(app->local_play_card_address, &hosting) != NULL) {
+        return false;
+    }
+    /* Never both: Online play turns off first, ending a running game's connection. */
+    if (app->settings.online_play) player_app_set_online_play(app, false);
+    snprintf(app->settings.local_play_address, sizeof(app->settings.local_play_address), "%s",
+             app->local_play_card_address);
+    snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent), "%s",
+             app->local_play_card_address);
+    app->settings.local_play = true;
+    app->local_play_card = false;
+    app->local_play_card_address[0] = '\0';
+    snprintf(shown, sizeof(shown), "%s", app->settings.local_play_address);
+    if (strchr(shown, '/') != NULL) *strchr(shown, '/') = '\0';
+    snprintf(app->local_play_notice, sizeof(app->local_play_notice),
+             hosting ? (app->is_game_running
+                            ? "Local play is on from the next game you start: this device "
+                              "hosts the room at %s."
+                            : "Local play is on: this device hosts the room at %s. The others "
+                              "join with that address.")
+                     : (app->is_game_running
+                            ? "Local play is on from the next game you start: this device "
+                              "joins the room at %s."
+                            : "Local play is on: this device joins the room at %s."),
+             shown);
+    player_dev_log_add(app, "settings", "local play on: TURN ON for %s %s",
+                       hosting ? "hosting at" : "joining", app->settings.local_play_address);
+    maybe_persist_settings(app);
+    player_app_set_view(app, VIEW_ONLINE_SETTINGS);   /* where Local play's switch is */
+    return true;
 }
 
 void player_app_set_developer_mode(PlayerApp *app, bool on) {
@@ -5925,7 +6173,10 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     }
     if (view == VIEW_LIBRARY && app->save_refused_notice[0]) app->save_refused_notice_visible = true;
     if (view != VIEW_ACE_SETTINGS) app->enhanced_page_disc[0] = '\0';
-    if (view != VIEW_PSP_FONTS) app->fonts_page_from_title = false;
+    if (view != VIEW_PSP_FONTS) {
+        app->fonts_page_from_title = false;
+        app->fonts_page_details = false;
+    }
     if (view == VIEW_BUILD_CACHE) player_app_request_storage_sizes(app, true, true);
     /* What an action on Build tools and cache reported is for that page and shown once: it goes
        when the player leaves. The removal card hands its result to the page it returns to. */
@@ -7133,8 +7384,10 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                      "stopped. %s",
                      player_runtime_stop_feature(boundary), progress);
         }
-        player_app_set_error(app, code, "Game stopped early", message,
-                             "Back to library", VIEW_LIBRARY);
+        bool startup = app->startup_stop[0] && boundary && strcmp(boundary, app->startup_stop) == 0;
+        player_app_set_error(app, code, startup ? NK_UI_STR(TITLE_STARTUP_STOP) : "Game stopped early",
+                             message, startup ? NK_UI_STR(OVERLAY_MENU_QUIT) : "Back to library",
+                             VIEW_LIBRARY);
         if (boundary != NULL && strcmp(boundary, "target-not-executable") == 0 &&
             nk_disc_id_is_non_retail_key(disc_id)) {
             snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
@@ -7360,6 +7613,8 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
     if (!app) return false;
 
     app->boot_event_read_offset = 0;
+    app->startup_stop[0] = '\0';
+    app->startup_stop_open_page = false;
     player_clear_stalled_game_notice(app, false);
     app->stalled_game_restore_game_front_requested = false;
     app->render_path_known = false;
@@ -8277,6 +8532,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
         /* Its own image: another card can have the same disc ID (audit 2026-11-17). */
         game_index = player_app_find_built_game(app, work->game.disc_id, work->game.iso_path);
     }
+    if (game_index >= 0) app->games[game_index].last_startup_stop[0] = '\0';
     time_t now = time(NULL);
     struct tm *tm_info = localtime(&now);
     if (tm_info && game_index >= 0) {
@@ -8604,6 +8860,24 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
     } else {
         config->online_play_server[0] = '\0';
     }
+    /* Local play (#4085) uses the same transport with the room's address as the server, at
+       the default port offset every Local play device uses; a hosting device also serves the
+       room on its own address (SR_LOCAL_PLAY_HOST), which its game then joins. */
+    config->local_play_host[0] = '\0';
+    if (!config->online_play && player_app_local_play_consented(settings)) {
+        bool hosting = false;
+        const char *slash = strchr(settings->local_play_address, '/');
+        (void)player_local_play_address_problem(settings->local_play_address, &hosting);
+        config->online_play = true;
+        config->online_play_port_offset = NK_RELAY_PORT_OFFSET;
+        snprintf(config->online_play_server, sizeof(config->online_play_server), "%.*s",
+                 slash ? (int)(slash - settings->local_play_address) : 15,
+                 settings->local_play_address);
+        if (hosting) {
+            snprintf(config->local_play_host, sizeof(config->local_play_host), "%s",
+                     settings->local_play_address);
+        }
+    }
     config->cheats = settings->cheats;
     snprintf(config->nickname, sizeof(config->nickname), "%s", settings->nickname);
     config->reduce_motion = settings->reduce_motion_choice == PLAYER_SYSTEM_CHOICE_ON
@@ -8653,11 +8927,48 @@ NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRec
                                         sizeof(app->launch_session.config.input_profile_path));
 }
 
+static bool player_semantic_stop_line(const char *line, char *boundary, size_t boundary_size,
+                                      unsigned int *issue_number) {
+    static const char prefix[] =
+        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=";
+    if (strncmp(line, prefix, sizeof(prefix) - 1u) != 0) return false;
+    const char *start = line + sizeof(prefix) - 1u;
+    size_t name_len = strspn(start, "abcdefghijklmnopqrstuvwxyz0123456789-");
+    if (!name_len || name_len >= boundary_size) return false;
+    const char *end = start + name_len;
+    unsigned int parsed = 0;
+    if (strncmp(end, " issue=", 7) == 0) {
+        end += 7;
+        size_t digits = strspn(end, "0123456789");
+        if (!digits || digits > 4 || *end == '0') return false;
+        for (size_t i = 0; i < digits; ++i) parsed = parsed * 10u + (unsigned int)(*end++ - '0');
+    }
+    if (*end && strcmp(end, "\n") != 0 && strcmp(end, "\r\n") != 0) return false;
+    memcpy(boundary, start, name_len);
+    boundary[name_len] = '\0';
+    *issue_number = parsed;
+    return true;
+}
+
+/* Only the code at the start of a runtime diagnostic belongs in the UI.
+   The rest of the line can include file names and guest data. */
+static bool player_startup_stop_line(const char *line, char *code, size_t capacity) {
+    unsigned int issue;
+    if (player_semantic_stop_line(line, code, capacity, &issue)) return true;
+    static const char prefix[] = "SEMANTIC_BOUNDARY: ";
+    while (*line == ' ' || *line == '\t') ++line;
+    if (strncmp(line, prefix, sizeof(prefix) - 1u) != 0) return false;
+    const char *name = line + sizeof(prefix) - 1u;
+    size_t n = strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
+    if (!n || n >= capacity || (name[n] && name[n] != ':' && name[n] != ';')) return false;
+    memcpy(code, name, n);
+    code[n] = '\0';
+    return true;
+}
+
 static bool player_read_semantic_stop(const char *path, char *boundary,
                                      size_t boundary_size,
                                      unsigned int *issue_number) {
-    static const char prefix[] =
-        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=";
     if (boundary && boundary_size) boundary[0] = '\0';
     if (issue_number) *issue_number = 0;
     if (!path || !path[0] || !boundary || boundary_size == 0 || !issue_number) {
@@ -8676,38 +8987,8 @@ static bool player_read_semantic_stop(const char *path, char *boundary,
         bool chunk_at_start = at_line_start;
         at_line_start = chunk_len > 0 && line[chunk_len - 1u] == '\n';
         if (!chunk_at_start) continue;
-        if (strncmp(line, prefix, sizeof(prefix) - 1u) != 0) continue;
-        const char *start = line + sizeof(prefix) - 1u;
-        const char *separator = strchr(start, ' ');
-        const char *line_end = strpbrk(start, "\r\n");
-        const char *issue = separator ? strstr(separator, " issue=") : NULL;
-        if (separator && !issue) continue;
-        const char *name_end = separator ? separator : line_end;
-        if (!name_end || name_end <= start) continue;
-        size_t name_len = (size_t)(name_end - start);
-        if (name_len == 0 || name_len >= boundary_size || name_len >= 96u) continue;
-        bool valid_name = true;
-        for (size_t i = 0; i < name_len; i++) {
-            unsigned char ch = (unsigned char)start[i];
-            if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-')) {
-                valid_name = false;
-                break;
-            }
-        }
-        if (!valid_name) continue;
-        unsigned long parsed = 0;
-        if (issue) {
-            const char *digits = issue + 7;
-            char *digits_end = NULL;
-            parsed = strtoul(digits, &digits_end, 10);
-            if (digits_end == digits || parsed == 0 || parsed > 9999ul ||
-                (*digits_end != '\n' && *digits_end != '\r' && *digits_end != '\0')) {
-                continue;
-            }
-        }
-        memcpy(boundary, start, name_len);
-        boundary[name_len] = '\0';
-        *issue_number = (unsigned int)parsed;
+        if (!at_line_start && !feof(events)) continue;
+        if (!player_semantic_stop_line(line, boundary, boundary_size, issue_number)) continue;
         found = true;
     }
     fclose(events);
@@ -8735,7 +9016,7 @@ bool player_render_notice_text(NkRenderFallback fallback, const char **heading,
             break;
         case NK_RENDER_FALLBACK_SOFTWARE_GE:
             h = "Drawn in software";
-            t = "The GPU renderer did not start on this PC, so this game is drawn in software. "
+            t = "The GPU renderer did not start, so this game is drawn in software. "
                 "The Internal resolution setting has no effect, and the game may run slower. "
                 "Updating the graphics driver may help.";
             break;
@@ -9289,24 +9570,36 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
         offset++;
         if (ch == '\n') {
             if (!overflow) {
+                if (used && line[used - 1u] == '\r') --used;
                 line[used] = '\0';
-                if (live) player_consume_stall_event_line(app, line);
+                if (player_boot_event_is_first_frame(line)) {
+                    app->child_first_frame = true;
+                    if (app->startup_stop[0]) {
+                        app->startup_stop[0] = '\0';
+                        app->startup_stop_open_page = false;
+                        player_clear_stalled_game_notice(app, live);
+                    }
+                } else if (!app->child_first_frame && !app->startup_stop[0] &&
+                           player_startup_stop_line(line, app->startup_stop, sizeof(app->startup_stop))) {
+                    if (live) {
+                        app->stalled_game_notice_visible = true;
+                        app->stalled_game_notice_raise_requested = true;
+                        app->stalled_game_restore_game_front_requested = false;
+                        app->startup_stop_open_page = true;
+                    }
+                }
+                if (live && !app->startup_stop[0]) player_consume_stall_event_line(app, line);
                 player_app_consume_render_path_line(app, line);
                 player_consume_savedata_event_line(app, line);
                 if (live && player_app_boot_event_is_window_ready(line)) {
                     app->child_window_ready = true;
                 }
-                /* Also on the final drain: a child that presented its first
-                   frame and exited between two reads still ran the game. */
-                if (player_boot_event_is_first_frame(line)) {
-                    app->child_first_frame = true;
-                }
             }
             app->boot_event_read_offset = offset;
             used = 0u;
             overflow = false;
-        } else if (ch != '\r') {
-            if (used + 1u < sizeof(line)) line[used++] = (char)ch;
+        } else {
+            if (ch && used + 1u < sizeof(line)) line[used++] = (char)ch;
             else overflow = true;
         }
     }
@@ -9317,6 +9610,13 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
    run leaves the library to say about its saves (#4584). */
 static void player_drain_boot_events(PlayerApp *app) {
     player_read_boot_events(app, false);
+    app->startup_stop_open_page = false;
+    if (app->startup_stop[0]) {
+        int index = player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path);
+        if (index >= 0) {
+            memcpy(app->games[index].last_startup_stop, app->startup_stop, strlen(app->startup_stop) + 1u);
+        }
+    }
     player_app_publish_save_refusals(app);
 }
 
@@ -9330,6 +9630,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     if (app->launch_time_ms == 0) {
         app->launch_time_ms = now_ms;
     }
+    bool already_notified = app->startup_stop[0] && app->stalled_game_notice_visible;
     player_read_boot_events(app, true);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     if (g_player_state_test_after_live_read) g_player_state_test_after_live_read(app);
@@ -9410,6 +9711,11 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
         player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", stopped_boundary,
                                        stopped_issue, code, elapsed_ms, stopped_disc_id,
                                        run_log);
+    } else if (app->startup_stop[0] && (!already_notified || code != 0)) {
+        /* A child can end between reads. Give its named stop the normal error
+           card, without a second notice after a clean quit from the game. */
+        player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", app->startup_stop,
+                                       0, code, elapsed_ms, stopped_disc_id, run_log);
     } else if (premature_exit) {
         player_app_set_game_stop_error(app, "RUNTIME_PREMATURE_EXIT", NULL, 0, code,
                                        elapsed_ms, stopped_disc_id, run_log);
@@ -11684,7 +11990,7 @@ static bool player_saves_copy_tree(const char *from, const char *to, unsigned de
         ok = false;
     } else if (skipped > 0u) {
         snprintf(copy->problem, sizeof(copy->problem),
-                 "%s holds a link, a junction or a cloud file that is not on this computer, "
+                 "%s holds a link, a junction or a cloud file that is not on this device, "
                  "which a save copy would leave out.", from);
         ok = false;
     }
@@ -16247,6 +16553,43 @@ bool player_app_fonts_import_folder(PlayerApp *app, const char *folder) {
     if (!player_app_font_root(root, sizeof(root))) root[0] = '\0';
     bool ok = nk_font_import_folder(root, folder, NULL, &result, error, sizeof(error));
     return player_app_note_font_import(app, ok ? &result : NULL, error);
+}
+
+const GameRecord *player_app_fonts_disc(const PlayerApp *app) {
+    const GameRecord *game;
+    if (!player_app_selected_disc_id(app)) return NULL;
+    game = &app->games[app->selected_game_index];
+    if (game->is_sample || game->is_showcase_package || !game->iso_path[0]) return NULL;
+    return game;
+}
+
+bool player_app_fonts_import_from_disc(PlayerApp *app) {
+    const GameRecord *game;
+    NkPsarFontResult result = {0};
+    char root[NK_MAX_PATH];
+    bool ok;
+    if (!app || app->active_view != VIEW_PSP_FONTS) return false;
+    game = player_app_fonts_disc(app);
+    if (!game) {
+        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s",
+                 NK_UI_STR(SETTINGS_PSP_FONTS_SELECT_DISC));
+        app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
+        return false;
+    }
+    if (!player_app_font_root(root, sizeof(root))) root[0] = '\0';
+    ok = nk_psp_import_fonts(game->iso_path, true, root, &result);
+    if (ok) {
+        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s",
+                 result.message);
+        app->wizard.font_message_kind = !result.warning && result.count >= NK_FONT_PSP_FONT_COUNT
+                                            ? PLAYER_NOTE_DONE : PLAYER_NOTE_WARNING;
+    } else {
+        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s (%s)",
+                 result.message, result.status);
+        app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
+    }
+    player_app_refresh_font_status(app);
+    return ok;
 }
 
 /* How many bytes of text fit in max without cutting a UTF-8 character in two. */

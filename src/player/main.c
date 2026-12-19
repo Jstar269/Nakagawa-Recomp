@@ -2858,7 +2858,10 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_OPEN_CONTROLLER:
             player_app_set_view(app, VIEW_CONTROLLER_SETTINGS);
             break;
-        case PLAYER_UI_SETTINGS_OPEN_ONLINE: player_app_set_view(app, VIEW_ONLINE_SETTINGS); break;
+        case PLAYER_UI_SETTINGS_OPEN_ONLINE:
+            app->local_play_notice[0] = '\0';
+            player_app_set_view(app, VIEW_ONLINE_SETTINGS);
+            break;
         case PLAYER_UI_SETTINGS_OPEN_NOTICES: (void)player_app_open_prerequisite_about(app); break;
         case PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS:
             player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
@@ -2901,7 +2904,16 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_REFRESH_ONLINE_PLAY_SERVERS:
             player_online_play_list_start(app, true);
             break;
-        case PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON: (void)player_app_online_play_turn_on(app); break;
+        case PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON:
+            /* The card page shows one card: Local play's while local_play_card is set. */
+            if (app->local_play_card) (void)player_app_local_play_turn_on(app);
+            else (void)player_app_online_play_turn_on(app);
+            break;
+        case PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY:
+            /* Off: the card. On: off at once (#4085). */
+            player_app_set_local_play(app, !app->settings.local_play);
+            break;
+        case PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE: (void)player_app_local_play_card_host(app); break;
         case PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW: player_app_online_play_not_now(app); break;
         case PLAYER_UI_SETTINGS_NEW_CONSOLE_ID: player_online_play_new_console_id(app); break;
         case PLAYER_UI_SETTINGS_TOGGLE_ONLINE:
@@ -2938,6 +2950,16 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_set_view(app, VIEW_PSP_FONTS);
             break;
         case PLAYER_UI_SETTINGS_IMPORT_FONTS: app->request_font_folder_picker = true; break;
+        case PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS:
+            if (s_content_import && s_content_import->font) {
+                content_import_refused(app, true, "Wait for the current font import to finish.");
+            } else {
+                (void)player_app_fonts_import_from_disc(app);
+            }
+            break;
+        case PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS:
+            if (app->active_view == VIEW_PSP_FONTS) app->fonts_page_details = !app->fonts_page_details;
+            break;
         case PLAYER_UI_SETTINGS_REMOVE_FONTS: player_app_fonts_remove_imports(app); break;
         case PLAYER_UI_SETTINGS_PSP_FONTS: (void)player_app_fonts_import_from_psp(app); break;
         case PLAYER_UI_SETTINGS_NONE:

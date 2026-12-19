@@ -377,7 +377,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_WIZ_COPY_FAILED, FLOW_WIZ_GUIDED, FLOW_ERROR_STOP, FLOW_ERROR_CRASH,
                FLOW_DISC_CHECKING, FLOW_DISC_SUPPORTED,
                FLOW_DISC_UNTESTED, FLOW_DISC_FONTS, FLOW_DISC_IMPORTED, FLOW_DISC_BLOCKED, FLOW_DISC_UNSUPPORTED,
-               FLOW_DISC_GUIDED, FLOW_SETTINGS, FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_ONLINE_ON,
+               FLOW_DISC_GUIDED, FLOW_SETTINGS, FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_ONLINE_DEVICE,
+               FLOW_SETTINGS_ONLINE_ON,
                FLOW_SETTINGS_ONLINE_PLAY, FLOW_SETTINGS_ONLINE_PLAY_CARD,
                FLOW_SETTINGS_ONLINE_PLAY_SERVERS,
                /* RetroAchievements (#1316): its consent card and its sign-in form. */
@@ -464,6 +465,8 @@ static bool g_online_play_list_shipped = false;
 static const char *g_online_play_card_host = NULL;
 /* RetroAchievements' sign-in form (#1316): empty instead of filled in. */
 static bool g_ra_form_empty = false;
+/* The Online play card's page shows Local play's card (#4085), with this line, or none. */
+static const char *g_local_play_card_line = NULL;
 static void test_achievements_card_and_sign_in(void);
 static unsigned g_online_play_card_ports[2] = {0u, 0u};
 /* The server editor with a refused Done, and why (FLOW_NICKNAME_REFUSED). */
@@ -585,6 +588,8 @@ static PlayerUiAction draw_disc_case(NkUi *ui, FlowCase which) {
 
 static const char *const k_font_lines[18];
 static bool g_fonts_missing;
+static bool g_fonts_disc_added;
+static bool g_fonts_details;
 static const char k_no_fonts_summary[] =
     "None of the 18 PSP fonts is your PSP's original yet, so games show a stand-in that looks different.";
 
@@ -612,7 +617,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         NK_UI_STR(ADAPTER_MODE_ENHANCED), NK_UI_STR(ADAPTER_MODE_ACE)
     };
     memset(&settings, 0, sizeof(settings));
-    settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_ON ||
+    settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_DEVICE ||
+                    which == FLOW_SETTINGS_ONLINE_ON ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
                     which == FLOW_SETTINGS_ONLINE_NO_DISCORD
         ? PLAYER_UI_SETTINGS_PAGE_ONLINE
@@ -809,6 +815,11 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.online_play_card_data_port = g_online_play_card_ports[1];
     }
     if (g_online_play_note != NULL) settings.online_play_console_note = g_online_play_note;
+    if (g_local_play_card_line != NULL) {
+        settings.local_play_card = true;
+        settings.local_play_card_line = g_local_play_card_line;
+        settings.local_play_card_ready = g_local_play_card_line[0] != '\0';
+    }
     {
         /* The picker: the five shipped servers, the longest shipped name and host among them,
            then two from a (synthetic) downloaded list, one with a name too long for one line
@@ -898,6 +909,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             "Nakagawa couldn't reach GitHub. Check your internet connection and try again "
             "later. Nothing was changed.";
     }
+    if (which == FLOW_SETTINGS_ONLINE_DEVICE) settings.host = NK_HOST_ANDROID;
     if (which == FLOW_SETTINGS_FONTS || which == FLOW_SETTINGS_FONTS_DEVICE) {
         if (which == FLOW_SETTINGS_FONTS_DEVICE) settings.host = NK_HOST_ANDROID;
         for (size_t i = 0u; i < sizeof(k_font_lines) / sizeof(k_font_lines[0]); ++i) {
@@ -905,8 +917,9 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         }
         settings.font_message = g_fonts_missing ? NULL : "Imported 3 fonts from C:/synthetic/psp-fonts.";
         settings.font_message_kind = PLAYER_UI_NOTE_DONE;
-        settings.font_summary = g_fonts_missing ? k_no_fonts_summary
-            : "3 of the 18 PSP fonts are your PSP's originals; the rest show a stand-in that looks different.";
+        settings.font_own_count = g_fonts_missing ? 0 : 3;
+        settings.font_disc_title = g_fonts_disc_added ? "Synthetic disc" : NULL;
+        settings.font_details = g_fonts_details;
     }
     settings.tools[0] = k_settings_tools[0];
     settings.tools[1] = k_settings_tools[1];
@@ -4835,6 +4848,8 @@ static void test_settings_pages(void) {
          "the Discord status switch toggles it"},
         {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
          PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY, "Online play opens its page"},
+        {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE,
+         PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY, "the Local play switch asks for its card"},
         {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_TOGGLE,
          PLAYER_UI_SETTINGS_TOGGLE_ONLINE_PLAY, "the Online play switch asks for its card"},
         {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PRESET,
@@ -5341,13 +5356,24 @@ static void test_settings_pages(void) {
               strstr(dump, "For Test Game alone.") != NULL &&
               strstr(dump, "Library (16x)") != NULL &&
               strstr(dump, "Library (Enhanced)") != NULL &&
-              strstr(dump, "Texture pack folder") != NULL &&
+              strstr(dump, "Texture pack folder (Experimental)") != NULL &&
               strstr(dump, "\xE2\x80\xA6\"") == NULL,
           "a title page makes inherited values visible as Library values");
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_ADVANCED;
     CHECK(dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1200, dump, sizeof(dump)) &&
-              strstr(dump, "ACE ONLY") != NULL,
+              strstr(dump, "ACE ONLY") != NULL &&
+              strstr(dump, "Loading speed") != NULL,
           "Ace-only options carry a small condition tag");
+    g_enhanced_focus_id = PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_LOAD);
+    {
+        bool ok = dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1200, dump, sizeof(dump));
+        const char *panel = ok ? strstr(dump, "FOCUSED OPTION") : NULL;
+        const char *exp = panel != NULL ? strstr(panel, "Experimental.") : NULL;
+        const char *first = panel != NULL ? strstr(panel, "Automatic speeds up") : NULL;
+        CHECK(exp != NULL && first != NULL && exp < first,
+              "Loading speed panel description marks it Experimental before the old first words");
+    }
+    g_enhanced_focus_id = 0u;
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
     /* #2007: Settings has one row, which opens the page; the default and what Enhanced is live
        on that page. */
@@ -5390,10 +5416,17 @@ static void test_settings_pages(void) {
               activate_flow_button(PLAYER_UI_ID_SETTINGS_ONLINE_MODE, FLOW_SETTINGS_ONLINE).kind ==
                   PLAYER_UI_ACTION_NONE,
           "Online and developer shows one plain line instead of an inert online switch");
+    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
+              strstr(dump, "\"ONLINE PLAY: OFF\"") != NULL &&
+              strstr(dump, "ONLINE PLAY (EXPERIMENTAL)") == NULL,
+          "Online play stays plain on PC");
+    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE_DEVICE, dump, sizeof(dump)) &&
+              strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): OFF\"") != NULL,
+          "Online play carries the Experimental label on Android");
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "not encrypted") != NULL && strstr(dump, "SOCOM.CC") != NULL &&
               strstr(dump, "a4:c1:b2:c3:d4:e5") != NULL &&
-              strstr(dump, "your PC's hardware address") != NULL &&
+              strstr(dump, "your device's hardware address") != NULL &&
               strstr(dump, "\"PORT OFFSET: 10000\"") != NULL &&
               strstr(dump, "\"NEW CONSOLE ID\"") != NULL &&
               player_ui_server_accepts(':', NULL) && !player_ui_server_accepts(' ', NULL) &&
@@ -5421,6 +5454,43 @@ static void test_settings_pages(void) {
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 1280, 800, NULL, 0u) &&
               online_play_card_reads(1280, 800, 100, false),
           "the Online play card offers TURN ON, NOT NOW and CHANGE SERVER");
+    {
+        /* #4085: Local play's card names the address and the subnet that may join, what the
+           others receive, and offers TURN ON, NOT NOW, HOST HERE and JOIN ANOTHER DEVICE at the
+           smallest window, at both text sizes; with no usable address TURN ON is disabled. */
+        const int saved_text = g_flow_text_size_pct;
+        g_local_play_card_line =
+            "This device hosts the room at 192.168.1.20. Devices on 192.168.1.0/24 can join, "
+            "up to 16 players.";
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
+                  dump_says(dump, "Devices on 192.168.1.0/24 can join") &&
+                  strstr(dump, "\"TURN ON\"") != NULL && strstr(dump, "\"NOT NOW\"") != NULL &&
+                  strstr(dump, "\"HOST HERE\"") != NULL &&
+                  strstr(dump, "\"JOIN ANOTHER DEVICE\"") != NULL &&
+                  strstr(dump, "CHANGE SERVER") == NULL,
+              "the Local play card names the host's subnet and offers its four buttons at 960 x 540");
+        /* At Larger text it scrolls, as Online play's card does; nothing runs off the window. */
+        g_flow_text_size_pct = 150;
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, NULL, 0u),
+              "the Local play card fits 960 x 540 at 150% text");
+        g_flow_text_size_pct = saved_text;
+        CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE,
+                                                  FLOW_SETTINGS_ONLINE_PLAY_CARD),
+                             PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE) &&
+                  settings_op_is(activate_flow_button(PLAYER_UI_ID_LOCAL_PLAY_JOIN,
+                                                      FLOW_SETTINGS_ONLINE_PLAY_CARD),
+                                 PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN) &&
+                  settings_op_is(activate_flow_button(PLAYER_UI_ID_ONLINE_PLAY_TURN_ON,
+                                                      FLOW_SETTINGS_ONLINE_PLAY_CARD),
+                                 PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON),
+              "the Local play card's HOST HERE, JOIN ANOTHER DEVICE and TURN ON ask for theirs");
+        g_local_play_card_line = "";
+        CHECK(!settings_op_is(activate_flow_button(PLAYER_UI_ID_ONLINE_PLAY_TURN_ON,
+                                                   FLOW_SETTINGS_ONLINE_PLAY_CARD),
+                              PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON),
+              "with no usable address the Local play card's TURN ON does nothing");
+        g_local_play_card_line = NULL;
+    }
     test_achievements_card_and_sign_in();
     {
         /* The picker scrolls once it lists more than a few servers: each of these shows
@@ -5442,6 +5512,10 @@ static void test_settings_pages(void) {
               strstr(dump, "\"DOWNLOAD COVER ART: OFF\"") != NULL &&
               strstr(dump, "thumbnails.libretro.com") != NULL,
           "Online and developer offers Discord status and opt-in cover art, off by default");
+    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
+              strstr(dump, "\"LOCAL PLAY: OFF\"") != NULL &&
+              dump_says(dump, "Off: nothing listens or connects."),
+          "Online and developer offers Local play (#4085), off by default");
     {
         /* Focus reaches every active row in order, including Cheat database. */
         static const NkUiId expected_order[] = {
@@ -5449,6 +5523,7 @@ static void test_settings_pages(void) {
             PLAYER_UI_ID_SETTINGS_DISCORD,
             PLAYER_UI_ID_SETTINGS_NICKNAME,
             PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
+            PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE,
             PLAYER_UI_ID_SETTINGS_COVER_ART,
             PLAYER_UI_ID_SETTINGS_CHEATS,
             PLAYER_UI_ID_SETTINGS_CHEAT_DB,
@@ -5489,6 +5564,7 @@ static void test_settings_pages(void) {
             PLAYER_UI_ID_SETTINGS_DISCORD,
             PLAYER_UI_ID_SETTINGS_NICKNAME,
             PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
+            PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE,
             PLAYER_UI_ID_SETTINGS_COVER_ART,
             PLAYER_UI_ID_SETTINGS_CHEATS,
             PLAYER_UI_ID_SETTINGS_CHEAT_DB,
@@ -5870,10 +5946,35 @@ static void test_settings_pages(void) {
           "a download refused at its signature offers the release page and Check again");
 }
 
-/* Walkthrough blocker: Settings > PSP fonts imports and removes the user's
-   PSP fonts and shows every slot's status, with the plain hint. */
+/* Settings > PSP fonts requires a selected disc and an explicit action.
+   The per-file list is available on request. */
 static void test_psp_fonts_page(void) {
     static char dump[CASE_DUMP_CAP];
+    CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) &&
+              strstr(dump, "Experimental") != NULL &&
+              strstr(dump, "GET FONTS FROM A GAME DISC") != NULL &&
+              strstr(dump, "Other ways") != NULL,
+          "PSP fonts offers an Experimental game-disc import and keeps other ways");
+    CHECK(strstr(dump, "Select a game disc in your library first.") != NULL &&
+              strstr(dump, "Japanese: synthetic fallback") == NULL &&
+              strstr(dump, "ltn15.pgf") == NULL,
+          "a closed details list hides individual files");
+    CHECK(activate_flow_button(PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS,
+                               FLOW_SETTINGS_FONTS).kind == PLAYER_UI_ACTION_NONE,
+          "the disc button cannot start without a selected disc");
+    g_fonts_disc_added = true;
+    CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) &&
+              strstr(dump, "Synthetic disc") != NULL,
+          "the selected disc is named before the import");
+    CHECK((PlayerUiSettingsOp)activate_flow_button(PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS,
+                                                   FLOW_SETTINGS_FONTS).primary ==
+              PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS,
+          "pressing the disc button asks for the explicit disc import");
+    g_fonts_disc_added = false;
+    CHECK((PlayerUiSettingsOp)activate_flow_button(PLAYER_UI_ID_SETTINGS_FONT_DETAILS,
+                                                   FLOW_SETTINGS_FONTS).primary ==
+              PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS,
+          "Show details toggles the per-file list");
     CHECK(activate_flow_button(PLAYER_UI_ID_SETTINGS_FONTS, FLOW_SETTINGS).kind ==
               PLAYER_UI_ACTION_SETTINGS &&
               (PlayerUiSettingsOp)activate_flow_button(PLAYER_UI_ID_SETTINGS_FONTS,
@@ -5893,34 +5994,44 @@ static void test_psp_fonts_page(void) {
               PLAYER_UI_SETTINGS_REMOVE_FONTS,
           "Remove imported fonts removes them");
     CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) &&
-              strstr(dump, "Optional.") != NULL && strstr(dump, "flash0:/font") != NULL &&
-              /* The dump holds one run per wrapped line, so each phrase is short
-                 enough to stay on one line. */
-              strstr(dump, "Copying the") != NULL &&
-              strstr(dump, "fonts from your PSP") != NULL &&
-              /* #2005: what a player without the PSP's fonts sees, before they decide.
-                 The Latin stand-ins have the PSP's Cyrillic letters; only rare Japanese
-                 and Korean characters are missing. */
+              strstr(dump, "3 of 18 PSP fonts imported.") != NULL &&
+              strstr(dump, "Optional.") != NULL &&
+              strstr(dump, "Copying the") != NULL && strstr(dump, "fonts from your PSP") != NULL &&
               strstr(dump, "Cyrillic") == NULL && strstr(dump, "rarely used characters") != NULL &&
-              strstr(dump, "Japanese and Korean fonts") != NULL &&
-              strstr(dump, "narrower") != NULL &&
-              strstr(dump, "Japanese: synthetic fallback") != NULL &&
-              strstr(dump, "Korean: synthetic fallback") != NULL &&
-              strstr(dump, "Latin 16: synthetic fallback") != NULL &&
+              strstr(dump, "Japanese and Korean fonts") != NULL && strstr(dump, "narrower") != NULL &&
+              strstr(dump, "flash0:/font") != NULL &&
               strstr(dump, "Imported 3 fonts") != NULL,
-          "the page says the fonts are optional, how to copy them, and every slot's status");
+          "the page shows the aggregate status and keeps the folder import instructions");
+
+    {
+        static const char *const slots[] = {"Japanese: synthetic fallback", "Korean: synthetic fallback",
+                                            "Latin 16: synthetic fallback"};
+        g_fonts_details = true;
+        CHECK(flow_case_text_whole_by_id(FLOW_SETTINGS_FONTS, 1280, 720, FLOW_ID_CARD,
+                                         slots, sizeof(slots) / sizeof(slots[0]), NULL),
+              "expanded details show the stand-in status through the last Latin slot");
+        g_fonts_details = false;
+    }
 
     /* #4315: with no imports, the first and last slots carry nk_font's full instruction.
        Read the scrolling card to the end and reject an ellipsis on either row. */
     {
         static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {640, 480}};
         static const char *const words[] = {"Japanese:", "Import", "font.", "Korean:", "Import", "font."};
+        static const char *const files[] = {"jpn0.pgf", "ltn0.pgf", "ltn15.pgf", "kr0.pgf"};
         const NkUiId set = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x0010E0u);
         const NkUiId wiz = NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x001060u);
         const NkUiId settings[] = {set, set, set, set + 17u, set + 17u, set + 17u};
         const NkUiId wizard[] = {wiz, wiz, wiz, wiz + 17u, wiz + 17u, wiz + 17u};
         int saved = g_flow_text_size_pct;
         g_fonts_missing = true;
+        CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) &&
+                  strstr(dump, "Using stand-in fonts") != NULL,
+              "the summary identifies stand-in fonts when none came from the PSP");
+        g_fonts_details = true;
+        CHECK(flow_case_text_whole_by_id(FLOW_SETTINGS_FONTS, 960, 540, FLOW_ID_CARD,
+                                         files, sizeof(files) / sizeof(files[0]), NULL),
+              "the expanded details list names the Japanese, Latin and Korean files");
         for (int pct = 100; pct <= 150; pct += 25) {
             g_flow_text_size_pct = pct;
             for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
@@ -5932,6 +6043,7 @@ static void test_psp_fonts_page(void) {
                       "the wizard shows the Japanese and Korean font instructions whole");
             }
         }
+        g_fonts_details = false;
         g_fonts_missing = false;
         g_flow_text_size_pct = saved;
     }
@@ -7661,7 +7773,7 @@ static void test_enhanced_walk_at_every_text_size(void) {
                 if (tab == PLAYER_UI_ENHANCED_GROUP_PICTURE &&
                     pages[g] == FLOW_SETTINGS_ACE_TITLE) {
                     stops[count] = PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE;
-                    names[count++] = "Texture pack folder";
+                    names[count++] = "Texture pack folder (Experimental)";
                 }
                 stops[count] = PLAYER_UI_ID_SETTINGS_BACK;
                 names[count++] = "Back";
@@ -11033,6 +11145,39 @@ static void test_small_text_colours(void) {
         double wave = (enhanced_luminance(note_rgba) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05);
         CHECK(enhanced_contrast(note_rgba, theme.surface) >= 4.5 && wave >= 4.5,
               "Love All credits note reaches 4.5:1 on the ground and the brightest wave");
+
+        /* #4773: About's footnotes over the waves (source commit and data folder) and its
+           credits note inside the card reach 4.5:1 in every launcher theme. */
+        {
+            PlayerUiAboutModel about = {0};
+            about.logical_width = 1280.0f;
+            about.logical_height = 800.0f;
+            about.build_commit = "0123abc";
+            about.data_root_line = "Data folder: C:\\example";
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_about(ui, &about);
+            draw = end_frame(ui);
+            const NkUiId over_waves[2] = {
+                NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x00002Du),
+                NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x00002Fu)
+            };
+            for (size_t f = 0u; f < 2u; ++f) {
+                const NkUiDrawCmd *foot = find_command(draw, over_waves[f], NK_UI_DRAW_TEXT, 0u);
+                uint32_t foot_rgba = foot != NULL ? foot->rgba_pm : 0u;
+                double foot_wave =
+                    (enhanced_luminance(foot_rgba) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05);
+                CHECK(foot != NULL, "About draws its over-wave footnote");
+                CHECK(foot_rgba == theme.muted, "About over-wave footnote uses muted text");
+                CHECK(enhanced_contrast(foot_rgba, theme.surface) >= 4.5 && foot_wave >= 4.5,
+                      "About over-wave footnote reaches 4.5:1 on the ground and brightest wave");
+            }
+            const NkUiDrawCmd *credits_note = find_command(draw, 0x500003F0u, NK_UI_DRAW_TEXT, 0u);
+            uint32_t credits_rgba = credits_note != NULL ? credits_note->rgba_pm : 0u;
+            CHECK(credits_note != NULL, "About draws its credits note inside the card");
+            CHECK(credits_rgba == theme.muted, "About credits note uses muted text");
+            CHECK(enhanced_contrast(credits_rgba, theme.surface_raised) >= 4.5,
+                  "About credits note reaches 4.5:1 on its card");
+        }
         nk_ui_destroy(ui);
     }
 }
@@ -11302,6 +11447,8 @@ static void test_settings_switch_held_press(int w, int h, int pct, bool touch) {
 typedef struct { FlowCase which; int tab, w, h, pct; NkUiId id; int x0, y0, x1, y1; } SwitchPagePlace;
 static const SwitchPagePlace k_switch_page_places[] = {
 /* SWITCH_PAGE_PLACES_BEGIN (generated by the probe of origin/main) */
+/* The Online page rows 0x455C, 0x4563 and 0x4565 sit one row lower than on origin/main: the Local play
+   switch (#4085) is a new row above them. Every other place is origin/main's. */
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x00462Fu, 324, 277, 436, 321},
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x004634u, 324, 427, 436, 471},
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x004635u, 324, 477, 436, 521},
@@ -11310,9 +11457,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 1280, 720, 100, 0x60000021u, 210, 193, 1070, 536},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004515u, 304, 225, 551, 269},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 275, 551, 319},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 425, 551, 469},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 475, 551, 519},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 525, 551, 569},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 475, 551, 519},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 525, 551, 569},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 575, 551, 619},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x00456Du, 304, 267, 524, 311},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
@@ -11363,9 +11510,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 100, 0x60000021u, 158, 144, 803, 402},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004515u, 228, 169, 420, 202},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004556u, 228, 206, 420, 239},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 319, 420, 352},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 356, 420, 389},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 394, 420, 427},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 356, 420, 389},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 394, 420, 427},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 431, 420, 464},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x00456Du, 228, 200, 393, 233},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
@@ -11416,9 +11563,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 150, 0x60000021u, 158, 100, 803, 446},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004515u, 228, 193, 497, 226},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004556u, 228, 290, 497, 323},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 607, 497, 640},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 704, 497, 737},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 826, 497, 859},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 704, 497, 737},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 802, 497, 835},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 923, 497, 956},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x00456Du, 228, 265, 430, 298},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
@@ -11469,9 +11616,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 640, 480, 150, 0x60000021u, 105, 127, 535, 357},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004515u, 152, 129, 335, 151},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004556u, 152, 194, 335, 216},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 405, 335, 427},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 470, 335, 492},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 551, 335, 573},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 470, 335, 492},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 535, 335, 557},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 616, 335, 638},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x00456Du, 152, 177, 289, 199},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
@@ -13427,6 +13574,21 @@ static void test_stalled_game_offers_stop_once(void) {
     CHECK(strstr(dump, "only a black screen") != NULL, "a dark-picture card names the black screen");
     CHECK(strstr(dump, "hasn't drawn anything new") == NULL, "a dark-picture card drops the no-frames text");
     CHECK(strstr(dump, "KEEP WAITING") != NULL, "the dark-picture card keeps Keep waiting");
+    model.stalled_game_dark_picture = false;
+    model.startup_stop = "PGD_SETUP_UNAVAILABLE";
+    model.host = NK_HOST_ANDROID;
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        (void)end_frame(ui);
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "PGD_SETUP_UNAVAILABLE") && strstr(dump, "DETAILS"),
+          "a named startup stop puts the code under Details");
+    CHECK(strstr(dump, "QUIT TO LIBRARY") && !strstr(dump, "KEEP WAITING") &&
+          !strstr(dump, "STOP GAME"), "only Quit to library ends a named startup stop");
+    CHECK(activate_title_button(PLAYER_UI_ID_TITLE_STALL_STOP_GAME, &model).kind ==
+              PLAYER_UI_ACTION_STALL_STOP_GAME, "Quit to library reaches the notice action");
     nk_ui_destroy(ui);
 }
 
@@ -14042,6 +14204,9 @@ static void check_saves_folder(NkUi *ui, PlayerUiSavesModel saves) {
         (void)player_ui_screen_saves(ui, &saves);
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, saves.has_saves ? "Backups are copies on this device."
+                                               : NK_UI_EN_REMOVE_SAVES_EMPTY),
+              "Saves describes local backups only when there are saves");
         CHECK((strstr(dump, "OPEN SAVE FOLDER") != NULL) == !android,
               "only desktop Saves cards show Open save folder");
         push_nav(ui, NK_UI_DIR_RIGHT);
@@ -16432,6 +16597,31 @@ static void test_package_actions_by_host(NkUi *ui) {
     }
 }
 
+/* These lines are shared by Android and desktop. Check the full English
+   strings, including text below the scroll area or beyond a clamp. */
+static void test_shared_device_words(void) {
+    static const char *const lines[] = {
+        NK_UI_EN_SHARED_DEVELOPER_DESCRIPTION,
+        NK_UI_EN_SHARED_NICKNAME_DESCRIPTION,
+        NK_UI_EN_SHARED_ONLINE_PLAY_CUSTOM_SERVER,
+        NK_UI_EN_FORM_SERVER_ADDRESS_HELP,
+        NK_UI_EN_SETTINGS_ONLINE_PLAY_NO_CONSOLE_ID,
+        NK_UI_EN_SETTINGS_ONLINE_PLAY_CONSOLE_ID_FORMAT,
+        NK_UI_EN_SETTINGS_ONLINE_CONSENT_CONSOLE_ID,
+        NK_UI_EN_SETTINGS_ONLINE_CONSENT_UNSHARED_DATA,
+        NK_UI_EN_DEVLOG_PRIVACY_NOTE,
+        NK_UI_EN_REMOVE_SAVES_USAGE_FORMAT,
+        NK_UI_EN_SETTINGS_UPDATE_LEAD,
+        NK_UI_EN_SETTINGS_REPORT_LEAD,
+        NK_UI_EN_SETTINGS_FACTORY_RESET_NO_USER_DATA,
+    };
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        CHECK(!strstr(lines[i], "this PC") && !strstr(lines[i], "your PC") &&
+                  !strstr(lines[i], "PC's") && !strstr(lines[i], "computer"),
+              lines[i]);
+    }
+}
+
 static void test_host_words_on_android(void) {
     NkUiTextBackend text = screen_test_text_backend();
     NkUiConfig config;
@@ -16476,7 +16666,7 @@ static void test_host_words_on_android(void) {
               strstr(frame, "\"TEST THIS DEVICE\"") != NULL,
           "on Android the empty library says this device and offers no drop");
 
-    for (step = 0; step <= 2; step += 2) { /* welcome, then choose a disc */
+    for (step = 0; step <= 2; ++step) { /* welcome, options, then choose a disc */
         memset(&wizard, 0, sizeof(wizard));
         wizard.step = step;
         wizard.logical_width = 1280.0f;
@@ -16497,6 +16687,9 @@ static void test_host_words_on_android(void) {
                       strstr(dump, "A device with a recent graphics driver") != NULL &&
                       strstr(dump, "Touch, a controller, or a keyboard and mouse") != NULL,
                   "on Android the welcome step names the device and its inputs");
+        } else if (step == 1) {
+            CHECK(dump_says(dump, NK_UI_EN_SHARED_DEVELOPER_DESCRIPTION),
+                  "the Android wizard shows the shared developer log description");
         } else {
             CHECK(strstr(dump, "\"Choose a disc image below.\"") != NULL,
                   "on Android the choose step only says to choose");
@@ -16507,10 +16700,15 @@ static void test_host_words_on_android(void) {
         (void)player_ui_screen_wizard(ui, &wizard);
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
-        CHECK(step == 0 ? strstr(dump, "Your games stay on this PC.") != NULL &&
-                              strstr(dump, "Keyboard and mouse, or a controller") != NULL
-                        : strstr(dump, "or drop an .iso file onto this window.") != NULL,
-              "a PC's wizard keeps its words");
+        if (step == 1) {
+            CHECK(dump_says(dump, NK_UI_EN_SHARED_DEVELOPER_DESCRIPTION),
+                  "the desktop wizard shows the shared developer log description");
+        } else {
+            CHECK(step == 0 ? strstr(dump, "Your games stay on this PC.") != NULL &&
+                                  strstr(dump, "Keyboard and mouse, or a controller") != NULL
+                            : strstr(dump, "or drop an .iso file onto this window.") != NULL,
+                  "a PC's wizard keeps its words");
+        }
     }
 
     memset(&title, 0, sizeof(title));
@@ -18013,6 +18211,7 @@ int main(int argc, char **argv) {
     test_disc_verify_line_badge_and_note();
     test_binding_labels_fit();
     test_input_chip_words();
+    test_shared_device_words();
     test_android_inbox_page();
     test_host_words_on_android();
     test_android_fonts_offer_no_psp_search();
