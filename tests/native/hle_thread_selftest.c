@@ -1120,6 +1120,8 @@ void sr_perf_get_hud_frames(double *game_fps, double *vblanks_per_frame) {
     *game_fps = *vblanks_per_frame = 0.0;
 }
 void sr_perf_present_wait(uint64_t started_ns) { (void)started_ns; }
+void sr_perf_present_acquire(uint64_t started_ns) { (void)started_ns; }
+void sr_perf_present_queue(uint64_t started_ns) { (void)started_ns; }
 void sr_perf_present_submit(void) {}
 void sr_perf_present_done(uint64_t started_ns, int result) { (void)started_ns; (void)result; }
 #endif
