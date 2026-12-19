@@ -2712,7 +2712,9 @@ static void test_bundled_license_documents(void) {
     n = snprintf(desktop_bin, sizeof(desktop_bin), "%s%cbin", desktop_dir, sep);
     assert(n > 0 && (size_t)n < sizeof(desktop_bin));
     assert(nk_platform_mkdir_p(desktop_bin));
-    n = snprintf(empty_dir, sizeof(empty_dir), "%s%cempty_install", base, sep);
+    /* Two levels under base, so the lookup's ../ and ../../ candidates stay inside this
+       test's own folder and never reach build/, where a package step stages NOTICE.md. */
+    n = snprintf(empty_dir, sizeof(empty_dir), "%s%cempty%cinstall", base, sep, sep);
     assert(n > 0 && (size_t)n < sizeof(empty_dir));
     assert(nk_platform_mkdir_p(empty_dir));
 
