@@ -5807,7 +5807,7 @@ class NativePlayerUiTests(unittest.TestCase):
         focus = self.SETTINGS_FOCUS
         to_switch = (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
                      ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-                     ("KEY_DOWN",) * 6 + ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
+                     ("KEY_DOWN",) * 7 + ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
         not_now = self.next_ui_run("settings", to_switch + ("KEY_RETURN", "WAIT_MS=200"))
         said = self.achievements_said(not_now)
         trail = self.focus_trail(not_now)
@@ -7610,7 +7610,7 @@ class NativePlayerUiTests(unittest.TestCase):
         # ends at the window's foot bar, so (322, 600) is on it at 100% and at 150% text.
         click_back = ("MOUSE_MOVE=322,600", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
                       "WAIT_MS=500")
-        rows_below = 7 if os.name == "nt" else 6  # the rows under Developer mode; the switch for
+        rows_below = 8 if os.name == "nt" else 7  # the rows under Developer mode; the switch for
         # Achievements is disabled off Windows
         to_last_row = ("KEY_DOWN", "WAIT_MS=40") * rows_below
         for text_size in (100, 150):
@@ -7671,7 +7671,7 @@ class NativePlayerUiTests(unittest.TestCase):
             # Developer, Nickname, Online play, Local play, Cover art, News, Cheats, the Windows
             # Achievements switch (disabled on other hosts), then Cheat database.
             open_page = (
-                ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (7 if os.name == "nt" else 6)
+                ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (8 if os.name == "nt" else 7)
                 + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
             )
             first_click = ("KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000")
@@ -7767,7 +7767,7 @@ class NativePlayerUiTests(unittest.TestCase):
             return re.findall(r"next_ui_cheat_db (ok=.*)", str(run["stdout"]))
 
         open_page = (
-            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (7 if os.name == "nt" else 6)
+            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (8 if os.name == "nt" else 7)
             + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
         )
         confirm_download = (
