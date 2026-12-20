@@ -1793,6 +1793,61 @@ def run_on_a_desktop_of_its_own(
             info.dwProcessId, shown)
 
 
+def shown_window_frames(events: str, package_dir: Path, frame_count: int) -> list[int]:
+    """Read only the presenter captures identified by accepted presents in the trace."""
+    # Windowed FBSNAP keeps each presenter capture by vblank instead of rotating eight files.
+    presents = re.findall(r"\bHOST_PRESENT_SUBMITTED f=(\d+) buf=", events)
+    if len(presents) != frame_count or len(set(presents)) != frame_count:
+        raise RuntimeError(f"missing or ambiguous accepted presents: {presents}")
+    captures = re.findall(r"\bFBSNAP f=(\d+) swapchain capture -> frame_v\1\.ppm \(result=1\)", events)
+    if captures != presents:
+        raise RuntimeError(f"each accepted present needs its own presenter capture: {presents} vs {captures}")
+    frames = [
+        display_smoke_generator._require_exact_present_pixels(
+            package_dir / f"frame_v{vblank}.ppm", frame_count, f"shown-window present at vblank {vblank}"
+        )
+        for vblank in presents
+    ]
+    if frames[0] != 0:
+        raise RuntimeError(f"the first accepted present must show guest frame 0, saw {frames[0]}")
+    return frames
+
+
+class TestShownWindowEvidence(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.package = Path(temp.name)
+        self.events = (
+            "HOST_PRESENT_SUBMITTED f=10 buf=0x04000000 fmt=3 stride=512\n"
+            "FBSNAP f=10 swapchain capture -> frame_v10.ppm (result=1)\n"
+            "HOST_PRESENT_SUBMITTED f=11 buf=0x04080000 fmt=3 stride=512\n"
+            "FBSNAP f=11 swapchain capture -> frame_v11.ppm (result=1)\n"
+        )
+
+    def frame(self, name: str, index: int) -> None:
+        width, height = display_smoke_generator.DISPLAY_WIDTH, display_smoke_generator.DISPLAY_HEIGHT
+        (self.package / name).write_bytes(
+            f"P6\n{width} {height}\n255\n".encode("ascii")
+            + display_smoke_generator._expected_present_pixels(index)
+        )
+
+    def test_missing_first_presenter_capture_cannot_use_guest_dump(self) -> None:
+        self.frame("snap_v10.ppm", 0)
+        self.frame("frame_v11.ppm", 1)
+        events = self.events.replace("frame_v10.ppm (result=1)", "SKIPPED (no present serviced this frame)")
+        with self.assertRaisesRegex(RuntimeError, "each accepted present needs its own presenter capture"):
+            shown_window_frames(events, self.package, 2)
+
+    def test_first_presenter_capture_must_be_guest_frame_zero(self) -> None:
+        self.frame("frame_v10.ppm", 1)
+        self.frame("frame_v11.ppm", 1)
+        with self.assertRaisesRegex(RuntimeError, "first accepted present must show guest frame 0"):
+            shown_window_frames(self.events, self.package, 2)
+        self.frame("frame_v10.ppm", 0)
+        self.assertEqual(shown_window_frames(self.events, self.package, 2), [0, 1])
+
+
 class TestPlayerPackageRoute(unittest.TestCase):
     binary_dir: ClassVar[Path]  # One scratch build root is assigned for the class.
     object_snapshot: ClassVar[Path]  # The class's compiled objects; see keep_object_cache.
@@ -3393,10 +3448,14 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.write_player_library()
 
         package_dir = self.user_root / "packages" / DISC_ID
-        legacy_snapshots = "snap_[0-9]*.ppm"
-        self.assertEqual(sorted(package_dir.glob(legacy_snapshots)), [])
-        launched = self.run_launch(self.sandbox / "shown-perf.csv", accept_presented_frames=FRAMES,
-                                   extra_environment={"SR_FBSNAP": "1"}, own_desktop=True)
+        self.assertEqual(sorted(package_dir.glob("frame_v*.ppm")), [])
+        launched = self.run_launch(
+            self.sandbox / "shown-perf.csv", accept_presented_frames=FRAMES,
+            extra_environment={
+                "SR_FBSNAP": "1", "SR_FBSNAP_AFTER": "0", "SR_FBSNAP_WINDOWS": "1-4294967295",
+                "SR_PRESENT_TRACE": "1",
+            }, own_desktop=True,
+        )
         output = launched.stdout + launched.stderr
         self.assertEqual(launched.returncode, 0, output[-4000:])
         self.assertIn("[PLAYER] Launch index 0: PLAY NOW available", launched.stdout)
@@ -3417,18 +3476,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertNotIn("backend=offscreen", events)
         self.assertIn(f"BOOT_EVENT phase=headless_acceptance status=PASS presented_frames={FRAMES}",
                       events)
-        # The frames it presented, the first one included, are the guest's own, recomputed by
-        # the fixture's oracle, and they advance up to its last frame.
-        snapshots = sorted(package_dir.glob(legacy_snapshots))
-        self.assertTrue(snapshots, "the launch presented no frame the runtime could snapshot")
-        frames_seen = set()
-        for snapshot in snapshots:
-            try:
-                frames_seen.add(display_smoke_generator._require_exact_present_pixels(
-                    snapshot, FRAMES, f"shown-window launch {snapshot.name}"))
-            except RuntimeError as exc:
-                self.fail(str(exc))
-        self.assertGreater(len(frames_seen), 1, f"the guest's frames never advanced: {frames_seen}")
+        try:
+            frames_seen = shown_window_frames(events, package_dir, FRAMES)
+        except RuntimeError as exc:
+            self.fail(str(exc))
+        self.assertGreater(len(set(frames_seen)), 1, f"the guest's frames never advanced: {frames_seen}")
         self.assertIn(FRAMES - 1, frames_seen, f"the guest's last frame was not presented: {frames_seen}")
 
     def test_catalogued_display_smoke_plan_matches_main_bytes(self):
