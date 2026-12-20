@@ -67,6 +67,10 @@ Windows 11 (64-bit) with a Vulkan graphics card, build tools included
 code-signed, so Windows may warn you the first time
 ([how to check the download](docs/RELEASE_NOTES_v0.0.4.md#checking-your-download)).
 
+On Android, when a release carries its APK, [Obtainium](https://github.com/ImranR98/Obtainium) can install it and
+keep it up to date: on the device, open `obtainium://add/https://github.com/Jstar269/Nakagawa-Recomp`
+([where Nakagawa is published](docs/PUBLISHING.md)).
+
 No game at hand? The library's **Test this PC** row has two demos that need no game files:
 
 <div align="center">

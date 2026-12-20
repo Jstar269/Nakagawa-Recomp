@@ -19,6 +19,20 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
 
+    <!-- A package build on the device (#5103): BuildService keeps it going with the screen off,
+         as a dataSync foreground service ("local file processing") holding a partial wake lock,
+         and shows its progress in a notification. Android 13 and later ask for notifications when
+         the first build starts; a refusal leaves the service running without one. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Local play (#5103): Android 17 blocks TCP and UDP to the home network for an app that
+         targets it until the user allows Nearby devices. Asked for when Local play is turned on.
+         No NEARBY_WIFI_DEVICES and no location: Local play opens plain sockets by address and
+         uses no Wi-Fi API, scan, broadcast or multicast. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+
     <!-- NoActionBar: the activities draw only SDL's surface, so the default theme's title bar
          ("Nakagawa", about 270 px on a phone) would only cover the top of the player.
          appCategory="game": the system groups the app with games, and on Android 16 and later a
@@ -73,5 +87,12 @@
             android:screenOrientation="sensorLandscape"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:preferMinimalPostProcessing="true" />
+
+        <!-- Keeps a package build going while the screen is off (BuildService, #5103). In the
+             main process, whose child the build is. -->
+        <service
+            android:name=".BuildService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

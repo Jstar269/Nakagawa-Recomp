@@ -240,6 +240,11 @@ typedef struct {
    instead, and a tap on it does what the action's key does (nk_ui_prompt_tap). */
 void nk_ui_prompt_bar(NkUi *ui, NkUiId id, const char *hint,
                       const NkUiPromptItem *items, size_t count);
+/* Whether `hint` fits on the prompt bar's one line beside these prompts, at the current text
+   size and window. A screen whose hint would end in an ellipsis there can show it on its own
+   page instead (#5002). An empty hint fits. */
+bool nk_ui_prompt_bar_hint_fits(NkUi *ui, const char *hint, const NkUiPromptItem *items,
+                                size_t count);
 
 /* The input chip text for the current prompt style. */
 const char *nk_ui_input_label(NkUiPromptStyle style);
