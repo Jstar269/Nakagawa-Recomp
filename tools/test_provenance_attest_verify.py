@@ -4430,6 +4430,25 @@ class _PolicyDeltaV4Fixture(_PolicyDeltaFixture):
             self.repo.write(path, raw)
         return self.repo.commit(message)
 
+    def _keys(self, base: str, head: str) -> tuple[str, str]:
+        return (verifier.policy_delta_key_v4(repo=self.repo.root, base_rev=base, candidate_rev=head),
+                verifier.policy_delta_key_v4_residual(repo=self.repo.root, base_rev=base, candidate_rev=head))
+
+    def _adopt(self, head: str, base: str, authority: Path | None) -> str:
+        """Commit the controls the attestation generates for ``head``, whatever its verdict."""
+        self.repo.branch(f"adopted-{head[:12]}", head)
+        self._attest(head, base, authority)
+        out = self.outside / "generated"
+        hook, self.repo.before_commit = self.repo.before_commit, None
+        self.repo.write(verifier.LEDGER_PATH, (out / verifier.LEDGER_OUTPUT_NAME).read_bytes())
+        self.repo.write(verifier.EXPORT_PATH, (out / verifier.EXPORT_PATH).read_bytes())
+        adopted = self.repo.commit("adopt the generated controls")
+        self.repo.before_commit = hook
+        return adopted
+
+    def _fatal(self, verdict: dict) -> set[str]:
+        return {finding["code"] for finding in verdict["findings"] if finding["fatal"]}
+
 
 class PolicyDeltaV4Tests(_PolicyDeltaV4Fixture):
     """V4 policy-delta authority: an admission binds each added path to its origin claim.
@@ -5098,10 +5117,6 @@ class TestFileClassRuleAttestationTests(_PolicyDeltaV4Fixture):
     TEST_PY = "tools/test_widget_rule.py"
     RECORDED = "tools/test_recorded_rule.py"
 
-    def _keys(self, base: str, head: str) -> tuple[str, str]:
-        return (verifier.policy_delta_key_v4(repo=self.repo.root, base_rev=base, candidate_rev=head),
-                verifier.policy_delta_key_v4_residual(repo=self.repo.root, base_rev=base, candidate_rev=head))
-
     def _residual_v4(self, base: str, head: str, label: str = "residual") -> Path:
         """The V4 delta an admission made with the rule writes: the change without the rule's tests."""
         blobs = verifier.read_tree(self.repo.root, verifier._rev_tree(self.repo.root, head))
@@ -5119,21 +5134,6 @@ class TestFileClassRuleAttestationTests(_PolicyDeltaV4Fixture):
         path = self.outside / f"{label}-{name}.json"
         path.write_bytes(provenance_ledger.policy_delta_v3_bytes(document))
         return path
-
-    def _adopt(self, head: str, base: str, authority: Path | None) -> str:
-        """Commit the controls the attestation generates for ``head``, whatever its verdict."""
-        self.repo.branch(f"adopted-{head[:12]}", head)
-        self._attest(head, base, authority)
-        out = self.outside / "generated"
-        hook, self.repo.before_commit = self.repo.before_commit, None
-        self.repo.write(verifier.LEDGER_PATH, (out / verifier.LEDGER_OUTPUT_NAME).read_bytes())
-        self.repo.write(verifier.EXPORT_PATH, (out / verifier.EXPORT_PATH).read_bytes())
-        adopted = self.repo.commit("adopt the generated controls")
-        self.repo.before_commit = hook
-        return adopted
-
-    def _fatal(self, verdict: dict) -> set[str]:
-        return {finding["code"] for finding in verdict["findings"] if finding["fatal"]}
 
     # -- must pass ------------------------------------------------------------
 
@@ -5376,10 +5376,6 @@ class DocumentationClassRuleAttestationTests(_PolicyDeltaV4Fixture):
     INDEX = "docs/README.md"
     INDEX_HEAD = b"# Documentation\n\n| Document | Status | Purpose |\n| --- | --- | --- |\n| `notes.md` | CURRENT | Notes |\n"
     LISTED = INDEX_HEAD + b"| `WIDGET_GUIDE.md` | CURRENT | Widget guide |\n"
-
-    _keys = TestFileClassRuleAttestationTests._keys
-    _adopt = TestFileClassRuleAttestationTests._adopt
-    _fatal = TestFileClassRuleAttestationTests._fatal
 
     def _indexed_base(self) -> str:
         """Land the page index, through the admission any page the rule does not cover needs."""
