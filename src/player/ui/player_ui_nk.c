@@ -1040,7 +1040,6 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     model.logical_height = scale.logical_h;
     model.disc_id = game->disc_id;
     model.title_name = game->title_name;
-    model.online_mode = app->settings.online_mode;
     model.developer_mode = app->settings.developer_mode;
     switch (app->wizard.step) {
         case WIZARD_STEP_SELECT_GAME:
@@ -1393,6 +1392,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         row->disabled = false;
         row->disabled_reason = NULL;
         row->tag = player_ui_enhanced_tag(p);
+        row->experimental = player_enhanced_part_experimental(p);
         row->value = player_enhanced_part_label(p, library);
         row->on = library != 0;
         row->stored_on = row->on;
@@ -1755,7 +1755,6 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         player->settings_saves[0] = '\0';
     }
     model.saves_folder = player->settings_saves;
-    model.online_mode = app->settings.online_mode;
     model.online_news = app->settings.online_news;
     model.online_reports = app->settings.online_reports;
     model.developer_mode = app->settings.developer_mode;
@@ -2643,8 +2642,7 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
            as details. */
         model.message = launch_readiness ? error->message
             : (error->boundary_text[0] != '\0' ? error->boundary_text : error->message);
-        model.details = error->details[0] != '\0' ? error->details
-            : (launch_readiness ? error->boundary_text : "");
+        model.details = player_error_card_details(error);
         model.log_path = error->log_file_path;
         model.recovery_label = error->recovery_action_label;
         model.logical_width = scale.logical_w;
@@ -2803,17 +2801,15 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     ? PLAYER_UI_ID_REPORT_CREATE : PLAYER_UI_ID_SETTINGS_BACK;
                 break;
             case VIEW_ONLINE_SETTINGS:
-                /* The Online mode switch is drawn only while online mode is stored
-                   On (scr_settings.c); otherwise Developer mode is the first row.
-                   Coming back from the Online play page returns to its row. */
+                /* Developer mode is the first row. Coming back from the Online play
+                   page returns to its row. */
                 if (player->last_view == VIEW_ONLINE_PLAY_SETTINGS) {
                     focus = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
                 } else if (player->last_view == VIEW_CHEAT_DB ||
                            player->last_view == VIEW_CHEAT_DB_BUSY) {
                     focus = PLAYER_UI_ID_SETTINGS_CHEAT_DB;
                 } else {
-                    focus = app->settings.online_mode ? PLAYER_UI_ID_SETTINGS_ONLINE_MODE
-                                                      : PLAYER_UI_ID_SETTINGS_DEVELOPER;
+                    focus = PLAYER_UI_ID_SETTINGS_DEVELOPER;
                 }
                 break;
             case VIEW_CHEAT_DB:
@@ -2856,17 +2852,13 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
     if (app->active_view != VIEW_PREREQ_ABOUT) {
         player->bundled_license_docs_ready = false;
         player->last_license_doc_open = false;
-        if (nk_ui_screen_cache(player->ui) != NULL) {
-            nk_ui_set_screen_cache(player->ui, NULL, NULL);
-        }
+        player_ui_settings_license_doc_cache_free(player->ui);
     } else if (app->license_doc.open != player->last_license_doc_open) {
         player->last_license_doc_open = app->license_doc.open;
         if (app->license_doc.open) {
             nk_ui_focus(player->ui, PLAYER_UI_ID_SETTINGS_BACK);
         } else {
-            if (nk_ui_screen_cache(player->ui) != NULL) {
-                nk_ui_set_screen_cache(player->ui, NULL, NULL);
-            }
+            player_ui_settings_license_doc_cache_free(player->ui);
             NkUiId doc_btn = app->license_doc.kind == PLAYER_LICENSE_DOC_NOTICE
                 ? PLAYER_UI_ID_SETTINGS_DOC_NOTICE
                 : app->license_doc.kind == PLAYER_LICENSE_DOC_CREDITS
@@ -6159,9 +6151,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             (void)player_app_render_notice(app, app->games[index].disc_id,
                                            &model.render_notice_heading,
                                            &model.render_notice_text);
-            /* Local play (#4085): the game this page runs was launched to host the room. */
+            /* Local play (#4085): the game this page runs hosts the room, only while the
+               runtime says the room is open (#4747). */
             if (player->titles[index].package_state == PLAYER_UI_PACKAGE_RUNNING &&
-                app->launch_session.config.local_play_host[0] != '\0') {
+                player_app_local_play_hosting(app)) {
                 const char *host = app->launch_session.config.local_play_host;
                 char shown[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
                 snprintf(shown, sizeof(shown), "%.*s", (int)strcspn(host, "/"), host);

@@ -531,7 +531,6 @@ typedef enum {
     PLAYER_UI_WIZARD_REMOVE_FONTS,
     PLAYER_UI_WIZARD_FINISH,             /* save to the library, and launch when ready */
     PLAYER_UI_WIZARD_GO_TO_LIBRARY,
-    PLAYER_UI_WIZARD_TOGGLE_ONLINE,      /* the options step's two switches */
     PLAYER_UI_WIZARD_TOGGLE_DEVELOPER,
     PLAYER_UI_WIZARD_SKIP_OPTIONS,       /* both off, on to the game step */
     PLAYER_UI_WIZARD_PSP_FONTS,          /* find a connected PSP's copied fonts and import them */
@@ -611,7 +610,6 @@ typedef struct {
     bool runtime_ready;
     const char *summary_line;
     /* Online and developer options */
-    bool online_mode;
     bool developer_mode;
     float logical_width;
     float logical_height;
@@ -737,7 +735,6 @@ typedef enum {
     PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS,
     PLAYER_UI_SETTINGS_DONE,              /* save, back to the library */
     PLAYER_UI_SETTINGS_BACK,              /* a Settings page, back to the main page */
-    PLAYER_UI_SETTINGS_TOGGLE_ONLINE,
     PLAYER_UI_SETTINGS_TOGGLE_NEWS,
     PLAYER_UI_SETTINGS_TOGGLE_REPORTS,
     PLAYER_UI_SETTINGS_TOGGLE_DEVELOPER,
@@ -889,6 +886,7 @@ typedef struct {
     bool disabled;              /* shown, dimmed and inert: it cannot apply as the page stands */
     const char *disabled_reason;
     const char *tag;            /* a condition tag ("Ace only"), or NULL */
+    bool experimental;          /* an Experimental part: "Experimental" tag beside the name */
     /* Every value the row offers: the part's own words ("16x" ... "Off") and, on a title's
        page, the library's ("Library (16x)") before them. */
     const char *const *labels;
@@ -1070,7 +1068,6 @@ typedef struct {
     const char *report_command;     /* what to run by hand without Python */
     const char *report_message;     /* why it failed */
     /* Online and developer options */
-    bool online_mode;
     bool online_news;
     bool online_reports;
     bool developer_mode;
@@ -1483,7 +1480,6 @@ enum {
     PLAYER_UI_ID_WIZARD_CANCEL = 0x4304u,
     PLAYER_UI_ID_WIZARD_IMPORT_FONTS = 0x4305u,
     PLAYER_UI_ID_WIZARD_REMOVE_FONTS = 0x4306u,
-    PLAYER_UI_ID_WIZARD_ONLINE = 0x4307u,
     PLAYER_UI_ID_WIZARD_DEVELOPER = 0x4308u,
     PLAYER_UI_ID_WIZARD_OPEN_FOLDER = 0x4309u,
     PLAYER_UI_ID_WIZARD_PSP_FONTS = 0x430Au,
@@ -1571,7 +1567,6 @@ enum {
     PLAYER_UI_ID_SETTINGS_NOTICES = 0x450Eu,
     PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS = 0x450Fu,
     PLAYER_UI_ID_SETTINGS_PRESET = 0x4510u,           /* Enhanced's first row: global preset */
-    PLAYER_UI_ID_SETTINGS_ONLINE_MODE = 0x4511u,
     PLAYER_UI_ID_SETTINGS_NEWS = 0x4513u,
     PLAYER_UI_ID_SETTINGS_REPORTS = 0x4514u,
     PLAYER_UI_ID_SETTINGS_DEVELOPER = 0x4515u,
@@ -2058,6 +2053,9 @@ PlayerUiAction player_ui_screen_about(NkUi *ui,
                                       const PlayerUiAboutModel *model);
 PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model);
 PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *model);
+/* Frees the in-app document viewer's wrapped rows when the UI's screen cache holds them;
+   another screen's cache stays (#5031). */
+void player_ui_settings_license_doc_cache_free(NkUi *ui);
 PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerModel *model);
 PlayerUiAction player_ui_screen_developer_log(NkUi *ui, const PlayerUiDeveloperLogModel *model);
 /* The nickname editor over any screen: the keyboard, Done, and Skip or Cancel, which

@@ -1652,6 +1652,14 @@
       }
     },
     {
+      "path": "docs/GHIDRA_WORKFLOW.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
       "path": "docs/HARDWARE_ORACLE.md",
       "classification": "reviewed_documentation",
       "evidence": {
@@ -1862,6 +1870,14 @@
     },
     {
       "path": "docs/PUBLIC_SOURCE_PROFILE.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
+      "path": "docs/PUBLISHING.md",
       "classification": "reviewed_documentation",
       "evidence": {
         "source": "public documentation review",

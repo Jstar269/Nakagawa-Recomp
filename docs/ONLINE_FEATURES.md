@@ -1,4 +1,4 @@
-# Online mode and developer mode (design)
+# Online features and developer mode (design)
 
 The setup wizard and developer log are built. [Update check](#update-check), [Discord status](#discord-status),
 [RetroAchievements](#retroachievements) and [News](#news) each have their own opt-in. The launcher can open a
@@ -8,9 +8,9 @@ for the hosts and data each feature uses.
 ## Principles
 
 - **Separate switches.** The wizard offers Developer mode. Each network feature has its own control in Settings
-  and starts off. The legacy Online mode switch appears only when its stored value is On, so it can be turned off.
+  and starts off. There is no master Online mode switch: it gated nothing and was removed (#4834).
 - **Documented hosts.** Each opt-in feature uses its own hosts. Network use in `docs/SETUP.md` lists every host
-  and connection. The legacy Online mode switch makes no connections.
+  and connection.
 - **Nothing is sent on its own.** No telemetry, analytics, crash upload or identifier. The automatic traffic, each
   part only once the user turned its feature on, is: the one update check at start; the cover-art download when
   **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc
@@ -24,15 +24,13 @@ for the hosts and data each feature uses.
   capture is ever uploaded (`AGENTS.md`, section 5). A report sends only the fields the user sees in its preview.
 - **Offline stays complete.** The library, local problem reports and games work with the opt-in features off.
   Network failures never block the library or a game.
-- **Games stay offline.** Online mode is a launcher feature. The PSP network services a game calls stay fail-closed
-  whatever this setting says. Only the separate opt-in [Online play](#online-play) feature connects a game's ad hoc
-  networking, and only to the server its card names.
+- **Games stay offline.** The PSP network services a game calls stay fail-closed. Only the separate opt-in
+  [Online play](#online-play) feature connects a game's ad hoc networking, and only to the server its card names.
 
 ## Setup wizard step: "Online and developer options"
 
 Shown right after Welcome, before the game step. The wizard says "Turn on online features in Settings." The
-Developer mode switch starts off. A stored On value for Online mode shows its legacy switch so it can be turned
-off. Skipping the step keeps developer mode off.
+Developer mode switch starts off. Skipping the step keeps developer mode off.
 
 ## Settings > Online and developer
 
@@ -40,14 +38,12 @@ The rows include **Developer mode**, **Discord status** in a build that can show
 **Download cover art**, **Show news**, **Cheats**, **Achievements** where it can run, and **Cheat database**. The
 page says "Turn on online features in Settings." Where RetroAchievements can run, it instead says
 "RetroAchievements stays off until you turn it on and agree to what is sent." When **Achievements** is on,
-the page shows the account row and skips the hint. A stored On value for Online mode also shows its legacy
-switch here.
+the page shows the account row and skips the hint.
 
 | Switch or setting | Default | What it does |
 | --- | --- | --- |
 | Developer mode (`developer_mode`) | Off | Shows a local developer log. |
 | Show news (`online_news`) | Off | "Reads news from raw.githubusercontent.com when you open About. Nothing about you is sent." |
-| Online mode (`online_mode`) | Off | Legacy setting that does nothing. |
 | `online_reports` | Off | Reserved for in-player reports. |
 | `news_area_version` | Written as `1` | Records the version of the news consent in this file. |
 
@@ -55,13 +51,17 @@ A stored `online_news: true` from a build before the News card is not consent. S
 `news_area_version` is a positive unsigned 32-bit integer. The next settings save writes the setting's
 current value and `"news_area_version": 1`. Turn on Show news in Settings to opt in.
 
+The `online_mode` setting that earlier versions stored is gone (#4834): it gated nothing, a settings file that
+still has the key loads without error, the key is ignored, and the next save leaves it out. A single switch that
+turns every online feature off is proposed in #4959.
+
 ## Update check
 
 Built for v0.0.2: a way for users to check for updates and, when they choose, download and unpack the newer
 version. Check and Download work on Windows and, through the system's libcurl, on Linux (Experimental until run
 on a real Linux desktop). Install works on Windows only for now: on Linux the page opens the folder with the
 checked archive. Elsewhere the player says so and points to the release page. It
-replaces the signed `updates.json` design this section held before: the update check is its own opt-in feature, not a part of online mode, and it uses GitHub, where the releases
+replaces the signed `updates.json` design this section held before: the update check is its own opt-in feature, and it uses GitHub, where the releases
 already are.
 
 - **Settings > Updates.** CHECK FOR UPDATES asks GitHub's public Releases API for this repository's latest
@@ -334,7 +334,7 @@ Built for v0.0.2: browser links, with no network call from the player.
 - If a `.github/DISCUSSION_TEMPLATE/compatibility-reports.yml` form is added later, its fields are filled by
   their ids instead of `body`.
 
-The plan below is the later in-player report, once online mode ships.
+The plan below is the later in-player report.
 
 - A **Report** action on a game's title page and on every error card composes a report inside the player: player
   version and build date, operating system, disc ID and title, the furthest stage reached and the named boundary
@@ -366,7 +366,7 @@ zero host sockets open; lone-console `sceNetAdhocctl` follows PSP measurements a
 ad hoc imports stay named refusals (`0x80010086`).
 
 A separate switch, **Online play** (**Settings > Online and developer > Online play**), lets games use
-the PSP's ad hoc multiplayer over the internet. It is not part of legacy online mode: it lets games reach other
+the PSP's ad hoc multiplayer over the internet. It lets games reach other
 players through a community relay server, says on its consent card that the connection is not encrypted, and is off by
 default. The page also shows the random console ID with **New console ID** (refused while a game runs, since the
 game keeps the ID it started with), and the advanced **Port offset** (`online_play_port_offset`, 0 to 65535,
@@ -496,6 +496,9 @@ client already speaks, so the same client serves Local play and Online play.
   `3bc60270`, `derived-translated`; its data relay written from the wire format the project's own client
   implements) runs inside the hosting game, from the game's ad hoc start (`sceNetAdhocctlInit`) to its end (Term,
   the end of the run, or Local play turned off), on the address the card named and the ports `27312` and `27313`.
+  When the room opens and when it closes, the runtime writes `BOOT_EVENT phase=local_play_room state=open` or
+  `state=closed`, and the game's title page says "this device hosts the room" only between the two
+  ([#4747](https://github.com/Jstar269/Nakagawa-Recomp/issues/4747)).
   It binds that address only and accepts only loopback and private or link-local peers in that address's subnet.
   Every byte from a socket is hostile: a state machine per connection, bounded packet sizes, peers (16 players),
   connections, queued bytes and rates, handshake, idle and slow-reader timeouts, and no path from a packet to a
@@ -551,7 +554,7 @@ client already speaks, so the same client serves Local play and Online play.
 1. Settings fields, the wizard step and the developer log panel (no network). **Built.**
    - Developer mode can be set in Settings > Online and developer and on the wizard step "Online and developer
      options" (right after Welcome). The wizard tells the user to turn on online features in Settings (#4259).
-     CONTINUE is the default focus, so Enter never flips a switch. SKIP turns off developer mode and legacy online mode.
+     CONTINUE is the default focus, so Enter never flips a switch. SKIP turns off developer mode.
    - The developer log (F12, or Select + R on a controller, with developer mode on) holds the player's errors,
      launches, setting changes, a stopped run's named boundary and, when a game exits on its own, its exit code and
      the first 48 lines of its output (the runtime's log lines and boot events), redacted as they are added. COPY puts it on the clipboard; SAVE writes `developer-log.txt` in

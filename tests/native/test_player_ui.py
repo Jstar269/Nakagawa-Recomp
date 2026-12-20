@@ -2971,7 +2971,6 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[1]["wizard_step"], "welcome")
         self.assertEqual(frames[2]["wizard_step"], "online_options")
         self.assertEqual(frames[3]["wizard_step"], "select_game")
-        self.assertEqual(frames[3]["online_mode"], "0", "CONTINUE moves on with both off")
         self.assertEqual(frames[4]["picker"], "1")
         self.assertNotEqual(frames[0]["pixels"], frames[1]["pixels"])
 
@@ -3032,10 +3031,9 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[0]["view"], "online_settings")
         self.assertEqual(frames[1]["view"], "settings")
 
-    def test_online_settings_focuses_developer_mode_while_online_mode_is_off(self) -> None:
-        """Audit F-b88babaa: the Online mode switch is drawn only while online mode is
-        stored On, so on a default install the page opens on Developer mode, the first
-        row it draws (0x4515), and an Enter on the page's first frame toggles it.
+    def test_online_settings_focuses_developer_mode(self) -> None:
+        """Audit F-b88babaa: the page opens on Developer mode, the first row it draws
+        (0x4515), and an Enter on the page's first frame toggles it.
         Failing-before: the page asked for the Online mode switch, which it does not
         draw, so that Enter reached no control and developer mode stayed off."""
         run = self.next_ui_run(
@@ -3046,7 +3044,6 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual([view for view, _ in self.screens(run)],
                          ["settings", "online_settings"])
-        self.assertEqual(frames[-1]["online_mode"], "0")
         self.assertEqual(frames[-1]["next_focus"], self.SETTINGS_FOCUS["developer"])
         self.assertEqual(frames[-1]["developer_mode"], "1",
                          "the Enter on the page's first frame reached Developer mode")
@@ -5360,8 +5357,8 @@ class NativePlayerUiTests(unittest.TestCase):
               "online_play_server": "socom.cc", "online_play_consent": "socom.cc"}
         listed = {"servers": [{"name": "Any relay", "host": "relay-any.example.org",
                                "location": "Testland", "data_mode": "AemuPostoffice"}]}
-        # Five shipped rows, the own server's, then the list's only row.
-        to_row = ("WAIT_MS=900",) + ("KEY_DOWN", "WAIT_MS=60") * 6 + ("KEY_RETURN", "WAIT_MS=200")
+        # Five shipped rows, the own server's, its Port offset (#5052), then the list's only row.
+        to_row = ("WAIT_MS=900",) + ("KEY_DOWN", "WAIT_MS=60") * 7 + ("KEY_RETURN", "WAIT_MS=200")
         with tempfile.TemporaryDirectory(prefix=".adhoc-list-", dir=ROOT) as tmp:
             fixture = Path(tmp) / "adhoc-servers.json"
             fixture.write_text(json.dumps(listed), encoding="utf-8")
@@ -6020,6 +6017,128 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual([view for view, _ in self.screens(run)],
                          ["achievements_sign_in", "online_settings"],
                          "the editor's Cancel stays on the page; CANCEL returns to settings")
+
+    # #4760: a run that names NK_UI_TEST_ACH_DIR answers RetroAchievements' requests from that
+    # folder's files. The account and its token are made up for the test.
+    ACH_TOKEN = "Fixture0Token000"
+    ACH_LOGIN_OK = json.dumps({"Success": True, "User": "player_one", "Token": ACH_TOKEN,
+                               "Score": 0, "SoftcoreScore": 0, "Messages": 0}).encode()
+    ACH_SIGN_IN_REQUEST = re.compile(
+        r"method=POST url=https://retroachievements\.org/dorequest\.php "
+        r"allow=retroachievements\.org content_type=application/x-www-form-urlencoded "
+        r"user_agent=NakagawaRecomp/\S+ \([^()]+\) rcheevos/\S+ fields=r,u,p")
+
+    @staticmethod
+    def achievements_statuses(run: dict[str, object]) -> list[str]:
+        """Each RetroAchievements status line a run showed, decoded, in order."""
+        return [bytes.fromhex(status).decode("utf-8") for status in re.findall(
+            r"\[PLAYER_UI_TEST\] achievements frame=\d+ enabled=\d status_hex=([0-9a-f]+)",
+            str(run["stdout"]))]
+
+    def achievements_switch_steps(self) -> tuple[str, ...]:
+        """Settings, then Online and developer, then a press on the Achievements switch."""
+        return (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
+                ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
+                ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS)) +
+                ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
+
+    def achievements_sign_in_from_files(self, answer: bytes | None,
+                                        final_url: str | None = None) -> dict[str, object]:
+        """One run (#4760): the Achievements switch, AGREE, then the sign-in form filled in and
+        sent. The sign-in's answer is the file login2.json holding answer (no file when None);
+        final_url, when given, is where the transport says the answer came from. The run sends
+        one request, prints neither the password nor the token, and finds no token stored."""
+        steps = self.achievements_switch_steps() + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
+                             "WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000",
+                             "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
+                             "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
+                             "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200",
+                             "KEY_RETURN", "WAIT_MS=2000")
+        with tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+            folder = Path(tmp)
+            if answer is not None:
+                (folder / "login2.json").write_bytes(answer)
+            env = {"NK_UI_TEST_ACH_DIR": str(folder)}
+            if final_url is not None:
+                env["NK_UI_TEST_ACH_FINAL_URL"] = final_url
+            run = self.next_ui_run("settings", steps, env_extra=env)
+        stdout = str(run["stdout"])
+        requests = re.findall(r"\[PLAYER_UI_TEST\] ach_request (.*)", stdout)
+        self.assertEqual(len(requests), 1, f"one sign-in sends one request: {requests}")
+        self.assertRegex(requests[0], r"\A" + self.ACH_SIGN_IN_REQUEST.pattern + r"\Z",
+                         "the sign-in's POST to the API host, only that host allowed, with the "
+                         "form's content type and the client's user agent")
+        for secret in ("hunter2", self.ACH_TOKEN):
+            self.assertNotIn(secret, stdout, "no password or token is printed")
+            self.assertNotIn(secret.encode().hex(), stdout, "nor its bytes")
+        self.assertIn("[PLAYER_UI_TEST] ach_credential read=0", stdout,
+                      "AGREE asks the run's own store for a token, and it holds none")
+        return run
+
+    def test_next_ui_achievements_sign_in_runs_the_players_request_leg(self) -> None:
+        """#4760: a run that names NK_UI_TEST_ACH_DIR turns RetroAchievements on and signs in
+        through the player's own request leg (player_ach_http_thread_main). Its one request is
+        answered from that folder's files, so nothing is sent, and the token is kept in the run's
+        memory, not the PC's credential store. An answer the transport says came from another
+        host, one over the 4 MiB limit, a refusal, a web page and no answer at all each fail the
+        sign-in and store nothing. The first two hold a good answer, so only the leg's own checks
+        refuse them; the same answer from another address on the API host is taken. Without
+        NK_UI_TEST_ACH_DIR a run that offers the switch still refuses it and sends nothing.
+
+        Failing before: a UI regression run refused AGREE ("RetroAchievements is not available in
+        a UI regression run."); the leg had no seam and could only send through WinHTTP; and on
+        a PC without a credential store the switch was not offered at all."""
+        signed_in = self.achievements_sign_in_from_files(self.ACH_LOGIN_OK)
+        self.assertEqual(self.achievements_statuses(signed_in),
+                         ["Sign in to connect.", "Signing in.", "Signed in."])
+        self.assertIn("[PLAYER_UI_TEST] ach_credential write=1 token_bytes=16",
+                      str(signed_in["stdout"]), "the server's token is kept, in the run's memory")
+        self.assertEqual([view for view, _ in self.screens(signed_in)][-2:],
+                         ["achievements_sign_in", "online_settings"],
+                         "the sign-in form closes once it has done its work")
+        settings = signed_in.get("settings") or {}
+        assert isinstance(settings, dict)
+        self.assertIs(settings.get("achievements_enabled"), True,
+                      "AGREE turned the switch on, and it was saved")
+
+        same_host = self.achievements_sign_in_from_files(
+            self.ACH_LOGIN_OK, final_url="https://retroachievements.org/API/dorequest.php")
+        self.assertEqual(self.achievements_statuses(same_host)[-1], "Signed in.",
+                         "an answer from the API host itself is taken")
+
+        failed = ["Sign in to connect.", "Signing in.",
+                  "Sign-in failed. Check the account or connection."]
+        refused = json.dumps({"Success": False, "Code": "invalid_credentials", "Status": 401,
+                              "Error": "Invalid User/Password combination. Please try again."})
+        cases: dict[str, tuple[bytes | None, str | None]] = {
+            "from another host": (self.ACH_LOGIN_OK,
+                                  "https://retroachievements.org.example/dorequest.php"),
+            "over the limit": (self.ACH_LOGIN_OK + b" " * (4 * 1024 * 1024), None),
+            "refused": (refused.encode(), None),
+            "a web page": (b"<!DOCTYPE html><html><body>Not here</body></html>", None),
+            "none": (None, None),
+        }
+        for label, (answer, final_url) in cases.items():
+            with self.subTest(answer=label):
+                run = self.achievements_sign_in_from_files(answer, final_url)
+                self.assertEqual(self.achievements_statuses(run), failed)
+                self.assertNotIn("ach_credential write", str(run["stdout"]),
+                                 "nothing is stored")
+                self.assertEqual([view for view, _ in self.screens(run)][-1],
+                                 "achievements_sign_in", "the form stays open to try again")
+
+        # The edge: the switch offered by NK_UI_TEST_ACHIEVEMENTS and saved on, so the press is
+        # Off, with no NK_UI_TEST_ACH_DIR.
+        refused_run = self.next_ui_run(
+            "settings", self.achievements_switch_steps() + ("WAIT_MS=300",),
+            settings={"achievements_enabled": True},
+            env_extra={"NK_UI_TEST_ACHIEVEMENTS": "signed-in"})
+        self.assertEqual(
+            self.achievements_statuses(refused_run),
+            ["Signed in.", "RetroAchievements is not available in a UI regression run."],
+            "without NK_UI_TEST_ACH_DIR the regression run still refuses the switch")
+        self.assertNotIn("[PLAYER_UI_TEST] ach_", str(refused_run["stdout"]),
+                         "and nothing is sent or stored")
 
     # #1316: why a title earns nothing (player_state.c achievements_block_reason).
     # The page's notice heading says "No achievements this session"; the reason does not repeat it.
@@ -7364,8 +7483,6 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = online["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["developer_mode"], "1", "the page's switch is developer mode")
-        self.assertEqual(frames[-1]["online_mode"], "0",
-                         "online mode has no switch until the feature exists (#2007)")
 
         # The notices page is opened through tools/nk_cli.py (CLI_INSTALL_ROOT).
         notices = self.next_ui_run(
@@ -10456,7 +10573,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # The next UI draws the setup wizard too, with the existing wizard's handlers.
     def test_next_ui_wizard_options_step_switches_and_skip(self) -> None:
         # The one switch sits above the buttons: Up from Continue reaches Developer
-        # mode. Online mode has no switch until the feature exists (#2007).
+        # mode.
         run = self.run_player(
             "wizard-options",
             ("WAIT_MS=100", "KEY_UP", "KEY_RETURN", "WAIT_MS=100"),
@@ -10464,7 +10581,6 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assert_next_ui_active(run["stdout"])
         frames = run["frames"]
         assert isinstance(frames, list)
-        self.assertEqual(frames[-1]["online_mode"], "0")
         self.assertEqual(frames[-1]["developer_mode"], "1")
         self.assertEqual(frames[-1]["wizard_step"], "online_options")
         skipped = self.run_player(
@@ -10478,7 +10594,6 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertIn("1", [frame["developer_mode"] for frame in frames])
         self.assertEqual(frames[-1]["wizard_step"], "select_game")
-        self.assertEqual(frames[-1]["online_mode"], "0", "Skip keeps online mode off")
         self.assertEqual(frames[-1]["developer_mode"], "0", "Skip turns developer mode back off")
 
     def test_next_ui_wizard_runs_the_first_run_path(self) -> None:
@@ -10489,7 +10604,6 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[1]["wizard_step"], "welcome")
         self.assertEqual(frames[2]["wizard_step"], "online_options")
         self.assertEqual(frames[3]["wizard_step"], "select_game")
-        self.assertEqual(frames[3]["online_mode"], "0", "Continue is the options step's focus")
         self.assertEqual(frames[4]["picker"], "1",
                          "Choose a disc image is the focused action on Select game")
 
@@ -10975,6 +11089,52 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn(frames[-1]["error"], ("RUNTIME_NOT_FOUND", "PROCESS_SPAWN_FAILED",
                                             "RUNTIME_PREMATURE_EXIT", "RUNTIME_ERROR_EXIT"),
                       run["stdout"])
+
+    @staticmethod
+    def queue_texts(run: dict[str, object]) -> list[tuple[str, str, str]]:
+        """(count, paused, text) each time the build queue screen drew new text."""
+        return re.findall(r"^\[PLAYER_UI_TEST\] queue_text count=(\d+) paused=(\d) text=(.*)$",
+                          str(run["stdout"]), re.M)
+
+    def test_next_ui_queue_names_a_cancelled_tools_question_only_for_its_first_game(self) -> None:
+        """#4733: a build queue paused because its first game's build tools question was
+        cancelled says so, and that Resume asks again for that game. Moved Later, that game is
+        no longer first, and Resume goes on with the next: the line goes. So it does once the
+        queue is emptied. The screens test draws the line from a model it builds by hand; this
+        one reads what the player's own queue screen drew."""
+        cancelled = catalog_text("BUILD_QUEUE_TOOLS_CANCELLED")
+        start_failed = catalog_text("BUILD_QUEUE_START_FAILED")
+
+        def click(control: int) -> tuple[str, ...]:
+            return (f"MOUSE_ON={control}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
+                    "WAIT_MS=400", "WAIT_LAID_OUT=5000")
+
+        # The library's Queue, then on the queue screen the first row's Later or Remove
+        # (PLAYER_UI_ID_LIBRARY_QUEUE, PLAYER_UI_ID_QUEUE_DOWN_BASE, PLAYER_UI_ID_QUEUE_REMOVE_BASE).
+        open_queue = ("WAIT_LAID_OUT=5000",) + click(0x4A01)
+        env = {"NK_UI_TEST_QUEUE_TOOLS_CANCELLED": "1"}
+        reordered = self.next_ui_run("library", open_queue + click(0x4A20), library_titles=2,
+                                     env_extra=env)
+        emptied = self.next_ui_run("library", open_queue + click(0x4A30) + click(0x4A30),
+                                   library_titles=2, env_extra=env)
+        for name, run in (("reordered", reordered), ("emptied", emptied)):
+            with self.subTest(name):
+                self.assertIn("queue_tools_cancelled first=SCAL00000 second=SCAL00001",
+                              str(run["stdout"]))
+                texts = self.queue_texts(run)
+                self.assertTrue(texts, run["stdout"])
+                count, paused, text = texts[0]
+                self.assertEqual((count, paused), ("2", "1"),
+                                 "the queue's step paused it: the first game's build never ran")
+                self.assertIn(cancelled, text)
+                self.assertNotIn(start_failed, text)
+        count, paused, text = self.queue_texts(reordered)[-1]
+        self.assertEqual((count, paused), ("2", "1"))
+        self.assertNotIn(cancelled, text, "the cancelled game is no longer first")
+        self.assertIn(start_failed, text)
+        count, _, text = self.queue_texts(emptied)[-1]
+        self.assertEqual(count, "0")
+        self.assertNotIn(cancelled, text, "an emptied queue promises no retry")
 
     def test_package_built_by_this_nakagawa_is_not_outdated(self) -> None:
         """The player's own build identity matches what package_cache.py records.
