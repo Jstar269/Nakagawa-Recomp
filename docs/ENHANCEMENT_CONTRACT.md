@@ -2935,7 +2935,9 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
 - **Tests.** `gui-present-selftest` checks the words, when the notice shows, that the person's pause request hides
   it through the input path every present runs and that the pad going away does not, that a present whose UI pass
   drew nothing says so once by name while one that drew it says nothing (the rule the UI pass calls, not a failing
-  Vulkan pass), and, on Windows, the GDI frame:
+  Vulkan pass), that the memory notice becomes due after the GPU renderer's latch and is drawn, yields to the
+  keyboard and the start-up notice, and hides at a pause (`gpu-coherence-selftest`'s `target-image-fail` checks that
+  a render target's failure sets the latch and a texture's does not), and, on Windows, the GDI frame:
   byte for byte the earlier `StretchDIBits` call with nothing to say or after hiding, and only the band differing
   while it shows, at six window sizes. `ace-ui-selftest` lays the chip out at thirteen window sizes and display
   scales, alone and beside Ace Mode's chips, and draws it on a Vulkan device, where every pixel outside the chip
