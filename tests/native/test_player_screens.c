@@ -7182,6 +7182,40 @@ static NkUiId flow_focus_after_moves(FlowCase which, NkUiId from, const NkUiNavD
     return focused;
 }
 
+/* #4764: Build tools and cache. Up and Down reach every control in reading order: the three
+   buttons at the right edge of their size lines overlap no column of the rows above, so by
+   position alone Down went from Build speed straight to Back. At 100% and 150% text. */
+static void test_build_cache_up_down_reach_every_control(void) {
+    static const NkUiId order[] = {
+        PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES, PLAYER_UI_ID_SETTINGS_BUILD_SPEED,
+        PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
+        PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART, PLAYER_UI_ID_SETTINGS_BACK
+    };
+    static const NkUiNavDir down[] = {NK_UI_DIR_DOWN};
+    static const NkUiNavDir up[] = {NK_UI_DIR_UP};
+    static const int text_sizes[] = {100, 150};
+    const size_t n = sizeof(order) / sizeof(order[0]);
+    int saved_text_size_pct = g_flow_text_size_pct;
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t i = 0u; i + 1u < n; ++i) {
+            NkUiId below = flow_focus_after_moves(FLOW_SETTINGS_BUILD_CACHE, order[i], down, 1u);
+            NkUiId above = flow_focus_after_moves(FLOW_SETTINGS_BUILD_CACHE, order[i + 1u], up,
+                                                  1u);
+            if (below != order[i + 1u] || above != order[i]) {
+                fprintf(stderr, "  text %d%%: Down from %u reached %u, Up from %u reached %u\n",
+                        text_sizes[t], (unsigned)order[i], (unsigned)below,
+                        (unsigned)order[i + 1u], (unsigned)above);
+            }
+            CHECK(below == order[i + 1u] && above == order[i],
+                  "Build tools and cache: Up and Down do not walk Share libraries, Build speed, "
+                  "Clear shared library cache, Remove build tools, Refresh cover art and Back "
+                  "in order");
+        }
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+}
+
 /* #4239: the Android touch pad button. A desktop Controls page has none; on Android it names
    the state, sits next to the device choices, returns the op that flips the setting, and with
    the pad Off the page says how
@@ -19880,6 +19914,7 @@ int main(int argc, char **argv) {
     test_controller_and_developer_log_pages();
     test_controller_keyboard_page();
     test_controller_mouse_aim();
+    test_build_cache_up_down_reach_every_control();
     test_controller_touch_pad();
     test_controller_binding_glyphs();
     test_version_line();
