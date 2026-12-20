@@ -3035,6 +3035,38 @@ class TestPresenterContract(unittest.TestCase):
                 self.assertNotIn("SR_VIDEO", envs[0])
                 self.assertNotIn("SR_OFFSCREEN", envs[0])
 
+    def test_the_sandboxed_player_finds_each_ui_font_beside_itself(self):
+        """#4878: the player's sandbox holds every UI font the release player reads beside itself."""
+        theme = (ROOT / "src" / "ui" / "nk_ui_theme.c").read_text(encoding="utf-8")
+        table = theme[theme.index("g_font_paths[NK_UI_FONT_COUNT] = {"):]
+        fonts = re.findall(r'"(assets/fonts/ui/[^"]+)"', table[:table.index("};")])
+        self.assertEqual(len(fonts), 8)
+        seen: dict[str, list[str]] = {}
+
+        class Exited:
+            pid = 4878
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+        def fake_popen(command, **kwargs):
+            player_dir = Path(command[0]).parent
+            seen["missing"] = [font for font in fonts if not (player_dir / font).is_file()]
+            return Exited()
+
+        with tempfile.TemporaryDirectory() as temp:
+            player = Path(temp) / "nakagawa_player"
+            player.write_bytes(b"")
+            build_dir = Path(temp) / "build"
+            build_dir.mkdir()
+            with mock.patch.object(display_generator, "_native_player_build", return_value=player), \
+                    mock.patch.object(display_generator.subprocess, "Popen", fake_popen), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "no child boot evidence"):
+                    display_generator.run_player(build_dir)
+        self.assertEqual(seen.get("missing"), [])
+
     def test_display_smoke_run_includes_the_timing_package_route(self):
         # #3946: hosted CI runs display-smoke-run, so the timing-package route is part of it.
         gen = display_generator

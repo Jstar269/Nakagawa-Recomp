@@ -2822,6 +2822,12 @@ def anime4k_smoke(build_dir: Path) -> int:
                           both_keys=({"SR_PRESENT_UPSCALE": "fsr1"}, "fsr1+movie-anime4k"))
 
 
+def _native_player_build() -> Path:
+    """The release player `make player` writes."""
+    suffix = ".exe" if os.name == "nt" else ""
+    return ROOT / "build" / f"nakagawa_player{suffix}"
+
+
 def run_player(build_dir: Path) -> int:
     """Drive PLAY NOW through the native player without human input.
 
@@ -2829,8 +2835,7 @@ def run_player(build_dir: Path) -> int:
     the same ``--iso --launch-now`` route used by the UI. The player's child
     boot log is read from its sandboxed Local AppData cache while the guest runs.
     """
-    suffix = ".exe" if os.name == "nt" else ""
-    player_build = ROOT / "build" / f"nakagawa_player{suffix}"
+    player_build = _native_player_build()
     if not player_build.is_file():
         raise RuntimeError(f"native player not found: {player_build}")
 
@@ -2842,6 +2847,14 @@ def run_player(build_dir: Path) -> int:
         shutil.copy2(player_build, player)
         for runtime_dll in player_build.parent.glob("*.dll"):
             shutil.copy2(runtime_dll, player_dir / runtime_dll.name)
+        # The release player reads its UI fonts from beside itself and stops without them
+        # (LAUNCHER_UNAVAILABLE, #4878). The sandbox gets the bundle a player package carries,
+        # through the staging tools/stage_runtime_dlls.py uses for one.
+        tools = str(ROOT / "tools")
+        if tools not in sys.path:
+            sys.path.append(tools)
+        import stage_runtime_dlls
+        stage_runtime_dlls.stage_ui_font_assets(player_dir, repo_root=ROOT)
 
         local_app_data = sandbox / "localappdata"
         iso_path = sandbox / "display-smoke.iso"
