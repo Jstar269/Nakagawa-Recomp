@@ -1325,6 +1325,36 @@ int sdl3vk_pause_input_selftest(void) {
         bg.common.timestamp = 0;
     }
 
+    /* #5007: a read with room for fewer periods than are waiting keeps the rest, in order, for the
+     * next read; a read with room for more writes only the periods it reports, and the entries
+     * past them stay as they were. */
+    {
+        const uint64_t base = SDL_GetTicksNS(), ms = 1000000ull;
+        for (unsigned i = 0; i < 3u; i++) {
+            bg.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+            bg.common.timestamp = base + (2u * i + 1u) * ms;
+            PAUSE_CHECK(SDL_PushEvent(&bg), "could not queue background %u", i);
+            bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+            bg.common.timestamp = base + (2u * i + 2u) * ms;
+            PAUSE_CHECK(SDL_PushEvent(&bg), "could not queue foreground %u", i);
+        }
+        (void)pause_test_sample();
+        SrAwayPeriod first[2], rest[4];
+        for (unsigned i = 0; i < 4u; i++) rest[i] = (SrAwayPeriod){UINT64_MAX, UINT64_MAX};
+        const unsigned took = pause_test_take_periods(first, 2u);
+        const unsigned kept = pause_test_take_periods(rest, 4u);
+        PAUSE_CHECK(took == 2u && first[0].start_ns == base + 1u * ms && first[0].end_ns == base + 2u * ms &&
+                    first[1].start_ns == base + 3u * ms && first[1].end_ns == base + 4u * ms,
+                    "a read with room for two of three periods took %u, or not the first two", took);
+        PAUSE_CHECK(kept == 1u && rest[0].start_ns == base + 5u * ms && rest[0].end_ns == base + 6u * ms,
+                    "the next read did not get the third period a short read left (%u)", kept);
+        PAUSE_CHECK(rest[1].start_ns == UINT64_MAX && rest[1].end_ns == UINT64_MAX &&
+                    rest[3].start_ns == UINT64_MAX && rest[3].end_ns == UINT64_MAX,
+                    "a read with room for four wrote past the one period it reported");
+        PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 0, "a period was reported twice");
+        bg.common.timestamp = 0;
+    }
+
     /* Home under a menu has no request edge. Back while away must neither
      * resume it nor reach the game, even during the return transition. */
     sdl3vk_set_input_claim(pause_test_sink, &sink);

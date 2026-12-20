@@ -2127,10 +2127,19 @@ static uint64_t host_us(void) {
     return (pace_ns() - s_clock_epoch_ns) / 1000u;
 }
 
-/* A paced run's guest clock follows the host clock and never steps back. */
+/* A paced run's guest clock follows the host clock and never steps back. The guest has then seen
+ * the host clock up to this reading, so an away period reported after it is cut there (#4719): it
+ * takes out no host time from before the reading, as no period takes out again what a hold already
+ * did (s_away_floor_ns). The presenter starts a period at the background event, and the game ran on
+ * from there until the poll that reports it; without the cut, the next reading would come back
+ * earlier by as long as the game ran, and guest time and alarms would wait for the host clock to
+ * catch up. A reading inside a host pump or the pause is not the guest's and moves nothing. */
 static void vtime_take_host_sample(void) {
-    uint64_t t = host_us();
+    const uint64_t raw = host_raw_ns();
+    sched_away_take();
+    const uint64_t t = (pace_ns_at(host_adjusted_ns(raw)) - s_clock_epoch_ns) / 1000u;
     if (t > s_vtime_us) s_vtime_us = t;
+    if (!s_host_pump_depth && !s_pause_active && raw > s_away_floor_ns) s_away_floor_ns = raw;
 }
 
 /* Observe host time without manufacturing guest time in deterministic mode.  All
