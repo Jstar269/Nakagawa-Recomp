@@ -2082,7 +2082,8 @@ class AndroidDeviceMetadataTests(unittest.TestCase):
         strings = self._strings()
         description = strings.get("app_description", "")
         self.assertRegex(description, r"^[^.!?]+\.$", "Use one sentence for the app description")
-        for fact in ("PSP games you own", "no game data", "Experimental on Android"):
+        # Row 188 (#4307): the app, its Android status and what it does with a game you own.
+        for fact in ("Nakagawa Recomp", "Experimental on Android", "PSP games you own", "recompiled"):
             self.assertIn(fact, description)
         for name, text in strings.items():
             self.assertNotRegex(text, r"(?i)\b(sony|playstation)\b", name)
