@@ -108,7 +108,8 @@ void nk_overlay_fonts_destroy(NkOverlayFonts *fonts);
    and the memory count. */
 unsigned nk_overlay_font_sets_open(void);
 
-/* The controller family the controls page names buttons for. */
+/* The controller family the controls page names buttons for: the launcher's Controls page
+   names the same pad (nk_ui_input_pad_family, #5091). */
 NkUiPadFamily nk_overlay_host_pad_family(const NkOverlayHost *host);
 
 /* The page that is up (NK_OVERLAY_SCREEN_MENU while closed) and the VRAM viewer's window,

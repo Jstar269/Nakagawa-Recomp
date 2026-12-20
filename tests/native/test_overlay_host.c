@@ -250,6 +250,111 @@ static void test_pad_lost_and_resize(void) {
     nk_overlay_host_close(g_host);
 }
 
+/* One SDL event, to the pause host and to the launcher's input as the launcher reads it. */
+static void feed_both(NkUiSdlInput *launcher, const SDL_Event *e) {
+    NkUiEvent ignored[8];
+    (void)nk_overlay_host_event(g_host, (const union SDL_Event *)e);
+    (void)nk_ui_sdl_input_translate(launcher, (const union SDL_Event *)e,
+                                    (double)SDL_GetTicksNS() / 1e9, ignored,
+                                    sizeof(ignored) / sizeof(ignored[0]));
+}
+
+static void feed_pad(NkUiSdlInput *launcher, Uint32 type, SDL_JoystickID id, int button) {
+    SDL_Event e;
+    memset(&e, 0, sizeof(e));
+    e.type = type;
+    if (type == SDL_EVENT_GAMEPAD_ADDED || type == SDL_EVENT_GAMEPAD_REMOVED) {
+        e.gdevice.which = id;
+    } else {
+        e.gbutton.which = id;
+        e.gbutton.button = (Uint8)button;
+        e.gbutton.down = type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+    }
+    feed_both(launcher, &e);
+}
+
+static SDL_JoystickID attach_pad(Uint16 vendor, Uint16 product, const char *name) {
+    SDL_VirtualJoystickDesc desc;
+    SDL_JoystickID id;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.vendor_id = vendor;
+    desc.product_id = product;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1;
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
+    desc.button_mask = (1u << (SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1)) - 1u;
+    desc.name = name;
+    id = SDL_AttachVirtualJoystick(&desc);
+    return id != 0 && SDL_OpenGamepad(id) != NULL ? id : 0;
+}
+
+/* #5091: with two pads connected, the pause Controls table names the buttons of the pad
+   the launcher's Controls page names: the last one used or, with the keyboard used last,
+   the one connected last; and when the pad used last goes, the newest pad still there.
+   Both pages ask nk_ui_input_pad_family. The pads are virtual: an Xbox pad, then a
+   DualSense. Failing-before: with the keyboard used last the pause table took the oldest
+   pad (the Xbox pad's A, B, X, Y beside the launcher's shapes), and once the pad used last
+   went it named no pad at all. */
+static void test_both_controls_pages_name_one_pad(void) {
+    NkUiSdlInput launcher;
+    SDL_JoystickID xbox;
+    SDL_JoystickID dualsense;
+    SDL_Event e;
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        CHECK(false, "one pad: the SDL gamepad subsystem starts");
+        fprintf(stderr, "  %s\n", SDL_GetError());
+        return;
+    }
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    CHECK(settle(), "one pad: the menu draws");
+    nk_ui_sdl_input_init(&launcher);
+    xbox = attach_pad(0x045Eu, 0x0B12u, "Nakagawa overlay test Xbox pad");
+    dualsense = attach_pad(0x054Cu, 0x0CE6u, "Nakagawa overlay test DualSense");
+    CHECK(xbox != 0 && dualsense != 0, "one pad: two virtual pads open");
+    if (xbox != 0 && dualsense != 0) {
+        feed_pad(&launcher, SDL_EVENT_GAMEPAD_ADDED, xbox, 0);
+        CHECK(nk_ui_input_pad_prompt_style(&launcher.input) == NK_UI_PROMPT_LETTERS_A_SOUTH,
+              "one pad: the virtual Xbox pad prints A on its south button");
+        feed_pad(&launcher, SDL_EVENT_GAMEPAD_ADDED, dualsense, 0);
+        CHECK(nk_ui_input_pad_prompt_style(&launcher.input) == NK_UI_PROMPT_SHAPES,
+              "one pad: the virtual DualSense prints its shapes");
+        /* The keyboard was used last: both pages name the pad that connected last. */
+        memset(&e, 0, sizeof(e));
+        e.type = SDL_EVENT_KEY_DOWN;
+        e.key.key = SDLK_DOWN;
+        e.key.down = true;
+        feed_both(&launcher, &e);
+        e.type = SDL_EVENT_KEY_UP;
+        e.key.down = false;
+        feed_both(&launcher, &e);
+        CHECK(nk_ui_input_last_family(&launcher.input) == NK_UI_PAD_KEYBOARD,
+              "one pad: the keyboard was used last");
+        CHECK(nk_ui_input_pad_prompt_style(&launcher.input) == NK_UI_PROMPT_SHAPES,
+              "one pad: keyboard last, the launcher names the DualSense");
+        CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_SHAPES,
+              "one pad: keyboard last, the pause table names the DualSense too");
+        /* The DualSense is used, then unplugged: both pages name the Xbox pad. */
+        feed_pad(&launcher, SDL_EVENT_GAMEPAD_BUTTON_DOWN, dualsense, SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+        feed_pad(&launcher, SDL_EVENT_GAMEPAD_BUTTON_UP, dualsense, SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+        feed_pad(&launcher, SDL_EVENT_GAMEPAD_REMOVED, dualsense, 0);
+        CHECK(nk_ui_input_pad_prompt_style(&launcher.input) == NK_UI_PROMPT_LETTERS_A_SOUTH,
+              "one pad: the pad used last gone, the launcher names the Xbox pad");
+        CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
+              "one pad: the pad used last gone, the pause table names the Xbox pad too");
+    }
+    nk_overlay_host_close(g_host);
+    if (xbox != 0) {
+        SDL_CloseGamepad(SDL_GetGamepadFromID(xbox));
+        SDL_DetachVirtualJoystick(xbox);
+    }
+    if (dualsense != 0) {
+        SDL_CloseGamepad(SDL_GetGamepadFromID(dualsense));
+        SDL_DetachVirtualJoystick(dualsense);
+    }
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
 /* #4621: the pause pages on a handheld (a 1920x1080 window at display scale 2.625, as on a
    1080p Android handheld at 420 dpi, or at 2) and a 4K window at display scale 2 are composed
    on a canvas the GPU scales up, not at the window's size: fewer pixels composed per changed
@@ -765,6 +870,7 @@ int main(int argc, char **argv) {
     test_render_device_reset_drops_the_textures();
     test_high_contrast_focus();
     test_pad_lost_and_resize();
+    test_both_controls_pages_name_one_pad();
     test_reduce_motion_follows_the_player();
     test_canvas_composes_fewer_pixels();
     {

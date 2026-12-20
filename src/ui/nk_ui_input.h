@@ -188,6 +188,9 @@ bool nk_ui_input_pad_connected(const NkUiInput *input);
    was a pad, else the most recently connected pad's, else NK_UI_PROMPT_NEUTRAL. Never
    NK_UI_PROMPT_KEYCAPS. */
 NkUiPromptStyle nk_ui_input_pad_prompt_style(const NkUiInput *input);
+/* The pad that set comes from, the one every page names a controller's buttons for (the
+   launcher's and the pause menu's Controls pages, #5091): never NK_UI_PAD_KEYBOARD. */
+NkUiPadFamily nk_ui_input_pad_family(const NkUiInput *input);
 
 /* Decodes one UTF-8 code point from *cursor (advancing it). Returns 0 at end of input;
    a malformed sequence yields U+FFFD and advances one byte. */

@@ -1042,10 +1042,12 @@ on MOUSE AIM. The settings are the keyboard and mouse's: RESET TO DEFAULTS with 
 A host input is named by the label the pad shown prints on it, as the pause menu's Controls table names it (#4987):
 `Cross`, `L1` and `L2` on a PlayStation-type pad, `A`, `LB` and `LT` on an Xbox-type one, `B`, `L` and `ZL` on a
 Switch-type one. A pad of no known family gets the label with its other common name in brackets (`A (Cross)`,
-`LB (L1)`, `RT (R2)`). A key pair of one modifier reads as the modifier alone (`Shift` for Left and Right Shift), so
-every default binding, two inputs included, and any one input fit their button whole: at most 20 characters
-(`INPUT_SETTINGS_BINDING_TEXT_MAX`), the width `test_binding_labels_fit` checks at every launcher size. The margin
-leaves room for the prompt glyph beside the binding (#1299).
+`LB (L1)`, `RT (R2)`). The pad shown is the one used last or, with the keyboard used last, the one connected last,
+and the pause menu's Controls table names the same pad (`nk_ui_input_pad_family`, #5091). A key pair of one modifier
+reads as the modifier alone (`Shift` for Left and Right Shift), so every default binding, two inputs included, and any
+one input fit their button whole: at most 20 characters (`INPUT_SETTINGS_BINDING_TEXT_MAX`), the width
+`test_binding_labels_fit` checks at every launcher size. The margin leaves room for the prompt glyph beside the binding
+(#1299).
 
 Under the cards RESET TO DEFAULTS (the device shown only) and, with a game selected, USE THIS GAME'S OWN MAPPING or
 USE THE GLOBAL MAPPING; BACK sits at the right end, under the stick card. There is no save step: every change is
