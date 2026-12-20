@@ -1540,6 +1540,12 @@ static uint32_t dmac_elapsed_us(uint64_t start, uint64_t end) {
 #define DMAC_SIZE_DST_GUARD_BEFORE 0x5au
 #define DMAC_SIZE_DST_GUARD_AFTER 0xc3u
 #define DMAC_SIZE_TRIALS 3u
+/* sysmem block type 4 (HighAligned), its address argument the alignment: (top - size)
+   rounded down to it (PSP-KERNEL-PARTITION-001). Plain PSP_SMEM_High places a block at the
+   free top minus its size, which under the XMB is not page aligned: the 2026-12-20 8 MiB
+   launch (boot 333) got a block whose head failed the alignment check, and both cells were
+   setup SKIPs with no DMA issued. PSPSDK's enum stops at PSP_SMEM_Addr. */
+#define DMAC_SIZE_SMEM_HIGH_ALIGNED 4
 
 #if defined(DMAC_SIZE_REQUEST)
 /* A single-size launch also takes 2, 4 or 8 MiB (#303's large transfers): the
@@ -1604,7 +1610,8 @@ static int dmac_size_allocate_buffer(struct dmac_size_buffer *buffer,
     }
 
     const SceUID block_uid = sceKernelAllocPartitionMemory(
-        DMAC_SIZE_PARTITION, name, PSP_SMEM_High, allocation_bytes, NULL);
+        DMAC_SIZE_PARTITION, name, DMAC_SIZE_SMEM_HIGH_ALIGNED, allocation_bytes,
+        (void *)(uintptr_t)DMAC_SIZE_ALIGNMENT);
     if (block_uid < 0) {
         *failure = (uint32_t)block_uid;
         return 0;

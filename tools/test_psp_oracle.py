@@ -4842,9 +4842,16 @@ class PspDmacProbeTests(unittest.TestCase):
         allocation_helpers = self.probe.split("struct dmac_size_buffer {", 1)[1].split(
             "static void dmac_size_reset_source", 1
         )[0]
+        # HighAligned (type 4) at the page alignment: plain PSP_SMEM_High is not page aligned
+        # under the XMB, so the 2026-12-20 8 MiB launch ended in setup SKIPs.
+        self.assertIn("#define DMAC_SIZE_SMEM_HIGH_ALIGNED 4", self.probe)
+        self.assertIn(
+            "DMAC_SIZE_PARTITION, name, DMAC_SIZE_SMEM_HIGH_ALIGNED, allocation_bytes,\n"
+            "        (void *)(uintptr_t)DMAC_SIZE_ALIGNMENT);", allocation_helpers)
+        self.assertNotIn("PSP_SMEM_High", allocation_helpers)
         for needle in (
             "sceKernelAllocPartitionMemory",
-            "PSP_SMEM_High",
+            "DMAC_SIZE_SMEM_HIGH_ALIGNED",
             "sceKernelGetBlockHeadAddr",
             "DMAC_SIZE_PARTITION",
             "DMAC_SIZE_REDZONE_BYTES",

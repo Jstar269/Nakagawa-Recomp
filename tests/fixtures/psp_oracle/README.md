@@ -227,7 +227,10 @@ API records for exactly one selected size and is used for incremental hardware
 sessions. It also takes `0x200000`, `0x400000` and `0x800000` (2, 4 and 8 MiB),
 which the full matrix leaves out: #303's large transfers, which the maintainer's
 2026-12-01 safety plan allows with both spans in partition-2 blocks the probe
-owns. In the copied pattern, byte k of each 4-byte word holds 6-bit field k of
+owns. Both size-matrix cases take their blocks as HighAligned (sysmem type 4) at
+`0x1000`: under the XMB, a plain High block is not page aligned, so the first 8 MiB
+launch (2026-12-20, boot 333) ended in two setup SKIPs with no DMA issued. In the
+copied pattern, byte k of each 4-byte word holds 6-bit field k of
 the word's index, so every word of a span up to 64 MiB is unique and a word
 copied to the wrong place does not read as copied; the runner validates the requested size, block ownership fields,
 guard counts, and complete two-record pair before that session qualifies.
