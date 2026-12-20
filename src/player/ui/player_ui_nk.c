@@ -1392,6 +1392,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         row->disabled = false;
         row->disabled_reason = NULL;
         row->tag = player_ui_enhanced_tag(p);
+        row->experimental = player_enhanced_part_experimental(p);
         row->value = player_enhanced_part_label(p, library);
         row->on = library != 0;
         row->stored_on = row->on;
