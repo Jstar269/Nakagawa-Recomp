@@ -522,9 +522,12 @@ silent run never shows):
 The installer is not Authenticode-signed, so Windows SmartScreen may warn on first run; say so in the release
 notes. Attach the installer and its `.sha256`; signing the `.sha256` is optional, because the player never
 downloads the installer. A copy that Setup installed updates by running the next release's Setup (the player's
-Settings shows the release page for it). That Setup replaces the program files in place and deletes the files the
-previous version installed and the new one no longer carries, each only if it is unchanged since it was installed;
-files the person added or changed, and `%LOCALAPPDATA%\Nakagawa`, are left alone. Uninstalling removes the program and keeps your data unless you tick the
+Settings shows the release page for it). That Setup replaces every file the new release ships, even one the person
+edited. It then deletes the files the previous version installed and the new one no longer ships, each only if it is
+unchanged since it was installed. It skips that cleanup, and deletes nothing, when the folder is not the one Setup
+last installed to or has no `unins000.dat`, or when the old or new `SHA256SUMS.txt` is missing or not valid. Files
+the person added, edited files the new release no longer ships, a portable `bin\data`, `bin\portable.txt` and
+`%LOCALAPPDATA%\Nakagawa` are left alone. Uninstalling removes the program and keeps your data unless you tick the
 box on the uninstall page.
 
 ### Check that the package is reproducible
