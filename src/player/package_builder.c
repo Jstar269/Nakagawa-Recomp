@@ -287,14 +287,39 @@ static PackageToolsStatus tools_note(PackagePrerequisiteList *list, PackageTools
     return status;
 }
 
+/* The size the download recorded for a file (prereq_fetcher.py, _checked_file_sizes), from
+   the "file_sizes" of any pinned tool: a program a build runs belongs to another tool than
+   the one whose check reads it. A record written before #5224 has none, and the file is
+   checked for presence alone. prerequisite_inventory_valid has checked every value. */
+static bool prerequisite_recorded_size(const PackagePrerequisiteList *list,
+                                       const NkJsonNode *installed, const char *relative,
+                                       uint64_t *out) {
+    for (size_t i = 0; i < list->count; ++i) {
+        const NkJsonNode *sizes = nk_json_obj_get(nk_json_obj_get(installed, list->items[i].id),
+                                                  "file_sizes");
+        if (!nk_json_is_object(sizes)) continue;
+        for (size_t j = 0; j < sizes->u.obj.count; ++j) {
+            int64_t value = 0;
+            if (nk_platform_compare_file_names(sizes->u.obj.members[j].key, relative) == 0 &&
+                nk_json_get_int64(sizes->u.obj.members[j].val, &value)) {
+                *out = (uint64_t)value;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* One listed file below the tools root. Every folder on its way is inspected without
    following a link or junction, so a file that passes is inside the root. The download
    (tools/nk_core/prereq_fetcher.py, _merge_staged_tree) replaces a missing or empty file
    and makes a missing folder, so those are INCOMPLETE. It refuses a folder where a file
    belongs and a file where a folder belongs (INSTALL_PATH_CONFLICT), and it writes through
-   a link, so the same link would be found again: those are BLOCKED. */
+   a link, so the same link would be found again: those are BLOCKED. A file whose size
+   differs from the one the download recorded was cut short or changed since, and the
+   download replaces it too (#5224). */
 static PackageToolsStatus prerequisite_file(PackagePrerequisiteList *list, const char *root,
-                                            const char *relative) {
+                                            const char *relative, const NkJsonNode *installed) {
     char path[NK_MAX_PATH];
     if (!bundle_relative_path_safe(relative))
         return tools_note(list, PACKAGE_TOOLS_INCOMPLETE,
@@ -316,9 +341,16 @@ static PackageToolsStatus prerequisite_file(PackagePrerequisiteList *list, const
         if (kind == NK_ENTRY_MISSING)
             return tools_note(list, PACKAGE_TOOLS_INCOMPLETE, "%.*s is missing", shown, relative);
         if (!end) {
-            if (kind == NK_ENTRY_FILE)
-                return size ? PACKAGE_TOOLS_OK
-                            : tools_note(list, PACKAGE_TOOLS_INCOMPLETE, "%s is empty", relative);
+            if (kind == NK_ENTRY_FILE) {
+                uint64_t recorded = 0;
+                if (!size)
+                    return tools_note(list, PACKAGE_TOOLS_INCOMPLETE, "%s is empty", relative);
+                if (prerequisite_recorded_size(list, installed, relative, &recorded) &&
+                    size != recorded)
+                    return tools_note(list, PACKAGE_TOOLS_INCOMPLETE, "%s has the wrong size",
+                                      relative);
+                return PACKAGE_TOOLS_OK;
+            }
             return tools_note(list, PACKAGE_TOOLS_BLOCKED, kind == NK_ENTRY_DIRECTORY
                               ? "%s is a folder where a file belongs"
                               : "%s is a link, junction or special file where a file belongs",
@@ -357,6 +389,16 @@ static bool prerequisite_inventory_valid(const NkJsonNode *installed,
             return false;
         }
         if (notices && !nk_json_is_array(notices)) {
+            tools_note(list, PACKAGE_TOOLS_INCOMPLETE, "installed.json is damaged: %s", id);
+            return false;
+        }
+        const NkJsonNode *sizes = nk_json_obj_get(record, "file_sizes");
+        bool sizes_bad = sizes && !nk_json_is_object(sizes);
+        for (size_t j = 0; !sizes_bad && sizes && j < sizes->u.obj.count; ++j) {
+            int64_t value = 0;
+            sizes_bad = !nk_json_get_int64(sizes->u.obj.members[j].val, &value) || value < 0;
+        }
+        if (sizes_bad) {
             tools_note(list, PACKAGE_TOOLS_INCOMPLETE, "installed.json is damaged: %s", id);
             return false;
         }
@@ -401,10 +443,11 @@ bool package_builder_gcc_version_folder(const char *package_version, char *out, 
    something a download cannot replace is found even behind one it can. */
 static PackageToolsStatus prerequisite_files(PackagePrerequisiteList *list, const char *root,
                                               const PackagePrerequisite *item,
+                                              const NkJsonNode *installed,
                                               const NkJsonNode *record, bool downloaded) {
     PackageToolsStatus worst = PACKAGE_TOOLS_OK;
 #define PREREQUISITE_FILE_CHECK(relative) do { \
-        PackageToolsStatus found_ = prerequisite_file(list, root, (relative)); \
+        PackageToolsStatus found_ = prerequisite_file(list, root, (relative), installed); \
         if (found_ > worst) worst = found_; \
         if (worst == PACKAGE_TOOLS_UNCHECKED) return worst; \
     } while (0)
@@ -563,7 +606,7 @@ static void mark_prerequisites(PackagePrerequisiteList *list, const char *root_p
         PackagePrerequisite *item = &list->items[i];
         NkJsonNode *record = nk_json_obj_get(installed, item->id);
         PackageToolsStatus status = nk_json_is_object(record)
-            ? prerequisite_files(list, root_path, item, record, downloaded)
+            ? prerequisite_files(list, root_path, item, installed, record, downloaded)
             : tools_note(list, PACKAGE_TOOLS_INCOMPLETE, "installed.json has no entry for %s",
                          item->id);
         if (status == PACKAGE_TOOLS_UNCHECKED) break;

@@ -644,6 +644,38 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         install_root = self.root / "prerequisites"
         self.assertTrue((install_root / records["python-test"]["notices"][0]).is_file())
 
+    def test_installed_record_keeps_the_size_of_each_file_the_check_reads(self) -> None:
+        # #5224: the player's check compares these sizes, so a tool file cut short is found
+        # without hashing it. Programs and DLLs of either archive kind and the notices are
+        # recorded under their paths below the install root; a header the check never reads
+        # is not.
+        package = self._tar({
+            ".PKGINFO": b"pkgname = sized-test\npkgver = 1.0-1\n",
+            "ucrt64/bin/tool.exe": b"synthetic program\n",
+            "ucrt64/bin/LIB.DLL": b"synthetic library bytes\n",
+            "ucrt64/include/tool.h": b"int tool;\n",
+            "ucrt64/share/licenses/sized-test/COPYING": b"synthetic licence\n",
+        }, "w:gz")
+        tar_item = self.item(path="/package", payload=package)
+        _PayloadHandler.payloads = {"/package": package}
+        tar_item.update({"id": "sized-test", "name": "sized-test", "version": "1.0-1",
+                         "archive_format": "tar.gz", "install_subdir": "msys64",
+                         "filename": "sized-test-1.0-1-any.pkg.tar.gz"})
+        records = install_items({"artifacts": [self.item(), tar_item]}, self.root, allow_http=True)
+        install_root = self.root / "prerequisites"
+        expected = {
+            "python-test": ["notices/python-test/python314/LICENSE.txt", "python/python314/python.exe"],
+            "sized-test": ["msys64/ucrt64/bin/LIB.DLL", "msys64/ucrt64/bin/tool.exe",
+                           "notices/sized-test/ucrt64/share/licenses/sized-test/COPYING"],
+        }
+        on_disk = json.loads((install_root / "installed.json").read_text(encoding="utf-8"))["installed"]
+        for item_id, paths in expected.items():
+            with self.subTest(item=item_id):
+                self.assertEqual(on_disk[item_id]["file_sizes"], records[item_id]["file_sizes"])
+                self.assertEqual(records[item_id]["file_sizes"],
+                                 {path: (install_root / path).stat().st_size for path in paths})
+        self.assertEqual(list(records["sized-test"]["package"]["dlls"]), ["ucrt64/bin/LIB.DLL"])
+
     # A member name Windows would not store as written: a colon makes "a/D:evil.dll"
     # drive-relative (outside the install folder) or names a data stream, a trailing dot or
     # space is dropped, a device name opens the device. Each is refused in both archive kinds
@@ -1122,6 +1154,8 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         self.assertEqual(record["installed"]["mingw-w64-ucrt-x86_64-gcc"]["notices"],
                          ["notices/mingw-w64-ucrt-x86_64-gcc/ucrt64/share/licenses/gcc/COPYING"])
         self.assertEqual(record["installed"]["mingw-w64-ucrt-x86_64-gcc"]["archive"], "gcc.pkg.tar.gz")
+        # The bundle's sizes are in its inventory; the per-user record's are not copied in (#5224).
+        self.assertFalse(any("file_sizes" in entry for entry in record["installed"].values()))
         # Nothing in the records names the packaging machine's folders.
         for name in ("installed.json", "bundle-inventory.txt"):
             text = (dest / name).read_text(encoding="utf-8")
