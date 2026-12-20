@@ -45,25 +45,55 @@ bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event);
    still easing. */
 bool nk_overlay_host_due(const NkOverlayHost *host, double now_s);
 
-/* Whether the pages cut instead of easing: the player's Reduce motion choice, which the
-   launcher exports as SR_REDUCE_MOTION ("on", "off", or "system" for its Automatic).
-   "system", unset (a run started by hand) or anything else follows `system`, the
-   system's own setting, which the host reads again for every frame it draws. */
-bool nk_overlay_reduce_motion(const char *choice, bool system);
+/* The launcher exports Reduce motion and High contrast as "on", "off" or
+   "system" for Automatic. An unset or unknown choice also follows the system
+   preference, which the host reads again for every frame it draws. */
+bool nk_overlay_system_choice(const char *choice, bool system);
 
-/* Draws one frame of the pages into `renderer`, whose output is the window's pixel
-   size, at `display_scale`; `pixels_per_point` maps pointer events. The model's
-   logical size is filled in here. Returns false when the frame could not be drawn;
-   *action is the person's choice this frame. */
+/* The image the pause presenter composes the pages in, for a window of window_w x window_h
+   pixels at display_scale (#4621). SDL's software renderer draws the pages, and its cost grows
+   with the pixels they cover, so on a window with a high display scale the image has fewer
+   pixels than the window and the GPU scales it up to the window
+   (sdl3vk_present_overlay_scaled). The layout is the window's own: the pages choose their
+   layout by the window's logical size (logical_w x logical_h), drawn at a lower density. The
+   image aims at about NK_OVERLAY_CANVAS_PIXELS, the launcher's design size (1280 x 720): its
+   sides are rounded up to whole pixels, so it can hold a row and a column more, and it never
+   has less than one pixel per layout unit, the density the pages are designed at, so a window
+   with a large logical size gets a larger image. A window at display scale 1 is composed at
+   its own size. Pass display_scale, pixels_per_point times share and the canvas itself to
+   nk_overlay_host_draw for this image. */
+#define NK_OVERLAY_CANVAS_PIXELS (1280 * 720)
+typedef struct {
+    int w;
+    int h;
+    float display_scale;   /* the density the pages are drawn at in this image */
+    float share;           /* image pixels per window pixel: 1 at the window's own size */
+    float logical_w;       /* the window's logical size, which the pages choose their layout by */
+    float logical_h;
+} NkOverlayCanvas;
+NkOverlayCanvas nk_overlay_canvas_for(int window_w, int window_h, float display_scale);
+
+/* Draws one frame of the pages into `renderer` at `display_scale`; `pixels_per_point` maps
+   pointer events. The renderer's output is the window's pixel size (canvas NULL), or the
+   image nk_overlay_canvas_for picked for the window (canvas that image): the pages then choose
+   their layout by the window's logical size, not by the image's, whose sides are rounded to
+   whole pixels, so a page picks the layout it would in the window, on either side of a
+   breakpoint (#4621). The model's logical size is filled in here. Returns false when the
+   frame could not be drawn; *action is the person's choice this frame. */
 bool nk_overlay_host_draw(NkOverlayHost *host, struct SDL_Renderer *renderer,
-                          float display_scale, float pixels_per_point, NkOverlayModel *model,
+                          float display_scale, float pixels_per_point,
+                          const NkOverlayCanvas *canvas, NkOverlayModel *model,
                           NkOverlayAction *action);
+
 /* Lets go of the renderer the last frame drew into, before it is destroyed. */
 void nk_overlay_host_unbind(NkOverlayHost *host);
 /* The SDL_Renderer backend the last frame drew with, NULL before the first frame or
    after an unbind; for nk_ui_sdlr_get_stats (tests/native/test_overlay_host.c). */
 struct NkUiSdlr;
 const struct NkUiSdlr *nk_overlay_host_backend(const NkOverlayHost *host);
+/* The UI font bytes the host has read so far (nk_ui_ttf_loaded_bytes): the Japanese face
+   counts only once a page needed it (#4027). 0 for NULL. */
+size_t nk_overlay_host_font_bytes(const NkOverlayHost *host);
 
 /* The overlay's text engine and UI fonts on their own, for the runtime's other nk_ui surface,
    Ace Mode's in-game UI (src/rt/gpu_sdl3vk/ace_ui.h): the same search as
@@ -72,6 +102,11 @@ typedef struct NkOverlayFonts NkOverlayFonts;
 NkOverlayFonts *nk_overlay_fonts_create(const char *ui_root, char *error, size_t error_size);
 const NkUiTextBackend *nk_overlay_fonts_text(const NkOverlayFonts *fonts);
 void nk_overlay_fonts_destroy(NkOverlayFonts *fonts);
+
+/* One font set per process (#4027): a host and an NkOverlayFonts for the same ui_root share one
+   set of fonts, read once and freed with its last user. How many sets are open now, for a test
+   and the memory count. */
+unsigned nk_overlay_font_sets_open(void);
 
 /* The controller family the controls page names buttons for. */
 NkUiPadFamily nk_overlay_host_pad_family(const NkOverlayHost *host);

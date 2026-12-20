@@ -116,6 +116,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
     if (ui == NULL || model == NULL) return result;
     theme = nk_ui_theme(ui);
     pc = player_ui_host_is_pc(model->host);
+    const bool can_build = !model->build_unavailable;
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 860.0f);
     if (inner <= 0.0f) return result;
@@ -131,7 +132,9 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
         };
         wizard_text(ui, 0u, NK_UI_STR(WIZARD_WELCOME_TITLE), NK_UI_TYPE_TITLE_XL, theme->paper);
         wizard_text(ui, 1u,
-                    pc ? NK_UI_STR(WIZARD_WELCOME_INTRO) : NK_UI_STR(WIZARD_WELCOME_INTRO_DEVICE),
+                    pc ? NK_UI_STR(WIZARD_WELCOME_INTRO)
+                       : can_build ? NK_UI_STR(WIZARD_WELCOME_INTRO_DEVICE_BUILD)
+                                   : NK_UI_STR(WIZARD_WELCOME_INTRO_DEVICE),
                     NK_UI_TYPE_BODY_L, theme->muted);
         if (scr_wizard_box_begin(ui, 0u)) {
             nk_ui_eyebrow(ui, WIZ_ID_TEXT + 2u, NK_UI_STR(WIZARD_REQUIREMENTS_HEADING));
@@ -161,7 +164,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             {PLAYER_UI_ID_WIZARD_BACK, NK_UI_STR(WIZARD_BACK), 0u, PLAYER_UI_WIZARD_BACK}
         };
         wizard_text(ui, 0u, NK_UI_STR(WIZARD_OPTIONS_TITLE), NK_UI_TYPE_TITLE_XL, theme->paper);
-        wizard_text(ui, 1u, SCR_ONLINE_NOT_BUILT_LINE, NK_UI_TYPE_BODY, theme->muted);
+        wizard_text(ui, 1u, SCR_ONLINE_OFF_UNTIL_ON_LINE, NK_UI_TYPE_BODY, theme->muted);
         if (scr_wizard_box_begin(ui, 0u)) {
             WizardColumn column = scr_online_developer_column(ui, model->online_mode,
                                                               model->developer_mode,
@@ -270,7 +273,8 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             tone = theme->error;
         }
         if (model->extracting && model->converting_package) {
-            note = NK_UI_STR(WIZARD_DISC_CONVERTING_NOTE);
+            note = pc ? NK_UI_STR(WIZARD_DISC_CONVERTING_NOTE)
+                      : NK_UI_STR(WIZARD_DISC_CONVERTING_NOTE_DEVICE);
         } else if (model->extracting) {
             note = NK_UI_STR(WIZARD_DISC_COPYING_NOTE);
         } else if (model->extraction_failed && model->extraction_error != NULL &&
@@ -285,7 +289,8 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             note = NK_UI_STR(WIZARD_DISC_BLOCKED_NOTE);
             note_tone = theme->error;
         } else if (model->recorded) {
-            note = NK_UI_STR(WIZARD_DISC_RECORDED_NOTE);
+            note = can_build ? NK_UI_STR(WIZARD_DISC_RECORDED_NOTE)
+                             : NK_UI_STR(DISC_SUPPORTED_DETAILS_DEVICE);
         } else if (model->experimental) {
             note = NK_UI_STR(WIZARD_DISC_EXPERIMENTAL_NOTE);
             note_tone = theme->warning;
@@ -374,7 +379,8 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                         nk_ui_text(ui, base + 3u,
                                    nk_ui_text_clamp(ui, safe_text(check->message, ""), &msg,
                                                     inner - 32.0f - status_w - name_w -
-                                                        2.0f * NK_UI_SPACE_3, 1), &msg);
+                                                        2.0f * NK_UI_SPACE_3,
+                                                    model->logical_height >= 720.0f ? 2 : 1), &msg);
                         nk_ui_end_container(ui);
                     }
                 }
@@ -490,8 +496,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                             NkUiTextStyle font = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
                             if (item >= model->font_line_count) break;
                             nk_ui_text(ui, (NkUiId)(WIZ_ID_TEXT + 0x60u + (NkUiId)item),
-                                       nk_ui_text_clamp(ui, safe_text(model->font_lines[item], ""),
-                                                        &font, column, 1), &font);
+                                       safe_text(model->font_lines[item], ""), &font);
                         }
                         nk_ui_end_container(ui);
                     }
@@ -500,11 +505,15 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             }
             wizard_text(ui, 4u,
                         safe_text(model->font_message,
-                                  NK_UI_STR(WIZARD_PSP_FONT_IMPORT_HELP)),
+                                  pc ? NK_UI_STR(WIZARD_PSP_FONT_IMPORT_HELP)
+                                     : NK_UI_STR(WIZARD_PSP_FONT_IMPORT_HELP_DEVICE)),
                         NK_UI_TYPE_CAPTION,
                         model->font_message != NULL && model->font_message[0] != '\0'
                             ? note_rgba(theme, model->font_message_kind) : theme->muted);
-            wizard_buttons(ui, WIZ_ID_EXTRA, font_buttons, 3u, &result);
+            /* Get fonts from my PSP searches drives for a PSP connected by USB, which only a
+               PC can do; on Android the step offers Choose font files first (#4034). */
+            wizard_buttons(ui, WIZ_ID_EXTRA, pc ? font_buttons : font_buttons + 1,
+                           pc ? 3u : 2u, &result);
             nk_ui_end_container(ui);
         }
         wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 4u, &result);
@@ -521,7 +530,8 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
         };
         if (!model->runtime_ready) buttons[0].label = NK_UI_STR(WIZARD_SAVE_TO_LIBRARY);
         wizard_text(ui, 0u, model->runtime_ready ? NK_UI_STR(WIZARD_READY_TO_PLAY)
-                                                 : NK_UI_STR(WIZARD_FILES_STAGED_TITLE),
+                            : can_build ? NK_UI_STR(WIZARD_FILES_STAGED_TITLE)
+                                        : NK_UI_STR(WIZARD_DISC_BADGE_STAGED),
                     NK_UI_TYPE_TITLE_XL, theme->paper);
         if (scr_wizard_box_begin(ui, model->runtime_ready ? theme->ready : theme->warning)) {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
@@ -547,7 +557,8 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             wizard_text(ui, 3u,
                         model->runtime_ready
                             ? NK_UI_STR(WIZARD_READY_NOTE)
-                            : NK_UI_STR(WIZARD_FILES_STAGED_NOTE),
+                            : can_build ? NK_UI_STR(WIZARD_FILES_STAGED_NOTE)
+                                        : NK_UI_STR(SHARED_PACKAGE_TO_PHONE),
                         NK_UI_TYPE_BODY_S, theme->muted);
             nk_ui_end_container(ui);
         }

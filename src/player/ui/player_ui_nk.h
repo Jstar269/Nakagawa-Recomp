@@ -4,10 +4,13 @@
 #ifndef PLAYER_UI_NK_H
 #define PLAYER_UI_NK_H
 
-#include "nk_ui.h"
-#include "nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
+#include "../../ui/nk_ui.h"
+#include "../../core/nk_title_manifest.h" /* NkRuntimePackageStatus, NkInboxCopy */
+#include "../../ui/nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
 #include "../../core/nk_nickname.h" /* the nickname editor's default and cap (#2197) */
 #include "../../core/nk_platform.h" /* NkHostKind: the words a screen uses for the host */
+#include "../package_builder.h"
+#include "../news.h"
 #include "ui_keyboard.h"             /* its on-screen keyboard */
 
 #include <stdbool.h>
@@ -45,7 +48,8 @@ typedef enum {
     PLAYER_UI_ROUTE_STEAM = 9,     /* a title's Add to Steam (#2152) */
     PLAYER_UI_ROUTE_QUEUE = 10,    /* the build queue: its order, Remove, Resume */
     PLAYER_UI_ROUTE_LOVE_ALL = 11, /* the hidden credits (launcher_secret.h) */
-    PLAYER_UI_ROUTE_CHEATS = 12    /* a title's cheats: each one on or off (#2639) */
+    PLAYER_UI_ROUTE_CHEATS = 12,   /* a title's cheats: each one on or off (#2639) */
+    PLAYER_UI_ROUTE_ANDROID = 13   /* a title's Build for Android (#3956, Experimental) */
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
@@ -109,7 +113,9 @@ typedef enum {
     PLAYER_UI_ACTION_OPEN_SAVE_FOLDER,
     PLAYER_UI_ACTION_START_WIZARD,
     PLAYER_UI_ACTION_OPEN_SETTINGS,
-    PLAYER_UI_ACTION_CANCEL_BUILD,     /* stop the running build, back to the library */
+    PLAYER_UI_ACTION_CANCEL_BUILD,     /* ask before stopping a running build */
+    PLAYER_UI_ACTION_KEEP_JOB,
+    PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB,
     PLAYER_UI_ACTION_LEAVE_BUILD,      /* the package is written: back to the library */
     PLAYER_UI_ACTION_PREREQ_ACCEPT,    /* download the listed build tools */
     PLAYER_UI_ACTION_PREREQ_CANCEL,
@@ -151,6 +157,8 @@ typedef enum {
                                            PLAYER_UI_FIND_EDITED, _DONE or _CANCEL */
     PLAYER_UI_ACTION_DISC_VERIFY,       /* the library's disc check line; .primary carries
                                            the op (PlayerUiDiscVerifyOp) */
+    PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE, /* an Android game's page: Choose exported file (#4212);
+                                             .title_index is the game */
     PLAYER_UI_ACTION_OPEN_SAVES,        /* the title page's Saves (#1883) */
     PLAYER_UI_ACTION_SAVES,             /* a Saves dialog control; .primary carries the
                                            op (PlayerUiSavesOp) */
@@ -169,7 +177,13 @@ typedef enum {
                                              which opens Settings > PSP fonts and looks for a PSP */
     PLAYER_UI_ACTION_HIDE_FONT_NOTE,    /* the title page's font note: Hide, for .title_index's game */
     PLAYER_UI_ACTION_OPEN_LOVE_ALL,     /* About's Love All: the hidden credits */
-    PLAYER_UI_ACTION_CANCEL_SAVES_MOVE  /* the start card's Cancel while the saves move (#2744) */
+    PLAYER_UI_ACTION_CANCEL_SAVES_MOVE, /* the start card's Cancel while the saves move (#2744) */
+    PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
+    PLAYER_UI_ACTION_ANDROID,           /* a Build for Android dialog control; .primary carries
+                                           the op (PlayerUiAndroidOp) */
+    PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS /* the title page's font note on a device that is
+                                               not a PC: Choose font files, which opens
+                                               Settings > PSP fonts and its font picker (#4034) */
 } PlayerUiActionKind;
 
 /* What a Cheats panel control asks for (PLAYER_UI_ACTION_CHEATS, #2639). Back is
@@ -206,12 +220,24 @@ typedef enum {
     PLAYER_UI_STEAM_ACCOUNT_BASE = 0x100 /* + the account's row: choose that account */
 } PlayerUiSteamOp;
 
+/* What a Build for Android dialog control asks for (PLAYER_UI_ACTION_ANDROID, #3956). Back
+   is PLAYER_UI_ACTION_BACK. */
+typedef enum {
+    PLAYER_UI_ANDROID_OP_NONE = 0,
+    PLAYER_UI_ANDROID_OP_CHOOSE_APK,     /* the host's file picker for the Nakagawa APK */
+    PLAYER_UI_ANDROID_OP_BUILD,          /* build for the APK chosen (also Build again) */
+    PLAYER_UI_ANDROID_OP_STOP,           /* stop the build for Android */
+    PLAYER_UI_ANDROID_OP_OPEN_FOLDER,    /* show the export's folder */
+    PLAYER_UI_ANDROID_OP_CHECK_AGAIN     /* the NDK screen: look for the NDK and build again */
+} PlayerUiAndroidOp;
+
 /* What a nickname editor control asks for (PLAYER_UI_ACTION_NICKNAME, #2197). */
 typedef enum {
     PLAYER_UI_NICKNAME_NONE = 0,
     PLAYER_UI_NICKNAME_SAVE,        /* Done: save what is typed */
     PLAYER_UI_NICKNAME_SKIP,        /* the prompt's Skip, or Settings' Cancel; Back too */
-    PLAYER_UI_NICKNAME_EDITED       /* an on-screen key changed the text or its case */
+    PLAYER_UI_NICKNAME_EDITED,      /* an on-screen key changed the text or its case */
+    PLAYER_UI_NICKNAME_PASTE        /* PASTE: paste the clipboard's text (#4542) */
 } PlayerUiNicknameOp;
 
 /* The nickname editor (#2197): the first-launch prompt (Done, Skip) or Settings >
@@ -223,10 +249,12 @@ typedef struct {
     bool port_mode;         /* Online play's port offset (#1139): digits, 0 to 65535 */
     bool ra_username_mode;  /* RetroAchievements' sign-in form: the username (#1316) */
     bool ra_password_mode;  /* its password: shown as one '*' per character, no count */
+    bool local_play_mode;   /* with server_mode: Local play's host address (#4085) */
     UiKeyboard *keyboard;   /* what is typed, its cap and filter, and the letter case */
     const char *current;    /* the nickname or server in use, shown while nothing is typed */
     bool refused;           /* the last Done was refused */
     const char *refused_reason; /* server_mode: why, in words (nk_adhoc_relay_server_problem) */
+    UiKeyboardPaste paste;  /* the last paste, until the next edit: PART and NOTHING are said */
     float logical_width;
     float logical_height;
 } PlayerUiNicknameModel;
@@ -258,6 +286,7 @@ typedef enum {
 #define PLAYER_UI_FIND_EDITED 1u /* the text or the letter case changed */
 #define PLAYER_UI_FIND_DONE 2u   /* Done, or the pad's Start: on to the matches */
 #define PLAYER_UI_FIND_CANCEL 3u /* Cancel: clear and close the box */
+#define PLAYER_UI_FIND_PASTE 4u  /* PASTE: paste the clipboard's text (#4542) */
 
 /* What a control about games an older Nakagawa built asks for
    (PLAYER_UI_ACTION_REBUILD). main.c runs the player_state handlers. */
@@ -271,9 +300,11 @@ typedef enum {
     PLAYER_UI_REBUILD_TITLE          /* the title page's Rebuild (.title_index) */
 } PlayerUiRebuildOp;
 
-/* The once-per-update prompt (two choices) and the launch reminder: one
+/* The update, library, launch and game page confirmations: one
    sentence each, with the primary choice focused first. */
 typedef struct {
+    bool offer_others;
+    PlayerUiRebuildOp origin;   /* ALL or TITLE for the extra confirmation from a page */
     const char *title;          /* the reminder: the game's name; NULL for the prompt */
     const char *text;
     float logical_width;
@@ -409,7 +440,23 @@ typedef struct {
     bool saves_move_cancelling;
     unsigned long saves_move_done;
     unsigned long saves_move_total;
+    /* BUILD FOR ANDROID (EXPERIMENTAL) is offered (#3956): one of the user's own games, on
+       a PC. Last, so positional fixture lists stay valid. */
+    bool can_build_for_android;
 } PlayerUiTitle;
+
+/* The adapter and state share this decision. When the on-device builder
+   lands, use package_builder_build_available_here() for the actual device.
+   A simulated Android host must not inherit the test PC's toolchain. */
+static inline bool title_page_can_build_here(NkHostKind host) {
+    return host != NK_HOST_ANDROID;
+}
+
+void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy);
+
+/* A checked package that is missing, stale or incompatible. */
+void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePackageStatus status,
+                              bool import_ready, bool blocked);
 
 typedef struct {
     const PlayerUiTitle *titles;
@@ -439,6 +486,8 @@ typedef struct {
     bool find_open;
     const char *find_query;
     UiKeyboard *find_keyboard;
+    UiKeyboardPaste find_paste; /* the last paste, until the next edit: PART and NOTHING
+                                   are said under the box (#4542) */
     size_t game_total;
     /* Why no saved games are listed although a library file exists (a newer
        Nakagawa wrote it, and it is kept as it is), or NULL. */
@@ -570,6 +619,7 @@ typedef struct {
        offers Check again and Open folder instead of only choosing another disc. */
     PlayerUiInputGuide input_guide;
     NkHostKind host;                /* as PlayerUiLibraryModel.host */
+    bool build_unavailable;         /* independent of the device wording */
 } PlayerUiWizardModel;
 
 /* The card a disc gets when it is added from the library: checking it
@@ -602,6 +652,8 @@ typedef struct {
     const char *disc_id;
     const char *badge;              /* the disc's tag; NULL is "Your disc" */
     const char *iso_path;           /* checking: the file being read */
+    bool copied;
+    char copy_size[48];             /* empty when only the expanded ISO's size is known */
     const char *reason;             /* blocked: why, and what to do next */
     const char *profile_note;       /* a refused local title profile, in words */
     const char *profile_details;    /* its refusal, shown as details */
@@ -613,6 +665,10 @@ typedef struct {
     /* Blocked: the files the disc needs (#308). With files, the card offers
        Check again and Open folder instead of only choosing another disc. */
     PlayerUiInputGuide input_guide;
+    /* Not every PSP font is the user's own: a card that offers Add to library has one
+       line pointing to Settings, PSP fonts (#4031). */
+    bool fonts_hint;
+    bool build_unavailable;
 } PlayerUiDiscModel;
 
 /* One server the Online play picker offers (#1139): its name, its host[:ports], where it is
@@ -649,8 +705,17 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD,   /* VIEW_ACHIEVEMENTS_CARD: the consent card */
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN, /* VIEW_ACHIEVEMENTS_SIGN_IN */
     PLAYER_UI_SETTINGS_PAGE_CHEAT_DB,
-    PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM
+    PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM,
+    PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC
 } PlayerUiSettingsPage;
+
+/* Project licence documents bundled with the app (#4642), matching PlayerLicenseDocument. */
+typedef enum {
+    PLAYER_UI_LICENSE_DOC_LICENSE = 0,
+    PLAYER_UI_LICENSE_DOC_NOTICE,
+    PLAYER_UI_LICENSE_DOC_CREDITS,
+    PLAYER_UI_LICENSE_DOC_COUNT
+} PlayerUiLicenseDoc;
 
 /* What a Settings control asks for (PLAYER_UI_ACTION_SETTINGS). main.c runs the
    player_state handler for each. */
@@ -685,6 +750,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_KEEP_TOOLS,         /* the removal check, back to build tools and cache */
     PLAYER_UI_SETTINGS_OPEN_FONTS,         /* Settings > PSP fonts */
     PLAYER_UI_SETTINGS_IMPORT_FONTS,       /* the folder picker, then the import */
+    PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS,  /* read the selected added disc's updater */
+    PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS,
     PLAYER_UI_SETTINGS_REMOVE_FONTS,       /* remove the imported fonts */
     PLAYER_UI_SETTINGS_CHECK_UPDATES,      /* open Updates and ask GitHub now */
     PLAYER_UI_SETTINGS_OPEN_UPDATES,       /* open Updates as it is (the library notice) */
@@ -757,7 +824,15 @@ typedef enum {
     PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_USERNAME, /* the sign-in form's Username: the editor */
     PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_PASSWORD, /* its Password: the editor, masked */
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT,      /* its SIGN IN: the password is sent once */
-    PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL /* its CANCEL (and Back): the form is wiped */
+    PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL, /* its CANCEL (and Back): the form is wiped */
+    PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY,        /* Local play (#4085): Off opens its card */
+    PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE,     /* its card's HOST HERE: the next own address */
+    PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN,          /* its card's JOIN ANOTHER DEVICE: the editor */
+    PLAYER_UI_SETTINGS_REFRESH_NEWS,             /* the About card's Refresh button */
+    PLAYER_UI_SETTINGS_OPEN_NEWS_LINK,           /* choice_index names the item */
+    PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE,         /* notices: open bundled LICENSE in-app (#4642) */
+    PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE,          /* notices: open bundled NOTICE.md in-app */
+    PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS          /* notices: open bundled CREDITS.md in-app */
 } PlayerUiSettingsOp;
 
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
@@ -809,6 +884,7 @@ typedef struct {
     const char *value;          /* "16x", "Off", "Library (On)" on a title's page */
     const char *sentence;
     bool on;                    /* the value that runs is other than Off: its box takes the accent */
+    bool stored_on;             /* the library switch, even when another option overrides it */
     bool inherited;             /* this title follows the library value */
     bool disabled;              /* shown, dimmed and inert: it cannot apply as the page stands */
     const char *disabled_reason;
@@ -945,10 +1021,15 @@ typedef struct {
     /* Opt-in cover art (#2632): off by default, plus formatted cache size shown
        under Settings > Build tools and cache. */
     bool download_cover_art;
+    const char *shared_cache_size;
+    const char *tools_size;
     const char *cover_art_cache_size;
     /* Cheats (#2639): the stored switch, off by default. */
     bool cheats;
     const char *cheat_db_status;
+    const char *cheat_db_detail;     /* a refusal's code and reason, small under the status */
+    const char *cheat_db_installed;  /* YYYY-MM-DD the installed database was written, or "" */
+    bool cheat_db_status_ok;
     const char *cheat_db_source;
     const char *cheat_db_maintainer;
     const char *cheat_db_licence;
@@ -972,6 +1053,11 @@ typedef struct {
     unsigned long long update_zip_bytes;
     unsigned long long update_received_bytes;
     const char *update_folder;      /* the downloads folder or the new version's folder */
+    /* Where this copy keeps the library, saves and settings when a new version started from
+       its own folder would not find them (#4583): the portable data folder beside it, or the
+       folder given with --user-data-root. NULL for the per-user folders every version finds. */
+    const char *update_data_folder;
+    bool update_data_portable;      /* update_data_folder is this copy's portable data folder */
     const char *update_error_title;
     const char *update_error_message;
     /* Problem report (VIEW_PROBLEM_REPORT): the files it would hold, then where it went */
@@ -1012,9 +1098,23 @@ typedef struct {
     const char *online_play_list_status;
     bool online_play_list_busy;           /* a download is running: Refresh waits */
     bool online_play_list_live;           /* the list was downloaded, not the shipped copy */
+    /* Local play (#4085, Experimental): its switch on the Online and developer page, and its card,
+       which the card page shows instead of Online play's while local_play_card is set. */
+    bool local_play;
+    const char *local_play_sentence;      /* the switch's sentence: off, hosting or joining */
+    bool local_play_card;
+    const char *local_play_card_line;     /* what TURN ON turns on: the role and the address */
+    bool local_play_card_ready;           /* the card names an address: TURN ON is enabled */
     /* Third-party notices: "name version · licence" per downloaded tool */
     const char *tools[PLAYER_UI_SETTINGS_TOOLS];
     size_t tool_count;
+    bool tools_incomplete;
+    /* Bundled project licence documents present on disk (LICENSE, NOTICE.md, CREDITS.md),
+       and the open document's lines when page == PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC (#4642). */
+    bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
+    PlayerUiLicenseDoc license_doc_kind;
+    const char *const *license_doc_lines;
+    size_t license_doc_line_count;
     /* PSP fonts: one status line per slot (Japanese, the 16 Latin indices,
        Korean) and the last import's result */
     const char *font_lines[18];
@@ -1024,12 +1124,17 @@ typedef struct {
     /* Factory reset (VIEW_CONFIRM_FACTORY_RESET): the folders that move aside */
     const char *reset_folders[PLAYER_UI_RESET_FOLDERS];
     size_t reset_folder_count;
-    const char *font_summary;       /* how many of the PSP fonts are the user's own */
-    bool fonts_all_own;
+    int font_own_count;
+    const char *font_disc_title;    /* the selected added disc, or NULL */
+    bool font_details;
     /* The display the launcher is on, in Hz; 0 when unknown (no advisory then) */
     double display_refresh_hz;
     float logical_width;
     float logical_height;
+    /* As PlayerUiLibraryModel.host: PSP fonts tells a device to copy the files to itself,
+       and offers Get fonts from my PSP only on a PC (#4031). */
+    NkHostKind host;
+    bool build_unavailable;
 } PlayerUiSettingsModel;
 
 /* Whether a display refresh rate (Hz) gives the game's 60 Hz (59.94 Hz) frames even motion.
@@ -1091,7 +1196,8 @@ typedef enum {
     PLAYER_UI_CONTROLLER_AIM_SMOOTHING_DOWN,
     PLAYER_UI_CONTROLLER_AIM_SMOOTHING_UP,
     PLAYER_UI_CONTROLLER_AIM_INVERT_X,       /* left and right swap */
-    PLAYER_UI_CONTROLLER_AIM_INVERT_Y        /* up and down swap */
+    PLAYER_UI_CONTROLLER_AIM_INVERT_Y,       /* up and down swap */
+    PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD
 } PlayerUiControllerOp;
 
 #define PLAYER_UI_CONTROLLER_BUTTONS 14u   /* INPUT_CONTROL_DIGITAL_COUNT */
@@ -1131,6 +1237,8 @@ typedef struct {
     const char *scope;              /* "global mapping", "TEST00005 only" */
     bool scope_title;               /* editing one game's own mapping */
     bool offer_scope;               /* a game is selected, so the choice is offered */
+    bool offer_touch_pad;           /* the host has an on-screen pad */
+    bool touch_pad_on;
     const char *status;             /* a binding's note, a load or save problem, or the pad */
     bool status_error;              /* status is something to fix */
     const char *deadzone;           /* "Dead zone 9%" */
@@ -1172,11 +1280,33 @@ typedef struct {
     float logical_height;
 } PlayerUiDeveloperLogModel;
 
+/* The build card's scrolling from one frame to the next (player_ui_screen_build): the card
+   keeps the newest output line in view until the player scrolls it away. The host keeps one
+   for each build and zeroes it when a new build starts. */
+typedef struct {
+    float offset;                  /* where the last frame left the card */
+    bool known;                    /* offset is the last frame's */
+    /* The player moved the card away from the newest line, so it stays where it was put.
+       Only the player's input sets or clears it: Page Up or Down, the wheel, a drag. */
+    bool held;
+} PlayerUiBuildScroll;
+
+/* What the builder knew of an output line (package_builder_get_output_mark): a step of a
+   known stage that starts, passes or fails, shown as its sentence after a mark. RAW, the
+   zero, shows the line as it is. */
+typedef enum {
+    PLAYER_UI_BUILD_LINE_RAW = 0,
+    PLAYER_UI_BUILD_LINE_STARTED,
+    PLAYER_UI_BUILD_LINE_PASSED,
+    PLAYER_UI_BUILD_LINE_FAILED
+} PlayerUiBuildLineMark;
+
 /* Package build progress (VIEW_BUILDING_PACKAGE). stage is 0-3 for Preflight,
    Extract, Compile and Package, 4 when every stage is done. */
 typedef struct {
     const char *title_line;        /* "Game name (DISC-ID)" */
     int stage;
+    bool asking_cancel;
     bool built;                    /* written; being checked before PLAY */
     float fraction;                /* compiled share of the parts, -1 when unknown */
     const char *notice;            /* compile-stage "other apps may feel slower" note */
@@ -1185,9 +1315,14 @@ typedef struct {
     const char *message;
     unsigned elapsed_ms;
     const char *lines[4];          /* the last output lines, oldest first */
+    /* Each line's mark and, for a marked one, its sentence (a part of lines[i]): the card
+       shows the mark and the sentence. The screen never reads a mark from a line's text. */
+    PlayerUiBuildLineMark marks[4];
+    const char *sentences[4];
     size_t line_count;
     double now_s;                  /* drives the running bar (0 holds it still) */
     const char *queue_line;        /* "2 more games wait in the build queue.", or NULL */
+    PlayerUiBuildScroll *scroll;   /* the host's, kept between frames; NULL follows always */
     float logical_width;
     float logical_height;
 } PlayerUiBuildModel;
@@ -1200,10 +1335,13 @@ typedef struct {
     unsigned long long bytes;
 } PlayerUiPrereqItem;
 
-/* The one-time build tool download: consent (VIEW_PREREQ_CONSENT) or progress
+/* The build tool download: consent (VIEW_PREREQ_CONSENT) or progress
    (VIEW_PREREQ_PROGRESS). */
 typedef struct {
     bool in_progress;
+    bool asking_cancel;
+    /* Installed tools were found incomplete: the card offers to download them again. */
+    bool repair;
     const PlayerUiPrereqItem *items;
     size_t item_count;
     unsigned long long total_bytes;
@@ -1249,6 +1387,17 @@ typedef struct {
 
 typedef struct {
     const PlayerUiTitle *title;
+    const char *inbox_folder; /* The destination for a missing package. */
+    /* The Android inbox notice (#4498), in drawing order; NULL lines are not drawn. */
+    const char *android_inbox_state;
+    const char *android_inbox_plays;
+    const char *android_inbox_reason;
+    const char *android_inbox_before;
+    const char *android_inbox_steps;
+    /* The exported file (#4212): the page offers Choose exported file beside the inbox folder
+       line. While a copy runs, android_file_working is its one line ("... 42%") and the button
+       is not drawn. */
+    const char *android_file_working;
     size_t title_index;
     const char *achievements_status; /* the signed-in game's achievement status, or NULL */
     /* Why nothing is earned now (cheats on, the 60 FPS game-logic package), or NULL: the card
@@ -1264,12 +1413,16 @@ typedef struct {
     /* With more in the set than the page lists: how many it shows and where to see the rest. */
     char achievements_more[160];
     bool stalled_game_notice_visible;
+    const char *startup_stop;
     /* The notice is for frames that show nothing, not for frames that stopped. */
     bool stalled_game_dark_picture;
     /* The render notice (#2151): the slower path this game's latest launch draws with, in
        a heading and a sentence (player_render_notice_text), with Hide; NULL hides it. */
     const char *render_notice_heading;
     const char *render_notice_text;
+    /* Local play (#4085): while this title's running game hosts the room, the sentence that
+       says so and names the address the others join; NULL otherwise. */
+    const char *local_play_line;
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
        stand-in fonts, with Get fonts from my PSP and Hide; NULL hides it. */
     const char *font_note_text;
@@ -1285,6 +1438,7 @@ typedef struct {
        and Open folder (#308); file_count 0 when it waits for none. */
     PlayerUiInputGuide input_guide;
     NkHostKind host;        /* as PlayerUiLibraryModel.host */
+    bool build_unavailable;
 } PlayerUiTitleModel;
 
 typedef struct {
@@ -1292,6 +1446,10 @@ typedef struct {
     const char *build_commit;   /* short source commit, or NULL / "" */
     const char *data_root_line; /* which data folder is in use (#1850), or NULL / "" */
     bool love_all;              /* the classic cheat code was found: About offers Love All */
+    bool news_on;
+    NkNewsState news_state;
+    const NkNewsFeed *news_feed;
+    const char *news_error;
     float logical_width;
     float logical_height;
 } PlayerUiAboutModel;
@@ -1308,6 +1466,8 @@ enum {
     PLAYER_UI_ID_LIBRARY_FIND_CANCEL = 0x1009u,   /* and its Cancel */
     PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE = 0x1080u, /* + the key's place: UI_KEYBOARD_KEY_COUNT */
     PLAYER_UI_ID_BUILD_ACTION = 0x4001u,
+    PLAYER_UI_ID_JOB_KEEP = 0x4002u,
+    PLAYER_UI_ID_JOB_CANCEL = 0x4003u,
     PLAYER_UI_ID_PREREQ_ACCEPT = 0x4101u,
     PLAYER_UI_ID_PREREQ_CANCEL = 0x4102u,
     PLAYER_UI_ID_ERROR_RECOVER = 0x4201u,
@@ -1343,6 +1503,8 @@ enum {
     PLAYER_UI_ID_TITLE_RENDER_NOTICE_HIDE = 0x200Du, /* the render notice's Hide (#2151) */
     PLAYER_UI_ID_TITLE_FONT_NOTE_GET = 0x200Eu,      /* the font note's Get fonts from my PSP */
     PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE = 0x200Fu,     /* the font note's Hide */
+    PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE = 0x2010u,   /* the font note's Choose font files, on a
+                                                        device that is not a PC (#4034) */
     PLAYER_UI_ID_REMOVE_CANCEL = 0x4401u,
     PLAYER_UI_ID_REMOVE_CONFIRM = 0x4402u,
     PLAYER_UI_ID_REMOVE_SAVES = 0x4403u,
@@ -1362,6 +1524,14 @@ enum {
     PLAYER_UI_ID_STEAM_ADD = 0x4441u,
     PLAYER_UI_ID_STEAM_BACK = 0x4442u,
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
+    PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
+    PLAYER_UI_ID_TITLE_ANDROID_FILE = 0x2025u,      /* Choose exported file (#4212) */
+    PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
+    PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,
+    PLAYER_UI_ID_ANDROID_BACK = 0x4483u,
+    PLAYER_UI_ID_ANDROID_STOP = 0x4484u,
+    PLAYER_UI_ID_ANDROID_OPEN_FOLDER = 0x4485u,
+    PLAYER_UI_ID_ANDROID_CHECK_AGAIN = 0x4486u,
     PLAYER_UI_ID_TITLE_CHEATS = 0x2023u,            /* Cheats (#2639) */
     PLAYER_UI_ID_CHEATS_SWITCH = 0x4461u,           /* the panel's Cheats: On / Off */
     PLAYER_UI_ID_CHEATS_BACK = 0x4462u,
@@ -1371,9 +1541,14 @@ enum {
     PLAYER_UI_ID_TAB_LIBRARY = 0x0F01u,
     PLAYER_UI_ID_TAB_ABOUT = 0x0F02u,
     PLAYER_UI_ID_TAB_SETTINGS = 0x0F03u,
+    PLAYER_UI_ID_QUIT_LAYER = 0x0F04u,
+    PLAYER_UI_ID_QUIT_NOTICE = 0x0F05u,
+    PLAYER_UI_ID_QUIT_TEXT = 0x0F06u,
     PLAYER_UI_ID_ABOUT_NOTICES = 0x3001u,
     PLAYER_UI_ID_ABOUT_LOVE_ALL = 0x3002u,         /* About's Love All, once the code is found */
     PLAYER_UI_ID_LOVE_ALL_BACK = 0x3003u,          /* Love All's Back */
+    PLAYER_UI_ID_ABOUT_NEWS_REFRESH = 0x3004u,
+    PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE = 0x3005u,    /* + the visible item's index (0 to 2) */
     PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME = 0x4512u, /* Accessibility: the launcher theme */
     PLAYER_UI_ID_DISC_PRIMARY = 0x4801u,
     PLAYER_UI_ID_DISC_SECOND = 0x4802u,
@@ -1421,6 +1596,7 @@ enum {
     PLAYER_UI_ID_LIBRARY_REBUILD_ALL = 0x4530u,       /* the older-build banner's Rebuild all */
     PLAYER_UI_ID_LIBRARY_REBUILD_HIDE = 0x4531u,      /* the older-build banner's Hide */
     PLAYER_UI_ID_REBUILD_PRIMARY = 0x4532u,           /* Rebuild all / Rebuild now */
+    PLAYER_UI_ID_REBUILD_OTHERS = 0x4534u,
     PLAYER_UI_ID_REBUILD_SECOND = 0x4533u,            /* Later / Play anyway */
     PLAYER_UI_ID_TITLE_REBUILD = 0x2021u,             /* the title page's Rebuild */
     PLAYER_UI_ID_TITLE_QUEUE = 0x2022u,               /* Add to / Remove from queue */
@@ -1489,12 +1665,18 @@ enum {
     PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN_CANCEL = 0x45B3u, /* its CANCEL */
     PLAYER_UI_ID_ACHIEVEMENTS_CONSENT_TEXT = 0x45B4u, /* RA's consent card: its scrolling text */
     PLAYER_UI_ID_ACHIEVEMENTS_AGREE = 0x45B5u,        /* RA's card: AGREE AND TURN ON */
+    PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT = 0x45C0u,  /* the Online play card's scrolling text */
     PLAYER_UI_ID_SETTINGS_CHEAT_DB = 0x45B6u,
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,
     PLAYER_UI_ID_CHEAT_DB_IMPORT = 0x45B8u,
     PLAYER_UI_ID_CHEAT_DB_CONFIRM = 0x45B9u,
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN = 0x45BAu,
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP = 0x45BBu,
+    PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS = 0x45BCu,
+    PLAYER_UI_ID_SETTINGS_FONT_DETAILS = 0x45BDu,
+    PLAYER_UI_ID_SETTINGS_DOC_LICENSE = 0x45BEu,      /* notices: open bundled LICENSE (#4642) */
+    PLAYER_UI_ID_SETTINGS_DOC_NOTICE = 0x45BFu,       /* notices: open bundled NOTICE.md */
+    PLAYER_UI_ID_SETTINGS_DOC_CREDITS = 0x45C1u,      /* notices: open bundled CREDITS.md */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,
@@ -1518,15 +1700,20 @@ enum {
     PLAYER_UI_ID_CONTROLLER_AIM_INVERT_X = 0x4634u,
     PLAYER_UI_ID_CONTROLLER_AIM_INVERT_Y = 0x4635u,
     PLAYER_UI_ID_CONTROLLER_AIM_DONE = 0x4636u,
+    PLAYER_UI_ID_CONTROLLER_TOUCH_PAD = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x34u),
     PLAYER_UI_ID_CONTROLLER_GLYPH_BASE = 0x4640u,    /* + the control, 0-18; not focusable */
     PLAYER_UI_ID_DEVELOPER_LOG_COPY = 0x4701u,
     PLAYER_UI_ID_DEVELOPER_LOG_SAVE = 0x4702u,
     PLAYER_UI_ID_DEVELOPER_LOG_CLOSE = 0x4703u,
     PLAYER_UI_ID_DEVELOPER_LOG_INSPECT = 0x4704u,
+    PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE = 0x4710u, /* Online play page: Local play switch */
+    PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE = 0x4711u,       /* the Local play card's HOST HERE */
+    PLAYER_UI_ID_LOCAL_PLAY_JOIN = 0x4712u,            /* its JOIN ANOTHER DEVICE */
     PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE = 0x4B00u    /* + the picker's row */
 };
 
 /* The shared id families (nk_ui.h's id scheme): each holds every id made from it. */
+#define PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE_SPAN 3u /* visible news items */
 #define PLAYER_UI_ID_CONTROLLER_BUTTON_BASE_SPAN 0x20u  /* PLAYER_UI_CONTROLLER_CONTROLS */
 #define PLAYER_UI_ID_CONTROLLER_GLYPH_BASE_SPAN 0x20u
 #define PLAYER_UI_ID_LIBRARY_ITEM_BASE_SPAN 0x1000u    /* NK_MAX_GAMES */
@@ -1572,6 +1759,9 @@ bool nk_ui_router_pop(NkUiRouter *router);
 bool nk_ui_router_handle_event(NkUiRouter *router, const NkUiEvent *event);
 PlayerUiRoute nk_ui_router_current(const NkUiRouter *router);
 size_t nk_ui_router_depth(const NkUiRouter *router);
+/* Moves whenever the current route changes (replace to another route, push, pop): a reply to a
+   file picker is used only if it has not moved since the picker was asked for. */
+unsigned nk_ui_router_generation(const NkUiRouter *router);
 void nk_ui_router_set_focus(NkUiRouter *router, NkUiId id);
 NkUiId nk_ui_router_take_focus_restore(NkUiRouter *router);
 
@@ -1606,6 +1796,10 @@ size_t player_ui_library_grid_position(const PlayerUiLibraryModel *model, size_t
 /* The right edge of the library page, its body and the empty library's card by the last
    layout (nk_ui_element_rect), whichever reaches furthest; false before one was laid out. */
 bool player_ui_library_right_edge(const NkUi *ui, float *right);
+
+/* Base status before launch, package check and rebuild notices take precedence. */
+void player_ui_library_status(PlayerUiTitle *title, const NkUiTheme *theme, bool package_ready,
+                              bool unrecorded, bool seen_boot);
 
 PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model);
@@ -1687,6 +1881,7 @@ typedef enum {
 typedef struct {
     const char *title;
     size_t title_index;
+    NkHostKind host;
     bool has_saves;             /* false: Back up saves is off */
     uint64_t saves_bytes;
     const PlayerUiSavesRow *rows;   /* this page of backups, newest first */
@@ -1743,6 +1938,42 @@ typedef struct {
 
 PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model);
 
+/* Build for Android (#3956, Experimental): what it makes and that nothing is sent, the
+   Nakagawa APK chosen (Choose APK), Build and Back; while it builds, what it is doing and
+   Stop build; once built, the export's folder, how to get it onto the phone and Open
+   folder; a failure in words, with the build's log. Without the NDK the dialog is one
+   screen saying how to install it, with Check again and Back. */
+typedef enum {
+    PLAYER_UI_ANDROID_CHOOSE = 0,   /* nothing built yet: choose the APK, then Build */
+    PLAYER_UI_ANDROID_BUILDING,
+    PLAYER_UI_ANDROID_READY,
+    PLAYER_UI_ANDROID_FAILED,
+    PLAYER_UI_ANDROID_NDK_MISSING
+} PlayerUiAndroidStage;
+
+typedef struct {
+    const char *title;          /* the game */
+    size_t title_index;
+    PlayerUiAndroidStage stage;
+    const char *apk_name;       /* the chosen APK's file name, or NULL for none */
+    const char *progress;       /* BUILDING: what the build is doing now */
+    unsigned parts_done;        /* BUILDING: compile parts, when parts_total is not 0 */
+    unsigned parts_total;
+    const char *folder;         /* READY: the export's folder */
+    const char *problem;        /* FAILED: what the build said */
+    const char *log_path;       /* FAILED: the build's log, or NULL */
+    const char *blocked;        /* why Build can't start now, or NULL */
+    float logical_width;
+    float logical_height;
+    /* Another image with this disc ID was built into the same folder: Build replaces it. */
+    bool replaces_other_image;
+} PlayerUiAndroidModel;
+
+PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *model);
+/* The control a stage the dialog has just reached leads to: Open folder once built, Check
+   again on the NDK screen, Back while it builds (never Stop build), Build otherwise. */
+NkUiId player_ui_android_focus_for(PlayerUiAndroidStage stage);
+
 /* Cheats (#2639): the cheats of the file a launch reads for the game, a page at a time, each
    with its state in a word and Turn on or Turn off, under the Cheats setting's own switch. A
    cheat that cannot run says so in its state and gives the reason under its name, by the
@@ -1754,7 +1985,7 @@ typedef struct {
     const char *name;           /* the cheat's name, as its file gives it */
     const char *state;          /* "On", "Off", "Cannot run" or "On, cannot run" */
     const char *reason;         /* why it cannot run, with the file's line; NULL when it can */
-    bool on;                    /* its button reads Turn off */
+    bool on;                    /* an enabled cheat can always be turned off */
     bool can_turn_on;           /* false: it cannot run, so Turn on is off */
 } PlayerUiCheatsRow;
 
@@ -1811,6 +2042,7 @@ typedef struct {
     size_t first_row;           /* the page's first row, from 0 */
     size_t total;               /* games waiting or building */
     bool paused;                /* a build could not start: Resume goes on */
+    bool tools_cancelled;       /* the first game's build tools request was cancelled */
     bool held;                  /* the person paused it: Resume goes on */
     bool building;              /* a game builds now (it finishes while paused) */
     float logical_width;
@@ -1940,6 +2172,12 @@ bool player_ui_nk_draws_view(int view);
 /* True while the library's find box is open on the library: what the keyboard
    types goes into it, so the host's letter shortcuts and Backspace-as-Back wait. */
 bool player_ui_nk_find_open(const PlayerUiNk *player);
+/* A pick belongs to the Saves card that opened it, through both Add questions. */
+bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app);
+void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app);
+/* Where the player is in its screens, for a file picker's request to remember (0 with no
+   launcher): it moves on every change of route. See player_app_pick_begin. */
+unsigned player_ui_nk_nav_serial(const PlayerUiNk *player);
 /* RetroAchievements' SIGN IN (#1316): hands the sign-in form's username and password to the one
    sign-in request (player_ui_sign_in_take: the form's password is wiped whatever the result). */
 bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t username_cap,
@@ -1949,6 +2187,8 @@ bool player_ui_nk_nickname_open(const PlayerUiNk *player);
 /* True when the next UI shows the Library at the bottom of its stack (Esc
    there asks to quit, as in the existing UI). */
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);
+/* True when the latest frame drew About and its route is still current. */
+bool player_ui_nk_about_open(const PlayerUiNk *player);
 /* The most titles one frame shows: a library page's cards and its demos. */
 #define PLAYER_UI_SHOWN_TITLES_MAX 256u
 /* The library indices of the titles the last frame showed (the cards of the
@@ -1966,11 +2206,22 @@ int player_ui_nk_test_route(const PlayerUiNk *player);
 int player_ui_nk_test_build_built(const PlayerUiNk *player);
 /* Test only: the control the next UI focuses, or 0. */
 unsigned player_ui_nk_test_focus(const PlayerUiNk *player);
+/* Test only: where that control is by the last layout, in logical px; false when nothing
+   is focused or it was not laid out. A mouse walk clicks where a control is drawn. */
+bool player_ui_nk_test_focus_rect(const PlayerUiNk *player, NkUiRect *rect);
+/* The window point at the centre of control `id` by the last frame's layout, as a scripted
+   mouse event takes it. False when the control's centre is outside the window. */
+bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, float *x, float *y);
 /* Test only: what the nickname editor holds and its count ("12 / 32 bytes") in
    count, or NULL (and "") while it is closed. */
 const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, size_t cap);
+/* Test only: true while the nickname editor is open and showing its refusal note. */
+bool player_ui_nk_test_nickname_refused(const PlayerUiNk *player);
 /* What the library's find box holds while it is open, else NULL. */
 const char *player_ui_nk_test_find(const PlayerUiNk *player);
+/* What the open editor's or find box's note says of the last paste (#4542): "part",
+   "nothing", or "none" (no note); NULL while neither is open. */
+const char *player_ui_nk_test_paste(const PlayerUiNk *player);
 /* Test only: how many of the library's games the last library frame's grid held (the
    find box's matches while it is open), and in *total how many games it has. */
 size_t player_ui_nk_test_library_grid(const PlayerUiNk *player, size_t *total);
@@ -1991,6 +2242,11 @@ int player_ui_nk_test_device_resets(const PlayerUiNk *player);
 /* Test only: the game whose picture is behind the library (the art rest), -1 for
    none; *shown tells it fading in or whole from fading out. */
 int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown);
+/* Test only: the font file bytes the launcher has read so far (nk_ui_ttf_loaded_bytes). */
+size_t player_ui_nk_test_font_bytes(const PlayerUiNk *player);
+/* Test only: the last drawn frame's draw list as nk_ui_dump writes it, so a run can
+   read the text the page showed (#4583). */
+size_t player_ui_nk_test_dump(const PlayerUiNk *player, char *out, size_t cap);
 /* Test only: print each compatibility record's category tier and tier. */
 void player_ui_nk_test_report_compatibility(void);
 #endif
@@ -2006,6 +2262,7 @@ void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused);
 /* Once per loop, whatever view shows: the launcher music follows its setting,
    whether a game is starting or running, and the window's focus (#2207). */
 void player_ui_nk_update_music(PlayerUiNk *player, PlayerApp *app);
+void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app);
 /* True when neither the launcher music, an open game page's clip nor the UI sounds
    hold an audio stream and no worker is decoding a track or clip: a game may start.
    True for a NULL player. */
@@ -2019,8 +2276,19 @@ bool player_ui_nk_music_decoding(const PlayerUiNk *player);
 const char *player_ui_nk_music_state_name(const PlayerUiNk *player);
 /* The open game page's clip state (player_ui_snd0_state_name), for reports. */
 const char *player_ui_nk_snd0_state_name(const PlayerUiNk *player);
-/* Draws one launcher frame. False when it could not be drawn; *out_action still
-   holds an action the frame committed, which the caller applies either way. */
+/* The next frame is presented whatever it shows (player_launcher_present_due): an event
+   reached the loop, or a pass drew nothing. NULL player is a no-op. */
+void player_ui_nk_request_present(PlayerUiNk *player);
+/* Whether the last frame player_ui_nk_render finished was presented; false when it showed
+   the same as the frame already in the window and was not drawn again. */
+bool player_ui_nk_last_presented(const PlayerUiNk *player);
+/* How many frames the window has presented (player_ui_nk_render). The UI test harness reads
+   it to tell whether a pushed expose presented a frame. NULL player counts as 0. */
+uint32_t player_ui_nk_presented_count(const PlayerUiNk *player);
+/* Lays out one launcher frame and presents it when something changed
+   (player_launcher_present_due); an unchanged frame is laid out, not drawn, and still
+   counts as drawn. False when it could not be drawn; *out_action still holds an action the
+   frame committed, which the caller applies either way. */
 bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                          struct SDL_Renderer *renderer,
                          struct SDL_Window *window,

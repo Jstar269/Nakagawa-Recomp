@@ -831,6 +831,72 @@ class EntryPointWiringTests(unittest.TestCase):
         self.assertIn("$(if $(filter 1,$(INCLUDE_TITLE)),--include-title-outputs,)", recipe)
         self.assertIn("--older-than", recipe)
 
+    def _make_dry_run(self, root: Path, *goals: str) -> subprocess.CompletedProcess[str]:
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("no make on PATH")
+        # Observe the values on every parse, including restarts after Make remakes
+        # its includes. A failed $(shell ...) can still define an empty hash.
+        observe = "$(info profiles:$(CODEGEN_PROFILE_HASH),$(RUNTIME_PROFILE_HASH),$(RECOMP_PROFILE_HASH))\n"
+        return subprocess.run(
+            [make, "--no-print-directory", "-n", "-f", "Makefile", "-f", "-",
+             f"BUILD_ROOT={root.as_posix()}", f"BUILD_DIR={root.as_posix()}/ci",
+             "GAME_NAME=ci", *goals],
+            cwd=ROOT, input=observe, capture_output=True, text=True, timeout=120,
+        )
+
+    def test_make_preview_rejects_other_work_before_discovery(self) -> None:
+        for goals in (
+            ("clean-preview", "portable-core-objects"),
+            ("portable-core-objects", "clean-preview"),
+            ("help", "clean-preview", "portable-core-objects"),
+            ("clean-preview", "CONFIRM=1", "portable-core-objects"),
+            ("clean", "clean-preview"),
+        ):
+            with self.subTest(goals=goals), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "build"
+                proc = self._make_dry_run(root, *goals)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("clean-preview may only accompany help", proc.stderr)
+                self.assertNotIn("build_profile:", proc.stderr)
+                self.assertNotIn("profiles:", proc.stdout)
+                self.assertNotIn("tools/nk_clean.py", proc.stdout)
+                self.assertFalse(root.exists())
+
+    def test_make_preview_and_help_skip_profiles(self) -> None:
+        for goals in (
+            ("clean-preview",), ("help", "clean-preview"), ("clean-preview", "help"),
+            ("clean-preview", "clean-preview"), ("help",),
+            ("clean", "NK_INFO_ONLY=1"), ("portable-core-objects", "NK_INFO_ONLY=1"),
+        ):
+            with self.subTest(goals=goals), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "build"
+                proc = self._make_dry_run(root, *goals)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("build_profile:", proc.stderr)
+                lines = [line for line in proc.stdout.splitlines() if line.startswith("profiles:")]
+                self.assertEqual(set(lines), {"profiles:,,"})
+                self.assertEqual("tools/nk_clean.py" in proc.stdout, "clean-preview" in goals)
+                self.assertNotIn("--yes", proc.stdout)
+                self.assertFalse(root.exists())
+
+    def test_make_default_and_build_keep_profile_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "build"
+            expected = None
+            for goals in (("portable-core-objects",), ("help", "portable-core-objects"), ()):
+                with self.subTest(goals=goals):
+                    proc = self._make_dry_run(root, *goals)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertNotIn("build_profile:", proc.stderr)
+                    lines = [line for line in proc.stdout.splitlines() if line.startswith("profiles:")]
+                    self.assertTrue(lines, proc.stdout)
+                    for line in lines:
+                        self.assertRegex(line, r"^profiles:[0-9a-f]{20}(,[0-9a-f]{20}){2}$")
+                        if expected is None:
+                            expected = line
+                        self.assertEqual(line, expected)
+
     def test_make_confirms_only_from_its_command_line(self) -> None:
         make = shutil.which("mingw32-make") or shutil.which("make")
         if make is None:

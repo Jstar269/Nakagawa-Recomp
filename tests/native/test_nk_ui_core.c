@@ -329,8 +329,8 @@ static int test_wrapped_lines_fit_their_box(void) {
         "Applies to every game in Enhanced and Ace, not in Authentic. A game's own part choices "
         "come first.",
         "Rounder curved surfaces. Slower. Save pictures show it too.",
-        "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit colour on. "
-        "Authentic uses your settings. This build smooths only 30 FPS games. The choice here "
+        "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color on. "
+        "Authentic uses your settings. This version smooths only 30 FPS games. The choice here "
         "applies when this game's 60 FPS game logic is off. Shows more 3D space; the HUD keeps "
         "its shape. Some objects pop in. It is still the same game, if a little wider than it was.",
     };
@@ -1601,8 +1601,17 @@ static int test_scroll_container(void) {
     CHECK(!wheel_left && scroll_offset(ui) == 48.0f && nk_ui_scroll_in_motion(ui),
           "a wheel notch over the list scrolls it 48 px and is not left for the screen");
     CHECK(drawn_text_top(ui, 45u) == top - 48, "the rows are drawn 48 px higher");
+    CHECK(nk_ui_scrolled_by_player(ui, 30u) && !nk_ui_scrolled_by_player(ui, 1u),
+          "the wheel's move is the player's, and only for the list it moved");
     (void)draw_scroll_list(ui, NULL);
     CHECK(scroll_offset(ui) == 48.0f && !nk_ui_scroll_in_motion(ui), "and stay there");
+    CHECK(!nk_ui_scrolled_by_player(ui, 30u), "a frame with no input moved nothing of the player's");
+    nk_ui_scroll_to(ui, 30u, 96.0f);
+    (void)draw_scroll_list(ui, NULL);
+    CHECK(scroll_offset(ui) == 96.0f && !nk_ui_scrolled_by_player(ui, 30u),
+          "nk_ui_scroll_to moves the list, and that is not the player's scrolling");
+    nk_ui_scroll_to(ui, 30u, 48.0f);
+    (void)draw_scroll_list(ui, NULL);
     push_wheel(ui, 400.0f, 300.0f, NK_UI_DIR_DOWN);
     (void)draw_scroll_list(ui, &wheel_left);
     CHECK(wheel_left && scroll_offset(ui) == 48.0f, "a wheel elsewhere stays for the screen");
@@ -1654,6 +1663,61 @@ static int test_scroll_container(void) {
     (void)draw_scroll_list(ui, NULL);
     CHECK(drawn_text_top(ui, 45u) == top - 200 && scroll_offset(ui) == 200.0f,
           "a container starts where nk_ui_scroll_to asked");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* The owner's Online and developer page: a click on BACK, held for a normal 200 ms or more,
+   did nothing, because the press focused BACK and its focus ring (a few px past the card's
+   edge) scrolled the page, and that scrolling counted as a drag that cancels the click. Only
+   the pointer's own travel past the slop is a drag, so a held
+   click fires on its release. */
+static int test_held_click_is_not_a_drag(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    NkUiId activated = 0u;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create held-click context");
+    set_test_window(ui);
+    for (frame = 0; frame < 3; ++frame) (void)draw_scroll_list(ui, NULL);
+    /* Row 46 sits exactly at the list's top: its focus ring is cut there. */
+    nk_ui_scroll_to(ui, 30u, 264.0f);
+    for (frame = 0; frame < 3; ++frame) (void)draw_scroll_list(ui, NULL);
+    CHECK(scroll_offset(ui) == 264.0f, "row 46 starts at the top of the list");
+    push_pointer(ui, 50.0f, 10.0f, true);
+    for (frame = 0; frame < 30; ++frame) {
+        activated = draw_scroll_list(ui, NULL);
+        CHECK(activated == 0u, "a press alone activates nothing");
+    }
+    CHECK(nk_ui_focused(ui) == 46u, "the press focused row 46");
+    push_pointer(ui, 50.0f, 10.0f, false);
+    for (frame = 0; frame < 3 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
+    CHECK(activated == 46u, "a click held for 30 frames still fires on its release");
+
+    /* A few px of the hand's own jitter while held is still a click; past the slop it is a drag. */
+    push_pointer(ui, 50.0f, 10.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 52.0f, 13.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 52.0f, 13.0f, false);
+    activated = 0u;
+    for (frame = 0; frame < 3 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
+    CHECK(activated == 46u, "a click that moved a few px while held still fires");
+    push_pointer(ui, 50.0f, 10.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 50.0f, 22.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 50.0f, 10.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 50.0f, 10.0f, false);
+    activated = 0u;
+    for (frame = 0; frame < 3 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
+    CHECK(activated == 0u, "a pointer that went past the slop while held was a drag, no click");
     nk_ui_destroy(ui);
     return 1;
 }
@@ -2740,6 +2804,73 @@ static int test_image_command(void) {
     return 1;
 }
 
+/* One small screen for the digest test, with one thing changed by `variant`. */
+enum {
+    DIGEST_BASE, DIGEST_RECT_COLOUR, DIGEST_RECT_MOVED, DIGEST_RADIUS, DIGEST_TEXT,
+    DIGEST_FONT, DIGEST_SIZE, DIGEST_SPACING, DIGEST_IMAGE_SERIAL, DIGEST_WAVES_PHASE,
+    DIGEST_CLIP, DIGEST_EXTRA_COMMAND, DIGEST_VARIANTS
+};
+
+static uint64_t digest_screen(NkUiDrawBuffer *buffer, int variant) {
+    static const uint8_t pixels[4] = {255u, 255u, 255u, 255u};
+    NkUiImage image = {1u, 1u, (uint8_t *)pixels, variant == DIGEST_IMAGE_SERIAL ? 8u : 7u};
+    static NkUiWavesCommand waves;
+    NkUiWavePalette palette;
+    NkUiRect panel = {10.0f, variant == DIGEST_RECT_MOVED ? 21.0f : 20.0f, 200.0f, 80.0f};
+    NkUiPixelRect clip = {0, 0, variant == DIGEST_CLIP ? 319 : 320, 240};
+    const char *text = variant == DIGEST_TEXT ? "Plaz" : "Play";
+    nk_ui_draw_buffer_reset(buffer);
+    if (!nk_ui_waves_palette(0u, &palette)) return 0u;
+    nk_ui_waves_command(variant == DIGEST_WAVES_PHASE ? 1.5 : 1.0, 320.0f, 240.0f, &palette,
+                        &waves);
+    if (!nk_ui_draw_add_custom(buffer, NK_UI_CUSTOM_WAVES, &waves,
+                               (NkUiPixelRect){0, 0, 320, 240}, 1u) ||
+        !nk_ui_draw_add_scissor(buffer, true, clip, 2u) ||
+        !nk_ui_draw_add_rect(buffer, panel, 1.0f, variant == DIGEST_RADIUS ? 6.0f : 4.0f,
+                             variant == DIGEST_RECT_COLOUR ? 0x202A36FFu : 0x1E2733FFu, 3u) ||
+        !nk_ui_draw_add_border(buffer, panel, 1.0f, 1.0f, 0x6B9FF0FFu, 3u) ||
+        !nk_ui_draw_add_text_spaced(buffer, (NkUiPixelRect){20, 30, 120, 50}, text, 4u,
+                                    variant == DIGEST_FONT ? 2 : 1,
+                                    variant == DIGEST_SIZE ? 16 : 15,
+                                    variant == DIGEST_SPACING ? 0.5f : 0.0f, 0xF5F7FAFFu,
+                                    4u) ||
+        !nk_ui_draw_add_image(buffer, &image, (NkUiPixelRect){140, 30, 172, 62}, 0xFFFFFFFFu,
+                              5u) ||
+        !nk_ui_draw_add_scissor(buffer, false, clip, 2u)) {
+        return 0u;
+    }
+    if (variant == DIGEST_EXTRA_COMMAND &&
+        !nk_ui_draw_add_rect(buffer, (NkUiRect){0.0f, 0.0f, 1.0f, 1.0f}, 1.0f, 0.0f,
+                             0x00000000u, 6u)) {
+        return 0u;
+    }
+    return nk_ui_draw_list_digest(&buffer->list);
+}
+
+/* The digest the launcher draws on change by (#4027): the same list gives the same digest,
+   frame after frame, and every change a frame can make (a colour, a box, a corner, text, a
+   font or size, an image's pixels, the waves' step, a scissor, a command more) changes it. */
+static int test_draw_list_digest(void) {
+    NkUiDrawBuffer buffer;
+    uint64_t base;
+    int variant;
+    memset(&buffer, 0, sizeof(buffer));
+    base = digest_screen(&buffer, DIGEST_BASE);
+    CHECK(base != 0u, "the screen is built");
+    CHECK(digest_screen(&buffer, DIGEST_BASE) == base, "the same frame twice, the same digest");
+    for (variant = DIGEST_BASE + 1; variant < DIGEST_VARIANTS; ++variant) {
+        uint64_t changed = digest_screen(&buffer, variant);
+        if (changed == 0u || changed == base) {
+            fprintf(stderr, "FAIL: digest variant %d\n", variant);
+            nk_ui_draw_buffer_destroy(&buffer);
+            return 0;
+        }
+    }
+    CHECK(nk_ui_draw_list_digest(NULL) == 0u, "no list, digest 0");
+    nk_ui_draw_buffer_destroy(&buffer);
+    return 1;
+}
+
 /* The app icon: a transparent rounded corner, the ink tile, a blue block and the
    paper bar, row padding left alone, and refusals for sizes it does not draw. */
 static int test_app_icon(void) {
@@ -3599,10 +3730,11 @@ int main(int argc, char **argv) {
         !test_click_needs_press_and_release_on_one_control() ||
         !test_control_owns_horizontal() || !test_wave_caps() ||
         !test_image_decode() || !test_image_decode_bounds() ||
-        !test_image_resample_wide_average() || !test_image_command() || !test_app_icon() ||
+        !test_image_resample_wide_average() || !test_image_command() ||
+        !test_draw_list_digest() || !test_app_icon() ||
         !test_display_text_rules() || !test_list_lines() || !test_layout_error_kinds() ||
         !test_layout_errors_reported() || !test_pointer_hover_and_press() ||
-        !test_pointer_respects_clip() || !test_scroll_container() ||
+        !test_pointer_respects_clip() || !test_scroll_container() || !test_held_click_is_not_a_drag() ||
         !test_draw_clips_nest() || !test_draw_text_runs_reused() ||
         !test_modal_card_floats() || !test_focus_ring_floats() ||
         !test_focus_ring_moves() || !test_focus_ring_waits_for_keys_after_touch() ||

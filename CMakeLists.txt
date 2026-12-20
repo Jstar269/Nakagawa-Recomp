@@ -90,6 +90,7 @@ set(CORE_SOURCES
     src/core/nk_psp_amctrl.c
     src/core/nk_psp_lzrc.c
     src/core/nk_psp_npumdimg.c
+    src/core/nk_psp_psar_fonts.c
     src/core/nk_pbp_homebrew.c
     src/core/nk_disc_expand.c
     src/core/nk_disc_verify.c
@@ -354,6 +355,7 @@ add_executable(test_player_state
     src/player/iso_reader.c
     src/player/package_builder.c
     src/player/setup_staging.c
+    src/core/nk_adhoc_lan_host.c
     # The white-box seams (subtest 19b, the member-path and whole-backup tests, the platform
     # that cannot hand the stick lock to the title, a set-aside stopped part way, the font
     # manifest failure) are compiled into this test's own copies of the five core files that
@@ -380,7 +382,7 @@ target_compile_definitions(test_player_state PRIVATE
 )
 target_link_libraries(test_player_state PRIVATE nakagawa_core)
 if(WIN32)
-    target_link_libraries(test_player_state PRIVATE winhttp bcrypt)
+    target_link_libraries(test_player_state PRIVATE winhttp bcrypt ws2_32)
 endif()
 add_test(NAME player_state_test COMMAND test_player_state)
 # The sample player state uses a source-relative fixture path, so this CTest
@@ -454,6 +456,7 @@ set(NK_UI_PLAYER_TITLE_SOURCES
     src/player/ui/scr_prereq.c
     src/player/ui/scr_error.c
     src/player/ui/scr_about.c
+    src/player/ui/scr_news.c
     src/player/ui/scr_wizard.c
     src/player/ui/scr_disc.c
     src/player/ui/scr_settings.c
@@ -510,6 +513,20 @@ set(NK_UI_OVERLAY_C9C_SOURCES
     src/rt/overlay/overlay_controls.c
     src/rt/overlay/overlay_dev.c
 )
+# The UI units build at these options whatever the build type, in the player and in the UI
+# tests that compare the committed draw-list goldens (#4027): layout, text measuring, the draw
+# list and the background waves run on every launcher frame. -ffp-contract=off keeps the
+# level from changing a result where the compiler could fuse a multiply and an add into one
+# rounding (arm64, so the Android build). The Makefile's NK_UI_OPT (mk/nk_ui.mk) says the same;
+# tools/test_build_system_parity.py checks that both agree. MSVC keeps its configuration's
+# flags, as for nk_disc_expand.c above.
+set(NK_UI_COMPILE_OPTIONS -O2 -ffp-contract=off)
+if(NOT MSVC)
+    set_source_files_properties(
+        ${NK_UI_CORE_SOURCES} ${NK_UI_EDGE_SOURCES} ${NK_UI_BACKEND_SOURCES}
+        ${NK_UI_PLAYER_C5_SOURCES} ${NK_UI_PLAYER_HOST_SOURCES} ${NK_UI_OVERLAY_C9C_SOURCES}
+        PROPERTIES COMPILE_OPTIONS "${NK_UI_COMPILE_OPTIONS}")
+endif()
 add_executable(test_nk_ui_core
     tests/native/test_nk_ui_core.c
     ${NK_UI_CORE_SOURCES}
@@ -682,6 +699,13 @@ target_include_directories(test_package_builder PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/player
 )
 target_link_libraries(test_package_builder PRIVATE nakagawa_core)
+# The same definitions as the Makefile's PACKAGE_BUILDER_TEST_BIN_CMD: the regression switch
+# keeps find_python_pass off the host's own interpreters (#3924).
+target_compile_definitions(test_package_builder PRIVATE
+    NK_PLAYER_UI_REGRESSION_TEST
+    PYTHON_VERSION_PROBE_TIMEOUT_MS=3000
+    SR_SELFTEST_BUILD_ROOT="${NK_TEST_BUILD_ROOT}"
+)
 if(WIN32)
     target_link_libraries(test_package_builder PRIVATE winhttp bcrypt)
 endif()
@@ -808,10 +832,28 @@ target_include_directories(test_cover_art PRIVATE
 )
 target_link_libraries(test_cover_art PRIVATE nakagawa_core)
 if(WIN32)
-    target_link_libraries(test_cover_art PRIVATE winhttp bcrypt)
+    target_link_libraries(test_cover_art PRIVATE winhttp bcrypt ws2_32)
 endif()
 add_test(NAME cover_art_test COMMAND test_cover_art)
 set_tests_properties(cover_art_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Opt-in About news. Its HTTP tests use loopback only.
+add_executable(test_news
+    tests/native/test_news.c
+    tests/native/native_test_isolation.c
+    src/player/package_builder.c
+    src/player/news.c
+)
+target_include_directories(test_news PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/player
+)
+target_link_libraries(test_news PRIVATE nakagawa_core)
+if(WIN32)
+    target_link_libraries(test_news PRIVATE winhttp bcrypt ws2_32)
+endif()
+add_test(NAME news_test COMMAND test_news)
+set_tests_properties(news_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 # The Online play server list (#1139) on a fake transport; it never touches the internet.
 add_executable(test_adhoc_servers
@@ -826,7 +868,7 @@ target_include_directories(test_adhoc_servers PRIVATE
 )
 target_link_libraries(test_adhoc_servers PRIVATE nakagawa_core)
 if(WIN32)
-    target_link_libraries(test_adhoc_servers PRIVATE winhttp bcrypt)
+    target_link_libraries(test_adhoc_servers PRIVATE winhttp bcrypt ws2_32)
 endif()
 add_test(NAME adhoc_servers_test COMMAND test_adhoc_servers)
 
@@ -980,7 +1022,13 @@ if(BUILD_PLAYER)
         )
         set(SDL_TEST OFF CACHE BOOL "" FORCE)
         set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+        # SDL builds with its own warning settings (#3614). A subdirectory starts with this
+        # directory's compile options, so the -Werror (or /WX) set above for the project's own
+        # targets would reach SDL's sources; they come back for the targets declared below.
+        get_directory_property(NK_PROJECT_COMPILE_OPTIONS COMPILE_OPTIONS)
+        set_directory_properties(PROPERTIES COMPILE_OPTIONS "")
         FetchContent_MakeAvailable(SDL3)
+        set_directory_properties(PROPERTIES COMPILE_OPTIONS "${NK_PROJECT_COMPILE_OPTIONS}")
     endif()
 
     # rcheevos' rc_client runs in the launcher/player process. The runtime child receives only
@@ -1025,7 +1073,9 @@ if(BUILD_PLAYER)
         ${NK_RCHEEVOS_PLAYER_SOURCES}
         src/player/cover_art.c
         src/player/adhoc_servers.c
+        src/core/nk_adhoc_lan_host.c
         src/player/cheat_db.c
+        src/player/news.c
         ${NK_UI_CORE_SOURCES}
         ${NK_UI_EDGE_SOURCES}
         src/ui/backend/nk_ui_sdlr.c
@@ -1115,7 +1165,7 @@ if(BUILD_PLAYER)
         VERBATIM
     )
     if(WIN32)
-        target_link_libraries(nakagawa_player PRIVATE winhttp bcrypt)
+        target_link_libraries(nakagawa_player PRIVATE winhttp bcrypt ws2_32)
     else()
         target_link_libraries(nakagawa_player PRIVATE m)
     endif()
@@ -1318,11 +1368,21 @@ set(NK_RUNTIME_SOURCES
     src/core/nk_adhoc_relay.c
     src/core/nk_adhoc_net.c
     src/core/nk_adhoc_relay_client.c
+    src/core/nk_adhoc_lan_host.c
     src/rt/prx_loader.c
     src/rt/sched.c
     src/rt/sr_coro.c
     src/rt/iso_public.c
-    src/rt/pgd_unavailable.c
+    src/rt/iso_dir_walk.c
+    src/rt/pgd.c
+    src/core/nk_psp_crypto.c
+    src/core/nk_psp_keystore.c
+    src/core/nk_psp_builtin_keys.c
+    src/core/nk_psp_aes.c
+    src/core/nk_psp_sha1.c
+    src/core/nk_psp_ec.c
+    src/core/nk_psp_kirk.c
+    src/core/nk_psp_amctrl.c
     src/rt/mpeg.c
     src/rt/psmf_producer.c
     src/rt/pgf_public.c

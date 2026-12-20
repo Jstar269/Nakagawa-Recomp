@@ -390,6 +390,131 @@ static void test_boot_events(void) {
 
 /* #2151: each start-up outcome gives its path, and the event line the runtime writes reads
    back as that path in the player. */
+static void test_preset_refusal_events(void) {
+    static const struct { NkTwinRefusal reason; const char *wire; } cases[] = {
+        {NK_TWIN_REFUSAL_FORMAT_BLIT, "BOOT_EVENT phase=twin_refused reason=format_blit"},
+        {NK_TWIN_REFUSAL_STARTUP, "BOOT_EVENT phase=twin_refused reason=startup_failed"},
+        {NK_TWIN_REFUSAL_ALLOCATION, "BOOT_EVENT phase=twin_refused reason=allocation_failed"}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        CHECK(strcmp(nk_twin_refusal_event(cases[i].reason), cases[i].wire) == 0,
+              "full colour refusal has the documented wire name");
+        char timed[160];
+        snprintf(timed, sizeof(timed), "%s t_ns=123\r\n", cases[i].wire);
+        CHECK(nk_twin_refusal_event_parse(timed) == cases[i].reason,
+              "full colour refusal survives a timestamp and line end");
+    }
+    CHECK(nk_twin_refusal_event(NK_TWIN_REFUSAL_NONE) == NULL &&
+          nk_twin_refusal_event(NK_TWIN_REFUSAL_UNKNOWN) == NULL &&
+          nk_twin_refusal_event((NkTwinRefusal)99) == NULL,
+          "a missing or unknown refusal emits no event");
+    CHECK(nk_twin_refusal_event_parse("BOOT_EVENT phase=twin_refused reason=format_blit_extra") == NK_TWIN_REFUSAL_UNKNOWN &&
+          nk_twin_refusal_event_parse("BOOT_EVENT phase=twin_refused reason=new_reason t_ns=5\n") == NK_TWIN_REFUSAL_UNKNOWN &&
+          nk_twin_refusal_event_parse("BOOT_EVENT phase=twin_refused reason=") == NK_TWIN_REFUSAL_UNKNOWN,
+          "a full colour refusal whose reason this build does not know is still a refusal");
+    CHECK(nk_twin_refusal_event_parse(NULL) == NK_TWIN_REFUSAL_NONE &&
+          nk_twin_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=startup_failed") == NK_TWIN_REFUSAL_NONE &&
+          nk_twin_refusal_event_parse("BOOT_EVENT phase=twin_refusedX reason=format_blit") == NK_TWIN_REFUSAL_NONE &&
+          nk_twin_refusal_event_parse("stderr: BOOT_EVENT phase=twin_refused reason=format_blit") == NK_TWIN_REFUSAL_NONE,
+          "other messages do not become full colour refusals");
+    CHECK(strcmp(nk_fsr1_refusal_event(NK_FSR1_REFUSAL_IMAGE_LIMIT),
+                 "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_limit") == 0 &&
+          nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_limit t_ns=123") == NK_FSR1_REFUSAL_IMAGE_LIMIT,
+          "a refused FSR 1 size reports the device limit");
+    CHECK(strcmp(nk_fsr1_refusal_event(NK_FSR1_REFUSAL_IMAGE_ALLOCATION),
+                 "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_allocation") == 0 &&
+          nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_allocation\n") == NK_FSR1_REFUSAL_IMAGE_ALLOCATION,
+          "a refused FSR 1 allocation has its own reason");
+    const NkFsr1Refusal future = nk_fsr1_refusal_event_parse(
+        "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=image_limit_extra t_ns=123\r\n");
+    CHECK(future == NK_FSR1_REFUSAL_UNKNOWN && nk_fsr1_refusal_event(future) == NULL,
+          "an unknown FSR 1 reason is a refusal the launcher reads but never emits");
+    CHECK(nk_fsr1_refusal_event_parse(NULL) == NK_FSR1_REFUSAL_NONE &&
+          nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=") == NK_FSR1_REFUSAL_NONE &&
+          nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason= t_ns=5") == NK_FSR1_REFUSAL_NONE &&
+          nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=\t\n") == NK_FSR1_REFUSAL_NONE &&
+          nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=t_ns=5") == NK_FSR1_REFUSAL_NONE &&
+          nk_fsr1_refusal_event_parse("BOOT_EVENT phase=present_upscale_refused mode=anime4k reason=new_reason") == NK_FSR1_REFUSAL_NONE &&
+          nk_fsr1_refusal_event_parse("stderr: BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=new_reason") == NK_FSR1_REFUSAL_NONE,
+          "empty reasons and unrelated lines are not FSR 1 refusals");
+}
+
+/* #4584: a refused save folder's event carries the folder's own name and back, with no two
+   folders sharing a token, and how many folders are refused.
+   MUTANT: a byte outside the plain set is written '?' -- "NKA B" and "NKA=B" share a token. */
+static void test_savedata_events(void) {
+    static const char *const names[] = {"ULUS99999DATA00", "NKA B", "NKA=B", "NKA%B", "NKA?B",
+                                        "NKA/B", "NK\x01\xff"};
+    char lines[sizeof(names) / sizeof(names[0])][NK_SAVEDATA_EVENT_LINE_MAX];
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        char back[NK_SAVEDATA_EVENT_NAME_MAX];
+        unsigned long refused = 0ul;
+        const size_t length = nk_savedata_event_format(NK_SAVEDATA_EVENT_REFUSED, names[i], 7ul + i,
+                                                       lines[i], sizeof(lines[i]));
+        const char *token = strstr(lines[i], " save=");
+        CHECK(length == strlen(lines[i]) && length > 0u && token != NULL &&
+                  strchr(token + 1, ' ') == strstr(lines[i], " refused="),
+              "a save folder's event is one token, then its count");
+        char timed[NK_SAVEDATA_EVENT_LINE_MAX + 16];
+        const int n = snprintf(timed, sizeof(timed), "%s t_ns=5\r\n", lines[i]);
+        CHECK(n > 0 && (size_t)n < sizeof(timed) &&
+                  nk_savedata_event_parse(timed, back, sizeof(back), &refused) ==
+                      NK_SAVEDATA_EVENT_REFUSED &&
+                  strcmp(back, names[i]) == 0 && refused == 7ul + i,
+              "the player reads back the folder's own name and the count");
+        for (size_t j = 0; j < i; ++j) {
+            const char *other = strstr(lines[j], " save=");
+            CHECK(other != NULL && token != NULL &&
+                      strncmp(token, other, (size_t)(strstr(token, " refused=") - token) + 1u) != 0,
+                  "two folders never share a token");
+        }
+    }
+    char line[NK_SAVEDATA_EVENT_LINE_MAX], back[NK_SAVEDATA_EVENT_NAME_MAX];
+    unsigned long refused = 9ul;
+    CHECK(nk_savedata_event_format(NK_SAVEDATA_EVENT_RECOVERED, "NKA B", 0ul, line, sizeof(line)) > 0u &&
+              strcmp(line, "BOOT_EVENT phase=savedata_recovered save=NKA%20B refused=0") == 0 &&
+              nk_savedata_event_parse(line, back, sizeof(back), &refused) == NK_SAVEDATA_EVENT_RECOVERED &&
+              strcmp(back, "NKA B") == 0 && refused == 0ul,
+          "a recovery is its own kind, with its count");
+    char long_name[NK_SAVEDATA_EVENT_NAME_MAX + 1u];
+    memset(long_name, 'A', sizeof(long_name) - 1u);
+    long_name[sizeof(long_name) - 1u] = '\0';
+    CHECK(nk_savedata_event_format(NK_SAVEDATA_EVENT_REFUSED, long_name, 1ul, line, sizeof(line)) == 0u &&
+              line[0] == '\0' &&
+              nk_savedata_event_format(NK_SAVEDATA_EVENT_NONE, "NKA", 1ul, line, sizeof(line)) == 0u &&
+              nk_savedata_event_format(NK_SAVEDATA_EVENT_REFUSED, "", 1ul, line, sizeof(line)) == 0u &&
+              nk_savedata_event_format(NK_SAVEDATA_EVENT_REFUSED, "NK A", 1ul, line, 52u) == 0u &&
+              line[0] == '\0',
+          "a name too long, no kind, no name or no room writes nothing");
+    static const char *const bad[] = {
+        "BOOT_EVENT phase=savedata_recovery_refused save=NKA",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NKA refused=",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NKA refused=1x",
+        "BOOT_EVENT phase=savedata_recovery_refused save= refused=1",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NK%2 refused=1",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NK%2g refused=1",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NK%00A refused=1",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NK=A refused=1",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NKA refused=99999999999999999999999",
+        "BOOT_EVENT phase=savedata_recovery_refusedX save=NKA refused=1",
+        "stderr: BOOT_EVENT phase=savedata_recovered save=NKA refused=1",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        refused = 9ul;
+        CHECK(nk_savedata_event_parse(bad[i], back, sizeof(back), &refused) == NK_SAVEDATA_EVENT_NONE &&
+                  back[0] == '\0' && refused == 0ul,
+              "a line with no count, a bad escape, a raw separator or another phase is no event");
+    }
+    char too_long[NK_SAVEDATA_EVENT_LINE_MAX];
+    const int n = snprintf(too_long, sizeof(too_long),
+                           "BOOT_EVENT phase=savedata_recovered save=%s refused=1", long_name);
+    CHECK(n > 0 && (size_t)n < sizeof(too_long) &&
+              nk_savedata_event_parse(too_long, back, sizeof(back), &refused) == NK_SAVEDATA_EVENT_NONE &&
+              nk_savedata_event_parse("BOOT_EVENT phase=savedata_recovered save=NKABC refused=1", back, 4u,
+                                      &refused) == NK_SAVEDATA_EVENT_NONE,
+          "a name that does not fit is no event, never a shorter name");
+}
+
 static void test_render_path(void) {
     static const struct {
         bool vulkan_asked, vulkan_started, gpu_ge_asked, gpu_ge_started, vulkan_cpu;
@@ -1162,6 +1287,8 @@ int main(void) {
     test_read_file_bounded();
     test_size_format();
     test_boot_events();
+    test_preset_refusal_events();
+    test_savedata_events();
     test_render_path();
     test_render_missing_features();
     test_render_fallback_event();

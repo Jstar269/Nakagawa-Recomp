@@ -5,6 +5,7 @@
 #define _DEFAULT_SOURCE
 
 #include "setup_staging.h"
+#include "../ui/nk_ui_text.h"
 
 #include "nk_disc_expand.h"
 #include "nk_iso.h"
@@ -161,7 +162,7 @@ static const char *stage_default_error(NkResult result) {
         case NK_ERROR_PERMISSION:
             return "[STAGE_PERMISSION] Permission was denied while staging the ISO.";
         case NK_ERROR_CANCELLED:
-            return "[STAGE_CANCELLED] Asset staging was cancelled; the title was not added.";
+            return "[STAGE_CANCELLED] Asset staging was canceled; the title was not added.";
         case NK_ERROR_ALREADY_EXISTS:
             return "[STAGE_ALREADY_EXISTS] A staging folder already exists; retry after cleanup.";
         case NK_ERROR_INVALID_XB:
@@ -185,7 +186,7 @@ static const char k_stage_device_path_message[] =
 static bool stage_cancelled(PlayerStageContext *context) {
     if (!context || !context->callbacks.is_cancelled) return false;
     if (!context->callbacks.is_cancelled(context->callbacks.userdata)) return false;
-    stage_error(context, NK_ERROR_CANCELLED, "Asset staging was cancelled.");
+    stage_error(context, NK_ERROR_CANCELLED, "Asset staging was canceled.");
     return true;
 }
 
@@ -1200,39 +1201,35 @@ static bool stage_record_matches(const char *tree, const char *identity,
 
 /* Plain words for a failed extraction. The extractor's own technical detail
  * follows the sentence when it adds something. */
-static void stage_title_extraction_message(NkResult result, const char *detail,
-                                           char *message, size_t message_size) {
-    const char *sentence;
+const char *player_stage_extraction_text(NkHostKind host, NkResult result) {
     switch (result) {
         case NK_ERROR_CANCELLED:
-            sentence = "[STAGE_CANCELLED] Setup was cancelled before the game's files were in place, so nothing was added. Start setup again whenever you are ready.";
-            break;
+            return "[STAGE_CANCELLED] Setup was canceled before the game's files were in place, so nothing was added. Start setup again whenever you are ready.";
         case NK_ERROR_FILE_NOT_FOUND:
-            sentence = "[STAGE_REQUIRED_FILE_MISSING] The disc image or the game program on it could not be found. Check that the disc image file is still there and complete, then try again.";
-            break;
+            return "[STAGE_REQUIRED_FILE_MISSING] The disc image or the game program on it could not be found. Check that the disc image file is still there and complete, then try again.";
         case NK_ERROR_INVALID_ISO:
-            sentence = "[STAGE_ISO_INVALID] This file does not look like a complete PSP disc image. Make a fresh copy of your disc and try again.";
-            break;
+            return "[STAGE_ISO_INVALID] This file does not look like a complete PSP disc image. Make a fresh copy of your disc and try again.";
         case NK_ERROR_INVALID_XB:
-            sentence = "[STAGE_XB_INVALID] One of the game's data archives on the disc could not be read. The disc image may be damaged; make a fresh copy of your disc and try again.";
-            break;
+            return "[STAGE_XB_INVALID] One of the game's data archives on the disc could not be read. The disc image may be damaged; make a fresh copy of your disc and try again.";
         case NK_ERROR_PATH_TOO_LONG:
             /* Not the disc: the folder the files go into is too deep. */
-            sentence = "[STAGE_PATH_TOO_LONG] The path to Nakagawa's data folder is too long for " STAGE_PATH_LIMIT_OWNER ", so this game's deepest files could not be copied into it. Nothing is wrong with the disc. Start Nakagawa with a shorter data folder (--user-data-root=<a short folder>) and try again.";
-            break;
+            return "[STAGE_PATH_TOO_LONG] The path to Nakagawa's data folder is too long for " STAGE_PATH_LIMIT_OWNER ", so this game's deepest files could not be copied into it. Nothing is wrong with the disc. Start Nakagawa with a shorter data folder (--user-data-root=<a short folder>) and try again.";
         case NK_ERROR_IO:
-            sentence = "[STAGE_STORAGE_IO] The game's files could not be written. Check that the drive has free space and that Nakagawa's data folder is writable, then try again.";
-            break;
+            return host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_STORAGE_IO_DEVICE)
+                                           : NK_UI_STR(WIZARD_STORAGE_IO);
         case NK_ERROR_PERMISSION:
-            sentence = "[STAGE_PERMISSION] Permission was denied while writing the game's files. Check the permissions of Nakagawa's data folder, then try again.";
-            break;
+            return "[STAGE_PERMISSION] Permission was denied while writing the game's files. Check the permissions of Nakagawa's data folder, then try again.";
         case NK_ERROR_OUT_OF_MEMORY:
-            sentence = "[STAGE_MEMORY] The computer ran out of memory while setting up the game. Close other programs and try again.";
-            break;
+            return host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_MEMORY_DEVICE)
+                                           : NK_UI_STR(WIZARD_MEMORY);
         default:
-            sentence = "[STAGE_FAILED] The game's files could not be set up. Try again; if it keeps happening, the details below say what stopped it.";
-            break;
+            return "[STAGE_FAILED] The game's files could not be set up. Try again; if it keeps happening, the details below say what stopped it.";
     }
+}
+
+static void stage_title_extraction_message(NkResult result, const char *detail,
+                                           char *message, size_t message_size) {
+    const char *sentence = player_stage_extraction_text(nk_platform_host_kind(), result);
     if (result != NK_ERROR_CANCELLED && detail && detail[0] && detail[0] != '[') {
         stage_title_message(message, message_size, "%s Details: %s", sentence, detail);
     } else {
@@ -1586,7 +1583,7 @@ static bool stage_import_document_filename(const char *uri, const char *display_
         }
     }
     char *decoded = (char *)malloc(raw_len + 1);
-    if (!decoded) return stage_import_refuse(error, error_size, "Out of memory reading the picked file name.");
+    if (!decoded) return stage_import_refuse(error, error_size, "Not enough memory to read the file name.");
     size_t used = 0;
     for (size_t i = 0; i < raw_len; ++i) {
         char ch = raw[i];
@@ -1605,7 +1602,7 @@ static bool stage_import_document_filename(const char *uri, const char *display_
     decoded[used] = '\0';
     if (!nk_json_validate_utf8((const uint8_t *)decoded, used)) {
         free(decoded);
-        return stage_import_refuse(error, error_size, "The picked file name contains invalid UTF-8.");
+        return stage_import_refuse(error, error_size, "The file name has characters Nakagawa can't read.");
     }
 
     size_t clean = 0;
@@ -1636,7 +1633,7 @@ static bool stage_import_document_filename(const char *uri, const char *display_
     free(decoded);
     if (stage_import_filename_safe(out_name)) return true;
     out_name[0] = '\0';
-    return stage_import_refuse(error, error_size, "The picked file name is too long to import.");
+    return stage_import_refuse(error, error_size, "The file name is too long to import.");
 }
 
 bool player_stage_content_uri_filename(const char *uri, const char *fallback_name,
@@ -1663,12 +1660,40 @@ bool player_stage_prepare_document(const char *uri, const char *display_name, in
                                         error, error_size)) return false;
     if (!font || stage_import_pgf_name(name)) return true;
     if (error && error_size) {
+        /* At most 100 bytes of the name, cut at a whole character. */
+        char shown[101];
+        player_stage_document_label(name, shown, sizeof(shown));
         snprintf(error, error_size,
-                 "The provider's file name \"%.100s\" does not identify a .pgf font. "
-                 "Choose it from a location that supplies its .pgf name.", name);
+                 "The provider's file name \"%s\" does not identify a .pgf font. "
+                 "Choose it from a location that supplies its .pgf name.", shown);
     }
     name[0] = '\0';
     return false;
+}
+
+void player_stage_document_label(const char *display_name, char *out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    out[0] = '\0';
+    if (!display_name) return;
+    size_t len = strlen(display_name);
+    if (!nk_json_validate_utf8((const uint8_t *)display_name, len)) return;
+    /* A provider's name may carry a path: the last part names the file. */
+    const char *start = display_name;
+    for (const char *p = display_name; *p; ++p) {
+        if (*p == '/' || *p == '\\') start = p + 1;
+    }
+    size_t used = 0;
+    for (const char *p = start; *p; ++p) {
+        const unsigned char ch = (unsigned char)*p;
+        if (ch < 0x20 || ch == 0x7f) continue;
+        /* Stop at the last whole character that fits. */
+        size_t width = ch < 0x80 ? 1u : ch < 0xe0 ? 2u : ch < 0xf0 ? 3u : 4u;
+        if (used + width > out_size - 1u) break;
+        memcpy(out + used, p, width);
+        used += width;
+        p += width - 1u;
+    }
+    out[used] = '\0';
 }
 
 bool player_stage_content_uri_font_filename(const char *uri, char *name, size_t name_size,
@@ -1797,7 +1822,7 @@ static bool stage_import_copy(PlayerStageReadFn read_fn, void *read_ctx,
         }
     }
     free(buf);
-    if (stage_import_cancelled(options)) failure = "Import cancelled.";
+    if (stage_import_cancelled(options)) failure = "Import canceled.";
     if (failure) {
         (void)nk_remove_utf8(tmp_path);
         return stage_import_refuse(error, error_size, failure);
@@ -2130,7 +2155,7 @@ bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_c
         copied = stage_import_copy(read_fn, read_ctx, options, temp, record.sha, &record.bytes,
                                    error, error_size);
     }
-    if (copied && stage_import_cancelled(options)) failure = "Import cancelled.";
+    if (copied && stage_import_cancelled(options)) failure = "Import canceled.";
     if (copied && !failure && options->keep_digest) {
         snprintf(record.name, sizeof(record.name), "%s", filename);
         nk_platform_file_change_identity(temp, NULL, &record.volume, &record.file_id);
@@ -2150,7 +2175,7 @@ bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_c
     bool consumed = true;
     if (promoted && !failure && options->consume) {
         if (stage_import_cancelled(options)) {
-            failure = "Import cancelled.";
+            failure = "Import canceled.";
         } else {
             consumed = options->consume(options->callback_ctx, final, filename, error, error_size);
             bool removed = nk_remove_utf8(final) == 0;

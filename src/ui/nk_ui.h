@@ -109,11 +109,20 @@ typedef struct {
        clipped to its bounds and scroll with the wheel, a drag or touch, a
        control inside it taking focus, and nk_ui_scroll_to. */
     bool scroll;
+    /* Draw a thin display-only scroll bar at the right edge of the container
+       when its content overflows (hidden when it fits). Overlays inside the
+       container's right edge without moving layout, taking focus or taking
+       pointer input. */
+    bool scroll_bar;
 } NkUiLayout;
 
 /* Scroll containers one frame may hold; a frame that opens more is dropped and
    reported (SCROLL_CONTAINERS_EXCEEDED). */
 #define NK_UI_SCROLL_MAX 16u
+
+/* Part indices for a scroll container's overlay scroll bar (nk_ui_child_id). */
+#define NK_UI_SCROLLBAR_TRACK_PART 0xFF01u
+#define NK_UI_SCROLLBAR_THUMB_PART 0xFF02u
 
 /* A scroll container's state, in logical px: where it is now, and its last layout. */
 typedef struct {
@@ -382,10 +391,7 @@ enum {
     /* A pointer target inside a control that takes the keys (one choice in a row of
        choices): it can be hovered and clicked, and no directional move, Tab or first
        focus lands on it. The screen moves focus back to the owning control. */
-    NK_UI_BUTTON_POINTER_ONLY = 1u << 9,
-    /* A setting in effect (a switch that is On): outlined and lettered in the accent on a
-       raised ground, so it never reads as the focused control or the primary action. */
-    NK_UI_BUTTON_ON = 1u << 10
+    NK_UI_BUTTON_POINTER_ONLY = 1u << 9
 };
 
 /* Device scale and edge rounding are shared helpers for hosts and tests. The
@@ -463,6 +469,18 @@ const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *st
    nk_ui_frame_text). */
 const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *style,
                              float max_width);
+/* A path (or another text whose words hold spaces that belong to the path) for a wrapping
+   box `max_width` logical px wide that shows every character when read line by line: breaks
+   only after path separators ('/', '\\', '_', '-', '.'), never at a space, so a space
+   always stays inside a line between two drawn characters (the layout's word wrap drops a
+   space at a line break: "Nakagawa data" would read as "Nakagawadata"). A run with no
+   separator wide enough to break is broken at a character boundary that leaves no space at
+   either end of a line when one exists. Existing line breaks are kept, and every line fits
+   max_width. No character is left out or added but the line breaks. Measured after the
+   display rules, as the run is drawn. Returns frame storage, or "" when no frame is open or
+   its text storage is full (as nk_ui_frame_text). */
+const char *nk_ui_text_break_path(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                                  float max_width);
 /* One line of a list from *rest: text whose items are joined by " \xC2\xB7 "
    ("16x filtering \xC2\xB7 crisp keyboard"). The line is the whole items that
    fit max_width, each space a no-break space, so it is one run that is measured
@@ -482,8 +500,17 @@ int nk_ui_list_line_count(const NkUi *ui, const char *list, const NkUiTextStyle 
    it: only type grows, so a screen that reserves room for a run of text in
    logical px reserves it from the text's own measurements, not a constant. */
 float nk_ui_text_scale(const NkUi *ui);
+/* Device pixels per layout unit, including the small-window fit. */
+float nk_ui_density(const NkUi *ui);
 /* The width the layout has (NkUiScale.logical_w for the last viewport set). */
 float nk_ui_layout_width(const NkUi *ui);
+/* Screen-owned cache attached to a UI instance: freed automatically on
+   nk_ui_destroy or when replaced with NULL. */
+void *nk_ui_screen_cache(const NkUi *ui);
+void nk_ui_set_screen_cache(NkUi *ui, void *cache, void (*destroy)(void *cache));
+/* Report a fatal screen-cache allocation or limit failure through report_error
+   and drop the current frame rather than drawing partial content. */
+void nk_ui_report_screen_cache_error(NkUi *ui);
 /* How wide `text` lays out in `style` on one line, in layout units, at the
    current text size and after the host's display rules. */
 float nk_ui_text_width(const NkUi *ui, const char *text, const NkUiTextStyle *style);
@@ -557,6 +584,14 @@ float nk_ui_backdrop_scrim(float fade);
    (backend/nk_ui_vk.h); NkUiDrawList itself is defined in nk_ui_draw.h and is
    opaque to hosts that only forward it. */
 const NkUiDrawList *nk_ui_end(NkUi *ui);
+
+/* A 64-bit digest of everything a list draws: each command's kind, box, clip and colour,
+   the vertices and indices, a text run's bytes, font and size, a waves command's phases
+   and colours, and an image's serial and size (a new serial is taken whenever its pixels
+   change). Lists with the same digest draw the same pixels at the same window size, so a
+   host that draws only when something changed (the launcher, #4027) compares digests.
+   0 for NULL. */
+uint64_t nk_ui_draw_list_digest(const NkUiDrawList *list);
 bool nk_ui_next_wake(const NkUi *ui, double *at_s);
 /* How long a host may wait for input before it draws the next frame, at most
    idle_s: one display frame (NK_UI_MOTION_FRAME) while something moves
@@ -579,6 +614,11 @@ bool nk_ui_scroll_state(const NkUi *ui, NkUiId id, NkUiScrollState *out);
    false before it was laid out. A screen that scrolls a group into view uses it. */
 bool nk_ui_element_rect(const NkUi *ui, NkUiId id, NkUiRect *out);
 bool nk_ui_scroll_in_motion(const NkUi *ui);
+/* The player moved scroll container id in this frame's nk_ui_begin: the wheel, a drag or
+   the momentum a drag leaves. Clay pulling the container back inside content that became
+   shorter, nk_ui_scroll_to and focus brought into view are not the player's scrolling. A
+   screen that follows new content until the player scrolls away tells the two apart by it. */
+bool nk_ui_scrolled_by_player(const NkUi *ui, NkUiId id);
 /* Something on screen is still moving: a scroll container, or a transition
    (NkUiStyle.transition) that has not reached its end. A host draws the next
    frame soon, at its display rate, instead of waiting for input. */

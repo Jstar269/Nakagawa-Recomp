@@ -31,6 +31,13 @@ GAME_ENTRY ?= 0x08804000
 NK_INFO_ONLY_GOALS := help
 NK_INFO_ONLY := $(if $(MAKECMDGOALS),$(if $(filter-out $(NK_INFO_ONLY_GOALS),$(MAKECMDGOALS)),,1),)
 
+# Reject mixed work before discovery or profile setup can change the preview.
+ifneq ($(filter clean-preview,$(MAKECMDGOALS)),)
+ifneq ($(filter-out clean-preview $(NK_INFO_ONLY_GOALS),$(MAKECMDGOALS)),)
+$(error clean-preview may only accompany help. Run other goals separately)
+endif
+endif
+
 
 # ---------------------------------------------------------------------------
 # GENERIC TITLE CONTRACT (title-neutral, host-portable):
@@ -237,6 +244,9 @@ BUILD_ROOT_RUN := $(if $(filter /%,$(BUILD_ROOT))$(findstring :,$(BUILD_ROOT)),$
 # same Make variables used by compiler/profile hashing; info-only and clean goals
 # retain their existing lightweight SDL behavior.
 SDL3_DIR ?=
+# A failed explicit lookup clears SDL3_DIR in the generated fragment. Remember the request
+# so native-core-tests cannot treat a bad path as an optional missing dependency.
+SDL3_EXPLICIT_REQUEST := $(if $(strip $(SDL3_DIR) $(SDL3_PATH)),yes)
 SDL3_MAKE_FRAGMENT := $(BUILD_ROOT)/.sdl3-discovery.mk
 ifeq ($(NK_TARGET_OS),android)
 # An Android title links the APK's own libSDL3.so, so nothing is discovered on the host:
@@ -810,6 +820,12 @@ DISPLAY_SMOKE_DEMO_FRAMES := 1800
 DISPLAY_SMOKE_BASE0_NAME    := display-smoke-base0
 DISPLAY_SMOKE_BASE0_DIR     := $(BUILD_ROOT)/$(DISPLAY_SMOKE_BASE0_NAME)
 DISPLAY_SMOKE_BASE0_FIXTURE := $(DISPLAY_SMOKE_BASE0_DIR)/fixture
+# The same guest built with a synthetic timing package (category timing_frame_presentation), for
+# display-smoke-timing-package (#3946). It has no title manifest and is not launchable from the
+# player. Keep the name equal to TIMING_ARTIFACT_STEM in the generator.
+DISPLAY_SMOKE_TIMING_NAME    := display-smoke-timing
+DISPLAY_SMOKE_TIMING_DIR     := $(BUILD_ROOT)/$(DISPLAY_SMOKE_TIMING_NAME)
+DISPLAY_SMOKE_TIMING_FIXTURE := $(DISPLAY_SMOKE_TIMING_DIR)/fixture
 
 # The AOT-gap mode of the same fixture: identical guest addresses, but the
 # helper is omitted from native emission (--omit-aot) so region A reaches it
@@ -877,7 +893,7 @@ override CFLAGS += -DSR_NAN_TRAP
 endif
 
 # The runtime builds only the public backends: the project-authored PGF reader and
-# ISO backend, the fail-closed PGD/amctrl backend and the SDL3 host-audio backend. The
+# ISO backend, the disc PGD reader and the SDL3 host-audio backend. The
 # private-backend mode (PUBLIC_SAFE=0) was retired on 2026-10-25; PUBLIC_SAFE=1 stays
 # accepted so existing command lines keep working.
 PUBLIC_SAFE ?= 1
@@ -885,8 +901,12 @@ ifneq ($(PUBLIC_SAFE),1)
 $(error PUBLIC_SAFE=0 was retired; the runtime builds only the public backends)
 endif
 PGF_BACKEND_SRC := src/rt/pgf_public.c
-PGD_BACKEND_SRC := src/rt/pgd_unavailable.c
-ISO_BACKEND_SRC := src/rt/iso_public.c
+PGD_BACKEND_SRC := src/rt/pgd.c
+PGD_CRYPTO_SRCS := src/core/nk_psp_crypto.c src/core/nk_psp_keystore.c \
+                   src/core/nk_psp_builtin_keys.c src/core/nk_psp_aes.c \
+                   src/core/nk_psp_sha1.c src/core/nk_psp_ec.c \
+                   src/core/nk_psp_kirk.c src/core/nk_psp_amctrl.c
+ISO_BACKEND_SRC := src/rt/iso_public.c src/rt/iso_dir_walk.c
 AUDIO_BACKEND_SRC := src/rt/audio_sdl3.c
 ASSET_COPY_ARGS := -ExcludeOptionalFonts
 # `override` on purpose: a plain += is discarded when a caller passes CFLAGS on the command

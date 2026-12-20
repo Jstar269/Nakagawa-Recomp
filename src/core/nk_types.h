@@ -54,7 +54,9 @@ typedef enum {
     /* A disc ID alone names more than one library record (a retail disc and a
        modified copy of it share the ID): the caller names the image's content
        hash instead (nk_library.h). Nothing was changed. */
-    NK_ERROR_AMBIGUOUS = -15
+    NK_ERROR_AMBIGUOUS = -15,
+    /* The launcher refused the Memory Stick location before probing for write access. */
+    NK_ERROR_MEMSTICK_ROOT_REFUSED = -16
 } NkResult;
 
 typedef enum {
@@ -115,6 +117,8 @@ typedef struct {
     uint32_t extracted_visual_count;
     uint32_t extracted_layout_count;
     char last_played[32];
+    /* Player session only, like the package selection below. Never written to library.json. */
+    char last_startup_stop[96];
     /* A bundled demo or UI fixture, shown as SAMPLE. It exists only in memory:
        nk_library_save never writes it, so it cannot reach the user's library.json. */
     bool is_sample;

@@ -171,6 +171,44 @@ bool nk_ui_button_between(NkUi *ui, NkUiId id, const char *label, uint32_t flags
     return activated;
 }
 
+float nk_ui_toggle_width(NkUi *ui, const char *label) {
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_LABEL_S, 0u);
+    const char *word = label ? nk_ui_caps(ui, label) : NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_OFF);
+    return ceilf(nk_ui_text_width(ui, word, &text)) + NK_UI_SPACE_2 + NK_UI_TOGGLE_WIDTH + 2 * NK_UI_SPACE_1;
+}
+
+bool nk_ui_toggle(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flags) {
+    return nk_ui_toggle_between(ui, id, label, on, flags, 0u, 0u);
+}
+
+bool nk_ui_toggle_between(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flags,
+                          NkUiId up, NkUiId down) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    bool disabled = (flags & NK_UI_BUTTON_DISABLED) != 0u;
+    bool focused = nk_ui_button_focused(ui, id);
+    NkUiSizing width = (flags & NK_UI_BUTTON_GROW) ? nk_ui_grow()
+                                                  : nk_ui_fixed(nk_ui_toggle_width(ui, label));
+    /* A switch takes the place of a button: it keeps that button's height (from the same
+       flags, the label's line box included), so no row grows when one replaces one. Its
+       width is its own (the word and the track), not the button's: where a row of controls
+       wraps (the game page's 60 FPS switch), the screen names the switch's Left and Right. */
+    NkUiLayout button;
+    NkUiStyle look;
+    nk_ui_button_configuration(ui, flags, &button, &look);
+    NkUiLayout box = nk_ui_row(width, nk_ui_fixed(button.height.value), 0.0f);
+    NkUiStyle style = nk_ui_fill(disabled ? 0u : nk_ui_pressed(ui, id) ? theme->pressed
+                                  : focused || nk_ui_hovered(ui, id) ? theme->surface_high : 0u,
+                                  0u, NK_UI_RADIUS_CONTROL);
+    box.align_x = NK_UI_ALIGN_END;
+    box.padding_right = NK_UI_SPACE_1;
+    nk_ui_register_button_between(ui, id, flags, up, down);
+    if (!nk_ui_begin_container(ui, id, &box, &style)) return false;
+    if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
+    nk_ui_toggle_content(ui, id, label, on, disabled);
+    nk_ui_end_container(ui);
+    return !disabled && nk_ui_take_activation(ui, id);
+}
+
 float nk_ui_button_width(NkUi *ui, const char *label, uint32_t flags) {
     NkUiLayout layout;
     NkUiStyle style;
@@ -569,7 +607,7 @@ static void nk_ui_art_content(NkUi *ui, NkUiId id, NkUiArtKind art, const NkUiIm
         nk_ui_pad(&box, 0.0f, 14.0f, 0.0f, 14.0f);
         if (nk_ui_begin_container(ui, nk_ui_child_id(id, 2u), &box, &style)) {
             nk_ui_text_role(ui, nk_ui_child_id(id, 3u), placeholder, NK_UI_TYPE_MICRO,
-                            theme->dim);
+                            theme->muted);
             nk_ui_end_container(ui);
         }
     }
@@ -694,7 +732,7 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
             nk_ui_spacer(ui, nk_ui_child_id(id, 9u), nk_ui_grow(), nk_ui_fixed(1.0f));
             if (spec->disc_id != NULL && spec->disc_id[0] != '\0') {
                 nk_ui_text_role(ui, nk_ui_child_id(id, 10u), spec->disc_id,
-                                NK_UI_TYPE_LABEL_S, theme->dim);
+                                NK_UI_TYPE_LABEL_S, theme->muted);
             }
             nk_ui_end_container(ui);
         }

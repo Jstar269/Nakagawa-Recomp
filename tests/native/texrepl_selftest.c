@@ -24,7 +24,10 @@
  *   - the reader's own PNG decoder against stb_image on every pixel format, Adam7, tRNS, Huffman and
  *     several IDAT chunks, and image data that unpacks past the image (a 64 MiB bomb under 81 keys);
  *   - the project sort on McIlroy's adversary, with packs in the order that costs qsort most;
- *   - [hashranges] indexed and capped; DEFLATE padding refused.
+ *   - [hashranges] indexed and capped; DEFLATE padding refused. With ignoreAddress (PPSSPP 2.0, #4137),
+ *     a hash range at address 0 applies to every texture of that size with no range of its own; without
+ *     ignoreAddress it does not, and a pack with no ranges is unchanged. A range whose source is over
+ *     1024 in either direction is not read, and the DXT1 skip counts are clamped as PPSSPP 2.0 clamps them.
  * With "--bench N" it writes an N-texture pack as a folder and as a ZIP and prints open, lookup,
  * first-decode and memory figures instead.
  */
@@ -498,6 +501,10 @@ static void test_palette_identity(void) {
     nk_texrepl_close(p);
 }
 
+#ifdef NK_TEXREPL_TEST_HOOKS
+extern void nk_texrepl_test_dxt1_skip_counts(const NkTexRepl *p, int *blocks_128x64, int *blocks_128x128);
+#endif
+
 /* Hashing a guest texture: contiguous and strided rows, the pack's hash kind, hash ranges. */
 static void test_texture_hash(void) {
     char dir[512], path[600], err[256];
@@ -526,6 +533,165 @@ static void test_texture_hash(void) {
     /* DXT1 (4 bits a texel). */
     uint32_t h4 = nk_texrepl_hash_texture(p, mem, sizeof(mem), 0x08800000u, 16, 16, 16, 8, 0);
     CHECK(h4 == nk_texrepl_xxh32(mem, 16 * 16 / 2, 0xBACD7814u), "DXT1 size");
+    nk_texrepl_close(p);
+
+    /* PPSSPP 2.0 (#4137): with ignoreAddress, a [hashranges] line at address 0 applies to every texture
+     * of that size that has no range of its own. Without ignoreAddress the same line does not apply, and
+     * a pack with no ranges hashes as it always did. All textures here are synthetic. */
+    make_pack(dir, sizeof(dir), "texrepl_pack_range0");
+    pack_path(path, sizeof(path), "texrepl_pack_range0", "textures.ini");
+    write_text(path, "[options]\nhash = xxh32\nignoreAddress = true\n[hashranges]\n0,512,512 = 512,256\n0,16,16 = 16,4\n08804000,16,16 = 16,8\n");
+    p = nk_texrepl_open(dir, 0, err, sizeof(err));
+    CHECK(p != NULL, "open: %s", err);
+    if (!p) return;
+    /* A 512x512 8888 texture at a real address, with 512x256 of it present: the address-0 range is the
+     * only thing that lets it hash at all, and it hashes the 512x256 part. */
+    {
+        static uint8_t big[512 * 256 * 4];
+        for (size_t i = 0; i < sizeof(big); i++) big[i] = (uint8_t)(i * 5 + 1);
+        uint32_t hb = nk_texrepl_hash_texture(p, big, sizeof(big), 0x08800000u, 512, 512, 512, 3, 0);
+        CHECK(hb == nk_texrepl_xxh32(big, 512 * 256 * 4, 0xBACD7814u),
+              "ignoreAddress: the address-0 range was not applied (hash %08x)", hb);
+        /* Its own-address range still wins over the address-0 range for that size. */
+        uint32_t hown = nk_texrepl_hash_texture(p, mem, sizeof(mem), 0x08804000u, 16, 16, 16, 3, 0);
+        CHECK(hown == nk_texrepl_xxh32(mem, 16 * 8 * 4, 0xBACD7814u),
+              "ignoreAddress: a texture's own range lost to the address-0 range (%08x)", hown);
+        /* The same size at an address with no range of its own takes the address-0 range. */
+        uint32_t hany = nk_texrepl_hash_texture(p, mem, sizeof(mem), 0x08800000u, 16, 16, 16, 3, 0);
+        CHECK(hany == nk_texrepl_xxh32(mem, 16 * 4 * 4, 0xBACD7814u),
+              "ignoreAddress: a texture with no range of its own missed the address-0 range (%08x)", hany);
+    }
+    nk_texrepl_close(p);
+
+    /* The same address-0 range without ignoreAddress: not applied, so the 512x512 texture is hashed
+     * whole (and needs all of it present) and a 16x16 texture hashes whole as before. */
+    make_pack(dir, sizeof(dir), "texrepl_pack_range0_noignore");
+    pack_path(path, sizeof(path), "texrepl_pack_range0_noignore", "textures.ini");
+    write_text(path, "[options]\nhash = xxh32\n[hashranges]\n0,512,512 = 512,256\n");
+    p = nk_texrepl_open(dir, 0, err, sizeof(err));
+    CHECK(p != NULL, "open: %s", err);
+    if (!p) return;
+    {
+        static uint8_t big[512 * 256 * 4];
+        for (size_t i = 0; i < sizeof(big); i++) big[i] = (uint8_t)(i * 5 + 1);
+        uint32_t hb = nk_texrepl_hash_texture(p, big, sizeof(big), 0x08800000u, 512, 512, 512, 3, 0);
+        CHECK(hb == 0, "without ignoreAddress the address-0 range was applied (%08x)", hb);
+        uint32_t hwhole = nk_texrepl_hash_texture(p, mem, sizeof(mem), 0x08800000u, 16, 16, 16, 3, 0);
+        CHECK(hwhole == nk_texrepl_xxh32(mem, 16 * 16 * 4, 0xBACD7814u),
+              "without ignoreAddress a texture was not hashed whole (%08x)", hwhole);
+    }
+    nk_texrepl_close(p);
+
+    /* With no usable range, the texture hashes whole. The oversized DXT1 counts are clamped
+     * during parsing. They leave the hash unchanged when they would consume every block. */
+    make_pack(dir, sizeof(dir), "texrepl_pack_noranges");
+    pack_path(path, sizeof(path), "texrepl_pack_noranges", "textures.ini");
+    write_text(path, "[options]\nhash = xxh32\nskipLastDXT1Blocks128x64 = 999999\n"
+                     "skipLastDXT1Blocks128x128 = 999999\n[hashranges]\n08804000,2048,16 = 16,16\n");
+    p = nk_texrepl_open(dir, 0, err, sizeof(err));
+    CHECK(p != NULL, "open: %s", err);
+    if (!p) return;
+    {
+        uint32_t hwhole = nk_texrepl_hash_texture(p, mem, sizeof(mem), 0x08804000u, 16, 16, 16, 3, 0);
+        CHECK(hwhole == nk_texrepl_xxh32(mem, 16 * 16 * 4, 0xBACD7814u),
+              "a pack with no usable ranges changed a hash (%08x)", hwhole);
+        CHECK(has_diag(p, "source larger than 1024x1024"), "a source over 1024 was not reported");
+#ifdef NK_TEXREPL_TEST_HOOKS
+        int blocks_128x64, blocks_128x128;
+        nk_texrepl_test_dxt1_skip_counts(p, &blocks_128x64, &blocks_128x128);
+        CHECK(blocks_128x64 == 512, "parsed 128x64 DXT1 skip is %d, expected 512", blocks_128x64);
+        CHECK(blocks_128x128 == 1024, "parsed 128x128 DXT1 skip is %d, expected 1024", blocks_128x128);
+#endif
+        static uint8_t dxt[128 * 128 / 2];
+        for (size_t i = 0; i < sizeof(dxt); i++) dxt[i] = (uint8_t)(i * 3 + 2);
+        uint32_t h64 = nk_texrepl_hash_texture(p, dxt, sizeof(dxt), 0x08800000u, 128, 128, 64, 8, 0);
+        CHECK(h64 == nk_texrepl_xxh32(dxt, 128 * 64 / 2, 0xBACD7814u),
+              "the oversized 128x64 DXT1 skip was applied (%08x)", h64);
+        uint32_t h128 = nk_texrepl_hash_texture(p, dxt, sizeof(dxt), 0x08800000u, 128, 128, 128, 8, 0);
+        CHECK(h128 == nk_texrepl_xxh32(dxt, sizeof(dxt), 0xBACD7814u),
+              "the oversized 128x128 DXT1 skip was applied (%08x)", h128);
+    }
+    nk_texrepl_close(p);
+
+    /* The limit is "larger than 1024" in either direction: a source 1024 wide is read, one 1025 high is
+     * not, and the texture of that size then hashes whole. */
+    make_pack(dir, sizeof(dir), "texrepl_pack_range_limit");
+    pack_path(path, sizeof(path), "texrepl_pack_range_limit", "textures.ini");
+    write_text(path, "[options]\nhash = xxh32\n[hashranges]\n08804000,1024,16 = 1024,8\n08804000,16,1024 = 16,8\n"
+                    "08804000,16,1025 = 16,16\n08804010,1025,16 = 16,16\n");
+    p = nk_texrepl_open(dir, 0, err, sizeof(err));
+    CHECK(p != NULL, "open: %s", err);
+    if (!p) return;
+    {
+        static uint8_t tall[16 * 1025 * 4];
+        for (size_t i = 0; i < sizeof(tall); i++) tall[i] = (uint8_t)(i * 11 + 5);
+        uint32_t hw = nk_texrepl_hash_texture(p, tall, sizeof(tall), 0x08804000u, 1024, 1024, 16, 3, 0);
+        CHECK(hw == nk_texrepl_xxh32(tall, 1024 * 8 * 4, 0xBACD7814u), "a source 1024 wide was not read (%08x)", hw);
+        uint32_t ht = nk_texrepl_hash_texture(p, tall, sizeof(tall), 0x08804000u, 16, 16, 1025, 3, 0);
+        CHECK(ht == nk_texrepl_xxh32(tall, sizeof(tall), 0xBACD7814u), "a source 1025 high was read (%08x)", ht);
+        CHECK(has_diag(p, "line for '08804000' has a source larger than 1024x1024"),
+              "a source 1025 high was not reported");
+        /* Both limits are the same edge, 1024 inclusive: a source exactly 1024 high is read as one exactly
+         * 1024 wide is, and one 1025 wide is refused as one 1025 high is. */
+        uint32_t hh = nk_texrepl_hash_texture(p, tall, 16u * 1024u * 4u, 0x08804000u, 16, 16, 1024, 3, 0);
+        CHECK(hh == nk_texrepl_xxh32(tall, 16 * 8 * 4, 0xBACD7814u), "a source 1024 high was not read (%08x)", hh);
+        static uint8_t wide[1025 * 16 * 4];
+        for (size_t i = 0; i < sizeof(wide); i++) wide[i] = (uint8_t)(i * 7 + 3);
+        uint32_t hx = nk_texrepl_hash_texture(p, wide, sizeof(wide), 0x08804010u, 1025, 1025, 16, 3, 0);
+        CHECK(hx == nk_texrepl_xxh32(wide, sizeof(wide), 0xBACD7814u), "a source 1025 wide was read (%08x)", hx);
+        CHECK(has_diag(p, "line for '08804010' has a source larger than 1024x1024"),
+              "a source 1025 wide was not reported");
+    }
+    nk_texrepl_close(p);
+
+    /* A quick-hash pack cannot use ignoreAddress (PPSSPP 2.0 clears it with a log line), so the address-0
+     * range does not apply there either: the 512x512 texture needs all of its bytes and has too few. */
+    make_pack(dir, sizeof(dir), "texrepl_pack_range0_quick");
+    pack_path(path, sizeof(path), "texrepl_pack_range0_quick", "textures.ini");
+    write_text(path, "[options]\nhash = quick\nignoreAddress = true\n[hashranges]\n0,512,512 = 512,256\n");
+    p = nk_texrepl_open(dir, 0, err, sizeof(err));
+    CHECK(p != NULL, "open: %s", err);
+    if (!p) return;
+    {
+        static uint8_t big[512 * 256 * 4];
+        for (size_t i = 0; i < sizeof(big); i++) big[i] = (uint8_t)(i * 5 + 1);
+        CHECK(nk_texrepl_hash_texture(p, big, sizeof(big), 0x08800000u, 512, 512, 512, 3, 0) == 0,
+              "a quick-hash pack applied the address-0 range");
+    }
+    nk_texrepl_close(p);
+
+    /* The DXT1 skip: applied when it takes less than the hashed size, so a 128x64 texture of 4096 bytes
+     * loses 8 bytes per block; a skip of exactly all its blocks (512) is not applied, as PPSSPP's
+     * "smaller than" test leaves it, and the 128x128 option is read and applied on its own. */
+    make_pack(dir, sizeof(dir), "texrepl_pack_dxt_skip");
+    pack_path(path, sizeof(path), "texrepl_pack_dxt_skip", "textures.ini");
+    write_text(path, "[options]\nhash = xxh32\nskipLastDXT1Blocks128x64 = 2\nskipLastDXT1Blocks128x128 = 4\n");
+    p = nk_texrepl_open(dir, 0, err, sizeof(err));
+    CHECK(p != NULL, "open: %s", err);
+    if (!p) return;
+    {
+        static uint8_t dxt[128 * 128 / 2];
+        for (size_t i = 0; i < sizeof(dxt); i++) dxt[i] = (uint8_t)(i * 3 + 2);
+        uint32_t h64 = nk_texrepl_hash_texture(p, dxt, sizeof(dxt), 0x08800000u, 128, 128, 64, 8, 0);
+        CHECK(h64 == nk_texrepl_xxh32(dxt, 128 * 64 / 2 - 16, 0xBACD7814u), "the 128x64 DXT1 skip was not applied (%08x)", h64);
+        uint32_t h128 = nk_texrepl_hash_texture(p, dxt, sizeof(dxt), 0x08800000u, 128, 128, 128, 8, 0);
+        CHECK(h128 == nk_texrepl_xxh32(dxt, 128 * 128 / 2 - 32, 0xBACD7814u), "the 128x128 DXT1 skip was not applied (%08x)", h128);
+    }
+    nk_texrepl_close(p);
+    make_pack(dir, sizeof(dir), "texrepl_pack_dxt_skip_all");
+    pack_path(path, sizeof(path), "texrepl_pack_dxt_skip_all", "textures.ini");
+    write_text(path, "[options]\nhash = xxh32\nskipLastDXT1Blocks128x64 = 512\nskipLastDXT1Blocks128x128 = 1024\n");
+    p = nk_texrepl_open(dir, 0, err, sizeof(err));
+    CHECK(p != NULL, "open: %s", err);
+    if (!p) return;
+    {
+        static uint8_t dxt[128 * 128 / 2];
+        for (size_t i = 0; i < sizeof(dxt); i++) dxt[i] = (uint8_t)(i * 3 + 2);
+        uint32_t h64 = nk_texrepl_hash_texture(p, dxt, sizeof(dxt), 0x08800000u, 128, 128, 64, 8, 0);
+        CHECK(h64 == nk_texrepl_xxh32(dxt, 128 * 64 / 2, 0xBACD7814u), "a skip of every 128x64 block was applied (%08x)", h64);
+        uint32_t h128 = nk_texrepl_hash_texture(p, dxt, sizeof(dxt), 0x08800000u, 128, 128, 128, 8, 0);
+        CHECK(h128 == nk_texrepl_xxh32(dxt, 128 * 128 / 2, 0xBACD7814u), "a skip of every 128x128 block was applied (%08x)", h128);
+    }
     nk_texrepl_close(p);
 
     /* The quick hash, default with no ini. */
@@ -748,6 +914,80 @@ static void test_index_forms(void) {
     nk_texrepl_stats(p, &st);
     CHECK(st.loaded == 1 && st.cache_bytes == 2u * 2u * 4u, "only level 2 decoded: loaded %llu, %llu bytes",
           (unsigned long long)st.loaded, (unsigned long long)st.cache_bytes);
+    nk_texrepl_close(p);
+}
+
+/* A '|' value names several mip levels, and the ini-read check (path_inside_pack on the whole value)
+ * cannot see a later level that leaves the pack by "..": "a.png|../x.png" passes it, since no path
+ * component of the whole value is "..". The load of each level checks its own file name again (#5072),
+ * so that level is refused there while the in-pack level 0 still loads. An absolute name is the same
+ * where it starts with '/' (a later level passes the ini check); a drive colon anywhere in the value
+ * (Windows) refuses the whole line at ini read instead. A real 4x4 image sits at each outside path, so
+ * a read of it would show. */
+static void test_mip_level_escape(void) {
+    char dir[512], path[600], abs[700], ini[2048], err[256];
+    make_pack(dir, sizeof(dir), "texrepl_pack_escape");
+    uint32_t *l0 = solid(8, 8, 0xff000001u), *out = solid(4, 4, 0xff0000eeu);
+    pack_path(path, sizeof(path), "texrepl_pack_escape", "a.png");
+    write_png(path, 8, 8, l0);
+    snprintf(path, sizeof(path), "%s/x_outside.png", s_root);               /* what "../x_outside.png" reaches */
+    write_png(path, 4, 4, out);
+    snprintf(path, sizeof(path), "%s/abs_outside.png", s_root);
+    write_png(path, 4, 4, out);
+#if defined(_WIN32)
+    CHECK(_fullpath(abs, path, sizeof(abs)) != NULL, "no absolute name for %s", path);   /* "C:\..." */
+    for (char *c = abs; *c; c++) if (*c == '\\') *c = '/';
+#else
+    char *rp = realpath(path, NULL);                                        /* "/..." */
+    CHECK(rp != NULL, "no absolute name for %s", path);
+    snprintf(abs, sizeof(abs), "%s", rp ? rp : "");
+    free(rp);
+#endif
+    CHECK(abs[0] == '/' || abs[1] == ':', "the absolute name is not absolute: %s", abs);
+    snprintf(ini, sizeof(ini),
+        "[options]\nhash = quick\n"
+        "[hashes]\n"
+        "0880e00000000202000000e1 = a.png|../x_outside.png\n"
+        "0880e00000000202000000e2 = a.png|%s\n",
+        abs);
+    pack_path(path, sizeof(path), "texrepl_pack_escape", "textures.ini");
+    write_text(path, ini);
+    NkTexRepl *p = nk_texrepl_open(dir, 0, err, sizeof(err));
+    CHECK(p != NULL, "open: %s", err);
+    free(l0); free(out);
+    if (!p) return;
+    NkTexReplId id = { 0x0880e000u, 3u, 0x0202u, 0u, 0x000000e1u };
+    NkTexReplHit hit;
+    uint32_t loaded_lines = 1;   /* e1: kept at ini read, its level 1 refused at load */
+    CHECK(nk_texrepl_level_count(p, &id) == 2, "'|' line with a '..' level: both levels are listed: %d", nk_texrepl_level_count(p, &id));
+    CHECK(nk_texrepl_lookup_level(p, &id, 0, &hit) == 1 && hit.w == 8 && hit.rgba[0] == 0xff000001u,
+          "'|' line with a '..' level: the in-pack level 0 did not load");
+    nk_texrepl_unpin(p, &hit);
+    CHECK(nk_texrepl_lookup_level(p, &id, 1, &hit) == 0 && hit.rgba == NULL,
+          "'|' line with a '..' level: a level outside the pack was read");
+    id.hash = 0xe2u;
+#if defined(_WIN32)
+    CHECK(has_diag(p, "which is outside the pack; not read"), "a drive name in a '|' line was not refused at ini read");
+    CHECK(nk_texrepl_level_count(p, &id) == 0 && nk_texrepl_lookup_level(p, &id, 0, &hit) == 0,
+          "'|' line with a drive name was read, its in-pack level included");
+#else
+    loaded_lines++;   /* e2: kept at ini read, its level 1 refused at load */
+    CHECK(nk_texrepl_level_count(p, &id) == 2, "'|' line with an absolute level: both levels are listed: %d", nk_texrepl_level_count(p, &id));
+    CHECK(nk_texrepl_lookup_level(p, &id, 0, &hit) == 1 && hit.w == 8 && hit.rgba[0] == 0xff000001u,
+          "'|' line with an absolute level: the in-pack level 0 did not load");
+    nk_texrepl_unpin(p, &hit);
+    CHECK(nk_texrepl_lookup_level(p, &id, 1, &hit) == 0 && hit.rgba == NULL,
+          "'|' line with an absolute level: a level outside the pack was read");
+#endif
+    /* The level's own path check (path_inside_pack) turns it away, quietly: the ZIP reader's file-name
+     * rules after it would name it in a note, and are not what is pinned here. */
+    CHECK(!has_diag(p, "not a file name this module opens") && !has_diag(p, "x_outside.png"),
+          "an outside '|' level was left to the file-name rules, not refused by the pack-path check");
+    NkTexReplStats st;
+    nk_texrepl_stats(p, &st);
+    CHECK(st.load_failed == loaded_lines && st.loaded == 1,
+          "load refused for the outside levels only: failed %llu of %u, loaded %llu (the one in-pack image)",
+          (unsigned long long)st.load_failed, loaded_lines, (unsigned long long)st.loaded);
     nk_texrepl_close(p);
 }
 
@@ -3673,6 +3913,7 @@ int main(int argc, char **argv) {
     test_texture_hash();
     test_budget();
     test_index_forms();
+    test_mip_level_escape();
     test_zip_packs();
 #ifdef NK_TEXREPL_TEST_HOOKS
     test_open_wall_time();

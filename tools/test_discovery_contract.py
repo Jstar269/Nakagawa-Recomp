@@ -1012,6 +1012,47 @@ class ContractReportingPinTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("Ran 1 tests", res.stderr)
 
+    def test_a_start_dir_that_is_not_a_directory_refuses_with_exit_2(self) -> None:
+        """A missing or non-directory --start-dir is refused by name, not by a traceback."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            file_path = tmp_path / "README.md"
+            file_path.write_text("not a directory\n", encoding="utf-8")
+
+            for start_dir in (tmp_path / "missing", file_path):
+                with self.subTest(start_dir=str(start_dir)):
+                    result = self._cli("--start-dir", str(start_dir))
+
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("start directory is not a directory", result.stderr)
+                    self.assertIn(str(start_dir), result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
+    def test_a_relative_start_dir_is_checked_against_the_repository_root(self) -> None:
+        """A relative --start-dir is resolved under the repository root before the check, not under the cwd."""
+        name = "nk_start_dir_only_in_cwd"
+        self.assertFalse((ROOT / name).exists())
+        with tempfile.TemporaryDirectory() as tmp_str:
+            (Path(tmp_str) / name).mkdir()
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "discovery_contract.py"), "--start-dir", name],
+                cwd=tmp_str,
+                capture_output=True,
+                text=True,
+            )
+
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn(str(ROOT / name), result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_an_existing_start_dir_still_runs(self) -> None:
+        """The refusal above does not reject a real directory."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            result = self._cli("--start-dir", tmp_str)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('"discovery_start"', result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

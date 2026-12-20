@@ -7,6 +7,7 @@
 #endif
 
 #include "nk_title_manifest.h"
+#include "../ui/nk_ui_text.h"
 #include "nk_iso.h"
 #include "nk_json.h"
 #include "nk_platform.h"
@@ -2291,6 +2292,10 @@ static bool nk_manifest_json_escape(const char *source, char *out, size_t out_le
 
 static NkTitleManifestCancelFn s_manifest_cancel_check = NULL;
 static void *s_manifest_cancel_user = NULL;
+/* The inbox comparison's own stop, for its thread only: leaving the title page
+ * stops that comparison and nothing else. */
+static _Thread_local NkTitleManifestCancelFn s_thread_cancel_check = NULL;
+static _Thread_local void *s_thread_cancel_user = NULL;
 
 void nk_title_manifest_set_cancel_check(NkTitleManifestCancelFn cancelled, void *user) {
     s_manifest_cancel_check = cancelled;
@@ -2298,6 +2303,7 @@ void nk_title_manifest_set_cancel_check(NkTitleManifestCancelFn cancelled, void 
 }
 
 static bool manifest_cancelled(void) {
+    if (s_thread_cancel_check != NULL && s_thread_cancel_check(s_thread_cancel_user)) return true;
     return s_manifest_cancel_check != NULL && s_manifest_cancel_check(s_manifest_cancel_user);
 }
 
@@ -3082,9 +3088,16 @@ static void package_hash_bytes(const char *text, size_t length, char out_hex[65]
     package_identity_finish(&ctx, out_hex);
 }
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+static size_t s_test_hashed_files = 0u;
+#endif
+
 static bool package_hash_file(const char *path, char out_hex[65]) {
     FILE *file = nk_fopen_utf8(path, "rb");
     if (!file) return false;
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    s_test_hashed_files++;
+#endif
     NkSha256 ctx;
     nk_sha256_init(&ctx);
     uint8_t buffer[32768];
@@ -3212,6 +3225,19 @@ void nk_title_manifest_test_set_validation_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx) {
     s_package_validation_checkpoint = checkpoint;
     s_package_validation_checkpoint_ctx = ctx;
+}
+
+static NkPackageValidationCheckpointFn s_android_inbox_checkpoint = NULL;
+static void *s_android_inbox_checkpoint_ctx = NULL;
+
+void nk_title_manifest_test_set_android_inbox_checkpoint(
+    NkPackageValidationCheckpointFn checkpoint, void *ctx) {
+    s_android_inbox_checkpoint = checkpoint;
+    s_android_inbox_checkpoint_ctx = ctx;
+}
+
+size_t nk_title_manifest_test_hashed_files(void) {
+    return s_test_hashed_files;
 }
 
 bool nk_title_manifest_test_package_cache_entry(uint64_t *out_catalog_epoch,
@@ -5188,6 +5214,7 @@ static bool package_validate_completion(const char *package_root,
                                         const char *exe_hash,
                                         char out_identity_digest[65],
                                         char out_completion_digest[65],
+                                        JsonNode **out_completion,
                                         char *error, size_t error_size) {
     static const char * const allowed_keys[] = {
         "format", "schema_version", "status", "cache_key", "title_input_identity",
@@ -5356,7 +5383,8 @@ static bool package_validate_completion(const char *package_root,
         }
     }
     package_identity_finish(&identity_ctx, out_identity_digest);
-    json_free(completion);
+    if (out_completion) *out_completion = completion;
+    else json_free(completion);
     return true;
 }
 
@@ -5507,6 +5535,95 @@ static bool nk_title_manifest_read_experimental_profile_impl(
     }
     json_free(profile);
     free(writer.data);
+    return valid;
+}
+
+bool nk_title_manifest_read_package_title(
+    const NkRuntimePackageInfo *package, const char *disc_id, const char *title_id,
+    NkTitleEntrySnapshot *out_title, char *error_buf, size_t error_buf_len) {
+    if (error_buf && error_buf_len) error_buf[0] = '\0';
+    if (out_title) memset(out_title, 0, sizeof(*out_title));
+    char normalized[10], digest[65];
+    char *text = NULL;
+    size_t length = 0;
+    if (!package || !out_title || !title_id ||
+        !nk_manifest_normalize_disc_id(disc_id, normalized) ||
+        !package->launch_manifest_path[0] ||
+        !package_read_json(package->launch_manifest_path, NK_MANIFEST_MAX_BYTES,
+                           NULL, &text, &length, error_buf, error_buf_len)) return false;
+    package_hash_bytes(text, length, digest);
+    if (strcmp(digest, package->launch_manifest_sha256) != 0) {
+        free(text);
+        if (error_buf && error_buf_len) snprintf(error_buf, error_buf_len,
+            "Packaged title manifest differs from the build input.");
+        return false;
+    }
+    OverlayStorageSlot *validated = (OverlayStorageSlot *)calloc(1, sizeof(*validated));
+    bool matches = false;
+    if (validated) {
+        nk_title_catalog_lock();
+        bool parsed = nk_manifest_validate_buffer_locked(
+            text, length, false, validated, error_buf, error_buf_len);
+        const NkTitleEntry *title = &validated->entry;
+        matches = parsed && title->id && strcmp(title->id, title_id) == 0 &&
+            title->primary_disc_id && strcmp(title->primary_disc_id, normalized) == 0 &&
+            nk_title_catalog_snapshot_copy_locked(title, out_title);
+        nk_title_catalog_unlock();
+    }
+    free(validated);
+    free(text);
+    if (!matches && error_buf && error_buf_len && !error_buf[0]) {
+        snprintf(error_buf, error_buf_len,
+            "Packaged title manifest is invalid or does not match the library disc.");
+    }
+    return matches;
+}
+
+static bool package_entry_matches(const JsonNode *node, uint32_t address) {
+    char expected[11];
+    const char *actual = NULL;
+    snprintf(expected, sizeof(expected), "0x%08x", (unsigned)address);
+    return package_string(node, &actual) && strcmp(actual, expected) == 0;
+}
+
+bool nk_title_manifest_read_package_title_for_display(
+    const char *user_data_root, const char *disc_id, const char *enhancement_package_id,
+    const char *title_id, uint32_t player_abi_version, NkTitleEntrySnapshot *out_title,
+    char *error_buf, size_t error_buf_len) {
+    if (error_buf && error_buf_len) error_buf[0] = '\0';
+    if (out_title) memset(out_title, 0, sizeof(*out_title));
+    char normalized[10], relative[NK_MAX_PATH], root[NK_MAX_PATH * 2];
+    char path[NK_MAX_PATH * 2], *text = NULL;
+    size_t length = 0;
+    if (!user_data_root || !out_title || !title_id ||
+        !nk_manifest_normalize_disc_id(disc_id, normalized) ||
+        !package_variant_relative(normalized, enhancement_package_id, relative, sizeof(relative)) ||
+        !package_join_path(root, sizeof(root), user_data_root, relative) ||
+        !package_path_is_within(user_data_root, root) ||
+        !package_direct_file(root, "package.json", path, sizeof(path)) ||
+        !package_read_json(path, NK_MANIFEST_MAX_BYTES, NULL, &text, &length,
+                           error_buf, error_buf_len)) return false;
+    JsonNode *package = json_parse(text, length, error_buf, error_buf_len);
+    free(text);
+    if (!package) return false;
+    const char *exe_relative = NULL, *exe_hash = NULL, *input_exe_hash = NULL;
+    NkRuntimePackageInfo info = {0};
+    bool valid = package_validate_contract(package, title_id, player_abi_version,
+                    &exe_relative, &exe_hash, &input_exe_hash, error_buf, error_buf_len) &&
+        package_direct_file(root, "title-manifest.json", info.launch_manifest_path,
+                            sizeof(info.launch_manifest_path));
+    if (valid) {
+        snprintf(info.launch_manifest_sha256, sizeof(info.launch_manifest_sha256), "%s",
+                 obj_get(obj_get(obj_get(package, "inputs"), "manifest"), "sha256")->u.str_val);
+        valid = nk_title_manifest_read_package_title(
+            &info, normalized, title_id, out_title, error_buf, error_buf_len) &&
+            package_entry_matches(obj_get(obj_get(package, "executable"), "guest_entry"),
+                                   out_title->entry.executable_entry) &&
+            package_entry_matches(obj_get(obj_get(package, "runtime"), "run_entry"),
+                                   out_title->entry.run_entry);
+    }
+    json_free(package);
+    if (!valid) nk_title_catalog_snapshot_release(out_title);
     return valid;
 }
 
@@ -5820,6 +5937,18 @@ static bool package_validate_variant(const JsonNode *package,
 /* A validation the host cancelled fails with that reason and
    NK_RUNTIME_PACKAGE_UNKNOWN, whatever check the abandoned hash fell through
    to: it says nothing about the package. Only a valid package is ever cached. */
+typedef struct {
+    const char *profile_root;
+    /* Judge the tree as Import's staging copy of it: only the files its completion
+       record lists are there (package_import_artifacts). */
+    bool staged;
+    JsonNode *package;
+    JsonNode *completion;
+    JsonNode *report;
+    char file_identity[65];
+    char input_identity[65];
+} PackageComparisonSnapshot;
+
 static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     const char *user_data_root,
     const char *disc_id,
@@ -5832,6 +5961,7 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     uint32_t player_abi_version,
     NkSourceMediaCheck media_check,
     NkRuntimePackageInfo *out_info,
+    PackageComparisonSnapshot *comparison,
     char *reason,
     size_t reason_size
 );
@@ -5848,6 +5978,7 @@ static NkRuntimePackageStatus validate_aot_package_with(
     uint32_t player_abi_version,
     NkSourceMediaCheck media_check,
     NkRuntimePackageInfo *out_info,
+    PackageComparisonSnapshot *comparison,
     char *reason,
     size_t reason_size
 ) {
@@ -5855,6 +5986,7 @@ static NkRuntimePackageStatus validate_aot_package_with(
         user_data_root, disc_id, enhancement_package_id, title_id, is_experimental,
         selected_executable,
         current_disc_version, source_iso_path, player_abi_version, media_check, out_info,
+        comparison,
         reason, reason_size);
     if (status != NK_RUNTIME_PACKAGE_OK && manifest_cancelled()) {
         if (out_info) memset(out_info, 0, sizeof(*out_info));
@@ -5884,7 +6016,7 @@ NkRuntimePackageStatus nk_title_manifest_validate_aot_package(
     return validate_aot_package_with(
         user_data_root, disc_id, enhancement_package_id, title_id, is_experimental,
         selected_executable, current_disc_version, source_iso_path, player_abi_version,
-        NK_SOURCE_MEDIA_FULL, out_info, reason, reason_size);
+        NK_SOURCE_MEDIA_FULL, out_info, NULL, reason, reason_size);
 }
 
 /* A screen's status: a display shortcut, never a reason to start a game. */
@@ -5905,7 +6037,7 @@ NkRuntimePackageStatus nk_title_manifest_validate_aot_package_for_display(
     return validate_aot_package_with(
         user_data_root, disc_id, enhancement_package_id, title_id, is_experimental,
         selected_executable, current_disc_version, source_iso_path, player_abi_version,
-        NK_SOURCE_MEDIA_DISPLAY, out_info, reason, reason_size);
+        NK_SOURCE_MEDIA_DISPLAY, out_info, NULL, reason, reason_size);
 }
 
 static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
@@ -5920,6 +6052,7 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     uint32_t player_abi_version,
     NkSourceMediaCheck media_check,
     NkRuntimePackageInfo *out_info,
+    PackageComparisonSnapshot *comparison,
     char *reason,
     size_t reason_size
 ) {
@@ -6056,7 +6189,7 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     char package_digest[65];
     package_hash_bytes(package_text, package_length, package_digest);
     char status_identity_digest[65] = "";
-    bool status_identity_valid = !is_experimental &&
+    bool status_identity_valid = !comparison && !is_experimental &&
         nk_title_manifest_aot_package_cache_identity_at_epoch(
             user_data_root, normalized, enhancement_package_id, title_id, false,
             selected_executable,
@@ -6128,6 +6261,7 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     if (!package_validate_completion(package_root, package, obj_get(package, "cache"),
                                      package_digest, exe_relative, exe_hash,
                                      package_identity_digest, resolved_info.completion_digest,
+                                     comparison ? &comparison->completion : NULL,
                                      parse_error, sizeof(parse_error))) {
         package_rebuild_reason(reason, reason_size, parse_error);
         json_free(package);
@@ -6151,14 +6285,47 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     if (is_experimental) {
         char profile_hash[65];
         char profile_error[320] = "";
-        if (!nk_title_manifest_read_experimental_profile(
-                user_data_root, normalized, title_id, selected_executable,
+        char manifest_path[NK_MAX_PATH * 2];
+        /* Import copies only the listed artifacts, so in a staged reading an unlisted
+           launch manifest is not there and the profile supplies the launch (#4498). */
+        bool has_manifest = (!comparison || !comparison->staged ||
+                             package_completion_has_path(obj_get(comparison->completion, "artifacts"),
+                                                         "title-manifest.json")) &&
+                            package_join_path(manifest_path, sizeof(manifest_path),
+                                              package_root, "title-manifest.json") &&
+                            !nk_platform_path_missing(manifest_path);
+        if (has_manifest) {
+            NkTitleEntrySnapshot snapshot = {0};
+            bool valid = package_direct_file(package_root, "title-manifest.json",
+                                               resolved_info.launch_manifest_path,
+                                               sizeof(resolved_info.launch_manifest_path));
+            snprintf(resolved_info.launch_manifest_sha256,
+                     sizeof(resolved_info.launch_manifest_sha256), "%s",
+                     obj_get(obj_get(obj_get(package, "inputs"), "manifest"), "sha256")->u.str_val);
+            valid = valid && nk_title_manifest_read_package_title(
+                &resolved_info, normalized, title_id, &snapshot,
+                profile_error, sizeof(profile_error));
+            valid = valid && package_entry_matches(
+                        obj_get(obj_get(package, "executable"), "guest_entry"),
+                        snapshot.entry.executable_entry) &&
+                    package_entry_matches(obj_get(obj_get(package, "runtime"), "run_entry"),
+                                          snapshot.entry.run_entry);
+            nk_title_catalog_snapshot_release(&snapshot);
+            if (!valid) {
+                package_rebuild_reason(reason, reason_size, profile_error[0] ? profile_error :
+                    "Packaged title manifest is missing or its launch entries differ from the package.");
+                json_free(package);
+                return NK_RUNTIME_PACKAGE_STALE;
+            }
+        } else if (!nk_title_manifest_read_experimental_profile(
+                comparison ? comparison->profile_root : user_data_root,
+                normalized, title_id, selected_executable,
                 NULL, profile_hash, profile_error, sizeof(profile_error))) {
             package_rebuild_reason(reason, reason_size, profile_error);
             json_free(package);
             return NK_RUNTIME_PACKAGE_STALE;
         }
-        if (strcmp(input_exe_hash, profile_hash) != 0) {
+        if (!has_manifest && strcmp(input_exe_hash, profile_hash) != 0) {
             package_rebuild_reason(reason, reason_size,
                 "Package executable input hash is stale for the experimental profile.");
             json_free(package);
@@ -6228,13 +6395,12 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         json_free(package);
         return NK_RUNTIME_PACKAGE_STALE;
     }
-    json_free(report);
-    json_free(package);
-
     bool cacheable = strlen(package_root) < sizeof(resolved_info.package_root) &&
                      strlen(resolved_executable) < sizeof(resolved_info.executable_path) &&
                      strlen(resolved_image) < sizeof(resolved_info.image_path);
     if (out_info && !cacheable) {
+        json_free(report);
+        json_free(package);
         /* A rebuild writes the same paths again, so the card names what fixes it. */
         if (reason && reason_size) {
             snprintf(reason, reason_size,
@@ -6248,7 +6414,7 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         memcpy(resolved_info.executable_path, resolved_executable,
                strlen(resolved_executable) + 1);
         memcpy(resolved_info.image_path, resolved_image, strlen(resolved_image) + 1);
-        if (!is_experimental) {
+        if (!comparison && !is_experimental) {
             /* The publication point. A catalog clear/reload landing here must
                not be absorbed into the entry: the digest below is the one that
                gets published next to `catalog_epoch`, so it has to be computed
@@ -6273,6 +6439,15 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
                     &resolved_info);
             }
         }
+    }
+    if (comparison) {
+        comparison->package = package;
+        comparison->report = report;
+        memcpy(comparison->file_identity, package_identity_digest, 65);
+        memcpy(comparison->input_identity, validated_identity_file_digest, 65);
+    } else {
+        json_free(report);
+        json_free(package);
     }
     if (out_info) *out_info = resolved_info;
     if (reason && reason_size) snprintf(reason, reason_size, "Runtime package is valid for %s.", normalized);
@@ -6359,6 +6534,7 @@ static bool package_import_is_arm64_library(const char *path) {
  * modules the runtime needs, so an omitted module must fail the import even
  * when every listed completion artifact is intact. */
 static bool package_import_modules_match(const char *package, const char *identity_path,
+                                         const JsonNode *artifacts,
                                          char *reason, size_t reason_size) {
     char error[128] = "";
     char *text = NULL;
@@ -6380,6 +6556,7 @@ static bool package_import_modules_match(const char *package, const char *identi
         if (ok) {
             int written = snprintf(relative, sizeof(relative), "modules/%s", name);
             ok = written > 0 && (size_t)written < sizeof(relative) &&
+                 (!artifacts || package_completion_has_path(artifacts, relative)) &&
                  package_direct_file(package, relative, path, sizeof(path)) &&
                  package_hash_file(path, actual) && strcmp(actual, expected) == 0;
         }
@@ -6389,6 +6566,470 @@ static bool package_import_modules_match(const char *package, const char *identi
     }
     json_free(identity);
     return ok;
+}
+
+typedef enum {
+    PACKAGE_IMPORT_OK = 0,
+    PACKAGE_IMPORT_INVALID,
+    PACKAGE_IMPORT_IDENTITY_CONFLICT
+} PackageImportCheck;
+
+/* What Import accepts, read-only and in one place: the package and identity under
+ * source_root (Import's private staging copy, or the inbox for the title page's
+ * notice), and the library's identity record under user_data_root, which Import
+ * never replaces when it differs (package_import_install_identity). */
+static PackageImportCheck package_import_check(
+    const char *source_root, const char *user_data_root, const char *disc,
+    const char *title_id, bool is_experimental, const char *selected_executable,
+    const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    NkSourceMediaCheck media_check, NkRuntimePackageInfo *info,
+    PackageComparisonSnapshot *snapshot, char *reason, size_t reason_size) {
+    char identity[NK_MAX_PATH * 2], relative[80], existing[NK_MAX_PATH * 2];
+    char expected[65], actual[65];
+    reason[0] = '\0';
+    if (validate_aot_package_with(source_root, disc, NULL, title_id, is_experimental,
+            selected_executable, disc_version, iso_path, player_abi_version, media_check,
+            info, snapshot, reason, reason_size) != NK_RUNTIME_PACKAGE_OK) {
+        return PACKAGE_IMPORT_INVALID;
+    }
+    if (!package_import_is_arm64_library(info->executable_path)) {
+        snprintf(reason, reason_size,
+                 "The inbox package does not contain an arm64 Android shared library.");
+        return PACKAGE_IMPORT_INVALID;
+    }
+    reason[0] = '\0';
+    if (!package_local_identity_file(source_root, disc, identity) ||
+        !package_import_modules_match(info->package_root, identity,
+            snapshot ? obj_get(snapshot->completion, "artifacts") : NULL, reason, reason_size)) {
+        if (!reason[0]) snprintf(reason, reason_size,
+            "The imported title input identity could not be read to verify its guest modules.");
+        return PACKAGE_IMPORT_INVALID;
+    }
+    snprintf(relative, sizeof(relative), "title-input-identities/%s/title-input-identity.json", disc);
+    if (!package_join_path(existing, sizeof(existing), user_data_root, relative) ||
+        (!nk_platform_path_missing(existing) &&
+         (!package_local_identity_file(user_data_root, disc, existing) ||
+          !package_hash_file(identity, expected) || !package_hash_file(existing, actual) ||
+          strcmp(expected, actual) != 0))) {
+        snprintf(reason, reason_size,
+                 "The inbox identity could not be installed or conflicts with the library identity.");
+        return PACKAGE_IMPORT_IDENTITY_CONFLICT;
+    }
+    return PACKAGE_IMPORT_OK;
+}
+
+static bool package_comparison_still_current(const PackageComparisonSnapshot *snapshot,
+                                             const char *root, const char *disc,
+                                             const NkRuntimePackageInfo *info) {
+    char path[NK_MAX_PATH * 2], digest[65], completion_digest[65];
+    return package_local_identity_file(root, disc, path) &&
+           package_hash_file(path, digest) && strcmp(digest, snapshot->input_identity) == 0 &&
+           package_completion_identity(info->package_root, digest, completion_digest) &&
+           strcmp(digest, snapshot->file_identity) == 0 &&
+           strcmp(completion_digest, info->completion_digest) == 0;
+}
+
+static bool package_comparison_equal(const PackageComparisonSnapshot *a,
+                                     const PackageComparisonSnapshot *b) {
+    if (!json_nodes_equal(a->package, b->package) || !json_nodes_equal(a->report, b->report))
+        return false;
+    const JsonNode *left = obj_get(a->completion, "artifacts");
+    const JsonNode *right = obj_get(b->completion, "artifacts");
+    if (left->u.arr.count != right->u.arr.count) return false;
+    for (size_t i = 0; i < left->u.arr.count; ++i) {
+        const JsonNode *record = left->u.arr.items[i];
+        const char *path = obj_get(record, "path")->u.str_val;
+        /* These JSON files were compared as parsed content above. For everything
+         * else compare the verified artifact hashes, independent of list order. */
+        bool parsed = strcmp(path, "package.json") == 0 || strcmp(path, "build-report.json") == 0;
+        bool matched = false;
+        for (size_t j = 0; j < right->u.arr.count; ++j) {
+            if (strcmp(path, obj_get(right->u.arr.items[j], "path")->u.str_val) == 0) {
+                matched = parsed || json_nodes_equal(record, right->u.arr.items[j]);
+                break;
+            }
+        }
+        if (!matched) return false;
+    }
+    return true;
+}
+
+/* The metadata of one tree's listed artifacts and completion record, and its identity
+ * record's bytes; false while any of them is missing or unreadable. A record over the
+ * JSON limit, which every check refuses, is named by its metadata and never read. */
+static bool android_inbox_tree_stamp(const char *base, const char *disc, char out[65]) {
+    static const uint8_t oversized[] = "oversized";
+    char package[NK_MAX_PATH * 2], relative[32], identity[NK_MAX_PATH * 2];
+    char files[65], manifest[65], identity_hash[65];
+    PackageFileIdentity identity_file;
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    if (!package_join_path(package, sizeof(package), base, relative) ||
+        !package_completion_identity(package, files, manifest) ||
+        !package_local_identity_file(base, disc, identity) ||
+        !package_file_identity(identity, &identity_file)) return false;
+    bool too_big = identity_file.size > NK_MANIFEST_MAX_BYTES;
+    if (!too_big && !package_hash_file(identity, identity_hash)) return false;
+    NkSha256 ctx;
+    nk_sha256_init(&ctx);
+    nk_sha256_update(&ctx, (const uint8_t *)files, 64);
+    nk_sha256_update(&ctx, (const uint8_t *)manifest, 64);
+    if (too_big) {
+        nk_sha256_update(&ctx, oversized, sizeof(oversized));
+        package_identity_update_file(&ctx, "identity", &identity_file);
+    } else {
+        nk_sha256_update(&ctx, (const uint8_t *)identity_hash, 64);
+    }
+    package_identity_finish(&ctx, out);
+    return true;
+}
+
+/* A library record both checks read, relative to its root: 0 the disc's identity
+ * record, 1 an experimental game's profile. */
+static void android_library_record(const char *disc, int record, char *out, size_t size) {
+    if (record == 0)
+        snprintf(out, size, "title-input-identities/%s/title-input-identity.json", disc);
+    else
+        snprintf(out, size, "experimental/%s/profile.json", disc);
+}
+
+/* The installed side's metadata, whole or damaged: a missing or unreadable file is named
+ * as missing rather than failing, so a damaged installed build still has a stamp to reuse
+ * a result by, and a file that changes, goes or comes back still gives a new stamp. */
+static void android_installed_stamp(const char *base, const char *disc, NkSha256 *ctx) {
+    static const uint8_t missing[] = "missing";
+    char package[NK_MAX_PATH * 2], relative[96], path[NK_MAX_PATH * 2], error[128];
+    char *text = NULL;
+    size_t length = 0;
+    PackageFileIdentity identity;
+    JsonNode *manifest = NULL;
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    bool have_package = package_join_path(package, sizeof(package), base, relative);
+    if (have_package &&
+        package_direct_file(package, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) &&
+        package_file_identity(path, &identity) &&
+        package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error))) {
+        package_identity_update_file(ctx, NK_AOT_COMPLETION_MANIFEST, &identity);
+        nk_sha256_update(ctx, (const uint8_t *)text, length);
+        manifest = json_parse(text, length, error, sizeof(error));
+        free(text);
+    } else {
+        nk_sha256_update(ctx, missing, sizeof(missing));
+    }
+    const JsonNode *artifacts = manifest ? obj_get(manifest, "artifacts") : NULL;
+    for (size_t i = 0; artifacts && artifacts->type == JSON_ARRAY && i < artifacts->u.arr.count; ++i) {
+        const char *name = NULL;
+        if (package_string(obj_get(artifacts->u.arr.items[i], "path"), &name) &&
+            is_valid_artifact_path(name) &&
+            package_direct_file(package, name, path, sizeof(path)) &&
+            package_file_identity(path, &identity)) {
+            package_identity_update_file(ctx, name, &identity);
+        } else {
+            nk_sha256_update(ctx, missing, sizeof(missing));
+            package_identity_update_u64(ctx, i);
+        }
+    }
+    if (manifest) json_free(manifest);
+    /* The library's own records, which both checks read: its identity record and an
+       experimental game's profile, which supplies the launch where no manifest does. */
+    for (int record = 0; record < 2; ++record) {
+        android_library_record(disc, record, relative, sizeof(relative));
+        if (package_direct_file(base, relative, path, sizeof(path)) &&
+            package_file_identity(path, &identity))
+            package_identity_update_file(ctx, relative, &identity);
+        else
+            nk_sha256_update(ctx, missing, sizeof(missing));
+    }
+}
+
+/* True when a file the decision reads is there but cannot be opened. A locked or denied
+ * file says nothing about either build, so nothing read past it is final. It is opened
+ * as Import's copy opens it: a link, folder, device or FIFO is refused without waiting
+ * on it. A missing or escaping file is not "unreadable": the checks themselves decide
+ * it (#4498 round 4 M3). */
+static bool android_inbox_file_unreadable(const char *base, const char *relative) {
+    char path[NK_MAX_PATH * 2];
+    if (!package_direct_file(base, relative, path, sizeof(path))) return false;
+    FILE *file = nk_platform_open_regular_file(path);
+    if (!file) return true;
+    fclose(file);
+    return false;
+}
+
+/* The files of one side that the decision reads, and no other: the package's completion
+ * record and the files it lists, and the side's identity record. The inbox is read as
+ * Import stages it, so a file its record does not list is never looked at. The installed
+ * side of an experimental game also reads its launch manifest when present, and the
+ * library's profile (both are read by its launch validator whether listed or not). */
+static bool android_inbox_side_unreadable(const char *base, const char *disc, bool installed,
+                                          bool is_experimental) {
+    char package[NK_MAX_PATH * 2], relative[96], path[NK_MAX_PATH * 2], error[128];
+    char *text = NULL;
+    size_t length = 0;
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    if (!package_join_path(package, sizeof(package), base, relative)) return false;
+    android_library_record(disc, 0, relative, sizeof(relative));
+    bool unreadable = android_inbox_file_unreadable(package, NK_AOT_COMPLETION_MANIFEST) ||
+                      android_inbox_file_unreadable(base, relative);
+    if (!unreadable && installed && is_experimental) {
+        android_library_record(disc, 1, relative, sizeof(relative));
+        unreadable = android_inbox_file_unreadable(package, "title-manifest.json") ||
+                     android_inbox_file_unreadable(base, relative);
+    }
+    JsonNode *manifest = NULL;
+    if (!unreadable &&
+        package_direct_file(package, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) &&
+        package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error))) {
+        manifest = json_parse(text, length, error, sizeof(error));
+        free(text);
+    }
+    const JsonNode *artifacts = manifest ? obj_get(manifest, "artifacts") : NULL;
+    for (size_t i = 0; !unreadable && artifacts && artifacts->type == JSON_ARRAY &&
+                       i < artifacts->u.arr.count; ++i) {
+        const char *name = NULL;
+        unreadable = package_string(obj_get(artifacts->u.arr.items[i], "path"), &name) &&
+                     android_inbox_file_unreadable(package, name);
+    }
+    if (manifest) json_free(manifest);
+    return unreadable;
+}
+
+static bool android_inbox_inputs_unreadable(const char *inbox, const char *root,
+                                            const char *disc, const char *iso_path,
+                                            bool is_experimental) {
+    bool image_unreadable = false;
+    if (nk_platform_file_exists(iso_path)) {
+        FILE *image = nk_platform_open_regular_file(iso_path);
+        image_unreadable = image == NULL;
+        if (image) fclose(image);
+    }
+    return image_unreadable ||
+           android_inbox_side_unreadable(root, disc, true, is_experimental) ||
+           android_inbox_side_unreadable(inbox, disc, false, is_experimental);
+}
+
+/* Everything a result depends on, by metadata (the inbox identity record by its bytes):
+ * the inbox tree, the installed side whole or damaged, the library's records and the
+ * disc image. False while the inbox tree is incomplete; `image_ok` is false when the
+ * image's metadata could not be read, and such a stamp is never reused. */
+static bool android_inbox_stamp(const char *inbox, const char *root, const char *disc,
+                                const char *iso_path, char inbox_stamp[65], bool *image_ok,
+                                char out[65]) {
+    PackageFileIdentity image;
+    NkSha256 ctx;
+    if (!android_inbox_tree_stamp(inbox, disc, inbox_stamp)) return false;
+    /* Metadata names a state to reuse a result for, as the validation cache's key
+     * does; it never decides whether the two builds are the same. */
+    nk_sha256_init(&ctx);
+    nk_sha256_update(&ctx, (const uint8_t *)inbox_stamp, 64);
+    android_installed_stamp(root, disc, &ctx);
+    nk_sha256_update(&ctx, (const uint8_t *)iso_path, strlen(iso_path) + 1u);
+    *image_ok = package_file_identity(iso_path, &image);
+    if (*image_ok) package_identity_update_file(&ctx, "image", &image);
+    package_identity_finish(&ctx, out);
+    return true;
+}
+
+/* Whether the installed package, which failed its checks, lists the inbox's build: the
+ * same artifacts by path and digest, with package.json and build-report.json equal as
+ * parsed content where their bytes differ. A list that cannot be read or is not a valid
+ * list proves nothing either way (#4498 round 4 M2). */
+typedef enum {
+    ANDROID_INSTALLED_LISTS_SAME = 0,
+    ANDROID_INSTALLED_LISTS_OTHER,
+    ANDROID_INSTALLED_LISTS_UNREAD
+} AndroidInstalledList;
+
+/* 1 equal, 0 different, -1 the installed file could not be read as JSON. */
+static int android_installed_json_equal(const char *package, const char *name,
+                                        size_t limit, const JsonNode *expected) {
+    char path[NK_MAX_PATH * 2], error[128];
+    char *text = NULL;
+    size_t length = 0;
+    if (!expected || !package_direct_file(package, name, path, sizeof(path)) ||
+        !package_read_json(path, limit, NULL, &text, &length, error, sizeof(error))) return -1;
+    JsonNode *actual = json_parse(text, length, error, sizeof(error));
+    free(text);
+    if (!actual) return -1;
+    int equal = json_nodes_equal(actual, expected) ? 1 : 0;
+    json_free(actual);
+    return equal;
+}
+
+static AndroidInstalledList android_installed_lists_build(
+    const char *root, const char *disc, const PackageComparisonSnapshot *inbox) {
+    char package[NK_MAX_PATH * 2], relative[32], path[NK_MAX_PATH * 2], error[128];
+    char *text = NULL;
+    size_t length = 0;
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    if (!package_join_path(package, sizeof(package), root, relative) ||
+        !package_direct_file(package, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
+        !package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error)))
+        return ANDROID_INSTALLED_LISTS_UNREAD;
+    JsonNode *completion = json_parse(text, length, error, sizeof(error));
+    free(text);
+    const JsonNode *mine = completion ? obj_get(completion, "artifacts") : NULL;
+    const JsonNode *theirs = obj_get(inbox->completion, "artifacts");
+    AndroidInstalledList list = mine && mine->type == JSON_ARRAY && mine->u.arr.count != 0 &&
+                                theirs ? ANDROID_INSTALLED_LISTS_SAME
+                                       : ANDROID_INSTALLED_LISTS_UNREAD;
+    for (size_t j = 0; list == ANDROID_INSTALLED_LISTS_SAME && j < mine->u.arr.count; ++j) {
+        const char *name = NULL;
+        if (!package_string(obj_get(mine->u.arr.items[j], "path"), &name) ||
+            !is_valid_artifact_path(name)) list = ANDROID_INSTALLED_LISTS_UNREAD;
+    }
+    if (list == ANDROID_INSTALLED_LISTS_SAME && mine->u.arr.count != theirs->u.arr.count)
+        list = ANDROID_INSTALLED_LISTS_OTHER;
+    for (size_t i = 0; list == ANDROID_INSTALLED_LISTS_SAME && i < theirs->u.arr.count; ++i) {
+        const JsonNode *record = theirs->u.arr.items[i];
+        const char *name = obj_get(record, "path")->u.str_val; /* checked by validation */
+        const JsonNode *match = NULL;
+        for (size_t j = 0; j < mine->u.arr.count && !match; ++j) {
+            if (strcmp(obj_get(mine->u.arr.items[j], "path")->u.str_val, name) == 0)
+                match = mine->u.arr.items[j];
+        }
+        if (!match) {
+            list = ANDROID_INSTALLED_LISTS_OTHER;
+        } else if (!json_nodes_equal(record, match)) {
+            bool is_package = strcmp(name, "package.json") == 0;
+            if (!is_package && strcmp(name, "build-report.json") != 0) {
+                list = ANDROID_INSTALLED_LISTS_OTHER;
+            } else {
+                int equal = android_installed_json_equal(package, name,
+                    is_package ? (size_t)NK_MANIFEST_MAX_BYTES : (size_t)NK_BUILD_REPORT_MAX_BYTES,
+                    is_package ? inbox->package : inbox->report);
+                if (equal < 0) list = ANDROID_INSTALLED_LISTS_UNREAD;
+                else if (equal == 0) list = ANDROID_INSTALLED_LISTS_OTHER;
+            }
+        }
+    }
+    if (completion) json_free(completion);
+    return list;
+}
+
+/* A result that holds for as long as its stamp does. An UNKNOWN for a read that failed
+ * or a file that changed is looked at again on every check. */
+static bool android_inbox_result_final(const NkAndroidInboxReport *report) {
+    return report->result == NK_ANDROID_INBOX_SAME || report->result == NK_ANDROID_INBOX_DIFFERENT ||
+           report->result == NK_ANDROID_INBOX_BLOCKED || report->result == NK_ANDROID_INBOX_UNUSABLE ||
+           (report->result == NK_ANDROID_INBOX_UNKNOWN && report->doubt != NK_ANDROID_INBOX_DOUBT_READ);
+}
+
+NkAndroidInboxComparison nk_title_manifest_compare_android_package(
+    const char *inbox, const char *root, const char *disc_id,
+    const char *title_id, bool is_experimental, const char *selected_executable,
+    const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
+    char disc[10], relative[32], paths[2][NK_MAX_PATH * 2];
+    char inbox_before[65], inbox_after[65], stamp_after[65], reason[1024];
+    bool image_after = false;
+    NkAndroidInboxComparison result;
+    NkAndroidInboxDoubt doubt = NK_ANDROID_INBOX_DOUBT_READ;
+    bool unreadable = false;
+    const char *roots[] = {root, inbox};
+    memset(out, 0, sizeof(*out));
+    if (!nk_manifest_normalize_disc_id(disc_id, disc)) return out->result;
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    for (size_t i = 0; i < 2; ++i) {
+        if (!package_join_path(paths[i], sizeof(paths[i]), roots[i], relative) ||
+            nk_platform_path_missing(paths[i])) return out->result;
+    }
+    PackageComparisonSnapshot snapshots[2] = {0};
+    NkRuntimePackageInfo packages[2];
+    PackageImportCheck check;
+    s_thread_cancel_check = cancel;
+    s_thread_cancel_user = cancel_user;
+    snapshots[0].profile_root = snapshots[1].profile_root = root;
+    /* The inbox is read as Import's staging copy of it: only its listed files. */
+    snapshots[1].staged = true;
+    out->result = NK_ANDROID_INBOX_ARRIVING;
+    /* The inbox's copy is still arriving while any listed file, its completion
+     * record or its identity record is missing; one that is there but cannot be
+     * opened is a failed read, not a copy still arriving (#4498 round 4 L2). */
+    if (!nk_platform_dir_exists(paths[1]) || package_path_is_symlink(paths[1]) ||
+        !package_path_is_within(inbox, paths[1])) goto done;
+    if (!android_inbox_stamp(inbox, root, disc, iso_path, inbox_before, &out->stamp_ok,
+                             out->stamp)) {
+        out->stamp_ok = false;
+        /* Not the result the page shows: that result is obsolete. */
+        if (rechecking) rechecking(cancel_user);
+        if (android_inbox_side_unreadable(inbox, disc, false, is_experimental))
+            out->result = NK_ANDROID_INBOX_UNKNOWN;
+        goto done;
+    }
+    /* A result is reused only once every file it was read from opens again: a reused
+     * result never skips the readability check (#4498 round 4 M1). */
+    unreadable = android_inbox_inputs_unreadable(inbox, root, disc, iso_path, is_experimental);
+    if (!unreadable && out->stamp_ok && previous && previous->stamp_ok &&
+        android_inbox_result_final(previous) && strcmp(previous->stamp, out->stamp) == 0) {
+        *out = *previous;
+        goto done;
+    }
+    /* Something changed since the result the page shows: that result is obsolete. */
+    if (rechecking) rechecking(cancel_user);
+    out->result = NK_ANDROID_INBOX_UNKNOWN;
+    /* A file that is there but cannot be opened decides nothing: look again later. */
+    if (unreadable) goto done;
+    out->installed_plays = validate_aot_package_with(
+        root, disc, NULL, title_id, is_experimental, selected_executable, disc_version,
+        iso_path, player_abi_version, NK_SOURCE_MEDIA_DISPLAY, &packages[0], &snapshots[0],
+        reason, sizeof(reason)) == NK_RUNTIME_PACKAGE_OK;
+    if (manifest_cancelled()) goto cancelled;
+    check = package_import_check(inbox, root, disc, title_id, is_experimental,
+        selected_executable, disc_version, iso_path, player_abi_version,
+        NK_SOURCE_MEDIA_DISPLAY, &packages[1], &snapshots[1], reason, sizeof(reason));
+    if (manifest_cancelled()) goto cancelled;
+    if (check == PACKAGE_IMPORT_INVALID) result = NK_ANDROID_INBOX_UNUSABLE;
+    else if (check == PACKAGE_IMPORT_IDENTITY_CONFLICT) result = NK_ANDROID_INBOX_BLOCKED;
+    else if (out->installed_plays)
+        result = package_comparison_equal(&snapshots[0], &snapshots[1])
+            ? NK_ANDROID_INBOX_SAME : NK_ANDROID_INBOX_DIFFERENT;
+    /* An installed build that fails its checks differs only where its own record lists
+       another build: a lost record or file of the same build is no different build, and
+       a record that cannot be read as a list proves no difference. */
+    else {
+        AndroidInstalledList list = android_installed_lists_build(root, disc, &snapshots[1]);
+        result = list == ANDROID_INSTALLED_LISTS_SAME ? NK_ANDROID_INBOX_SAME
+               : list == ANDROID_INSTALLED_LISTS_OTHER ? NK_ANDROID_INBOX_DIFFERENT
+                                                       : NK_ANDROID_INBOX_UNKNOWN;
+        if (list == ANDROID_INSTALLED_LISTS_UNREAD) doubt = NK_ANDROID_INBOX_DOUBT_INSTALLED;
+    }
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    if (s_android_inbox_checkpoint) s_android_inbox_checkpoint(s_android_inbox_checkpoint_ctx);
+#endif
+    /* A result is published only while every input still has the stamp it started
+     * with. A refused copy that changed while it was read is still arriving. */
+    if (!android_inbox_stamp(inbox, root, disc, iso_path, inbox_after, &image_after,
+                             stamp_after) || strcmp(inbox_before, inbox_after) != 0) {
+        out->result = check == PACKAGE_IMPORT_INVALID ? NK_ANDROID_INBOX_ARRIVING
+                                                      : NK_ANDROID_INBOX_UNKNOWN;
+        goto done;
+    }
+    if (image_after != out->stamp_ok || strcmp(stamp_after, out->stamp) != 0 ||
+        (result != NK_ANDROID_INBOX_SAME &&
+         android_inbox_inputs_unreadable(inbox, root, disc, iso_path, is_experimental)) ||
+        (check != PACKAGE_IMPORT_INVALID &&
+         !package_comparison_still_current(&snapshots[1], inbox, disc, &packages[1])) ||
+        (out->installed_plays &&
+         !package_comparison_still_current(&snapshots[0], root, disc, &packages[0]))) goto done;
+    out->result = result;
+    out->doubt = doubt;
+    goto done;
+cancelled:
+done:
+    /* A stopped hash reads as a missing or changed file: the stop decides. */
+    if (manifest_cancelled()) {
+        out->result = NK_ANDROID_INBOX_CANCELLED;
+        out->stamp_ok = false;
+    }
+    s_thread_cancel_check = NULL;
+    s_thread_cancel_user = NULL;
+    for (size_t i = 0; i < 2; ++i) {
+        json_free(snapshots[i].package);
+        json_free(snapshots[i].report);
+        json_free(snapshots[i].completion);
+    }
+    return out->result;
 }
 
 static bool package_import_install_identity(const char *root, const char *disc,
@@ -6410,6 +7051,393 @@ static bool package_import_install_identity(const char *root, const char *disc,
     }
     return nk_platform_sync_dir(parent) && nk_platform_sync_dir(identities) &&
            nk_platform_sync_dir(root);
+}
+
+typedef struct {
+    const char *inbox;
+    char package[32];
+    char identity[48];
+    bool nested;
+} InboxFolders;
+
+/* Look only one level down, and require both folders for this particular disc. */
+static bool inbox_child(const char *name, bool is_dir, void *ctx) {
+    InboxFolders *folders = ctx;
+    char child[NK_MAX_PATH * 2], path[NK_MAX_PATH * 2];
+    if (is_dir && package_join_path(child, sizeof(child), folders->inbox, name) &&
+        package_join_path(path, sizeof(path), child, folders->package) &&
+        nk_platform_dir_exists(path) &&
+        package_join_path(path, sizeof(path), child, folders->identity) &&
+        nk_platform_dir_exists(path)) {
+        folders->nested = true;
+        return false;
+    }
+    return true;
+}
+
+static NkInboxCopy inbox_records(const char *inbox, const char *disc_id, bool look_for_nested) {
+    char disc[10], package[NK_MAX_PATH * 2], path[NK_MAX_PATH * 2];
+    InboxFolders folders = {.inbox = inbox};
+    if (!inbox || !*inbox || !nk_manifest_normalize_disc_id(disc_id, disc))
+        return NK_INBOX_UNAVAILABLE;
+    int p = snprintf(folders.package, sizeof(folders.package), "packages/%s", disc);
+    int i = snprintf(folders.identity, sizeof(folders.identity), "title-input-identities/%s", disc);
+    if (p < 0 || (size_t)p >= sizeof(folders.package) ||
+        i < 0 || (size_t)i >= sizeof(folders.identity) ||
+        !package_join_path(package, sizeof(package), inbox, folders.package))
+        return NK_INBOX_UNAVAILABLE;
+    bool manifest = package_direct_file(package, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path));
+    bool identity = package_local_identity_file(inbox, disc, path);
+    if (manifest && identity) return NK_INBOX_READY;
+    if (manifest) return NK_INBOX_MISSING_IDENTITY;
+    if (identity) return NK_INBOX_MISSING_MANIFEST;
+    if (!look_for_nested) return NK_INBOX_EMPTY;
+    if (!nk_platform_list_dir(inbox, inbox_child, &folders) && !folders.nested)
+        return NK_INBOX_UNAVAILABLE;
+    if (folders.nested) return NK_INBOX_NESTED;
+    if (nk_platform_dir_exists(package)) return NK_INBOX_MISSING_MANIFEST;
+    if (package_join_path(path, sizeof(path), inbox, folders.identity) && nk_platform_dir_exists(path))
+        return NK_INBOX_MISSING_IDENTITY;
+    return NK_INBOX_EMPTY;
+}
+
+NkInboxCopy nk_title_manifest_inspect_inbox(const char *inbox, const char *disc_id) {
+    return inbox_records(inbox, disc_id, true);
+}
+
+bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id) {
+    return inbox_records(inbox, disc_id, false) == NK_INBOX_READY;
+}
+
+/* ---- The single exported file (#4212): format in docs/ANDROID_DEVELOPMENT.md, "The exported
+ * file". The file is hostile input: every length is checked against the file's real size with
+ * overflow-safe arithmetic before it sizes an allocation or a read, nothing is written until the
+ * whole header and table are accepted, and the inbox only ever sees a finished tree. */
+
+#define BUNDLE_HEADER_BYTES 80u
+#define BUNDLE_MAX_ENTRIES 16384u
+#define BUNDLE_MAX_NAME 200u
+#define BUNDLE_MAX_COMPONENTS 8u
+#define BUNDLE_MAX_COMPONENT 64u
+#define BUNDLE_MIN_RECORD (2u + 1u + 8u + 32u)
+#define BUNDLE_MAX_RECORD (2u + BUNDLE_MAX_NAME + 8u + 32u)
+
+typedef struct {
+    char name[BUNDLE_MAX_NAME + 1u];
+    uint64_t size;
+    uint8_t sha[32];
+} BundleEntry;
+
+typedef enum {
+    BUNDLE_OK = 0,
+    BUNDLE_NOT_A_FILE,
+    BUNDLE_OTHER_GAME,
+    BUNDLE_TOO_LARGE,
+    BUNDLE_DAMAGED,
+    BUNDLE_WRITE_FAILED,
+    BUNDLE_CANCELLED
+} BundleResult;
+
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+static unsigned s_bundle_fail_step;
+static unsigned s_bundle_step;
+void nk_title_manifest_test_fail_android_file_step(unsigned step) {
+    s_bundle_fail_step = step;
+    s_bundle_step = 0u;
+}
+static bool bundle_step_fails(void) { return s_bundle_fail_step != 0u && ++s_bundle_step == s_bundle_fail_step; }
+#else
+static bool bundle_step_fails(void) { return false; }
+#endif
+
+static uint32_t bundle_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static uint64_t bundle_le64(const uint8_t *p) {
+    return (uint64_t)bundle_le32(p) | (uint64_t)bundle_le32(p + 4) << 32;
+}
+
+static bool bundle_component_ok(const char *text, size_t length) {
+    if (length == 0u || length > BUNDLE_MAX_COMPONENT || text[0] == '.') return false;
+    for (size_t i = 0u; i < length; i++) {
+        unsigned char ch = (unsigned char)text[i];
+        bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                  (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '+' ||
+                  ch == '=' || ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/* packages/<DISC>/<rel> or title-input-identities/<DISC>/<rel>; <rel> is 1 to 8 components of
+ * 1 to 64 characters from A-Za-z0-9._+=-, none starting with a dot. The writer
+ * (tools/nk_cli.py, _is_valid_android_file_entry_name) applies the same rule. */
+static bool bundle_name_ok(const char *name, size_t length, const char *disc) {
+    static const char *const folders[] = {"packages/", "title-input-identities/"};
+    if (length == 0u || length > BUNDLE_MAX_NAME || memchr(name, '\0', length) != NULL) return false;
+    size_t at = 0u;
+    bool folder = false;
+    for (size_t i = 0u; i < 2u && !folder; i++) {
+        size_t n = strlen(folders[i]);
+        if (length > n && memcmp(name, folders[i], n) == 0) {
+            at = n;
+            folder = true;
+        }
+    }
+    if (!folder || length < at + 9u + 2u || memcmp(name + at, disc, 9u) != 0 ||
+        name[at + 9u] != '/') return false;
+    at += 10u;
+    size_t components = 0u;
+    while (at < length) {
+        const char *slash = memchr(name + at, '/', length - at);
+        size_t part = slash ? (size_t)(slash - (name + at)) : length - at;
+        if (++components > BUNDLE_MAX_COMPONENTS || !bundle_component_ok(name + at, part)) return false;
+        at += part + (slash ? 1u : 0u);
+        if (slash && at == length) return false; /* a trailing slash */
+    }
+    return components != 0u;
+}
+
+static int bundle_name_compare(const char *a, const char *b) {
+    return strcmp(a, b); /* names hold no NUL and only ASCII: byte order */
+}
+
+static void bundle_say(char *error, size_t size, BundleResult result) {
+    if (!error || size == 0u) return;
+    const char *text =
+        result == BUNDLE_NOT_A_FILE ? NK_UI_STR(ANDROID_FILE_NOT_A_FILE)
+        : result == BUNDLE_OTHER_GAME ? NK_UI_STR(ANDROID_FILE_OTHER_GAME)
+        : result == BUNDLE_TOO_LARGE ? NK_UI_STR(ANDROID_FILE_TOO_LARGE)
+        : result == BUNDLE_WRITE_FAILED ? NK_UI_STR(ANDROID_FILE_WRITE_FAILED)
+        : result == BUNDLE_CANCELLED ? NK_UI_STR(ANDROID_FILE_CANCELLED)
+        : NK_UI_STR(ANDROID_FILE_DAMAGED);
+    snprintf(error, size, "%s", text);
+}
+
+/* Header and table of an open file of `file_size` bytes: every field checked, the entries parsed
+ * into a new array (caller frees). Nothing is written. */
+static BundleResult bundle_read_table(FILE *in, uint64_t file_size, const char *disc,
+                                      BundleEntry **out_entries, uint32_t *out_count,
+                                      uint64_t *out_data_bytes) {
+    uint8_t header[BUNDLE_HEADER_BYTES];
+    uint8_t *table = NULL;
+    BundleEntry *entries = NULL;
+    BundleResult result = BUNDLE_NOT_A_FILE;
+    *out_entries = NULL;
+    if (file_size < BUNDLE_HEADER_BYTES) return BUNDLE_NOT_A_FILE;
+    if (file_size > NK_ANDROID_FILE_MAX_BYTES) return BUNDLE_TOO_LARGE;
+    if (fread(header, 1u, sizeof(header), in) != sizeof(header)) return BUNDLE_DAMAGED;
+    if (memcmp(header, "NKANDPK\0", 8u) != 0 || bundle_le32(header + 8) != 1u) return BUNDLE_NOT_A_FILE;
+    uint32_t count = bundle_le32(header + 12);
+    uint64_t table_bytes = bundle_le64(header + 32);
+    uint64_t total = bundle_le64(header + 40);
+    if (count == 0u || count > BUNDLE_MAX_ENTRIES) return BUNDLE_DAMAGED;
+    for (size_t i = 9u; i < 16u; i++) if (header[16u + i] != 0u) return BUNDLE_DAMAGED;
+    if (memcmp(header + 16, disc, 9u) != 0) return BUNDLE_OTHER_GAME;
+    if (total > NK_ANDROID_FILE_MAX_BYTES) return BUNDLE_TOO_LARGE;
+    /* count is at most 16384, so these products fit in 64 bits. */
+    if (total != file_size || table_bytes < (uint64_t)count * BUNDLE_MIN_RECORD ||
+        table_bytes > (uint64_t)count * BUNDLE_MAX_RECORD ||
+        table_bytes > total - BUNDLE_HEADER_BYTES) return BUNDLE_DAMAGED;
+    uint64_t data_bytes = total - BUNDLE_HEADER_BYTES - table_bytes;
+    table = (uint8_t *)malloc((size_t)table_bytes);
+    entries = (BundleEntry *)calloc(count, sizeof(*entries));
+    result = BUNDLE_DAMAGED;
+    if (!table || !entries) {
+        result = BUNDLE_WRITE_FAILED;
+        goto done;
+    }
+    if (fread(table, 1u, (size_t)table_bytes, in) != (size_t)table_bytes) goto done;
+    {
+        NkSha256 ctx;
+        char have[65], want[65];
+        static const char hex[] = "0123456789abcdef";
+        nk_sha256_init(&ctx);
+        nk_sha256_update(&ctx, table, (size_t)table_bytes);
+        package_identity_finish(&ctx, have);
+        for (size_t i = 0u; i < 32u; i++) {
+            want[i * 2u] = hex[header[48u + i] >> 4];
+            want[i * 2u + 1u] = hex[header[48u + i] & 0x0fu];
+        }
+        want[64] = '\0';
+        if (strcmp(have, want) != 0) goto done;
+    }
+    char required_manifest[BUNDLE_MAX_NAME + 1u], required_identity[BUNDLE_MAX_NAME + 1u];
+    snprintf(required_manifest, sizeof(required_manifest), "packages/%s/%s", disc,
+             NK_AOT_COMPLETION_MANIFEST);
+    snprintf(required_identity, sizeof(required_identity),
+             "title-input-identities/%s/title-input-identity.json", disc);
+    bool have_manifest = false, have_identity = false;
+    uint64_t pos = 0u, used = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (table_bytes - pos < BUNDLE_MIN_RECORD) goto done;
+        size_t name_length = (size_t)table[pos] | (size_t)table[pos + 1u] << 8;
+        pos += 2u;
+        if (name_length == 0u || name_length > BUNDLE_MAX_NAME ||
+            table_bytes - pos < (uint64_t)name_length + 8u + 32u) goto done;
+        const char *name = (const char *)table + pos;
+        if (!bundle_name_ok(name, name_length, disc)) goto done;
+        memcpy(entries[i].name, name, name_length);
+        entries[i].name[name_length] = '\0';
+        pos += name_length;
+        entries[i].size = bundle_le64(table + pos);
+        pos += 8u;
+        memcpy(entries[i].sha, table + pos, 32u);
+        pos += 32u;
+        if (i != 0u && bundle_name_compare(entries[i - 1u].name, entries[i].name) >= 0) goto done;
+        if (entries[i].size > data_bytes - used) goto done; /* never added before it is known to fit */
+        used += entries[i].size;
+        if (strcmp(entries[i].name, required_manifest) == 0) have_manifest = true;
+        if (strcmp(entries[i].name, required_identity) == 0) have_identity = true;
+    }
+    if (pos != table_bytes || used != data_bytes || !have_manifest || !have_identity) goto done;
+    *out_entries = entries;
+    entries = NULL;
+    *out_count = count;
+    *out_data_bytes = data_bytes;
+    result = BUNDLE_OK;
+done:
+    free(table);
+    free(entries);
+    return result;
+}
+
+/* Write every entry into `stage` (created here), hashing the bytes as they are copied. */
+static BundleResult bundle_write_entries(FILE *in, const BundleEntry *entries, uint32_t count,
+                                         const char *stage) {
+    uint8_t buffer[32768];
+    for (uint32_t i = 0u; i < count; i++) {
+        char path[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
+        if (!package_join_path(path, sizeof(path), stage, entries[i].name)) return BUNDLE_WRITE_FAILED;
+        const char *slash = strrchr(entries[i].name, '/');
+        char folder[BUNDLE_MAX_NAME + 1u];
+        size_t folder_length = (size_t)(slash - entries[i].name);
+        memcpy(folder, entries[i].name, folder_length);
+        folder[folder_length] = '\0';
+        if (!package_join_path(parent, sizeof(parent), stage, folder) ||
+            !nk_platform_mkdir_p_private(parent)) return BUNDLE_WRITE_FAILED;
+        FILE *out = nk_platform_fopen_private(path, "wbx");
+        if (!out) return BUNDLE_DAMAGED; /* the name clashes with an earlier file or folder */
+        NkSha256 ctx;
+        nk_sha256_init(&ctx);
+        BundleResult result = BUNDLE_OK;
+        for (uint64_t left = entries[i].size; left != 0u && result == BUNDLE_OK;) {
+            size_t want = left < sizeof(buffer) ? (size_t)left : sizeof(buffer);
+            if (manifest_cancelled()) result = BUNDLE_CANCELLED;
+            else if (fread(buffer, 1u, want, in) != want) result = BUNDLE_DAMAGED;
+            else if (bundle_step_fails() || fwrite(buffer, 1u, want, out) != want) result = BUNDLE_WRITE_FAILED;
+            else {
+                nk_sha256_update(&ctx, buffer, want);
+                left -= want;
+            }
+        }
+        if (result == BUNDLE_OK) {
+            char have[65], want[65];
+            static const char hex[] = "0123456789abcdef";
+            package_identity_finish(&ctx, have);
+            for (size_t k = 0u; k < 32u; k++) {
+                want[k * 2u] = hex[entries[i].sha[k] >> 4];
+                want[k * 2u + 1u] = hex[entries[i].sha[k] & 0x0fu];
+            }
+            want[64] = '\0';
+            if (strcmp(have, want) != 0) result = BUNDLE_DAMAGED;
+        }
+        if (result == BUNDLE_OK && !nk_platform_sync_file(out)) result = BUNDLE_WRITE_FAILED;
+        if (fclose(out) != 0 && result == BUNDLE_OK) result = BUNDLE_WRITE_FAILED;
+        if (result != BUNDLE_OK) return result;
+    }
+    return fgetc(in) == EOF && !ferror(in) ? BUNDLE_OK : BUNDLE_DAMAGED;
+}
+
+/* Move the staged folders into the inbox, a folder already there for this disc aside first, and
+ * put everything back as it was when a step fails. */
+static bool bundle_publish(const char *inbox, const char *stage, const char *disc) {
+    static const char *const kinds[2] = {"title-input-identities", "packages"};
+    char staged[2][NK_MAX_PATH * 2], final[2][NK_MAX_PATH * 2], old[2][NK_MAX_PATH * 2];
+    bool aside[2] = {false, false}, placed[2] = {false, false};
+    bool ok = true;
+    for (size_t i = 0u; i < 2u && ok; i++) {
+        char relative[64], parent[NK_MAX_PATH * 2];
+        int n = snprintf(relative, sizeof(relative), "%s/%s", kinds[i], disc);
+        ok = n > 0 && (size_t)n < sizeof(relative) &&
+             package_join_path(staged[i], sizeof(staged[i]), stage, relative) &&
+             package_join_path(final[i], sizeof(final[i]), inbox, relative) &&
+             package_join_path(parent, sizeof(parent), inbox, kinds[i]) &&
+             nk_platform_mkdir_p_private(parent);
+        n = snprintf(relative, sizeof(relative), "old-%s", kinds[i]);
+        ok = ok && n > 0 && (size_t)n < sizeof(relative) &&
+             package_join_path(old[i], sizeof(old[i]), stage, relative);
+    }
+    for (size_t i = 0u; i < 2u && ok; i++) {
+        if (nk_platform_path_missing(final[i])) continue;
+        ok = !bundle_step_fails() && nk_rename_noreplace_utf8(final[i], old[i]) == 0;
+        aside[i] = ok;
+    }
+    for (size_t i = 0u; i < 2u && ok; i++) {
+        ok = !bundle_step_fails() && nk_rename_noreplace_utf8(staged[i], final[i]) == 0;
+        placed[i] = ok;
+    }
+    if (!ok) {
+        for (size_t i = 2u; i-- > 0u;) {
+            if (placed[i]) (void)nk_rename_noreplace_utf8(final[i], staged[i]);
+            if (aside[i]) (void)nk_rename_noreplace_utf8(old[i], final[i]);
+        }
+        return false;
+    }
+    for (size_t i = 0u; i < 2u; i++) {
+        char parent[NK_MAX_PATH * 2];
+        if (package_join_path(parent, sizeof(parent), inbox, kinds[i])) (void)nk_platform_sync_dir(parent);
+    }
+    (void)nk_platform_sync_dir(inbox);
+    return true;
+}
+
+bool nk_title_manifest_unpack_android_file(const char *file_path, const char *disc_id,
+                                           const char *inbox, char *error, size_t error_size) {
+    char disc[10], unpack[NK_MAX_PATH * 2] = "", stage[NK_MAX_PATH * 2];
+    BundleEntry *entries = NULL;
+    uint32_t count = 0u;
+    uint64_t data_bytes = 0u;
+    FILE *in = NULL;
+    bool staged = false;
+    BundleResult result = BUNDLE_NOT_A_FILE;
+    if (error && error_size) error[0] = '\0';
+    if (!file_path || !*file_path || !inbox || !*inbox ||
+        !nk_manifest_normalize_disc_id(disc_id, disc)) goto done;
+    int64_t size = nk_platform_get_file_size(file_path);
+    in = size >= 0 ? nk_platform_open_regular_file(file_path) : NULL;
+    if (!in) goto done;
+    result = bundle_read_table(in, (uint64_t)size, disc, &entries, &count, &data_bytes);
+    if (result != BUNDLE_OK) goto done;
+    result = BUNDLE_WRITE_FAILED;
+    uint8_t nonce[8];
+    char leaf[24];
+    if (!package_join_path(unpack, sizeof(unpack), inbox, ".unpack") ||
+        !nk_platform_mkdir_p_private(inbox) || !nk_platform_remove_tree(unpack, NULL) ||
+        !nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
+    int n = snprintf(leaf, sizeof(leaf), "%02x%02x%02x%02x%02x%02x%02x%02x",
+                     (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
+                     (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
+    if (n <= 0 || (size_t)n >= sizeof(leaf) || !package_join_path(stage, sizeof(stage), unpack, leaf) ||
+        !nk_platform_mkdir_p_private(stage)) goto done;
+    staged = true;
+    result = bundle_write_entries(in, entries, count, stage);
+    if (result != BUNDLE_OK) goto done;
+    /* The inbox's own reader decides that both records are there; Import's checks do the rest. */
+    if (nk_title_manifest_inspect_inbox(stage, disc) != NK_INBOX_READY) {
+        result = BUNDLE_DAMAGED;
+        goto done;
+    }
+    result = bundle_publish(inbox, stage, disc) ? BUNDLE_OK : BUNDLE_WRITE_FAILED;
+done:
+    if (in) fclose(in);
+    free(entries);
+    /* Whatever happened, the staging folder goes: a good run has moved its trees out already. */
+    if (staged && !nk_platform_remove_tree(unpack, NULL))
+        fprintf(stderr, "[PLAYER] The exported file's staging folder could not be removed.\n");
+    if (result != BUNDLE_OK) bundle_say(error, error_size, result);
+    return result == BUNDLE_OK;
 }
 
 bool nk_title_manifest_import_android_package(
@@ -6444,10 +7472,11 @@ bool nk_title_manifest_import_android_package(
     snprintf(leaf, sizeof(leaf), ".android-import-%02x%02x%02x%02x%02x%02x%02x%02x",
              (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
              (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
+    failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
     if (!package_join_path(staging, sizeof(staging), user_data_root, leaf) ||
         !nk_platform_path_missing(staging) || !nk_platform_mkdir_p_private(staging)) goto done;
     created = true;
-    failure = "Could not stage the inbox package and its title input identity.";
+    failure = NK_UI_STR(ADAPTER_IMPORT_COPY);
     if (!package_join_path(staged_package, sizeof(staged_package), staging, package_relative) ||
         !package_join_path(staged_identity, sizeof(staged_identity), staging, identity_relative) ||
         !package_import_artifacts(source, staged_package) ||
@@ -6455,31 +7484,26 @@ bool nk_title_manifest_import_android_package(
     if (is_experimental) {
         char profile[48];
         snprintf(profile, sizeof(profile), "experimental/%s/profile.json", disc);
-        failure = "Could not stage the existing library disc's experimental profile.";
+        failure = NK_UI_STR(ADAPTER_IMPORT_PROFILE);
         if (!package_import_copy(user_data_root, staging, profile)) goto done;
     }
     NkRuntimePackageInfo info;
-    if (nk_title_manifest_validate_aot_package(
-            staging, disc, NULL, title_id, is_experimental, selected_executable,
-            disc_version, iso_path, player_abi_version, &info, reason, reason_size)
-        != NK_RUNTIME_PACKAGE_OK) {
-        failure = NULL; /* The normal validator supplied the exact reason. */
+    char check_reason[1024];
+    /* The title page's notice runs this same check on the inbox (#4498). */
+    if (package_import_check(staging, user_data_root, disc, title_id, is_experimental,
+            selected_executable, disc_version, iso_path, player_abi_version,
+            NK_SOURCE_MEDIA_FULL, &info, NULL, check_reason, sizeof(check_reason))
+        != PACKAGE_IMPORT_OK) {
+        failure = NULL; /* The shared check supplied the exact reason. */
+        if (reason && reason_size) snprintf(reason, reason_size, "%s", check_reason);
         goto done;
     }
-    failure = "The inbox package does not contain an arm64 Android shared library.";
-    if (!package_import_is_arm64_library(info.executable_path)) goto done;
-    if (reason && reason_size) reason[0] = '\0';
-    if (!package_import_modules_match(staged_package, staged_identity, reason, reason_size)) {
-        failure = reason && reason_size && reason[0] ? NULL
-            : "The imported title input identity could not be read to verify its guest modules.";
-        goto done;
-    }
-    failure = "The inbox identity could not be installed or conflicts with the library identity.";
+    failure = NK_UI_STR(ADAPTER_IMPORT_IDENTITY);
     if (!package_join_path(target_identity, sizeof(target_identity), user_data_root, identity_relative) ||
         !package_join_path(identity_parent, sizeof(identity_parent), user_data_root, identity_parent_relative) ||
         !package_import_install_identity(user_data_root, disc, staged_identity,
                                          target_identity, identity_parent)) goto done;
-    failure = "The verified Android package could not be installed without replacing a library package.";
+    failure = NK_UI_STR(ADAPTER_IMPORT_INSTALL);
     if (!package_join_path(packages, sizeof(packages), user_data_root, "packages") ||
         !nk_platform_mkdir_p_private(packages) || !package_path_is_within(user_data_root, packages) ||
         !nk_platform_sync_dir(user_data_root) ||
@@ -6792,9 +7816,9 @@ bool nk_title_manifest_source_build_identity(const char *source_root,
 
 bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
                                                   const char *disc_id,
+                                                  const char *enhancement_package_id,
                                                   NkPackageBuildIdentity *out) {
-    char normalized[10];
-    char package_relative[NK_MAX_DISC_ID_LEN + 32];
+    char package_relative[NK_MAX_DISC_ID_LEN + NK_MAX_ENHANCEMENT_PACKAGE_ID + 32];
     char package_root[NK_MAX_PATH * 2];
     char resolved_root[NK_MAX_PATH * 2];
     char package_path[NK_MAX_PATH * 2];
@@ -6804,9 +7828,8 @@ bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (!user_data_root || !*user_data_root ||
-        !nk_manifest_normalize_disc_id(disc_id, normalized)) return false;
-    snprintf(package_relative, sizeof(package_relative), "packages%c%s",
-             nk_platform_path_separator(), normalized);
+        !package_variant_relative(disc_id, enhancement_package_id, package_relative,
+                                  sizeof(package_relative))) return false;
     if (!package_join_path(package_root, sizeof(package_root), user_data_root,
                            package_relative) ||
         !nk_platform_dir_exists(package_root) ||

@@ -33,7 +33,8 @@ typedef struct {
 typedef enum {
     NK_UI_CUSTOM_SLOT_PROMPT = 1,
     NK_UI_CUSTOM_SLOT_SHAPES = 2,
-    NK_UI_CUSTOM_SLOT_IMAGE = 3
+    NK_UI_CUSTOM_SLOT_IMAGE = 3,
+    NK_UI_CUSTOM_SLOT_TOGGLE = 4
 } NkUiCustomSlotKind;
 
 typedef struct {
@@ -42,6 +43,9 @@ typedef struct {
     NkUiShapeArt art;
     NkUiImageArt image;
     float image_alpha;      /* how far the image has faded in, 0..1 */
+    bool toggle_on;
+    bool toggle_disabled;
+    bool toggle_held;       /* pressed and not yet released */
 } NkUiCustomSlot;
 
 /* A picture's fade: art that reaches a place already on screen eases in over
@@ -91,6 +95,7 @@ enum {
     NK_UI_ERROR_OPEN_CONTAINER,
     NK_UI_ERROR_DRAW,
     NK_UI_ERROR_EVENT_QUEUE,
+    NK_UI_ERROR_SCREEN_CACHE,
     NK_UI_ERROR_END             /* one past the last; stays at most 29 */
 };
 /* Compile-time check in the C99 form (no _Static_assert under -std=c99): an
@@ -134,12 +139,14 @@ struct NkUi {
     bool pointer_hover;
     bool pointer_sent;          /* this frame's events already told Clay */
     NkUiId hover_id;
-    float press_travel;         /* how far a held pointer has scrolled since the press */
+    float press_x;              /* where the pointer went down, to tell a drag from a click */
+    float press_y;
     /* Scroll containers: the ones this frame opens, the ones the last layout
        held (Clay's scrolling and the wheel work on those), the innermost one
        open now, the wheel notches this frame's events gave them, and whether
        one moved. */
     NkUiId scroll_ids[NK_UI_SCROLL_MAX];
+    bool scroll_bars[NK_UI_SCROLL_MAX];
     size_t scroll_count;
     NkUiId laid_ids[NK_UI_SCROLL_MAX];
     size_t laid_count;
@@ -148,6 +155,10 @@ struct NkUi {
     NkUiId container_ids[64];   /* the open containers, outermost first */
     float wheel_notches;
     bool scroll_moving;
+    /* The laid containers the player's wheel, drag or a drag's momentum moved in this
+       frame's nk_ui_begin (nk_ui_scrolled_by_player). */
+    NkUiId player_scrolled[NK_UI_SCROLL_MAX];
+    size_t player_scrolled_count;
     bool transitioning;     /* a transition ran in the last frame's layout */
     uint32_t ring_generation; /* the focus ring's element; a new one cuts to a new page */
     NkUiArtFade art_fades[NK_UI_ART_FADES];
@@ -195,6 +206,8 @@ struct NkUi {
     size_t tap_count;
     bool taps_queued;
     bool tapped_back;
+    void *screen_cache;
+    void (*screen_cache_destroy)(void *cache);
 };
 
 void *nk_ui_clay_create(size_t arena_bytes, float width, float height,
@@ -231,10 +244,11 @@ bool nk_ui_clay_appeared(void *clay, NkUiId id);
 void nk_ui_clay_set_debug(void *clay, bool enabled);
 bool nk_ui_clay_debug(void *clay);
 float nk_ui_clay_update_scroll(void *clay, const NkUiId *ids, size_t count, float wheel_px,
-                               float delta_s);
+                               float delta_s, float *by_player);
 NkUiId nk_ui_clay_pointer_target(void *clay, bool (*accept)(void *user, NkUiId id), void *user);
 bool nk_ui_clay_end(void *clay, NkUiDrawBuffer *draw, float density,
-                    float delta_s, NkUiClayPaint paint, void *paint_user);
+                    float delta_s, NkUiClayPaint paint, NkUiClayScissorEnd on_scissor_end,
+                    void *paint_user);
 size_t nk_ui_dump_draw_list(const NkUiDrawList *list, char *out, size_t cap);
 void nk_ui_clay_report_own(void *clay, unsigned bit, const char *kind, const char *text,
                            bool fatal);
@@ -343,9 +357,15 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             ui->pointer_hover = true;
             nk_ui_send_pointer(ui);
             focused = press || release ? nk_ui_pointer_target(ui) : 0u;
+            if (!press && !release && event->down && ui->pointer_press_id != 0u &&
+                hypotf(event->x - ui->press_x, event->y - ui->press_y) > NK_UI_DRAG_SLOP) {
+                /* The pointer moved far enough while held: a drag, never a click. */
+                ui->pointer_press_id = 0u;
+            }
             if (press) {
                 ui->pointer_press_id = focused;
-                ui->press_travel = 0.0f;
+                ui->press_x = event->x;
+                ui->press_y = event->y;
                 if (focused != 0u && nk_ui_focus_set(ui->focus_graph, focused)) {
                     nk_ui_bind_activations(ui, i, focused);
                     ui->focused = focused;
@@ -549,6 +569,11 @@ void nk_ui_destroy(NkUi *ui) {
     if (ui == NULL) {
         return;
     }
+    if (ui->screen_cache != NULL && ui->screen_cache_destroy != NULL) {
+        ui->screen_cache_destroy(ui->screen_cache);
+        ui->screen_cache = NULL;
+        ui->screen_cache_destroy = NULL;
+    }
     nk_ui_clay_destroy(ui->clay);
     nk_ui_focus_graph_destroy(ui->focus_graph);
     nk_ui_draw_buffer_destroy(&ui->draw);
@@ -707,15 +732,19 @@ void nk_ui_begin(NkUi *ui, double now_s) {
     ui->hover_id = ui->pointer_hover && ui->pointer_inside ? nk_ui_pointer_target(ui) : 0u;
     {
         NkUiFocusScrollRequest request;
+        float by_player[NK_UI_SCROLL_MAX];
+        size_t laid;
         float moved = nk_ui_clay_update_scroll(ui->clay, ui->laid_ids, ui->laid_count,
                                                ui->wheel_notches * NK_UI_WHEEL_NOTCH_PX,
-                                               (float)ui->frame_delta_s);
+                                               (float)ui->frame_delta_s, by_player);
         ui->scroll_moving = moved > 0.0f;
+        /* The page's own scrolling (a focus ring brought into view under a press) is not the
+           pointer's travel: a drag is the pointer moving past NK_UI_DRAG_SLOP while held. */
         ui->wheel_notches = 0.0f;
-        if (ui->pointer_down) {
-            ui->press_travel += moved;
-            if (ui->press_travel > NK_UI_DRAG_SLOP) {
-                ui->pointer_press_id = 0u;
+        ui->player_scrolled_count = 0u;
+        for (laid = 0u; laid < ui->laid_count && laid < NK_UI_SCROLL_MAX; ++laid) {
+            if (by_player[laid] > 0.01f) {
+                ui->player_scrolled[ui->player_scrolled_count++] = ui->laid_ids[laid];
             }
         }
         /* Focus that moved into a scroll container brings its control into view. */
@@ -789,6 +818,7 @@ static bool nk_ui_open(NkUi *ui, NkUiId id, const NkUiLayout *layout, const NkUi
             nk_ui_fail(ui, NK_UI_ERROR_SCROLL_MAX, "SCROLL_CONTAINERS_EXCEEDED",
                        "The frame opened more scroll containers than NK_UI_SCROLL_MAX.");
         } else {
+            ui->scroll_bars[ui->scroll_count] = layout->scroll_bar;
             ui->scroll_ids[ui->scroll_count++] = id;
         }
         nk_ui_register_scroller(ui, id);
@@ -884,9 +914,6 @@ void nk_ui_button_configuration(const NkUi *ui, uint32_t flags,
     } else if (primary) {
         style->fill_rgba = ui->theme.accent_dark;
         style->border_rgba = ui->theme.accent_dark;
-    } else if ((flags & NK_UI_BUTTON_ON) != 0u) {
-        style->fill_rgba = ui->theme.surface_high;
-        style->border_rgba = ui->theme.accent_dark;
     } else {
         style->fill_rgba = 0x00000000u;
         style->border_rgba = ui->theme.line_strong;
@@ -905,9 +932,6 @@ uint32_t nk_ui_button_text_rgba(const NkUi *ui, uint32_t flags) {
     }
     if ((flags & NK_UI_BUTTON_DANGER) != 0u) {
         return ui->theme.error;
-    }
-    if ((flags & NK_UI_BUTTON_ON) != 0u) {
-        return ui->theme.accent_dark;
     }
     return ui->theme.paper;
 }
@@ -1062,8 +1086,39 @@ float nk_ui_text_scale(const NkUi *ui) {
     return ui != NULL ? ui->text_scale : 1.0f;
 }
 
+float nk_ui_density(const NkUi *ui) {
+    return ui != NULL ? ui->scale.density : 1.0f;
+}
+
 float nk_ui_layout_width(const NkUi *ui) {
     return ui != NULL ? ui->scale.logical_w : 0.0f;
+}
+
+void *nk_ui_screen_cache(const NkUi *ui) {
+    return ui != NULL ? ui->screen_cache : NULL;
+}
+
+void nk_ui_set_screen_cache(NkUi *ui, void *cache, void (*destroy)(void *cache)) {
+    if (ui == NULL) {
+        if (cache != NULL && destroy != NULL) {
+            destroy(cache);
+        }
+        return;
+    }
+    if (ui->screen_cache != NULL && ui->screen_cache != cache &&
+        ui->screen_cache_destroy != NULL) {
+        ui->screen_cache_destroy(ui->screen_cache);
+    }
+    ui->screen_cache = cache;
+    ui->screen_cache_destroy = cache != NULL ? destroy : NULL;
+}
+
+void nk_ui_report_screen_cache_error(NkUi *ui) {
+    if (ui == NULL) {
+        return;
+    }
+    nk_ui_fail(ui, NK_UI_ERROR_SCREEN_CACHE, "SCREEN_CACHE_FULL",
+               "screen cache exceeded capacity or allocation failed");
 }
 
 float nk_ui_text_width(const NkUi *ui, const char *text, const NkUiTextStyle *style) {
@@ -1266,6 +1321,104 @@ const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *st
         cursor = word_end;
     }
     if (out == NULL) return shown;
+    out[used] = '\0';
+    /* What the breaks did not take goes back to the block, as nk_ui_frame_text does. */
+    ui->text_block->used -= cap - (used + 1u);
+    return out;
+}
+
+const char *nk_ui_text_break_path(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                                  float max_width) {
+    const char *shown;
+    char *out;
+    size_t length;
+    size_t cap;
+    size_t used = 0u;
+    size_t start = 0u;
+    if (ui == NULL || !ui->frame_open || text == NULL) return "";
+    shown = nk_ui_frame_text(ui, text);
+    if (style == NULL || !(max_width > 0.0f) || shown[0] == '\0') return shown;
+    length = strlen(shown);
+    /* Each break adds one byte, so the breaks take at most one byte per input byte. */
+    if (length > (SIZE_MAX - 1u) / 2u) return shown;
+    cap = 2u * length + 1u;
+    out = nk_ui_frame_bytes(ui, cap);
+    if (out == NULL) {
+        nk_ui_fail(ui, NK_UI_ERROR_FRAME_TEXT, "FRAME_TEXT_FULL",
+                   "No memory was left for the frame's text.");
+        return "";
+    }
+    while (start < length) {
+        size_t line_end;
+        size_t fits;
+        size_t cut;
+        bool after_separator = false;
+        if (shown[start] == '\n') {
+            out[used++] = '\n';
+            ++start;
+            continue;
+        }
+        line_end = start;
+        while (line_end < length && shown[line_end] != '\n') ++line_end;
+        if (nk_ui_measure_logical(ui, style, shown + start, line_end - start) <= max_width) {
+            memcpy(out + used, shown + start, line_end - start);
+            used += line_end - start;
+            start = line_end;
+            continue;
+        }
+        /* The longest byte prefix of this line that fits, on a character boundary. */
+        fits = start;
+        {
+            size_t over = line_end;
+            for (;;) {
+                size_t mid = fits + (over - fits) / 2u;
+                while (mid > fits && ((unsigned char)shown[mid] & 0xC0u) == 0x80u) --mid;
+                if (mid == fits) {
+                    mid = fits + 1u;
+                    while (mid < over && ((unsigned char)shown[mid] & 0xC0u) == 0x80u) ++mid;
+                    if (mid >= over) break;
+                }
+                if (nk_ui_measure_logical(ui, style, shown + start, mid - start) <= max_width) {
+                    fits = mid;
+                } else {
+                    over = mid;
+                }
+            }
+        }
+        cut = fits;
+        /* Break after the last separator that fits, unless the next line would start
+           with a space. */
+        for (size_t at = fits; at > start; --at) {
+            char c = shown[at - 1u];
+            if ((c == '/' || c == '\\' || c == '_' || c == '-' || c == '.') &&
+                shown[at] != ' ') {
+                cut = at;
+                after_separator = true;
+                break;
+            }
+        }
+        if (!after_separator) {
+            /* No separator to break at: break inside a word where neither side of the
+               cut is a space, so every space stays between two drawn characters. */
+            size_t at;
+            cut = fits > start ? fits : start + 1u;
+            while (cut < line_end && ((unsigned char)shown[cut] & 0xC0u) == 0x80u) ++cut;
+            if (cut >= line_end) cut = line_end;
+            for (at = cut; at > start; --at) {
+                if (((unsigned char)shown[at] & 0xC0u) != 0x80u &&
+                    shown[at - 1u] != ' ' && shown[at] != ' ') {
+                    cut = at;
+                    break;
+                }
+            }
+        }
+        if (cut <= start) cut = start + 1u;
+        if (cut > line_end) cut = line_end;
+        memcpy(out + used, shown + start, cut - start);
+        used += cut - start;
+        out[used++] = '\n';
+        start = cut;
+    }
     out[used] = '\0';
     /* What the breaks did not take goes back to the block, as nk_ui_frame_text does. */
     ui->text_block->used -= cap - (used + 1u);
@@ -1672,6 +1825,66 @@ bool nk_ui_prompt_glyph_in(NkUi *ui, NkUiId id, NkUiPromptStyle style, NkUiPromp
     return true;
 }
 
+/* Round the track once. Insetting a second Clay box can move just one
+   edge a pixel at fractional density, and a Clay border is in logical units. */
+#define NK_UI_TOGGLE_HEIGHT 26.0f
+#define NK_UI_TOGGLE_KNOB 20.0f
+
+void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool disabled) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiLayout group = {0};
+    NkUiLayout track = {0};
+    NkUiCustomSlot *slot = nk_ui_custom_slot(ui);
+    if (slot == NULL) return;
+    slot->kind = NK_UI_CUSTOM_SLOT_TOGGLE;
+    slot->toggle_on = on;
+    slot->toggle_disabled = disabled;
+    slot->toggle_held = !disabled && nk_ui_pressed(ui, id);
+    group.direction = NK_UI_LAYOUT_ROW;
+    group.width.kind = group.height.kind = NK_UI_SIZE_FIT;
+    group.align_y = NK_UI_ALIGN_CENTER;
+    group.gap = NK_UI_SPACE_2;
+    track.width = (NkUiSizing){NK_UI_SIZE_FIXED, NK_UI_TOGGLE_WIDTH, 0.0f, 0.0f};
+    track.height = (NkUiSizing){NK_UI_SIZE_FIXED, NK_UI_TOGGLE_HEIGHT, 0.0f, 0.0f};
+    if (!nk_ui_begin_container(ui, nk_ui_child_id(id, 6u), &group, NULL)) return;
+    nk_ui_text_role(ui, id, label ? nk_ui_caps(ui, label)
+                                  : on ? NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_ON)
+                                       : NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_OFF),
+                    NK_UI_TYPE_LABEL_S, disabled ? theme->dim : on ? theme->paper : theme->muted);
+    if (nk_ui_clay_open_element(ui->clay, nk_ui_child_id(id, 4u), &track, NULL, slot)) {
+        nk_ui_clay_close_container(ui->clay);
+    } else {
+        ui->frame_ok = false;
+    }
+    nk_ui_end_container(ui);
+}
+
+/* A held switch answers as a held primary button does: an ON track takes the pressed accent,
+   and an OFF track's edge lights up in the knob's tone, until the release changes it. */
+static bool nk_ui_paint_toggle(NkUi *ui, NkUiId id, NkUiRect rect, float density,
+                               bool on, bool disabled, bool held) {
+    const NkUiTheme *theme = &ui->theme;
+    const int w = nk_ui_round_edge(NK_UI_TOGGLE_WIDTH, density);
+    const int h = nk_ui_round_edge(NK_UI_TOGGLE_HEIGHT, density);
+    const int d = nk_ui_round_edge(NK_UI_TOGGLE_KNOB, density);
+    const int pad = (h - d) / 2;
+    NkUiRect track = {(float)nk_ui_round_edge(rect.x, density),
+                      (float)nk_ui_round_edge(rect.y, density), (float)w, (float)h};
+    NkUiRect knob = {track.x + (on ? w - pad - d : pad), track.y + pad, (float)d, (float)d};
+    uint32_t fill = on && !disabled ? (held ? theme->accent_pressed : theme->accent_dark)
+                                    : theme->line_strong;
+    uint32_t dot = disabled ? theme->dim : on ? theme->ink : theme->muted;
+    if (!nk_ui_draw_add_rect(&ui->draw, track, 1.0f, NK_UI_RADIUS_PILL, fill, id)) return false;
+    if (!on || disabled) {
+        float radii[4] = {NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL};
+        uint32_t edge = disabled ? theme->selected_neutral_edge_dimmed
+                        : held ? theme->muted : theme->selected_neutral_edge;
+        if (!nk_ui_draw_add_border_corners(&ui->draw, track, 1.0f, NK_UI_BORDER_HAIRLINE,
+                                            radii, edge, id)) return false;
+    }
+    return nk_ui_draw_add_rect(&ui->draw, knob, 1.0f, NK_UI_RADIUS_PILL, dot, nk_ui_child_id(id, 1u));
+}
+
 bool nk_ui_shapes(NkUi *ui, NkUiId id, NkUiSizing width, NkUiSizing height,
                   const NkUiShapeArt *art) {
     NkUiCustomSlot *slot;
@@ -1889,6 +2102,10 @@ static bool nk_ui_paint_custom(void *user, void *data, NkUiRect rect, float dens
     if (ui == NULL || slot == NULL) {
         return true;
     }
+    if (slot->kind == NK_UI_CUSTOM_SLOT_TOGGLE) {
+        return nk_ui_paint_toggle(ui, element_id, rect, density, slot->toggle_on, slot->toggle_disabled,
+                                  slot->toggle_held);
+    }
     if (slot->kind == NK_UI_CUSTOM_SLOT_PROMPT) {
         return nk_ui_prompt_draw(&ui->draw, &slot->prompt, rect, density, element_id);
     }
@@ -1998,6 +2215,77 @@ static bool nk_ui_paint_backdrop(NkUi *ui) {
                                ui->backdrop.id);
 }
 
+/* Draws a thin display-only scroll bar at the right edge of a scrolling
+   container that opted in (`layout.scroll_bar = true`), right before its
+   scissor closes so it overlays its own content without affecting layout,
+   focus, pointer input or modal z-order. Hidden when the content fits. */
+static bool nk_ui_paint_scrollbar(void *user, NkUiId id, NkUiRect viewport, float density) {
+    NkUi *ui = (NkUi *)user;
+    NkUiScrollState state;
+    bool enabled = false;
+    const float bar_w = 4.0f;
+    const float inset_x = 4.0f;
+    float inset_y = NK_UI_SPACE_2;
+    float bar_x;
+    float track_y;
+    float track_h;
+    float content;
+    float thumb_h;
+    float fraction;
+    float thumb_y;
+    NkUiRect track_rect;
+    NkUiRect thumb_rect;
+    if (ui == NULL || id == 0u) {
+        return true;
+    }
+    for (size_t i = 0u; i < ui->scroll_count; ++i) {
+        if (ui->scroll_ids[i] == id) {
+            enabled = ui->scroll_bars[i];
+            break;
+        }
+    }
+    if (!enabled) {
+        return true;
+    }
+    if (!nk_ui_clay_scroll_state(ui->clay, id, &state) || state.max_offset <= 0.5f ||
+        state.viewport <= 1.0f || viewport.w < bar_w + 2.0f || viewport.h <= 1.0f) {
+        return true;
+    }
+    if (viewport.h <= 2.0f * inset_y + 4.0f) {
+        inset_y = 0.0f;
+    }
+    bar_x = viewport.x + viewport.w - inset_x - bar_w;
+    if (bar_x < viewport.x) {
+        bar_x = viewport.x;
+    }
+    track_y = viewport.y + inset_y;
+    track_h = viewport.h - 2.0f * inset_y;
+    content = state.max_offset + state.viewport;
+    thumb_h = track_h * (state.viewport / content);
+    if (thumb_h < 24.0f) {
+        thumb_h = 24.0f;
+    }
+    if (thumb_h > track_h) {
+        thumb_h = track_h;
+    }
+    fraction = state.offset / state.max_offset;
+    if (fraction < 0.0f) {
+        fraction = 0.0f;
+    }
+    if (fraction > 1.0f) {
+        fraction = 1.0f;
+    }
+    thumb_y = track_y + (track_h - thumb_h) * fraction;
+    track_rect = (NkUiRect){bar_x, track_y, bar_w, track_h};
+    thumb_rect = (NkUiRect){bar_x, thumb_y, bar_w, thumb_h};
+    if (!nk_ui_draw_add_rect(&ui->draw, track_rect, density, 2.0f, ui->theme.line,
+                             nk_ui_child_id(id, NK_UI_SCROLLBAR_TRACK_PART))) {
+        return false;
+    }
+    return nk_ui_draw_add_rect(&ui->draw, thumb_rect, density, 2.0f, ui->theme.dim,
+                               nk_ui_child_id(id, NK_UI_SCROLLBAR_THUMB_PART));
+}
+
 const NkUiDrawList *nk_ui_end(NkUi *ui) {
     if (ui == NULL || !ui->frame_open) {
         return NULL;
@@ -2034,7 +2322,8 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
        a transition starting now gets one frame of it, not the whole wait for
        input, and begins its course where it should. */
     if (!nk_ui_clay_end(ui->clay, &ui->draw, ui->scale.density,
-                        (float)nk_ui_transition_delta(ui), nk_ui_paint_custom, ui)) {
+                        (float)nk_ui_transition_delta(ui), nk_ui_paint_custom,
+                        nk_ui_paint_scrollbar, ui)) {
         ui->frame_ok = false;
     }
     ui->transitioning = nk_ui_clay_transitioning(ui->clay) || ui->art_fading;
@@ -2178,11 +2467,19 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
     entry.scroller = ui->open_scroller;
     entry.up = up;
     entry.down = down;
+    entry.left = 0u;
+    entry.right = 0u;
     (void)nk_ui_focus_register(ui->focus_graph, &entry);
     /* Controls that may not take default focus, disabled ones included, do
        not use up the default. */
     if ((entry.flags & NK_UI_FOCUS_DEFAULT) != 0u) {
         ++ui->focus_entry_count;
+    }
+}
+
+void nk_ui_focus_beside(NkUi *ui, NkUiId id, NkUiId left, NkUiId right) {
+    if (ui != NULL && ui->focus_graph != NULL) {
+        (void)nk_ui_focus_link_beside(ui->focus_graph, id, left, right);
     }
 }
 
@@ -2216,6 +2513,14 @@ bool nk_ui_element_rect(const NkUi *ui, NkUiId id, NkUiRect *out) {
 
 bool nk_ui_scroll_in_motion(const NkUi *ui) {
     return ui != NULL && ui->scroll_moving;
+}
+
+bool nk_ui_scrolled_by_player(const NkUi *ui, NkUiId id) {
+    size_t i;
+    for (i = 0u; ui != NULL && id != 0u && i < ui->player_scrolled_count; ++i) {
+        if (ui->player_scrolled[i] == id) return true;
+    }
+    return false;
 }
 
 bool nk_ui_in_motion(const NkUi *ui) {

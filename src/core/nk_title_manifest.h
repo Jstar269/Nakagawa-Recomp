@@ -65,6 +65,10 @@ typedef struct {
     char package_root[NK_MAX_PATH];
     char executable_path[NK_MAX_PATH];
     char image_path[NK_MAX_PATH];
+    /* Experimental packages may carry the exact manifest used by their build.
+     * Only the package validator fills these, after checking its input digest. */
+    char launch_manifest_path[NK_MAX_PATH];
+    char launch_manifest_sha256[65];
     bool validation_cache_hit;
     /* SHA-256 of the validated completion manifest bytes. */
     char completion_digest[65];
@@ -79,6 +83,19 @@ typedef struct {
     NkEnhancementDeclarationIdentity code_hook_declaration;
     bool enhancement_explicit_symbol_map;
 } NkRuntimePackageInfo;
+
+/* Read an owned title snapshot from a package that passed normal validation.
+ * Rechecks the manifest bytes against the validated digest before parsing. */
+bool nk_title_manifest_read_package_title(
+    const NkRuntimePackageInfo *package, const char *disc_id, const char *title_id,
+    NkTitleEntrySnapshot *out_title, char *error_buf, size_t error_buf_len);
+
+/* Data-root display probe: reads only bounded package/manifest metadata. This
+ * does not qualify source media or runtime artifacts and cannot authorize Play. */
+bool nk_title_manifest_read_package_title_for_display(
+    const char *user_data_root, const char *disc_id, const char *enhancement_package_id,
+    const char *title_id, uint32_t player_abi_version, NkTitleEntrySnapshot *out_title,
+    char *error_buf, size_t error_buf_len);
 
 /* Parse and validate a manifest from a memory buffer.
  * If allow_override is false, collisions with public catalog entries are rejected.
@@ -266,8 +283,9 @@ bool nk_title_manifest_package_dir_name(const char *disc_id,
  * codegen options, and an enhanced one records this id, or for
  * <timing id>+<hook id> the timing id and the code-hook package id, and a
  * variant without a `+` records no code-hook package. An invalid id is
- * refused before any path is formed. Experimental entries are additionally
- * bound to their private profile's selected executable hash.
+ * refused before any path is formed. Experimental entries use the build's
+ * digest-bound title-manifest.json when present; older packages additionally
+ * bind to their private profile's selected executable hash.
  * `current_disc_version` comes from the selected library ISO inspection;
  * `player_abi_version` comes from recomp.h. */
 NkRuntimePackageStatus nk_title_manifest_validate_aot_package(
@@ -284,6 +302,32 @@ NkRuntimePackageStatus nk_title_manifest_validate_aot_package(
     char *reason,
     size_t reason_size
 );
+
+/* Presence only. Import still validates the staged files against the disc. */
+typedef enum {
+    NK_INBOX_PENDING,
+    NK_INBOX_UNAVAILABLE,
+    NK_INBOX_EMPTY,
+    NK_INBOX_NESTED,
+    NK_INBOX_MISSING_IDENTITY,
+    NK_INBOX_MISSING_MANIFEST,
+    NK_INBOX_READY
+} NkInboxCopy;
+
+NkInboxCopy nk_title_manifest_inspect_inbox(const char *inbox, const char *disc_id);
+/* The same two records, without searching subfolders, for the launch gate. */
+bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id);
+
+/* The single exported file (#4212): <disc-id>.nkandroid, one uncompressed archive of the two
+ * folders the PC export writes (packages/<disc>/ and title-input-identities/<disc>/). The file is
+ * hostile input. On true, both folders for `disc_id` are in `inbox` (the same layout
+ * nk_title_manifest_inspect_inbox reads), a folder already there for that disc replaced. On false
+ * nothing in `inbox` changed and `error` holds one plain sentence for the player. The archive is
+ * never trusted: format in docs/ANDROID_DEVELOPMENT.md, "The exported file". */
+#define NK_ANDROID_FILE_EXTENSION ".nkandroid"
+#define NK_ANDROID_FILE_MAX_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL)
+bool nk_title_manifest_unpack_android_file(const char *file_path, const char *disc_id,
+                                           const char *inbox, char *error, size_t error_size);
 
 /* Import a stock PC-built arm64 Android package for an existing library disc.
  * The inbox mirrors packages/ and title-input-identities/. Validate a private
@@ -335,6 +379,50 @@ NkRuntimePackageStatus nk_title_manifest_validate_aot_package_for_display(
     char *reason,
     size_t reason_size
 );
+
+typedef enum {
+    NK_ANDROID_INBOX_NONE = 0, /* No installed/inbox pair to compare. */
+    NK_ANDROID_INBOX_SAME,
+    NK_ANDROID_INBOX_DIFFERENT, /* differs, and Import would accept it */
+    NK_ANDROID_INBOX_UNKNOWN,   /* not confirmed: no steps (`doubt` says why) */
+    NK_ANDROID_INBOX_ARRIVING,  /* inbox files missing, or changing while read */
+    NK_ANDROID_INBOX_UNUSABLE,  /* complete and unchanged, but Import would refuse it */
+    NK_ANDROID_INBOX_BLOCKED,   /* differs, but Import refuses its identity record */
+    NK_ANDROID_INBOX_CANCELLED
+} NkAndroidInboxComparison;
+
+/* Why a result is UNKNOWN. READ is looked at again on every check; the others hold for
+ * as long as the stamp does. */
+typedef enum {
+    NK_ANDROID_INBOX_DOUBT_READ = 0, /* a file it reads changed, or is there but unreadable */
+    NK_ANDROID_INBOX_DOUBT_AFTER,    /* the steps change a fact it read (the player's check) */
+    NK_ANDROID_INBOX_DOUBT_INSTALLED /* the installed build's file list is missing or invalid */
+} NkAndroidInboxDoubt;
+
+typedef struct {
+    NkAndroidInboxComparison result;
+    NkAndroidInboxDoubt doubt; /* for UNKNOWN */
+    bool installed_plays; /* the installed package passed the launch validator */
+    bool library_shared;  /* the player's: the library file holds another image of the disc */
+    bool stamp_ok;
+    char stamp[65];       /* file metadata of both trees and the disc image */
+} NkAndroidInboxReport;
+
+/* Read-only package comparison, not approval to import or launch. The inbox
+ * package goes through Import's own acceptance check (package_import_check), read
+ * as Import's staging copy of it (only the files its completion record lists). A
+ * `previous` report with the same stamp is reused, as the validation cache does, but
+ * only after every file the decision reads opens again; otherwise `rechecking` (may be
+ * NULL) is called before anything is validated, and a result is given only if every
+ * input still has its first stamp afterwards. `cancel` stops a package hash within one
+ * 32 KiB read (source-media hashing reads 1 MiB). Both callbacks get `cancel_user`.
+ * The player's rule for the steps is at player_android_package_recheck. */
+NkAndroidInboxComparison nk_title_manifest_compare_android_package(
+    const char *inbox, const char *root, const char *disc_id,
+    const char *title_id, bool is_experimental, const char *selected_executable,
+    const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
 
 /* The source-media step of validation on its own: true when the image at iso_path holds the
  * executable and every module that the title input identity record (JSON text, an object
@@ -412,13 +500,17 @@ typedef struct {
 bool nk_title_manifest_source_build_identity(const char *source_root,
                                              NkPackageBuildIdentity *out);
 
-/* The identity recorded by the package at <user_data_root>/packages/<DISC_ID>.
+/* The identity recorded by one package of a game: the authentic one at
+ * <user_data_root>/packages/<DISC_ID> when `enhancement_package_id` is NULL or
+ * empty, else the variant's own folder (nk_title_manifest_package_dir_name).
+ * Each package of a game is built on its own, so each records its own identity.
  * Reads package.json only (no validation, no hashing), so a library-wide scan
  * stays cheap. False when there is no package or it does not record all four
  * values: such a package is not judged here, and the validator says what is
  * wrong with it. */
 bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
                                                   const char *disc_id,
+                                                  const char *enhancement_package_id,
                                                   NkPackageBuildIdentity *out);
 
 bool nk_package_build_identity_equal(const NkPackageBuildIdentity *a,
@@ -436,6 +528,14 @@ bool nk_package_build_identity_equal(const NkPackageBuildIdentity *a,
 typedef void (*NkPackageValidationCheckpointFn)(void *ctx);
 void nk_title_manifest_test_set_validation_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
+/* Fail the nth write or move of nk_title_manifest_unpack_android_file (0 turns it off). */
+void nk_title_manifest_test_fail_android_file_step(unsigned step);
+/* Runs where the inbox comparison has its result and is about to read every input's
+   stamp again before giving it. */
+void nk_title_manifest_test_set_android_inbox_checkpoint(
+    NkPackageValidationCheckpointFn checkpoint, void *ctx);
+/* How many files package_hash_file has hashed in this process. */
+size_t nk_title_manifest_test_hashed_files(void);
 bool nk_title_manifest_test_package_cache_entry(uint64_t *out_catalog_epoch,
                                                 char out_status_identity[65]);
 bool nk_title_manifest_test_source_iso_path_valid(const char *path);

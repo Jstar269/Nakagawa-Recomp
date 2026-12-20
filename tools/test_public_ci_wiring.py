@@ -39,7 +39,7 @@ import mypy_baseline  # noqa: E402
 import provenance_ledger  # noqa: E402
 import showcase as showcase_cli  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
-from test_ci_test_shards import _bash_path, _step_bash  # noqa: E402
+from test_ci_test_shards import _bash_path, _posix_sh_env, _step_bash  # noqa: E402
 
 
 _T = TypeVar("_T")
@@ -110,8 +110,51 @@ class RequiredNarrowingTests(unittest.TestCase):
             _required_dict({1: "value"}, "expected a string-keyed dictionary")
 
 
-# The private backends the retired PUBLIC_SAFE=0 mode compiled. No build file may name them.
-RETIRED_PRIVATE_BACKENDS = frozenset({"src/rt/pgf.c", "src/rt/pgd.c", "src/rt/iso.c", "src/rt/audio.c"})
+# The private backends the retired PUBLIC_SAFE=0 mode compiled, whose names stay reserved. No build
+# file may name them. That mode's fourth backend was src/rt/pgd.c: the public disc PGD reader has
+# that name since 2026-12-17, and PgdReaderPathTests holds the path to that reader instead.
+RETIRED_PRIVATE_BACKENDS = frozenset({"src/rt/pgf.c", "src/rt/iso.c", "src/rt/audio.c"})
+
+PGD_READER = "src/rt/pgd.c"
+# Every other path of the retired private PGD and PGF backends. The profile still excludes each.
+RETIRED_PRIVATE_PATHS = RETIRED_PRIVATE_BACKENDS | {
+    "src/rt/pgd.h", "src/rt/pgf.h", "tools/pgd_decrypt.py", "tools/pgd_e2e_harness.c",
+    "tools/pgd_test_keys.py", "tools/test_pgd_c.py", "tools/test_pgd_decrypt.py",
+    "tools/test_pgd_hardening.py", "tools/test_pgd_malformed.py",
+}
+# What assets/release_manifest.json recorded for the private backend while it excluded the path.
+RETIRED_PRIVATE_PGD_SHA256 = "95d61eeaa69ffbf2690eafafc369a68036c01b58f4c072e42e94b855caa4270a"
+
+
+def _pgd_reader_problems(source: bytes, pin: str) -> list[str]:
+    """Why ``source`` is not the admitted disc PGD reader; empty when it is.
+
+    ``pin`` is the SHA-256 the release manifest records for src/rt/pgd.c. The other checks hold
+    what the reader is whatever its bytes: it is built on the public amctrl subset, takes the key
+    from the game and never from a file or the environment, and needs no pgd.h. They still fail
+    for another file after a pin was updated without looking.
+    """
+    problems: list[str] = []
+    digest = hashlib.sha256(source).hexdigest()
+    if digest == RETIRED_PRIVATE_PGD_SHA256:
+        problems.append("it is the retired private backend, byte for byte")
+    if digest != pin.lower():
+        problems.append(f"its SHA-256 {digest} is not the one assets/release_manifest.json pins")
+    text = source.decode("utf-8", errors="replace")
+    includes = set(re.findall(r'(?m)^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', text))
+    for header in ("pgd_api.h", "nk_psp_amctrl.h"):
+        if header not in includes:
+            problems.append(f'it does not include "{header}"')
+    if "pgd.h" in {name.rsplit("/", 1)[-1] for name in includes}:
+        problems.append('it includes "pgd.h", the retired private backend\'s header')
+    for word in ("getenv", "fopen", "SR_PGD_KEYS"):
+        if re.search(rf"\b{word}\b", text):
+            problems.append(f"it names {word}: the reader takes the key from the game, never from a file")
+    head = text[:text.find("*/")] if "*/" in text else ""
+    for marker in ("SPDX-License-Identifier: GPL-3.0-or-later", "PPSSPP", "src/core/PROVENANCE.md"):
+        if marker not in head:
+            problems.append(f"its header comment does not name {marker}")
+    return problems
 
 
 def _makefile_backend_block(makefile: str) -> str:
@@ -648,15 +691,20 @@ class PublicCiWiringTests(unittest.TestCase):
         make = shutil.which("mingw32-make") or shutil.which("make")
         if not make:
             self.skipTest("GNU Make is required for the behavioural check")
+        sh_env = _posix_sh_env()
+        if sh_env is None:
+            self.skipTest("POSIX_SH_MISSING: no POSIX sh on PATH or in the Git for Windows install; "
+                          "the tex-scale-selftest recipe needs one (docs/SETUP.md PATH order)")
         with tempfile.TemporaryDirectory() as tmp:
             build_root = Path(tmp) / "build"
             base = [make, "--no-print-directory", "tex-scale-selftest", "SDL3_PROVIDER=none",
                     f"BUILD_ROOT={build_root.as_posix()}", f"BUILD_DIR={(build_root / 'sdl3').as_posix()}"]
-            optional = subprocess.run(base, cwd=ROOT, capture_output=True, text=True, timeout=300)
+            optional = subprocess.run(base, cwd=ROOT, capture_output=True, text=True, timeout=300,
+                                      env=sh_env)
             self.assertEqual(optional.returncode, 0, optional.stdout + optional.stderr)
             self.assertIn("SKIP tex-scale-selftest (SDL3 not found by build discovery)", optional.stdout)
             required = subprocess.run(base + ["NK_REQUIRE_SDL3=1"], cwd=ROOT, capture_output=True,
-                                      text=True, timeout=300)
+                                      text=True, timeout=300, env=sh_env)
             self.assertNotEqual(required.returncode, 0, required.stdout + required.stderr)
             self.assertIn("FAIL tex-scale-selftest (SDL3 not found by build discovery, but NK_REQUIRE_SDL3=1 "
                           "requires it)", required.stdout)
@@ -845,7 +893,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("hle-thread-selftest", "\n".join(windows))
         # GNU ld has no --no-insert-timestamp: the link names the per-host reproducible flag.
         makefile = read_makefile(ROOT)
-        start = makefile.index("\nhle-thread-selftest-build:")
+        start = makefile.index("\nHLE_THREAD_SELFTEST_LINK =")
         recipe = makefile[start:makefile.index("\nhle-thread-selftest:", start)]
         self.assertIn("$(REPRODUCIBLE_LINK_FLAG)", recipe)
         self.assertNotIn("--no-insert-timestamp", recipe)
@@ -959,10 +1007,14 @@ class PublicCiWiringTests(unittest.TestCase):
         makefile = read_makefile(ROOT)
         block = _makefile_backend_block(makefile)
         self.assertIn("ifneq ($(PUBLIC_SAFE),1)\n$(error PUBLIC_SAFE=0 was retired", block)
-        public_backends = set(re.findall(r"(?m)^\w+_BACKEND_SRC := (\S+)$", block))
+        public_backends = {
+            path
+            for rhs in re.findall(r"(?m)^\w+_BACKEND_SRC := (.+)$", block)
+            for path in rhs.split()
+        }
         self.assertEqual(public_backends, {
-            "src/rt/pgf_public.c", "src/rt/pgd_unavailable.c",
-            "src/rt/iso_public.c", "src/rt/audio_sdl3.c",
+            "src/rt/pgf_public.c", "src/rt/pgd.c",
+            "src/rt/iso_public.c", "src/rt/iso_dir_walk.c", "src/rt/audio_sdl3.c",
         })
         private_backends = set(RETIRED_PRIVATE_BACKENDS)
         for path in sorted(private_backends):
@@ -1341,15 +1393,19 @@ _WINDOWS_GROUPS = {
 
 #: Each group's time limit (docs/CI.md, "Jobs per run"): 25 minutes per part, plus the own
 #: limit of every step in its parts: the homebrew import routes' 15 (#2143), the release
-#: prerequisites route's 35 (#3458) and the Windows-only Python tests' 20.
+#: prerequisites route's 35 (#3458) and the Windows-only Python tests' 20. The `player`,
+#: `routes` and `cosim` groups hold more (#4694, `_WINDOWS_GROUP_EXTRA_LIMIT`).
 _WINDOWS_GROUP_TIMEOUTS = {
     "smoke-ladder-fuzz": 75,
-    "player": 25,
+    "player": 30,
     "homebrew": 75,
-    "routes": 25,
-    "cosim": 25,
+    "routes": 50,
+    "cosim": 35,
     "selftests": 45,
 }
+#: Minutes a group's limit holds beyond its parts' 25 and their steps' own limits (#4694): about
+#: twice the group's slowest successful hosted run, so a slow runner does not cancel it.
+_WINDOWS_GROUP_EXTRA_LIMIT = {"player": 5, "routes": 25, "cosim": 10}
 
 #: Every step each Windows part runs, in the workflow's order (#3166). A step outside
 #: _WINDOWS_EVERY_PART and _WINDOWS_MAIN_SAVE runs in exactly the one part listed here.
@@ -1425,6 +1481,108 @@ def _windows_matrix_groups(block: list[str]) -> dict[str, list[str]]:
     return {name: parts for name, (parts, _timeout) in _windows_matrix_entries(block).items()}
 
 
+class PgdReaderPathTests(unittest.TestCase):
+    """src/rt/pgd.c is the public disc PGD reader and nothing else.
+
+    Until 2026-12-17 the publication profile excluded that path, because a private backend had
+    lived there (retired on 2026-10-25). The exclusion stopped that file from being published by
+    accident. The reader has the name now, so these tests stop the same accident by content.
+    """
+
+    def _manifest_component(self) -> dict[str, object]:
+        manifest = json.loads((ROOT / "assets" / "release_manifest.json").read_text(encoding="utf-8"))
+        rows = [row for row in manifest["components"] if row.get("source_path") == PGD_READER]
+        self.assertEqual(len(rows), 1, f"the release manifest needs exactly one component for {PGD_READER}")
+        return _required_dict(rows[0], "a release-manifest component")
+
+    def _pin(self) -> str:
+        component = self._manifest_component()
+        hashes = _required_dict(component.get("hashes"), f"the {PGD_READER} component's hashes")
+        pin = hashes.get("sha256")
+        self.assertIsInstance(pin, str)
+        assert isinstance(pin, str)
+        self.assertRegex(pin, r"\A[0-9a-f]{64}\Z")
+        return pin
+
+    def test_manifest_component_pins_the_reader(self) -> None:
+        """The pin is checked only for a tracked_file row, so the row must stay one."""
+        component = self._manifest_component()
+        self.assertEqual(component.get("presence"), "tracked_file")
+        self.assertEqual(component.get("disposition"), "included")
+        self.assertIs(component.get("public_scope_included"), True)
+        self.assertNotEqual(self._pin(), RETIRED_PRIVATE_PGD_SHA256)
+
+    def test_path_holds_the_admitted_disc_reader(self) -> None:
+        source = (ROOT / PGD_READER).read_bytes()
+        self.assertEqual(_pgd_reader_problems(source, self._pin()), [],
+                         f"{PGD_READER} is not the admitted disc PGD reader. If you changed the reader, update "
+                         "its hashes.sha256 in assets/release_manifest.json in the same commit. If this is "
+                         "any other file, it must not be published at this path.")
+        provenance = (ROOT / "src" / "core" / "PROVENANCE.md").read_text(encoding="utf-8")
+        self.assertIn(f"`{PGD_READER}`", provenance, "src/core/PROVENANCE.md must record the reader's origin")
+
+    def test_another_file_at_the_path_is_refused(self) -> None:
+        source = (ROOT / PGD_READER).read_bytes()
+        pin = self._pin()
+        edited = _pgd_reader_problems(source + b"\n", pin)
+        self.assertEqual(len(edited), 1, edited)
+        self.assertIn("is not the one assets/release_manifest.json pins", edited[0])
+        # A file of the retired backend's shape, with the pin updated to match it without looking.
+        other = (b"/* SPDX-License-Identifier: GPL-3.0-or-later */\n"
+                 b'#include "pgd.h"\n#include <stdio.h>\n'
+                 b'static const char *keys(void) { return getenv("SR_PGD_KEYS"); }\n'
+                 b'static FILE *open_keys(void) { return fopen(keys(), "rb"); }\n')
+        problems = "\n".join(_pgd_reader_problems(other, hashlib.sha256(other).hexdigest()))
+        for expected in ('does not include "pgd_api.h"', 'does not include "nk_psp_amctrl.h"',
+                         'includes "pgd.h"', "names getenv", "names fopen", "names SR_PGD_KEYS",
+                         "does not name src/core/PROVENANCE.md"):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, problems)
+
+    def test_profile_includes_the_reader_and_excludes_every_other_retired_path(self) -> None:
+        profile = json.loads((ROOT / "assets" / "public_source_profile.json").read_text(encoding="utf-8"))
+        self.assertIn(PGD_READER, profile["include_paths"])
+        self.assertNotIn(PGD_READER, profile["exclude_paths"])
+        tracked = set(subprocess.run(
+            ["git", "ls-files", "-z", "--", "src/rt", "tools"], cwd=ROOT, capture_output=True, check=True,
+        ).stdout.decode("utf-8").split("\0")) if (ROOT / ".git").exists() else set()
+        for path in sorted(RETIRED_PRIVATE_PATHS):
+            with self.subTest(path=path):
+                self.assertIn(path, profile["exclude_paths"])
+                self.assertNotIn(path, profile["include_paths"])
+                self.assertNotIn(path, tracked, f"{path} is a retired private file and must not be tracked")
+
+
+class JobTimeLimitTests(unittest.TestCase):
+    """Each job whose time limit #4694 changed holds exactly its limit, pinned by job name, so a
+    limit applied to the wrong job fails. The Windows groups' limits are pinned in
+    WindowsRuntimePartitionTests."""
+
+    #: The jobs' own ``timeout-minutes`` (#4694): about twice the slowest successful hosted run
+    #: of the job, except `quick_checks`, which keeps its 20.
+    JOB_LIMITS: ClassVar[dict[str, int]] = {
+        "quick_checks": 20,
+        "native_tools": 60,
+        "linux_gcc16": 35,
+        "linux_arm64": 35,
+        "c_coverage": 105,
+    }
+
+    def test_each_job_holds_its_own_limit(self) -> None:
+        blocks = _workflow_job_blocks("ci.yml")
+        actual = {}
+        for job in self.JOB_LIMITS:
+            self.assertIn(job, blocks)
+            limits = [
+                int(match.group(1))
+                for line in blocks[job]
+                if (match := re.match(r"^ {4}timeout-minutes:\s*(\d+)\s*(?:#.*)?$", line))
+            ]
+            self.assertEqual(len(limits), 1, f"{job}: expected one job-level timeout-minutes")
+            actual[job] = limits[0]
+        self.assertEqual(actual, self.JOB_LIMITS)
+
+
 class WindowsRuntimePartitionTests(unittest.TestCase):
     """#694: splitting windows_runtime into parts, and grouping them, must not weaken it."""
 
@@ -1477,7 +1635,8 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertNotIn("matrix.part ", text)
         self.assertNotIn("matrix.part}", text)
         # A group's limit is the sum of its parts' former 25-minute limits, plus the own
-        # limit of each step added to one of its parts since (#2143).
+        # limit of each step added to one of its parts since (#2143), plus the pinned extra
+        # of a group a slow hosted runner cancelled or came close to (#4694).
         self.assertIn("    timeout-minutes: ${{ matrix.timeout }}", text)
         step_limits: dict[str, int] = {}
         for name, step in self.steps.items():
@@ -1492,7 +1651,10 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertEqual({group: timeout for group, (_parts, timeout) in entries.items()}, _WINDOWS_GROUP_TIMEOUTS)
         for group, (parts, timeout) in entries.items():
             with self.subTest(group=group):
-                self.assertEqual(timeout, sum(25 + step_limits.get(part, 0) for part in parts))
+                self.assertEqual(
+                    timeout,
+                    sum(25 + step_limits.get(part, 0) for part in parts) + _WINDOWS_GROUP_EXTRA_LIMIT.get(group, 0),
+                )
         self.assertIn("      fail-fast: false", text)
 
     def test_windows_only_python_tests_run_from_the_planner_and_fail_closed(self) -> None:
@@ -2229,7 +2391,7 @@ class AndroidBuildWiringTests(unittest.TestCase):
 
     def test_job_keeps_the_apk_for_a_phone(self) -> None:
         """The debug APK is kept as an artifact, so it can be installed on a phone without a PC
-        build (docs/ANDROID_DEVELOPMENT.md, "Test on a phone")."""
+        build (docs/ANDROID_DEVELOPMENT.md, "Test on a device")."""
         step = _ci_step(_ci_job_blocks()["android_build"],
                         "Keep the debug APK for installing on a phone")
         self.assertIsNotNone(step, "android_build must upload the debug APK")
@@ -2240,7 +2402,7 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertIn("path: android/app/build/outputs/apk/debug/app-debug.apk", text)
         self.assertIn("if-no-files-found: error", text)
         docs = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
-        self.assertIn("## Test on a phone", docs)
+        self.assertIn("## Test on a device", docs)
         self.assertIn("`nakagawa-android-arm64-debug`", docs)
 
     def test_job_builds_and_checks_the_showcase_for_arm64(self) -> None:
@@ -3517,9 +3679,24 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn("command -v git\n", step)
         self.assertIn('(cd "$dir" && sha256sum --check --strict SHA256SUMS)', step)
         self.assertIn('if [ "$built_from" != "$SR_SOURCE_COMMIT" ]; then', step)
-        self.assertIn("test_homebrew_eboot_imports_and_builds_as_experimental", step)
-        self.assertIn("test_homebrew_finds_its_own_files_in_its_memory_stick_folder", step)
-        self.assertIn("test_homebrew_second_folder_stop_keeps_folders_out_of_the_report", step)
+        # #3299: the --prepare cases need this step's player build too. Pin the
+        # arguments passed to the invocation whose summary the step checks.
+        invocation = _matched(re.search(
+            r'^ +PYTHONPATH=tools "\$py" -m unittest -v (.+) 2>&1 \| tee "\$log"$',
+            step.replace("\\\n", ""), re.MULTILINE,
+        ))
+        self.assertCountEqual(invocation.group(1).split(), [
+            f"test_player_package_route.TestPlayerPackageRoute.{method}" for method in (
+                "test_homebrew_eboot_imports_and_builds_as_experimental",
+                "test_homebrew_finds_its_own_files_in_its_memory_stick_folder",
+                "test_homebrew_second_folder_stop_keeps_folders_out_of_the_report",
+                "test_prepare_refuses_another_disc_before_writing_anything",
+                "test_prepare_refuses_another_disc_in_any_accepted_form_leaving_nothing",
+                "test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list",
+                "test_prepare_without_build_tools_stops_with_code_3",
+                "test_prepare_build_failure_stops_with_code_4",
+            )
+        ])
         # A skip is not a pass.
         self.assertIn("tail -n 1 \"$log\" | tr -d '\\r' | grep -qx 'OK'", step)
         self.assertIn("    SR_SOURCE_COMMIT: ${{ github.sha }}", "\n".join(windows))
@@ -4074,7 +4251,8 @@ POOL_ROUTED = {
     "ci.yml": (SELF_HOSTED_RUNS_ON, SELF_HOSTED_RUNS_ON_2604),
     "codeql.yml": (CODEQL_RUNS_ON,),
 }
-_HOSTED_RUNS_ON = re.compile(r"^(ubuntu|windows|macos)-[0-9][0-9.]*$")
+#: A GitHub-hosted label; ``-arm`` names a hosted arm64 image (linux_arm64, #3444).
+_HOSTED_RUNS_ON = re.compile(r"^(ubuntu|windows|macos)-[0-9][0-9.]*(-arm)?$")
 
 
 def _uncommented(text: str) -> str:
@@ -4750,13 +4928,78 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         candidate = self._dispatch(candidate_sha="c" * 40)
         self.assertTrue(_actions_eval(self.guard, attest))
         self.assertFalse(_actions_eval(self.guard, candidate))
-        for job in ("showcase_prx", "candidate_binary_l2"):
+        for job in ("showcase_prx", "candidate_binary_l2", "candidate_linux_binary_l2", "candidate_linux_start"):
             with self.subTest(job=job):
                 guard = _job_if(self.blocks[job])
                 self.assertTrue(_actions_eval(guard, candidate))
                 self.assertFalse(_actions_eval(guard, attest))
                 self.assertFalse(_actions_eval(guard, self._dispatch("refs/heads/topic", candidate_sha="c" * 40)))
                 self.assertFalse(_actions_eval(guard, self._ci()))
+
+    def test_linux_candidate_builds_on_the_glibc_baseline_and_checks_before_it_attests(self) -> None:
+        """#4052, #4055: the Linux bundle is built on Ubuntu 24.04 (glibc 2.39), with an SDL3 that has its
+        desktop backends, and every check on the staged bundle runs before the attestation."""
+        job = self.blocks["candidate_linux_binary_l2"]
+        text = "\n".join(job)
+        self.assertIn("    runs-on: ubuntu-24.04", job)
+        self.assertIn("    needs: [showcase_prx]", job)
+        self.assertEqual(text.count("id-token: write"), 1)
+        self.assertEqual(text.count("attestations: write"), 1)
+        self.assertNotIn("ref:", [line.strip().split(" ")[0] for line in job])
+        for binding in ('"$CANDIDATE_SHA" != "$GITHUB_SHA"', '"$checked_out" != "$GITHUB_SHA"',
+                        '"$glibc" != "$NK_LINUX_GLIBC"'):
+            self.assertEqual(text.count(binding), 1, binding)
+        attest = _ci_step_index(job, "Attest the complete staged Linux bundle (SLSA Build L2)")
+        order = ["Validate the frozen candidate identity", "Check out the dispatch commit",
+                 "Confirm checkout matches the frozen candidate", "Confirm the glibc baseline of this runner",
+                 "Install the build tools and the desktop development packages",
+                 "Build the pinned SDL3 with the desktop backends",
+                 "Build the pinned SDL3_ttf with vendored FreeType and HarfBuzz",
+                 "Record the toolchain used for these binaries", "Build the candidate player",
+                 "Stage the binary and runtime closure", "Build the showcase demo packages into the bundle",
+                 "Check the glibc symbol versions the bundle needs"]
+        indexes = [_ci_step_index(job, name) for name in order]
+        self.assertEqual(indexes, sorted(indexes))
+        self.assertLess(indexes[-1], attest)
+        self.assertLess(attest, _ci_step_index(job, "Upload the attested candidate Linux bundle (workflow artifact only)"))
+        for step in job:
+            # No step is conditional or allowed to fail: a skipped check would attest an unchecked bundle.
+            self.assertFalse(step.strip().startswith(("if:", "continue-on-error:")) and step.startswith("      "), step)
+        sdl3 = _step_script(_named_step(text, "Build the pinned SDL3 with the desktop backends"))
+        self.assertNotIn("SDL_UNIX_CONSOLE_BUILD", sdl3)
+        for option in ("SDL_X11", "SDL_WAYLAND", "SDL_WAYLAND_LIBDECOR", "SDL_PIPEWIRE", "SDL_PULSEAUDIO",
+                       "SDL_ALSA", "SDL_LIBUDEV", "SDL_DBUS"):
+            self.assertIn(f"-D{option}=ON", sdl3.split())
+        self.assertIn('test "$(git -C "$RUNNER_TEMP/SDL" rev-parse HEAD)" = "$SDL3_COMMIT"', sdl3)
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        for pin in ("SDL3_VERSION", "SDL3_COMMIT", "SDL3_TTF_VERSION", "SDL3_TTF_COMMIT"):
+            value = re.search(rf"(?m)^      {pin}: \"?([0-9a-f.]+)\"?$", text)
+            self.assertIsNotNone(value, pin)
+            assert value is not None
+            self.assertIn(f"{pin}={value[1]}\n", ci, f"{pin} must be the release ci.yml builds and tests")
+        stage = _step_script(_named_step(text, "Stage the binary and runtime closure"))
+        verify = "python tools/stage_runtime_dlls.py --target dist/bin --verify-runtime-manifest"
+        backends = "python tools/stage_runtime_dlls.py --target dist/bin --verify-desktop-backends"
+        self.assertLess(stage.index("python tools/stage_install.py --dest"), stage.index(verify))
+        self.assertLess(stage.index(verify), stage.index(backends))
+        self.assertIn("SDL3_STAGED_LIBRARY_MISMATCH", stage)
+        self.assertIn("SDL3_TTF_STAGED_LIBRARY_MISMATCH", stage)
+        # The headers a package build compiles against come from the same SDL3 build as the library.
+        self.assertIn("cp -r /usr/local/include/SDL3 dist/bin/include/SDL3", stage)
+        self.assertIn("test -s dist/bin/include/SDL3/SDL.h", stage)
+        self.assertIn("SDL3_STAGED_HEADER_NOT_A_FILE", stage)
+
+    def test_linux_start_check_has_no_signing_permission_and_refuses_a_system_sdl3(self) -> None:
+        job = self.blocks["candidate_linux_start"]
+        text = "\n".join(job)
+        self.assertIn("    needs: [candidate_linux_binary_l2]", job)
+        self.assertIn("    runs-on: ubuntu-24.04", job)
+        self.assertNotIn("id-token", text)
+        self.assertNotIn("attestations:", text)
+        self.assertNotIn("actions/checkout@", text)
+        script = _step_script(_named_step(text, "Start the player and stage a showcase disc from the bundle alone"))
+        self.assertLess(script.index("LINUX_START_CHECK_INVALID"), script.index("nakagawa_player\" --help"))
+        self.assertIn('grep -Fq "STAGING_RESULT status=PASS"', script)
 
     def test_windows_candidate_setup_leaves_sdl3_to_the_required_locked_install(self) -> None:
         job = self.blocks["candidate_binary_l2"]
@@ -4935,8 +5178,13 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         job = self.blocks["candidate_binary_l2"]
         name = "Stage the binary and runtime closure"
         self.assertLess(_ci_step_index(job, name), _ci_step_index(job, "Attest the complete staged binary bundle (SLSA Build L2)"))
+        # The runner's cmp (#4120): the MSYS2 packages the job installs hold none, so the name
+        # reaches the cmp of another program on the inherited PATH. That one maps a POSIX path
+        # such as /ucrt64/bin/SDL3.dll to a folder of its own, opens nothing, and exits 2
+        # without a word under -s. The step must decide without it.
         fixture = textwrap.dedent("""\
             printf '%s\\n' "$PATH" > nk-toolchain-path
+            cmp() { printf '%s\\n' "$*" >> foreign-cmp-calls; return 2; }
             pwsh() {
               while [[ $# -gt 1 && "$1" != -Sdl3DllPath ]]; do shift; done
               [[ "$1" == -Sdl3DllPath && "$2" == "$(cygpath -m "$MINGW_PREFIX/bin/SDL3.dll")" ]] ||
@@ -4947,46 +5195,83 @@ class TrustedAttestationRouteTests(unittest.TestCase):
             }
             fixture_python() {
               [[ "$1 $2 $3" == "tools/stage_runtime_dlls.py --target dist/bin" ]] || return 99
-              case "$4 ${5-}" in
-                "--include-ui-fonts --runtime-manifest")
-                  if [[ "$TEST_DIFFERENT_DLL" == 1 ]]; then
-                    printf 'lOcked DLL' > dist/bin/SDL3.dll
-                  fi
+              case "$4" in
+                --include-ui-fonts)
+                  [[ "${5-}" == --runtime-manifest && $# -eq 5 ]] || return 99
+                  case "$TEST_STAGED" in
+                    same) ;;
+                    lost-source) rm "$MINGW_PREFIX/bin/SDL3.dll" ;;
+                    *) printf '%s' "$TEST_STAGED" > dist/bin/SDL3.dll ;;
+                  esac
                   sha256sum dist/bin/SDL3.dll > runtime-fixture.sha256
                   ;;
-                "--verify-runtime-manifest ")
-                  sha256sum --check --status runtime-fixture.sha256 || return
-                  echo "fixture runtime manifest verified" >&2
+                --verify-runtime-manifest)
+                  "$TEST_PYTHON" stage_fixture.py "$@"
                   ;;
                 *) return 99 ;;
               esac
             }
         """)
-        for different in (False, True):
-            with self.subTest(different=different), tempfile.TemporaryDirectory(prefix="candidate DLL ") as tmp:
+        # The real stager decides; only its manifest verification, which needs real binaries
+        # and their notices, is replaced by the fixture's digest check.
+        driver = textwrap.dedent(f"""\
+            import subprocess
+            import sys
+            from unittest import mock
+
+            sys.path.insert(0, {str(ROOT / "tools")!r})
+            import stage_runtime_dlls
+
+            def verified(target):
+                subprocess.run(["sha256sum", "--check", "--status", "runtime-fixture.sha256"], check=True)
+                print("fixture runtime manifest verified", file=sys.stderr)
+                return {{"files": []}}
+
+            assert sys.argv[1] == "tools/stage_runtime_dlls.py", sys.argv
+            with mock.patch.object(stage_runtime_dlls, "verify_runtime_manifest", verified):
+                raise SystemExit(stage_runtime_dlls.main(sys.argv[2:]))
+        """)
+        contents = b"locked DLL"
+        cases = (
+            ("same", contents, ""),
+            ("lOcked DLL", b"lOcked DLL", "STAGED_FILE_MISMATCH"),
+            ("locked DLL!", b"locked DLL!", "STAGED_FILE_MISMATCH"),
+            ("locked DL", b"locked DL", "STAGED_FILE_MISMATCH"),
+            ("lost-source", contents, "STAGED_FILE_UNREADABLE"),
+        )
+        for staged_as, staged_bytes, diagnostic in cases:
+            with self.subTest(staged=staged_as), tempfile.TemporaryDirectory(prefix="candidate DLL ") as tmp:
                 root = Path(tmp)
                 prefix = root / "ucrt64"
                 (prefix / "bin").mkdir(parents=True)
-                contents = b"locked DLL"
                 (prefix / "bin" / "SDL3.dll").write_bytes(contents)
                 (root / "build" / "production-smoke").mkdir(parents=True)
                 (root / "build" / "nakagawa_player.exe").write_bytes(b"fixture player")
                 (root / "build" / "production-smoke" / "production_smoke.exe").write_bytes(b"fixture smoke")
                 (root / "toolchain.json").write_text("{}", encoding="utf-8")
+                (root / "stage_fixture.py").write_text(driver, encoding="utf-8")
                 result = self._run_candidate_msys2_step(
-                    name, fixture, root, PYTHON="fixture_python", MINGW_PREFIX=_bash_path(prefix),
+                    name, fixture, root, PYTHON="fixture_python", TEST_PYTHON=_bash_path(sys.executable),
+                    MINGW_PREFIX=_bash_path(prefix),
                     NAKAGAWA_TOOLCHAIN_JSON=_bash_path(root / "toolchain.json"),
-                    TEST_DIFFERENT_DLL=str(int(different)),
+                    TEST_STAGED=staged_as,
                 )
-                self.assertEqual(result.returncode, int(different), result.stderr)
+                failed = bool(diagnostic)
+                self.assertEqual(result.returncode, int(failed), result.stderr)
+                # Nothing in the step asks a program outside the pinned toolchain to compare.
+                self.assertFalse((root / "foreign-cmp-calls").exists(), result.stderr)
                 diagnostics = result.stderr.splitlines()
-                self.assertEqual(len(diagnostics), 1 + different, result.stderr)
+                self.assertEqual(len(diagnostics), 1 + failed, result.stderr)
                 self.assertEqual(diagnostics[0], "fixture runtime manifest verified")
                 staged = root / "dist" / "bin" / "SDL3.dll"
-                self.assertEqual(staged.read_bytes(), b"lOcked DLL" if different else contents)
-                self.assertEqual((root / "dist" / "toolchain.json").exists(), not different)
-                if different:
-                    self.assertTrue(diagnostics[1].startswith("SDL3_STAGED_DLL_MISMATCH:"), result.stderr)
+                self.assertEqual(staged.read_bytes(), staged_bytes)
+                self.assertEqual((root / "dist" / "toolchain.json").exists(), not failed)
+                if failed:
+                    self.assertTrue(diagnostics[1].startswith(f"stage_runtime_dlls: FAIL: {diagnostic}: "), result.stderr)
+                else:
+                    # The separator is the step's Python's: a MinGW build under MSYSTEM prints "/".
+                    self.assertRegex(result.stdout, r"SDL3\.dll in dist[\\/]bin has the bytes of ")
+                    self.assertIn(f"(SHA-256 {hashlib.sha256(contents).hexdigest()})", result.stdout)
 
     def test_the_run_is_titled_for_the_head_it_attests_on_every_route(self) -> None:
         for name, context in (("pull_request_target", self._target()), ("workflow_run", self._ci()),
@@ -5342,7 +5627,17 @@ _APT_STUBS = {
     ),
     "apt-get": (
         '#!/bin/bash\ncase "$1" in\n'
-        '  update) echo "update $(tr \'\\n\' \' \' < "$NK_APT_ROOT/etc/apt/apt-mirrors.txt")" >> "$NK_TEST_LOG" ;;\n'
+        # The sources apt reads: the system's, or those an APT_CONFIG names. NK_TEST_FORBIDDEN is a
+        # host whose index update fails (packages.microsoft.com's 403 of 2026-12-12).
+        '  update) list="$NK_APT_ROOT/etc/apt/sources.list"; parts="$NK_APT_ROOT/etc/apt/sources.list.d"\n'
+        '    if [ -n "${APT_CONFIG:-}" ]; then\n'
+        '      list="$(sed -n \'s/^Dir::Etc::SourceList "\\(.*\\)";$/\\1/p\' "$APT_CONFIG")"\n'
+        '      parts="$(sed -n \'s/^Dir::Etc::SourceParts "\\(.*\\)";$/\\1/p\' "$APT_CONFIG")"; fi\n'
+        '    echo "sources $(cd "$parts" && ls | tr \'\\n\' \' \')" >> "$NK_TEST_SOURCES_LOG"\n'
+        '    if [ -n "${NK_TEST_FORBIDDEN:-}" ] && cat "$list" "$parts"/* 2>/dev/null | grep -qF "$NK_TEST_FORBIDDEN"; then\n'
+        '      echo "E: Failed to fetch https://$NK_TEST_FORBIDDEN/ubuntu/24.04/prod/dists/noble/InRelease  403  Forbidden" >&2\n'
+        '      exit 100; fi\n'
+        '    echo "update $(tr \'\\n\' \' \' < "$NK_APT_ROOT/etc/apt/apt-mirrors.txt")" >> "$NK_TEST_LOG" ;;\n'
         '  install) case " $* " in *" --download-only "*) echo "download ${*:2}" >> "$NK_TEST_LOG"; exit 0 ;; esac\n'
         # A failed install stands for one killed while dpkg unpacked: dpkg stays interrupted,
         # and apt refuses every later install until `dpkg --configure -a` runs.
@@ -5372,7 +5667,9 @@ class AptInstallHelperTests(unittest.TestCase):
         cls.ALL_MIRRORS = _workflow_env_value("ci.yml", "NK_APT_MIRRORS").split()
 
     def run_helper(self, *args: str, up: Sequence[str] = (), installed: str = "",
-                   install_failures: int = 0) -> tuple[subprocess.CompletedProcess[str], list[str], Path]:
+                   install_failures: int = 0, forbidden: str = "",
+                   extra_sources: Mapping[str, str] | None = None, ubuntu_sources: bool = True,
+                   ) -> tuple[subprocess.CompletedProcess[str], list[str], Path]:
         bash, reason = _step_bash()
         if bash is None:
             self.skipTest(reason)
@@ -5384,13 +5681,19 @@ class AptInstallHelperTests(unittest.TestCase):
         (root / "etc" / "apt" / "sources.list.d").mkdir()
         (root / "etc" / "os-release").write_text('NAME="Ubuntu"\nVERSION_CODENAME=noble\n', encoding="utf-8")
         # The hosted image's form, and a plain Canonical URI as another image would carry it.
-        (root / "etc" / "apt" / "sources.list.d" / "ubuntu.sources").write_text(
-            "Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\nSuites: noble noble-updates\n", encoding="utf-8")
-        (root / "etc" / "apt" / "sources.list.d" / "plain.sources").write_text(
-            "Types: deb\nURIs: http://azure.archive.ubuntu.com/ubuntu/\nSuites: noble\n"
-            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n\n"
-            "Types: deb\nURIs: https://security.ubuntu.com/ubuntu\nSuites: noble-security\n"
-            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n", encoding="utf-8")
+        if ubuntu_sources:
+            (root / "etc" / "apt" / "sources.list.d" / "ubuntu.sources").write_text(
+                "Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\nSuites: noble noble-updates\n",
+                encoding="utf-8")
+            (root / "etc" / "apt" / "sources.list.d" / "plain.sources").write_text(
+                "Types: deb\nURIs: http://azure.archive.ubuntu.com/ubuntu/\nSuites: noble\n"
+                "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n\n"
+                "Types: deb\nURIs: https://security.ubuntu.com/ubuntu\nSuites: noble-security\n"
+                "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n", encoding="utf-8")
+        for name, body in (extra_sources or {}).items():
+            (root / "etc" / "apt" / "sources.list.d" / name).write_text(body, encoding="utf-8")
+        self.sources_log = scratch / "sources-log"
+        self.sources_log.write_text("", encoding="utf-8")
         stubs = scratch / "bin"
         stubs.mkdir()
         for name, body in _APT_STUBS.items():
@@ -5413,6 +5716,8 @@ class AptInstallHelperTests(unittest.TestCase):
             "NK_TEST_INSTALL_FAILURES": str(install_failures),
             "NK_TEST_TIMEOUT_LOG": _bash_path(self.timeout_log),
             "NK_TEST_DPKG_BROKEN": _bash_path(scratch / "dpkg-interrupted"),
+            "NK_TEST_SOURCES_LOG": _bash_path(self.sources_log),
+            "NK_TEST_FORBIDDEN": forbidden,
         }
         # The steps' own invocation, with the stubs first on PATH.
         wrapper = 'export PATH="$NK_TEST_STUBS:$PATH"; bash -c "$NK_APT_INSTALL" nk-apt-install "$@"'
@@ -5448,6 +5753,32 @@ class AptInstallHelperTests(unittest.TestCase):
                 self.assertIn(f"curl {mirror}dists/noble/InRelease", log)
                 if mirror not in others:
                     self.assertIn(f"{mirror} did not serve dists/noble/InRelease", done.stderr)
+
+    def test_a_failing_source_outside_ubuntu_does_not_fail_the_install(self) -> None:
+        # Failing before: on 2026-12-12 packages.microsoft.com, which the hosted image lists and no
+        # package here comes from, answered 403 to the index update of all three attempts, and the
+        # native job's install failed though every Ubuntu mirror answered.
+        microsoft = "deb [arch=amd64,signed-by=/usr/share/keyrings/microsoft.gpg] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n"
+        done, log, root = self.run_helper("libc6-dev-i386", up=self.ALL_MIRRORS, forbidden="packages.microsoft.com",
+                                          extra_sources={"microsoft-prod.list": microsoft})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([line.split()[0] for line in log if not line.startswith("curl ")],
+                         ["update", "download", "install"])
+        self.assertIn("not reading microsoft-prod.list, which names no Ubuntu mirror", done.stderr)
+        # apt read the Ubuntu sources and nothing else, and the system's own files are as they were.
+        self.assertEqual(self.sources_log.read_text(encoding="utf-8").split(),
+                         ["sources", "plain.sources", "ubuntu.sources"])
+        self.assertEqual((root / "etc" / "apt" / "sources.list.d" / "microsoft-prod.list").read_text(encoding="utf-8"),
+                         microsoft)
+        config = (root / "etc" / "apt" / "nk-apt-ubuntu-only" / "apt.conf").read_text(encoding="utf-8")
+        self.assertRegex(config, r'Dir::Etc::SourceParts ".*/nk-apt-ubuntu-only/sources.list.d";')
+        self.assertNotRegex(config, self._APT_TRUST_WEAKENERS)
+
+    def test_an_image_with_no_ubuntu_source_fails_before_apt_runs(self) -> None:
+        done, log, _root = self.run_helper("libc6-dev-i386", up=self.ALL_MIRRORS, ubuntu_sources=False)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("::error::nk-apt-install: no apt source names the Ubuntu mirror list", done.stderr)
+        self.assertEqual([line for line in log if not line.startswith("curl ")], [])
 
     def test_no_mirror_answering_fails_before_apt_runs(self) -> None:
         done, log, _ = self.run_helper("libc6-dev-i386")
@@ -5585,7 +5916,9 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
     def test_runs_in_a_digest_pinned_container_on_a_hosted_runner(self) -> None:
         self.assertIn("    name: Linux GCC 16 canary", self.text)
         self.assertIn("    runs-on: ubuntu-26.04", self.text)
-        self.assertRegex(self.text, r"(?m)^      image: fedora@sha256:[0-9a-f]{64} # fedora:45, ")
+        # Docker's official image through its public.ecr.aws mirror, by digest (InfrastructureRetryTests).
+        self.assertRegex(self.text,
+                         r"(?m)^      image: public\.ecr\.aws/docker/library/fedora@sha256:[0-9a-f]{64} # fedora:45, ")
         self.assertIn("    permissions:\n      contents: read\n    needs:", self.text)
         self.assertNotIn("id-token", self.text)
         self.assertNotIn("secrets.", self.text)
@@ -5664,6 +5997,104 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
                      "system `safe.directory`", "Not required",
                      "no `continue-on-error`", "steps locally against the new digest", "from any event",
                      "conclusion, with none failed by the container", "libavutil/mem.c:272"):
+            with self.subTest(fact=fact):
+                self.assertIn(fact, section)
+
+
+class LinuxArm64CanaryWiringTests(unittest.TestCase):
+    """linux_arm64 runs the native core suite on a hosted AArch64 runner (#3444 stage 2), in
+    linux_gcc16's pinned container, and blocks nothing (docs/CI.md, "Linux arm64 canary")."""
+
+    INSTALL_STEP = ("Install GCC 16.2 and the native test dependencies for arm64 from Fedora 45's GA "
+                    "repository")
+    CORE_STEP = "Run native core test suite on arm64"
+
+    def setUp(self) -> None:
+        self.blocks = _ci_job_blocks()
+        self.block = self.blocks["linux_arm64"]
+        self.text = "\n".join(self.block)
+        self.gcc16 = "\n".join(self.blocks["linux_gcc16"])
+
+    def _step_text(self, name: str) -> str:
+        step = _ci_step(self.block, name)
+        self.assertIsNotNone(step, f"linux_arm64 lost its step {name!r}")
+        assert step is not None
+        return "\n".join(step)
+
+    def test_runs_on_a_hosted_arm64_runner_in_the_gcc16_container(self) -> None:
+        self.assertIn("    name: Linux arm64 canary", self.text)
+        self.assertIn("    runs-on: ubuntu-24.04-arm", self.text)
+        image = re.compile(r"(?m)^      image: (public\.ecr\.aws/docker/library/fedora@sha256:[0-9a-f]{64}) # fedora:45, ")
+        mine, theirs = image.search(self.text), image.search(self.gcc16)
+        assert mine is not None and theirs is not None
+        # One digest for both: a multi-architecture index, so a bump moves both canaries together.
+        self.assertEqual(mine.group(1), theirs.group(1))
+        self.assertIn("      options: --init\n    permissions:\n      contents: read\n    needs:", self.text)
+        self.assertNotIn("id-token", self.text)
+        self.assertNotIn("secrets.", self.text)
+
+    def test_installs_exactly_the_gcc16_canary_packages(self) -> None:
+        def packages(block: list[str], name: str) -> list[str]:
+            step = _ci_step(block, name)
+            assert step is not None
+            command = " ".join(line.strip().rstrip("\\") for line in step)
+            return command.split(" install ", 1)[1].split(" ln -sf ", 1)[0].split()
+        self.assertEqual(packages(self.block, self.INSTALL_STEP),
+                         packages(self.blocks["linux_gcc16"], Gcc16CanaryWiringTests.INSTALL_STEP))
+        self.assertIn("dnf -y --repo=fedora --setopt=install_weak_deps=False install ",
+                      self._step_text(self.INSTALL_STEP))
+        self.assertNotIn("updates", self.text)
+        self.assertNotIn("--enablerepo", self.text)
+
+    def test_fails_unless_the_machine_is_aarch64(self) -> None:
+        # The first command of the first step: a container that sees x86-64 never passes. An
+        # emulated AArch64 process reports aarch64 too; the runs-on label selects the native runner.
+        first = next(line.strip()[len("- name: "):] for line in self.block
+                     if line.strip().startswith("- name: "))
+        self.assertEqual(first, self.INSTALL_STEP)
+        run = self._step_text(self.INSTALL_STEP).split("run: |", 1)[1].strip().splitlines()
+        self.assertEqual(run[0].strip(), 'test "$(uname -m)" = aarch64')
+
+    def test_runs_when_native_tools_does(self) -> None:
+        self.assertIn("    needs: [classify]", self.text)
+        self.assertIn("needs.classify.outputs.allow_substantive == 'true'", self.text)
+        self.assertIn("needs.classify.outputs.run_native == 'true'", self.text)
+
+    def test_has_the_gcc16_build_identity_and_safe_directory(self) -> None:
+        self.assertIn("    env:\n      SR_SOURCE_COMMIT: ${{ github.sha }}\n    steps:", self.text)
+        name = "Let git read the runner-owned checkout"
+        self.assertIn('run: git config --system --add safe.directory "$GITHUB_WORKSPACE"', self._step_text(name))
+        self.assertLess(_ci_step_index(self.block, "Check out repository"), _ci_step_index(self.block, name))
+        self.assertLess(_ci_step_index(self.block, name), _ci_step_index(self.block, self.CORE_STEP))
+
+    def test_runs_the_core_suite_the_fpu_conversion_selftest_and_the_display_smoke(self) -> None:
+        for name, command in (
+            (self.CORE_STEP, "run: make -j2 CC=gcc native-core-tests"),
+            ("Run the FPU conversion selftest on arm64", "run: make CC=gcc fp-convert-selftest"),
+            ("Build and run the vendored FFmpeg H.264 media selftest on arm64",
+             'run: make CC=gcc H264_FFMPEG=1 BUILD_ROOT="$RUNNER_TEMP/ffmpeg-h264-build" psmf-media-selftest'),
+            ("Run the headless display smoke on arm64", "run: make -j2 CC=gcc display-smoke-run"),
+        ):
+            with self.subTest(step=name):
+                self.assertIn(command, self._step_text(name))
+
+    def test_the_core_suite_runs_the_asm_coroutine_switch_on_posix(self) -> None:
+        # The reason for an arm64 runner: the core suite reaches sr_coro.c's AArch64 switch.
+        selftests = (ROOT / "mk" / "selftests.mk").read_text(encoding="utf-8")
+        self.assertRegex(selftests, r"(?m)^ifneq \(\$\(OS\),Windows_NT\)\nnative-core-tests: coro-selftest-asm$")
+
+    def test_is_not_required_and_never_reports_a_failure_green(self) -> None:
+        required = "\n".join(self.blocks["ci_required"])
+        self.assertNotIn("linux_arm64", required)
+        self.assertNotIn("linux_arm64", (ROOT / "tools" / "ci_required.py").read_text(encoding="utf-8"))
+        self.assertNotIn("continue-on-error", self.text)
+
+    def test_docs_describe_the_canary(self) -> None:
+        section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
+                                    "### Linux arm64 canary")
+        for fact in ("`linux_arm64`", "`ubuntu-24.04-arm`", "multi-architecture index", "`aarch64`",
+                     "`coro-selftest-asm`", "`fp-convert-selftest`", "`profile-zero-e2e`", "Not required",
+                     "no `continue-on-error`", "#3444", "does not prove the run is native"):
             with self.subTest(fact=fact):
                 self.assertIn(fact, section)
 
@@ -5857,25 +6288,38 @@ class CiRunHarness(unittest.TestCase):
     #: The jobs of every run, of a light run only, and of every run that is not light.
     QUICK = frozenset({"hygiene", "public_export"})
     LIGHT_ONLY = frozenset({"quick_checks", "ci_quick"})
+    #: The light run's routed jobs, each with the classifier flag that routes it: they run on a
+    #: light run whose paths route them, and on no other run.
+    QUICK_ROUTED: ClassVar[dict[str, str]] = {
+        "quick_c_compile": "run_quick_c", "quick_python": "run_python", "quick_player_ui": "run_quick_player_ui",
+    }
     FULL_ONLY = frozenset({"ci_required"})
     #: coverage_upload is routed with the jobs whose reports it uploads (python_tools, c_coverage), and
     #: guest_fixtures with the jobs that download its fixtures (python_tools, windows_runtime).
-    HEAVY = frozenset({"python_tools", "native_tools", "linux_gcc16", "android_build", "windows_runtime",
-                       "windows_installer", "coverage_upload", "guest_fixtures"})
+    HEAVY = frozenset({"python_tools", "native_tools", "linux_gcc16", "linux_arm64", "android_build",
+                       "windows_runtime", "windows_installer", "coverage_upload", "guest_fixtures"})
     #: Routed like a heavy job, but only on the nightly schedule and a manual run, so it never holds
     #: back a pull request's or a landing batch's verdict (c_coverage, docs/CI.md "Coverage").
     NIGHTLY = frozenset({"c_coverage"})
     NIGHTLY_EVENTS = frozenset({"schedule", "workflow_dispatch"})
     LIGHT = QUICK | LIGHT_ONLY
     FULL = QUICK | FULL_ONLY
-    JOBS = QUICK | LIGHT_ONLY | FULL_ONLY | HEAVY | NIGHTLY
+    JOBS = QUICK | LIGHT_ONLY | frozenset(QUICK_ROUTED) | FULL_ONLY | HEAVY | NIGHTLY
     RESULT_KEYS = {
         "hygiene": "HYGIENE_RESULT", "public_export": "PUBLIC_EXPORT_RESULT",
         "guest_fixtures": "GUEST_FIXTURES_RESULT",
         "python_tools": "PYTHON_RESULT", "native_tools": "NATIVE_RESULT", "android_build": "ANDROID_RESULT",
         "windows_runtime": "WINDOWS_RESULT", "windows_installer": "INSTALLER_RESULT",
         "quick_checks": "QUICK_CHECKS_RESULT",
+        "quick_c_compile": "QUICK_C_RESULT", "quick_python": "QUICK_PYTHON_RESULT",
+        "quick_player_ui": "QUICK_PLAYER_UI_RESULT",
     }
+
+    def _routed_quick(self, outputs: Mapping[str, str]) -> set[str]:
+        """The routed quick jobs a light run with these classifier outputs starts."""
+        if outputs["tier"] != "light":
+            return set()
+        return {job for job, flag in self.QUICK_ROUTED.items() if outputs[flag] == "true"}
 
     def _classify(self, event_name: str, event: Mapping[str, object], ref: str, switch: str = "",
                   paths: Sequence[str] | None = None) -> dict[str, str]:
@@ -5949,7 +6393,7 @@ class CiRunHarness(unittest.TestCase):
         routed = self._jobs_that_run(blocks, event_name, event, dict(outputs, allow_substantive="true")) & self.HEAVY
         required = self._environment(blocks["ci_required"], ran, outputs, event_name)
         for job, key in self.RESULT_KEYS.items():
-            if job not in self.LIGHT_ONLY:
+            if job not in self.LIGHT_ONLY and job not in self.QUICK_ROUTED:
                 self.assertIn(key, required, f"ci_required does not read {job}'s result")
         self.assertEqual((required["DRAFT"], required["TIER"], required["EVENT_NAME"]),
                          (outputs["draft"], outputs["tier"], event_name))
@@ -6007,7 +6451,8 @@ class DraftLightCiWiringTests(CiRunHarness):
         for action in ("opened", "synchronize", "reopened", "converted_to_draft"):
             with self.subTest(action=action):
                 ran, outputs, green = self._run("pull_request", self._pull_request(action, True))
-                self.assertEqual(ran, set(self.LIGHT))
+                self.assertEqual(ran, set(self.LIGHT) | self._routed_quick(outputs))
+                self.assertEqual(self._routed_quick(outputs), {"quick_c_compile", "quick_python"})
                 self.assertFalse(self._profile_zero(outputs))
                 self.assertFalse(green, "a Draft's light run must never be green")
 
@@ -6191,7 +6636,8 @@ class TwoTierInvariantTests(CiRunHarness):
                 self.assertEqual("ci_required" in run.ran, tier == "full")
                 self.assertEqual(self.LIGHT_ONLY <= run.ran, tier == "light")
                 self.assertEqual(bool(self.LIGHT_ONLY & run.ran), tier == "light")
-                self.assertEqual(run.ran, set(self.LIGHT) if tier == "light" else set(self.FULL | self.HEAVY))
+                self.assertEqual(run.ran, set(self.LIGHT) | self._routed_quick(run.outputs) if tier == "light"
+                                 else set(self.FULL | self.HEAVY))
                 self.assertEqual(run.quick_green, tier == "light")
                 self.assertEqual(run.green, tier == "full")
                 self.assertFalse(run.green and run.quick_green)
@@ -6304,7 +6750,7 @@ class TwoTierInvariantTests(CiRunHarness):
                 self.assertTrue(run.green)
                 self.assertTrue(self._profile_zero(run.outputs))
         light = self._evaluate("pull_request", _tier_pull_request(), switch="on")
-        self.assertEqual(light.ran, set(self.LIGHT))
+        self.assertEqual(light.ran, set(self.LIGHT) | self._routed_quick(light.outputs))
         self.assertFalse(self._profile_zero(light.outputs))
 
     def test_the_tiers_are_inert_until_the_switch_is_on(self) -> None:
@@ -6349,7 +6795,8 @@ class TwoTierInvariantTests(CiRunHarness):
         self.assertEqual(_matched(re.search(r"^    name: (.+)$", "\n".join(blocks["ci_quick"]), re.M)).group(1),
                          "CI quick checks")
         self.assertIn("run: python tools/ci_required.py --quick", "\n".join(blocks["ci_quick"]))
-        self.assertIn("    needs: [classify, hygiene, public_export, quick_checks]", blocks["ci_quick"])
+        self.assertIn("    needs: [classify, hygiene, public_export, quick_checks, quick_c_compile, quick_python, "
+                      "quick_player_ui]", blocks["ci_quick"])
 
     def test_quick_checks_runs_what_a_light_run_would_otherwise_hide(self) -> None:
         block = _workflow_job_blocks("ci.yml")["quick_checks"]
@@ -6385,6 +6832,188 @@ class TwoTierInvariantTests(CiRunHarness):
         self.assertEqual(bodies[0], bodies[1])
         self.assertIn("python tools/mypy_baseline.py --scope issue-1391", bodies[0])
         self.assertIn("python tools/mypy_baseline.py", bodies[0])
+
+
+class QuickTierJobTests(CiRunHarness):
+    """The quick tier's routed jobs (docs/CI.md, "Quick and full checks"): each runs on a light run
+    only when its flag routes it, holds the quick verdict until it succeeds, and repeats the full
+    tier's own commands for what it checks, so it can only report earlier what the full tier
+    reports at landing."""
+
+    ROUTES: ClassVar[dict[str, set[str]]] = {
+        "src/rt/driver.c": {"quick_c_compile", "quick_python"},
+        "tests/native/test_update_check.c": {"quick_c_compile", "quick_python"},
+        "src/player/player_state.c": {"quick_c_compile", "quick_python", "quick_player_ui"},
+        "tests/native/test_player_screens.c": {"quick_c_compile", "quick_python", "quick_player_ui"},
+        "tools/codegen.py": {"quick_python"},
+        "CMakeLists.txt": {"quick_c_compile", "quick_python"},
+        # A document no tools module names: no quick job, so a documentation change adds no runner.
+        "docs/UNROUTED_DOCUMENT" + ".md": set(),
+    }
+    SETUP_STEPS = (
+        "Check out repository",
+        "Set up Python",
+        "Restore the native apt package cache",
+        "Install native test dependencies",
+        "Key the pinned SDL3 install",
+        "Restore the pinned SDL3 install",
+        "Build pinned SDL3 for headless Linux runtime",
+        "Install the pinned SDL3 into the Linux prefix",
+        "Key the pinned SDL3_ttf install",
+        "Restore the pinned SDL3_ttf install",
+        "Build pinned SDL3_ttf with vendored FreeType and HarfBuzz",
+        "Install and verify pinned SDL3_ttf and shaping libraries",
+    )
+    LIMITS: ClassVar[dict[str, int]] = {"quick_c_compile": 30, "quick_python": 25, "quick_player_ui": 30}
+
+    def setUp(self) -> None:
+        self.blocks = _workflow_job_blocks("ci.yml")
+
+    def test_each_routed_job_runs_on_a_light_run_whose_paths_route_it(self) -> None:
+        for path, expected in self.ROUTES.items():
+            with self.subTest(path=path):
+                light = self._evaluate("pull_request", _tier_pull_request(), switch="on", paths=[path])
+                self.assertEqual(light.outputs["tier"], "light")
+                self.assertEqual(light.ran & set(self.QUICK_ROUTED), expected)
+                self.assertTrue(light.quick_green)
+                full = self._evaluate("pull_request", _tier_pull_request(), switch="", paths=[path])
+                self.assertEqual(full.outputs["tier"], "full")
+                self.assertEqual(full.ran & set(self.QUICK_ROUTED), set(), "a full run starts no quick job")
+        for event_name, payload in (("merge_group", {"merge_group": {"base_sha": "a" * 40, "head_sha": "b" * 40}}),
+                                    ("schedule", {}), ("workflow_dispatch", {}), ("push", {"before": "a" * 40})):
+            with self.subTest(event=event_name):
+                run = self._evaluate(event_name, payload, ref="refs/heads/main")
+                self.assertEqual(run.ran & set(self.QUICK_ROUTED), set())
+
+    def test_a_routed_job_that_did_not_succeed_holds_the_quick_verdict(self) -> None:
+        light = self._evaluate("pull_request", _tier_pull_request(), switch="on",
+                               paths=["src/player/player_state.c"])
+        quick = self._environment(self.blocks["ci_quick"], light.ran, light.outputs, "pull_request")
+        self.assertTrue(ci_required.quick_checks_pass(quick))
+        for job in sorted(self.QUICK_ROUTED):
+            for result in ("failure", "cancelled", "skipped"):
+                with self.subTest(job=job, result=result):
+                    self.assertFalse(ci_required.quick_checks_pass(dict(quick, **{self.RESULT_KEYS[job]: result})))
+        # The aggregate waits for every routed job and reads each one's result and flag.
+        block = "\n".join(self.blocks["ci_quick"])
+        for job, flag in self.QUICK_ROUTED.items():
+            with self.subTest(job=job):
+                self.assertIn(f"      {self.RESULT_KEYS[job]}: ${{{{ needs.{job}.result }}}}", block)
+                self.assertIn(f"      {flag.upper()}: ${{{{ needs.classify.outputs.{flag} }}}}", block)
+        outputs = "\n".join(self.blocks["classify"])
+        for flag in ("run_quick_c", "run_quick_player_ui"):
+            self.assertIn(f"      {flag}: ${{{{ steps.paths.outputs.{flag} }}}}", outputs)
+
+    def test_each_routed_job_is_a_read_only_hosted_job_with_its_own_limit(self) -> None:
+        for job, flag in self.QUICK_ROUTED.items():
+            with self.subTest(job=job):
+                block = self.blocks[job]
+                text = "\n".join(block)
+                self.assertEqual(_job_if(block), "always() && needs.classify.result == 'success' && "
+                                 f"needs.classify.outputs.tier == 'light' && needs.classify.outputs.{flag} == 'true'")
+                self.assertIn("    runs-on: ubuntu-24.04", block)
+                self.assertIn("    permissions:\n      contents: read\n    needs: [classify]", text)
+                self.assertIn(f"    timeout-minutes: {self.LIMITS[job]}", block)
+                for word in ("secrets.", "id-token", "continue-on-error", "linux_runner", "pull_request_target"):
+                    self.assertNotIn(word, text)
+
+    def test_the_native_quick_jobs_repeat_native_tools_setup_byte_for_byte(self) -> None:
+        native = self.blocks["native_tools"]
+        for job in ("quick_c_compile", "quick_player_ui"):
+            for name in self.SETUP_STEPS:
+                with self.subTest(job=job, step=name):
+                    ours = _ci_step(self.blocks[job], name)
+                    self.assertIsNotNone(ours, f"{job} lost the setup step {name!r}")
+                    self.assertEqual(_uncommented("\n".join(ours or [])).rstrip(),
+                                     _uncommented("\n".join(_ci_step(native, name) or [])).rstrip())
+
+    def test_the_c_compile_builds_the_full_tiers_two_cmake_configurations(self) -> None:
+        native = self.blocks["native_tools"]
+
+        def configure(step: list[str] | None) -> list[str]:
+            # Each `cmake -S` command with its continuation lines, as one line.
+            folded = _folded_run(step or [])
+            return [part.strip() for part in re.findall(r"cmake -S [^\n]*?(?=\s+cmake --build)", folded, re.S)]
+
+        full = configure(_ci_step(native, "Configure, build, and test CMake Linux player")) + configure(
+            _ci_step(native, "Build the CMake Linux Release configuration"))
+        quick = configure(_ci_step(self.blocks["quick_c_compile"],
+                                   "Build every CMake target in the default and Release configurations"))
+        self.assertEqual(len(full), 2)
+        self.assertEqual(quick, full)
+        build = _folded_run(_ci_step(self.blocks["quick_c_compile"],
+                                     "Build every CMake target in the default and Release configurations") or [])
+        self.assertIn('cmake --build "$player_build" --parallel 4', build)
+        self.assertIn('cmake --build "$release_build" --parallel 4', build)
+        self.assertIn("set -euo pipefail", build)
+        self.assertNotIn("--target", build)
+
+    def test_the_player_ui_job_runs_the_full_tiers_two_player_ui_steps(self) -> None:
+        for name in ("Run native player UI regressions headlessly", "Run Linux native player UI tests headlessly"):
+            with self.subTest(step=name):
+                ours = _ci_step(self.blocks["quick_player_ui"], name)
+                theirs = _ci_step(self.blocks["native_tools"], name)
+                assert ours is not None and theirs is not None
+                run = [line.strip() for line in ours if line.strip().startswith("run:")]
+                self.assertEqual(run, [line.strip() for line in theirs if line.strip().startswith("run:")])
+        self.assertIsNotNone(_ci_step(self.blocks["quick_player_ui"], "Create build directory"))
+
+    def test_the_python_job_runs_the_planned_lanes_and_fails_on_any_failure(self) -> None:
+        block = self.blocks["quick_python"]
+        step = _folded_run(_ci_step(block, "Run the Python tests selected for the change") or [])
+        for text in ('git diff --name-only --no-renames HEAD^1 HEAD > "$changed"',
+                     'plan="$(python tools/ci_test_shards.py --quick "$changed")"',
+                     'git worktree add --quiet --detach "$tree" HEAD',
+                     'PYTHONPATH=tools python -m unittest -v "${units[@]}"',
+                     'exit "$status"', '*" TOOLCHAIN_MISSING=0") ;;', "set -euo pipefail"):
+            with self.subTest(text=text):
+                self.assertIn(text, step)
+        # The test step is never retried, and every lane's exit status is waited for.
+        self.assertNotIn("for attempt", step)
+        self.assertIn('if ! wait "${pids[$index]}"; then', step)
+        checkout = "\n".join(_ci_step(block, "Check out repository") or [])
+        self.assertIn("fetch-depth: 2", checkout)
+        self.assertIn("fetch-tags: true", checkout)
+        self.assertIn("      NK_TEST_TIER: pr", "\n".join(block))
+
+
+class InfrastructureRetryTests(unittest.TestCase):
+    """Bounded retries for the steps that failed a landing batch for want of a network service
+    (2026-12-10 to 2026-12-17), and never for a test step."""
+
+    def setUp(self) -> None:
+        self.blocks = _workflow_job_blocks("ci.yml")
+
+    def test_the_parity_fetch_is_retried_three_times_then_fails(self) -> None:
+        for job in ("python_tools", "quick_python"):
+            with self.subTest(job=job):
+                step = _folded_run(_ci_step(self.blocks[job], "Fetch the real-history parity commits") or [])
+                self.assertIn("for attempt in 1 2 3; do", step)
+                self.assertIn("git fetch --no-tags --depth=3 origin 70a4aec365bd5ffceda504c7c003e4b38db432c2", step)
+                self.assertIn("exit 1", step)
+                self.assertNotIn("|| true", step)
+
+    def test_no_test_step_is_retried(self) -> None:
+        for job, block in self.blocks.items():
+            for line in block:
+                match = re.match(r"^      - name: (.+)$", line)
+                if not match or not re.search(r"\b(Run|run)\b.*\b(tests?|selftests?|suite|regressions)\b",
+                                              match.group(1)):
+                    continue
+                with self.subTest(job=job, step=match.group(1)):
+                    step = _ci_step(block, match.group(1)) or []
+                    self.assertNotIn("for attempt", "\n".join(step))
+
+    def test_the_canaries_pull_the_pinned_digest_from_the_docker_library_mirror(self) -> None:
+        image = re.compile(r"(?m)^      image: public\.ecr\.aws/docker/library/fedora@(sha256:[0-9a-f]{64}) # fedora:45, ")
+        digests = []
+        for job in ("linux_gcc16", "linux_arm64"):
+            with self.subTest(job=job):
+                found = image.findall("\n".join(self.blocks[job]))
+                self.assertEqual(len(found), 1)
+                digests.append(found[0])
+        self.assertEqual(digests[0], digests[1])
+        self.assertNotRegex(_workflow_text("ci.yml"), r"(?m)^      image: fedora@")
 
 
 class MergeQueueDependencyReviewWiringTests(unittest.TestCase):
@@ -6458,6 +7087,180 @@ class ThirdPartyActionPinTests(unittest.TestCase):
         self.assertGreater(checked, 0, "no workflow uses an action: the scan reads nothing")
 
 
+class CodeqlJavaLegTests(unittest.TestCase):
+    """The Java leg analyses the candidate's Java sources and Android manifests only, and no build tool runs.
+
+    With build-mode none the Java extractor still runs Gradle or Maven on each build
+    definition it finds, to ask for the dependencies. A build definition is code, and this
+    workflow never executes a candidate file. The extractor also scans the whole working
+    directory, which holds the default-branch checkout beside the candidate's copy: the
+    dispatched run 50521624738 ran that checkout's Gradle project and dropped one of each
+    pair of same-named classes. So before CodeQL starts the working directory must hold no
+    build definition and no Java source but the candidate's.
+    """
+
+    STEP = "Keep only Java sources and Android manifests for the Java analysis"
+    #: What the default-branch checkout tracks in this sample.
+    CHECKOUT = (
+        ".github/workflows/codeql.yml",
+        "Makefile",
+        "android/settings.gradle.kts",
+        "android/build.gradle.kts",
+        "android/app/build.gradle.kts",
+        "android/app/src/main/AndroidManifest.xml",
+        "android/app/src/main/java/io/example/Main.java",
+        "tools/ghidra_scripts/List.java",
+        "tools/ci_paths.py",
+    )
+
+    def setUp(self) -> None:
+        self.analyze = _workflow_job_blocks("codeql.yml")["analyze"]
+
+    def _step(self) -> list[str]:
+        step = _ci_step(self.analyze, self.STEP)
+        self.assertIsNotNone(step, "the Java leg must reduce its working directory before CodeQL starts")
+        assert step is not None
+        return step
+
+    def _run(self, copy: Sequence[str], *, checkout: Sequence[str] = CHECKOUT, untracked: Sequence[str] = (),
+             ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """Run the step's own script where the job runs it; return what it left there.
+
+        The working directory is a checkout that tracks ``checkout``, holding ``copy``
+        under codeql-source/ and ``untracked`` beside it, neither known to git.
+        """
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        script = _step_script("\n".join(self._step()))
+        # No variable of an enclosing git command (a hook runs these tests) may point this
+        # run at another repository.
+        env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+        env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
+        # Git for Windows' bash rewrites an argument that starts with "/" into a Windows path;
+        # the hosted bash passes the sparse pattern to git as written.
+        env.update({"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "work"
+            root.mkdir()
+            env["GIT_CEILING_DIRECTORIES"] = _bash_path(temporary)
+
+            def write(relative: str) -> None:
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("x\n", encoding="utf-8")
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                "-c", "commit.gpgsign=false", *args], cwd=root, env=env, check=True, capture_output=True)
+
+            git("init", "-q", "-b", "main")
+            for relative in checkout:
+                write(relative)
+            git("add", "-A")
+            git("commit", "-q", "--allow-empty", "-m", "the default branch")
+            for relative in untracked:
+                write(relative)
+            for relative in copy:
+                write(f"codeql-source/{relative}")
+            step = Path(temporary) / "step.sh"
+            step.write_text(script, encoding="utf-8", newline="\n")
+            done = subprocess.run([bash, _bash_path(step)], cwd=root, env=env, capture_output=True, text=True,
+                                  encoding="utf-8", timeout=120, check=False)
+            left = sorted(path.relative_to(root).as_posix() + ("/" if path.is_dir() else "")
+                          for path in root.rglob("*") if ".git" not in path.relative_to(root).parts[:1])
+            self.assertTrue((root / ".git" / "HEAD").is_file(), "the checkout's .git must stay")
+            return done, left
+
+    def test_java_is_a_matrix_leg_with_no_build(self) -> None:
+        text = "\n".join(self.analyze)
+        legs = re.findall(r"(?m)^          - language: (\S+)$", text)
+        self.assertEqual(legs, ["actions", "c-cpp", "java-kotlin", "python"])
+        # One init for every leg: the Java leg has no build mode, action or query set of its own.
+        self.assertEqual(text.count("uses: github/codeql-action/init@"), 1)
+        self.assertEqual(text.count("build-mode:"), 1)
+        self.assertIn("          build-mode: none", text)
+        for word in ("gradle", "gradlew", "mvn", "setup-java", "autobuild"):
+            with self.subTest(word=word):
+                self.assertIsNone(re.search(rf"(?m)^\s*(run|uses):.*\b{word}\b", text))
+
+    def test_the_reduction_runs_only_on_the_java_leg_and_before_codeql_starts(self) -> None:
+        step = "\n".join(self._step())
+        self.assertIn("        if: ${{ matrix.language == 'java-kotlin' }}", step)
+        names = [line.strip()[len("- name: "):] for line in self.analyze if line.strip().startswith("- name: ")]
+        self.assertEqual(
+            names[: names.index("Initialize CodeQL") + 1],
+            ["Check out trusted default branch", "Download materialized source data", self.STEP, "Initialize CodeQL"],
+        )
+
+    def test_only_the_candidates_java_sources_and_android_manifests_are_left(self) -> None:
+        done, left = self._run([
+            "android/settings.gradle.kts",
+            "android/build.gradle.kts",
+            "android/app/build.gradle.kts",
+            "android/gradlew",
+            "android/gradle/wrapper/gradle-wrapper.properties",
+            "android/gradle/wrapper/gradle-wrapper.jar",
+            "android/app/src/main/AndroidManifest.xml",
+            "android/app/src/main/java/io/example/Main.java",
+            "android/app/src/main/java/io/example/Other.kt",
+            "android/app/src/main/res/values/strings.xml",
+            "tools/ghidra_scripts/List.java",
+            "legacy/pom.xml",
+            "legacy/build.xml",
+            "legacy/build.gradle",
+            "legacy/settings.gradle",
+            ".mvn/extensions.xml",
+            "src/core/a.c",
+            "Makefile",
+            "Main.java.txt",
+        ])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # Nothing of the checkout is left beside its .git: no build definition, no Java source.
+        # In the copy, every directory that is left leads to a kept file.
+        self.assertEqual(
+            left,
+            [
+                "codeql-source/",
+                "codeql-source/android/",
+                "codeql-source/android/app/",
+                "codeql-source/android/app/src/",
+                "codeql-source/android/app/src/main/",
+                "codeql-source/android/app/src/main/AndroidManifest.xml",
+                "codeql-source/android/app/src/main/java/",
+                "codeql-source/android/app/src/main/java/io/",
+                "codeql-source/android/app/src/main/java/io/example/",
+                "codeql-source/android/app/src/main/java/io/example/Main.java",
+                "codeql-source/tools/",
+                "codeql-source/tools/ghidra_scripts/",
+                "codeql-source/tools/ghidra_scripts/List.java",
+            ],
+        )
+        self.assertIn("kept 3 Java sources and Android manifests, removed 16 other files of the copy", done.stdout)
+
+    def test_a_copy_with_nothing_to_analyse_fails_the_leg(self) -> None:
+        # The checkout's own Java sources do not count: they are not the candidate's.
+        done, left = self._run(["android/build.gradle.kts", "src/core/a.c"])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("no Java source or Android manifest is left to analyse", done.stderr)
+        self.assertEqual(left, ["codeql-source/"])
+
+    def test_a_missing_copy_fails_the_leg(self) -> None:
+        done, left = self._run([])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the materialized source directory is missing", done.stderr)
+
+    def test_a_file_the_checkout_does_not_track_fails_the_leg_before_the_copy_is_touched(self) -> None:
+        # A leftover of an earlier job on a runner that keeps its working directory: git
+        # does not know it, so it is still there, and the leg must not analyse beside it.
+        copy = ["android/build.gradle.kts", "android/app/src/main/java/io/example/Main.java"]
+        done, left = self._run(copy, untracked=["stale/build.gradle", "stale/src/Old.java"])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the working directory still holds other files: stale", done.stderr)
+        self.assertEqual([path for path in left if not path.endswith("/")],
+                         sorted([*(f"codeql-source/{path}" for path in copy), "stale/build.gradle", "stale/src/Old.java"]))
+
+
 class MergeQueueCodeqlWiringTests(unittest.TestCase):
     """Merge groups reach the trusted CodeQL route through the wake; the route itself is unchanged.
 
@@ -6484,7 +7287,7 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
                 "        required: true",
                 "        type: number",
                 "      force_scan:",
-                "        description: Analyse the pull request even when no C/C++, Python or workflow file changed",
+                "        description: Analyse the pull request even when no C/C++, Java, Python or workflow file changed",
                 "        required: false",
                 "        default: false",
                 "        type: boolean",
@@ -6535,12 +7338,12 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
         assert step is not None
         step_text = "\n".join(step)
         self.assertIn("if: ${{ needs.prepare.outputs.scan == 'false' }}", step_text)
-        self.assertIn('for language in ("actions", "c-cpp", "python"):', step_text)
+        self.assertIn('for language in ("actions", "c-cpp", "java-kotlin", "python"):', step_text)
         self.assertIn('"results": []', step_text)
         self.assertIn('"id": f"/language:{language}/"', step_text)
         # Both routes end in the one validating, stale-checking upload.
         self.assertEqual(self.text.count("codeScanning.uploadSarif("), 1)
-        self.assertEqual(self.text.count('const expected = ["actions", "c-cpp", "python"];'), 1)
+        self.assertEqual(self.text.count('const expected = ["actions", "c-cpp", "java-kotlin", "python"];'), 1)
 
     def _upload_script(self) -> str:
         step = _ci_step(_workflow_job_blocks("codeql.yml")["upload"], "Upload exact-head CodeQL results")

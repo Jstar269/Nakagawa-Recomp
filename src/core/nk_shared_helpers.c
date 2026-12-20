@@ -197,6 +197,21 @@ static bool win32_is_reserved_device_stem(const char *s, size_t len) {
     unsigned char e = (unsigned char)s[4];
     return d == 0xC2u && (e == 0xB9u || e == 0xB2u || e == 0xB3u);
 }
+
+/* Whether one path component (`len` bytes, no separator) is a reserved device name: its stem,
+   the text before the first '.' or ':' less trailing spaces, is one of the names above. So
+   "NUL", "nul.txt", "LPT1. ", "CON :x" are devices and "CONSOLE", "COM10", "aux_data",
+   ".nul" and "CON foo" are not. */
+static bool win32_component_is_reserved_device(const char *comp, size_t len) {
+    size_t stem_len = 0u;
+    while (stem_len < len && comp[stem_len] != '.' && comp[stem_len] != ':') {
+        stem_len++;
+    }
+    while (stem_len > 0u && comp[stem_len - 1u] == ' ') {
+        stem_len--;
+    }
+    return win32_is_reserved_device_stem(comp, stem_len);
+}
 #endif
 
 bool nk_shared_path_is_device(const char *path) {
@@ -207,7 +222,7 @@ bool nk_shared_path_is_device(const char *path) {
        (\\.\) or the extended-length prefix (\\?\), in any slash mix. Every device-namespace
        path is refused. An extended-length path stays allowed only in its two file forms,
        a drive (a drive letter, ':' and a separator after the prefix) and a share
-       (\\?\UNC\server\...), and its last component is checked below like any other path;
+       (\\?\UNC\server\...), and its components are checked below like any other path's;
        every other \\?\ target (a volume, a disk, a port, GLOBALROOT) is refused. */
     if (path_separator_byte(path[0]) &&
         path_separator_byte(path[1]) &&
@@ -235,25 +250,21 @@ bool nk_shared_path_is_device(const char *path) {
         start[1] == ':') {
         start += 2;
     }
-    size_t len = strlen(start);
-    while (len > 0u && path_separator_byte(start[len - 1u])) {
-        len--;
+    /* Every component is checked, not only the last (#3631): "C:\path\NUL\disc.iso" is
+       refused as well as "C:\path\NUL". Win32 opens a device only for a reserved last
+       component, but a folder of that name cannot be made through Win32 paths, so a path
+       through one is refused by name rather than sent to an open. What is walked: after a
+       drive letter and ':' (also after \\?\), and every component of a UNC or \\?\UNC\ path,
+       its server and share names included. Either separator ends a component; empty
+       components (doubled or trailing separators) are skipped. */
+    const char *p = start;
+    for (;;) {
+        while (path_separator_byte(*p)) p++;
+        if (*p == '\0') return false;
+        const char *comp = p;
+        while (*p != '\0' && !path_separator_byte(*p)) p++;
+        if (win32_component_is_reserved_device(comp, (size_t)(p - comp))) return true;
     }
-    if (len == 0u) return false;
-    size_t comp_start = len;
-    while (comp_start > 0u && !path_separator_byte(start[comp_start - 1u])) {
-        comp_start--;
-    }
-    const char *comp = start + comp_start;
-    size_t comp_len = len - comp_start;
-    size_t stem_len = 0u;
-    while (stem_len < comp_len && comp[stem_len] != '.' && comp[stem_len] != ':') {
-        stem_len++;
-    }
-    while (stem_len > 0u && comp[stem_len - 1u] == ' ') {
-        stem_len--;
-    }
-    return win32_is_reserved_device_stem(comp, stem_len);
 #else
     /* POSIX has no Win32 device namespace or reserved DOS device path names. */
     (void)path;
@@ -607,6 +618,8 @@ const char *nk_fsr1_refusal_event(NkFsr1Refusal reason) {
     switch (reason) {
     case NK_FSR1_REFUSAL_QUEUE_NO_COMPUTE: return NK_FSR1_REFUSAL_PREFIX "queue_no_compute";
     case NK_FSR1_REFUSAL_STARTUP: return NK_FSR1_REFUSAL_PREFIX "startup_failed";
+    case NK_FSR1_REFUSAL_IMAGE_LIMIT: return NK_FSR1_REFUSAL_PREFIX "image_limit";
+    case NK_FSR1_REFUSAL_IMAGE_ALLOCATION: return NK_FSR1_REFUSAL_PREFIX "image_allocation";
     default: return NULL;
     }
 }
@@ -618,9 +631,156 @@ NkFsr1Refusal nk_fsr1_refusal_event_parse(const char *line) {
     const size_t length = strcspn(reason, " \r\n");
     if (event_value_is(reason, length, "queue_no_compute")) return NK_FSR1_REFUSAL_QUEUE_NO_COMPUTE;
     if (event_value_is(reason, length, "startup_failed")) return NK_FSR1_REFUSAL_STARTUP;
-    return NK_FSR1_REFUSAL_NONE;
+    if (event_value_is(reason, length, "image_limit")) return NK_FSR1_REFUSAL_IMAGE_LIMIT;
+    if (event_value_is(reason, length, "image_allocation")) return NK_FSR1_REFUSAL_IMAGE_ALLOCATION;
+    if (!length) return NK_FSR1_REFUSAL_NONE;
+    for (size_t i = 0; i < length; ++i) {
+        if ((unsigned char)reason[i] <= ' ' || reason[i] == '=' || reason[i] == '\x7f')
+            return NK_FSR1_REFUSAL_NONE;
+    }
+    return NK_FSR1_REFUSAL_UNKNOWN;
 }
 #undef NK_FSR1_REFUSAL_PREFIX
+
+#define NK_TWIN_REFUSAL_PREFIX "BOOT_EVENT phase=twin_refused reason="
+const char *nk_twin_refusal_event(NkTwinRefusal reason) {
+    switch (reason) {
+    case NK_TWIN_REFUSAL_FORMAT_BLIT: return NK_TWIN_REFUSAL_PREFIX "format_blit";
+    case NK_TWIN_REFUSAL_STARTUP: return NK_TWIN_REFUSAL_PREFIX "startup_failed";
+    case NK_TWIN_REFUSAL_ALLOCATION: return NK_TWIN_REFUSAL_PREFIX "allocation_failed";
+    default: return NULL;
+    }
+}
+
+NkTwinRefusal nk_twin_refusal_event_parse(const char *line) {
+    const size_t prefix = sizeof(NK_TWIN_REFUSAL_PREFIX) - 1u;
+    if (!line || strncmp(line, NK_TWIN_REFUSAL_PREFIX, prefix) != 0) return NK_TWIN_REFUSAL_NONE;
+    const char *reason = line + prefix;
+    const size_t length = strcspn(reason, " \r\n");
+    if (event_value_is(reason, length, "format_blit")) return NK_TWIN_REFUSAL_FORMAT_BLIT;
+    if (event_value_is(reason, length, "startup_failed")) return NK_TWIN_REFUSAL_STARTUP;
+    if (event_value_is(reason, length, "allocation_failed")) return NK_TWIN_REFUSAL_ALLOCATION;
+    return NK_TWIN_REFUSAL_UNKNOWN;
+}
+#undef NK_TWIN_REFUSAL_PREFIX
+
+#define NK_SAVEDATA_REFUSED_PREFIX "BOOT_EVENT phase=savedata_recovery_refused save="
+#define NK_SAVEDATA_RECOVERED_PREFIX "BOOT_EVENT phase=savedata_recovered save="
+#define NK_SAVEDATA_COUNT_KEY " refused="
+/* A byte a save name carries in an event as it is: printable ASCII, not a space, not the escape
+ * '%' and not a separator. Every other byte is written %XX. */
+static bool savedata_event_name_byte(unsigned char c) {
+    return c > ' ' && c < 0x7fu && c != '%' && c != '=' && c != '/' && c != '\\';
+}
+
+static int savedata_event_hex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+size_t nk_savedata_event_format(NkSavedataEvent kind, const char *name, unsigned long refused,
+                                char *out, size_t out_size) {
+    static const char hex[] = "0123456789ABCDEF";
+    if (!out || out_size == 0u) return 0u;
+    out[0] = '\0';
+    const char *prefix = kind == NK_SAVEDATA_EVENT_REFUSED ? NK_SAVEDATA_REFUSED_PREFIX
+                       : kind == NK_SAVEDATA_EVENT_RECOVERED ? NK_SAVEDATA_RECOVERED_PREFIX : NULL;
+    if (!prefix || !name || !name[0] || strlen(name) >= NK_SAVEDATA_EVENT_NAME_MAX) return 0u;
+    size_t used = strlen(prefix);
+    if (used >= out_size) return 0u;
+    memcpy(out, prefix, used);
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        const size_t need = savedata_event_name_byte(*p) ? 1u : 3u;
+        if (used + need >= out_size) {
+            out[0] = '\0';
+            return 0u;
+        }
+        if (need == 1u) {
+            out[used++] = (char)*p;
+        } else {
+            out[used++] = '%';
+            out[used++] = hex[*p >> 4];
+            out[used++] = hex[*p & 0x0fu];
+        }
+    }
+    const int n = snprintf(out + used, out_size - used, NK_SAVEDATA_COUNT_KEY "%lu", refused);
+    if (n < 0 || (size_t)n >= out_size - used) {
+        out[0] = '\0';
+        return 0u;
+    }
+    return used + (size_t)n;
+}
+
+NkSavedataEvent nk_savedata_event_parse(const char *line, char *name, size_t name_size,
+                                        unsigned long *refused) {
+    if (name && name_size) name[0] = '\0';
+    if (refused) *refused = 0ul;
+    if (!line || !name || name_size == 0u || !refused) return NK_SAVEDATA_EVENT_NONE;
+    NkSavedataEvent kind = NK_SAVEDATA_EVENT_NONE;
+    size_t prefix = 0u;
+    if (strncmp(line, NK_SAVEDATA_REFUSED_PREFIX, sizeof(NK_SAVEDATA_REFUSED_PREFIX) - 1u) == 0) {
+        kind = NK_SAVEDATA_EVENT_REFUSED;
+        prefix = sizeof(NK_SAVEDATA_REFUSED_PREFIX) - 1u;
+    } else if (strncmp(line, NK_SAVEDATA_RECOVERED_PREFIX,
+                       sizeof(NK_SAVEDATA_RECOVERED_PREFIX) - 1u) == 0) {
+        kind = NK_SAVEDATA_EVENT_RECOVERED;
+        prefix = sizeof(NK_SAVEDATA_RECOVERED_PREFIX) - 1u;
+    } else {
+        return NK_SAVEDATA_EVENT_NONE;
+    }
+    const char *at = line + prefix;
+    size_t length = 0u;
+    bool bad = false;
+    while (*at && *at != ' ' && *at != '\r' && *at != '\n') {
+        unsigned char c = (unsigned char)*at;
+        size_t step = 1u;
+        if (c == '%') {
+            const int hi = savedata_event_hex(at[1]);
+            const int lo = hi < 0 ? -1 : savedata_event_hex(at[2]);
+            if (lo < 0) {
+                bad = true;
+                break;
+            }
+            c = (unsigned char)((hi << 4) | lo);
+            step = 3u;
+        } else if (!savedata_event_name_byte(c)) {
+            bad = true;
+            break;
+        }
+        if (c == '\0' || length + 1u >= name_size || length + 1u >= NK_SAVEDATA_EVENT_NAME_MAX) {
+            bad = true;
+            break;
+        }
+        name[length++] = (char)c;
+        at += step;
+    }
+    unsigned long count = 0ul;
+    bool digits = false;
+    if (!bad && length > 0u &&
+        strncmp(at, NK_SAVEDATA_COUNT_KEY, sizeof(NK_SAVEDATA_COUNT_KEY) - 1u) == 0) {
+        at += sizeof(NK_SAVEDATA_COUNT_KEY) - 1u;
+        for (; *at >= '0' && *at <= '9'; ++at) {
+            const unsigned long digit = (unsigned long)(*at - '0');
+            if (count > (ULONG_MAX - digit) / 10ul) {
+                digits = false;
+                break;
+            }
+            count = count * 10ul + digit;
+            digits = true;
+        }
+    }
+    if (!digits || (*at && *at != ' ' && *at != '\r' && *at != '\n')) {
+        name[0] = '\0';
+        return NK_SAVEDATA_EVENT_NONE;
+    }
+    name[length] = '\0';
+    *refused = count;
+    return kind;
+}
+#undef NK_SAVEDATA_REFUSED_PREFIX
+#undef NK_SAVEDATA_RECOVERED_PREFIX
+#undef NK_SAVEDATA_COUNT_KEY
 
 static const char *const k_render_effect_names[NK_RENDER_EFFECT_COUNT] = {
     "stencil", "color_test", "logic_op", "write_mask", "ram_fb", "wide_stride", "mips", "line",

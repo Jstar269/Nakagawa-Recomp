@@ -171,6 +171,7 @@
     X("SR_HEAP_DIAG", "flag-presence", "off", "recomp.c", "When set, prints live heap blocks and rejected foreign frees to stderr.") \
     X("SR_HEAP_REUSE_OFF", "flag-presence", "off (heap free-list reuse enabled)", "recomp.c", "Disables guest heap block reuse so free is a no-op, restoring bump-only allocation.") \
     X("SR_HEAP_WATCH", "flag-presence", "off", "recomp.c", "Tracks first writes to freed allocator headers and reports them to stderr.") \
+    X("SR_HIGH_CONTRAST_FOCUS", "string", "Automatic (system setting)", "gui.c,overlay/overlay_host.c", "Player's high-contrast focus choice for the in-game UI, falling back to the platform preference.") \
     X("SR_HLELOG", "flag-presence", "off", "debug.h,hle.c", "Enables general HLE call logging.") \
     X("SR_HLE_DIAGNOSTICS", "flag-presence", "off", "title_config.c", "When set, enables HLE diagnostics if the title config has a valid diagnostics profile.") \
     X("SR_HOST_TIME_ZONE", "string", "unset (time zone keeps its seed)", "hle.c", "Host time zone as <minutes>,<0|1> (offset and daylight flag); invalid values are ignored with a message.") \
@@ -181,6 +182,7 @@
     X("SR_IOLOG", "flag-presence", "off", "debug.h,hle_data.c,hle_io.c", "When set, logs file I/O operations to stderr and enables the file-system debug category.") \
     X("SR_LAUNCHER_DISPLAY_BOUNDS", "list", "unset (primary display)", "gpu_sdl3vk/sdl3vk.c,gui.c", "Display bounds as x,y,w,h used to open the launcher window on a chosen display.") \
     X("SR_LOADSTATE", "path", "unset (no state is loaded)", "cheats.c,replay_checkpoint.c", "Loads a save state (#2146): the run replays it, checks the guest state at its frame, prints a LOADSTATE_ verdict and goes live; needs SR_DETERMINISTIC_CLOCK=1.") \
+    X("SR_LOCAL_PLAY_HOST", "string", "unset (not hosting)", "hle_network.c", "Local play: address/prefix this game hosts on (the address in SR_ADHOC_SERVER); empty: nothing listens.") \
     X("SR_LOOSE_CONTENT_ROOTS", "list", "unset (no loose content roots)", "hle_thread_selftest.c", "Serialized list of extra loose-content root directories bound alongside the primary root.") \
     X("SR_MASTER_VOLUME", "number", "100", "audio_sdl3.c", "Master audio volume as a percentage, converted to a gain by the audio backend.") \
     X("SR_MEMSTICK", "path", "memstick", "hle_thread_selftest.c,vfs_path.h", "Host directory that serves as the guest ms0: memory stick root.") \
@@ -275,6 +277,7 @@
     X("SR_TEX_SCALE", "string", "unset", "ace.c", "Retired (texture scaling is the SR_ACE line's texscale=2..6 key): any non-empty value refuses the run at start with a line that names the key.") \
     X("SR_TEX_SCALE_BUDGET_MB", "number", "512", "gpu_sdl3vk/tex_scale.c", "GPU memory, in MiB, the scaled texture copies may use; past it a texture is drawn unscaled.") \
     X("SR_THLOG", "flag-presence", "off", "debug.h,sched.c", "Enables scheduler and thread logging, including the sched debug class.") \
+    X("SR_TOUCH_PAD", "string", "on (Android only)", "gpu_sdl3vk/sdl3vk.c", "0 or off turns the Android on-screen touch pad off: fingers press no PSP buttons and no pad is drawn. Desktop builds route no touch either way.") \
     X("SR_TRACE", "path", "logs/trace_window.txt", "flight_recorder.c", "Output file for the PC trace window; used only when SR_TRACE_PC is set.") \
     X("SR_TRACE_F", "list", "unset", "flight_recorder.c", "Comma list of FPU register indices (0..31) whose absolute value each trace-window record carries.") \
     X("SR_TRACE_LIMIT", "number", "0 (no limit)", "flight_recorder.c", "Records the trace window writes before it completes (base 0); a malformed count refuses the window.") \

@@ -4036,7 +4036,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         )
         # Sequential probe.c and HLE cases use distinct numbered ranges. The count and
         # the id set are exact: a probe PR bumps both, and an accidental removal fails here.
-        self.assertEqual(len(routes), 175)
+        self.assertEqual(len(routes), 184)
         names = [name for name, _ in routes]
         ids = [int(case_id) for _, case_id in routes]
         self.assertEqual(len(names), len(set(names)))
@@ -4044,8 +4044,10 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(set(range(1, 79)) | set(range(90, 106)) | {180} | {106, 107, 108, 109}
                          | {110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
                             127}
-                         | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 202, 203}
-                         | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195},
+                         | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
+                         | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
+                         | {196, 197, 198, 199}
+                         | {204, 206, 207},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -4069,6 +4071,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("vfpu-compare"), "68")
         self.assertEqual(routes.get("sas-init"), "117")
         self.assertEqual(routes.get("at3-delay-sweep"), "150")
+        self.assertEqual(routes.get("at3-synth-sweep"), "177")
         self.assertEqual(routes.get("mpeg-ycbcr"), "151")
         self.assertEqual(routes.get("sas-adsr"), "152")
         self.assertEqual(routes.get("sas-mix"), "155")
@@ -5024,6 +5027,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 # timer-order case from 22b027f6, the audio SRC case from 7fc1641e.
                 "PSP-VFPU-TRANSCENDENTAL-001", "PSP-HLE-TIMER-ORDER-001",
                 "PSP-HLE-AUDIO-SRC-001",
+                # The 2026-12-12 WLAN-off run of case 204 at bfbfc20d63b1 (#4084).
+                "PSP-HLE-ADHOCCTL-SWITCH-001",
                 # The 2026-10-16 acceptance-eligible PSP-3000 VMIR3 run.
                 "PSP-VRAM-MIRROR-001",
                 # The 2026-11-02 game-context run of eded11ac.
@@ -5116,11 +5121,16 @@ class PspDmacProbeTests(unittest.TestCase):
                 # The 2026-11-17 (UTC) acceptance-eligible safe-scalar (#2640, boot 221, XMB context)
                 # run of 86279e852.
                 "PSP-SAFE-SCALAR-001",
+                # The 2026-12-08 hle-module-nostart (#3939, boot 302, XMB context) run of
+                # ef9efd3df.
+                "PSP-HLE-MODULE-NOSTART-001",
                 # The 2026-12-08 partition-place (#3908, boot 303, XMB context) run of d40719a76.
                 "PSP-KERNEL-PARTITION-001",
                 # The 2026-12-09 (UTC) partition-frag (boot 311, 107f1fcdc) and partition-high-frag
                 # (boot 313, 3eb42d6dc) runs (#4050, XMB context).
                 "PSP-KERNEL-PARTITION-002", "PSP-KERNEL-PARTITION-003",
+                # The 2026-12-09 (UTC) ge-transfer-mirror (#3578, boot 314, game context) run of beabf427d.
+                "PSP-GE-XFER-MIRROR-001",
             },
         )
         self.assertEqual(
@@ -7001,6 +7011,20 @@ def _c_code(text: str) -> str:
     return re.sub(r"//[^\n]*", "", text)
 
 
+_C_LITERAL_OR_COMMENT_RE = re.compile(
+    r"'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\"|/\*.*?\*/|//[^\n]*", re.S)
+
+
+def _c_comments_blanked(text: str) -> str:
+    """The C text with each comment's characters, except its newlines, replaced by spaces, so
+    every offset and line number is still the source's. String and character literals are kept
+    as written."""
+    def blank(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return re.sub(r"[^\n]", " ", token) if token.startswith("/") else token
+    return _C_LITERAL_OR_COMMENT_RE.sub(blank, text)
+
+
 def _c_close(text: str, open_at: int) -> int:
     """Index of the bracket that closes the one at open_at; string literals are skipped."""
     closer = {"(": ")", "{": "}", "[": "]"}[text[open_at]]
@@ -7300,9 +7324,18 @@ class HleMeasureProbeTests(unittest.TestCase):
     TABLE_FAMILIES = (
         ("hle-utility-none", 140, "hle_utility_none", "hle_utility_imports.S",
          "HLE_CASE_UTILITY_NONE", "PSP-HLE-UTILITY-NONE-001"),
+        # #4084: rows written through k_hle_sw_rows; HleAdhocctlSwitchProbeTests checks them.
+        ("hle-adhocctl-switch", 204, "hle_adhocctl_switch", "hle_utility_imports.S",
+         "HLE_CASE_ADHOCCTL_SWITCH", "PSP-HLE-ADHOCCTL-SWITCH-001"),
+        # #4740: rows written through k_hle_pdp_rows; HleAdhocPdpProbeTests checks them.
+        ("hle-adhoc-pdp", 207, "hle_adhoc_pdp", "hle_utility_imports.S",
+         "HLE_CASE_ADHOC_PDP", "PSP-HLE-ADHOC-PDP-001"),
         # #279: 102 records named in a literal table, k_hle_arest_names.
         ("hle-audio-rest", 159, "hle_audio_rest", None,
          "HLE_CASE_AUDIO_REST", "PSP-HLE-AUDIO-REST-001"),
+        # #2361: 170 records named in a literal table, k_hle_ashort_names.
+        ("hle-audio-rest-short", 206, "hle_audio_rest_short", None,
+         "HLE_CASE_AUDIO_REST_SHORT", "PSP-HLE-AUDIO-REST-002"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -7338,6 +7371,10 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #341 part 2: loads the helper PRX of case 172 (probe_hle_self_stop_helper.c).
         ("hle-self-stop-unload", 167, "hle_self_stop_unload", None,
          "HLE_CASE_SELF_STOP", "PSP-HLE-SELFSTOP-001"),
+        # #3939: loads the three no-start helper PRXs of cases 197-199
+        # (probe_hle_nostart_helper.c).
+        ("hle-module-nostart", 196, "hle_module_nostart", None,
+         "HLE_CASE_MODULE_NOSTART", "PSP-HLE-MODULE-NOSTART-001"),
         # #1892: PSP_O_TRUNC on one probe-owned ms0: file; links the CRT's sceUtility pair only.
         ("hle-io-trunc", 105, "hle_io_trunc", "hle_utility_imports.S",
          "HLE_CASE_IO_TRUNC", "PSP-HLE-IO-TRUNC-001"),
@@ -7474,6 +7511,16 @@ class HleMeasureProbeTests(unittest.TestCase):
             "nkUtilGamedataInstallUpdate": 0x4AECD179,
             "nkUtilGamedataInstallShutdownStart": 0x32E32DCB,
         },
+        # hle-adhocctl-switch: the net module pair and no dialog call.
+        ("hle_utility_imports.S", 204): {
+            "sceUtilityLoadNetModule": 0x1579A159,
+            "sceUtilityUnloadNetModule": 0x64D50C56,
+        },
+        # hle-adhoc-pdp: the same net module pair and no dialog call.
+        ("hle_utility_imports.S", 207): {
+            "sceUtilityLoadNetModule": 0x1579A159,
+            "sceUtilityUnloadNetModule": 0x64D50C56,
+        },
     }
     # Calls supplied by the SDK's default IO/audio libraries, not by the hand-written
     # ThreadMan import block. Libc and CRT helpers are not sce-prefixed.
@@ -7485,6 +7532,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         "sceKernelStdin", "sceKernelStdout", "sceKernelStderr",
         "sceAudioChReserve", "sceAudioChRelease", "sceAudioOutputBlocking",
         "sceAudioGetChannelRestLen", "sceAudioGetChannelRestLength",
+        # hle-audio-rest-short: the Output2 blocking output and its rest query.
+        "sceAudioOutput2OutputBlocking", "sceAudioOutput2GetRestSample",
         # hle-nickname-limit: the seven read-only registry calls, linked from -lpspreg and
         # pinned by the Makefile's --exact-library sceReg gate.
         "sceRegOpenRegistry", "sceRegCloseRegistry", "sceRegOpenCategory",
@@ -7492,6 +7541,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         # hle-self-stop-unload: the module manager calls the probe makes on its helper PRX.
         "sceKernelLoadModule", "sceKernelStartModule", "sceKernelStopModule",
         "sceKernelUnloadModule", "sceKernelGetModuleIdByAddress",
+        # hle-module-nostart: the module query it makes on each helper instance.
+        "sceKernelQueryModuleInfo",
         # hle-utility-dialogs: the vblank counter, the UMD presence check, the directory calls
         # of its gamedata precheck and cleanup, and the net libraries' Init/Term pairs.
         "sceDisplayGetVcount", "sceUmdCheckMedium",
@@ -7503,6 +7554,16 @@ class HleMeasureProbeTests(unittest.TestCase):
         "sceNetInit", "sceNetTerm", "sceNetInetInit", "sceNetInetTerm",
         "sceNetApctlInit", "sceNetApctlTerm", "sceNetAdhocInit", "sceNetAdhocTerm",
         "sceNetAdhocctlInit", "sceNetAdhocctlTerm",
+        # hle-adhocctl-switch: the ad hoc control calls and the WLAN switch pair, linked from
+        # -lpspnet_adhocctl and -lpspwlan and pinned by the Makefile's --exact-library gates.
+        "sceNetAdhocctlAddHandler", "sceNetAdhocctlDelHandler", "sceNetAdhocctlGetState",
+        "sceNetAdhocctlCreate", "sceNetAdhocctlConnect", "sceNetAdhocctlScan",
+        "sceNetAdhocctlDisconnect", "sceNetAdhocctlGetScanInfo",
+        "sceWlanGetSwitchState", "sceWlanDevIsPowerOn",
+        # hle-adhoc-pdp: the local address and the PDP calls, linked from -lpspnet and
+        # -lpspnet_adhoc and pinned by the Makefile's --exact-library gates.
+        "sceNetGetLocalEtherAddr", "sceNetAdhocPdpCreate", "sceNetAdhocPdpDelete",
+        "sceNetAdhocPdpSend", "sceNetAdhocPdpRecv", "sceNetAdhocGetPdpStat",
     })
     MEASURED_CALL_RE = re.compile(
         r"\b(sceKernel(?:ReferSystemStatus|ReferFplStatus|CreateFpl|TryAllocateFpl|FreeFpl|"
@@ -7653,12 +7714,19 @@ class HleMeasureProbeTests(unittest.TestCase):
         pairs = re.findall(r"else ifeq \(\$\(CASE\),(hle-[a-z0-9-]+)\)\nCASE_ID = (\d+)",
                            self.makefile)
         # The HLE issue cells (106-107) are routed too, from their own source.
-        # The self stop-unload helper PRX (case 172) is built from its own source, not a family.
-        registered = (*self.ALL_FAMILIES, *HleIssuesProbeTests.CASES, ("hle-self-stop-helper", 172))
+        # The self stop-unload helper PRX (case 172) and the no-start helper PRXs (cases 197-199)
+        # are built from their own sources, not families.
+        registered = (*self.ALL_FAMILIES, *HleIssuesProbeTests.CASES, ("hle-self-stop-helper", 172),
+                      ("hle-nostart-helper", 197), ("hle-stoponly-helper", 198),
+                      ("hle-nostart-lib-helper", 199))
         self.assertEqual(sorted(pairs),
                          sorted((case, str(case_id)) for case, case_id, *_ in registered))
         all_ids = re.findall(r"^CASE_ID = (\d+)$", self.makefile, re.MULTILINE)
         self.assertEqual(len(all_ids), len(set(all_ids)), "duplicate CASE_ID in Makefile")
+
+    def test_module_nostart_is_an_observation_case(self) -> None:
+        # Every PSP-HLE-MODULE-NOSTART-001 record is an unconditional PASS observation (#3939).
+        self.assertIn("hle-module-nostart", parse_golden.HLE_OBSERVATION_CASES)
 
     def test_each_family_links_the_probe_threadman_block_and_only_its_own_block(self) -> None:
         for case, _cid, stem, block, _macro, _test in self.ALL_FAMILIES:
@@ -7723,13 +7791,14 @@ class HleMeasureProbeTests(unittest.TestCase):
         hle-sysparam can import no savedata call."""
         block = "hle_utility_imports.S"
         self.assertEqual(re.findall(r"^#if PSP_ORACLE_CASE == (\d+)$", self._block_text(block),
-                                    re.MULTILINE), ["104", "180", "140", "161", "166", "189", "190", "191"])
+                                    re.MULTILINE), ["104", "180", "140", "161", "166", "189", "190", "191", "204", "207"])
         self.assertIn("#define HLE_CASE_SAVEDATA_GETSIZE 104\n", self.probe)
         self.assertIn("else ifeq ($(CASE),hle-savedata-getsize)\nCASE_ID = 104\n", self.makefile)
         users = [(case, case_id) for case, case_id, _stem, linked, _macro, _test
                  in self.ALL_FAMILIES if linked == block]
         self.assertEqual(users, [("hle-sysparam", 95), ("hle-savedata-getsize", 104),
-                                 ("hle-utility-none", 140), ("hle-savedata-nodata", 180),
+                                 ("hle-utility-none", 140), ("hle-adhocctl-switch", 204),
+                                 ("hle-adhoc-pdp", 207), ("hle-savedata-nodata", 180),
                                  ("hle-utility-dialogs", 161),
                                  ("hle-utility-netconf-sharing", 166),
                                  ("hle-utility-attended-netconf", 189),
@@ -7836,9 +7905,36 @@ class HleMeasureProbeTests(unittest.TestCase):
         self.assertEqual(unstepped, [f"line {copied.count(chr(10), 0, copied.rindex(clock)) + 1} "
                                      f"has no hle_step before it: {clock.strip()}"])
 
+    def test_a_comment_is_neither_a_measured_call_nor_a_step(self) -> None:
+        # An API example in a comment is prose, not a call, and needs no step ...
+        commented = (self.probe + "\n/* For example sceAudioChReserve(-1, F, stereo), then\n"
+                     "   sceKernelDelayThread(1000). */\n// sceAudioOutput2Release() too\n")
+        self.assertEqual(self._unstepped_measured_lines(commented)[0], [])
+        # ... and a step written only in a comment does not cover the call after it.
+        call = "    sceKernelDelayThread(1000);"
+        stepless = (self.probe + "\nstatic void hle_commented_step(void)\n{\n"
+                    "    /* hle_step(\"commented\"); */\n    // hle_step(\"commented\");\n" + call + "\n}\n")
+        self.assertEqual(self._unstepped_measured_lines(stepless)[0],
+                         [f"line {stepless.count(chr(10), 0, stepless.rindex(call)) + 1} "
+                          f"has no hle_step before it: {call.strip()}"])
+
+    def test_a_writer_anywhere_in_the_audio_short_measurement_is_refused(self) -> None:
+        # The hle-audio-rest-short exemption is the whole of hle_ashort_measure, its release
+        # retry included, and holds only while that function writes nothing to host0.
+        anchor = "        run->tries = t + 1u;\n"
+        self.assertEqual(self.probe.count(anchor), 1)
+        for writer in ('hle_step("retry");', 'hle_record("retry", "PASS", 0, NULL, 0);',
+                       'hle_skip("retry", 1);', 'hle_write("retry\\n", 0);'):
+            with self.subTest(writer=writer):
+                mutant = self.probe.replace(anchor, anchor + f"        {writer}\n")
+                with self.assertRaises(AssertionError):
+                    self._unstepped_measured_lines(mutant)
+
     def _unstepped_measured_lines(self, probe: str) -> tuple[list[str], int]:
         """Measured calls of probe_hle_measure.c with no hle_step in the three lines before
-        them, outside the exempt spans, and how many calls were checked."""
+        them, outside the exempt spans, and how many calls were checked. Comments are blanked
+        first (line numbers kept): a call or a step named in a comment is neither."""
+        probe = _c_comments_blanked(probe)
         lines = probe.splitlines()
         callback_start = probe.index("static void hle_timer_order_capture(")
         callback_lines = (probe.count("\n", 0, callback_start),
@@ -7858,11 +7954,34 @@ class HleMeasureProbeTests(unittest.TestCase):
             self.assertNotIn(writer, arest[reserve:release])
         arest_lines = (probe.count("\n", 0, arest_start + reserve),
                        probe.count("\n", 0, arest_start + release))
+        # hle-audio-rest-short (#2361) does the same for each of its sections, with blocks of
+        # 5.8 ms. hle_ashort_measure holds the whole measurement, from the reserve through the
+        # release retry, and writes nothing; its one caller writes the section's step right
+        # before calling it. The exempt span is that function and nothing else.
+        ashort_start = probe.index("static void hle_ashort_measure(")
+        ashort_end = probe.index("\n}\n", ashort_start)
+        ashort = probe[ashort_start:ashort_end]
+        self.assertIn("sceAudioChReserve(", ashort)
+        self.assertIn("sceAudioSRCChRelease()", ashort)
+        for writer in ("hle_step(", "hle_write(", "hle_record(", "hle_skip(", "hle_emit("):
+            self.assertNotIn(writer, ashort)
+        self.assertEqual(probe.count("hle_ashort_measure("), 2)
+        self.assertIn('snprintf(step, sizeof(step), "audio-short-%s-run", label);\n'
+                      "    hle_step(step);\n    struct hle_ashort_run run;\n"
+                      "    hle_ashort_measure(kind, frames, &run);\n", probe)
+        ashort_lines = (probe.count("\n", 0, ashort_start), probe.count("\n", 0, ashort_end))
         # hle-io-trunc's it_st() is a sceIoGetstat helper; every call to it runs inside a cell
         # that has already written its step.
         it_st_start = probe.index("static uint32_t it_st(void)")
         it_st_lines = (probe.count("\n", 0, it_st_start),
                        probe.count("\n", 0, probe.index("\n}\n", it_st_start)))
+        # hle-adhoc-pdp's send and receive helpers: a host0 write between two sends of a burst
+        # would change what the burst measures, so each caller writes its cell's step first.
+        pdp_start = probe.index("static int hle_pdp_send(int id, uint16_t port, uint32_t len)")
+        pdp_end = probe.index("\n}\n", probe.index("static int hle_pdp_recv(", pdp_start))
+        for writer in ("hle_step(", "hle_write(", "hle_record(", "hle_skip("):
+            self.assertNotIn(writer, probe[pdp_start:pdp_end])
+        pdp_lines = (probe.count("\n", 0, pdp_start), probe.count("\n", 0, pdp_end))
         checked = 0
         unstepped: list[str] = []
         for index, line in enumerate(lines):
@@ -7870,10 +7989,14 @@ class HleMeasureProbeTests(unittest.TestCase):
                 continue
             if self.PROTOTYPE_LINE_RE.fullmatch(line):
                 continue  # a whole-line prototype, not a call
+            if pdp_lines[0] <= index <= pdp_lines[1]:
+                continue  # called only after its cell's step (above)
             if callback_lines[0] <= index <= callback_lines[1] and callback_clock_line in line:
                 continue  # the callback samples time; host logging is unsafe there
             if arest_lines[0] <= index <= arest_lines[1]:
                 continue  # covered by the run's one step (above)
+            if ashort_lines[0] <= index <= ashort_lines[1]:
+                continue  # covered by the section's one step (above)
             if it_st_lines[0] <= index <= it_st_lines[1]:
                 continue  # called only inside a stepped hle-io-trunc cell (above)
             checked += 1
@@ -8096,6 +8219,54 @@ class HleMeasureProbeTests(unittest.TestCase):
         for name in names:
             expected = 3 if name.endswith("-reserve") else 4 if name.endswith("-drain") else 5
             self.assertEqual(counts[name], expected, name)
+
+    def test_audio_rest_short_table_follows_the_registry(self) -> None:
+        """hle-audio-rest-short (#2361) names its records in k_hle_ashort_names: the table is the
+        registry's order, five sections of a reserve, 32 blocks and a drain, and the reserve, block
+        and drain records carry 3, 5 and 5 out words."""
+        section = self._section("HLE_CASE_AUDIO_REST_SHORT")
+        table = section[section.index(
+            "k_hle_ashort_names[HLE_ASHORT_SECTIONS][HLE_ASHORT_BLOCKS + 2u] = {"):]
+        names = re.findall(r'"(audio-short-[a-z0-9-]+)"', table[:table.index("};")])
+        spec, counts = CAMPAIGN_PROBE_CASES["hle-audio-rest-short"]
+        self.assertEqual(names, list(spec.semantic_cases))
+        self.assertEqual(len(names), 170)
+        self.assertEqual(spec.terminal_case, "hle-audio-rest-short-done")
+        self.assertIn("#define HLE_ASHORT_SECTIONS 5u", section)
+        self.assertIn("#define HLE_ASHORT_BLOCKS 32u", section)
+        flat = " ".join(section.split())
+        for call, words in (('hle_record(names[0], run.reserved < 0 ? "FAIL" : "PASS", (uint32_t)run.reserved, reserve, 3);', 3),
+                            ('hle_skip(names[0], 3);', 3),
+                            ('hle_record(names[1u + b], "PASS", s_hle_ashort_rc[b], out, 5);', 5),
+                            ('hle_skip(names[1u + b], 5);', 5),
+                            ('hle_record(names[1u + HLE_ASHORT_BLOCKS], drained && released ? "PASS" : "FAIL", '
+                             '(uint32_t)run.release_rc, drain, 5);', 5),
+                            ('hle_skip(names[1u + HLE_ASHORT_BLOCKS], 5);', 5)):
+            with self.subTest(call=call):
+                self.assertIn(call, flat)
+                self.assertTrue(call.endswith(f", {words});"), call)
+        for name in names:
+            expected = 3 if name.endswith("-reserve") else 5
+            self.assertEqual(counts[name], expected, name)
+        # The sections run in the table's order, each with the shape its records name; a section
+        # left outstanding by an earlier one runs none of its calls, and the run's result is
+        # whether every reservation was released (AudioRestShortHostTests runs each path).
+        self.assertEqual(
+            re.findall(r'clean = hle_ashort_section\((\d)u, "([a-z0-9-]+)", (HLE_ASHORT_\w+), (\d+)u, '
+                       r'clean\);', section),
+            [("0", "ch256", "HLE_ASHORT_REGULAR", "256"), ("1", "ch768", "HLE_ASHORT_REGULAR", "768"),
+             ("2", "out2-256", "HLE_ASHORT_OUTPUT2", "256"), ("3", "out2-768", "HLE_ASHORT_OUTPUT2", "768"),
+             ("4", "src768", "HLE_ASHORT_SRC", "768")])
+        self.assertIn("return clean;", section)
+        # The drain and the release retry are bounded by count, not by time: at most
+        # HLE_ASHORT_DRAIN_POLLS delayed polls after the first read, and at most
+        # HLE_ASHORT_RELEASE_TRIES attempts with a 1 ms delay between two. Nothing bounds a
+        # blocking output's own wait; the source cannot establish a wall-clock limit.
+        self.assertIn("polls < HLE_ASHORT_DRAIN_POLLS; polls++)", section)
+        self.assertIn("t < HLE_ASHORT_RELEASE_TRIES; t++)", section)
+        self.assertRegex(section, r"#define HLE_ASHORT_DRAIN_POLLS 500u")
+        self.assertRegex(section, r"#define HLE_ASHORT_RELEASE_TRIES 500u")
+        self.assertNotIn("while (", section)
 
     def test_a_count_mutant_is_refused_by_the_same_comparison(self) -> None:
         """Mutant: the no-slot create record declares one out word where it writes two."""
@@ -13550,6 +13721,18 @@ class GeSampleProbeTests(unittest.TestCase):
             "    if (s_solid_restore_pending) return 1;\n"
             "#endif\n",
         )
+        # ge-transfer-mirror (#3578) refuses the same way while one of its lists may be queued,
+        # each refusal right after the solid-triangle one.
+        mirror_only = (
+            "#if PSP_ORACLE_CASE == GE_CASE_TRANSFER_MIRROR\n"
+            "    /* A list of this PRX may still be queued: the GE would read freed memory. */\n"
+            "    if (s_gx_pending) return 1;\n"
+            "#endif\n",
+            "#if PSP_ORACLE_CASE == GE_CASE_TRANSFER_MIRROR\n"
+            "    if (s_gx_pending) return 1;\n"
+            "#endif\n",
+        )
+        solid_only = (solid_only[0] + mirror_only[0], solid_only[1] + mirror_only[1])
         after = (
             "    (void)argp;\n",
             "    if (sceKernelWaitThreadEnd(main_thread, &timeout) < 0) {\n"
@@ -17640,6 +17823,1024 @@ class HleUtilityNoneProbeTests(unittest.TestCase):
         self.assertNotIn("InitStart(", section)
 
 
+_ADHOC_SWITCH_HOST_STUBS = r"""
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef unsigned SceSize;
+typedef unsigned SceUInt;
+typedef int SceUID;
+typedef int (*SceKernelThreadEntry)(SceSize, void *);
+struct productStruct { int type; char product[9]; };
+#define THREAD_ATTR_USER 1
+#define PSP_NET_MODULE_COMMON 1
+#define PSP_NET_MODULE_ADHOC 2
+#define HLE_MAX_WORDS 24u
+#define HLE_SENTINEL 0xA5A5A5A5u
+
+static int worker, worker_active;
+static const char *scenario;
+static SceKernelThreadEntry entry;
+static jmp_buf watchdog;
+static unsigned remaining_us, now;
+
+/* Synthetic time, advanced at PSP call boundaries on the worker. */
+static void work(unsigned us)
+{
+    if (us > remaining_us) longjmp(watchdog, 1);
+    remaining_us -= us;
+    now += us;
+}
+static int sceKernelCreateThread(const char *name, SceKernelThreadEntry fn, int priority,
+                                 int stack, int attr, void *options)
+{
+    (void)name; (void)priority; (void)stack; (void)attr; (void)options;
+    entry = fn;
+    return ++worker;
+}
+static int sceKernelStartThread(int id, int size, void *arg)
+{
+    (void)id; (void)size; (void)arg;
+    return 0;
+}
+static int sceKernelWaitThreadEnd(int id, unsigned *timeout)
+{
+    (void)id;
+    remaining_us = *timeout;
+    worker_active = 1;
+    if (setjmp(watchdog) != 0) {
+        worker_active = 0;
+        return -1;
+    }
+    const int rc = entry(0, NULL);
+    worker_active = 0;
+    return rc;
+}
+static int sceKernelDeleteThread(int id) { (void)id; return 0; }
+static int sceKernelTerminateDeleteThread(int id) { printf("terminated %d\n", id); return 0; }
+static uint32_t sceKernelGetSystemTimeLow(void) { return now; }
+static int sceDisplayWaitVblankStart(void) { work(16666u); return 0; }
+static int sceWlanGetSwitchState(void) { return 1; }
+static int sceWlanDevIsPowerOn(void)
+{
+    if (worker == 2 && strcmp(scenario, "teardown-timeout") == 0) longjmp(watchdog, 1);
+    return 0;
+}
+static void hle_step(const char *step) { (void)step; }
+static void interrupt_staging(const char *point)
+{
+    if (worker_active && worker == 1 && strcmp(scenario, point) == 0)
+        longjmp(watchdog, 1);
+}
+static void hle_record(const char *id, const char *status, uint32_t result,
+                       const uint32_t *out, uint32_t count)
+{
+    /* Reproduce watchdog interruption at the old first worker-side write boundary. */
+    if (worker_active && strcmp(scenario, "record-timeout") == 0 &&
+        strcmp(id, "adhocsw-switch-begin") == 0) longjmp(watchdog, 1);
+    printf("row %s %s %08x", id, status ? status : "(null)", (unsigned)result);
+    for (uint32_t i = 0; i < count; i++) printf(" %08x", (unsigned)out[i]);
+    putchar('\n');
+}
+static int sceUtilityLoadNetModule(int id)
+{
+    if (strcmp(scenario, "record-timeout") == 0) longjmp(watchdog, 1);
+    return id == PSP_NET_MODULE_ADHOC && strcmp(scenario, "failed-load") == 0 ? -1 : 0;
+}
+static int sceNetInit(int a, int b, int c, int d, int e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return 0;
+}
+static int sceNetAdhocInit(void) { return 0; }
+static int sceNetAdhocctlInit(int a, int b, struct productStruct *p)
+{
+    (void)a; (void)b; (void)p;
+    return 0;
+}
+static int sceNetAdhocctlAddHandler(void (*fn)(int, int, void *), void *arg)
+{
+    (void)fn; (void)arg;
+    return 3;
+}
+static int sceNetAdhocctlGetState(int *state) { *state = 0; return 0; }
+static int sceNetAdhocctlCreate(const char *name) { (void)name; return 0; }
+static int sceNetAdhocctlConnect(const char *name) { (void)name; return 0; }
+static int sceNetAdhocctlDisconnect(void) { return 0; }
+static int sceNetAdhocctlScan(void) { return 0; }
+static int sceNetAdhocctlGetScanInfo(int *n, void *data) { (void)data; *n = 0; return 0; }
+static int sceNetAdhocctlDelHandler(int id) { (void)id; work(1000000u); return 0; }
+static int sceNetAdhocctlTerm(void) { work(1000000u); return 0; }
+static int sceNetAdhocTerm(void) { work(1000000u); return 0; }
+static int sceNetTerm(void) { work(1000000u); return 0; }
+static int sceUtilityUnloadNetModule(int id) { (void)id; work(1000000u); return 0; }
+"""
+
+
+class HleAdhocctlSwitchProbeTests(unittest.TestCase):
+    """CASE=hle-adhocctl-switch (204, PSP-HLE-ADHOCCTL-SWITCH-001): #4084's ad hoc control calls
+    with the WLAN switch as the run finds it. It may run with nobody at the console, so the
+    source must keep every wait bounded, run the calls on a worker the main thread can end, run
+    the teardown either way, and call no import of a module that did not load."""
+
+    probe: ClassVar[str]
+    makefile: ClassVar[str]
+    imports: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.probe = probe_source(fixture / "probe_hle_measure.c")
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.imports = (fixture / "hle_utility_imports.S").read_text(encoding="utf-8")
+        cls.section = cls.probe[cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_ADHOCCTL_SWITCH\n\n"):
+                                cls.probe.index("#endif /* HLE_CASE_ADHOCCTL_SWITCH */")]
+
+    def _function(self, signature: str) -> str:
+        body = self.section[self.section.index(signature):]
+        return body[:body.index("\n}\n")]
+
+    def test_worker_watchdogs_keep_complete_transcripts(self) -> None:
+        compiler = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+        if compiler is None:
+            self.skipTest("TOOLCHAIN_MISSING: no host C compiler for the ad hoc probe")
+        case = re.sub(r"^#include <[^>]+>\n", "", self.section.split("\n", 1)[1],
+                      flags=re.MULTILINE)
+        # Interrupt the real row writer before its first or last store in the host build.
+        case, hooks = re.subn(r"^    record->status = status;$",
+                              r'    interrupt_staging("staging-timeout");\n\g<0>', case,
+                              flags=re.MULTILINE)
+        self.assertEqual(hooks, 1)
+        case, hooks = re.subn(r"^        record->out\[i\] = out\[i\];$",
+                              r"        if (i + 1u == k_hle_sw_rows[index].words) "
+                              r'interrupt_staging("last-output-timeout");\n\g<0>', case,
+                              flags=re.MULTILINE)
+        self.assertEqual(hooks, 1)
+        main = r"""
+int main(int argc, char **argv)
+{
+    if (argc != 2) return 2;
+    scenario = argv[1];
+    const int ok = hle_run();
+    printf("complete %d\n", ok);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "adhoc_switch.c"
+            exe = source.with_suffix(".exe")
+            source.write_text(_ADHOC_SWITCH_HOST_STUBS + case + main, encoding="utf-8")
+            build = subprocess.run(
+                [compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(source), "-o", str(exe)], capture_output=True, text=True, check=False, timeout=60)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            for scenario, terminated, skipped, watchdog in (
+                ("normal", [], (), (0, 12, 0, 14)),
+                ("failed-load", [], range(2, 12), (0, 2, 0, 14)),
+                ("record-timeout", ["terminated 1"], range(1, 12), (0xFFFFFFFF, 1, 0, 14)),
+                ("staging-timeout", ["terminated 1"], range(12), (0xFFFFFFFF, 0, 0, 14)),
+                ("last-output-timeout", ["terminated 1"], range(12), (0xFFFFFFFF, 0, 0, 14)),
+                ("teardown-timeout", ["terminated 2"], (13,), (0, 12, 0xFFFFFFFF, 13)),
+            ):
+                with self.subTest(scenario=scenario):
+                    result = subprocess.run([str(exe), scenario], capture_output=True, text=True,
+                                            check=False, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    lines = result.stdout.splitlines()
+                    rows = [line.split()[1:] for line in lines if line.startswith("row ")]
+                    self.assertEqual([(row[0], len(row) - 3) for row in rows],
+                                     list(parse_golden.HLE_ADHOCCTL_SWITCH_ROWS))
+                    self.assertEqual([line for line in lines if line.startswith("terminated ")],
+                                     terminated)
+                    skip_reason = "00000001" if scenario == "failed-load" else "00000002"
+                    for index, row in enumerate(rows[:-1]):
+                        if index in skipped:
+                            self.assertEqual(row[1:], ["SKIP", skip_reason] +
+                                             ["00000000"] * (len(row) - 3))
+                        else:
+                            self.assertEqual(row[1], "PASS")
+                    if 0 not in skipped:
+                        self.assertEqual(rows[0][2:], ["00000001", "00000001", "00000000"])
+                    if scenario == "failed-load":
+                        self.assertEqual(rows[-3][3:], ["a5a5a5a5"] * 5 + ["00000000"])
+                    self.assertEqual(rows[-1][1], "FAIL" if terminated else "PASS")
+                    self.assertEqual(tuple(int(word, 16) for word in rows[-1][3:]), watchdog)
+                    self.assertEqual(lines[-1], f"complete {int(not terminated)}")
+
+    def test_route_and_registry(self) -> None:
+        self.assertIn("else ifeq ($(CASE),hle-adhocctl-switch)\nCASE_ID = 204\n", self.makefile)
+        self.assertIn("#define HLE_CASE_ADHOCCTL_SWITCH 204\n", self.probe)
+        self.assertIn('#define HLE_CAMPAIGN_ID "hle-adhocctl-switch"\n'
+                      '#define HLE_TEST_ID "PSP-HLE-ADHOCCTL-SWITCH-001"\n'
+                      '#define HLE_LOG "host0:/hle_adhocctl_switch_log.txt"', self.probe)
+        spec, counts = CAMPAIGN_PROBE_CASES["hle-adhocctl-switch"]
+        rows = parse_golden.HLE_ADHOCCTL_SWITCH_ROWS
+        self.assertEqual(spec.ordered_cases[:-1], tuple(row for row, _ in rows))
+        self.assertEqual(spec.terminal_case, "hle-adhocctl-switch-done")
+        self.assertEqual({row: counts[row] for row, _ in rows}, dict(rows))
+        # The source's row table is the registry: same rows, same order, same word counts.
+        words = {"HLE_SW_CELL_WORDS": 11}
+        self.assertIn("#define HLE_SW_CELL_WORDS 11u\n", self.section)
+        table = self.section[self.section.index("static const HleSwRow k_hle_sw_rows[] = {"):]
+        table = table[:table.index("};")]
+        source_rows = tuple(
+            (name, words[count] if count in words else int(count.rstrip("u")))
+            for name, count in re.findall(r'\{"(adhocsw-[a-z-]+)", (\w+)\}', table))
+        self.assertEqual(source_rows, rows)
+        # Every row is written through the table, so no record call can name a row or a count.
+        self.assertEqual(re.findall(r"hle_record\(([^;]*)\);", self.section),
+                         ["row->case_id, status, result, out, row->words"])
+        self.assertEqual(rows[0][0], "adhocsw-switch-begin")
+        self.assertEqual([row for row, _ in rows[-3:]],
+                         ["adhocsw-term", "adhocsw-switch-end", "adhocsw-watchdog"])
+        self.assertIn(f"#define HLE_SW_MEASURE_ROWS {len(rows) - 3}u\n", self.section)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "hle-adhocctl-switch").name,
+                         "hle_adhocctl_switch_log.txt")
+
+    def test_every_wait_is_bounded_and_the_teardown_always_runs(self) -> None:
+        run = self._function("static int hle_run(void)")
+        # Both workers go through the bounded runner; the teardown worker starts whatever the
+        # measuring worker's end was, and rows no worker wrote are filled before each next step.
+        self.assertEqual(re.findall(r"hle_sw_run_worker\(\"(\w+)\", (\w+),\s+(\w+)", run),
+                         [("nk_sw_measure", "hle_sw_measure_thread", "HLE_SW_MEASURE_WAIT_US"),
+                          ("nk_sw_teardown", "hle_sw_teardown_thread", "HLE_SW_TEARDOWN_WAIT_US")])
+        self.assertLess(run.index("hle_sw_skip_to(HLE_SW_MEASURE_ROWS"),
+                        run.index('hle_sw_run_worker("nk_sw_teardown"'))
+        self.assertNotIn("if (measured)", run)
+        self.assertIn('hle_sw_row((measured && torn_down) ? "PASS" : "FAIL"', run)
+        runner = self._function("static int hle_sw_run_worker(")
+        self.assertIn("SceUInt timeout = wait_us;", runner)
+        self.assertIn("sceKernelWaitThreadEnd(worker, &timeout)", runner)
+        self.assertIn("sceKernelTerminateDeleteThread(worker)", runner)
+        self.assertNotIn("sceKernelWaitThreadEnd(worker, NULL)", self.section)
+        # The one event wait is a for loop bounded twice: by vblanks and by a limit that only a
+        # first event can move, once. No other loop in the case waits.
+        settle = self._function("static void hle_sw_settle(")
+        self.assertIn("uint32_t limit = rc == 0 ? cap_ms : HLE_SW_ERR_WAIT_MS;", settle)
+        self.assertIn("for (uint32_t polls = 0; polls < HLE_SW_POLL_LIMIT && waited < limit; "
+                      "polls++) {", settle)
+        self.assertEqual(settle.count("limit = "), 2)
+        self.assertIn("if (!settling && s_sw_event_count != 0u) {", settle)
+        self.assertNotIn("while (", self.section)
+        self.assertNotIn("for (;;)", self.section)
+        self.assertNotIn("sceKernelDelayThread", self.section)
+        self.assertEqual(self.section.count("sceDisplayWaitVblankStart()"), 1)
+        caps = {name: int(value) for name, value in
+                re.findall(r"#define (HLE_SW_\w+) (\d+)u", self.section)}
+        cells = re.findall(r"hle_sw_settle\(sceNetAdhocctl\w+\([^;]*\), (HLE_SW_\w+_CAP_MS)\);",
+                           self.section)
+        self.assertEqual(len(cells), 7)
+        # The vblank cap outlasts the longest cell, and the watchdog outlasts twice the sum.
+        longest_ms = max(caps[name] for name in cells) + caps["HLE_SW_SETTLE_MS"]
+        self.assertGreater(caps["HLE_SW_POLL_LIMIT"] * 16, longest_ms)
+        worst_ms = sum(caps[name] + caps["HLE_SW_SETTLE_MS"] for name in cells)
+        self.assertLess(worst_ms * 1000 * 2, caps["HLE_SW_MEASURE_WAIT_US"])
+        # The runner may not stop the case before its own watchdogs have ended both workers.
+        from psp_oracle import run_psplink  # noqa: PLC0415
+        self.assertGreater(
+            run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["hle-adhocctl-switch"] * 1_000_000,
+            caps["HLE_SW_MEASURE_WAIT_US"] + caps["HLE_SW_TEARDOWN_WAIT_US"])
+        # Each request is armed after its step marker and made as the settle call's argument.
+        measure = self._function("static int hle_sw_measure_thread(")
+        self.assertEqual(
+            re.findall(r'hle_step\("(adhocsw-[a-z-]+)"\);\n\s+hle_sw_arm\(\);\n'
+                       r"\s+hle_sw_settle\((sceNetAdhocctl\w+)\(([^)]*)\)", measure),
+            [("adhocsw-create", "sceNetAdhocctlCreate", "HLE_SW_GROUP"),
+             ("adhocsw-create-leave", "sceNetAdhocctlDisconnect", ""),
+             ("adhocsw-connect", "sceNetAdhocctlConnect", "HLE_SW_GROUP"),
+             ("adhocsw-connect-leave", "sceNetAdhocctlDisconnect", ""),
+             ("adhocsw-scan", "sceNetAdhocctlScan", ""),
+             ("adhocsw-connect-empty", "sceNetAdhocctlConnect", '""'),
+             ("adhocsw-connect-empty-leave", "sceNetAdhocctlDisconnect", "")])
+
+    def test_teardown_calls_only_what_this_run_set_up(self) -> None:
+        teardown = self._function("static int hle_sw_teardown_thread(")
+        guarded = re.findall(r"if \((s_sw_\w+)(?: >= 0)?\) \{\n\s+hle_step\(\"[a-z-]+\"\);\n"
+                             r"\s+w\[\d\] = \(uint32_t\)(\w+)\(", teardown)
+        self.assertEqual(guarded, [("s_sw_handler_id", "sceNetAdhocctlDelHandler"),
+                                   ("s_sw_ctl_inited", "sceNetAdhocctlTerm"),
+                                   ("s_sw_adhoc_inited", "sceNetAdhocTerm"),
+                                   ("s_sw_net_inited", "sceNetTerm"),
+                                   ("s_sw_adhoc_loaded", "sceUtilityUnloadNetModule"),
+                                   ("s_sw_common_loaded", "sceUtilityUnloadNetModule")])
+        self.assertEqual(len(re.findall(r"\bsce(?:Net|Utility)\w+\(", teardown)), len(guarded))
+        # No ad hoc import is called before both modules loaded in this run.
+        measure = self._function("static int hle_sw_measure_thread(")
+        gate = measure.index("if (!s_sw_adhoc_loaded) {\n        return 0;")
+        self.assertFalse(re.findall(r"\bsceNet\w+\(", measure[:gate]))
+        self.assertNotIn("hle_sw_settle(", measure[:gate])
+        self.assertLess(gate, measure.index("sceNetInit("))
+
+    def test_imports_are_pinned_and_the_mac_is_never_read(self) -> None:
+        block = self.imports[self.imports.index("#if PSP_ORACLE_CASE == 204\n"):]
+        block = block[:block.index("#endif")]
+        self.assertEqual(re.findall(r"IMPORT_FUNC\s+\"sceUtility\", 0x[0-9A-F]{8}, (\w+)", block),
+                         ["sceUtilityLoadNetModule", "sceUtilityUnloadNetModule"])
+        start = self.makefile.index("ifeq ($(CASE),hle-adhocctl-switch)\nLIBS")
+        gate = self.makefile[start:self.makefile.index("\nendif\n", start)]
+        exact = {name: sorted(int(nid, 16) for nid in nids.split(","))
+                 for name, nids in re.findall(r"--exact-library (\w+)=(\S+)", gate)}
+        self.assertEqual(exact["sceWlanDrv"], sorted([0xD7763699, 0x93440B11]))
+        self.assertEqual(exact["sceNet"], sorted([0x39AF39A6, 0x281928A9]))
+        self.assertEqual(exact["sceNetAdhoc"], sorted([0xE1D621D7, 0xA62C6F57]))
+        self.assertEqual(exact["sceNetAdhocctl"], sorted([
+            0xE26F226E, 0x9D689E13, 0x20B317A0, 0x6402490B, 0x75ECD386,
+            0xEC0635C1, 0x0AD043ED, 0x08FFF7A0, 0x34401D65, 0x81AEE1BE]))
+        self.assertEqual(exact["sceNetInet"],
+                         sorted([0x8D7284EA, 0xCDA85C99, 0x7AA671BC, 0xFBABE411]))
+        self.assertEqual(set(re.findall(r"--forbid-library (\w+)", gate)),
+                         {"sceNetApctl", "sceNetAdhocMatching", "sceNetResolver", "sceHttp",
+                          "sceSsl", "sceReg", "sceUmdUser", "sceOpenPSID"})
+        called = set(re.findall(r"\b(sce(?:Net|Wlan|Utility)\w+)\(", self.section))
+        self.assertEqual(called, {
+            "sceWlanGetSwitchState", "sceWlanDevIsPowerOn", "sceUtilityLoadNetModule",
+            "sceUtilityUnloadNetModule", "sceNetInit", "sceNetTerm", "sceNetAdhocInit",
+            "sceNetAdhocTerm", "sceNetAdhocctlInit", "sceNetAdhocctlTerm",
+            "sceNetAdhocctlAddHandler", "sceNetAdhocctlDelHandler", "sceNetAdhocctlGetState",
+            "sceNetAdhocctlCreate", "sceNetAdhocctlConnect", "sceNetAdhocctlScan",
+            "sceNetAdhocctlDisconnect", "sceNetAdhocctlGetScanInfo"})
+        self.assertNotIn("EtherAddr", self.section)
+        manifest = json.loads((Path(__file__).resolve().parent / "psp_oracle" / "manifest.json")
+                              .read_text(encoding="utf-8"))
+        record = next(test for test in manifest["tests"]
+                      if test["id"] == "PSP-HLE-ADHOCCTL-SWITCH-001")
+        self.assertEqual(set(record["apis"]), called)
+        self.assertEqual(record["hardware_evidence"], "MEASURED")
+        self.assertEqual(record["evidence_cases"], record["case_ids"])
+        self.assertEqual(record["case_ids"][:-1],
+                         [row for row, _ in parse_golden.HLE_ADHOCCTL_SWITCH_ROWS])
+
+
+_ADHOC_PDP_HOST_STUBS = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef unsigned SceSize;
+typedef unsigned SceUInt;
+typedef int SceUID;
+typedef int (*SceKernelThreadEntry)(SceSize, void *);
+struct productStruct { int type; char product[9]; };
+typedef struct pdpStatStruct {
+    struct pdpStatStruct *next;
+    int pdpId;
+    unsigned char mac[6];
+    unsigned short port;
+    unsigned int rcvdData;
+} pdpStatStruct;
+#define THREAD_ATTR_USER 1
+#define PSP_NET_MODULE_COMMON 1
+#define PSP_NET_MODULE_ADHOC 2
+#define HLE_MAX_WORDS 24u
+#define HLE_SENTINEL 0xA5A5A5A5u
+
+static int worker, worker_active;
+static const char *scenario;
+static SceKernelThreadEntry entry;
+/* GCC's builtin pair: MinGW's SEH-unwinding longjmp faults at -O2 through these frames. */
+static void *watchdog[5];
+static unsigned remaining_us, now;
+/* A MAC the rows must never carry. */
+static const unsigned char k_mac[6] = {0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc};
+
+static void work(unsigned us)
+{
+    if (us > remaining_us) __builtin_longjmp(watchdog, 1);
+    remaining_us -= us;
+    now += us;
+}
+static int sceKernelCreateThread(const char *name, SceKernelThreadEntry fn, int priority,
+                                 int stack, int attr, void *options)
+{
+    (void)name; (void)priority; (void)stack; (void)attr; (void)options;
+    entry = fn;
+    return ++worker;
+}
+static int sceKernelStartThread(int id, int size, void *arg)
+{
+    (void)id; (void)size; (void)arg;
+    return 0;
+}
+static int sceKernelWaitThreadEnd(int id, unsigned *timeout)
+{
+    (void)id;
+    remaining_us = *timeout;
+    worker_active = 1;
+    if (__builtin_setjmp(watchdog) != 0) {
+        worker_active = 0;
+        return -1;
+    }
+    const int rc = entry(0, NULL);
+    worker_active = 0;
+    return rc;
+}
+static int is(const char *name) { return strcmp(scenario, name) == 0; }
+static int sceKernelDeleteThread(int id) { (void)id; return 0; }
+static int sceKernelTerminateDeleteThread(int id)
+{
+    if ((id == 1 && is("terminate-fails")) || (id == 2 && is("teardown-terminate-fails"))) {
+        printf("terminate failed %d\n", id);
+        return -1;
+    }
+    printf("terminated %d\n", id);
+    return 0;
+}
+static uint32_t sceKernelGetSystemTimeLow(void) { return now; }
+static int sceDisplayWaitVblankStart(void) { work(16666u); return 0; }
+static int sceWlanGetSwitchState(void) { return 1; }
+static int sceWlanDevIsPowerOn(void)
+{
+    if (worker == 2 && (is("teardown-timeout") || is("teardown-terminate-fails")))
+        __builtin_longjmp(watchdog, 1);
+    return 0;
+}
+/* The harness's state and park. module_stop refuses (returns 1) while no main thread is
+   recorded, so "may-unload" is s_hle_main_thread >= 0. On the PSP the park never returns. */
+static volatile SceUID s_hle_main_thread = 1;
+static int may_unload(void) { return s_hle_main_thread >= 0; }
+static void hle_park_until_stop(void)
+{
+    printf("parked may-unload %d\n", may_unload());
+    exit(0);
+}
+static void hle_step(const char *step)
+{
+    if (strncmp(step, "pdp-unsafe", 10) == 0) printf("step %s\n", step);
+}
+static void hle_record(const char *id, const char *status, uint32_t result,
+                       const uint32_t *out, uint32_t count)
+{
+    printf("row %s %s %08x", id, status ? status : "(null)", (unsigned)result);
+    for (uint32_t i = 0; i < count; i++) printf(" %08x", (unsigned)out[i]);
+    putchar('\n');
+}
+static int sceUtilityLoadNetModule(int id)
+{
+    return id == PSP_NET_MODULE_ADHOC && strcmp(scenario, "failed-load") == 0 ? -1 : 0;
+}
+static int sceUtilityUnloadNetModule(int id)
+{
+    return id == PSP_NET_MODULE_ADHOC && is("unload-fails") ? -1 : 0;
+}
+static int sceNetInit(int a, int b, int c, int d, int e)
+{
+    (void)a; (void)b; (void)c; (void)d; (void)e;
+    return 0;
+}
+static int sceNetTerm(void) { return 0; }
+static int sceNetAdhocInit(void) { return 0; }
+static int sceNetAdhocTerm(void) { return 0; }
+static void (*handler)(int, int, void *);
+static int sceNetAdhocctlInit(int a, int b, struct productStruct *p)
+{
+    (void)a; (void)b; (void)p;
+    return 0;
+}
+static int sceNetAdhocctlTerm(void) { return is("ctlterm-fails") ? (int)0x80410B07u : 0; }
+static int sceNetAdhocctlAddHandler(void (*fn)(int, int, void *), void *arg)
+{
+    (void)arg;
+    handler = fn;
+    /* The registration took effect; the worker is ended before its id comes back. */
+    if (is("addhandler-pending")) __builtin_longjmp(watchdog, 1);
+    return 0;  /* the runtime's lowest free id; a PSP-3000 gave 0 */
+}
+static int sceNetAdhocctlDelHandler(int id)
+{
+    (void)id;
+    if (is("delhandler-hang")) __builtin_longjmp(watchdog, 1);
+    return is("delhandler-fails") ? (int)0x80410B04u : 0;
+}
+static int ctl_state;
+static int sceNetAdhocctlGetState(int *state) { *state = ctl_state; return 0; }
+static int sceNetAdhocctlCreate(const char *name)
+{
+    (void)name;
+    if (is("no-group-address")) return 0;
+    ctl_state = 1;
+    handler(1, 0, NULL);
+    return 0;
+}
+static int sceNetAdhocctlDisconnect(void)
+{
+    ctl_state = 0;
+    handler(2, 0, NULL);
+    return 0;
+}
+/* The runtime and a PSP-3000: no address (0x80410180, the buffer untouched) out of a group;
+   no-group-address: Create never brings the group up. */
+static int sceNetGetLocalEtherAddr(unsigned char *mac)
+{
+    if (ctl_state != 1) return (int)0x80410180u;
+    memcpy(mac, k_mac, 6);
+    return 0;
+}
+
+/* The runtime's PDP rules as hle_network.c states them (PPSSPP-derived): a datagram to the
+   console's own address is delivered at once; a socket holds datagrams while their payload
+   bytes fit its buffer size and it has fewer than 64; a later one is dropped and the send
+   still returns 0; a receive shorter than the datagram answers NOT_ENOUGH_SPACE with the
+   length and keeps it. Scenario no-loopback delivers nothing. */
+typedef struct { int used; unsigned port; unsigned bufsize; unsigned count, bytes;
+                 unsigned head; unsigned len[64]; unsigned char data[64][1500];
+                 unsigned short sport[64]; } Sock;
+static Sock socks[8];
+static unsigned next_port = 0x1000u;
+static int sceNetAdhocPdpCreate(unsigned char *mac, unsigned short port, unsigned int bufsize,
+                                int flag)
+{
+    static const unsigned char zero[6];
+    if (flag != 0) return (int)0x80410711u;
+    if (memcmp(mac, zero, 6) == 0 || (mac[0] & 1u)) return (int)0x80410702u;
+    if (port == 0) port = (unsigned short)next_port++;
+    for (int i = 1; i < 8; i++)
+        if (socks[i].used && socks[i].port == port) return (int)0x8041070au;
+    for (int i = 1; i < 8; i++) {
+        if (!socks[i].used) {
+            memset(&socks[i], 0, sizeof(socks[i]));
+            socks[i].used = 1;
+            socks[i].port = port;
+            socks[i].bufsize = bufsize ? bufsize : 1444u;
+            return i;
+        }
+    }
+    return (int)0x8041070fu;
+}
+static int deletes;
+static int sceNetAdhocPdpDelete(int id, int flag)
+{
+    (void)flag;
+    if (id <= 0 || id >= 8 || !socks[id].used) return (int)0x80410708u;
+    /* delete-fails-once: the run's first delete fails; delete-fails: socket 1's always do. */
+    if ((is("delete-fails-once") && deletes++ == 0) || (is("delete-fails") && id == 1))
+        return (int)0x80410708u;
+    socks[id].used = 0;
+    return 0;
+}
+static int held_sockets(void)
+{
+    int n = 0;
+    for (int i = 1; i < 8; i++) n += socks[i].used;
+    return n;
+}
+static int sceNetAdhocPdpSend(int id, unsigned char *dest, unsigned short port, void *data,
+                              unsigned int len, unsigned int timeout, int nonblock)
+{
+    (void)timeout;
+    if (nonblock != 1) __builtin_longjmp(watchdog, 1);
+    if (id <= 0 || id >= 8 || !socks[id].used) return (int)0x80410708u;
+    if (port == 0) return (int)0x80410703u;
+    if (len > 65523u) return (int)0x80410705u;
+    if (memcmp(dest, k_mac, 6) != 0) return (int)0x80410702u;
+    if (strcmp(scenario, "no-loopback") == 0) return 0;
+    for (int i = 1; i < 8; i++) {
+        Sock *s = &socks[i];
+        if (!s->used || s->port != port) continue;
+        if (s->bytes + len > s->bufsize || s->count >= 64u) return 0;
+        const unsigned slot = (s->head + s->count) % 64u;
+        s->len[slot] = len;
+        s->sport[slot] = (unsigned short)socks[id].port;
+        memcpy(s->data[slot], data, len < 1500u ? len : 1500u);
+        s->count++;
+        s->bytes += len;
+        return 0;
+    }
+    return 0;
+}
+static int sceNetAdhocPdpRecv(int id, unsigned char *src, unsigned short *port, void *data,
+                              void *length, unsigned int timeout, int nonblock)
+{
+    (void)timeout;
+    if (nonblock != 1 || is("recv-hang") || is("terminate-fails")) __builtin_longjmp(watchdog, 1);
+    if (id <= 0 || id >= 8 || !socks[id].used) return (int)0x80410708u;
+    Sock *s = &socks[id];
+    int *len = (int *)length;
+    if (s->count == 0) return (int)0x80410709u;
+    const unsigned got = s->len[s->head];
+    if ((unsigned)*len < got) { *len = (int)got; return (int)0x80400706u; }
+    memcpy(src, k_mac, 6);
+    *port = s->sport[s->head];
+    memcpy(data, s->data[s->head], got);
+    *len = (int)got;
+    s->bytes -= got;
+    s->count--;
+    s->head = (s->head + 1u) % 64u;
+    return 0;
+}
+static int sceNetAdhocGetPdpStat(int *size, pdpStatStruct *stat)
+{
+    int n = 0;
+    for (int i = 1; i < 8 && (n + 1) * (int)sizeof(*stat) <= *size; i++) {
+        if (!socks[i].used) continue;
+        memset(&stat[n], 0, sizeof(stat[n]));
+        stat[n].pdpId = i;
+        memcpy(stat[n].mac, k_mac, 6);
+        stat[n].port = (unsigned short)socks[i].port;
+        stat[n].rcvdData = socks[i].bytes;
+        n++;
+    }
+    *size = n * (int)sizeof(*stat);
+    return 0;
+}
+"""
+
+
+class HleAdhocPdpProbeTests(unittest.TestCase):
+    """CASE=hle-adhoc-pdp (207, PSP-HLE-ADHOC-PDP-001): #4740's lone-console PDP sockets. It
+    runs with nobody at the console, so every wait is bounded, the calls run on a worker the
+    main thread can end, the teardown runs either way and deletes what the run holds, no MAC
+    byte reaches a row, and every datagram goes to the console's own address."""
+
+    probe: ClassVar[str]
+    makefile: ClassVar[str]
+    imports: ClassVar[str]
+    threadman: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.probe = probe_source(fixture / "probe_hle_measure.c")
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.imports = (fixture / "hle_utility_imports.S").read_text(encoding="utf-8")
+        cls.threadman = (fixture / "threadman_user_imports.S").read_text(encoding="utf-8")
+        cls.section = cls.probe[cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_ADHOC_PDP\n\n"):
+                                cls.probe.index("#endif /* HLE_CASE_ADHOC_PDP */")]
+
+    def _function(self, signature: str) -> str:
+        body = self.section[self.section.index(signature):]
+        return body[:body.index("\n}\n")]
+
+    def _run_host(self, scenarios: tuple[str, ...]) -> dict[str, list[str]]:
+        compiler = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+        if compiler is None:
+            self.skipTest("TOOLCHAIN_MISSING: no host C compiler for the PDP probe")
+        case = re.sub(r"^#include <[^>]+>\n", "", self.section.split("\n", 1)[1],
+                      flags=re.MULTILINE)
+        main = r"""
+int main(int argc, char **argv)
+{
+    if (argc != 2) return 2;
+    scenario = argv[1];
+    const int ok = hle_run();
+    printf("held %d may-unload %d\n", held_sockets(), may_unload());
+    printf("complete %d\n", ok);
+    return 0;
+}
+"""
+        out: dict[str, list[str]] = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "adhoc_pdp.c"
+            exe = source.with_suffix(".exe")
+            source.write_text(_ADHOC_PDP_HOST_STUBS + case + main, encoding="utf-8")
+            build = subprocess.run(
+                [compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(source), "-o", str(exe)], capture_output=True, text=True, check=False, timeout=60)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            for scenario in scenarios:
+                result = subprocess.run([str(exe), scenario], capture_output=True, text=True,
+                                        check=False, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                out[scenario] = result.stdout.splitlines()
+        return out
+
+    def test_host_model_rows_and_watchdogs(self) -> None:
+        runs = self._run_host(("normal", "no-loopback", "failed-load", "recv-hang",
+                               "teardown-timeout", "no-group-address"))
+        mac_parts = {"123456", "345678", "56789a", "789abc", "563412", "785634", "9a7856",
+                     "bc9a78"}
+        names = [name for name, _ in parse_golden.HLE_ADHOC_PDP_ROWS]
+        for scenario, lines in runs.items():
+            with self.subTest(scenario=scenario):
+                rows = {line.split()[1]: line.split()[2:] for line in lines
+                        if line.startswith("row ")}
+                order = [line.split()[1] for line in lines if line.startswith("row ")]
+                self.assertEqual(order, names)
+                self.assertEqual({name: len(rows[name]) - 2 for name in names},
+                                 dict(parse_golden.HLE_ADHOC_PDP_ROWS))
+                for name in names:
+                    for word in rows[name][1:]:
+                        self.assertFalse(any(part in word for part in mac_parts),
+                                         (scenario, name, word))
+        normal = {line.split()[1]: line.split()[2:] for line in runs["normal"]
+                  if line.startswith("row ")}
+        hexes = lambda row: [int(word, 16) for word in normal[row][2:]]  # noqa: E731
+        self.assertTrue(all(normal[name][0] == "PASS" for name in names))
+        # The runtime's lowest free handler id, and the address read inside the group.
+        self.assertEqual(hexes("pdp-handler"), [0, 0, 0])
+        self.assertEqual(hexes("pdp-create")[2:4], [1, 1])
+        self.assertEqual(hexes("pdp-mac"), [0, 1])
+        args = hexes("pdp-create-args")
+        self.assertEqual(args[0:2], [0x80410702, 0xA5A5A5A5])
+        self.assertEqual(args[8:10], [0x80410711, 0xA5A5A5A5])
+        self.assertEqual([args[3], args[5], args[7]], [0, 0, 0])
+        self.assertEqual(hexes("pdp-sockets")[2:4], [0x8041070A, 0xA5A5A5A5])
+        self.assertEqual(hexes("pdp-self-group"), [0, 0, 0, 100, 0x4E02, 1, 1, 100, 0])
+        # The runtime's model: payload bytes against the buffer size, at most 64, newest dropped.
+        for row, held, first, last, rcvd in (("pdp-buf-1024x200", 5, 0, 4, 1000),
+                                             ("pdp-buf-400x200", 2, 0, 1, 400),
+                                             ("pdp-buf-1024x4", 64, 0, 63, 256),
+                                             ("pdp-buf-128x200", 0, 0xA5A5A5A5,
+                                              0xA5A5A5A5, 0),
+                                             # #4859's cells: the runtime keeps 64 in each.
+                                             ("pdp-buf-4096x4", 64, 0, 63, 256),
+                                             ("pdp-buf-1024x1", 64, 0, 63, 64),
+                                             ("pdp-buf-1024x8", 64, 0, 63, 512)):
+            words = hexes(row)
+            self.assertEqual(words[1:4], [words[1], 0, words[1]])
+            self.assertEqual(words[4:12], [0, rcvd, held, first, last, 1, 0x80410709, 0], row)
+        self.assertEqual(hexes("pdp-recv-short"), [0x80400706, 200, 0, 200, 1, 0x80410709])
+        self.assertEqual(hexes("pdp-send-len"), [0, 0, 0, 0x80410703, 3, 1445])
+        self.assertEqual(hexes("pdp-term")[1:3], [0, 0])
+        self.assertEqual(normal["pdp-watchdog"][0], "PASS")
+        self.assertEqual(runs["normal"][-1], "complete 1")
+        quiet = {line.split()[1]: line.split()[2:] for line in runs["no-loopback"]
+                 if line.startswith("row ")}
+        self.assertEqual(names[9:17], ["pdp-buf-1024x200", "pdp-buf-400x200", "pdp-buf-1024x4",
+                                       "pdp-buf-128x200", "pdp-buf-4096x4", "pdp-buf-1024x1",
+                                       "pdp-buf-1024x8", "pdp-recv-short"])
+        for name in names[9:17]:
+            self.assertEqual(quiet[name][:2], ["SKIP", "00000003"])
+        self.assertEqual(quiet["pdp-send-len"][0], "PASS")
+        failed = {line.split()[1]: line.split()[2:] for line in runs["failed-load"]
+                  if line.startswith("row ")}
+        for name in names[2:19]:
+            self.assertEqual(failed[name][:2], ["SKIP", "00000001"])
+        self.assertEqual(failed["pdp-term"][2:], ["a5a5a5a5"] * 8 + ["00000000"])
+        hang = {line.split()[1]: line.split()[2:] for line in runs["recv-hang"]
+                if line.startswith("row ")}
+        self.assertIn("terminated 1", runs["recv-hang"])
+        for name in names[8:19]:
+            self.assertEqual(hang[name][:2], ["SKIP", "00000002"])
+        # The teardown deletes the two sockets the ended worker held.
+        self.assertEqual(hang["pdp-term"][3:5], ["00000000", "00000000"])
+        self.assertEqual(hang["pdp-watchdog"][0], "FAIL")
+        self.assertEqual(runs["recv-hang"][-1], "complete 0")
+        self.assertIn("terminated 2", runs["teardown-timeout"])
+        self.assertEqual(runs["teardown-timeout"][-1], "complete 0")
+        # A PSP gives no address until the group is up: without one every row that needs it is
+        # SKIP 1, and the group is still left (Disconnect) before the teardown.
+        lone = {line.split()[1]: line.split()[2:] for line in runs["no-group-address"]
+                if line.startswith("row ")}
+        self.assertEqual(lone["pdp-mac"], ["PASS", "80410180", "80410180", "00000000"])
+        for name in names[6:18]:
+            self.assertEqual(lone[name][:2], ["SKIP", "00000001"])
+        self.assertEqual(lone["pdp-leave"][:3], ["PASS", "00000000", "00000000"])
+        self.assertEqual(lone["pdp-term"][0], "PASS")
+        self.assertEqual(runs["no-group-address"][-1], "complete 1")
+        for scenario in runs:
+            with self.subTest(scenario=scenario):
+                self.assertIn("held 0 may-unload 1", runs[scenario])
+
+    def test_a_failed_cleanup_or_an_unended_worker_never_passes_or_unloads(self) -> None:
+        """A worker whose terminate fails, or a handler left registered with the control
+        library running, could run code in this module after an unload: the case names an
+        unsafe stop, writes no completion and parks, and module_stop refuses. A failed delete
+        keeps its socket for the teardown; a failed teardown step stops what depends on it and
+        makes pdp-term and pdp-watchdog FAIL."""
+        runs = self._run_host(("terminate-fails", "teardown-terminate-fails", "delhandler-hang",
+                               "delhandler-fails", "ctlterm-fails", "unload-fails",
+                               "delete-fails-once", "delete-fails", "addhandler-pending"))
+        names = [name for name, _ in parse_golden.HLE_ADHOC_PDP_ROWS]
+        sentinel = "a5a5a5a5"
+
+        def rows(scenario: str) -> dict[str, list[str]]:
+            return {line.split()[1]: line.split()[2:] for line in runs[scenario]
+                    if line.startswith("row ")}
+
+        # The measuring worker could not be ended: nothing it shares is read, no teardown runs.
+        self.assertEqual(runs["terminate-fails"],
+                         ["terminate failed 1", "step pdp-unsafe-measure-worker",
+                          "parked may-unload 0"])
+        # The teardown worker could not be ended: the measuring rows are out, nothing after.
+        lines = runs["teardown-terminate-fails"]
+        self.assertEqual([line.split()[1] for line in lines if line.startswith("row ")],
+                         names[:19])
+        self.assertEqual(lines[-3:], ["terminate failed 2", "step pdp-unsafe-teardown-worker",
+                                      "parked may-unload 0"])
+        # The handler is still registered with the control library running: every row is out,
+        # then the unsafe stop; no completion either way.
+        for scenario, term in (("delhandler-hang", ["SKIP", "00000002"]),
+                               ("delhandler-fails", ["FAIL", sentinel])):
+            with self.subTest(scenario=scenario):
+                got = rows(scenario)
+                self.assertEqual(list(got), names)
+                self.assertEqual(got["pdp-term"][:2], term)
+                self.assertEqual(got["pdp-watchdog"][0], "FAIL")
+                self.assertEqual(runs[scenario][-2:], ["step pdp-unsafe-handler",
+                                                       "parked may-unload 0"])
+                self.assertFalse(any(line.startswith(("complete", "held"))
+                                     for line in runs[scenario]))
+        # The worker was ended inside AddHandler after the registration took effect, before its
+        # id came back: the handler may be registered with an unknown id, so nothing is torn
+        # down after the sockets (no Term, no unload), and the case takes the unsafe stop.
+        pending = rows("addhandler-pending")
+        self.assertEqual(list(pending), names)
+        self.assertEqual(pending["pdp-term"], ["FAIL"] + [sentinel] * 10)
+        self.assertEqual(pending["pdp-watchdog"][0], "FAIL")
+        self.assertEqual(runs["addhandler-pending"][0], "terminated 1")
+        self.assertEqual(runs["addhandler-pending"][-2:],
+                         ["step pdp-unsafe-handler", "parked may-unload 0"])
+        self.assertFalse(any(line.startswith(("complete", "held"))
+                             for line in runs["addhandler-pending"]))
+        # DelHandler failed: no Term and no unload follows it.
+        self.assertEqual(rows("delhandler-fails")["pdp-term"][2:],
+                         [sentinel, "00000000", "00000000", "80410b04"] + [sentinel] * 5)
+        # A failed Term or unload stops everything after it; the handler is gone, so the
+        # module may unload, but nothing passes.
+        for scenario, words in (
+                ("ctlterm-fails", [sentinel, "00000000", "00000000", "00000000", "80410b07"]
+                 + [sentinel] * 4),
+                ("unload-fails", [sentinel, "00000000", "00000000", "00000000", "00000000",
+                                  "00000000", "00000000", "ffffffff", sentinel])):
+            with self.subTest(scenario=scenario):
+                got = rows(scenario)
+                self.assertEqual(got["pdp-term"][0], "FAIL")
+                self.assertEqual(got["pdp-term"][2:], words)
+                self.assertEqual(got["pdp-watchdog"][0], "FAIL")
+                self.assertEqual(runs[scenario][-2:], ["held 0 may-unload 1", "complete 0"])
+        # A failed delete keeps its socket: no other form is tried, the measuring stops, the
+        # group is still left, and the teardown deletes it (once) or leaves it held and fails
+        # (always).
+        for scenario in ("delete-fails-once", "delete-fails"):
+            with self.subTest(scenario=scenario):
+                got = rows(scenario)
+                self.assertEqual(got["pdp-create-args"][2:],
+                                 ["80410702", sentinel, "00000001", "80410708"] + [sentinel] * 6)
+                for name in names[7:18]:
+                    self.assertEqual(got[name][:2], ["SKIP", "00000001"])
+                self.assertEqual(got["pdp-leave"][:3], ["PASS", "00000000", "00000000"])
+        once = rows("delete-fails-once")
+        self.assertEqual(once["pdp-term"][0], "PASS")
+        self.assertEqual(once["pdp-term"][2:5], ["00000000", sentinel, sentinel])
+        self.assertEqual(runs["delete-fails-once"][-2:], ["held 0 may-unload 1", "complete 1"])
+        always = rows("delete-fails")
+        self.assertEqual(always["pdp-term"][0], "FAIL")
+        self.assertEqual(always["pdp-term"][2:],
+                         ["80410708", sentinel, sentinel, "00000000"] + [sentinel] * 5)
+        self.assertEqual(always["pdp-watchdog"][0], "FAIL")
+        self.assertEqual(runs["delete-fails"][-2:], ["held 1 may-unload 1", "complete 0"])
+
+    def test_module_stop_refuses_after_an_unsafe_stop(self) -> None:
+        # The shared module_stop refuses, without waking main, while no main thread is
+        # recorded; the unsafe stop clears it before it parks.
+        stop = self.probe[self.probe.index("int module_stop(SceSize args, void *argp)\n{"):]
+        stop = stop[:stop.index("\n}\n")]
+        refusal = ("const SceUID main_thread = s_hle_main_thread;\n"
+                   "    if (main_thread < 0) {\n        return 1;\n    }\n")
+        self.assertIn(refusal, stop)
+        self.assertLess(stop.index(refusal), stop.index("s_hle_stop_requested = 1;"))
+        unsafe = self._function("static void hle_pdp_unsafe_stop(")
+        self.assertLess(unsafe.index("s_hle_main_thread = -1;"),
+                        unsafe.index("hle_park_until_stop();"))
+        self.assertEqual(self.section.count("s_hle_main_thread"), 1)
+        run = self._function("static int hle_run(void)")
+        self.assertNotIn("hle_finish", run)
+        self.assertEqual(re.findall(r'hle_pdp_unsafe_stop\("([a-z-]+)"\);\n\s+return 0;', run),
+                         ["pdp-unsafe-measure-worker", "pdp-unsafe-teardown-worker",
+                          "pdp-unsafe-handler"])
+
+    def test_route_and_registry(self) -> None:
+        self.assertIn("else ifeq ($(CASE),hle-adhoc-pdp)\nCASE_ID = 207\n", self.makefile)
+        self.assertIn("#define HLE_CASE_ADHOC_PDP 207\n", self.probe)
+        self.assertIn('#define HLE_CAMPAIGN_ID "hle-adhoc-pdp"\n'
+                      '#define HLE_TEST_ID "PSP-HLE-ADHOC-PDP-001"\n'
+                      '#define HLE_LOG "host0:/hle_adhoc_pdp_log.txt"', self.probe)
+        spec, counts = CAMPAIGN_PROBE_CASES["hle-adhoc-pdp"]
+        rows = parse_golden.HLE_ADHOC_PDP_ROWS
+        self.assertEqual(spec.ordered_cases[:-1], tuple(row for row, _ in rows))
+        self.assertEqual(spec.terminal_case, "hle-adhoc-pdp-done")
+        self.assertEqual({row: counts[row] for row, _ in rows}, dict(rows))
+        words = {"HLE_PDP_SELF_WORDS": 9, "HLE_PDP_EVENT_WORDS": 11, "HLE_PDP_BUF_WORDS": 12}
+        table = self.section[self.section.index("static const HlePdpRow k_hle_pdp_rows[] = {"):]
+        table = table[:table.index("};")]
+        source_rows = tuple(
+            (name, words[count] if count in words else int(count.rstrip("u")))
+            for name, count in re.findall(r'\{"(pdp-[a-z0-9-]+)", (\w+)\}', table))
+        self.assertEqual(source_rows, rows)
+        self.assertEqual(re.findall(r"hle_record\(([^;]*)\);", self.section),
+                         ["row->case_id, status, result, out, row->words"])
+        self.assertIn(f"#define HLE_PDP_MEASURE_ROWS {len(rows) - 3}u\n", self.section)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "hle-adhoc-pdp").name,
+                         "hle_adhoc_pdp_log.txt")
+        from psp_oracle import run_psplink  # noqa: PLC0415
+        caps = {name: int(value) for name, value in
+                re.findall(r"#define (HLE_PDP_\w+_WAIT_US) (\d+)u", self.section)}
+        self.assertGreater(run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["hle-adhoc-pdp"]
+                           * 1_000_000, sum(caps.values()))
+
+    def test_every_wait_is_bounded_and_every_datagram_goes_to_the_console_itself(self) -> None:
+        self.assertNotIn("while (", self.section)
+        self.assertNotIn("for (;;)", self.section)
+        self.assertNotIn("sceKernelDelayThread", self.section)
+        self.assertEqual(self.section.count("sceDisplayWaitVblankStart()"), 1)
+        self.assertNotIn("sceKernelWaitThreadEnd(worker, NULL)", self.section)
+        # Sends and receives: one call site each, non-blocking, timeout 0, the console's own MAC.
+        self.assertEqual(re.findall(r"sceNetAdhocPdpSend\(([^;]*)\);", self.section),
+                         ["id, s_pdp_mac, port, s_pdp_tx, len, 0, 1"])
+        self.assertEqual(re.findall(r"sceNetAdhocPdpRecv\(([^;]*)\);", self.section),
+                         ["id, s_pdp_src, &sport, s_pdp_rx, &length, 0, 1"])
+        self.assertNotIn("0XFF", self.section.upper().replace("0XFFFFU", ""))
+        # GetPdpStat entries are read by index for pdpId and rcvdData only.
+        stat = self._function("static uint32_t hle_pdp_stat(")
+        self.assertEqual(set(re.findall(r"s_pdp_stat\[i\]\.(\w+)", stat)), {"pdpId", "rcvdData"})
+        self.assertNotIn(".next", self.section)
+        self.assertNotIn(".mac", self.section)
+        # Only the host0 log is written: no file, flash, registry or idStorage call.
+        self.assertFalse(re.findall(r"\bsce(?:Io|Reg|IdStorage|Flash)\w*\(", self.section))
+
+    def test_teardown_deletes_what_the_run_holds(self) -> None:
+        teardown = self._function("static int hle_pdp_teardown_thread(")
+        guarded = re.findall(r"if \((clear && )?(s_pdp_\w+)(?: > 0| >= 0)?\) \{\n"
+                             r"\s+hle_step\(\"[a-z-]+\"\);\n"
+                             r"\s+w\[(\d)\] = \(uint32_t\)(\w+)\(.*\n"
+                             r"\s+if \((\(int\))?w\[(\d)\] (?:== 0u|>= 0)\) \{\n"
+                             r"\s+(s_pdp_\w+) = (-1|0);", teardown)
+        self.assertEqual([(cond, flag, func) for cond, flag, _w, func, *_rest in guarded], [
+            ("", "s_pdp_cell_id", "sceNetAdhocPdpDelete"),
+            ("", "s_pdp_id_a", "sceNetAdhocPdpDelete"),
+            ("", "s_pdp_id_b", "sceNetAdhocPdpDelete"),
+            ("", "s_pdp_handler_id", "sceNetAdhocctlDelHandler"),
+            ("clear && ", "s_pdp_ctl_inited", "sceNetAdhocctlTerm"),
+            ("clear && ", "s_pdp_adhoc_inited", "sceNetAdhocTerm"),
+            ("clear && ", "s_pdp_net_inited", "sceNetTerm"),
+            ("clear && ", "s_pdp_adhoc_loaded", "sceUtilityUnloadNetModule"),
+            ("clear && ", "s_pdp_common_loaded", "sceUtilityUnloadNetModule")])
+        # Each step lets its id or flag go only on its own success word.
+        for _cond, flag, word, _func, _cast, checked, cleared, _value in guarded:
+            self.assertEqual((word, cleared), (checked, flag))
+        # `clear` starts from the sockets and the handler (a registration whose id never came
+        # back counts as held) and drops at each step left undone.
+        self.assertIn("int clear = s_pdp_cell_id <= 0 && s_pdp_id_a <= 0 && s_pdp_id_b <= 0 &&\n"
+                      "                s_pdp_handler_id < 0 && !s_pdp_handler_pending;", teardown)
+        add = self.section[self.section.index('hle_step("pdp-add-handler");'):]
+        self.assertLess(add.index("s_pdp_handler_pending = 1;"),
+                        add.index("sceNetAdhocctlAddHandler("))
+        self.assertLess(add.index("s_pdp_handler_id = (int)w[0];"),
+                        add.index("s_pdp_handler_pending = 0;"))
+        self.assertIn("if ((s_pdp_handler_id >= 0 || s_pdp_handler_pending) && s_pdp_ctl_inited)",
+                      self._function("static int hle_run(void)"))
+        self.assertEqual(re.findall(r"clear = clear && !(s_pdp_\w+);", teardown),
+                         ["s_pdp_ctl_inited", "s_pdp_adhoc_inited", "s_pdp_net_inited",
+                          "s_pdp_adhoc_loaded", "s_pdp_common_loaded"])
+        self.assertIn('hle_pdp_row(clear ? "PASS" : "FAIL", w[4], w);', teardown)
+        # A measuring delete lets its id go only on success, and no form runs while one is held.
+        form = self._function("static void hle_pdp_create_form(")
+        self.assertIn("if (s_pdp_cell_id > 0) {\n        return;\n    }", form)
+        self.assertEqual(form.count("s_pdp_cell_id = -1;"), 1)
+        self.assertIn("if (w[1] == 0u) {\n            s_pdp_cell_id = -1;", form)
+        self.assertIn("if (w[11] == 0u) {\n        s_pdp_cell_id = -1;",
+                      self._function("static void hle_pdp_buf_row("))
+        measure = self._function("static int hle_pdp_measure_thread(")
+        gate = measure.index("if (!s_pdp_adhoc_loaded) {\n        return 0;")
+        self.assertFalse(re.findall(r"\bsceNet\w+\(", measure[:gate]))
+
+    def test_imports_are_pinned(self) -> None:
+        block = self.imports[self.imports.index("#if PSP_ORACLE_CASE == 207\n"):]
+        block = block[:block.index("#endif")]
+        self.assertEqual(re.findall(r"IMPORT_FUNC\s+\"sceUtility\", 0x[0-9A-F]{8}, (\w+)", block),
+                         ["sceUtilityLoadNetModule", "sceUtilityUnloadNetModule"])
+        start = self.makefile.index("ifeq ($(CASE),hle-adhoc-pdp)\nLIBS")
+        gate = self.makefile[start:self.makefile.index("\nendif\n", start)]
+        exact = {name: sorted(int(nid, 16) for nid in nids.split(","))
+                 for name, nids in re.findall(r"--exact-library (\w+)=(\S+)", gate)}
+        # The whole import list is pinned: fourteen libraries, nothing from any other.
+        self.assertIn("USER_MODE_IMPORT_GATE_ARGS += --only-exact-libraries\n", gate)
+        self.assertEqual(set(exact), {
+            "ThreadManForUser", "IoFileMgrForUser", "Kernel_Library", "ModuleMgrForUser",
+            "StdioForUser", "SysMemUserForUser", "LoadExecForUser", "sceDisplay", "sceUtility",
+            "sceWlanDrv", "sceNet", "sceNetInet", "sceNetAdhoc", "sceNetAdhocctl"})
+        threadman = {nid for _lib, nid, _name in HleMeasureProbeTests._imports(self.threadman)}
+        self.assertEqual(set(exact["ThreadManForUser"]), threadman)
+        self.assertEqual(exact["sceDisplay"], [0x984C27E7])
+        # The file calls: open, read, write, close, seek, the directory reads, chdir and
+        # getstat; no remove (0xF27A9C51), rename, mkdir, rmdir or other file call.
+        self.assertEqual(exact["IoFileMgrForUser"], sorted([
+            0x810C4BC3, 0x109F50BC, 0x6A638D83, 0x42EC03AC, 0x27EB27B8, 0xB29DDF9C, 0xE3EB004C,
+            0xEB092469, 0x55F4717D, 0xACE946E8]))
+        self.assertEqual(exact["sceNet"], sorted([0x39AF39A6, 0x281928A9, 0x0BF0A3AE]))
+        self.assertEqual(exact["sceNetAdhoc"], sorted([
+            0xE1D621D7, 0xA62C6F57, 0x6F92741B, 0x7F27BB5E, 0xABED3790, 0xDFE53E03, 0xC7C1FC57]))
+        self.assertEqual(exact["sceNetAdhocctl"], sorted([
+            0xE26F226E, 0x9D689E13, 0x20B317A0, 0x6402490B, 0x75ECD386, 0xEC0635C1, 0x34401D65]))
+        self.assertEqual(set(re.findall(r"--forbid-library (\w+)", gate)),
+                         {"sceNetApctl", "sceNetAdhocMatching", "sceNetResolver", "sceHttp",
+                          "sceSsl", "sceReg", "sceUmdUser", "sceOpenPSID"})
+        called = set(re.findall(r"\b(sce(?:Net|Wlan|Utility)\w+)\(", self.section))
+        manifest = json.loads((Path(__file__).resolve().parent / "psp_oracle" / "manifest.json")
+                              .read_text(encoding="utf-8"))
+        record = next(test for test in manifest["tests"] if test["id"] == "PSP-HLE-ADHOC-PDP-001")
+        self.assertEqual(set(record["apis"]), called)
+        self.assertNotIn("sceWlanGetEtherAddr", self.section)
+        self.assertEqual(record["hardware_evidence"], "NOT_RUN")
+        self.assertEqual(record["case_ids"][:-1],
+                         [row for row, _ in parse_golden.HLE_ADHOC_PDP_ROWS])
+
+
 class HleUtilityNetconfSharingProbeTests(unittest.TestCase):
     """CASE=hle-utility-netconf-sharing (166, PSP-HLE-UTILITY-DIALOG-002): case 161's game sharing
     and netconf cells only, sharing first. Case 161's netconf dialog stayed RUNNING to the poll
@@ -19506,6 +20707,35 @@ class ModuleStartProbeTests(unittest.TestCase):
             parse_campaign_probe_output(
                 stream.replace("case_id=ms-idlist", "case_id=ms-idlist-x"), "module-start")
 
+
+class At3SynthSweepTests(unittest.TestCase):
+    """#3703: the at3-synth-sweep case builds its tracks from the same synthetic frame builder the
+    native bridge selftest decodes through the vendored ATRAC3 decoder, and reads no staged input."""
+
+    @staticmethod
+    def _shared(text: str) -> str:
+        start = text.index("/* at3-synth (#3703), the same text in")
+        return text[start:text.index("/* at3-synth end */", start)]
+
+    def test_the_frame_builder_is_the_bridge_selftests_text(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        probe = (root / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
+        native = (root / "tests/native/atrac3p_bridge_selftest.c").read_text(encoding="utf-8")
+        self.assertEqual(self._shared(probe), self._shared(native))
+        self.assertIn("static void at3_synth_unit(uint8_t *unit, uint32_t bytes, uint32_t tag)",
+                      self._shared(probe))
+
+    def test_the_case_reads_no_file_and_every_loop_is_bounded(self) -> None:
+        probe = (Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(
+            encoding="utf-8")
+        start = probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_SYNTH_SWEEP\n#include")
+        section = probe[start:probe.index("#endif\n", start)]
+        for banned in ("sceIoOpen", "sceIoRead", "host0:/at3-", "while (", "for (;;)", "do {", "goto "):
+            self.assertNotIn(banned, section)
+        self.assertIn("call < AT3Y_CALLS", section)
+        self.assertIn("sceKernelDcacheWritebackInvalidateAll();\n    const int set_rc = sceAtracSetData(",
+                      section)
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -19982,8 +21212,9 @@ class RegistryFontSourceTests(unittest.TestCase):
         self.assertNotIn("PSP-REGISTRY-002", [test["id"] for test in manifest["tests"]])
 
     def _gate(self, libs: list[tuple[str, list[int]]], *extra: str,
-              module_attributes: int = 0) -> tuple[int, str, str]:
-        data = build_import_elf(libs, module_attributes=module_attributes)
+              module_attributes: int = 0,
+              variables: dict[str, int] | None = None) -> tuple[int, str, str]:
+        data = build_import_elf(libs, module_attributes=module_attributes, variables=variables)
         with tempfile.TemporaryDirectory() as tmp:
             module = Path(tmp) / "probe.elf"
             module.write_bytes(data)
@@ -20024,6 +21255,47 @@ class RegistryFontSourceTests(unittest.TestCase):
                     ["--exact-library", exact, "--exact-library", exact]):
             status, _out, _err = self._gate([("sceReg", read)], *bad)
             self.assertEqual(status, user_mode_imports.EXIT_UNREADABLE, bad)
+
+    def test_only_exact_libraries_refuses_any_unpinned_library(self) -> None:
+        """--only-exact-libraries pins a whole import list: an import from a library with no
+        --exact-library set fails, even a harmless user library, and so does a NID added to a
+        pinned one (the unattended ad hoc PDP case uses it)."""
+        io_pin = "IoFileMgrForUser=0x109F50BC,0x42EC03AC"
+        display = "sceDisplay=0x984C27E7"
+        pinned = [("IoFileMgrForUser", [0x109F50BC, 0x42EC03AC]), ("sceDisplay", [0x984C27E7])]
+        args = ("--only-exact-libraries", "--exact-library", io_pin, "--exact-library", display)
+        status, out, _err = self._gate(pinned, *args)
+        self.assertEqual(status, user_mode_imports.EXIT_OK, out)
+        status, _out, err = self._gate(pinned + [("sceRtc", [0x3F7AD767])], *args)
+        self.assertEqual(status, user_mode_imports.EXIT_KERNEL_IMPORT)
+        self.assertIn("sceRtc (imports from a library no --exact-library set names "
+                      "(--only-exact-libraries)): 0x3F7AD767", err)
+        status, _out, err = self._gate(
+            [("IoFileMgrForUser", [0x109F50BC, 0x42EC03AC, 0xF27A9C51]),
+             ("sceDisplay", [0x984C27E7])], *args)
+        self.assertEqual(status, user_mode_imports.EXIT_KERNEL_IMPORT)
+        self.assertIn("unexpected 0xF27A9C51", err)
+        # A variable import cannot be pinned, so the flag refuses one in any library: an
+        # unlisted one and a pinned one.
+        status, _out, err = self._gate(pinned + [("SynthVariables", [])], *args,
+                                       variables={"SynthVariables": 1})
+        self.assertEqual(status, user_mode_imports.EXIT_KERNEL_IMPORT)
+        self.assertIn("SynthVariables (imports 1 variable(s), which --only-exact-libraries "
+                      "cannot pin)", err)
+        status, _out, err = self._gate(pinned, *args, variables={"sceDisplay": 2})
+        self.assertEqual(status, user_mode_imports.EXIT_KERNEL_IMPORT)
+        self.assertIn("sceDisplay (imports 2 variable(s)", err)
+        # Without the flag the same extra library and variables pass, as before.
+        status, _out, _err = self._gate(pinned + [("sceRtc", [0x3F7AD767])],
+                                        "--exact-library", io_pin, "--exact-library", display)
+        self.assertEqual(status, user_mode_imports.EXIT_OK)
+        status, _out, _err = self._gate(pinned, "--exact-library", io_pin,
+                                        "--exact-library", display,
+                                        variables={"sceDisplay": 2})
+        self.assertEqual(status, user_mode_imports.EXIT_OK)
+        # The flag pins nothing by itself.
+        status, _out, _err = self._gate(pinned, "--only-exact-libraries")
+        self.assertEqual(status, user_mode_imports.EXIT_UNREADABLE)
 
 
 def _gen_bytes(size: int, seed: int) -> bytes:
@@ -20963,7 +22235,9 @@ class IoCasesSourceTests(unittest.TestCase):
             "size-2049-read", "size-4096-read", "size-32768-read", "size-0-read",
             "async-data",
         })
-        pin = next(line for line in self.makefile.splitlines()
+        start = self.makefile.index("\nifeq ($(CASE),umd-raw-read)\n")
+        block = self.makefile[start:self.makefile.index("\nendif\n", start)]
+        pin = next(line for line in block.splitlines()
                    if line.startswith("USER_MODE_IMPORT_GATE_ARGS += --exact-library IoFileMgrForUser="))
         actual_nids = tuple(int(value, 16)
                             for value in pin.split("IoFileMgrForUser=", 1)[1].split(","))
@@ -21927,6 +23201,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-utility-attended-netconf", "PSP-HLE-UTILITY-DIALOG-003", "NOT_RUN"),
             ("hle-utility-attended-sharing", "PSP-HLE-UTILITY-DIALOG-004", "NOT_RUN"),
             ("hle-utility-attended-gamedata", "PSP-HLE-UTILITY-DIALOG-005", "NOT_RUN"),
+            ("hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", "MEASURED"),
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
@@ -21937,6 +23212,7 @@ class Record20261015Tests(unittest.TestCase):
             ("partition-place", "PSP-KERNEL-PARTITION-001", "MEASURED"),
             ("partition-frag", "PSP-KERNEL-PARTITION-002", "MEASURED"),
             ("partition-high-frag", "PSP-KERNEL-PARTITION-003", "MEASURED"),
+            ("ge-transfer-mirror", "PSP-GE-XFER-MIRROR-001", "MEASURED"),
         )
         docs = {row[0]: row for row in self._table_rows(self.doc) if len(row) == 4}
         readme = {row[0]: row for row in self._table_rows(self.readme) if len(row) == 3}
@@ -22196,3 +23472,775 @@ class Record20261015Tests(unittest.TestCase):
         interp = (self.root / "src" / "rt" / "vfpu_interp.c").read_text(encoding="utf-8")
         self.assertIn("case 28: d[i] = sr_vfpu_exp2(-v[i]); break;", interp)
         self.assertNotIn("-sr_vfpu_exp2(v[i])", interp)
+
+
+#: Host stand-ins for the PSP calls of the ge-transfer-mirror section (probe_ge_sample.c).
+#: The display query (its result and the exact address it reports), the enqueue's RAM-to-RAM
+#: copy, which enqueue is refused and from which enqueue on the GE stays busy come from the
+#: scenario on the command line; every enqueue attempt is logged.
+_GX_HOST_PROLOGUE = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define PSP_GE_LIST_DONE 0
+#define PSP_DISPLAY_SETBUF_IMMEDIATE 1
+typedef struct { unsigned int stack[8]; } PspGeBreakParam;
+static volatile int s_gx_pending;
+static int g_fb_rc;
+static uint32_t g_fb_top;
+static uint32_t g_copy_words;
+static int g_reject_enqueue;
+static int g_busy_from;
+static int g_enqueues;
+static uint32_t g_host_vram[0x00200000u / 4u];
+static void hle_step(const char *step) { (void)step; }
+static void hle_record(const char *id, const char *status, uint32_t result, const uint32_t *out,
+                       uint32_t count)
+{
+    printf("REC %s %s %08x", id, status, (unsigned)result);
+    for (uint32_t i = 0; i < count; i++) {
+        printf(" %08x", (unsigned)out[i]);
+    }
+    printf("\n");
+}
+static int sceDisplayGetFrameBuf(void **top, int *width, int *format, int sync)
+{
+    (void)sync;
+    *top = (void *)(uintptr_t)g_fb_top;   /* the scenario's address, as the PSP reports it */
+    *width = 512;
+    *format = 3;
+    return g_fb_rc;
+}
+static void sceKernelDcacheWritebackAll(void) {}
+static uint32_t sceKernelGetSystemTimeLow(void) { return 0u; }
+static int sceKernelDelayThread(uint32_t us) { (void)us; return 0; }
+static int sceGeListSync(int qid, int mode) { (void)qid; (void)mode; return 0; }
+/* Done, unless the scenario holds the GE busy from enqueue g_busy_from on. */
+static int sceGeDrawSync(int mode)
+{
+    (void)mode;
+    return g_busy_from > 0 && g_enqueues >= g_busy_from ? 2 : PSP_GE_LIST_DONE;
+}
+static int sceGeBreak(int mode, PspGeBreakParam *param) { (void)mode; (void)param; return 0; }
+static int sceGeListEnQueue(const void *list, void *stall, int cbid, void *arg);
+static volatile uint32_t *gx_uncached(uint32_t *p) { return p; }
+static volatile uint32_t *gx_vram(void) { return g_host_vram; }
+"""
+
+_GX_HOST_EPILOGUE = r"""
+static int sceGeListEnQueue(const void *list, void *stall, int cbid, void *arg)
+{
+    (void)stall; (void)cbid; (void)arg;
+    const uint32_t *words = (const uint32_t *)list;
+    g_enqueues++;
+    printf("ENQ %08x\n", (unsigned)words[0]);
+    if (g_enqueues == g_reject_enqueue) {
+        return (int)0x80000103u;   /* the scenario refuses this enqueue: nothing is queued */
+    }
+    /* The RAM-to-RAM control: copy the first g_copy_words words, as a GE that copied only
+       that many would. Transfers that touch VRAM change nothing here. */
+    if ((words[0] & 0x00fffff0u) == (gx_ram_address(s_gx_ram) & 0x00fffff0u) &&
+        (words[2] & 0x00fffff0u) == (gx_ram_address(s_gx_ram2) & 0x00fffff0u)) {
+        for (uint32_t j = 0; j < g_copy_words && j < GX_CTL_W * GX_CTL_H; j++) {
+            s_gx_ram2[j] = s_gx_ram[j];
+        }
+    }
+    return g_enqueues;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 6) {
+        return 2;
+    }
+    g_fb_rc = (int)strtoul(argv[1], NULL, 0);
+    g_fb_top = (uint32_t)strtoul(argv[2], NULL, 0);
+    g_copy_words = (uint32_t)strtoul(argv[3], NULL, 0);
+    g_reject_enqueue = (int)strtoul(argv[4], NULL, 0);
+    g_busy_from = (int)strtoul(argv[5], NULL, 0);
+    const int ok = hle_run();
+    printf("END ok=%d enqueues=%d\n", ok, g_enqueues);
+    return 0;
+}
+"""
+
+
+@unittest.skipUnless(_HOST_CC, "TOOLCHAIN_MISSING: no host C compiler on PATH")
+class GeTransferMirrorHostTests(unittest.TestCase):
+    """ge-transfer-mirror's own hle_run (#3578), compiled for the host with stand-ins.
+
+    The section of probe_ge_sample.c is compiled as written except its includes, the PSP
+    `sync`, and the two address helpers (gx_uncached, gx_vram) that map a buffer to the PSP's
+    uncached view; the stand-ins return host buffers. The display query, how many words the
+    RAM-to-RAM control copies, a refused enqueue and a GE that stays busy are the scenario.
+    """
+
+    tmp: ClassVar[str]
+    exe: ClassVar[str]
+    ACTIVE_SCANOUT = 0x04000000
+    #: A second active framebuffer address (the plain view, past the first 480x272 8888 buffer).
+    OTHER_SCANOUT = 0x04088000
+    FAILED = 0x80000107
+    CELLS = ("ctl-dst-plain", "dst-cross-0420", "dst-in-0420", "dst-in-0460", "dst-cross-0440",
+             "ctl-src-plain", "src-cross-0420", "src-in-0420", "src-in-0460", "src-cross-0440")
+
+    @staticmethod
+    def _without_definition(code: str, name: str) -> str:
+        match = re.search(rf"^static[^\n;{{}}]*\b{name}\s*\([^;{{}}]*\)\s*\{{", code, re.MULTILINE)
+        if match is None:
+            raise AssertionError(f"probe_ge_sample.c has no definition of {name}")
+        brace = code.index("{", match.end() - 1)
+        return code[:match.start()] + code[_c_close(code, brace) + 1:]
+
+    @classmethod
+    def section(cls) -> str:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        text = (fixture / "probe_ge_sample.c").read_text(encoding="utf-8")
+        start = text.index("#if PSP_ORACLE_CASE == GE_CASE_TRANSFER_MIRROR\n\n#include <pspdisplay.h>")
+        end = text.index("#endif /* GE_CASE_TRANSFER_MIRROR */", start)
+        code = _c_code(text[start:end])
+        code = "\n".join(line for line in code.splitlines() if not line.startswith("#if")
+                         and not line.startswith("#include"))
+        sync = '__asm__ volatile("sync" ::: "memory");'
+        if code.count(sync) != 2:
+            raise AssertionError("the section's PSP sync statements moved; update the host harness")
+        code = code.replace(sync, "")
+        for name in ("gx_uncached", "gx_vram"):
+            code = cls._without_definition(code, name)
+        return code
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.mkdtemp(prefix="ge_transfer_mirror_host_")
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, True)
+        source = Path(cls.tmp) / "gx_host.c"
+        source.write_text(_GX_HOST_PROLOGUE + cls.section() + _GX_HOST_EPILOGUE, encoding="utf-8")
+        cls.exe = str(Path(cls.tmp) / "gx_host.exe")
+        result = subprocess.run(
+            [cast(str, _HOST_CC), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-o", cls.exe,
+             str(source)], capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise AssertionError("the ge-transfer-mirror host harness did not compile:\n" + result.stderr)
+
+    def _run(self, fb_rc: int, fb_top: int, copy_words: int, reject_enqueue: int = 0,
+             busy_from: int = 0) -> SimpleNamespace:
+        result = subprocess.run([self.exe, hex(fb_rc), hex(fb_top), str(copy_words), str(reject_enqueue),
+                                 str(busy_from)], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records: dict[str, tuple[str, int, list[int]]] = {}
+        for line in result.stdout.splitlines():
+            if line.startswith("REC "):
+                _, name, status, value, *words = line.split()
+                self.assertNotIn(name, records)
+                records[name] = (status, int(value, 16), [int(word, 16) for word in words])
+        end = result.stdout.splitlines()[-1].split()
+        self.assertEqual(end[0], "END")
+        self.assertEqual(list(records), ["ctl-enq-empty", "ctl-enq-ram", *self.CELLS, "gx-restore"])
+        return SimpleNamespace(records=records, ok=int(end[1][3:]), enqueues=int(end[2][9:]))
+
+    def test_game_context_with_the_known_answer_runs_every_cell(self) -> None:
+        run = self._run(0, 0, 256)
+        status, _value, words = run.records["ctl-enq-ram"]
+        self.assertEqual((status, words[7], words[8]), ("PASS", 256, 0))
+        self.assertEqual(run.enqueues, 2 + len(self.CELLS))
+        for cell in self.CELLS:
+            self.assertNotEqual(run.records[cell][0], "SKIP", cell)
+        self.assertEqual(run.records["gx-restore"][:2], ("PASS", 0))
+
+    def test_any_scanout_or_a_failed_query_refuses_before_the_ge(self) -> None:
+        # The #3343 rule the README and manifest describe: draw only when the query succeeds
+        # and reports no framebuffer. An active scanout is a refusal, and every record carries
+        # the address scanned out (two different addresses, so no constant passes), or the
+        # failed query's result.
+        for rc, top, expected in ((0, self.ACTIVE_SCANOUT, self.ACTIVE_SCANOUT),
+                                  (0, self.OTHER_SCANOUT, self.OTHER_SCANOUT),
+                                  (self.FAILED, 0, self.FAILED)):
+            with self.subTest(rc=hex(rc), top=hex(top)):
+                run = self._run(rc, top, 256)
+                self.assertEqual(run.enqueues, 0)
+                self.assertEqual(run.ok, 1)
+                for name, (status, value, _words) in run.records.items():
+                    self.assertEqual((status, value), ("SKIP", expected), name)
+
+    def test_a_ram_control_short_of_256_words_stops_before_vram(self) -> None:
+        for copied in (0, 255):
+            with self.subTest(copied=copied):
+                run = self._run(0, 0, copied)
+                status, _value, words = run.records["ctl-enq-ram"]
+                self.assertEqual((status, words[7], words[8]), ("FAIL", copied, 256 - copied))
+                self.assertEqual(run.enqueues, 2)
+                self.assertEqual(run.ok, 0)
+                for cell in (*self.CELLS, "gx-restore"):
+                    self.assertEqual(run.records[cell][:2], ("SKIP", 0xA5A50100), cell)
+
+    def test_a_ram_control_that_does_not_finish_stops_with_the_sentinel(self) -> None:
+        # A refused enqueue (FAIL) and a wait that times out (TIMEOUT) are not a finished list
+        # with the wrong count: every later row is SKIP with 0xa5a5a5a5, not 0xa5a50100.
+        for label, reject, busy, status in (("refused", 2, 0, "FAIL"), ("timeout", 0, 2, "TIMEOUT")):
+            with self.subTest(label):
+                run = self._run(0, 0, 256, reject_enqueue=reject, busy_from=busy)
+                self.assertEqual(run.records["ctl-enq-empty"][0], "PASS")
+                self.assertEqual(run.records["ctl-enq-ram"][0], status)
+                self.assertEqual(run.enqueues, 2)
+                self.assertEqual(run.ok, 0)
+                for cell in (*self.CELLS, "gx-restore"):
+                    self.assertEqual(run.records[cell][:2], ("SKIP", 0xA5A5A5A5), cell)
+
+    def test_an_empty_list_that_does_not_finish_skips_the_ram_control(self) -> None:
+        # Refused, or accepted with the GE still busy at the end of the wait: either way the
+        # RAM control is never queued (one enqueue in all) and every later row is SKIP.
+        for label, reject, busy, status in (("refused", 1, 0, "FAIL"), ("timeout", 0, 1, "TIMEOUT")):
+            with self.subTest(label):
+                run = self._run(0, 0, 256, reject_enqueue=reject, busy_from=busy)
+                self.assertEqual(run.records["ctl-enq-empty"][0], status)
+                self.assertEqual(run.enqueues, 1)
+                self.assertEqual(run.ok, 0)
+                for name in ("ctl-enq-ram", *self.CELLS, "gx-restore"):
+                    self.assertEqual(run.records[name][:2], ("SKIP", 0xA5A5A5A5), name)
+
+    def test_a_cell_that_does_not_finish_ends_the_run(self) -> None:
+        # Enqueue 3 is the first cell's, enqueue 8 the sixth (ctl-src-plain). A refused or
+        # timed-out cell queues nothing after it: every later cell is SKIP with 0xa5a5a5a5, and
+        # gx-restore still compares every granule and records whether the GE is idle.
+        for label, reject, busy, index, status in (("refused first", 3, 0, 0, "FAIL"),
+                                                   ("timeout first", 0, 3, 0, "TIMEOUT"),
+                                                   ("timeout sixth", 0, 8, 5, "TIMEOUT")):
+            with self.subTest(label):
+                run = self._run(0, 0, 256, reject_enqueue=reject, busy_from=busy)
+                self.assertEqual(run.enqueues, 3 + index)
+                self.assertEqual(run.ok, 0)
+                for cell in self.CELLS[:index]:
+                    self.assertEqual(run.records[cell][0], "PASS", cell)
+                self.assertEqual(run.records[self.CELLS[index]][0], status)
+                for cell in self.CELLS[index + 1:]:
+                    self.assertEqual(run.records[cell][:2], ("SKIP", 0xA5A5A5A5), cell)
+                status_restore, value, words = run.records["gx-restore"]
+                self.assertEqual((status_restore, value, words[1]), ("PASS", 0, 0 if busy else 1))
+
+    def test_operator_instructions_state_the_guard_the_probe_runs(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        readme = (root / "tests" / "fixtures" / "psp_oracle" / "README.md").read_text(encoding="utf-8")
+        row = next(line for line in readme.splitlines() if line.startswith("| `ge-transfer-mirror` |"))
+        manifest = json.loads((root / "tools" / "psp_oracle" / "manifest.json").read_text(encoding="utf-8"))
+        entry = next(item for item in manifest["tests"] if item["id"] == "PSP-GE-XFER-MIRROR-001")
+        makefile = (root / "tests" / "fixtures" / "psp_oracle" / "Makefile").read_text(encoding="utf-8")
+        note = makefile[:makefile.index("else ifeq ($(CASE),ge-transfer-mirror)\nCASE_ID = 201")]
+        note = note[note.rindex("# 201:"):]
+        for where, text in (("README", row), ("manifest risk", entry["risk"])):
+            with self.subTest(where=where):
+                flat = " ".join(text.split())
+                self.assertIn("no framebuffer scanned out", flat)
+                self.assertNotIn("scans out the", flat)
+                # The two reasons a RAM control that is not the known answer leaves, as hle_run
+                # gives them (the host tests above run each).
+                self.assertIn("finishes with fewer, it is FAIL and every later row SKIP with", flat)
+                self.assertIn("refused (FAIL) or its wait times out (TIMEOUT), every later row is SKIP with",
+                              flat)
+                self.assertNotIn("copies all 256 words; otherwise", flat)
+                self.assertNotIn("otherwise that control is FAIL", flat)
+                reasons = re.findall(r"SKIP with `?(0x[0-9a-f]{8})", flat)
+                self.assertEqual(reasons, ["0xa5a50100", "0xa5a5a5a5"])
+        self.assertNotIn("all of VRAM", " ".join(note.split()))
+        self.assertIn("each cell's window", " ".join(note.split()))
+
+
+def _at3_synth_unit_model(tag: int, size: int) -> bytes:
+    """The at3-synth sound unit as its comment in probe.c specifies it, written independently."""
+
+    lines = [0] * 8
+    amp = 12 + tag % 19
+    lines[tag % 8] = -amp if (tag // 8) & 1 else amp
+    lines[(tag % 8) ^ 4] = 6
+    fields = [(0x28, 6), (0, 2), (0, 3), (0, 5), (0, 5), (1, 1), (7, 3), (51, 6)]
+    fields += [(value & 0x3F, 6) for value in lines]
+    bits = "".join(format(value, f"0{width}b") for value, width in fields).ljust(size * 8, "0")
+    return int(bits, 2).to_bytes(size, "big")
+
+
+@unittest.skipUnless(_HOST_CC, "TOOLCHAIN_MISSING: no host C compiler on PATH")
+class At3SynthTrackBuilderHostTests(unittest.TestCase):
+    """#3703: every at3-synth-sweep cell's track, as the probe's own at3y_build writes it.
+
+    The case's section of probe.c up to its first PSP call (the cell table, the frame builder and
+    at3y_build) is compiled for the host as written, without its PSP includes; the harness builds
+    each table cell and prints the track. The RIFF header, the fact sample count and delay, the
+    data length and every frame are read back here and compared with the cell's label fields and
+    an independent model of the synthetic unit, so a cell cannot be labelled with one delay and
+    submit another.
+    """
+
+    tmp: ClassVar[str]
+    exe: ClassVar[str]
+    cells: ClassVar[list[tuple[int, int, int, int, bytes]]]
+    HEADER = 76
+    FRAME = 304
+    LEAD_IN = 69
+
+    @classmethod
+    def section(cls) -> str:
+        probe = (Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(
+            encoding="utf-8")
+        start = probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_SYNTH_SWEEP\n#include")
+        code = probe[start:probe.index("static void at3y_line(", start)]
+        return "\n".join(line for line in code.splitlines() if not line.startswith(("#if", "#include")))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.mkdtemp(prefix="at3_synth_track_host_")
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, True)
+        source = Path(cls.tmp) / "at3y_host.c"
+        source.write_text(
+            "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n" + cls.section() + r"""
+int main(void)
+{
+    for (size_t i = 0; i < sizeof(k_at3y_cells) / sizeof(k_at3y_cells[0]); i++) {
+        const struct at3y_cell *c = &k_at3y_cells[i];
+        const uint32_t bytes = at3y_build(c);
+        printf("CELL %u %u %u %u ", (unsigned)c->frames, (unsigned)c->samples, (unsigned)c->delay,
+               (unsigned)bytes);
+        for (uint32_t k = 0; k < bytes && k < sizeof(s_at3y_track); k++) {
+            printf("%02x", s_at3y_track[k]);
+        }
+        printf("\n");
+    }
+    return 0;
+}
+""", encoding="utf-8")
+        cls.exe = str(Path(cls.tmp) / "at3y_host.exe")
+        result = subprocess.run(
+            [cast(str, _HOST_CC), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-variable",
+             "-o", cls.exe, str(source)], capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise AssertionError("the at3-synth-sweep track harness did not compile:\n" + result.stderr)
+        run = subprocess.run([cls.exe], capture_output=True, text=True, check=True)
+        cls.cells = []
+        for line in run.stdout.splitlines():
+            _, frames, samples, delay, size, track = line.split()
+            cls.cells.append((int(frames), int(samples), int(delay), int(size), bytes.fromhex(track)))
+
+    def test_every_track_carries_its_cells_counts(self) -> None:
+        self.assertEqual(len(self.cells), 22)
+        for frames, samples, delay, size, track in self.cells:
+            with self.subTest(cell=f"f{frames}-s{samples}-d{delay}"):
+                data = frames * self.FRAME
+                self.assertEqual(size, self.HEADER + data)
+                self.assertEqual(len(track), size)
+                fields = struct.unpack_from("<4sI8sIHHIIHHHHI4sH", track, 0)
+                self.assertEqual(fields[:10], (b"RIFF", size - 8, b"WAVEfmt ", 32, 0x0270, 2, 44100, 13230,
+                                               self.FRAME, 0))
+                self.assertEqual(fields[10:], (14, 1, 4096, b"\0\0\0\0", 1))
+                fact = struct.unpack_from("<4sIII4sI", track, 52)
+                self.assertEqual(fact, (b"fact", 8, samples, delay, b"data", data))
+                for f in range(frames):
+                    at = self.HEADER + f * self.FRAME
+                    half = self.FRAME // 2
+                    self.assertEqual(track[at:at + half], _at3_synth_unit_model(3 * f + 1, half), f)
+                    self.assertEqual(track[at + half:at + self.FRAME], _at3_synth_unit_model(3 * f + 2, half), f)
+
+    def test_each_issue_delay_has_its_exact_fit_and_one_sample_over(self) -> None:
+        # #3703: samples + delay + 69 = frames x 1024 is the fit boundary the silent-frame run
+        # measured; one sitting must observe both sides of it for each of these delays.
+        cells = {(frames, samples, delay) for frames, samples, delay, _size, _track in self.cells}
+        self.assertEqual(len(cells), len(self.cells))
+        for delay in (1855, 1914, 1978, 1979):
+            with self.subTest(delay=delay):
+                fits = [(frames, samples) for frames, samples, d in cells
+                        if d == delay and samples + delay + self.LEAD_IN == frames * 1024]
+                self.assertEqual(len(fits), 1, fits)
+                frames, samples = fits[0]
+                self.assertIn((frames, samples + 1, delay), cells)
+
+    def test_the_cell_label_names_the_builders_fields(self) -> None:
+        probe = (Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(
+            encoding="utf-8")
+        body = " ".join(_c_function_bodies(_c_code(probe))["at3y_one"].split())
+        self.assertIn('(void)snprintf(cell, sizeof(cell), "f%u-s%u-d%u", (unsigned int)c->frames, '
+                      "(unsigned int)c->samples, (unsigned int)c->delay); const uint32_t bytes = at3y_build(c);",
+                      body)
+        self.assertIn("const int set_rc = sceAtracSetData(id, s_at3y_track, bytes);", body)
+
+
+_ASHORT_HOST_PROLOGUE = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int SceUID;
+typedef unsigned int SceSize;
+#define PSP_O_RDONLY 0x0001
+#define PSP_O_WRONLY 0x0002
+#define PSP_O_APPEND 0x0100
+#define PSP_O_CREAT 0x0200
+#define PSP_O_TRUNC 0x0400
+#define PSP_AUDIO_NEXT_CHANNEL (-1)
+#define PSP_AUDIO_FORMAT_STEREO 0
+#define PSP_AUDIO_VOLUME_MAX 0x8000
+#define PROBE_BUILD_COMMIT "0000000000000000000000000000000000000000"
+#define PROBE_HLE_HARNESS_NO_LIFECYCLE 1
+#define SIM_REFUSED ((int)0x80268002u)
+#define SIM_NOT_RESERVED ((int)0x80260008u)
+
+/* The simulated console. Time is in microseconds; a reservation plays its queue at 44100
+   samples a second. The scenario picks one reservation (by the order of the reserves) and
+   refuses its releases, keeps its queue from draining, or refuses its rest query once its
+   blocks are queued. */
+enum { SIM_CLEAN, SIM_REFUSE_RELEASE, SIM_STUCK_DRAIN, SIM_REFUSE_REST };
+static int g_mode;
+static uint32_t g_target;
+static uint32_t g_refusals;
+static uint32_t g_now = 1000000u;
+static int g_live;
+static uint32_t g_kind;
+static int g_channel = -1;
+static uint32_t g_frames;
+static uint32_t g_queued;
+static uint32_t g_index;
+static uint32_t g_outputs;
+static uint32_t g_refused;
+static uint32_t g_reserves, g_releases, g_opens, g_opens_live, g_target_delays,
+    g_target_reads_after;
+
+static int sim_target(void)
+{
+    return g_reserves > 0u && g_index == g_target;
+}
+
+static void sim_advance(uint32_t us, int plays)
+{
+    g_now += us;
+    if (!g_live || !plays) {
+        return;
+    }
+    const uint32_t played = (uint32_t)(((uint64_t)us * 44100u) / 1000000u);
+    g_queued = played >= g_queued ? 0u : g_queued - played;
+}
+
+static int sim_reserve(uint32_t kind, int frames)
+{
+    if (g_live || frames <= 0) {
+        return SIM_REFUSED;
+    }
+    g_index = g_reserves++;
+    g_live = 1;
+    g_kind = kind;
+    g_frames = (uint32_t)frames;
+    g_queued = 0;
+    g_outputs = 0;
+    g_refused = 0;
+    return kind == 0u ? 3 : 0;
+}
+
+int sceAudioChReserve(int channel, int frames, int format)
+{
+    (void)channel;
+    (void)format;
+    const int rc = sim_reserve(0u, frames);
+    g_channel = rc >= 0 ? rc : g_channel;
+    return rc;
+}
+int sceAudioOutput2Reserve(int frames) { return sim_reserve(1u, frames); }
+int sceAudioSRCChReserve(int frames, int frequency, int channels)
+{
+    (void)frequency;
+    (void)channels;
+    return sim_reserve(1u, frames);
+}
+
+/* A blocking output queues one block and returns once the earlier blocks have played. */
+static int sim_output(uint32_t kind, const void *buf)
+{
+    if (!g_live || g_kind != kind || buf == NULL) {
+        return SIM_NOT_RESERVED;
+    }
+    g_outputs++;
+    g_queued += g_frames;
+    if (g_queued > g_frames) {
+        const uint64_t excess = g_queued - g_frames;
+        sim_advance((uint32_t)((excess * 1000000u + 44099u) / 44100u), 1);
+    }
+    return 0;
+}
+int sceAudioOutputBlocking(int channel, int volume, void *buf)
+{
+    (void)volume;
+    return channel == g_channel ? sim_output(0u, buf) : SIM_NOT_RESERVED;
+}
+int sceAudioOutput2OutputBlocking(int volume, void *buf) { (void)volume; return sim_output(1u, buf); }
+int sceAudioSRCOutputBlocking(int volume, void *buf) { (void)volume; return sim_output(1u, buf); }
+
+static int sim_rest(uint32_t kind)
+{
+    if (!g_live || g_kind != kind) {
+        return SIM_NOT_RESERVED;
+    }
+    if (sim_target() && g_outputs == 32u) {
+        g_target_reads_after++;
+        if (g_mode == SIM_REFUSE_REST) {
+            return SIM_NOT_RESERVED;
+        }
+    }
+    return (int)g_queued;
+}
+int sceAudioGetChannelRestLen(int channel) { return channel == g_channel ? sim_rest(0u) : SIM_NOT_RESERVED; }
+int sceAudioGetChannelRestLength(int channel) { return channel == g_channel ? sim_rest(0u) : SIM_NOT_RESERVED; }
+int sceAudioOutput2GetRestSample(void) { return sim_rest(1u); }
+
+/* Output2 (and SRC on its slot) refuses a release while samples are queued. */
+static int sim_release(uint32_t kind)
+{
+    g_releases++;
+    if (!g_live || g_kind != kind) {
+        return SIM_NOT_RESERVED;
+    }
+    if (g_mode == SIM_REFUSE_RELEASE && sim_target() && g_refused < g_refusals) {
+        g_refused++;
+        return SIM_REFUSED;
+    }
+    if (kind == 1u && g_queued > 0u) {
+        return SIM_REFUSED;
+    }
+    g_live = 0;
+    g_channel = -1;
+    return 0;
+}
+int sceAudioChRelease(int channel)
+{
+    if (channel != g_channel) {
+        g_releases++;
+        return SIM_NOT_RESERVED;
+    }
+    return sim_release(0u);
+}
+int sceAudioOutput2Release(void) { return sim_release(1u); }
+int sceAudioSRCChRelease(void) { return sim_release(1u); }
+
+uint32_t sceKernelGetSystemTimeLow(void) { return g_now; }
+int sceKernelDelayThread(unsigned int us)
+{
+    const int stuck = g_mode == SIM_STUCK_DRAIN && sim_target();
+    if (g_live && sim_target()) {
+        g_target_delays++;
+    }
+    sim_advance(us, !stuck);
+    return 0;
+}
+
+/* host0: the log goes to stdout; the round-trip file is kept in memory. */
+static uint8_t g_roundtrip[64];
+static size_t g_roundtrip_len;
+SceUID sceIoOpen(const char *path, int flags, int mode)
+{
+    (void)mode;
+    g_opens++;
+    if (g_live) {
+        g_opens_live++;
+    }
+    if (strncmp(path, "host0:/", 7) != 0) {
+        return -1;
+    }
+    if (strcmp(path + 7, "nakagawa_transport_write.bin") == 0) {
+        return (flags & PSP_O_WRONLY) ? 4 : 5;
+    }
+    return 3;
+}
+int sceIoWrite(SceUID fd, const void *data, SceSize size)
+{
+    if (fd == 3) {
+        return (int)fwrite(data, 1, size, stdout);
+    }
+    if (fd == 4 && size <= sizeof(g_roundtrip)) {
+        memcpy(g_roundtrip, data, size);
+        g_roundtrip_len = size;
+        return (int)size;
+    }
+    return -1;
+}
+int sceIoRead(SceUID fd, void *data, SceSize size)
+{
+    if (fd != 5 || size < g_roundtrip_len) {
+        return -1;
+    }
+    memcpy(data, g_roundtrip, g_roundtrip_len);
+    return (int)g_roundtrip_len;
+}
+int sceIoClose(SceUID fd) { return fd >= 3 ? 0 : -1; }
+"""
+
+_ASHORT_HOST_EPILOGUE = r"""
+int main(int argc, char **argv)
+{
+    if (argc != 4) {
+        return 2;
+    }
+    g_mode = strcmp(argv[1], "refuse-release") == 0 ? SIM_REFUSE_RELEASE
+           : strcmp(argv[1], "stuck-drain") == 0 ? SIM_STUCK_DRAIN
+           : strcmp(argv[1], "refuse-rest") == 0 ? SIM_REFUSE_REST : SIM_CLEAN;
+    g_target = (uint32_t)strtoul(argv[2], NULL, 10);
+    g_refusals = (uint32_t)strtoul(argv[3], NULL, 10);
+    hle_begin();
+    const int ok = hle_run();
+    hle_finish(ok);
+    fflush(stdout);
+    fprintf(stderr, "SIM ok=%d reserves=%u releases=%u live=%d opens_live=%u target_delays=%u "
+            "target_reads_after=%u\n", ok, (unsigned)g_reserves, (unsigned)g_releases, g_live,
+            (unsigned)g_opens_live, (unsigned)g_target_delays, (unsigned)g_target_reads_after);
+    return 0;
+}
+"""
+
+
+@unittest.skipUnless(_HOST_CC, "TOOLCHAIN_MISSING: no host C compiler on PATH")
+class AudioRestShortHostTests(unittest.TestCase):
+    """hle-audio-rest-short (case 206, #2361) run against a simulated console.
+
+    The case's section of probe_hle_measure.c and the shared record writer
+    (probe_hle_harness.h, hle_skip, hle_finish) are compiled for the host as written, except
+    that the ramp is filled through its plain address instead of the PSP's uncached mirror.
+    Stand-ins answer the audio, timing and host0 calls; the scenario refuses one reservation's
+    releases, keeps its queue from draining, or refuses its rest query once its blocks are
+    queued. The log the probe writes is read back by the case's own parser and the runner's
+    completion parser. This establishes the probe's control flow and its records only, never
+    PSP audio behaviour.
+    """
+
+    tmp: ClassVar[str]
+    exe: ClassVar[str]
+    SECTIONS = ("ch256", "ch768", "out2-256", "out2-768", "src768")
+    REFUSED = 0x80268002
+    NOT_RESERVED = 0x80260008
+    UNCACHED = "(volatile int16_t *)((uintptr_t)s_hle_ashort_ramp | 0x40000000u)"
+
+    @classmethod
+    def source(cls) -> str:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        probe = (fixture / "probe_hle_measure.c").read_text(encoding="utf-8")
+        ids = probe.index("#elif PSP_ORACLE_CASE == HLE_CASE_AUDIO_REST_SHORT\n")
+        ids_text = probe[probe.index("\n", ids) + 1:probe.index("#elif", ids + 1)]
+        common = probe[probe.index("#define HLE_DONE_ID"):
+                       probe.index("__attribute__((unused)) static void hle_prefill(")]
+        start = probe.index("#if PSP_ORACLE_CASE == HLE_CASE_AUDIO_REST_SHORT\n")
+        section = probe[probe.index("\n", start) + 1:
+                        probe.index("#endif /* HLE_CASE_AUDIO_REST_SHORT */", start)]
+        if section.count(cls.UNCACHED) != 1:
+            raise AssertionError("the ramp's uncached mirror moved; update the host harness")
+        section = section.replace(cls.UNCACHED, "(volatile int16_t *)s_hle_ashort_ramp")
+        return _ASHORT_HOST_PROLOGUE + ids_text + common + section + _ASHORT_HOST_EPILOGUE
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.mkdtemp(prefix="audio_rest_short_host_")
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, True)
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        source = Path(cls.tmp) / "ashort_host.c"
+        source.write_text(cls.source(), encoding="utf-8")
+        cls.exe = str(Path(cls.tmp) / "ashort_host.exe")
+        result = subprocess.run(
+            [cast(str, _HOST_CC), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-I", str(fixture),
+             "-o", cls.exe, str(source)], capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise AssertionError("the hle-audio-rest-short host harness did not compile:\n" + result.stderr)
+
+    def _run(self, mode: str = "clean", target: int = 0, refusals: int = 0) -> SimpleNamespace:
+        result = subprocess.run([self.exe, mode, str(target), str(refusals)], capture_output=True,
+                                text=True, check=False, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = result.stdout
+        sim = dict(field.split("=") for field in result.stderr.split()[1:])
+        completion = parse_probe_completion_sentinel(log)
+        records = parse_campaign_probe_output(log[:log.index("NAKAGAWA_PSP_COMPLETE")],
+                                              "hle-audio-rest-short")
+        steps = re.findall(r"^NAKAGAWA_PSP_STEP schema=1 case_id=hle-audio-rest-short step=(\S+)$",
+                           log, re.MULTILINE)
+        return SimpleNamespace(completion=completion, records=records, steps=steps,
+                               sim={key: int(value) for key, value in sim.items()})
+
+    @staticmethod
+    def _cell(run: SimpleNamespace, name: str) -> tuple[str, int, list[int]]:
+        record = run.records.results[f"audio-short-{name}"]
+        values = dict(record.values)
+        words = [int(values[f"out{i}"], 16) for i in range(len(values) - 1)]
+        return record.status, int(values["result"], 16), words
+
+    def _section_statuses(self, run: SimpleNamespace, section: str) -> set[str]:
+        return {self._cell(run, f"{section}-{suffix}")[0]
+                for suffix in ("reserve", *(f"b{b:02d}" for b in range(32)), "drain")}
+
+    def test_a_clean_run_passes_and_writes_nothing_while_reserved(self) -> None:
+        run = self._run()
+        self.assertEqual(run.completion, "PASS")
+        self.assertTrue(run.records.complete)
+        self.assertTrue(run.records.all_passed)
+        self.assertEqual(run.sim["opens_live"], 0)
+        self.assertEqual((run.sim["reserves"], run.sim["releases"], run.sim["live"]), (5, 5, 0))
+        self.assertEqual(run.steps, [f"audio-short-{s}-run" for s in self.SECTIONS])
+        for section in self.SECTIONS:
+            with self.subTest(section=section):
+                status, result, words = self._cell(run, f"{section}-drain")
+                self.assertEqual((status, result, words[1], words[3], words[4]), ("PASS", 0, 0, 1, 0))
+
+    def test_a_release_refused_three_times_then_accepted_is_a_clean_pass(self) -> None:
+        run = self._run("refuse-release", 2, 3)
+        self.assertEqual(run.completion, "PASS")
+        self.assertTrue(run.records.all_passed)
+        self.assertEqual(run.sim["opens_live"], 0)
+        self.assertEqual((run.sim["reserves"], run.sim["releases"], run.sim["live"]), (5, 8, 0))
+        status, result, words = self._cell(run, "out2-256-drain")
+        self.assertEqual((status, result, words[3], words[4]), ("PASS", 0, 4, 0))
+        self.assertEqual(run.steps, [f"audio-short-{s}-run" for s in self.SECTIONS])
+
+    def test_a_release_never_accepted_fails_the_run_and_reserves_nothing_more(self) -> None:
+        run = self._run("refuse-release", 0, 1_000_000)
+        self.assertEqual(run.completion, "FAIL")
+        self.assertTrue(run.records.complete)
+        self.assertFalse(run.records.all_passed)
+        status, result, words = self._cell(run, "ch256-drain")
+        self.assertEqual((status, result, words[3], words[4]), ("FAIL", self.REFUSED, 500, self.REFUSED))
+        self.assertIn("audio-short-ch256-release-exhausted", run.steps)
+        self.assertEqual((run.sim["reserves"], run.sim["releases"], run.sim["live"]), (1, 500, 1))
+        self.assertEqual(self._section_statuses(run, "ch256") - {"FAIL"}, {"PASS"})
+        for section in self.SECTIONS[1:]:
+            with self.subTest(section=section):
+                self.assertEqual(self._section_statuses(run, section), {"SKIP"})
+                self.assertIn(f"audio-short-{section}-not-run-reservation-outstanding", run.steps)
+                self.assertNotIn(f"audio-short-{section}-run", run.steps)
+
+    def test_a_refused_final_src_release_fails_the_run(self) -> None:
+        run = self._run("refuse-release", 4, 1_000_000)
+        self.assertEqual(run.completion, "FAIL")
+        self.assertFalse(run.records.all_passed)
+        status, result, words = self._cell(run, "src768-drain")
+        self.assertEqual((status, result, words[3]), ("FAIL", self.REFUSED, 500))
+        self.assertIn("audio-short-src768-release-exhausted", run.steps)
+        self.assertEqual((run.sim["reserves"], run.sim["live"]), (5, 1))
+        for section in self.SECTIONS[:4]:
+            self.assertEqual(self._section_statuses(run, section), {"PASS"}, section)
+
+    def test_a_drain_that_never_reaches_zero_is_a_named_failure(self) -> None:
+        run = self._run("stuck-drain", 0)
+        status, result, words = self._cell(run, "ch256-drain")
+        self.assertEqual((status, result, words[0], words[3], words[4]), ("FAIL", 0, 500, 1, 0))
+        self.assertGreater(words[1], 0)
+        self.assertIn("audio-short-ch256-drain-exhausted", run.steps)
+        self.assertFalse(run.records.all_passed)
+        # The bound is a count, not a deadline: one rest read before the 500 delayed polls and
+        # one after each (b31's two reads come first), and the release was accepted at once.
+        self.assertEqual(run.sim["target_delays"], 500)
+        self.assertEqual(run.sim["target_reads_after"], 2 + 1 + 500)
+        # The reservation was released, so the later sections still run and the run's cleanup
+        # passes; the failed drain record alone keeps the run from passing.
+        self.assertEqual(run.completion, "PASS")
+        self.assertEqual((run.sim["reserves"], run.sim["live"]), (5, 0))
+        for section in self.SECTIONS[1:]:
+            self.assertEqual(self._section_statuses(run, section), {"PASS"}, section)
+
+    def test_a_refused_rest_query_ends_the_drain_as_a_named_failure(self) -> None:
+        run = self._run("refuse-rest", 1)
+        status, result, words = self._cell(run, "ch768-drain")
+        self.assertEqual((status, result, words[0], words[1], words[3]),
+                         ("FAIL", 0, 0, self.NOT_RESERVED, 1))
+        self.assertIn("audio-short-ch768-drain-refused", run.steps)
+        self.assertFalse(run.records.all_passed)
+        self.assertEqual(run.completion, "PASS")
+        self.assertEqual(run.sim["live"], 0)

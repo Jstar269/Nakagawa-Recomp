@@ -35,6 +35,7 @@
 #include "pgf_api.h"
 #include "pgd_api.h"
 #include "nk_input_profile.h"
+#include "../core/nk_shared_helpers.h"
 #include "nk_platform.h"   /* per-user data directory and UTF-8 file primitives (sceReg overlay) */
 #define NK_JSON_NO_LEGACY_ALIASES
 #include "nk_json.h"       /* sceReg overlay parser */
@@ -128,13 +129,21 @@ typedef struct { uint32_t nid, target; } LateImportEntry;
  * arena the thread stacks share (sched_partition_alloc_high) and goes back there when freed. */
 /* `part5` marks a block of partition 5, the volatile region (volatile_part_alloc). */
 typedef struct { uint32_t uid, addr, size, slot_size, prev, next; int high, part5; } Block;
-#define HLE_MAX_PARTITION_BLOCKS 256
+/* How many live partition blocks this runtime can record. A host table, not a PSP limit: a PSP
+ * keeps its block records in kernel memory, and Gran Turismo holds more than 256 blocks at once
+ * (#4614), so the table must stay far above what a game holds. How many a PSP allows, and what it
+ * returns past that, are not measured: a request past the table stops the run by name
+ * (hle_kernel_memory.c memory_block_records_full_stop). */
+#define HLE_MAX_PARTITION_BLOCKS 4096
 _Static_assert(HLE_MAX_PARTITION_BLOCKS <= SR_SCHED_ARENA_HIGH_BLOCK_MAX,
                "the scheduler's arena range table (sched.c SR_STACK_RANGE_MAX) must hold a range "
                "per live High block");
+/* 1 when the partition can record one more block (hle.c). */
+int partition_block_record_free(void);
 
 typedef struct { uint32_t uid, backing_uid; } HleMemoryBlock;
-#define HLE_MAX_MEMORY_BLOCKS 256
+/* Every memory block holds a partition block, so this table never fills before that one. */
+#define HLE_MAX_MEMORY_BLOCKS HLE_MAX_PARTITION_BLOCKS
 
 /* Free list for partition memory reuse. Real PSP firmware (SysMem) keeps partition
  * blocks sorted by address and uses First-Fit from the bottom (PSP_SMEM_Low)
@@ -148,7 +157,10 @@ typedef struct {
     uint32_t size;
 } FreeBlock;
 
-#define HLE_MAX_FREE_BLOCKS 256
+/* Sized with the block table (#4614). It is a host limit of its own: alignment gaps can leave
+ * more free ranges than live blocks, and a placement that needs one more range than the table
+ * holds fails as MEMBLOCK_ALLOC_FAILED, which a PSP is not known to return. */
+#define HLE_MAX_FREE_BLOCKS HLE_MAX_PARTITION_BLOCKS
 #define SREG_REG_SLOTS 512u
 #define SREG_CAT_SLOTS 512u
 #define SREG_MAX_NODES 1024u
@@ -1229,6 +1241,7 @@ extern uint32_t s_ctrl_sampling_mode;
 extern uint32_t s_ctrl_sampling_cycle;
 __attribute__((format(printf, 2, 3))) uint32_t hle_unmodelled_stop(const char *import_name, const char *fmt, ...);
 const char *hle_import_name(uint32_t nid);
+unsigned hle_import_stop_issue(const char *import_name);
 int guest_cstr(uint32_t addr, char *out, int max);
 uint32_t free_block(uint32_t uid);
 /* sceNet state (hle_network.c): reset at LoadExec and by the self-tests. */
@@ -1713,6 +1726,9 @@ int sr_callback_find_in_table(uint32_t uid);
 void hle_register_osk_handlers(void);
 int sr_callback_table_unregister(uint32_t uid);
 void sr_ctrl_sample(void);
+#ifdef __3DS__
+void nk_lite_poll_pad(void);
+#endif
 /* Late pad sampling and its latency measure (hle_input.c, ace.h); host-side only. */
 extern uint64_t s_ctrl_live_poll_ns;
 extern uint32_t s_ctrl_live_taps;

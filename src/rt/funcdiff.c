@@ -166,7 +166,7 @@ int main(int argc, char **argv) {
     if (!fn) { fprintf(stderr, "no recompiled function at 0x%08x\n", target); return 2; }
     if (sr_trace_open(out, "funcdiff", target) != 0) { fprintf(stderr, "cannot open %s\n", out); return 2; }
     volatile int stopped_at_import = 0;
-    if (setjmp(g_hle_jmp) == 0) {
+    if (sr_setjmp(g_hle_jmp) == 0) {
         sr_call_body(fn, &s);
     } else {
         stopped_at_import = 1;

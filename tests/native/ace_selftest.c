@@ -1401,7 +1401,7 @@ static void cell_switch(void) {
     CHECK(strcmp(ace_spec_text(), "v1;tier=ace;af=0;text=off;readout=off;notice=off;wide=off;"
                                   "smooth=off;sas=off;tess=off;twin=on") == 0,
           "the run's line carries twin=on: '%s'", ace_spec_text());
-    CHECK(ace_feature_words(words, sizeof(words)) > 0 && strcmp(words, "full 32-bit colour") == 0,
+    CHECK(ace_feature_words(words, sizeof(words)) > 0 && strcmp(words, "full 32-bit color") == 0,
           "twin feature words: '%s'", words);
     CHECK(ace_report_json(json, sizeof(json)) > 0 && strstr(json, "\"twin\": true") != NULL &&
           strstr(json, "twin=on\"") != NULL, "the report names twin=on:\n%s", json);
@@ -1708,6 +1708,32 @@ static AceRate det_run(AceDetector *d, uint32_t *vc, const uint8_t *gaps, size_t
         i++;
     }
     return d->stable;
+}
+
+/* The frame rate a presenter asks the display for (#4815): each stable class on the 59.94 Hz VBLANK
+ * clock, and the clock's own rate for every state with no class. */
+static int rate_near(double a, double b) { return (a > b ? a - b : b - a) < 1e-3; }
+
+static void cell_display_rate(void) {
+    const double clock = 60000.0 / 1001.0;
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K1, 0), clock), "60 Hz class asks 59.94: %f",
+          (double)ace_display_rate_hz(ACE_RATE_K1, 0));
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K2, 0), clock / 2.0), "30 Hz class asks 29.97: %f",
+          (double)ace_display_rate_hz(ACE_RATE_K2, 0));
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K3, 0), clock / 3.0), "20 Hz class asks 19.98: %f",
+          (double)ace_display_rate_hz(ACE_RATE_K3, 0));
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K4, 0), clock / 4.0), "15 Hz class asks 14.985: %f",
+          (double)ace_display_rate_hz(ACE_RATE_K4, 0));
+    /* Smooth motion shows an in-between on the VBLANK after each 30 Hz frame: 59.94 pictures. */
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K2, 1), clock), "30 Hz with smooth motion asks 59.94: %f",
+          (double)ace_display_rate_hz(ACE_RATE_K2, 1));
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K3, 1), clock / 3.0) &&
+              rate_near(ace_display_rate_hz(ACE_RATE_K1, 1), clock),
+          "smooth motion changes no class but 30 Hz");
+    const AceRate none[] = { ACE_RATE_NONE, ACE_RATE_STATIC, ACE_RATE_VARIABLE };
+    for (unsigned i = 0; i < sizeof none / sizeof none[0]; i++)
+        CHECK(rate_near(ace_display_rate_hz(none[i], 0), clock), "%s asks the clock's 59.94: %f",
+              ace_rate_name(none[i]), (double)ace_display_rate_hz(none[i], 0));
 }
 
 static void cell_detector(void) {
@@ -3351,6 +3377,7 @@ int main(int argc, char **argv) {
     cell_pace();
     cell_switch();
     cell_detector();
+    cell_display_rate();
     cell_feed();
     cell_readout();
     cell_readout_clock_boundaries();

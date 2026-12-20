@@ -15,6 +15,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -111,7 +112,9 @@ static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_c
                 continue;
             }
             if (!nk_platform_file_exists(candidate)) continue;
-            added = nk_ui_ttf_add_font(ttf, font, candidate);
+            /* The Japanese face is read when a text first needs it (#4027). */
+            added = font == NK_UI_FONT_CJK ? nk_ui_ttf_add_font_deferred(ttf, font, candidate)
+                                           : nk_ui_ttf_add_font(ttf, font, candidate);
             if (!added && unreadable[0] == '\0') {
                 snprintf(unreadable, sizeof(unreadable), "%s", candidate);
             }
@@ -186,6 +189,49 @@ static NkUiTtf *open_fonts(const char *ui_root, char *error, size_t error_size) 
     return ttf;
 }
 
+/* One font set per process (#4027). The pause pages (nk_overlay_host_create) and an Ace run's UI
+   (nk_overlay_fonts_create) each used to read the whole set; now the second user of a folder's
+   fonts shares the first's, and the set is freed when its last user lets go. Both users run on
+   the thread that presents frames, and an NkUiTtf keeps no state between calls that one could
+   see of the other's, so the share needs no lock. A different folder gets a set of its own. */
+static NkUiTtf *s_shared_ttf;
+static unsigned s_shared_users;
+static char s_shared_root[OVERLAY_PATH_MAX];
+static unsigned s_sets_open;
+
+static NkUiTtf *acquire_fonts(const char *ui_root, char *error, size_t error_size) {
+    const char *root = ui_root != NULL ? ui_root : "";
+    NkUiTtf *ttf;
+    if (s_shared_ttf != NULL && strcmp(s_shared_root, root) == 0) {
+        ++s_shared_users;
+        return s_shared_ttf;
+    }
+    ttf = open_fonts(ui_root, error, error_size);
+    if (ttf == NULL) return NULL;
+    ++s_sets_open;
+    if (s_shared_ttf == NULL && strlen(root) < sizeof(s_shared_root)) {
+        snprintf(s_shared_root, sizeof(s_shared_root), "%s", root);
+        s_shared_ttf = ttf;
+        s_shared_users = 1u;
+    }
+    return ttf;
+}
+
+static void release_fonts(NkUiTtf *ttf) {
+    if (ttf == NULL) return;
+    if (ttf == s_shared_ttf) {
+        if (--s_shared_users > 0u) return;
+        s_shared_ttf = NULL;
+        s_shared_root[0] = '\0';
+    }
+    --s_sets_open;
+    nk_ui_ttf_destroy(ttf);
+}
+
+unsigned nk_overlay_font_sets_open(void) {
+    return s_sets_open;
+}
+
 struct NkOverlayFonts {
     NkUiTtf *ttf;
     NkUiTextBackend text;
@@ -197,7 +243,7 @@ NkOverlayFonts *nk_overlay_fonts_create(const char *ui_root, char *error, size_t
         host_error(error, error_size, "out of memory");
         return NULL;
     }
-    fonts->ttf = open_fonts(ui_root, error, error_size);
+    fonts->ttf = acquire_fonts(ui_root, error, error_size);
     if (fonts->ttf == NULL) {
         free(fonts);
         return NULL;
@@ -213,7 +259,7 @@ const NkUiTextBackend *nk_overlay_fonts_text(const NkOverlayFonts *fonts) {
 
 void nk_overlay_fonts_destroy(NkOverlayFonts *fonts) {
     if (fonts == NULL) return;
-    nk_ui_ttf_destroy(fonts->ttf);
+    release_fonts(fonts->ttf);
     free(fonts);
 }
 
@@ -229,7 +275,7 @@ NkOverlayHost *nk_overlay_host_create(const char *ui_root, char *error, size_t e
         host_error(error, error_size, "out of memory");
         return NULL;
     }
-    host->ttf = open_fonts(ui_root, error, error_size);
+    host->ttf = acquire_fonts(ui_root, error, error_size);
     if (host->ttf == NULL) {
         nk_overlay_host_destroy(host);
         return NULL;
@@ -258,7 +304,7 @@ void nk_overlay_host_destroy(NkOverlayHost *host) {
     nk_ui_sdlr_destroy(host->backend);
     nk_ui_destroy(host->ui);
     nk_ui_prompt_images_free(&host->prompt_images);
-    nk_ui_ttf_destroy(host->ttf);
+    release_fonts(host->ttf);
     free(host);
 }
 
@@ -327,15 +373,15 @@ bool nk_overlay_host_due(const NkOverlayHost *host, double now_s) {
     return nk_ui_input_next_wake(&host->input.input, &at) && now_s >= at;
 }
 
-bool nk_overlay_reduce_motion(const char *choice, bool system) {
+bool nk_overlay_system_choice(const char *choice, bool system) {
     if (choice != NULL && strcmp(choice, "on") == 0) return true;
     if (choice != NULL && strcmp(choice, "off") == 0) return false;
     return system;
 }
 
 bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float display_scale,
-                          float pixels_per_point, NkOverlayModel *model,
-                          NkOverlayAction *action) {
+                          float pixels_per_point, const NkOverlayCanvas *canvas,
+                          NkOverlayModel *model, NkOverlayAction *action) {
     int pixel_w = 0;
     int pixel_h = 0;
     NkUiScale scale;
@@ -365,8 +411,10 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
     memset(&prefs, 0, sizeof(prefs));
     prefs.prompt_style = nk_ui_input_prompt_style(&host->input.input);
     /* The player's choice, or with it on Automatic the system's setting as it is now. */
-    prefs.reduce_motion = nk_overlay_reduce_motion(getenv("SR_REDUCE_MOTION"),
+    prefs.reduce_motion = nk_overlay_system_choice(getenv("SR_REDUCE_MOTION"),
                                                    nk_platform_prefers_reduced_motion());
+    prefs.high_contrast_focus = nk_overlay_system_choice(getenv("SR_HIGH_CONTRAST_FOCUS"),
+                                                         nk_platform_high_contrast());
     nk_ui_set_prefs(host->ui, &prefs);
     nk_ui_sdl_input_set_event_scale(&host->input,
                                     (pixels_per_point > 0.0f ? pixels_per_point
@@ -378,8 +426,15 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
     repeat_count = nk_ui_input_poll(&host->input.input, now_s, repeats,
                                     sizeof(repeats) / sizeof(repeats[0]));
     for (size_t i = 0u; i < repeat_count; ++i) nk_ui_push_event(host->ui, &repeats[i]);
+    /* On a smaller image the pages choose their layout by the window's logical size: the
+       image's sides are rounded up to whole pixels, so its own logical size is a little
+       larger and could cross a page's breakpoint (#4621). */
     model->logical_width = scale.logical_w;
     model->logical_height = scale.logical_h;
+    if (canvas != NULL && canvas->logical_w > 0.0f && canvas->logical_h > 0.0f) {
+        model->logical_width = canvas->logical_w;
+        model->logical_height = canvas->logical_h;
+    }
     model->pad_connected = nk_ui_input_pad_connected(&host->input.input);
     before = host->state.screen;
     nk_ui_begin(host->ui, now_s);
@@ -399,6 +454,47 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
     return nk_ui_sdlr_render(host->backend, list);
 }
 
+NkOverlayCanvas nk_overlay_canvas_for(int window_w, int window_h, float display_scale) {
+    NkOverlayCanvas canvas;
+    NkUiViewport viewport;
+    NkUiScale scale;
+    double logical;
+    double density;
+    double share;
+    canvas.w = window_w;
+    canvas.h = window_h;
+    canvas.display_scale = display_scale;
+    canvas.share = 1.0f;
+    canvas.logical_w = 0.0f;
+    canvas.logical_h = 0.0f;
+    if (window_w <= 0 || window_h <= 0) return canvas;
+    /* The window's layout, as nk_overlay_host_draw makes it. */
+    memset(&viewport, 0, sizeof(viewport));
+    viewport.pixel_w = window_w;
+    viewport.pixel_h = window_h;
+    viewport.display_scale = display_scale > 0.0f ? display_scale : 1.0f;
+    viewport.text_size_pct = 100;
+    scale = nk_ui_scale_for_viewport(&viewport);
+    canvas.logical_w = scale.logical_w;
+    canvas.logical_h = scale.logical_h;
+    logical = (double)scale.logical_w * (double)scale.logical_h;
+    if (!(logical > 0.0)) return canvas;
+    density = sqrt((double)NK_OVERLAY_CANVAS_PIXELS / logical);
+    if (density < 1.0) density = 1.0;
+    if (density >= (double)scale.density) return canvas;
+    share = density / (double)scale.density;
+    /* Rounded up, so the image holds the whole layout: at this density the window's logical
+       size never needs more than its sides (a thousandth of a pixel is float noise, not a
+       pixel more). The pages choose their layout by logical_w x logical_h all the same. */
+    canvas.w = (int)ceil((double)window_w * share - 1e-3);
+    canvas.h = (int)ceil((double)window_h * share - 1e-3);
+    if (canvas.w < 1) canvas.w = 1;
+    if (canvas.h < 1) canvas.h = 1;
+    canvas.display_scale = (float)density;
+    canvas.share = (float)share;
+    return canvas;
+}
+
 void nk_overlay_host_unbind(NkOverlayHost *host) {
     if (host == NULL) return;
     nk_ui_sdlr_destroy(host->backend);
@@ -408,6 +504,10 @@ void nk_overlay_host_unbind(NkOverlayHost *host) {
 
 const struct NkUiSdlr *nk_overlay_host_backend(const NkOverlayHost *host) {
     return host != NULL ? host->backend : NULL;
+}
+
+size_t nk_overlay_host_font_bytes(const NkOverlayHost *host) {
+    return host != NULL ? nk_ui_ttf_loaded_bytes(host->ttf) : 0u;
 }
 
 NkUiPadFamily nk_overlay_host_pad_family(const NkOverlayHost *host) {

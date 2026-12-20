@@ -13,6 +13,7 @@
 #include "hle_internal.h"
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "../core/nk_shared_helpers.h"
+#include <stddef.h> /* offsetof (FILE_RENAME_INFO, #3743) */
 
 typedef struct HleDevctlRefusal {
     struct HleDevctlRefusal *next;
@@ -88,7 +89,7 @@ static void hle_mark_dynamic_unsupported(HleEntry *entry, uint32_t error) {
 static void hle_note_devctl_refusal(const char *device, uint32_t command,
                                    uint32_t error) {
     if (hle_devctl_refusal_first(device, command)) {
-        fprintf(stderr,
+        nk_guest_log(
                 "HLE: sceIoDevctl refused device '%s' command 0x%08x -> 0x%08x; in the works (#341)\n",
                 device, command, error);
 #ifdef SR_HLE_THREAD_SELFTEST
@@ -110,7 +111,9 @@ char *sr_utf8_join_alloc(const char *left, const char *right, char separator) {
 static char *host_dir_path_alloc(const char *guest) {
     if (!guest) return NULL;
     const char *root = sr_ms0_root();
-#ifndef SR_CD_BACKEND_3DS
+#ifdef SR_CD_BACKEND_3DS
+    if (sr_cd_fat_ensure_root(root) != SR_CD_OK) return NULL;
+#else
     if (!sr_ensure_directory_utf8(root)) return NULL;
 #endif
     size_t root_len = strlen(root), guest_len = strlen(guest);
@@ -421,7 +424,7 @@ uint32_t h_IoWrite(CpuState *s) {
         for (uint32_t k = 0; k < n; k++) buf[k] = (uint8_t)MEM_R8(src + k);
         buf[n] = 0;
         if (hle_log_on()) {
-            fprintf(stderr, "SCETYPEWRITE[%u]: %s\n", fd, (char*)buf);
+            nk_guest_log("SCETYPEWRITE[%u]: %s\n", fd, (char*)buf);
             fflush(stderr);
         }
         return count;
@@ -548,7 +551,7 @@ static uint32_t io_read_payload(CpuState *s) {
     }
     if (f->pgd) {
         /* Decrypt-on-read: f->off/f->size are the logical (decrypted) view; the
-         * ciphertext is read from f->host at physical block offsets by pgd.c. */
+         * ciphertext comes from the original ISO member at physical offsets. */
         if (f->off >= f->size || count == 0u) return 0u;
         /* #3428: the clamp subtracts so a large count cannot wrap past it, the whole guest
          * destination is checked before any byte is written, and a backend that reports
@@ -562,12 +565,16 @@ static uint32_t io_read_payload(CpuState *s) {
         }
         while (done < count) {
             uint32_t L = f->off + done, bidx = L / bs, boff = L % bs;
-            const uint8_t *blk = sr_pgd_block(f->pgd, f->host, bidx);
-            if (!blk) break;
+            const uint8_t *blk = sr_pgd_block(f->pgd, f->lba, bidx);
             uint32_t blen = sr_pgd_block_len(f->pgd, bidx);
-            if (boff >= blen) break;
+            if (!blk || boff >= blen) {
+                static atomic_flag noted = ATOMIC_FLAG_INIT;
+                if (!atomic_flag_test_and_set_explicit(&noted, memory_order_relaxed))
+                    fprintf(stderr, "SEMANTIC_BOUNDARY: PGD_BLOCK_READ_FAILED: sceIoRead (0x80010005)\n");
+                return 0x80010005u;
+            }
             uint32_t n = blen - boff; if (n > count - done) n = count - done;
-            for (uint32_t k = 0; k < n; k++) MEM_W8(dst + done + k, blk[boff + k]);
+            if (!sr_guest_copy_out(dst + done, blk + boff, n)) return 0x80010016u;
             done += n;
         }
         f->off += done;
@@ -587,7 +594,8 @@ static uint32_t io_read_payload(CpuState *s) {
         if (f->host) { size_t got = fread(tmp, 1, n, f->host); if (got < n) n = (uint32_t)got; }
         else {
             int got = io_iso_read(f->lba, f->off + done, tmp, n);
-            n = got > 0 ? (uint32_t)got : 0;
+            if (got < 0) return 0x80010005u;
+            n = (uint32_t)got;
         }
         for (uint32_t k = 0; k < n; k++) MEM_W8(dst + done + k, tmp[k]);
         done += n;
@@ -982,8 +990,8 @@ static uint32_t vfs_overlay_initial_find_error(unsigned long error, int *found) 
     }
     return 0x80010005u; /* SCE_KERNEL_ERROR_ERRNO_IO */
 }
-#elif defined(SR_CD_BACKEND_POSIX_AT)
-/* The POSIX overlay listing. The directory is reached through the contained seam's
+#elif defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS)
+/* The contained overlay listing. The directory is reached through the contained seam's
  * descriptor walk from the bound Memory Stick root, the walk every POSIX ms0: open
  * already takes: each component is opened with O_NOFOLLOW, so a link on the way is
  * refused where the Win32 arm refuses a directory resolving outside the root. The
@@ -1003,22 +1011,34 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
     else if (ms0_posix_guest_relpath(trimmed, rel, sizeof(rel)) != SR_CD_OK) return 0;
     sr_cd_root root;
     if (ms0_posix_root_open(&root) != SR_CD_OK) return 0;
+    DIR *dir = NULL;
+#ifdef SR_CD_BACKEND_3DS
+    sr_cd_status st = sr_cd_fat_opendir(&root, rel, &dir);
+    if (st != SR_CD_OK) {
+        sr_cd_root_close(&root);
+        if (st == SR_CD_NOT_FOUND) return 0;
+        nk_guest_log("sceIoDopen: contained directory %s refused (%s)\n",
+                guest_path, sr_cd_status_name(st));
+        return sr_cd_psp_error(st);
+    }
+#else
     int dir_fd = -1;
     sr_cd_status st = sr_cd__at_walk(root.fd, rel, &dir_fd);
     sr_cd_root_close(&root);
     if (st == SR_CD_NOT_FOUND) return 0;
     if (st != SR_CD_OK) {
-        fprintf(stderr, "sceIoDopen: refusing '%s': no directory reachable without a link "
+        nk_guest_log("sceIoDopen: refusing '%s': no directory reachable without a link "
                         "inside the configured Memory Stick root (%s)\n",
                 guest_path, sr_cd_status_name(st));
         fflush(stderr);
         return 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND, as on Win32 */
     }
-    DIR *dir = fdopendir(dir_fd);
+    dir = fdopendir(dir_fd);
     if (!dir) {
         close(dir_fd);
         return 0x80010005u; /* SCE_KERNEL_ERROR_ERRNO_IO */
     }
+#endif
     *found = 1;
     uint32_t rc = 0;
     for (;;) {
@@ -1026,7 +1046,7 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
         struct dirent *entry = readdir(dir);
         if (!entry) {
             if (errno != 0) {
-                fprintf(stderr, "sceIoDopen: host enumeration of '%s' ended early (errno=%d); "
+                nk_guest_log("sceIoDopen: host enumeration of '%s' ended early (errno=%d); "
                                 "refusing a short listing\n", guest_path, errno);
                 rc = 0x80010005u;
             }
@@ -1034,16 +1054,30 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
         }
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
         struct stat child;
+#ifdef SR_CD_BACKEND_3DS
+        char child_rel[SR_CD_REL_MAX];
+        if (!sr_cd_entry_name_is_acceptable(entry->d_name, strlen(entry->d_name))) {
+            nk_guest_log("sceIoDopen: host name '%s' in '%s' is not a contained Memory Stick "
+                            "name; skipping one entry\n", entry->d_name, guest_path);
+            list->skipped++;
+            continue;
+        }
+        sr_cd_status child_st = sr_cd__fat_leaf_rel(rel, entry->d_name, child_rel);
+        if (child_st == SR_CD_OK) child_st = sr_cd_fat_stat(&root, child_rel, &child);
+        if (child_st == SR_CD_NOT_FOUND) continue;
+        if (child_st != SR_CD_OK) { rc = sr_cd_psp_error(child_st); break; }
+#else
         if (fstatat(dirfd(dir), entry->d_name, &child, AT_SYMLINK_NOFOLLOW) != 0) {
             if (errno == ENOENT) continue; /* removed since readdir named it */
-            fprintf(stderr, "sceIoDopen: host child of '%s' cannot be classified (errno=%d); "
+            nk_guest_log("sceIoDopen: host child of '%s' cannot be classified (errno=%d); "
                             "refusing a short listing\n", guest_path, errno);
             rc = 0x80010005u;
             break;
         }
+#endif
         int is_dir = S_ISDIR(child.st_mode);
         if (!is_dir && (uint64_t)child.st_size > UINT32_MAX) {
-            fprintf(stderr, "sceIoDopen: host file '%s' exceeds the guest size limit; "
+            nk_guest_log("sceIoDopen: host file '%s' exceeds the guest size limit; "
                             "skipping one entry\n", entry->d_name);
             list->skipped++;
         } else if (!sr_vfs_dirlist_merge(list, entry->d_name, is_dir,
@@ -1053,6 +1087,9 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
         }
     }
     closedir(dir);
+#ifdef SR_CD_BACKEND_3DS
+    sr_cd_root_close(&root);
+#endif
     return rc;
 }
 #endif
@@ -1098,7 +1135,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
             int contained = ms_ok && sr_vfs_handle_is_contained(h_dir, canonical_ms);
             CloseHandle(h_dir);
             if (!contained) {
-                fprintf(stderr,
+                nk_guest_log(
                         "sceIoDopen: refusing '%s': host directory resolves outside the "
                         "configured Memory Stick root\n", guest_path);
                 fflush(stderr);
@@ -1117,12 +1154,12 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                             int is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                             char *child = NULL;
                             if (!sr_wide_to_utf8_alloc(fd.cFileName, &child)) {
-                                fprintf(stderr,
+                                nk_guest_log(
                                         "sceIoDopen: host child name is not convertible in '%s'; "
                                         "skipping one entry\n", guest_path);
                                 list->skipped++;
                             } else if (!is_dir && fd.nFileSizeHigh != 0u) {
-                                fprintf(stderr,
+                                nk_guest_log(
                                         "sceIoDopen: host file '%s' exceeds the guest size limit; "
                                         "skipping one entry\n", child);
                                 list->skipped++;
@@ -1139,7 +1176,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                     DWORD last_err = GetLastError();
                     FindClose(h_find);
                     if (rc == 0 && !more && last_err != ERROR_NO_MORE_FILES) {
-                        fprintf(stderr,
+                        nk_guest_log(
                                 "sceIoDopen: host enumeration of '%s' ended early (error=%lu); "
                                 "refusing a short listing\n", guest_path, last_err);
                         rc = 0x80010005u;
@@ -1148,7 +1185,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                     DWORD first_error = GetLastError();
                     rc = vfs_overlay_initial_find_error(first_error, found);
                     if (rc != 0) {
-                        fprintf(stderr,
+                        nk_guest_log(
                                 "sceIoDopen: initial host enumeration of '%s' failed "
                                 "(error=%lu); refusing a short listing\n",
                                 guest_path, (unsigned long)first_error);
@@ -1183,7 +1220,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                                     DWORD lattrs = GetFileAttributesW(wlegacy);
                                     if (lattrs != INVALID_FILE_ATTRIBUTES &&
                                         (lattrs & FILE_ATTRIBUTE_DIRECTORY)) {
-                                        fprintf(stderr,
+                                        nk_guest_log(
                                                 "sceIoDopen: '%s' exists under legacy SR_FSDIR "
                                                 "but not the unified Memory Stick root; "
                                                 "automatic migration is refused\n",
@@ -1200,7 +1237,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                 free(configured_fs);
             }
         }
-#elif defined(SR_CD_BACKEND_POSIX_AT)
+#elif defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS)
         rc = vfs_overlay_merge_dir_posix(guest_path, list, found);
 #else
         fprintf(stderr, "sceIoDopen: %s\n", sr_cd_backend_name());
@@ -1215,7 +1252,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
 
 static uint32_t h_io_dopen_path(const char *path) {
     if (!path) return 0x80010016u;
-    if (io_iolog_on()) fprintf(stderr, "HLE_IoDopen: path='%s'\n", path);
+    if (io_iolog_on()) nk_guest_log("HLE_IoDopen: path='%s'\n", path);
     if (io_path_equals_ci(path, "disc0:")) return 0x80010016u;
     IoRawDevicePath raw_device = io_raw_device_path(path);
     if (raw_device != IO_RAW_DEVICE_NONE) {
@@ -1356,7 +1393,7 @@ static uint32_t h_io_dopen_path(const char *path) {
         return 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND */
     }
     if (d->list.skipped != 0u) {
-        fprintf(stderr,
+        nk_guest_log(
                 "sceIoDopen: '%s' listing omits %zu entry/entries the guest "
                 "namespace cannot represent\n", path, d->list.skipped);
     }
@@ -1462,10 +1499,18 @@ static int io_memstick_host_capacity(uint32_t info[5]) {
 }
 #else /* !_WIN32: the same PSP-visible volume numbers from statvfs() ----------- */
 static int io_memstick_host_capacity(uint32_t info[5]) {
-    char *host_root = host_dir_path_alloc("");
     struct statvfs vfs;
+#ifdef SR_CD_BACKEND_3DS
+    sr_cd_root root;
+    if (ms0_posix_root_open(&root) != SR_CD_OK) return 0;
+    int queried = sr_cd_fat_space(&root, &vfs) == SR_CD_OK;
+    sr_cd_root_close(&root);
+    if (queried && (vfs.f_flag & ST_RDONLY)) vfs.f_bfree = vfs.f_bavail = 0;
+#else
+    char *host_root = host_dir_path_alloc("");
     int queried = host_root && statvfs(host_root, &vfs) == 0;
     free(host_root);
+#endif
     if (!queried) return 0;
     /* statvfs reports fragment size; POSIX.1-2008 exposes no sector size, so
      * the PSP per-sector field carries the host fragment and the cluster
@@ -1735,7 +1780,7 @@ static uint32_t io_memstick_write_admitted(const char *guest, uint64_t old_end, 
     const int fits = io_memstick_card_admits(old_end, new_end, &need, &avail);
     if (fits > 0) return 0u;
     if (fits < 0) return 0x80010005u;   /* the folder could not be read: named above */
-    fprintf(stderr, "HLE: MEMSTICK_FULL: sceIoWrite to %s would grow it to %llu bytes, which "
+    nk_guest_log("HLE: MEMSTICK_FULL: sceIoWrite to %s would grow it to %llu bytes, which "
                     "needs %llu more 32 KiB clusters; the card has %llu free: answering "
                     "0x%08x (no free space), nothing written\n",
             guest, (unsigned long long)new_end, (unsigned long long)need,
@@ -2197,14 +2242,250 @@ static uint32_t ms0_parent_contained_check(const char *hp, const wchar_t *canoni
     if (!sr_vfs_dir_is_contained(parent, canonical)) return 0x80010016u;
     return 0;
 }
+
+/* The Windows rename itself (#3743), done after the by-name checks in h_IoRename, which only
+ * classify the guest error. Two objects are pinned by open handles whose final paths must lie
+ * inside the Memory Stick root:
+ *   - the source, opened without following a link at its own name (a link there is renamed as
+ *     itself, as MoveFileExW did); the folders above it are walked once, at this open;
+ *   - the destination's folder, opened through links like every folder above the source (a link
+ *     inside the root that stays inside it keeps working; where it really lands is checked).
+ * The rename then goes through the source handle to a bare leaf name relative to the folder
+ * handle, so no folder of either path is resolved by name after its handle is checked. Only the
+ * leaf itself is looked up, inside the pinned folder; an existing file there is replaced
+ * (ReplaceIfExists), and a link planted at the leaf is the object replaced, never its target.
+ *
+ * Win32 SetFileInformationByHandle rewrites a rename's name into a full path and refuses a
+ * RootDirectory with ERROR_INVALID_PARAMETER, so the rename calls ntdll's NtSetInformationFile
+ * (class FileRenameInformation), resolved at run time. Without it the rename is refused with
+ * 0x80010005 and a note; there is no fallback to a rename by path. The structures below are the
+ * documented FILE_RENAME_INFORMATION and IO_STATUS_BLOCK layouts, declared here so no driver kit
+ * header is needed; only the native class number 10 is ever passed, never a Win32
+ * FILE_INFO_BY_HANDLE_CLASS value.
+ *
+ * The guarantee above is the Windows kernel's. Under a Windows API layer on another system
+ * (Wine) the same calls run with that layer's semantics; nothing here detects or refuses it,
+ * because the handle route there is no weaker than the by-name rename it replaces, and this code
+ * claims no handle guarantee for it. */
+typedef struct Ms0NtIoStatusBlock {
+    union {
+        LONG Status;
+        PVOID Pointer;
+    } u;
+    ULONG_PTR Information;
+} Ms0NtIoStatusBlock;
+typedef struct Ms0NtRenameInformation {
+    BOOLEAN ReplaceIfExists;
+    HANDLE RootDirectory;
+    ULONG FileNameLength; /* bytes, without a terminator */
+    WCHAR FileName[1];
+} Ms0NtRenameInformation;
+#if defined(_WIN64)
+_Static_assert(offsetof(Ms0NtRenameInformation, RootDirectory) == 8 &&
+                   offsetof(Ms0NtRenameInformation, FileNameLength) == 16 &&
+                   offsetof(Ms0NtRenameInformation, FileName) == 20 &&
+                   sizeof(Ms0NtRenameInformation) == 24,
+               "FILE_RENAME_INFORMATION x64 layout");
+_Static_assert(sizeof(Ms0NtIoStatusBlock) == 16, "IO_STATUS_BLOCK x64 layout");
+#endif
+typedef LONG(NTAPI *Ms0NtSetInformationFileFn)(HANDLE, Ms0NtIoStatusBlock *, PVOID, ULONG, int);
+#define MS0_NT_FILE_RENAME_INFORMATION 10
+#define MS0_NT_STATUS_PENDING ((LONG)0x00000103L)
+#define MS0_NT_STATUS_NO_SUCH_FILE ((LONG)0xC000000FL)
+#define MS0_NT_STATUS_OBJECT_NAME_NOT_FOUND ((LONG)0xC0000034L)
+#define MS0_NT_STATUS_OBJECT_PATH_NOT_FOUND ((LONG)0xC000003AL)
+
+static uint32_t ms0_rename_win32_error(DWORD err) {
+    return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0x80010002u : 0x80010005u;
+}
+
+static uint32_t ms0_rename_nt_status(LONG status) {
+    return (status == MS0_NT_STATUS_NO_SUCH_FILE || status == MS0_NT_STATUS_OBJECT_NAME_NOT_FOUND ||
+            status == MS0_NT_STATUS_OBJECT_PATH_NOT_FOUND) ? 0x80010002u : 0x80010005u;
+}
+
+/* The leaf handed to the native call must be one plain component under the same policy every
+ * guest path component already passes (sr_vfs_is_safe_component: not empty, "." or "..", no
+ * separator, colon, wildcard, redirect or control character, no trailing dot or space, no
+ * reserved device name). The guest path was checked already; this repeats it on the exact
+ * name the kernel will see. Returns 1 for a name the policy accepts, 0 for one it refuses (an
+ * unconvertible name included) and -1 when the host could not allocate the check's scratch
+ * buffer, which says nothing about the name. */
+static int ms0_rename_leaf_ok(const wchar_t *leaf) {
+    if (!leaf || !leaf[0]) return 0;
+    int need = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf, -1, NULL, 0, NULL, NULL);
+    if (need <= 1) return 0;
+    char *utf8 = (char *)malloc((size_t)need);
+    if (!utf8) return -1;
+    int ok = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf, -1, utf8, need, NULL, NULL) == need &&
+             sr_vfs_is_safe_component(utf8, (size_t)need - 1u);
+    free(utf8);
+    return ok;
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+int sr_hle_test_rename_leaf_ok(const wchar_t *leaf) { return ms0_rename_leaf_ok(leaf); }
+#endif
+
+/* Where an open handle's final path lies: 1 inside the root, 0 outside, -1 when it cannot be
+ * told (the query failed, the host could not allocate, or the name changed length between the
+ * two queries), which is not "outside". The compare is sr_vfs_handle_is_contained's: the
+ * canonical root ends in '\\', so a prefix match aligns on a component boundary, and the root
+ * itself is its name without that separator.
+ *
+ * The buffer is sized from the length the API reports: a legal name inside an extended-length
+ * root can resolve past MAX_PATH * 2 units (a 250-byte leaf under a long root does), and a
+ * fixed buffer refused such a source although MoveFileExW moved it. The bound is the longest
+ * NT path, 32767 units plus the terminator. */
+#define MS0_RENAME_FINAL_PATH_MAX 32768u
+static int ms0_rename_handle_where(HANDLE h, const wchar_t *canonical_root) {
+    const DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    size_t root_len = canonical_root ? wcslen(canonical_root) : 0u;
+    if (root_len == 0 || canonical_root[root_len - 1u] != L'\\') return -1;
+    wchar_t probe[1];
+    /* Too small for any name: the call answers the needed size, terminator included. */
+    const DWORD need = GetFinalPathNameByHandleW(h, probe, 1u, flags);
+    if (need <= 1u || need > MS0_RENAME_FINAL_PATH_MAX) return -1;
+    wchar_t *final_path = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+    if (!final_path) return -1;
+    const DWORD len = GetFinalPathNameByHandleW(h, final_path, need, flags);
+    int where;
+    if (len == 0 || len >= need)
+        where = -1; /* failed, or the name grew between the two queries */
+    else if (len == root_len - 1u)
+        where = _wcsnicmp(final_path, canonical_root, len) == 0;
+    else if (len < root_len)
+        where = 0;
+    else
+        where = _wcsnicmp(final_path, canonical_root, root_len) == 0;
+    free(final_path);
+    return where;
+}
+
+static uint32_t ms0_rename_where_error(int where) {
+    return where < 0 ? 0x80010005u : 0x80010016u;
+}
+
+/* Renames the source handle to `leaf` inside the folder handle `dir`. */
+static uint32_t ms0_rename_nt(HANDLE src, HANDLE dir, const wchar_t *leaf) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    Ms0NtSetInformationFileFn set_info =
+        ntdll ? (Ms0NtSetInformationFileFn)(void (*)(void))GetProcAddress(ntdll, "NtSetInformationFile")
+              : NULL;
+    if (!set_info) {
+        fprintf(stderr, "sceIoRename: ntdll NtSetInformationFile is unavailable; the rename is "
+                        "refused (0x80010005), never done by path\n");
+        return 0x80010005u;
+    }
+    const size_t name_chars = wcslen(leaf);
+    const size_t head = offsetof(Ms0NtRenameInformation, FileName);
+    if (name_chars == 0 || name_chars > ((size_t)ULONG_MAX - head) / sizeof(WCHAR) - 1u)
+        return 0x80010005u;
+    const size_t name_bytes = name_chars * sizeof(WCHAR);
+    const size_t total = head + name_bytes + sizeof(WCHAR);
+    if (total < sizeof(Ms0NtRenameInformation)) return 0x80010005u;
+    Ms0NtRenameInformation *ri = (Ms0NtRenameInformation *)calloc(1, total);
+    if (!ri) return 0x80010005u;
+    ri->ReplaceIfExists = TRUE;
+    ri->RootDirectory = dir;
+    ri->FileNameLength = (ULONG)name_bytes;
+    memcpy(ri->FileName, leaf, name_bytes);
+    Ms0NtIoStatusBlock *iosb = (Ms0NtIoStatusBlock *)calloc(1, sizeof(*iosb));
+    if (!iosb) {
+        free(ri);
+        return 0x80010005u;
+    }
+    LONG status = set_info(src, iosb, ri, (ULONG)total, MS0_NT_FILE_RENAME_INFORMATION);
+    if (status == MS0_NT_STATUS_PENDING) {
+        /* The source handle is synchronous, so this is not expected; if the call still pends,
+         * it has not finished: wait on the handle and take the status block's result. */
+        status = WaitForSingleObject(src, INFINITE) == WAIT_OBJECT_0 ? iosb->u.Status
+                                                                     : MS0_NT_STATUS_PENDING;
+        /* A wait that failed leaves the kernel possibly still holding the buffer and the
+         * status block, so neither is released or trusted (both stay allocated): the rename
+         * reports a host error. */
+        if (status == MS0_NT_STATUS_PENDING) return 0x80010005u;
+    }
+    free(iosb);
+    free(ri);
+    return status >= 0 ? 0u : ms0_rename_nt_status(status);
+}
+
+static uint32_t ms0_rename_by_handle(const wchar_t *w_old, const wchar_t *w_new,
+                                     const wchar_t *canonical) {
+    wchar_t *dst_dir = NULL, *dst_name = NULL;
+    if (!sr_wide_parent_alloc(w_new, &dst_dir) || !sr_wide_basename_alloc(w_new, &dst_name)) {
+        free(dst_dir);
+        free(dst_name);
+        return 0x80010005u;
+    }
+    const int leaf_ok = ms0_rename_leaf_ok(dst_name);
+    if (leaf_ok != 1) {
+        free(dst_dir);
+        free(dst_name);
+        /* A refused name is the guest's illegal path; a host allocation failure is not. */
+        return leaf_ok < 0 ? 0x80010005u : 0x80010016u;
+    }
+    size_t dir_len = wcslen(dst_dir);
+    if (dir_len > 1u && dst_dir[dir_len - 1u] == L'\\' && dst_dir[dir_len - 2u] != L':')
+        dst_dir[dir_len - 1u] = L'\0';
+    uint32_t rc = 0;
+    HANDLE dir = INVALID_HANDLE_VALUE;
+    HANDLE src = CreateFileW(w_old, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                             OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                             NULL);
+    /* The source keeps full sharing, as MoveFileExW's own open did: a guest descriptor or any
+     * other handle the runtime holds on the file stays usable, and the rename succeeds for a
+     * file the guest holds open. The handle pins the object, so a concurrent rename of it by
+     * someone else cannot redirect this one. */
+    int where = 1;
+    if (src == INVALID_HANDLE_VALUE) {
+        rc = ms0_rename_win32_error(GetLastError());
+    } else if ((where = ms0_rename_handle_where(src, canonical)) != 1) {
+        rc = ms0_rename_where_error(where);
+    } else {
+        /* The folder handle needs no DELETE (the kernel's own open of the target folder could
+         * then conflict with it) and withholds delete sharing, so the folder cannot be renamed
+         * or removed while it is the rename's root; it stays open until the call completes. */
+        dir = CreateFileW(dst_dir, FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                          OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        BY_HANDLE_FILE_INFORMATION info;
+        if (dir == INVALID_HANDLE_VALUE)
+            rc = ms0_rename_win32_error(GetLastError());
+        else if ((where = ms0_rename_handle_where(dir, canonical)) != 1)
+            rc = ms0_rename_where_error(where);
+        else if (!GetFileInformationByHandle(dir, &info))
+            rc = 0x80010005u;
+        else if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            rc = 0x80010015u;
+    }
+    if (rc == 0) rc = ms0_rename_nt(src, dir, dst_name);
+    if (dir != INVALID_HANDLE_VALUE) CloseHandle(dir);
+    if (src != INVALID_HANDLE_VALUE) CloseHandle(src);
+    free(dst_dir);
+    free(dst_name);
+    return rc;
+}
 #endif /* _WIN32 */
 
 /* sceIoRename(oldname, newname). Both names resolve beneath the unified
  * Memory Stick root, never the disc. POSIX uses the descriptor-relative
  * renameat extension in vfs_contained.h; Windows keeps its verified-root
- * checks and MoveFileEx route below. Foreign devices and traversal fail closed
+ * by-name checks, then renames the pinned source into the pinned destination
+ * folder (ms0_rename_by_handle). Foreign devices and traversal fail closed
  * with EINVAL (0x80010016). */
 #ifdef _WIN32
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Test-only seam (#3743): runs once the by-name checks have passed and before the rename
+ * touches the file system, so a test can swap a folder for a link in that window. */
+static void (*s_test_rename_after_check)(void *);
+static void *s_test_rename_after_check_ctx;
+void sr_hle_test_set_rename_after_check(void (*hook)(void *), void *ctx) {
+    s_test_rename_after_check = hook;
+    s_test_rename_after_check_ctx = ctx;
+}
+#endif
 static uint32_t h_IoRename(CpuState *s) {
     sr_savestate_user_write("sceIoRename");
     char oldpath[256], newpath[256];
@@ -2253,25 +2534,19 @@ static uint32_t h_IoRename(CpuState *s) {
         free(new_hp);
         return 0x80010015u;
     }
-    /* An existing destination file is replaced in the move itself, never deleted first: a
-     * case-only rename (save.bin to SAVE.BIN names the source on NTFS), a rename onto itself,
-     * a missing source or a sharing violation then fails or succeeds with the destination
-     * intact. The replace renames over the destination's own name, so a link planted there is
-     * the object replaced, never its target. Both parents are verified inside the one Memory
-     * Stick root, so no copy fallback is allowed: like the POSIX renameat leg, the move is a
-     * rename or nothing. */
-    BOOL ok = MoveFileExW(w_old, w_new, MOVEFILE_REPLACE_EXISTING);
-    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    /* The checks above classify the guest error. ms0_rename_by_handle then pins the source and
+     * the destination's folder by handle and checks where each really is, so a folder swapped
+     * for a link after these checks is refused (0x80010016), never followed. There is no copy
+     * fallback: like the POSIX renameat leg, the move is a rename or nothing. */
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_test_rename_after_check) s_test_rename_after_check(s_test_rename_after_check_ctx);
+#endif
+    uint32_t moved = ms0_rename_by_handle(w_old, w_new, canonical);
     free(w_old);
     free(w_new);
     free(old_hp);
     free(new_hp);
-    if (!ok) {
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
-            return 0x80010002u;
-        return 0x80010005u;
-    }
-    return 0;
+    return moved;
 }
 #endif /* _WIN32 */
 
@@ -2549,12 +2824,9 @@ uint32_t sr_hle_test_io_set_async_callback(CpuState *s) {
 uint32_t sr_hle_test_io_rename(CpuState *s) { return h_IoRename(s); }
 uint32_t sr_hle_test_io_mkdir(CpuState *s) { return h_IoMkdir(s); }
 uint32_t sr_hle_test_io_remove(CpuState *s) { return h_IoRemove(s); }
-/* #3428: give an open file a PGD view so sceIoRead takes the decrypt-on-read branch. The
- * handle is a sentinel, valid only with the fail-closed backend (pgd_unavailable.c), which
- * never dereferences it and reports block size 0; the seam refuses under any other backend.
- * Detach (attach = 0) before the descriptor closes. Returns 1 when the view changed. */
+/* #3428: the backend supplies an empty view to exercise the zero-divisor
+ * guard. Detach this borrowed view before closing the descriptor. */
 int sr_hle_test_io_pgd_view(uint32_t guest_fd, int attach, uint32_t size, uint32_t off) {
-    static unsigned char sentinel;
     uint32_t fd = hle_io_guest_fd(guest_fd);
     if (!hle_fd_is_file(fd)) return 0;
     Fd *f = &s_fds[fd];
@@ -2562,8 +2834,7 @@ int sr_hle_test_io_pgd_view(uint32_t guest_fd, int attach, uint32_t size, uint32
         f->pgd = NULL;
         return 1;
     }
-    if (strcmp(sr_pgd_keys_path(), "PGD backend excluded") != 0) return 0;
-    f->pgd = (SrPgd *)(void *)&sentinel;
+    f->pgd = sr_pgd_test_zero_view();
     f->size = size;
     f->off = off;
     return 1;
@@ -2586,7 +2857,7 @@ static int data_stat_write(uint32_t st, uint64_t size, uint32_t lbn) {
  * st_private is left as the caller had it. */
 static void ms0_stat_write(const char *path, uint32_t st, int is_dir, uint64_t fsize) {
     if (io_statlog_on())
-        fprintf(stderr, "Getstat(%s) -> ms0 host size=0x%llx dir=%d\n",
+        nk_guest_log("Getstat(%s) -> ms0 host size=0x%llx dir=%d\n",
                 path, (unsigned long long)fsize, is_dir);
     for (int i = 0; i < 0x40; i++) MEM_W8(st + (uint32_t)i, 0);
     MEM_W32(st + 0, is_dir ? 0x11ffu : 0x21ffu);
@@ -2638,7 +2909,7 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
     free(wh);
     free(hp);
     return found;
-#elif defined(SR_CD_BACKEND_POSIX_AT)
+#elif defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS)
     /* Descriptor-relative, as sceIoDopen: every directory on the way is opened with
      * O_NOFOLLOW from the bound root, and the leaf is read with AT_SYMLINK_NOFOLLOW. */
     char trimmed[SR_CD_REL_MAX + 16u], rel[SR_CD_REL_MAX], parent[SR_CD_REL_MAX];
@@ -2658,6 +2929,9 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
     if (ms0_posix_root_open(&root) != SR_CD_OK) return 0;
     struct stat info;
     sr_cd_status st = SR_CD_OK;
+#ifdef SR_CD_BACKEND_3DS
+    st = sr_cd_fat_stat(&root, is_root ? "" : rel, &info);
+#else
     if (is_root) {
         if (fstat(root.fd, &info) != 0) st = SR_CD_IO_ERROR;
     } else {
@@ -2669,9 +2943,13 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
             close(dir_fd);
         }
     }
+#endif
     sr_cd_root_close(&root);
+#ifdef SR_CD_BACKEND_3DS
+    if (st != SR_CD_OK && st != SR_CD_NOT_FOUND) { *error = sr_cd_psp_error(st); return -1; }
+#endif
     if (st == SR_CD_NOT_CONTAINED) {
-        fprintf(stderr, "sceIoGetstat: refusing '%s': it is reachable only through a link "
+        nk_guest_log("sceIoGetstat: refusing '%s': it is reachable only through a link "
                         "inside the configured Memory Stick root\n", path);
         fflush(stderr);
         *error = sr_cd_psp_error(st);
@@ -2766,13 +3044,13 @@ static uint32_t h_IoGetstat(CpuState *s) {
             uint32_t actual_size = 0;
             if (!probe || !sr_stream_size_u32(probe, &actual_size)) {
                 if (probe) fclose(probe);
-                fprintf(stderr, "host_data: indexed asset stat failed for %s (errno=%d)\n",
+                nk_guest_log("host_data: indexed asset stat failed for %s (errno=%d)\n",
                         path, errno);
                 return 0x80010002;
             }
             fclose(probe);
             if (io_statlog_on())
-                fprintf(stderr, "Getstat(%s) -> data-root %s size=0x%x\n", path,
+                nk_guest_log("Getstat(%s) -> data-root %s size=0x%x\n", path,
                         entry->host, (unsigned)actual_size);
             (void)data_stat_write(st, actual_size, 0u);
             return 0;
@@ -2785,10 +3063,10 @@ static uint32_t h_IoGetstat(CpuState *s) {
             }
             free(key);
         }
-        if (io_statlog_on()) fprintf(stderr, "Getstat(%s) -> NOT FOUND\n", path);
+        if (io_statlog_on()) nk_guest_log("Getstat(%s) -> NOT FOUND\n", path);
         return 0x80010002;
     }
-    if (io_statlog_on()) fprintf(stderr, "Getstat(%s) -> lba=0x%x size=0x%x\n", path, lba, size);
+    if (io_statlog_on()) nk_guest_log("Getstat(%s) -> lba=0x%x size=0x%x\n", path, lba, size);
     (void)data_stat_write(st, size, iso_physical_lba(lba));
     return 0;
 }
@@ -2899,7 +3177,7 @@ uint32_t hle_io_assign_path_check(const char *path) {
     char name[IO_ASSIGN_NAME_MAX + 1];
     if (!path || !s_io_aliases_ready || !io_assign_alias_name(path, name)) return 0u;
     if (!io_assign_lookup(name, IO_ASSIGN_UNMOUNTED)) return 0u;
-    fprintf(stderr, "IO_ASSIGN: \"%s\" -> 0x%08x (%s: was unassigned by sceIoUnassign, so its "
+    nk_guest_log("IO_ASSIGN: \"%s\" -> 0x%08x (%s: was unassigned by sceIoUnassign, so its "
             "mount is gone)\n", path, HLE_KERNEL_ERROR_NO_SUCH_DEVICE, name);
     return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
 }
@@ -2950,7 +3228,7 @@ static const char *io_assign_cstr_why(uint32_t error, const char *what) {
 }
 
 static uint32_t io_assign_refuse(const char *call, uint32_t rc, const char *why) {
-    fprintf(stderr, "IO_ASSIGN: %s -> 0x%08x (%s)\n", call, rc, why);
+    nk_guest_log("IO_ASSIGN: %s -> 0x%08x (%s)\n", call, rc, why);
     return rc;
 }
 
@@ -2999,12 +3277,12 @@ static uint32_t h_IoAssign(CpuState *s) {
         return io_assign_refuse(call, HLE_KERNEL_ERROR_NO_SUCH_DEVICE,
                                 "the alias name has no ':' within 31 characters");
     if (block_addr == 0u || !io_assign_is_memstick_mount(name, block, fs, mode, arg)) {
-        fprintf(stderr, "SEMANTIC_BOUNDARY: IO_ASSIGN: %s would need the VFS to serve a mount "
+        nk_guest_log("SEMANTIC_BOUNDARY: IO_ASSIGN: %s would need the VFS to serve a mount "
                 "it does not; not supported yet (0x80010086)\n", call);
         return IO_ASSIGN_UNSUPPORTED;
     }
     io_assign_mount(name, false);
-    fprintf(stderr, "IO_ASSIGN: %s -> 0 (alias %s: is the VFS Memory Stick)\n", call, name);
+    nk_guest_log("IO_ASSIGN: %s -> 0 (alias %s: is the VFS Memory Stick)\n", call, name);
     return 0u;
 }
 
@@ -3024,12 +3302,12 @@ static uint32_t h_IoUnassign(CpuState *s) {
     IoAssignAlias *alias = io_assign_lookup(name, IO_ASSIGN_MOUNTED);
     if (!alias) return io_assign_refuse(call, HLE_KERNEL_ERROR_NO_SUCH_DEVICE, "no such alias");
     if (alias->boot) {
-        fprintf(stderr, "SEMANTIC_BOUNDARY: IO_ASSIGN: %s would remove a device the VFS keeps "
+        nk_guest_log("SEMANTIC_BOUNDARY: IO_ASSIGN: %s would remove a device the VFS keeps "
                 "serving; not supported yet (0x80010086)\n", call);
         return IO_ASSIGN_UNSUPPORTED;
     }
     alias->state = IO_ASSIGN_UNMOUNTED;
-    fprintf(stderr, "IO_ASSIGN: %s -> 0 (%s: is unmounted; paths on it are NO_SUCH_DEVICE until "
+    nk_guest_log("IO_ASSIGN: %s -> 0 (%s: is unmounted; paths on it are NO_SUCH_DEVICE until "
             "it is assigned again)\n", call, alias->name);
     return 0u;
 }

@@ -180,7 +180,7 @@ static uint32_t sreg_lookup_entry(int slot, uint32_t name_addr, const char *call
     if (node < 0) {
         char path[SREG_PATH_BYTES];
         if (!sreg_node_path(s_sreg_cat[slot].node, path, sizeof(path))) path[0] = '\0';
-        fprintf(stderr, "%s: unknown key \"%s\" in category \"%s\" (virtual system registry fails closed)\n",
+        nk_guest_log("%s: unknown key \"%s\" in category \"%s\" (virtual system registry fails closed)\n",
                 caller, key, path);
         return SREG_ERR_NOT_FOUND;
     }
@@ -273,7 +273,7 @@ static uint32_t h_RegOpenCategory(CpuState *s) {
     if (slot < 0) return SREG_ERR_NOMEM;
     node = sreg_walk(path, 1, 0u, &err, &created);
     if (node < 0) {
-        fprintf(stderr, "sceRegOpenCategory: refused category path \"%s\" (0x%08x)\n", path, err);
+        nk_guest_log("sceRegOpenCategory: refused category path \"%s\" (0x%08x)\n", path, err);
         return err;
     }
     if (created) {
@@ -317,7 +317,7 @@ static uint32_t h_RegRemoveCategory(CpuState *s) {
     node = sreg_walk(path, 0, 0u, &err, NULL);
     if (node < 0) {
         if (err == SREG_ERR_NOT_FOUND)
-            fprintf(stderr, "sceRegRemoveCategory: unknown category \"%s\"\n", path);
+            nk_guest_log("sceRegRemoveCategory: unknown category \"%s\"\n", path);
         return err;
     }
     if (s_sreg_nodes[node].flags & SREG_NODE_READONLY) return sreg_refuse_generated("sceRegRemoveCategory", path);

@@ -397,6 +397,84 @@
         "player"
       ]
     },
+    "PSAR_FONT_CACHE_CONFLICT": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_DECODE": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_FIRMWARE_CONFLICT": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_FORMAT": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_LAYOUT": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_MEMORY": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_NAME": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_NONE": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_NO_UPDATER": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_READ_FAILED": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_RECOVERY_REQUIRED": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_VERSION": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
+    "PSAR_FONT_WRITE_FAILED": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt"
+      ]
+    },
     "PSONE_CLASSIC_UNSUPPORTED": {
       "stage": "decrypt",
       "in": [
@@ -565,6 +643,12 @@
       ]
     },
     "PREPARATION_OUTPUT_INVALID": {
+      "stage": "import",
+      "in": [
+        "staging"
+      ]
+    },
+    "PREPARATION_RECOVERY_REQUIRED": {
       "stage": "import",
       "in": [
         "staging"
@@ -750,6 +834,12 @@
         "player"
       ]
     },
+    "PACKAGE_CODE_CAPTURE_INVALID": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "PACKAGE_DISK_FULL": {
       "stage": "package",
       "in": [
@@ -912,6 +1002,66 @@
         "player"
       ]
     },
+    "BRING_IN_COPY_MISMATCH": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_DESTINATION_CONFLICT": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_INVALID": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_IO": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_JOURNAL_DAMAGED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_JOURNAL_MISSING": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_LAYOUT_BLOCKED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_PATH_TOO_LONG": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_SOURCE_CHANGING": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_SOURCE_UNREADABLE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "DISPLAY_PROGRESS_UNVERIFIED": {
       "stage": "run",
       "in": [
@@ -1020,7 +1170,19 @@
         "player"
       ]
     },
+    "MEMSTICK_ROOT_REFUSED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "MIGRATION_COPY_INCOMPLETE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_COPY_MISMATCH": {
       "stage": "run",
       "in": [
         "player"
@@ -1038,13 +1200,61 @@
         "player"
       ]
     },
+    "MIGRATION_JOURNAL_MISSING": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_NO_SPACE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_PATH_TOO_LONG": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_PLAN_IO": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_PLAN_UNREADABLE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_PROMOTION_IO": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "MIGRATION_SOURCE_CHANGING": {
       "stage": "run",
       "in": [
         "player"
       ]
     },
+    "MIGRATION_SOURCE_RECORD_IO": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "MIGRATION_SOURCE_UNREADABLE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "MIGRATION_SPACE_UNREADABLE": {
       "stage": "run",
       "in": [
         "player"
@@ -1060,6 +1270,48 @@
       "stage": "run",
       "in": [
         "report"
+      ]
+    },
+    "NEWS_HTTP_STATUS": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_INVALID": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_NOT_REACHED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_REDIRECT_REFUSED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_TOO_LARGE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_TRUNCATED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "NEWS_VERSION": {
+      "stage": "host",
+      "in": [
+        "player"
       ]
     },
     "NO_FRAME_SUBMISSIONS": {
@@ -1147,7 +1399,67 @@
         "report"
       ]
     },
+    "SAVES_CLAIMS_ABSENT": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_CLAIMS_DAMAGED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_CLAIMS_FULL": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_CLAIMS_IO": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_CLAIMS_NAME_REFUSED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_CLAIMS_NEWER": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_LAYOUT_ABSENT": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_LAYOUT_DAMAGED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_LAYOUT_INVALID": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "SAVES_LAYOUT_IO": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_LAYOUT_NEWER": {
       "stage": "run",
       "in": [
         "player"
@@ -1160,6 +1472,30 @@
       ]
     },
     "SAVES_NOT_MOVED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_OWNERSHIP_INVALID": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_OWNERSHIP_IO": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_STICK_NOT_READY": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_STICK_UNREADABLE": {
       "stage": "run",
       "in": [
         "player"
@@ -1225,7 +1561,25 @@
         "player"
       ]
     },
+    "BUILD_LIBRARIES_MISSING": {
+      "stage": "host",
+      "in": [
+        "route"
+      ]
+    },
     "BUILD_TOOLCHAIN_MISSING": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "BUILD_TOOLS_BLOCKED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "BUILD_TOOLS_UNCHECKED": {
       "stage": "host",
       "in": [
         "player"
@@ -1414,12 +1768,6 @@
         "player"
       ]
     },
-    "HASH_UNAVAILABLE": {
-      "stage": "host",
-      "in": [
-        "player"
-      ]
-    },
     "HOMEBREW_KEPT_COPY_NOT_DELETED": {
       "stage": "host",
       "in": [
@@ -1574,6 +1922,60 @@
     },
     "TEXTURE_PACK_PICKER_FAILED": {
       "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_APK_PICKER_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_FILE_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_APK_REQUIRED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_APK_UNREADABLE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_APK_UNUSABLE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_NDK_MISSING": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_NDK_UNUSABLE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_SDL3_HEADERS_MISSING": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_EXPORT_STOCK_ONLY": {
+      "stage": "package",
       "in": [
         "player"
       ]
@@ -1835,17 +2237,219 @@
       "in": [
         "player"
       ]
+    },
+    "ARCHIVE_INVALID": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ARCHIVE_LINK_REJECTED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ARCHIVE_PATH_REJECTED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ARCHIVE_SPECIAL_FILE_REJECTED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ARCHIVE_UNSUPPORTED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "INSTALL_PATH_CONFLICT": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "INSTALL_ROOT_REJECTED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "LINUX_BUNDLED_SDL3_UNUSABLE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ENCRYPTED_EXECUTABLE": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "ENCRYPTED_MODULE": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "SELECTED_EXECUTABLE_CHANGED": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "ARCHIVE_LINK_UNRESOLVED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "INSTALL_WRITE_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "PACKAGE_METADATA_MISMATCH": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "PREREQUISITE_MANIFEST_NOT_FOUND": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "REMOVE_PLAN_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "DISC_MODULE_CANDIDATE_LIMIT": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "DISC_MODULE_DIRECTORY_LIMIT": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "DISC_MODULE_EMBEDDED_OVERLAP": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "DISC_MODULE_PATH_LIMIT": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "DISC_MODULE_SCAN_ALLOCATION_FAILED": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "DISC_MODULE_TREE_INVALID": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "DISC_MODULE_TREE_OPEN_FAILED": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "DUPLICATE_DISC_MODULE_BASENAME": {
+      "stage": "import",
+      "in": [
+        "player"
+      ]
+    },
+    "PACKAGE_FOLDER_LOCKED": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "PACKAGE_RESTORE_UNREADABLE": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "SOURCE_ISO_IDENTITY_MISMATCH": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "SOURCE_ISO_MISSING": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "SOURCE_ISO_SFO_MISSING": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "SOURCE_ISO_UNREADABLE": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "TITLE_PROFILE_DATA_ROOT_UNAVAILABLE": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "TITLE_PROFILE_IDENTITY_MISMATCH": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "TITLE_PROFILE_IDENTITY_MISSING": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
     }
   },
   "retired": {
     "ANALYSIS_FAILED": "never emitted",
     "ANALYZER_FAILURE_UNCLASSIFIED": "replaced by named analyze-stage codes and ANALYZER_INTERNAL_ERROR",
-    "ANALYZER_VARIABLE_IMPORTS_UNSUPPORTED": "variable imports are linked at run time (#308)"
+    "ANALYZER_VARIABLE_IMPORTS_UNSUPPORTED": "variable imports are linked at run time (#308)",
+    "HASH_UNAVAILABLE": "a download's SHA-256 is the project's own, which cannot fail to start (#5102)"
   },
   "stop_boundaries": {
     "names": {
       "aot-return-target-mismatch": {
         "issue": 1034
+      },
+      "display-unsupported": {
+        "issue": 4545
       },
       "graphics-device-lost": {
         "issue": 3741

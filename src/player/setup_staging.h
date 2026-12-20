@@ -5,6 +5,7 @@
 #define NAKAGAWA_SETUP_STAGING_H
 
 #include "nk_types.h"
+#include "nk_platform.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -12,6 +13,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+const char *player_stage_extraction_text(NkHostKind host, NkResult result);
 
 typedef bool (*PlayerStageCancelCallback)(void *userdata);
 /* File counts track the stable inventory copied from the disc. They exclude
@@ -136,6 +139,11 @@ bool player_stage_content_uri_filename(const char *uri, const char *fallback_nam
  * importer can use and report the provider's unusable name on refusal. */
 bool player_stage_content_uri_font_filename(const char *uri, char *name, size_t name_size,
                                             char *error, size_t error_size);
+
+/* A picked document's name for a message, from the display name its provider reported: the
+ * last path part, without control characters, cut at a whole character to fit out. Empty
+ * when the provider gave no name or one that is not UTF-8. Never used as a path. */
+void player_stage_document_label(const char *display_name, char *out, size_t out_size);
 
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 /* Refuse the selected sync in the import's file-then-directory sequence. */

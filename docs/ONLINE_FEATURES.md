@@ -1,74 +1,86 @@
 # Online mode and developer mode (design)
 
-Status: step 1 of the implementation order is built (the switches, the wizard step and the developer log panel).
-The update check is built too, as its own opt-in feature outside online mode (see
-[Update check](#update-check)), as are [Discord status](#discord-status) and
-[RetroAchievements](#retroachievements), each with its own opt-in; news and reports are not. The player is offline unless the user asks
-([`SETUP.md`](SETUP.md#network-use)). This page is the contract the implementation follows. The launcher gets an update check, a reporting system and a news feed, all behind an
-**online mode** that the setup wizard asks about, and a **developer mode** that shows a developer log for
-diagnosing new issues.
+The setup wizard and developer log are built. [Update check](#update-check), [Discord status](#discord-status),
+[RetroAchievements](#retroachievements) and [News](#news) each have their own opt-in. The launcher can open a
+report in your browser. Sending a report from inside the player is planned. See [Network use](SETUP.md#network-use)
+for the hosts and data each feature uses.
 
 ## Principles
 
-- **Asked once, changeable anytime.** The setup wizard step offers the switches for online mode and developer
-  mode, and each is a switch in Settings afterwards. Both start switched off. Until the online features exist
-  the Online mode switch is not shown to anyone whose stored setting is Off (see the note under the table).
-- **One host.** Online mode talks to `nakagawa.jaycast.net` over HTTPS and nothing else. The news site (The
-  FreshWire) cross-posts to it, so the player's allowlist stays one host. (The update check, outside online mode,
-  uses GitHub's hosts for the releases themselves; the opt-in cover-art download uses
-  `thumbnails.libretro.com`.) `docs/SETUP.md` Network use lists every host and connection.
-- **Nothing is sent on its own.** No telemetry, analytics, crash upload or identifier. The automatic traffic is
-  fetching the news feed while online mode is on, the one update check at start when the user turned it on, and
-  the cover-art download when **Download cover art** is on (Settings > Online and developer, off by default), once
-  per verified Redump disc not yet cached. Requests carry no cookie and no ID; the
-  update check's user agent is the fixed string `NakagawaRecomp/UpdateCheck`, with no version or system details.
+- **Separate switches.** The wizard offers Developer mode. Each network feature has its own control in Settings
+  and starts off. The legacy Online mode switch appears only when its stored value is On, so it can be turned off.
+- **Documented hosts.** Each opt-in feature uses its own hosts. Network use in `docs/SETUP.md` lists every host
+  and connection. The legacy Online mode switch makes no connections.
+- **Nothing is sent on its own.** No telemetry, analytics, crash upload or identifier. The automatic traffic, each
+  part only once the user turned its feature on, is: the one update check at start; the cover-art download when
+  **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc
+  not yet cached; the news request on the first visit to About after enabling **Show news** or starting with it on;
+  RetroAchievements' requests while **Achievements** is on (the sign-in at start and its retries,
+  a running game's requests, Rich Presence every two minutes and the badge pictures); and, while Online play is on,
+  its server list when the picker opens and the relay connections of a game that uses ad hoc play. Requests carry
+  no cookie and no ID beyond what a feature's consent card names; the update check's user agent is the fixed
+  string `NakagawaRecomp/UpdateCheck`, with no version or system details.
 - **Game data never leaves the PC.** No game code, game data, decrypted module, package, save, guest memory or
   capture is ever uploaded (`AGENTS.md`, section 5). A report sends only the fields the user sees in its preview.
-- **Offline stays complete.** Every feature works without online mode except news and reports. A network failure is
-  shown once, quietly, and never blocks the library or a game.
+- **Offline stays complete.** The library, local problem reports and games work with the opt-in features off.
+  Network failures never block the library or a game.
 - **Games stay offline.** Online mode is a launcher feature. The PSP network services a game calls stay fail-closed
-  whatever this setting says.
+  whatever this setting says. Only the separate opt-in [Online play](#online-play) feature connects a game's ad hoc
+  networking, and only to the server its card names.
 
 ## Setup wizard step: "Online and developer options"
 
-Shown right after Welcome, before the game step, so every first run sees it (it needs no game). The design is two
-switches, each with one plain sentence (today the Online mode row is hidden, as the note below the table says):
+Shown right after Welcome, before the game step. The wizard says "Turn on online features in Settings." The
+Developer mode switch starts off. A stored On value for Online mode shows its legacy switch so it can be turned
+off. Skipping the step keeps developer mode off.
 
-| Switch | Default | Sentence |
+## Settings > Online and developer
+
+The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**, **Online play**,
+**Download cover art**, **Show news**, **Cheats**, **Achievements** where it can run, and **Cheat database**. The
+page says "Turn on online features in Settings." Where RetroAchievements can run, it instead says
+"RetroAchievements stays off until you turn it on and agree to what is sent." When **Achievements** is on,
+the page shows the account row and skips the hint. A stored On value for Online mode also shows its legacy
+switch here.
+
+| Switch or setting | Default | What it does |
 | --- | --- | --- |
-| Online mode | Off | "When on, Nakagawa checks nakagawa.jaycast.net for news and lets you send reports. Nothing is sent without you." |
-| Developer mode | Off | "Show a developer log on screen to help track down problems. Stays on this PC." |
+| Developer mode (`developer_mode`) | Off | Shows a local developer log. |
+| Show news (`online_news`) | Off | "Reads news from raw.githubusercontent.com when you open About. Nothing about you is sent." |
+| Online mode (`online_mode`) | Off | Legacy setting that does nothing. |
+| `online_reports` | Off | Reserved for in-player reports. |
+| `news_area_version` | Written as `1` | Records the version of the news consent in this file. |
 
-Until news and reports exist, the wizard step and Settings > Online and developer do not show the Online mode
-switch or its two parts (news, reports): they say in one line that online features are not built yet. The
-wizard step then has only the Developer mode switch; Settings > Online and developer has the Developer mode switch
-and, in a build that can show it, the [Discord status](#discord-status) switch. A user whose stored `online_mode` is On still gets the Online mode
-switch (with a sentence that it does nothing yet), so it can be turned off. The `online_mode`, `online_news` and `online_reports` settings are still
-stored and still default to off, so a build that adds the features keeps what the user chose; with online mode
-on, Settings will show its two parts again, each on by default and each switchable alone. The step is skippable;
-skipping keeps developer mode off.
+A stored `online_news: true` from a build before the News card is not consent. Show news loads as off unless
+`news_area_version` is a positive unsigned 32-bit integer. The next settings save writes the setting's
+current value and `"news_area_version": 1`. Turn on Show news in Settings to opt in.
 
 ## Update check
 
-Built for v0.0.2: a way for users to Check for Updates and have the newer version
-automatically downloaded optionally. It replaces the signed `updates.json` design this section held before:
-the update check is its own opt-in feature, not a part of online mode, and it uses GitHub, where the releases
+Built for v0.0.2: a way for users to check for updates and, when they choose, download and unpack the newer
+version. It works on Windows only for now; elsewhere the player says so and points to the release page. It
+replaces the signed `updates.json` design this section held before: the update check is its own opt-in feature, not a part of online mode, and it uses GitHub, where the releases
 already are.
 
 - **Settings > Updates.** CHECK FOR UPDATES asks GitHub's public Releases API for this repository once
-  (`src/player/update_check.c`), anonymously. The page shows this version, the newest one (pre-releases count,
-  since every v0.0.x release is one), its date, the release page link and the first lines of its notes.
+  (`src/player/update_check.c`), anonymously. The page shows this version, the newest full release (from
+  v0.1.0 on, pre-releases such as Nightlies are skipped, and so is a version named with a date, such as
+  `0.1.1-20261225`), its date, the release page link and the first lines of its notes.
 - **Check at start** is a switch on that page, off by default (`check_updates_at_start` in `settings.json`).
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
 - **DOWNLOAD** and **INSTALL** are separate clicks. DOWNLOAD first checks the release's `.sha256` file
   against its two minisign signatures, `.sha256.minisig` (Ed25519) and the post-quantum `.sha256.minisig2`
-  (SLH-DSA-SHA2-128s), made offline by the owner with the two update-signing keys whose public halves are
-  built into the player ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); both must hold. The Windows ZIP is
+  (SLH-DSA-SHA2-128s), made offline by the owner with the two update-signing keys
+  ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); both must hold. The Windows ZIP is
   fetched only after that, and kept only if its SHA-256 matches the signed checksum file and GitHub's own
   digest of the asset; Install unpacks it into a new folder and tells the user how to start it. Nothing is
   replaced and nothing runs on its own.
-- A build without the key, a release without a signature, and a signature that does not verify all fail
+- **The keys.** The player embeds the two public keys from `assets/update_signing_key.pub` and
+  `assets/update_signing_key_pq.pub` when those files are present at build time (`mk/pipeline.mk`). A build
+  without them can't verify, and so can't install, an update. Committing them is an owner step, tracked in
+  [#2743](https://github.com/Jstar269/nakagawa-recomp/issues/2743).
+- A build without the keys, a release without a signature, and a signature that does not verify all fail
   closed: no download, a plain card, and the release page link. The signed checksum names the ZIP, whose name
   carries the version, so an older signed checksum served for a newer release is refused. The ZIP itself carries no
   build-provenance attestation; the files in it do.
@@ -78,10 +90,11 @@ Hosts, the exact request and the failure cards are in [`SETUP.md`](SETUP.md#netw
 ## Discord status
 
 Built for v0.0.3 (#2259): Discord Rich Presence, as PPSSPP offers it,
-opt-in and off by default.
+opt-in and off by default. The project's Discord application ID has been set since #4896, so a
+Windows build shows the switch.
 
-- **Settings > Online and developer** has a **Discord status** switch, off by default
-  (`discord_presence` in `settings.json`; anything but `true` reads as off).
+- **Settings > Online and developer** has a **Discord status** switch in a build that has the project's Discord
+  application ID, off by default (`discord_presence` in `settings.json`; anything but `true` reads as off).
 - **No network connection.** The player writes to the Discord app on the same PC through its local
   named pipe (`discord-ipc-0` to `discord-ipc-9`; `src/player/discord_presence.c`, over
   `nk_platform_local_pipe_*`). The protocol is written from Discord's public RPC documentation: a
@@ -95,15 +108,22 @@ opt-in and off by default.
 - **Quiet failure.** If Discord isn't running, the player tries each pipe once, at most once a
   minute, and logs nothing. A write gives up after 250 ms and no read waits, so the launcher never
   stalls. The status clears when the game exits and when the player closes.
+- **What you see.** With the switch on and Discord running, your Discord profile shows
+  "Playing" under the project's Discord application name, the game's title on the first line, the
+  play mode (Authentic, Enhanced or Ace) on the second and the time since the game started. Turning
+  the switch off, ending the game or closing the player clears it.
 - **Application ID.** The project's Discord application ID is one constant,
   `NK_DISCORD_APPLICATION_ID` in `src/player/discord_presence.h`. It is public, not a secret. An
   empty or malformed value fails closed: the build cannot show Discord status, and the player never
   opens the pipe.
-- **Which builds show it.** Windows builds with an application ID. Other builds (no application ID,
-  or Linux and macOS, which have no local pipes here) have no Discord status row; one whose stored
+- **Which builds show it.** Builds that carry a valid application ID and run on a host with local
+  pipes, which today is Windows. Linux and macOS builds have no Discord status row; one whose stored
   setting is On still shows the row, saying the build can't show it, so it can be turned off.
 - **Tests** (`tests/native/test_discord_presence.c`) drive the client against a fake transport and,
-  on Windows, a fake pipe server with a test-only name; they never reach Discord.
+  on Windows, a fake pipe server with a test-only name; they never reach Discord. They check that the
+  project's application ID is a valid Discord ID and is what the handshake carries, that an empty or
+  malformed one never connects, and (with `tests/native/test_player_state.c`) that the switch is off
+  by default and nothing connects while it is off.
 
 ## RetroAchievements
 
@@ -115,9 +135,10 @@ RetroAchievements permits recompilations and decompilations to use existing sets
 without prior approval. Its policy for Hardcore support is still under development and has no announced
 release date. [RetroAchievements announcement, December 6, 2026](https://retroachievements.org/forums/topic/38675?comment=453458).
 
-- **Settings > Online and developer options** has an **Achievements** switch, off by default. Turning it on shows a consent
-  screen that names `retroachievements.org` and `media.retroachievements.org` and lists every data
-  field. The player's requests go to `https://retroachievements.org/dorequest.php` over the existing
+- **Settings > Online and developer** has an **Achievements** switch, off by default. Turning it on shows a consent
+  screen that names `retroachievements.org` and `media.retroachievements.org` and lists what is sent:
+  the user name and its token, the password once at sign-in, the game hash, the unlocks, the Rich Presence text
+  and the user agent (**What is sent** below gives every field of each request). The player's requests go to `https://retroachievements.org/dorequest.php` over the existing
   player HTTPS transport; the achievement badge pictures come from `media.retroachievements.org`, and
   no other host is used. Turning the switch off stops the requests: one waiting its turn is answered
   as refused and never sent, nothing new is sent, and only the request already on its way finishes
@@ -137,17 +158,19 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   one, and the log says once per run that a badge could not be shown. Pictures are decoded with the
   vendored stb_image, its size checked before any pixel memory is taken.
 - **Badge cache.** Fetched pictures are kept in `achievements-badges` under the player data folder,
-  at most 2,048 files, each named from the badge name only: `b`, the name with a mark before each
-  capital letter, `-lock` for the grey picture, then `.png` (so no file takes a Windows device name
-  such as `CON` or `COM1`, and names that differ only in case keep separate files). A picture is kept
+  at most 2,048 files, each named from the badge name only: `b`, the name with each capital letter
+  written as `_` and its lower-case letter, `-lock` for the grey picture, then `.png` (`A2b` locked is
+  `b_a2b-lock.png`; so no file takes a Windows device name such as `CON` or `COM1`, and names that differ
+  only in case keep separate files). A picture is kept
   only once it decodes, written to a temporary `.part` file, put on the disk and then renamed; a kept
   picture is read from there instead of asked for again, and one that no longer decodes is deleted and
   asked for again. A `.part` file a crash left is deleted when the player next starts RetroAchievements.
-  **Sign out** deletes the folder (the pictures say which games were played). Turning the switch off
-  fetches nothing more and leaves the folder as it is: the next **Sign out** deletes it, a factory
+  Signing out (the account row's button in Settings > Online and developer, which reads **RetroAchievements:**
+  and the account name) deletes the folder (the pictures say which games were played). Turning the switch off
+  fetches nothing more and leaves the folder as it is: the next sign-out deletes it, a factory
   reset moves it aside with the rest of the data folder, and it can be deleted by hand at any time.
   The folder is not tied to an account: when the token in Windows Credential Manager is replaced or
-  removed outside the player, without **Sign out**, the pictures stay until the next **Sign out**.
+  removed outside the player, without signing out, the pictures stay until the next sign-out.
   They are RetroAchievements' public artwork, the same for every account, and hold no user data. The
   in-game notice reads the unlocked picture from that folder before the frame is drawn; the runtime
   itself opens no connection.
@@ -208,10 +231,10 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   order, instead of failing. When the player closes, the request on its way is ended at once instead
   of waiting out the connection's timeouts; an unlock it carried stays in the queue for the next run.
 - **After a factory reset** the player writes no unlock queue before it closes, so the moved-aside data
-  folder is not made again. The token stays in Windows Credential Manager until **Sign out**.
+  folder is not made again. The token stays in Windows Credential Manager until the user signs out.
 - **The queue belongs to one account.** It names that account by a tag, the MD5 of a fixed label and the
   account name in lower case: the name itself and the token are not in the file. Only that account's
-  session sends the records. **Sign out** discards what is still waiting, also when it comes while a
+  session sends the records. Signing out discards what is still waiting, also when it comes while a
   sign-in is on its way or the switch is turned off before that sign-in answers; when the token cannot be
   removed from Credential Manager, the account is still the stored one and its records stay. Records
   another account left (a different account signs in, or the credential was changed outside the player)
@@ -239,7 +262,7 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   429), the token was not refused: the player tries it again after 30 seconds, then after twice as long
   each time, up to ten minutes, with no password asked. A refusal by the server ends that, as do the
   switch turned off (also while a sign-in is on its way: the status stays "RetroAchievements is off.")
-  and **Sign out**. A password is never kept, so a password sign-in is not retried.
+  and signing out. A password is never kept, so a password sign-in is not retried.
 - **Frames.** For a game started with achievements on, the runtime and the player share the guest memory
   through a local channel, and at each VBLANK the runtime waits while the achievements are evaluated once
   on that frame's memory. A thread of the player's own serves this, so a modal box or a window being
@@ -251,7 +274,7 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   the runtime's next VBLANK stops waiting for it; the shared memory stays mapped until the game exits.
 - **UI regression runs** open the consent card and the sign-in page, which connect nothing, but refuse
   **Agree and turn on**, the sign-in page's **Sign in** (whose password is wiped all the same), the switch's
-  Off and **Sign out**, and say so: they stay offline and read no credential.
+  Off and signing out, and say so: they stay offline and read no credential.
 - **Hardcore is unavailable.** The bridge turns rcheevos' hardcore mode off before every sign-in, game
   load and frame, and refuses to send any request that claims it (`h=` other than `0`, or a leaderboard
   entry); neither the player nor the runtime has a setting, option or variable that turns it on.
@@ -269,9 +292,19 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
 
 ## News
 
-- The library shows a small news strip from `https://nakagawa.jaycast.net/news.json` (title, date, one-line summary,
-  link), fetched at most every few hours and cached for offline display.
-- Text only: no remote images, HTML or scripts are rendered. **Read** opens the post in the browser.
+Built for v0.1.0 (#4897). **Show news** is off by default and has its own switch in Settings > Online and developer.
+
+- The first visit to **About** after turning Show news on or starting with it on starts one request.
+  **Refresh** asks again. Turning the switch off clears the card and cancels any active fetch.
+  The player keeps the feed in memory for the session.
+- The Windows HTTPS transport sends one GET to
+  `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json` with the fixed user agent
+  `NakagawaRecomp/News`. The request has no body, cookie or identifier. GitHub sees your IP address as any
+  web host does. The player refuses redirects.
+- The file uses format `nakagawa-news` and schema version 1. The player reads up to 16 KiB, skips items of
+  unknown kinds, and retains the first five news items in file order. About shows up to three, with a date,
+  title and plain text. **Read more** opens an optional link to this repository in your browser.
+- An unreachable host or invalid feed shows one line in the card. The developer log records the status name.
 
 ## Reports
 
@@ -288,7 +321,9 @@ Built for v0.0.2: browser links, with no network call from the player.
 - **See existing reports** opens the same category searched for the disc ID.
 - **Known causes.** When the named boundary is in the player's table of known causes (`k_known_causes` in
   `src/player/player_state.c`), the card says "This is a known issue", links that issue, and shows Report as a
-  smaller button. Only open issues are listed.
+  smaller button. Only open issues are listed. When an older package reports a recognized network stop
+  under issue #308, the reason and the known-issue link both use the issue number that stop maps to. The original
+  event in the log can still show the old number.
 - **Copy details** puts a longer report on the clipboard: the boundary, the last boot events, the renderer and
   the package check. The profile folder is shown as `~` and the user name as `<user>`.
 - If a `.github/DISCUSSION_TEMPLATE/compatibility-reports.yml` form is added later, its fields are filled by
@@ -307,8 +342,11 @@ The plan below is the later in-player report, once online mode ships.
 
 ## Developer mode
 
-- Adds a **Developer log** panel (toggle with F12 or the controller's Select + R): the player's and the runtime's
-  log lines, boot events, the named stop boundary and the first missing imports, with copy and save buttons.
+- Adds a **Developer log** panel (toggle with F12 or the controller's Select + R), with copy and save buttons. It
+  holds the player's own lines, a stopped run's error code and named boundary (for a missing import,
+  `unsupported-import-<name>`) and, when a game exits on its own, the exit code and the first 48 lines of the
+  game's output, where the runtime's log lines and boot events are; the whole output stays in the logs folder as
+  `game-<disc ID>-last.txt`.
 - Local only: developer mode sends nothing. Saving or attaching the log replaces the user's profile path and user
   name with placeholders (`%USERPROFILE%`, `<user>`) before display.
 - Release builds keep the panel; it adds no performance cost while hidden.
@@ -324,15 +362,22 @@ ad hoc imports stay named refusals (`0x80010086`).
 
 A separate switch, **Online play** (**Settings > Online and developer > Online play**), lets games use
 the PSP's ad hoc multiplayer over the internet. It is not part of legacy online mode: it lets games reach other
-players through a community relay server, says on its consent card that the connection is plain TCP, and is off by
+players through a community relay server, says on its consent card that the connection is not encrypted, and is off by
 default. The page also shows the random console ID with **New console ID** (refused while a game runs, since the
 game keeps the ID it started with), and the advanced **Port offset** (`online_play_port_offset`, 0 to 65535,
 default 10000).
 
-- **Ad hoc multiplayer through a relay.** Most PSP multiplayer is local wireless ad hoc play. Nakagawa carries it
-  through an ad hoc relay server, the way PPSSPP does. Nakagawa speaks the protocol of
-  [aemu_postoffice](https://github.com/Kethen/aemu_postoffice) at commit `02abf18f`, the version PPSSPP pins, so
-  Nakagawa players can play with PPSSPP players, and with PSPs running the aemu plugin, on the same servers.
+- **Android (Experimental).** Choose a server from the list included with the app or enter its address.
+  Android builds cannot download the live list. Check the server on the card before you choose **TURN ON**.
+  The next time you start a game, it can connect to that server when it uses ad hoc play. The connection is
+  unencrypted. With Online play off, neither the picker nor the game opens a socket for Online play.
+  The app cannot host a server. On Android 17 and later it also lacks permission to reach a relay on your
+  local network. Online play on an Android device remains unverified.
+- **Ad hoc multiplayer through a relay.** Nakagawa uses the
+  [aemu_postoffice](https://github.com/Kethen/aemu_postoffice) protocol at `02abf18f`, the revision pinned by
+  PPSSPP at `3bc60270`. PPSSPP 2.0 pins `5605688f` and offers an optional UDP relay mode via ENet.
+  Nakagawa uses only plain TCP. Live cross-play with PPSSPP 2.0 or a PSP running the aemu plugin
+  remains unverified.
 - **Servers.** The player ships five servers: `socom.cc` (PPSSPP's default, selected at first) and the four
   ArenaAnywhere relays `relay.arenaanywhere.site` (Europe), `relay-usa.arenaanywhere.site` (US),
   `relay-sa.arenaanywhere.site` (South Africa) and `relay-asia.arenaanywhere.site` (Singapore), the hosts the
@@ -365,8 +410,10 @@ default 10000).
   protocol allows is never sent.
 - **Where it lives.**
   - **PSP services:** `sceNetAdhoc`, `sceNetAdhocctl` and `sceNetAdhocMatching` are firmware modules, so they are
-    HLE (`AGENTS.md`, section 6) in `src/rt/hle_network.c`. Lone-console `sceNetAdhocctl`, `sceWlan`, and
-    `sceNetInit`/`sceNetTerm` follow PSP measurements; the online tier (`Join`, `GetAddrByName`, `GetNameByAddr`,
+    HLE (`AGENTS.md`, section 6) in `src/rt/hle_network.c`. Lone-console `sceNetAdhocctl` and the recorded
+    answers of `sceWlan` and `sceNetInit`/`sceNetTerm` follow PSP measurements; what no recording covers there
+    (among them `sceNetInit`'s argument checks and pool, `sceWlanGetEtherAddr`'s answer to a bad address) is labelled
+    PPSSPP-derived or unmeasured in that file. The online tier (`Join`, `GetAddrByName`, `GetNameByAddr`,
     `sceNetAdhoc` PDP/PTP/`PollSocket`/`SocketAlert`, `sceNetAdhocMatching`) is labelled **PPSSPP-derived, not
     PSP-measured** (classified `derived-translated` from PPSSPP rev `3bc60270`) and logs once when first activated.
     The network dialog's ad hoc actions (`sceUtilityNetconf` connect, create and join, in `src/rt/hle_utility.c`)
@@ -376,14 +423,20 @@ default 10000).
     whatever this switch says: its dialog finishes cancelled and `sceNetAdhocctlInit` with its system id (type 2)
     stops the run, since it would send a program from the game disc to another console
     ([#3365](https://github.com/Jstar269/nakagawa-recomp/issues/3365)).
-    Unimplemented services (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`, `sceNetApctl*`, `sceHttp*`, `sceSsl*`)
-    stay named refusals (`0x80010086`).
+    The ad hoc game-mode and discovery calls (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`) and a few HTTP and
+    SSL calls (`sceHttpInit`, `sceHttpEnd`, `sceSslEnd` and others) are registered refusals: they return
+    `0x80010086` to the game and log one line naming the call. `sceNetApctlInit`, `Term`, `GetState`,
+    `AddHandler` and `DelHandler` run the access-point library with no access point. A network import with no
+    handler (most `sceHttp*` and `sceSsl*` calls among them) stops the run by name (`unsupported-import-<name>`),
+    and so does a call with a handler that reaches a state no recording covers.
   - **Transport:** the services talk to peers through `src/core/nk_adhoc_net.h` (`NkAdhocTransportOps`: lobby,
     PDP sockets, PTP listeners/streams). `src/core/nk_adhoc_net.c` provides the in-process medium (`NkAdhocLoopNet`)
     for deterministic two-console selftests, and `src/core/nk_adhoc_relay_client.c/.h` implements the non-blocking
     plain-TCP `aemu_postoffice` / PPSSPP relay client (`relay-client-selftest`).
-  - **Config seam & tests:** the player only sets `SR_ADHOC_ENABLED=1` and `SR_ADHOC_SERVER` (with `+10000`
-    `SR_ADHOC_PORT_OFFSET`) when **Online play** is on. Offline selftests (`make hle-thread-selftest`, which
+  - **Config seam & tests:** the launcher always exports `SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`,
+    `SR_ADHOC_PORT_OFFSET` and `SR_ADHOC_OFF_FILE` (`src/core/nk_launch.c`), so an inherited value never turns
+    Online play on: with **Online play** on, `1`, the server, the user's **Port offset** and the turn-off marker
+    file; otherwise `0` and empty values. Offline selftests (`make hle-thread-selftest`, which
     builds and runs the whole HLE suite; the built `hle_thread_selftest.exe --adhocctl` runs only its ad hoc cases)
     and local `127.0.0.1` loopback tests (`relay-client-selftest`, `test_adhoc_online_real_tcp_loopback_e2e`,
     `test_adhoc_online_all_39_handlers_real_tcp`) cover the full stack without touching the internet.
@@ -393,11 +446,13 @@ default 10000).
     checks (PPSSPP's `login_user_data`), port offset and the shipped server's name (PPSSPP's default) come from
     PPSSPP, so `nk_adhoc_relay.c` is labelled derived-translated.
   - The TCP relay client header (`src/core/nk_adhoc_relay_client.h`) is project-authored. The client
-    implementation (`src/core/nk_adhoc_relay_client.c`) is C99 over `nk_adhoc_relay.h` and `nk_adhoc_net.h` and is
-    classified `derived-translated` from PPSSPP's `Core/HLE/AdhocTransportRelay.cpp` at rev `3bc60270` for its eager
-    PTP listener backlog (`RelayBacklog`, `fillRelayBacklog`, `closeRelayBacklog`) and three-way connect polling /
-    refused-connect state (`RelayTransport::PtpConnect`, `RelayTransport::PtpConnectPoll`), without importing any
-    `aemu_postoffice` source code.
+    implementation (`src/core/nk_adhoc_relay_client.c`) is C99 over `nk_adhoc_relay.h` and `nk_adhoc_net.h`. Its
+    file header and `src/core/PROVENANCE.md` label it `derived-translated` from PPSSPP's
+    `Core/HLE/AdhocTransportRelay.cpp` at rev `3bc60270` for its eager PTP listener backlog (`RelayBacklog`,
+    `fillRelayBacklog`, `closeRelayBacklog`) and three-way connect polling / refused-connect state
+    (`RelayTransport::PtpConnect`, `RelayTransport::PtpConnectPoll`), without importing any `aemu_postoffice`
+    source code. The provenance ledger still classifies it `project_authored_attested` (record
+    `adhoc_relay_client_1139_20261116`); the maintainer's re-attestation to `upstream_derived` is pending.
   - The in-process medium's lobby (`src/core/nk_adhoc_net.c`) is translated from PPSSPP's ad hoc server
     (`Core/HLE/proAdhocServer.cpp`, GPL-2.0-or-later) and labelled derived-translated. Its PDP half and PTP stream
     simulation are this project's own.
@@ -407,25 +462,63 @@ default 10000).
 - **Infrastructure revivals, per title, later.** A game whose official servers are gone can be revived only by
   rebuilding that game's own server protocol, one title at a time, from interoperability study of the game itself.
 - **Never:** anything that needs the console vendor's online-account sign-in or DNAS authentication. Those depend on
-  the vendor's keys and certificates, which stay out of the project like firmware and decryption.
-- **Still fail-closed where unbuilt.** A network service a title calls that Nakagawa does not implement stays a named,
-  visible stop whatever this switch says. No setting makes a refusal permissive.
-- **Before the first connection ships:**
-  - a `docs/SETUP.md` "Network use" row names the server, both ports and what is sent;
-  - the egress allowlist test in `tools/test_prereq_fetcher.py` gains the relay module and the shipped server;
-  - the relay's tests use a local fake server only.
+  the vendor's server keys and certificates, which stay out of the project.
+- **Still fail-closed where unbuilt.** A network call a title makes that Nakagawa does not implement either returns
+  a registered refusal to the game, logged by name, or, with no handler, stops the run by name, whatever this
+  switch says. No setting makes a refusal permissive.
+- **Done before the first connection shipped:**
+  - `docs/SETUP.md` "Network use" names the shipped servers and both ports in its table row, and what is sent in
+    its Online play paragraph;
+  - the egress allowlist test in `tools/test_prereq_fetcher.py` holds the relay module and the shipped servers;
+  - the relay's tests use a local `127.0.0.1` server only (`relay-client-selftest`).
 - **Hardware evidence:** ad hoc behaviour is measured on PSP hardware (two consoles where the test needs a peer)
   before it is claimed, as for every other runtime behaviour.
 
+### Local play
+
+Status: Experimental, opt-in ([#4085](https://github.com/Jstar269/nakagawa-recomp/issues/4085)), off by default
+(`local_play: false` in `settings.json`). Devices on one home network play ad hoc games together with no internet
+server: one device hosts the room and the others join it by its address. The host speaks the protocol the relay
+client already speaks, so the same client serves Local play and Online play.
+
+- **Consent.** Its own switch (Settings > Online and developer, under Online play) opens its own card, the only
+  way to turn it on. The card names the exact role and address (`local_play_address`: `a.b.c.d/nn` to host on this
+  device's address and subnet, `a.b.c.d` to join); Local play is on only while `local_play_consent` names that
+  address. **Host here** offers this device's private
+  or link-local IPv4 addresses one at a time; **Join another device** opens the address editor. No broadcast
+  discovery. Turning Local play on turns Online play off, and the other way round.
+- **The host** (`src/core/nk_adhoc_lan_host.c`; its lobby adapted from PPSSPP's `proAdhocServer.cpp` at
+  `3bc60270`, `derived-translated`; its data relay written from the wire format the project's own client
+  implements) runs inside the hosting game, from the game's ad hoc start (`sceNetAdhocctlInit`) to its end (Term,
+  the end of the run, or Local play turned off), on the address the card named and the ports `27312` and `27313`.
+  It binds that address only and accepts only loopback and private or link-local peers in that address's subnet.
+  Every byte from a socket is hostile: a state machine per connection, bounded packet sizes, peers (16 players),
+  connections, queued bytes and rates, handshake, idle and slow-reader timeouts, and no path from a packet to a
+  file, a host call, guest memory or an outbound connection.
+- **Pauses.** The host is pumped with the game's own ad hoc threads, and its clock advances at most 250 ms a pump,
+  so while the hosting game is paused the room waits and nobody is timed out for it. A joining player whose game
+  stays paused longer than the idle limit (15 seconds) leaves the room, as a PSP that stops answering does.
+- **Unencrypted.** The traffic is plain TCP: devices on the network can read it, and any program that speaks this
+  protocol can join the room. The card says so.
+- **Launch.** The launcher exports `SR_LOCAL_PLAY_HOST` (`a.b.c.d/nn`) beside `SR_ADHOC_ENABLED=1` and
+  `SR_ADHOC_SERVER` (that address), empty unless this launch hosts; the runtime hosts only when the two name the
+  same address. `network_mode` stays `"offline"`.
+
 ## Testing online features
 
-- **The default test suite and hosted CI stay offline.** Online code is tested against a stub server on the loopback
-  interface with fixed signed fixtures (a valid update notice, a tampered one, a malformed feed, a timeout). Ad hoc
-  play is tested against an in-process fake relay and a two-console loopback inside one process, with no host
-  socket.
+- **The default test suite and hosted CI stay offline.** The update check's tests answer from an in-process fake
+  transport, with a recorded GitHub release list and synthetic ones signed by TEST-ONLY keys
+  (`tests/native/test_update_check.c`); the cover-art, server-list and RetroAchievements tests also use fake
+  transports or a fake server in the test's own process. The news tests use a loopback HTTP server
+  (`tests/native/test_news.c`) and a file-backed UI transport (`tests/native/test_player_ui.py`).
+  Settings migration and card layout are covered by `tests/native/test_player_state.c` and
+  `tests/native/test_player_screens.c`. Ad hoc play is tested on the in-process medium
+  (`adhoc-net-selftest`) and against a relay server on `127.0.0.1` (`relay-client-selftest` and the real-TCP cases
+  of `hle-thread-selftest`), never the internet. Local play's host is tested on `127.0.0.1` with the real relay
+  client and hostile peers (`lan-host-selftest`), and in the runtime (`hle-thread-selftest`).
 - **One labelled online smoke check may use the internet,** opt-in only: it runs when the maintainer starts it or on a
-  schedule the maintainer sets, talks only to the project's own host, checks the live update notice's signature,
-  fetches the news feed and joins the relay. It is never part of the default suite; without network it reports
+  schedule the maintainer sets, talks only to the project's own host, checks the live update notice's signature
+  and joins the relay. It is never part of the default suite. Without network it reports
   `NOT_RUN`, not a failure.
 - If the labelled online smoke check is built, the `AGENTS.md` rule that tests never touch the internet becomes:
   "The default test suite and hosted CI never touch the internet; the labelled online smoke check may, opt-in, and
@@ -433,21 +526,17 @@ default 10000).
 
 ## Policy and code changes this needs
 
-1. `AGENTS.md`, section 5: offline by default becomes "offline until the user turns on online mode; then only
-   news and user-sent reports, only to `nakagawa.jaycast.net`". The update check already has its own entry there.
-2. Until the first network feature ships, `network_mode` in `settings.json` stays `"offline"` (the only value
-   `AGENTS.md` section 5 accepts) and the user's choice lives in a separate `online_mode` key, with the per-feature
-   switches (`online_news`, `online_reports`) and `developer_mode` beside it. The update check has its own key,
-   `check_updates_at_start`, outside online mode. `network_mode` gains
-   `"online"` when step 2 ships, together with the section 5 change in item 1; any unknown value still reads as
-   offline.
-3. `docs/SETUP.md` "Network use" gains one row per feature when each ships; the egress allowlist test
-   (`tools/test_prereq_fetcher.py`) gains the one host and the one module allowed to use it.
-4. Tests never touch the internet: a local stub server and fixed signed fixtures cover the client.
+1. The player is offline by default. Each documented feature has its own opt-in under section 5 of
+   `AGENTS.md`. In-player reports will need their own consent and data boundaries before they ship.
+2. `network_mode` in `settings.json` only accepts `"offline"`. The opt-ins use separate keys, such as
+   `online_news` for Show news and `check_updates_at_start` for the startup update check.
+3. Network use in `docs/SETUP.md` and the egress allowlist test (`tools/test_prereq_fetcher.py`) record each
+   opt-in feature's hosts and connection rules.
+4. Tests use fake transports and servers in the test's own process, with recorded and synthetic answers.
 
 ## Maintainer tasks
 
-- DNS and hosting for `nakagawa.jaycast.net`, serving `updates.json`, `news.json` and a privacy page.
+- If in-player reports are built, DNS and hosting for the proposed `nakagawa.jaycast.net` endpoint and a privacy page.
 - Generating and keeping the two update-signing keys offline and signing each release's checksum file with
   both; committing their public keys as `assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub`
   ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)).
@@ -455,17 +544,18 @@ default 10000).
 ## Implementation order
 
 1. Settings fields, the wizard step and the developer log panel (no network). **Built.**
-   - The settings keys are as item 2 below describes.
-   - The switches live on Settings > ONLINE & DEVELOPER and on the wizard step "Online and developer options"
-     (right after Welcome), both saying that news and reports aren't built yet. CONTINUE is the step's
-     default focus, so Enter never flips a switch; SKIP turns both off.
+   - Developer mode can be set in Settings > Online and developer and on the wizard step "Online and developer
+     options" (right after Welcome). The wizard tells the user to turn on online features in Settings (#4259).
+     CONTINUE is the default focus, so Enter never flips a switch. SKIP turns off developer mode and legacy online mode.
    - The developer log (F12, or Select + R on a controller, with developer mode on) holds the player's errors,
-     launches, setting changes, the game's exit code and the runtime's boot events (phases, the named stop boundary,
-     missing imports), redacted as they are added. COPY puts it on the clipboard; SAVE writes `developer-log.txt` in
+     launches, setting changes, a stopped run's named boundary and, when a game exits on its own, its exit code and
+     the first 48 lines of its output (the runtime's log lines and boot events), redacted as they are added. COPY puts it on the clipboard; SAVE writes `developer-log.txt` in
      the logs folder. Tests: `tests/native/test_player_state.c` (redaction, the ring, the panel, the step) and
      `tests/native/test_player_ui.py`.
-2. A small HTTPS client behind one host allowlist (WinHTTP on Windows, which the build-tool download already uses;
-   a portable backend on Linux), with the stub-server tests.
+2. A small HTTPS client behind a host allowlist. **Built** on Windows: the WinHTTP transport the build-tool download
+   uses (`src/player/package_builder.c`) takes each caller's own allowed hosts and serves the update check, cover
+   art, RetroAchievements, the Online play server list, the cheat database and news. Their tests use fake transports or a fake server.
+   Not built: a backend for other systems, where the player has no HTTPS transport.
 3. Update check. **Built** as its own opt-in feature on GitHub's Releases API, with a SHA-256 check of the
    download ([Update check](#update-check)); tests: `tests/native/test_update_check.c` and
    `tests/native/test_player_ui.py`, on recorded and synthetic answers, never the internet.
@@ -483,6 +573,8 @@ default 10000).
      project's SHA-256, against `assets/update_signing_key_pq.pub`. The build needs both public key files or
      neither. Tests: `ed25519-verify-selftest` also runs NIST's ACVP SLH-DSA-SHA2-128s known answers and
      minisign 2 format files made with a TEST-ONLY key.
-4. News strip.
-5. Reports, browser hand-off first, then the endpoint.
-6. Online play: ad-hoc relay first, then per-title infrastructure revivals.
+4. News card in About. **Built** as its own opt-in ([News](#news)).
+5. Reports, browser hand-off first (**built**: [Reports](#reports), the links in `src/player/player_state.c`), then
+   the endpoint.
+6. Online play: ad-hoc relay first (**built**: [Online play](#online-play), `src/core/nk_adhoc_relay_client.c`),
+   then per-title infrastructure revivals.

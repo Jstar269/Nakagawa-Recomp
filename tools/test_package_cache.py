@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from typing import Any
 from unittest import mock
@@ -1470,6 +1471,44 @@ class PackageCacheTests(unittest.TestCase):
             shutil.copyfile(root / "nk-fake-cc", moved / "nk-fake-cc")
             self.assertEqual(self._identity(environment, moved_programs, root=moved), first)
 
+    def test_object_key_tracks_the_compiler_and_assembler_only(self) -> None:
+        environment, programs = self._fake_toolchain(self.root)
+        driver = self.root / environment["CC"]
+        command = package_cache.parse_compile_command("nk-fake-cc -c a.c -o a.o")
+
+        def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "-v":
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="fixed version")
+            name = argv[1].removeprefix("-print-prog-name=")
+            return subprocess.CompletedProcess(argv, 0, stdout=str(programs[name]), stderr="")
+
+        def key() -> str:
+            identity = package_cache.object_compiler_identity(environment["CC"], environment=environment)
+            assert identity is not None
+            return str(package_cache.object_cache_key(
+                command, compiler_identity_text=identity, build_dir="", preprocessed=b"int x;\n",
+            ))
+
+        with mock.patch.object(package_cache.shutil, "which", return_value=str(driver)), \
+                mock.patch.object(package_cache.subprocess, "run", side_effect=run):
+            original = key()
+            for name in ("cc1", "as", "ld"):
+                with self.subTest(program=name):
+                    path = programs[name]
+                    before = path.read_bytes()
+                    path.write_bytes(before.upper())
+                    changed = key()
+                    path.write_bytes(before)
+                    if name == "ld":
+                        self.assertEqual(changed, original)
+                    else:
+                        self.assertNotEqual(changed, original)
+                    self.assertEqual(key(), original)
+
+            programs["as"].unlink()
+            self.assertIsNone(package_cache.object_compiler_identity(environment["CC"], environment=environment))
+        self.assertIn("|as:unavailable|", self._identity(environment, programs, root=self.root))
+
     def test_compiler_identity_changes_the_native_key_alone(self) -> None:
         old = self.key(compiler="gcc:" + "1" * 64)
         new = self.key(compiler="gcc:" + "1" * 64 + "|version=16.2.0|as:" + "2" * 64)
@@ -1772,6 +1811,223 @@ class PackageCacheTests(unittest.TestCase):
                 [p.name for p in target_dir.parent.iterdir()], ["ABCD12345"]
             )
 
+    def _promotion_fixture(self, root: Path) -> tuple[Path, Path, Path]:
+        cache_dir = root / "cache"
+        entry_package = cache_dir / "entries" / ("a" * 16) / "package"
+        entry_package.mkdir(parents=True)
+        (entry_package / "package.json").write_text('{"new": true}', encoding="utf-8")
+        target_dir = root / "packages" / "ABCD12345"
+        target_dir.mkdir(parents=True)
+        (target_dir / "package.json").write_text('{"previous": true}', encoding="utf-8")
+        return cache_dir, entry_package, target_dir
+
+    def _promote_with_record(self, root: Path, cache_dir: Path, entry_package: Path,
+                             target_dir: Path, record) -> None:
+        with mock.patch.object(package_cache, "validate_package_cache", return_value=(True, "")):
+            nk_cli._promote_cache_entry(
+                entry_package, target_dir, cache_dir, {}, root, "ABCD12345", record=record
+            )
+
+    def test_promotion_keeps_the_previous_package_until_the_record_is_written(self) -> None:
+        """#4660: the previous package is removed only after the identity record is written."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cache_dir, entry_package, target_dir = self._promotion_fixture(root)
+            seen: list[tuple[str, list[str]]] = []
+
+            def record() -> None:
+                backups = sorted(p.name for p in cache_dir.glob("previous-ABCD12345-*"))
+                seen.append((
+                    (target_dir / "package.json").read_text(encoding="utf-8"), backups
+                ))
+                self.assertEqual(
+                    (cache_dir / backups[0] / "package.json").read_text(encoding="utf-8"),
+                    '{"previous": true}',
+                )
+
+            self._promote_with_record(root, cache_dir, entry_package, target_dir, record)
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0][0], '{"new": true}')
+            self.assertEqual(len(seen[0][1]), 1)
+            # Once the record is written the backup goes.
+            self.assertEqual(list(cache_dir.glob("previous-ABCD12345-*")), [])
+            self.assertEqual(
+                (target_dir / "package.json").read_text(encoding="utf-8"), '{"new": true}'
+            )
+
+    def test_a_failed_or_stopped_record_write_puts_the_previous_package_back(self) -> None:
+        """#4660: a failure or a cancel after the swap, at the record step, loses nothing."""
+        for failure in (OSError(28, "No space left on device"), KeyboardInterrupt()):
+            with self.subTest(failure=type(failure).__name__), \
+                    tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                cache_dir, entry_package, target_dir = self._promotion_fixture(root)
+
+                def record(error=failure) -> None:
+                    raise error
+
+                with self.assertRaises(type(failure)):
+                    self._promote_with_record(root, cache_dir, entry_package, target_dir, record)
+                self.assertEqual(
+                    (target_dir / "package.json").read_text(encoding="utf-8"),
+                    '{"previous": true}',
+                )
+                # No backup, discarded copy or staging folder is left behind, and the
+                # cache entry still holds the new package for the next build.
+                self.assertEqual(sorted(p.name for p in cache_dir.iterdir()), ["entries"])
+                self.assertEqual([p.name for p in target_dir.parent.iterdir()], ["ABCD12345"])
+                self.assertTrue((entry_package / "package.json").is_file())
+
+    def test_a_record_failure_with_no_way_back_keeps_the_backup(self) -> None:
+        """#4660: if putting the previous package back fails as well, the first error
+        is the one reported and the backup stays for _restore_interrupted_swap."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cache_dir, entry_package, target_dir = self._promotion_fixture(root)
+            real_swap = nk_cli._swap_in_package_folder
+            swaps: list[Path] = []
+
+            def swap(staging: Path, target: Path, cache: Path):
+                swaps.append(staging)
+                if len(swaps) > 1:
+                    raise PermissionError(13, "Access is denied")
+                return real_swap(staging, target, cache)
+
+            def record() -> None:
+                raise OSError(28, "No space left on device")
+
+            with mock.patch.object(nk_cli, "_swap_in_package_folder", side_effect=swap):
+                with self.assertRaises(OSError) as raised:
+                    self._promote_with_record(root, cache_dir, entry_package, target_dir, record)
+            self.assertEqual(raised.exception.errno, 28)
+            backups = list(cache_dir.glob("previous-ABCD12345-*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(
+                (backups[0] / "package.json").read_text(encoding="utf-8"), '{"previous": true}'
+            )
+            # With the new package gone from its place, the next build puts the backup back.
+            shutil.rmtree(target_dir)
+            self.assertIsNotNone(nk_cli._restore_interrupted_swap(target_dir, cache_dir))
+            self.assertEqual(
+                (target_dir / "package.json").read_text(encoding="utf-8"), '{"previous": true}'
+            )
+
+    def test_a_failed_swap_never_reaches_the_record_and_keeps_the_previous_package(self) -> None:
+        """#4660: a fault at the swap itself leaves the previous package in place."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cache_dir, entry_package, target_dir = self._promotion_fixture(root)
+            real_replace = os.replace
+            recorded: list[bool] = []
+
+            def failing_replace(src, dst):
+                if Path(dst) == target_dir and ".staging-" in Path(src).name:
+                    raise OSError(5, "Input/output error")
+                real_replace(src, dst)
+
+            with mock.patch.object(nk_cli.os, "replace", side_effect=failing_replace):
+                with self.assertRaises(OSError):
+                    self._promote_with_record(
+                        root, cache_dir, entry_package, target_dir,
+                        lambda: recorded.append(True),
+                    )
+            self.assertEqual(recorded, [])
+            self.assertEqual(
+                (target_dir / "package.json").read_text(encoding="utf-8"), '{"previous": true}'
+            )
+            self.assertEqual(list(cache_dir.glob("previous-ABCD12345-*")), [])
+            self.assertEqual([p.name for p in target_dir.parent.iterdir()], ["ABCD12345"])
+
+    def test_reusing_a_cache_entry_writes_the_record_before_the_previous_package_goes(self) -> None:
+        """#4660 on the build's own route: _package_cache_check promotes a cache entry
+        and a failed identity write keeps the package the player already had."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cache_dir = root / "cache" / "packages" / "ABCD12345"
+            key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+            entry_package = package_cache.cache_entry_root(cache_dir, key) / "package"
+            entry_package.mkdir(parents=True)
+            (entry_package / "package.json").write_text('{"new": true}', encoding="utf-8")
+            target_dir = root / "packages" / "ABCD12345"
+            target_dir.mkdir(parents=True)
+            (target_dir / "package.json").write_text('{"previous": true}', encoding="utf-8")
+            state = types.SimpleNamespace(
+                actual_hash="a" * 64,
+                args=mock.Mock(target="host", enhancement_package=None, experimental_60hz=False,
+                               code_hook_package=None, ace_cull=False, instruction_trace=False,
+                               aot_stage_dir=None),
+                cache_dir=cache_dir, cached_header=None, disc_id="ABCD12345",
+                entry={"title_id": "synthetic-allegrex-v1"}, manifest={},
+                manifest_cache_path=root / "manifest.json", module_dir=None,
+                reporter=mock.Mock(is_json_stdout=True), stage_observer=None,
+                title_input_identity={"disc": {"id": "ABCD12345", "disc_version": None}},
+                user_root=root,
+            )
+            with mock.patch.object(nk_cli, "_select_enhancement_package",
+                                   return_value=(None, target_dir)), \
+                    mock.patch.object(nk_cli, "_current_package_cache_key", return_value=key), \
+                    mock.patch.object(package_cache, "validate_package_cache",
+                                      side_effect=lambda path, **_kw: (
+                                          (False, "stale") if Path(path) == target_dir
+                                          else (True, ""))), \
+                    mock.patch.object(package_cache, "package_manifest_schema_version",
+                                      return_value=3), \
+                    mock.patch.object(package_cache, "write_local_title_input_identity",
+                                      side_effect=OSError(28, "No space left on device")):
+                with self.assertRaises(OSError):
+                    nk_cli._package_cache_check(state)
+            self.assertEqual(
+                (target_dir / "package.json").read_text(encoding="utf-8"), '{"previous": true}'
+            )
+
+    def test_a_failed_export_message_never_undoes_a_recorded_package(self) -> None:
+        """#4660: telling the player where an Android export is comes after both identity
+        records are written, so a failing log write leaves the new package, whose records
+        are on disk, in place rather than pairing it with the previous package."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cache_dir = root / "cache" / "packages" / "ABCD12345"
+            key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+            entry_package = package_cache.cache_entry_root(cache_dir, key) / "package"
+            entry_package.mkdir(parents=True)
+            (entry_package / "package.json").write_text('{"new": true}', encoding="utf-8")
+            target_dir = nk_cli.android_export_root(root, "ABCD12345") / "packages" / "ABCD12345"
+            target_dir.mkdir(parents=True)
+            (target_dir / "package.json").write_text('{"previous": true}', encoding="utf-8")
+            reporter = mock.Mock(is_json_stdout=True)
+            reporter.log.side_effect = OSError(28, "No space left on device")
+            state = types.SimpleNamespace(
+                actual_hash="a" * 64,
+                args=mock.Mock(target="android", enhancement_package=None,
+                               experimental_60hz=False, code_hook_package=None,
+                               ace_cull=False, instruction_trace=False, aot_stage_dir=None),
+                cache_dir=cache_dir, cached_header=None, disc_id="ABCD12345",
+                entry={"title_id": "synthetic-allegrex-v1"}, manifest={},
+                manifest_cache_path=root / "manifest.json", module_dir=None,
+                reporter=reporter, stage_observer=None,
+                title_input_identity={"disc": {"id": "ABCD12345", "disc_version": None}},
+                user_root=root,
+            )
+            written: list[Path] = []
+            with mock.patch.object(nk_cli, "_select_enhancement_package",
+                                   return_value=(None, root / "packages" / "ABCD12345")), \
+                    mock.patch.object(nk_cli, "_current_package_cache_key", return_value=key), \
+                    mock.patch.object(package_cache, "validate_package_cache",
+                                      side_effect=lambda path, **_kw: (
+                                          (False, "stale") if Path(path) == target_dir
+                                          else (True, ""))), \
+                    mock.patch.object(package_cache, "package_manifest_schema_version",
+                                      return_value=3), \
+                    mock.patch.object(package_cache, "write_local_title_input_identity",
+                                      side_effect=lambda base, _identity: written.append(
+                                          Path(base))):
+                with self.assertRaises(OSError):
+                    nk_cli._package_cache_check(state)
+            self.assertEqual(written, [root, nk_cli.android_export_root(root, "ABCD12345")])
+            self.assertEqual(
+                (target_dir / "package.json").read_text(encoding="utf-8"), '{"new": true}'
+            )
+
     def test_locked_package_folder_rename_is_retried_then_named(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "staging"
@@ -1986,6 +2242,61 @@ class PackageCacheTests(unittest.TestCase):
                 nk_cli._try_lock_file(contender)
                 nk_cli._unlock_file(contender)
 
+    def test_a_lock_folder_is_accepted_under_a_root_spelled_through_a_link(self) -> None:
+        # A root may be given unresolved (a short 8.3 TEMP, or a link); the lock folder resolves to the
+        # real path, so the containment check must resolve the root too or it refuses a folder inside it.
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            real.mkdir()
+            link = Path(tmp) / "link"
+            try:
+                os.symlink(real, link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symbolic links are unavailable on this host")
+            handle = nk_cli._open_user_lock_file(link, "build-package-ABCD12345.lock", "Build lock")
+            handle.close()
+            self.assertTrue((real / "locks" / "build-package-ABCD12345.lock").is_file())
+
+    def test_a_child_that_escapes_the_root_through_dotdot_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            inside = nk_cli._require_child(root, root / "locks", "Build lock folder")
+            self.assertEqual(inside, (root / "locks").resolve())
+            with self.assertRaisesRegex(nk_cli.PackageBuildError,
+                                        "Build lock folder escaped the per-user data directory"):
+                nk_cli._require_child(root, root / "locks" / ".." / ".." / "elsewhere",
+                                      "Build lock folder")
+
+    def test_a_sibling_folder_of_the_root_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            sibling = Path(tmp) / "root-sibling"
+            root.mkdir()
+            sibling.mkdir()
+            for child in (sibling, sibling / "locks", Path(tmp)):
+                with self.subTest(child=child.name):
+                    with self.assertRaisesRegex(nk_cli.PackageBuildError,
+                                                "Build lock folder escaped the per-user data directory"):
+                        nk_cli._require_child(root, child, "Build lock folder")
+
+    def test_a_link_inside_the_root_that_points_outside_it_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            outside = Path(tmp) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            link = root / "locks"
+            try:
+                os.symlink(outside, link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symbolic links are unavailable on this host")
+            for child in (link, link / "build.lock"):
+                with self.subTest(child=child.name):
+                    with self.assertRaisesRegex(nk_cli.PackageBuildError,
+                                                "Build lock folder escaped the per-user data directory"):
+                        nk_cli._require_child(root, child, "Build lock folder")
+
     def test_second_build_of_a_title_is_refused_while_one_runs(self) -> None:
         import argparse
         import contextlib
@@ -2123,6 +2434,42 @@ class PackageCacheTests(unittest.TestCase):
             _aot_gap_report(cache, 0), encoding="utf-8"
         )
         return package_dir, key, cache
+
+    def test_experimental_package_stages_its_exact_build_manifest(self) -> None:
+        """The production package stage carries the planner input through cleanup and hashing;
+        the fixture supplies compiled artifacts, so this needs no Android SDK or device."""
+        manifest = json.loads((ROOT / "assets/titles/display-smoke.json").read_text(encoding="utf-8"))
+        manifest["id"] = self.identity["manifest"]["id"]
+        manifest["game_name"] = "synthetic"
+        manifest_path = self.root / "manifest.json"
+        manifest_bytes = (nk_cli.title_manifest.canonical_json(manifest) + "\n").encode("utf-8")
+        manifest_path.write_bytes(manifest_bytes)
+        self.inputs["manifest"]["sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
+        for experimental in (False, True):
+            with self.subTest(experimental=experimental):
+                package_dir, key, _cache = self._runtime_v3_package(f"manifest-{experimental}")
+                state = types.SimpleNamespace(
+                    actual_hash=self.inputs["executable"]["sha256"], build_dir=package_dir,
+                    cache_key=key, entry={"title_id": manifest["id"], "is_experimental": experimental},
+                    manifest=manifest, manifest_cache_path=manifest_path, module_dir=None,
+                    reporter=mock.Mock(), stage_observer=None, title_input_identity=self.identity,
+                    args=types.SimpleNamespace(target="android"), cache_stage_dir=None,
+                )
+                nk_cli._package_validate(state)
+                packaged = package_dir / "title-manifest.json"
+                self.assertEqual(packaged.exists(), experimental)
+                if experimental:
+                    self.assertEqual(packaged.read_bytes(), manifest_bytes)
+                    completion = package_cache.read_bounded_json(package_dir / "completion-manifest.json")
+                    artifact = next(item for item in completion["artifacts"]
+                                    if item["path"] == "title-manifest.json")
+                    self.assertEqual(artifact["sha256"], self.inputs["manifest"]["sha256"])
+                valid, reason = package_cache.validate_package_cache(package_dir, expected_key=key)
+                self.assertTrue(valid, reason)
+        # A file changed after the planner hashed it must not get a fresh completion record.
+        manifest_path.write_bytes(manifest_bytes + b" ")
+        with self.assertRaisesRegex(nk_cli.PackageBuildError, "manifest differs from the build input"):
+            nk_cli._package_validate(state)
 
     def _write_build_outputs(self, package_dir: Path) -> None:
         for name, text in {
@@ -3172,6 +3519,210 @@ class AnalyzerSourcesKeyTests(unittest.TestCase):
             with self.subTest(module=module.__name__):
                 self.assertIn("analyzer_sources_sha256(", source)
                 self.assertNotIn('sha256_file(ROOT / "tools" / "analyze.py")', source)
+
+
+def _write_synthetic_capture(folder: Path, target: int, words: tuple[int, ...]) -> Path:
+    """A synthetic code capture (tools/code_capture.py format) under the name the runtime gives
+    its bytes. No game bytes: the words are made up."""
+    import code_capture
+
+    data = b"".join(word.to_bytes(4, "little") for word in words)
+    capture = code_capture.Capture(load=target, target=target, pc=target, ra=0, data=data)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / str(code_capture.capture_file_name(capture))
+    path.write_bytes(code_capture.capture_bytes(capture))
+    return path
+
+
+class CodeCaptureBuildRouteTests(unittest.TestCase):
+    """The player's BUILD PACKAGE translates the code captures its runs recorded (#4010), with
+    the same check as bring-up, on synthetic captures; the stages after the identity are faked
+    at the cache check, where the build's codegen arguments and cache options are read."""
+
+    DISC = "ULUS99998"
+    MANIFEST = {"executable": {"base": 0x08804000, "entry": 0x08804100}}
+    PLAN = {
+        "environment": {"GAME_BASE": "0x08804000", "GAME_ENTRY": "0x08804100", "TITLE_EXTRA_SPANS": ""},
+        "codegen_profile": "none",
+    }
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.user_root = self.root / "user-data"
+        self.user_root.mkdir()
+        self.folder = nk_cli.bringup_capture_dir(self.user_root, self.DISC)
+        environment = mock.patch.dict(os.environ, {}, clear=False)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("CODEGEN_USER_ARGS", None)
+
+    def _build(self, **extra: Any) -> dict[str, Any]:
+        import argparse
+        import contextlib
+        import io
+
+        seen: dict[str, Any] = {"cache_checks": 0}
+        user_root = self.user_root
+
+        def preflight(st: Any) -> None:
+            # The real preflight's last check (_package_preflight); the rest needs a disc image.
+            st.code_captures = nk_cli._package_code_captures(st, user_root)
+            st.user_root = user_root
+
+        def cache_check(st: Any) -> int:
+            seen["cache_checks"] += 1
+            seen["user_args"] = os.environ.get("CODEGEN_USER_ARGS")
+            seen["options"] = nk_cli._package_codegen_options(self.MANIFEST, dict(os.environ))
+            return 0
+
+        progress = self.root / f"progress-{len(list(self.root.iterdir()))}.jsonl"
+        log_file = progress.with_suffix(".log")
+        args = argparse.Namespace(
+            disc_id=self.DISC.lower(), user_data_root=self.user_root, module_dir=None,
+            psp_header=None, instruction_trace=False, register_local_compatibility_record=False,
+            progress_json=progress, log_file=log_file, **extra,
+        )
+        stderr = io.StringIO()
+        callers_value = os.environ.get("CODEGEN_USER_ARGS")
+        with mock.patch.object(nk_cli, "_package_preflight", side_effect=preflight), \
+                mock.patch.object(nk_cli, "_package_extract"), \
+                mock.patch.object(nk_cli, "_package_identity"), \
+                mock.patch.object(nk_cli, "_package_cache_check", side_effect=cache_check), \
+                contextlib.redirect_stderr(stderr):
+            seen["status"] = nk_cli.cmd_build_package(args)
+        self.assertEqual(os.environ.get("CODEGEN_USER_ARGS"), callers_value,
+                         "the build restores the variable")
+        if callers_value is None:
+            self.assertNotIn("CODEGEN_USER_ARGS", os.environ, "the build restores the variable")
+        seen["stderr"] = stderr.getvalue()
+        seen["log"] = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
+        seen["events"] = ([json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+                          if progress.exists() else [])
+        return seen
+
+    @staticmethod
+    def _codegen_args(paths: list[Path]) -> str:
+        return " ".join(f"--code-capture={path.as_posix()}" for path in paths)
+
+    def test_build_package_translates_the_titles_recorded_captures_in_name_order(self) -> None:
+        later = _write_synthetic_capture(self.folder, 0x08A20000, (0x03E00008, 0))
+        first = _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        (self.folder / "code_capture_08a30000_0000000000000000.nkcap.part").write_bytes(b"partial")
+        seen = self._build()
+        self.assertEqual(seen["status"], 0, seen["stderr"])
+        self.assertEqual(seen["user_args"], self._codegen_args(sorted([later, first])))
+        self.assertEqual(seen["options"]["code_captures"], 2)
+        self.assertIn(f"CODE_CAPTURES: translating 2 recorded code capture(s) of {self.DISC}",
+                      seen["log"])
+
+    def test_a_title_without_captures_builds_exactly_as_before(self) -> None:
+        stock = nk_cli._package_codegen_options(self.MANIFEST, dict(os.environ))
+        for make_folder in (False, True):
+            with self.subTest(empty_folder=make_folder):
+                if make_folder:
+                    self.folder.mkdir(parents=True)
+                seen = self._build()
+                self.assertEqual(seen["status"], 0, seen["stderr"])
+                self.assertIsNone(seen["user_args"])
+                self.assertEqual(seen["options"], stock)
+                self.assertNotIn("code_captures", seen["options"])
+                self.assertNotIn("CODE_CAPTURES", seen["log"])
+
+    def test_a_new_capture_changes_the_key_and_an_unchanged_set_keeps_it(self) -> None:
+        _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        digest = lambda seen: package_cache.build_cache_key(  # noqa: E731
+            input_hashes={"executable": {"sha256": "1" * 64}, "manifest": {"sha256": "2" * 64},
+                          "modules": [], "psp_header": None},
+            codegen_options=seen["options"], analyzer_sha256="3" * 64, codegen_sha256="4" * 64,
+            compiler="gcc", target="x86_64-w64-mingw32", runtime_source_digest="5" * 64,
+        )["aot"]["digest"]
+        one = digest(self._build())
+        self.assertEqual(digest(self._build()), one, "an unchanged set reuses the cached package")
+        _write_synthetic_capture(self.folder, 0x08A20000, (0x03E00008, 0))
+        self.assertNotEqual(digest(self._build()), one, "a new capture rebuilds")
+
+    def test_a_damaged_capture_is_refused_by_name_and_nothing_is_built(self) -> None:
+        _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        damaged = self.folder / "code_capture_08a20000_0123456789abcdef.nkcap"
+        damaged.write_bytes(b"NKCODE01" + bytes(28))
+        seen = self._build()
+        self.assertEqual(seen["status"], 1)
+        self.assertEqual(seen["cache_checks"], 0, "no stage after the identity ran")
+        self.assertIn(f"PACKAGE_CODE_CAPTURE_INVALID: Recorded code capture {damaged.name} is "
+                      "damaged", seen["stderr"])
+        self.assertEqual(seen["events"][-1]["status"], "FAIL")
+        self.assertIn("PACKAGE_CODE_CAPTURE_INVALID", seen["events"][-1]["message"])
+
+    def test_a_capture_whose_name_does_not_match_its_bytes_is_refused(self) -> None:
+        real = _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        foreign = self.folder / "code_capture_08a10000_0000000000000001.nkcap"
+        real.rename(foreign)
+        seen = self._build()
+        self.assertEqual(seen["status"], 1)
+        self.assertEqual(seen["cache_checks"], 0)
+        self.assertIn(f"PACKAGE_CODE_CAPTURE_INVALID: Recorded code capture {foreign.name} does not "
+                      f"hold the bytes its name records (its contents would be named {real.name})",
+                      seen["stderr"])
+
+    def test_a_set_the_caller_checked_is_used_as_given(self) -> None:
+        # Bring-up hands over the set its round checked; the build does not read the folder again.
+        given = _write_synthetic_capture(self.root / "elsewhere", 0x08A10000, (0x03E00008, 0))
+        (self.folder).mkdir(parents=True)
+        (self.folder / "code_capture_08a20000_0123456789abcdef.nkcap").write_bytes(b"damaged")
+        seen = self._build(code_captures=[given])
+        self.assertEqual(seen["status"], 0, seen["stderr"])
+        self.assertEqual(seen["user_args"], self._codegen_args([given]))
+
+    def test_the_callers_own_codegen_arguments_are_kept_and_restored(self) -> None:
+        # A value the caller set (here an --omit-aot) stays in front of the captures during the
+        # build and is the variable's value again afterwards, captures or none.
+        callers = "--omit-aot=0x08804000"
+        os.environ["CODEGEN_USER_ARGS"] = callers
+        seen = self._build()
+        self.assertEqual(seen["status"], 0, seen["stderr"])
+        self.assertEqual(seen["user_args"], callers)
+        capture = _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        seen = self._build()
+        self.assertEqual(seen["status"], 0, seen["stderr"])
+        self.assertEqual(seen["user_args"], f"{callers} {self._codegen_args([capture])}")
+        self.assertEqual(seen["options"]["code_captures"], 1)
+        self.assertEqual(os.environ.get("CODEGEN_USER_ARGS"), callers)
+
+    def test_the_callers_value_is_restored_when_the_build_fails(self) -> None:
+        callers = "--omit-aot=0x08804000"
+        capture = _write_synthetic_capture(self.folder, 0x08A10000, (0x03E00008, 0))
+        with mock.patch.dict(os.environ, {"CODEGEN_USER_ARGS": callers}):
+            with self.assertRaises(RuntimeError):
+                with nk_cli._code_captures_in_codegen_args([capture]):
+                    self.assertEqual(os.environ["CODEGEN_USER_ARGS"],
+                                     f"{callers} {self._codegen_args([capture])}")
+                    raise RuntimeError("the build stopped")
+            self.assertEqual(os.environ.get("CODEGEN_USER_ARGS"), callers)
+        os.environ.pop("CODEGEN_USER_ARGS", None)
+        with self.assertRaises(RuntimeError):
+            with nk_cli._code_captures_in_codegen_args([capture]):
+                raise RuntimeError("the build stopped")
+        self.assertNotIn("CODEGEN_USER_ARGS", os.environ)
+
+    def test_both_option_builders_count_captures_identically(self) -> None:
+        paths = [Path("/data/a/code_capture_08a10000_0123456789abcdef.nkcap"),
+                 Path("/data/a/code_capture_08a20000_fedcba9876543210.nkcap")]
+        for environment in ({}, {"CODEGEN_USER_ARGS": "--omit-aot=0x1"},
+                            {"CODEGEN_USER_ARGS": self._codegen_args(paths)}):
+            with self.subTest(environment=environment):
+                cli = nk_cli._package_codegen_options(self.MANIFEST, environment)
+                with mock.patch.dict(os.environ, environment, clear=True):
+                    planner = title_codegen_plan._cache_codegen_options(
+                        self.PLAN, selected_optional=set(), funcs_per_chunk=2000
+                    )
+                self.assertEqual(cli.get("code_captures"), planner.get("code_captures"))
+                if "--code-capture=" in environment.get("CODEGEN_USER_ARGS", ""):
+                    self.assertEqual(cli["code_captures"], 2)
+                else:
+                    self.assertNotIn("code_captures", cli)
+                    self.assertNotIn("code_captures", planner)
 
 
 if __name__ == "__main__":

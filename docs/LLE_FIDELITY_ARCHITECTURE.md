@@ -68,7 +68,8 @@ The player decrypts a UMD disc's encrypted executable and modules locally with b
 ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)). The player and CLI refuse an encrypted
 `~PSP`/`~SCE` executable or PRX that has no plain copy after that as `ENCRYPTED_EXECUTABLE`
 or `ENCRYPTED_MODULE`, and the analyzer requires plain ELF/PRX inputs. PGD-protected game data
-remains unsupported.
+on the user's disc image is decrypted in memory by the runtime's disc PGD reader, which is always on;
+console-bound PGD remains unsupported.
 
 ---
 
@@ -211,7 +212,8 @@ Executing guest PSMF middleware does not require software-emulating an H.264 vid
    - ATRAC3plus frames reach the project's ATRAC3plus decoder through `sceAudiocodecDecode` and are
      written back into guest buffers.
    - The host `sceMpeg` handlers remain for titles that rely on the firmware's own `mpeg.prx`, which
-     the project never carries, and for the synthetic fixtures.
+     the project never ships, and for the synthetic fixtures. The user's own copy may run as guest code
+     once the firmware route of [#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143) lands; the handlers stay the fallback without it.
 
 #### Implemented Boundary Today (public source)
 

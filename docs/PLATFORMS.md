@@ -7,6 +7,9 @@ documents the current renderer and codec decisions.
 
 ## Support tiers
 
+A tier says how far the port has come, not who can play on it. **Exists** means the project builds and tests
+it; the Scope column says what that covers. Only Windows 11 x64 has a player release to download and play on.
+
 | Tier | Target | Scope |
 | --- | --- | --- |
 | Exists | Windows x64 | Windows 11 player and runtime. |
@@ -14,7 +17,7 @@ documents the current renderer and codec decisions.
 | Untested | Steam Deck (SteamOS, x86_64 Linux) | The Linux x64 build is expected to apply, but no device result exists yet. |
 | In progress | Android arm64 | NDK/Gradle player and showcases. The x86_64 emulator is also a development route. See [Android development](ANDROID_DEVELOPMENT.md). |
 | In progress | New Nintendo 3DS Lite | Separate static homebrew build. The public gu-cube with the software GE has run once on a physical New 3DS, at `52ee761ed` ([#3533](https://github.com/Jstar269/Nakagawa-Recomp/pull/3533) records the run). See [Platform portability](PLATFORM_PORTABILITY.md#building-the-new-3ds-homebrew-cube). |
-| Planned | Linux arm64 | First target. Reuse Linux providers on Raspberry Pi 4/5 and ARM handhelds. Qualify OpenGL ES presentation independently of hardware GE. |
+| Exists | Linux arm64 | Runtime only: the [Linux arm64 canary](CI.md#linux-arm64-canary), a hosted CI job that does not block a merge, builds and runs the native core tests, the FPU conversion and H.264 media selftests and the headless display smoke on an arm64 runner. No Linux arm64 player release. Still planned: reuse the Linux providers on Raspberry Pi 4/5 and ARM handhelds, and qualify OpenGL ES presentation independently of hardware GE. |
 | Planned | Windows ARM64 | Reuse Win32 providers. Validate the calling convention, PE machine and arm64 dependencies. |
 | Planned | macOS arm64 and x86_64 | Reuse POSIX/SDL3. Qualify MoltenVK portability or GL on each architecture through a dedicated hosted CI change. |
 | Planned | Nintendo Switch homebrew | devkitA64/libnx adapter, initially with software GE and a statically linked showcase. |

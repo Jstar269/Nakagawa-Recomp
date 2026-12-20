@@ -30,6 +30,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 #include "recomp.h"
+#include "../core/nk_shared_helpers.h"
 #include "sce_kernel_errors.h"
 #include "sr_coro.h"     /* portable cooperative-coroutine primitive (replaces Win32 fibers) */
 #include "perf.h"
@@ -39,6 +40,11 @@
 #include "ace.h"            /* Ace Mode observation counters (Ace on only) */
 #include "replay_checkpoint.h" /* sched_for_each_thread_cpu (#2147) */
 #include "cpu_lle.h"          /* sr_guest_lane_hold: the COSIM guest lane (#2201) */
+#if defined(__ANDROID__)   /* the nice value a raised host thread was granted (#4578) */
+#include <errno.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 /* Test-only scheduler liveness instrumentation (#290). Declared here, not in recomp.h, so the
  * CPU-state ABI header (and every title's generated-code build profile) stays unchanged. */
@@ -281,6 +287,11 @@ static int sched_flight_thread_source(uint32_t index, SrFlightThread *out);
 int (*sr_sched_stop_requested)(void) = NULL;
 const SrPauseHost *sr_sched_pause_host = NULL;
 
+static int sched_backgrounded(void) {
+    return sr_sched_pause_host && sr_sched_pause_host->backgrounded &&
+           sr_sched_pause_host->drain && sr_sched_pause_host->backgrounded();
+}
+
 typedef struct {
     uint32_t vcount;
     uint64_t host_ms;
@@ -298,6 +309,33 @@ static uint64_t s_pause_requested_duration_ms;
 static int s_pause_script_timed;
 static uint64_t s_pause_total_ns;
 static uint64_t s_pause_count;
+/* #4515: an away period whose background and foreground edges came in one
+ * host poll, so the scheduler never saw the background level. On Android this
+ * is the usual case: SDL blocks inside its event pump while the app is paused
+ * and then delivers both edges together. Every clock read leaves the period
+ * out until the next scheduler boundary turns it into one ordinary hold. */
+static uint64_t s_away_pending_ns;
+/* The away periods the presenter reported while a host event pump was open
+ * (s_host_pump_depth). Whether the pump was held, and when it began and ended, decide how
+ * much of them is still owed, so they wait here until the outermost pump returns
+ * (sched_host_pump_leave). The batch size limits one callback only. Keep every endpoint until
+ * the union is measured, so neither a batch boundary nor a nested poll can fill a gap. */
+#define SCHED_AWAY_BATCH 32u
+static SrAwayPeriod *s_pump_away;
+static size_t s_pump_away_n, s_pump_away_cap;
+static void sched_away_clear(void) {
+    free(s_pump_away);
+    s_pump_away = NULL;
+    s_pump_away_n = s_pump_away_cap = 0u;
+}
+/* Host time before this has already been excluded or reported: the end of the last held pump
+ * and of the last away period taken. A period never counts anything before it again. */
+static uint64_t s_away_floor_ns;
+/* A host event pump the window system held (#4335, sched_host_pump_leave): how deep the pump
+ * calls are nested, and the holds counted so far. */
+static unsigned s_host_pump_depth;
+static int s_host_pump_audio_held;   /* audio_hold ran during the outermost pump */
+static uint64_t s_host_block_count;
 static int s_pause_exit_reason;
 static int s_pause_refusal_reported[SR_PAUSE_REFUSED_STOPPING + 1];
 static int s_pause_clock_regression_reported;
@@ -645,6 +683,9 @@ static uint64_t s_readout_old_vblanks;
 static uint64_t s_readout_old_clock_us;
 
 static void scheduler_service_pending(void);
+/* VBLANK episodes scheduler_service_pending has handed to the guest, ever. Read only by
+ * sched_vblank_block, which counts how many a wait's own service point delivered (#4656). */
+static uint64_t s_vblank_episodes_served;
 static void sched_auto_load_reset(void);
 static void sched_preempt_timer_arm(void);
 static void sched_preempt_timer_rearm(void);
@@ -968,6 +1009,9 @@ void sched_init(CpuState *cpu) {
     s_pause_script_timed = 0;
     s_pause_total_ns = 0;
     s_pause_count = 0;
+    s_away_pending_ns = 0;
+    sched_away_clear();
+    s_away_floor_ns = 0u;
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     memset(s_pause_refusal_reported, 0, sizeof(s_pause_refusal_reported));
     s_pause_clock_regression_reported = 0;
@@ -1340,7 +1384,7 @@ static void sched_dump_thread_detail(const TCB *t) {
                  sched_nid_label(t->last_import_nid, nl, sizeof nl), t->last_import_ret,
                  t->last_import_repeats);
     if (obj[0] || blocked[0] || last[0])
-        fprintf(stderr, "    uid=0x%x waits%s%s%s;%s\n", t->uid, obj[0] || blocked[0] ? "" : " -",
+        nk_guest_log("    uid=0x%x waits%s%s%s;%s\n", t->uid, obj[0] || blocked[0] ? "" : " -",
                 obj, blocked, last[0] ? last : " no import returned yet");
     (void)nb; (void)nl;
 }
@@ -1569,8 +1613,13 @@ static void sched_vblank_block(void) {
      * scheduler_progress_time(): in turbo the latter injects its fixed quantum, and an
      * observation point must not move the turbo clock. In paced mode the two are the
      * same host-clock sample and latch. */
+    const uint64_t served_before = s_vblank_episodes_served;
     vtime_refresh();
     scheduler_service_pending();
+    /* Counters only (#4656): a service point that delivered a VBLANK here found it due and not yet
+     * delivered, so the caller waits for the next edge, a period more than it would have if that
+     * edge had been delivered when it came due. The count reads no state the wait uses. */
+    if (sr_perf_enabled) sr_perf_vblank_wait((uint32_t)(s_vblank_episodes_served - served_before));
     sched_block_on(VBLANK_WAIT_OBJ);
 }
 
@@ -1583,7 +1632,12 @@ void sched_wait_vblank_start(void) {
  * vblank interval returns without blocking. Returns 1 in that case (the value
  * hardware returns), 0 when it blocked to the next edge. */
 int sched_wait_vblank(void) {
-    if (sched_display_is_vblank()) return 1;
+    if (sched_display_is_vblank()) {
+        /* The caller reached its display wait: its 60 FPS logic update ends here as at a wait
+         * that blocks (sched_vblank_block), or late pad sampling would drop it unmeasured. */
+        sr_enhancement_update_waits();
+        return 1;
+    }
     sched_vblank_block();
     return 0;
 }
@@ -1604,11 +1658,18 @@ int sched_wait_vblank_cb(int wait_start) {
 
     uint32_t uid = s_tcb[s_cur].uid;
     uint64_t target_vblank = s_vbl_count + 1u;
+    int waited = 0;
     for (;;) {
         if (sr_thread_has_pending_callbacks(uid))
             sr_thread_dispatch_callbacks();
-        if (s_vbl_count >= target_vblank) return 0;
+        if (s_vbl_count >= target_vblank) {
+            /* Met by a callback that ran across a VBLANK before any wait here: the caller's update
+             * ends at this display wait all the same (sched_vblank_block ends it otherwise). */
+            if (!waited) sr_enhancement_update_waits();
+            return 0;
+        }
 
+        waited = 1;
         sched_set_current_cb_wait(1);
         int returned_in_vblank = wait_start ? 0 : sched_wait_vblank();
         if (wait_start) sched_wait_vblank_start();
@@ -1693,8 +1754,105 @@ static void sched_host_delay_ns(uint64_t ns) {
  * outside this translation unit can redirect the runtime clock, and the production
  * path is the NULL branch (a plain sched_host_clock_ns call). */
 static uint64_t (*s_host_ns_fn)(void) = NULL;
+
+static uint64_t sat_add_u64(uint64_t a, uint64_t b) { return b > UINT64_MAX - a ? UINT64_MAX : a + b; }
+
+static int sched_away_by_start(const void *a, const void *b) {
+    const SrAwayPeriod *x = a, *y = b;
+    return (x->start_ns > y->start_ns) - (x->start_ns < y->start_ns);
+}
+
+/* The host time in `list` that is owed: the measure of the union of its intervals, cut at
+ * `floor`, minus what lies inside the hold [hold_lo, hold_hi) when has_hold (a held pump took
+ * that whole interval out already). Nothing is counted twice and nothing outside the list is
+ * counted. The list is sorted by start in place. */
+static uint64_t sched_away_owed_ns(SrAwayPeriod *list, size_t n, uint64_t floor_ns,
+                                   int has_hold, uint64_t hold_lo, uint64_t hold_hi) {
+    if (n > 1u) qsort(list, n, sizeof(*list), sched_away_by_start);
+    uint64_t owed = 0u, cur_lo = 0u, cur_hi = 0u;
+    int open = 0;
+    for (size_t i = 0u; i <= n; i++) {
+        uint64_t lo = 0u, hi = 0u;
+        if (i < n) {
+            lo = list[i].start_ns > floor_ns ? list[i].start_ns : floor_ns;
+            hi = list[i].end_ns;
+            if (hi <= lo) continue;
+        }
+        if (open && (i == n || lo > cur_hi)) {
+            uint64_t len = cur_hi - cur_lo;
+            if (has_hold) {
+                const uint64_t ol = cur_lo > hold_lo ? cur_lo : hold_lo;
+                const uint64_t oh = cur_hi < hold_hi ? cur_hi : hold_hi;
+                if (oh > ol) len -= oh - ol;
+            }
+            owed = sat_add_u64(owed, len);
+            open = 0;
+        }
+        if (i == n) break;
+        if (!open) { cur_lo = lo; cur_hi = hi; open = 1; }
+        else if (hi > cur_hi) cur_hi = hi;
+    }
+    return owed;
+}
+
+static void sched_away_settle(int held, uint64_t entry, uint64_t leave) {
+    if (!s_pause_active) {
+        const uint64_t owed = sched_away_owed_ns(s_pump_away, s_pump_away_n, s_away_floor_ns,
+                                                 held, entry, leave);
+        s_away_pending_ns = sat_add_u64(s_away_pending_ns, owed);
+        if (leave > s_away_floor_ns) s_away_floor_ns = leave;
+        for (size_t i = 0; i < s_pump_away_n; i++)
+            if (s_pump_away[i].end_ns > s_away_floor_ns) s_away_floor_ns = s_pump_away[i].end_ns;
+    }
+    s_pump_away_n = 0u;
+}
+
+/* Drain the presenter's reports. An active pause already covers them. Otherwise settle the
+ * full union at once outside a pump, or after the outermost pump's hold is known. */
+static void sched_away_take(void) {
+    if (!sr_sched_pause_host || !sr_sched_pause_host->take_away_periods) return;
+    SrAwayPeriod got[SCHED_AWAY_BATCH];
+    unsigned n;
+    do {
+        n = sr_sched_pause_host->take_away_periods(got, SCHED_AWAY_BATCH);
+        if (!n || s_pause_active) continue;
+        if (n > SCHED_AWAY_BATCH) {
+            fprintf(stderr, "SR_PAUSE: presenter returned more away periods than requested\n");
+            exit(EXIT_FAILURE);
+        }
+        if (s_pump_away_cap - s_pump_away_n < n) {
+            const size_t cap = s_pump_away_cap ? 2u * s_pump_away_cap : SCHED_AWAY_BATCH;
+            SrAwayPeriod *more = cap <= SIZE_MAX / sizeof(*more)
+                ? realloc(s_pump_away, cap * sizeof(*more)) : NULL;
+            if (!more) {
+                fprintf(stderr, "SR_PAUSE: cannot store the pump's away periods\n");
+                exit(EXIT_FAILURE);
+            }
+            s_pump_away = more;
+            s_pump_away_cap = cap;
+        }
+        memcpy(s_pump_away + s_pump_away_n, got, n * sizeof(*got));
+        s_pump_away_n += n;
+    } while (n == SCHED_AWAY_BATCH);
+    if (!s_host_pump_depth && s_pump_away_n) sched_away_settle(0, 0u, 0u);
+}
+
+static int sched_away_pending(void) {
+    sched_away_take();
+    return s_away_pending_ns != 0u;
+}
+
+/* The host clock before any away time is taken out of it. */
+static uint64_t host_raw_ns(void) { return s_host_ns_fn ? s_host_ns_fn() : sched_host_clock_ns(); }
+
+static uint64_t host_adjusted_ns(uint64_t now) {
+    return now > s_away_pending_ns ? now - s_away_pending_ns : 0u;
+}
+
 static uint64_t host_now_ns(void) {
-    return s_host_ns_fn ? s_host_ns_fn() : sched_host_clock_ns();
+    const uint64_t now = host_raw_ns();
+    sched_away_take();
+    return host_adjusted_ns(now);
 }
 
 /* ---- fast forward (recomp.h) -----------------------------------------------------------
@@ -2345,7 +2503,9 @@ static void sched_pump_host_window(void) {
     if (s_host_pump_valid && now - s_host_pump_ns < SCHED_HOST_PUMP_PERIOD_NS) return;
     s_host_pump_ns = now;
     s_host_pump_valid = 1;
+    sched_host_pump_enter();
     gui_pump();
+    sched_host_pump_leave();
 }
 
 /* Microseconds of virtual time until the next vblank is due (0 when overdue). */
@@ -3045,6 +3205,7 @@ static void scheduler_service_pending(void) {
         sched_scanout_invalidate();
 #endif
         sr_perf_vblank_service(episodes);
+        s_vblank_episodes_served += episodes;
     }
     s_servicing_interrupts = 0;
 }
@@ -3095,7 +3256,7 @@ static void coro_body(void *param) {
         if (t->entry == 0u && t->entry_code_pointer) sr_null_code_entry(s_cpu, "thread");
         if (sched_uid_is_worker(t->uid)) fprintf(stderr, "DISPATCH uid=0x%x entry=0x%08x\n", t->uid, t->entry);
         t->has_unwind_jmp = 1;
-        if (setjmp(t->unwind_jmp) == 0) {
+        if (sr_setjmp(t->unwind_jmp) == 0) {
             if (t->service_body) {
                 t->service_body(s_cpu, t->service_arg);   /* a host body: until it returns */
                 s_cpu->r[2] = 0u;
@@ -4198,7 +4359,18 @@ static void sched_preempt_timer_rearm(void) { sched_preempt_timer_publish(1); }
 #if SCHED_HOST_SDL3
 static void sched_host_thread_raise(const char *which) {
     static atomic_flag s_said = ATOMIC_FLAG_INIT;
-    if (SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)) return;
+    if (SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)) {
+#if defined(__ANDROID__)
+        /* What Android granted is not in SDL's return value (#4578): each thread says once, as it
+         * raises itself, the nice value it now has, so a log shows whether the raise took effect. */
+        errno = 0;
+        const int nice_now = getpriority(PRIO_PROCESS, (id_t)gettid());
+        fprintf(stderr, "sched: the host granted high priority to the %s thread (nice %d%s)\n",
+                which, nice_now, errno ? ", read back failed" : "");
+        fflush(stderr);
+#endif
+        return;
+    }
     if (atomic_flag_test_and_set(&s_said)) return;
     fprintf(stderr, "sched: the host refused high priority for the %s thread (%s); on a busy host "
                     "a timed wake can come late\n", which, SDL_GetError());
@@ -4498,8 +4670,8 @@ void sr_yield(CpuState *s) {
     }
     s_tick++;
     t111_trace(s);
-    /* Pump messages if we are spinning/loading and not calling gui_present. */
-    sched_pump_host_window();
+    /* Once Home has arrived, the next poll belongs inside the timed hold. */
+    if (!sched_backgrounded()) sched_pump_host_window();
     /* The PSP VBLANK is an interrupt source: time crossing its deadline latches
      * the bit, and only the eligible-delivery phase runs the handler. */
     scheduler_latch_due_events();
@@ -4541,7 +4713,7 @@ void sr_yield(CpuState *s) {
     /* A pending player pause is a scheduler rendezvous even when this is the only
      * runnable guest. It uses the same legal switch path as an ordinary peer; the
      * interrupt, handler-context and dispatch-suspended gates above still defer it. */
-    if (s_pause_requested) other = 1;
+    if (sched_pause_pending()) other = 1;
     /* So is a stop request (the player quit, #1377): the scheduler loop sees it and returns
      * before resuming anyone, where a lone runner would otherwise keep the CPU. */
     const int stopping = sr_sched_stop_requested && sr_sched_stop_requested();
@@ -5123,6 +5295,9 @@ int sched_reset_for_loadexec(void) {
     s_pause_script_timed = 0;
     s_pause_total_ns = 0u;
     s_pause_count = 0u;
+    s_away_pending_ns = 0u;
+    sched_away_clear();
+    s_away_floor_ns = 0u;
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     memset(s_pause_refusal_reported, 0, sizeof(s_pause_refusal_reported));
     s_pause_clock_regression_reported = 0;
@@ -6220,7 +6395,7 @@ static SrPauseVerdict sched_pause_latch_request(SrPauseSource source,
                                                 int log_request) {
     if (s_pause_requested || s_pause_active) return SR_PAUSE_ALREADY;
     if (source != SR_PAUSE_SRC_USER && source != SR_PAUSE_SRC_PAD_LOST &&
-        source != SR_PAUSE_SRC_SCRIPT && source != SR_PAUSE_SRC_BACKGROUND) {
+        source != SR_PAUSE_SRC_SCRIPT) {
         sched_pause_log_refusal(source, SR_PAUSE_REFUSED_STOPPING);
         return SR_PAUSE_REFUSED_STOPPING;
     }
@@ -6244,12 +6419,24 @@ static SrPauseVerdict sched_pause_latch_request(SrPauseSource source,
 }
 
 SrPauseVerdict sched_pause_request(SrPauseSource source) {
+    /* The edge only shortens the current slice. The host state itself asks
+     * for the hold, even when a menu owns input and there was no edge. */
+    if (source == SR_PAUSE_SRC_BACKGROUND) {
+        if (!sched_backgrounded() && !sched_away_pending()) return SR_PAUSE_REFUSED_NO_PRESENTER;
+        atomic_store_explicit(&sr_timeslice, 1, memory_order_relaxed);
+        return SR_PAUSE_ACCEPTED;
+    }
     return sched_pause_latch_request(source, host_now_ns(), sr_display_vcount(), 1);
 }
 
 int sched_pause_active(void) { return s_pause_active; }
-SrPauseSource sched_pause_source(void) { return s_pause_source; }
-int sched_pause_pending(void) { return s_pause_requested || s_pause_active; }
+SrPauseSource sched_pause_source(void) {
+    return !s_pause_requested && !s_pause_active && (sched_backgrounded() || sched_away_pending())
+        ? SR_PAUSE_SRC_BACKGROUND : s_pause_source;
+}
+int sched_pause_pending(void) {
+    return s_pause_requested || s_pause_active || sched_backgrounded() || sched_away_pending();
+}
 uint64_t sched_pause_total_ns(void) { return s_pause_total_ns; }
 uint64_t sched_pause_count(void) { return s_pause_count; }
 
@@ -6401,16 +6588,19 @@ static uint64_t sched_pause_begin(void) {
     s_auto_load_disc_ticks = 0u;
     sched_auto_load_set(0);
     pace_set_speed(1u);
+    /* A missed away period is still left out of this reading, so the hold
+     * starts where that period did and its end shifts every anchor past it. */
     const uint64_t t0 = host_now_ns();
     const uint64_t latency_us = t0 >= s_pause_request_ns
         ? (t0 - s_pause_request_ns) / 1000u : 0u;
     s_pause_active = 1;
+    s_away_pending_ns = 0u;
     if (g_ace_on) ace_pause_readout();
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
     if (sr_sched_pause_host && sr_sched_pause_host->audio_enter)
         sr_sched_pause_host->audio_enter();
-    if (sr_sched_pause_host && sr_sched_pause_host->enter)
+    if (s_pause_requested && sr_sched_pause_host && sr_sched_pause_host->enter)
         sr_sched_pause_host->enter();
     const int saving = sr_savedata_pause_busy();
     fprintf(stderr, "SR_PAUSE: entered source=%s vcount=%u vbl=%llu vtime_us=%llu latency_us=%llu quit_allowed=%d reason=%s\n",
@@ -6432,8 +6622,29 @@ static void sched_pause_shift_anchor(uint64_t *anchor, uint64_t delta_ns,
     *anchor += delta_ns;
 }
 
+/* The pause accounting: an interval in which no guest ran is taken out of the guest timeline.
+ * The clock epoch and the next paced VBLANK are paced-clock anchors (pace_ns) and move by the
+ * interval on the paced clock; the last-delivery and latch stamps are host-clock stamps and move
+ * by the host interval. Guest time, display counts, waits and timers then stand where they stood
+ * when the interval began, and nothing is owed for it. */
+static void sched_pause_exclude(uint64_t host_delta_ns, uint64_t pace_delta_ns) {
+    /* pace_setup initializes the first two anchors even when the monotonic
+     * source's valid origin is exactly zero. The delivery/latch stamps retain
+     * their zero-as-uninitialized sentinel. */
+    sched_pause_shift_anchor(&s_clock_epoch_ns, pace_delta_ns, s_pace_on >= 0);
+    sched_pause_shift_anchor(&s_vbl_next_ns, pace_delta_ns, s_pace_on >= 0);
+    sched_pause_shift_anchor(&s_last_vblank_ns, host_delta_ns, s_last_vblank_ns != 0);
+    sched_pause_shift_anchor(&s_vbl_latch_ns, host_delta_ns, s_vbl_latch_ns != 0);
+    if (host_delta_ns > UINT64_MAX - s_pause_total_ns) {
+        fprintf(stderr, "SR_PAUSE: pause diagnostics overflow\n");
+        fflush(stderr);
+        abort();
+    }
+    s_pause_total_ns += host_delta_ns;
+}
+
 static void sched_pause_end(uint64_t t0, int reason) {
-    if (sr_sched_pause_host && sr_sched_pause_host->leave)
+    if (s_pause_requested && sr_sched_pause_host && sr_sched_pause_host->leave)
         sr_sched_pause_host->leave();
     if (sr_sched_pause_host && sr_sched_pause_host->audio_leave)
         sr_sched_pause_host->audio_leave();
@@ -6446,19 +6657,13 @@ static void sched_pause_end(uint64_t t0, int reason) {
         fflush(stderr);
         s_pause_clock_regression_reported = 1;
     }
-    /* pace_setup initializes the first two anchors even when the monotonic
-     * source's valid origin is exactly zero. The delivery/latch stamps retain
-     * their zero-as-uninitialized sentinel. */
-    sched_pause_shift_anchor(&s_clock_epoch_ns, delta_ns, s_pace_on >= 0);
-    sched_pause_shift_anchor(&s_vbl_next_ns, delta_ns, s_pace_on >= 0);
-    sched_pause_shift_anchor(&s_last_vblank_ns, delta_ns, s_last_vblank_ns != 0);
-    sched_pause_shift_anchor(&s_vbl_latch_ns, delta_ns, s_vbl_latch_ns != 0);
-    if (delta_ns > UINT64_MAX - s_pause_total_ns || s_pause_count == UINT64_MAX) {
+    /* The pause runs at speed 1 (sched_pause_begin), so its paced interval is its host one. */
+    sched_pause_exclude(delta_ns, delta_ns);
+    if (s_pause_count == UINT64_MAX) {
         fprintf(stderr, "SR_PAUSE: pause diagnostics overflow\n");
         fflush(stderr);
         abort();
     }
-    s_pause_total_ns += delta_ns;
     s_pause_count++;
     s_pause_exit_reason = reason;
     s_pause_active = 0;
@@ -6475,6 +6680,141 @@ static void sched_pause_end(uint64_t t0, int reason) {
     fflush(stderr);
 }
 
+/* A host event pump the window system held (#4335). On Windows, moving or resizing the window,
+ * or holding its title bar, keeps the thread inside the system's move/size loop for as long as
+ * the button is down, and the pump returns only on release. The game's guest threads are fibers
+ * of that thread, so nothing ran for the hold. Only a hold the window system reports from inside
+ * the pump counts (sched_host_pump_held); a pump that is merely slow (a driver stall, a fullscreen
+ * sync) and reports nothing stays guest time, as it always was.
+ * A pump that reports a hold was held from its entry: the system's loop took the thread inside
+ * that call, and a report from a live-resize expose can arrive after the loop has started. So
+ * the clocks are read when the outermost pump is entered and again when it returns, and the
+ * pause accounting (sched_pause_exclude) takes that whole interval out of the guest timeline:
+ * guest time, display counts, waits and timers resume where they stood, and no display-timing
+ * notification is owed. The audio device can only stop at the report and stands still from there
+ * until the pump returns. Each clock is subtracted in its own units, so an interval the paced
+ * clock ran through at one speed is taken out at that speed even when input as the pump returns
+ * changes the speed (auto-load fast forward, sync_sdl_input) before the outermost leave. A hold
+ * counts as a pause (sched_pause_count), so what plans around pauses sees it. A pump nested
+ * inside another is the outermost's. Inside an open pause the pause already accounts for the
+ * time. Runs on whatever fiber called the pump: it moves clock anchors only, runs no guest code,
+ * and logs one line per hold. */
+static int s_host_pump_held;
+static uint64_t s_host_pump_entry_host_ns;
+static uint64_t s_host_pump_entry_pace_ns;
+static uint64_t s_host_pump_entry_raw_ns;   /* the pump's entry on the raw host clock */
+static int s_host_pump_audio_stopped;     /* the device stopped for the last hold (the log's audio=) */
+static int s_host_audio_restart_owed;     /* a restart failed; it is tried once more */
+
+void sched_host_pump_enter(void) {
+    if (s_host_pump_depth++ == 0u) {
+        s_host_pump_held = 0;
+        s_host_pump_audio_held = 0;
+        /* Duration and overlap must use the same instant even if the thread is preempted. */
+        s_host_pump_entry_raw_ns = host_raw_ns();
+        sched_away_take();
+        s_host_pump_entry_host_ns = host_adjusted_ns(s_host_pump_entry_raw_ns);
+        s_host_pump_entry_pace_ns = pace_ns_at(s_host_pump_entry_host_ns);
+    }
+}
+
+/* Called from inside the held pump (by the presenter on the pumping thread), once per
+ * outermost pump. It marks the pump held and stops the audio device so the queue does not drain
+ * into silence. The device's own lock is the only lock that takes, and the device thread's pull
+ * callback takes no runtime lock (audio_sdl3.c sr_audio_pull_callback), so it cannot wait on the
+ * pumping thread. A host that supplies one audio hook without the other gets neither: a stop that
+ * is never restarted would leave the device silent. */
+void sched_host_pump_held(void) {
+    if (!s_host_pump_depth || s_host_pump_held) return;
+    s_host_pump_held = 1;
+    s_host_pump_audio_stopped = 0;
+    if (!sr_sched_pause_host || !sr_sched_pause_host->audio_hold || !sr_sched_pause_host->audio_release)
+        return;
+    s_host_pump_audio_held = 1;
+    s_host_pump_audio_stopped = sr_sched_pause_host->audio_hold() ? 1 : 0;
+}
+
+/* Restarts the device after a hold. A failed restart is tried once more at the next pump's
+ * leave, and reported by name each time; a second failure leaves it stopped, reported. */
+static void sched_host_audio_restart(void) {
+    if (!sr_sched_pause_host || !sr_sched_pause_host->audio_release) return;
+    if (sr_sched_pause_host->audio_release()) {
+        s_host_audio_restart_owed = 0;
+        return;
+    }
+    if (!s_host_audio_restart_owed) {
+        s_host_audio_restart_owed = 1;
+        fprintf(stderr, "SR_PAUSE: the audio output did not restart after the window hold; it is "
+                        "tried again at the next event pump\n");
+    } else {
+        s_host_audio_restart_owed = 0;
+        fprintf(stderr, "SR_PAUSE: the audio output did not restart after the window hold, twice; "
+                        "sound stays stopped\n");
+    }
+    fflush(stderr);
+}
+
+void sched_host_pump_leave(void) {
+    if (s_host_pump_depth == 0u) {
+        fprintf(stderr, "SR_PAUSE: host pump leave without enter; the held interval is not measured\n");
+        fflush(stderr);
+        return;
+    }
+    /* What the pump's own poll reported is taken while the pump is still open, then settled
+     * below once it is known whether the pump was held. */
+    if (s_host_pump_depth > 1u) {
+        s_host_pump_depth--;
+        return;
+    }
+    sched_away_take();
+    /* A clock read during audio restart must still defer the pump's reports. */
+    if (s_host_pump_audio_held) {
+        s_host_pump_audio_held = 0;
+        if (s_host_pump_audio_stopped || s_host_audio_restart_owed) sched_host_audio_restart();
+    } else if (s_host_audio_restart_owed) {
+        sched_host_audio_restart();
+    }
+    s_host_pump_depth--;
+    if (!s_host_pump_held || s_pause_active) {
+        s_host_pump_held = 0;
+        sched_away_settle(0, 0u, 0u);
+        return;
+    }
+    s_host_pump_held = 0;
+    const uint64_t leave_raw_ns = host_raw_ns();
+    const uint64_t t1 = host_adjusted_ns(leave_raw_ns);
+    const uint64_t p1 = pace_ns_at(t1);
+    const uint64_t held_ns = t1 >= s_host_pump_entry_host_ns ? t1 - s_host_pump_entry_host_ns : 0u;
+    const uint64_t held_pace_ns = p1 >= s_host_pump_entry_pace_ns ? p1 - s_host_pump_entry_pace_ns : 0u;
+    /* A fast-forward end inside the hold (input read as the held pump returns) recorded the
+     * readout's previous-speed cutoff at a guest time inside the interval taken out below. Every
+     * guest time in the hold maps to the guest time at its entry, so the cutoff moves there. */
+    const uint64_t entry_us = s_host_pump_entry_pace_ns >= s_clock_epoch_ns
+        ? (s_host_pump_entry_pace_ns - s_clock_epoch_ns) / 1000u : 0u;
+    if (s_readout_old_clock_us > entry_us) s_readout_old_clock_us = entry_us;
+    sched_pause_exclude(held_ns, held_pace_ns);
+    /* The hold took out the pump's whole interval [entry, leave) on the raw host clock. What is
+     * still owed of the away periods is their union outside that interval: a period that began
+     * before the pump, or ran past it, loses only the part the hold covers, however many
+     * periods or nested pumps there were. */
+    sched_away_settle(1, s_host_pump_entry_raw_ns, leave_raw_ns);
+    if (s_pause_count == UINT64_MAX) {
+        fprintf(stderr, "SR_PAUSE: pause diagnostics overflow\n");
+        fflush(stderr);
+        abort();
+    }
+    s_pause_count++;
+    if (s_host_block_count < UINT64_MAX) s_host_block_count++;
+    /* A hold is a pause for the speed readout too: the window open across it is discarded. */
+    if (g_ace_on) ace_pause_readout();
+    fprintf(stderr, "SR_PAUSE: the window system held the event pump for %llu ms; the guest was "
+                    "paused for it (vcount=%u vtime_us=%llu holds=%llu audio=%s)\n",
+            (unsigned long long)(held_ns / 1000000u), (unsigned)sr_display_vcount(),
+            (unsigned long long)s_vtime_us, (unsigned long long)s_host_block_count,
+            s_host_pump_audio_stopped ? "stopped" : "not stopped");
+    fflush(stderr);
+}
+
 static SrPauseFrame sched_pause_script_frame(uint64_t deadline_ns) {
     const uint64_t now = host_now_ns();
     if (now >= deadline_ns) return SR_PAUSE_FRAME_RESUME;
@@ -6485,8 +6825,8 @@ static SrPauseFrame sched_pause_script_frame(uint64_t deadline_ns) {
 }
 
 static int sched_pause_run(void) {
-    if (!s_pause_requested) return SR_PAUSE_EXIT_NONE;
-    const SrPauseVerdict verdict = sched_pause_check(s_pause_source);
+    const SrPauseVerdict verdict = s_pause_requested ? sched_pause_check(s_pause_source)
+                                                    : SR_PAUSE_ACCEPTED;
     if (verdict != SR_PAUSE_ACCEPTED) {
         sched_pause_log_refusal(s_pause_source, verdict);
         s_pause_requested = 0;
@@ -6495,17 +6835,31 @@ static int sched_pause_run(void) {
         atomic_store_explicit(&sr_timeslice, TIMESLICE, memory_order_relaxed);
         s_pause_exit_reason = verdict == SR_PAUSE_REFUSED_STOPPING
             ? SR_PAUSE_EXIT_STOP : SR_PAUSE_EXIT_NONE;
-        return s_pause_exit_reason;
+        if (s_pause_exit_reason == SR_PAUSE_EXIT_STOP) return s_pause_exit_reason;
+    }
+    if (!s_pause_requested) {
+        if (!sched_backgrounded() && !sched_away_pending()) return SR_PAUSE_EXIT_NONE;
+        s_pause_source = SR_PAUSE_SRC_BACKGROUND;
+        s_pause_request_ns = host_now_ns();
     }
 
     const uint64_t t0 = sched_pause_begin();
     const uint64_t duration_ns = s_pause_requested_duration_ms * 1000000u;
     const uint64_t deadline_ns = duration_ns > UINT64_MAX - t0 ? UINT64_MAX : t0 + duration_ns;
     int reason = SR_PAUSE_EXIT_RESUME;
+    int resume = !s_pause_requested;
     for (;;) {
+        const int away = sched_backgrounded();
+        if (resume && !away) break;
         if (sr_sched_stop_requested && sr_sched_stop_requested()) {
             reason = SR_PAUSE_EXIT_STOP;
             break;
+        }
+        /* Neither the menu nor the guest gets input while away. Keep the
+         * same audio hold and time interval even if Resume was just chosen. */
+        if (away) {
+            sr_sched_pause_host->drain();
+            continue;
         }
         SrPauseFrame frame = (sr_sched_pause_host && sr_sched_pause_host->frame)
             ? sr_sched_pause_host->frame()
@@ -6514,7 +6868,11 @@ static int sched_pause_run(void) {
          * when its pause ends. */
         if (frame != SR_PAUSE_FRAME_RESUME && s_pause_script_timed && host_now_ns() >= deadline_ns)
             frame = SR_PAUSE_FRAME_RESUME;
-        if (frame == SR_PAUSE_FRAME_RESUME) break;
+        if (frame == SR_PAUSE_FRAME_RESUME) {
+            resume = 1;
+            if (sr_sched_pause_host && sr_sched_pause_host->drain)
+                sr_sched_pause_host->drain();
+        }
     }
     sched_pause_end(t0, reason);
     return reason;
@@ -6569,8 +6927,9 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         /* An opt-in player acceptance run stops after its requested number of
          * successful window presentations. The guest is not resumed again. */
         if (sr_sched_stop_requested && sr_sched_stop_requested()) break;
-        if (s_pause_requested && sched_pause_run() == SR_PAUSE_EXIT_STOP) break;
+        if (sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_STOP) break;
         sched_pump_host_window();   /* every pass, so a guest that only waits still pumps */
+        if (sched_backgrounded() || sched_away_pending()) continue;
         if (sched_dump && (++iters % 400000) == 0) {
             fprintf(stderr, "--- sched dump (tick=%llu) ---\n", (unsigned long long)s_tick);
             for (int i = 0; i < s_ntcb; i++)
@@ -6675,7 +7034,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
          * the same iteration. Rendezvous at the loop top before resuming anyone:
          * the switch-in below grants a fresh slice, which would let the woken
          * thread run a whole frame past the request boundary. */
-        if (s_pause_requested) continue;
+        if (sched_pause_pending()) continue;
         /* So is a stop raised in this pass (by the window pumped above, a pause that ended on
          * a quit, a GE capture finished in an idle VBLANK): no thread gets a fresh slice after
          * it (#1377). */

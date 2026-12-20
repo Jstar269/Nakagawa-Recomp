@@ -21,8 +21,8 @@
 #define GLYPH       8          /* SDL_RenderDebugText character cell, pixels */
 #define UNIT_W      44         /* one key column in the grid */
 #define GRID_X      20
-#define GRID_Y      56
-#define ROW_H       28         /* key height plus gap */
+#define GRID_Y      OSK_PAINT_GRID_Y
+#define ROW_H       OSK_PAINT_ROW_H
 #define KEY_H       24
 #define KEY_GAP     2
 
@@ -138,6 +138,11 @@ static void label_cell(SDL_Renderer *r, const OskCell *c, float x, float y, floa
 }
 
 void osk_overlay_paint(const OskOverlay *o, uint32_t *px, int w, int h) {
+    osk_overlay_paint_with_hits(o, px, w, h, NULL);
+}
+
+void osk_overlay_paint_with_hits(const OskOverlay *o, uint32_t *px, int w, int h, OskHitMap *hits) {
+    if (hits) memset(hits, 0, sizeof *hits);
     if (!o || !px || o->status != OSK_OVERLAY_OPEN) return;
     if (!osk_overlay_paint_available()) return;
     SDL_Surface *surface = paint_make_surface(px, w, h);
@@ -175,6 +180,7 @@ void osk_overlay_paint(const OskOverlay *o, uint32_t *px, int w, int h) {
     SDL_RenderDebugText(r, 20 + (float)((o->len - first) * GLYPH), 32, "_");
 
     /* Key grid. */
+    if (hits) hits->field = o->field;
     OskCell cells[OSK_OVERLAY_CELLS];
     int n = osk_overlay_cells(o, cells, OSK_OVERLAY_CELLS);
     for (int i = 0; i < n; i++) {
@@ -182,6 +188,13 @@ void osk_overlay_paint(const OskOverlay *o, uint32_t *px, int w, int h) {
         float x = (float)(GRID_X + c->start * UNIT_W + KEY_GAP);
         float y = (float)(GRID_Y + c->row * ROW_H);
         float kw = (float)(c->span * UNIT_W - 2 * KEY_GAP);
+        if (hits) {
+            int *cap = hits->cell[i];
+            cap[0] = (int)x;
+            cap[1] = (int)y;
+            cap[2] = (int)(x + kw) < w ? (int)(x + kw) : w;
+            cap[3] = (int)y + KEY_H < h ? (int)y + KEY_H : h;
+        }
         if (c->highlight) {
             fill(r, x, y, kw, KEY_H, 70, 120, 200, 255);
             outline(r, x, y, kw, KEY_H, 200, 220, 255);

@@ -187,6 +187,14 @@ void sr_tail_drain_segment(CpuState *s) {
     sr_tail_drain_run(s, 1);
 }
 
+/* recomp.h: advanced by every change sr_lookup's answer depends on (#3986). Starts at 1, so
+ * an empty lookup-cache entry (key 0) never matches. */
+atomic_int_least32_t sr_code_generation = 1;
+
+void sr_code_tables_changed(void) {
+    atomic_fetch_add_explicit(&sr_code_generation, 1, memory_order_release);
+}
+
 typedef struct SrExecSpan {
     uint32_t start;
     uint32_t end;
@@ -225,6 +233,7 @@ void sr_exec_span_reset(void) {
     s_exec_span_reach = NULL;
     s_exec_span_count = 0;
     s_exec_span_capacity = 0;
+    sr_code_tables_changed();
 }
 
 int sr_exec_span_register(uint32_t start, uint32_t end) {
@@ -538,6 +547,7 @@ SrModuleBindResult sr_module_code_bind(const SrModuleCode *code, uint32_t base,
     }
     atomic_store_explicit(&s_module_binding_live[free_slot], 1u, memory_order_release);
     atomic_fetch_add_explicit(&s_module_bound_count, 1u, memory_order_release);
+    sr_code_tables_changed();
     return SR_MODULE_BIND_OK;
 }
 
@@ -547,6 +557,7 @@ void sr_module_code_unbind(const SrModuleCode *code) {
     SrModuleBinding binding = s_module_bindings[slot];
     atomic_store_explicit(&s_module_binding_live[slot], 0u, memory_order_release);
     atomic_fetch_sub_explicit(&s_module_bound_count, 1u, memory_order_release);
+    sr_code_tables_changed();
     sr_stale_forget_range(binding.start, binding.end - binding.start);
     memset(&s_module_bindings[slot], 0, sizeof(s_module_bindings[slot]));
 }
@@ -770,6 +781,7 @@ void sr_module_code_reset(void) {
         memset(&s_module_bindings[i], 0, sizeof(s_module_bindings[i]));
     }
     atomic_store_explicit(&s_module_bound_count, 0u, memory_order_release);
+    sr_code_tables_changed();
     free((void *)s_module_codes);
     s_module_codes = NULL;
     s_module_code_count = 0;

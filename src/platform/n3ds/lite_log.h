@@ -5,14 +5,21 @@
 #define NK_LITE_LOG_H
 
 #include <inttypes.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 void nk_lite_exit_reason(const char *reason, int failure);
 void nk_lite_frame_queued(uint64_t start, uint64_t end);
 void nk_lite_frame_retired(void);
+#ifdef SR_LITE_TITLE_DISC_ID
+void nk_lite_log_checkpoint(void);
+#endif
 void nk_lite_display_waited(uint64_t ticks);
 void nk_lite_hid_report(void);
+/* 1 while the presenter owns libctru's gfx (lite_present.c). */
+int nk_lite_gfx_active(void);
 
 typedef struct {
     char reason[128];
@@ -27,6 +34,78 @@ static inline void nk_lite_remember_exit(NkLiteExit *state, const char *reason, 
 
 static inline int nk_lite_status(const NkLiteExit *state, int status) {
     return state->failed && status == 0 ? 1 : status;
+}
+
+/* A stop is shown on the bottom screen by its code. The sentence is for the
+ * person holding the console; the code is what the log and the docs name. */
+static inline const char *nk_lite_stop_sentence(const char *code) {
+    static const struct { const char *code, *sentence; } known[] = {
+        { "LITE_NEW_3DS_REQUIRED",
+          "This build runs only on a New Nintendo 3DS, New 3DS XL or New 2DS XL." },
+        { "LITE_SD_LOG_UNAVAILABLE", "The SD card log could not be opened for writing." },
+        { "LITE_TITLE_DISC_UNAVAILABLE", "The game's disc.iso is missing from its SD folder." },
+        { "LITE_TITLE_IMAGE_UNAVAILABLE", "The game's program.bin is missing from its SD folder." },
+        { "LITE_TITLE_IMAGE_SIZE_MISMATCH",
+          "program.bin on the SD card is not the one this build was made from." },
+        { "LITE_METADATA_UNREADABLE",
+          "The disc's PARAM.SFO is unreadable or names another disc than this build." },
+        { "LITE_64M_RAM_REQUIRED", "This game needs the PSP's extended 64 MB RAM, which Lite does not have." },
+        { "LITE_ROMFS_UNAVAILABLE", "The build's own data (RomFS) could not be opened." },
+        { "LITE_BUILD_RECORD_INVALID", "The build record in RomFS is damaged." },
+    };
+    if (!code) return NULL;
+    for (size_t i = 0; i < sizeof known / sizeof known[0]; ++i) {
+        size_t n = strlen(known[i].code);
+        if (strncmp(code, known[i].code, n) == 0 && (code[n] == '\0' || code[n] == ':' || code[n] == ' '))
+            return known[i].sentence;
+    }
+    return NULL;
+}
+
+/* The last complete stderr line that starts with a named code (an upper-case
+ * word of at least four characters with an underscore, then ':', ' ' or the
+ * end). A runtime stop names itself this way, so the stop screen can show it
+ * even when the code came from a layer that does not know about the screen. */
+typedef struct {
+    char line[160];
+    size_t length;
+    int overflow;
+    char named[160];
+} NkLiteNamedLine;
+
+static inline int nk_lite_line_is_named(const char *line, size_t length) {
+    size_t i = 0;
+    int underscore = 0;
+    while (i < length && ((line[i] >= 'A' && line[i] <= 'Z') || (line[i] >= '0' && line[i] <= '9') ||
+                          line[i] == '_')) {
+        underscore |= line[i] == '_';
+        ++i;
+    }
+    if (i < 4 || !underscore || !(line[0] >= 'A' && line[0] <= 'Z')) return 0;
+    return i == length || line[i] == ':' || line[i] == ' ';
+}
+
+static inline void nk_lite_track_named(NkLiteNamedLine *t, const char *bytes, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        const char c = bytes[i];
+        if (c == '\n') {
+            if (!t->overflow && nk_lite_line_is_named(t->line, t->length)) {
+                memcpy(t->named, t->line, t->length);
+                t->named[t->length] = '\0';
+            }
+            t->length = 0;
+            t->overflow = 0;
+        } else if (t->length + 1u < sizeof t->line) {
+            t->line[t->length++] = c == '\r' ? ' ' : c;
+        } else {
+            /* Keep the first part of a long line; a code is always at its start. */
+            if (!t->overflow && nk_lite_line_is_named(t->line, t->length)) {
+                memcpy(t->named, t->line, t->length);
+                t->named[t->length] = '\0';
+            }
+            t->overflow = 1;
+        }
+    }
 }
 
 enum { NK_LITE_WINDOW_FRAMES = 60, NK_LITE_LOG_WINDOWS = 1024 };

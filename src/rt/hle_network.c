@@ -20,6 +20,9 @@
 #include "nk_adhoc_net.h"
 #include "nk_adhoc_relay.h"
 #include "nk_adhoc_relay_client.h"
+#ifndef __3DS__
+#include "nk_adhoc_lan_host.h"
+#endif
 
 /* sceWlanGetEtherAddr(u8 *addr): the 6-byte MAC address of the console profile. The whole
  * output span must be guest memory; NULL or an unwritable span answers ILLEGAL_ADDR and writes
@@ -98,6 +101,16 @@ typedef enum {
 static NetResolverState s_netresolver_state;
 static int s_netresolver_init_noted;
 static int s_netresolver_duplicate_noted;
+/* sceNetApctl's lifecycle in the same shape as the resolver's (see h_NetApctlInit). */
+typedef enum {
+    NET_APCTL_UNSTARTED,
+    NET_APCTL_ACTIVE,
+    NET_APCTL_TERMINATED,
+    NET_APCTL_INET_ENDED,
+} NetApctlLifecycle;
+#define NET_APCTL_HANDLER_MAX 2u
+static NetApctlLifecycle s_netapctl_state;
+static uint32_t s_netapctl_handler[NET_APCTL_HANDLER_MAX]; /* entry address; 0 is a free id */
 
 int hle_net_inet_initialized(void) { return s_netinet_inited; }
 
@@ -180,8 +193,12 @@ static uint32_t h_NetInetTerm(CpuState *s) {
         return hle_unmodelled_stop("sceNetInetTerm", "before a successful sceNetInetInit (UNMEASURED)");
     if (s_netresolver_state == NET_RESOLVER_ACTIVE)
         return hle_unmodelled_stop("sceNetInetTerm", "while sceNetResolver is initialized (UNMEASURED teardown order)");
+    if (s_netapctl_state == NET_APCTL_ACTIVE)
+        return hle_unmodelled_stop("sceNetInetTerm", "while sceNetApctl is initialized (UNMEASURED teardown order)");
     if (s_netresolver_state == NET_RESOLVER_TERMINATED)
         s_netresolver_state = NET_RESOLVER_INET_ENDED;
+    if (s_netapctl_state == NET_APCTL_TERMINATED)
+        s_netapctl_state = NET_APCTL_INET_ENDED;
     s_netinet_inited = 0;
     return 0u;
 }
@@ -196,15 +213,30 @@ static uint32_t h_NetInetTerm(CpuState *s) {
  * cell based on PPSSPP cdf563b85c42c275ec2835a0883f48d63a9c9406,
  * Core/HLE/sceNetResolver.cpp:sceNetResolverInit, which consults only the
  * initialized flag. The empty history is reference-derived, not a PSP
- * measurement. Resolver objects and DNS have separate imports. */
-static int net_resolver_offline_stack_ready(CpuState *s) {
+ * measurement. Resolver objects and DNS have separate imports. The probe ran
+ * the resolver after sceNetApctl's Term; with Apctl initialized each library
+ * consults only its own state, as in PPSSPP (net_apctl_resolver_overlap_note). */
+static int net_offline_inet_stack_ready(CpuState *s) {
     return s_netinet_inited && !adhocctl_inited() && h_WlanOn(s);
 }
 
+/* #4323 measured Resolver first. For Resolver calls while Apctl is active,
+ * PPSSPP-derived, not PSP-measured: sceNetResolverInit and
+ * sceNetApctlInit each consult only their own initialized flag (3bc60270eae3069f13dfbfdb7292a7e1375de6f6, Core/HLE/sceNet.cpp;
+ * cdf563b85c42c275ec2835a0883f48d63a9c9406, Core/HLE/sceNetResolver.cpp). */
+static int s_netapctl_overlap_noted;
+static void net_apctl_resolver_overlap_note(void) {
+    if (s_netapctl_overlap_noted) return;
+    s_netapctl_overlap_noted = 1;
+    fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceNetResolver and sceNetApctl "
+                    "initialized at once, each answering from its own state\n");
+}
+
 static uint32_t h_NetResolverInit(CpuState *s) {
-    if (!net_resolver_offline_stack_ready(s))
+    if (!net_offline_inet_stack_ready(s))
         return hle_unmodelled_stop("sceNetResolverInit",
                                    "outside the disconnected Inet stack with WLAN on (UNMEASURED)");
+    if (s_netapctl_state == NET_APCTL_ACTIVE) net_apctl_resolver_overlap_note();
     if (s_netresolver_state == NET_RESOLVER_ACTIVE) {
         if (!s_netresolver_duplicate_noted) {
             s_netresolver_duplicate_noted = 1;
@@ -225,14 +257,168 @@ static uint32_t h_NetResolverInit(CpuState *s) {
 }
 
 static uint32_t h_NetResolverTerm(CpuState *s) {
-    if (!net_resolver_offline_stack_ready(s))
+    if (!net_offline_inet_stack_ready(s))
         return hle_unmodelled_stop("sceNetResolverTerm",
                                    "outside the disconnected Inet stack with WLAN on (UNMEASURED)");
+    if (s_netapctl_state == NET_APCTL_ACTIVE) net_apctl_resolver_overlap_note();
     if (s_netresolver_state == NET_RESOLVER_UNSTARTED ||
         s_netresolver_state == NET_RESOLVER_INET_ENDED)
         return hle_unmodelled_stop("sceNetResolverTerm",
                                    "before a successful Init in this Inet lifetime (UNMEASURED)");
     s_netresolver_state = NET_RESOLVER_TERMINATED;
+    return 0u;
+}
+
+/* ---- Disconnected sceNetApctl lifecycle and handlers (#4317). The access-point control library
+ * with no access point connected, in the stack the resolver cells above need (COMMON/INET, core
+ * Net and Inet ready, the WLAN switch on, no ad hoc control library). PSPAutotests
+ * e37443a681c6a4d562f32b6b48e1f4e36cd69c97 records on a PSP, with sceNetApctlInit(0x1600, 0x30):
+ * tests/net/adhoc/apctlinit: Init 0, Init again 0x80410a01, Term 0, Term again 0, and Init after
+ * Term 0, all in one Inet lifetime; tests/net/inet/offline: AddHandler gives an id, one more
+ * handler is added, and with those two in, the second function again and NULL return 0x80410a0f;
+ * DelHandler 0, again on the freed id 0x80410a09, the freed id is given again, and ids 100 and -1
+ * return 0x80410a82.
+ *
+ * No access point ever connects here, so the library stays disconnected and no handler is ever
+ * called: a game learns there is no network from its connection dialog (sceUtilityNetconf, which
+ * finishes CANCELLED). The library's thread is not created.
+ *
+ * PSP #4323 case 205 (6.61, Resolver first) also measured initial Term, the Init pairs below,
+ * GetState, ids 0 and 1 including a repeated callback, a third distinct callback when full,
+ * and invalid ids 2 and 99. The smallest successful stack is unknown.
+ * PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
+ * Core/HLE/sceNet.cpp, sceNetApctlInit, NetApctl_AddHandler and sceNetApctlDelHandler):
+ * other accepted Init pairs, full-table precedence for unmapped addresses and the remaining
+ * invalid ids. Unsupported calls stop by name. */
+enum {
+    NET_APCTL_NOTE_ARGS, NET_APCTL_NOTE_DUPLICATE, NET_APCTL_NOTE_STACK, NET_APCTL_NOTE_PRIORITY,
+    NET_APCTL_NOTE_FULL, NET_APCTL_NOTE_FULL_UNMAPPED,
+    NET_APCTL_NOTE_FREE_ID, NET_APCTL_NOTE_BAD_ID, NET_APCTL_NOTE_COUNT
+};
+static int s_netapctl_noted[NET_APCTL_NOTE_COUNT];
+static void net_apctl_note(int cell, const char *line) {
+    if (s_netapctl_noted[cell]) return;
+    s_netapctl_noted[cell] = 1;
+    fprintf(stderr, "HLE: %s\n", line);
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_net_apctl_note_reset(void) {
+    memset(s_netapctl_noted, 0, sizeof(s_netapctl_noted));
+    s_netapctl_overlap_noted = 0;
+}
+#endif
+
+static uint32_t h_NetApctlInit(CpuState *s) {
+    const uint32_t stack_size = A0, priority = A1;
+    if (!net_offline_inet_stack_ready(s))
+        return hle_unmodelled_stop("sceNetApctlInit",
+                                   "outside the disconnected Inet stack with WLAN on (UNMEASURED)");
+    if (s_netapctl_state == NET_APCTL_ACTIVE) {
+        net_apctl_note(NET_APCTL_NOTE_DUPLICATE, "sceNetApctlInit (NID 0xe2f91f9b): duplicate Init "
+                                                 "returns 0x80410a01 (already initialized)");
+        return 0x80410a01u;
+    }
+    if (s_netapctl_state == NET_APCTL_INET_ENDED)
+        return hle_unmodelled_stop("sceNetApctlInit", "in a later Inet lifetime than its Term "
+                                   "(UNMEASURED re-init order)");
+    if (stack_size == 0x1600u && (priority == 0x07u || priority == 0x78u)) {
+        net_apctl_note(NET_APCTL_NOTE_PRIORITY, "sceNetApctlInit: invalid priority returns 0x80020193");
+        return 0x80020193u;
+    }
+    if (priority == 0x30u && (stack_size == 0x1ffu || stack_size == 0x200u)) {
+        net_apctl_note(NET_APCTL_NOTE_STACK, "sceNetApctlInit: small stack returns 0x80410a0e");
+        return 0x80410a0eu;
+    }
+    if (priority < 0x08u || priority > 0x77u || stack_size <= 0x200u)
+        return hle_unmodelled_stop("sceNetApctlInit", "with stack size 0x%x and priority 0x%x "
+                                   "(UNMEASURED)", stack_size, priority);
+    if (stack_size != 0x1600u || (priority != 0x30u && priority != 0x08u && priority != 0x77u))
+        net_apctl_note(NET_APCTL_NOTE_ARGS, "PPSSPP-derived, not PSP-measured: sceNetApctlInit (NID "
+                                            "0xe2f91f9b) returns 0 for other stack and priority pairs");
+    s_netapctl_state = NET_APCTL_ACTIVE;
+    return 0u;
+}
+
+static uint32_t h_NetApctlTerm(CpuState *s) {
+    if (!net_offline_inet_stack_ready(s))
+        return hle_unmodelled_stop("sceNetApctlTerm",
+                                   "outside the disconnected Inet stack with WLAN on (UNMEASURED)");
+    if (s_netapctl_state == NET_APCTL_UNSTARTED) return 0u;
+    if (s_netapctl_state == NET_APCTL_INET_ENDED)
+        return hle_unmodelled_stop("sceNetApctlTerm", "before a successful Init in this Inet lifetime "
+                                   "(UNMEASURED)");
+    for (uint32_t id = 0; id < NET_APCTL_HANDLER_MAX; id++)
+        if (s_netapctl_handler[id])
+            return hle_unmodelled_stop("sceNetApctlTerm", "with handler %u still added (UNMEASURED: "
+                                       "the recording deletes its handlers first)", (unsigned)id);
+    s_netapctl_state = NET_APCTL_TERMINATED;
+    return 0u;
+}
+
+/* The full arena also backs gaps between guest windows. Check the entire span
+ * in one window, including for uncached aliases. Width is 1 or 4. */
+static int net_apctl_mapped(uint32_t addr, uint32_t width) {
+    const uint32_t phys = SR_PHYS(addr);
+    return phys - SR_RAM_BASE <= SR_GUEST_RAM_SIZE - width ||
+           phys - SR_VRAM_CPU_BASE <= SR_VRAM_CPU_END - SR_VRAM_CPU_BASE - width ||
+           phys - 0x00010000u <= 0x4000u - width;
+}
+
+static uint32_t h_NetApctlGetState(CpuState *s) {
+    if (!net_offline_inet_stack_ready(s) || s_netapctl_state != NET_APCTL_ACTIVE)
+        return hle_unmodelled_stop("sceNetApctlGetState", "outside an initialized sceNetApctl (UNMEASURED)");
+    if (!net_apctl_mapped(A0, 4u) || !sr_guest_span_writable(A0, 4u))
+        return hle_unmodelled_stop("sceNetApctlGetState", "with output 0x%08x (UNMEASURED)", A0);
+    MEM_W32(A0, 0u); /* disconnected */
+    return 0u;
+}
+
+/* Each registration owns an id even for the same callback. No callback runs
+ * while disconnected. A full table takes precedence over handler validation. */
+static uint32_t h_NetApctlAddHandler(CpuState *s) {
+    const uint32_t handler = A0;
+    if (!net_offline_inet_stack_ready(s) || s_netapctl_state != NET_APCTL_ACTIVE)
+        return hle_unmodelled_stop("sceNetApctlAddHandler", "outside an initialized sceNetApctl "
+                                   "(UNMEASURED)");
+    uint32_t free_id = NET_APCTL_HANDLER_MAX;
+    for (uint32_t id = 0; id < NET_APCTL_HANDLER_MAX && free_id == NET_APCTL_HANDLER_MAX; id++)
+        if (!s_netapctl_handler[id]) free_id = id;
+    if (free_id == NET_APCTL_HANDLER_MAX) {
+        if (handler && !net_apctl_mapped(handler, 1u))
+            net_apctl_note(NET_APCTL_NOTE_FULL_UNMAPPED, "PPSSPP-derived, not PSP-measured: "
+                           "sceNetApctlAddHandler with an unmapped handler when full returns 0x80410a0f");
+        else
+            net_apctl_note(NET_APCTL_NOTE_FULL, "sceNetApctlAddHandler: full table returns 0x80410a0f");
+        return 0x80410a0fu;
+    }
+    if (handler == 0u)
+        return hle_unmodelled_stop("sceNetApctlAddHandler", "with a NULL handler and a free id "
+                                   "(UNMEASURED)");
+    if (!net_apctl_mapped(handler, 1u))
+        return hle_unmodelled_stop("sceNetApctlAddHandler", "with unmapped handler 0x%08x and a free id "
+                                   "(UNMEASURED)", handler);
+    s_netapctl_handler[free_id] = handler;
+    return free_id;
+}
+
+static uint32_t h_NetApctlDelHandler(CpuState *s) {
+    const uint32_t id = A0;
+    if (!net_offline_inet_stack_ready(s) || s_netapctl_state != NET_APCTL_ACTIVE)
+        return hle_unmodelled_stop("sceNetApctlDelHandler", "outside an initialized sceNetApctl "
+                                   "(UNMEASURED)");
+    if (id >= NET_APCTL_HANDLER_MAX) {
+        net_apctl_note(NET_APCTL_NOTE_BAD_ID, "sceNetApctlDelHandler (NID 0x5963991b): an id that no "
+                                              "handler can have returns 0x80410a82 (measured for 2, 99, 100 "
+                                              "and -1; the remaining range is PPSSPP-derived, not "
+                                              "PSP-measured)");
+        return 0x80410a82u;
+    }
+    if (!s_netapctl_handler[id]) {
+        net_apctl_note(NET_APCTL_NOTE_FREE_ID, "sceNetApctlDelHandler (NID 0x5963991b): a free handler "
+                                               "id returns 0x80410a09");
+        return 0x80410a09u;
+    }
+    s_netapctl_handler[id] = 0u;
     return 0u;
 }
 
@@ -477,6 +663,63 @@ static int adhoc_online_mode(void) {
     return nk_adhoc_relay_parse_server(srv, NULL, 0u, NULL, NULL) ? 1 : 0;
 }
 
+/* Local play's host (#4085). When the launcher starts a game that hosts Local play, it sets
+ * SR_LOCAL_PLAY_HOST to this device's address and subnet prefix ("192.168.1.20/24") and
+ * SR_ADHOC_SERVER to that address, beside SR_ADHOC_ENABLED=1. The host (nk_adhoc_lan_host.c)
+ * starts when the game opens its ad hoc session, just before the game's own relay client joins
+ * it at that address, and stops when that session ends (Term, the end of the run, or Local play
+ * turned off in the launcher). It is pumped with the relay client, from the game's own ad hoc
+ * threads, so it stands still while the game is paused: its clock advances at most 250 ms a
+ * pump, so a pause counts as no one's silence. Without SR_ADHOC_ENABLED=1, or with
+ * SR_LOCAL_PLAY_HOST empty or unset, nothing listens. */
+static NkLanHost *s_lan_host;
+
+static void adhoc_lan_host_log(void *ctx, const char *line) {
+    (void)ctx;
+    fprintf(stderr, "HLE: %s\n", line);
+}
+
+static void adhoc_lan_host_stop(const char *why) {
+    if (!s_lan_host) return;
+    nk_lan_host_stop(s_lan_host);
+    s_lan_host = NULL;
+    fprintf(stderr, "HLE: Local play stopped hosting (%s)\n", why);
+}
+
+/* 1 when this run does not host, or hosts already, or the host has just started on `address`
+ * (SR_ADHOC_SERVER's host part) with the given ports; 0, with the reason logged, when
+ * SR_LOCAL_PLAY_HOST does not name that address or the ports cannot be bound. */
+static int adhoc_lan_host_ensure(const char *address, uint16_t lobby_port, uint16_t data_port) {
+    const char *spec = getenv("SR_LOCAL_PLAY_HOST");
+    if (!spec || !spec[0] || s_lan_host) return 1;
+    uint32_t hosted = 0u, served = 0u;
+    unsigned prefix = 0u;
+    if (!nk_relay_parse_ipv4_prefix(spec, &hosted, &prefix) || !nk_relay_parse_ipv4(address, &served) ||
+        hosted != served) {
+        fprintf(stderr, "HLE: Local play refused SR_LOCAL_PLAY_HOST: it must be address/prefix and "
+                        "name the address in SR_ADHOC_SERVER\n");
+        return 0;
+    }
+    NkLanHostConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.address = address;
+    cfg.prefix_len = prefix;
+    cfg.lobby_port = lobby_port;
+    cfg.data_port = data_port;
+    cfg.log = adhoc_lan_host_log;
+    char err[192];
+    s_lan_host = nk_lan_host_start(&cfg, err, sizeof(err));
+    if (!s_lan_host) {
+        fprintf(stderr, "HLE: Local play could not host: %s\n", err);
+        return 0;
+    }
+    return 1;
+}
+
+static void adhoc_lan_host_pump(void) {
+    if (s_lan_host) nk_lan_host_pump(s_lan_host);
+}
+
 #endif
 
 static uint32_t hle_adhoc_refuse_offline(CpuState *s) {
@@ -608,6 +851,7 @@ static void adhoc_apply_turn_off(void) {
     nk_relay_client_shutdown(s_adhoc_relay_client, "online play turned off in the launcher");
     if (s_adhoc_active_transport == nk_relay_client_transport(s_adhoc_relay_client))
         adhoc_detach_transport_slots();
+    adhoc_lan_host_stop("turned off in the launcher");
     fprintf(stderr, "HLE: online play turned off: every ad hoc connection of this run is closed, "
                     "the game's sockets answer DISCONNECTED and no new one is opened\n");
 }
@@ -625,6 +869,9 @@ static void adhoc_release_transport(void) {
         nk_relay_client_destroy(s_adhoc_relay_client);
         s_adhoc_relay_client = NULL;
     }
+    /* The room ends with the hosting game's ad hoc session, as it ends on a PSP whose host
+     * leaves; the others' games see their lobby close. */
+    adhoc_lan_host_stop("the game ended its ad hoc session");
 #endif
     s_adhoc_active_transport = NULL;
     memset(s_adhoc_peers, 0, sizeof(s_adhoc_peers));
@@ -797,6 +1044,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops) return;
     adhoc_apply_turn_off();
+    adhoc_lan_host_pump();
     if (t->ops->pump) t->ops->pump(t);
     NkLobbyEvent ev[16];
     size_t n = t->ops->take_events ? t->ops->take_events(t, ev, 16u) : 0u;
@@ -1094,10 +1342,12 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
             fprintf(stderr, "HLE: online ad hocctl refused invalid SR_ADHOC_PORT_OFFSET\n");
             return 0;
         }
+        if (!adhoc_lan_host_ensure(host, lp, dp)) return 0;
         NkAdhocRelayConfig cfg = {host, lp, dp, off};
         s_adhoc_relay_client = nk_relay_client_create(&cfg);
         if (!s_adhoc_relay_client) {
             fprintf(stderr, "HLE: online ad hocctl failed to initialize relay client\n");
+            adhoc_lan_host_stop("the game's own client could not start");
             if (out_err) *out_err = SCE_NET_ERROR_NO_SPACE;
             return 0;
         }
@@ -1820,6 +2070,12 @@ typedef struct AdhocSockSlot {
     unsigned rx_head;
     unsigned rx_count;
     uint32_t queued_bytes;
+    /* PDP receive counts for this socket since it was created, reported when it closes (#4740):
+     * datagrams that reached it, and those it dropped because they did not fit bufsize bytes
+     * (what the game asked for) or because all ADHOC_PDP_QUEUE_SLOTS slots were in use. */
+    uint32_t rx_arrived;
+    uint32_t rx_drop_full;
+    uint32_t rx_drop_slots;
 } AdhocSockSlot;
 
 static struct {
@@ -1841,20 +2097,50 @@ static void adhoc_free_rx_q(AdhocSockSlot *sk) {
     sk->queued_bytes = 0u;
 }
 
+/* A datagram the socket could not hold is counted on the socket and never reaches the game, as
+ * on a PSP and in PPSSPP. The first drop on a socket is logged with its sizes, then again as its
+ * count reaches 10, 100, 1000 and so on, so a long run says it is still losing datagrams without
+ * a line per loss; adhoc_pdp_report_socket gives the total when the socket closes. */
+static void adhoc_pdp_note_drop(AdhocSockSlot *sk, uint32_t len, int slots_full) {
+    if (slots_full) sk->rx_drop_slots++;
+    else sk->rx_drop_full++;
+    const uint32_t dropped = sk->rx_drop_full + sk->rx_drop_slots;
+    uint32_t step = 1u;
+    while (step <= dropped / 10u) step *= 10u;
+    if (dropped != step) return;
+    fprintf(stderr,
+            "HLE: PDP socket port %u has dropped %u datagram(s) of %u so far; the latest was %u "
+            "bytes and %s (queued=%u bytes in %u datagram(s), bufsize=%u, the size the game "
+            "asked for); a PSP drops what does not fit, the total is logged when the socket "
+            "closes\n",
+            (unsigned)sk->lport, dropped, sk->rx_arrived, len,
+            slots_full ? "all queue slots were in use" : "did not fit the buffer",
+            sk->queued_bytes, sk->rx_count, sk->bufsize);
+}
+
+/* One line when the socket has dropped anything: how many of the datagrams that reached it, and
+ * why. Called as the socket closes (a delete, Term, or the process ending). */
+static void adhoc_pdp_report_socket(const AdhocSockSlot *sk) {
+    if (sk->type != ADHOC_SOCK_PDP) return;
+    const uint32_t dropped = sk->rx_drop_full + sk->rx_drop_slots;
+    if (dropped == 0u) return;
+    fprintf(stderr,
+            "HLE: PDP socket port %u closed: %u of %u received datagram(s) dropped (%u did not fit "
+            "its %u-byte buffer, %u found all %u queue slots in use)\n",
+            (unsigned)sk->lport, dropped, sk->rx_arrived, sk->rx_drop_full, sk->bufsize,
+            sk->rx_drop_slots, (unsigned)ADHOC_PDP_QUEUE_SLOTS);
+}
+
 static void adhoc_pdp_queue_datagram(AdhocSockSlot *sk, const uint8_t mac[6], uint16_t port,
                                      const void *data, uint32_t len) {
     /* PPSSPP pdpQueueDatagram (Core/HLE/sceNetAdhoc.cpp:951-961): drop datagrams that do not
-     * fit in the socket's receive buffer rather than stalling the queue or transport. */
+     * fit in the socket's receive buffer rather than stalling the queue or transport. The
+     * buffer is the size the game passed to sceNetAdhocPdpCreate, in bytes, as in PPSSPP. */
     if (!sk || sk->type != ADHOC_SOCK_PDP) return;
-    if ((uint64_t)sk->queued_bytes + (uint64_t)len > (uint64_t)sk->bufsize ||
-        sk->rx_count >= ADHOC_PDP_QUEUE_SLOTS) {
-        static int pdp_drop_logged;
-        if (!pdp_drop_logged) {
-            pdp_drop_logged = 1;
-            fprintf(stderr,
-                    "HLE: PDP socket port %u dropped %u-byte datagram (queued=%u bufsize=%u)\n",
-                    (unsigned)sk->lport, len, sk->queued_bytes, sk->bufsize);
-        }
+    sk->rx_arrived++;
+    const int too_big = (uint64_t)sk->queued_bytes + (uint64_t)len > (uint64_t)sk->bufsize;
+    if (too_big || sk->rx_count >= ADHOC_PDP_QUEUE_SLOTS) {
+        adhoc_pdp_note_drop(sk, len, !too_big);
         return;
     }
     uint8_t *copy = len ? malloc(len) : NULL;
@@ -1985,6 +2271,7 @@ static void adhoc_close_slot_internal(int id) {
             (void)t->ops->ptp_close(t, sk->transport_handle);
         }
     }
+    adhoc_pdp_report_socket(sk);
     adhoc_free_rx_q(sk);
     memset(sk, 0, sizeof(*sk));
     sk->transport_handle = -1;
@@ -1992,6 +2279,9 @@ static void adhoc_close_slot_internal(int id) {
 
 static void adhoc_pump_all(void) {
     adhoc_apply_turn_off();
+#ifndef __3DS__
+    adhoc_lan_host_pump();
+#endif
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops) return;
     if (t->ops->pump) t->ops->pump(t);
@@ -3656,9 +3946,12 @@ static uint32_t h_NetAdhocMatchingCreate(CpuState *s) {
 static uint32_t matching_start_impl(int id, int evth_pri, int evth_stack, int inth_pri,
                                     int inth_stack, int32_t optlen, uint32_t opt_ptr) {
     if (!s_matching.inited) return SCE_NET_ADHOC_MATCHING_ERROR_NOT_INIT;
-    if (evth_stack < 0x100 || inth_stack < 0x100)
-        return SCE_NET_ADHOC_MATCHING_ERROR_STACKSIZE_TOO_SHORT;
-    (void)evth_pri;
+    /* No stack size check here: sceNetAdhocMatchingStart takes the sizes as given (Hot Shots
+     * Tennis passes an input-thread stack of 0); only Start2 refuses a small one, before this.
+     * The one matching thread delivers the events, so it takes the event thread's priority and
+     * stack, as PPSSPP's does; the input thread's are not used. */
+    (void)inth_pri;
+    (void)inth_stack;
     MatchContext *ctx = match_find_ctx(id);
     if (!ctx) return SCE_NET_ADHOC_MATCHING_ERROR_INVALID_ID;
     if (ctx->running) return SCE_NET_ADHOC_MATCHING_ERROR_IS_RUNNING;
@@ -3689,7 +3982,7 @@ static uint32_t matching_start_impl(int id, int evth_pri, int evth_stack, int in
     ctx->last_hello = 0u;
     ctx->last_ping = sched_vtime_us();
     const uint64_t packed = ((uint64_t)(ctx - s_matching.ctx) << 32) | (uint64_t)ctx->ctx_gen;
-    ctx->thread_uid = sched_create_service_thread("SceNetAdhocMatch", inth_pri, (uint32_t)inth_stack,
+    ctx->thread_uid = sched_create_service_thread("SceNetAdhocMatch", evth_pri, (uint32_t)evth_stack,
                                                   matching_thread_body, (void *)(uintptr_t)packed);
     if (ctx->thread_uid >= 0x80000000u) {
         adhoc_close_slot_internal(ctx->pdp_id);
@@ -4029,6 +4322,8 @@ static uint32_t h_NetAdhocMatchingGetPoolStat(CpuState *s) {
 void hle_net_reset(void) {
     s_netinet_inited = 0;
     s_netresolver_state = NET_RESOLVER_UNSTARTED;
+    s_netapctl_state = NET_APCTL_UNSTARTED;
+    memset(s_netapctl_handler, 0, sizeof(s_netapctl_handler));
     adhoc_close_sockets_and_matching();
     adhoc_release_transport();
     s_netlib.inited = 0;
@@ -4053,6 +4348,17 @@ uint32_t sr_hle_test_match_events_dropped(void) {
         if (s_matching.ctx[i].used) n += s_matching.ctx[i].ev_dropped;
     }
     return n;
+}
+/* The PDP receive counts of socket id: datagrams that reached it, and those it dropped for lack of
+ * buffer bytes and for lack of queue slots. Returns 0 when id names no PDP socket; see #4740. */
+int sr_hle_test_adhoc_pdp_counts(int id, uint32_t *arrived, uint32_t *drop_full,
+                                 uint32_t *drop_slots) {
+    const AdhocSockSlot *sk = adhoc_sock_get(id);
+    if (!sk || sk->type != ADHOC_SOCK_PDP) return 0;
+    if (arrived) *arrived = sk->rx_arrived;
+    if (drop_full) *drop_full = sk->rx_drop_full;
+    if (drop_slots) *drop_slots = sk->rx_drop_slots;
+    return 1;
 }
 int sr_hle_test_net_inited(void) { return s_netlib.inited; }
 uint32_t sr_hle_test_net_pool_uid(void) { return s_netlib.pool_uid; }
@@ -4079,6 +4385,11 @@ void hle_register_unregistered_import_network_1(void) {
     sr_hle_register(0xa9ed66b9u, "sceNetInetTerm", h_NetInetTerm);
     sr_hle_register(0xf3370e61u, "sceNetResolverInit", h_NetResolverInit);
     sr_hle_register(0x6138194au, "sceNetResolverTerm", h_NetResolverTerm);
+    sr_hle_register(0x5deac81bu, "sceNetApctlGetState", h_NetApctlGetState);
+    sr_hle_register(0xe2f91f9bu, "sceNetApctlInit", h_NetApctlInit);
+    sr_hle_register(0xb3edd0ecu, "sceNetApctlTerm", h_NetApctlTerm);
+    sr_hle_register(0x8abadd51u, "sceNetApctlAddHandler", h_NetApctlAddHandler);
+    sr_hle_register(0x5963991bu, "sceNetApctlDelHandler", h_NetApctlDelHandler);
     /* The net stack's thread and memory bookkeeping, and ad hoc discovery, which has no peers to
      * find, stay refused with the offline network code 0x80010086 (SCE_KERNEL_ERROR_ERRNO_
      * FUNCTION_NOT_SUPPORTED): their answers with no network are not modelled yet. */
@@ -4095,9 +4406,6 @@ void hle_register_unregistered_import_network_1(void) {
     /* The SSL library has no handler in this runtime, which has no network stack. sceSslEnd follows
      * the same offline policy as the HTTP family (0x80010086); the other SSL calls are not modelled. */
     sr_hle_register_unsupported(0x191cdeffu, "sceSslEnd", 0x80010086u);
-    /* sceNetApctl is the access-point control library; with no network stack the runtime refuses its
-     * handler calls under the offline network policy (0x80010086). */
-    sr_hle_register_unsupported(0x5963991bu, "sceNetApctlDelHandler", 0x80010086u);
     /* The public ad hoc libraries (#1139 phase 0) sit above sceNet: the PSPSDK prototypes in
      * pspnet_adhoc.h (22), pspnet_adhocctl.h (21) and pspnet_adhocmatching.h (16), each NID
      * sha1(name) as tools/nid_corpus.json records for its pspsdk-sourced names. With no network

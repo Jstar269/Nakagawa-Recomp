@@ -494,6 +494,21 @@ class TestGeFirstBadDrawWiring(unittest.TestCase):
                       "exit $(GE_FBD_SKIP_STATUS); fi", narrow)
         self.assertNotIn('"narrow 5 reason=raster-bound"', self.rule)
 
+    def test_usage_and_debugging_guide_list_every_synthetic_capture(self):
+        # The usage and docs/DEBUGGING.md name exactly the captures --write-synthetic writes
+        # (`narrow` was written but listed in neither).
+        replay = (RT / "ge_replay.c").read_text(encoding="utf-8")
+        accepted = re.findall(r'if \(strcmp\(variant, "([a-z]+)"\) == 0\)', replay)
+        self.assertEqual(len(accepted), len(set(accepted)))
+        self.assertIn("narrow", accepted)
+        usage = re.findall(r"--write-synthetic <fixture\.ngef> \[([a-z|]+)\]", replay)
+        guide = (ROOT / "docs" / "DEBUGGING.md").read_text(encoding="utf-8")
+        listed = re.findall(r"ge_replay --write-synthetic <path> \[([a-z|]+)\]", guide)
+        self.assertEqual(len(usage), 1)
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(sorted(usage[0].split("|")), sorted(accepted))
+        self.assertEqual(sorted(listed[0].split("|")), sorted(accepted))
+
     def test_known_overlap_difference_is_pinned(self):
         # #2109: on the snapshot path the generated overlap capture must be found at draw 1, the
         # overlap only; on the interlock path it must be NO_DIFFERENCE, and each leg must have

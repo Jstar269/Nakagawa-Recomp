@@ -211,6 +211,30 @@ class CorpusPinTests(unittest.TestCase):
         refused(lambda c: c["programs"][0]["files"][0].update(upstream_path="src/samples/../../x.c"),
                 "under src/samples/")
 
+    def test_ids_and_pins_must_match_the_whole_value(self) -> None:
+        broken = copy.deepcopy(self.corpus)
+        source = broken["source"]
+        program = broken["programs"][0]
+        for entry, field, message in (
+            (source, "commit", "exact 40-hex revision"),
+            (source, "license_blob_sha1", "license_blob_sha1"),
+            (source["delivery"], "archive_sha256", "archive_sha256"),
+            (program, "id", "malformed or repeated"),
+            (program["files"][0], "git_blob_sha1", "40-hex git_blob_sha1"),
+        ):
+            with self.subTest(field=field), patch.dict(entry, {field: entry[field] + "\n"}):
+                with self.assertRaisesRegex(homebrew_corpus.CorpusError, message):
+                    homebrew_corpus.validate(broken)
+
+    def test_non_string_program_ids_are_refused(self) -> None:
+        invalid_ids: tuple[object, ...] = (None, 7, [])
+        for value in invalid_ids:
+            with self.subTest(value=value):
+                broken = copy.deepcopy(self.corpus)
+                broken["programs"][0]["id"] = value
+                with self.assertRaisesRegex(homebrew_corpus.CorpusError, "malformed or repeated"):
+                    homebrew_corpus.validate(broken)
+
     def test_a_result_without_backing_evidence_is_refused(self) -> None:
         def refused(**expected: object) -> None:
             broken = copy.deepcopy(self.corpus)
@@ -849,8 +873,9 @@ else:
             )
             self.assertIn(f"PLAY NOW available for {disc_id}", launched)
             self.assertIn(f"HEADLESS_ACCEPTANCE status=PASS presented_frames={CUBE_PRESENTS} child_exit=42", launched)
-            boot_path, = (user / "cache").glob("player-boot-*.events")
-            boot = boot_path.read_text(encoding="utf-8", errors="replace")
+            # The run's output is kept as the title's last log once the child ends (#4201).
+            self.assertEqual(list((user / "cache").glob("player-boot-*.events")), [])
+            boot = (user / "logs" / f"game-{disc_id}-last.txt").read_text(encoding="utf-8", errors="replace")
             self.assertIn("phase=render_path presenter=vulkan ge=gpu ", boot)
             self.assertIn("COMPAT_PATCH_REPORT: fired=0 none", boot)
             captures = re.findall(r"FBSNAP f=(\d+) swapchain capture -> frame_v\1\.ppm \(result=(-?\d+)\)", boot)
