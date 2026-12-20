@@ -19564,7 +19564,11 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
     int active = player_rebuild_active_index(queue);
     if (active >= 0) {
         PlayerRebuildEntry *entry = &queue->entries[active];
-        if (app->build_session.is_building) {
+        /* A Build for Android holds the session while this entry has no build of its
+           own: it makes no package for this PC and is never the queue's (#4507). */
+        bool android_instead = queue->build_generation == 0 && app->build_session.is_building &&
+                               player_app_build_session_is_android_export(app);
+        if (app->build_session.is_building && !android_instead) {
             /* Only start and prerequisite resume can assign ownership. A
                different build of this same disc may be running instead. */
             return;
@@ -19575,9 +19579,11 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                check after it (player_app_rebuild_queue_build_checked). */
             return;
         }
-        if (queue->build_generation == 0 && player_prerequisite_flow_active(app)) return;
-        /* Its build never ran: the tool download was cancelled, or a card
-           says why it could not start. Wait for Rebuild all again. */
+        if (!android_instead && queue->build_generation == 0 &&
+            player_prerequisite_flow_active(app)) return;
+        /* Its build never ran: the tool download was cancelled, a card says
+           why it could not start, or a Build for Android runs in its place.
+           Wait for Rebuild all again. */
         entry->state = PLAYER_REBUILD_PENDING;
         queue->paused = true;
         queue->build_generation = 0;
