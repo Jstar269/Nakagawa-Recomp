@@ -3557,8 +3557,7 @@ class TestRefusalsDoNotEchoUncheckedValues(unittest.TestCase):
         return path
 
     def test_an_integer_literal_past_the_digit_limit_is_a_named_parse_refusal(self) -> None:
-        """An integer literal longer than the interpreter's int-string limit (4300 digits by default) makes
-        the decoder raise a plain ValueError; the loaders name it as a parse failure."""
+        """An integer literal longer than the package's limit produces a named parse refusal."""
         digits = b"1" * 5000
         package = self._write(b'{"id": ' + digits + b"}")
         for load in (load_package, enhancement_package.load_and_validate_package):
@@ -3579,6 +3578,46 @@ class TestRefusalsDoNotEchoUncheckedValues(unittest.TestCase):
         path = self._write(b'{"id": "a", "id": "b"}')
         with self.assertRaisesRegex(EnhancementPackageError, r"^Duplicate declaration key: 'id'\Z"):
             load_package(path, reject_duplicate_keys=True)
+
+    def test_json_integer_boundary_does_not_depend_on_the_interpreter_limit(self) -> None:
+        # 4300 decimal digits is the package's limit, regardless of the Python setting.
+        boundary = b"1" + b"0" * 4299
+        previous_limit = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, previous_limit)
+        for limit in (0, sys.int_info.str_digits_check_threshold):
+            sys.set_int_max_str_digits(limit)
+            for sign in (b"", b"-"):
+                expected = 10 ** 4299 * (-1 if sign else 1)
+                valid = self._write(b'{"f": ' + sign + boundary + b"}")
+                invalid = self._write(b'{"f": ' + sign + boundary + b"0}")
+                for load, value in ((load_package, expected),
+                                    (enhancement_package.load_symbol_map, expected & 0xFFFFFFFF),
+                                    (lambda path: enhancement_package.load_symbol_map_with_digest(path)[0],
+                                     expected & 0xFFFFFFFF)):
+                    with self.subTest(limit=limit, sign=sign, load=load.__name__):
+                        self.assertTrue(load(valid)["f"] == value)
+                        with self.assertRaisesRegex(EnhancementPackageError, r"4300"):
+                            load(invalid)
+
+    def test_a_long_invalid_hook_symbol_has_a_bounded_refusal(self) -> None:
+        package = self._version_1_package()
+        package["hooks"] = [{"symbol": "synth_hook", "type": "pre_call"}]
+        load = enhancement_package.load_and_validate_package
+        load(self._write(json.dumps(package).encode("utf-8")))
+        package["hooks"][0]["symbol"] = "-" + _LONG_STRING
+        path = self._write(json.dumps(package).encode("utf-8"))
+        with self.assertRaisesRegex(EnhancementPackageError, r"hooks\[0\]\.symbol: hook symbol") as ctx:
+            load(path)
+        self.assertLess(len(str(ctx.exception)), _SHORT_REFUSAL)
+
+    def test_a_long_invalid_symbol_map_address_has_a_bounded_refusal(self) -> None:
+        for invalid in (_LONG_LIST, _LONG_STRING, "0x" + _LONG_STRING):
+            path = self._write(json.dumps({"symbols": {"synth": invalid}}).encode("utf-8"))
+            for load in (enhancement_package.load_symbol_map, enhancement_package.load_symbol_map_with_digest):
+                with self.subTest(value=type(invalid).__name__, load=load.__name__):
+                    with self.assertRaisesRegex(EnhancementPackageError, "Invalid address") as ctx:
+                        load(path)
+                    self.assertLess(len(str(ctx.exception)), _SHORT_REFUSAL + len(str(path)))
 
     def test_a_non_utf8_symbol_map_has_a_named_refusal(self) -> None:
         path = self._write(b'{"symbols": {"\xff": 1}}')
@@ -3642,7 +3681,10 @@ class TestRefusalsDoNotEchoUncheckedValues(unittest.TestCase):
                             ({"k": 1}, "dict")):
             with self.subTest(value=text):
                 self.assertEqual(shown(value), text)
-        big = int("9" * 4000)
+        big = 10 ** 4000 - 1
+        previous_limit = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, previous_limit)
+        sys.set_int_max_str_digits(sys.int_info.str_digits_check_threshold)
         self.assertEqual(shown(big), f"{'9' * limit}... ({4000 - limit} more characters omitted)")
 
 

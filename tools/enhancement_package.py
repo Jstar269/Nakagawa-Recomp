@@ -36,6 +36,7 @@ import argparse
 import bisect
 from collections.abc import Callable, Iterator, Mapping, Sequence
 import copy
+from decimal import Decimal
 import functools
 import hashlib
 import hmac
@@ -409,7 +410,7 @@ def shown(value: Any) -> str:
     if isinstance(value, str):
         return quoted(value)
     if value is None or isinstance(value, (bool, int, float)):
-        text = repr(value)
+        text = str(Decimal(value)) if type(value) is int else repr(value)
         if len(text) <= QUOTED_VALUE_MAX:
             return text
         return f"{text[:QUOTED_VALUE_MAX]}... ({len(text) - QUOTED_VALUE_MAX} more characters omitted)"
@@ -474,6 +475,17 @@ def _unique_package_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 # A package or symbol map nests a few levels. The decoder recurses once per level, so a file nested past
 # this is refused by name before it is decoded, whatever the interpreter's recursion limit or C stack.
 MAX_JSON_NESTING = 64
+MAX_JSON_INTEGER_DIGITS = 4300
+
+
+def _parse_json_integer(literal: str) -> int:
+    digits = len(literal) - literal.startswith("-")
+    if digits > MAX_JSON_INTEGER_DIGITS:
+        raise ValueError(f"JSON integer exceeds {MAX_JSON_INTEGER_DIGITS} decimal digits")
+    # Decimal converts the already bounded literal exactly even under a lower Python limit.
+    if digits > sys.int_info.str_digits_check_threshold:
+        return int(Decimal(literal))
+    return int(literal)
 
 
 def _check_json_nesting(text: str, label: str) -> None:
@@ -517,7 +529,7 @@ def load_package(path: Path | str, *, reject_duplicate_keys: bool = False) -> di
         with package_path.open("r", encoding="utf-8") as f:
             text = f.read()
         _check_json_nesting(text, f"Package JSON {package_path}")
-        data = json.loads(text, object_pairs_hook=(
+        data = json.loads(text, parse_int=_parse_json_integer, object_pairs_hook=(
             _unique_package_members if reject_duplicate_keys else None
         ))
     except EnhancementPackageError:
@@ -525,7 +537,7 @@ def load_package(path: Path | str, *, reject_duplicate_keys: bool = False) -> di
     except UnicodeDecodeError as exc:
         raise EnhancementPackageError(f"Package JSON is not valid UTF-8 in {package_path}: {exc}") from exc
     except ValueError as exc:
-        # json.JSONDecodeError, and the interpreter's limit on the digits of an integer literal (#3718).
+        # json.JSONDecodeError or the package integer limit (#3718).
         raise EnhancementPackageError(f"Failed to parse JSON in {package_path}: {exc}") from exc
     if not isinstance(data, dict):
         raise EnhancementPackageError(f"Package root must be a JSON object, got {type(data).__name__}")
@@ -787,7 +799,7 @@ def validate_package(data: Any) -> dict[str, Any]:
             symbol_path = f"{hook_path}.symbol"
             check_not_address_literal(symbol, symbol_path, "hook symbol")
             if not SYMBOL_RE.match(symbol):
-                fail(symbol_path, f"hook symbol {symbol!r} does not match required pattern {SYMBOL_RE.pattern}")
+                fail(symbol_path, f"hook symbol {quoted(symbol)} does not match required pattern {SYMBOL_RE.pattern}")
 
             hook_type = hook["type"]
             type_path = f"{hook_path}.type"
@@ -2297,13 +2309,13 @@ def _parse_symbol_map(sym_path: Path, data: bytes) -> dict[str, int]:
     try:
         text = data.decode("utf-8")
         _check_json_nesting(text, f"Symbol map JSON {sym_path}")
-        raw = json.loads(text)
+        raw = json.loads(text, parse_int=_parse_json_integer)
     except EnhancementPackageError:
         raise
     except UnicodeDecodeError as exc:
         raise EnhancementPackageError(f"Symbol map JSON is not valid UTF-8 in {sym_path}: {exc}") from exc
     except ValueError as exc:
-        # json.JSONDecodeError, and the interpreter's limit on the digits of an integer literal (#3718).
+        # json.JSONDecodeError or the package integer limit (#3718).
         raise EnhancementPackageError(f"Failed to parse symbol map JSON {sym_path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise EnhancementPackageError(f"Symbol map root must be a JSON object in {sym_path}")
@@ -2318,18 +2330,18 @@ def _parse_symbol_map(sym_path: Path, data: bytes) -> dict[str, int]:
         elif isinstance(v, str):
             if not v.lower().startswith("0x"):
                 raise EnhancementPackageError(
-                    f"Invalid address {v!r} for symbol {k!r} in {sym_path}: "
+                    f"Invalid address {quoted(v)} for symbol {quoted(k)} in {sym_path}: "
                     "string addresses must be 0x-prefixed hex"
                 )
             try:
                 out[k] = int(v, 16) & 0xFFFFFFFF
             except ValueError as exc:
                 raise EnhancementPackageError(
-                    f"Invalid address {v!r} for symbol {k!r} in {sym_path}"
+                    f"Invalid address {quoted(v)} for symbol {quoted(k)} in {sym_path}"
                 ) from exc
         else:
             raise EnhancementPackageError(
-                f"Invalid address {v!r} for symbol {k!r} in {sym_path}"
+                f"Invalid address {shown(v)} for symbol {quoted(k)} in {sym_path}"
             )
     return out
 
