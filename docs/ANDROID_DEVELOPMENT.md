@@ -655,7 +655,8 @@ NK_ANDROID_EXPORT_APK=<Nakagawa APK> \
 python -m unittest -v tools.test_android_build.AndroidPackageExportRouteTests
 ```
 
-Without the APK or the NDK it reports `NOT_RUN` as a skip.
+Without the APK or the NDK it reports `NOT_RUN` as a skip. Hosted CI's Android launcher build runs it on the APK
+it builds, with `NK_ANDROID_EXPORT_REQUIRED=1`, which makes a missing APK or NDK a failure.
 
 For the default app ID on the primary Android user, a PC with USB debugging can run:
 
