@@ -1045,8 +1045,10 @@ have no environment variable, so an authentic run prints nothing for them. Nor h
 
 The render notice (section 10.24) is the one thing an authentic run may draw over the picture, and only when the run
 started on a slower drawing path than it asked for. It is drawn on the swapchain image or the GDI window, never on
-guest memory, a capture, a recording or the frame a test reads, and such a run prints its `RENDER_NOTICE:` lines. An
-authentic run with nothing to say makes no UI, registers no pass and prints none of them.
+guest memory, a capture, a recording or the frame a test reads, and such a run prints its `RENDER_NOTICE:` lines. A
+refusal the game is told about only by a PSP error (a refused save, a protected disc file the runtime could not read)
+is also said in a short toast for 3 s (`gui_toast`, #4850, #4948, #4939), drawn the same way, and such a run prints
+its `TOAST:` lines. An authentic run with nothing to say makes no UI, registers no pass and prints none of them.
 
 One device feature setting outside Ace applies to every run, Authentic included, because it is a correctness fix and not an
 enhancement: the destination-read path of shader blends and the stencil test (#2109,
