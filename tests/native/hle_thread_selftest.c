@@ -4755,6 +4755,17 @@ static void test_io_enhancement_data_file(void) {
 
 /* SR_SAMPLE_SPEC writes one CSV row per vblank: globals, pointer chains, and an empty value
  * where a chain leaves guest memory (docs/DEBUGGING.md, "Sampling guest state per vblank"). */
+static unsigned s_sampler_vram_reads;
+
+static int sampler_vram_read(uint32_t addr, uint32_t bytes) {
+    (void)addr;
+    (void)bytes;
+    s_sampler_vram_reads++;
+    return 1;
+}
+
+static int sampler_vram_pending(void) { return 1; }
+
 static void test_state_sampler_rows(void) {
     extern void sr_hle_test_state_sample_vblank(uint32_t vcount);
     extern void sr_hle_test_state_sample_reset(void);
@@ -4769,17 +4780,34 @@ static void test_state_sampler_rows(void) {
     fprintf(spec, "field s16 0x%08x 0x6   # field 6 of the object\n", (unsigned)POINTER);
     fputs("speed f32 0x09018504 0x8\n", spec);
     fputs("lost u32 0x7ff00000 0x0\n", spec);
+    fputs("vram u32 0x04018500\n", spec);
+    fputs("final_vram u16 0x09018508 0x0\n", spec);
+    fputs("chain_vram u8 0x09018508 0x0 0x0\n", spec);
     fclose(spec);
     MEM_W32(GLOBAL, 7u);
     MEM_W32(POINTER, OBJECT);
     MEM_W16(OBJECT + 6u, (uint16_t)0xfffeu);
     MEM_W32(OBJECT + 8u, 0x3fc00000u);   /* 1.5f */
+    MEM_W32(POINTER + 4u, 0x44018500u);
+    MEM_W32(0x04018500u, GLOBAL);
+    static const GeGpuHooks hooks = {
+        .vram_read = sampler_vram_read,
+        .vram_pending = sampler_vram_pending,
+    };
+    const GeGpuHooks *saved_hooks = ge_get_gpu_hooks();
+    const int saved_pending = g_sr_vram_read_pending;
+    s_sampler_vram_reads = 0;
+    ge_set_gpu_hooks(&hooks);
+    g_sr_vram_read_pending = 1;
     hle_test_setenv("SR_SAMPLE_SPEC", spec_path);
     hle_test_setenv("SR_SAMPLE_OUT", out_path);
     sr_hle_test_state_sample_reset();
     sr_hle_test_state_sample_vblank(41u);
     MEM_W32(GLOBAL, 8u);
     sr_hle_test_state_sample_vblank(42u);
+    ge_set_gpu_hooks(saved_hooks);
+    g_sr_vram_read_pending = saved_pending;
+    expect(s_sampler_vram_reads == 0, "state sampler: no renderer readback for VRAM samples");
     sr_hle_test_state_sample_reset();
     hle_test_setenv("SR_SAMPLE_SPEC", "");
     hle_test_setenv("SR_SAMPLE_OUT", "");
@@ -4788,7 +4816,8 @@ static void test_state_sampler_rows(void) {
     size_t got = out ? fread(text, 1, sizeof(text) - 1u, out) : 0u;
     if (out) fclose(out);
     text[got] = '\0';
-    static const char expected[] = "vblank,count,field,speed,lost\n41,7,-2,1.5,\n42,8,-2,1.5,\n";
+    static const char expected[] =
+        "vblank,count,field,speed,lost,vram,final_vram,chain_vram\n41,7,-2,1.5,,,,\n42,8,-2,1.5,,,,\n";
     if (strcmp(text, expected) != 0) fprintf(stderr, "state sampler wrote:\n%s", text);
     expect(strcmp(text, expected) == 0,
            "state sampler: one row per vblank with globals, pointer chains and empty misses");
@@ -83345,6 +83374,13 @@ static int hle_selftest_main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--rtc-rfc2822-local") == 0) {
         test_rtc_rfc2822_local();
         fprintf(stderr, "rtc-rfc2822-local: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
+
+    if (argc > 1 && strcmp(argv[1], "--state-sampler") == 0) {
+        test_state_sampler_rows();
+        fprintf(stderr, "state-sampler: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
     }

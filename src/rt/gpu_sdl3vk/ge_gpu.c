@@ -1067,6 +1067,7 @@ static unsigned long s_cnt_wing = 0, s_cnt_wing_drop = 0;
 
 static int s_log = 0;
 static int s_stats = 0;
+static int s_fallback_stats = 0;
 static int s_tex_shadow_enabled = 1;
 static size_t s_tex_shadow_bytes;
 static unsigned long s_cnt_submit = 0, s_cnt_tri = 0, s_cnt_spr = 0, s_cnt_line = 0, s_cnt_point = 0;
@@ -3863,6 +3864,36 @@ static void stats_emit(int final) {
             (unsigned long long)s_cnt_shadow_avoided, (unsigned long long)s_cnt_shadow_required,
             s_cnt_movie_tex, s_cnt_movie_present_tex, s_cnt_movie_present_target, s_cnt_movie_present_ge,
             (unsigned long long)sr_movie_dropped(), final);
+}
+
+static void fallback_summary_rows(const char *kind, int count, const uint64_t *sw,
+                                  const uint64_t *readbacks, const char *(*token)(int)) {
+    uint64_t cost[GEGPU_FALLBACK_REASONS + GEGPU_CTEST_CAUSES];
+    for (int i = 0; i < count; i++) cost[i] = nk_render_fallback_cost_us(sw[i], readbacks[i]);
+    for (;;) {
+        int top = 0;
+        for (int i = 1; i < count; i++) {
+            if (cost[i] > cost[top]) top = i;
+        }
+        if (!cost[top]) break;
+        fprintf(stderr, "GEGPU_FALLBACK_SUMMARY %s=%s sw_prims=%" PRIu64
+                        " readbacks=%" PRIu64 " estimated_us=%" PRIu64 "\n",
+                kind, token(top), sw[top], readbacks[top], cost[top]);
+        cost[top] = 0;
+    }
+}
+
+static void fallback_summary(void) {
+    GeGpuFallbackCounts reasons;
+    GeGpuColorTestCounts causes;
+    gegpu_fallback_counts(&reasons);
+    gegpu_color_test_counts(&causes);
+    fallback_summary_rows("reason", GEGPU_FALLBACK_REASONS, reasons.sw_prims, reasons.readbacks,
+                          gegpu_fallback_token);
+    fallback_summary_rows("color_test_cause", GEGPU_CTEST_CAUSES, causes.sw_prims, causes.readbacks,
+                          gegpu_ctest_token);
+    fprintf(stderr, "GEGPU_FALLBACK_SUMMARY refused=%lu target_failed=%lu past_vram_end=%lu\n",
+            s_cnt_fallback_refused, s_cnt_target_failed, s_cnt_past_vram_end);
 }
 
 static void stats_tick(void) { stats_emit(0); }
@@ -11450,7 +11481,8 @@ static int gegpu_init_parts(void) {
         const char *lg = getenv("SR_GPU_LOG");
         s_log = (lg && lg[0] && strcmp(lg, "0") != 0) ? 1 : 0;
         const char *st = getenv("SR_GPU_STATS");
-        s_stats = s_log || (st && st[0] && strcmp(st, "0") != 0);
+        s_fallback_stats = st && st[0] && strcmp(st, "0") != 0;
+        s_stats = s_log || s_fallback_stats;
         const char *cpu_profile = getenv("SR_GPU_CPU_PROFILE");
         s_cpu_profile = cpu_profile && cpu_profile[0] && strcmp(cpu_profile, "0") != 0;
         const char *shadow_disable = getenv("SR_GPU_TEX_SHADOW_DISABLE");
@@ -11993,6 +12025,7 @@ void gegpu_shutdown(void) {
      * object that a recorded command or descriptor can reference. */
     (void)vkDeviceWaitIdle(s_dev);
     stats_emit(1);
+    if (s_fallback_stats) fallback_summary();
     {
         char failures[256];
         if (failures_line(failures, sizeof failures)) fputs(failures, stderr);

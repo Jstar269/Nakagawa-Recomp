@@ -1985,11 +1985,14 @@ void hle_state_sample_vblank(uint32_t vcount) {
         uint32_t addr = sample->base;
         int ok = 1;
         for (int k = 0; ok && k < sample->offset_count; k++) {
-            ok = sr_guest_span_readable(addr, 4u);
+            ok = sr_guest_span_readable(addr, 4u) && !sr_vram_cpu_span_touches(addr, 4u);
             if (ok) addr = MEM_R32(addr) + sample->offsets[k];
         }
         uint32_t width = sample->type[1] == '8' ? 1u : sample->type[1] == '1' ? 2u : 4u;
-        if (!ok || !sr_guest_span_readable(addr, width)) { fputc(',', s_sample_out); continue; }
+        if (!ok || !sr_guest_span_readable(addr, width) || sr_vram_cpu_span_touches(addr, width)) {
+            fputc(',', s_sample_out);
+            continue;
+        }
         if (strcmp(sample->type, "u8") == 0) fprintf(s_sample_out, ",%u", (unsigned)MEM_R8(addr));
         else if (strcmp(sample->type, "s8") == 0) fprintf(s_sample_out, ",%d", (int)(int8_t)MEM_R8(addr));
         else if (strcmp(sample->type, "u16") == 0) fprintf(s_sample_out, ",%u", (unsigned)MEM_R16(addr));

@@ -4099,7 +4099,11 @@ static void who_init(void) {
     if (s_who_x != -2) return;
     const char *wp = getenv("SR_PIXWHO");
     s_who_x = s_who_y = -1;
-    if (wp) sscanf(wp, "%d,%d", &s_who_x, &s_who_y);
+    int x, y;
+    if (wp && sscanf(wp, "%d,%d", &x, &y) == 2 && x >= 0 && y >= 0) {
+        s_who_x = x;
+        s_who_y = y;
+    }
 }
 
 /* Fail closed on a non-finite vertex at the ONE point every rasterized primitive passes

@@ -20904,6 +20904,73 @@ static int coherence_run_tex_make_fail(void) {
     return 1;
 }
 
+static int coherence_run_shutdown_diagnostics(void) {
+    const char *stats = getenv("SR_GPU_STATS");
+    const int enabled = stats && strcmp(stats, "1") == 0;
+    TifCapture capture;
+    char log[4096];
+    if (!tif_capture_begin(&capture)) return 0;
+    s_fallback_sw_prims[GEGPU_FALLBACK_STENCIL] = 90;
+    s_fallback_sw_prims[GEGPU_FALLBACK_COLOR_TEST] = 2;
+    s_replay_stats.fallback_readbacks[GEGPU_FALLBACK_COLOR_TEST] = 1;
+    s_ctest_sw_prims[GEGPU_CTEST_GOURAUD] = 1;
+    s_ctest_sw_prims[GEGPU_CTEST_FOG] = 1;
+    s_replay_stats.color_test_readbacks[GEGPU_CTEST_FOG] = 1;
+    gegpu_shutdown();
+    tif_capture_end(&capture, log, sizeof log);
+    if (!enabled) {
+        if (strstr(log, "GEGPU_FALLBACK_SUMMARY ")) {
+            fprintf(stderr, "gpu coherence selftest: FAIL fallback summary with stats disabled\n");
+            return 0;
+        }
+        puts("gpu coherence selftest: PASS fallback summary stays off with only GPU logging");
+        return 1;
+    }
+    const char *color = strstr(log, "reason=color_test sw_prims=2 readbacks=1 estimated_us=3248");
+    const char *stencil = strstr(log, "reason=stencil sw_prims=90 readbacks=0 estimated_us=2160");
+    const char *fog = strstr(log, "color_test_cause=fog sw_prims=1 readbacks=1 estimated_us=3224");
+    const char *gouraud = strstr(log, "color_test_cause=gouraud sw_prims=1 readbacks=0 estimated_us=24");
+    if (tif_count(log, "GEGPU_FALLBACK_SUMMARY ") != 5u || !color || !stencil || color >= stencil ||
+        !fog || !gouraud || fog >= gouraud ||
+        !strstr(log, "refused=0 target_failed=0 past_vram_end=0")) {
+        fprintf(stderr, "gpu coherence selftest: FAIL shutdown fallback summary or cost order\n");
+        return 0;
+    }
+    puts("gpu coherence selftest: PASS shutdown fallback summary in descending cost order");
+    return 1;
+}
+
+static int coherence_run_image_failure_restart(void) {
+    for (int run = 0; run < 2; run++) {
+        TifCapture capture;
+        char log[4096];
+        if (!tif_capture_begin(&capture)) return 0;
+        int failed = 1;
+        for (int try = 0; try < 2; try++) {
+            VkImage img = VK_NULL_HANDLE;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            s_selftest_alloc_fail = 1;
+            if (make_image_levels(8, 8, 1, VK_FORMAT_R8G8B8A8_UNORM,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT, &img, &mem)) {
+                vkDestroyImage(s_dev, img, NULL);
+                vkFreeMemory(s_dev, mem, NULL);
+                failed = 0;
+            }
+        }
+        s_selftest_alloc_fail = 0;
+        gegpu_shutdown();
+        tif_capture_end(&capture, log, sizeof log);
+        if (!failed || tif_count(log, "an image could not be made") != 1u ||
+            !strstr(log, "past-vram-end=0 image-failed=2\n")) {
+            fprintf(stderr, "gpu coherence selftest: FAIL image-only warning/count on run %d\n", run + 1);
+            return 0;
+        }
+        if (run == 0 && !gegpu_init()) return 0;
+    }
+    puts("gpu coherence selftest: PASS image-only warning and count restart");
+    return 1;
+}
+
 static int coherence_selftest_cases(void) {
     /* SR_GPU_COHERENCE_CASE=scaled-upload (the harness's --case) runs that case alone, as the
      * recipe does at render scales 2 and 4: the other fixtures expect 1x pixels (a filtered sample
@@ -21009,6 +21076,8 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "write-back-order") == 0) return coherence_run_write_back_order();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
+        if (strcmp(only, "shutdown-diagnostics") == 0) return coherence_run_shutdown_diagnostics();
+        if (strcmp(only, "image-failure-restart") == 0) return coherence_run_image_failure_restart();
         if (strcmp(only, "pcache-shader-set") == 0) return coherence_run_pcache_shader_set();
         if (strcmp(only, "pipe-index") == 0) return coherence_run_pipe_index();
         fprintf(stderr, "gpu coherence selftest: unknown SR_GPU_COHERENCE_CASE '%s'\n", only);
