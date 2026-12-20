@@ -6152,9 +6152,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             (void)player_app_render_notice(app, app->games[index].disc_id,
                                            &model.render_notice_heading,
                                            &model.render_notice_text);
-            /* Local play (#4085): the game this page runs was launched to host the room. */
+            /* Local play (#4085): the game this page runs hosts the room, only while the
+               runtime says the room is open (#4747). */
             if (player->titles[index].package_state == PLAYER_UI_PACKAGE_RUNNING &&
-                app->launch_session.config.local_play_host[0] != '\0') {
+                player_app_local_play_hosting(app)) {
                 const char *host = app->launch_session.config.local_play_host;
                 char shown[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
                 snprintf(shown, sizeof(shown), "%.*s", (int)strcspn(host, "/"), host);
