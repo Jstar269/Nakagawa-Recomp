@@ -1026,7 +1026,8 @@ def _a_load_above_the_entry_then_a_live_frame_tail(*, head: str) -> tuple[int, .
 
 
 def _a_register_sp_write_above_the_entry_then_a_live_frame_tail(*, head: str,
-                                                               form: str = "addu") -> tuple[int, ...]:
+                                                               form: str = "addu",
+                                                               in_slot: bool = True) -> tuple[int, ...]:
     """_a_load_above_the_entry_then_a_live_frame_tail with F's $sp load replaced by the write
     of GCC's eh_return epilogue (#3576): `addu sp, sp, t8` in the slot of F's `j G` moves $sp
     0x40 above F's entry $sp, into an outer frame, as the unwinder's adjustment does.
@@ -1048,12 +1049,13 @@ def _a_register_sp_write_above_the_entry_then_a_live_frame_tail(*, head: str,
         "subu-lui": ([_lui(_T8, 0xFFFF), _ori(_T8, _T8, 0xFFA0)], _subu(_SP, _SP, _T8)),
     }[form]
     f = 0x1010 + 4 * len(lead)
-    g = f + 0x14
+    g = f + (0x14 if in_slot else 0x18)
     piece = g + 0x1C
+    transfer = [_j(g), write] if in_slot else [write, _j(g), _NOP]
     words = _probe_program([
         *lead,                                               # 0x1010 H
         _addiu(_SP, _SP, -0x20), *t8,                        # F: t8 = the move
-        _j(g), write,                                        # the write in the slot
+        *transfer,
         _addiu(_SP, _SP, -0x20), _sw(_RA, 0x1C, _SP),        # G
         _sw(_FP, 0x18, _SP), _addu(_FP, _SP, 0),
         _addiu(_V0, 0, 0x5B),
@@ -2431,8 +2433,8 @@ class DispatchCallBoundaryMutationTests(unittest.TestCase):
     def test_M2_resume_boundary_one_instruction_early_skips_return(self):
         self.assert_killed(
             "M2-early-resume",
-            interp_old="if (boundary && instruction_count != 0u && pc == boundary->resume_pc) {",
-            interp_new="if (boundary && instruction_count != 0u && pc == boundary->resume_pc - 4u) {",
+            interp_old="pc == boundary->resume_pc &&",
+            interp_new="pc == boundary->resume_pc - 4u &&",
             # The callee's TAIL handoff restores the $sp it was called with (#1935), so the
             # frame comes out right; the early resume shows as the native outer return run.
             diagnostic="CALL boundary handed the interpreted callee through the native outer return",
@@ -2441,16 +2443,16 @@ class DispatchCallBoundaryMutationTests(unittest.TestCase):
     def test_M3_resume_boundary_one_instruction_late_executes_continuation(self):
         self.assert_killed(
             "M3-late-resume",
-            interp_old="if (boundary && instruction_count != 0u && pc == boundary->resume_pc) {",
-            interp_new="if (boundary && instruction_count != 0u && pc == boundary->resume_pc + 4u) {",
+            interp_old="pc == boundary->resume_pc &&",
+            interp_new="pc == boundary->resume_pc + 4u &&",
             diagnostic="AOT continuation observed wrong caller-saved/store state",
         )
 
     def test_M4_live_ra_instead_of_explicit_boundary_is_wrong(self):
         self.assert_killed(
             "M4-live-ra-boundary",
-            interp_old="if (boundary && instruction_count != 0u && pc == boundary->resume_pc) {",
-            interp_new="if (boundary && instruction_count != 0u && pc == s->r[31]) {",
+            interp_old="pc == boundary->resume_pc &&",
+            interp_new="pc == s->r[31] &&",
             diagnostic="AOT continuation observed wrong caller-saved/store state",
         )
 
@@ -2812,10 +2814,8 @@ class GeneratedCallDepthTests(unittest.TestCase):
         # G jumps through a register to F's resume PC with its own frame still allocated:
         # ordinary control flow. Only a jump there at exactly the call's entry $sp is the
         # call's return (sr_aot_return_boundary_capture_tail_return), so the word runs inside
-        # G and G returns normally: v0 = 2, v1 = _PROBE_SP, native and F interpreted. With G
-        # interpreted, the interpreter's own call boundary takes any arrival at the resume PC
-        # as the return whatever $sp is, so that tier is not covered here (#3730).
-        for codegen_args in ((), ("--omit-aot=0x00001010",)):
+        # G and G returns normally: v0 = 2, v1 = _PROBE_SP, in each tier (#3730).
+        for codegen_args in ((), ("--omit-aot=0x00001010",), ("--omit-aot=0x0000104c",)):
             with self.subTest(omitted=codegen_args):
                 _generated, results = self._probe(
                     _a_jump_onto_a_resume_pc_inside_the_callee(), (0,),
@@ -2825,16 +2825,22 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 self.assertEqual(fields.get("v0"), 2, output)
                 self.assertEqual(fields.get("v1"), _PROBE_SP, output)
                 self.assertEqual(fields.get("unwinds"), 0, output)
-        # S14: any $sp makes the jump a return: F goes on in G's place (v0 = 1).
-        for codegen_args in ((), ("--omit-aot=0x00001010",)):
-            self._assert_mutant_fails(
-                "S14-a-jump-onto-a-resume-pc-at-any-sp-is-a-return",
-                _a_jump_onto_a_resume_pc_inside_the_callee(), (0,),
-                {"recomp.c": ("            if (enclosing->call_sp != s->r[29]) return 0;",
-                              "            (void)0;")},
-                lambda r: r[0][0] != 0 or r[0][2].get("v0") != 2,
-                codegen_args=codegen_args,
-            )
+        # Dropping either tier's check makes F go on in G's place (v0 = 1).
+        self._assert_mutant_fails(
+            "S14-a-jump-onto-a-resume-pc-at-any-sp-is-a-return",
+            _a_jump_onto_a_resume_pc_inside_the_callee(), (0,),
+            {"recomp.c": ("            if (enclosing->call_sp != s->r[29]) return 0;",
+                          "            (void)0;")},
+            lambda r: r[0][2].get("v0") == 1,
+        )
+        self._assert_mutant_fails(
+            "S15-the-interpreter-returns-to-its-resume-pc-at-any-sp",
+            _a_jump_onto_a_resume_pc_inside_the_callee(), (0,),
+            {"guest_interp.c": ("pc == boundary->resume_pc &&\n            s->r[29] == boundary->entry_sp)",
+                                "pc == boundary->resume_pc)")},
+            lambda r: r[0][2].get("v0") == 1,
+            codegen_args=("--omit-aot=0x0000104c",),
+        )
 
     def test_a_piece_that_releases_its_frame_keeps_the_released_sp(self):
         # P records its lowered entry $sp, and the chain ends above it at F's entry $sp.
@@ -2928,8 +2934,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
         # adjustment does. Generated code checks the write when it runs, as it checks a $sp
         # load, so F's record owes no restore and G's gives back the stack F moved to. Before
         # the check (base 0d88c59, and #3589's first commit) F owed its entry $sp, and its
-        # record came first: v1 was PIECE's write-back, 0x20 below. The interpreter does not
-        # model such a write yet, so this covers native code only.
+        # record came first: v1 was PIECE's write-back, 0x20 below.
         for head in ("none", "owing"):
             with self.subTest(head=head):
                 generated, results = self._probe(
@@ -2943,6 +2948,17 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 body = body[:body.index("\n}")]
                 self.assertIn("_sp_named = sr_tail_release_bound(_sp_named, s->r[29], s->r[29]);",
                               body, "F checks its write as a move by a register")
+        for head, pc in (("none", 0x1010), ("owing", 0x1018)):
+            for form, in_slot in (("addu", True), ("subu", False)):
+                with self.subTest(head=head, form=form, in_slot=in_slot, interpreted=True):
+                    _generated, results = self._probe(
+                        _a_register_sp_write_above_the_entry_then_a_live_frame_tail(
+                            head=head, form=form, in_slot=in_slot), (0,),
+                        codegen_args=(f"--omit-aot=0x{pc:08x}",))
+                    rc, output, fields = results[0]
+                    self.assertEqual(rc, 0, output)
+                    self.assertEqual(fields.get("v0"), 0x5B, output)
+                    self.assertEqual(fields.get("v1"), _PROBE_SP + 0x40, output)
 
         # Under the stack census F is unwrapped and, as a body that moves $sp by a register,
         # keeps the run-time verdict (third review of #3589). Behind an owing head the census
@@ -2978,6 +2994,14 @@ class GeneratedCallDepthTests(unittest.TestCase):
             self._assert_mutant_fails(
                 name, _a_register_sp_write_above_the_entry_then_a_live_frame_tail(head=head),
                 (0,), mutation, stays)
+        self._assert_mutant_fails(
+            "W5-the-interpreter-keeps-the-frame-after-a-register-adjustment",
+            _a_register_sp_write_above_the_entry_then_a_live_frame_tail(head="none"), (0,),
+            {"guest_interp.c": ("const SrRegisterSpWrite write = register_sp_write(opcode);",
+                                "const SrRegisterSpWrite write = (register_sp_write(opcode), SR_SP_WRITE_NONE);")},
+            lambda r: r[0][0] == 0 and r[0][2].get("v1") == _PROBE_SP,
+            codegen_args=("--omit-aot=0x00001010",),
+        )
 
     def test_an_alloca_by_register_keeps_the_restore_of_its_frame(self):
         # Reviews of #3589: an alloca's `subu sp, sp, t8` is an ordinary frame adjustment, so
@@ -3810,7 +3834,8 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 "_sp_named = SR_TAIL_RELEASES_ALL;")}),
             # B3: the interpreter's release leaves every frame.
             ("B3-an-interpreted-load-releases-every-frame", (p,), {"guest_interp.c": (
-                "const uint32_t bound = frame_sp == NULL || after < before ? SR_TAIL_RELEASES_ALL : after;",
+                "const uint32_t bound = frame_sp == NULL || (replaces && after < before)\n"
+                "        ? SR_TAIL_RELEASES_ALL : after;",
                 "const uint32_t bound = SR_TAIL_RELEASES_ALL;")}),
             # B4: an interpreted caller's continuation ignores the release's bound.
             ("B4-the-continuation-ignores-the-release-bound", (f,), {"guest_interp.c": (
