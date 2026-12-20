@@ -1140,6 +1140,25 @@ static int test_touch_input(void) {
           "a key ends touch, and its device is announced again");
     (void)nk_ui_input_button(&in, NK_UI_BTN_DOWN, false, NK_UI_DEVICE_KEYBOARD_MOUSE,
                              NK_UI_PAD_KEYBOARD, 2.1, ev, 4);
+    /* #4629: a press the host answers itself (Esc leaving Settings, Start in the library)
+       ends touch too, and makes no action. */
+    (void)nk_ui_input_touch(&in, 10.0f, 10.0f, true, ev, 4);
+    (void)nk_ui_input_touch(&in, 10.0f, 10.0f, false, ev, 4);
+    n = nk_ui_input_host_press(&in, NK_UI_DEVICE_KEYBOARD_MOUSE, NK_UI_PAD_KEYBOARD, ev, 4);
+    CHECK(n == 1u && ev[0].type == NK_UI_EV_DEVICE && ev[0].pad_family == NK_UI_PAD_KEYBOARD &&
+              !nk_ui_input_touch_active(&in) && !in.down[NK_UI_BTN_BACK],
+          "a key the host answers itself ends touch, with no action");
+    CHECK(nk_ui_input_host_press(&in, NK_UI_DEVICE_KEYBOARD_MOUSE, NK_UI_PAD_KEYBOARD, ev, 4) ==
+              0u,
+          "a second one from the same keyboard announces nothing");
+    (void)nk_ui_input_touch(&in, 10.0f, 10.0f, true, ev, 4);
+    (void)nk_ui_input_touch(&in, 10.0f, 10.0f, false, ev, 4);
+    n = nk_ui_input_host_press(&in, 5, NK_UI_PAD_LETTERS_A_SOUTH, ev, 4);
+    CHECK(n == 1u && ev[0].device == 5 && !nk_ui_input_touch_active(&in) &&
+              nk_ui_input_prompt_style(&in) == NK_UI_PROMPT_LETTERS_A_SOUTH,
+          "a pad button the host answers itself ends touch and shows the pad's glyphs");
+    CHECK(nk_ui_input_host_press(NULL, 5, NK_UI_PAD_LETTERS_A_SOUTH, ev, 4) == 0u,
+          "no input model, nothing written");
     (void)nk_ui_input_touch(&in, 10.0f, 10.0f, true, ev, 4);
     (void)nk_ui_input_touch(&in, 10.0f, 10.0f, false, ev, 4);
     (void)nk_ui_input_pointer(&in, 10.0f, 10.0f, true, ev, 4);
@@ -1926,6 +1945,57 @@ static int test_sdl_translation(void) {
             e = key_event(SDLK_SPACE, false, false, 0);
             (void)tr(&s, &e, 3.849 + 0.01 * (double)m);
         }
+    }
+    {
+        /* #4629: a press the player answers itself, before the UI sees it, ends touch. */
+        SDL_Event tap;
+        memset(&tap, 0, sizeof(tap));
+        tap.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        tap.button.which = SDL_TOUCH_MOUSEID;
+        tap.button.button = SDL_BUTTON_LEFT;
+        tap.button.down = true;
+        (void)tr(&s, &tap, 3.9);
+        tap.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        tap.button.down = false;
+        (void)tr(&s, &tap, 3.91);
+        e = key_event(SDLK_ESCAPE, true, false, 0);
+        e.key.scancode = SDL_SCANCODE_AC_BACK;
+        CHECK(nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
+                                         NK_UI_INPUT_MAX_EVENTS) == 0u &&
+                  nk_ui_input_touch_active(&s.input),
+              "the system's Back the host answers keeps touch");
+        e = key_event(SDLK_ESCAPE, true, true, 0);
+        CHECK(nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
+                                         NK_UI_INPUT_MAX_EVENTS) == 0u &&
+                  nk_ui_input_touch_active(&s.input),
+              "an OS key repeat is no press");
+        e = key_event(SDLK_ESCAPE, false, false, 0);
+        CHECK(nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
+                                         NK_UI_INPUT_MAX_EVENTS) == 0u &&
+                  nk_ui_input_touch_active(&s.input),
+              "a release is no press");
+        e = key_event(SDLK_ESCAPE, true, false, 0);
+        e.key.scancode = SDL_SCANCODE_ESCAPE;
+        n = nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
+                                       NK_UI_INPUT_MAX_EVENTS);
+        CHECK(n == 1u && g_out[0].type == NK_UI_EV_DEVICE && !nk_ui_input_touch_active(&s.input),
+              "Esc the host answers itself ends touch, with no Back");
+        tap.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        tap.button.down = true;
+        (void)tr(&s, &tap, 3.93);
+        tap.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        tap.button.down = false;
+        (void)tr(&s, &tap, 3.94);
+        e = pad_button(SDL_GAMEPAD_BUTTON_START, true);
+        n = nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
+                                       NK_UI_INPUT_MAX_EVENTS);
+        CHECK(n == 1u && g_out[0].type == NK_UI_EV_DEVICE && g_out[0].device == 41 &&
+                  !nk_ui_input_touch_active(&s.input),
+              "Start the host answers itself ends touch");
+        e = key_event(SDLK_ESCAPE, true, false, 0);
+        (void)tr(&s, &e, 3.95);
+        e = key_event(SDLK_ESCAPE, false, false, 0);
+        (void)tr(&s, &e, 3.96);
     }
     e = key_event(SDLK_Z, true, false, 0);
     CHECK(tr(&s, &e, 4.0) == 0u, "an unmapped key is ignored");

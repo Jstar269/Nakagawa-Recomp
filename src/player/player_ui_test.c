@@ -704,10 +704,21 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->key.down = true;
         return 1;
     }
+    if (strcmp(token, "KEY_CTRL_F") == 0) {
+        /* F with the left Ctrl held: the library's find box (#5024). */
+        event->type = SDL_EVENT_KEY_DOWN;
+        event->key.key = SDLK_F;
+        event->key.scancode = SDL_SCANCODE_F;
+        event->key.mod = SDL_KMOD_LCTRL;
+        event->key.down = true;
+        return 1;
+    }
     if (strncmp(token, "KEY_", 4) == 0 || strncmp(token, "PAD_", 4) == 0) {
         /* A key or pad button held across frames: KEY_<name>_HOLD presses it and keeps it down,
            KEY_<name>_REPEAT is the operating system's repeat of a key still down, and
-           KEY_<name>_UP lets go (the same with PAD_). Without a suffix a press is a whole tap. */
+           KEY_<name>_UP lets go. PAD_<name>_HOLD and PAD_<name>_UP are the same for a pad
+           button; a pad has no repeat of its own, so PAD_<name>_REPEAT is refused (#4832).
+           Without a suffix a press is a whole tap. */
         static const char *const suffixes[] = {"_HOLD", "_REPEAT", "_UP"};
         char base[64];
         size_t length = strlen(token);
@@ -1155,6 +1166,13 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
             printf("[PLAYER_UI_TEST] nickname_refused frame=%d refused=%d\n", frame_number,
                    nickname_refused);
             last_nickname_refused = nickname_refused;
+        }
+        /* Touch as the active input, each time it changes (#4629). */
+        static int last_touch = -1;
+        int touch = player_ui_nk_test_touch(g_ui_test_next_ui) ? 1 : 0;
+        if (touch != last_touch) {
+            printf("[PLAYER_UI_TEST] touch frame=%d active=%d\n", frame_number, touch);
+            last_touch = touch;
         }
         /* The library's find box (#2206) while it is open, in hex the same way. */
         const char *find = player_ui_nk_test_find(g_ui_test_next_ui);

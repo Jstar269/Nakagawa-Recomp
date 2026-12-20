@@ -529,6 +529,70 @@ static void check_card_texts(const NkUiDrawList *draw, const char *theme, const 
     }
 }
 
+/* #5006: a page's scroll bar thumb reads at 3:1 on its track and on the page, in every shipped
+   theme. The thumb and the track are the first rectangles drawn for their parts. */
+static void test_scroll_bar_thumb_contrast(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    const NkUiId page = 0x50u;
+    for (size_t index = 0u; index < launcher_theme_count(); ++index) {
+        const LauncherTheme *theme = launcher_theme_at(index);
+        const NkUiDrawList *draw = NULL;
+        NkUiTheme colors;
+        NkUiConfig config;
+        NkUiViewport viewport;
+        NkUiLayout layout;
+        uint32_t thumb = 0u;
+        uint32_t track = 0u;
+        NkUi *ui;
+        launcher_theme_colors(theme, &colors);
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &fixed;
+        config.theme = &colors;
+        ui = nk_ui_create(&config);
+        CHECK(ui != NULL);
+        if (ui == NULL) continue;
+        memset(&viewport, 0, sizeof(viewport));
+        viewport.pixel_w = 640;
+        viewport.pixel_h = 400;
+        viewport.display_scale = 1.0f;
+        viewport.text_size_pct = 100;
+        nk_ui_set_viewport(ui, &viewport);
+        memset(&layout, 0, sizeof(layout));
+        layout.width = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
+        layout.height = (NkUiSizing){NK_UI_SIZE_FIXED, 120.0f, 0.0f, 0.0f};
+        layout.direction = NK_UI_LAYOUT_COLUMN;
+        layout.scroll = true;
+        layout.scroll_bar = true;
+        for (int frame = 0; frame < 3; ++frame) {
+            nk_ui_begin(ui, 1.0);
+            if (nk_ui_begin_container(ui, page, &layout, NULL)) {
+                for (NkUiId id = 0x51u; id < 0x5Bu; ++id) {
+                    (void)nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW);
+                }
+                nk_ui_end_container(ui);
+            }
+            draw = nk_ui_end(ui);
+        }
+        for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+            if (draw->cmd[i].kind != NK_UI_DRAW_RECTANGLE) continue;
+            if (thumb == 0u &&
+                draw->cmd[i].element_id == nk_ui_child_id(page, NK_UI_SCROLLBAR_THUMB_PART)) {
+                thumb = draw->cmd[i].rgba_pm;
+            }
+            if (track == 0u &&
+                draw->cmd[i].element_id == nk_ui_child_id(page, NK_UI_SCROLLBAR_TRACK_PART)) {
+                track = draw->cmd[i].rgba_pm;
+            }
+        }
+        CHECK(thumb != 0u && track != 0u);
+        CHECK((thumb & 0xFFu) == 0xFFu && (track & 0xFFu) == 0xFFu);
+        check_contrast(theme->id, thumb, track, 3.0);
+        check_contrast(theme->id, thumb, colors.surface, 3.0);
+        nk_ui_destroy(ui);
+    }
+}
+
 static void test_card_text_contrast(void) {
     NkUiTextBackend fixed = nk_ui_text_fixed();
     const char *keys[4] = {NULL, NULL, NULL, NULL};
@@ -649,6 +713,7 @@ int main(void) {
     test_theme_date_rule();
     test_theme_colors();
     test_card_text_contrast();
+    test_scroll_bar_thumb_contrast();
     test_credits_table();
     if (g_failures != 0) {
         fprintf(stderr, "test_launcher_secret: %d failure(s)\n", g_failures);

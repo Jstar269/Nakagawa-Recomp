@@ -75,10 +75,8 @@ values as a guide for the launcher only.
 - **Controllers** the operating system exposes through SDL3 (Xbox, PlayStation and Switch-style pads): D-pad to move,
   the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs.
 - **Touch and focus.** After a tap, the launcher hides the focus ring and shows buttons you can tap in the prompt
-  bar. Some shortcuts change screens without changing the prompts. For example, if you tap Settings in the library
-  and press Esc, you can return to the library with the ring still hidden.
-- **Bringing the focus ring back.** If *Settings > Controls* is waiting for you to choose a new key or button,
-  finish or cancel that change first. Press an arrow key on its own or a direction on the D-pad to show the ring again.
+  bar. The next key or controller press, or a click, shows the ring again. Letters typed into the find box or the
+  nickname editor don't.
 - **Controller remapping for games.** *Settings > Controls* lets you rebind each PSP button to a gamepad input or a
   key, choose which stick is the PSP's analog stick, change the dead zones and trigger threshold, and calibrate the
   stick. A PSP button can have a main input and a second one. The input you press becomes the main input of the

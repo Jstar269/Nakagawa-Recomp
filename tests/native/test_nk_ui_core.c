@@ -1782,6 +1782,64 @@ static int test_modal_card_floats(void) {
     return 1;
 }
 
+/* A 100 px scrolling column (80) of ten rows that opts in to the page scroll bar, with a
+   dialog card (70) as wide as the window floating over it. */
+static const NkUiDrawList *draw_scroll_bar_page(NkUi *ui) {
+    NkUiLayout layout;
+    memset(&layout, 0, sizeof(layout));
+    layout.width = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
+    layout.height = (NkUiSizing){NK_UI_SIZE_FIXED, 100.0f, 0.0f, 0.0f};
+    layout.direction = NK_UI_LAYOUT_COLUMN;
+    layout.scroll = true;
+    layout.scroll_bar = true;
+    nk_ui_begin(ui, 37.0);
+    if (nk_ui_begin_container(ui, 80u, &layout, NULL)) {
+        for (NkUiId id = 81u; id < 91u; ++id) (void)nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW);
+        if (nk_ui_dialog_begin(ui, 70u, 640.0f)) {
+            (void)nk_ui_button(ui, 71u, "Card", 0u);
+            nk_ui_end_container(ui);
+        }
+        nk_ui_end_container(ui);
+    }
+    return nk_ui_end(ui);
+}
+
+/* #5006: a dialog draws over a page's scroll bar. The bar is painted as its container's
+   scissor closes, so it sits on its own page and under every floating card. */
+static int test_dialog_draws_over_page_scroll_bar(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    const NkUiDrawList *draw = NULL;
+    const NkUiId thumb = nk_ui_child_id(80u, NK_UI_SCROLLBAR_THUMB_PART);
+    uint32_t thumb_at = UINT32_MAX;
+    uint32_t card_at = UINT32_MAX;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create scroll bar context");
+    set_test_window(ui);
+    for (int frame = 0; frame < 3; ++frame) draw = draw_scroll_bar_page(ui);
+    CHECK(draw != NULL, "scroll bar page drawn");
+    for (uint32_t i = 0u; i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_RECTANGLE) continue;
+        if (cmd->element_id == thumb && thumb_at == UINT32_MAX) thumb_at = i;
+        if (cmd->element_id == 70u && card_at == UINT32_MAX) card_at = i;
+    }
+    CHECK(thumb_at != UINT32_MAX && card_at != UINT32_MAX,
+          "the page draws its scroll bar thumb and the dialog its card");
+    CHECK(card_at > thumb_at, "the dialog's card is drawn after the scroll bar, over it");
+    CHECK(draw->cmd[card_at].bounds[0] < draw->cmd[thumb_at].bounds[2] &&
+              draw->cmd[card_at].bounds[2] > draw->cmd[thumb_at].bounds[0] &&
+              draw->cmd[card_at].bounds[1] < draw->cmd[thumb_at].bounds[3] &&
+              draw->cmd[card_at].bounds[3] > draw->cmd[thumb_at].bounds[1],
+          "the card covers the bar");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
 /* The focus ring is a floating element on its control: drawn after every
    other command, and clipped by the scroll container the control is in. */
 static int test_focus_ring_floats(void) {
@@ -3736,7 +3794,8 @@ int main(int argc, char **argv) {
         !test_layout_errors_reported() || !test_pointer_hover_and_press() ||
         !test_pointer_respects_clip() || !test_scroll_container() || !test_held_click_is_not_a_drag() ||
         !test_draw_clips_nest() || !test_draw_text_runs_reused() ||
-        !test_modal_card_floats() || !test_focus_ring_floats() ||
+        !test_modal_card_floats() || !test_dialog_draws_over_page_scroll_bar() ||
+        !test_focus_ring_floats() ||
         !test_focus_ring_moves() || !test_focus_ring_waits_for_keys_after_touch() ||
         !test_prompt_bar_is_tappable_in_touch_mode() || !test_hover_fill_eases() || !test_tab_rule_slides() ||
         !test_wait_follows_motion() || !test_art_fades_in() ||

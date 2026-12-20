@@ -2999,6 +2999,10 @@ bool player_ui_nk_test_nickname_refused(const PlayerUiNk *player) {
     return player != NULL && player->nickname_open && player->nickname_refused;
 }
 
+bool player_ui_nk_test_touch(const PlayerUiNk *player) {
+    return player != NULL && nk_ui_input_touch_active(&player->input.input);
+}
+
 bool player_ui_nk_test_laid_out(const PlayerUiNk *player) {
     return player != NULL && player->ui != NULL && nk_ui_laid_out(player->ui);
 }
@@ -4078,8 +4082,9 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
             return true;
         }
     } else if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
-               /* A queued build can ask for tools over the library route. */
-               player->last_view != VIEW_PREREQ_CONSENT && player->last_view != VIEW_PREREQ_PROGRESS &&
+               /* Only on the library itself: a flow view (Settings, the build tools question
+                  a queued build asks, an error card) is drawn over the library route (#5024). */
+               !player_ui_nk_flow_view(player->last_view) &&
                nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY &&
                player->library_game_total > 0u &&
                (event->key.key == SDLK_SLASH ||
@@ -4256,6 +4261,15 @@ void player_ui_nk_note_gamepad(PlayerUiNk *player, uint32_t which, bool connecte
     event.type = connected ? SDL_EVENT_GAMEPAD_ADDED : SDL_EVENT_GAMEPAD_REMOVED;
     event.gdevice.which = (SDL_JoystickID)which;
     (void)player_ui_nk_handle_event(player, &event);
+}
+
+void player_ui_nk_note_host_press(PlayerUiNk *player, const SDL_Event *event) {
+    NkUiEvent noted[NK_UI_INPUT_MAX_EVENTS];
+    size_t count;
+    if (player == NULL || event == NULL || !player->ready) return;
+    count = nk_ui_sdl_input_host_press(&player->input, event, noted,
+                                       sizeof(noted) / sizeof(noted[0]));
+    for (size_t i = 0u; i < count; ++i) nk_ui_push_event(player->ui, &noted[i]);
 }
 
 static PlayerUiTier player_ui_record_tier(const PlayerUiCompatibilityRecord *record) {
