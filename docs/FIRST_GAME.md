@@ -179,6 +179,9 @@ If the game stays on a black screen, return to the player window and open the ru
 button stops the game immediately. If the player opens a confirmation instead, choose **Stop game** again to
 confirm.
 
+The game plays its sound on the Windows default output device. If the sound comes from a controller or the wrong
+speakers, choose another output device in the Windows sound settings.
+
 ### Turn on Ace mode
 
 Hot Shots Tennis has an Ace package that targets one game update per guest VBLANK instead of one every two. At
