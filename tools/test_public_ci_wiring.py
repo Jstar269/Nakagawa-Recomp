@@ -2043,6 +2043,8 @@ _NATIVE_SERIAL_GATES = {
         'python tools/shader_embed.py verify --shader-set psp --recompile --glslc "$sdk_dir/1.4.363.0/x86_64/bin/glslc"',
     "Configure, build, and test CMake Linux player": 'ctest --test-dir "$player_build" --output-on-failure',
     "Build the CMake Linux Release configuration": "-DBUILD_PLAYER=ON -DCMAKE_BUILD_TYPE=Release",
+    "Build the CMake Linux player against the bootstrapped SDL3":
+        'cmake --build "$bootstrap_build" --parallel 2 --target SDL3-shared nakagawa_player',
     "Run the pinned gu-cube player smoke":
         "python -m unittest -v tools.test_homebrew_corpus.CorpusRuntimeSmokeTests.test_gu_cube_runtime_smoke",
     "Build and run the Linux showcase headlessly": "make CC=gcc showcase-linux",
@@ -2191,6 +2193,35 @@ class NativeToolsPartitionTests(unittest.TestCase):
         self.assertNotIn("nakagawa-cmake-player", step)
         for prerequisite in ("Install the pinned SDL3 into the Linux prefix",
                              "Install and verify pinned SDL3_ttf and shaping libraries"):
+            self.assertLess(self.names.index(prerequisite), self.names.index(name))
+
+    def test_the_player_builds_against_the_sdl3_the_bootstrap_downloads(self) -> None:
+        """#4118: no hosted job configured NK_BOOTSTRAP_SDL3=ON, so the next change that lets the
+        project's -Werror reach the bootstrapped SDL3's sources again (#3614) would be found by a user.
+        The player part builds that SDL3 and the player in a tree of their own. The pinned SDL3 and
+        SDL3_ttf this job installs would be found first, so both lookups are turned off, the configure
+        must report the bootstrap, and the build names the bootstrapped library's target."""
+        name = "Build the CMake Linux player against the bootstrapped SDL3"
+        self.assertEqual(self.part_of(name), "player")
+        raw = _required(self.steps[name], f"missing {name!r}")
+        self.assertEqual([line.strip() for line in raw if line.strip().startswith("if:")],
+                         ["if: matrix.part == 'player'"])
+        step = "\n".join(line.strip() for line in raw)
+        for required in ("set -euo pipefail", 'bootstrap_build="$RUNNER_TEMP/nakagawa-cmake-bootstrap-sdl3"',
+                         'cmake -S . -B "$bootstrap_build" -G Ninja',
+                         "-DCMAKE_C_COMPILER=gcc -DBUILD_PLAYER=ON -DNK_BOOTSTRAP_SDL3=ON",
+                         "-DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON -DCMAKE_DISABLE_FIND_PACKAGE_SDL3_ttf=ON",
+                         'cmake --build "$bootstrap_build" --parallel 2 --target SDL3-shared nakagawa_player'):
+            self.assertIn(required, step)
+        self.assertNotIn("CMAKE_PREFIX_PATH", step)
+        self.assertNotIn("continue-on-error", step)
+        # The configure says it bootstraps the version CMakeLists.txt pins, and the step requires that line.
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        pinned = _matched(re.search(r'bootstrapping pinned official release SDL3 ([0-9.]+)"', cmake)).group(1)
+        self.assertIn(f'grep -Fq "bootstrapping pinned official release SDL3 {pinned}"', step)
+        self.assertLess(step.index("bootstrapping pinned official release SDL3"), step.index("cmake --build"))
+        for prerequisite in ("Install the pinned SDL3 into the Linux prefix",
+                             "Build the CMake Linux Release configuration"):
             self.assertLess(self.names.index(prerequisite), self.names.index(name))
 
     def test_every_serial_gate_runs_in_exactly_one_declared_part_with_its_command(self) -> None:
@@ -3947,6 +3978,7 @@ class CoverageWiringTests(unittest.TestCase):
             "clang sanitizer builds; native-core-tests measures the same harness",
         "Configure, build, and test CMake Linux player": "an end-to-end player route",
         "Build the CMake Linux Release configuration": "compiles only",
+        "Build the CMake Linux player against the bootstrapped SDL3": "compiles only",
         "Run the pinned gu-cube player smoke": "an end-to-end player route",
         "Build and run the Linux showcase headlessly": "an end-to-end player route",
         "Build and run the profile-zero production route on Linux": "an end-to-end route",

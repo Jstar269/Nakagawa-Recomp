@@ -2175,6 +2175,23 @@ jobs:
             -DBUILD_PLAYER=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build "$release_build" --parallel 2
 
+      # NK_BOOTSTRAP_SDL3 downloads the SDL3 release CMakeLists.txt pins (URL and SHA-256) and builds
+      # it inside the player's tree, for a user without an SDL3 package. No job built that SDL3, so a
+      # change that lets the project's -Werror reach SDL's sources again (#3614) would be found by a
+      # user (#4118). This tree builds it and the player. The pinned SDL3 and SDL3_ttf installed
+      # above would be found first, so both lookups are off, and the configure must say it bootstraps.
+      - name: Build the CMake Linux player against the bootstrapped SDL3
+        if: matrix.part == 'player'
+        run: |
+          set -euo pipefail
+          bootstrap_build="$RUNNER_TEMP/nakagawa-cmake-bootstrap-sdl3"
+          cmake -S . -B "$bootstrap_build" -G Ninja \
+            -DCMAKE_C_COMPILER=gcc -DBUILD_PLAYER=ON -DNK_BOOTSTRAP_SDL3=ON \
+            -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON -DCMAKE_DISABLE_FIND_PACKAGE_SDL3_ttf=ON \
+            | tee "$RUNNER_TEMP/bootstrap-sdl3-configure.log"
+          grep -Fq "bootstrapping pinned official release SDL3 3.4.22" "$RUNNER_TEMP/bootstrap-sdl3-configure.log"
+          cmake --build "$bootstrap_build" --parallel 2 --target SDL3-shared nakagawa_player
+
       - name: Run the pinned gu-cube player smoke
         if: matrix.part == 'routes'
         env:

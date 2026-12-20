@@ -625,7 +625,14 @@ gate runs in exactly one part with the command it had in the serial job:
   runs `gpu-coherence-twin-mutants` on lavapipe: its fourteen mutants each build their own
   coherence selftest, which is too long for every run.
 - `player`: present pacing, the player UI tests and regressions, the CMake player and its
-  Release build, the showcase and the two player smokes that stage its ISO.
+  Release build, the showcase and the two player smokes that stage its ISO. A third CMake tree
+  configures with `NK_BOOTSTRAP_SDL3=ON`, with the SDL3 and SDL3_ttf package lookups off so that
+  the pinned installs are not found, and builds `SDL3-shared` and `nakagawa_player` against the
+  SDL3 release the bootstrap downloads and checks by its SHA-256: no other job builds that SDL3, so
+  a change that let the project's `-Werror` reach its sources again (#3614) would otherwise be
+  found by a user ([#4118](https://github.com/Jstar269/nakagawa-recomp/issues/4118)). The step
+  fails unless the configure reports the bootstrap; it downloads from `github.com`, as the other
+  pinned downloads of this job do.
 
 The `routes` part builds the pinned PSPSDK `gu-cube` sample offline and runs it through a fresh
 native player profile under Xvfb and lavapipe. It checks the refused filename, package validation,
