@@ -1822,9 +1822,6 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             (void)player_ui_wizard_save_title(app);
             if (app->active_view != VIEW_ERROR) player_app_wizard_cancel(app);
             break;
-        case PLAYER_UI_WIZARD_TOGGLE_ONLINE:
-            player_app_set_online_mode(app, !app->settings.online_mode);
-            break;
         case PLAYER_UI_WIZARD_TOGGLE_DEVELOPER:
             player_app_set_developer_mode(app, !app->settings.developer_mode);
             break;
@@ -3237,9 +3234,6 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE: (void)player_app_local_play_card_host(app); break;
         case PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW: player_app_online_play_not_now(app); break;
         case PLAYER_UI_SETTINGS_NEW_CONSOLE_ID: player_online_play_new_console_id(app); break;
-        case PLAYER_UI_SETTINGS_TOGGLE_ONLINE:
-            player_app_set_online_mode(app, !app->settings.online_mode);
-            break;
         case PLAYER_UI_SETTINGS_TOGGLE_NEWS:
             player_app_toggle_online_feature(app, 0);
             if (!app->settings.online_news) player_news_clear(app);

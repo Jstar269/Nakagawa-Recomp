@@ -14951,7 +14951,7 @@ static void test_news_consent(void) {
 
     assert(player_app_load_settings(app, path) == NK_OK);
     assert(!app->settings.online_news && "v0.0.1 stored news does not grant consent");
-    assert(!app->settings.online_mode && app->settings.online_reports);
+    assert(app->settings.online_reports);
     assert(versioned_file_equals(path, fixture));
 
     assert(player_app_save_settings(app, path) == NK_OK);
@@ -14983,7 +14983,7 @@ static void test_news_consent(void) {
         write_text_file(path, json);
         assert(player_app_load_settings(app, path) == NK_OK);
         assert(!app->settings.online_news);
-        assert(app->settings.online_mode && app->settings.online_reports);
+        assert(app->settings.online_reports);
     }
     write_text_file(path, "{\"schema_version\": 2, \"online_news\": true, \"news_area_version\": 2}");
     assert(player_app_load_settings(app, path) == NK_OK && app->settings.online_news);
@@ -33072,15 +33072,14 @@ int main(int argc, char **argv) {
         /* Online and developer options: all off by default (#4834). Settings saved by this
            build keep each option's value, and none of them moves network_mode off offline. */
         player_app_init(s_app2);
-        assert(!s_app2->settings.online_mode && !s_app2->settings.developer_mode);
+        assert(!s_app2->settings.developer_mode);
         assert(!s_app2->settings.online_news && !s_app2->settings.online_reports);
-        s_app2->settings.online_mode = true;
         s_app2->settings.online_news = true;
         s_app2->settings.developer_mode = true;
         assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
         player_app_init(s_app2);
         assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
-        assert(s_app2->settings.online_mode && s_app2->settings.developer_mode);
+        assert(s_app2->settings.developer_mode);
         assert(s_app2->settings.online_news && !s_app2->settings.online_reports);
         s_app2->settings.online_news = false;
         s_app2->settings.online_reports = true;
@@ -33100,7 +33099,6 @@ int main(int argc, char **argv) {
                 const char *key;
                 bool on;
             } network_options[] = {
-                {"online_mode", s_app2->settings.online_mode},
                 {"online_news", s_app2->settings.online_news},
                 {"online_reports", s_app2->settings.online_reports},
                 {"online_play", s_app2->settings.online_play},
@@ -33148,11 +33146,38 @@ int main(int argc, char **argv) {
         }
         write_text_file(test_settings_path,
                         "{\"schema_version\": 2, \"network_mode\": \"online\", "
-                        "\"online_mode\": \"yes\", \"developer_mode\": 1}");
+                        "\"developer_mode\": 1}");
         player_app_init(s_app2);
         assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
-        assert(!s_app2->settings.online_mode && !s_app2->settings.developer_mode);
+        assert(!s_app2->settings.developer_mode);
         assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
+
+        /* The Online mode setting was removed (#4834): a file that still has "online_mode", on or
+           of any type, loads without error, the key changes nothing else, and a save does not
+           write it back. */
+        {
+            static const char *const old_values[] = {"true", "false", "\"yes\""};
+            for (size_t k = 0; k < sizeof(old_values) / sizeof(old_values[0]); ++k) {
+                char old_file[256];
+                char *saved;
+                int wrote = snprintf(old_file, sizeof(old_file),
+                                     "{\"schema_version\": 2, \"online_mode\": %s, "
+                                     "\"online_news\": true, \"news_area_version\": 1, "
+                                     "\"developer_mode\": true}",
+                                     old_values[k]);
+                assert(wrote > 0 && (size_t)wrote < sizeof(old_file));
+                write_text_file(test_settings_path, old_file);
+                player_app_init(s_app2);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(s_app2->settings.online_news && s_app2->settings.developer_mode);
+                assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
+                assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+                saved = read_text_file(test_settings_path);
+                assert(saved != NULL && strstr(saved, "online_mode") == NULL);
+                assert(strstr(saved, "\"online_news\": true") != NULL);
+                free(saved);
+            }
+        }
 
         /* Online play (#1139): off by default on socom.cc. The consent card is the only way to
            turn it on: the switch opens the card for the server in use, and only TURN ON on the
@@ -33968,23 +33993,20 @@ int main(int argc, char **argv) {
         assert(!dev->dev_log.inspect_layout);
         dev->settings.developer_mode = true;
         dev->active_view = VIEW_ONLINE_SETTINGS;
-        dev->settings.online_mode = true;
 
         /* The wizard step: Welcome -> Options -> Select game, and skipping
-           turns both off. Every first run passes through it: it needs no game. */
+           turns developer mode off. Every first run passes through it: it needs no game. */
         dev->active_view = VIEW_SETUP_WIZARD;
         dev->wizard.step = WIZARD_STEP_WELCOME;
         player_app_wizard_next(dev);
         assert(dev->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
         player_app_wizard_skip_options(dev);
         assert(dev->wizard.step == WIZARD_STEP_SELECT_GAME);
-        assert(!dev->settings.online_mode && !dev->settings.developer_mode);
+        assert(!dev->settings.developer_mode);
         player_app_wizard_back(dev);
         assert(dev->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
-        player_app_set_online_mode(dev, true);
         player_app_wizard_next(dev);
         assert(dev->wizard.step == WIZARD_STEP_SELECT_GAME);
-        assert(dev->settings.online_mode);
         assert(dev->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
         free(dev);
     }
