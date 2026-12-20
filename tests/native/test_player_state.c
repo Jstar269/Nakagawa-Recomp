@@ -15707,17 +15707,16 @@ static void test_homebrew_stop_cards_name_their_limit(void) {
     assert(player_error_offers_report(&app->last_error));
 
     /* #5083: no presenter could open the game window, so the game was not started. The card
-       says so, says what to check (a display, a graphics driver with Vulkan) and points at the
-       log, never a feature the game needed or a lost device, and still offers Restart game and
-       a report. */
+       says so and says what to check (a display, a graphics driver with Vulkan), never a feature
+       the game needed or a lost device, and still offers Restart game and a report; Copy
+       details carries the log (the owner's wording, 2026-12-19). */
     player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", "window-unavailable", 0u,
                                    2, 300u, "ULUS10041", NULL);
     assert(strcmp(app->last_error.title, "Game window couldn't open") == 0);
-    assert(strstr(app->last_error.message, "wasn't started") != NULL);
+    assert(strstr(app->last_error.message, "didn't start") != NULL);
     assert(strstr(app->last_error.message, "display is connected") != NULL);
     assert(strstr(app->last_error.message, "Vulkan") != NULL);
     assert(strstr(app->last_error.message, "Restart game") != NULL);
-    assert(strstr(app->last_error.message, "log file") != NULL);
     assert(strstr(app->last_error.message, "can't run yet") == NULL);
     assert(strstr(app->last_error.message, "graphics device stopped") == NULL);
     assert(strcmp(app->last_error.boundary_text,
