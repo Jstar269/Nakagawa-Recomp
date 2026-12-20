@@ -3469,6 +3469,8 @@ static bool player_ui_action_names_game(const PlayerUiAction *action) {
     }
 }
 
+static void player_calibration_bind(PlayerRun *run, const PlayerApp *app);
+
 static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
                                      const PlayerUiAction *action) {
     int index;
@@ -3501,6 +3503,9 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     if (action->kind == PLAYER_UI_ACTION_CONTROLLER) {
         player_ui_controller_apply(app, (PlayerUiControllerOp)action->primary,
                                    action->title_index);
+        if ((PlayerUiControllerOp)action->primary == PLAYER_UI_CONTROLLER_CALIBRATE) {
+            player_calibration_bind(run, app);
+        }
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_DEVELOPER_LOG) {
@@ -6640,10 +6645,9 @@ struct PlayerRun {
        Every connected controller is open and works (#4982); SDL keeps that set. */
     SDL_Gamepad *gamepad;
     SDL_JoystickID gamepad_logged;   /* the pad the log last named as in use */
-    /* The pad a guided calibration reads, the one in use as it started (0: none); set while
-       calibration_pad_set. Another pad used meanwhile never joins its samples. */
+    /* The pad a guided calibration reads, the one in use as Calibrate was chosen (0: none).
+       Another pad used meanwhile never joins its samples. */
     SDL_JoystickID calibration_pad;
-    bool calibration_pad_set;
     NkAch *achievements;
     /* The bridge is entered from this thread and from the guest-memory channel's frame service
        (player_ach_serve_frame); achievements_lock is the lock it was given, and it also guards
@@ -10044,6 +10048,15 @@ static void player_frame_requests(PlayerRun *run) {
 #define PLAYER_CALIBRATION_MAX_STEP_MS 100u
 
 /* The running game and the window handoff to it, and the controller's live input. */
+/* Calibrate starts a calibration on the pad in use as it is chosen. The sampling reads that
+   pad until the calibration ends, though a press of another pad, even in the next event
+   batch, makes that pad the one in use (#4980). */
+static void player_calibration_bind(PlayerRun *run, const PlayerApp *app) {
+    if (run == NULL) return;
+    run->calibration_pad = run->gamepad && input_settings_is_calibrating(&app->input_settings)
+        ? SDL_GetGamepadID(run->gamepad) : 0;
+}
+
 static void player_frame_game_session(PlayerRun *run) {
     PlayerApp *app = &run->app;
     /* The launcher music follows the launch: a starting game fades it out, and
@@ -10123,21 +10136,18 @@ static void player_frame_game_session(PlayerRun *run) {
     }
 
     /* Live input sampling for controller settings monitor (#357). A guided calibration reads
-       the pad it started on all through, though another pad's press or move makes that pad
-       the one in use: its rest and extremes come from one stick (#4980). If that pad goes,
-       the calibration is cancelled rather than finished on another. */
+       only the pad Calibrate recorded (player_calibration_bind), though another pad's press
+       or move makes that pad the one in use: its rest and extremes come from one stick
+       (#4980). If that pad goes, the calibration is cancelled rather than finished on
+       another. */
     SDL_Gamepad *sampled = run->gamepad;
     if (!input_settings_is_calibrating(&app->input_settings)) {
-        run->calibration_pad_set = false;
-    } else if (!run->calibration_pad_set) {
-        run->calibration_pad_set = true;
-        run->calibration_pad = run->gamepad ? SDL_GetGamepadID(run->gamepad) : 0;
-    }
-    if (run->calibration_pad_set) {
+        run->calibration_pad = 0;
+    } else {
         sampled = run->calibration_pad ? SDL_GetGamepadFromID(run->calibration_pad) : NULL;
         if (run->calibration_pad && !sampled) {
             input_settings_cancel_calibration(&app->input_settings);
-            run->calibration_pad_set = false;
+            run->calibration_pad = 0;
             printf("[PLAYER] Calibration cancelled: its controller was disconnected\n");
         }
     }
