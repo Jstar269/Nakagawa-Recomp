@@ -1187,6 +1187,28 @@ def cheats_base0_evidence_failure(cheats_on: str, cheats_off: str, frames: int,
     return None
 
 
+def _check_cheats_stamps(boot_path: Path, flight_path: Path, applied: bool) -> None:
+    tools = str(ROOT / "tools")
+    if tools not in sys.path:
+        sys.path.append(tools)
+    import boot_gate
+    import flight_diff
+
+    boot = boot_gate.parse_log(str(boot_path))
+    reasons = ["cheats-applied-run"] if applied else []
+    if boot["disqualifyingReasons"] != reasons:
+        raise RuntimeError(f"cheats boot gate returned {boot['disqualifyingReasons']!r}, expected {reasons!r}")
+    count = sum(event.get("phase") == "cheats_applied" for event in boot["events"])
+    if count != int(applied):
+        raise RuntimeError(f"cheats boot event count was {count}, expected {int(applied)}")
+    flight = json.loads(flight_path.read_text(encoding="utf-8"))
+    flight_diff.validate_bundle(flight)
+    stamp = flight["runtime"].get("enhancements")
+    expected = {"cheats_applied": True} if applied else None
+    if stamp != expected:
+        raise RuntimeError(f"cheats flight stamp was {stamp!r}, expected {expected!r}")
+
+
 def cheats_base0(build_dir: Path) -> int:
     """Run the guest built at base 0 with a CWCheat file, then without cheats (#2639).
 
@@ -1201,14 +1223,20 @@ def cheats_base0(build_dir: Path) -> int:
         executable = (build_dir / BASE0_ARTIFACT_STEM).resolve()
     image_path = (build_dir / f"{BASE0_ARTIFACT_STEM}_image.bin").resolve()
     cheat_file = build_dir / "cheats-base0.ini"
-    write_if_changed(cheat_file, cheats_base0_file().encode("ascii"))
+    codes = cheats_base0_file()
+    write_if_changed(cheat_file, codes.encode("ascii"))
+    refused_file = build_dir / "cheats-base0-refused.ini"
+    # Skip the data cheat, leaving the code and outside-image refusals.
+    write_if_changed(refused_file, "".join(codes.splitlines(keepends=True)[2:]).encode("ascii"))
     outputs = {}
-    for cheats in (True, False):
+    for tag, selected, switched_on, applied in (("cheats-on", cheat_file, True, True),
+                                                ("cheats-off", cheat_file, False, False),
+                                                ("cheats-refused", refused_file, True, False)):
         command = [
             str(executable), "--image", str(image_path), "0x00000000", "0x00000000",
             "none", "none", "--sched", "--gui",
             *(f"--expect-u32=0x{address:08x}:0x{value:08x}"
-              for address, value in cheats_base0_expectations(frames, cheats)),
+              for address, value in cheats_base0_expectations(frames, applied)),
         ]
         env = os.environ.copy()
         env.update({
@@ -1217,31 +1245,49 @@ def cheats_base0(build_dir: Path) -> int:
             "SDL_AUDIO_DRIVER": "dummy",
             "SDL_AUDIODRIVER": "dummy",
             "SR_VIDEO": "offscreen",
-            "SR_CHEATS": "1" if cheats else "0",
-            "SR_CHEATS_FILE": str(cheat_file),
+            "SR_CHEATS": "1" if switched_on else "0",
+            "SR_CHEATS_FILE": str(selected),
+            "SR_FLIGHT": "ge,present;128",
         })
         # The file has no _S line, so it is for whatever disc the run names; a run that
         # records, replays or is an acceptance checkpoint refuses every cheat.
         for key in ("SR_DISC_ID", "SR_RECORD", "SR_REPLAY", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES",
-                    "SR_VIDEOREC_DIR", "SR_TEX_DUMP"):
+                    "SR_VIDEOREC_DIR", "SR_TEX_DUMP", "SR_CHEATS_CHOICES", "SR_ACE", "SR_EXPERIMENTAL_60HZ",
+                    "SR_PRESENT_UPSCALE", "SR_MOVIE_UPSCALE", "SR_FLIGHT_TRIGGER", "SR_WATCH",
+                    "SR_EXIT_AT_VBLANK", "SR_LOADSTATE", "SR_SAVESTATE_DIR", "SR_BOOT_EVENT_FILE"):
             env.pop(key, None)
-        completed = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
-        tag = "cheats-on" if cheats else "cheats-off"
+        with tempfile.TemporaryDirectory(prefix=f"{tag}-", dir=build_dir) as temp:
+            boot_path = Path(temp) / "boot.log"
+            flight_path = Path(temp) / "flight.json"
+            env["SR_FLIGHT_OUTPUT"] = str(flight_path)
+            completed = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True,
+                                       timeout=120, check=False)
+            if completed.returncode == 0:
+                # The display-flip milestone is written to stderr by the HLE.
+                boot_path.write_text(completed.stderr, encoding="utf-8")
+                try:
+                    _check_cheats_stamps(boot_path, flight_path, applied)
+                except (OSError, ValueError, RuntimeError):
+                    sys.stderr.write(completed.stdout + completed.stderr)
+                    raise
         write_if_changed(build_dir / f"{BASE0_ARTIFACT_STEM}.{tag}.stdout.log",
                          completed.stdout.encode("utf-8"))
         write_if_changed(build_dir / f"{BASE0_ARTIFACT_STEM}.{tag}.stderr.log",
                          completed.stderr.encode("utf-8"))
-        outputs[cheats] = completed.stdout + completed.stderr
+        outputs[tag] = completed.stdout + completed.stderr
         if completed.returncode != 0:
-            sys.stderr.write(outputs[cheats])
+            sys.stderr.write(outputs[tag])
             raise RuntimeError(f"base-0 runtime with {tag} exited {completed.returncode}")
-    if failure := cheats_base0_evidence_failure(outputs[True], outputs[False], frames,
+    if failure := cheats_base0_evidence_failure(outputs["cheats-on"], outputs["cheats-off"], frames,
                                                 cheat_file.name):
-        sys.stderr.write(outputs[True] + outputs[False])
+        sys.stderr.write(outputs["cheats-on"] + outputs["cheats-off"])
         raise RuntimeError(f"base-0 cheats evidence {failure}")
+    if "0 on, 2 refused, 0 off, 0 for other discs" not in outputs["cheats-refused"]:
+        raise RuntimeError("the refused-only run did not reject both cheats")
     print(
         f"DISPLAY_SMOKE_CHEATS-BASE0 status=PASS frames={frames} on=1 refused=2 "
-        f"data=0x{IMAGE_SIZE - 4:08x} psp_data=0x{PSP_IMAGE_BASE + IMAGE_SIZE - 4:08x}"
+        f"data=0x{IMAGE_SIZE - 4:08x} psp_data=0x{PSP_IMAGE_BASE + IMAGE_SIZE - 4:08x} "
+        "evidence=applied-off-refused"
     )
     return 0
 

@@ -2534,15 +2534,18 @@ class TestPresenterContract(unittest.TestCase):
                 "cheats-base0.ini"),
         )
 
-    def test_cheats_base0_runs_the_base_zero_image_with_and_without_cheats(self):
+    def test_cheats_base0_runs_the_base_zero_image_with_applied_off_and_refused_cheats(self):
         gen = display_generator
         calls = []
 
         def fake_run(command, **kwargs):
             env = dict(kwargs["env"])
             calls.append((list(command), env, kwargs["cwd"]))
-            return subprocess.CompletedProcess(
-                command, 0, "", self._cheats_base0_output(env["SR_CHEATS"] == "1"))
+            refused = Path(env["SR_CHEATS_FILE"]).stem.endswith("-refused")
+            output = self._cheats_base0_output(env["SR_CHEATS"] == "1" and not refused)
+            if refused:
+                output += "CHEATS: cheats-base0-refused.ini: 0 on, 2 refused, 0 off, 0 for other discs\n"
+            return subprocess.CompletedProcess(command, 0, "", output)
 
         ambient = {
             "SR_DISC_ID": "ULUS-12345", "SR_RECORD": "run.nkrec", "SR_REPLAY": "run.nkrec",
@@ -2558,8 +2561,10 @@ class TestPresenterContract(unittest.TestCase):
             (build_dir / f"{gen.BASE0_ARTIFACT_STEM}_image.bin").write_bytes(b"image")
             with mock.patch.dict(os.environ, ambient), mock.patch.object(
                 gen.subprocess, "run", side_effect=fake_run
-            ), contextlib.redirect_stdout(io.StringIO()) as out:
+            ), mock.patch.object(gen, "_check_cheats_stamps") as stamps, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(gen.cheats_base0(build_dir), 0)
+            self.assertEqual([call.args[2] for call in stamps.call_args_list], [True, False, False])
             cheat_file = build_dir / "cheats-base0.ini"
             self.assertEqual(cheat_file.read_text(encoding="ascii"), gen.cheats_base0_file())
             logs = sorted(path.name for path in build_dir.glob("*.log"))
@@ -2573,19 +2578,24 @@ class TestPresenterContract(unittest.TestCase):
                 gen.subprocess, "run",
                 side_effect=lambda command, **kwargs: subprocess.CompletedProcess(
                     command, 0, "", self._cheats_base0_output(False)),
-            ), contextlib.redirect_stderr(io.StringIO()) as err:
+            ), mock.patch.object(gen, "_check_cheats_stamps"), contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(gen.main(["cheats-base0", "--build-dir", str(build_dir)]), 1)
             self.assertIn("DISPLAY_SMOKE_CHEATS-BASE0 status=FAIL: base-0 cheats evidence cheats on: omits",
                           err.getvalue())
         self.assertIn("DISPLAY_SMOKE_CHEATS-BASE0 status=PASS frames=1 on=1 refused=2", out.getvalue())
-        self.assertEqual([env["SR_CHEATS"] for _, env, _ in calls], ["1", "0"])
+        self.assertEqual([env["SR_CHEATS"] for _, env, _ in calls], ["1", "0", "1"])
         self.assertEqual(logs, [
             f"{gen.BASE0_ARTIFACT_STEM}.cheats-off.stderr.log",
             f"{gen.BASE0_ARTIFACT_STEM}.cheats-off.stdout.log",
             f"{gen.BASE0_ARTIFACT_STEM}.cheats-on.stderr.log",
             f"{gen.BASE0_ARTIFACT_STEM}.cheats-on.stdout.log",
+            f"{gen.BASE0_ARTIFACT_STEM}.cheats-refused.stderr.log",
+            f"{gen.BASE0_ARTIFACT_STEM}.cheats-refused.stdout.log",
         ])
-        for cheats, (command, env, cwd) in zip((True, False), calls, strict=True):
+        for (cheats, fixture), (command, env, cwd) in zip(
+            ((True, cheat_file), (False, cheat_file), (False, build_dir / "cheats-base0-refused.ini")),
+            calls, strict=True,
+        ):
             self.assertEqual(command[1:9], [
                 "--image", str((build_dir / f"{gen.BASE0_ARTIFACT_STEM}_image.bin").resolve()),
                 "0x00000000", "0x00000000", "none", "none", "--sched", "--gui",
@@ -2594,7 +2604,8 @@ class TestPresenterContract(unittest.TestCase):
                 f"--expect-u32=0x{address:08x}:0x{value:08x}"
                 for address, value in gen.cheats_base0_expectations(1, cheats)
             ])
-            self.assertEqual(Path(env["SR_CHEATS_FILE"]), cheat_file.resolve())
+            self.assertEqual(Path(env["SR_CHEATS_FILE"]), fixture.resolve())
+            self.assertEqual(env["SR_FLIGHT"], "ge,present;128")
             self.assertEqual(env["SR_VIDEO"], "offscreen")
             for selector in ("SDL_VIDEO_DRIVER", "SDL_VIDEODRIVER", "SDL_AUDIO_DRIVER", "SDL_AUDIODRIVER"):
                 self.assertEqual(env[selector], "dummy")

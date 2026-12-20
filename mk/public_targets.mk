@@ -56,6 +56,7 @@ PUBLIC_TARGETS := \
 	display-smoke-anime4k \
 	display-smoke-quit \
 	display-smoke-player \
+	display-smoke-player-cheats \
 	display-smoke-clean \
 	title-qualification \
 	title-qualification-smoke \
@@ -300,6 +301,7 @@ HELP_DESCRIPTION_display-smoke-anime4k := compare the display smoke with the Ani
 HELP_DESCRIPTION_display-smoke-fsr1 := compare the display smoke with the FSR 1 presentation upscaler off and on (needs a Vulkan device)
 HELP_DESCRIPTION_display-smoke-quit := close the display smoke window mid-run and check the orderly quit
 HELP_DESCRIPTION_display-smoke-player := build the player and run display smoke
+HELP_DESCRIPTION_display-smoke-player-cheats := apply a cheat chosen in the player and check the Vulkan marker
 HELP_DESCRIPTION_display-smoke-clean := remove display smoke artifacts
 HELP_DESCRIPTION_title-qualification := validate public title manifests, input profiles and staging declarations
 HELP_DESCRIPTION_title-qualification-smoke := launch the public display fixture through the native player and write its bring-up report

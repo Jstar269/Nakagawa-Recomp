@@ -262,6 +262,12 @@ display-smoke-quit:
 display-smoke-player: player display-smoke-run
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) run-player --build-dir $(DISPLAY_SMOKE_DIR)
 
+# The placed file, saved choice and drawn marker need a window with Vulkan and UI fonts.
+.PHONY: display-smoke-player-cheats
+display-smoke-player-cheats: private export NK_DISPLAY_SMOKE_PLAYER_CHEATS := 1
+display-smoke-player-cheats:
+	"$(PYTHON)" -m unittest -v tools.test_player_package_route.TestPlayerPackageRoute.test_player_cheats_file_choice_reaches_windowed_guest
+
 display-smoke-clean:
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_DIR) clean
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_RECORD_DIR) clean

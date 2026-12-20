@@ -189,6 +189,17 @@ class BootGateTests(unittest.TestCase):
                 self.assertTrue(result["ok"], result["disqualifyingReasons"])
                 self.assertFalse(result["timingPackage"])
 
+    def test_applied_cheats_are_never_boot_evidence(self) -> None:
+        boot = self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=9)]
+        for prior in ([], ["CHEATS: cheats.ini: 0 on, 1 refused, 0 off, 0 for other discs\n"],
+                      ["CHEATS: cheats.ini: 1 on, 0 refused, 0 off, 0 for other discs\n"]):
+            with self.subTest(prior=prior):
+                self.assertTrue(self.parse(prior + boot)["ok"])
+        result = self.parse(boot + [event("cheats_applied")])
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["cheatsApplied"])
+        self.assertEqual(result["disqualifyingReasons"], ["cheats-applied-run"])
+
     def test_present_upscale_run_is_never_boot_evidence(self) -> None:
         # SR_PRESENT_UPSCALE=fsr1 (#1273) enhances the window; src/rt/gui.c stamps the run with
         # an ACE_MODE line and a phase=present_upscale boot event, so a clean boot still fails.
