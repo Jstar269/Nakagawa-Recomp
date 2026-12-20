@@ -796,6 +796,196 @@ def rule_admits_test_file(path: str, blobs: dict[str, bytes]) -> bool:
     return rule_refusal_for_test_file(path, blobs) is None
 
 
+# ---------------------------------------------------------------------------
+# The documentation class rule (owner decision 2026-11-30, #3275)
+# ---------------------------------------------------------------------------
+#
+# A new project-authored documentation page needs no admission and no
+# policy-delta entry when this rule admits it, as a test does under the
+# test-file class rule. A page needs no exact record in any case (documentation
+# is a deterministic class), so the rule only takes the page out of the profile
+# change the attestation asks an authority for. It is trusted code like the
+# test-file rule: the hosted attestation runs the default branch's copy, and
+# every condition can only withhold it. It covers new files only: a removed or
+# renamed page still needs the maintainer's admission for the path it leaves.
+#
+# What it establishes, and only that: the page is a Markdown file in docs/ or an
+# allow-listed area of it, with a name outside the excluded and high-risk ones,
+# listed in docs/README.md's document status table (the row tools/lint_docs.py
+# asks every page for), plain UTF-8 text with LF line endings, no licence,
+# copyright or SPDX notice, no origin or quotation wording and no quoted block,
+# no data URI, no active HTML element and none of the encoded-data shapes the
+# test-file rule screens for. Pages carry no header (owner decision 2026-11-30),
+# so nothing in the page itself says it is the project's; the rule relies on the
+# origin screen and on the content gates every head already runs (both
+# publication-audit legs and tools/lint_docs.py: no local path or private data).
+# The index row is the candidate's own text, so it can only withhold the rule,
+# never widen it. It is a screen for honest disclosure, not a proof, as the docs
+# say.
+
+#: The areas of docs/ whose new pages the rule can cover, besides docs/ itself. The
+#: provenance, archive and cleanroom areas, and media and images, keep the per-path route.
+DOC_RULE_AREAS = ("decisions", "research")
+#: ``docs/<name>.md`` or ``docs/<area>/<name>.md``: letters and digits in words joined by
+#: single ``_`` or ``-``.
+DOC_RULE_PATHS = (
+    re.compile(r"docs/(?:(?:" + "|".join(DOC_RULE_AREAS) + r")/)?[A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)*\.md"),
+)
+#: Names that state provenance or licence terms, in any letter case, take the per-path route.
+DOC_RULE_EXCLUDED_NAMES = frozenset({
+    "provenance.md", "credits.md", "notice.md", "license.md", "licence.md", "copying.md", "authors.md",
+})
+DOC_RULE_MAX_BYTES = TEST_RULE_MAX_BYTES
+#: Wording that marks text as quoted or reproduced from elsewhere, beyond the test-file rule's
+#: origin wording.
+_DOC_RULE_QUOTED = re.compile(
+    r"(?i:\b(?:quoted|excerpted|reproduced|reprinted|verbatim)" + _SEP + r"(?:\w+" + _SEP + r")?from\b)"
+)
+#: A data URI (an image or any file inlined into the page).
+_DOC_RULE_DATA_URI = re.compile(r"(?i:\bdata:[a-z]+/[-+.a-z0-9]+(?:;[^,\s]*)?,)")
+#: An HTML element that runs, embeds or restyles anything: Markdown text has no use for one. The
+#: first group acts even bare; the second only with an attribute, so a placeholder such as
+#: ``<link>`` or ``<frame>`` in prose is no element.
+_DOC_RULE_ACTIVE_HTML = re.compile(
+    r"(?i:<\s*(?:script|style|iframe|object|embed|applet|svg|math|form)[\s/>]"
+    r"|<\s*(?:link|meta|base|frame|input|img|a)\s[^>]*\bon[a-z]+\s*="
+    r"|<\s*(?:link|meta|base|frame|input)\s[^>]*=)"
+)
+#: A Markdown block quote: lines whose first non-space character (after at most three spaces)
+#: is ``>``. One that opens with a bold label (``> **Status:** ...``) or a GitHub alert
+#: (``> [!NOTE]`` and its siblings) is a note of the page's own, the project's two note forms;
+#: any other block quote marks text as quoted.
+_DOC_RULE_BLOCKQUOTE = re.compile(r" {0,3}>")
+_DOC_RULE_NOTE = re.compile(r" {0,3}> ?(?:\*\*|\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\])")
+_DOC_RULE_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
+#: The page index: tools/lint_docs.py asks every tracked page for a row in its document status table.
+DOC_RULE_INDEX = "docs/README.md"
+
+
+@functools.lru_cache(maxsize=64)
+def _doc_index_rows(data: bytes) -> frozenset[str]:
+    """The docs-relative names the index's status table has a row for, read as tools/lint_docs.py reads them."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return frozenset()
+    return frozenset(line.split("|")[1].strip().strip("`") for line in text.split("\n") if line.startswith("| `"))
+
+
+def is_rule_doc_path(path: str) -> bool:
+    """True when ``path`` has a shape the documentation class rule can cover (its bytes still decide)."""
+    return (
+        any(pattern.fullmatch(path) for pattern in DOC_RULE_PATHS)
+        and PurePosixPath(path).name.lower() not in DOC_RULE_EXCLUDED_NAMES
+        and not any(pattern.search(path) for pattern in TEST_RULE_HIGH_RISK_NAMES)
+    )
+
+
+def _doc_quote_refusal(text: str) -> str | None:
+    """Why the page holds a quoted block outside fenced code, or ``None`` (a note is no quote)."""
+    fence = ""
+    in_quote = False
+    for number, line in enumerate(text.split("\n"), start=1):
+        opened = _DOC_RULE_FENCE.match(line)
+        if fence:
+            if opened and opened.group(1)[0] == fence[0] and len(opened.group(1)) >= len(fence) \
+                    and not line[opened.end():].strip():
+                fence = ""
+            continue
+        if opened:
+            fence = opened.group(1)
+            in_quote = False
+            continue
+        if not _DOC_RULE_BLOCKQUOTE.match(line):
+            in_quote = False
+            continue
+        if not in_quote and not _DOC_RULE_NOTE.match(line):
+            return f"line {number} opens a quoted block (a '>' line that is not a bold-labelled note or an alert)"
+        in_quote = True
+    return None
+
+
+@functools.lru_cache(maxsize=512)
+def _doc_content_refusal(data: bytes) -> str | None:
+    """Why a covered page's own bytes fail the documentation class rule, or ``None``."""
+    if len(data) > DOC_RULE_MAX_BYTES:
+        return f"the file is larger than {DOC_RULE_MAX_BYTES} bytes"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "the file is not UTF-8 text"
+    hidden = sorted(
+        character for character in set(text)
+        if character not in "\n\t" and (
+            unicodedata.category(character) in _TEST_RULE_HIDDEN_CATEGORIES
+            or (character != " " and unicodedata.category(character) == "Zs")
+        )
+    )
+    if hidden:
+        return (
+            "the file holds a control (such as CR or NUL), format (such as a byte-order mark) or unassigned "
+            f"character, or an unusual space (U+{ord(hidden[0]):04X})"
+        )
+    notice = _TEST_RULE_NOTICE.search(text) or _DOC_RULE_QUOTED.search(text)
+    if notice is not None:
+        return f"the file carries a notice, licence name, origin or quotation wording ({notice.group(0)!r})"
+    data_uri = _DOC_RULE_DATA_URI.search(text)
+    if data_uri is not None:
+        return f"the file inlines data ({data_uri.group(0)!r})"
+    html = _DOC_RULE_ACTIVE_HTML.search(text)
+    if html is not None:
+        return f"the file holds an active HTML element ({html.group(0)!r})"
+    quote = _doc_quote_refusal(text)
+    if quote is not None:
+        return quote
+    return _data_refusal(text)
+
+
+def rule_refusal_for_doc_file(path: str, blobs: dict[str, bytes]) -> str | None:
+    """Why the documentation class rule does not admit ``path`` as ``blobs`` carry it, or ``None``.
+
+    ``blobs`` is the whole candidate tree: a page another path matches under case and Unicode
+    folding is refused, since a case-insensitive checkout would open one as the other, and so is
+    a page the tree's ``docs/README.md`` does not list.
+    """
+    if not any(pattern.fullmatch(path) for pattern in DOC_RULE_PATHS):
+        return "the path is not docs/<name>.md or docs/<area>/<name>.md in an allow-listed area " \
+               f"({', '.join(DOC_RULE_AREAS)})"
+    if PurePosixPath(path).name.lower() in DOC_RULE_EXCLUDED_NAMES:
+        return "the name states provenance or licence terms (PROVENANCE, CREDITS, NOTICE, LICENSE, COPYING, AUTHORS)"
+    if any(pattern.search(path) for pattern in TEST_RULE_HIGH_RISK_NAMES):
+        return "the name is one policy_sync.py --apply never adds on its own (font, binary, PGF/PGD, key, oracle)"
+    data = blobs.get(path)
+    if data is None:
+        return "the candidate tree does not carry the file"
+    folded = _fold(path)
+    twins = sorted(other for other in blobs if other != path and _fold(other) == folded)
+    if twins:
+        return f"{twins[0]} collides with it under case and Unicode folding"
+    if path[len("docs/"):] not in _doc_index_rows(blobs.get(DOC_RULE_INDEX, b"")):
+        return f"{DOC_RULE_INDEX} has no row for the page in its document status table (tools/lint_docs.py asks for one)"
+    return _doc_content_refusal(data)
+
+
+def rule_admits_doc_file(path: str, blobs: dict[str, bytes]) -> bool:
+    """True when the documentation class rule admits ``path`` with the bytes ``blobs`` carry."""
+    return rule_refusal_for_doc_file(path, blobs) is None
+
+
+def rule_admits_new_file(path: str, blobs: dict[str, bytes]) -> bool:
+    """True when a class rule (test file or documentation page) admits ``path`` as a new public path."""
+    if is_rule_doc_path(path):
+        return rule_admits_doc_file(path, blobs)
+    return rule_admits_test_file(path, blobs)
+
+
+def rule_refusal_for_new_file(path: str, blobs: dict[str, bytes]) -> str | None:
+    """The refusal of the class rule whose shape ``path`` has (the test-file rule for any other path)."""
+    if is_rule_doc_path(path) or path.startswith("docs/"):
+        return rule_refusal_for_doc_file(path, blobs)
+    return rule_refusal_for_test_file(path, blobs)
+
+
 _RULE_ENTRIES: list[tuple[bytes, frozenset[str]]] = []
 
 
@@ -870,11 +1060,13 @@ def split_rule_test_files(
     base_disposition,
     candidate_disposition,
 ) -> tuple[dict, list[str], list[str]]:
-    """Take the test files the rule admits out of a profile change.
+    """Take the files the class rules admit out of a profile change.
 
     Returns ``(residual candidate profile, rule-added paths, rule-removed paths)``. A path the
-    candidate profile adds is the rule's when it is new to the base tree, the base profile does
-    not classify it, the candidate profile includes it and the rule admits its bytes. A path the
+    candidate profile adds is a rule's when it is new to the base tree, the base profile does
+    not classify it, the candidate profile includes it and the test-file or the documentation
+    class rule admits its bytes (``rule_admits_new_file``). Only a test is ever removed by a rule:
+    a removed page still needs an authority. A path the
     candidate profile drops is the rule's when the base ledger lists it under the rule (it has
     no path-specific record), the candidate tree no longer carries it and the candidate profile
     does not classify it; a recorded test's removal still needs an authority, which also
@@ -889,7 +1081,7 @@ def split_rule_test_files(
         if path not in base_blobs
         and base_disposition(path) == "unclassified"
         and candidate_disposition(path) == "included"
-        and rule_admits_test_file(path, candidate_blobs)
+        and rule_admits_new_file(path, candidate_blobs)
     ]
     by_rule = rule_entries(base_blobs)
     removed = [

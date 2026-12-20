@@ -1353,7 +1353,9 @@ first (`git add`); with unstaged edits the refresh refuses with
 `CANDIDATE_INDEX_STALE`. It also refuses a new or removed public path and a
 changed publication profile, except a project test the trusted
 [test-file class rule](PUBLICATION_READINESS.md#the-test-file-class-rule) covers, which it publishes (and drops,
-once the ledger lists it under the rule) with no record and no delta. The others need maintainer authority, so the tool
+once the ledger lists it under the rule) with no record and no delta, and a new page the
+[documentation class rule](PUBLICATION_READINESS.md#the-documentation-class-rule) covers, which it publishes with
+no delta. The others need maintainer authority, so the tool
 reports them as `SKIP` and points at
 [`PUBLICATION_READINESS.md`](PUBLICATION_READINESS.md#step-by-step-a-pull-request-that-adds-a-public-path).
 

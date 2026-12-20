@@ -5363,6 +5363,57 @@ class TestFileClassRuleAttestationTests(_PolicyDeltaV4Fixture):
         self.assertIn("POLICY_SUBSTITUTION", self._fatal(self._attest(head, start, None)))
 
 
+class DocumentationClassRuleAttestationTests(_PolicyDeltaV4Fixture):
+    """The hosted attestation applies the trusted documentation class rule (owner decision 2026-11-30, #3275).
+
+    A new page the rule admits needs no admission and no policy delta (a page never needs an
+    exact record); a page it refuses keeps the per-path route and still attests with the
+    admission it needs today. Failing-before: every new page needed a delta, so the residual
+    key was the whole change's and the attestation reported ``POLICY_SUBSTITUTION``.
+    """
+
+    PAGE = "docs/WIDGET_GUIDE.md"
+    INDEX = "docs/README.md"
+    INDEX_HEAD = b"# Documentation\n\n| Document | Status | Purpose |\n| --- | --- | --- |\n| `notes.md` | CURRENT | Notes |\n"
+    LISTED = INDEX_HEAD + b"| `WIDGET_GUIDE.md` | CURRENT | Widget guide |\n"
+
+    _keys = TestFileClassRuleAttestationTests._keys
+    _adopt = TestFileClassRuleAttestationTests._adopt
+    _fatal = TestFileClassRuleAttestationTests._fatal
+
+    def _indexed_base(self) -> str:
+        """Land the page index, through the admission any page the rule does not cover needs."""
+        head = self._change("pr-index", self.base, {self.INDEX: self.INDEX_HEAD}, include=[self.INDEX])
+        return self._land(head, self.base, self._v4(self.base, head, "index"))
+
+    def test_a_new_page_attests_with_no_admission_or_delta(self) -> None:
+        start = self._indexed_base()
+        head = self._change("pr-page", start, {self.PAGE: test_provenance_ledger.RULE_GOOD_MD, self.INDEX: self.LISTED},
+                            include=[self.PAGE])
+        self.assertEqual(self._keys(start, head)[1], "none")
+        verdict = self._attest(self._land(head, start, None), start, None)
+        self.assertEqual(verdict["policy_delta"]["include_added"], [self.PAGE])
+        generated = json.loads((self.outside / "generated" / verifier.LEDGER_OUTPUT_NAME).read_bytes())
+        entry = {entry["path"]: entry for entry in generated["entries"]}[self.PAGE]
+        self.assertEqual(entry["classification"], "reviewed_documentation")
+
+    def test_a_page_the_rule_refuses_keeps_the_per_path_route(self) -> None:
+        start = self._indexed_base()
+        cases = {
+            "not in the index": {self.PAGE: test_provenance_ledger.RULE_GOOD_MD},
+            "a notice": {self.PAGE: test_provenance_ledger.RULE_GOOD_MD + b"Copyright 2019 Another Project\n",
+                         self.INDEX: self.LISTED},
+        }
+        for index, (label, files) in enumerate(cases.items()):
+            with self.subTest(case=label):
+                head = self._change(f"pr-refused-{index}", start, files, include=[self.PAGE])
+                full, residual = self._keys(start, head)
+                self.assertEqual(residual, full)
+                self.assertEqual(self._fatal(self._attest(self._adopt(head, start, None), start, None)),
+                                 {"POLICY_SUBSTITUTION"})
+                self._land(head, start, self._v4(start, head, f"refused-{index}"))
+
+
 class PublicLabelSetTests(EphemeralGenerationTests):
     """The hosted verifier accepts a committed ledger in any public label set its records derive.
 

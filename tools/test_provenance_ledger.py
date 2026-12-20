@@ -4555,3 +4555,202 @@ class TestFileClassRuleTests(unittest.TestCase):
             if entry["evidence"].get("source") == provenance_ledger.TEST_RULE_EVIDENCE["source"]:
                 with self.subTest(rule_entry=entry["path"]):
                     self.assertIsNone(provenance_ledger.rule_refusal_for_test_file(entry["path"], blobs))
+
+
+#: A page the documentation class rule admits: headings, a table, fenced code with '>' lines,
+#: a bold-labelled note, a GitHub alert, links, a placeholder in angle brackets, a SHA-256.
+RULE_GOOD_MD = (
+    "# Widget guide\n"
+    "\n"
+    "> **Status:** current. This page describes the development version.\n"
+    "> It keeps the note going on a second line.\n"
+    "\n"
+    "> [!NOTE]\n"
+    "> The widget runs offline.\n"
+    "\n"
+    "Run the [setup](SETUP.md) steps first, then pass `--link <link>` and `<frame>` as below:\n"
+    "\n"
+    "```sh\n"
+    "> python tools/widget.py --check\n"
+    "```\n"
+    "\n"
+    "| Step | Result |\n"
+    "| --- | --- |\n"
+    "| build | 0f343b0931126a20f133d67c2b018a3b2d6e5c9b8e1f0a7c4d3b2a19f8e7d6c5 |\n"
+    "\n"
+    "Emoji and accents are fine: café 🙂.\n"
+).encode("utf-8")
+
+
+class DocumentationClassRuleTests(unittest.TestCase):
+    """The trusted documentation class rule (owner decision 2026-11-30, #3275).
+
+    A new project-authored page needs no admission and no policy delta when the rule admits it
+    from its path, its bytes and the paths around it; pages carry no header. Every case the
+    rule refuses keeps the per-path route, and each refusal is pinned to its own reason, so
+    removing one condition fails its case. Failing-before: ``rule_refusal_for_doc_file`` did not
+    exist, and ``split_rule_test_files`` left every new page in the change an authority approves.
+    """
+
+    MD = "docs/WIDGET_GUIDE.md"
+
+    @staticmethod
+    def index(*paths: str) -> dict[str, bytes]:
+        """A ``docs/README.md`` whose status table has a row for each page, as tools/lint_docs.py asks."""
+        rows = "".join(f"| `{path[len('docs/'):]}` | CURRENT | A page |\n" for path in paths)
+        return {"docs/README.md": ("# Documentation\n\n| Document | Status | Purpose |\n| --- | --- | --- |\n"
+                                   + rows).encode("utf-8")}
+
+    def refusal(self, path: str, raw: bytes, others: dict[str, bytes] | None = None) -> str | None:
+        blobs = {**self.index(path), path: raw, **(others or {})}
+        reason: str | None = provenance_ledger.rule_refusal_for_doc_file(path, blobs)
+        return reason
+
+    def assert_refused(self, reason: str, raw: bytes = RULE_GOOD_MD, others: dict[str, bytes] | None = None,
+                       path: str | None = None) -> None:
+        self.assertIn(reason, self.refusal(path or self.MD, raw, others) or "<admitted>")
+
+    def test_a_project_page_is_admitted(self) -> None:
+        for path in (self.MD, "docs/decisions/0008-widget-choice.md", "docs/research/WIDGET_TIMING.md",
+                     "docs/widget_notes.md"):
+            with self.subTest(path=path):
+                self.assertTrue(provenance_ledger.is_rule_doc_path(path))
+                self.assertIsNone(self.refusal(path, RULE_GOOD_MD, {"docs/SETUP.md": b"# Setup\n"}))
+                self.assertTrue(provenance_ledger.rule_admits_new_file(path, {**self.index(path), path: RULE_GOOD_MD}))
+
+    def test_only_the_allow_listed_shapes_are_covered(self) -> None:
+        for path in ("docs/provenance/WIDGET.md", "docs/archive/WIDGET.md", "docs/cleanroom/WIDGET.md",
+                     "docs/media/WIDGET.md", "docs/decisions/old/WIDGET.md", "docs/WIDGET.txt", "docs/WIDGET.MD",
+                     "notes/WIDGET.md", "WIDGET.md", "third_party/docs/WIDGET.md", "docs/WIDGET GUIDE.md",
+                     "docs/WIDGET__GUIDE.md", "docs/-WIDGET.md", "docs/WIDGET.guide.md"):
+            with self.subTest(path=path):
+                self.assertFalse(provenance_ledger.is_rule_doc_path(path))
+                self.assert_refused("the path is not docs/<name>.md", path=path)
+
+    def test_excluded_and_high_risk_names_are_refused(self) -> None:
+        for path in ("docs/PROVENANCE.md", "docs/credits.md", "docs/decisions/LICENSE.md", "docs/Notice.md",
+                     "docs/COPYING.md", "docs/AUTHORS.md"):
+            with self.subTest(path=path):
+                self.assertFalse(provenance_ledger.is_rule_doc_path(path))
+                self.assert_refused("the name states provenance or licence terms", path=path)
+        for path in ("docs/KEY_TABLES.md", "docs/PGF_NOTES.md", "docs/ORACLE_GUIDE.md", "docs/research/MEMSTICK.md",
+                     "docs/TOKEN_FLOW.md"):
+            with self.subTest(path=path):
+                self.assertFalse(provenance_ledger.is_rule_doc_path(path))
+                self.assert_refused("policy_sync.py --apply never adds", path=path)
+
+    def test_a_missing_file_and_a_case_twin_are_refused(self) -> None:
+        self.assertIn("does not carry the file",
+                      provenance_ledger.rule_refusal_for_doc_file(self.MD, {"docs/OTHER.md": RULE_GOOD_MD}) or "")
+        self.assert_refused("collides with it under case and Unicode folding", others={"docs/widget_guide.md": b"x"})
+
+    def test_a_page_the_index_does_not_list_is_refused(self) -> None:
+        """tools/lint_docs.py asks every page for a row in docs/README.md's status table; the rule
+        reads the same rows, so a page with no row, or a row only in prose, is not covered."""
+        unlisted = "has no row for the page in its document status table"
+        self.assertIn(unlisted, provenance_ledger.rule_refusal_for_doc_file(self.MD, {self.MD: RULE_GOOD_MD}) or "")
+        self.assert_refused(unlisted, others=self.index("docs/OTHER.md"))
+        self.assert_refused(unlisted, others={"docs/README.md": b"See `WIDGET_GUIDE.md` for the widget.\n"})
+        self.assert_refused(unlisted, others={"docs/README.md": b"| `WIDGET_GUIDE.md` |\n\xff"})
+        self.assertIsNone(self.refusal("docs/research/WIDGET_TIMING.md", RULE_GOOD_MD))
+        self.assert_refused(unlisted, path="docs/research/WIDGET_TIMING.md",
+                            others=self.index("docs/WIDGET_TIMING.md"))
+
+    def test_each_byte_condition_refuses_on_its_own(self) -> None:
+        rows = {
+            "larger than": b"a" * (provenance_ledger.DOC_RULE_MAX_BYTES + 1),
+            "not UTF-8 text": RULE_GOOD_MD + b"\xff\n",
+            "U+000D": RULE_GOOD_MD.replace(b"\n", b"\r\n"),
+            "U+0000": RULE_GOOD_MD + b"\x00",
+            "U+FEFF": "\ufeff".encode("utf-8") + RULE_GOOD_MD,
+            "U+00A0": RULE_GOOD_MD + "a\u00a0b\n".encode("utf-8"),
+            "U+200B": RULE_GOOD_MD + "a\u200bb\n".encode("utf-8"),
+            "U+202E": RULE_GOOD_MD + "a\u202eb\n".encode("utf-8"),
+        }
+        for reason, raw in rows.items():
+            with self.subTest(reason=reason):
+                self.assert_refused(reason, raw)
+
+    def test_notices_origin_and_quotation_wording_are_refused(self) -> None:
+        rows = [
+            "Copyright 2019 Another Project",
+            "SPDX-License-Identifier: MIT",
+            "Licensed under the terms below.",
+            "This text is released under the MIT License.",
+            "All rights reserved.",
+            "Ported from PPSSPP's documentation.",
+            "Adapted from Widget Docs.",
+            "These rows are based on JPCSP.",
+            "Quoted from the vendor manual.",
+            "Reproduced verbatim from the SDK readme.",
+            "Author: Someone Else",
+        ]
+        for line in rows:
+            with self.subTest(line=line):
+                self.assert_refused("notice, licence name, origin or quotation wording",
+                                    RULE_GOOD_MD + line.encode("utf-8") + b"\n")
+
+    def test_inlined_data_html_and_quoted_blocks_are_refused(self) -> None:
+        rows = {
+            "inlines data": "![logo](data:image/png;base64,AAAA)",
+            "active HTML element ('<script>')": "<script>run()</script>",
+            "active HTML element ('<iframe ')": '<iframe src="https://example.com/"></iframe>',
+            "active HTML element ('<svg>')": "<svg><circle r=\"1\"/></svg>",
+            "active HTML element ('<meta ": '<meta http-equiv="refresh" content="0">',
+            "active HTML element ('<img ": '<img src="a.png" onerror="run()">',
+            "opens a quoted block": "Another project's manual says:\n\n> The widget must be reset first.",
+            "base64 or hex run": "Data: " + "QUJD" * 60,
+            "400 or more characters with no whitespace": "a-" * 201,
+        }
+        for reason, text in rows.items():
+            with self.subTest(reason=reason):
+                self.assert_refused(reason, RULE_GOOD_MD + text.encode("utf-8") + b"\n")
+        # A quoted block inside fenced code, a note and an alert are the page's own.
+        fenced = b"~~~\n> quoted inside code\n~~~\n\n> **Note:** ours.\n\n> [!WARNING]\n> Ours too.\n"
+        self.assertIsNone(self.refusal(self.MD, RULE_GOOD_MD + fenced))
+        # An unterminated fence keeps the rest of the page code.
+        self.assertIsNone(self.refusal(self.MD, RULE_GOOD_MD + b"```\n> quoted\n"))
+
+    def test_the_profile_split_takes_out_only_a_new_page_the_rule_admits(self) -> None:
+        """One case per condition of ``split_rule_test_files`` for a page, the rest held true."""
+        helper = TestFileClassRuleTests()
+        include = {"name": "p", "include_paths": ["a.md"]}
+        with_page = dict(include, include_paths=["a.md", self.MD])
+        good = {"a.md": b"a", self.MD: RULE_GOOD_MD, **self.index(self.MD)}
+        residual, added, removed = helper._split(include, with_page, {"a.md": b"a"}, good)
+        self.assertEqual((added, removed, residual["include_paths"]), ([self.MD], [], ["a.md"]))
+        # Not new to the base tree, already classified by the base, not included by the candidate.
+        self.assertEqual(helper._split(include, with_page, good, good)[1], [])
+        self.assertEqual(helper._split(dict(include, exclude_paths=[self.MD]), with_page, {"a.md": b"a"}, good)[1], [])
+        self.assertEqual(helper._split(include, dict(with_page, exclude_paths=[self.MD]), {"a.md": b"a"}, good)[1], [])
+        # The rule refuses its bytes, or the index does not list it.
+        refused = {**good, self.MD: RULE_GOOD_MD + b"Copyright 2019 Another Project\n"}
+        self.assertEqual(helper._split(include, with_page, {"a.md": b"a"}, refused)[1], [])
+        self.assertEqual(helper._split(include, with_page, {"a.md": b"a"}, {**good, **self.index()})[1], [])
+        # A removed page is never the rule's, whatever the ledger says: its removal needs an authority.
+        ledger = {"assets/public_provenance_ledger.json": json.dumps({"entries": [
+            {"path": self.MD, "classification": "reviewed_documentation",
+             "evidence": {"source": "public documentation review"}}]}).encode("utf-8")}
+        residual, added, removed = helper._split(with_page, include, {**good, **ledger}, {"a.md": b"a"})
+        self.assertEqual((added, removed, residual["include_paths"]), ([], [], ["a.md"]))
+        self.assertNotEqual(residual["include_paths"], with_page["include_paths"])
+        # A page takes the class and evidence every page takes; the rule adds no evidence of its own.
+        self.assertEqual(provenance_ledger._class_for(self.MD, None, good),
+                         provenance_ledger._class_for("docs/SETUP.md", None))
+
+    def test_the_rule_covers_a_share_of_the_live_pages_and_no_provenance_page(self) -> None:
+        """Run the rule over the live tree's pages: it admits a share of the plain ones (36 of the
+        63 pages of its shape when it was written) and refuses every page that discusses licences
+        or code origins in the words its screen reads."""
+        tracked = subprocess.run(["git", "ls-files", "-z", "docs"], cwd=ROOT,
+                                 capture_output=True, check=True).stdout.decode("utf-8").split("\0")
+        blobs = {path: (ROOT / path).read_bytes() for path in filter(None, tracked) if (ROOT / path).is_file()}
+        shaped = [path for path in blobs if provenance_ledger.is_rule_doc_path(path)]
+        admitted = [path for path in shaped if provenance_ledger.rule_admits_doc_file(path, blobs)]
+        self.assertGreater(len(admitted), len(shaped) // 4)
+        self.assertFalse([path for path in blobs if path.startswith("docs/provenance/")
+                          and provenance_ledger.is_rule_doc_path(path)])
+        for path in ("docs/DCO_POLICY.md", "docs/FORKING.md", "docs/PUBLICATION_READINESS.md"):
+            if path in blobs:
+                with self.subTest(path=path):
+                    self.assertIsNotNone(provenance_ledger.rule_refusal_for_doc_file(path, blobs))
