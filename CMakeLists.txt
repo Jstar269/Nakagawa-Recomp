@@ -872,7 +872,8 @@ if(WIN32)
 endif()
 add_test(NAME adhoc_servers_test COMMAND test_adhoc_servers)
 
-# Download and local import use synthetic files and a fake transport.
+# Download and local import use synthetic files and a fake transport; the route test
+# (#4757) talks to a server of its own on 127.0.0.1 and never touches the internet.
 add_executable(test_cheat_db
     tests/native/test_cheat_db.c
     tests/native/native_test_isolation.c
@@ -885,7 +886,7 @@ target_include_directories(test_cheat_db PRIVATE
 )
 target_link_libraries(test_cheat_db PRIVATE nakagawa_core)
 if(WIN32)
-    target_link_libraries(test_cheat_db PRIVATE winhttp bcrypt)
+    target_link_libraries(test_cheat_db PRIVATE winhttp bcrypt ws2_32)
 endif()
 add_test(NAME cheat_db_test COMMAND test_cheat_db)
 set_tests_properties(cheat_db_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
