@@ -3522,6 +3522,11 @@ void player_app_prereq_fail(PlayerApp *app, const char *code,
 /* The build tools download's fetcher did not start (package_builder_start_prerequisite_fetch
  * failed on the session): the card's sentence and code come from the session. */
 void player_app_prereq_start_failed(PlayerApp *app, const PackageBuildSession *session);
+/* Starts the build tools download's fetcher on the build session, as main.c does once the
+ * tools are known to be missing. False when it did not start; a card then says why. */
+bool player_app_prereq_start_fetch(PlayerApp *app, const char *python_path,
+                                   const char *cli_path, const char *data_root,
+                                   const char *log_dir);
 void player_app_prereq_retry(PlayerApp *app);
 void player_app_prereq_cancel(PlayerApp *app);
 void player_app_prereq_finish_cancel(PlayerApp *app);

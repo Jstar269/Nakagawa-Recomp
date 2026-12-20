@@ -11559,6 +11559,33 @@ static void test_package_build_lifecycle(const char *self_executable) {
         assert(rebuild_app->build_session.session_generation == generation);
         assert(rebuild_app->last_error.error_code[0] == '\0');
 
+        {
+            /* #4655: a fresh tools download accepted while this build for Android runs. Its
+               fetcher would take the build session, so it does not start: the card says a
+               build runs, with Retry download. The export is still the export, and its
+               outcome reaches its dialog below. */
+            char cli[NK_MAX_PATH];
+            assert(package_builder_find_cli(rebuild_app->install_root, cli, sizeof(cli)));
+            assert(player_app_prereq_begin(rebuild_app, 0, false, true));
+            player_app_prereq_accept(rebuild_app, false);
+            assert(rebuild_app->prerequisites.phase == PLAYER_PREREQ_DOWNLOAD);
+            assert(!player_app_prereq_start_fetch(rebuild_app, self_executable, cli, user_root,
+                                                  ""));
+            assert(!rebuild_app->prerequisite_fetcher_started);
+            assert(!player_app_build_session_is_prerequisite_fetch(rebuild_app));
+            assert(player_app_build_session_is_android_export(rebuild_app));
+            assert(rebuild_app->build_session.is_building &&
+                   rebuild_app->build_session.session_generation == generation);
+            assert(player_app_android_export_state_for(rebuild_app, 0) ==
+                   PLAYER_ANDROID_EXPORT_BUILDING);
+            assert(rebuild_app->prerequisites.phase == PLAYER_PREREQ_FAILED);
+            assert(rebuild_app->active_view == VIEW_ERROR);
+            assert(strcmp(rebuild_app->last_error.error_code, "PACKAGE_BUILD_IN_PROGRESS") == 0);
+            assert(strcmp(rebuild_app->last_error.recovery_action_label, "Retry download") == 0);
+            assert(rebuild_app->last_error.return_view == VIEW_PREREQ_CONSENT);
+            assert(!rebuild_app->prerequisites.resume_build_pending);
+        }
+
         poll_player_package_build_to_terminal(rebuild_app);
         /* The child passes only for a build for Android with this APK. */
         assert(rebuild_app->build_session.is_complete && !rebuild_app->build_session.is_failed);
@@ -11566,6 +11593,64 @@ static void test_package_build_lifecycle(const char *self_executable) {
         assert(player_app_apply_android_export_outcome(rebuild_app));
         assert(rebuild_app->android_export.state == PLAYER_ANDROID_EXPORT_READY);
         assert(player_app_android_export_state_for(rebuild_app, 0) == PLAYER_ANDROID_EXPORT_READY);
+        {
+            /* #4655: the download that did not start waits on its card. Retry download asks
+               again now that no build runs, and this time the fetcher (this binary) runs to
+               the end, as main.c's prerequisite update runs it. The export stays ready. */
+            char cli[NK_MAX_PATH];
+            char logs[NK_MAX_PATH];
+            char fetch_root[NK_MAX_PATH];
+            const int fetch_length = snprintf(fetch_root, sizeof(fetch_root),
+                                              "%s%cprereq-after-export-4655", rebuild_root, sep);
+            assert(fetch_length > 0 && (size_t)fetch_length < sizeof(fetch_root));
+            assert(nk_platform_mkdir_p(fetch_root));
+            char manifest[NK_MAX_PATH];
+            const int manifest_length = snprintf(manifest, sizeof(manifest),
+                                                 "%s%cassets%cprereq_manifest.json",
+                                                 rebuild_app->install_root, sep, sep);
+            assert(manifest_length > 0 && (size_t)manifest_length < sizeof(manifest));
+            write_tree_file(rebuild_app->install_root, "assets/prereq_manifest.json",
+                "{\"schema_version\": 1, \"total_download_bytes\": 100, \"artifacts\": [\n"
+                " {\"id\": \"cpython-embed-amd64\", \"name\": \"Synthetic CPython\", "
+                "\"version\": \"3.15.1\",\n"
+                "  \"url\": \"https://www.python.org/ftp/synthetic.zip\", "
+                "\"allowed_hosts\": [\"www.python.org\"],\n"
+                "  \"filename\": \"synthetic.zip\", \"size_bytes\": 100,\n"
+                "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
+                "  \"license\": \"PSF-2.0\", \"status\": \"ready\"}]}\n");
+            assert(package_builder_find_cli(rebuild_app->install_root, cli, sizeof(cli)));
+            assert(player_app_logs_dir(logs, sizeof(logs)));
+            assert(rebuild_app->active_view == VIEW_ERROR);
+            assert(rebuild_app->prerequisites.phase == PLAYER_PREREQ_FAILED);
+            player_app_prereq_retry(rebuild_app);
+            assert(rebuild_app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+            assert(rebuild_app->active_view == VIEW_PREREQ_CONSENT);
+            rebuild_app->last_error.error_code[0] = '\0';           /* the card the retry closed */
+            player_app_prereq_accept(rebuild_app, false);
+            nk_ps_set_env("NAKAGAWA_TEST_PREREQ_FETCH_MODE", NULL);
+            assert(player_app_prereq_start_fetch(rebuild_app, self_executable, cli, fetch_root,
+                                                 logs));
+            assert(rebuild_app->prerequisite_fetcher_started);
+            assert(player_app_build_session_is_prerequisite_fetch(rebuild_app));
+            assert(!player_app_build_session_is_android_export(rebuild_app));
+            assert(player_app_android_export_state_for(rebuild_app, 0) ==
+                   PLAYER_ANDROID_EXPORT_READY);
+            poll_player_package_build_to_terminal(rebuild_app);
+            assert(!rebuild_app->build_session.is_building && !rebuild_app->build_session.is_failed);
+            assert(rebuild_app->build_session.prerequisite_install_complete);
+            rebuild_app->prerequisite_fetcher_started = false;
+            player_app_prereq_complete(rebuild_app);
+            assert(rebuild_app->prerequisites.phase == PLAYER_PREREQ_INSTALLED);
+            assert(player_app_prereq_take_resume(rebuild_app));
+            assert(!player_app_apply_android_export_outcome(rebuild_app));
+            assert(rebuild_app->android_export.state == PLAYER_ANDROID_EXPORT_READY);
+            assert(player_app_android_export_state_for(rebuild_app, 0) ==
+                   PLAYER_ANDROID_EXPORT_READY);
+            assert(native_test_remove_tree(fetch_root));
+            assert(remove(manifest) == 0);
+            printf("[PLAYER_STATE_TEST] a tools download accepted during a build for Android "
+                   "leaves the export its own, and starts once it ends PASS\n");
+        }
         assert(rebuild_app->active_view == VIEW_LIBRARY);
 
         /* A second image of the same disc ID (a translation, say), built for Android: the
