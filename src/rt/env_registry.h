@@ -318,6 +318,7 @@
     X("SR_WATCH_CONTEXT_PC", "number", "unset", "debug.c", "Guest PC (any C integer base, up to 32 bits) used as the watch context.") \
     X("SR_WATCH_N", "string", "unset", "debug.c", "Memory watch slot N (0..15), formatted 0xSTART,0xEND,label.") \
     X("SR_WINDOW_HIDDEN", "flag-nonzero", "off", "gpu_sdl3vk/sdl3vk.c,gui.c,osk_text_entry.c,player/player_host.c", "Nonzero: the presenter and GDI windows are made hidden, no native keyboard box opens, and a player message box goes to stderr with its Escape answer instead.") \
+    X("SR_WINDOW_REQUIRED", "flag-nonzero", "off: a window launch no presenter could open runs without a window", "gui.c", "Nonzero (the player sets 1): a window launch that no presenter could open stops before the game starts, named window-unavailable (#5083).") \
     X("SR_YIELDLOG", "flag-presence", "off", "sched.c", "Logs the first 200 worker-thread yields to stderr.") \
     X("TEMP", "system", "falls back to TMPDIR, then current dir or /tmp", "audio_sdl3.c,profiler_selftest.c", "Host temporary directory used for scratch files by the audio and profiler code.") \
     X("TMPDIR", "system", "unset: falls back to the current directory", "audio_sdl3.c,profiler_selftest.c,vfs_contained_selftest.c", "Host temp directory (after TEMP) where self-tests place their scratch files.") \

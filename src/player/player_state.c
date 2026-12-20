@@ -7669,9 +7669,21 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                  "is lost; saves the game finished writing are kept.");
         player_app_set_error(app, code, "Display not supported", message,
                              "Back to library", VIEW_LIBRARY);
+        /* Neutral (#4725): the same card follows a list of picture modes that never held still,
+           which does not show the display has no usable one. */
         snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
-                 "Stopped at %s: the display offers no picture mode the game window can use.",
+                 "Stopped at %s: the game window could not select a usable display mode.",
                  where);
+    } else if (strcmp(code, "RUNTIME_SEMANTIC_BOUNDARY") == 0 && boundary != NULL &&
+               strcmp(boundary, "window-unavailable") == 0) {
+        /* No presenter could open the game window, so the game was not started (#5083, gui.c
+           gui_window_unavailable_stop). The card says what to check; the cause is in the log,
+           whose path the card shows. */
+        player_app_set_error(app, code, NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_TITLE),
+                             NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_MESSAGE),
+                             NK_UI_STR(ERROR_BACK_TO_LIBRARY), VIEW_LIBRARY);
+        snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
+                 NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_REASON_FORMAT), where);
     } else if (strcmp(code, "RUNTIME_SEMANTIC_BOUNDARY") == 0) {
         if (boundary != NULL && strcmp(boundary, "target-not-executable") == 0 &&
             nk_disc_id_is_non_retail_key(disc_id)) {

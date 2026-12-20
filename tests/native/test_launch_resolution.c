@@ -352,6 +352,7 @@ static int write_launch_environment_probe(void) {
     const char *cheats = getenv("SR_CHEATS");
     const char *cheats_file = getenv("SR_CHEATS_FILE");
     const char *cheats_choices = getenv("SR_CHEATS_CHOICES");
+    const char *window_required = getenv("SR_WINDOW_REQUIRED");
     int ok = fprintf(f,
                      "PSP_ISO=%s\n"
                      "NK_LAUNCH_TEST_UNRELATED=%s\n"
@@ -438,6 +439,8 @@ static int write_launch_environment_probe(void) {
                      cheats ? cheats : "<unset>",
                      cheats_file ? cheats_file : "<unset>") >= 0;
     if (fprintf(f, "SR_CHEATS_CHOICES=%s\n", cheats_choices ? cheats_choices : "<unset>") < 0) ok = 0;
+    if (fprintf(f, "SR_WINDOW_REQUIRED=%s\n", window_required ? window_required : "<unset>") < 0)
+        ok = 0;
     if (fclose(f) != 0) ok = 0;
     /* Subtest 21 sets NK_LAUNCH_TEST_DIE so the probe ends without an exit status the wait can
      * tell from a timeout's: killed by a signal on POSIX, exit code 0xFFFFFFFF on Windows. */
@@ -683,6 +686,11 @@ static void test_no_iso_child_environment(const char *test_executable,
     char *old_launcher_display = capture_environment_value("SR_LAUNCHER_DISPLAY_BOUNDS",
                                                            &had_launcher_display);
     set_environment_value("SR_LAUNCHER_DISPLAY_BOUNDS", "7,7,7,7");
+    /* Nor a shell's choice of whether the game may run with no window (#5083). */
+    bool had_window_required;
+    char *old_window_required = capture_environment_value("SR_WINDOW_REQUIRED",
+                                                          &had_window_required);
+    set_environment_value("SR_WINDOW_REQUIRED", "0");
     /* With no SR_CODE_CAPTURE of the user's, the launcher names the title's own capture folder
        (#1933); the user's value is checked on the second launch below. */
     bool had_code_capture;
@@ -864,6 +872,8 @@ static void test_no_iso_child_environment(const char *test_executable,
        inherited value does not. */
     assert(strstr(observed, "SR_LAUNCHER_DISPLAY_BOUNDS=1920,-200,2560,1440\n") != NULL);
     assert(strstr(observed, "7,7,7,7") == NULL);
+    /* A game the player starts needs its window (#5083), whatever the parent set. */
+    assert(strstr(observed, "SR_WINDOW_REQUIRED=1\n") != NULL);
     /* The per-title mapping the player resolved reaches the child as
        NK_INPUT_PROFILE, so the launched title uses its own mapping (#520). */
     {
@@ -1364,6 +1374,8 @@ static void test_no_iso_child_environment(const char *test_executable,
         session.config.headless_accept_presented_frames = 3u;
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_ACE=off\n") && strstr(observed, "SR_ACE_LOAD_AUTO=0\n"));
+        /* The acceptance checkpoint keeps its own refusal when no window opens (#5083). */
+        assert(strstr(observed, "SR_WINDOW_REQUIRED=0\n") != NULL);
         session.config.headless_accept_presented_frames = 0u;
     }
 
@@ -1883,6 +1895,8 @@ static void test_no_iso_child_environment(const char *test_executable,
     restore_environment_value("SR_LAUNCHER_DISPLAY_BOUNDS", old_launcher_display,
                               had_launcher_display);
     free(old_launcher_display);
+    restore_environment_value("SR_WINDOW_REQUIRED", old_window_required, had_window_required);
+    free(old_window_required);
     restore_environment_value("SR_HOST_TIME_ZONE", old_host_zone, had_host_zone);
     free(old_host_zone);
     restore_environment_value("PSP_ISO", old_iso, had_iso);

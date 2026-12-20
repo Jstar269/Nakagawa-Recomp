@@ -2495,6 +2495,9 @@
       },
       "unsupported-interpreter-form": {
         "issue": 118
+      },
+      "window-unavailable": {
+        "issue": 5083
       }
     },
     "prefixes": {

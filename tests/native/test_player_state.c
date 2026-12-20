@@ -15697,7 +15697,32 @@ static void test_homebrew_stop_cards_name_their_limit(void) {
     assert(strstr(app->last_error.message, "can't run yet") == NULL);
     assert(strstr(app->last_error.boundary_text, "display-unsupported") != NULL);
     assert(strstr(app->last_error.boundary_text, "not supported yet") == NULL);
+    /* #4725: the reason Copy details carries is neutral too: a list that never held still does
+       not show the display offers no usable mode. */
+    assert(strstr(app->last_error.boundary_text,
+                  "the game window could not select a usable display mode") != NULL);
+    assert(strstr(app->last_error.boundary_text, "offers no") == NULL);
     assert(strcmp(app->last_error.stop_boundary, "display-unsupported") == 0);
+    assert(app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME);
+    assert(player_error_offers_report(&app->last_error));
+
+    /* #5083: no presenter could open the game window, so the game was not started. The card
+       says so, says what to check (a display, a graphics driver with Vulkan) and points at the
+       log, never a feature the game needed or a lost device, and still offers Restart game and
+       a report. */
+    player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", "window-unavailable", 0u,
+                                   2, 300u, "ULUS10041", NULL);
+    assert(strcmp(app->last_error.title, "Game window couldn't open") == 0);
+    assert(strstr(app->last_error.message, "wasn't started") != NULL);
+    assert(strstr(app->last_error.message, "display is connected") != NULL);
+    assert(strstr(app->last_error.message, "Vulkan") != NULL);
+    assert(strstr(app->last_error.message, "Restart game") != NULL);
+    assert(strstr(app->last_error.message, "log file") != NULL);
+    assert(strstr(app->last_error.message, "can't run yet") == NULL);
+    assert(strstr(app->last_error.message, "graphics device stopped") == NULL);
+    assert(strcmp(app->last_error.boundary_text,
+                  "Stopped at window-unavailable: no game window could be opened.") == 0);
+    assert(strcmp(app->last_error.stop_boundary, "window-unavailable") == 0);
     assert(app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME);
     assert(player_error_offers_report(&app->last_error));
     free(app);
@@ -35848,6 +35873,31 @@ int main(int argc, char **argv) {
                 if (*p == '|') p++;
             }
         }
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS", "");
+
+        /* #5083: a game whose window no presenter could open writes its first boot events,
+           then window_unavailable and the window-unavailable stop, and ends with status 2
+           before the game starts. The player shows the window card, naming the kept log,
+           not the start-failure or "stopped early" card. */
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS",
+                              "BOOT_EVENT phase=init public_safe=1|"
+                              "BOOT_EVENT phase=window_unavailable backend=none|"
+                              "BOOT_EVENT phase=stop reason=semantic-boundary "
+                              "boundary=window-unavailable");
+        set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "2");
+        assert(player_app_launch_game(rep, 0));
+        rep->launch_time_ms = 18000;
+        assert(nk_launch_wait(&rep->launch_session, 10000) == 2);
+        assert(player_app_monitor_game_session(rep, 18200));
+        assert(!rep->is_game_running);
+        assert(rep->active_view == VIEW_ERROR);
+        assert(strcmp(rep->last_error.error_code, "RUNTIME_SEMANTIC_BOUNDARY") == 0);
+        assert(strcmp(rep->last_error.stop_boundary, "window-unavailable") == 0);
+        assert(strcmp(rep->last_error.title, "Game window couldn't open") == 0);
+        assert(strstr(rep->last_error.message, "Vulkan") != NULL);
+        assert(strcmp(rep->last_error.log_file_path, run_log_last) == 0);
+        assert(run_log_contains(run_log_last, "boundary=window-unavailable\n"));
+        set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "9");
         set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS", "");
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
 

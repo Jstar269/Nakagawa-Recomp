@@ -2778,6 +2778,12 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     envp[env_count++] = env_vsync;
     envp[env_count++] = env_fs;
     envp[env_count++] = env_fullscreen;
+    /* A game the player starts needs its window: with no presenter to open one, the runtime
+       stops by name before the game starts (#5083) rather than run with nothing on screen. A
+       headless acceptance launch keeps its own refusal. Always exported, so an inherited value
+       cannot change it. */
+    envp[env_count++] = session->config.headless_accept_presented_frames > 0u
+        ? "SR_WINDOW_REQUIRED=0" : "SR_WINDOW_REQUIRED=1";
     /* The display the game window opens on, windowed or fullscreen: the one that
        holds the launcher window. Always exported, so an inherited value cannot
        move the window; empty when the launcher does not know its display. */
