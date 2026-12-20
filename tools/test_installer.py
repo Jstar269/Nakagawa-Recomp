@@ -229,6 +229,18 @@ class UninstallRuleTests(unittest.TestCase):
         self.assertLess(init.index("if UninstallSilent then"), init.index("CreateCustomForm"))
         self.assertLess(init.index("DeleteUserData := False;"), init.index("if UninstallSilent then"))
 
+    def test_the_incomplete_delete_message_is_logged_and_shown_once_after_confirmation(self):
+        release = _release(self.text)
+        callback = release[release.index("procedure CurUninstallStepChanged"):]
+        self.assertRegex(
+            callback,
+            r"(?s)if \(CurUninstallStep = usPostUninstall\) and DeleteUserData and \(not UninstallSilent\) then\s+"
+            r"begin\s+Message := RemoveUserData;\s+if Message <> '' then\s+begin\s+"
+            r"Log\(Message\);\s+MsgBox\(Message, mbInformation, MB_OK\);",
+        )
+        self.assertEqual(callback.count("MsgBox("), 1)
+        self.assertEqual(release.count("Log(Message)"), 1)
+
     def test_the_delete_follows_no_link_and_names_only_the_per_user_root(self):
         body = self.text[self.text.index("function DeleteTreeNoLinks"):self.text.index("{ True while the player")]
         # Every entry is classified before it is entered or deleted; a link is removed as a link.
@@ -1026,6 +1038,31 @@ class RealProbeTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(base / "config"))
         self.assertEqual(file_target.read_text(encoding="utf-8"), "keep me")
         self.assertEqual((folder_target / "inside.txt").read_text(encoding="utf-8"), "keep me")
+
+    def test_the_data_delete_reports_a_locked_folder_and_the_remaining_root(self):
+        base = self._data_root()
+        locked = base / "saves" / "slot.bin"
+        locked.write_bytes(b"slot")
+        outcome = self.root / "delete-outcome.txt"
+        # On Windows a regular open file handle does not share delete access.
+        with locked.open("rb"):
+            self.run_probe("userdata", ROOT=base, OUT=outcome)
+            self.assertEqual(locked.read_bytes(), b"slot")
+        self.assertTrue(outcome.is_file(), "the deletion outcome was not reported")
+        self.assertEqual(
+            outcome.read_text(encoding="utf-8"),
+            "Some of your data couldn't be deleted: saves. You can delete it yourself.\n"
+            f"Still there: {base}",
+        )
+        for name in ("config", "data", "cache", "logs"):
+            self.assertFalse((base / name).exists(), name)
+
+        # After the lock is released, the backup outside the five folders is kept by design.
+        backup = base / "other" / "untouched.txt"
+        self.run_probe("userdata", ROOT=base, OUT=outcome)
+        self.assertFalse((base / "saves").exists())
+        self.assertEqual(backup.read_text(encoding="utf-8"), "not a data folder")
+        self.assertEqual(outcome.read_text(encoding="utf-8"), "")
 
     def test_the_data_delete_does_nothing_through_a_linked_root(self):
         real = self.outside / "real-root"

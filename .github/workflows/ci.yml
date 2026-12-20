@@ -2017,6 +2017,11 @@ jobs:
       # mutants need, so a SKIP here is a kill proof that did not run (audit 2026-11-17
       # F-1cbdad44). The recipe still passes the gpu-timestamps legs' SKIP (its own and the
       # twin's) and ge-first-bad-draw-selftest's (GE_FBD_SKIP_STATUS=0); those stay green here.
+      # The submit-batch leg with the native twin (#3559) prints its SKIP line and exits 0 when
+      # the device refuses the host twin or the twin is not running, and then checks none of the
+      # twin's passes. Lavapipe provides the twin, so that line fails the step too, and the step
+      # requires the leg's PASS line, which the selftest prints only after the twin recorded ops in
+      # the case at the recipe's scale 4: no line at all fails as well (#3993).
       - name: Run GPU coherence selftest on lavapipe
         if: matrix.part == 'gpu'
         run: |
@@ -2026,6 +2031,15 @@ jobs:
             make CC=gcc gpu-coherence-selftest vram-view-identity-selftest 2>&1 | tee "$RUNNER_TEMP/gpu-coherence.log"
           if grep -E '^dst-read mutant .*: SKIP' "$RUNNER_TEMP/gpu-coherence.log"; then
             echo "a dst-read mutant skipped on lavapipe: its kill was not proven" >&2
+            exit 1
+          fi
+          if grep -E '^gpu coherence selftest: SKIP submit-batch: ' "$RUNNER_TEMP/gpu-coherence.log"; then
+            echo "the submit-batch twin leg skipped on lavapipe: the host twin's passes were not checked" >&2
+            exit 1
+          fi
+          if ! grep -Eq '^gpu coherence selftest: PASS submit-batch twin=on twin_ops=[1-9][0-9]* scale=4$' \
+              "$RUNNER_TEMP/gpu-coherence.log"; then
+            echo "no submit-batch PASS line with the host twin on: the twin's passes were not checked" >&2
             exit 1
           fi
 
@@ -2167,6 +2181,23 @@ jobs:
             -DCMAKE_C_COMPILER=gcc -DCMAKE_PREFIX_PATH=/usr/local \
             -DBUILD_PLAYER=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build "$release_build" --parallel 2
+
+      # NK_BOOTSTRAP_SDL3 downloads the SDL3 release CMakeLists.txt pins (URL and SHA-256) and builds
+      # it inside the player's tree, for a user without an SDL3 package. No job built that SDL3, so a
+      # change that lets the project's -Werror reach SDL's sources again (#3614) would be found by a
+      # user (#4118). This tree builds it and the player. The pinned SDL3 and SDL3_ttf installed
+      # above would be found first, so both lookups are off, and the configure must say it bootstraps.
+      - name: Build the CMake Linux player against the bootstrapped SDL3
+        if: matrix.part == 'player'
+        run: |
+          set -euo pipefail
+          bootstrap_build="$RUNNER_TEMP/nakagawa-cmake-bootstrap-sdl3"
+          cmake -S . -B "$bootstrap_build" -G Ninja \
+            -DCMAKE_C_COMPILER=gcc -DBUILD_PLAYER=ON -DNK_BOOTSTRAP_SDL3=ON \
+            -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON -DCMAKE_DISABLE_FIND_PACKAGE_SDL3_ttf=ON \
+            | tee "$RUNNER_TEMP/bootstrap-sdl3-configure.log"
+          grep -Fq "bootstrapping pinned official release SDL3 3.4.22" "$RUNNER_TEMP/bootstrap-sdl3-configure.log"
+          cmake --build "$bootstrap_build" --parallel 2 --target SDL3-shared nakagawa_player
 
       - name: Run the pinned gu-cube player smoke
         if: matrix.part == 'routes'
@@ -3493,6 +3524,47 @@ jobs:
           ANDROID_SDL3_LIBDIR="$RUNNER_TEMP/apk-sdl3/lib/arm64-v8a" \
           NK_ANDROID_NDK_STUB_DIR="$sysroot/usr/lib/aarch64-linux-android/29" \
             python3 -m unittest -v tools.test_android_build.AndroidShowcaseBuildTests
+
+      # #4644: every licence text the APK carries is checked on the APK this job built, byte for byte
+      # against its source: the project's root documents from the checkout, and the SDL3_ttf texts
+      # from the pinned checkout Gradle fetched (nk.depsDir). NK_ANDROID_EXPORT_REQUIRED turns a
+      # missing APK or checkout into a failure instead of a skip, and a bare OK rules out any other skip.
+      - name: Check the licence texts in the debug APK
+        env:
+          NK_ANDROID_EXPORT_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/apk-licence-texts.log"
+          NK_ANDROID_EXPORT_APK="$GITHUB_WORKSPACE/android/app/build/outputs/apk/debug/app-debug.apk" \
+          NK_ANDROID_DEPS_DIR="$RUNNER_TEMP/android-deps" \
+            python3 -m unittest -v tools.test_android_build.AndroidApkLicenceTextTests 2>&1 | tee "$log"
+          if ! tail -n 1 "$log" | grep -qx 'OK'; then
+            echo "the APK licence check must run without a skip" >&2
+            exit 1
+          fi
+
+      # #4977: Build for Android's export route end to end (tools/nk_cli.py build-package --target
+      # android), as a user's PC runs it: a source-owned title built with the pinned NDK against this
+      # APK's libSDL3.so, written to the folder the phone imports while the PC package is kept, then
+      # exported again for an APK whose libSDL3.so differs, which must relink. The runner image's own
+      # ANDROID_NDK_HOME names another NDK and the build looks there first, so the step names the
+      # pinned one. As in the step above, a missing input fails and a bare OK rules out a skip.
+      - name: Run the Build for Android export route
+        env:
+          NK_ANDROID_EXPORT_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          ndk_version=30.0.16248370
+          ndk="$ANDROID_HOME/ndk/$ndk_version"
+          log="$RUNNER_TEMP/android-export-route.log"
+          NK_ANDROID_EXPORT_APK="$GITHUB_WORKSPACE/android/app/build/outputs/apk/debug/app-debug.apk" \
+          ANDROID_NDK_HOME="$ndk" ANDROID_NDK_ROOT="$ndk" \
+          ANDROID_SDL3_INCLUDE="$RUNNER_TEMP/android-deps/SDL/include" \
+            python3 -m unittest -v tools.test_android_build.AndroidPackageExportRouteTests 2>&1 | tee "$log"
+          if ! tail -n 1 "$log" | grep -qx 'OK'; then
+            echo "the Build for Android export route must run without a skip" >&2
+            exit 1
+          fi
 
   windows_runtime:
     name: Windows runtime compile gate (${{ matrix.group }})
