@@ -459,7 +459,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
 static int g_inbox_case = 0;
 /* FLOW_PAGE_TITLE_ANDROID_FILE: the page while an exported file is being added. */
 static bool g_android_file_working = false;
-#define INBOX_CASES 8
+#define INBOX_CASES 9
 
 static NkHostKind g_notices_host = NK_HOST_WINDOWS;
 /* The window size the game-found and Settings cases lay out for. */
@@ -1392,6 +1392,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
                 {NK_UI_STR(TITLE_INBOX_UNKNOWN), NK_UI_STR(TITLE_INBOX_UNKNOWN_READ), false},
                 {NK_UI_STR(TITLE_INBOX_UNKNOWN), NK_UI_STR(TITLE_INBOX_UNKNOWN_AFTER), false},
                 {NK_UI_STR(TITLE_INBOX_UNKNOWN), NK_UI_STR(TITLE_INBOX_UNKNOWN_INSTALLED), false},
+                {NK_UI_STR(TITLE_INBOX_IMPORTED), NULL, false},
             };
             title.android_inbox_state = cases[g_inbox_case].state;
             title.android_inbox_plays = NK_UI_STR(TITLE_INBOX_PLAYS);

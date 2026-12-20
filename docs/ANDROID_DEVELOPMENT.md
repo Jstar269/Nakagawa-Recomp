@@ -692,6 +692,13 @@ Any doubt gives the "could not confirm" notice, which never asks you to delete a
   steps are shown only when adding the disc again gives the game the same library entry (the same disc key,
   catalogue title, executable and disc revision), and never for an experimental game, whose profile Remove
   deletes and adding the disc writes again.
+- **An older build this app already imported.** The inbox copy is the build **Import and play** installed
+  before, and the installed build, which passes its own checks, has replaced it since, for example by a
+  build made on the device ([#4900](https://github.com/Jstar269/nakagawa-recomp/issues/4900)). The copy
+  isn't needed, and the page says only that. Import writes this record when it installs a package:
+  `imported-packages/<DISC>.json` in the player's data folder holds the SHA-256 of the package's completion
+  record. Nothing else reads it, and a package imported before the record existed gets the other notices
+  instead ([#4942](https://github.com/Jstar269/nakagawa-recomp/issues/4942)).
 - **A build is waiting, but it cannot replace the installed one from here.** Either its record of your disc
   does not match the one the app keeps, even only in formatting (Import keeps the record already in the app),
   or another library entry uses the same disc ID, in this app's library or in the library file Remove reads

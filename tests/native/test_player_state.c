@@ -5842,6 +5842,12 @@ static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidI
     for (int shared = 0; shared < 2; ++shared) {
         bool shown = player_android_inbox_notice(game, game, report, shared != 0, &notice);
         NkAndroidInboxComparison result = report->result;
+        /* An inbox copy this app imported before, since replaced (#4942): one line. */
+        if (report->inbox_imported && report->installed_plays) {
+            assert(shown && strcmp(notice.state, NK_UI_EN_TITLE_INBOX_IMPORTED) == 0);
+            assert(!notice.plays && !notice.reason && !notice.before && !notice.steps);
+            continue;
+        }
         if (result == NK_ANDROID_INBOX_SAME || result == NK_ANDROID_INBOX_NONE ||
             result == NK_ANDROID_INBOX_CANCELLED) {
             assert(!shown && !notice.state);
@@ -7552,6 +7558,144 @@ static void test_android_inbox_results_hold_only_while_read(void) {
          "NK_TITLE_MANIFEST_TEST_SEAMS");
 }
 #endif /* NK_TITLE_MANIFEST_TEST_SEAMS */
+
+/* Gives one artifact of a package new bytes of the same size (byte `byte` changed) and records
+   its new digest in the package's completion record, as a valid rebuild of that file would. */
+static void android_inbox_rebuild_image(const char *package, size_t byte) {
+    char image[NK_MAX_PATH + 128], completion[NK_MAX_PATH + 128], before[65], after[65];
+    snprintf(image, sizeof(image), "%s/%s", package, ANDROID_DEMO_IMAGE);
+    snprintf(completion, sizeof(completion), "%s/completion-manifest.json", package);
+    fixture_sha_file(image, before);
+    char *bytes = read_text_file(image);
+    assert(bytes && strlen(bytes) > byte);
+    bytes[byte] = bytes[byte] == 'x' ? 'y' : 'x';
+    write_text_file(image, bytes);
+    free(bytes);
+    fixture_sha_file(image, after);
+    char *record = read_text_file(completion);
+    char *entry = record ? strstr(record, ANDROID_DEMO_IMAGE) : NULL;
+    char *at = entry ? strstr(entry, before) : NULL;
+    assert(at);
+    memcpy(at, after, 64);
+    write_text_file(completion, record);
+    free(record);
+}
+
+/* #4942: a package built on the PC is imported and stays in the inbox; the game is then
+   built again on the device. The inbox copy is the older build this app already imported:
+   the page says so in one line, with no steps, and a build it never imported still gets
+   them. */
+static void test_android_inbox_imported_copy_is_older(void) {
+    const NkTitleEntry *title = NULL;
+    for (int i = 0; i < nk_title_catalog_count && !title; i++) {
+        const NkTitleEntry *candidate = &nk_title_catalog_entries[i];
+        if (candidate->id && strncmp(candidate->id, "showcase-", 9) != 0 &&
+            candidate->primary_disc_id) title = candidate;
+    }
+    assert(title != NULL);
+    const char *disc = title->primary_disc_id;
+    char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], destination[NK_MAX_PATH + 32];
+    char iso[NK_MAX_PATH + 32], seed[NK_MAX_PATH + 32], package[NK_MAX_PATH + 60];
+    char installed[NK_MAX_PATH + 60], from[NK_MAX_PATH + 128], to[NK_MAX_PATH + 128];
+    char save[NK_MAX_PATH + 64], hash[65], media[256], reason[512];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    snprintf(inbox, sizeof(inbox), "%s/older-inbox", root);
+    snprintf(destination, sizeof(destination), "%s/older-library", root);
+    snprintf(iso, sizeof(iso), "%s/older.iso", root);
+    snprintf(seed, sizeof(seed), "%s/older.seed", root);
+    android_inbox_library(root, "older");
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_platform_mkdir_p_private(destination));
+    unsigned char arm64_elf[64] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    arm64_elf[16] = 3;
+    arm64_elf[18] = 183;
+    write_binary_file(seed, arm64_elf, sizeof(arm64_elf));
+    write_player_package_preflight_iso(iso, disc, "Android import fixture", true);
+    unsigned char eboot[0x100] = {0};
+    memcpy(eboot, "~PSP", 4);
+    eboot[0x27] = 1;
+    eboot[0x55] = 0x10;
+    fixture_sha_bytes(eboot, sizeof(eboot), hash);
+    snprintf(media, sizeof(media),
+             "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\",\"sha256\":\"%s\"},\"modules\":[]}",
+             hash);
+    write_runtime_package_fixture_with_source_media(
+        inbox, disc, title->id, SR_CPUSTATE_ABI_VERSION, ANDROID_DEMO_LIBRARY, FIXTURE_SHA256, seed, media);
+    snprintf(package, sizeof(package), "%s/packages/%s", inbox, disc);
+    snprintf(from, sizeof(from), "%s/%s.exe", package, title->id);
+    snprintf(to, sizeof(to), "%s/%s", package, ANDROID_DEMO_LIBRARY);
+    assert(nk_rename_utf8(from, to) == 0);
+    snprintf(from, sizeof(from), "%s/%s_image.bin", package, title->id);
+    snprintf(to, sizeof(to), "%s/%s", package, ANDROID_DEMO_IMAGE);
+    assert(nk_rename_utf8(from, to) == 0);
+    bool imported = nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason));
+    if (!imported) fprintf(stderr, "older fixture import: %s\n", reason);
+    assert(imported);
+    GameRecord game = {0};
+    snprintf(game.disc_id, sizeof(game.disc_id), "%s", disc);
+    snprintf(game.title_id, sizeof(game.title_id), "%s", title->id);
+    assert(strlen(iso) < sizeof(game.iso_path));
+    memcpy(game.iso_path, iso, strlen(iso) + 1);
+    snprintf(game.selected_executable, sizeof(game.selected_executable), "EBOOT.BIN");
+    snprintf(game.disc_version, sizeof(game.disc_version), "1.00");
+    snprintf(save, sizeof(save), "%s/save.bin", destination);
+    write_text_file(save, "synthetic saved game");
+    (void)assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
+
+    /* The device builds the game again: the installed package is a new build, and the inbox
+       still holds the one this app imported. */
+    snprintf(installed, sizeof(installed), "%s/packages/%s", destination, disc);
+    android_inbox_rebuild_image(installed, 0u);
+    NkAndroidInboxReport report = assert_android_inbox_probe(inbox, destination, &game, save,
+                                                             NK_ANDROID_INBOX_DIFFERENT);
+    PlayerAndroidInboxNotice notice;
+    assert(report.installed_plays && report.inbox_imported);
+    assert(player_android_inbox_notice(&game, &game, &report, false, &notice) && notice.state);
+    /* One plain line: no steps that would switch back to it, and nothing else to read. */
+    assert(!notice.steps && !notice.before && !notice.reason && !notice.plays);
+    assert(!strstr(notice.state, "different") && strstr(notice.state, "older"));
+    /* Reused while nothing changed. */
+    NkAndroidInboxReport reused = assert_android_inbox_probe_with(
+        inbox, destination, &game, save, NULL, &report, NK_ANDROID_INBOX_DIFFERENT);
+    assert(reused.inbox_imported);
+    /* The same line for an experimental game, whose result the player's rule reads as
+       UNKNOWN (the steps would delete its profile), and wherever the disc ID is shared. */
+    NkAndroidInboxReport experimental = report;
+    experimental.result = NK_ANDROID_INBOX_UNKNOWN;
+    experimental.doubt = NK_ANDROID_INBOX_DOUBT_AFTER;
+    assert(player_android_inbox_notice(&game, &game, &experimental, true, &notice) &&
+           strcmp(notice.state, NK_UI_EN_TITLE_INBOX_IMPORTED) == 0 && !notice.reason);
+    /* While a new check runs, or when the installed build does not play, it is not said. */
+    NkAndroidInboxReport pending = report;
+    assert(player_android_inbox_pending(&pending) && !pending.inbox_imported);
+    assert(player_android_inbox_notice(&game, &game, &pending, false, &notice) &&
+           strcmp(notice.state, NK_UI_EN_TITLE_INBOX_IMPORTED) != 0);
+    NkAndroidInboxReport broken = report;
+    broken.installed_plays = false;
+    assert(player_android_inbox_notice(&game, &game, &broken, false, &notice) &&
+           strcmp(notice.state, NK_UI_EN_TITLE_INBOX_IMPORTED) != 0);
+
+    /* A build this app never imported is not called older: it keeps its steps. */
+    android_inbox_rebuild_image(package, 1u);
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
+    assert(!report.inbox_imported);
+    assert(player_android_inbox_notice(&game, &game, &report, false, &notice) && notice.steps &&
+           !strstr(notice.state, "older"));
+    /* Neither copy changed: both still hold their own builds. */
+    char installed_completion[NK_MAX_PATH + 96], inbox_completion[NK_MAX_PATH + 96];
+    char left[65], right[65];
+    snprintf(installed_completion, sizeof(installed_completion), "%s/completion-manifest.json", installed);
+    snprintf(inbox_completion, sizeof(inbox_completion), "%s/completion-manifest.json", package);
+    fixture_sha_file(installed_completion, left);
+    fixture_sha_file(inbox_completion, right);
+    assert(strcmp(left, right) != 0);
+    puts("[PLAYER_STATE_TEST] Android inbox copy this app already imported reads as older PASS");
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
+}
 
 static bool android_demo_listed(const PlayerApp *app, const char *disc) {
     for (int i = 0; i < app->showcase_count; i++) {
@@ -28310,6 +28454,7 @@ int main(int argc, char **argv) {
         test_android_package_import_validates_before_publish();
         test_android_inbox_reads_the_staged_package();
         test_android_inbox_results_hold_only_while_read();
+        test_android_inbox_imported_copy_is_older();
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--remove-moved-tools") == 0) {
@@ -28443,6 +28588,7 @@ int main(int argc, char **argv) {
     test_android_generic_package_uses_its_build_manifest();
     test_android_inbox_reads_the_staged_package();
     test_android_inbox_results_hold_only_while_read();
+    test_android_inbox_imported_copy_is_older();
     test_cancel_after_package_pass();
     test_download_cancel_question();
     test_build_outcome_is_shown_once_per_session();

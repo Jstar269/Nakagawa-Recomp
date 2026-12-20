@@ -402,6 +402,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_TITLE_INBOX_UNKNOWN_READ "Some files changed or could not be read while they were checked. The page checks again while it is open."
 #define NK_UI_EN_TITLE_INBOX_UNKNOWN_AFTER "Removing the game and adding the disc again would change what this check used, so it can't tell whether Import would take this build afterward."
 #define NK_UI_EN_TITLE_INBOX_UNKNOWN_INSTALLED "Your installed build's list of its files is missing or damaged, so the two builds could not be compared."
+#define NK_UI_EN_TITLE_INBOX_IMPORTED "The build in the inbox is an older one this app already imported. It isn't needed, and your installed build is unchanged."
 #define NK_UI_EN_TITLE_READY "Ready"
 #define NK_UI_EN_TITLE_BREADCRUMB "Library \xE2\x80\xBA Title"
 #define NK_UI_EN_TITLE_UNTITLED_GAME "Untitled PSP game"

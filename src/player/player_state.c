@@ -8291,6 +8291,7 @@ bool player_android_inbox_pending(NkAndroidInboxReport *report) {
     report->result = NK_ANDROID_INBOX_UNKNOWN;
     report->doubt = NK_ANDROID_INBOX_DOUBT_READ;
     report->installed_plays = false;
+    report->inbox_imported = false;
     report->stamp_ok = false;
     return true;
 }
@@ -8308,6 +8309,14 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
                                  PlayerAndroidInboxNotice *out) {
     memset(out, 0, sizeof(*out));
     if (!player_android_inbox_same_game(checked, shown)) return false;
+    /* The inbox copy is the build Import installed before, and the installed build that plays
+       has replaced it (#4942): it is older and not needed. One line, and no steps that would
+       switch back to it. The comparison sets this only for a DIFFERENT result, which holds
+       whatever doubt about the steps the player's rule then adds. */
+    if (report->inbox_imported && report->installed_plays) {
+        out->state = NK_UI_STR(TITLE_INBOX_IMPORTED);
+        return true;
+    }
     switch (report->result) {
     case NK_ANDROID_INBOX_DIFFERENT:
     case NK_ANDROID_INBOX_BLOCKED:
