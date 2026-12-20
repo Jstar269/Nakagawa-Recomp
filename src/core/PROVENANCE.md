@@ -84,7 +84,8 @@ Codex wrote the C implementation and its project-specific interface, staging and
   - the type-3 DRM BB patch tag `0x89742B04`, the SPRX decrypt-mode pad `xor_91E0A9AD` and the KIRK command-2 results,
     which need the installing console's context (PBP/NPDRM);
   - the tables for `sceNpDrmGetFixedKey` (`key_357C`, `key_363C`) and the flag-1 key
-    `dnas_key1AA0`. Disc PGD uses only flag 2.
+    `dnas_key1AA0`. Disc PGD uses only flag 2, and so does PSP-EDAT data (#5124), whose version key
+    comes from the file's own MAC_70: neither needs these values, and none was added for it.
   - every KIRK value no game recipe uses: curve 2, the signing key `kirk16_key`, and the keyvault rows no included
     recipe names (among them `0x4E`, the updater's, and `0x52`, the Media Engine image's).
 - Regenerating: the table is a mechanical extraction of the two pinned files under the rules above. A refresh pins a new
@@ -145,6 +146,26 @@ it; the phase-1 disc route then runs unchanged.
   Console-bound types return `CONTEXT_REQUIRED`. The ioctl reports every setup failure, a failed MAC
   included, as `0x80510204`; the named boundary line keeps the cause. This mapping is
   PPSSPP-derived, not PSP-measured.
+- PSP-EDAT data ([#5124](https://github.com/Jstar269/nakagawa-recomp/issues/5124)), 2026-12-19,
+  `derived-translated`, GPL-3.0-or-later, in `src/rt/pgd.c` and `src/rt/pgd_api.h` with the HLE side in
+  `src/rt/hle_npdrm.c`, `src/rt/hle_data.c` and `src/rt/hle_io.c`. Read at PPSSPP
+  `101ac681742a484f8b0afdd6759d75af9040c27a`: `Core/HLE/scePspNpDrm_user.cpp` (SHA-256
+  `13bc1c21200c7f016a81cd1765edd8fa7c297bb8a1f3090fabb7ea2f6bad9754`; no licence notice of its own,
+  shipped under PPSSPP's GPL-2.0-or-later) for `sceNpDrmEdataSetupKey` (the `\0PSPEDAT` magic, the
+  licensee-key check and `0x80550901`, the PGD at file offset 0x90 opened with no key) and
+  `sceNpDrmEdataGetDataSize`; `Core/HLE/sceIo.cpp` (SHA-256
+  `f94528f1526f2ab971fcf5020e925903863e82949ac6ad8e0407444e141c2fb6`, Copyright (c) 2012- PPSSPP
+  Project, GPL-2.0-or-later) for ioctls `0x04100001`, `0x04100002` and `0x04100010`; and `pgd_open`'s
+  `bbmac_getkey` branch in `ext/libkirk/amctrl.c` (the same SHA-256 as above). `bbmac_getkey` was
+  already ported in `nk_psp_amctrl.c`. The format notes in `docs/pkg_notes.md` (SHA-256
+  `1046ebeeab5d340590ba8d1aa4e9129ba8727326d5656c2db331e64ad9a762b8`) were read for the layout. No line
+  was copied, and no key value was added: the reader uses `dnas_key1A90` and the keyvault rows and
+  amctrl constants listed above. LOCAL DELTA: an EDAT that wraps no PGD stops as `EDATA_NOT_DATA`
+  where PPSSPP reads it as plain bytes; only the game's own disc member or a Memory Stick file opened
+  read-only is decrypted; the PGD's base offset, data offset and padded size are bounded to the stored
+  file in 64-bit arithmetic; and each failure is named once (`EDATA_*`). PPSSPP-derived, not
+  PSP-measured. The tests build their EDAT files with key values made up in the test
+  (`tests/native/test_fuzz_parsers.c`, `tests/native/hle_thread_selftest.c`).
 - `nk_psp_lzrc.c/.h` from `Core/FileSystems/tlzrc.cpp` (SHA-256
   `ccf084593f0de93154597d47a470a7b539d4ca0cfa4773fddfd91c9a9e8a026a`), "based on benhur's code, rewrite by tpu",
   Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later, kept GPL-2.0-or-later with its notice. LOCAL DELTA: C99 with
