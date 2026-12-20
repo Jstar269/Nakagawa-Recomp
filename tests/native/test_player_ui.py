@@ -10956,6 +10956,52 @@ class NativePlayerUiTests(unittest.TestCase):
                                             "RUNTIME_PREMATURE_EXIT", "RUNTIME_ERROR_EXIT"),
                       run["stdout"])
 
+    @staticmethod
+    def queue_texts(run: dict[str, object]) -> list[tuple[str, str, str]]:
+        """(count, paused, text) each time the build queue screen drew new text."""
+        return re.findall(r"^\[PLAYER_UI_TEST\] queue_text count=(\d+) paused=(\d) text=(.*)$",
+                          str(run["stdout"]), re.M)
+
+    def test_next_ui_queue_names_a_cancelled_tools_question_only_for_its_first_game(self) -> None:
+        """#4733: a build queue paused because its first game's build tools question was
+        cancelled says so, and that Resume asks again for that game. Moved Later, that game is
+        no longer first, and Resume goes on with the next: the line goes. So it does once the
+        queue is emptied. The screens test draws the line from a model it builds by hand; this
+        one reads what the player's own queue screen drew."""
+        cancelled = catalog_text("BUILD_QUEUE_TOOLS_CANCELLED")
+        start_failed = catalog_text("BUILD_QUEUE_START_FAILED")
+
+        def click(control: int) -> tuple[str, ...]:
+            return (f"MOUSE_ON={control}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
+                    "WAIT_MS=400", "WAIT_LAID_OUT=5000")
+
+        # The library's Queue, then on the queue screen the first row's Later or Remove
+        # (PLAYER_UI_ID_LIBRARY_QUEUE, PLAYER_UI_ID_QUEUE_DOWN_BASE, PLAYER_UI_ID_QUEUE_REMOVE_BASE).
+        open_queue = ("WAIT_LAID_OUT=5000",) + click(0x4A01)
+        env = {"NK_UI_TEST_QUEUE_TOOLS_CANCELLED": "1"}
+        reordered = self.next_ui_run("library", open_queue + click(0x4A20), library_titles=2,
+                                     env_extra=env)
+        emptied = self.next_ui_run("library", open_queue + click(0x4A30) + click(0x4A30),
+                                   library_titles=2, env_extra=env)
+        for name, run in (("reordered", reordered), ("emptied", emptied)):
+            with self.subTest(name):
+                self.assertIn("queue_tools_cancelled first=SCAL00000 second=SCAL00001",
+                              str(run["stdout"]))
+                texts = self.queue_texts(run)
+                self.assertTrue(texts, run["stdout"])
+                count, paused, text = texts[0]
+                self.assertEqual((count, paused), ("2", "1"),
+                                 "the queue's step paused it: the first game's build never ran")
+                self.assertIn(cancelled, text)
+                self.assertNotIn(start_failed, text)
+        count, paused, text = self.queue_texts(reordered)[-1]
+        self.assertEqual((count, paused), ("2", "1"))
+        self.assertNotIn(cancelled, text, "the cancelled game is no longer first")
+        self.assertIn(start_failed, text)
+        count, _, text = self.queue_texts(emptied)[-1]
+        self.assertEqual(count, "0")
+        self.assertNotIn(cancelled, text, "an emptied queue promises no retry")
+
     def test_package_built_by_this_nakagawa_is_not_outdated(self) -> None:
         """The player's own build identity matches what package_cache.py records.
 
