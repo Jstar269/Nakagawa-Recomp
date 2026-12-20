@@ -228,9 +228,13 @@ static void lb_nonblocking(LbSock sock) {
    that lives in this process and listens on 127.0.0.1 at a port the system picks, so nothing
    leaves the machine. Every https:// host the code under test names is mapped to that one server;
    the server records the request it was sent and answers from a table written for the test. The
-   transport follows redirects as the player's own does (to any host), and reports the URL the
-   answer finally came from. The server is pumped from the client's own reads, so no thread, sleep
-   or fixed port is needed. */
+   transport sends each request as the player's HTTPS client does (the host, the client name the
+   player sends for the list, nothing else) and follows redirects by the player's own rule,
+   package_http_open_following (the rule its WinHTTP transport keeps, #4776): within the allowed
+   host only, and a redirect to another host comes back unfollowed, naming that host, for the code
+   under test to refuse. The server is pumped from the client's own reads, so no thread, sleep or
+   fixed port is needed. The Content-Type header is sent as a real server sends it, and nothing
+   passes it on: the player's transport does not read it either, so the bytes decide. */
 
 typedef struct {
     int status;                      /* 200, 302, 404 ... */
@@ -248,7 +252,7 @@ typedef struct {
     size_t reply_count;
     size_t served;                   /* connections the server accepted */
     char requests[6][512];           /* the request text the server read, per connection */
-    char final_url[512];             /* where the last answer came from */
+    char location[512];              /* the last answer's Location header */
     LbSock client;
     LbSock conn;
     unsigned char *out;
@@ -440,89 +444,84 @@ static void lb_close_response(void *context) {
     lb_drop_connection(srv);
 }
 
-/* The transport under test's stand-in for the player's HTTPS transport: one GET per hop, redirects
-   followed (to any host, as a real server can send them), the final URL reported. A host that does
-   not answer, or any status but 200 after the redirects, is a failed request. */
+/* One GET over a real connection to the test's server, as the player's HTTPS client sends it: the
+   host, the client name and nothing more. Every https:// host is the one loopback server. False,
+   with nothing open, when the host does not answer (the server stopped listening) or the
+   connection ends before the answer's headers do. */
+static bool lb_get_once(void *context, const char *url, const char *user_agent,
+                        PackageHttpHop *hop) {
+    LbServer *srv = (LbServer *)context;
+    char host[256], path[512], request[700];
+    unsigned char block[8192];
+    struct sockaddr_in addr;
+    size_t used = 0u, request_size;
+    char *end, *where, *length;
+    if (!lb_split_url(url, host, sizeof(host), path, sizeof(path))) return false;
+    srv->client = socket(AF_INET, SOCK_STREAM, 0);
+    LB_REQUIRE(srv->client != LB_INVALID);
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(srv->port);
+    if (connect(srv->client, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        lb_drop_connection(srv);
+        return false;
+    }
+    request_size = (size_t)snprintf(request, sizeof(request),
+                                    "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
+                                    "Connection: close\r\n\r\n",
+                                    path, host, user_agent);
+    LB_REQUIRE(request_size < sizeof(request));
+    LB_REQUIRE(send(srv->client, request, (int)request_size, LB_SEND_FLAGS) ==
+               (int)request_size);
+    lb_nonblocking(srv->client);
+    lb_serve_one(srv);
+    for (;;) {
+        size_t got = 0u;
+        int state;
+        block[used] = 0;
+        if (used >= 4u && strstr((const char *)block, "\r\n\r\n")) break;
+        LB_REQUIRE(used + 1u < sizeof(block));
+        state = lb_recv_some(srv, block + used, sizeof(block) - 1u - used, &got);
+        if (state <= 0) {
+            lb_drop_connection(srv);
+            return false;
+        }
+        used += got;
+    }
+    block[used] = 0;
+    end = strstr((char *)block, "\r\n\r\n") + 4;
+    memset(hop, 0, sizeof(*hop));
+    hop->status = atoi((const char *)block + 9);
+    where = strstr((char *)block, "\r\nLocation: ");
+    if (where != NULL && where < end) {
+        where += 12;
+        snprintf(srv->location, sizeof(srv->location), "%.*s",
+                 (int)(strstr(where, "\r\n") - where), where);
+        hop->location = srv->location;
+    }
+    length = strstr((char *)block, "\r\nContent-Length: ");
+    hop->has_content_length = length != NULL && length < end;
+    if (hop->has_content_length) hop->content_length = (uint64_t)strtoull(length + 18, NULL, 10);
+    srv->lead_size = used - (size_t)(end - (char *)block);
+    srv->lead_pos = 0u;
+    LB_REQUIRE(srv->lead_size <= sizeof(srv->lead));
+    memcpy(srv->lead, end, srv->lead_size);
+    hop->context = srv;
+    hop->read = lb_read;
+    hop->close = lb_close_response;
+    return true;
+}
+
+/* The transport under test's stand-in for the player's: the native transport's redirect rule
+   (package_http_open_following) over lb_get_once, with the client name nk_adhoc_list_fetch gives
+   the native transport (NK_ADHOC_LIST_USER_AGENT). A host that does not answer, or any status but
+   200 or a redirect, is a failed request. */
 static bool lb_open(void *context, const char *url, const char *allowed_hosts,
                     PackageHttpResponse *response) {
-    LbServer *srv = (LbServer *)context;
-    char current[512];
-    (void)allowed_hosts;
-    snprintf(current, sizeof(current), "%s", url);
-    for (int hop = 0; hop < 5; hop++) {
-        char host[256], path[512], request[600];
-        unsigned char block[8192];
-        struct sockaddr_in addr;
-        size_t used = 0u, request_size;
-        char *end;
-        int status;
-        if (!lb_split_url(current, host, sizeof(host), path, sizeof(path))) return false;
-        srv->client = socket(AF_INET, SOCK_STREAM, 0);
-        LB_REQUIRE(srv->client != LB_INVALID);
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = htons(srv->port);
-        if (connect(srv->client, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-            lb_drop_connection(srv);
-            return false;
-        }
-        request_size = (size_t)snprintf(request, sizeof(request),
-                                        "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
-                                        path, host);
-        LB_REQUIRE(send(srv->client, request, (int)request_size, LB_SEND_FLAGS) ==
-                   (int)request_size);
-        lb_nonblocking(srv->client);
-        lb_serve_one(srv);
-        for (;;) {
-            size_t got = 0u;
-            int state;
-            block[used] = 0;
-            if (used >= 4u && strstr((const char *)block, "\r\n\r\n")) break;
-            LB_REQUIRE(used + 1u < sizeof(block));
-            state = lb_recv_some(srv, block + used, sizeof(block) - 1u - used, &got);
-            if (state <= 0) {
-                lb_drop_connection(srv);
-                return false;
-            }
-            used += got;
-        }
-        block[used] = 0;
-        end = strstr((char *)block, "\r\n\r\n") + 4;
-        status = atoi((const char *)block + 9);
-        if (status >= 300 && status < 400) {
-            char *where = strstr((char *)block, "\r\nLocation: ");
-            LB_REQUIRE(where != NULL);
-            where += 12;
-            *strstr(where, "\r\n") = '\0';
-            snprintf(current, sizeof(current), "%s", where);
-            lb_drop_connection(srv);
-            continue;
-        }
-        if (status != 200) {
-            lb_drop_connection(srv);
-            return false;
-        }
-        memset(response, 0, sizeof(*response));
-        {
-            char *length = strstr((char *)block, "\r\nContent-Length: ");
-            response->has_content_length = length != NULL && length < end;
-            if (response->has_content_length) {
-                response->content_length = (uint64_t)strtoull(length + 18, NULL, 10);
-            }
-        }
-        srv->lead_size = used - (size_t)(end - (char *)block);
-        srv->lead_pos = 0u;
-        LB_REQUIRE(srv->lead_size <= sizeof(srv->lead));
-        memcpy(srv->lead, end, srv->lead_size);
-        snprintf(srv->final_url, sizeof(srv->final_url), "%s", current);
-        response->final_url = srv->final_url;
-        response->context = srv;
-        response->read = lb_read;
-        response->close = lb_close_response;
-        return true;
-    }
-    return false;
+    const PackageHttpOptions options = {NK_ADHOC_LIST_USER_AGENT, NULL};
+    return package_http_open_following(lb_get_once, context, &options, url, allowed_hosts,
+                                       response);
 }
 
 /* The route the server list takes, end to end on loopback (#4757): with Online play on the player
@@ -532,9 +531,15 @@ static bool lb_open(void *context, const char *url, const char *allowed_hosts,
    The fixture is written for the test in the shape of the real list: pretty-printed with Windows
    line endings, extra fields the player never reads (icon, web page, status page), lobby-only and
    hidden entries that must be skipped, and a body of about 60 KiB, just under the cap, that arrives
-   over many reads. Each failure leaves no server in the result and a named status. What the picker
-   then shows is the player's (test_next_ui_online_play_list_entry_needs_its_card in
-   test_player_ui.py); it loads the copy shipped with Nakagawa after any failure, by design. */
+   over many reads. The Content-Type is sent as the real host sends it, and a label that does not
+   match the bytes changes nothing: the player's transport does not read the header, so the bytes
+   decide (a page labelled application/json is refused, a list labelled text/html is read). A
+   redirect within the list's host is followed; one to another host is not. Each
+   failure leaves no server in the result and a named status, and the picker's status line then
+   says the status's sentence (nk_adhoc_list_status_text: player_online_play_list_poll shows it as
+   it is, over the copy shipped with Nakagawa, which the picker loads after any failure, by design).
+   The consent the download waits for is the player's (test_next_ui_online_play_list_entry_needs_its_card
+   in test_player_ui.py); here Online play off is shown to connect to nothing. */
 #define ROUTE_LIST_ENTRIES 40u
 
 static size_t route_list_text(char *out, size_t capacity, size_t *relay_count) {
@@ -577,7 +582,7 @@ static void test_route_over_loopback(void) {
     static char too_big[NK_ADHOC_LIST_MAX_BYTES + 4096u];
     static const char kExpectedRequest[] =
         "GET /adhoc-servers.json HTTP/1.1\r\nHost: " NK_ADHOC_LIST_HOST
-        "\r\nConnection: close\r\n\r\n";
+        "\r\nUser-Agent: " NK_ADHOC_LIST_USER_AGENT "\r\nConnection: close\r\n\r\n";
     static const unsigned char kHtml[] = "<html><body>Service unavailable</body></html>";
     size_t relays = 0u;
     const size_t size = route_list_text(list_text, sizeof(list_text), &relays);
@@ -596,12 +601,14 @@ static void test_route_over_loopback(void) {
           "with Online play off nothing connects (%lu connections)", (unsigned long)srv.served);
     lb_finish(&srv);
 
-    /* On: one request naming the list's host and path, then the relay entries in order. */
+    /* On: one request naming the list's host, the one path and the player's client name, then the
+       relay entries in order. */
     lb_start(&srv, good, 1u);
     CHECK(nk_adhoc_list_fetch(lb_open, &srv, true, &list, sink, &log) == NK_ADHOC_LIST_OK,
           "the list over a real connection is read");
     CHECK(srv.served == 1u && strcmp(srv.requests[0], kExpectedRequest) == 0,
-          "the request names the host and the one path and nothing else");
+          "the request names the host, the one path and the client name and nothing else: %s",
+          srv.requests[0]);
     CHECK(list.count == relays && list.dropped == ROUTE_LIST_ENTRIES - relays &&
               strcmp(list.entries[0].host, "relay-00.example.org") == 0 &&
               strcmp(list.entries[0].name, "Test Relay 00") == 0 &&
@@ -612,12 +619,49 @@ static void test_route_over_loopback(void) {
     CHECK(srv.responses_closed == 1, "the answer is closed");
     lb_finish(&srv);
 
-    /* Each failure keeps nothing from the answer and names what went wrong. */
+    /* The same list labelled as a web page is read all the same: the bytes are what is checked. */
+    {
+        const LbReply as_page[1] = {{200, NULL, "text/html", (const unsigned char *)list_text, size, -1}};
+        lb_start(&srv, as_page, 1u);
+        CHECK(nk_adhoc_list_fetch(lb_open, &srv, true, &list, sink, &log) == NK_ADHOC_LIST_OK &&
+                  srv.served == 1u && list.count == relays,
+              "a list labelled text/html is read (%lu servers kept)", (unsigned long)list.count);
+        lb_finish(&srv);
+    }
+
+    /* A redirect within the list's host is followed: the second request is the same but for the
+       path, and the list comes from there. */
+    {
+        static const char kMoved[] = "https://" NK_ADHOC_LIST_HOST "/mirror/adhoc-servers.json";
+        static const char kExpectedSecond[] =
+            "GET /mirror/adhoc-servers.json HTTP/1.1\r\nHost: " NK_ADHOC_LIST_HOST
+            "\r\nUser-Agent: " NK_ADHOC_LIST_USER_AGENT "\r\nConnection: close\r\n\r\n";
+        const LbReply moved[2] = {
+            {302, kMoved, "text/plain", NULL, 0u, -1},
+            {200, NULL, "application/json", (const unsigned char *)list_text, size, -1}};
+        lb_start(&srv, moved, 2u);
+        CHECK(nk_adhoc_list_fetch(lb_open, &srv, true, &list, sink, &log) == NK_ADHOC_LIST_OK &&
+                  list.count == relays,
+              "a redirect within the host is followed and the list read (%lu servers kept)",
+              (unsigned long)list.count);
+        CHECK(srv.served == 2u && strcmp(srv.requests[0], kExpectedRequest) == 0 &&
+                  strcmp(srv.requests[1], kExpectedSecond) == 0,
+              "the redirect is followed with the same request to the new path: %s", srv.requests[1]);
+        CHECK(srv.responses_closed == 2, "both answers are closed (%d)", srv.responses_closed);
+        lb_finish(&srv);
+    }
+
+    /* Each failure keeps nothing from the answer, names what went wrong, and gives the picker the
+       sentence it shows. */
     {
         static const char kElsewhere[] = "https://relays.evil.example/adhoc-servers.json";
+        static const char kUnreachable[] = "Live list unavailable: the list server did not answer.";
+        static const char kUnreadable[] = "Live list refused: it can't be read.";
+        static const char kTooLarge[] = "Live list refused: the list is too large.";
+        static const char kElsewhereSaid[] = "Live list refused: it was sent from another host.";
         const LbReply cut[1] = {{200, NULL, "application/json", (const unsigned char *)list_text,
                                  size / 2u, (long)size}};
-        const LbReply html[1] = {{200, NULL, "text/html", kHtml, sizeof(kHtml) - 1u, -1}};
+        const LbReply page_as_list[1] = {{200, NULL, "application/json", kHtml, sizeof(kHtml) - 1u, -1}};
         const LbReply over_declared[1] = {
             {200, NULL, "application/json", NULL, 0u, (long)NK_ADHOC_LIST_MAX_BYTES + 1L}};
         const LbReply over_streamed[1] = {
@@ -633,14 +677,19 @@ static void test_route_over_loopback(void) {
             bool listening;
             NkAdhocListStatus status;
             size_t requests;
+            const char *said;
         } cases[] = {
-            {"host unreachable", good, 1u, false, NK_ADHOC_LIST_UNREACHABLE, 0u},
-            {"answer cut short", cut, 1u, true, NK_ADHOC_LIST_MALFORMED, 1u},
-            {"a page, not a list", html, 1u, true, NK_ADHOC_LIST_MALFORMED, 1u},
-            {"announced over the cap", over_declared, 1u, true, NK_ADHOC_LIST_TOO_LARGE, 1u},
-            {"grows over the cap", over_streamed, 1u, true, NK_ADHOC_LIST_TOO_LARGE, 1u},
-            {"redirect to another host", elsewhere, 2u, true, NK_ADHOC_LIST_REDIRECT_REFUSED, 2u},
-            {"no such file", gone, 1u, true, NK_ADHOC_LIST_UNREACHABLE, 1u},
+            {"host unreachable", good, 1u, false, NK_ADHOC_LIST_UNREACHABLE, 0u, kUnreachable},
+            {"answer cut short", cut, 1u, true, NK_ADHOC_LIST_MALFORMED, 1u, kUnreadable},
+            {"a page labelled as a list", page_as_list, 1u, true, NK_ADHOC_LIST_MALFORMED, 1u,
+             kUnreadable},
+            {"announced over the cap", over_declared, 1u, true, NK_ADHOC_LIST_TOO_LARGE, 1u, kTooLarge},
+            {"grows over the cap", over_streamed, 1u, true, NK_ADHOC_LIST_TOO_LARGE, 1u, kTooLarge},
+            /* Not followed: as the player's own transport does, the redirect comes back naming the
+               other host, which the list refuses, and no request goes there. */
+            {"redirect to another host", elsewhere, 2u, true, NK_ADHOC_LIST_REDIRECT_REFUSED, 1u,
+             kElsewhereSaid},
+            {"no such file", gone, 1u, true, NK_ADHOC_LIST_UNREACHABLE, 1u, kUnreachable},
         };
         memset(too_big, ' ', sizeof(too_big));
         for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -654,17 +703,15 @@ static void test_route_over_loopback(void) {
                   "%s: status %d (wanted %d), %lu requests (wanted %lu), %lu servers kept",
                   cases[i].name, (int)status, (int)cases[i].status, (unsigned long)srv.served,
                   (unsigned long)cases[i].requests, (unsigned long)list.count);
-            CHECK(nk_adhoc_list_status_text(status)[0] != '\0', "%s: a sentence for the picker",
-                  cases[i].name);
+            CHECK(strcmp(nk_adhoc_list_status_text(status), cases[i].said) == 0,
+                  "%s: the picker says \"%s\"", cases[i].name, nk_adhoc_list_status_text(status));
             if (cases[i].listening) {
                 CHECK(strcmp(srv.requests[0], kExpectedRequest) == 0,
                       "%s: the request is the same one", cases[i].name);
-            }
-            if (cases[i].requests == 2u) {
-                /* The redirect was really followed; the player's own check on where the answer
-                   came from is what refused it. */
-                CHECK(strstr(srv.requests[1], "Host: relays.evil.example\r\n") != NULL,
-                      "the redirect reached the other host");
+                CHECK(srv.responses_closed == 1, "%s: the one answer opened is closed (%d)",
+                      cases[i].name, srv.responses_closed);
+                CHECK(srv.requests[1][0] == '\0', "%s: no second request was sent: %s",
+                      cases[i].name, srv.requests[1]);
             }
             lb_finish(&srv);
         }

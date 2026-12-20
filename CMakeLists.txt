@@ -825,16 +825,19 @@ add_test(NAME update_check_test COMMAND test_update_check)
 set_tests_properties(update_check_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 # Opt-in cover art (#2632) on a fake transport and synthetic DAT/PNG inputs;
-# it never touches the internet.
+# it never touches the internet. Its route test decodes the installed cover with
+# the library page's own PNG decoder (src/ui/nk_ui_image.c).
 add_executable(test_cover_art
     tests/native/test_cover_art.c
     tests/native/native_test_isolation.c
     src/player/package_builder.c
     src/player/cover_art.c
+    src/ui/nk_ui_image.c
 )
 target_include_directories(test_cover_art PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
     ${CMAKE_CURRENT_SOURCE_DIR}/src/player
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ui
 )
 target_link_libraries(test_cover_art PRIVATE nakagawa_core)
 if(WIN32)
