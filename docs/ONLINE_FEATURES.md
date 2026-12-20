@@ -491,6 +491,9 @@ client already speaks, so the same client serves Local play and Online play.
   `3bc60270`, `derived-translated`; its data relay written from the wire format the project's own client
   implements) runs inside the hosting game, from the game's ad hoc start (`sceNetAdhocctlInit`) to its end (Term,
   the end of the run, or Local play turned off), on the address the card named and the ports `27312` and `27313`.
+  When the room opens and when it closes, the runtime writes `BOOT_EVENT phase=local_play_room state=open` or
+  `state=closed`, and the game's title page says "this device hosts the room" only between the two
+  ([#4747](https://github.com/Jstar269/Nakagawa-Recomp/issues/4747)).
   It binds that address only and accepts only loopback and private or link-local peers in that address's subnet.
   Every byte from a socket is hostile: a state machine per connection, bounded packet sizes, peers (16 players),
   connections, queued bytes and rates, handshake, idle and slow-reader timeouts, and no path from a packet to a
