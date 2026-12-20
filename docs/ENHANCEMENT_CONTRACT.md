@@ -1140,22 +1140,23 @@ changes the library's default or a title that follows it. The player offers Ace 
 build then checks the disc's revision and its executable against the package, and a disc they do not match is
 refused there, with nothing built and nothing launched in its place.
 
-A title's 60 FPS game logic and smooth motion may be on together (owner decision of 2026-11-04, replacing the earlier
-rule that refused the pair, #1272): the package keeps the game's logic at 60 Hz, and interpolation presents
-in-between frames above that rate. The two are separate switches. Smooth motion keeps its own key (`smooth`) and its
-own library and title settings, is off by default, and stays off by default until the "nothing worse" evidence of
-section 11.2, item 4 exists for the 60 FPS package together with the 60 Hz interpolator. The 60 FPS
-package's own switch does not turn it on or off.
+A launch with a timing package has smooth motion off (#4292). Whenever a title runs its 60 FPS game logic, through
+Ace or the session flag below, the player runs it as Ace and its launch line carries `smooth=off`, whatever the library
+and title settings say (`player_play_apply_logic_60` in `src/player/player_state.c`). Its page shows smooth motion as
+off, says that this version smooths only 30 FPS games, and names the choice the settings keep for when its 60 FPS game
+logic is off. The two stay separate switches: smooth motion keeps its own key (`smooth`) and its own library and title
+settings, and is off by default. The 60 FPS package's own switch never changes that setting, only what its launch
+carries. Smooth motion acts only on a title the detector holds at 30 (section 10.6); a title running 60 FPS game logic
+is presented frame by frame as it comes, as without the feature.
+
+Interpolating a 60 Hz source, presenting in-between frames above 60 Hz up to the display's rate, is #5196. It is its
+own item, with its own key, entry and evidence: a host-only feature under section 10.6 unless it changes something
+section 11.1 lists, in which case it is a section 11 item. Until that item lands, with the "nothing worse" evidence of
+section 11.2, item 4 for the 60 FPS package together with its interpolator, a timing package and smooth motion are
+never on in one launch. This replaces the earlier text that let the pair be on together (#1272).
 
 What stays refused is a second interpolator: one interpolation mode runs at a time, so `smooth=match` and `smooth=x2`
 are never both on, and a launch line that names a mode this build does not carry is refused whole (section 10.1).
-
-This build does not interpolate above 30 Hz. Smooth motion acts only on a title the detector holds at 30 (section
-10.6); a title running 60 FPS game logic is presented frame by frame as it comes, as without the feature. The
-interpolator for a 60 Hz source is its own item, with its own key, entry and evidence: a host-only feature under
-section 10.6 unless it changes something section 11.1 lists, in which case it is a section 11 item. The
-player turns smooth motion off for a launch of the enhanced 60 FPS build, and the title page says so. That is a
-limit of this build, not a rule of the contract.
 
 The session flag `--experimental-60hz` makes every title with a usable package that resolves to Enhanced or Ace run as
 Ace for that session, with its 60 FPS game logic and `tier=ace`; a title that resolves to Authentic stays Authentic.

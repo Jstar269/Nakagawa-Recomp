@@ -4089,8 +4089,8 @@ void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
 void player_play_apply_logic_60(PlayerPlayResolved *play, bool logic_60) {
     if (!play || !logic_60 || !play->on) return;
     /* A run with its 60 FPS game logic is Ace, also when the session flag turned it on for a
-       title on Enhanced. Smooth motion is off for it: the two may be stacked by contract
-       (docs/ENHANCEMENT_CONTRACT.md 10.5), but this build interpolates only a 30 Hz source. */
+       title on Enhanced. Smooth motion is off for it (docs/ENHANCEMENT_CONTRACT.md 10.5): this
+       build interpolates only a 30 Hz source, and a 60 Hz one is #5196. */
     play->mode = PLAYER_PLAY_ACE;
     play->logic_60 = true;
     play->part[PLAYER_PART_SMOOTH] = 0;
