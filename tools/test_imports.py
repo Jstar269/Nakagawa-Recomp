@@ -1075,6 +1075,16 @@ class VariableExportEdgePinTests(unittest.TestCase):
 
         self.assertEqual(imports._read_mapped(SpanOnlyImage(), 0x1000, 4), b"Synt")
 
+    def test_the_span_reader_wins_over_the_start_reader(self) -> None:
+        class BothReadersImage:
+            def read_mapped_span(self, address: int, size: int) -> bytes:
+                return b"SynthBytes"[:size]
+
+            def read_at_vaddr(self, address: int, size: int) -> bytes:
+                return b"WrongBytes"[:size]
+
+        self.assertEqual(imports._read_mapped(BothReadersImage(), 0x1000, 4), b"Synt")
+
     def test_a_bytearray_read_is_returned_as_bytes(self) -> None:
         class BytearrayImage:
             def read_at_vaddr(self, address: int, size: int) -> bytearray:

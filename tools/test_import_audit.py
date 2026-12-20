@@ -861,9 +861,14 @@ class ImportAuditGapTestsC(unittest.TestCase):
         self.assertEqual(row["classification"], "missing")
 
     def test_registered_name_comes_from_manifest_not_corpus(self):
-        funcs = [self._synth_func("SynthAlpha", 0x11111111)]
+        from unittest import mock
+        import hle_registry_meta as meta
+        nid = 0x11111111
+        funcs = [self._synth_func("SynthAlpha", nid)]
         manifest = self._synth_manifest_copy()
-        report = import_audit.classify_imports(funcs, manifest)
+        with mock.patch.object(meta, "KNOWN_NID_NAMES", {nid: "synthKnownName"}):
+            with mock.patch.object(import_audit, "_corpus_nid_names", return_value={nid: "synthCorpusName"}):
+                report = import_audit.classify_imports(funcs, manifest)
         self.assertEqual(report["imports"][0]["name"], "synthDedicated")
 
     def test_known_name_beats_corpus_name_for_missing(self):
@@ -881,7 +886,7 @@ class ImportAuditGapTestsC(unittest.TestCase):
 
     def test_rows_sorted_by_library_then_nid(self):
         funcs = [
-            self._synth_func("SynthBeta", 0x33333333),
+            self._synth_func("SynthBeta", 0x00000003),
             self._synth_func("SynthAlpha", 0x22222222),
             self._synth_func("SynthAlpha", 0x11111111),
         ]
@@ -889,7 +894,7 @@ class ImportAuditGapTestsC(unittest.TestCase):
         report = import_audit.classify_imports(funcs, manifest)
         order = [(r["lib"], r["nid"]) for r in report["imports"]]
         expected = [("SynthAlpha", "0x11111111"), ("SynthAlpha", "0x22222222")]
-        expected.append(("SynthBeta", "0x33333333"))
+        expected.append(("SynthBeta", "0x00000003"))
         self.assertEqual(order, expected)
 
     def test_libraries_sorted_by_name(self):
