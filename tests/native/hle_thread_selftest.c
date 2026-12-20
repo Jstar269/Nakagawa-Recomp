@@ -78926,6 +78926,7 @@ enum {
 };
 static int s_adh2p_role;
 static int s_adh2p_done;
+static const char *s_adh2p_local_ready;
 
 static const char *adh2p_nick(int role) { return role == ADH2P_ROLE_HOST ? "NkHost" : "NkJoin"; }
 
@@ -78999,6 +79000,8 @@ static int adh2p_pdp_exchanged(int role) {
 
 static void adh2p_main_fn(CpuState *cpu) {
     const int role = s_adh2p_role;
+    const bool local_host = s_adh2p_local_ready && role == ADH2P_ROLE_HOST;
+    const unsigned listeners_before = nk_lan_host_listeners_opened();
     const char *tag = role == ADH2P_ROLE_HOST ? "two-process host" : "two-process join";
     char msg[240];
     const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
@@ -79010,14 +79013,27 @@ static void adh2p_main_fn(CpuState *cpu) {
                adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
                adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
            msg);
-    snprintf(msg, sizeof(msg), "%s: Connect(NKTWOPRC) returns 0", tag);
-    expect(adh(ADH_NID_CONNECT, adh_name(0, "NKTWOPRC"), 0u, 0u) == 0u, msg);
+    snprintf(msg, sizeof(msg), "%s: %s(NKTWOPRC) returns 0", tag, local_host ? "Create" : "Connect");
+    expect(adh(local_host ? ADH_NID_CREATE : ADH_NID_CONNECT, adh_name(0, "NKTWOPRC"), 0u, 0u) == 0u, msg);
     const int connected = adh2p_wait(cpu, adh2p_connected, 0);
     snprintf(msg, sizeof(msg), "%s: the handler gets CONNECT (1) with error 0 and the state is CONNECTED "
              "(state=%u events=%u event=%d error=0x%08x)", tag, adh_state(), s_adh_events,
              s_adh_events ? ADH_AT(0).event : -1, s_adh_events ? ADH_AT(0).error : 0u);
     expect(connected && ADH_AT(0).event == 1 && ADH_AT(0).error == 0u, msg);
     if (!connected) return;
+    if (s_adh2p_local_ready) {
+        const bool owns_listeners = nk_lan_host_listeners_opened() == listeners_before + (local_host ? 2u : 0u);
+        expect(owns_listeners, local_host ? "local play host: this runtime opened both relay listeners" :
+                                          "local play join: this runtime opened no relay listeners");
+        if (!owns_listeners) return;
+        if (local_host) {
+            /* The joiner starts after the host receives the group's CONNECT event. */
+            FILE *ready = nk_fopen_utf8(s_adh2p_local_ready, "wb");
+            const bool published = ready && fclose(ready) == 0;
+            expect(published, "local play host: publish group readiness for the second process");
+            if (!published) return;
+        }
+    }
     const int listed = adh2p_wait(cpu, adh2p_peer_listed, 0);
     char nick[16] = {0};
     for (uint32_t i = 0u; i < 15u; i++) nick[i] = (char)MEM_R8(ADH_P2_BUF + 4u + i);
@@ -79137,14 +79153,19 @@ static void adh2p_offline_fn(CpuState *cpu) {
 
 /* The child: its own registry overlay under the scratch root, then one guest run. Its exit status
  * is 0 only when every check passed and the flow reached its end. */
-static int run_adhoc_two_process_child(int role) {
+static int run_adhoc_two_process_child(int role, bool local) {
     char root[MAX_PATH], reg[MAX_PATH];
     if (!hle_scratch_root(root, sizeof(root))) return 96;
-    const int n = snprintf(reg, sizeof(reg), "%s/adhoc_two_process_%d.json", root, role);
+    const int n = snprintf(reg, sizeof(reg), "%s/adhoc_%s_%d.json", root, local ? "local_play" : "two_process", role);
     if (n <= 0 || (size_t)n >= sizeof(reg)) return 96;
+    char *ready = local ? hle_test_env_save("NK_HLE_LOCAL_PLAY_READY") : NULL;
+    if (local && !ready) return 96;
 #ifdef _WIN32
     WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 96;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        free(ready);
+        return 96;
+    }
 #endif
     const uint32_t loaded_end = adh_fixture_begin();
     (void)loaded_end;
@@ -79154,7 +79175,10 @@ static int run_adhoc_two_process_child(int role) {
     sysreg_restart();
     s_adh2p_role = role;
     s_adh2p_done = 0;
+    s_adh2p_local_ready = ready;
     adh_run(ADH_P2_MAIN, role == ADH2P_ROLE_OFFLINE ? adh2p_offline_fn : adh2p_main_fn);
+    s_adh2p_local_ready = NULL;
+    free(ready);
     hle_net_reset();
     nk_remove_utf8(reg);
     fprintf(stderr, "two-process child %d: %d checks, %d failures, flow %s\n", role, s_checks, s_failures,
@@ -79287,6 +79311,64 @@ static void test_adhoc_two_process_loopback(const char *self) {
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
     hle_test_env_restore("SR_ADHOC_OFF_FILE", saved_off_file);
     mr_stop(&relay);
+}
+
+static void test_local_play_two_process(const char *self) {
+#ifdef _WIN32
+    WSADATA wsa;
+    const bool sockets_ready = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    expect(sockets_ready, "local play two-process: WSAStartup");
+    if (!sockets_ready) return;
+#endif
+    uint16_t lobby = 0u, data = 0u;
+    const adh_p2_sock_t lobby_socket = lp_listen(&lobby);
+    const adh_p2_sock_t data_socket = lp_listen(&data);
+    const bool reserved = lobby_socket != ADH_P2_BAD_SOCK && data_socket != ADH_P2_BAD_SOCK;
+    adh_p2_close_sock(lobby_socket);
+    adh_p2_close_sock(data_socket);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    expect(reserved, "local play two-process: reserve two ephemeral loopback ports");
+    if (!reserved) return;
+
+    char root[MAX_PATH], marker[MAX_PATH], server[64];
+    const int n = hle_scratch_root(root, sizeof(root)) ?
+                  snprintf(marker, sizeof(marker), "%s/local_play_ready_%lu", root, (unsigned long)getpid()) : -1;
+    expect(self && n > 0 && (size_t)n < sizeof(marker), "local play two-process: fixture paths");
+    if (!self || n <= 0 || (size_t)n >= sizeof(marker)) return;
+    nk_remove_utf8(marker);
+    snprintf(server, sizeof(server), "127.0.0.1:%u,%u", (unsigned)lobby, (unsigned)data);
+    const char *const env[] = {"SR_ADHOC_ENABLED", "SR_ADHOC_SERVER", "SR_ADHOC_OFF_FILE",
+                               "SR_ADHOC_PORT_OFFSET", "SR_LOCAL_PLAY_HOST", "NK_HLE_LOCAL_PLAY_READY"};
+    const char *const values[] = {"1", server, NULL, NULL, "127.0.0.1/8", marker};
+    char *saved[sizeof(env) / sizeof(env[0])];
+    for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++) {
+        saved[i] = hle_test_env_save(env[i]);
+        expect(hle_test_setenv(env[i], values[i]), "local play two-process: set child environment");
+    }
+    Adh2pChild host, join = {0};
+    adh2p_spawn(&host, self, "--local-play-two-process-host");
+    const uint64_t deadline = sr_host_monotonic_ms() + ADH2P_WAIT_MS;
+    while (host.started && !nk_platform_file_exists(marker) && sr_host_monotonic_ms() < deadline)
+#ifdef _WIN32
+        Sleep(5u);
+#else
+        adh_p2_usleep(5000ul);
+#endif
+    const bool group_ready = host.started && nk_platform_file_exists(marker);
+    expect(group_ready, "local play two-process: the host process created the group");
+    if (group_ready && hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL))
+        adh2p_spawn(&join, self, "--local-play-two-process-join");
+    for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++) hle_test_env_restore(env[i], saved[i]);
+    const int host_rc = adh2p_reap(&host, ADH2P_CHILD_MS);
+    const int join_rc = adh2p_reap(&join, ADH2P_CHILD_MS);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "local play two-process: the hosting runtime passes all guest checks (exit %d)", host_rc);
+    expect(host_rc == 0, msg);
+    snprintf(msg, sizeof(msg), "local play two-process: the joining runtime passes all guest checks (exit %d)", join_rc);
+    expect(join_rc == 0, msg);
+    nk_remove_utf8(marker);
 }
 
 #ifdef SR_HLE_AOT_BOUNDARY_TEST
@@ -83402,13 +83484,24 @@ static int hle_selftest_main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--adhocctl-handler-fault-child") == 0)
         return run_adhocctl_handler_fault_child();
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-host") == 0)
-        return run_adhoc_two_process_child(ADH2P_ROLE_HOST);
+        return run_adhoc_two_process_child(ADH2P_ROLE_HOST, false);
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-join") == 0)
-        return run_adhoc_two_process_child(ADH2P_ROLE_JOIN);
+        return run_adhoc_two_process_child(ADH2P_ROLE_JOIN, false);
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-offline") == 0)
-        return run_adhoc_two_process_child(ADH2P_ROLE_OFFLINE);
+        return run_adhoc_two_process_child(ADH2P_ROLE_OFFLINE, false);
+    if (argc > 1 && strcmp(argv[1], "--local-play-two-process-host") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_HOST, true);
+    if (argc > 1 && strcmp(argv[1], "--local-play-two-process-join") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_JOIN, true);
+    if (argc > 1 && strcmp(argv[1], "--local-play-two-process") == 0) {
+        test_local_play_two_process(argv[0]);
+        fprintf(stderr, "local-play-two-process: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process") == 0) {
         test_adhoc_two_process_loopback(argv[0]);
+        test_local_play_two_process(argv[0]);
         fprintf(stderr, "adhoc-two-process: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -83465,6 +83558,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_d8_d9_regressions();
         test_adhoc_online_all_39_handlers_real_tcp();
         test_adhoc_two_process_loopback(argv[0]);
+        test_local_play_two_process(argv[0]);
         fprintf(stderr, "adhocctl: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -83711,6 +83805,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_d8_d9_regressions();
     test_adhoc_online_all_39_handlers_real_tcp();
     test_adhoc_two_process_loopback(argv[0]);
+    test_local_play_two_process(argv[0]);
     test_unregistered_batch_profiler_refer_null();
     test_kernel_import_sweep_ge_head();
     test_ge_blocking_sync_waits_for_stalled_list();

@@ -1303,12 +1303,19 @@ static void drain_read(Raw *x, DrainRx *s, size_t most) {
     }
 }
 
-/* B streams to A, which reads nothing, until every queue on the way is full: A's queue on the host
- * then holds more than its limit less one block, and A's socket takes no more. B's player leaves,
- * which ends B's end of the stream. A's end stays open until everything queued to it is written,
- * over as many writes as A's reading allows, and then closes, so A reads whole blocks in order
- * and then the end. When A never reads (reads false, slow_ms short), the slow-reader timer still
- * ends the drain. */
+static void test_stream_input_done(void) {
+    const size_t header = NK_RELAY_PTP_DATA_HEADER_SIZE;
+    CHECK(nk_lan_host_stream_input_done_for_test(0u, 0u), "EOF: empty input ends the stream");
+    CHECK(nk_lan_host_stream_input_done_for_test(header - 1u, header),
+          "EOF: a short header ends the stream");
+    CHECK(nk_lan_host_stream_input_done_for_test(header + 1u, header + 2u),
+          "EOF: a short body ends the stream");
+    CHECK(!nk_lan_host_stream_input_done_for_test(header + 2u, 0u),
+          "EOF: a complete block can wait for the sender budget or the receiving queue");
+}
+
+/* A streams to B until the queues fill. A's lobby then closes. B's stream stays open
+ * until it receives all the queued blocks. The slow-reader timer ends it if B never reads. */
 static void test_stream_drain(bool reads) {
     const char *what = reads ? "drain" : "drain to a reader that never reads";
     NkLanHostLimits lim;
@@ -1316,9 +1323,12 @@ static void test_stream_drain(bool reads) {
     lim.slow_ms = 1000u;
     Rig r;
     if (!rig_start(&r, reads ? NULL : &lim)) return;
-    Raw a, b, lb, snd, rcv;
-    CHECK(raw_login(&r, &a, MAC_A, "Sender", PRODUCT, 0u) && raw_login(&r, &b, MAC_B, "Reader", PRODUCT, 0u),
-          "%s: both log in", what);
+    Raw a = {.fd = T_INV}, b = {.fd = T_INV}, lb = {.fd = T_INV};
+    Raw snd = {.fd = T_INV}, rcv = {.fd = T_INV};
+    const bool logged_in = raw_login(&r, &a, MAC_A, "Sender", PRODUCT, 0u) &&
+                           raw_login(&r, &b, MAC_B, "Reader", PRODUCT, 0u);
+    CHECK(logged_in, "%s: both log in", what);
+    if (!logged_in) goto cleanup;
     raw_data(&r, &lb, NK_RELAY_INIT_PTP_LISTEN, MAC_B, 0x3000u, NULL, 0u, 0u, 0);
     rig_spin(&r, 50u);
     raw_data(&r, &snd, NK_RELAY_INIT_PTP_CONNECT, MAC_A, 0x4002u, MAC_B, 0x3000u, 0u, 0);
@@ -1326,14 +1336,14 @@ static void test_stream_drain(bool reads) {
     raw_consume(&lb, lb.in_len);
     raw_data(&r, &rcv, NK_RELAY_INIT_PTP_ACCEPT, MAC_B, 0x3000u, MAC_A, 0x4002u, 0u, 2048);
     SPIN_UNTIL(&r, raw_has(&snd, NK_RELAY_PTP_CONNECT_SIZE) && raw_has(&rcv, NK_RELAY_PTP_CONNECT_SIZE), 2000u);
-    CHECK(snd.in_len == NK_RELAY_PTP_CONNECT_SIZE && rcv.in_len == NK_RELAY_PTP_CONNECT_SIZE &&
-              stats(&r).data_conns == 3u,
-          "%s: the stream opens", what);
+    const bool connected = snd.in_len == NK_RELAY_PTP_CONNECT_SIZE && rcv.in_len == NK_RELAY_PTP_CONNECT_SIZE &&
+                           stats(&r).data_conns == 3u;
+    CHECK(connected, "%s: the stream opens", what);
+    if (!connected) goto cleanup;
     raw_consume(&snd, snd.in_len);
     raw_consume(&rcv, rcv.in_len);
 
-    /* B's socket stays full only once the host stops reading it, which it does only when A's queue
-     * has no room for B's next block. */
+    /* A's socket stays full once B's queue has no room for A's next block. */
     size_t sent = 0u;
     uint64_t moved = test_now_ms();
     const uint64_t fill_end = moved + 5000u;
@@ -1344,13 +1354,15 @@ static void test_stream_drain(bool reads) {
         if (sent != before) moved = test_now_ms();
     }
     CHECK(test_now_ms() - moved >= 50u && sent > NK_LAN_HOST_DATA_TX_CAP,
-          "%s: B's socket fills (%u bytes) while A reads nothing", what, (unsigned)sent);
+          "%s: A's socket fills (%u bytes) while B reads nothing", what, (unsigned)sent);
 
     raw_close(&a);
     SPIN_UNTIL(&r, stats(&r).data_conns < 3u, 2000u);
     rig_spin(&r, 100u);
     CHECK(stats(&r).players == 1u && stats(&r).data_conns == 2u,
-          "%s: B's player and its end are gone, and A's end stays open while its queue waits", what);
+          "%s: A's player and its end are gone, and B's end stays open while its queue waits", what);
+    NkLanHostWorkForTest work;
+    nk_lan_host_work_for_test(r.h, &work);
 
     DrainRx rx;
     memset(&rx, 0, sizeof rx);
@@ -1362,18 +1374,21 @@ static void test_stream_drain(bool reads) {
         test_sleep_ms(1u);
     }
     if (reads) {
-        CHECK(rx.ended && rx.wrong == 0u && rx.got % DRAIN_FRAME == 0u &&
-                  rx.got > NK_LAN_HOST_DATA_TX_CAP - DRAIN_FRAME && stats(&r).closed_slow == 0u,
-              "drain: A reads every block queued to it, whole and in order, then the end (%u bytes, %u wrong)",
-              (unsigned)rx.got, (unsigned)rx.wrong);
+        CHECK(rx.ended && rx.wrong == 0u && rx.got == work.ptp_bytes_queued &&
+                  work.ptp_bytes_queued > NK_LAN_HOST_DATA_TX_CAP - DRAIN_FRAME &&
+                  stats(&r).closed_slow == 0u,
+              "drain: B reads every block in order, then EOF (%u bytes of %llu queued, %u wrong)",
+              (unsigned)rx.got, (unsigned long long)work.ptp_bytes_queued, (unsigned)rx.wrong);
     } else {
         CHECK(stats(&r).data_conns == 1u && stats(&r).closed_slow == 1u,
               "%s: the drain ends as slow", what);
     }
     CHECK(stats(&r).data_conns == 1u, "%s: only the listener is left", what);
+cleanup:
     raw_close(&rcv);
     raw_close(&snd);
     raw_close(&lb);
+    raw_close(&a);
     raw_close(&b);
     rig_stop(&r);
 }
@@ -1849,6 +1864,7 @@ int main(void) {
     test_slow_lobby_reader();
     test_hostile_data();
     test_slow_pdp_reader();
+    test_stream_input_done();
     test_stream_drain(true);
     test_stream_drain(false);
     test_tiny_blocks();
