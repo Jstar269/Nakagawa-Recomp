@@ -72,10 +72,10 @@ PLAYER_VULKAN_LIB   :=
 EXE_EXT             := .exe
 # Post-link asset copy for the runtime `compile` link. On Windows this is the
 # existing PowerShell step, so the Windows link line stays byte-identical. On
-# Linux there is no SDL3.dll to stage and the runtime resolves font/ through
-# its own executable-anchored root, so the step is absent rather than emulated
-# by a second copy script. A missing asset is reported by the runtime itself
-# (font_load / data walk), never silently ignored here.
+# POSIX host builds (Linux and macOS) there is no SDL3.dll to stage, so the
+# step stages only the generated project stand-in PGFs, manifests and licences
+# into $(BUILD_DIR)/font (matching tools/copy_build_assets.ps1). Android unpacks its
+# project fonts from the APK into <app files>/font and leaves this step empty.
 ASSET_COPY_STEP     = $(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File tools/copy_build_assets.ps1 -BuildDir "$(BUILD_DIR)" -ProjectFontDir "$(PROJECT_FONT_GENERATED_DIR)" -Sdl3DllPath "$(SDL3_DLL)" $(ASSET_COPY_ARGS)
 else
 PLAYER_PLATFORM_SRC := src/core/nk_platform_posix.c
@@ -89,7 +89,7 @@ PLAYER_PLAT_SOURCES := $(PLAYER_PLATFORM_SRC)
 PLAYER_VULKAN_INC   := $(VULKAN_INC_FLAGS)
 PLAYER_VULKAN_LIB   :=
 EXE_EXT             :=
-ASSET_COPY_STEP     =
+ASSET_COPY_STEP     = $(if $(filter posix,$(NK_TARGET_OS)),"$(PYTHON)" -c "import sys; from pathlib import Path; sys.path.insert(0, 'tools'); from nk_core.fonts import stage_project_fonts; stage_project_fonts(Path(sys.argv[1]), Path(sys.argv[2]))" "$(PROJECT_FONT_GENERATED_DIR)" "$(BUILD_DIR)",)
 endif
 
 RT_GE_O    := $(BUILD_DIR)/ge.o

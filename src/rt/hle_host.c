@@ -960,8 +960,18 @@ int sr_wide_module_dir_alloc(wchar_t **out) {
 #endif
 }
 
+static int sr_wide_dir_exists(const wchar_t *path) {
+    char *utf8 = NULL;
+    if (!path || !sr_wide_to_utf8_alloc(path, &utf8)) return 0;
+    struct stat st;
+    int is_dir = (stat(utf8, &st) == 0 && S_ISDIR(st.st_mode));
+    free(utf8);
+    return is_dir;
+}
+
 int sr_wide_module_font_root(wchar_t **out) {
     if (!out) return 0;
+    *out = NULL;
     wchar_t *configured = NULL;
     int present = 0;
     if (sr_wide_env_alloc(L"SR_FONTDIR", &configured, &present) && present &&
@@ -971,15 +981,36 @@ int sr_wide_module_font_root(wchar_t **out) {
         return ok;
     }
     free(configured);
-    wchar_t *module_dir = NULL, *repo_dir = NULL, *candidate = NULL;
-    int ok = sr_wide_module_dir_alloc(&module_dir) &&
-             sr_wide_parent_alloc(module_dir, &repo_dir) &&
-             sr_wide_join_alloc(repo_dir, L"font", &candidate) &&
-             sr_wide_extended_absolute_alloc(candidate, out);
+    wchar_t *module_dir = NULL, *sibling = NULL, *sibling_abs = NULL;
+    wchar_t *repo_dir = NULL, *parent_font = NULL, *parent_abs = NULL;
+    if (!sr_wide_module_dir_alloc(&module_dir)) return 0;
+    int sibling_ok = sr_wide_join_alloc(module_dir, L"font", &sibling) &&
+                     sr_wide_extended_absolute_alloc(sibling, &sibling_abs);
+    if (sibling_ok && sr_wide_dir_exists(sibling_abs)) {
+        *out = sibling_abs;
+        free(module_dir);
+        free(sibling);
+        return 1;
+    }
+    int parent_ok = sr_wide_parent_alloc(module_dir, &repo_dir) &&
+                    sr_wide_join_alloc(repo_dir, L"font", &parent_font) &&
+                    sr_wide_extended_absolute_alloc(parent_font, &parent_abs);
     free(module_dir);
+    free(sibling);
     free(repo_dir);
-    free(candidate);
-    return ok;
+    free(parent_font);
+    if (parent_ok && sr_wide_dir_exists(parent_abs)) {
+        free(sibling_abs);
+        *out = parent_abs;
+        return 1;
+    }
+    free(parent_abs);
+    if (sibling_ok) {
+        *out = sibling_abs;
+        return 1;
+    }
+    free(sibling_abs);
+    return 0;
 }
 
 /* This host takes a byte path, so the mode crosses from the caller's wchar_t

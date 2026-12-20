@@ -58,6 +58,19 @@ PROJECT_LATIN_INDEX_FILES: Tuple[str, ...] = tuple(
     "nkltn.pgf" if index == 0 else PROJECT_LATIN_SMALL_FILE if index == 8 else f"nkltn{index}.pgf"
     for index in range(16)
 )
+#: Project font outputs staged beside a runtime binary (matches tools/copy_build_assets.ps1).
+_PROJECT_FONT_BASENAMES: Tuple[str, ...] = (
+    "nkjpn",
+    "nkltn",
+    "nkltns",
+    *(f"nkltn{index}" for index in (1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15)),
+    "nkkr",
+)
+PROJECT_FONT_PACKAGE_FILES: Tuple[str, ...] = tuple(
+    f"{stem}{suffix}"
+    for stem in _PROJECT_FONT_BASENAMES
+    for suffix in (".pgf", ".json", "-OFL.txt")
+)
 
 
 def latin_index_from_filename(name: str) -> Optional[int]:
@@ -1655,3 +1668,43 @@ def remove_imports(user_data_root: Optional[Path] = None, slots: Optional[Iterab
             failures.append(f"Removed {removed} other imported font file(s).")
         raise FontImportError(" ".join(failures))
     return removed
+
+
+def stage_project_fonts(project_font_dir: Path, build_dir: Path) -> List[Path]:
+    """Copy the 18 generated project stand-in PGFs, manifests and licences into ``<build_dir>/font``.
+
+    Mirrors the generated-font staging block of ``tools/copy_build_assets.ps1`` for POSIX host
+    builds so packaged and compiled runtimes resolve their sibling ``font/`` directory without
+    depending on PowerShell. Fails closed when the generated directory or any output is absent,
+    or when a source or destination path is a symlink or collides with a non-file/non-directory.
+    """
+    src_dir = Path(project_font_dir)
+    if src_dir.is_symlink() or not src_dir.is_dir():
+        raise FontImportError(
+            f"PROJECT_FONT_OUTPUT_DIR_MISSING: {src_dir} was not generated; "
+            "the compile target builds it (project-fonts)"
+        )
+    dst_root = Path(build_dir)
+    if dst_root.is_symlink() or (dst_root.exists() and not dst_root.is_dir()):
+        raise FontImportError(f"Project font staging collision: {dst_root} is not a directory.")
+    font_dst = dst_root / PROJECT_SUBDIR
+    if font_dst.is_symlink() or (font_dst.exists() and not font_dst.is_dir()):
+        raise FontImportError(f"Project font staging collision: {font_dst} is not a directory.")
+    sources: List[Tuple[Path, Path]] = []
+    for name in PROJECT_FONT_PACKAGE_FILES:
+        src = src_dir / name
+        if src.is_symlink() or not src.is_file():
+            raise FontImportError(
+                f"PROJECT_FONT_OUTPUT_INCOMPLETE: expected {name} under {src_dir}; "
+                "run the project-fonts target"
+            )
+        dst = font_dst / name
+        if dst.is_symlink() or (dst.exists() and not dst.is_file()):
+            raise FontImportError(f"Project font staging collision: {dst} is not a regular file.")
+        sources.append((src, dst))
+    font_dst.mkdir(parents=True, exist_ok=True)
+    staged: List[Path] = []
+    for src, dst in sources:
+        shutil.copyfile(src, dst)
+        staged.append(dst)
+    return staged
