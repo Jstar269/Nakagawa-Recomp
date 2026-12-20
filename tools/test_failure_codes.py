@@ -1026,12 +1026,17 @@ class DestinationConflictStepsTests(unittest.TestCase):
     def _c_string(self, name: str) -> str:
         match = re.search(r'#define %s ("(?:[^"\\]|\\.)*")' % name, self.TEST)
         self.assertIsNotNone(match, name)
-        return ast.literal_eval(match.group(1))
+        assert match is not None
+        value = ast.literal_eval(match.group(1))
+        self.assertIsInstance(value, str, name)
+        assert isinstance(value, str)
+        return value
 
     def test_the_card_names_the_row_and_keeps_only_the_old_folders(self) -> None:
         match = re.search(r'#define NK_UI_EN_ERROR_SAVES_CONFLICT_MESSAGE ((?:"[^"]*"\s*)+)',
                           self.CARD)
         self.assertIsNotNone(match)
+        assert match is not None
         card = "".join(re.findall(r'"([^"]*)"', match.group(1)))
         self.assertIn("will not start until this is cleared by hand", card)
         self.assertIn("docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT, has the steps", card)
@@ -1044,6 +1049,7 @@ class DestinationConflictStepsTests(unittest.TestCase):
         self.assertEqual(sorted(steps), [1, 2, 3, 4, 5, 6])
         listed = re.search(r"memstick_by_hand_moves\[\] = \{(.*?)\};", self.TEST, re.S)
         self.assertIsNotNone(listed)
+        assert listed is not None
         moves = re.findall(r'"([^"]*)"', listed.group(1))
         self.assertEqual(re.findall(r"`saves/([^`]+)`", steps[5]), moves)
         self.assertIn("`%s`" % self._c_string("MEMSTICK_BY_HAND_STATE"), steps[3])
