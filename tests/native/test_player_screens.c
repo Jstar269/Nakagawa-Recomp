@@ -199,6 +199,14 @@ static NkUi *screen_ui_create(NkUiConfig *config) {
     return nk_ui_create(config);
 }
 
+/* Another screen's cache, as the in-app document viewer's tests set it (#5031). */
+static unsigned g_foreign_cache_frees;
+
+static void foreign_screen_cache_free(void *cache) {
+    free(cache);
+    ++g_foreign_cache_frees;
+}
+
 static bool screen_test_raster(void *user, int font, int px, uint32_t glyph,
                                NkUiGlyphBitmap *out) {
     (void)user;
@@ -6236,6 +6244,31 @@ static void test_settings_pages(void) {
                           scroll_narrow.max_offset > scroll_wide.max_offset,
                       "in-app document viewer rebuilds wrapped row cache when text size or "
                       "available width changes");
+                /* #5031: the rows rebuilt for the new text size are the rows a viewer opened
+                   at that size wraps: the page is exactly as long. Clay measuring the rows in
+                   view alone would pass the call counts above with stale rows. */
+                {
+                    NkUi *fresh = screen_ui_create(&config);
+                    NkUiViewport large = {1280, 720, 1.0f, 100, 150, 0.0f, 0.0f};
+                    NkUiScrollState scroll_fresh;
+                    memset(&scroll_fresh, 0, sizeof(scroll_fresh));
+                    model.logical_width = 1280.0f;
+                    if (fresh != NULL) {
+                        nk_ui_set_viewport(fresh, &large);
+                        for (int frame = 0; frame < 2; ++frame) {
+                            nk_ui_begin(fresh, 0.0);
+                            (void)player_ui_screen_settings(fresh, &model);
+                            (void)end_frame(fresh);
+                        }
+                        (void)nk_ui_scroll_state(fresh, doc_box_id, &scroll_fresh);
+                        nk_ui_destroy(fresh);
+                    }
+                    model.logical_width = 640.0f;
+                    CHECK(fresh != NULL && scroll_fresh.max_offset > 0.0f &&
+                              fabsf(scroll_wide.max_offset - scroll_fresh.max_offset) < 0.5f,
+                          "after a text size change the viewer's page is as long as one opened "
+                          "at that size");
+                }
 
                 model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
                 nk_ui_begin(ui, 0.0);
@@ -6243,6 +6276,38 @@ static void test_settings_pages(void) {
                 (void)end_frame(ui);
                 CHECK(nk_ui_screen_cache(ui) == NULL,
                       "leaving the in-app document viewer frees its wrapped row cache");
+                /* #5031: the viewer frees and reads only its own cache. Another screen's stays
+                   while Settings shows another page, and the viewer replaces it with its own
+                   rows instead of reading it as rows. */
+                {
+                    void *foreign = calloc(1u, 4096u);
+                    g_foreign_cache_frees = 0u;
+                    nk_ui_set_screen_cache(ui, foreign, foreign_screen_cache_free);
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_settings(ui, &model);
+                    (void)end_frame(ui);
+                    CHECK(foreign != NULL && nk_ui_screen_cache(ui) == foreign &&
+                              g_foreign_cache_frees == 0u,
+                          "Settings leaves another screen's cache alone");
+                    if (nk_ui_screen_cache(ui) != foreign) {
+                        foreign = calloc(1u, 4096u);
+                        nk_ui_set_screen_cache(ui, foreign, foreign_screen_cache_free);
+                        g_foreign_cache_frees = 0u;
+                    }
+                    model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_settings(ui, &model);
+                    (void)end_frame(ui);
+                    CHECK(g_foreign_cache_frees == 1u && nk_ui_screen_cache(ui) != NULL &&
+                              nk_ui_screen_cache(ui) != foreign,
+                          "the document viewer replaces another screen's cache with its own");
+                    model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_settings(ui, &model);
+                    (void)end_frame(ui);
+                    CHECK(nk_ui_screen_cache(ui) == NULL,
+                          "leaving the viewer again frees its own cache");
+                }
                 nk_ui_destroy(ui);
             }
         }
@@ -6270,7 +6335,8 @@ static void test_settings_pages(void) {
     /* #4754: the licence and credits cards are as tall as their own words. Neither leaves
        more than its bottom padding (18 px, with a pixel of rounding) under its last line, so the
        credits card is never half empty beside the licence card, at the window sizes the
-       launcher is laid out at and at every text size. */
+       launcher is laid out at and at every text size. Neither ends above its last line either,
+       which would leave the words running out of the card (#4784). */
     {
         static const struct { int w; int h; } sizes[] = {
             {1280, 720}, {960, 540}, {1366, 705}, {853, 480}
@@ -6300,11 +6366,11 @@ static void test_settings_pages(void) {
                             last_bottom = cmd->bounds[3];
                         }
                     }
-                    CHECK(card_bottom > 0 && last_bottom > 0 &&
-                              (float)(card_bottom - last_bottom) <= 19.0f * density,
-                          "each About card ends where its own words end");
-                    if (card_bottom <= 0 || last_bottom <= 0 ||
-                        (float)(card_bottom - last_bottom) > 19.0f * density) {
+                    const bool ends = card_bottom > 0 && last_bottom > 0 &&
+                                      card_bottom >= last_bottom &&
+                                      (float)(card_bottom - last_bottom) <= 19.0f * density;
+                    CHECK(ends, "each About card ends where its own words end, not above them");
+                    if (!ends) {
                         fprintf(stderr, "About %s card %dx%d at %d%%: card bottom %d, last line %d\n",
                                 cards[c].name, sizes[z].w, sizes[z].h, pct, card_bottom,
                                 last_bottom);
@@ -10854,6 +10920,22 @@ static void test_refresh_advice_classifier(void) {
     CHECK(strstr(text, "Your display runs at 75 Hz") != NULL, "the advisory names a whole rate");
     player_ui_refresh_advisory_text(143.98, text, sizeof(text));
     CHECK(strstr(text, "143.98 Hz") != NULL, "the advisory keeps a fractional rate's decimals");
+    /* #4777: the fractional rate's note is the whole-rate note with the decimals: it names the
+       rate, then gives the same advice, a multiple of 60 such as 120 or 240 Hz. */
+    {
+        char whole[192];
+        const char *advice;
+        const char *fraction_advice = strstr(text, "143.98 Hz.");
+        player_ui_refresh_advisory_text(144.0, whole, sizeof(whole));
+        advice = strstr(whole, "144 Hz.");
+        CHECK(strncmp(text, "Your display runs at 143.98 Hz. ", 32u) == 0 &&
+                  fraction_advice != NULL && advice != NULL &&
+                  strcmp(fraction_advice + strlen("143.98 Hz."),
+                         advice + strlen("144 Hz.")) == 0 &&
+                  strstr(text, "set it to a multiple of 60, such as 120 or 240 Hz.") != NULL,
+              "a fractional rate's note is the whole sentence: its rate, then the advice a "
+              "whole rate gets");
+    }
     player_ui_refresh_advisory_text(60.0, text, sizeof(text));
     CHECK(text[0] == '\0', "a silent rate gives an empty advisory");
     player_ui_refresh_advisory_text(144.0, text, 16u);
@@ -11045,6 +11127,190 @@ static void test_error_card_keeps_a_long_reason(void) {
                 CHECK(error_card_paged_shows(cases[c], sizes[s].w, sizes[s].h,
                                              ERROR_REASON_END),
                       what);
+            }
+        }
+    }
+    g_flow_text_size_pct = 100;
+}
+
+/* The error card `which` in a width x height window at the test's text size, laid out for
+   `frames` frames a sixtieth of a second apart with `focus` (when not 0) focused before the
+   first: the card as a person sees it once it has settled. The caller destroys *out_ui. */
+static const NkUiDrawList *error_card_settled(FlowCase which, int width, int height,
+                                              NkUiId focus, int frames, NkUi **out_ui) {
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+    const NkUiDrawList *draw = NULL;
+    NkUi *ui;
+    viewport.text_size_pct = g_flow_text_size_pct;
+    text.measure = screen_test_wide_measure;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    *out_ui = ui;
+    if (ui == NULL) return NULL;
+    nk_ui_set_viewport(ui, &viewport);
+    if (focus != 0u) nk_ui_focus(ui, focus);
+    for (int frame = 0; frame < frames; ++frame) {
+        nk_ui_begin(ui, (double)frame / 60.0);
+        g_flow_width = scale.logical_w;
+        g_flow_height = scale.logical_h;
+        (void)draw_flow_case(ui, which);
+        draw = end_frame(ui);
+    }
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    return draw;
+}
+
+/* #4846: the Details box takes all the room the card has. Once the card settles, it never
+   scrolls itself, and a Details box that scrolls leaves the card no shorter than the room
+   between the bars. */
+static void test_error_card_details_take_the_room(void) {
+    static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {853, 480}};
+    static const int text_sizes[] = {100, 125, 150};
+    static const FlowCase cases[] = {FLOW_ERROR_REASON_591, FLOW_ERROR_REASON_2047};
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            NkUiViewport viewport = launcher_viewport(sizes[s].w, sizes[s].h, 1.0f);
+            const float room = nk_ui_scale_for_viewport(&viewport).logical_h -
+                               NK_UI_TOP_BAR_HEIGHT - NK_UI_PROMPT_BAR_HEIGHT -
+                               2.0f * NK_UI_SPACE_4;
+            for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+                NkUi *ui = NULL;
+                NkUiScrollState card;
+                NkUiScrollState details;
+                bool laid_out;
+                bool fills;
+                char what[200];
+                (void)error_card_settled(cases[c], sizes[s].w, sizes[s].h, 0u, 8, &ui);
+                laid_out = ui != NULL && nk_ui_scroll_state(ui, FLOW_ID_CARD, &card) &&
+                           nk_ui_scroll_state(ui, FLOW_ID_DETAILS + 4u, &details);
+                fills = laid_out && card.max_offset <= 0.5f &&
+                        (details.max_offset <= 0.5f || card.viewport >= room - 1.0f);
+                (void)snprintf(what, sizeof(what),
+                               "%s reason, %d x %d window, %d%% text: the card does not scroll, "
+                               "and a Details box that scrolls has all the card's room",
+                               cases[c] == FLOW_ERROR_REASON_591 ? "591-byte" : "2,047-byte",
+                               sizes[s].w, sizes[s].h, text_sizes[t]);
+                CHECK(fills, what);
+                if (laid_out && !fills) {
+                    fprintf(stderr, "  card %.1f of %.1f room (scrolls %.1f), details %.1f "
+                                    "(scrolls %.1f)\n", card.viewport, room, card.max_offset,
+                            details.viewport, details.max_offset);
+                }
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+        }
+    }
+    g_flow_text_size_pct = 100;
+}
+
+/* Whether `id` draws a focus ring: a border of its own that reaches past its fill. */
+static bool draw_has_focus_ring(const NkUiDrawList *draw, NkUiId id) {
+    const NkUiDrawCmd *fill = NULL;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd && fill == NULL; ++i) {
+        if (draw->cmd[i].element_id == id && draw->cmd[i].kind == NK_UI_DRAW_RECTANGLE) {
+            fill = &draw->cmd[i];
+        }
+    }
+    for (uint32_t i = 0u; fill != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->element_id == id && cmd->kind == NK_UI_DRAW_BORDER &&
+            cmd->bounds[1] < fill->bounds[1] - 2) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* #4847: with Back to library focused, once the card has settled its focus ring is whole and
+   on screen, with the 2,047-byte reason and at 150% text too. */
+static void test_error_card_focus_ring_settles(void) {
+    static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {853, 480}};
+    static const int text_sizes[] = {100, 150};
+    static const FlowCase cases[] = {FLOW_ERROR_REASON_591, FLOW_ERROR_REASON_2047,
+                                     FLOW_ERROR_STOP};
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+                NkUi *ui = NULL;
+                const NkUiDrawList *draw = error_card_settled(
+                    cases[c], sizes[s].w, sizes[s].h, PLAYER_UI_ID_ERROR_RECOVER, 30, &ui);
+                char what[200];
+                (void)snprintf(what, sizeof(what),
+                               "error card %d, %d x %d window, %d%% text: Back to library keeps "
+                               "the focus and its ring is whole on the settled card",
+                               (int)cases[c], sizes[s].w, sizes[s].h, text_sizes[t]);
+                CHECK(ui != NULL && nk_ui_focused(ui) == PLAYER_UI_ID_ERROR_RECOVER &&
+                          draw_has_focus_ring(draw, PLAYER_UI_ID_ERROR_RECOVER) &&
+                          draw_button_on_screen(draw, PLAYER_UI_ID_ERROR_RECOVER, sizes[s].w,
+                                                sizes[s].h),
+                      what);
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+        }
+    }
+    g_flow_text_size_pct = 100;
+}
+
+/* The text runs drawn whole in the window (unclipped, inside it), joined with one space
+   between runs and runs of spaces made one, so a sentence wrapped over lines reads whole. */
+static void draw_whole_runs_joined(const NkUiDrawList *draw, int width, int height, char *out,
+                                   size_t cap) {
+    size_t used = 0u;
+    out[0] = '\0';
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+        if (cmd->kind != NK_UI_DRAW_TEXT || run == NULL || !command_shows(cmd) ||
+            cmd->clip[0] != cmd->bounds[0] || cmd->clip[1] != cmd->bounds[1] ||
+            cmd->clip[2] != cmd->bounds[2] || cmd->clip[3] != cmd->bounds[3] ||
+            cmd->bounds[0] < 0 || cmd->bounds[1] < 0 || cmd->bounds[2] > width ||
+            cmd->bounds[3] > height) {
+            continue;
+        }
+        for (size_t k = 0u; k <= run->length && used + 1u < cap; ++k) {
+            const char ch = k < run->length ? run->text[k] : ' ';
+            if (ch == ' ' && (used == 0u || out[used - 1u] == ' ')) continue;
+            out[used++] = ch;
+        }
+    }
+    out[used] = '\0';
+}
+
+/* #5002: the error card's hint shows whole at every text size and window: on one line in the
+   prompt bar where it fits there, otherwise wrapped on the card. */
+static void test_error_card_hint_shows_whole(void) {
+    static char joined[CASE_DUMP_CAP];
+    static const struct { int w; int h; } sizes[] = {
+        {960, 540}, {1280, 720}, {1366, 705}, {853, 480}
+    };
+    static const int text_sizes[] = {100, 125, 150};
+    static const struct { FlowCase which; const char *hint; } cases[] = {
+        {FLOW_ERROR_STOP, NK_UI_EN_ERROR_REPORT_AND_COPY_HINT},
+        {FLOW_ERROR_REASON_591, NK_UI_EN_ERROR_COPY_HINT},
+        {FLOW_ERROR_REASON_2047, NK_UI_EN_ERROR_COPY_HINT}
+    };
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+                NkUi *ui = NULL;
+                const NkUiDrawList *draw =
+                    error_card_settled(cases[c].which, sizes[s].w, sizes[s].h, 0u, 8, &ui);
+                char what[200];
+                draw_whole_runs_joined(draw, sizes[s].w, sizes[s].h, joined, sizeof(joined));
+                (void)snprintf(what, sizeof(what),
+                               "error card %d, %d x %d window, %d%% text: the whole hint shows",
+                               (int)cases[c].which, sizes[s].w, sizes[s].h, text_sizes[t]);
+                CHECK(strstr(joined, cases[c].hint) != NULL, what);
+                if (ui != NULL) nk_ui_destroy(ui);
             }
         }
     }
@@ -18803,6 +19069,9 @@ int main(int argc, char **argv) {
     test_refresh_advice_classifier();
     test_error_details_fit_the_minimum_window();
     test_error_card_keeps_a_long_reason();
+    test_error_card_details_take_the_room();
+    test_error_card_focus_ring_settles();
+    test_error_card_hint_shows_whole();
     test_every_screen_fits_the_window();
     test_tall_title_page_scrolls();
     test_page_scroll_bar();

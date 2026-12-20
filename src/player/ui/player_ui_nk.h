@@ -2057,6 +2057,9 @@ PlayerUiAction player_ui_screen_about(NkUi *ui,
                                       const PlayerUiAboutModel *model);
 PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model);
 PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *model);
+/* Frees the in-app document viewer's wrapped rows when the UI's screen cache holds them;
+   another screen's cache stays (#5031). */
+void player_ui_settings_license_doc_cache_free(NkUi *ui);
 PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerModel *model);
 PlayerUiAction player_ui_screen_developer_log(NkUi *ui, const PlayerUiDeveloperLogModel *model);
 /* The nickname editor over any screen: the keyboard, Done, and Skip or Cancel, which

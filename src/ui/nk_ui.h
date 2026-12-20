@@ -508,6 +508,10 @@ float nk_ui_layout_width(const NkUi *ui);
    nk_ui_destroy or when replaced with NULL. */
 void *nk_ui_screen_cache(const NkUi *ui);
 void nk_ui_set_screen_cache(NkUi *ui, void *cache, void (*destroy)(void *cache));
+/* The screen cache when it was set with `destroy`, else NULL, and its release likewise: a
+   screen reads and frees only its own cache, never another screen's (#5031). */
+void *nk_ui_screen_cache_of(const NkUi *ui, void (*destroy)(void *cache));
+void nk_ui_free_screen_cache_of(NkUi *ui, void (*destroy)(void *cache));
 /* Report a fatal screen-cache allocation or limit failure through report_error
    and drop the current frame rather than drawing partial content. */
 void nk_ui_report_screen_cache_error(NkUi *ui);
