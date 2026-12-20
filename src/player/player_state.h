@@ -800,6 +800,11 @@ typedef struct {
     char title[128];
     char message[512];
     char details[PLAYER_ERROR_DETAILS_MAX];
+    /* Copy details only, never drawn on the card: where the by-hand steps for this card are
+       ("" for none). The report prints it as its "Steps:" line. */
+    char report_steps[96];
+    /* The card's Details box stays empty: the code and the steps are in Copy details only. */
+    bool card_without_details;
     char recovery_action_label[64];
     PlayerView return_view;
     bool pick_again; /* Open the disc picker after returning to return_view. */
@@ -2092,6 +2097,10 @@ const char *player_disc_refusal_title(const char *boundary_code);
 /* True when the card leads with its plain message and shows boundary_text as
    details; otherwise boundary_text is the message. */
 bool player_error_leads_with_message(const ErrorState *error);
+/* What the error card's Details box shows: the card's details, else its technical boundary
+   when the card leads with its sentence, else nothing. A card that keeps its code and steps
+   in Copy details only (card_without_details) shows nothing there. */
+const char *player_error_card_details(const ErrorState *error);
 /* "Restart game", "Try again", or NULL when the card has no retry action. */
 const char *player_error_retry_label(const ErrorState *error);
 /* Run the card's retry action. False when it has none or its game is gone.

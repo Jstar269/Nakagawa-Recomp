@@ -27673,6 +27673,99 @@ static void memstick_refusal_card_is(const PlayerApp *app, const char *raw, cons
     assert(!app->is_game_running);
 }
 
+/* N2: after a destination conflict, start three more times. Each start must give the same card,
+   take no restart, set nothing aside and promote nothing, and leave the old folders as they
+   were. What the player sees on each start is printed for the report. */
+static void memstick_conflict_stays_blocked(PlayerApp *app, const char *saves,
+                                            const NkMemstickPaths *paths,
+                                            const MemstickOldFile untouched[3], const char *how) {
+    char staged[NK_MAX_PATH + 32], journal[NK_MAX_PATH + 32], aside[NK_MAX_PATH];
+    memstick_join(staged, sizeof(staged), paths->staging, "LOOSE.BIN");
+    memstick_join(journal, sizeof(journal), paths->migration, "psp-savedata/plan.json");
+    for (int start = 1; start <= 3; ++start) {
+        memset(&app->last_error, 0, sizeof(app->last_error));
+        assert(!player_app_launch_game(app, 0));
+        const ErrorState *card = &app->last_error;
+        printf("[N2] %s, start %d: eyebrow \"%s\" title \"%s\" message \"%s\" button \"%s\" "
+               "retry %d details \"%s\"\n", how, start, player_error_badge(card), card->title,
+               card->message, card->recovery_action_label, (int)card->retry, card->boundary_text);
+        memstick_refusal_card_is(app, "SAVES_NOT_MOVED: MIGRATION_DESTINATION_CONFLICT",
+                                 NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
+                                 NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE));
+        assert(!app->launch_session.stick_move_restarted);
+        assert(!app->launch_session.shared_stick_lock.held);
+        NkMemstickLayout layout;
+        assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+        assert(layout.state == NK_MEMSTICK_STATE_MOVING);
+        nk_memstick_layout_free(&layout);
+        assert(!nk_platform_path_missing(journal));
+        assert(nk_platform_path_missing(paths->stick));
+        assert(nk_platform_dir_exists(paths->staging));
+        if (strcmp(how, "removed") == 0) assert(nk_platform_path_missing(staged));
+        else assert(run_log_contains(staged, "not what the plan copied"));
+        memstick_set_aside_name(paths, aside);
+        assert(!aside[0]);
+        memstick_old_files_unchanged(untouched, 3u);
+    }
+}
+
+/* The by-hand steps of docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT, as the row gives
+   them. tools/test_failure_codes.py reads these three definitions from this file and checks that
+   the row names exactly them, in this order, so the row and this test cannot drift apart. */
+#define MEMSTICK_BY_HAND_STATE "\"state\": \"moving\""
+#define MEMSTICK_BY_HAND_FOLDER "moved-by-hand"
+static const char *const memstick_by_hand_moves[] = {
+    "Memory Stick.moving", "Memory Stick", "Kept copies", ".nakagawa-migration/psp-savedata",
+};
+
+/* Follow the row's steps 3 to 6 (Nakagawa is closed between starts here, and step 2's copy is
+   outside the saves folder, so nothing here reads or writes it). Every move is a rename into a
+   new, empty folder; nothing is deleted, and the old folders are as they were. */
+static void memstick_clear_by_hand(PlayerApp *app, const char *saves, const NkMemstickPaths *paths,
+                                   const MemstickOldFile untouched[3], const char *how) {
+    char *record = read_text_file(paths->record);
+    assert(record && strstr(record, MEMSTICK_BY_HAND_STATE));
+    free(record);
+    char by_hand[NK_MAX_PATH + 32];
+    memstick_join(by_hand, sizeof(by_hand), paths->migration, MEMSTICK_BY_HAND_FOLDER);
+    for (int n = 2; !nk_platform_path_missing(by_hand); ++n) {
+        char name[32];
+        snprintf(name, sizeof(name), "%s-%d", MEMSTICK_BY_HAND_FOLDER, n);
+        memstick_join(by_hand, sizeof(by_hand), paths->migration, name);
+    }
+    assert(nk_platform_mkdir_p(by_hand));
+    unsigned moved = 0u;
+    char landed[4][NK_MAX_PATH + 96];
+    for (size_t i = 0; i < sizeof(memstick_by_hand_moves) / sizeof(memstick_by_hand_moves[0]);
+         ++i) {
+        char from[NK_MAX_PATH + 64];
+        memstick_join(from, sizeof(from), saves, memstick_by_hand_moves[i]);
+        if (nk_platform_path_missing(from)) continue;
+        assert(nk_platform_dir_exists(from));
+        const char *leaf = strrchr(memstick_by_hand_moves[i], '/');
+        memstick_join(landed[moved], sizeof(landed[moved]), by_hand,
+                      leaf ? leaf + 1 : memstick_by_hand_moves[i]);
+        assert(nk_platform_path_missing(landed[moved]));
+        assert(nk_rename_noreplace_utf8(from, landed[moved]) == 0);
+        ++moved;
+    }
+    assert(moved > 0u);
+    memset(&app->last_error, 0, sizeof(app->last_error));
+    bool started = player_app_launch_game(app, 0);
+    printf("[1a] by hand, %s: moved %u folder(s), start %s%s\n", how, moved,
+           started ? "succeeded" : "refused: ", started ? "" : app->last_error.boundary_text);
+    assert(started);
+    nk_launch_wait(&app->launch_session, 10000);
+    nk_launch_stop(&app->launch_session);
+    app->is_game_running = false;
+    memstick_assert_ready(saves);
+    char file[NK_MAX_PATH + 160];
+    memstick_join(file, sizeof(file), paths->stick, "LOOSE.BIN");
+    assert(run_log_contains(file, "retired game's loose save"));
+    for (unsigned i = 0u; i < moved; ++i) assert(nk_platform_dir_exists(landed[i]));
+    memstick_old_files_unchanged(untouched, 3u);
+}
+
 static void test_memstick_refusal_cards(const char *self) {
     native_test_create_root("memstick-refusal-cards");
     native_test_isolate_user_data_roots();
@@ -27791,7 +27884,108 @@ static void test_memstick_refusal_cards(const char *self) {
     memstick_old_files_unchanged(untouched, 3u);
     assert(!strstr(app->last_error.title, "Two different copies"));
     assert(!strstr(app->last_error.message, "Keep both"));
-    assert(strstr(app->last_error.message, "any files already copied"));
+    /* The card stays short (owner's wording, #5135): it says the game wasn't started, to leave
+       the old folders, and that Copy details has the steps. The docs page and the code name are
+       in Copy details, not on the card, and it no longer asks the person to keep the copies. */
+    assert(strlen(NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE)) < sizeof(app->last_error.message));
+    assert(strstr(app->last_error.message, "Leave your original save folders where they are"));
+    assert(strstr(app->last_error.message, "Copy details has the steps"));
+    assert(!strstr(app->last_error.message, "docs/"));
+    assert(!strstr(app->last_error.message, "MIGRATION_DESTINATION_CONFLICT"));
+    /* Neither the page nor the code reaches the card's Details box; Copy details has both. */
+    assert(app->last_error.details[0] == '\0');
+    assert(strcmp(player_error_card_details(&app->last_error), "") == 0);
+    {
+        char report[8192];
+        assert(player_app_format_error_report(app, "test", report, sizeof(report)) > 0);
+        assert(strstr(report, "Reason: SAVES_NOT_MOVED: MIGRATION_DESTINATION_CONFLICT"));
+        assert(strstr(report, "Steps: docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT\n"));
+    }
+    assert(!strstr(app->last_error.message, "any files already copied"));
+
+    /* N2 evidence (#4455 review): the conflict is not a one-off. Every later start refuses the
+       same way, with nothing set aside, nothing promoted and the old folders as they were. */
+    memstick_conflict_stays_blocked(app, saves, &paths, untouched, "removed");
+
+    /* The same when the staged file is there but holds other bytes. */
+    memstick_restart_fresh(saves, &game, own, retired, sizeof(own), untouched);
+    memstick_restart_cancel(&game, root, &paths);
+    assert(nk_remove_utf8(staged) == 0);
+    write_text_file(staged, "not what the plan copied");
+    memstick_conflict_stays_blocked(app, saves, &paths, untouched, "changed");
+
+    /* The row's steps clear it, from each conflict a launch can meet with the record MOVING: a
+       staged file that is missing, one that holds other bytes, a staging folder with no journal,
+       and a stick folder with no journal. */
+    memstick_clear_by_hand(app, saves, &paths, untouched, "changed");
+
+    memstick_restart_fresh(saves, &game, own, retired, sizeof(own), untouched);
+    memstick_restart_cancel(&game, root, &paths);
+    assert(nk_remove_utf8(staged) == 0);
+    memstick_conflict_stays_blocked(app, saves, &paths, untouched, "removed");
+    {
+        /* A folder of that name left by an earlier clearing is never reused (step 4), so two
+           clearings are never merged into one folder. */
+        char earlier[NK_MAX_PATH + 32], inside[NK_MAX_PATH + 64], note[NK_MAX_PATH + 96],
+            second[NK_MAX_PATH + 32];
+        memstick_join(earlier, sizeof(earlier), paths.migration, MEMSTICK_BY_HAND_FOLDER);
+        memstick_join(inside, sizeof(inside), earlier, "Memory Stick.moving");
+        assert(nk_platform_mkdir_p(inside));
+        memstick_join(note, sizeof(note), inside, "EARLIER.BIN");
+        write_text_file(note, "an earlier clearing");
+        memstick_clear_by_hand(app, saves, &paths, untouched, "removed");
+        assert(run_log_contains(note, "an earlier clearing"));
+        memstick_join(second, sizeof(second), paths.migration, MEMSTICK_BY_HAND_FOLDER "-2");
+        assert(nk_platform_dir_exists(second));
+    }
+
+    {
+        char journal_dir[NK_MAX_PATH + 32];
+        memstick_join(journal_dir, sizeof(journal_dir), paths.migration, "psp-savedata");
+        for (int stick = 0; stick < 2; ++stick) {
+            memstick_restart_fresh(saves, &game, own, retired, sizeof(own), untouched);
+            memstick_restart_cancel(&game, root, &paths);
+            assert(nk_platform_remove_tree(journal_dir, NULL));
+            if (stick) assert(nk_rename_noreplace_utf8(paths.staging, paths.stick) == 0);
+            assert(!player_app_launch_game(app, 0));
+            /* This refusal names the code on its own, as the row's first sentence allows. */
+            memstick_refusal_card_is(app, "MIGRATION_DESTINATION_CONFLICT",
+                                     NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
+                                     NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE));
+            memstick_old_files_unchanged(untouched, 3u);
+            memstick_clear_by_hand(app, saves, &paths, untouched,
+                                   stick ? "stick, no journal" : "staging, no journal");
+        }
+    }
+
+    /* The set-aside the changed-folder route already uses (nk_memstick_savedata_move_set_aside)
+       does the same in one step, from the removed-file conflict. */
+    memstick_restart_fresh(saves, &game, own, retired, sizeof(own), untouched);
+    memstick_restart_cancel(&game, root, &paths);
+    assert(nk_remove_utf8(staged) == 0);
+    assert(!player_app_launch_game(app, 0));
+    assert(strcmp(app->last_error.boundary_text,
+                  "SAVES_NOT_MOVED: MIGRATION_DESTINATION_CONFLICT") == 0);
+    {
+        char aside[96] = "";
+        assert(nk_memstick_savedata_move_set_aside(saves, aside, sizeof(aside), NULL, 0u) ==
+               NK_MEMSTICK_LAYOUT_OK);
+        assert(strncmp(aside, "set-aside-", 10u) == 0);
+        assert(nk_platform_path_missing(paths.staging));
+        memset(&app->last_error, 0, sizeof(app->last_error));
+        bool started = player_app_launch_game(app, 0);
+        printf("[N2] set-aside: %s, then start %s%s\n", aside,
+               started ? "succeeded" : "refused: ", started ? "" : app->last_error.boundary_text);
+        assert(started);
+        nk_launch_wait(&app->launch_session, 10000);
+        nk_launch_stop(&app->launch_session);
+        app->is_game_running = false;
+        memstick_assert_ready(saves);
+        char file[NK_MAX_PATH + 160];
+        memstick_join(file, sizeof(file), paths.stick, "LOOSE.BIN");
+        assert(run_log_contains(file, "retired game's loose save"));
+        memstick_old_files_unchanged(untouched, 3u);
+    }
 
 
     /* Through the finish of a start the stick refused, as the launch reduces its reasons: a
@@ -27851,6 +28045,13 @@ static void test_memstick_refusal_cards(const char *self) {
         assert(!player_app_launch_finish(app, work));
         memstick_refusal_card_is(app, refusals[i].raw, refusals[i].title, refusals[i].message);
         assert(strcmp(app->last_error.boundary_text, refusals[i].raw) == 0);
+        /* Only the conflict card keeps its code and steps off the card; every other stick card
+           shows its code in the Details box as before and has no Steps line. */
+        const bool conflict = strstr(refusals[i].raw, "MIGRATION_DESTINATION_CONFLICT") != NULL;
+        assert(app->last_error.card_without_details == conflict);
+        assert((app->last_error.report_steps[0] != '\0') == conflict);
+        assert(strcmp(player_error_card_details(&app->last_error),
+                      conflict ? "" : refusals[i].raw) == 0);
         assert(app->last_error.leave_out_saves[0] == '\0');
         assert(!strstr(app->last_error.message, "Start without"));
     }
