@@ -3872,7 +3872,7 @@ NkResult package_builder_start(
     return NK_OK;
 }
 
-/* The longest progress JSON line the reader parses; a longer one is skipped by name. */
+/* The longest progress JSON line the reader parses. */
 #define PACKAGE_PROGRESS_LINE_MAX ((size_t)256u * 1024u)
 
 static void read_new_progress_lines(PackageBuildSession *session) {
@@ -3890,8 +3890,8 @@ static void read_new_progress_lines(PackageBuildSession *session) {
     /* A line is read whole, in chunks, into a buffer that grows up to
      * PACKAGE_PROGRESS_LINE_MAX. A fixed 1 KiB buffer took a longer line (a FAIL with a
      * long detail) for an incomplete one and stopped on it at every poll, so that event
-     * and every later one were lost. A line over the cap is skipped with a visible note;
-     * only a line not yet ended by '\n' (still being written) is read again later. */
+     * and every later one were lost. Over the cap, plain text keeps its head and a JSON
+     * record is skipped. Only a line not yet ended by '\n' is read again later. */
     size_t cap = 1024u;
     char *line = (char *)malloc(cap);
     if (!line) {
@@ -3940,10 +3940,15 @@ static void read_new_progress_lines(PackageBuildSession *session) {
         }
         session->progress_file_offset = ftell(f);
         if (too_long) {
+            /* Never parse part of a structured event as if it were complete. Plain text
+               uses the same UTF-8-aware shortening as other raw output. */
+            const char *first = skip_whitespace(line);
+            const bool show_head = *first != '\0' && *first != '{';
+            if (show_head) package_builder_add_output_line(session, line);
             char note[PACKAGE_BUILD_LINE_LEN];
-            snprintf(note, sizeof(note),
-                     "[build] NOTE: PROGRESS_LINE_TOO_LONG: a progress line over %u bytes "
-                     "was skipped.",
+            snprintf(note, sizeof(note), show_head
+                     ? "[build] NOTE: PROGRESS_LINE_TOO_LONG: the rest of a progress line over %u bytes was skipped."
+                     : "[build] NOTE: PROGRESS_LINE_TOO_LONG: a progress line over %u bytes was skipped.",
                      (unsigned)PACKAGE_PROGRESS_LINE_MAX);
             package_builder_add_output_line(session, note);
             continue;

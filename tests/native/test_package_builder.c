@@ -4425,12 +4425,10 @@ static void test_long_progress_lines_are_consumed(void) {
     (void)nk_remove_utf8(session.progress_file_path);
 }
 
-/* #4649: a line over the reader's cap that is not JSON at all (a stray traceback or binary
- * output written into the progress file) is skipped by name like a JSON one: the note says
- * so, none of its bytes reach the output, and the reader takes the next line in the same
- * poll. */
-static void test_oversized_non_json_line_is_skipped_by_name(void) {
-    printf("[PACKAGE_BUILDER_TEST] Subtest: an oversized non-JSON progress line is skipped\n");
+/* #4649: keep the head of oversized plain text, discard its remainder and read the
+ * next event in the same poll. */
+static void test_oversized_non_json_line_keeps_its_head(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: an oversized non-JSON progress line keeps its head\n");
     PackageBuildSession session;
     package_builder_init_session(&session, "TEST80012", "Oversized Text Fixture");
     int n = snprintf(session.progress_file_path, sizeof(session.progress_file_path),
@@ -4449,11 +4447,12 @@ static void test_oversized_non_json_line_is_skipped_by_name(void) {
     session.is_building = true;
     package_builder_poll(&session, 1000u);
     assert(session_output_has(&session, "PROGRESS_LINE_TOO_LONG"));
-    assert(!session_output_has(&session, "HEADTEXT"));
+    assert(strncmp(package_builder_get_output_line(&session, 0), "HEADTEXT ", 9) == 0);
+    assert(session_output_has(&session, "\xE2\x80\xA6"));
     assert(!session_output_has(&session, "TAILTEXT"));
     assert(strcmp(session.current_message, "after text") == 0);
-    assert(session.output_line_count == 2);
-    assert(strcmp(package_builder_get_output_line(&session, 1), "[compile] START: after text") == 0);
+    assert(session.output_line_count == 3);
+    assert(strcmp(package_builder_get_output_line(&session, 2), "[compile] START: after text") == 0);
     assert(session.progress_file_offset == nk_platform_get_file_size(session.progress_file_path));
     (void)nk_remove_utf8(session.progress_file_path);
 }
@@ -4786,7 +4785,7 @@ int main(int argc, char *argv[]) {
     test_pass_then_failed_exit_is_not_complete();
     test_install_complete_is_not_a_package_build();
     test_long_progress_lines_are_consumed();
-    test_oversized_non_json_line_is_skipped_by_name();
+    test_oversized_non_json_line_keeps_its_head();
     test_late_pass_keeps_the_failure_message();
     test_allowed_hosts_overflow_is_named();
     test_prerequisite_fetch_refuses_a_running_session();
