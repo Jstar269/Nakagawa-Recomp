@@ -858,6 +858,8 @@ static void copy_executable_file(const char *source_path,
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 static int g_placeholder_spawns_expected = 0;
 static int g_placeholder_spawns_refused = 0;
+static const char *g_tool_spawn_probe;
+static unsigned g_tool_spawn_probes;
 
 /* True when path starts with the header this host's loader runs: a PE image on Windows; ELF,
    Mach-O or a "#!" script elsewhere. A missing or unreadable file is the OS's to refuse. */
@@ -893,6 +895,10 @@ static bool fixture_is_host_program(const char *path) {
 
 static bool placeholder_spawn_guard(const char *executable_path, void *context) {
     (void)context;
+    if (g_tool_spawn_probe && strcmp(executable_path, g_tool_spawn_probe) == 0) {
+        g_tool_spawn_probes++;
+        return false;
+    }
     if (fixture_is_host_program(executable_path)) return true;
     g_placeholder_spawns_refused++;
     if (g_placeholder_spawns_refused > g_placeholder_spawns_expected)
@@ -931,6 +937,19 @@ static void test_placeholder_spawn_guard_tells_a_program_apart(void) {
     assert(fixture_is_host_program(self));
     assert(fixture_is_host_program(missing));
     assert(remove(placeholder) == 0);
+
+    /* Even without the guard, this path cannot launch a program or open a dialog. */
+    assert(!nk_platform_file_exists(missing));
+    const char *argv[] = {missing, NULL};
+    NkProcessHandle process = {0};
+    g_tool_spawn_probe = missing;
+    assert(!nk_platform_spawn_tool(missing, argv, NULL, NULL, NULL, &process));
+    assert(g_tool_spawn_probes == 1u && !process.is_active);
+    assert(!nk_platform_spawn_tool_at_priority(missing, argv, NULL, NULL, NULL,
+                                               NK_PROCESS_PRIORITY_LOW, &process));
+    assert(g_tool_spawn_probes == 2u && !process.is_active);
+    g_tool_spawn_probe = NULL;
+    puts("[PLAYER_STATE_TEST] Both tool spawn entry points consult the fixture guard PASS");
     printf("[PLAYER_STATE_TEST] placeholder programs are told apart from this host's programs PASS\n");
 }
 #else

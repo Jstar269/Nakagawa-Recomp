@@ -590,6 +590,8 @@ void nk_launch_test_set_title_holds_lock(int holds);
  * run (#4854). NULL turns it off. */
 typedef bool (*NkLaunchSpawnGuardFn)(const char *executable_path, void *ctx);
 void nk_launch_test_set_spawn_guard(NkLaunchSpawnGuardFn fn, void *ctx);
+/* The platform tool spawners also consult the same player-state test guard. */
+bool nk_launch_test_spawn_allowed(const char *executable_path);
 #endif
 
 #ifdef __cplusplus
