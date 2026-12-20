@@ -1174,6 +1174,56 @@ class RecorderTriggerHotPathTests(unittest.TestCase):
                                  "recording or checking a trigger must not touch I/O or the heap")
 
 
+class IncrementalIdentityTests(unittest.TestCase):
+    """#4889: an incremental build with a newly supplied identity rebuilds the recorder.
+
+    The identity stamp used to be a plain prerequisite of flight_recorder.o. With the
+    Makefile's catch-all ``.SECONDARY:``, a missing prerequisite with no prerequisites of
+    its own counts as made, so a build that first had no identity kept the
+    ``.flight-identity-none-none`` stamp, and an object recording none, after a later build
+    with ``SR_SOURCE_COMMIT`` and ``SOURCE_DATE_EPOCH``.
+    """
+
+    def _make_recorder(self, build_root: Path, *overrides: str) -> None:
+        make = _find_make()
+        environment = dict(os.environ)
+        environment.pop("SOURCE_DATE_EPOCH", None)
+        environment.pop("SR_SOURCE_COMMIT", None)
+        build_dir = (build_root / "identity").as_posix()
+        result = subprocess.run(
+            [make, "--no-print-directory", f"BUILD_ROOT={build_root.as_posix()}",
+             f"BUILD_DIR={build_dir}", *overrides, f"{build_dir}/flight_recorder.o"],
+            cwd=ROOT, capture_output=True, text=True, timeout=600, env=environment, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @requires_compiler
+    def test_a_new_identity_rebuilds_the_recorder_incrementally(self):
+        if not _find_make():
+            self.skipTest("GNU Make is not on PATH")
+        build_root = _scratch_build_root(self, "identity-incremental")
+        build_dir = build_root / "identity"
+        recorder = build_dir / "flight_recorder.o"
+
+        self._make_recorder(build_root, "SR_SOURCE_COMMIT=")
+        self.assertEqual(sorted(path.name for path in build_dir.glob(".flight-identity-*")),
+                         [".flight-identity-none-none"])
+        self.assertNotIn(FAKE_COMMIT.encode("ascii"), recorder.read_bytes())
+
+        self._make_recorder(build_root, f"SR_SOURCE_COMMIT={FAKE_COMMIT}",
+                            f"SOURCE_DATE_EPOCH={FAKE_EPOCH}")
+        self.assertEqual(sorted(path.name for path in build_dir.glob(".flight-identity-*")),
+                         [f".flight-identity-{FAKE_COMMIT}-{FAKE_EPOCH}"])
+        self.assertIn(FAKE_COMMIT.encode("ascii"), recorder.read_bytes(),
+                      "the incremental build kept the recorder of the earlier identity")
+
+        # The same identity again rebuilds nothing.
+        before = recorder.stat().st_mtime_ns
+        self._make_recorder(build_root, f"SR_SOURCE_COMMIT={FAKE_COMMIT}",
+                            f"SOURCE_DATE_EPOCH={FAKE_EPOCH}")
+        self.assertEqual(recorder.stat().st_mtime_ns, before)
+
+
 class MakeIdentityResolutionTests(unittest.TestCase):
     """How the Makefile resolves the commit that becomes ``build.build_id``.
 
