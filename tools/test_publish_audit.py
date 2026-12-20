@@ -4339,18 +4339,22 @@ class BinaryWaiverPinTests(unittest.TestCase):
 
 
 def _png(width: int = 2, height: int = 2, *, before_iend: bytes = b"", after_iend: bytes = b"",
-         interlace: int = 0, idat_tail: bytes = b"") -> bytes:
-    """A real 8-bit RGB PNG of black pixels, with optional extra chunks and bytes."""
+         interlace: int = 0, idat_tail: bytes = b"", before_idat: bytes = b"", colour: int = 2,
+         idat: bytes | None = None) -> bytes:
+    """A real 8-bit PNG of zero samples (RGB unless ``colour`` says otherwise), with optional extra
+    chunks and bytes; ``idat`` replaces the image data's compressed stream."""
     import struct  # noqa: PLC0415
     import zlib  # noqa: PLC0415
 
     def chunk(kind: bytes, body: bytes) -> bytes:
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
 
-    rows = b"".join(b"\0" + bytes(width * 3) for _ in range(height))
+    samples = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[colour]
+    rows = b"".join(b"\0" + bytes(width * samples) for _ in range(height))
     return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, interlace))
-            + chunk(b"IDAT", zlib.compress(rows) + idat_tail)
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, colour, 0, 0, interlace))
+            + before_idat
+            + chunk(b"IDAT", (zlib.compress(rows) if idat is None else idat) + idat_tail)
             + before_iend + chunk(b"IEND", b"") + after_iend)
 
 
@@ -4451,7 +4455,7 @@ class PendingBinaryTests(unittest.TestCase):
         refusal = publish_audit.pending_binary_refusal
         good = "docs/media/a.png"
         self.assertIsNone(refusal(good, _png()))
-        self.assertIsNone(refusal(good, _png(before_iend=_png_chunk(b"pHYs", bytes(9)))))
+        self.assertIsNone(refusal(good, _png(before_idat=_png_chunk(b"pHYs", bytes(9)))))
         bad = {
             "text chunk": _png(before_iend=_png_chunk(b"tEXt", b"Comment\0hello")),
             "private chunk": _png(before_iend=_png_chunk(b"prVt", b"x")),
@@ -4469,6 +4473,129 @@ class PendingBinaryTests(unittest.TestCase):
         wrong_crc[30] ^= 1  # inside IHDR's CRC
         self.assertIsNotNone(refusal(good, bytes(wrong_crc)))
         self.assertIsNotNone(refusal("docs/media/a.gif", _png()))
+
+    # A payload the picture does not show, hidden in an allowed chunk (review of 1a35cf39).
+    HIDDEN = b"PK\x03\x04" + bytes(range(256)) * 16
+
+    def _assert_refused(self, data: bytes) -> None:
+        """The local hook refuses ``data`` as a new screenshot, with a finding and no traceback."""
+        path = "docs/media/hidden.png"
+        self.assertIsNotNone(publish_audit.pending_binary_refusal(path, data))
+        code, codes = self._with(path, data)
+        self.assertEqual(code, 1, codes)
+        self.assertIn("BINARY_NOT_ADMITTED", codes.get(path, set()), codes)
+
+    def _assert_clean(self, data: bytes) -> None:
+        self.assertIsNone(publish_audit.pending_binary_refusal("docs/media/a.png", data))
+
+    def test_every_allowed_chunk_at_its_own_size_passes_the_hook(self) -> None:
+        chunks = b"".join(_png_chunk(kind, body) for kind, body in (
+            (b"gAMA", (45455).to_bytes(4, "big")), (b"cHRM", bytes(32)), (b"sRGB", b"\0"),
+            (b"sBIT", b"\x08\x08\x08"), (b"pHYs", bytes(8) + b"\x01"), (b"PLTE", bytes(6)),
+            (b"tRNS", bytes(6)), (b"bKGD", bytes(6))))
+        path = "docs/media/full.png"
+        code, codes = self._with(path, _png(64, 32, before_idat=chunks))
+        self.assertEqual(codes.get(path, set()), set(), codes)
+
+    def test_a_payload_in_gama_is_refused(self) -> None:
+        self._assert_clean(_png(before_idat=_png_chunk(b"gAMA", bytes(4))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"gAMA", bytes(4) + self.HIDDEN)))
+
+    def test_a_payload_in_chrm_is_refused(self) -> None:
+        self._assert_clean(_png(before_idat=_png_chunk(b"cHRM", bytes(32))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"cHRM", bytes(32) + self.HIDDEN)))
+
+    def test_a_payload_in_srgb_is_refused(self) -> None:
+        self._assert_clean(_png(before_idat=_png_chunk(b"sRGB", b"\3")))
+        self._assert_refused(_png(before_idat=_png_chunk(b"sRGB", b"\0" + self.HIDDEN)))
+        self._assert_refused(_png(before_idat=_png_chunk(b"sRGB", b"\x04")))
+
+    def test_a_payload_in_phys_is_refused(self) -> None:
+        self._assert_refused(_png(before_idat=_png_chunk(b"pHYs", bytes(9) + self.HIDDEN)))
+        self._assert_refused(_png(before_idat=_png_chunk(b"pHYs", bytes(8) + b"\x02")))
+
+    def test_a_payload_in_sbit_is_refused(self) -> None:
+        # Its size is the colour type's sample count: 3 for RGB, 1 for grey, 4 for RGBA.
+        self._assert_clean(_png(before_idat=_png_chunk(b"sBIT", b"\x05\x06\x05")))
+        self._assert_clean(_png(colour=0, before_idat=_png_chunk(b"sBIT", b"\x08")))
+        self._assert_clean(_png(colour=6, before_idat=_png_chunk(b"sBIT", b"\x08" * 4)))
+        self._assert_refused(_png(colour=0, before_idat=_png_chunk(b"sBIT", b"\x08\x08\x08")))
+        self._assert_refused(_png(before_idat=_png_chunk(b"sBIT", b"\x08\x08\x08" + self.HIDDEN)))
+        self._assert_refused(_png(before_idat=_png_chunk(b"sBIT", b"\x08\x09\x08")))
+
+    def test_a_payload_in_bkgd_is_refused(self) -> None:
+        palette = _png_chunk(b"PLTE", bytes(6))
+        self._assert_clean(_png(colour=0, before_idat=_png_chunk(b"bKGD", bytes(2))))
+        self._assert_clean(_png(colour=3, before_idat=palette + _png_chunk(b"bKGD", b"\1")))
+        self._assert_refused(_png(colour=0, before_idat=_png_chunk(b"bKGD", bytes(6))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"bKGD", bytes(6) + self.HIDDEN)))
+        self._assert_refused(_png(colour=3, before_idat=palette + _png_chunk(b"bKGD", b"\2")))
+
+    def test_a_payload_in_trns_is_refused(self) -> None:
+        palette = _png_chunk(b"PLTE", bytes(12))  # four entries
+        self._assert_clean(_png(before_idat=_png_chunk(b"tRNS", bytes(6))))
+        self._assert_clean(_png(colour=0, before_idat=_png_chunk(b"tRNS", bytes(2))))
+        self._assert_clean(_png(colour=3, before_idat=palette + _png_chunk(b"tRNS", bytes(4))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"tRNS", bytes(6) + self.HIDDEN)))
+        self._assert_refused(_png(colour=3, before_idat=palette + _png_chunk(b"tRNS", bytes(5))))
+        self._assert_refused(_png(colour=6, before_idat=_png_chunk(b"tRNS", bytes(6))))
+
+    def test_a_payload_in_plte_is_refused(self) -> None:
+        self._assert_clean(_png(before_idat=_png_chunk(b"PLTE", bytes(768))))
+        self._assert_clean(_png(colour=3, before_idat=_png_chunk(b"PLTE", bytes(768))))
+        # The reviewer's case: a payload as a colour-type-2 image's suggested palette.
+        self._assert_refused(_png(before_idat=_png_chunk(b"PLTE", self.HIDDEN[:4095])))
+        self._assert_refused(_png(before_idat=_png_chunk(b"PLTE", bytes(769 * 3))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"PLTE", bytes(7))))
+        self._assert_refused(_png(colour=0, before_idat=_png_chunk(b"PLTE", bytes(6))))
+        self._assert_refused(_png(colour=3))  # a palette image needs its PLTE
+
+    def test_an_icc_profile_is_refused(self) -> None:
+        """``iCCP`` is refused outright: no PNG in the repository carries one (checked 2026-12-20)."""
+        import zlib  # noqa: PLC0415
+
+        self._assert_refused(_png(before_idat=_png_chunk(b"iCCP", b"icc\0\0" + zlib.compress(self.HIDDEN))))
+
+    def test_chunks_come_in_the_specification_order(self) -> None:
+        pixels = _png_chunk(b"pHYs", bytes(9))
+        self._assert_clean(_png(before_idat=pixels))
+        self._assert_refused(_png(before_iend=pixels))                       # after the image data
+        self._assert_refused(_png(before_iend=_png_chunk(b"PLTE", bytes(6))))
+        # The image data is one run: nothing between two IDAT chunks.
+        import zlib  # noqa: PLC0415
+
+        rows = zlib.compress(b"\0" + bytes(6) + b"\0" + bytes(6))
+        split = _png_chunk(b"IDAT", rows[:4]) + _png_chunk(b"gAMA", bytes(4)) + _png_chunk(b"IDAT", rows[4:])
+        self._assert_clean(_png(idat=b"", before_iend=_png_chunk(b"IDAT", rows[:4]) + _png_chunk(b"IDAT", rows[4:])))
+        self._assert_refused(_png(idat=b"", before_iend=split))
+        # gAMA, cHRM, sRGB and sBIT come before PLTE; tRNS and bKGD after it.
+        self._assert_refused(_png(before_idat=_png_chunk(b"PLTE", bytes(6)) + _png_chunk(b"gAMA", bytes(4))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"tRNS", bytes(6)) + _png_chunk(b"PLTE", bytes(6))))
+
+    def test_image_data_that_is_not_deflate_is_a_finding_not_a_traceback(self) -> None:
+        self._assert_refused(_png(idat=b"\x78\x9c" + b"\xff" * 32))
+
+    def test_with_no_merge_base_the_local_hook_holds_no_binary_waiver(self) -> None:
+        """No ``origin/main`` to take a merge base from: the hook cannot tell an approved binary from a
+        re-pinned replacement, so it refuses every waived binary. Failing before: the re-pinned
+        replacement passed, held only to the branch's own pin. A hosted run is unchanged."""
+        self.base = "refs/heads/no-such-branch"
+        # A clean screenshot under docs/media/ too: with no base it may be a re-pinned replacement.
+        media = "docs/media/approved.png"
+        for path, data in ((self.SHOT, self.OTHER_PNG), (self.SHOT, self.PNG), (media, _png(4, 4)), (media, _png())):
+            with self.subTest(path=path, size=len(data)):
+                code, codes = self._local({path: data}, [self._component(path, data)])
+                self.assertEqual(code, 1, codes)
+                self.assertIn("BINARY_NOT_ADMITTED", codes.get(path, set()), codes)
+        # The assets/vfpu/ exemption holds a table to the base's bytes, so with no base it holds none.
+        table = "assets/vfpu/table.dat"
+        files = {self.SHOT: self.PNG, table: bytes([0x13, 0x37, 0x00, 0x01]) * 64}
+        code, codes = self._local(files, [self._component(self.SHOT, self.PNG)])
+        self.assertIn("MAGIC_UNKNOWN", codes.get(table, set()), codes)
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}):
+            code, codes = self._local(files, [self._component(self.SHOT, self.PNG)])
+        self.assertNotIn("BINARY_NOT_ADMITTED", codes.get(self.SHOT, set()), codes)
+        self.assertNotIn("MAGIC_UNKNOWN", codes.get(table, set()), codes)
 
 
 class ByteBindingTests(unittest.TestCase):

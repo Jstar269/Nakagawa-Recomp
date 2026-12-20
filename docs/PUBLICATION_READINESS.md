@@ -1008,10 +1008,14 @@ Everything else still fails the hook:
   clear format magic before admission: the hooks hold every binary waiver to `merge-base(HEAD, origin/main)`, as
   the trusted attestation does, so a replacement of bytes the base approves fails as `APPROVED_BINARY_CHANGED`,
   and a binary the base does not hold passes only as a clean PNG under `docs/media/` or `docs/images/` (a valid
-  signature and CRCs, only the chunks a screenshot needs, image data that inflates to exactly its rows, nothing
-  after `IEND`, at most 8 MiB and 4096 pixels a side). Any other new binary fails as `BINARY_NOT_ADMITTED` with
-  its `MAGIC`, and waits for the maintainer's admission
-  ([#5111](https://github.com/Jstar269/Nakagawa-Recomp/issues/5111));
+  signature and CRCs; only the chunks a screenshot needs, each at most once, at the exact size the PNG
+  specification gives it for the image's colour type, a palette and its transparency at most 256 entries, no
+  `iCCP` profile and no text; every chunk before the image data, in the specification's order; image data that
+  is one run of `IDAT` and inflates to exactly its rows; nothing after `IEND`; at most 8 MiB and 4096 pixels a
+  side). Any other new binary fails as `BINARY_NOT_ADMITTED` with its `MAGIC`, and waits for the maintainer's
+  admission ([#5111](https://github.com/Jstar269/Nakagawa-Recomp/issues/5111)). With no `origin/main` to take a
+  merge base from, the hooks cannot tell approved bytes from a re-pinned replacement, so every waived binary,
+  and every binary VFPU table, fails until `origin/main` is fetched;
 * `UNRESOLVED_PUBLIC` without `POLICY_UNCLASSIFIED`;
 * a name that `tools/policy_sync.py --apply` never adds on its own: fonts, binary and game formats, PGF/PGD, key,
   secret and token names, and the oracle and private-input names;
