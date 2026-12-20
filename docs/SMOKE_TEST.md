@@ -46,7 +46,7 @@ moves or deletes it.
 1. Look at the first screen, with no games added.
 2. Check the empty-library card and the tabs at the top.
 
-**Expected result:** Pass if the **LIBRARY** heading says "No games yet", and the card says "Add your first game" with a **START SETUP WIZARD** button, a **CHOOSE A DISC IMAGE** button and the note "Or drop an .iso onto this window." (The `O` key also adds a disc image.)
+**Expected result:** Pass if the **LIBRARY** heading says "No games yet", and the card says "Add your first game" with a **START SETUP WIZARD** button, a **CHOOSE A DISC IMAGE** button and the note "Or drop a disc image onto this window." (The `O` key also adds a disc image.)
 
 ### Step 4: Settings persist across a restart
 
