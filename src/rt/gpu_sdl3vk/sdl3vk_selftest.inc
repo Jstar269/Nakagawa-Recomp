@@ -3495,6 +3495,33 @@ static int sdl3vk_display_awake_selftest(void) {
     return ok;
 }
 
+/* Creates a bare keep-alive instance for repeated init/shutdown cycles, opting into
+ * VK_KHR_portability_enumeration when the loader advertises it (MoltenVK on macOS/iOS). */
+static VkInstance selftest_create_keep_instance(void) {
+    VkInstanceCreateInfo keep_ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    const char *keep_ext[1];
+    uint32_t nx = 0;
+    VkExtensionProperties *xs = NULL;
+    if (vkEnumerateInstanceExtensionProperties(NULL, &nx, NULL) == VK_SUCCESS && nx > 0 &&
+        (xs = (VkExtensionProperties *)calloc(nx, sizeof *xs)) != NULL) {
+        if (vkEnumerateInstanceExtensionProperties(NULL, &nx, xs) == VK_SUCCESS) {
+            for (uint32_t i = 0; i < nx; i++) {
+                if (strcmp(xs[i].extensionName, "VK_KHR_portability_enumeration") == 0) {
+                    keep_ext[0] = "VK_KHR_portability_enumeration";
+                    keep_ci.enabledExtensionCount = 1;
+                    keep_ci.ppEnabledExtensionNames = keep_ext;
+                    keep_ci.flags |= (VkInstanceCreateFlags)0x00000001u;
+                    break;
+                }
+            }
+        }
+        free(xs);
+    }
+    VkInstance keep = VK_NULL_HANDLE;
+    (void)vkCreateInstance(&keep_ci, NULL, &keep);
+    return keep;
+}
+
 /* Init unwind, repeated shutdown and re-init (#1377). A failure injected at each fallible step
  * of sdl3vk_init in turn must leave no Vulkan object, window or SDL subsystem alive and raise no
  * validation error (with validation on, vkDestroyDevice and vkDestroyInstance report any child
@@ -3608,9 +3635,7 @@ static int sdl3vk_lifecycle_selftest(void) {
     /* The test's own instance keeps the driver loaded between the cycles below: the NVIDIA
      * Windows driver was seen to fault in a worker thread of its own when it is unloaded and
      * loaded again many times in quick succession. It is not one of sdl3vk's objects. */
-    VkInstanceCreateInfo keep_ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
-    VkInstance keep = VK_NULL_HANDLE;
-    (void)vkCreateInstance(&keep_ci, NULL, &keep);
+    VkInstance keep = selftest_create_keep_instance();
     /* The test holds its own SDL video reference across the cycles too. sdl3vk_shutdown
      * releases only its own (SDL_QuitSubSystem), so the video backend's display connection
      * stays open instead of being reopened some 70 times: under xvfb on a loaded CI runner
@@ -3904,9 +3929,7 @@ static int sdl3vk_surface_selftest(void) {
     int ok = 1, cases = 0;
     /* As in the lifecycle selftest: the test's own instance and SDL video reference keep the
      * driver and the display connection up across the init cycles below. */
-    VkInstanceCreateInfo keep_ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
-    VkInstance keep = VK_NULL_HANDLE;
-    (void)vkCreateInstance(&keep_ci, NULL, &keep);
+    VkInstance keep = selftest_create_keep_instance();
     const int keep_video = SDL_InitSubSystem(SDL_INIT_VIDEO) ? 1 : 0;
     s_lifecycle_test_holds_video = keep_video;
 
@@ -5113,9 +5136,7 @@ static int sdl3vk_unsupported_display_selftest(void) {
     int ok = 1;
     /* As in the lifecycle selftest: the test's own instance and SDL video reference keep the
      * driver and the display connection up across the init cycles below. */
-    VkInstanceCreateInfo keep_ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
-    VkInstance keep = VK_NULL_HANDLE;
-    (void)vkCreateInstance(&keep_ci, NULL, &keep);
+    VkInstance keep = selftest_create_keep_instance();
     const int keep_video = SDL_InitSubSystem(SDL_INIT_VIDEO) ? 1 : 0;
     s_lifecycle_test_holds_video = keep_video;
 

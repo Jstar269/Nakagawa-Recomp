@@ -192,6 +192,7 @@ static int      s_renderer_terminal = 0;
 static int      s_terminal_reported = 0;
 static unsigned s_terminal_lines = 0;
 static int      s_denorm_preserve_f32 = 0;   /* see sdl3vk_init: VK_KHR_shader_float_controls */
+static int      s_portability_subset = 0;    /* see sdl3vk_init: VK_KHR_portability_subset */
 static int      s_dst_read = SDL3VK_DST_READ_SNAPSHOT;   /* see sdl3vk_init: SR_GPU_DST_READ */
 static uint32_t s_dev_extensions = 0;        /* what vkCreateDevice was given (sdl3vk_get_vk) */
 static int      s_dev_features = 0, s_dev_features2 = 0;
@@ -1941,6 +1942,39 @@ int sdl3vk_init(const char *title) {
         if (next > 16) next = 16;
         for (uint32_t i = 0; i < next; i++) sdl_ext[i] = sdl[i];
     }
+    /* Vulkan portability enumeration (MoltenVK on macOS/iOS): when the loader advertises
+     * VK_KHR_portability_enumeration, opt in so portability-subset ICDs are enumerated. */
+    VkInstanceCreateFlags inst_flags = 0;
+    {
+        uint32_t nx = 0;
+        VkExtensionProperties *xs = NULL;
+        int have_portability_enum = 0;
+        if (vkEnumerateInstanceExtensionProperties(NULL, &nx, NULL) == VK_SUCCESS && nx > 0 &&
+            (xs = (VkExtensionProperties *)calloc(nx, sizeof *xs)) != NULL) {
+            if (vkEnumerateInstanceExtensionProperties(NULL, &nx, xs) == VK_SUCCESS) {
+                for (uint32_t i = 0; i < nx; i++) {
+                    if (strcmp(xs[i].extensionName, "VK_KHR_portability_enumeration") == 0) {
+                        have_portability_enum = 1;
+                        break;
+                    }
+                }
+            }
+            free(xs);
+        }
+        if (have_portability_enum) {
+            int already = 0;
+            for (uint32_t i = 0; i < next; i++) {
+                if (strcmp(sdl_ext[i], "VK_KHR_portability_enumeration") == 0) {
+                    already = 1;
+                    break;
+                }
+            }
+            if (already || next < 16) {
+                if (!already) sdl_ext[next++] = "VK_KHR_portability_enumeration";
+                inst_flags |= (VkInstanceCreateFlags)0x00000001u; /* VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR */
+            }
+        }
+    }
     const char *layer_names[1];
     uint32_t n_layers = 0;
     if (s_validation_on) {
@@ -1982,6 +2016,7 @@ int sdl3vk_init(const char *title) {
     ai.pApplicationName = NK_APP_VULKAN_NAME;
     ai.apiVersion = VK_API_VERSION_1_1;
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    ici.flags = inst_flags;
     ici.pNext = s_validation_on ? &inst_mci : NULL;
     ici.pApplicationInfo = &ai;
     ici.enabledExtensionCount = next;
@@ -2060,6 +2095,7 @@ int sdl3vk_init(const char *title) {
      * included, which a shader keeps only under DenormPreserve: VK_KHR_shader_float_controls
      * with shaderDenormPreserveFloat32. Optional; a device without it keeps T&L in ge.c. */
     s_denorm_preserve_f32 = 0;
+    s_portability_subset = 0;
     {
         uint32_t nx = 0;
         VkExtensionProperties *xs = NULL;
@@ -2075,6 +2111,8 @@ int sdl3vk_init(const char *title) {
                 if (strcmp(xs[i].extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME) == 0) have = 1;
                 if (strcmp(xs[i].extensionName, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) == 0)
                     have_interlock = 1;
+                if (strcmp(xs[i].extensionName, "VK_KHR_portability_subset") == 0)
+                    s_portability_subset = 1;
             }
         }
         free(xs);
@@ -2135,8 +2173,9 @@ int sdl3vk_init(const char *title) {
             s_feature_support.denorm_preserve_f32 = s_denorm_preserve_f32 != 0;
         }
     }
-    const char *dev_ext[3] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+    const char *dev_ext[4] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
     uint32_t dev_ext_n = 1u;
+    if (s_portability_subset) dev_ext[dev_ext_n++] = "VK_KHR_portability_subset";
     if (s_denorm_preserve_f32) dev_ext[dev_ext_n++] = VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME;
     if (s_dst_read == SDL3VK_DST_READ_INTERLOCK)
         dev_ext[dev_ext_n++] = VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME;
@@ -3498,6 +3537,7 @@ int sdl3vk_get_vk(Sdl3VkInfo *out) {
     out->device_extensions = s_dev_extensions;
     out->device_features = s_dev_features;
     out->device_features2 = s_dev_features2;
+    out->portability_subset = s_portability_subset;
     return 1;
 }
 
@@ -6495,6 +6535,7 @@ static void shutdown_on_this_stack(void *unused) {
     s_surface_create_fault = 0;
     s_surface_support_fault = 0;
     s_denorm_preserve_f32 = 0;
+    s_portability_subset = 0;
     s_quit_requested = 0;
     s_pstep_fault = PSTEP_NONE;
     sdl3vk_reset_input_profile();
