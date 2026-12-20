@@ -1921,32 +1921,19 @@ static void package_build_lock_problem(PackageBuildLockScan *scan,
 static void package_build_lock_card(const PackageBuildLockScan *scan, char *out, size_t size) {
     const char *file_text;
     const char *folder_text;
+    /* One step each (#5056). Deleting the lock clears one that is a link too, so the card
+       does not ask the player to tell the two apart. */
     if (scan->problem == PACKAGE_LOCK_SCAN_LIST_FAILED) {
         file_text = folder_text =
-            "Nakagawa could not read the list of build locks, so it cannot tell whether a "
-            "package build is running. No files were removed. Check that your account can "
-            "open this folder, then try again: ";
-    } else if (scan->problem == PACKAGE_LOCK_SCAN_OPEN_FAILED) {
-        file_text =
-            "Nakagawa could not test a build lock, so it cannot tell whether a package build "
-            "is running. No files were removed. If no build is running, delete this lock "
-            "file, then try again: ";
-        folder_text =
-            "Nakagawa could not test a lock file in this folder, so it cannot tell whether a "
-            "package build is running. No files were removed. If no build is running, delete "
-            "the build-package lock files in it, then try again: ";
+            "Nakagawa couldn't read the list of build locks, so no files were removed. Check "
+            "that you can open this folder, then try again: ";
     } else {
         file_text =
-            "Nakagawa could not look at a build lock, so it cannot tell whether a package "
-            "build is running. No files were removed. It may be a link, which Nakagawa does "
-            "not follow, or its folder may not let your account open it. When no build is "
-            "running, delete this lock file or fix its folder's permissions, then try again: ";
+            "Nakagawa couldn't check a build lock, so no files were removed. If no build is "
+            "running, delete this lock file, then try again: ";
         folder_text =
-            "Nakagawa could not look at a lock file in this folder, so it cannot tell whether "
-            "a package build is running. No files were removed. It may be a link, which "
-            "Nakagawa does not follow, or the folder may not let your account open it. When "
-            "no build is running, delete its build-package lock files or fix its "
-            "permissions, then try again: ";
+            "Nakagawa couldn't check a build lock in this folder, so no files were removed. If "
+            "no build is running, delete the build-package lock files in it, then try again: ";
     }
     bool name_file = scan->problem_is_file &&
                      strlen(file_text) + strlen(scan->problem_path) < size;

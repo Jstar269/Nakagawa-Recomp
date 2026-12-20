@@ -3851,13 +3851,11 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
        is shortened. Failing before: the path came mid-sentence, so a long one cut off the
        instruction, and a folder could be shown as "that file". */
     static const char file_text[] =
-        "Nakagawa could not test a build lock, so it cannot tell whether a package build is "
-        "running. No files were removed. If no build is running, delete this lock file, then "
-        "try again: ";
+        "Nakagawa couldn't check a build lock, so no files were removed. If no build is "
+        "running, delete this lock file, then try again: ";
     static const char folder_text[] =
-        "Nakagawa could not test a lock file in this folder, so it cannot tell whether a "
-        "package build is running. No files were removed. If no build is running, delete the "
-        "build-package lock files in it, then try again: ";
+        "Nakagawa couldn't check a build lock in this folder, so no files were removed. If no "
+        "build is running, delete the build-package lock files in it, then try again: ";
     char expected[sizeof(message)];
     char fitting[sizeof(message)];
     char short_by_one[sizeof(message)];
@@ -4007,8 +4005,11 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
         assert(unlinked && !removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
         assert(strstr(message, entry) != NULL);
-        assert(strstr(message, "It may be a link, which Nakagawa does not follow") != NULL);
-        assert(strstr(message, "No files were removed.") != NULL);
+        assert(strstr(message, "no files were removed") != NULL);
+        /* One step (#5056): delete the lock. Failing before: the card asked the player to
+           work out whether it was a link or a permission problem. */
+        assert(strstr(message, "delete this lock file, then try again") != NULL);
+        assert(strstr(message, "link") == NULL && strstr(message, "permission") == NULL);
     } else {
         printf("[PACKAGE_BUILDER_TEST] a build lock that is a link refuses the removal SKIP "
                "(this host made no junction)\n");
@@ -4034,7 +4035,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(DeleteFileW(wide_entry));
     assert(!removed && marker_kept);
     assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-    assert(strstr(message, "could not read the list of build locks") != NULL);
+    assert(strstr(message, "couldn't read the list of build locks") != NULL);
     assert(strstr(message, locks_dir) != NULL);
 #else
     n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80016.lock", locks_dir, sep);
@@ -4053,7 +4054,8 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     if (searchable_only_by_root) {
         assert(!removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-        assert(strstr(message, "could not look at a build lock") != NULL);
+        assert(strstr(message, "couldn't check a build lock") != NULL);
+        assert(strstr(message, "permission") == NULL);
         assert(strstr(message, entry) != NULL);
     } else {
         printf("[PACKAGE_BUILDER_TEST] an unsearchable locks folder refuses the removal SKIP "
@@ -4087,7 +4089,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(vanish.removed && !removed && marker_kept);
     assert(not_made_again && !probe_free && probe_failure == NK_FILE_LOCK_IO && still_missing);
     assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-    assert(strstr(message, "Nakagawa could not test a build lock") == message);
+    assert(strstr(message, "Nakagawa couldn't check a build lock") == message);
     assert(strstr(message, entry) != NULL);
 
     /* Every leg undone: nothing holds a lock, and the tools go. */

@@ -67,7 +67,7 @@ static void player_achievements_end_frames(PlayerRun *run);
 static void player_achievements_release_channel(PlayerRun *run);
 static void player_cheat_db_close(PlayerApp *app);
 
-static const char k_invalid_disc_message[] = "This file isn't a PSP disc image.";
+static const char k_invalid_disc_message[] = NK_UI_STR(ERROR_NOT_A_PSP_DISC);
 static const char k_ach_credential_target[] = NK_APP_COMPACT_ID "/RetroAchievements";
 #define PLAYER_ACH_HTTP_BODY_MAX (4u * 1024u * 1024u)
 /* Badge pictures (nk_ach_request_badge): the decoded ones this run keeps

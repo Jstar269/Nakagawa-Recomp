@@ -7365,10 +7365,13 @@ unsigned int player_error_known_issue(const ErrorState *error) {
 
 bool player_error_offers_report(const ErrorState *error) {
     /* The cards player_app_set_game_stop_error raises: stopped early, closed
-       unexpectedly, or did not start. */
+       unexpectedly, or did not start; and the launch cards whose text says to report it. */
     static const char *const codes[] = {
         "RUNTIME_SEMANTIC_BOUNDARY", "RUNTIME_NO_NEW_FRAMES", "RUNTIME_NO_PICTURE",
         "RUNTIME_PREMATURE_EXIT", "RUNTIME_ERROR_EXIT", "RUNTIME_START_TIMEOUT",
+        /* A launch that could not prepare or start the game's program (#5056). */
+        "RUNTIME_NOT_FOUND", "STAGED_EXECUTABLE_INVALID", "MANIFEST_MISMATCH",
+        "PROCESS_SPAWN_FAILED",
     };
     if (!error || !error->subject_disc_id[0]) return false;
     for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
@@ -8004,6 +8007,18 @@ void player_launcher_note_presented(PlayerLauncherShown *shown, uint64_t key, ui
     shown->at_ms = now_ms;
 }
 
+/* The game a launch card is about, for its Report and retry buttons: its disc ID and its own
+   image (two images can share a disc ID). Both buttons need the disc ID, so a launch that
+   named no game gets neither. */
+static void player_error_set_launch_subject(PlayerApp *app, const GameRecord *game,
+                                            PlayerErrorRetry retry) {
+    snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
+             game->disc_id);
+    snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path), "%s",
+             game->iso_path);
+    app->last_error.retry = retry;
+}
+
 /* Copies a boundary reason into the error card. The card holds a whole launcher reason; a
  * longer one is shortened there and written whole to stderr, so it is never silently lost. */
 _Static_assert(sizeof(((ErrorState *)0)->boundary_text) >=
@@ -8143,14 +8158,15 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     app->child_boot_wait_noted = false;
     app->launch_session.boot_event_file_path[0] = '\0';
     if (!player_prepare_boot_event_file(app)) {
-        player_app_set_error(
-            app,
-            "LAUNCH_DETAILS_UNAVAILABLE",
-            "Launch details unavailable",
-            "Nakagawa couldn't save the game's launch details, so the game was not started. Check the app's cache folder and try again.",
-            "Back to library",
-            VIEW_LIBRARY
-        );
+        char cache_dir[MAX_PATH_LEN];
+        char details[PLAYER_ERROR_DETAILS_MAX] = "";
+        /* The folder the card asks the player to check (#4895). */
+        if (nk_platform_get_path(NK_PATH_CACHE, cache_dir, sizeof(cache_dir)))
+            snprintf(details, sizeof(details), NK_UI_STR(ERROR_CACHE_FOLDER_FORMAT), cache_dir);
+        player_app_set_error_with_details(app, "LAUNCH_DETAILS_UNAVAILABLE",
+                                          "Launch details unavailable",
+                                          NK_UI_STR(ERROR_LAUNCH_DETAILS_MESSAGE), details,
+                                          "Back to library", VIEW_LIBRARY);
         return false;
     }
     snprintf(work->boot_event_file_path, sizeof(work->boot_event_file_path), "%s",
@@ -8609,7 +8625,7 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     if (player_launch_code_is(reason, "HOMEBREW_FOLDER_TAKEN")) {
         player_app_set_error(app, "HOMEBREW_FOLDER_TAKEN",
                              NK_UI_STR(ERROR_HOMEBREW_FOLDER_TAKEN_TITLE),
-                             NK_UI_STR(ERROR_HOMEBREW_FOLDER_TAKEN_MESSAGE), "Back to library",
+                             NK_UI_STR(ERROR_HOMEBREW_FOLDER_TAKEN_STEP_MESSAGE), "Back to library",
                              VIEW_LIBRARY);
         player_set_boundary_text(app, reason);
         return true;
@@ -8669,7 +8685,7 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
             /* Every route that names it writes only Nakagawa's own records and copies, never an
                old save folder; the first check runs before any record is written. */
             title = NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_TITLE);
-            text = NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_MESSAGE);
+            text = NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_STEP_MESSAGE);
         } else if (!player_launch_code_is(reason, "SAVES_NOT_MOVED")) {
             /* A layout or move code of its own, not named with SAVES_NOT_MOVED: the saves
                were not being moved, so the title does not say so. */
@@ -8729,7 +8745,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
                              data_root_status == NK_LAUNCH_DATA_ROOT_MISSING
                                  ? "Game data missing" : "Game settings unavailable",
                              data_root_status == NK_LAUNCH_DATA_ROOT_MISSING
-                                 ? "This game needs its data files before it can start. Add the missing files, then try again."
+                                 ? NK_UI_STR(ERROR_TITLE_DATA_MISSING_MESSAGE)
                                  : "This game's title settings could not be checked. Review the details and try again.",
                              "Back to library", VIEW_LIBRARY);
         player_set_boundary_text(app, work->data_root_reason[0] ? work->data_root_reason :
@@ -8779,6 +8795,8 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
         player_set_boundary_text(app, app->launch_session.last_error[0]
                                           ? app->launch_session.last_error
                                           : "The recompiled game binary or configuration could not be found.");
+        /* The card says to report it: Report this game sits beside Copy details (#5056). */
+        player_error_set_launch_subject(app, &work->game, PLAYER_ERROR_RETRY_NONE);
         return false;
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_START) {
@@ -8809,6 +8827,8 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
         player_set_boundary_text(app, app->launch_session.last_error[0]
                                           ? app->launch_session.last_error
                                           : "The operating system could not start the game's program.");
+        /* The card says to try again and to report it: both are buttons (#5056). */
+        player_error_set_launch_subject(app, &work->game, PLAYER_ERROR_RETRY_RESTART_GAME);
         return false;
     }
 
@@ -10351,6 +10371,15 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                              "Close other programs, then try again. If it keeps happening, "
                              "copy the details and report it.",
                              "Back to library", VIEW_LIBRARY);
+        /* Try again is the same build (#5056). Try again starts neither a build for Android
+           nor the queue's build (the queue has its own Resume), so those cards keep Back. */
+        if (!android_apk && !queued) {
+            snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id),
+                     "%s", game->disc_id);
+            snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path),
+                     "%s", game->iso_path);
+            app->last_error.retry = PLAYER_ERROR_RETRY_BUILD;
+        }
         return false;
     }
 
@@ -11178,8 +11207,9 @@ bool player_app_request_user_folder(PlayerApp *app, NkPathType kind) {
    draws its rows by).
    1. The tools download or install runs: wait for it, or cancel it.
    2. A build runs, and the queue screen offers Pause (the queue lists a game and is neither
-      paused nor held): "Pause the queue". Waiting for this build is not enough, since the
-      queue starts its next game after it.
+      paused nor held): pause the queue, from the library's Queue screen, so this card goes
+      back to the library (#5054). Waiting for this build is not enough, since the queue
+      starts its next game after it.
    3. A build runs, and the queue screen offers no Pause (no queue, a paused or held queue, or
       one whose games all left the library): wait for that build, named as the player knows
       it: "the build for Android" for an Android export, else "the package build".
@@ -11188,8 +11218,7 @@ bool player_app_request_user_folder(PlayerApp *app, NkPathType kind) {
    6. Otherwise the removal goes ahead, unless a build lock is held or cannot be checked
       (package_builder_remove_downloaded_tools says which). Its notice, on Build tools and
       cache, adds the queue's next build when a game the queue would still build waits. */
-static const char k_remove_tools_queue_text[] =
-    "There are games in the build queue. Pause the queue before removing the build tools.";
+static const char k_remove_tools_queue_text[] = NK_UI_STR(SETTINGS_REMOVE_TOOLS_QUEUE);
 
 void player_app_remove_prerequisites(PlayerApp *app) {
     if (!app) return;
@@ -11220,7 +11249,8 @@ void player_app_remove_prerequisites(PlayerApp *app) {
                                    "the build tools."
                                  : "Wait for the package build to finish, then remove the "
                                    "build tools.",
-                             "Back to settings", VIEW_SETTINGS);
+                             queue_goes_on ? "Back to library" : "Back to settings",
+                             queue_goes_on ? VIEW_LIBRARY : VIEW_SETTINGS);
         return;
     }
     /* A cancelled build that had not ended keeps running until the build poll reaps
@@ -11241,7 +11271,7 @@ void player_app_remove_prerequisites(PlayerApp *app) {
        package check, and then the next waits for the queue's next step. */
     if (queue_goes_on) {
         player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
-                             k_remove_tools_queue_text, "Back to settings", VIEW_SETTINGS);
+                             k_remove_tools_queue_text, "Back to library", VIEW_LIBRARY);
         return;
     }
     /* A game the queue would still build waits: one the queue screen lists. */
@@ -11358,11 +11388,40 @@ static bool player_factory_reset_known_layout(void) {
            strcmp(data, real_data) == 0;
 }
 
+/* A folder the reset refusal may tell the player to move: one with a parent, never a drive
+   or filesystem root ("/", "C:/"). */
+static bool player_factory_reset_folder_movable(const char *path) {
+    size_t n = strlen(path);
+    while (n > 0u && player_report_is_sep(path[n - 1u])) --n;
+    for (size_t i = 0; i < n; i++) {
+        if (player_report_is_sep(path[i])) return true;
+    }
+    return false;
+}
+
 static bool player_factory_reset_check_root(PlayerApp *app) {
     if (player_factory_reset_known_layout()) return true;
-    player_app_set_error(app, "FACTORY_RESET_UNVERIFIED_ROOT", "Factory reset can't verify this data folder",
-                         "Nakagawa cannot verify that it can safely move the folders in use here. Nothing was moved.",
-                         "Back to settings", VIEW_SETTINGS);
+    /* The card's step names folders: the details list the data and settings folders in use,
+       a shared one once (#5056). */
+    char data[NK_MAX_PATH];
+    char config[NK_MAX_PATH];
+    char details[PLAYER_ERROR_DETAILS_MAX] = "";
+    bool have_data = nk_platform_resolve_path(NK_PATH_DATA, data, sizeof(data)) &&
+                     player_factory_reset_folder_movable(data);
+    bool have_config = nk_platform_resolve_path(NK_PATH_CONFIG, config, sizeof(config)) &&
+                       player_factory_reset_folder_movable(config) &&
+                       !(have_data && strcmp(config, data) == 0);
+    if (have_data && have_config)
+        snprintf(details, sizeof(details),
+                 NK_UI_STR(ERROR_FACTORY_RESET_FOLDER_FORMAT) "\n" NK_UI_STR(ERROR_FACTORY_RESET_FOLDER_FORMAT),
+                 data, config);
+    else if (have_data || have_config)
+        snprintf(details, sizeof(details), NK_UI_STR(ERROR_FACTORY_RESET_FOLDER_FORMAT),
+                 have_data ? data : config);
+    player_app_set_error_with_details(app, "FACTORY_RESET_UNVERIFIED_ROOT",
+                                      "Factory reset can't verify this data folder",
+                                      NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_MESSAGE), details,
+                                      "Back to settings", VIEW_SETTINGS);
     return false;
 }
 
@@ -13292,7 +13351,8 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
         if (!player_app_shared_save_folder(out, out_size) ||
             !nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) ||
             !nk_memstick_layout_paths(saves, &paths)) {
-            player_saves_error(error, error_size, "The shared Memory Stick could not be found.");
+            player_saves_error(error, error_size, "The shared Memory Stick could not be found. %s",
+                               NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP));
             return false;
         }
         if (nk_platform_dir_exists(out)) return true;
@@ -13307,13 +13367,16 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
         nk_platform_file_lock_release(&lock);
         if (!made) {
             player_saves_error(error, error_size,
-                               "The shared Memory Stick's PSP/SAVEDATA folder could not be made.");
+                               "The shared Memory Stick's PSP/SAVEDATA folder could not be "
+                               "made. %s",
+                               NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP));
             out[0] = '\0';
         }
         return made;
     }
     if (!player_app_save_folder(&app->games[game_index], out, out_size)) {
-        player_saves_error(error, error_size, "The save folder could not be found.");
+        player_saves_error(error, error_size, "The save folder could not be found. %s",
+                           NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP));
         return false;
     }
     /* While the move runs, making a folder there would change what it planned to copy. */
@@ -13324,7 +13387,8 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
         return false;
     }
     if (!nk_platform_mkdir_p(out)) {
-        player_saves_error(error, error_size, "The save folder could not be made.");
+        player_saves_error(error, error_size, "The save folder could not be made. %s",
+                           NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP));
         out[0] = '\0';
         return false;
     }
@@ -15847,9 +15911,7 @@ bool player_psn_package_inspect(const char *pbp_path, PlayerPsnPackage *package,
         break;
     case NK_PSP_ERR_PSONE:
         player_psn_result(code, code_size, "PSONE_CLASSIC_UNSUPPORTED", message, message_size,
-                          "%s is a PSOne Classic: a PlayStation game for the PSP's PS1 "
-                          "emulator. Nakagawa recompiles PSP games only, so it can't add "
-                          "this package.", label);
+                          NK_UI_STR(ERROR_PSONE_CLASSIC_FORMAT), label);
         return false;
     case NK_PSP_ERR_FIRMWARE:
         player_psn_result(code, code_size, "FIRMWARE_OUT_OF_SCOPE", message, message_size,
@@ -15873,14 +15935,12 @@ bool player_psn_package_inspect(const char *pbp_path, PlayerPsnPackage *package,
         return false;
     default:
         player_psn_result(code, code_size, "PBP_PACKAGE_UNSUPPORTED", message, message_size,
-                          "The file is not a PSP package Nakagawa can read: %.200s",
-                          ctx.message);
+                          NK_UI_STR(ERROR_PBP_UNREADABLE_FORMAT), ctx.message);
         return false;
     }
     if (!player_psn_disc_id_valid(info.disc_id)) {
         player_psn_result(code, code_size, "PBP_PACKAGE_UNSUPPORTED", message, message_size,
-                          "%s does not name a valid disc ID, so Nakagawa can't keep its "
-                          "disc image apart from other games.", label);
+                          NK_UI_STR(ERROR_PBP_NO_DISC_ID_FORMAT), label);
         return false;
     }
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) {

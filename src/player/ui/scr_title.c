@@ -789,8 +789,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                                    : NK_UI_STR(TITLE_NO_NEW_FRAMES));
                     nk_ui_text_role(ui, TITLE_ID_STALL_TEXT,
                                     model->stalled_game_dark_picture
-                                        ? NK_UI_STR(TITLE_BLACK_SCREEN_DETAIL)
-                                        : NK_UI_STR(TITLE_NO_NEW_FRAMES_DETAIL),
+                                        ? NK_UI_STR(TITLE_BLACK_SCREEN_STOP_DETAIL)
+                                        : NK_UI_STR(TITLE_NO_NEW_FRAMES_STOP_DETAIL),
                                     NK_UI_TYPE_BODY_S, theme->paper);
                 }
                 row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
