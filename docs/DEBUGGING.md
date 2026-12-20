@@ -2987,6 +2987,11 @@ retail title is private: keep it out of the repository and every upload.
    `RENDER_NOTICE: hidden for the rest of this run` when the person hides it; no capture or recording holds the
    notice. Primitives the GPU renderer hands to the software rasterizer during a frame (`GEGPU_FALLBACK_*`) are
    not part of this line and are not named over the picture.
+   The runtime also says some refusals the game is told about only by a PSP error (a refused save, a protected
+   disc file it could not read) in a short message in the game window's top-right toast, for 3 s (`gui_toast`,
+   #4850, #4948, #4939). Each prints `TOAST: shown: <caption>: <text>`, or
+   `TOAST: not shown (<reason>): <caption>: <text>` in a window that draws no in-game message (GDI, offscreen) or
+   cannot make the in-game UI.
 5. Check what the GPU renderer hands to the software rasterizer: while the GPU GE runs, `gegpu_fallback_counts`
    counts each primitive drawn by `ge.c` instead, and each synchronous readback that took, by reason, always.
    After each accepted present `gui_present` steps the rule in `src/core/nk_shared_helpers.h`

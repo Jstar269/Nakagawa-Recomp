@@ -140,6 +140,12 @@ int nk_lite_gfx_active(void) { return s_gfx; }
 /* Lite has no presenter for host utility dialogs. */
 int gui_dialog_host(void) { return 0; }
 
+/* Nor for the runtime's own in-game messages (recomp.h): each is said on stderr instead. */
+void gui_toast(const char *head, const char *text) {
+    fprintf(stderr, "TOAST: not shown (this window draws no in-game message): %s: %s\n",
+            head ? head : "", text ? text : "");
+}
+
 void nk_lite_poll_pad(void) {
     if (!s_ready || s_quit) return;
     hidScanInput();

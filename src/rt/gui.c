@@ -168,6 +168,97 @@ static struct { uint32_t addr; int fmt; uint32_t stride; int valid; } s_shown_fb
 static uint64_t s_present_next_ns;      /* host output cap; never delays guest execution */
 static int      s_present_cap = PRESENT_CAP_ENV_UNRESOLVED;
 
+/* ---- the runtime's own short messages (recomp.h gui_toast; #4850, #4948, #4939) --------------
+ * Any thread queues one; the SDL3/Vulkan presenter takes the oldest before a present when no
+ * toast is showing and the player has no message of its own waiting (gui_runtime_toast_begin),
+ * and shows it in the player's toast for 3 s. Four wait at most: a fifth passes over the oldest,
+ * which is said. A message no window will show is said on stderr instead, one TOAST: line each. */
+#ifdef SR_SDL3VK
+#define GUI_TOAST_QUEUE_MAX 4u
+#define GUI_TOAST_HEAD_MAX 48u
+#define GUI_TOAST_TEXT_MAX 192u
+typedef struct {
+    char head[GUI_TOAST_HEAD_MAX];
+    char text[GUI_TOAST_TEXT_MAX];
+} GuiToast;
+static GuiToast s_gui_toasts[GUI_TOAST_QUEUE_MAX];
+static unsigned s_gui_toast_first, s_gui_toast_count;
+static atomic_flag s_gui_toast_lock = ATOMIC_FLAG_INIT;
+/* Set once the presenter found it cannot draw a toast this run (no in-game UI); the reason. */
+static atomic_int s_gui_toast_unavailable;
+static char s_gui_toast_why[256];
+
+static void gui_toast_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&s_gui_toast_lock, memory_order_acquire)) {
+    }
+}
+
+static void gui_toast_unlock(void) {
+    atomic_flag_clear_explicit(&s_gui_toast_lock, memory_order_release);
+}
+
+/* The oldest waiting message into head and text: 1, or 0 when none waits. */
+static int gui_toast_take(char *head, size_t head_size, char *text, size_t text_size) {
+    int taken = 0;
+    gui_toast_lock();
+    if (s_gui_toast_count) {
+        const GuiToast *t = &s_gui_toasts[s_gui_toast_first];
+        snprintf(head, head_size, "%s", t->head);
+        snprintf(text, text_size, "%s", t->text);
+        s_gui_toast_first = (s_gui_toast_first + 1u) % GUI_TOAST_QUEUE_MAX;
+        s_gui_toast_count--;
+        taken = 1;
+    }
+    gui_toast_unlock();
+    return taken;
+}
+
+/* Why a message queued now would never be shown, or NULL when the presenter will take it. */
+static const char *gui_toast_refusal(void) {
+#ifndef SR_GUI_PRESENT_SELFTEST
+    if (!s_on || !s_sdl3 || s_offscreen) return "this window draws no in-game message";
+#endif
+    if (atomic_load_explicit(&s_gui_toast_unavailable, memory_order_acquire))
+        return s_gui_toast_why;
+    return NULL;
+}
+#endif /* SR_SDL3VK */
+
+/* The HLE dialog renderer's fixture links this file with the HLE selftest, which keeps its own. */
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
+void gui_toast(const char *head, const char *text) {
+    if (!head) head = "";
+    if (!text) text = "";
+#ifdef SR_SDL3VK
+    const char *why = gui_toast_refusal();
+    GuiToast passed_over;
+    int passed = 0;
+    if (why) {
+        fprintf(stderr, "TOAST: not shown (%s): %s: %s\n", why, head, text);
+        return;
+    }
+    gui_toast_lock();
+    if (s_gui_toast_count == GUI_TOAST_QUEUE_MAX) {
+        passed_over = s_gui_toasts[s_gui_toast_first];
+        passed = 1;
+        s_gui_toast_first = (s_gui_toast_first + 1u) % GUI_TOAST_QUEUE_MAX;
+        s_gui_toast_count--;
+    }
+    GuiToast *t = &s_gui_toasts[(s_gui_toast_first + s_gui_toast_count) % GUI_TOAST_QUEUE_MAX];
+    snprintf(t->head, sizeof t->head, "%s", head);
+    snprintf(t->text, sizeof t->text, "%s", text);
+    s_gui_toast_count++;
+    gui_toast_unlock();
+    if (passed)
+        fprintf(stderr, "TOAST: not shown (four newer messages came first): %s: %s\n",
+                passed_over.head, passed_over.text);
+#else
+    fprintf(stderr, "TOAST: not shown (this window draws no in-game message): %s: %s\n", head,
+            text);
+#endif
+}
+#endif /* !SR_GUI_DIALOG_RENDER_SELFTEST */
+
 #ifdef SR_GUI_INPUT_PATH
 /* Keep boot milestones observable to the parent player without depending on
  * whether the platform process backend inherits stderr. The file is opt-in and
@@ -1263,6 +1354,60 @@ static NkUiImage s_host_toast_badge;
 static int s_host_toast_has_badge;
 static int s_ui_dialog_asked; /* the in-progress present asked to draw a dialog (#3507) */
 static int s_ui_dialog_drawn; /* ... and ace_ui_record recorded at least one draw for it */
+/* The toast shows one of the runtime's own messages (gui_toast): its caption. */
+static int s_host_toast_is_runtime;
+static char s_runtime_toast_head[GUI_TOAST_HEAD_MAX];
+
+#ifdef SR_GUI_PRESENT_SELFTEST
+static int s_stub_toast_ui_ok = 1;
+static unsigned s_stub_toast_ui_makes;
+static int gui_toast_ui_make(char *error, size_t error_size) {
+    s_stub_toast_ui_makes++;
+    if (!s_stub_toast_ui_ok) snprintf(error, error_size, "selftest");
+    return s_stub_toast_ui_ok;
+}
+#else
+static int gui_ui_create(char *error, size_t error_size);
+static int gui_toast_ui_make(char *error, size_t error_size) {
+    return s_ui_ready || gui_ui_create(error, error_size);
+}
+#endif
+
+/* Before a present, when no toast is showing and the player sent none: the runtime's oldest
+ * waiting message becomes the toast, shown from `now` for 3 s; 1 when one did. The in-game UI is
+ * made for the first one. A window that cannot make it says so once, and every message waiting
+ * then or queued later is said on stderr as not shown. */
+static int gui_runtime_toast_begin(uint64_t now) {
+    char head[GUI_TOAST_HEAD_MAX], text[GUI_TOAST_TEXT_MAX];
+    gui_toast_lock();
+    const unsigned waiting = s_gui_toast_count;
+    gui_toast_unlock();
+    if (!waiting) return 0;
+    char error[200] = "";
+    if (!atomic_load_explicit(&s_gui_toast_unavailable, memory_order_acquire) &&
+        !gui_toast_ui_make(error, sizeof error)) {
+        snprintf(s_gui_toast_why, sizeof s_gui_toast_why, "the in-game UI is unavailable: %s",
+                 error[0] ? error : "unknown");
+        atomic_store_explicit(&s_gui_toast_unavailable, 1, memory_order_release);
+    }
+    /* Also any message a thread queued while the UI was found missing. */
+    if (atomic_load_explicit(&s_gui_toast_unavailable, memory_order_acquire)) {
+        while (gui_toast_take(head, sizeof head, text, sizeof text))
+            fprintf(stderr, "TOAST: not shown (%s): %s: %s\n", s_gui_toast_why, head, text);
+        return 0;
+    }
+    if (!gui_toast_take(head, sizeof head, text, sizeof text)) return 0;
+    snprintf(s_host_toast_text, sizeof s_host_toast_text, "%s", text);
+    snprintf(s_runtime_toast_head, sizeof s_runtime_toast_head, "%s", head);
+    s_host_toast_is_runtime = 1;
+    s_host_toast_is_unlock = 0;
+    s_host_toast_is_completed = 0;
+    s_host_toast_is_loaded = 0;
+    s_host_toast_detail[0] = '\0';
+    s_host_toast_until_ns = now <= UINT64_MAX - HOST_TOAST_NS ? now + HOST_TOAST_NS : UINT64_MAX;
+    fprintf(stderr, "TOAST: shown: %s: %s\n", head, text);
+    return 1;
+}
 #ifndef SR_GUI_PRESENT_SELFTEST
 static int s_host_toast_badge_refusal_named;
 static int s_host_toast_worker_missing_named;
@@ -1382,6 +1527,7 @@ static void gui_host_toast_release(void) {
     gui_host_toast_badge_drop();
     s_host_toast_text[0] = '\0';
     s_host_toast_until_ns = 0u;
+    s_host_toast_is_runtime = 0;
 }
 
 /* A new message for the toast: an unlock's title, "N points" and badge, a completed set's game
@@ -1390,6 +1536,7 @@ static void gui_host_toast_release(void) {
  * once. */
 static void gui_host_toast_begin(void) {
     NkGuestSetLoadedNotice loaded;
+    s_host_toast_is_runtime = 0;
     s_host_toast_is_unlock =
         nk_guest_memory_notification_unlock(s_host_toast_text, &s_host_toast_unlock) ? 1 : 0;
     s_host_toast_is_completed =
@@ -1449,10 +1596,15 @@ static void gui_host_toast_poll(void) {
         s_host_toast_is_unlock = 0;
         s_host_toast_is_completed = 0;
         s_host_toast_is_loaded = 0;
+        s_host_toast_is_runtime = 0;
         gui_host_toast_badge_drop();
     }
     char notification[NK_GUEST_MEMORY_NOTIFICATION_MAX];
-    if (!sr_host_notification(notification, sizeof notification)) return;
+    if (!sr_host_notification(notification, sizeof notification)) {
+        /* The player's messages go first; then the runtime's own (gui_toast). */
+        (void)gui_runtime_toast_begin(now);
+        return;
+    }
     snprintf(s_host_toast_text, sizeof s_host_toast_text, "%s", notification);
     gui_host_toast_begin();
     /* Shown at once, unless its badge is on its way: until then nothing is drawn. */
@@ -1592,6 +1744,10 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
             f.host_toast = s_host_toast_game_title;
             f.host_toast_detail = s_host_toast_detail;
             f.host_toast_unlock = 1;
+        } else if (s_host_toast_is_runtime) {
+            /* The runtime's own message (gui_toast): its caption over its sentences. */
+            f.host_toast_head = s_runtime_toast_head;
+            f.host_toast = s_host_toast_text;
         } else {
             f.host_toast_head = nk_guest_memory_notification_caption(s_host_toast_text);
             f.host_toast = s_host_toast_text;
@@ -5912,6 +6068,7 @@ static int s_stub_ace_ui_record_result = 1;
 static unsigned s_stub_ace_ui_record_calls;
 static int s_stub_ace_ui_last_had_dialog;
 static int s_stub_ace_ui_last_had_list;
+static char s_stub_ace_ui_last_toast_head[64], s_stub_ace_ui_last_toast[256];
 
 int sr_msgdialog_overlay_active(void) { return s_stub_msg_active; }
 int sr_dialog_ui_msg_awaiting_draw(void) { return 0; }
@@ -5945,7 +6102,8 @@ bool nk_platform_prefers_reduced_motion(void) { return false; }
 bool nk_overlay_system_choice(const char *choice, bool system) { (void)choice; return system; }
 int ace_ui_frame_wants(const AceUiFrame *frame) {
     return frame && (frame->dialog != NULL || frame->save_list != NULL ||
-                     frame->host_notice != NULL || frame->cheats_marker != NULL);
+                     frame->host_notice != NULL || frame->cheats_marker != NULL ||
+                     (frame->host_toast != NULL && frame->host_toast[0]));
 }
 int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame, int *dialog_drawn) {
     (void)ui;
@@ -5954,6 +6112,10 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
     s_stub_ace_ui_record_calls++;
     s_stub_ace_ui_last_had_dialog = frame && frame->dialog != NULL;
     s_stub_ace_ui_last_had_list = frame && frame->save_list != NULL;
+    snprintf(s_stub_ace_ui_last_toast_head, sizeof s_stub_ace_ui_last_toast_head, "%s",
+             frame->host_toast_head ? frame->host_toast_head : "");
+    snprintf(s_stub_ace_ui_last_toast, sizeof s_stub_ace_ui_last_toast, "%s",
+             frame->host_toast ? frame->host_toast : "");
     *dialog_drawn = s_stub_ace_ui_record_result;
     return s_stub_ace_ui_record_result;
 }
@@ -6144,6 +6306,62 @@ static void selftest_dialog_host_wiring(void) {
 }
 
 #ifdef SR_SDL3VK
+/* #4850, #4948, #4939: the runtime's own message (gui_toast) waits for the present, makes the
+ * in-game UI for the first one, and the UI pass draws it in the toast with its own caption; four
+ * wait at most, the oldest passed over; a window that cannot make the UI shows none, now or later.
+ * MUTANT: gui_runtime_toast_begin is never called -- the pass draws no toast.
+ * MUTANT: the pass captions it nk_guest_memory_notification_caption -- "Host notification". */
+static void selftest_runtime_toast(void) {
+    Sdl3VkUiPass pass;
+    char head[GUI_TOAST_HEAD_MAX], text[GUI_TOAST_TEXT_MAX];
+    memset(&pass, 0, sizeof(pass));
+    pass.width = 480u;
+    pass.height = 272u;
+    s_stub_msg_active = 0;
+    s_stub_list_active = 0;
+    s_stub_ace_ui_record_result = 1;
+    s_stub_toast_ui_ok = 1;
+    s_stub_toast_ui_makes = 0u;
+    assert(!gui_runtime_toast_begin(SDL_GetTicksNS()) && s_stub_toast_ui_makes == 0u);
+    gui_toast("Save refused", "The game couldn't load or save NKSLOT.");
+    assert(s_gui_toast_count == 1u);
+    assert(gui_runtime_toast_begin(SDL_GetTicksNS()) && s_stub_toast_ui_makes == 1u &&
+           s_gui_toast_count == 0u && s_host_toast_is_runtime);
+    s_stub_ace_ui_record_calls = 0u;
+    assert(gui_ace_ui_pass(&pass) == 1 && s_stub_ace_ui_record_calls == 1u);
+    assert(strcmp(s_stub_ace_ui_last_toast_head, "Save refused") == 0 &&
+           strcmp(s_stub_ace_ui_last_toast, "The game couldn't load or save NKSLOT.") == 0);
+    s_host_toast_text[0] = '\0';
+    s_host_toast_until_ns = 0u;
+    s_host_toast_is_runtime = 0;
+
+    /* Five queued: the oldest is passed over, the other four come out in order. */
+    for (int i = 0; i < 5; i++) {
+        char line[32];
+        snprintf(line, sizeof line, "message %d", i);
+        gui_toast("Disc read error", line);
+    }
+    assert(s_gui_toast_count == GUI_TOAST_QUEUE_MAX);
+    for (int i = 1; i < 5; i++) {
+        char want[32];
+        snprintf(want, sizeof want, "message %d", i);
+        assert(gui_toast_take(head, sizeof head, text, sizeof text) && strcmp(text, want) == 0 &&
+               strcmp(head, "Disc read error") == 0);
+    }
+    assert(!gui_toast_take(head, sizeof head, text, sizeof text));
+
+    /* No UI: the waiting message is not shown, and nothing queued later waits either. */
+    s_stub_toast_ui_ok = 0;
+    gui_toast("Save refused", "first");
+    assert(!gui_runtime_toast_begin(SDL_GetTicksNS()) && s_gui_toast_count == 0u &&
+           atomic_load(&s_gui_toast_unavailable) && !s_host_toast_text[0]);
+    gui_toast("Save refused", "second");
+    assert(s_gui_toast_count == 0u);
+    atomic_store(&s_gui_toast_unavailable, 0);
+    s_stub_toast_ui_ok = 1;
+    printf("gui_present_selftest: runtime toast PASS\n");
+}
+
 /* Lines of path that are exactly line. */
 static int selftest_count_lines(const char *path, const char *line) {
     char text[512];
@@ -6477,6 +6695,7 @@ int main(int argc, char **argv) {
     selftest_render_fallback_line();
     selftest_render_notice_pause_request_hides();
     selftest_screen_keyboard_enter_finishes();
+    selftest_runtime_toast();
 #endif
     return 0;
 }

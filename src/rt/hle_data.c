@@ -3422,6 +3422,31 @@ static uint32_t pgd_setup_error(SrPgdError cause, int asynchronous) {
     return error;
 }
 
+/* A setup that fails on a descriptor that already has a PGD view first drops that view, as
+ * PPSSPP's __IoIoctl frees the earlier one before it opens the new one (PPSSPP-derived, not
+ * PSP-measured): the member then reads as its plain bytes from offset 0, and the game gets the
+ * invalid-header error (SCE_ERROR_PGD_INVALID_HEADER, PPSSPP Core/HLE/ErrorCodes.h). A first
+ * setup that fails changes nothing. The dropped view is said once per run, by name in the log
+ * and on screen (#4939). */
+static uint32_t pgd_setup_failed(Fd *f, SrPgdError cause, int asynchronous) {
+    const uint32_t error = pgd_setup_error(cause, asynchronous);
+    if (!f->pgd) return error;
+    f->size = sr_pgd_member_size(f->pgd);
+    sr_pgd_free(f->pgd);
+    f->pgd = NULL;
+    f->off = 0;
+    static atomic_flag dropped = ATOMIC_FLAG_INIT;
+    if (!atomic_flag_test_and_set_explicit(&dropped, memory_order_relaxed)) {
+        fprintf(stderr, "SEMANTIC_BOUNDARY: PGD_RESETUP_FAILED: %s command 0x04100001 failed on a "
+                "file that was already open as protected; its earlier view is dropped and it "
+                "reads as plain bytes from offset 0 (0x%08x)\n",
+                asynchronous ? "sceIoIoctlAsync" : "sceIoIoctl", error);
+        gui_toast("Disc read error", "The game couldn't open a protected file on the disc. "
+                  "Details are in the log.");
+    }
+    return error;
+}
+
 /* sceIoIoctl (NID 0x63632449): device control on an open fd. First hit live
  * 2026-07-18, right after the first real savegame started existing (boot now
  * takes the save-read path). Reference semantics: PPSSPP Core/HLE/sceIo.cpp
@@ -3538,23 +3563,23 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
         return 0;
     case 0x04100001: { /* PGD protected-file setup */
         if (!in || inlen != 16u || !sr_guest_span_readable(in, 16u))
-            return pgd_setup_error(SR_PGD_KEY_INVALID, asynchronous);
+            return pgd_setup_failed(f, SR_PGD_KEY_INVALID, asynchronous);
         if (!sr_pgd_keys_available())
-            return pgd_setup_error(SR_PGD_SETUP_UNAVAILABLE, asynchronous);
+            return pgd_setup_failed(f, SR_PGD_SETUP_UNAVAILABLE, asynchronous);
         /* on_umd includes host replacements and archives for drive timing.
          * Only an actual ISO member can supply PGD ciphertext. */
         if (!f->on_umd || f->host || f->archive_vfs || f->enhancement_data ||
             f->flash0 || f->raw_umd || f->kind != FD_KIND_FILE)
-            return pgd_setup_error(SR_PGD_DISC_REQUIRED, asynchronous);
+            return pgd_setup_failed(f, SR_PGD_DISC_REQUIRED, asynchronous);
         uint8_t header[0x90], vkey[16];
         uint32_t size = f->pgd ? sr_pgd_member_size(f->pgd) : f->size;
         if (size < sizeof(header) || iso_read(f->lba, 0, header, sizeof(header)) != sizeof(header))
-            return pgd_setup_error(SR_PGD_TRUNCATED, asynchronous);
+            return pgd_setup_failed(f, SR_PGD_TRUNCATED, asynchronous);
         for (uint32_t i = 0; i < sizeof(vkey); i++) vkey[i] = (uint8_t)MEM_R8(in + i);
         SrPgdError error;
         SrPgd *p = sr_pgd_open(header, vkey, size, &error);
         nk_secure_zero(vkey, sizeof(vkey));
-        if (!p) return pgd_setup_error(error, asynchronous);
+        if (!p) return pgd_setup_failed(f, error, asynchronous);
         sr_pgd_free(f->pgd);
         f->pgd = p;
         f->size = sr_pgd_data_size(p);

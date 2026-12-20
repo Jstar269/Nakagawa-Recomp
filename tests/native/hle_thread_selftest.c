@@ -820,6 +820,16 @@ int gui_interactive(void) { return s_test_gui_interactive; }
  * every dialog is answered at its first Update, as before there was a dialog UI. */
 static int s_test_dialog_host;
 int gui_dialog_host(void) { return s_test_dialog_host; }
+/* The runtime's own in-game messages (gui.c gui_toast; #4850, #4948, #4939): how many came and
+ * the newest, which the PGD and savedata tests read. The dialog renderer's fixture, which links
+ * gui.c, leaves gui_toast to this one too. */
+static unsigned s_test_toasts;
+static char s_test_toast_head[64], s_test_toast_text[256];
+void gui_toast(const char *head, const char *text) {
+    s_test_toasts++;
+    snprintf(s_test_toast_head, sizeof s_test_toast_head, "%s", head ? head : "");
+    snprintf(s_test_toast_text, sizeof s_test_toast_text, "%s", text ? text : "");
+}
 /* The live pad: the keyboard tests hold a button on it for one frame; zero elsewhere. The pulse
  * is sdl3vk's: presses since the last VBLANK sample, in gui_buttons() until consumed. */
 static uint32_t s_test_gui_buttons;
@@ -1156,6 +1166,9 @@ static int s_umd_io_synthetic_enabled;
 static const uint32_t s_pgd_fixture_lba = 47u;
 static uint8_t s_pgd_fixture[0x90 + 80];
 static uint32_t s_pgd_size = sizeof(s_pgd_fixture);
+/* A read of the PGD member at or past this offset fails as a host I/O error (#4939); none does
+ * while it is UINT32_MAX. */
+static uint32_t s_pgd_fail_offset = UINT32_MAX;
 static int s_umd_io_ms0_alias_enabled;
 static const char *const s_psmf_synthetic_path = "disc0:/media/synthetic.psmf";
 /* Disc files the module-identity test loads by path, present only while it asks: the
@@ -1250,6 +1263,7 @@ int iso_sector_count(uint32_t *out_sectors) {
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     if (s_umd_io_synthetic_enabled && dst) {
         if (lba == UINT32_MAX) return -1; /* synthetic split file has a host I/O failure */
+        if (lba == s_pgd_fixture_lba && offset >= s_pgd_fail_offset) return -1;
         atomic_fetch_add(&s_umd_synthetic_reads, 1u);
         if (atomic_load(&s_umd_synthetic_gate) == 1) {
             int waited_ms = 0;
@@ -6065,6 +6079,90 @@ finish:
     s_umd_io_synthetic_enabled = 0;
 }
 
+/* #4939: a setup that fails on a file already open as protected drops its earlier view (the
+ * member reads as plain bytes from offset 0) and a block that cannot be read in the middle of a
+ * read fails the whole read; both give the game its error and say so once, by name in the log
+ * and on screen. */
+static void test_io_pgd_resetup_and_block_failure(void) {
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_umd_io_synthetic_enabled = 1;
+    s_pgd_size = sizeof(s_pgd_fixture);
+    const uint32_t invalid = 0x80510204u, io_error = 0x80010005u;
+    uint32_t fd = pgd_open_fixture(), high;
+    uint8_t key[16];
+    for (unsigned i = 0; i < sizeof(key); i++) key[i] = (uint8_t)(5 * i + 1);
+    fd_guest_copy(MS_CELL_IOCTL_IN, key, sizeof(key));
+    NkKeystore *ks = nk_keystore_create();
+    NkPspCtx ctx;
+    char err[160];
+    int loaded = ks && !nk_keystore_load_builtin(ks, err, sizeof(err));
+    expect(loaded, "PGD re-setup: built-in KeyStore loads");
+    if (!loaded) goto finish;
+    nk_psp_ctx_init(&ctx, ks);
+    expect(pgd_fixture_make(&ctx, 1, 32, key) && !pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16),
+           "PGD re-setup: the first setup opens the protected view");
+    expect(ms_cell_fd_call(MS_CELL_IOCTL, fd, 0x04100010u, 0) == 69 &&
+           ms_cell_seek64(fd, 29, 0, &high) == 29, "PGD re-setup: the view is read at 29");
+
+    /* A second setup with a wrong key: the error, the view dropped, said once. */
+    unsigned toasts = s_test_toasts;
+    FILE *capture = NULL;
+    int saved = -1;
+    char output[4096] = "";
+    int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+    MEM_W8(MS_CELL_IOCTL_IN, key[0] ^ 1);
+    const uint32_t first = pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16);
+    const uint32_t second = pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16);
+    MEM_W8(MS_CELL_IOCTL_IN, key[0]);
+    if (capturing) hle_data_stderr_capture_end(capture, saved, output, sizeof(output));
+    const char *dropped = strstr(output, "SEMANTIC_BOUNDARY: PGD_RESETUP_FAILED: sceIoIoctl ");
+    expect(first == invalid && second == invalid, "PGD re-setup: a failed one returns 0x80510204");
+    expect(dropped && strstr(dropped, "(0x80510204)") &&
+           !strstr(dropped + 1, "PGD_RESETUP_FAILED"),
+           "PGD re-setup: the dropped view is named once in the log");
+    expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Disc read error") == 0 &&
+           strstr(s_test_toast_text, "protected file") != NULL,
+           "PGD re-setup: the dropped view is said once on screen");
+    expect(ms_cell_fd_call(MS_CELL_IOCTL, fd, 0x04100010u, 0) == sizeof(s_pgd_fixture) &&
+           ms_cell_seek64(fd, 0, 1, &high) == 0,
+           "PGD re-setup: the member is plain again, at offset 0");
+    expect(ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 4) == 4 && MEM_R8(MS_CELL_BACK) == 0 &&
+           MEM_R8(MS_CELL_BACK + 1) == 'P' && MEM_R8(MS_CELL_BACK + 3) == 'D',
+           "PGD re-setup: a read after it gets the member's own bytes");
+    expect(!pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16) &&
+           ms_cell_fd_call(MS_CELL_IOCTL, fd, 0x04100010u, 0) == 69,
+           "PGD re-setup: the right key opens the view again");
+
+    /* Block 1 cannot be read: a read across it fails whole, the position stays, said once. */
+    expect(ms_cell_seek64(fd, 0, 0, &high) == 0, "PGD block failure: read from 0");
+    toasts = s_test_toasts;
+    output[0] = '\0';
+    s_pgd_fail_offset = 0x90u + 32u;
+    capturing = hle_data_stderr_capture_begin(&capture, &saved);
+    const uint32_t across = ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 40);
+    const uint32_t again = ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 40);
+    if (capturing) hle_data_stderr_capture_end(capture, saved, output, sizeof(output));
+    s_pgd_fail_offset = UINT32_MAX;
+    const char *failed = strstr(output, "SEMANTIC_BOUNDARY: PGD_BLOCK_READ_FAILED: sceIoRead (0x80010005)");
+    expect(across == io_error && again == io_error,
+           "PGD block failure: the read returns 0x80010005, not a partial count");
+    expect(ms_cell_seek64(fd, 0, 1, &high) == 0, "PGD block failure: the position stays");
+    expect(failed && !strstr(failed + 1, "PGD_BLOCK_READ_FAILED"),
+           "PGD block failure: named once in the log");
+    expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Disc read error") == 0 &&
+           strstr(s_test_toast_text, "protected file") != NULL,
+           "PGD block failure: said once on screen");
+    int same = ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 40) == 40;
+    for (unsigned i = 0; same && i < 40; i++)
+        if (MEM_R8(MS_CELL_BACK + i) != (uint8_t)(3 * i + 7)) same = 0;
+    expect(same, "PGD block failure: the same read succeeds once the block reads");
+finish:
+    nk_keystore_free(ks);
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    s_umd_io_synthetic_enabled = 0;
+}
+
 static void test_io_ioctl_disc0_seek_range_and_position(void) {
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
@@ -7459,6 +7557,7 @@ static void test_fd_namespace(void) {
     test_io_memory_stick_cells_through_syscall();
     test_io_ioctl_disc0_seek_range_and_position();
     test_io_ioctl_pgd();
+    test_io_pgd_resetup_and_block_failure();
     test_io_open_async_notifies_later_callback();
     test_io_enhancement_data_file();
     test_io_pgd_read_checks();
@@ -21738,6 +21837,7 @@ static void test_savedata_encrypted_save_refused(void) {
     char path[600], text[64], dir[512];
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
+    const unsigned toasts = s_test_toasts;
     expect(sdt_plant_sfo(root, "NKSECURESLOT", 0x41u) &&
                sdt_plant(root, "NKSECURESLOT", "DATA.BIN", "CIPHER") &&
                sdt_plant_sfo(root, "NKPLAINSLOT", 0u) && sdt_plant(root, "NKPLAINSLOT", "DATA.BIN", "PLAIN"),
@@ -21771,6 +21871,14 @@ static void test_savedata_encrypted_save_refused(void) {
     sdt_param(2u, "NKPLAIN", "SLOT", "DATA.BIN");
     expect(sr_savedata_execute(SDT_PARAM) == 0u && !strcmp(sdt_loaded(), "PLAIN"),
            "a save whose SAVEDATA_PARAMS marks it unencrypted loads");
+    /* #4948: the person is told once in the game, by the save's folder name, never its path.
+     * MUTANT: savedata_encrypted does not call sd_toast_encrypted -- no toast.
+     * MUTANT: sd_toast_encrypted remembers no folder -- one toast per refusal (six). */
+    expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Save refused") == 0 &&
+               strstr(s_test_toast_text, "NKSECURESLOT is a PSP save") != NULL &&
+               strstr(s_test_toast_text, "left unchanged") != NULL &&
+               strstr(s_test_toast_text, "hle_savedata_secure") == NULL,
+           "an encrypted save's refusals are said once in the game, by its folder name");
 
     /* A PARAM.SFO that cannot be parsed proves nothing about the data beside it: the save may
      * be encrypted, so it is refused and kept like one. */
@@ -21797,6 +21905,9 @@ static void test_savedata_encrypted_save_refused(void) {
         sdt_param(20u /* ERASE */, "NKDAMAGED", "SLOT", "DATA.BIN");
         expect(sr_savedata_execute(SDT_PARAM) == 0x80110321u && nk_platform_file_exists(path),
                "an ERASE in a save with an unreadable PARAM.SFO is refused");
+        expect(s_test_toasts == toasts + 2u &&
+                   strstr(s_test_toast_text, "NKDAMAGEDSLOT is a PSP save") != NULL,
+               "a save with an unreadable PARAM.SFO is said once in the game too");
     }
     (void)dir;
     sdt_root_end(root, old);
@@ -22617,9 +22728,20 @@ static void test_savedata_recovery_refused_named(void) {
                strstr(before, ".nakagawa-prev-DATA.BIN") != NULL,
            "the slot holds a previous copy with no transaction record");
 
+    const unsigned toasts = s_test_toasts;
     const uint32_t load1 = sdt_load_as("NKREFUSE", "SLOT");
     const uint32_t save1 = sdt_full_save_as("NKREFUSE", "SLOT", "NEWSAVE");
     const uint32_t load2 = sdt_load_as("NKREFUSE", "SLOT");
+    /* #4850: the person is told in the game when it happens, once, by the save's folder name.
+     * MUTANT: sd_note_verdict calls no gui_toast -- nothing is said during play.
+     * MUTANT: the toast names d->dir -- it carries the host path. */
+    snprintf(what, sizeof(what), "the refusal is said once in the game, by the folder name "
+             "(%u toasts: %s: %s)", s_test_toasts - toasts, s_test_toast_head, s_test_toast_text);
+    expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Save refused") == 0 &&
+               strstr(s_test_toast_text, "couldn't load or save NKREFUSESLOT.") != NULL &&
+               strstr(s_test_toast_text, "kept every file") != NULL &&
+               strstr(s_test_toast_text, "hle_savedata_refused") == NULL,
+           what);
     snprintf(what, sizeof(what), "every LOAD of the refused slot fails closed (0x%08x, 0x%08x) and "
              "a SAVE over it is refused (0x%08x)", (unsigned)load1, (unsigned)load2, (unsigned)save1);
     expect(load1 == 0x80110305u && load2 == 0x80110305u && save1 == 0x80110385u, what);
@@ -83082,6 +83204,13 @@ static int hle_selftest_main(int argc, char **argv) {
         return s_failures ? 1 : 0;
     }
 
+    if (argc > 1 && strcmp(argv[1], "--savedata-encrypted") == 0) {
+        test_savedata_encrypted_save_refused();
+        fprintf(stderr, "savedata-encrypted: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
+
     if (argc > 1 && strcmp(argv[1], "--savedata-recovery-refused") == 0) {
         test_savedata_recovery_refused_named();
         test_savedata_refused_names_kept_apart();
@@ -83243,6 +83372,7 @@ static int hle_selftest_main(int argc, char **argv) {
         nk_platform_mkdir_p(HLE_BUILD_ROOT "/hle_fd_namespace_ms");
         hle_test_setenv("SR_MEMSTICK", HLE_BUILD_ROOT "/hle_fd_namespace_ms");
         test_io_ioctl_pgd();
+        test_io_pgd_resetup_and_block_failure();
         test_io_pgd_read_checks();
         fprintf(stderr, "io-pgd: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);

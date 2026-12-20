@@ -568,9 +568,17 @@ static uint32_t io_read_payload(CpuState *s) {
             const uint8_t *blk = sr_pgd_block(f->pgd, f->lba, bidx);
             uint32_t blen = sr_pgd_block_len(f->pgd, bidx);
             if (!blk || boff >= blen) {
+                /* #4939: the game gets the I/O error (SCE_KERNEL_ERROR_ERRNO_IO_ERROR, PPSSPP
+                 * Core/HLE/ErrorCodes.h) and the position stays where the read began, even when
+                 * earlier blocks of this read reached its buffer; no partial count is returned.
+                 * Said once per run, by name in the log and on screen. */
                 static atomic_flag noted = ATOMIC_FLAG_INIT;
-                if (!atomic_flag_test_and_set_explicit(&noted, memory_order_relaxed))
-                    fprintf(stderr, "SEMANTIC_BOUNDARY: PGD_BLOCK_READ_FAILED: sceIoRead (0x80010005)\n");
+                if (!atomic_flag_test_and_set_explicit(&noted, memory_order_relaxed)) {
+                    fprintf(stderr, "SEMANTIC_BOUNDARY: PGD_BLOCK_READ_FAILED: sceIoRead "
+                            "(0x80010005)\n");
+                    gui_toast("Disc read error", "The game couldn't read a protected file on the "
+                              "disc. Details are in the log.");
+                }
                 return 0x80010005u;
             }
             uint32_t n = blen - boff; if (n > count - done) n = count - done;
