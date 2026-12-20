@@ -592,6 +592,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_REMOVE_FREED_SPACE_FORMAT "Listed file size: %s"
 #define NK_UI_EN_REMOVE_DISC_UNTOUCHED "Removing this game can delete disc images. Back up any image you want to keep first."
 #define NK_UI_EN_REMOVE_IMPORTED_DISC_FORMAT "Imported disc copy to delete: %s"
+#define NK_UI_EN_REMOVE_IMAGE_FORMAT "This is the image at %s."
 #define NK_UI_EN_REMOVE_INCLUDE_SAVES_FORMAT "%sAlso delete this game's saves (%s)"
 #define NK_UI_EN_REMOVE_DELETE_SAVES_NOTE "Nakagawa backs up saves before deleting them. Shared saves and saves it cannot match to this game can stay."
 #define NK_UI_EN_REMOVE_KEEP_SAVES_NOTE "Your saves stay."

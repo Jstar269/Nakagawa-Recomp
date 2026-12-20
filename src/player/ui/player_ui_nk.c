@@ -208,6 +208,7 @@ struct PlayerUiNk {
        is wiped as soon as the form's page closes or SIGN IN takes it, and at exit. */
     PlayerUiSignInForm ra_form;
     char status_text[PLAYER_UI_TITLE_CAP][256];
+    const char *image_labels[PLAYER_UI_TITLE_CAP];
     char library_page_label[64];
     char flow_title[NK_MAX_TITLE_LEN + NK_MAX_DISC_ID_LEN + 16];
     /* The build screen's model on this frame: 1 the package is written, 0 it is
@@ -4931,6 +4932,7 @@ static void player_ui_fill_titles(PlayerUiNk *player, const PlayerApp *app,
     for (size_t i = 0u; i < count; ++i) {
         (void)player_ui_fill_title(player, app, (int)i, false, can_build, &player->titles[i]);
     }
+    player_app_image_labels(app, player->image_labels, (int)count);
 }
 
 /* Asks the art cache for one title's disc icon (and its picture, for the
@@ -5069,6 +5071,7 @@ static PlayerUiLibraryModel player_ui_library_view(const PlayerUiNk *player, siz
     view.grid = player->library_grid;
     view.grid_count = player->library_grid_count;
     view.host = nk_platform_host_kind();
+    view.image_labels = player->image_labels;
     return view;
 }
 
@@ -6353,6 +6356,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             memset(&model, 0, sizeof(model));
             model.title = app->games[index].title_name;
             model.disc_id = app->games[index].disc_id;
+            model.image_label = player_app_image_label(app, index);
             model.title_index = (size_t)index;
             model.items = player->remove_items;
             model.item_count = player->remove_item_count;

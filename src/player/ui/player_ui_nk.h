@@ -512,6 +512,10 @@ typedef struct {
     /* The host (nk_platform_host_kind): its words for the machine, and whether a file
        can be dropped onto the window (player_ui_host_is_pc). */
     NkHostKind host;
+    /* For each title index, when another card has its disc ID (#4415): the end of its
+       image's path that tells the two apart (player_app_image_labels), which its card shows
+       in place of the disc ID; else NULL. A NULL array shows every disc ID. */
+    const char *const *image_labels;
 } PlayerUiLibraryModel;
 
 /* What a setup wizard control asks for (PLAYER_UI_ACTION_WIZARD; the op rides
@@ -1840,6 +1844,8 @@ typedef struct {
        saves: only the record goes, and the dialog says so. */
     bool files_shared;
     const char *imported_discs[2];
+    /* Which image leaves when another has its disc ID (#4415), else NULL. */
+    const char *image_label;
     float logical_width;
     float logical_height;
 } PlayerUiRemoveModel;

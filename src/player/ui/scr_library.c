@@ -1000,6 +1000,13 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                                                             : (NkUiArtKind)title->art_kind;
                             tile.icon = title->cover != NULL ? title->cover : title->icon;
                             tile.width = tile_width;
+                            /* Another card has this disc ID (#4415): this one names its file
+                               where the shared disc ID would be, and keeps the disc's art tint. */
+                            if (model->image_labels != NULL && model->image_labels[index] != NULL &&
+                                model->image_labels[index][0] != '\0') {
+                                tile.art_key = title->disc_id;
+                                tile.disc_id = model->image_labels[index];
+                            }
                             if (nk_ui_tile(ui, PLAYER_UI_ID_LIBRARY_ITEM(index), &tile)) {
                                 result = action(PLAYER_UI_ACTION_OPEN_TITLE, index,
                                                 PLAYER_UI_PRIMARY_NONE);

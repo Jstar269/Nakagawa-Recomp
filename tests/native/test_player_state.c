@@ -3807,6 +3807,69 @@ static void test_ace_last_session_under_non_ascii_root(void) {
  * or a failure keeps the record unchecked. Two images of one disc ID (a retail
  * disc and a fan translation) are two cards: the card just added is found by
  * its file, removing one leaves the other, and the folders they share stay. */
+/* #4415: two images with one disc ID get a label from the end of each file's path, enough
+   to tell them apart, on the card, the title page and Remove from library. Synthetic paths;
+   nothing is read. */
+static void set_label_game(PlayerApp *app, int index, const char *disc_id, const char *iso,
+                           const char *source) {
+    GameRecord *game = &app->games[index];
+    memset(game, 0, sizeof(*game));
+    snprintf(game->disc_id, sizeof(game->disc_id), "%s", disc_id);
+    snprintf(game->iso_path, sizeof(game->iso_path), "%s", iso);
+    snprintf(game->source_image_path, sizeof(game->source_image_path), "%s", source);
+}
+
+static void test_image_labels(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    const char *labels[8];
+    assert(app != NULL);
+    /* The same file name in folders under a long common prefix, and a byte-identical copy
+       in a third folder whose own name matches the second's. */
+    set_label_game(app, 0, "ULUS99998",
+                   "/data/a/very/long/common/prefix/shared/retail/Game.iso", "");
+    set_label_game(app, 1, "ULUS99998",
+                   "/data/a/very/long/common/prefix/shared/fan/Game.iso", "");
+    set_label_game(app, 2, "ULUS99998", "/data/backup/fan/Game.iso", "");
+    /* Other disc IDs: one alone, and a pair whose names differ (Windows paths). */
+    set_label_game(app, 3, "ULUS99997", "/data/one/Alone.iso", "");
+    set_label_game(app, 4, "ULES99996", "D:\\Games\\Game v1.iso", "");
+    set_label_game(app, 5, "ULES99996", "D:\\Games\\Game v2.iso", "");
+    /* A compressed image: its label is from the file the person added, not the expansion. */
+    set_label_game(app, 6, "ULJS99995", "/nk/expanded/ULJS99995.iso", "/discs/jp/Title.cso");
+    set_label_game(app, 7, "ULJS99995", "/nk/expanded/ULJS99995-2.iso", "/discs/us/Title.cso");
+    app->game_count = 8;
+
+    assert(strcmp(player_app_image_label(app, 0), "retail/Game.iso") == 0);
+    assert(strcmp(player_app_image_label(app, 1), "shared/fan/Game.iso") == 0);
+    assert(strcmp(player_app_image_label(app, 2), "backup/fan/Game.iso") == 0);
+    assert(player_app_image_label(app, 3) == NULL);
+    assert(strcmp(player_app_image_label(app, 4), "Game v1.iso") == 0);
+    assert(strcmp(player_app_image_label(app, 5), "Game v2.iso") == 0);
+    assert(strcmp(player_app_image_label(app, 6), "jp/Title.cso") == 0);
+    assert(strcmp(player_app_image_label(app, 7), "us/Title.cso") == 0);
+    /* Each label points into the card's own path, so it lives as long as the card. */
+    assert(player_app_image_label(app, 0) >= app->games[0].iso_path &&
+           player_app_image_label(app, 0) < app->games[0].iso_path + sizeof(app->games[0].iso_path));
+    /* One path is the end of the other: the longer one names its next folder up. */
+    set_label_game(app, 3, "ULUS99997", "Alone.iso", "");
+    set_label_game(app, 4, "ULUS99997", "/data/one/Alone.iso", "");
+    app->game_count = 5;
+    assert(strcmp(player_app_image_label(app, 3), "Alone.iso") == 0);
+    assert(strcmp(player_app_image_label(app, 4), "one/Alone.iso") == 0);
+    /* The library's batch gives the same labels as one card at a time. */
+    set_label_game(app, 4, "ULES99996", "D:\\Games\\Game v1.iso", "");
+    app->game_count = 8;
+    for (int i = 0; i < 8; i++) labels[i] = "stale";
+    player_app_image_labels(app, labels, 8);
+    for (int i = 0; i < 8; i++) assert(labels[i] == player_app_image_label(app, i));
+    assert(labels[3] == NULL && strcmp(labels[4], "Game v1.iso") == 0);
+    /* Out of range, or no disc ID: no label. */
+    assert(player_app_image_label(app, -1) == NULL && player_app_image_label(app, 8) == NULL);
+    free(app);
+    printf("[PLAYER_STATE_TEST] two images with one disc ID are told apart by the end of "
+           "their paths PASS\n");
+}
+
 static void test_disc_check_after_add(void) {
     printf("[PLAYER_STATE_TEST] Subtest: disc check after an add\n");
     char cache[512];
@@ -9455,6 +9518,85 @@ static void reset_build_queue(PlayerApp *app, const char *queue_path) {
     assert(!nk_platform_file_exists(queue_path));
 }
 
+/* #4923: two images share ULUS99998 (games[0] and a second one, last), and its package is
+   an older build. Rebuild now on the second image's reminder builds from that image: the
+   build's --iso-path is the second file, which the child checks. Add to queue keeps its
+   image the same way, and a queued image that left the library leaves the queue rather
+   than building from the other one. Failing before: the queue looked the disc ID up again
+   and built from games[0]. */
+static void test_rebuild_now_keeps_its_image(PlayerApp *app, const char *user_root,
+                                             const char *source_media_json,
+                                             const NkPackageBuildIdentity *older) {
+    char sep = nk_platform_path_separator();
+    char queue_path[MAX_PATH_LEN];
+    char second_iso[NATIVE_TEST_PATH_MAX + 128];
+    char reason[2048];
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    const int count = app->game_count;
+    const int second = count;
+    int n;
+
+    assert(count >= 1 && count < MAX_LIBRARY_GAMES);
+    assert(player_app_rebuild_queue_path(app, queue_path, sizeof(queue_path)));
+    assert(!queue->active && !app->build_session.is_building);
+    n = snprintf(second_iso, sizeof(second_iso), "%s%cshared-id-second.iso", user_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(app->games[second].iso_path));
+    write_player_package_preflight_iso(second_iso, "ULUS99998", "Rebuild fixture", true);
+    app->games[second] = app->games[0];
+    memcpy(app->games[second].iso_path, second_iso, (size_t)n + 1u);
+    app->games[second].iso_size_bytes = (uint64_t)nk_platform_get_file_size(second_iso);
+    app->game_count = count + 1;
+    g_fixture_build_identity = older;
+    write_runtime_package_fixture_with_source_media(
+        user_root, "ULUS99998", app->games[0].title_id, SR_CPUSTATE_ABI_VERSION,
+        "experimental-ulus99998.exe", FIXTURE_SHA256, NULL, source_media_json);
+    g_fixture_build_identity = NULL;
+    player_app_runtime_package_cache_invalidate(app);
+    scan_outdated(app, "9.9.9-test");
+    assert(player_app_game_is_outdated(app, &app->games[second]));
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    app->active_view = VIEW_LIBRARY;
+    app->last_error.error_code[0] = '\0';
+
+    app->outdated.played_anyway_count = 0;
+    app->request_launch = false;
+    assert(!player_app_request_play(app, second) && player_app_rebuild_reminder_visible(app));
+    player_app_rebuild_reminder_rebuild_now(app);
+    assert(queue->active && queue->count == 1);
+    assert(player_app_build_queue_entry_game(app, 0) == second);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ISO_PATH", second_iso);
+    player_app_rebuild_queue_step(app);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(strcmp(app->build_session.iso_path, second_iso) == 0);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    player_app_runtime_package_cache_invalidate(app);
+    player_app_rebuild_queue_build_checked(
+        app, player_app_validate_runtime_package(app, &app->games[second], NULL, reason,
+                                                 sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    assert(queue->entries[0].state == PLAYER_REBUILD_DONE && !queue->active);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ISO_PATH", NULL);
+    printf("[PLAYER_STATE_TEST] Rebuild now builds from the image whose page asked PASS\n");
+
+    /* Add to queue on the second image's page: the queue screen lists that image's card. */
+    assert(player_app_build_queue_add(app, second));
+    assert(queue->active && queue->count == 1 && player_app_build_queue_entry_game(app, 0) == second);
+    /* That image leaves the library: the entry is no one's, and the next step drops it
+       instead of building games[0]. */
+    app->game_count = count;
+    assert(player_app_build_queue_entry_game(app, 0) < 0);
+    player_app_rebuild_queue_step(app);
+    assert(!app->build_session.is_building && queue->count == 0 && !queue->active);
+    printf("[PLAYER_STATE_TEST] a queued image that left the library is not built from another "
+           "image of its disc ID PASS\n");
+
+    reset_build_queue(app, queue_path);
+    memset(&app->games[second], 0, sizeof(app->games[second]));
+    app->outdated.played_anyway_count = 0;
+    assert(nk_remove_utf8(second_iso) == 0);
+}
+
 static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *user_root) {
     static const char *const refused =
         "There are games in the build queue. Pause the queue before removing the build "
@@ -10149,6 +10291,7 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     test_build_queue_waits_for_own_build_check(app, user_root);
     test_build_queue_tool_download(app, user_root);
     test_remove_tools_between_queued_builds(app, user_root);
+    test_rebuild_now_keeps_its_image(app, user_root, source_media_json, &older);
 
     app->game_count = 1;
     memset(&app->outdated, 0, sizeof(app->outdated));
@@ -25116,6 +25259,21 @@ static void test_content_uri_disc_copy_info(void) {
     assert(copy_size[0] == '\0');
     player_app_finish_content_import(app, false);
 
+    /* #5018: a copied .iso whose recorded size is zero: copied, and no size text, so the
+       note says no "0 bytes". */
+    stream.pos = 0;
+    lease = NULL;
+    assert(test_content_uri_copy(dir, "Zero.iso", &stream, &options, iso_path, sha, error));
+    app->pending_content_import = lease;
+    snprintf(app->pending_content_path, sizeof(app->pending_content_path), "%s", iso_path);
+    memset(&app->inspecting_game, 0, sizeof(app->inspecting_game));
+    snprintf(app->inspecting_game.iso_path, sizeof(app->inspecting_game.iso_path), "%s", iso_path);
+    app->inspecting_game.iso_size_bytes = 0u;
+    snprintf(copy_size, sizeof(copy_size), "stale");
+    assert(player_app_disc_copy_info(app, &app->inspecting_game, copy_size, sizeof(copy_size)));
+    assert(copy_size[0] == '\0');
+    player_app_finish_content_import(app, false);
+
     /* 3. File opened in place with no pending content import: not copied, no size. */
     memset(&app->inspecting_game, 0, sizeof(app->inspecting_game));
     snprintf(app->inspecting_game.iso_path, sizeof(app->inspecting_game.iso_path), "%s", inplace_path);
@@ -28503,6 +28661,7 @@ int main(int argc, char **argv) {
     test_child_window_ready_after_long_output();
     test_ace_last_session_under_non_ascii_root();
     test_disc_check_after_add();
+    test_image_labels();
 
     /* PlayerApp holds 64 game records twice over; keep it off the stack. */
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));

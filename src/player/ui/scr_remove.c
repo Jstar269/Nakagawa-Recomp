@@ -73,6 +73,13 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
     (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_CONFIRM_FORMAT), safe_text(model->title, NK_UI_STR(REMOVE_GAME_FALLBACK)));
     nk_ui_text_role(ui, FLOW_ID_TITLE, nk_ui_frame_text(ui, text), NK_UI_TYPE_TITLE,
                     theme->paper);
+    /* Another image has this disc ID (#4415): which one leaves the library. */
+    if (model->image_label != NULL && model->image_label[0] != '\0') {
+        NkUiTextStyle image = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+        (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_IMAGE_FORMAT), model->image_label);
+        nk_ui_text(ui, nk_ui_child_id(FLOW_ID_TITLE, 1u),
+                   nk_ui_text_break_path(ui, text, &image, inner), &image);
+    }
     shown = model->items != NULL ? model->item_count : 0u;
     if (shown > PLAYER_UI_REMOVE_ITEM_CAP) shown = PLAYER_UI_REMOVE_ITEM_CAP;
     nk_ui_text_role(ui, FLOW_ID_LEAD,
