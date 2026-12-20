@@ -3013,6 +3013,10 @@ class TestPresenterContract(unittest.TestCase):
                                                  "BOOT_EVENT phase=guest_start mode=scheduler"],
                                              "", "gui_init: SDL3/Vulkan init failed\n",
                                              "without a Vulkan window and then exited 1, not 0"),
+            "no window, then a crash": (-11, ["BOOT_EVENT phase=window_unavailable backend=none",
+                                              "BOOT_EVENT phase=guest_start mode=scheduler"],
+                                          "", "gui_init: SDL3/Vulkan init failed\n",
+                                          "without a Vulkan window and then exited -11, not 0"),
             "game ran without a window": (0, ["BOOT_EVENT phase=window_unavailable backend=none",
                                               "BOOT_EVENT phase=guest_start mode=scheduler"],
                                           "DISPLAY_REFUSAL_TITLE guest_started=1\n",
@@ -3055,6 +3059,7 @@ class TestPresenterContract(unittest.TestCase):
                     self.assertIn("DISPLAY_SMOKE_DISPLAY_REFUSAL status=PASS", printed.getvalue())
                 if failure == "NOT_RUN":
                     self.assertIn("DISPLAY_SMOKE_DISPLAY_REFUSAL status=NOT_RUN", printed.getvalue())
+                    self.assertNotIn("DISPLAY_SMOKE_DISPLAY_REFUSAL status=PASS", printed.getvalue())
                 self.assertEqual(commands[0][-2:], ["--sched", "--gui"])
                 self.assertNotIn("SR_VIDEO", envs[0])
                 self.assertNotIn("SR_OFFSCREEN", envs[0])
