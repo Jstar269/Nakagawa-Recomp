@@ -56,7 +56,7 @@ the keyboard and controller controls; [`SHOWCASE.md`](SHOWCASE.md) has the demos
 What to expect: for the Windows walkthrough, use [Your first game](FIRST_GAME.md).
 Adding an image identifies the disc and prepares it; the
 [compatibility record](COMPATIBILITY.md), not a successful import alone, says
-how far a game is known to run. **BUILD PACKAGE** recompiles the game while you
+how far a game is known to run. **BUILD GAME** recompiles the game while you
 watch, and **PLAY** starts it once the package checks out. For most retail discs the
 player first decrypts the game's program from your own disc, on your PC. Building needs a
 toolchain: CPython, GCC and GNU Make. The full Windows release ZIP carries its pinned tools.
@@ -83,8 +83,8 @@ named limit, when the package is built or when the game first starts ([whole lib
      the game's folder (`<user data>/titles/<DISC_ID>/decrypted/`). If a file can't
      be decrypted, the game card says which one and why, and an `EBOOT.elf` you
      put in that folder later is picked up automatically when you build.
-4. Once an unencrypted program is available, click **BUILD PACKAGE**
-   (or **REBUILD PACKAGE** when the package is out of date).
+4. Once an unencrypted program is available, click **BUILD GAME**
+   (or **REBUILD GAME** when the package is out of date).
    - If the manifest reads BSS metadata from the disc's `~PSP` program header,
      `build-package` takes it straight from the disc image; you don't need to
      provide a separate header file.
@@ -170,7 +170,7 @@ disc again; the new entry carries the label.
 ## Supplying unencrypted files
 
 When the player checks a disc you added (when you add it, on Check again, and
-before BUILD PACKAGE), it decrypts the disc's encrypted `EBOOT.BIN` and
+before BUILD GAME), it decrypts the disc's encrypted `EBOOT.BIN` and
 encrypted modules on your PC, the way PPSSPP does, with the public game key
 tables it carries. Each decrypted file goes into the per-title folder below
 only after it checks out as a valid PSP program. Nothing is downloaded or
@@ -490,18 +490,18 @@ The warning appears once per run
 - **No package built yet:** if a game has been identified and set up but there
   is no valid package for it in `<user data>/packages/<DISC_ID>/`, the
   checklist's **Game build** row reads **NOT BUILT YET** and the card offers
-  **BUILD PACKAGE**. Play stays off until a valid package is built
+  **BUILD GAME**. Play stays off until a valid package is built
   ([#465](https://github.com/Jstar269/nakagawa-recomp/pull/465)). The one
   exception is a non-experimental catalogued game whose developer runtime the
   launcher can find, which plays without a package
   ([#483](https://github.com/Jstar269/nakagawa-recomp/pull/483)). A package that
   is out of date, or one the player can no longer use (for example after an
-  upgrade), shows **REBUILD PACKAGE** with one line saying why. A rebuild asks
+  upgrade), shows **REBUILD GAME** with one line saying why. A rebuild asks
   for the same consent and shows the same progress as a first build, and puts
   the old package back if it fails
   ([#1147](https://github.com/Jstar269/nakagawa-recomp/issues/1147)). If the
   package check can't start, the title page says *Check failed:* and a reason,
-  and offers **RETRY PACKAGE CHECK**; background checks try again after a short,
+  and offers **CHECK BUILD AGAIN**; background checks try again after a short,
   limited wait.
 - **Missing firmware fonts:** if the player reports a missing system font, use
   the import step in [What you need](#what-you-need) and the font notes there.

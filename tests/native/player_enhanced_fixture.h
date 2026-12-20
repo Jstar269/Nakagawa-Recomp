@@ -41,7 +41,7 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
     {"Stick dead zone", "Off", "Ace only, in games that ignore part of the stick. Small pushes count; "
                                "the feel changes."},
     {NK_UI_STR(ADAPTER_LOADING_SPEED), NK_UI_STR(SETTINGS_OFF), NK_UI_STR(ADAPTER_LOADING_DESCRIPTION)},
-    {"Full 32-bit colour", "Off", "Shows 16-bit games in full colour, without dither. Uses more memory."},
+    {"Full 32-bit color", "Off", "Shows 16-bit games in full color, without dither. Uses more memory."},
     {"Supersampling", "Off", "Smooths jagged edges. 2x takes 4 times the GPU work, 4x 16 times."},
     {"Smooth far textures", "Off", "Slightly less shimmer on far textures. Uses CPU; may stutter "
                                     "on new textures."},

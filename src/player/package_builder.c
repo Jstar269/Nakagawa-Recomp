@@ -999,7 +999,7 @@ struct PackageHttpCancel {
     PackageHttpCallSlot *in_call; /* the slot whose handle a call is using now, or NULL */
 };
 
-static const char k_request_cancelled[] = "refused: the request was cancelled";
+static const char k_request_cancelled[] = "refused: the request was canceled";
 
 PackageHttpCancel *package_http_cancel_create(void) {
     PackageHttpCancel *cancel = (PackageHttpCancel *)calloc(1u, sizeof *cancel);
@@ -1551,7 +1551,7 @@ bool package_builder_download_verified(
         if (progress && !progress(progress_context, received, item->size_bytes)) {
             if (error_code && error_code_size) snprintf(error_code, error_code_size, "INSTALL_CANCELLED");
             if (error_message && error_message_size) snprintf(error_message, error_message_size,
-                "The download was cancelled. Temporary bytes were discarded.");
+                "The download was canceled. Temporary bytes were discarded.");
             goto done;
         }
     }
@@ -1722,7 +1722,7 @@ static DWORD WINAPI bootstrap_python_thread(void *context) {
     memset(staged_python, 0, sizeof(staged_python));
     if (bootstrap_cancel_requested(session)) {
         snprintf(code, sizeof(code), "INSTALL_CANCELLED");
-        snprintf(message, sizeof(message), "The download was cancelled before it started.");
+        snprintf(message, sizeof(message), "The download was canceled before it started.");
         goto finished;
     }
     if (!nk_platform_mkdir_p(session->prerequisites_root)) {
@@ -1780,13 +1780,13 @@ static DWORD WINAPI bootstrap_python_thread(void *context) {
     }
     if (bootstrap_cancel_requested(session)) {
         snprintf(code, sizeof(code), "INSTALL_CANCELLED");
-        snprintf(message, sizeof(message), "The download was cancelled. Temporary extraction data was discarded.");
+        snprintf(message, sizeof(message), "The download was canceled. Temporary extraction data was discarded.");
         goto finished;
     }
     if (!bootstrap_expand_python(session)) {
         if (bootstrap_cancel_requested(session)) {
             snprintf(code, sizeof(code), "INSTALL_CANCELLED");
-            snprintf(message, sizeof(message), "The CPython extraction was cancelled and its staging folder was removed.");
+            snprintf(message, sizeof(message), "The CPython extraction was canceled and its staging folder was removed.");
         } else {
             snprintf(code, sizeof(code), "PYTHON_ARCHIVE_EXTRACT_FAILED");
             snprintf(message, sizeof(message), "Windows couldn't unpack the downloaded Python. Check that Nakagawa can write to its data folder, then try again.");
@@ -4066,11 +4066,33 @@ void package_builder_cancel(PackageBuildSession *session) {
             safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name),
                           "cancelled");
             safe_str_copy(session->current_message, sizeof(session->current_message),
-                          "Build cancelled.");
+                          "Build canceled.");
         }
         package_builder_add_output_line(session, "[build] CANCEL: Process terminated by user");
         /* A build that had already reported its failure still shows it: measured here
            too, as when it ends on its own. */
         if (session->is_failed) package_builder_measure_disk_at_failure(session);
     }
+}
+
+void package_builder_host_state(const PackageBuildSession *session, PackageBuildHostState *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!session || !session->is_building) return;
+    out->running = true;
+    out->process_id = session->process.process_id;
+    out->percent = -1;
+    if (session->parts_total > 0u) {
+        uint32_t done = session->parts_completed < session->parts_total
+                            ? session->parts_completed : session->parts_total;
+        out->percent = (int)(((uint64_t)done * 100u) / session->parts_total);
+    }
+    safe_str_copy(out->title, sizeof(out->title), session->title_name);
+}
+
+bool package_builder_host_state_changed(const PackageBuildHostState *before,
+                                        const PackageBuildHostState *now) {
+    if (!before || !now) return before != now;
+    return before->running != now->running || before->percent != now->percent ||
+           before->process_id != now->process_id || strcmp(before->title, now->title) != 0;
 }
