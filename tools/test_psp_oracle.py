@@ -1982,6 +1982,19 @@ class PspDmacProtocolTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             validate_dmac_size_matrix_size(text.split("NAKAGAWA_PSP_TEST", 2)[0], 0xBFFF)
 
+    def test_size_matrix_single_size_validator_takes_the_large_cell_sizes(self) -> None:
+        # #303: 2, 4 and 8 MiB run only as single-size launches; the full matrix keeps 16 cells.
+        for size in (0x200000, 0x400000, 0x800000):
+            text = dmac_matrix_cell_stream(size).replace("out16=0x8c01000", "out16=0x9801000")
+            self.assertEqual(len(validate_dmac_size_matrix_size(text, size).results), 2)
+        # Two 8 MiB blocks 4 MiB apart overlap, and the validator says so.
+        with self.assertRaises(ProtocolError):
+            validate_dmac_size_matrix_size(dmac_matrix_cell_stream(0x800000), 0x800000)
+        text = dmac_matrix_cell_stream(0x1000000).replace("out16=0x8c01000", "out16=0x9c01000")
+        with self.assertRaises(ProtocolError):
+            validate_dmac_size_matrix_size(text, 0x1000000)
+        self.assertEqual(len(validate_dmac_size_matrix(dmac_matrix_stream()).results), 16)
+
     def test_size_matrix_validator_rejects_overlapping_or_unowned_spans(self) -> None:
         text = dmac_matrix_cell_stream(0xC000).replace("out16=0x8c01000", "out16=0x8801000", 1)
         with self.assertRaises(ProtocolError):
@@ -4775,8 +4788,17 @@ class PspDmacProbeTests(unittest.TestCase):
         self.assert_probe_contains("DMAC_SIZE_ALIGNMENT 0x1000u")
         self.assert_probe_contains("DMAC_SIZE_REDZONE_BYTES 0x1000u")
         for size in ("0x0000bfffu", "0x0000c000u", "0x0000c001u", "0x0000d000u",
-                     "0x0000f000u", "0x0000ffffu", "0x00010000u", "0x00100000u"):
+                     "0x0000f000u", "0x0000ffffu", "0x00010000u", "0x00100000u",
+                     "0x00200000u", "0x00400000u", "0x00800000u"):
             self.assert_probe_contains(size)
+        # The copied pattern folds in offset bits 6 and up, so a chunk copied to another 64-byte
+        # multiple does not match (#303's large transfers).
+        self.assert_probe_contains(
+            "return dmac_pattern(offset ^ (offset >> 6) ^ (offset >> 12) ^ (offset >> 18));")
+        body = self.probe.split("static void dmac_size_reset_source", 1)[1].split(
+            "static uint32_t dmac_size_guard_mutations", 1)[0]
+        self.assertNotIn("dmac_pattern(offset)", body)
+        self.assertEqual(body.count("dmac_size_pattern(offset)"), 3)
         for needle in (
             "DMAC_SIZE_REQUEST",
             "sceKernelDcacheWritebackRange",
