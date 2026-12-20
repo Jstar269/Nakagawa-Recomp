@@ -68,7 +68,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ABOUT_NOTICES "Third-party notices"
 #define NK_UI_EN_ABOUT_LICENCE_HEADING "License"
 #define NK_UI_EN_ABOUT_LICENCE_VERSION "GNU GPL version 3"
-#define NK_UI_EN_ABOUT_LICENCE_SUMMARY "Free and open source. Third-party parts keep their own licenses."
+#define NK_UI_EN_ABOUT_LICENCE_SUMMARY "Free and open source. Third-party parts keep their own licenses. Read the license, notices and credits in Third-party notices."
 #define NK_UI_EN_ABOUT_LOVE_ALL "Love All"
 #define NK_UI_EN_ABOUT_CREDITS_HEADING "Credits"
 #define NK_UI_EN_ABOUT_CREDITS_FILES "Full credits are in CREDITS.md and NOTICE.md."
