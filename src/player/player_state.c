@@ -13061,11 +13061,11 @@ static bool player_swap_recover_locked(const char *root, char *error, size_t err
     record[n - 1u] = '\0';
     bool shared = strncmp(record, NK_MEMSTICK_KEPT_COPIES_NAME "/",
                           sizeof(NK_MEMSTICK_KEPT_COPIES_NAME)) == 0;
-    if (problem_kind) *problem_kind = shared ? PLAYER_SAVE_UNITS_RECOVERY_SHARED
-                                            : PLAYER_SAVE_UNITS_RECOVERY_OLD;
     if (!player_swap_live(record, shared, relative, sizeof(relative)) ||
         !player_stick_join(root, record, aside, sizeof(aside)) ||
         !player_stick_join(root, relative, live, sizeof(live))) goto failed;
+    if (problem_kind) *problem_kind = shared ? PLAYER_SAVE_UNITS_RECOVERY_SHARED
+                                            : PLAYER_SAVE_UNITS_RECOVERY_OLD;
     where = aside;
     if (player_app_saves_place(NULL) != (shared ? PLAYER_SAVES_SHARED_STICK : PLAYER_SAVES_OLD_FOLDER))
         goto failed;

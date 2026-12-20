@@ -14842,6 +14842,33 @@ static void test_saves_dialog(void) {
     action = activate_saves_button(PLAYER_UI_ID_SAVES_BACK, &saves);
     CHECK(action.kind == PLAYER_UI_ACTION_BACK, "Back leaves the dialog");
     check_saves_folder(ui, saves);
+
+    char problem[411] = "Check ";
+    memset(problem + 6, 'W', 400u);
+    strcpy(problem + 406, ".end");
+    /* Render through the Saves screen and account for every byte of the long path. */
+    saves.units_problem = problem;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_saves(ui, &saves);
+    const NkUiDrawList *draw = end_frame(ui);
+    char shown[sizeof(problem)] = "";
+    size_t used = 0u;
+    for (uint32_t i = 0; i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != FLOW_ID_DETAILS + 2u) continue;
+        const NkUiTextRun *run = cmd->custom;
+        CHECK(cmd->bounds[0] == cmd->clip[0] && cmd->bounds[2] == cmd->clip[2] &&
+                  cmd->bounds[0] >= 0 && cmd->bounds[2] <= 1280,
+              "all Saves recovery lines fit horizontally");
+        for (size_t j = 0; j < run->length && used < sizeof(shown) - 1u; ++j) {
+            char c = run->text[j];
+            if (c != ' ' && c != '\n') shown[used++] = c;
+        }
+    }
+    CHECK(strncmp(shown, "Check", 5u) == 0 &&
+              strcmp(shown + 5u, problem + 6u) == 0,
+          "the complete Saves recovery path reaches the draw list");
+    saves.units_problem = NULL;
     saves.total = 9u;
     saves.first_row = 4u;
     nk_ui_begin(ui, 0.0);

@@ -13307,7 +13307,17 @@ static void test_saves_interrupted_swaps(void) {
         memcpy(parent, aside, strlen(aside) + 1u);
         *strrchr(parent, nk_platform_path_separator()) = '\0';
         assert(nk_platform_mkdir_p(parent));
-        FILE *file = nk_fopen_utf8(marker, "wb");
+        FILE *file;
+        if (i == 2u) {
+            file = nk_fopen_utf8(marker, "wb");
+            assert(file && fputs("invalid-aside\n", file) >= 0 && fclose(file) == 0);
+            PlayerSaveUnitSummary summary;
+            assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
+            assert(summary.place == PLAYER_SAVES_REFUSED);
+            assert(summary.problem_kind == PLAYER_SAVE_UNITS_RECOVERY_UNKNOWN);
+            assert(strcmp(summary.recovery_path, marker) == 0);
+        }
+        file = nk_fopen_utf8(marker, "wb");
         assert(file && fprintf(file, "%s\n", cases[i].aside) > 0 && fclose(file) == 0);
         assert(nk_rename_utf8(live, aside) == 0 && nk_platform_path_missing(live));
 
