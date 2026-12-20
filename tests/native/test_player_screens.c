@@ -6005,6 +6005,99 @@ static void test_settings_pages(void) {
                   "Back leaves the in-app document viewer");
             nk_ui_destroy(ui);
         }
+        /* #4561: in the small windows the launcher is laid out at, at 150% text and with
+           glyphs as wide as the mono face, each bundled document's button is on screen and
+           whole once focused, and opens its document; the viewer then shows the document's
+           title, its first line and a whole Back that leaves it. */
+        {
+            static const struct { int w; int h; } small[] = {{960, 540}, {853, 480}, {640, 480}};
+            static const char *const buttons[PLAYER_UI_LICENSE_DOC_COUNT] = {
+                "LICENCE", "NOTICES", "CREDITS"};
+            static const char *const titles[PLAYER_UI_LICENSE_DOC_COUNT] = {
+                "Licence", "Notices", "Credits"};
+            for (size_t z = 0u; z < sizeof(small) / sizeof(small[0]); ++z) {
+                for (size_t d = 0u; d < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++d) {
+                    for (int page = 0; page < 2; ++page) {
+                        const char *lines[2] = {docs[d].sample_line,
+                                                "Second line of bundled document."};
+                        NkUiTextBackend text = screen_test_text_backend();
+                        NkUiViewport viewport = launcher_viewport(small[z].w, small[z].h, 1.0f);
+                        NkUiScale scale;
+                        NkUiId focus = page == 0 ? docs[d].button_id : PLAYER_UI_ID_SETTINGS_BACK;
+                        PlayerUiSettingsOp want = page == 0 ? docs[d].expected_op
+                                                            : PLAYER_UI_SETTINGS_BACK;
+                        const char *needle = page == 0 ? buttons[d] : "BACK";
+                        PlayerUiSettingsModel model;
+                        NkUiConfig config;
+                        NkUiEvent activate;
+                        const NkUiDrawList *draw = NULL;
+                        PlayerUiAction act;
+                        NkUi *ui;
+                        const int failed_before = failures;
+                        viewport.text_size_pct = 150;
+                        scale = nk_ui_scale_for_viewport(&viewport);
+                        text.measure = screen_test_wide_measure;
+                        memset(&model, 0, sizeof(model));
+                        model.host = NK_HOST_ANDROID;
+                        model.logical_width = scale.logical_w;
+                        model.logical_height = scale.logical_h;
+                        if (page == 0) {
+                            model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+                            for (size_t b = 0u; b < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++b) {
+                                model.bundled_license_docs[b] = true;
+                            }
+                        } else {
+                            model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+                            model.license_doc_kind = docs[d].doc;
+                            model.license_doc_lines = lines;
+                            model.license_doc_line_count = 2u;
+                        }
+                        memset(&config, 0, sizeof(config));
+                        config.host = NK_UI_HOST_LAUNCHER;
+                        config.text = &text;
+                        ui = screen_ui_create(&config);
+                        CHECK(ui != NULL, "small-window bundled-document ui created");
+                        if (ui == NULL) continue;
+                        nk_ui_set_viewport(ui, &viewport);
+                        /* The focus graph and a scroll to the focused control use the frame
+                           before's layout: the third frame is drawn where focus put it. */
+                        for (int frame = 0; frame < 3; ++frame) {
+                            nk_ui_begin(ui, 0.0);
+                            (void)player_ui_screen_settings(ui, &model);
+                            draw = end_frame(ui);
+                            if (frame == 0) nk_ui_focus(ui, focus);
+                        }
+                        CHECK(draw_shows_whole(draw, needle, small[z].w, small[z].h),
+                              page == 0 ? "each bundled document's button is whole on screen in "
+                                          "a small window at 150% text"
+                                        : "the document viewer's Back is whole on screen in a "
+                                          "small window at 150% text");
+                        if (page == 1) {
+                            CHECK(draw_shows_whole(draw, titles[d], small[z].w, small[z].h) &&
+                                      draw_shows(draw, docs[d].sample_line),
+                                  "the document viewer shows the document's title and first "
+                                  "line in a small window at 150% text");
+                        }
+                        memset(&activate, 0, sizeof(activate));
+                        activate.type = NK_UI_EV_ACTIVATE;
+                        activate.down = true;
+                        nk_ui_push_event(ui, &activate);
+                        nk_ui_begin(ui, 0.0);
+                        act = player_ui_screen_settings(ui, &model);
+                        (void)end_frame(ui);
+                        CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
+                                  (PlayerUiSettingsOp)act.primary == want,
+                              page == 0 ? "a bundled document's button opens it in a small window"
+                                        : "Back leaves the document viewer in a small window");
+                        if (failures > failed_before) {
+                            fprintf(stderr, "  (#4561 case: %d x %d, document %zu, %s)\n",
+                                    small[z].w, small[z].h, d, page == 0 ? "notices" : "viewer");
+                        }
+                        nk_ui_destroy(ui);
+                    }
+                }
+            }
+        }
         /* #4642: long licence lines wrap by measured width at Large (125%) and Larger (150%)
            text sizes on 1280x720 without ellipsis truncation, and continuation rows are
            reachable in the virtualized scroll range. */
@@ -6260,6 +6353,12 @@ static void test_settings_pages(void) {
                   strstr(dump, "GPL-3.0-or-later") == NULL,
               "the About licence card says GNU GPL version 3, free and open source, and that "
               "third-party parts keep their own licenses");
+        /* #4561: the card says where the project's own license, notices and credits open:
+           under its own Third-party notices button, which offers each document. */
+        CHECK(strstr(NK_UI_EN_ABOUT_LICENCE_SUMMARY, NK_UI_EN_ABOUT_NOTICES) != NULL &&
+                  strstr(NK_UI_EN_ABOUT_LICENCE_SUMMARY, "license, notices and credits") != NULL,
+              "the About licence line points to Third-party notices for the license, notices "
+              "and credits");
         (void)flow_case_layout(FLOW_PAGE_ABOUT, 1280, 720, &ui);
         CHECK(ui != NULL && nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000020u),
                                                &body) &&
