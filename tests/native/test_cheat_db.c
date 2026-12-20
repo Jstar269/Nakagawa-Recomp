@@ -1386,7 +1386,10 @@ static void test_route_over_loopback(const char *root) {
         NkCheatDbStatus status;
         lb_start(&srv, list, 1u);
         status = nk_cheat_db_fetch_sources(lb_open, &srv, &sources, error, sizeof(error));
-        if (status != NK_CHEAT_DB_OK) printf("[CHEAT_DB_TEST] route list: %s\n", error);
+        if (status != NK_CHEAT_DB_OK) {
+            printf("[CHEAT_DB_TEST] route list: %s\n", error);
+            fflush(stdout); /* before the assert ends the run */
+        }
         assert(status == NK_CHEAT_DB_OK);
         assert(srv.served == 1u && strcmp(srv.requests[0], kExpectedListRequest) == 0);
         assert(srv.responses_closed == 1);
@@ -1406,7 +1409,10 @@ static void test_route_over_loopback(const char *root) {
         lb_start(&srv, database, 1u);
         status = nk_cheat_db_download(lb_open, &srv, &sources.sources[0], dest, false, NULL, NULL,
                                       &counts, error, sizeof(error));
-        if (status != NK_CHEAT_DB_OK) printf("[CHEAT_DB_TEST] route download: %s\n", error);
+        if (status != NK_CHEAT_DB_OK) {
+            printf("[CHEAT_DB_TEST] route download: %s\n", error);
+            fflush(stdout); /* before the assert ends the run */
+        }
         assert(status == NK_CHEAT_DB_OK);
         assert(srv.served == 1u && strcmp(srv.requests[0], kExpectedDbRequest) == 0);
         assert(srv.responses_closed == 1);
