@@ -1030,6 +1030,16 @@ class LinuxInstallTests(unittest.TestCase):
         with self.assertRaisesRegex(stage_runtime_dlls.RuntimeManifestError, "RUNTIME_HOST_ONLY_LIBRARY"):
             stage_runtime_dlls.verify_runtime_manifest(bin_dir)
         (bin_dir / "libcurl.so.4").unlink()
+        # A companion whose name only starts like the library's is another file: a notice or a
+        # debug file is not a runtime binary, so both steps accept it as before.
+        for name in ("libcurl.so.4.LICENSE", "libcurl.so.txt", "libcurl.so.debug", "libcurl.software"):
+            with self.subTest(companion=name):
+                (bin_dir / name).write_text("companion\n", encoding="utf-8")
+                try:
+                    stage_runtime_dlls.write_runtime_manifest(bin_dir)
+                    stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+                finally:
+                    (bin_dir / name).unlink()
         stage_runtime_dlls.verify_runtime_manifest(bin_dir)
 
     def test_the_manifest_records_each_elf_file_by_its_own_kind(self):

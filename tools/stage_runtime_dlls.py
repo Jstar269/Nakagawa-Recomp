@@ -929,8 +929,10 @@ def _runtime_kind(path: Path) -> str | None:
 #: Libraries a release never ships beside the Linux player (#5169). The Linux HTTPS transport
 #: of #5102 opens the host's libcurl by name with ``dlopen``, which searches the player's
 #: ``$ORIGIN`` run path, its own folder, before the system's library folders, so a copy there
-#: would replace the host's TLS library with whatever that file is.
-HOST_ONLY_LIBRARY = re.compile(r"libcurl(?:-gnutls)?\.so(?:\..*)?", re.IGNORECASE)
+#: would replace the host's TLS library with whatever that file is. Only the names a loader
+#: could take for the library match (``libcurl.so``, ``libcurl.so.4``, ``libcurl.so.4.8.0``):
+#: a companion such as ``libcurl.so.4.LICENSE`` is another file.
+HOST_ONLY_LIBRARY = re.compile(r"libcurl(?:-gnutls)?\.so(?:\.[0-9]+)*", re.IGNORECASE)
 
 
 def _runtime_binaries(target_dir: Path) -> list[Path]:
