@@ -10151,7 +10151,13 @@ static void player_frame_render(PlayerRun *run) {
             if (player_app_factory_reset(app, stamp) &&
                 nk_platform_credential_store_available() &&
                 !nk_platform_credential_delete(k_ach_credential_target)) {
-                fprintf(stderr, "[PLAYER] Factory reset could not remove the RetroAchievements token from Credential Manager.\n");
+                const char *message = "Your RetroAchievements sign-in token could not be removed.";
+                fprintf(stderr, "[PLAYER] Factory reset: %s\n", message);
+                if (run->interactive_window && !app->launch_headless &&
+                    !player_ui_test_active(&run->ui_test)) {
+                    player_host_show_simple_message_box(SDL_MESSAGEBOX_WARNING,
+                                                        "Factory reset", message, run->window);
+                }
             }
         }
     }

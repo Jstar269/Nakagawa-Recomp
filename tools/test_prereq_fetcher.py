@@ -2595,6 +2595,16 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertIn("player_ach_badge_decodes(", cache[:cache.index("\n}\n")])
         self.assertIn("nk_secure_zero(job->response_body, job->response_body_size);", main)
 
+    def test_factory_reset_reports_a_credential_delete_failure(self) -> None:
+        main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        reset = main[main.index("if (app->request_factory_reset) {"):
+                     main.index("if (app->request_package_status_retry) {")]
+        self.assertRegex(reset, r"if \(player_app_factory_reset\(app, stamp\) &&\s+"
+                                r"nk_platform_credential_store_available\(\) &&\s+"
+                                r"!nk_platform_credential_delete\(k_ach_credential_target\)\)")
+        self.assertIn("player_host_show_simple_message_box(SDL_MESSAGEBOX_WARNING", reset)
+        self.assertIn("Your RetroAchievements sign-in token could not be removed.", reset)
+
     def test_achievement_account_and_channel_rules_in_the_player(self) -> None:
         # src/player/main.c has no native harness; these read its source for the rules the
         # audit of 2026-11-17 found broken (the bridge's side runs in achievements-selftest).
@@ -2609,6 +2619,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # Turning the switch off completes a pending Sign out instead of cancelling it.
         action = main[main.index("static void player_achievements_settings_action(PlayerRun *run, "
                                  "PlayerUiSettingsOp op) {"):]
+        action = action[:action.index("\n}\n")]
         toggle_off = action[action.index("if (app->settings.achievements_enabled) {"):
                             action.index('"RetroAchievements is off."')]
         self.assertNotIn("run->achievements_signout_pending = false;\n            if", toggle_off)
@@ -2616,7 +2627,11 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                                         r"signout_pending = false")
         self.assertLess(toggle_off.index("if (run->achievements_signout_pending) {"),
                         toggle_off.index("player_achievements_end_account(run, removed);"))
-        self.assertEqual(action.count("nk_platform_credential_delete(k_ach_credential_target))"), 1)
+        deletion = "nk_platform_credential_delete(k_ach_credential_target);"
+        self.assertEqual(action.count(deletion), 1)
+        self.assertEqual(toggle_off.count(deletion), 1)
+        self.assertLess(toggle_off.index(deletion),
+                        toggle_off.index("player_achievements_end_account(run, removed);"))
         # After a factory reset no queue file is written: every save goes through the guard.
         guard = main[main.index("static bool player_achievements_queue_saves_allowed("):]
         guard = guard[:guard.index("\n}\n")]

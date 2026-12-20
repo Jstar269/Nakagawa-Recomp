@@ -4,7 +4,7 @@
 ; Per-user Windows installer for Nakagawa Recomp (#2208). Built by tools/build_installer.py with the
 ; Inno Setup version pinned in assets/upstream/innosetup.lock.json, from the folder a release ZIP unpacks to.
 ; The compiler is passed: PackageDir, AppVersion, IconFile, TouchDate, TouchTime, and the build's identity
-; (AppName, AppUserModelID, AppIdGuid, DataFolder: build_installer.identity_defines, from src/core/nk_platform.h).
+; (AppName, AppUserModelID, AppCompactId, AppIdGuid, DataFolder: build_installer.identity_defines, from src/core/nk_platform.h).
 ;
 ; What this installer does and does not do (the rules are pinned by tools/test_installer.py):
 ;   - Per user, no administrator: nothing is written under Program Files, HKLM or any all-users folder.
@@ -42,6 +42,9 @@
 #endif
 #ifndef AppUserModelID
   #error AppUserModelID is required (the player's taskbar identity, NK_APP_USER_MODEL_ID)
+#endif
+#ifndef AppCompactId
+  #error AppCompactId is required (the credential namespace, NK_APP_COMPACT_ID)
 #endif
 #ifndef AppIdGuid
   #error AppIdGuid is required (this installer's AppId, without braces)
@@ -127,6 +130,10 @@ var
   { The previous install's own manifest, read just before the new files are copied over it. }
   PreviousPaths, PreviousDigests: TArrayOfString;
   HavePreviousManifest: Boolean;
+#ifdef TestProbe
+  ProbeCredentialOutput: String;
+  ProbeCredentialError: Longint;
+#endif
 
 { The five folders of the per-user data layout: the only folders the uninstall opt-in may delete. They are the
   folders the player resolves under %LOCALAPPDATA%\Nakagawa (nk_platform_win32.c, resolve_windows_path), and
@@ -181,7 +188,7 @@ begin
   end;
 end;
 
-{ Windows' own GetLongPathNameW (kernel32, a local file-system call; the only DLL function the script uses). }
+{ Windows' own GetLongPathNameW (kernel32, a local file-system call). }
 function GetLongPathName(ShortPath: String; LongPath: String; Size: Cardinal): Cardinal;
   external 'GetLongPathNameW@kernel32.dll stdcall';
 
@@ -539,22 +546,39 @@ begin
   RemoveDir(Root);
 end;
 
-procedure RemoveUserData;
+{ Read Inno's saved error immediately after the external call fails. }
+function DeleteCredential(const Target: String; CredentialType, Flags: Cardinal): Longint;
 begin
-  RemoveUserDataIn(UserDataRoot);
+#ifdef TestProbe
+  SaveStringToFile(ProbeCredentialOutput,
+    Target + ' ' + IntToStr(CredentialType) + ' ' + IntToStr(Flags) + #13#10, True);
+  Result := ProbeCredentialError;
+#else
+  if CredDelete(Target, CredentialType, Flags) then
+    Result := 0
+  else
+    Result := DLLGetLastError;
+#endif
 end;
 
-{ DLLGetLastError is the last error Inno saved right after the external call; calling GetLastError through a
-  second external could read a value the script engine set in between. }
 procedure RemoveAchievementsCredential;
 var
   ErrorCode: Longint;
+  Message: String;
 begin
-  if CredDelete('NakagawaRecomp/RetroAchievements', NK_CRED_TYPE_GENERIC, 0) then
+  ErrorCode := DeleteCredential('{#AppCompactId}/RetroAchievements', NK_CRED_TYPE_GENERIC, 0);
+  if ErrorCode = 0 then
     Exit;
-  ErrorCode := DLLGetLastError;
   if ErrorCode <> NK_CRED_ERROR_NOT_FOUND then
-    Log('Could not remove the RetroAchievements credential (Windows error ' + IntToStr(ErrorCode) + ').');
+  begin
+    Message := 'Could not remove the RetroAchievements credential (Windows error ' + IntToStr(ErrorCode) + ').';
+    Log(Message);
+#ifdef TestProbe
+    SaveStringToFile(ProbeCredentialOutput, Message + #13#10, True);
+#else
+    MsgBox(Message, mbError, MB_OK);
+#endif
+  end;
 end;
 
 { True while the player is running from this install. Only the player's own program file is probed: a running
@@ -655,13 +679,18 @@ begin
   end;
 end;
 
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+procedure FinishUninstall(Step: TUninstallStep; Confirmed, Silent: Boolean; const Root: String);
 begin
-  if (CurUninstallStep = usPostUninstall) and DeleteUserData and (not UninstallSilent) then
+  if (Step = usPostUninstall) and Confirmed and (not Silent) then
   begin
-    RemoveUserData;
+    RemoveUserDataIn(Root);
     RemoveAchievementsCredential;
   end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  FinishUninstall(CurUninstallStep, DeleteUserData, UninstallSilent, UserDataRoot);
 end;
 
 #ifdef TestProbe
@@ -669,11 +698,12 @@ end;
   runs RemoveUserDataIn on /ROOT=; /PROBE=upgrade runs RemoveDroppedFiles on /ROOT= with /OLDSUMS= as the previous
   install's manifest; /PROBE=samepath writes same or different to /OUT= for SamePath(/A=, /B=). It then writes the
   probe's name to /DONE= and exits before the wizard, so nothing is installed, and nothing at all happens without a
-  known /PROBE=. }
+  known /PROBE=. /PROBE=credential drives FinishUninstall with synthetic inputs and a fake credential store. }
 function InitializeSetup(): Boolean;
 var
   Probe: String;
   Paths, Digests: TArrayOfString;
+  Step: TUninstallStep;
 begin
   Result := False;
   Probe := ExpandConstant('{param:PROBE|}');
@@ -683,6 +713,17 @@ begin
   begin
     if ReadManifest(ExpandConstant('{param:OLDSUMS|}'), Paths, Digests) then
       RemoveDroppedFiles(ExpandConstant('{param:ROOT|}'), Paths, Digests);
+  end
+  else if Probe = 'credential' then
+  begin
+    ProbeCredentialOutput := ExpandConstant('{param:OUT|}');
+    ProbeCredentialError := StrToInt(ExpandConstant('{param:CODE|0}'));
+    if ExpandConstant('{param:POST|1}') = '1' then
+      Step := usPostUninstall
+    else
+      Step := usUninstall;
+    FinishUninstall(Step, ExpandConstant('{param:CONFIRMED|1}') = '1',
+      ExpandConstant('{param:SILENTCASE|0}') = '1', ExpandConstant('{param:ROOT|}'));
   end
   else if Probe = 'samepath' then
   begin
