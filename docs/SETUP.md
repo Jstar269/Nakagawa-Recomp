@@ -622,10 +622,12 @@ player and your own game.
 ## Linux headless showcase
 
 Linux can build and run the two source-owned showcase packages through the runtime.
-The route needs GCC, GNU Make, Python 3.15 (3.14 is also accepted), CMake, Ninja, `libvulkan-dev`, SDL3 3.4.22,
-and PSPDEV v20261101 installed at `/usr/local/pspdev`. CI builds SDL3 from its pinned
-3.4.22 release commit and verifies the PSPDEV archive against
-[`pspdev.lock.json`](../assets/upstream/pspdev.lock.json).
+The route builds with Make. It needs GCC, GNU Make, `pkg-config`, Python 3.15 (3.14 is also accepted),
+`libvulkan-dev`, an SDL3 development install, and PSPDEV v20261101 installed at `/usr/local/pspdev`.
+Make uses the SDL3 it finds through `pkg-config` or under `/usr`. CI pins SDL3 3.4.22 and builds it from
+its pinned release commit, as [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md) shows. That source build, and
+the CMake Linux build there, are what need CMake and Ninja; the showcase route itself runs neither. CI
+verifies the PSPDEV archive against [`pspdev.lock.json`](../assets/upstream/pspdev.lock.json).
 
 Run the showcase from the repository root:
 
@@ -646,7 +648,8 @@ Experimental and not a release: the release asset contract refuses its name, and
 still the only player release ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
 
 Build it on a Linux checkout with the pinned SDL3 3.4.22 and SDL3_ttf 3.2.2 built as in
-[`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md):
+[`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md), and `objdump` from binutils (on Debian and Ubuntu,
+`build-essential` installs it). Without `objdump` the build stops with `LINUX_PORTABLE_OBJDUMP_MISSING`.
 
 ```bash
 make CC=gcc linux-portable   # writes build/linux-portable/nakagawa-recomp-portable-<commit>-linux-x64.tar.gz
@@ -685,10 +688,13 @@ the player's headless checks in a temporary data folder: `--version`, `--help` a
 `--screenshot` of the launcher page, which loads the bundled SDL3, SDL3_ttf and fonts. It prints
 `LINUX_PORTABLE_SELFTEST: PASS` when all three pass.
 
-The archive needs the glibc of the system it was built on or newer: one built on Ubuntu 24.04 needs
-glibc 2.38 and is refused on Ubuntu 22.04 (glibc 2.35). Build on an older distribution to reach older
-systems. Building a game for this PC still uses the system's build tools; the route without a
-compiler is [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057). No Steam Deck and no
+The archive's glibc minimum comes from its bundled programs, not from the build system's glibc. When
+`tools/linux_portable.py` writes the archive, it reads each bundled ELF file's version references with
+`objdump -p` and takes the newest `GLIBC_` version any of them needs. The launcher refuses an older glibc with
+`LINUX_PORTABLE_GLIBC_TOO_OLD` and names that version. It can be older than the build system's glibc:
+one built on Ubuntu 24.04 (glibc 2.39) needs glibc 2.38 and is refused on Ubuntu 22.04 (glibc 2.35).
+Build on an older distribution to reach older systems. Building a game for this PC still uses the
+system's build tools; the route without a compiler is [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057). No Steam Deck and no
 game disc has been tried with the archive. `tools/test_linux_portable.py` checks the archive and the
 launcher; its module docstring names the switch that also runs `make linux-portable` and checks every
 `ldd` need against `bin/` and the host libraries (`host_library_patterns` in
