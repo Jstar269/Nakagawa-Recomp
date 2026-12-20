@@ -19,7 +19,8 @@ is not one statement can then print ``PASSED`` before its checks have run.
 Windows PowerShell 5.1 and PowerShell 7 each have their own three tests, so a shell that is not installed shows as
 three skipped tests, never as a pass. Finding a shell and running a block both start it without an inherited
 ``PSModulePath`` and, on Linux and macOS, with ``HOME`` and the XDG folders pointed inside a temporary folder. Nothing
-changes where PowerShell keeps its caches on Windows.
+changes where PowerShell keeps its caches on Windows. Each shell gets a copy of the environment, and after each run the
+test checks that its own environment is unchanged (#4721).
 """
 
 from __future__ import annotations
@@ -204,6 +205,8 @@ class DownloadChecksTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.temp = Path(temp.name)
+        # Each shell gets its own copy of the environment: nothing a test does reaches this process's own.
+        self.environment = dict(os.environ)
 
     def use_shell(self, shell: tuple[str, str]) -> None:
         """Run the blocks in ``shell``, or skip this test, visibly, when it is not installed."""
@@ -250,6 +253,10 @@ class DownloadChecksTest(unittest.TestCase):
         if prompt:
             # Keep only what the block printed, so its echoed source cannot count as its result.
             done.stdout = printed_by_prompt_input(done.stdout)
+        # Names only: a value can be a path or a secret, and the failure message would print it.
+        changed = sorted(key for key in {*os.environ, *self.environment}
+                         if os.environ.get(key) != self.environment.get(key))
+        self.assertEqual(changed, [], "the test changed its own environment")
         return done
 
     def assert_result(self, done: subprocess.CompletedProcess, verdict: str, *fragments: str) -> None:
