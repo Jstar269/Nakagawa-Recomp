@@ -1720,6 +1720,12 @@
         "player"
       ]
     },
+    "DISC_PICKER_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "DISK_FULL": {
       "stage": "host",
       "in": [

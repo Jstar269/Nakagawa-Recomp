@@ -11998,6 +11998,150 @@ static void run_instance_probe(InstanceProbe *probe) {
 #endif
 }
 
+/* #5055: the desktop disc picker could not open (SDL called back with no file list). A card says
+ * so, with SDL's reason in its details, and closing it goes back to the screen that asked.
+ *
+ * Failing before: the reason went to the console only and nothing on the screen changed
+ * (player_app_disc_picker_failed did not exist). */
+static void test_disc_picker_failure_shows_a_card(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: a disc picker that cannot open shows a card\n");
+    fflush(stdout);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    static const PlayerView asked_from[] = {VIEW_LIBRARY, VIEW_SETUP_WIZARD};
+    for (size_t i = 0u; i < sizeof(asked_from) / sizeof(asked_from[0]); ++i) {
+        memset(&app->last_error, 0, sizeof(app->last_error));
+        app->active_view = asked_from[i];
+        player_app_disc_picker_failed(app, "No portal is available");
+        assert(app->active_view == VIEW_ERROR);
+        assert(strcmp(app->last_error.error_code, "DISC_PICKER_FAILED") == 0);
+        assert(app->last_error.title[0] != '\0' && app->last_error.message[0] != '\0');
+        assert(strstr(app->last_error.details, "No portal is available") != NULL);
+        assert(app->last_error.return_view == asked_from[i]);
+        assert(!app->last_error.pick_again);
+    }
+    /* Raised over another card, it goes back to the library, never to a card. With no reason
+       from SDL the details still say something. */
+    player_app_disc_picker_failed(app, "");
+    assert(app->active_view == VIEW_ERROR && app->last_error.return_view == VIEW_LIBRARY);
+    assert(app->last_error.details[0] != '\0');
+    free(app);
+}
+
+/* #3781: a stray argument or an unknown option the launcher ignores is named in the Library's
+ * notice and the log. A control or bidirectional character in it is shown as '?': an escape
+ * sequence cannot recolour the console, and a right-to-left override cannot make "exe.iso" read
+ * as "osi.exe".
+ *
+ * Failing before: the ignored text was shown byte for byte (player_visible_text did not exist).
+ * Mutants killed: the bidirectional overrides left out of the hidden set; a cut copy that ends in
+ * half a character. */
+static void test_ignored_argument_text_is_shown_visibly(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: control and bidirectional characters show as '?'\n");
+    fflush(stdout);
+    static const struct {
+        const char *in;
+        const char *shown;
+    } cases[] = {
+        {"game.iso", "game.iso"},
+        {"evil\x1b[31m.iso", "evil?[31m.iso"},
+        {"tab\there\nline\x7f", "tab?here?line?"},
+        {"c1\xc2\x85" "end", "c1?end"},
+        {"name\xe2\x80\xae" "osi.exe", "name?osi.exe"},          /* U+202E right-to-left override */
+        {"\xe2\x80\xaa" "a\xe2\x80\xac", "?a?"},                 /* U+202A embedding, U+202C pop */
+        {"\xe2\x81\xa6" "iso\xe2\x81\xa9", "?iso?"},             /* U+2066 and U+2069 isolates */
+        {"lrm\xe2\x80\x8e" "rlm\xe2\x80\x8f" "alm\xd8\x9c", "lrm?rlm?alm?"},
+        {"zw\xe2\x80\x8b" "sp\xef\xbb\xbf", "zw?sp?"},           /* U+200B, U+FEFF */
+        {"bad\xff" "byte\xc0\xaf" "cut\xe2\x80", "bad?byte??cut??"},
+        {"\xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0 caf\xc3\xa9 \xf0\x9f\x8e\xae",
+         "\xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0 caf\xc3\xa9 \xf0\x9f\x8e\xae"},
+        {"zwj\xe2\x80\x8d" "kept", "zwj\xe2\x80\x8d" "kept"},   /* U+200D joins emoji: kept */
+    };
+    char out[64];
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        size_t used = player_visible_text(cases[i].in, strlen(cases[i].in), out, sizeof(out));
+        if (strcmp(out, cases[i].shown) != 0) {
+            fprintf(stderr, "[PLAYER_STATE_TEST] case %zu: got '%s'\n", i, out);
+        }
+        assert(strcmp(out, cases[i].shown) == 0);
+        assert(used == strlen(cases[i].shown));
+    }
+    /* Only the first `length` bytes: an unknown option's name without its value. */
+    assert(player_visible_text("--bogus=\xe2\x80\xae" "x", 7u, out, sizeof(out)) == 7u);
+    assert(strcmp(out, "--bogus") == 0);
+    /* A copy that does not fit ends at the last whole character. */
+    assert(player_visible_text("ab\xe3\x82\xb2" "c", 6u, out, 5u) == 2u);
+    assert(strcmp(out, "ab") == 0);
+    assert(player_visible_text("ab\xe2\x80\xae" "c", 6u, out, 4u) == 3u);
+    assert(strcmp(out, "ab?") == 0);
+    assert(player_visible_text(NULL, 4u, out, sizeof(out)) == 0u && out[0] == '\0');
+}
+
+/* #3781: a second start of the launcher, while one is open on the same data folder, exits after
+ * bringing the open window forward. A start from a file association or "Open with" has no console,
+ * so what it did not do (start a game, add a disc image, use an argument it was given) and a
+ * window that could not be brought forward are said in a box.
+ *
+ * Failing before: only a --launch-title start said anything outside the console
+ * (player_second_start_message did not exist; main.c wrote the other cases to stderr only).
+ * Mutants killed: the window that could not be shown left unsaid when nothing else was asked;
+ * the disc image's folders named in the box. */
+static void test_second_start_says_what_it_did_not_do(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: a second start says what it did not do\n");
+    fflush(stdout);
+    char out[NK_MAX_PATH + 512];
+    PlayerSecondStart start;
+    memset(&start, 0, sizeof(start));
+    start.ignored = "";
+    /* A plain second start whose window came forward needs no box. */
+    start.window_shown = true;
+    assert(!player_second_start_message(&start, out, sizeof(out)) && out[0] == '\0');
+    /* The same start when the window could not be shown says so. */
+    start.window_shown = false;
+    assert(player_second_start_message(&start, out, sizeof(out)));
+    assert(strcmp(out, NK_UI_STR(SECOND_START_NOT_SHOWN)) == 0);
+
+    /* --launch-now or --launch-index: the game was not started. */
+    start.window_shown = true;
+    start.start_game = true;
+    assert(player_second_start_message(&start, out, sizeof(out)));
+    assert(strcmp(out, NK_UI_STR(SECOND_START_GAME)) == 0);
+    char game[sizeof(out)];
+    snprintf(game, sizeof(game), "%s", out);
+
+    /* --iso: the image by its name, without its folders, its characters shown visibly. */
+    start.start_game = false;
+    start.disc_path = "D:\\Collection\\Handheld\\Pick" "\xe2\x80\xae" "osi.iso";
+    assert(player_second_start_message(&start, out, sizeof(out)));
+    assert(strstr(out, "'Pick?osi.iso'") != NULL);
+    assert(strstr(out, "Collection") == NULL && strstr(out, "Handheld") == NULL);
+    assert(strcmp(out, game) != 0);
+    start.disc_path = "/srv/collection/game.iso";
+    assert(player_second_start_message(&start, out, sizeof(out)));
+    assert(strstr(out, "'game.iso'") != NULL && strstr(out, "collection") == NULL);
+
+    /* What the command line had that was ignored: a file handed to the program is "not added",
+       an unknown option "not used". */
+    start.disc_path = NULL;
+    start.ignored = "'game.iso'";
+    start.ignored_bare = true;
+    assert(player_second_start_message(&start, out, sizeof(out)));
+    char file_said[sizeof(out)];
+    snprintf(file_said, sizeof(file_said), NK_UI_STR(SECOND_START_FILE_FORMAT), "'game.iso'");
+    assert(strcmp(out, file_said) == 0);
+    start.ignored = "'--fullscreen'";
+    start.ignored_bare = false;
+    assert(player_second_start_message(&start, out, sizeof(out)));
+    assert(strstr(out, "'--fullscreen'") != NULL && strcmp(out, file_said) != 0);
+
+    /* Both: what it did not do, then the window. */
+    start.window_shown = false;
+    assert(player_second_start_message(&start, out, sizeof(out)));
+    const char *window = strstr(out, NK_UI_STR(SECOND_START_NOT_SHOWN_TOO));
+    assert(window != NULL && strstr(out, "'--fullscreen'") < window);
+    assert(strstr(out, NK_UI_STR(SECOND_START_NOT_SHOWN)) == NULL);
+}
+
 static void test_single_instance_per_data_folder(void) {
     char name[NATIVE_TEST_PATH_MAX + 64];
     char same[sizeof(name) + 2u];  /* name, a '/', the terminator */
@@ -23506,9 +23650,17 @@ static void test_player_nickname(void) {
     assert(strcmp(app->settings.nickname, "Player") == 0);
     assert(player_app_nickname_prompt_visible(app));
 
-    /* Skip keeps "Player", and the prompt does not come back after a reload. */
+    /* Skip keeps "Player", and the prompt does not come back after a reload. What the command
+       line had that was ignored, on the Library under the prompt, is still there once the
+       prompt is answered (#3781). */
+    snprintf(app->cli_notice, sizeof(app->cli_notice), "ignored-argument notice");
     assert(player_app_nickname_prompt_answer(app, NULL));
     assert(!player_app_nickname_prompt_visible(app));
+    {
+        char notices[1024];
+        player_app_library_notices_join(app, notices, sizeof(notices));
+        assert(strstr(notices, "ignored-argument notice") != NULL);
+    }
     assert(strcmp(app->settings.nickname, "Player") == 0);
     saved = read_text_file(path);
     assert(saved && strstr(saved, "\"nickname\": \"Player\"") != NULL &&
@@ -28416,6 +28568,9 @@ int main(int argc, char **argv) {
     test_saves_ready_stick_restore_stops_part_way();
 #endif
     test_single_instance_per_data_folder();
+    test_disc_picker_failure_shows_a_card();
+    test_ignored_argument_text_is_shown_visibly();
+    test_second_start_says_what_it_did_not_do();
     test_build_identity_matches_the_python_digest();
     test_git_snapshot_sees_a_second_change();
     test_package_build_lifecycle(self_executable);
