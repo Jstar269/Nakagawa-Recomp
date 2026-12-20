@@ -50,12 +50,12 @@ const char *nk_adhoc_list_status_text(NkAdhocListStatus status) {
     case NK_ADHOC_LIST_OK: return "Live list from PPSSPP.";
     case NK_ADHOC_LIST_OFF: return "Live list not fetched: Online play is off.";
     case NK_ADHOC_LIST_UNSUPPORTED:
-        return "Live list unavailable: this build has no secure web connection.";
+        return "Live list unavailable: this version has no secure web connection.";
     case NK_ADHOC_LIST_UNREACHABLE: return "Live list unavailable: the list server did not answer.";
     case NK_ADHOC_LIST_REDIRECT_REFUSED:
         return "Live list refused: it was sent from another host.";
-    case NK_ADHOC_LIST_TOO_LARGE: return "Live list refused: it is larger than 64 KiB.";
-    case NK_ADHOC_LIST_MALFORMED: return "Live list refused: it is not in the expected form.";
+    case NK_ADHOC_LIST_TOO_LARGE: return "Live list refused: the list is too large.";
+    case NK_ADHOC_LIST_MALFORMED: return "Live list refused: it can't be read.";
     case NK_ADHOC_LIST_EMPTY: return "Live list refused: no server in it passed the checks.";
     case NK_ADHOC_LIST_NO_MEMORY: return "Live list unavailable: out of memory.";
     }
@@ -298,7 +298,7 @@ const char *nk_adhoc_console_id_status_text(NkConsoleIdStatus status) {
     case NK_CONSOLE_ID_UNEXPECTED:
         return "Console ID not changed: the console profile file is not in the expected form.";
     case NK_CONSOLE_ID_NO_RANDOM:
-        return "Console ID not changed: the system's random source failed.";
+        return "Console ID not changed: Nakagawa couldn't get random data from the system.";
     case NK_CONSOLE_ID_WRITE_FAILED:
         return "Console ID not changed: the new console profile file could not be written.";
     }
