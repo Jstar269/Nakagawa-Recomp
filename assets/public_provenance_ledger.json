@@ -1869,6 +1869,14 @@
       }
     },
     {
+      "path": "docs/PUBLISHING.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
       "path": "docs/README.md",
       "classification": "reviewed_documentation",
       "evidence": {
