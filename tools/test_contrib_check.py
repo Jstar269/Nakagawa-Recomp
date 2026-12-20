@@ -3062,10 +3062,38 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
         self.assertEqual(gate.detail.splitlines()[-1],
                          "not started after the time limit: tools.test_light_b, tools.test_light_c")
 
-    def test_default_is_one_process_for_the_shared_checkout(self) -> None:
-        with mock.patch.dict(os.environ):
+    def test_default_is_two_lanes_with_the_checkout_editors_alone(self) -> None:
+        """#3928: with ``CONTRIB_TEST_JOBS`` unset the step runs two parallel lanes, and the modules
+        that edit tracked files still run alone after them.  Failing before: the default was one."""
+        planned: list[int] = []
+        real_plan = contrib_check.plan_unit_batches
+
+        def plan(modules, data, jobs):
+            planned.append(jobs)
+            return real_plan(modules, data, jobs)
+
+        calls: list[tuple[str, ...]] = []
+
+        def fake_run(command, **_kwargs):
+            calls.append(tuple(arg for arg in command[command.index("unittest") + 1:] if arg != "-v"))
+            return _Completed(0, "", _PASSED)
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(contrib_check.ci_test_shards, "load_weight_data", return_value=self._data()),
+            mock.patch.object(contrib_check, "plan_unit_batches", side_effect=plan),
+            mock.patch.object(contrib_check, "_bounded_process", side_effect=fake_run),
+            mock.patch.dict(os.environ),
+            redirect_stdout(output),
+        ):
             os.environ.pop(contrib_check.UNIT_JOBS_ENV, None)
-            self.assertEqual(contrib_check._unit_jobs(), 1)
+            self.assertEqual(contrib_check._unit_jobs(), 2)
+            gate = contrib_check.unit_gate(self._modules())
+        self.assertEqual(gate.status, contrib_check.PASS, gate.detail)
+        self.assertEqual(planned, [2])
+        self.assertIn("unittest: 2 parallel lane(s), then 2 module(s) alone", output.getvalue())
+        self.assertEqual(calls[-2:], [("tools.test_mutates_a",), ("tools.test_mutates_b",)])
+        self.assertCountEqual(calls, [(module,) for module in self._modules()])
 
     def test_small_selection_keeps_the_minimum_limit_for_each_module(self) -> None:
         _gate, calls = self._gate(self._modules("test_unmeasured_a", "test_unmeasured_b"))
