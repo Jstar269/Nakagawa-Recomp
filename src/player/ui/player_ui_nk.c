@@ -1585,6 +1585,11 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
         snprintf(player->settings_local_play_sentence, sizeof(player->settings_local_play_sentence),
                  "%s", app->local_play_notice);
     }
+    /* The host refuses Local play's network (#5103): that is what the player must act on. */
+    if (player_app_local_play_blocked_text(app) != NULL) {
+        snprintf(player->settings_local_play_sentence, sizeof(player->settings_local_play_sentence),
+                 "%s", player_app_local_play_blocked_text(app));
+    }
     model->local_play_sentence = player->settings_local_play_sentence;
     model->local_play_card = app->local_play_card;
     model->local_play_card_ready = false;

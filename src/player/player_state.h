@@ -1369,6 +1369,11 @@ struct PlayerApp {
     /* Local play's last notice (what changed and when it applies), shown as the Local play
        row's sentence on Online and developer; empty when none. */
     char local_play_notice[256];
+    /* Local play and the host (#5103): TURN ON asks the host for what Local play's sockets
+       need (main.c takes the ask, player_host_ask_local_network), and main.c keeps
+       local_network_refused as the host says, while Local play is on. */
+    bool local_network_ask;
+    bool local_network_refused;
     uint64_t launch_time_ms;
     uint64_t boot_event_read_offset;
     /* A named boundary before first_frame, while the title process can still be alive. */
@@ -3769,6 +3774,11 @@ bool player_app_local_play_card_host(PlayerApp *app);
 bool player_app_local_play_turn_on(PlayerApp *app);
 /* Whether a game launched now uses Local play: on, with consent for the address. */
 bool player_app_local_play_consented(const PlayerSettings *settings);
+/* Whether TURN ON asked the host for Local play's network since the last call; clears the ask. */
+bool player_app_take_local_network_ask(PlayerApp *app);
+/* The sentence Local play's row shows while it is on and the host refuses its network
+   (local_network_refused), else NULL. */
+const char *player_app_local_play_blocked_text(const PlayerApp *app);
 /* The wizard's options step: skipping keeps both switches off. */
 void player_app_wizard_skip_options(PlayerApp *app);
 

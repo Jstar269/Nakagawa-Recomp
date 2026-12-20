@@ -886,6 +886,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_LOCAL_PLAY_OFF_SENTENCE "Experimental. Play with devices on your home " "network. Off: nothing listens or connects."
 #define NK_UI_EN_SETTINGS_LOCAL_PLAY_HOSTING_FORMAT "Experimental. This device hosts the room at %s; " "the others join with that address."
 #define NK_UI_EN_SETTINGS_LOCAL_PLAY_JOINING_FORMAT "Experimental. This device joins the room at %s."
+#define NK_UI_EN_SETTINGS_LOCAL_PLAY_NETWORK_REFUSED "Local play can't connect until you allow Nearby devices for Nakagawa in Android's settings."
 #define NK_UI_EN_SETTINGS_LOCAL_CONSENT_EYEBROW "Experimental"
 #define NK_UI_EN_SETTINGS_LOCAL_CONSENT_LEAD "Play with the devices on your home network. One device " "hosts the room; the others join it by its address. Nothing changes until you turn it on."
 #define NK_UI_EN_SETTINGS_LOCAL_CONSENT_HOST_FORMAT "This device hosts the room at %s, on ports 27312 and " "27313, for devices on %s only, %u players at most. Its own game joins it there."
