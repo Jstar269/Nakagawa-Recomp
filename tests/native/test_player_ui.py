@@ -2967,7 +2967,6 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[1]["wizard_step"], "welcome")
         self.assertEqual(frames[2]["wizard_step"], "online_options")
         self.assertEqual(frames[3]["wizard_step"], "select_game")
-        self.assertEqual(frames[3]["online_mode"], "0", "CONTINUE moves on with both off")
         self.assertEqual(frames[4]["picker"], "1")
         self.assertNotEqual(frames[0]["pixels"], frames[1]["pixels"])
 
@@ -3028,10 +3027,9 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[0]["view"], "online_settings")
         self.assertEqual(frames[1]["view"], "settings")
 
-    def test_online_settings_focuses_developer_mode_while_online_mode_is_off(self) -> None:
-        """Audit F-b88babaa: the Online mode switch is drawn only while online mode is
-        stored On, so on a default install the page opens on Developer mode, the first
-        row it draws (0x4515), and an Enter on the page's first frame toggles it.
+    def test_online_settings_focuses_developer_mode(self) -> None:
+        """Audit F-b88babaa: the page opens on Developer mode, the first row it draws
+        (0x4515), and an Enter on the page's first frame toggles it.
         Failing-before: the page asked for the Online mode switch, which it does not
         draw, so that Enter reached no control and developer mode stayed off."""
         run = self.next_ui_run(
@@ -3042,7 +3040,6 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual([view for view, _ in self.screens(run)],
                          ["settings", "online_settings"])
-        self.assertEqual(frames[-1]["online_mode"], "0")
         self.assertEqual(frames[-1]["next_focus"], self.SETTINGS_FOCUS["developer"])
         self.assertEqual(frames[-1]["developer_mode"], "1",
                          "the Enter on the page's first frame reached Developer mode")
@@ -5356,8 +5353,8 @@ class NativePlayerUiTests(unittest.TestCase):
               "online_play_server": "socom.cc", "online_play_consent": "socom.cc"}
         listed = {"servers": [{"name": "Any relay", "host": "relay-any.example.org",
                                "location": "Testland", "data_mode": "AemuPostoffice"}]}
-        # Five shipped rows, the own server's, then the list's only row.
-        to_row = ("WAIT_MS=900",) + ("KEY_DOWN", "WAIT_MS=60") * 6 + ("KEY_RETURN", "WAIT_MS=200")
+        # Five shipped rows, the own server's, its Port offset (#5052), then the list's only row.
+        to_row = ("WAIT_MS=900",) + ("KEY_DOWN", "WAIT_MS=60") * 7 + ("KEY_RETURN", "WAIT_MS=200")
         with tempfile.TemporaryDirectory(prefix=".adhoc-list-", dir=ROOT) as tmp:
             fixture = Path(tmp) / "adhoc-servers.json"
             fixture.write_text(json.dumps(listed), encoding="utf-8")
@@ -7364,8 +7361,6 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = online["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["developer_mode"], "1", "the page's switch is developer mode")
-        self.assertEqual(frames[-1]["online_mode"], "0",
-                         "online mode has no switch until the feature exists (#2007)")
 
         # The notices page is opened through tools/nk_cli.py (CLI_INSTALL_ROOT).
         notices = self.next_ui_run(
@@ -10448,7 +10443,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # The next UI draws the setup wizard too, with the existing wizard's handlers.
     def test_next_ui_wizard_options_step_switches_and_skip(self) -> None:
         # The one switch sits above the buttons: Up from Continue reaches Developer
-        # mode. Online mode has no switch until the feature exists (#2007).
+        # mode.
         run = self.run_player(
             "wizard-options",
             ("WAIT_MS=100", "KEY_UP", "KEY_RETURN", "WAIT_MS=100"),
@@ -10456,7 +10451,6 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assert_next_ui_active(run["stdout"])
         frames = run["frames"]
         assert isinstance(frames, list)
-        self.assertEqual(frames[-1]["online_mode"], "0")
         self.assertEqual(frames[-1]["developer_mode"], "1")
         self.assertEqual(frames[-1]["wizard_step"], "online_options")
         skipped = self.run_player(
@@ -10470,7 +10464,6 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertIn("1", [frame["developer_mode"] for frame in frames])
         self.assertEqual(frames[-1]["wizard_step"], "select_game")
-        self.assertEqual(frames[-1]["online_mode"], "0", "Skip keeps online mode off")
         self.assertEqual(frames[-1]["developer_mode"], "0", "Skip turns developer mode back off")
 
     def test_next_ui_wizard_runs_the_first_run_path(self) -> None:
@@ -10481,7 +10474,6 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[1]["wizard_step"], "welcome")
         self.assertEqual(frames[2]["wizard_step"], "online_options")
         self.assertEqual(frames[3]["wizard_step"], "select_game")
-        self.assertEqual(frames[3]["online_mode"], "0", "Continue is the options step's focus")
         self.assertEqual(frames[4]["picker"], "1",
                          "Choose a disc image is the focused action on Select game")
 

@@ -385,12 +385,11 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_ERROR_REASON_2047, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
                FLOW_WIZ_BAD_DISC, FLOW_WIZ_CHOSEN,
                FLOW_WIZ_COPYING, FLOW_WIZ_VERIFY, FLOW_WIZ_EXPERIMENTAL, FLOW_WIZ_FONTS,
-               FLOW_WIZ_READY, FLOW_WIZ_STAGED, FLOW_WIZ_OPTIONS, FLOW_WIZ_OPTIONS_ON, FLOW_WIZ_BLOCKED,
+               FLOW_WIZ_READY, FLOW_WIZ_STAGED, FLOW_WIZ_OPTIONS, FLOW_WIZ_BLOCKED,
                FLOW_WIZ_COPY_FAILED, FLOW_WIZ_GUIDED, FLOW_ERROR_STOP, FLOW_ERROR_CRASH,
                FLOW_DISC_CHECKING, FLOW_DISC_SUPPORTED,
                FLOW_DISC_UNTESTED, FLOW_DISC_FONTS, FLOW_DISC_IMPORTED, FLOW_DISC_BLOCKED, FLOW_DISC_UNSUPPORTED,
                FLOW_DISC_GUIDED, FLOW_SETTINGS, FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_ONLINE_DEVICE,
-               FLOW_SETTINGS_ONLINE_ON,
                FLOW_SETTINGS_ONLINE_PLAY, FLOW_SETTINGS_ONLINE_PLAY_CARD,
                FLOW_SETTINGS_ONLINE_PLAY_SERVERS,
                /* RetroAchievements (#1316): its consent card and its sign-in form. */
@@ -636,7 +635,6 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     };
     memset(&settings, 0, sizeof(settings));
     settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_DEVICE ||
-                    which == FLOW_SETTINGS_ONLINE_ON ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
                     which == FLOW_SETTINGS_ONLINE_NO_DISCORD
         ? PLAYER_UI_SETTINGS_PAGE_ONLINE
@@ -723,6 +721,9 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
                 part == PLAYER_PART_CULL || part == PLAYER_PART_STICK ||
                 part == PLAYER_PART_PAD ||
                 part == PLAYER_PART_SHADOW ? "Ace only" : NULL;
+            /* As player_enhanced_part_experimental names them (test_player_state.c pins it). */
+            settings.enhanced_rows[i].experimental =
+                part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
             CHECK(k_enhanced_words[part].count > 0,
                   "every Settings > Enhanced part has its words in this test");
             settings.enhanced_rows[i].labels = k_enhanced_words[part].labels;
@@ -789,10 +790,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.game_music = true;
     settings.controller_line = "keyboard and mouse";
     settings.saves_folder = "C:/synthetic/Nakagawa/saves";
-    /* Off, the default; its own case has the stored setting On (#2007). */
-    settings.online_mode = which == FLOW_SETTINGS_ONLINE_ON;
-    /* Discord status (#2259): a build that can show it on the plain page; the stored online
-       mode case is a build that cannot, where the row is hidden; and a build that cannot with
+    /* Discord status (#2259): a build that can show it on the plain page; a build that cannot,
+       where the row is hidden; and a build that cannot with
        Discord status stored On, where the row stays so it can be turned off. The page of a
        build that cannot, with both settings Off, shows only Developer mode and Nickname. */
     settings.discord_available = which == FLOW_SETTINGS_ONLINE;
@@ -1201,9 +1200,7 @@ static PlayerUiAction draw_wizard_case(NkUi *ui, FlowCase which) {
                                   "Sound 80% \xC2\xB7 Package ready";
             break;
         case FLOW_WIZ_OPTIONS:
-        case FLOW_WIZ_OPTIONS_ON:
             wizard.step = 1;
-            wizard.online_mode = which == FLOW_WIZ_OPTIONS_ON;
             break;
         case FLOW_WIZ_BLOCKED:
             /* #1280: an experimental disc this version cannot use. */
@@ -4810,6 +4807,74 @@ static bool enhanced_row_shows(FlowCase which, NkUiId row, int part, const char 
     return shows;
 }
 
+static bool drawn_text_rect(NkUi *ui, const NkUiDrawList *draw, int pixel_w, NkUiId id,
+                            NkUiRect *out, bool *clipped);
+static bool rect_inside(NkUiRect rect, NkUiRect view);
+
+/* #5067 (owner decision): an Experimental part's row carries the EXPERIMENTAL tag beside its
+   name, as an Ace-only part's carries ACE ONLY. Whether part `part`'s row, focused on the page
+   `which` in a width x height window at the current text size, draws that tag whole: its word
+   in full, neither cut to an ellipsis nor clipped, its box inside the row, after the row's name
+   and before the row's value. The panel beside the list tags the focused part EXPERIMENTAL
+   too. *stepper says whether the row shows its value as "< value >" (the stepper form). */
+static bool enhanced_experimental_tag_whole(FlowCase which, int width, int height, int part,
+                                            bool *stepper) {
+    const NkUiId row = PLAYER_UI_ID_ENHANCED_PART(part);
+    const NkUiId tag = nk_ui_child_id(row, 9u);
+    const NkUiId panel_tag = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001709u);
+    const NkUiId saved_focus = g_enhanced_focus_id;
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw;
+    const NkUiTextRun *word = NULL;
+    const NkUiTextRun *panel_word = NULL;
+    NkUiRect row_rect = {0}, tag_rect = {0}, value_rect = {0}, name_rect = {0}, text_rect = {0};
+    bool name_clipped = false, text_clipped = true;
+    bool whole;
+    g_enhanced_focus_id = row;
+    draw = flow_case_layout(which, width, height, &ui);
+    g_enhanced_focus_id = saved_focus;
+    *stepper = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || !command_shows(cmd)) continue;
+        if (cmd->element_id == nk_ui_child_id(tag, 1u)) word = (const NkUiTextRun *)cmd->custom;
+        if (cmd->element_id == nk_ui_child_id(panel_tag, 1u)) {
+            panel_word = (const NkUiTextRun *)cmd->custom;
+        }
+        if (cmd->element_id == nk_ui_child_id(row, 8u)) *stepper = true;
+    }
+    whole = ui != NULL && word != NULL && word->text != NULL &&
+            word->length == strlen("EXPERIMENTAL") &&
+            memcmp(word->text, "EXPERIMENTAL", word->length) == 0 &&
+            panel_word != NULL && panel_word->text != NULL &&
+            panel_word->length == strlen("EXPERIMENTAL") &&
+            memcmp(panel_word->text, "EXPERIMENTAL", panel_word->length) == 0 &&
+            nk_ui_element_rect(ui, row, &row_rect) && nk_ui_element_rect(ui, tag, &tag_rect) &&
+            (nk_ui_element_rect(ui, nk_ui_child_id(row, 4u), &value_rect) ||
+             nk_ui_element_rect(ui, nk_ui_child_id(row, 6u), &value_rect)) &&
+            drawn_text_rect(ui, draw, width, nk_ui_child_id(row, 2u), &name_rect,
+                            &name_clipped) &&
+            drawn_text_rect(ui, draw, width, nk_ui_child_id(tag, 1u), &text_rect,
+                            &text_clipped) &&
+            !text_clipped && rect_inside(tag_rect, row_rect) &&
+            rect_inside(text_rect, tag_rect) &&
+            tag_rect.x >= name_rect.x + name_rect.w - 0.5f &&
+            tag_rect.x + tag_rect.w <= value_rect.x + 0.5f;
+    if (!whole) {
+        fprintf(stderr, "  part %d's EXPERIMENTAL tag at %d x %d, %d%% text: row \"%.*s\", panel "
+                "\"%.*s\", clipped %d, tag %.1f+%.1f, name ends %.1f, value starts %.1f, row "
+                "%.1f+%.1f\n", part, width, height, g_flow_text_size_pct,
+                word != NULL && word->text != NULL ? (int)word->length : 0,
+                word != NULL && word->text != NULL ? word->text : "",
+                panel_word != NULL && panel_word->text != NULL ? (int)panel_word->length : 0,
+                panel_word != NULL && panel_word->text != NULL ? panel_word->text : "",
+                (int)text_clipped, tag_rect.x, tag_rect.w, name_rect.x + name_rect.w,
+                value_rect.x, row_rect.x, row_rect.w);
+    }
+    if (ui != NULL) nk_ui_destroy(ui);
+    return whole;
+}
+
 static void test_settings_pages(void) {
     static char dump[CASE_DUMP_CAP];
     /* The first sentence of the game page's lead; the rest is read on its own line. */
@@ -5454,16 +5519,58 @@ static void test_settings_pages(void) {
               strstr(dump, "ACE ONLY") != NULL &&
               strstr(dump, "Loading speed") != NULL,
           "Ace-only options carry a small condition tag");
+    /* #5067 (owner decision): Loading speed says it is Experimental by the tag beside its name,
+       not by a word at the start of its description, which shows only while the row has focus. */
     g_enhanced_focus_id = PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_LOAD);
     {
         bool ok = dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1200, dump, sizeof(dump));
         const char *panel = ok ? strstr(dump, "FOCUSED OPTION") : NULL;
-        const char *exp = panel != NULL ? strstr(panel, "Experimental.") : NULL;
-        const char *first = panel != NULL ? strstr(panel, "Automatic speeds up") : NULL;
-        CHECK(exp != NULL && first != NULL && exp < first,
-              "Loading speed panel description marks it Experimental before the old first words");
+        CHECK(panel != NULL && strstr(panel, "Automatic speeds up") != NULL &&
+                  strstr(panel, "Experimental.") == NULL,
+              "Loading speed's description no longer says Experimental. at its start");
     }
     g_enhanced_focus_id = 0u;
+    /* The tag stays whole beside the name at 100% and 150% text, in the stepper form too: on a
+       game's page Loading speed's four choices turn into "< value >" (#5067). */
+    {
+        static const struct { int width, height; } windows[] = {{1280, 720}, {960, 540}};
+        static const int text_sizes[] = {100, 125, 150};
+        static const struct { int part; PlayerUiEnhancedGroup tab; } parts[] = {
+            {PLAYER_PART_LOAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED},
+            {PLAYER_PART_TEXPACK, PLAYER_UI_ENHANCED_GROUP_PICTURE}};
+        static const FlowCase pages[] = {FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_TITLE};
+        const int saved = g_flow_text_size_pct;
+        bool whole = true;
+        bool load_stepper = false;
+        bool load_stepper_at_150 = false;
+        for (size_t p = 0u; p < sizeof(parts) / sizeof(parts[0]); ++p) {
+            g_enhanced_tab = parts[p].tab;
+            for (size_t g = 0u; g < sizeof(pages) / sizeof(pages[0]); ++g) {
+                for (size_t w = 0u; w < sizeof(windows) / sizeof(windows[0]); ++w) {
+                    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+                        bool stepper = false;
+                        g_flow_text_size_pct = text_sizes[t];
+                        if (!enhanced_experimental_tag_whole(pages[g], windows[w].width,
+                                                             windows[w].height, parts[p].part,
+                                                             &stepper)) {
+                            whole = false;
+                        }
+                        if (stepper && parts[p].part == PLAYER_PART_LOAD) {
+                            load_stepper = true;
+                            if (text_sizes[t] == 150) load_stepper_at_150 = true;
+                        }
+                    }
+                }
+            }
+        }
+        g_flow_text_size_pct = saved;
+        CHECK(whole, "Loading speed and Texture pack show the EXPERIMENTAL tag whole beside "
+                     "their names at every window and text size, and the panel tags them too");
+        /* Texture pack's values fit beside its name and tag at every size, so Loading speed is
+           the row whose stepper form is checked. */
+        CHECK(load_stepper && load_stepper_at_150,
+              "and the check covers Loading speed in its stepper form, at 150% text too");
+    }
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
     /* #2007: Settings has one row, which opens the page; the default and what Enhanced is live
        on that page. */
@@ -5495,16 +5602,15 @@ static void test_settings_pages(void) {
     g_enhanced_focus_id = 0u;
     CHECK(flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "SHOW NEWS: OFF"),
           "Show news is off by default");
-    /* #2007: Online mode and its Reports switch stay hidden by default. #4259: the
-       options step and the Online and developer page point to the opt-ins in Settings. */
+    /* #2007, #4834: the options step and the Online and developer page offer no Online mode
+       switch or Reports button. #4259: their one line tells the player to turn on online
+       features in Settings, never that none are built. */
     CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
               strstr(dump, "Turn on online features in Settings.") != NULL &&
               strstr(dump, "aren't built") == NULL &&
               strstr(dump, "ONLINE MODE") == NULL &&
               strstr(dump, "REPORTS:") == NULL && strstr(dump, "\"DEVELOPER MODE: ") != NULL &&
-              strstr(dump, "\"ONLINE PLAY: ") != NULL &&
-              activate_flow_button(PLAYER_UI_ID_SETTINGS_ONLINE_MODE, FLOW_SETTINGS_ONLINE).kind ==
-                  PLAYER_UI_ACTION_NONE,
+              strstr(dump, "\"ONLINE PLAY: ") != NULL,
           "Online and developer shows one plain line instead of an inert online switch");
     CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
               strstr(dump, "\"ONLINE PLAY: OFF\"") != NULL &&
@@ -5650,7 +5756,6 @@ static void test_settings_pages(void) {
         PlayerUiSettingsModel six;
         const NkUiDrawList *draw = NULL;
         static const NkUiId full_order[] = {
-            PLAYER_UI_ID_SETTINGS_ONLINE_MODE,
             PLAYER_UI_ID_SETTINGS_DEVELOPER,
             PLAYER_UI_ID_SETTINGS_DISCORD,
             PLAYER_UI_ID_SETTINGS_NICKNAME,
@@ -5671,7 +5776,6 @@ static void test_settings_pages(void) {
             set_test_viewport(ui, 1280, 800);
             memset(&six, 0, sizeof(six));
             six.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
-            six.online_mode = true;
             six.developer_mode = true;
             six.discord_available = true;
             six.discord_presence = true;
@@ -5688,7 +5792,7 @@ static void test_settings_pages(void) {
                 draw = nk_ui_end(ui);
             }
             CHECK(draw != NULL && nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
-                      strstr(dump, "\"ONLINE MODE: ON\"") != NULL &&
+                      strstr(dump, "\"ONLINE MODE") == NULL &&
                       strstr(dump, "\"ONLINE PLAY: ON (SOCOM.CC)\"") != NULL &&
                       strstr(dump, "\"DOWNLOAD COVER ART: ON\"") != NULL &&
                       strstr(dump, "\"SHOW NEWS: ON\"") != NULL &&
@@ -5713,9 +5817,9 @@ static void test_settings_pages(void) {
             nk_ui_destroy(ui);
         }
     }
-    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE_ON, dump, sizeof(dump)) &&
+    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE_NO_DISCORD, dump, sizeof(dump)) &&
               strstr(dump, "DISCORD STATUS") == NULL &&
-              activate_flow_button(PLAYER_UI_ID_SETTINGS_DISCORD, FLOW_SETTINGS_ONLINE_ON).kind ==
+              activate_flow_button(PLAYER_UI_ID_SETTINGS_DISCORD, FLOW_SETTINGS_ONLINE_NO_DISCORD).kind ==
                   PLAYER_UI_ACTION_NONE,
           "a build that can't show Discord status has no row for it");
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_DISCORD_ON, 960, 540, dump, sizeof(dump)) &&
@@ -5725,31 +5829,10 @@ static void test_settings_pages(void) {
                                                   FLOW_SETTINGS_ONLINE_DISCORD_ON),
                              PLAYER_UI_SETTINGS_TOGGLE_DISCORD),
           "a stored On keeps its Discord status row, so it can be turned off");
-    /* A stored online_mode of On still shows its switch, so it can be turned off. */
-    CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_ON, 960, 540, dump, sizeof(dump)) &&
-              strstr(dump, "Online mode is on in your settings") != NULL &&
-              settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_ONLINE_MODE,
-                                                  FLOW_SETTINGS_ONLINE_ON),
-                             PLAYER_UI_SETTINGS_TOGGLE_ONLINE),
-          "Online and developer offers the switch while the stored online mode is On");
-    CHECK(flow_row_sentence_is_beside_button(FLOW_SETTINGS_ONLINE_ON,
-                                             PLAYER_UI_ID_SETTINGS_ONLINE_MODE,
-                                             "Online mode is on in your settings"),
-          "Settings > Online keeps the stored Online mode sentence beside its button at design size");
-    CHECK(flow_case_fits(FLOW_WIZ_OPTIONS_ON, 960, 540, dump, sizeof(dump)) &&
-              strstr(dump, "Online mode is on in your settings") != NULL &&
-              wizard_op_is(activate_flow_button(PLAYER_UI_ID_WIZARD_ONLINE, FLOW_WIZ_OPTIONS_ON),
-                           PLAYER_UI_WIZARD_TOGGLE_ONLINE),
-          "the options step offers the switch while the stored online mode is On");
-    CHECK(flow_row_sentence_is_beside_button(FLOW_WIZ_OPTIONS_ON, PLAYER_UI_ID_WIZARD_ONLINE,
-                                             "Online mode is on in your settings"),
-          "wizard Options keeps the stored Online mode sentence beside its button at design size");
     CHECK(dump_flow_case(FLOW_WIZ_OPTIONS, dump, sizeof(dump)) &&
               strstr(dump, "Turn on online features in Settings.") != NULL &&
               strstr(dump, "aren't built") == NULL &&
-              strstr(dump, "ONLINE MODE") == NULL &&
-              activate_flow_button(PLAYER_UI_ID_WIZARD_ONLINE, FLOW_WIZ_OPTIONS).kind ==
-                  PLAYER_UI_ACTION_NONE,
+              strstr(dump, "ONLINE MODE") == NULL,
           "the options step shows one plain line instead of an inert online switch");
     CHECK(flow_case_fits(FLOW_PAGE_TITLE_ACE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"PLAY MODE: ACE\"") != NULL &&
@@ -8411,6 +8494,34 @@ static void test_enhanced_selected_value_styles(void) {
                     nk_ui_destroy(ui);
                     continue;
                 }
+                if (title && part == PLAYER_PART_LOAD) {
+                    /* #5067: on a game's page Loading speed's four values do not fit beside its
+                       name and its EXPERIMENTAL tag, so the row shows "< value >" (the stepper
+                       form the owner's decision names), with the value it marks in that box. */
+                    const NkUiId stepper = nk_ui_child_id(PLAYER_UI_ID_ENHANCED_PART(part), 8u);
+                    const NkUiTextRun *shown = NULL;
+                    char want[64];
+                    if (word != NULL) {
+                        (void)snprintf(want, sizeof(want), "%s", word);
+                    } else {
+                        (void)snprintf(want, sizeof(want), NK_UI_STR(ADAPTER_MODE_LIBRARY_VALUE),
+                                       k_enhanced_parts[part].value);
+                    }
+                    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                        if (draw->cmd[i].kind == NK_UI_DRAW_TEXT &&
+                            draw->cmd[i].element_id == stepper) {
+                            shown = (const NkUiTextRun *)draw->cmd[i].custom;
+                        }
+                    }
+                    (void)snprintf(message, sizeof(message),
+                                   "page %d: Loading speed at %s shows that value as \"< value >\"",
+                                   (int)g, want);
+                    CHECK(shown != NULL && shown->text != NULL && shown->length == strlen(want) &&
+                              memcmp(shown->text, want, shown->length) == 0,
+                          message);
+                    if (ui != NULL) nk_ui_destroy(ui);
+                    continue;
+                }
                 for (int box = 0; box < boxes; ++box) {
                     const bool dimmed = dimmed_row ||
                         (title && part == PLAYER_PART_LOAD && box == ACE_WAITS_CHOICE + 1);
@@ -9762,6 +9873,95 @@ static void test_online_play_picker_cut_row_click(void) {
     g_flow_text_size_pct = saved;
 }
 
+/* #5052: a pad reaches Port offset on the picker. With PPSSPP's list shown, Down from the own
+   server's row lands on Port offset and Down again on the list's first row, and Up walks back
+   the same way, both where Port offset sits beside the row and where it sits under it (a long
+   typed host stacks them). With Online play off, Up from Back lands on Port offset.
+   Failing-before: Port offset carried the own row's neighbours, so Down from the own row and Up
+   from the list's first row passed it by, and Back's Up landed on the own row. */
+static void test_online_play_port_offset_walk(void) {
+    static const char *const hosts[] = {
+        NULL, ("weekend-league-relay-for-players-who-meet-every-friday-and-sund."
+               "the-longest-host-name-this-player-accepts-for-own-serve.example")};
+    static const struct { int w; int h; } sizes[] = {{960, 540}, {1280, 720}};
+    static const int text_sizes[] = {100, 150};
+    const NkUiId own = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER;
+    const NkUiId port = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT;
+    const NkUiId listed = PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE + 5u;
+    const int saved = g_flow_text_size_pct;
+    for (size_t k = 0u; k < sizeof(hosts) / sizeof(hosts[0]); ++k) {
+        g_online_play_host = hosts[k];
+        for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+            g_flow_text_size_pct = text_sizes[t];
+            for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+                static const struct { NkUiId from; NkUiNavDir dir; int to; } steps[] = {
+                    {PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER, NK_UI_DIR_DOWN, 1},
+                    {PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT, NK_UI_DIR_DOWN, 2},
+                    {PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE + 5u, NK_UI_DIR_UP, 1},
+                    {PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT, NK_UI_DIR_UP, 0}};
+                const NkUiId lands[] = {own, port, listed};
+                const int w = sizes[z].w;
+                const int h = sizes[z].h;
+                NkUi *ui = NULL;
+                NkUiRect row;
+                NkUiRect beside;
+                char message[240];
+                bool stacked = false;
+                bool ok = flow_case_layout(FLOW_SETTINGS_ONLINE_PLAY_SERVERS, w, h, &ui) != NULL &&
+                          ui != NULL && nk_ui_element_rect(ui, own, &row) &&
+                          nk_ui_element_rect(ui, port, &beside);
+                if (ok) {
+                    stacked = beside.y >= row.y + row.h - 0.5f;
+                    /* The long host is the stacked case this test is for. */
+                    ok = hosts[k] == NULL || stacked;
+                }
+                for (size_t s = 0u; ok && s < sizeof(steps) / sizeof(steps[0]); ++s) {
+                    nk_ui_focus(ui, steps[s].from);
+                    for (int f = 0; f < 3; ++f) {
+                        (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_SERVERS, w, h);
+                    }
+                    push_nav(ui, steps[s].dir);
+                    (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_SERVERS, w, h);
+                    ok = nk_ui_focused(ui) == lands[steps[s].to];
+                    if (!ok) {
+                        fprintf(stderr, "  %s from %08X landed on %08X, not %08X\n",
+                                steps[s].dir == NK_UI_DIR_DOWN ? "Down" : "Up",
+                                (unsigned)steps[s].from, (unsigned)nk_ui_focused(ui),
+                                (unsigned)lands[steps[s].to]);
+                    }
+                }
+                (void)snprintf(message, sizeof(message),
+                               "at %d x %d, %d%% text, Port offset %s the own row: Up and Down "
+                               "walk the own row, Port offset and the list's first row in turn",
+                               w, h, text_sizes[t], stacked ? "under" : "beside");
+                CHECK(ok, message);
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+        }
+    }
+    g_online_play_host = hosts[1];
+    g_online_play_picker_off = true;
+    g_flow_text_size_pct = 100;
+    {
+        NkUi *ui = NULL;
+        bool ok = flow_case_layout(FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 1280, 720, &ui) != NULL &&
+                  ui != NULL;
+        if (ok) {
+            nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_BACK);
+            (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 1280, 720);
+            push_nav(ui, NK_UI_DIR_UP);
+            (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 1280, 720);
+            ok = nk_ui_focused(ui) == port;
+        }
+        CHECK(ok, "with Online play off and Port offset under the own row, Up from Back lands "
+                  "on Port offset");
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    g_online_play_picker_off = false;
+    g_online_play_host = NULL;
+    g_flow_text_size_pct = saved;
+}
+
 /* The text drawn for element `id` with its line breaks taken out, in `out`; false where none is
    drawn. */
 static bool draw_text_of(const NkUiDrawList *draw, NkUiId id, char *out, size_t cap) {
@@ -10760,13 +10960,11 @@ static void test_game_page_text_is_never_cut(void) {
         {FLOW_SETTINGS_ACHIEVEMENTS_CARD, NULL, 0u, "RetroAchievements' consent card", 125},
         {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, NULL, 0u, "RetroAchievements' sign-in form", 125},
         {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, NULL, 0u, "the Online play server picker", 125},
-        {FLOW_SETTINGS_ONLINE_ON, NULL, 0u, "Settings > Online with Online mode on", 125},
         {FLOW_SETTINGS_ONLINE_DISCORD_ON, NULL, 0u, "Settings > Online with Discord status on",
          125},
         {FLOW_SETTINGS_ONLINE_NO_DISCORD, NULL, 0u, "Settings > Online without Discord status",
          125},
-        {FLOW_WIZ_OPTIONS, NULL, 0u, "wizard's options", 125},
-        {FLOW_WIZ_OPTIONS_ON, NULL, 0u, "wizard's options with Online mode on", 125}
+        {FLOW_WIZ_OPTIONS, NULL, 0u, "wizard's options", 125}
     };
     int saved = g_flow_text_size_pct;
     for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
@@ -18537,7 +18735,9 @@ static bool dump_text_says(const char *dump, const char *sentence) {
 }
 
 /* Button text in draw order is the golden for each confirmation. The
-   second page action cancels without answering a launch or update prompt. */
+   second page action cancels without answering a launch or update prompt. With
+   another old version offered, the main button that queues each game's current
+   version says so rather than "Rebuild all" (#5053). */
 static void test_rebuild_choice_goldens(void) {
     static const struct {
         PlayerUiRebuildOp origin;
@@ -18547,9 +18747,11 @@ static void test_rebuild_choice_goldens(void) {
         const char *with_others;
     } goldens[] = {
         {PLAYER_UI_REBUILD_NONE, PLAYER_UI_REBUILD_ALL, PLAYER_UI_REBUILD_LATER,
-         "REBUILD ALL LATER", "REBUILD ALL LATER REBUILD EVERY OLD VERSION OF THESE GAMES"},
+         "REBUILD ALL LATER",
+         "REBUILD CURRENT VERSIONS LATER REBUILD EVERY OLD VERSION OF THESE GAMES"},
         {PLAYER_UI_REBUILD_ALL, PLAYER_UI_REBUILD_ALL, PLAYER_UI_REBUILD_NONE,
-         "REBUILD ALL CANCEL", "REBUILD ALL CANCEL REBUILD EVERY OLD VERSION OF THESE GAMES"},
+         "REBUILD ALL CANCEL",
+         "REBUILD CURRENT VERSIONS CANCEL REBUILD EVERY OLD VERSION OF THESE GAMES"},
         {PLAYER_UI_REBUILD_NONE, PLAYER_UI_REBUILD_NOW, PLAYER_UI_REBUILD_PLAY_ANYWAY,
          "REBUILD NOW PLAY ANYWAY", "REBUILD NOW PLAY ANYWAY REBUILD ALL OLD VERSIONS"},
         {PLAYER_UI_REBUILD_TITLE, PLAYER_UI_REBUILD_TITLE, PLAYER_UI_REBUILD_NONE,
@@ -18580,9 +18782,12 @@ static void test_rebuild_choice_goldens(void) {
                 (void)end_frame(ui);
             }
             (void)dump_frame(ui, dump, sizeof(dump));
-            CHECK(dump_text_says(dump, goldens[i].buttons) &&
-                  dump_text_says(dump, goldens[i].with_others) == model.offer_others,
+            CHECK(model.offer_others ? dump_text_says(dump, goldens[i].with_others)
+                                     : dump_text_says(dump, goldens[i].buttons) &&
+                                           !dump_text_says(dump, goldens[i].with_others),
                   "the confirmation offers extra packages only when another build is old");
+            CHECK(!model.offer_others || strstr(dump, "\"REBUILD ALL\"") == NULL,
+                  "with another old version offered, no button says Rebuild all");
             CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_REBUILD_PRIMARY, "extra packages are opt-in");
             nk_ui_destroy(ui);
             PlayerUiAction primary = activate_rebuild_button(PLAYER_UI_ID_REBUILD_PRIMARY, &model);
@@ -18981,6 +19186,7 @@ int main(int argc, char **argv) {
     test_build_cache_moved_tools_folder_is_whole();
     test_online_play_picker_rows();
     test_online_play_picker_cut_row_click();
+    test_online_play_port_offset_walk();
     test_online_play_own_server_shown();
     test_online_play_list_heading_gaps();
     test_online_page_on_state_and_lead();
