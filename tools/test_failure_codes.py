@@ -183,6 +183,9 @@ PLAYER_NOT_CODES = {
     # error code, which the Refresh notice replaces with its own text; neither reaches the problem report
     "COVER_ART_CLEAR_FAILED", "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "REDIRECT_REFUSED",
     "TOO_LARGE",
+    # Remove build tools with no download folder: a success the Settings notice words itself
+    # (#4798); it never reaches the problem report
+    "TOOLS_NOT_DOWNLOADED",
     # the bundled licence document the licence viewer opens (player_state.c); a file name, not a code
     "LICENSE",
     # single words. Keyboard keys, gamepad buttons and labels, and the UI test harness's tokens

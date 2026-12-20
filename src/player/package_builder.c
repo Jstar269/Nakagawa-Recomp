@@ -270,13 +270,9 @@ NkEntryKind (*package_builder_inspect_entry)(const char *, uint64_t *) = nk_plat
 #define package_builder_inspect_entry nk_platform_inspect_entry
 #endif
 
-/* The default MSYS2 UCRT64 install (docs/SETUP.md, "PATH order"): the build and its
-   preflight look in it after MSYS_PATH. */
-#if defined(_WIN32) || defined(_WIN64)
+/* The default MSYS2 UCRT64 install (docs/SETUP.md, "PATH order"): on Windows the build
+   and its preflight look in it after MSYS_PATH. Only their Windows branches read it. */
 #define PACKAGE_MSYS_DEFAULT_PREFIX "C:/msys64/ucrt64"
-#else
-#define PACKAGE_MSYS_DEFAULT_PREFIX NULL
-#endif
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 const char *package_builder_msys_default_prefix = PACKAGE_MSYS_DEFAULT_PREFIX;
 #else
