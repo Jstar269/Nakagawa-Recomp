@@ -506,6 +506,10 @@ client already speaks, so the same client serves Local play and Online play.
 - **Launch.** The launcher exports `SR_LOCAL_PLAY_HOST` (`a.b.c.d/nn`) beside `SR_ADHOC_ENABLED=1` and
   `SR_ADHOC_SERVER` (that address), empty unless this launch hosts; the runtime hosts only when the two name the
   same address. `network_mode` stays `"offline"`.
+- **Android 17.** For an app that targets Android 17, as the Android app does, Android blocks connections to the
+  home network until the player allows Nearby devices. **TURN ON** asks for it, with one sentence why; refused,
+  Local play stays on and its row says it can't connect until Nearby devices is allowed
+  ([Permissions](ANDROID_DEVELOPMENT.md#permissions-5103), [#5103](https://github.com/Jstar269/nakagawa-recomp/issues/5103)).
 
 ## Testing online features
 
