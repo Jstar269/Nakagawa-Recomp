@@ -38,8 +38,8 @@ of your own, not to build the player or run its tests). The versions are floors;
 Only to build the two showcase demos from source, add **WSL 2** with Ubuntu and **PSPDEV v20261101**; see
 [Showcase demos on Windows](#showcase-demos-on-windows-wsl-2-and-pspdev).
 
-If the build tools are missing, the player's **BUILD PACKAGE** can download the exact versions it needs, after a
-consent card lists each download ([details](#player-build-package-prerequisites)).
+If the build tools are missing, the player's **BUILD GAME** can download the exact versions it needs, after a
+consent card lists each download ([details](#player-build-game-prerequisites)).
 
 **Which PowerShell.** Type the PowerShell commands in this guide into PowerShell 7.6+ (`pwsh`). The
 build itself still calls the built-in Windows PowerShell 5.1 (`powershell.exe`) for one step,
@@ -52,7 +52,7 @@ report bundle) use PowerShell 7 (`pwsh`) when it is on `PATH` and fall back to W
 ## System requirements
 
 Measured on a Windows 11 x64 PC building and running Hot Shots Tennis with the player's
-**BUILD PACKAGE**:
+**BUILD GAME**:
 
 | | Minimum | Recommended |
 | --- | --- | --- |
@@ -542,7 +542,7 @@ Record the Wine or Proton version, the graphics driver and each step's result as
 
 Known unknowns, each to be recorded by the first run rather than assumed:
 
-- **BUILD PACKAGE.** The player compiles a game on your machine with the bundled `prereqs/` toolchain
+- **BUILD GAME.** The player compiles a game on your machine with the bundled `prereqs/` toolchain
   (`gcc.exe` and `mingw32-make.exe`). Whether that toolchain starts under Wine, and how long a build takes
   there, has not been measured.
 - **Audio and gamepads** depend on the Wine audio driver and on SDL3's gamepad support under Wine.
@@ -563,7 +563,7 @@ GPU, no audio device, no game disc.
 | The synthetic display-smoke fixture, built natively, run under Wine with `--sched` | `PASS` (`DRIVER_EXPECT_U32 ... status=PASS`) |
 | The same fixture with `--gui` in a window, and with `--sched --gui` offscreen | `PASS` |
 | Scan a folder of real discs | `NOT_RUN` (no disc; the scan is not exercised by the synthetic route) |
-| BUILD PACKAGE with the bundled `prereqs/` toolchain | `NOT_RUN` (the local ZIP has no `prereqs/`) |
+| BUILD GAME with the bundled `prereqs/` toolchain | `NOT_RUN` (the local ZIP has no `prereqs/`) |
 | Audio, gamepad, **CHECK FOR UPDATES** | `NOT_RUN` |
 | Proton | `NOT_RUN` (not installed) |
 
@@ -733,13 +733,13 @@ usable is an error, never a reason to look further. A usable
 installation contains the Vulkan headers and loader import library required by the build. Do not
 copy a patch version from another machine into setup instructions.
 
-None of this applies to **BUILD PACKAGE** from the release ZIP. The player sets `VULKAN_SDK` to the
+None of this applies to **BUILD GAME** from the release ZIP. The player sets `VULKAN_SDK` to the
 bundled `prereqs\msys64\ucrt64` folder and removes `VK_SDK_PATH`, so the title builds against the
 ZIP's own Vulkan headers and loader import library whether or not a Vulkan SDK is installed. A ZIP
 whose `prereqs` folder lacks `include\vulkan\vulkan.h` or `lib\libvulkan-1.dll.a` is refused with
 `PREREQUISITE_BUNDLE_INVALID` naming the missing file.
 
-On Windows, when **BUILD PACKAGE** puts the per-user download's `bin` first on the build child's
+On Windows, when **BUILD GAME** puts the per-user download's `bin` first on the build child's
 `PATH`, it uses that download's Vulkan headers and loader import library, even from a source
 checkout. The player sets `VULKAN_SDK` to `<data folder>\prerequisites\msys64\ucrt64` and removes
 `VK_SDK_PATH` in the child only. A checkout using your own toolchain inherits both variables unchanged.
@@ -782,7 +782,7 @@ Some folders hold a second copy of a tool that the build also calls, so the orde
   (for example, `C:/path/to/Python315/python.exe`); Make recipes and the player package builder use
   that explicit path even when MSYS2 is first on `PATH`. Run direct tooling commands through the
   same `PYTHON` path. Install the declared Python tooling dependencies before adding MSYS2 to `PATH`.
-- **The player's package build.** BUILD PACKAGE puts one UCRT64 toolchain's `bin` in front of the build
+- **The player's package build.** BUILD GAME puts one UCRT64 toolchain's `bin` in front of the build
   child's `PATH`, so Python, `mingw32-make` and `gcc` come from the same place: the release bundle, else
   the per-user download, else a system MSYS2 UCRT64 install, tried in this order: a UCRT64 `bin`
   already on `PATH`, then `MSYS_PATH`, then `C:\msys64\ucrt64`. A bundled or downloaded toolchain
@@ -1389,7 +1389,7 @@ To verify that system fonts are in place:
 3. The player checks the disc. If the game's code is encrypted, Nakagawa decrypts your own disc on your PC into that
    game's folder. If a file can't be decrypted, the player names it and the reason, and you can add a decrypted copy
    from your own disc instead.
-4. Press **BUILD PACKAGE**, then **PLAY**. If your PC doesn't have the build tools yet, consent once and the player
+4. Press **BUILD GAME**, then **PLAY**. If your PC doesn't have the build tools yet, consent once and the player
    downloads the exact versions it needs.
 
 The release ZIP includes two showcase demos that need no game files. From a checkout,
@@ -1894,9 +1894,9 @@ mingw32-make showcase showcase-smoke     # build the showcase demos (WSL 2 + PSP
 What hosted CI runs, and what each check proves, is defined in [`CI.md`](CI.md);
 the pipeline itself is described in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
-### Player BUILD PACKAGE prerequisites
+### Player BUILD GAME prerequisites
 
-**BUILD PACKAGE** in the native player re-runs this toolchain from inside the app, so
+**BUILD GAME** in the native player re-runs this toolchain from inside the app, so
 it needs all of the following:
 
 - `tools/nk_cli.py` reachable. The player searches, in order: the `NK_INSTALL_ROOT`
@@ -1910,18 +1910,18 @@ it needs all of the following:
   the build child; it never edits system `PATH` or the registry. A relative `PATH`
   entry is skipped, because it names a folder under the one the player started from.
 - On a Windows release install (the player in `bin/` with `source/` beside it, from the
-  ZIP or the installer), BUILD PACKAGE and **Report a problem** run only the release's
+  ZIP or the installer), BUILD GAME and **Report a problem** run only the release's
   own Python in `prereqs/` or the one the player downloaded into its data folder. They
   never start a Python named by `PYTHON`, found in `C:\msys64` or found on `PATH`, not
   even to check its version ([#3749](https://github.com/Jstar269/nakagawa-recomp/issues/3749)).
-  Without one of their own, BUILD PACKAGE offers the download and **Report a problem**
+  Without one of their own, BUILD GAME offers the download and **Report a problem**
   says that Python isn't available. A source checkout keeps the full search.
 - PowerShell for the asset-copy step, which uses `powershell.exe` (5.1) through
   `POWERSHELL` in the `Makefile`. Windows' own `tar.exe` (in `System32`) unpacks the
   downloaded Python archive, so nothing needs installing for either.
 
 A release folder can carry the pinned prerequisites itself, in `prereqs/` beside `bin/` and
-`source/` ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)). BUILD PACKAGE
+`source/` ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)). BUILD GAME
 then uses that folder ahead of `PATH` and the per-user download, so it shows no consent card
 and opens no network connection. Before each build the player checks the folder against
 `source/assets/prereq_manifest.json`: `prereqs/installed.json` must record exactly the pinned
@@ -1932,10 +1932,10 @@ its recorded size. A folder that fails the check is refused with
 downloaded in its place: extract the release zip again into a short folder path. The player
 does not hash the bundled files, about 7,600 files and 700 MB, because that would hold BUILD
 PACKAGE for seconds; packaging verifies them. **Settings → Third-party notices** then lists the
-bundled components; **Open licence texts** opens `prereqs/notices`. **Remove build tools** never
+bundled components; **Open license texts** opens `prereqs/notices`. **Remove build tools** never
 touches `prereqs/`.
 
-When a pinned Windows prerequisite is missing, BUILD PACKAGE opens one consent
+When a pinned Windows prerequisite is missing, BUILD GAME opens one consent
 card showing each component's name, version, source host, download size, and
 licence, plus the total. Nothing is downloaded until **DOWNLOAD** is selected;
 the answer applies only to that build. If CPython is missing, the native player
@@ -1991,7 +1991,7 @@ kept from a refused archive.
 
 Downloaded tools, verified archives and extracted licence texts live under the active Nakagawa data folder
 in `prerequisites/`. **Settings > Third-party notices** lists components, versions and licences;
-**Open licence texts** opens the notice folder when tools are listed. To remove downloaded tools, open
+**Open license texts** opens the notice folder when tools are listed. To remove downloaded tools, open
 **Settings > Build tools and cache > Remove build tools**, then choose **Remove tools** on the confirmation
 card. If a download or install is running, wait for it to finish or cancel it first. If a package is building,
 wait for the build to finish. Removal does not touch bundled tools, the library, disc images, saves or built
@@ -2023,7 +2023,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 
 | What | Host | When | Controlled by |
 | --- | --- | --- | --- |
-| Build-tool download | `www.python.org`, `repo.msys2.org` (HTTPS) | Only after you select **DOWNLOAD** on the BUILD PACKAGE consent card, which BUILD FOR ANDROID opens too when the tools are missing | That consent card, per build |
+| Build-tool download | `www.python.org`, `repo.msys2.org` (HTTPS) | Only after you select **DOWNLOAD** on the BUILD GAME consent card, which BUILD FOR ANDROID opens too when the tools are missing | That consent card, per build |
 | Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default) | That button, and that switch |
 | Update download | `github.com`, which redirects to `release-assets.githubusercontent.com` (HTTPS) | Only after a check finds a newer version and you select **DOWNLOAD** | That button, per download |
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |

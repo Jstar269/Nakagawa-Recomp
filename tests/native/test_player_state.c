@@ -5983,41 +5983,54 @@ static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidI
         bool kept = shared || report->library_shared; /* Remove keeps a shared package */
         bool steps = result == NK_ANDROID_INBOX_DIFFERENT && !kept;
         assert((notice.steps != NULL) == steps && (notice.before != NULL) == steps);
+        /* Each message is its catalog row, and one literal fragment per message pins what it
+           promises, so a rewording that drops the promise fails here too (#5122). */
+        assert(strstr(notice.state, "Your installed build is unchanged."));
         if (steps) {
-            assert(strcmp(notice.before, NK_UI_EN_TITLE_INBOX_BEFORE) == 0);
-            assert(strcmp(notice.steps, NK_UI_EN_TITLE_INBOX_STEPS) == 0);
+            assert(strcmp(notice.before, NK_UI_EN_TITLE_INBOX_BEFORE) == 0 &&
+                   strstr(notice.before, "Your saves are kept."));
+            assert(strcmp(notice.steps, NK_UI_EN_TITLE_INBOX_STEPS) == 0 &&
+                   strstr(notice.steps, "no delete options ticked"));
             assert(!strstr(notice.steps, "both") && !strstr(notice.before, "both"));
         }
         switch (result) {
         case NK_ANDROID_INBOX_DIFFERENT:
-            assert(strcmp(notice.state, NK_UI_EN_TITLE_INBOX_DIFFERENT) == 0);
-            assert(kept ? notice.reason && strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_BLOCKED_SHARED) == 0
+            assert(strcmp(notice.state, NK_UI_EN_TITLE_INBOX_DIFFERENT) == 0 &&
+                   strstr(notice.state, "different build"));
+            assert(kept ? notice.reason && strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_BLOCKED_SHARED) == 0 &&
+                              strstr(notice.reason, "same disc ID")
                         : !notice.reason);
             break;
         case NK_ANDROID_INBOX_BLOCKED:
             /* Only the record's formatting may differ: the build is not called different. */
             assert(strcmp(notice.state, NK_UI_EN_TITLE_INBOX_BLOCKED) == 0 &&
                    !strstr(notice.state, "different") && notice.reason &&
-                   strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_BLOCKED_RECORD) == 0);
+                   strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_BLOCKED_RECORD) == 0 &&
+                   strstr(notice.reason, "record of your disc"));
             break;
         case NK_ANDROID_INBOX_ARRIVING:
             assert(strstr(notice.state, "missing or still changing") && !notice.reason);
             break;
         case NK_ANDROID_INBOX_UNUSABLE:
             assert(strcmp(notice.state, NK_UI_EN_TITLE_INBOX_UNUSABLE) == 0 &&
+                   strstr(notice.state, "damaged or incomplete") &&
                    !strstr(notice.state, "this version of the app cannot use it") && !notice.reason);
             break;
         case NK_ANDROID_INBOX_UNKNOWN:
             /* Any doubt: one wording that asks for nothing, and why. */
             assert(strcmp(notice.state, NK_UI_EN_TITLE_INBOX_UNKNOWN) == 0 &&
+                   strstr(notice.state, "no steps are shown") &&
                    !strstr(notice.state, "Remove") && notice.reason);
             if (report->doubt == NK_ANDROID_INBOX_DOUBT_AFTER)
-                assert(strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_UNKNOWN_AFTER) == 0);
+                assert(strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_UNKNOWN_AFTER) == 0 &&
+                       strstr(notice.reason, "adding the disc again"));
             else if (report->doubt == NK_ANDROID_INBOX_DOUBT_INSTALLED)
-                assert(strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_UNKNOWN_INSTALLED) == 0);
+                assert(strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_UNKNOWN_INSTALLED) == 0 &&
+                       strstr(notice.reason, "list of its files is missing or damaged"));
             else
                 assert(report->doubt == NK_ANDROID_INBOX_DOUBT_READ &&
-                       strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_UNKNOWN_READ) == 0);
+                       strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_UNKNOWN_READ) == 0 &&
+                       strstr(notice.reason, "checks again"));
             break;
         default:
             assert(false);
@@ -21358,10 +21371,15 @@ static void test_graphics_preset_twin_refusal(const char *event_path) {
         producer_event[n] = '\0';
         refusal = producer_event;
     }
+#if NK_UI_ALTERNATE_CATALOG
     char expected[512];
     const int expected_len = snprintf(expected, sizeof(expected), NK_UI_STR(SETTINGS_PRESET_TWIN_REFUSED),
                                      "Ultra", NK_UI_STR(SETTINGS_PRESET_TWIN_FORMAT_REFUSED));
     assert(expected_len > 0 && (size_t)expected_len < sizeof(expected));
+#else
+    const char *expected =
+        "Ultra stays selected. Full 32-bit color is off: this GPU cannot copy its color and depth buffers. This session uses native color.";
+#endif
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
     PlayerApp *loaded = (PlayerApp *)calloc(1, sizeof(*loaded));
     PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
