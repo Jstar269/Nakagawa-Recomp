@@ -361,7 +361,7 @@ add_executable(test_player_state
     # manifest failure) are compiled into this test's own copies of the five core files that
     # hold them, as the Makefile's PLAYER_STATE_TEST_BIN_CMD does. Their symbols resolve here
     # first, so the static nakagawa_core never contributes its seam-free copies of these five
-    # objects.
+    # objects. The platform file is added the same way below.
     src/core/nk_title_manifest.c
     src/core/nk_zip.c
     src/core/nk_launch.c
@@ -383,6 +383,14 @@ target_compile_definitions(test_player_state PRIVATE
 target_link_libraries(test_player_state PRIVATE nakagawa_core)
 if(WIN32)
     target_link_libraries(test_player_state PRIVATE winhttp bcrypt ws2_32)
+endif()
+# The placeholder-program spawn guard (#4854) is a seam in the platform file, so this test
+# builds its own copy of that file too, as PLAYER_STATE_TEST_BIN_CMD does with
+# $(PLAYER_PLAT_SOURCES); the static nakagawa_core's seam-free copy is then never pulled in.
+if(WIN32)
+    target_sources(test_player_state PRIVATE src/core/nk_platform_win32.c)
+else()
+    target_sources(test_player_state PRIVATE src/core/nk_platform_posix.c)
 endif()
 add_test(NAME player_state_test COMMAND test_player_state)
 # The sample player state uses a source-relative fixture path, so this CTest
