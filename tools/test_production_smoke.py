@@ -1634,7 +1634,7 @@ class TestProductionSmokePackage(unittest.TestCase):
         self.assertEqual(report.get("optimization"),
                          {"recomp_opt": package_cache.PACKAGE_RECOMP_OPT, "fallback_units": []})
         self.assertIn("fonts: import your own PSP fonts; the public PGF reader is available for supported inputs (#474)", report.get("limits", []))
-        self.assertIn("PGD-protected data: unavailable; broader ISO-to-Play support is in the works (#308)", report.get("limits", []))
+        self.assertIn("PGD-protected data: console-bound PGD is unsupported; PGD on your own disc image is read in memory automatically (#4908)", report.get("limits", []))
 
     def test_bad_executable_is_rejected_with_a_named_reason(self):
         bad_elf = self.root / "bad.elf"
@@ -6714,7 +6714,7 @@ class TestProductStatusCopy(unittest.TestCase):
             cli_source,
         )
         self.assertIn(
-            "PGD-protected data: unavailable; broader ISO-to-Play support is in the works.",
+            "PGD-protected data: console-bound PGD is unsupported; PGD on your own disc image is read in memory automatically.",
             cli_source,
         )
         report_source = self._source("tools/title_codegen_plan.py")
@@ -6724,7 +6724,7 @@ class TestProductStatusCopy(unittest.TestCase):
             report_source,
         )
         self.assertIn(
-            "PGD-protected data: unavailable; broader ISO-to-Play support is in the works (#308)",
+            "PGD-protected data: console-bound PGD is unsupported; PGD on your own disc image is read in memory automatically (#4908)",
             report_source,
         )
         self.assertNotIn("public font reader in the works (#349)", report_source)

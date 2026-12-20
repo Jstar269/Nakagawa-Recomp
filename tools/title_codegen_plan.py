@@ -2912,7 +2912,7 @@ def build_package(
         backends_mode = "public"
         backend_limits = [
             "fonts: import your own PSP fonts; the public PGF reader is available for supported inputs (#474)",
-            "PGD-protected data: unavailable; broader ISO-to-Play support is in the works (#308)",
+            "PGD-protected data: console-bound PGD is unsupported; PGD on your own disc image is read in memory automatically (#4908)",
         ]
         from package_notices import runtime_source_commit
         # The runtime source commit as the install record (or the checkout) records
