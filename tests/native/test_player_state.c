@@ -5002,6 +5002,47 @@ static void test_dropped_files_are_queued_and_summarised(void) {
     printf("[PLAYER_STATE_TEST] dropped files are queued and summarised PASS\n");
 }
 
+/* #4989: a drop still arriving hands out nothing; once it finishes, the whole batch is taken,
+   filtered as one, so no file of an unfinished batch is ever half-added. */
+static void test_unfinished_drop_waits_until_finished(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    char path[NK_MAX_PATH];
+    char dir[NK_MAX_PATH - 16];
+    char one[NK_MAX_PATH], two[NK_MAX_PATH], text[NK_MAX_PATH];
+    const char sep = nk_platform_path_separator();
+    assert(app != NULL);
+    snprintf(dir, sizeof(dir), "%s%cdrops-unfinished", native_test_get_root(), sep);
+    assert(nk_platform_mkdir_p(dir));
+    snprintf(one, sizeof(one), "%s%cone.iso", dir, sep);
+    snprintf(two, sizeof(two), "%s%ctwo.iso", dir, sep);
+    snprintf(text, sizeof(text), "%s%cnotes.txt", dir, sep);
+    write_text_file(one, "x");
+    write_text_file(two, "x");
+    write_text_file(text, "not a disc");
+
+    app->active_view = VIEW_LIBRARY;
+    player_app_drop_begin(app);
+    player_app_drop_add(app, text);
+    player_app_drop_add(app, one);
+    /* Files are still arriving: nothing is taken, not even the first one queued. */
+    assert(app->drop_active && app->drop_count == 2u);
+    assert(!player_app_drop_take(app, path, sizeof(path)));
+    assert(app->drop_next == 0u);
+    /* A lone file a host sends without its own begin joins the batch still open. */
+    player_app_drop_add(app, two);
+    assert(!player_app_drop_take(app, path, sizeof(path)));
+    assert(app->drop_next == 0u && app->drop_count == 3u);
+    /* Once it finishes, the batch is taken in drop order, the text file skipped and named. */
+    player_app_drop_finish(app);
+    assert(!app->drop_active);
+    assert(strstr(app->drop_notice, "notes.txt") != NULL);
+    assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, one) == 0);
+    assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, two) == 0);
+    assert(!player_app_drop_take(app, path, sizeof(path)));
+    free(app);
+    printf("[PLAYER_STATE_TEST] an unfinished drop waits until it finishes PASS\n");
+}
+
 /* #4737: a synthetic path of exactly `length` bytes ending in `name`, as no real drag makes. */
 static void make_long_drop_path(char *out, size_t out_size, size_t length, const char *name) {
     size_t tail = strlen(name);
@@ -28431,6 +28472,7 @@ int main(int argc, char **argv) {
     test_link_and_library_failures_are_cards();
     test_user_folders_open_from_settings();
     test_dropped_files_are_queued_and_summarised();
+    test_unfinished_drop_waits_until_finished();
     test_dropped_file_with_long_path_is_refused_by_name();
     test_platform_seam_answers_for_this_host();
     test_platform_cards_name_this_platform();
