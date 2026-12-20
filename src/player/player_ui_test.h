@@ -41,6 +41,13 @@ typedef struct PlayerUiTestLaunch {
     uint32_t slow_start_ms;
 } PlayerUiTestLaunch;
 
+/* One request in the form of package_builder.h's single-request native transport:
+   RetroAchievements' leg (player_ach_http_thread_main) sends through it. */
+typedef bool (*PlayerUiTestHttpRequest)(void *options, const char *url,
+                                        const char *allowed_hosts, const char *method,
+                                        const char *content_type, const void *body,
+                                        size_t body_size, PackageHttpResponse *response);
+
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
 
 /* Harness actions, carried in SDL_EVENT_USER's code. */
@@ -247,6 +254,15 @@ PackageHttpOpen player_ui_test_cover_art_transport(void);
 PackageHttpOpen player_ui_test_adhoc_list_transport(void);
 PackageHttpOpen player_ui_test_cheat_db_transport(void);
 PackageHttpOpen player_ui_test_news_transport(void);
+/* RetroAchievements (#4760): every request answered from NK_UI_TEST_ACH_DIR's files, never
+   sent; whether that folder is named, so the run lets the client start against them; and the
+   token kept in the run's memory, never in the PC's credential store. */
+PlayerUiTestHttpRequest player_ui_test_achievements_transport(void);
+bool player_ui_test_achievements_from_files(void);
+bool player_ui_test_credential_read(char *username, size_t username_size, char *token,
+                                    size_t token_size);
+bool player_ui_test_credential_write(const char *username, const char *token);
+bool player_ui_test_credential_delete(void);
 bool player_ui_test_update_signing_keys(NkUpdateSigningKeys *out, bool *handled);
 
 #else /* shipped player: the hooks do nothing */
@@ -381,6 +397,20 @@ static inline PackageHttpOpen player_ui_test_cover_art_transport(void) { return 
 static inline PackageHttpOpen player_ui_test_adhoc_list_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_cheat_db_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_news_transport(void) { return NULL; }
+static inline PlayerUiTestHttpRequest player_ui_test_achievements_transport(void) {
+    return NULL;
+}
+static inline bool player_ui_test_achievements_from_files(void) { return false; }
+static inline bool player_ui_test_credential_read(char *username, size_t username_size,
+                                                  char *token, size_t token_size) {
+    (void)username; (void)username_size; (void)token; (void)token_size;
+    return false;
+}
+static inline bool player_ui_test_credential_write(const char *username, const char *token) {
+    (void)username; (void)token;
+    return false;
+}
+static inline bool player_ui_test_credential_delete(void) { return false; }
 static inline bool player_ui_test_update_signing_keys(NkUpdateSigningKeys *out, bool *handled) {
     (void)out;
     *handled = false;

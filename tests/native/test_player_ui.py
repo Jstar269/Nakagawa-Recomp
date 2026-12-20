@@ -6014,6 +6014,128 @@ class NativePlayerUiTests(unittest.TestCase):
                          ["achievements_sign_in", "online_settings"],
                          "the editor's Cancel stays on the page; CANCEL returns to settings")
 
+    # #4760: a run that names NK_UI_TEST_ACH_DIR answers RetroAchievements' requests from that
+    # folder's files. The account and its token are made up for the test.
+    ACH_TOKEN = "Fixture0Token000"
+    ACH_LOGIN_OK = json.dumps({"Success": True, "User": "player_one", "Token": ACH_TOKEN,
+                               "Score": 0, "SoftcoreScore": 0, "Messages": 0}).encode()
+    ACH_SIGN_IN_REQUEST = re.compile(
+        r"method=POST url=https://retroachievements\.org/dorequest\.php "
+        r"allow=retroachievements\.org content_type=application/x-www-form-urlencoded "
+        r"user_agent=NakagawaRecomp/\S+ \([^()]+\) rcheevos/\S+ fields=r,u,p")
+
+    @staticmethod
+    def achievements_statuses(run: dict[str, object]) -> list[str]:
+        """Each RetroAchievements status line a run showed, decoded, in order."""
+        return [bytes.fromhex(status).decode("utf-8") for status in re.findall(
+            r"\[PLAYER_UI_TEST\] achievements frame=\d+ enabled=\d status_hex=([0-9a-f]+)",
+            str(run["stdout"]))]
+
+    def achievements_switch_steps(self) -> tuple[str, ...]:
+        """Settings, then Online and developer, then a press on the Achievements switch."""
+        return (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
+                ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
+                ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS)) +
+                ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
+
+    def achievements_sign_in_from_files(self, answer: bytes | None,
+                                        final_url: str | None = None) -> dict[str, object]:
+        """One run (#4760): the Achievements switch, AGREE, then the sign-in form filled in and
+        sent. The sign-in's answer is the file login2.json holding answer (no file when None);
+        final_url, when given, is where the transport says the answer came from. The run sends
+        one request, prints neither the password nor the token, and finds no token stored."""
+        steps = self.achievements_switch_steps() + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
+                             "WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000",
+                             "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
+                             "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
+                             "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200",
+                             "KEY_RETURN", "WAIT_MS=2000")
+        with tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+            folder = Path(tmp)
+            if answer is not None:
+                (folder / "login2.json").write_bytes(answer)
+            env = {"NK_UI_TEST_ACH_DIR": str(folder)}
+            if final_url is not None:
+                env["NK_UI_TEST_ACH_FINAL_URL"] = final_url
+            run = self.next_ui_run("settings", steps, env_extra=env)
+        stdout = str(run["stdout"])
+        requests = re.findall(r"\[PLAYER_UI_TEST\] ach_request (.*)", stdout)
+        self.assertEqual(len(requests), 1, f"one sign-in sends one request: {requests}")
+        self.assertRegex(requests[0], r"\A" + self.ACH_SIGN_IN_REQUEST.pattern + r"\Z",
+                         "the sign-in's POST to the API host, only that host allowed, with the "
+                         "form's content type and the client's user agent")
+        for secret in ("hunter2", self.ACH_TOKEN):
+            self.assertNotIn(secret, stdout, "no password or token is printed")
+            self.assertNotIn(secret.encode().hex(), stdout, "nor its bytes")
+        self.assertIn("[PLAYER_UI_TEST] ach_credential read=0", stdout,
+                      "AGREE asks the run's own store for a token, and it holds none")
+        return run
+
+    def test_next_ui_achievements_sign_in_runs_the_players_request_leg(self) -> None:
+        """#4760: a run that names NK_UI_TEST_ACH_DIR turns RetroAchievements on and signs in
+        through the player's own request leg (player_ach_http_thread_main). Its one request is
+        answered from that folder's files, so nothing is sent, and the token is kept in the run's
+        memory, not the PC's credential store. An answer the transport says came from another
+        host, one over the 4 MiB limit, a refusal, a web page and no answer at all each fail the
+        sign-in and store nothing. The first two hold a good answer, so only the leg's own checks
+        refuse them; the same answer from another address on the API host is taken. Without
+        NK_UI_TEST_ACH_DIR a run that offers the switch still refuses it and sends nothing.
+
+        Failing before: a UI regression run refused AGREE ("RetroAchievements is not available in
+        a UI regression run."); the leg had no seam and could only send through WinHTTP; and on
+        a PC without a credential store the switch was not offered at all."""
+        signed_in = self.achievements_sign_in_from_files(self.ACH_LOGIN_OK)
+        self.assertEqual(self.achievements_statuses(signed_in),
+                         ["Sign in to connect.", "Signing in.", "Signed in."])
+        self.assertIn("[PLAYER_UI_TEST] ach_credential write=1 token_bytes=16",
+                      str(signed_in["stdout"]), "the server's token is kept, in the run's memory")
+        self.assertEqual([view for view, _ in self.screens(signed_in)][-2:],
+                         ["achievements_sign_in", "online_settings"],
+                         "the sign-in form closes once it has done its work")
+        settings = signed_in.get("settings") or {}
+        assert isinstance(settings, dict)
+        self.assertIs(settings.get("achievements_enabled"), True,
+                      "AGREE turned the switch on, and it was saved")
+
+        same_host = self.achievements_sign_in_from_files(
+            self.ACH_LOGIN_OK, final_url="https://retroachievements.org/API/dorequest.php")
+        self.assertEqual(self.achievements_statuses(same_host)[-1], "Signed in.",
+                         "an answer from the API host itself is taken")
+
+        failed = ["Sign in to connect.", "Signing in.",
+                  "Sign-in failed. Check the account or connection."]
+        refused = json.dumps({"Success": False, "Code": "invalid_credentials", "Status": 401,
+                              "Error": "Invalid User/Password combination. Please try again."})
+        cases: dict[str, tuple[bytes | None, str | None]] = {
+            "from another host": (self.ACH_LOGIN_OK,
+                                  "https://retroachievements.org.example/dorequest.php"),
+            "over the limit": (self.ACH_LOGIN_OK + b" " * (4 * 1024 * 1024), None),
+            "refused": (refused.encode(), None),
+            "a web page": (b"<!DOCTYPE html><html><body>Not here</body></html>", None),
+            "none": (None, None),
+        }
+        for label, (answer, final_url) in cases.items():
+            with self.subTest(answer=label):
+                run = self.achievements_sign_in_from_files(answer, final_url)
+                self.assertEqual(self.achievements_statuses(run), failed)
+                self.assertNotIn("ach_credential write", str(run["stdout"]),
+                                 "nothing is stored")
+                self.assertEqual([view for view, _ in self.screens(run)][-1],
+                                 "achievements_sign_in", "the form stays open to try again")
+
+        # The edge: the switch offered by NK_UI_TEST_ACHIEVEMENTS and saved on, so the press is
+        # Off, with no NK_UI_TEST_ACH_DIR.
+        refused_run = self.next_ui_run(
+            "settings", self.achievements_switch_steps() + ("WAIT_MS=300",),
+            settings={"achievements_enabled": True},
+            env_extra={"NK_UI_TEST_ACHIEVEMENTS": "signed-in"})
+        self.assertEqual(
+            self.achievements_statuses(refused_run),
+            ["Signed in.", "RetroAchievements is not available in a UI regression run."],
+            "without NK_UI_TEST_ACH_DIR the regression run still refuses the switch")
+        self.assertNotIn("[PLAYER_UI_TEST] ach_", str(refused_run["stdout"]),
+                         "and nothing is sent or stored")
+
     # #1316: why a title earns nothing (player_state.c achievements_block_reason).
     # The page's notice heading says "No achievements this session"; the reason does not repeat it.
     ACHIEVEMENTS_CHEATS_REASON = "Cheats are on, and a changed game earns nothing."
