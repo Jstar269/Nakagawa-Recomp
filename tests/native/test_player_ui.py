@@ -1428,6 +1428,22 @@ class LauncherControllerSelectionWiringSourceTests(unittest.TestCase):
                          "the launcher dispatches events somewhere the stale check does not guard")
 
 
+class ControlsPadWordsWiringSourceTests(unittest.TestCase):
+    """#4987: the Controls page names pad inputs in the words of the pad its glyphs show. No
+    harness attaches a pad of a known family to the launcher, so this pin reads the adapter. The
+    words are tested in test_input_settings.c (test_binding_words_follow_the_pad)."""
+
+    def test_the_page_names_inputs_in_the_pads_words(self) -> None:
+        adapter = _c_code("src/player/ui/player_ui_nk.c")
+        render = _c_function_body(adapter, "player_ui_render_controller")
+        call = re.search(r"input_settings_set_pad_names\(&app->input_settings,\s*player_ui_pad_names\("
+                         r"nk_ui_input_pad_prompt_style\(&player->input\.input\)\)\);", render)
+        if call is None:
+            self.fail("the Controls page no longer gives the input settings the pad's family")
+        self.assertLess(call.start(), render.index("input_settings_format_binding("),
+                        "the binding words are formatted before the page names the pad")
+
+
 class LegacyRendererSourceTests(unittest.TestCase):
     """The old renderer is gone (#2071): nk_ui is the launcher, with no switch back."""
 

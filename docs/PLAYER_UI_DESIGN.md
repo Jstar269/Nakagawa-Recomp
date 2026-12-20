@@ -1039,8 +1039,10 @@ on MOUSE AIM. The settings are the keyboard and mouse's: RESET TO DEFAULTS with 
 100%, and with CONTROLLER shown leaves it as set. Every row shows whole in every launcher window at every text size
 (`test_controller_mouse_aim`).
 
-A host input is named by the label a pad prints on it, with its other common name in brackets (`A (Cross)`,
-`LB (L1)`, `RT (R2)`), and a key pair of one modifier reads as the modifier alone (`Shift` for Left and Right Shift), so
+A host input is named by the label the pad shown prints on it, as the pause menu's Controls table names it (#4987):
+`Cross`, `L1` and `L2` on a PlayStation-type pad, `A`, `LB` and `LT` on an Xbox-type one, `B`, `L` and `ZL` on a
+Switch-type one. A pad of no known family gets the label with its other common name in brackets (`A (Cross)`,
+`LB (L1)`, `RT (R2)`). A key pair of one modifier reads as the modifier alone (`Shift` for Left and Right Shift), so
 every default binding, two inputs included, and any one input fit their button whole: at most 20 characters
 (`INPUT_SETTINGS_BINDING_TEXT_MAX`), the width `test_binding_labels_fit` checks at every launcher size. The margin
 leaves room for the prompt glyph beside the binding (#1299).
