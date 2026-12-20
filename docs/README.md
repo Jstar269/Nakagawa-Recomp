@@ -266,7 +266,7 @@ Every substantial document carries one status.
 | `COMPILER_COMPARISON.md` | CURRENT | GCC/Clang and default/lld experiment results; correctness veto governs performance reporting (#317) |
 | `HARDWARE_ORACLE.md` | CURRENT | Bounded proposal + measured-cells index; trace oracle unbuilt |
 | `HARDWARE_RUNNER_AUTONOMY.md` | CURRENT | Runner autonomy design; simulated-transport conformance suite and the one-command matrix; PSP-side framed runner unbuilt |
-| `PROVENANCE_MERGE_GATE.md` | CURRENT | Merge-path provenance control (observation mode) |
+| `PROVENANCE_MERGE_GATE.md` | CURRENT | Merge-path provenance control, judged by the Trusted CI verdict |
 | `PUBLICATION_READINESS.md` | CURRENT | Publication gates incl. the trusted refresh workflow |
 | `PUBLIC_SOURCE_PROFILE.md` | CURRENT | Include/exclude policy explanation |
 | `PROJECT_MODEL.md` | CURRENT | Repository and project model |

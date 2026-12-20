@@ -6036,6 +6036,74 @@ class AptInstallHelperTests(unittest.TestCase):
         self.assertIn("libc6-dev-i386", native_text)
         self.assertIn("set -euo pipefail", native_text)
 
+    # A line that runs apt itself, outside a comment: apt-get, or apt with an install or index command.
+    _APT_RUN = re.compile(r"(?m)^[^#\n]*(\bapt-get\b|\bapt\s+(-\S+\s+)*(install|update|upgrade|full-upgrade)\b)")
+
+    @staticmethod
+    def _without_the_helper(text: str) -> str:
+        """The file with the workflow-level NK_APT_INSTALL body taken out: that body is the one place that
+        runs apt-get."""
+        lines = text.splitlines()
+        if "  NK_APT_INSTALL: |" not in lines:
+            return text
+        start = lines.index("  NK_APT_INSTALL: |")
+        end = start + 1
+        while end < len(lines) and (not lines[end].strip() or lines[end].startswith("    ")):
+            end += 1
+        return "\n".join(lines[:start] + lines[end:])
+
+    def test_no_workflow_runs_apt_outside_the_helper(self) -> None:
+        """#4590: the Linux candidate build in provenance-attestation.yml ran apt-get itself, so a slow or
+        failing default mirror failed the release attestation where ci.yml moves on to another mirror. The
+        check used to read ci.yml only; it now reads every workflow and action."""
+        for sample in ("          sudo timeout 900 apt-get install -y --no-install-recommends \\",
+                       "          sudo timeout 300 apt-get update",
+                       "          sudo apt-get install -y --no-install-recommends minisign > /dev/null",
+                       "          sudo apt install -y xvfb", "      run: sudo apt -qq update"):
+            with self.subTest(sample=sample):
+                self.assertRegex(sample, self._APT_RUN)
+        for sample in ("          # apt-get update fails when any source fails", 'bash -c "$NK_APT_INSTALL" nk-apt-install x',
+                       "| sudo tee /etc/apt/apt.conf.d/80-ci-apt-cache >/dev/null"):
+            with self.subTest(sample=sample):
+                self.assertNotRegex(sample, self._APT_RUN)
+        files = sorted((ROOT / ".github").rglob("*.yml")) + sorted((ROOT / ".github").rglob("*.yaml"))
+        self.assertIn(ROOT / ".github" / "workflows" / "provenance-attestation.yml", files)
+        for path in files:
+            with self.subTest(file=path.relative_to(ROOT).as_posix()):
+                self.assertIsNone(self._APT_RUN.search(self._without_the_helper(path.read_text(encoding="utf-8"))))
+
+    def test_every_workflow_that_calls_the_helper_carries_ci_yml_s_copy(self) -> None:
+        """A second copy of the helper is ci.yml's, byte for byte, with the same mirror list, so a fix to
+        one cannot leave the other behind."""
+        invocation = 'bash -c "$NK_APT_INSTALL" nk-apt-install'
+        callers = [path.name for path in sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+                   if invocation in _uncommented(path.read_text(encoding="utf-8"))]
+        self.assertIn("ci.yml", callers)
+        self.assertIn("provenance-attestation.yml", callers)
+        for name in callers:
+            for key in ("NK_APT_INSTALL", "NK_APT_MIRRORS"):
+                with self.subTest(workflow=name, key=key):
+                    self.assertEqual(_workflow_env_value(name, key), _workflow_env_value("ci.yml", key))
+
+    def test_the_linux_candidate_build_installs_through_the_helper(self) -> None:
+        """#4590: the release's Linux bundle installs its build packages the way ci.yml does."""
+        job = _workflow_job_blocks("provenance-attestation.yml")["candidate_linux_binary_l2"]
+        step = _ci_step(job, "Install the build tools and the desktop development packages")
+        assert step is not None
+        text = "\n".join(step)
+        command = " ".join(line.strip().rstrip("\\").strip() for line in _uncommented(text).splitlines())
+        self.assertIn('bash -c "$NK_APT_INSTALL" nk-apt-install --no-install-recommends build-essential cmake', command)
+        # The packages that decide the SDL3 build's desktop backends (#4055) are all still named.
+        for package in ("libwayland-dev", "libdecor-0-dev", "libpipewire-0.3-dev", "libpulse-dev", "libasound2-dev",
+                        "libudev-dev", "libdbus-1-dev", "libibus-1.0-dev", "libxkbcommon-dev", "libvulkan-dev"):
+            with self.subTest(package=package):
+                self.assertIn(f" {package}", command)
+        self.assertIn("set -euo pipefail", text)
+        self.assertNotIn("continue-on-error", text)
+        # The step's own limit, like the native install's in ci.yml, ends a hung unpack that the
+        # helper's attempts do not bound.
+        self.assertIn("timeout-minutes: 30", text)
+
 
 class Gcc16CanaryWiringTests(unittest.TestCase):
     """linux_gcc16 runs a released GCC 16 beside native_tools, fully pinned, and blocks nothing.
