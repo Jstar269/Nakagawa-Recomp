@@ -6443,16 +6443,7 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
             "The app-data log folder could not be created. Free disk space or check permissions, then retry.");
         return;
     }
-    app->prerequisite_session_generation = app->build_session.session_generation;
-    NkResult result = package_builder_start_prerequisite_fetch(
-        &app->build_session, python_path, cli_path, data_root, log_dir,
-        app->prerequisite_bootstrap_ready);
-    if (result != NK_OK) {
-        player_app_prereq_start_failed(app, &app->build_session);
-        return;
-    }
-    app->prerequisite_fetcher_started = true;
-    app->prerequisites.current_item[0] = '\0';
+    (void)player_app_prereq_start_fetch(app, python_path, cli_path, data_root, log_dir);
 }
 
 static void player_update_prerequisite_operation(PlayerApp *app) {
