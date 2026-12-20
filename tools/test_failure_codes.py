@@ -594,6 +594,26 @@ def _c_tokens(text: str) -> list[str]:
 _C_NOT_CALLS = frozenset({"if", "for", "while", "switch", "return"})
 
 
+def _c_initializer_brace(tokens: list[str], brace: int) -> bool:
+    """Distinguish an initializer list from the start of a statement block."""
+    if brace == 0:
+        return False
+    before = tokens[brace - 1]
+    if before in {"=", ",", "{"}:
+        return True
+    if before != ")":
+        return False
+    # A compound literal's type is parenthesized, but a function or control
+    # statement followed by a body has a name or keyword before its parentheses.
+    depth = 1
+    for pos in range(brace - 2, -1, -1):
+        depth += {")": 1, "(": -1}.get(tokens[pos], 0)
+        if depth == 0:
+            return (pos == 0 or tokens[pos - 1] == "return" or
+                    re.fullmatch(r"[A-Za-z_]\w*", tokens[pos - 1]) is None)
+    return False
+
+
 def _c_enclosing_call(tokens: list[str], start: int) -> str | None:
     """The name of the call or macro whose argument list holds the token at start, if any."""
     depth = 0
@@ -604,6 +624,8 @@ def _c_enclosing_call(tokens: list[str], start: int) -> str | None:
         elif part in {"(", "[", "{"}:
             if depth:
                 depth -= 1
+                continue
+            if part == "[" or (part == "{" and _c_initializer_brace(tokens, pos)):
                 continue
             if part != "(" or pos == 0:
                 return None
@@ -946,6 +968,16 @@ class PlayerTests(unittest.TestCase):
         text = ('if (0) snprintf(boundary_message, boundary_message_size, "FAKE_NO_ROUTE: dead"); '
                 'else snprintf(boundary_message, boundary_message_size, "SYNTHETIC_DETAIL_CODE: live");')
         self.assertEqual(_c_details(text, "player_scan_disc_modules"), {"SYNTHETIC_DETAIL_CODE"})
+
+    def test_subscripts_and_compound_literals_do_not_hide_an_enclosing_macro(self) -> None:
+        detail = 'snprintf(boundary_message, boundary_message_size, "SYNTHETIC_DETAIL_CODE: text")'
+        for expr in (f"values[{detail}]", f"(int[]){{{detail}}}",
+                     f"(int[][1]){{{{{detail}}}}}"):
+            with self.subTest(expr=expr):
+                with self.assertRaisesRegex(AssertionError, r"snprintf\(\.\.\.\) is an argument of DISCARD\("):
+                    _c_details(f"#define DISCARD(x) ((void)0)\nDISCARD({expr});", "player_scan_disc_modules")
+                for live in (f"return {expr};", f"if (ready) {{ (void){expr}; }}"):
+                    self.assertEqual(_c_details(live, "player_scan_disc_modules"), {"SYNTHETIC_DETAIL_CODE"})
 
     def test_literal_dead_preprocessor_arm_is_not_an_emitter(self) -> None:
         text = """
