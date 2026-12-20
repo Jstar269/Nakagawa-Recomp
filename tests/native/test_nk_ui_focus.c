@@ -693,6 +693,123 @@ static int test_place_follows_the_layout(void) {
     return 1;
 }
 
+/* One frame of list_frame's rows as nk_ui runs it: the list opened (and registered) with the
+   scroll g_shift_laid, which its layout uses, and every row from g_shift_from on pushed
+   g_shift down its content (a card appeared above them, or a control moved to another row of
+   the page). After the layout the list reports g_shift_now: a scroll asked for while the
+   frame was built (a Page key's) reaches the layout only on the next frame. */
+static float g_shift_laid;
+static float g_shift_now;
+static float g_shift;
+static int g_shift_from;
+
+static bool shifted_rect(void *user, NkUiId id, NkUiRect *rect) {
+    (void)user;
+    if (id == 100u) {
+        *rect = (NkUiRect){0.0f, 0.0f, 300.0f, 200.0f};
+        return true;
+    }
+    if (id < 1u || id > 10u) return false;
+    *rect = (NkUiRect){0.0f, (float)((int)id - 1) * 100.0f - g_shift_laid +
+                                 ((int)id >= g_shift_from ? g_shift : 0.0f),
+                       300.0f, 100.0f};
+    return true;
+}
+
+static bool shifted_scroll(void *user, NkUiId id, float *scroll_y, float *content_h) {
+    (void)user;
+    if (id != 100u) return false;
+    *scroll_y = g_shift_now;
+    *content_h = 1000.0f + g_shift;
+    return true;
+}
+
+static void shifted_frame(NkUiFocusGraph *g, float laid, float now, float shift, int from) {
+    NkUiFocusScroller s;
+    NkUiRect row;
+    int i;
+    g_shift_laid = laid;
+    g_shift_now = now;
+    g_shift = shift;
+    g_shift_from = from;
+    nk_ui_focus_begin_frame(g);
+    s.id = 100u;
+    s.viewport = (NkUiRect){0.0f, 0.0f, 300.0f, 200.0f};
+    s.scroll_x = 0.0f;
+    s.scroll_y = laid;
+    s.content_w = 300.0f;
+    s.content_h = 1000.0f + shift;
+    s.parent = 0u;
+    if (!nk_ui_focus_register_scroller(g, &s)) {
+        exit(2);
+    }
+    for (i = 0; i < 10; ++i) {
+        (void)shifted_rect(NULL, (NkUiId)(i + 1), &row);
+        reg(g, (NkUiId)(i + 1), row.x, row.y, row.w, row.h, 0u, NK_UI_SCOPE_ROOT, 100u);
+    }
+    nk_ui_focus_end_frame(g);
+    nk_ui_focus_place(g, shifted_rect, shifted_scroll, NULL);
+}
+
+static void shifted_layout(NkUiFocusGraph *g, float scroll_y, float shift, int from) {
+    shifted_frame(g, scroll_y, scroll_y, shift, from);
+}
+
+/* #4505 review: long after focus last moved, the page changes shape under the focused control
+   on its own (a library refresh moved Play mode to another row; a card appeared above it). A
+   control the screen showed whole, moved out of view by that layout, is brought into view
+   again; nothing moves for a scroll alone, for a move that keeps it in view, or for a control
+   the user had scrolled away from. Focus never changes. */
+static int test_place_follows_a_moved_focus(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    CHECK(g != NULL, "create graph");
+    list_frame(g, 300.0f);
+    CHECK(nk_ui_focus_set(g, 4u), "focus row 4, at the top of the list");
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "which is in view");
+    shifted_layout(g, 300.0f, 0.0f, 1);
+    shifted_layout(g, 300.0f, 0.0f, 1);
+    shifted_layout(g, 300.0f, 0.0f, 1);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "layouts that keep it in place ask for nothing");
+    /* A card 250 tall appears above rows 3 on: row 4 is now 550..650 of the content, below
+       the list's 300..500. */
+    shifted_layout(g, 300.0f, 250.0f, 3);
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroller == 100u && r.scroll_y == 450.0f,
+          "row 4, pushed under the list's edge, is brought into view");
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "by one scroll");
+    CHECK(nk_ui_focus_current(g) == 4u, "focus stays on row 4");
+    shifted_layout(g, 450.0f, 250.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "the scroll shows it: nothing more");
+    /* The card goes again: row 4 moves up the content to 300..400, above the list's 450. */
+    shifted_layout(g, 450.0f, 0.0f, 3);
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroll_y == 300.0f,
+          "row 4, moved above the list's top, is brought into view");
+    shifted_layout(g, 300.0f, 0.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "and is shown");
+    /* A move that keeps it whole asks for nothing. */
+    shifted_layout(g, 300.0f, 50.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "row 4 moved 50 and is still whole");
+    /* A Page key scrolls the list to 600 while the frame is built: that frame's layout still
+       has the list at 300, the next one at 600, with row 4 above its top (the Online play
+       card's Page Up, test_player_screens.c). */
+    shifted_frame(g, 300.0f, 600.0f, 50.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "a scroll asked for during the frame is no move");
+    shifted_layout(g, 600.0f, 50.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "the list stays where the Page key scrolled it");
+    shifted_layout(g, 300.0f, 50.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "scrolled back, row 4 is whole again");
+    /* The user scrolls row 4 out of view: a scroll alone is no move. */
+    shifted_layout(g, 700.0f, 50.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "the list stays where the user scrolled it");
+    /* Moved while out of view, it stays out of view. */
+    shifted_layout(g, 700.0f, 0.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r),
+          "a control the user scrolled away from is not brought back by a later layout");
+    CHECK(nk_ui_focus_current(g) == 4u, "focus never moved");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
 static int test_scroll_into_view(void) {
     NkUiFocusGraph *g = nk_ui_focus_graph_create();
     NkUiFocusScrollRequest r;
@@ -896,6 +1013,88 @@ static int test_tab_cycle_and_repair(void) {
     CHECK(nk_ui_focus_register(g, &bad), "a valid entry registers");
     CHECK(!nk_ui_focus_register(g, &bad), "a duplicate id is rejected");
     CHECK(!nk_ui_focus_register(NULL, &bad) && !nk_ui_focus_register(g, NULL), "NULL arguments are rejected");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* list_frame's ten rows scrolled by scroll_y, with row `gone` left out (0: none), row `off`
+   disabled, row `dflt` the DEFAULT entry and row 1 destructive (NO_DEFAULT), and, when
+   `dialog`, a dialog's two buttons over it. */
+static void repair_frame(NkUiFocusGraph *g, float scroll_y, NkUiId gone, NkUiId off,
+                         NkUiId dflt, bool dialog) {
+    NkUiFocusScroller s;
+    int i;
+    nk_ui_focus_begin_frame(g);
+    s.id = 100u;
+    s.viewport = (NkUiRect){0.0f, 0.0f, 300.0f, 200.0f};
+    s.scroll_x = 0.0f;
+    s.scroll_y = scroll_y;
+    s.content_w = 300.0f;
+    s.content_h = 1000.0f;
+    s.parent = 0u;
+    if (!nk_ui_focus_register_scroller(g, &s)) {
+        exit(2);
+    }
+    for (i = 1; i <= 10; ++i) {
+        uint32_t flags = (i == 1 ? NK_UI_FOCUS_NO_DEFAULT : 0u) |
+                         ((NkUiId)i == off ? NK_UI_FOCUS_DISABLED : 0u) |
+                         ((NkUiId)i == dflt ? NK_UI_FOCUS_DEFAULT : 0u);
+        if ((NkUiId)i == gone) continue;
+        reg(g, (NkUiId)i, 0.0f, (float)((i - 1) * 100) - scroll_y, 300.0f, 100.0f, flags,
+            NK_UI_SCOPE_ROOT, 100u);
+    }
+    if (dialog) {
+        reg(g, 50u, 20.0f, 20.0f, 100.0f, 40.0f, NK_UI_FOCUS_DEFAULT, NK_UI_SCOPE_DIALOG, 0u);
+        reg(g, 51u, 130.0f, 20.0f, 100.0f, 40.0f, 0u, NK_UI_SCOPE_DIALOG, 0u);
+    }
+    nk_ui_focus_end_frame(g);
+}
+
+/* #4505 review: a card replaced or removed under the focused control, or the control turned
+   off, with no input. Focus falls back as before (the scope's DEFAULT, else its first entry
+   that is not destructive) and that control is brought into view, as a move would bring
+   it: the Ace offer replaced the Fonts card and focus sat on SAVES under the prompt bar. A
+   scope a closed dialog hands back, or one entered afresh, keeps its scroll. */
+static int test_repair_brings_the_stand_in_into_view(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    CHECK(g != NULL, "create graph");
+    repair_frame(g, 0.0f, 0u, 0u, 8u, false);
+    CHECK(nk_ui_focus_set(g, 2u), "focus row 2, in view");
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    repair_frame(g, 0.0f, 0u, 0u, 8u, false);
+    CHECK(nk_ui_focus_current(g) == 2u && !nk_ui_focus_take_scroll(g, &r), "nothing moves");
+    /* Row 2's card goes: focus falls back to the DEFAULT row 8 (700..800), out of view. */
+    repair_frame(g, 0.0f, 2u, 0u, 8u, false);
+    CHECK(nk_ui_focus_current(g) == 8u, "a vanished focus falls back to the DEFAULT entry");
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroller == 100u && r.scroll_y == 600.0f,
+          "the stand-in is brought into view");
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "by one scroll");
+    repair_frame(g, 600.0f, 2u, 0u, 8u, false);
+    CHECK(nk_ui_focus_current(g) == 8u && !nk_ui_focus_take_scroll(g, &r), "and stays put");
+    /* Row 8 turns off with no DEFAULT left: the first entry that is not destructive, row 2
+       (row 1 is destructive), above the list's top. */
+    repair_frame(g, 600.0f, 0u, 8u, 0u, false);
+    CHECK(nk_ui_focus_current(g) == 2u, "a disabled focus falls back past a destructive row");
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroll_y == 100.0f,
+          "the stand-in for a disabled control is brought into view");
+    /* The user scrolls away from row 2, opens a dialog and closes it: the root scope gets
+       its remembered row back and the list stays where the user left it. */
+    repair_frame(g, 700.0f, 0u, 0u, 0u, false);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "a scroll alone asks for nothing");
+    repair_frame(g, 700.0f, 0u, 0u, 0u, true);
+    CHECK(nk_ui_focus_current(g) == 50u, "the dialog takes focus");
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    repair_frame(g, 700.0f, 0u, 0u, 0u, false);
+    CHECK(nk_ui_focus_current(g) == 2u, "the closed dialog hands back row 2");
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "and the list keeps the user's scroll");
+    /* A scope entered afresh (nk_ui_focus(ui, 0)) keeps its scroll too. */
+    nk_ui_focus_clear(g);
+    repair_frame(g, 700.0f, 0u, 0u, 3u, false);
+    CHECK(nk_ui_focus_current(g) == 3u && !nk_ui_focus_take_scroll(g, &r),
+          "a scope entered afresh asks for no scroll");
     nk_ui_focus_graph_destroy(g);
     return 1;
 }
@@ -2293,9 +2492,10 @@ int main(int argc, char **argv) {
     if (!test_grid() || !test_no_default_entry() || !test_owns_horizontal() ||
         !test_pointer_only_and_named_neighbours() || !test_named_beside() ||
         !test_ragged_row() || !test_scroll_into_view() || !test_scroll_into_view_shows_the_ring() ||
-        !test_place_follows_the_layout() ||
+        !test_place_follows_the_layout() || !test_place_follows_a_moved_focus() ||
         !test_nested_scrollers() || !test_scroller_showing_no_control() ||
         !test_nested_scroller_hides_its_list() || !test_dialog_trap_and_scope_memory() || !test_tab_cycle_and_repair() ||
+        !test_repair_brings_the_stand_in_into_view() ||
         !test_repeat_timing() || !test_direction_holders() || !test_stick_hysteresis() ||
         !test_event_construction() ||
         !test_prompt_style_follows_device() || !test_touch_input() ||

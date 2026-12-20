@@ -193,8 +193,14 @@ focus, by key, pad or pointer, is scrolled fully into view, by the least it take
 list inside a page that scrolls, up to `NK_UI_FOCUS_SCROLL_DEPTH` deep) every container around the control scrolls,
 the innermost first, each to show what the one inside it shows of the control. A move is judged on the layout
 before it, and a page that describes its focused control changes height with the focus, so the two layouts after a
-focus change bring the focused control into view again where they put it (`NK_UI_FOCUS_REVEAL_FRAMES`). The
-launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
+focus change bring the focused control into view again where they put it (`NK_UI_FOCUS_REVEAL_FRAMES`). Later, a
+page can still change shape under the focused control on its own (a card appears above it, or a library refresh
+moves the title page's Play mode beside PLAY): a focused control the screen showed whole that a layout moves out of
+view is scrolled back into view, focus unchanged, while one the user scrolled away from stays where they scrolled.
+When the focused control itself goes (a card replaced or removed under it) or turns off, focus falls back to the
+page's default control, else its first one that is not destructive, and that control is scrolled into view as a
+move would scroll it.
+The launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
 again once it settles. A wheel over anything else is
 the screen's own: the library turns its page with it. Only the lines a long list shows are laid out, with spacers
 for the rest, so its length costs nothing (`test_scroll_container` in `tests/native/test_nk_ui_core.c`).
@@ -525,8 +531,21 @@ that fallback's notice for the rest of the session; then, when the game starts i
 fonts. For the original look, get the fonts from your PSP.") and two 44 px secondary buttons, never the default focus: GET
 FONTS FROM MY PSP opens **Settings > PSP fonts** and looks for a connected PSP there (Back returns to the game's
 page), and Hide hides the card for that game for good (`settings.json` `"font_note_hidden"`). It never blocks PLAY,
-and Enhanced and Ace pages have no such card; then one action row on the column's left edge with every button 52 px (the primary action, PLAY when
-the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, then SAVES (the
+and Enhanced and Ace pages have no such card.
+
+After a game with a usable Ace package shows a frame and exits normally for the first time, its page offers Ace
+in place of the font note. PLAY keeps the default focus. TURN ON ACE selects Ace, checks its package and requests
+a build only if needed. NOT NOW leaves the mode alone. The offer is remembered per disc across restarts. A game
+already played in Ace needs no offer: a clean play in Ace also retires an offer still waiting to be seen, while a
+failed play keeps it. The offer counts as shown only once a frame on a window the player can see
+draws the whole card inside the page's visible area, with the page at rest and nothing floating over it
+(`player_ui_title_offer_seen`), and SDL presents that frame: until then it stays pending, so a page scrolled past
+it, a card that passes through the view for one frame, a dialog over the page, a minimised window or a frame SDL
+refused to present does not use it up.
+
+One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
+the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
+for a game with Ace, then SAVES (the
 [Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. Its eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
 and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a title no one has tried). Below it come
 one or two plain sentences on what to expect on this PC in `BODY_S` `paper`, then the known issues in `muted`
@@ -871,11 +890,12 @@ position while the panel explains why Widescreen is inactive. The per-game value
 1280 x 720, a whole tab at 1920 x 1080), the same number on every tab so that changing tabs moves nothing. A longer
 tab scrolls inside the list, with a thin thumb at the list's right edge, and the panel and BACK stay on screen. At a
 larger text size the panel narrows so that the six tabs stay whole, and a page taller than the window scrolls as a
-whole, as every page does. The title page's ENHANCEMENTS card
-shows PLAY MODE for every game (LIBRARY DEFAULT, AUTHENTIC, ENHANCED, and ACE only for a game with a usable package;
-`PRIMARY` while Enhanced or Ace is in effect, never the default focus), ENHANCED OPTIONS, which opens the same tabs
-for that game alone, and, while Ace is in effect, Ace's 60 FPS switch in the same row (it wraps to the next line
-when the row is too narrow, and Left and Right still pair it with Enhanced options). Under the buttons come what is
+whole, as every page does. On the title page, PLAY MODE cycles through LIBRARY DEFAULT, AUTHENTIC, ENHANCED
+and, for games with a usable package, ACE. It sits beside PLAY when Ace is available and in the ENHANCEMENTS
+card otherwise. It uses `PRIMARY` while Enhanced or Ace is in effect and never takes the default focus.
+The card also holds ENHANCED OPTIONS, which opens the same tabs for that game alone, and, while Ace is in effect,
+Ace's 60 FPS switch in the same row (it wraps to the next line when the row is too narrow, and Left and Right still
+pair it with Enhanced options). Under the buttons come what is
 on and, as its own `BODY_S` `muted` paragraph, the last session. Both sentences wrap whole, however many parts are
 on: the page body scrolls, so the card grows instead of ending either one in an ellipsis. A library card where
 Enhanced or Ace is in effect carries an `ENHANCED` or `ACE` badge at the art's top right. In game, the pause menu's

@@ -447,6 +447,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                /* Mouse aiming (#1791): its settings off and at their defaults, on with the
                   widest value every row can show, and the keyboard keys with aiming on. */
                 FLOW_CONTROLLER_AIM, FLOW_CONTROLLER_AIM_ON, FLOW_CONTROLLER_KEYS_AIM_ON,
+               FLOW_PAGE_ACE_OFFER,
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
                FLOW_PAGE_LOVE_ALL,
 #endif
@@ -474,6 +475,10 @@ static float g_flow_width = 1280.0f;
 static float g_flow_height = 800.0f;
 /* The text size flow_case_layout lays a case out at (NkUiViewport.text_size_pct). */
 static int g_flow_text_size_pct = 100;
+/* FLOW_PAGE_TITLE_ACE with Play mode in its ENHANCEMENTS card instead of beside PLAY, as
+   main laid it out before the Ace offer (#4263): the card at its fullest, which main's
+   switch-place and 60 FPS row tests measure. */
+static bool g_flow_title_ace_mode_in_card;
 /* Settings > Build tools and cache while its three sizes are being measured. */
 static bool g_storage_measuring;
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
@@ -1304,6 +1309,22 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.logical_height = g_flow_height;
         return player_ui_screen_title(ui, &title);
     }
+    if (which == FLOW_PAGE_ACE_OFFER) {
+        static PlayerUiTitle fixture;
+        fixture = k_titles[6];
+        fixture.ace_enabled = fixture.ace_shown = true;
+        fixture.ace_label = "Play mode: Authentic (library default)";
+        fixture.options_enabled = fixture.options_shown = true;
+        PlayerUiTitleModel title = {0};
+        title.title = &fixture;
+        title.title_index = 6u;
+        title.logical_width = g_flow_width;
+        title.logical_height = g_flow_height;
+        title.mode_by_play = true;
+        title.offer_ace = true;
+        title.font_note_text = PLAYER_FONT_NOTE_TEXT;
+        return player_ui_screen_title(ui, &title);
+    }
     if (which == FLOW_PAGE_TITLE_ACE) {
         /* The ENHANCEMENTS card at its fullest: Ace with its line and last session, Enhanced
            options, and Ace's 60 FPS switch beside them. */
@@ -1322,6 +1343,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.enhancement_shown = true;
         fixture.enhancement_enabled = true;
         memset(&title, 0, sizeof(title));
+        title.mode_by_play = !g_flow_title_ace_mode_in_card;
         title.title = &fixture;
         title.title_index = 6u;
         title.logical_width = g_flow_width;
@@ -5837,14 +5859,44 @@ static void test_settings_pages(void) {
               strstr(dump, "aren't built") == NULL &&
               strstr(dump, "ONLINE MODE") == NULL,
           "the options step shows one plain line instead of an inert online switch");
+    CHECK(flow_case_fits(FLOW_PAGE_ACE_OFFER, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\"TURN ON ACE\"") && strstr(dump, "\"NOT NOW\"") &&
+              !strstr(dump, "stand-in fonts"),
+          "the Ace offer fits the small window in place of the font note");
+    CHECK(activate_flow_button(PLAYER_UI_ID_TITLE_TURN_ON_ACE, FLOW_PAGE_ACE_OFFER).kind ==
+              PLAYER_UI_ACTION_TURN_ON_ACE &&
+          activate_flow_button(PLAYER_UI_ID_TITLE_ACE_NOT_NOW, FLOW_PAGE_ACE_OFFER).kind ==
+              PLAYER_UI_ACTION_ACE_NOT_NOW,
+          "the two Ace offer buttons select distinct actions");
+    for (int narrow = 0; narrow <= 1; ++narrow) {
+        NkUi *ui = NULL;
+        int text_size = g_flow_text_size_pct;
+        g_flow_text_size_pct = narrow ? 150 : 100;
+        const NkUiDrawList *draw = flow_case_layout(FLOW_PAGE_ACE_OFFER,
+                                                    narrow ? 960 : 1280, narrow ? 540 : 720, &ui);
+        g_flow_text_size_pct = text_size;
+        const NkUiDrawCmd *play = NULL, *mode = NULL;
+        for (uint32_t i = 0; draw && i < draw->ncmd; ++i) {
+            const NkUiDrawCmd *cmd = &draw->cmd[i];
+            if (cmd->kind != NK_UI_DRAW_TEXT || !command_shows(cmd)) continue;
+            if (cmd->element_id == PLAYER_UI_ID_TITLE_PRIMARY) play = cmd;
+            if (cmd->element_id == PLAYER_UI_ID_TITLE_ACE) mode = cmd;
+        }
+        CHECK(ui && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY &&
+                  play && mode && play->bounds[2] < mode->bounds[0] &&
+                  play->bounds[1] == mode->bounds[1] && mode->clip[3] == mode->bounds[3],
+              narrow ? "Play mode stays beside PLAY at 960 x 540 with 150% text"
+                     : "PLAY stays focused with Play mode visible beside it at 1280 x 720");
+        if (ui) nk_ui_destroy(ui);
+    }
     CHECK(flow_case_fits(FLOW_PAGE_TITLE_ACE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"PLAY MODE: ACE\"") != NULL &&
               strstr(dump, "\"ENHANCED OPTIONS\"") != NULL &&
               strstr(dump, "the game ran at 30 Hz.") != NULL &&
               strstr(dump, "\"60 FPS GAME LOGIC: OFF\"") != NULL &&
               strstr(dump, "Ace Mode") == NULL,
-          "the title page's ENHANCEMENTS card shows the play mode, Enhanced options, the "
-          "last session and Ace's 60 FPS switch");
+          "the title page shows Play mode, Enhanced options, the last session and "
+          "Ace's 60 FPS switch");
     CHECK(activate_flow_button(PLAYER_UI_ID_TITLE_ACE, FLOW_PAGE_TITLE_ACE).kind ==
               PLAYER_UI_ACTION_CYCLE_PLAY_MODE,
           "the title page's play mode button steps library default, Authentic, Enhanced, Ace");
@@ -9128,6 +9180,155 @@ static bool title_end_shows_after_scroll(FlowCase which, int width, int height,
     }
     nk_ui_destroy(ui);
     return shown;
+}
+
+/* Whether draw holds the Try Ace card's box, all of it inside its clip. */
+static bool offer_card_whole(const NkUiDrawList *draw) {
+    bool found = false;
+    for (uint32_t i = 0u; i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->element_id != NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00007Cu) ||
+            cmd->kind != NK_UI_DRAW_RECTANGLE) {
+            continue;
+        }
+        if (cmd->clip[0] > cmd->bounds[0] || cmd->clip[1] > cmd->bounds[1] ||
+            cmd->clip[2] < cmd->bounds[2] || cmd->clip[3] < cmd->bounds[3]) {
+            return false;
+        }
+        found = true;
+    }
+    return found;
+}
+
+/* Two more frames of `which` on ui, laid out for a width x height window, its page body
+   scrolled to `offset` first when that is not negative, and a dialog over it when `dialog`:
+   the second frame's draw list. */
+static const NkUiDrawList *offer_frames(NkUi *ui, FlowCase which, int width, int height,
+                                        float offset, bool dialog) {
+    const NkUiDrawList *draw = NULL;
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    NkUiScale scale;
+    viewport.text_size_pct = g_flow_text_size_pct;
+    scale = nk_ui_scale_for_viewport(&viewport);
+    g_flow_width = scale.logical_w;
+    g_flow_height = scale.logical_h;
+    if (offset >= 0.0f) nk_ui_scroll_to(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), offset);
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        if (!dialog) {
+            (void)draw_flow_case(ui, which);
+        } else {
+            /* The page and, declared in the same container, a dialog floating over it. */
+            NkUiLayout both = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0.0f);
+            if (nk_ui_begin_container(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00F002u), &both,
+                                      NULL)) {
+                (void)draw_flow_case(ui, which);
+                if (nk_ui_dialog_begin(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00F000u), 400.0f)) {
+                    (void)nk_ui_button(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00F001u), "OK", 0u);
+                    nk_ui_end_container(ui);
+                }
+                nk_ui_end_container(ui);
+            }
+        }
+        draw = end_frame(ui);
+    }
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    return draw;
+}
+
+/* #4505 review: the one-time Try Ace card counts as seen (player_ui_title_offer_seen) only
+   when a frame drew all of it inside the page's visible body, with no dialog over it, in a
+   window the player can see: never for a frame of another page, a card scrolled partly or
+   wholly out of view, a dialog over the page, a frame the page scrolls on from, or a
+   minimised window. This page ends with the card: at 960 x 540 with 150% text it scrolls far
+   enough to take part of the card out of view, and the other sizes are checked for as much
+   as their page scrolls. A card wholly out of view is the player regression's
+   (test_next_ui_ace_offer_counts_only_once_seen), on a page longer than this one. */
+static void test_ace_offer_counts_only_when_seen(void) {
+    static const struct { int w; int h; int text; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    const int text_size = g_flow_text_size_pct;
+    for (size_t k = 0u; k < sizeof(sizes) / sizeof(sizes[0]); ++k) {
+        const int width = sizes[k].w;
+        const int height = sizes[k].h;
+        const bool scrolls = width == 960 && sizes[k].text == 150;
+        NkUi *ui = NULL;
+        NkUiRect card;
+        NkUiRect body;
+        NkUiScrollState state;
+        const NkUiDrawList *draw;
+        float top = 0.0f;
+        bool measured;
+        g_flow_text_size_pct = sizes[k].text;
+        draw = flow_case_layout(FLOW_PAGE_ACE_OFFER, width, height, &ui);
+        CHECK(ui != NULL && draw != NULL && player_ui_title_offer_seen(ui, draw, true),
+              "the offer drawn whole in a window the player sees is seen");
+        CHECK(ui != NULL && !player_ui_title_offer_seen(ui, draw, false),
+              "the same frame in a window no one can see (minimised) is not");
+        CHECK(!player_ui_title_offer_seen(ui, NULL, true), "a frame that was not drawn is not");
+        if (ui == NULL) continue;
+        measured = nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00007Cu), &card) &&
+                   nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), &body) &&
+                   nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), &state);
+        CHECK(measured, "the card and the page body are laid out");
+        if (measured) top = card.y - body.y;
+        if (scrolls && measured) {
+            CHECK(state.max_offset > top,
+                  "at 960 x 540 with 150% text the page scrolls part of the card out of view");
+        }
+        /* The page's end: the top of the card, or more, above the body's top. */
+        if (measured && state.max_offset > top) {
+            draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, width, height, state.max_offset, false);
+            CHECK(draw != NULL && !player_ui_title_offer_seen(ui, draw, true),
+                  "a card scrolled partly out of view is not seen");
+        }
+        /* All of it above. */
+        if (measured && state.max_offset >= top + card.h) {
+            draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, width, height, top + card.h, false);
+            CHECK(draw != NULL && !player_ui_title_offer_seen(ui, draw, true),
+                  "a card the page scrolled past is not seen");
+        }
+        draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, width, height, 0.0f, false);
+        CHECK(draw != NULL && player_ui_title_offer_seen(ui, draw, true),
+              "scrolled back, the card is seen");
+        draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, width, height, -1.0f, true);
+        CHECK(draw != NULL && !player_ui_title_offer_seen(ui, draw, true),
+              "a card with a dialog over it is not seen");
+        draw = offer_frames(ui, FLOW_PAGE_TITLE_ACE, width, height, 0.0f, false);
+        CHECK(draw != NULL && !player_ui_title_offer_seen(ui, draw, true),
+              "a frame of the page without the card is not, though the card was laid out before");
+        /* Back on the card page at its top, then focus sent to REPORT A PROBLEM below the
+           view: the frame of the move still draws the card whole, but the page scrolls away
+           from it from the next frame on. */
+        draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, width, height, 0.0f, false);
+        CHECK(draw != NULL && player_ui_title_offer_seen(ui, draw, true),
+              "back on the page, the card is seen");
+        if (measured && nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_REPORT, &card) &&
+            card.y + card.h > body.y + body.h) {
+            NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+            NkUiScale scale;
+            viewport.text_size_pct = g_flow_text_size_pct;
+            scale = nk_ui_scale_for_viewport(&viewport);
+            g_flow_width = scale.logical_w;
+            g_flow_height = scale.logical_h;
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, FLOW_PAGE_ACE_OFFER);
+            /* Set within the frame, as a key press would be: the scroll waits for the next. */
+            nk_ui_focus(ui, PLAYER_UI_ID_TITLE_REPORT);
+            draw = end_frame(ui);
+            g_flow_width = 1280.0f;
+            g_flow_height = 800.0f;
+            CHECK(draw != NULL && offer_card_whole(draw) && !nk_ui_scroll_settled(ui),
+                  "the frame of the move draws the card whole, with the page about to scroll");
+            CHECK(draw != NULL && !player_ui_title_offer_seen(ui, draw, true),
+                  "a card shown only on the frame before the page scrolls away is not seen");
+        } else {
+            CHECK(!scrolls, "at 960 x 540 with 150% text REPORT A PROBLEM starts below the view");
+        }
+        nk_ui_destroy(ui);
+    }
+    g_flow_text_size_pct = text_size;
 }
 
 /* #2245: every screen keeps its prompt bar whole at every window size the launcher
@@ -12872,9 +13073,11 @@ static void test_settings_main_page_keeps_its_shape(void) {
     }
     test_settings_main_walk_back_keeps_the_row(960, 540, 100);
     test_settings_switch_held_cue(960, 540, 100);
+    g_flow_title_ace_mode_in_card = true;
     test_switch_pages_keep_main_rows();
     test_title_ace_row_keeps_its_order();
     test_title_ace_vertical_wrap();
+    g_flow_title_ace_mode_in_card = false;
 }
 
 /* The build card borrows its four lines from the session's output ring, each with the mark
@@ -19297,6 +19500,7 @@ int main(int argc, char **argv) {
     test_enhanced_page_fills_its_room();
     test_enhanced_row_with_nine_values();
     test_prompt_bar_stays_whole();
+    test_ace_offer_counts_only_when_seen();
     test_game_page_text_is_never_cut();
     test_online_play_text_is_never_cut();
     test_news_card();
