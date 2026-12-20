@@ -2745,6 +2745,27 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                              r"-include strings\.h\nendif\n")
         self.assertNotIn("gnu99, not c99", mk)
 
+    def test_achievements_channel_cases_not_run_are_not_a_pass(self) -> None:
+        # #4973: the guest-memory channel exists only on Windows. Elsewhere its three cases do
+        # not run, and the selftest used to print SKIP for each and then PASS, exit 0. Each now
+        # says NOT_RUN and the run ends in exit 77, which the recipe (run alone and by
+        # native-core-tests) reports as SKIP; any other failing exit stays a failure.
+        test = (REPO_ROOT / "tests" / "native" / "test_nk_achievements.c").read_text(
+            encoding="utf-8")
+        self.assertNotIn('"test_nk_achievements: SKIP', test)
+        self.assertEqual(test.count("note_no_channel(\""), 3)
+        tail = test[test.index("if (g_failures) {"):]
+        self.assertLess(tail.index("return 1;"), tail.index("if (g_not_run) {"))
+        self.assertLess(tail.index("return 77;"), tail.index('"test_nk_achievements: PASS'))
+        mk = (REPO_ROOT / "mk" / "native_ui_tests.mk").read_text(encoding="utf-8")
+        recipe = mk[mk.index("define ACHIEVEMENTS_SELFTEST_CMD"):]
+        recipe = recipe[:recipe.index("endef")]
+        self.assertIn("rc=0; $(BUILD_ROOT_RUN)/test_nk_achievements$(EXE_EXT) || rc=$$?;", recipe)
+        self.assertIn('if [ $$rc -eq 77 ]; then echo "SKIP achievements-selftest', recipe)
+        self.assertIn("elif [ $$rc -ne 0 ]; then", recipe)
+        self.assertIn("exit $$rc; fi", recipe)
+        self.assertEqual(mk.count("$(call ACHIEVEMENTS_SELFTEST_CMD)"), 2)
+
     def test_runtime_host_toast_captions_unlocks_without_retroachievements_code(self) -> None:
         runtime = REPO_ROOT / "src" / "rt"
         shipped = [path for path in runtime.rglob("*")

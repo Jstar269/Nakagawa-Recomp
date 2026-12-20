@@ -32,6 +32,15 @@
 #endif
 
 static int g_failures;
+/* Cases this host could not run: the guest-memory channel exists only on Windows
+ * (nk_platform_guest_memory_channel_create is false elsewhere). Each prints a NOT_RUN line naming
+ * itself, and the run then ends in exit 77, which the make recipe reports as SKIP, never in PASS:
+ * a case that did not run is not counted as a pass (#4973). */
+static int g_not_run;
+static void note_no_channel(const char *what) {
+    printf("test_nk_achievements: NOT_RUN %s: this host has no guest-memory channel\n", what);
+    g_not_run++;
+}
 #define CHECK(cond, ...)                                                                     \
     do {                                                                                     \
         if (!(cond)) {                                                                       \
@@ -2076,8 +2085,7 @@ static void test_frames_are_served_while_the_event_loop_is_stalled(void) {
     CHECK(created, "the guest-memory channel is created");
 #endif
     if (!created) {
-        printf("test_nk_achievements: SKIP the frame service: this host has no guest-memory "
-               "channel\n");
+        note_no_channel("the frame service");
         return;
     }
     CHECK(nk_platform_get_executable_path(self, sizeof self), "this test's own path");
@@ -3084,8 +3092,7 @@ static void test_notifications_are_read_in_order(void) {
     CHECK(created, "the guest-memory channel is created");
 #endif
     if (!created) {
-        printf("test_nk_achievements: SKIP the notification order: this host has no "
-               "guest-memory channel\n");
+        note_no_channel("the notification order");
         return;
     }
     uint32_t seen = 0u;
@@ -3143,8 +3150,7 @@ static void test_a_message_being_written_is_not_read(void) {
     CHECK(created, "the guest-memory channel is created");
 #endif
     if (!created) {
-        printf("test_nk_achievements: SKIP the message being written: this host has no "
-               "guest-memory channel\n");
+        note_no_channel("the message being written");
         return;
     }
     uint32_t seen = 0u;
@@ -4460,6 +4466,11 @@ int main(int argc, char **argv) {
     if (g_failures) {
         fprintf(stderr, "test_nk_achievements: %d failure(s)\n", g_failures);
         return 1;
+    }
+    if (g_not_run) {
+        printf("test_nk_achievements: NOT_RUN: %d case(s) could not run on this host (named "
+               "above); every case that ran passed\n", g_not_run);
+        return 77;
     }
     printf("test_nk_achievements: PASS\n");
     return 0;
