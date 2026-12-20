@@ -2169,8 +2169,9 @@ the player's process ID, which Discord's protocol needs. The Discord app then sh
 profile, so Discord learns which game you play. Nothing else
 is sent: no path, save, user name or game memory. If Discord isn't running, the player tries
 again at most once a minute and says nothing; the status clears when the game exits. The switch
-appears in Windows builds, which carry the project's Discord application ID; Linux and macOS builds
-have no Discord status switch ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#discord-status)).
+appears when the build carries a valid Discord application ID and the host supports local pipes, currently
+Windows. Linux and macOS builds show the switch only if the stored setting is On, so it can be turned off
+([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#discord-status)).
 
 Enhanced and Ace (Settings > Enhanced) make no network connection: its features run on this PC, and its per-game report
 stays in the user data folder.

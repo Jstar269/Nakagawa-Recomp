@@ -391,6 +391,16 @@ class TestPagesUrlCase(unittest.TestCase):
             self.assertIn("bad.md:1:", errors[0])
 
 
+class TestDiscordSetupGuide(unittest.TestCase):
+    root = pathlib.Path(__file__).resolve().parents[1]
+
+    def test_setup_documents_discord_switch_with_stored_on(self) -> None:
+        guide = (self.root / "docs/SETUP.md").read_text(encoding="utf-8")
+        discord = next(p for p in guide.split("\n\n") if "Discord application ID" in p)
+        paragraph = " ".join(discord.split())
+        self.assertRegex(paragraph, r"Linux and macOS .*stored setting is On.*turned off")
+
+
 class TestDocTruthInvariants(unittest.TestCase):
     def _write_doc(self, root: pathlib.Path, rel: str, text: str) -> pathlib.Path:
         doc = root / rel
