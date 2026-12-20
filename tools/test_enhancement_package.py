@@ -1112,9 +1112,7 @@ class TestEnhancementPackageSchema(unittest.TestCase):
              "rng_policy: Unknown properties forbidden in rng_policy: ['extra']"),
             ({"reason": "r"}, "rng_policy: Missing required property 'mode' in rng_policy"),
             ({"mode": "subtick_30hz"}, "rng_policy: Missing required property 'reason' in rng_policy"),
-            ({"mode": 7, "reason": "r"},
-             "rng_policy.mode: Unknown rng_policy mode: 7; must be one of "
-             "['rescale_probability', 'subtick_30hz', 'unmodified']"),
+            ({"mode": 7, "reason": "r"}, "rng_policy.mode: rng_policy mode must be a string, got int"),
             ({"mode": "sometimes", "reason": "r"},
              "rng_policy.mode: Unknown rng_policy mode: 'sometimes'; must be one of "
              "['rescale_probability', 'subtick_30hz', 'unmodified']"),
@@ -1183,7 +1181,8 @@ class TestEnhancementPackageSchema(unittest.TestCase):
                 pkg["sites"][0]["id"] = bad_id
                 with self.assertRaisesRegex(
                         EnhancementPackageError,
-                        re.escape(f"sites[0].id: site id '{bad_id}' does not match required pattern "
+                        re.escape(f"sites[0].id: site id {enhancement_package.quoted(bad_id)} does not match "
+                                  "required pattern "
                                   f"{site_id_pattern}")):
                     validate_package(pkg)
         pkg = self._timing_pkg_b()
@@ -1372,8 +1371,7 @@ class TestEnhancementPackageSchema(unittest.TestCase):
                     enhancement_package._validate_data_sites([site])
         cases = (
             ({"bogus": 1}, "data_sites[0]: Unknown properties forbidden in data site: ['bogus']"),
-            ({"type": 7}, "data_sites[0].type: Unknown data type 7; must be one of "
-                          "['f32', 's16', 's32', 's8', 'u16', 'u32', 'u8']"),
+            ({"type": 7}, "data_sites[0].type: type must be a string, got int"),
             ({"type": "f64"}, "data_sites[0].type: Unknown data type 'f64'; must be one of "
                               "['f32', 's16', 's32', 's8', 'u16', 'u32', 'u8']"),
             ({"offset": -4}, "data_sites[0].offset: must be an integer in [0, 1048576], got -4"),
@@ -1388,10 +1386,7 @@ class TestEnhancementPackageSchema(unittest.TestCase):
              "data_sites[0].stock_digest: stock_digest must be a 64-character lowercase hex SHA-256 digest"),
             ({"stock_digest": 7},
              "data_sites[0].stock_digest: stock_digest must be a 64-character lowercase hex SHA-256 digest"),
-            ({"transform": 7},
-             "data_sites[0].transform: Transform 7 has no data rescale; must be one of "
-             "['accel_x0.25', 'count_x2', 'decay_k_to_1-sqrt(1-k)', 'f32_x3', "
-             "'probability_per_update_x0.5', 'retention_m_to_sqrt(m)', 'step_x0.5']"),
+            ({"transform": 7}, "data_sites[0].transform: transform must be a string, got int"),
             ({"transform": "f32_x3"},
              "data_sites[0].type: f32_x3 requires type 'f32'"),
             ({"symbol": None}, "data_sites[0].symbol: data site symbol must be a string, got NoneType"),
@@ -1430,9 +1425,10 @@ class TestEnhancementPackageSchema(unittest.TestCase):
                     _validate_data_files(value)
         long_path = "a/" + "b" * 260
         cases: tuple[tuple[dict[str, Any], str], ...] = (
-            ({"path": 7}, "data_files[0].path: path 7 must be a relative disc path of plain names separated by '/'"),
+            ({"path": 7}, "data_files[0].path: path must be a string, got int"),
             ({"path": long_path},
-             f"data_files[0].path: path '{long_path}' must be a relative disc path of plain names separated by '/'"),
+             f"data_files[0].path: path {enhancement_package.quoted(long_path)} must be a relative disc path of "
+             "plain names separated by '/'"),
             ({"path": "../x.csv"},
              "data_files[0].path: path '../x.csv' must be a relative disc path of plain names separated by '/'"),
             ({"path": "a//b.csv"},
@@ -1462,15 +1458,12 @@ class TestEnhancementPackageSchema(unittest.TestCase):
             ({"cells": [{"column": "V", "transform": "count_x2", "bogus": 1}]},
              "data_files[0].cells[0]: Unknown properties forbidden in csv cell: ['bogus']"),
             ({"cells": [{"column": 7, "transform": "count_x2"}]},
-             "data_files[0].cells[0].column: column 7 must be an ASCII header name matching "
-             "^[A-Za-z_][A-Za-z0-9_]{0,63}\\Z"),
+             "data_files[0].cells[0].column: column must be a string, got int"),
             ({"cells": [{"column": "9Bad", "transform": "count_x2"}]},
              "data_files[0].cells[0].column: column '9Bad' must be an ASCII header name matching "
              "^[A-Za-z_][A-Za-z0-9_]{0,63}\\Z"),
             ({"cells": [{"column": "V", "transform": 7}]},
-             "data_files[0].cells[0].transform: Transform 7 has no data rescale; must be one of "
-             "['accel_x0.25', 'count_x2', 'decay_k_to_1-sqrt(1-k)', 'probability_per_update_x0.5', "
-             "'retention_m_to_sqrt(m)', 'step_x0.5']"),
+             "data_files[0].cells[0].transform: transform must be a string, got int"),
             ({"cells": [{"column": "V", "transform": "count_x2", "rows": []}]},
              "data_files[0].cells[0].rows: rows must be a non-empty array of data-row indexes"),
             ({"cells": [{"column": "V", "transform": "count_x2", "rows": 0}]},
@@ -3493,6 +3486,164 @@ class TestJsonNestingBound(unittest.TestCase):
     def test_brackets_inside_strings_do_not_count(self) -> None:
         text = json.dumps({"v": "[" * 500 + '\\"' + "{" * 500, "w": ["a]"]})
         self.assertEqual(sorted(load_package(self._write(text))), ["v", "w"])
+
+
+# A list and a string too long to echo: a refusal that copied either would run to thousands of characters.
+_LONG_LIST = [7] * 5000
+_LONG_STRING = "x" * 5000
+
+
+def _field_paths(node: Any) -> list[tuple[Any, ...]]:
+    """The path of every field of a JSON value, once per shape: list indices are folded, so a shipped
+    package's hundreds of sites are walked as the few site shapes they have."""
+    paths: list[tuple[Any, ...]] = []
+    shapes: set[tuple[Any, ...]] = set()
+
+    def walk(value: Any, path: tuple[Any, ...]) -> None:
+        shape = tuple("*" if isinstance(key, int) else key for key in path)
+        if path and shape not in shapes:
+            shapes.add(shape)
+            paths.append(path)
+        items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
+        for key, child in items:
+            walk(child, path + (key,))
+
+    walk(node, ())
+    return paths
+
+
+def _assert_refusals_do_not_echo(test: unittest.TestCase, pkg: dict[str, Any]) -> int:
+    """#3718: every field of the valid ``pkg`` set to a 5000-element list, and every string field set to a
+    5000-character string, is refused with an EnhancementPackageError that copies neither: a value not yet
+    known to be a string is named by its type, and a string is quoted only in part. A list is never
+    accepted; a long string only as free text. Returns how many refusals were checked."""
+    validate_package(copy.deepcopy(pkg))
+    checked = 0
+    for path in _field_paths(pkg):
+        holder: Any = pkg
+        for key in path[:-1]:
+            holder = holder[key]
+        values: list[Any] = [_LONG_LIST]
+        if isinstance(holder[path[-1]], str):
+            values.append(_LONG_STRING)
+        for value in values:
+            bad = copy.deepcopy(pkg)
+            target: Any = bad
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = copy.copy(value)
+            with test.subTest(path=path, value=type(value).__name__):
+                try:
+                    validate_package(bad)
+                except EnhancementPackageError as exc:
+                    message = str(exc)
+                    test.assertNotIn("7, 7, 7", message)
+                    test.assertNotIn("x" * (enhancement_package.QUOTED_VALUE_MAX + 1), message)
+                    checked += 1
+                else:
+                    test.assertIsInstance(value, str, "a list was accepted")
+    return checked
+
+
+class TestRefusalsDoNotEchoUncheckedValues(unittest.TestCase):
+    """#3718: a malformed package gets a named refusal, never another exception, and the refusal stays
+    short: no parser error escapes the loaders, and no refusal copies a long list or string."""
+
+    def _write(self, data: bytes) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "doc.json"
+        path.write_bytes(data)
+        return path
+
+    def test_an_integer_literal_past_the_digit_limit_is_a_named_parse_refusal(self) -> None:
+        """An integer literal longer than the interpreter's int-string limit (4300 digits by default) makes
+        the decoder raise a plain ValueError; the loaders name it as a parse failure."""
+        digits = b"1" * 5000
+        package = self._write(b'{"id": ' + digits + b"}")
+        for load in (load_package, enhancement_package.load_and_validate_package):
+            with self.subTest(load=load.__name__), self.assertRaises(EnhancementPackageError) as ctx:
+                load(package)
+            self.assertTrue(str(ctx.exception).startswith(f"Failed to parse JSON in {package}: "), ctx.exception)
+            self.assertLess(len(str(ctx.exception)), _SHORT_REFUSAL + len(str(package)))
+        symbols = self._write(b'{"symbols": {"f": ' + digits + b"}}")
+        for load in (enhancement_package.load_symbol_map, enhancement_package.load_symbol_map_with_digest):
+            with self.subTest(load=load.__name__), self.assertRaises(EnhancementPackageError) as ctx:
+                load(symbols)
+            self.assertTrue(str(ctx.exception).startswith(f"Failed to parse symbol map JSON {symbols}: "),
+                            ctx.exception)
+            self.assertLess(len(str(ctx.exception)), _SHORT_REFUSAL + len(str(symbols)))
+
+    def test_a_duplicate_key_is_still_refused_as_a_duplicate(self) -> None:
+        """The parse refusal does not swallow the loader's own refusals raised inside the decoder."""
+        path = self._write(b'{"id": "a", "id": "b"}')
+        with self.assertRaisesRegex(EnhancementPackageError, r"^Duplicate declaration key: 'id'\Z"):
+            load_package(path, reject_duplicate_keys=True)
+
+    def test_a_non_utf8_symbol_map_has_a_named_refusal(self) -> None:
+        path = self._write(b'{"symbols": {"\xff": 1}}')
+        for load in (enhancement_package.load_symbol_map, enhancement_package.load_symbol_map_with_digest):
+            with self.subTest(load=load.__name__), self.assertRaisesRegex(
+                    EnhancementPackageError, r"^Symbol map JSON is not valid UTF-8 in "):
+                load(path)
+
+    def _version_1_package(self) -> dict[str, Any]:
+        csv = b"V\n5\n"
+        stock = struct.pack("<2i", 15, 45)
+        return {
+            "schema_version": 1, "id": "synth.data", "display_name": "Synthetic data", "version": "1.0.0",
+            "category": "timing_frame_presentation", "target_title_id": "synthetic-allegrex-v1",
+            "game_version": "1.00", "executable_sha256": "a" * 64, "capabilities": ["count_x2"],
+            "rng_policy": {"mode": "subtick_30hz", "reason": "Every roll stays on alternate updates."},
+            "sites": [{"id": "S1", "function": "f", "insn_offset": 0, "stock_digest": "b" * 64,
+                       "transform": "count_x2"}],
+            "data_sites": [{"id": "D1", "symbol": "table", "offset": 4, "type": "s32", "count": 2,
+                            "stock_digest": hashlib.sha256(stock).hexdigest(), "transform": "count_x2"}],
+            "data_files": [{"id": "F1", "path": "data/p/t.csv", "sha256": hashlib.sha256(csv).hexdigest(),
+                            "format": "csv", "header_row": 0, "first_data_row": 1,
+                            "cells": [{"column": "V", "type": "u16", "transform": "count_x2"}]}],
+        }
+
+    def test_a_long_list_or_string_in_any_field_of_a_version_1_package_is_not_echoed(self) -> None:
+        self.assertGreater(_assert_refusals_do_not_echo(self, self._version_1_package()), 40)
+
+    def test_a_long_list_or_string_in_any_field_of_a_shipped_package_is_not_echoed(self) -> None:
+        """The shipped packages are published packages, so this walks the published format's fields."""
+        shipped = sorted((ROOT / "assets" / "enhancements").glob("*.json"))
+        self.assertTrue(shipped)
+        for path in shipped:
+            with self.subTest(package=path.name):
+                pkg = json.loads(path.read_text(encoding="utf-8"))
+                self.assertGreater(_assert_refusals_do_not_echo(self, pkg), 20)
+
+    def test_a_long_list_as_a_site_transform_is_refused_by_its_type_name(self) -> None:
+        """The case the issue measured: a 5000-element list through load_and_validate_package() gave a
+        refusal of about 29 KB."""
+        for raw_name, raw in _RAW_LISTS.items():
+            with self.subTest(transform=raw_name):
+                bad = self._version_1_package()
+                bad["sites"][0]["transform"] = _RAW_VALUE
+                message = _refusal_of_raw_value(self, bad, raw)
+                self.assertEqual(message, "sites[0].transform: transform must be a string, got list")
+        bad = self._version_1_package()
+        bad["sites"][0]["transform"] = _MIB_STRING
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            validate_package(bad)
+        self.assertEqual(str(ctx.exception), _long_refusal(
+            "sites[0].transform: Unknown site transform: ",
+            f"; must be one of {sorted(enhancement_package.SITE_TRANSFORMS)}"))
+
+    def test_shown_names_containers_by_type_and_cuts_long_scalars(self) -> None:
+        limit = enhancement_package.QUOTED_VALUE_MAX
+        shown = enhancement_package.shown
+        self.assertEqual(shown("abc"), "'abc'")
+        self.assertEqual(shown(_MIB_STRING), enhancement_package.quoted(_MIB_STRING))
+        for value, text in ((7, "7"), (1.5, "1.5"), (True, "True"), (None, "None"), (_LONG_LIST, "list"),
+                            ({"k": 1}, "dict")):
+            with self.subTest(value=text):
+                self.assertEqual(shown(value), text)
+        big = int("9" * 4000)
+        self.assertEqual(shown(big), f"{'9' * limit}... ({4000 - limit} more characters omitted)")
 
 
 class TestEnhancementDataTransforms(unittest.TestCase):
@@ -10388,6 +10539,21 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
         self.assertEqual(enhancement_package.soft_shadow_textures(validate_package(self.package())), [])
         validate_package(self.shadow_package([self._texture(i) for i in range(256)]))
 
+    def test_a_long_list_or_string_in_any_field_is_not_echoed(self) -> None:
+        """#3718: every field of a package with both ace parts: the load part's sites and the soft shadow
+        textures, beside the version 1 fields."""
+        self.assertGreater(_assert_refusals_do_not_echo(self, self.shadow_package()), 40)
+
+    def test_a_long_list_as_an_ace_part_transform_is_refused_by_its_type_name(self) -> None:
+        for raw_name, raw in _RAW_LISTS.items():
+            for part, path in (("load", ("load", "sites")), ("soft_shadows", ("soft_shadows", "textures"))):
+                with self.subTest(part=part, value=raw_name):
+                    bad = self.shadow_package()
+                    bad["ace_parts"][path[0]][path[1]][0]["transform"] = _RAW_VALUE
+                    self.assertEqual(_refusal_of_raw_value(self, bad, raw),
+                                     f"ace_parts.{path[0]}.{path[1]}[0].transform: transform must be a string, "
+                                     "got list")
+
     def test_validator_refusals(self) -> None:
         def tex(pkg: dict[str, Any]) -> dict[str, Any]:
             texture: dict[str, Any] = pkg["ace_parts"]["soft_shadows"]["textures"][0]
@@ -10422,11 +10588,14 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
         for name, digest in (("uppercase", _synthetic_texture_digest("0").upper()),
                              ("63 digits", _synthetic_texture_digest("0")[:63]),
                              ("65 digits", _synthetic_texture_digest("0") + "0"),
-                             ("not hex", "g" * 64),
-                             ("a number", 7)):
+                             ("not hex", "g" * 64)):
             @case(f"a digest: {name}", "texture_digest must be 64 lowercase hex digits")
             def _(p, digest=digest):
                 tex(p)["texture_digest"] = digest
+
+        @case("a digest: a number", "texture_digest must be a string, got int")
+        def _(p):
+            tex(p)["texture_digest"] = 7
 
         for edge in (0, 5, -1, True, 2.0, "2"):
             @case(f"edge_texels {edge!r}", "edge_texels must be an integer from 1 to 4")
@@ -11277,6 +11446,20 @@ class TestFormatVersion2(unittest.TestCase):
                 self.assertEqual(message, "data_files[0].format: format must be a string, got list")
                 self.assertLess(len(message), _SHORT_REFUSAL)
 
+    def test_a_long_list_or_string_in_any_field_is_not_echoed(self) -> None:
+        """#3718: every field of both design examples, through the version 2 validator."""
+        for name in ("_towers", "_racer"):
+            with self.subTest(package=name):
+                self.assertGreater(_assert_refusals_do_not_echo(self, getattr(self, name)()), 40)
+
+    def test_a_long_list_as_timing_model_or_tier_is_refused_by_its_type_name(self) -> None:
+        for key in ("timing_model", "tier"):
+            for raw_name, raw in _RAW_LISTS.items():
+                with self.subTest(key=key, value=raw_name):
+                    bad = self._towers()
+                    bad[key] = _RAW_VALUE
+                    self.assertEqual(_refusal_of_raw_value(self, bad, raw), f"{key}: {key} must be a string, got list")
+
     def test_a_one_mebibyte_version_2_data_file_format_or_cell_type_is_quoted_in_part(self) -> None:
         pkg = self._towers()
         pkg["data_files"] = [
@@ -11392,9 +11575,10 @@ class TestFormatVersion2(unittest.TestCase):
             "tier": ("_towers", lambda p: p.update(tier="full"), r"tier must be one of \['scaffold'\]"),
             # A value of another JSON type is a named refusal, not a failed set lookup.
             "timing_model list": ("_towers", lambda p: p.update(timing_model=["frame_counted"]),
-                                  "timing_model must be one of"),
-            "tier list": ("_towers", lambda p: p.update(tier=["scaffold"]), r"tier must be one of \['scaffold'\]"),
-            "tier object": ("_towers", lambda p: p.update(tier={}), r"tier must be one of \['scaffold'\]"),
+                                  "timing_model must be a string, got list"),
+            "tier list": ("_towers", lambda p: p.update(tier=["scaffold"]),
+                          r"^tier: tier must be a string, got list\Z"),
+            "tier object": ("_towers", lambda p: p.update(tier={}), r"^tier: tier must be a string, got dict\Z"),
             "long description": ("_towers", lambda p: p.update(description="d" * 1025),
                                  "description must be plain text of 1 to 1024 characters"),
             "description with a line break": ("_towers", lambda p: p.update(description="one\ntwo"),
