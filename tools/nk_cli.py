@@ -1816,7 +1816,7 @@ def _windows_host() -> bool:
 # laid out as the app's package inbox (docs/ANDROID_DEVELOPMENT.md, "Import a PC package"),
 # never over the PC's own package for the disc.
 ANDROID_NDK_VERSION = "30.0.16248370"  # android/app/build.gradle.kts ndkVersion
-ANDROID_TITLE_API = 29  # the app's minSdk, the API level the title library links for
+ANDROID_TITLE_API = 29  # the API level a title library links for; at most the app's minSdk (30)
 ANDROID_APK_SDL3_MEMBER = "lib/arm64-v8a/libSDL3.so"
 ANDROID_SDL3_MAX_BYTES = 64 * 1024 * 1024
 _ELF_MACHINE_AARCH64 = 183
