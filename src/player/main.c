@@ -3893,6 +3893,7 @@ static PlayerOutdatedScanJob *player_outdated_scan_poll(PlayerApp *app,
 static int SDLCALL player_package_status_thread_main(void *userdata) {
     PlayerPackageStatusJob *job = (PlayerPackageStatusJob *)userdata;
     if (!job) return 1;
+    player_ui_test_package_gate_wait(&job->game);
     player_ui_test_delay_package_status_worker(player_closing);
     char default_root[NK_MAX_PATH];
     const char *root = NULL;
@@ -4087,6 +4088,9 @@ static bool player_package_status_start_next(
         return false;
     }
     *job_slot = job;
+    if (job->build_session_generation) {
+        player_ui_test_report_build_check_start(app, next_ui, index, job->force);
+    }
     return true;
 }
 
@@ -10118,6 +10122,7 @@ static int player_shutdown(PlayerRun *run) {
     /* Closing: a package check still hashing stops at its next read, so the
        window does not hang until every startup check is done. */
     SDL_SetAtomicInt(&s_player_closing, 1);
+    player_ui_test_package_gate_release();
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, true);
 
     /* A launch still on its worker finishes first, so its game is stopped. */
@@ -10191,6 +10196,7 @@ static int player_shutdown(PlayerRun *run) {
         free(run->package_status_job);
         run->package_status_job = NULL;
     }
+    player_ui_test_package_gate_destroy();
 
     if (run->gamepad) {
         SDL_CloseGamepad(run->gamepad);

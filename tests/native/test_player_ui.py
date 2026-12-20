@@ -347,7 +347,8 @@ def synthetic_art_iso(
 
 def write_large_library(scratch: Path, data: Path, count: int,
                         first_title_name: str | None = None,
-                        first_disc_id: str | None = None) -> None:
+                        first_disc_id: str | None = None,
+                        missing_sources: tuple[int, ...] = ()) -> None:
     """A saved library of `count` experimental titles, each on its own synthetic
     disc with its own one-pixel ICON0.PNG, in the player's data folder `data`.
     The first title can have a specific name and disc ID for compatibility checks."""
@@ -359,8 +360,9 @@ def write_large_library(scratch: Path, data: Path, count: int,
         iso = discs / f"{disc_id}.iso"
         if iso.exists():  # A second image can carry the same disc ID.
             iso = discs / f"{disc_id}-{index}.iso"
-        synthetic_art_iso(iso, include_picture=False,
-                          icon_bytes=png_pixel(index % 251, (index * 7) % 251, 90))
+        if index not in missing_sources:
+            synthetic_art_iso(iso, include_picture=False,
+                              icon_bytes=png_pixel(index % 251, (index * 7) % 251, 90))
         games.append({
             "disc_id": disc_id,
             "title_name": (first_title_name if index == 0 and first_title_name is not None
@@ -2329,6 +2331,7 @@ class NativePlayerUiTests(unittest.TestCase):
         library_titles: int = 0,
         library_first_title_name: str | None = None,
         library_first_disc_id: str | None = None,
+        library_missing_sources: tuple[int, ...] = (),
         dedicated_data_root: bool = False,
         settings: dict[str, object] | None = None,
         package_built_by: str | None = None,
@@ -2629,6 +2632,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     library_titles,
                     library_first_title_name,
                     library_first_disc_id,
+                    library_missing_sources,
                 )
             if settings is not None:
                 # A settings.json saved before this run, where the player reads it.
@@ -9771,6 +9775,38 @@ class NativePlayerUiTests(unittest.TestCase):
             "[PLAYER_UI_TEST] assert_view result=PASS actual=error",
             run["stdout"],
         )
+
+    def test_cache_sync_rerequests_offscreen_post_build_check(self) -> None:
+        """#4806: sync a filtered library while a completed build waits behind a real worker."""
+        run = self.next_ui_run(
+            "library",
+            ("WAIT_LAID_OUT=5000", "KEY_SLASH", "WAIT_LAID_OUT=5000", "TEXT=title 2",
+             "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_LAID_OUT=5000",
+             "QUEUE_BEHIND_BUILD_CHECK", "SYNC_DURING_BUILD_CHECK"),
+            library_titles=7,
+            # Releasing the queue exercises its ordinary missing-disc path
+            # without needing to launch any package-building tools.
+            library_missing_sources=(2, 3, 4, 5, 6),
+            wait_background=True,
+            env_extra={"NK_UI_TEST_PACKAGE_GATE_DISC": "SCAL00000"},
+        )
+        stdout = str(run["stdout"])
+        sync = re.search(r"build_check_sync before=(\d+) after=(\d+) session=(\d+)", stdout)
+        self.assertIsNotNone(sync, stdout)
+        assert sync is not None
+        self.assertGreater(int(sync[2]), int(sync[1]), stdout)
+        worker = (f"build_check_worker disc=SCAL00001 index=0 cache={sync[2]} session={sync[3]} "
+                  "forced=1 shown_only=1 shown=0 selected=0 pending=5")
+        self.assertIn(worker, stdout[sync.end():],
+                      f"No current-epoch worker for the off-screen build with five queued titles\n{stdout}")
+        completion = (rf"post_build_validation status=\d+ .*build_session_generation={sync[3]} "
+                      rf"current_build_session_generation={sync[3]}\b")
+        self.assertRegex(stdout[stdout.index(worker) + len(worker):], completion)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["rebuild_queue"], "5", stdout)
+        self.assertEqual(frames[-1]["rebuild_queue_active"], "0", stdout)
+        self.assertEqual(frames[-1]["rebuild_queue_paused"], "0", stdout)
 
     def test_worker_start_failure_does_not_block_other_title_builds(self) -> None:
         """A's worker-start failure cannot strand the post-build latch for B.

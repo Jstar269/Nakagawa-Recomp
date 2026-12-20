@@ -69,7 +69,9 @@ enum {
     PLAYER_UI_TEST_ACTION_CLIPBOARD = -20261216,
     PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD = -20261217,
     PLAYER_UI_TEST_ACTION_JOB_RESULT = -20261218,
-    PLAYER_UI_TEST_ACTION_WAIT_NEWS = -20261219
+    PLAYER_UI_TEST_ACTION_WAIT_NEWS = -20261219,
+    PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK = -20261220,
+    PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK = -20261221
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -207,6 +209,11 @@ bool player_ui_test_drop_worker_event(void);
 
 /* The package-status worker. */
 void player_ui_test_delay_package_status_worker(bool (*closing)(void *user));
+void player_ui_test_package_gate_wait(const GameRecord *game);
+void player_ui_test_package_gate_release(void);
+void player_ui_test_package_gate_destroy(void);
+void player_ui_test_report_build_check_start(const PlayerApp *app, const PlayerUiNk *ui,
+                                             int index, bool forced);
 void player_ui_test_catalog_begin(PlayerUiTestCatalog *c);
 void player_ui_test_catalog_run_worker(PlayerUiTestCatalog *c, const GameRecord *game,
                                        NkRuntimePackageStatus status, const char *root);
@@ -322,6 +329,14 @@ static inline void player_ui_test_delay_package_status_worker(bool (*closing)(vo
     (void)closing;
 }
 static inline void player_ui_test_catalog_begin(PlayerUiTestCatalog *c) { (void)c; }
+static inline void player_ui_test_package_gate_wait(const GameRecord *game) { (void)game; }
+static inline void player_ui_test_package_gate_release(void) {}
+static inline void player_ui_test_package_gate_destroy(void) {}
+static inline void player_ui_test_report_build_check_start(const PlayerApp *app,
+                                                           const PlayerUiNk *ui,
+                                                           int index, bool forced) {
+    (void)app; (void)ui; (void)index; (void)forced;
+}
 static inline void player_ui_test_catalog_run_worker(PlayerUiTestCatalog *c,
                                                      const GameRecord *game,
                                                      NkRuntimePackageStatus status,

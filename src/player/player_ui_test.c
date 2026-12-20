@@ -479,6 +479,14 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.windowID = strcmp(token, "START_OTHER_PACKAGE_BUILD") == 0;
         return 1;
     }
+    if (strcmp(token, "QUEUE_BEHIND_BUILD_CHECK") == 0 ||
+        strcmp(token, "SYNC_DURING_BUILD_CHECK") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = strcmp(token, "QUEUE_BEHIND_BUILD_CHECK") == 0
+            ? PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK
+            : PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK;
+        return 1;
+    }
     if (strncmp(token, "START_SYNTHETIC_BUILD=", 22) == 0) {
         uint64_t ordinal = 0;
         if (!player_ui_test_parse_positive_u64(token + 22, &ordinal) ||
@@ -1250,6 +1258,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
    background job before the restarted synthetic build owns the queue. */
 static bool s_ui_test_defer_cache_rescan_once;
 static bool s_ui_test_drop_worker_event;
+static SDL_Semaphore *s_ui_test_package_gate;
+static const char *s_ui_test_package_gate_disc;
 static const char *s_ui_test_catalog_reload_path;
 static unsigned s_ui_test_catalog_reload_count;
 static unsigned s_ui_test_catalog_reload_completed;
@@ -1299,6 +1309,14 @@ bool player_ui_test_parse_arg(PlayerUiTest *t, const char *arg) {
 }
 
 void player_ui_test_check_environment(PlayerUiTest *t) {
+    s_ui_test_package_gate_disc = t->mode ? getenv("NK_UI_TEST_PACKAGE_GATE_DISC") : NULL;
+    if (s_ui_test_package_gate_disc) {
+        s_ui_test_package_gate = SDL_CreateSemaphore(0);
+        if (!s_ui_test_package_gate) {
+            fprintf(stderr, "[PLAYER_UI_TEST] cannot hold package worker: %s\n", SDL_GetError());
+            t->failed = true;
+        }
+    }
     {
         const char *fake_running = getenv("NK_UI_TEST_GAME_RUNNING");
         t->fake_game_running = t->mode && fake_running && fake_running[0];
@@ -2073,6 +2091,43 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             }
             session->is_building = start;
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK) {
+            /* Slot 0 is the startup worker. Slot 1 is a completed manual build.
+               Queue the remaining titles while leaving the filtered library in view. */
+            bool queued = s_ui_test_package_gate && background_pending && app->game_count == 7;
+            if (queued) {
+                const GameRecord *built = &app->games[1];
+                package_builder_init_session(&app->build_session, built->disc_id, built->title_name);
+                app->build_session.is_complete = true;
+                for (int i = 2; i < app->game_count; ++i) {
+                    if (!player_app_build_queue_add(app, i)) queued = false;
+                }
+            }
+            if (!queued) {
+                fprintf(stderr, "[PLAYER_UI_TEST] could not queue five builds behind the check\n");
+                t->failed = true;
+                *running = false;
+            }
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK) {
+            /* Removing slot 0 shifts the built title. Any force bit still at its
+               old index cannot pick it after the real library/cache sync. */
+            const uint64_t previous = app->runtime_package_cache_generation;
+            bool removed = background_pending && player_app_build_check_card(app) == 1 &&
+                player_app_remove_game(app, 0);
+            if (removed && player_app_build_check_card(app) == 0 &&
+                app->runtime_package_cache_generation != previous) {
+                printf("[PLAYER_UI_TEST] build_check_sync before=%llu after=%llu session=%llu\n",
+                       (unsigned long long)previous,
+                       (unsigned long long)app->runtime_package_cache_generation,
+                       (unsigned long long)app->build_session.session_generation);
+            } else {
+                fprintf(stderr, "[PLAYER_UI_TEST] library sync did not move the pending build check\n");
+                t->failed = true;
+                *running = false;
+            }
+            player_ui_test_package_gate_release();
+        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_START_SYNTHETIC_BUILD) {
             bool started = player_ui_test_start_synthetic_build(
                 app, scripted_event.user.windowID);
@@ -2495,6 +2550,43 @@ void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
             }
         }
     }
+}
+
+void player_ui_test_package_gate_wait(const GameRecord *game) {
+    if (s_ui_test_package_gate && strcmp(s_ui_test_package_gate_disc, game->disc_id) == 0) {
+        SDL_WaitSemaphore(s_ui_test_package_gate);
+    }
+}
+
+void player_ui_test_package_gate_release(void) {
+    if (s_ui_test_package_gate) SDL_SignalSemaphore(s_ui_test_package_gate);
+}
+
+void player_ui_test_package_gate_destroy(void) {
+    if (s_ui_test_package_gate) SDL_DestroySemaphore(s_ui_test_package_gate);
+    s_ui_test_package_gate = NULL;
+}
+
+void player_ui_test_report_build_check_start(const PlayerApp *app, const PlayerUiNk *ui,
+                                             int index, bool forced) {
+    if (!s_ui_test_package_gate) return;
+    int shown[PLAYER_UI_SHOWN_TITLES_MAX];
+    const bool shown_only = player_ui_nk_view_active(ui, app);
+    size_t count = player_ui_nk_shown_titles(ui, shown, PLAYER_UI_SHOWN_TITLES_MAX);
+    bool visible = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (shown[i] == index) visible = true;
+    }
+    int pending = 0;
+    for (int i = 0; i < app->rebuild_queue.count; ++i) {
+        if (app->rebuild_queue.entries[i].state == PLAYER_REBUILD_PENDING) ++pending;
+    }
+    printf("[PLAYER_UI_TEST] build_check_worker disc=%s index=%d cache=%llu session=%llu "
+           "forced=%d shown_only=%d shown=%d selected=%d pending=%d\n",
+           app->games[index].disc_id, index,
+           (unsigned long long)app->runtime_package_cache_generation,
+           (unsigned long long)app->build_session.session_generation,
+           forced, shown_only, visible, app->selected_game_index == index, pending);
 }
 
 void player_ui_test_catalog_begin(PlayerUiTestCatalog *c) {
