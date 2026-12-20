@@ -5624,6 +5624,19 @@ public final class PermissionProbe {
         check(shouldAsk(false, false), "a permission never asked for is asked for");
         check(!shouldAsk(true, false), "after a second refusal Android shows no prompt: no sentence");
         check(shouldAsk(true, true), "Android says a reason would help: asked again");
+        check(showsSentence(false, false, false, false), "a first ask shows the sentence");
+        check(!showsSentence(false, false, true, false), "no second sentence while one is on screen");
+        check(!showsSentence(false, true, false, true), "Not now holds even when a reason would help");
+        check(!showsSentence(true, false, false, false), "the old rule still applies");
+        // One build moving from 0 to 100 percent, ending, then a second build: two starts.
+        boolean[] states = { true, true, true, true, false, false, true, true };
+        boolean was = false;
+        int starts = 0;
+        for (boolean running : states) {
+            if (buildStarts(was, running)) starts++;
+            was = running;
+        }
+        check(starts == 2, "each build asks at its start only, not on its percent steps");
         check(firstAskedOn(NOTIFICATIONS) == 33, "notifications are asked for from Android 13");
         check(firstAskedOn(LOCAL_NETWORK) == 37, "the home network is asked for from Android 17");
         System.out.println("PERMISSION_PROBE_OK");
@@ -5720,8 +5733,14 @@ class AndroidPermissionTests(unittest.TestCase):
         self.assertLess(ask.index(".setMessage("), ask.index("requestPermissions("))
         # Notifications when a build starts; the home network when Local play is turned on.
         self.assertEqual(launcher.count("ask(NOTIFICATIONS)"), 1)
-        self.assertIn("if (running && sCurrent == this) ask(NOTIFICATIONS);",
-                      _java_method(launcher, "    private void buildState("))
+        build_state = _java_method(launcher, "    private void buildState(")
+        self.assertIn("if (starts && sCurrent == this) ask(NOTIFICATIONS);", build_state)
+        self.assertLess(build_state.index("buildStarts(mBuildRunning, running)"),
+                        build_state.index("mBuildRunning = running;"))
+        # One sentence at a time, and Not now (or closing it) holds until the app restarts.
+        ask_method = _java_method(launcher, "    private void ask(String permission)")
+        self.assertIn("mShowing.contains(permission), sNotNow.contains(permission)", ask_method)
+        self.assertLess(ask_method.index("mShowing.add(permission);"), ask_method.index(".show();"))
         self.assertEqual(launcher.count("ask(LOCAL_NETWORK)"), 1)
         self.assertIn("ask(LOCAL_NETWORK)", _java_method(launcher, "    private void askLocalNetwork()"))
         for start in ("    protected void onCreate(", "    protected void main()"):
@@ -5751,8 +5770,11 @@ class AndroidPermissionTests(unittest.TestCase):
         self.assertIn("BuildService.update(getApplicationContext(), running, name, percent, process);", build)
         self.assertNotRegex(build, r"if \([^)]*allowed\(")
         # Not now does nothing; a refusal is only logged.
-        self.assertIn(".setNegativeButton(R.string.ask_not_now, null)",
-                      _java_method(launcher, "    private void ask(String permission)"))
+        ask = _java_method(launcher, "    private void ask(String permission)")
+        self.assertIn(".setNegativeButton(R.string.ask_not_now, (dialog, which) -> sNotNow.add(permission))",
+                      ask)
+        self.assertIn(".setOnCancelListener(dialog -> sNotNow.add(permission))", ask)
+        self.assertIn(".setOnDismissListener(dialog -> mShowing.remove(permission))", ask)
         answered = _java_method(launcher, "    public void onRequestPermissionsResult(")
         self.assertIn("return;", answered)
         self.assertIn("super.onRequestPermissionsResult(requestCode, permissions, grantResults);", answered)
@@ -5810,6 +5832,8 @@ class AndroidPermissionTests(unittest.TestCase):
             _java_method(service, "    static int shownPercent(int percent)"),
             _java_method(launcher, "    static int firstAskedOn(String permission)"),
             _java_method(launcher, "    static boolean shouldAsk(boolean askedBefore, boolean rationale)"),
+            _java_method(launcher, "    static boolean showsSentence(boolean askedBefore"),
+            _java_method(launcher, "    static boolean buildStarts(boolean wasRunning, boolean running)"),
         ))
         with tempfile.TemporaryDirectory(prefix="nk-permission-") as directory:
             source = Path(directory) / "PermissionProbe.java"

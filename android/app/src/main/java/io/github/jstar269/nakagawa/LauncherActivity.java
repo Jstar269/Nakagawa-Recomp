@@ -519,6 +519,30 @@ public class LauncherActivity extends SDLActivity {
         return !askedBefore || rationale;
     }
 
+    /**
+     * Whether to show the sentence now: shouldAsk, no sentence for the same permission is on
+     * screen already, and the person has not answered Not now to it since the app started.
+     */
+    static boolean showsSentence(boolean askedBefore, boolean rationale, boolean showing,
+                                 boolean notNow) {
+        return !showing && !notNow && shouldAsk(askedBefore, rationale);
+    }
+
+    /**
+     * Whether a build state is a build starting: not running before, running now. A build's
+     * later steps (every percent) are not, so a build asks at most once.
+     */
+    static boolean buildStarts(boolean wasRunning, boolean running) {
+        return !wasRunning && running;
+    }
+
+    /** Permissions answered Not now (or the sentence closed) since the app started. UI thread. */
+    private static final Set<String> sNotNow = new HashSet<>();
+    /** Permissions whose sentence this launcher has on screen. UI thread. */
+    private final Set<String> mShowing = new HashSet<>();
+    /** The last build state this launcher was given. UI thread. */
+    private boolean mBuildRunning;
+
     boolean allowed(String permission) {
         return Build.VERSION.SDK_INT < firstAskedOn(permission)
             || checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
@@ -531,11 +555,13 @@ public class LauncherActivity extends SDLActivity {
     private void ask(String permission) {
         if (allowed(permission) || sCurrent != this || isFinishing() || isDestroyed()) return;
         SharedPreferences asked = getSharedPreferences(ASKED, MODE_PRIVATE);
-        if (!shouldAsk(asked.getBoolean(permission, false),
-                       shouldShowRequestPermissionRationale(permission))) {
+        if (!showsSentence(asked.getBoolean(permission, false),
+                           shouldShowRequestPermissionRationale(permission),
+                           mShowing.contains(permission), sNotNow.contains(permission))) {
             return;
         }
         boolean notifications = NOTIFICATIONS.equals(permission);
+        mShowing.add(permission);
         new AlertDialog.Builder(this)
             .setMessage(notifications ? R.string.ask_notifications : R.string.ask_local_network)
             .setPositiveButton(R.string.ask_continue, (dialog, which) -> {
@@ -543,7 +569,9 @@ public class LauncherActivity extends SDLActivity {
                 requestPermissions(new String[] { permission },
                                    notifications ? ASK_NOTIFICATIONS : ASK_LOCAL_NETWORK);
             })
-            .setNegativeButton(R.string.ask_not_now, null)
+            .setNegativeButton(R.string.ask_not_now, (dialog, which) -> sNotNow.add(permission))
+            .setOnCancelListener(dialog -> sNotNow.add(permission))
+            .setOnDismissListener(dialog -> mShowing.remove(permission))
             .show();
     }
 
@@ -564,13 +592,16 @@ public class LauncherActivity extends SDLActivity {
 
     /**
      * Called by player_host_build_state on SDL's thread (#5103) when a package build starts,
-     * moves or ends: BuildService keeps it going with the screen off. The first start asks for
-     * notifications, for the service's progress; the build runs whatever the answer.
+     * moves or ends: BuildService keeps it going with the screen off. A build's start, not its
+     * later steps, asks for notifications, for the service's progress; the build runs whatever
+     * the answer.
      */
     private void buildState(boolean running, byte[] title, int percent, int process) {
         String name = new String(title, StandardCharsets.UTF_8);
         runOnUiThread(() -> {
-            if (running && sCurrent == this) ask(NOTIFICATIONS);
+            boolean starts = buildStarts(mBuildRunning, running);
+            mBuildRunning = running;
+            if (starts && sCurrent == this) ask(NOTIFICATIONS);
             BuildService.update(getApplicationContext(), running, name, percent, process);
         });
     }

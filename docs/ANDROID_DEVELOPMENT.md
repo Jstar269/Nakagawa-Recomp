@@ -1254,13 +1254,14 @@ checks the list below, where each one is asked for, and what a refusal leaves wo
 | --- | --- | --- | --- |
 | `INTERNET` | Online play and the update check ([above](#online-play-experimental)) | Never: granted at install | Not applicable |
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `WAKE_LOCK` | `BuildService`, while a package build runs on the device | Never: granted at install | Not applicable |
-| `POST_NOTIFICATIONS` | `BuildService`'s notification: the game's title and the build's percent | Android 13 and later, when the first build on the device starts | The build runs as before; Android lists the service in its task manager instead of showing the notification |
+| `POST_NOTIFICATIONS` | `BuildService`'s notification: the game's title and the build's percent | Android 13 and later, when a build on the device starts (not on its later progress) | The build runs as before; Android lists the service in its task manager instead of showing the notification |
 | `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title` | Android 17 and later, at Local play's **TURN ON** | Local play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed |
 
-The sentence and Android's prompt come together: **Continue** shows the prompt, **Not now** shows nothing. The
-launcher shows the sentence again only while Android would still show its prompt: after a second refusal Android
-answers no by itself, and the app does not ask again (`LauncherActivity.shouldAsk`). The answer is changed in
-Android's settings for the app.
+The sentence and Android's prompt come together: **Continue** shows the prompt, **Not now** shows nothing. One
+sentence shows at a time, and **Not now** (or closing the sentence) holds until the app is started again
+(`LauncherActivity.showsSentence`). After that, the launcher shows the sentence again only while Android would still
+show its prompt: after a second refusal Android answers no by itself, and the app does not ask again
+(`LauncherActivity.shouldAsk`). The answer is changed in Android's settings for the app.
 
 **A build on the device.** The build is a child process of the launcher's process (`nk_platform_spawn_tool`). With
 the screen off or another app in front, Android may freeze or end that process, and the processor sleeps. While a
