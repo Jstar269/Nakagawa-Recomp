@@ -1085,9 +1085,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                            Return to PLAY while leaving setup actions in spatial order. */
                         NkUiId up = title->primary_action == PLAYER_UI_PRIMARY_PLAY
                             ? PLAYER_UI_ID_TITLE_PRIMARY : 0u;
-                        if (nk_ui_button_between(ui, pc ? PLAYER_UI_ID_TITLE_FONT_NOTE_GET
-                                                       : PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE,
-                                                 get_label, flags, up, 0u)) {
+                        const NkUiId get = pc ? PLAYER_UI_ID_TITLE_FONT_NOTE_GET
+                                              : PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE;
+                        if (nk_ui_button_between(ui, get, get_label, flags, up, 0u)) {
                             result = action(pc ? PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS
                                                : PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS,
                                             model->title_index, PLAYER_UI_PRIMARY_NONE);
@@ -1098,6 +1098,13 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                             PLAYER_UI_PRIMARY_NONE);
                         }
                         nk_ui_flow_end(ui, &flow);
+                        /* Nothing sits to the right of Hide, so by position Right went wherever
+                           the widths of the buttons around it put it (#5122). Right from Hide
+                           reaches Back, the action row's last button, which every game's page
+                           has; the two buttons reach each other where the row wraps. */
+                        nk_ui_focus_beside(ui, get, 0u, PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE);
+                        nk_ui_focus_beside(ui, PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE, get,
+                                           PLAYER_UI_ID_TITLE_BACK);
                     }
                 }
                 nk_ui_end_container(ui);
