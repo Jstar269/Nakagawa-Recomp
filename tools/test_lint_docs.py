@@ -391,6 +391,41 @@ class TestPagesUrlCase(unittest.TestCase):
             self.assertIn("bad.md:1:", errors[0])
 
 
+class TestPlayerGuideReview(unittest.TestCase):
+    root = pathlib.Path(__file__).resolve().parents[1]
+
+    def test_first_game_names_the_settings_button(self) -> None:
+        guide = (self.root / "docs/FIRST_GAME.md").read_text(encoding="utf-8")
+        text = (self.root / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+        label = re.search(r'^#define NK_UI_EN_SETTINGS_ONLINE_AND_DEVELOPER "([^"]+)"', text, re.M)
+        assert label is not None
+        self.assertIn(f"**{label[1]}**, and choose **Nickname**", guide)
+
+    def test_first_game_distinguishes_release_and_main_cancellation(self) -> None:
+        guide = (self.root / "docs/FIRST_GAME.md").read_text(encoding="utf-8")
+        cancel = next(p for p in guide.split("\n\n") if p.startswith("While a build runs"))
+        self.assertRegex(" ".join(cancel.split()), r"In the v0\.0\.4 ZIP, .*cancels immediately")
+        self.assertRegex(" ".join(cancel.split()), r"On main, .*\*\*Cancel the build\?\*\*.*\*\*Keep building\*\*")
+
+    def test_first_game_retries_only_a_failed_update_check(self) -> None:
+        guide = (self.root / "docs/FIRST_GAME.md").read_text(encoding="utf-8")
+        updates = " ".join(guide.split("Wait for the result.", 1)[1].split("The steps in full:", 1)[0].split())
+        self.assertIn("If the check failed, choose **Check again** to retry.", updates)
+        self.assertIn("the card says **You have the newest version.**, stop here", updates)
+
+    def test_design_names_the_menu_sounds_setting(self) -> None:
+        guide = (self.root / "docs/PLAYER_UI_DESIGN.md").read_text(encoding="utf-8")
+        text = (self.root / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+        label = re.search(r'^#define NK_UI_EN_SETTINGS_MENU_SOUNDS "([^"]+)"', text, re.M)
+        assert label is not None
+        self.assertIn(f"**{label[1]}** (`ui_sounds`) and **Launcher music**", guide)
+
+    def test_design_documents_minimum_and_resume_sizes(self) -> None:
+        guide = " ".join((self.root / "docs/PLAYER_UI_DESIGN.md").read_text(encoding="utf-8").split())
+        self.assertIn("main actions are at least 44 px", guide)
+        self.assertIn("RESUME is 52 px in the full menu and 44 px in the compact menu", guide)
+
+
 class TestDocTruthInvariants(unittest.TestCase):
     def _write_doc(self, root: pathlib.Path, rel: str, text: str) -> pathlib.Path:
         doc = root / rel

@@ -396,7 +396,7 @@ device pixels. Clay's image elements hold one picture each, cannot crop to fill,
 deriving the height from the width, so they would not make this simpler.
 
 Optional launcher sounds (Kenney's CC0 "Interface Sounds": a tick when focus moves, a chime on confirm, a click on
-back) are off by default; **UI sounds** in Settings (`ui_sounds` in `settings.json`) turns them on. While they are off
+back) are off by default; **Menu sounds** in Settings (`ui_sounds` in `settings.json`) turns them on. While they are off
 no audio device is opened, and they never play while a game runs.
 
 Optional launcher music ([#2207](https://github.com/Jstar269/nakagawa-recomp/issues/2207)) is off by default too:
@@ -1223,7 +1223,7 @@ wording, do not exist yet.
   Windows contrast theme.
 - Targets are at least 44 px high, except small controls (`NK_UI_BUTTON_SMALL`, 34 px at 100% text). A control
   is small by one rule: it acts on one row or item of a list, pages a list, or is a secondary button beside a
-  card's main actions or on a notice. A screen's or card's main actions stay 44 px, and so do the value buttons of
+  card's main actions or on a notice. A screen's or card's main actions are at least 44 px high, as are the value buttons of
   Settings > Accessibility. Under that rule, the small controls are the value, switch and - / + buttons on the rows
   of the main Settings page and the Controls page (with the Controls page's stick, controller and calibrate
   buttons), the storage rows' buttons in Settings, the build queue's row buttons, a save's RESTORE and the Saves
@@ -1233,12 +1233,13 @@ wording, do not exist yet.
   REPORTS (with REPORT THIS GAME too when the card offers a known issue). Two more are small to save room: the
   library's heading-row buttons (FIND, SORT and the page buttons) and the on-screen keyboard's keys, so that a row
   of cards still fits under the find box at 1280 x 720. The in-game menu's entries under RESUME turn small only
-  when the full-size menu does not fit the game window (`overlay_pause.c`); RESUME keeps the standard height. The
+  when the full-size menu does not fit the game window (`overlay_pause.c`). RESUME is 52 px in the full menu and
+  44 px in the compact menu. The
   interface size (100 to 200%) scales the whole layout through the density, and the text size (100, 125 or 150%)
   scales type alone, with the layout reflowing around it.
 - Reduce motion holds the waves and makes transitions cuts; Automatic follows Windows' Animation effects and Android's
   Remove animations.
-- The menu sounds (**UI sounds**) and **Launcher music** are off by default; **Game page music**, a game's own
+- **Menu sounds** (`ui_sounds`) and **Launcher music** are off by default. **Game page music**, a game's own
   startup clip on its page, is on by default ([Components](#components) describes all three). No sound replaces a
   visual cue.
 - Colour never carries meaning alone: a status is a marker shape and a word, a selected value has an edge or a fill

@@ -66,7 +66,7 @@ attestation check for `nakagawa_player.exe`. That check needs the GitHub CLI; pl
 4. If **Choose a nickname** opens, choose **Skip** to keep **Player**. To use a different nickname, type it and
    choose **Done**. This is the name games see for your PSP, not an account sign-in. It opens only on the first
    start; later starts go straight to the library. To change the nickname later, open **Settings**, then
-   **Online and developer options**, and choose **Nickname**.
+   **Online and developer**, and choose **Nickname**.
 
 `nakagawa_player.exe` has no Windows publisher signature, so SmartScreen may say "Windows protected your PC"
 the first time you run it. SmartScreen warns about unrecognized apps and about unsafe ones, and it cannot tell
@@ -147,9 +147,9 @@ copy without bundled tools, review the download and choose **Download** to proce
 The build starts after **Installing build tools** finishes. If you expected bundled tools, check that you extracted
 the whole ZIP first. If preparation stops, keep the error text.
 
-While a build runs, its card has one button, **Cancel build**. It asks **Cancel the build?** first: a cancelled
-build can't be resumed, so choose **Keep building** unless you want to stop. When the build ends and its check
-passes, the player returns to the game's page.
+While a build runs, its card has one button, **Cancel build**. In the v0.0.4 ZIP, pressing it cancels immediately.
+On main, it asks **Cancel the build?** first. Choose **Keep building** to continue. A cancelled build can't be
+resumed. When the build ends and its check passes, the player returns to the game's page.
 
 If the build stops, the player shows **Couldn't finish building** with **Back to library**, **Try again** and
 **Copy details**. Choose **Try again** to build again. If it stops again, choose **Copy details**: it puts a short
@@ -238,8 +238,7 @@ folder instead. A new folder does not find them: follow [portable mode](SETUP.md
 before you start the new version. Keep the old folder and a separate backup until the new player can start your
 games without the old folder and load the saves you expect. To look for a newer release, open **Settings**. On the
 **Updates** row, choose **Check for updates** to open the Updates card and ask GitHub whether a newer release is
-available. Wait for the result. If the card says you have the newest version or the check failed, choose
-**Check again** to retry.
+available. Wait for the result. If the check failed, choose **Check again** to retry.
 
 If this is your first copy of Nakagawa, or the card says **You have the newest version.**, stop here: the rest of
 this section is for moving to a newer release.
