@@ -3371,8 +3371,17 @@ class TestPlayerPackageRoute(unittest.TestCase):
         dummy or offscreen SDL driver), shows it, and presents to it, while nothing opens on
         the person's desktop. The test sees the game's window visible there, and checks the
         frames it presented pixel for pixel through the runtime's own frame capture (SR_FBSNAP).
+
+        The guest is the recipe's double-buffered layout, as in the sealed-disc launch: a shown
+        window presents at its own VBLANK, and with the single-buffered layout a VBLANK that
+        comes while the guest draws presents that picture part drawn (#2997). The first local
+        run with the single-buffered guest failed that way: one pixel of frame 2 still held
+        frame 1.
         """
         self.skip_if_toolchain_unavailable()
+        (self.fixture_dir / "guest.prx").write_bytes(
+            display_smoke_generator.build_prx(FRAMES, double_buffer=True))
+        self._bind_fixed_address_main(DISPLAY_SMOKE_BASE)
         # Its subject is the launch, not what compiles.
         self.seed_object_cache(self.user_root)
         built = self.run_build_action(self.user_root)
