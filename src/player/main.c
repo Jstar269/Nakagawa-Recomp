@@ -69,6 +69,24 @@ static void player_cheat_db_close(PlayerApp *app);
 
 static const char k_invalid_disc_message[] = "This file isn't a PSP disc image.";
 static const char k_ach_credential_target[] = NK_APP_COMPACT_ID "/RetroAchievements";
+/* The token's store: Windows Credential Manager, or in a UI regression build the run's own
+   memory (player_ui_test_credential_*, #4760), so no test reads or writes the PC's store. */
+static bool player_ach_credential_read(char *username, size_t username_size, char *token,
+                                       size_t token_size) {
+    return PLAYER_UI_TEST_BUILD
+               ? player_ui_test_credential_read(username, username_size, token, token_size)
+               : nk_platform_credential_read(k_ach_credential_target, username, username_size,
+                                             token, token_size);
+}
+static bool player_ach_credential_write(const char *username, const char *token) {
+    return PLAYER_UI_TEST_BUILD
+               ? player_ui_test_credential_write(username, token)
+               : nk_platform_credential_write(k_ach_credential_target, username, token);
+}
+static bool player_ach_credential_delete(void) {
+    return PLAYER_UI_TEST_BUILD ? player_ui_test_credential_delete()
+                                : nk_platform_credential_delete(k_ach_credential_target);
+}
 #define PLAYER_ACH_HTTP_BODY_MAX (4u * 1024u * 1024u)
 /* Badge pictures (nk_ach_request_badge): the decoded ones this run keeps
    (PLAYER_ACH_BADGE_SLOTS, player_state.h), and their files in <data>/achievements-badges, at
@@ -6841,6 +6859,9 @@ static int SDLCALL player_ach_http_thread_main(void *userdata) {
     const char *method = job->post_data ? "POST" : "GET";
     size_t capacity = 0u;
     bool body_ok = true;
+    /* A UI regression build answers from its own files and sends nothing (#4760). */
+    PlayerUiTestHttpRequest send = player_ui_test_achievements_transport();
+    if (!send) send = package_builder_native_transport_request;
     if (!job->user_agent[0]) {
         /* No user agent in RetroAchievements' form: nothing is sent (nk_ach_user_agent). */
         job->response_status = NK_ACH_HTTP_CLIENT_ERROR;
@@ -6848,10 +6869,9 @@ static int SDLCALL player_ach_http_thread_main(void *userdata) {
     }
     /* A badge this PC already keeps is not asked for again. */
     if (job->badge && player_ach_job_cache_read(job, &capacity)) goto finished;
-    if (!package_builder_native_transport_request(
-            &options, job->url, job->badge ? NK_ACH_BADGE_HOST : NK_ACH_HOST, method,
-            job->content_type[0] ? job->content_type : NULL,
-            job->post_data, job->post_data_size, &response)) {
+    if (!send(&options, job->url, job->badge ? NK_ACH_BADGE_HOST : NK_ACH_HOST, method,
+              job->content_type[0] ? job->content_type : NULL,
+              job->post_data, job->post_data_size, &response)) {
         /* A request the transport refused before sending is refused again the same way, so
            rc_client is told to give up, with the reason as its error text. */
         job->response_status = NK_ACH_HTTP_RETRY;
@@ -7423,8 +7443,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
                 }
                 if (run->achievements_signout_pending) {
                     /* Tried again: an account whose token is still stored keeps its records. */
-                    player_achievements_end_account(
-                        run, nk_platform_credential_delete(k_ach_credential_target));
+                    player_achievements_end_account(run, player_ach_credential_delete());
                     run->achievements_signout_pending = false;
                     app->achievements_signed_in = false;
                     app->achievements_account[0] = '\0';
@@ -7445,7 +7464,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
                 const bool have_token = nk_ach_copy_user_token(run->achievements, token,
                                                                 sizeof token);
                 const bool stored = have_user && have_token &&
-                    nk_platform_credential_write(k_ach_credential_target, username, token);
+                    player_ach_credential_write(username, token);
                 nk_secure_zero(token, sizeof token);
                 if (!stored) {
                     nk_ach_logout(run->achievements);
@@ -7477,8 +7496,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
                     run->achievements_login_abandoned = false;
                 } else if (run->achievements_signout_pending) {
                     run->achievements_signout_pending = false;
-                    player_achievements_end_account(
-                        run, nk_platform_credential_delete(k_ach_credential_target));
+                    player_achievements_end_account(run, player_ach_credential_delete());
                 } else if (!app->settings.achievements_enabled) {
                     /* The switch was turned off while this sign-in was on its way (its
                        nk_ach_logout aborted it): "RetroAchievements is off." stays, and the
@@ -7614,8 +7632,7 @@ static void player_achievements_sign_in_stored(PlayerRun *run) {
     PlayerApp *app = &run->app;
     char username[256] = "";
     char token[1024] = "";
-    if (!nk_platform_credential_read(k_ach_credential_target, username, sizeof username,
-                                     token, sizeof token)) {
+    if (!player_ach_credential_read(username, sizeof username, token, sizeof token)) {
         app->achievements_signed_in = false;
         player_achievements_rest_status(run, "Sign in to connect.");
         return;
@@ -7873,7 +7890,7 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
 
 static void player_achievements_sign_out(PlayerRun *run) {
     if (!run) return;
-    bool removed = nk_platform_credential_delete(k_ach_credential_target);
+    bool removed = player_ach_credential_delete();
     player_achievements_release_channel(run);
     player_achievements_clear_list(run);
     run->app.achievements_signed_in = false;
@@ -7911,10 +7928,11 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
         (void)player_app_open_achievements_card(app);
         return;
     }
-    if (player_ui_test_active(&run->ui_test)) {
+    if (player_ui_test_active(&run->ui_test) && !player_ui_test_achievements_from_files()) {
         /* A native UI regression run stays offline and reads no credential: the card's AGREE,
            SIGN IN, the switch's Off and Sign out are refused, and say so. The form's password
-           is wiped all the same. */
+           is wiped all the same. A run that names NK_UI_TEST_ACH_DIR (#4760) lets them work:
+           its requests are answered from that folder's files and its token stays in memory. */
         if (op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT) {
             char username[PLAYER_UI_RA_USERNAME_MAX + 1u];
             char password[PLAYER_UI_RA_PASSWORD_MAX + 1u];
@@ -7945,7 +7963,7 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
                    dropped, so no sign-in is pending any more; when it is still stored, the
                    records stay and the aborted sign-in answers as LOGIN_FAILED. */
                 run->achievements_signout_pending = false;
-                const bool removed = nk_platform_credential_delete(k_ach_credential_target);
+                const bool removed = player_ach_credential_delete();
                 player_achievements_end_account(run, removed);
                 if (removed) run->achievements_login_pending = false;
             } else if (run->achievements) {
