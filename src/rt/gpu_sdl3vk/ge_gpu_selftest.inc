@@ -19922,10 +19922,14 @@ static int coherence_run_target_image_fail(void) {
     const int capturing = tif_capture_begin(&cap);
     int hook_c[TRIES], tried_c[TRIES], hook_d[TRIES], tried_d[TRIES], white[TEX_TRIES], tried_t[TEX_TRIES];
     int empty_c = 1, empty_d = 1;
+    /* The window's memory notice (#3783) reads this latch: a target's failure sets it, a texture's
+     * does not. Cleared here so this case shows which one set it. */
+    atomic_store(&s_target_memory_failed, 0);
     for (int k = 0; k < TRIES; k++) {
         hook_c[k] = tif_sprite(zba, 1, &tried_c[k]);
         empty_c = empty_c && !target_find_by_fba(AUD_X) && tif_slots_empty();
     }
+    const int latched_c = gegpu_target_memory_failed();
     int unused = 0;
     const int made_c = tif_sprite(zba, 0, &unused);
     const Target *t = target_find_by_fba(AUD_X);
@@ -19946,6 +19950,7 @@ static int coherence_run_target_image_fail(void) {
     s_ge->tex_bufw = s_ge->tex_mip_bufw[0] = 32u;
     coherence_fill_raw((uint8_t *)SR_HOST(tex_addr), tex_bytes / 4u, 4u, 0xFF507030u);
     sr_gpu_vram_dirty(tex_addr, tex_bytes);
+    atomic_store(&s_target_memory_failed, 0);
     for (int k = 0; k < TEX_TRIES; k++) {
         s_selftest_alloc_fail = TIF_FAIL_ALL;
         white[k] = tex_get() == s_white_set;
@@ -19953,6 +19958,7 @@ static int coherence_run_target_image_fail(void) {
         s_selftest_alloc_fail = 0;
     }
     if (s_nbatch) (void)submit_pending();
+    const int latched_t = gegpu_target_memory_failed();
     tif_capture_end(&cap, log, sizeof log);
     *s_ge = saved;
     const long counted = tif_image_failed();
@@ -19995,8 +20001,14 @@ static int coherence_run_target_image_fail(void) {
                 " -- the exit line counts no failed image" : "");
         return 0;
     }
+    if (!latched_c || latched_t) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the memory notice's latch: set by the render target's "
+                "failure %d (want 1), by the textures' %d (want 0)\n", name, latched_c, latched_t);
+        return 0;
+    }
     printf("gpu coherence selftest: PASS %s images whose memory could not be allocated left no object behind; "
-           "their primitives went to ge.c, each surface's failure was said once and every one was counted\n", name);
+           "their primitives went to ge.c, each surface's failure was said once and every one was counted, "
+           "and a render target's set the memory notice's latch\n", name);
     return 1;
 }
 

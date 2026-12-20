@@ -419,6 +419,41 @@ static int gui_present_busy(int gpu_action, int cpu_result) {
     return gpu_action == GUI_GPU_NOT_SHOWN || cpu_result == SDL3VK_PRESENT_DISPLAY_BUSY;
 }
 
+/* ---- the memory notice (#3783) ----------------------------------------------------------------
+ * When a render target's or depth surface's image cannot be made for want of memory, ge_gpu.c says
+ * so and counts it (its log line, and the exit line's target-failed and image-failed counts), and
+ * ge.c draws those primitives in software. The window also says so once per run, over the picture,
+ * in the render notice's form (#2151): the same chip, by name, until a pause hides it for the rest
+ * of the run. The render notice of a start-up fallback keeps the chip while it shows. It is drawn
+ * by the UI pass only: the GDI window has no GPU renderer, so it never runs out of GPU memory. */
+typedef struct {
+    int due;          /* the GPU GE could not make an image for want of memory: there is one */
+    int unavailable;  /* this run cannot draw it (no in-game UI): said once */
+    int dismissed;    /* the person hid it, for the rest of the run */
+} MemoryNotice;
+static MemoryNotice s_memory_notice;
+
+static void memory_notice_words(const char **head, const char **text, const char **hint) {
+    *head = "Out of graphics memory";
+    *text = "The graphics card ran out of memory, so some of the game is drawn in software and may "
+            "run slower. A lower render scale may help.";
+    *hint = "Esc or Guide opens the menu and hides this";
+}
+
+/* Whether the memory notice may be drawn now: there is one, this run can draw it, the person has
+ * not hidden it, and no on-screen keyboard is open. The UI pass draws it when the start-up render
+ * notice does not show. */
+static int memory_notice_shows(const MemoryNotice *n, int keyboard_open) {
+    return n->due && !n->unavailable && !n->dismissed && !keyboard_open;
+}
+
+/* The person hides it: 1 when there was one to hide. */
+static int memory_notice_dismiss(MemoryNotice *n) {
+    if (!n->due || n->unavailable || n->dismissed) return 0;
+    n->dismissed = 1;
+    return 1;
+}
+
 #ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 /* ---- Ace Mode's smooth motion: the show pass and what became of its present (ace.h,
  * gpu_sdl3vk/ace_smooth.h) ------------------------------------------------------------------------
@@ -628,8 +663,39 @@ static int render_fallback_line(char *line, size_t cap, const NkRenderFallbackDe
 /* After each gui_present: an accepted present steps the windows. With SR_GPU_STATS, a present
  * that handed anything to the software renderer also prints its counts, the figures the rule is
  * checked against (src/rt/gpu_sdl3vk/README.md); a present that did not prints nothing. */
+#ifdef SR_GUI_PRESENT_SELFTEST
+static int s_stub_memory_ui_ok = 1;
+static int gui_memory_notice_ui_make(char *error, size_t error_size) {
+    if (!s_stub_memory_ui_ok) snprintf(error, error_size, "selftest");
+    return s_stub_memory_ui_ok;
+}
+#else
+static int gui_ui_create(char *error, size_t error_size);
+static int s_ui_ready;
+static int gui_memory_notice_ui_make(char *error, size_t error_size) {
+    return s_ui_ready || gui_ui_create(error, error_size);
+}
+#endif
+
+/* After an accepted present: the first time the GPU GE could not make a target's image for want
+ * of memory, the memory notice becomes due, the in-game UI is made for it, and the run says so
+ * once, or once that it cannot be drawn. */
+static void gui_memory_notice_check(void) {
+    if (s_memory_notice.due || !gegpu_target_memory_failed()) return;
+    s_memory_notice.due = 1;
+    char error[256] = "";
+    if (!gui_memory_notice_ui_make(error, sizeof error)) {
+        s_memory_notice.unavailable = 1;
+        fprintf(stderr, "RENDER_NOTICE: gpu_memory is not shown over the picture: the in-game UI is "
+                        "unavailable (%s)\n", error[0] ? error : "unknown");
+        return;
+    }
+    fprintf(stderr, "RENDER_NOTICE: gpu_memory is shown over the picture until hidden\n");
+}
+
 static void gui_render_fallback_presented(int accepted) {
     if (!accepted) return;
+    gui_memory_notice_check();
     GeGpuFallbackCounts now;
     NkRenderFallbackDelta delta;
     gegpu_fallback_counts(&now);
@@ -727,6 +793,10 @@ static int render_notice_dismiss(RenderNotice *n) {
 static void gui_render_notice_dismiss(void) {
     if (render_notice_dismiss(&s_render_notice))
         fprintf(stderr, "RENDER_NOTICE: hidden for the rest of this run\n");
+#ifdef SR_SDL3VK
+    if (memory_notice_dismiss(&s_memory_notice))
+        fprintf(stderr, "RENDER_NOTICE: gpu_memory hidden for the rest of this run\n");
+#endif
 }
 
 #if defined(SR_SDL3VK) || defined(SR_GUI_PRESENT_SELFTEST)
@@ -1563,9 +1633,16 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     if (sr_msgdialog_overlay_active()) f.dialog = sr_msgdialog_overlay_view();
     if (sr_savelist_overlay_active()) f.save_list = sr_savelist_overlay_view();
     /* The render notice (#2151), in any mode, until the person hides it. */
-    if (render_notice_shows(&s_render_notice, sr_osk_overlay_active() || sr_dialog_ui_active()))
-        (void)render_notice_words(s_render_notice.fallback, &f.host_notice_head, &f.host_notice,
-                                  &f.host_notice_hint);
+    {
+        const int keyboard_open = sr_osk_overlay_active() || sr_dialog_ui_active();
+        const int render_shown = render_notice_shows(&s_render_notice, keyboard_open);
+        if (render_shown)
+            (void)render_notice_words(s_render_notice.fallback, &f.host_notice_head, &f.host_notice,
+                                      &f.host_notice_hint);
+        /* The memory notice (#3783), in any mode, until the person hides it. */
+        else if (memory_notice_shows(&s_memory_notice, keyboard_open))
+            memory_notice_words(&f.host_notice_head, &f.host_notice, &f.host_notice_hint);
+    }
     /* The player's message for the toast, read and prepared before the present
      * (gui_host_toast_poll): the pass only draws it. */
     if (s_host_toast_text[0] && now < s_host_toast_until_ns) {
@@ -5334,6 +5411,8 @@ static void selftest_consecutive_flips_are_not_held(void) {
  * them is tested as it stands. */
 static GeGpuFallbackCounts s_stub_fallback;
 void gegpu_fallback_counts(GeGpuFallbackCounts *out) { *out = s_stub_fallback; }
+static int s_stub_memory_failed;
+int gegpu_target_memory_failed(void) { return s_stub_memory_failed; }
 static GeGpuColorTestCounts s_stub_ctest;
 void gegpu_color_test_counts(GeGpuColorTestCounts *out) { *out = s_stub_ctest; }
 
@@ -5912,6 +5991,7 @@ static int s_stub_ace_ui_record_result = 1;
 static unsigned s_stub_ace_ui_record_calls;
 static int s_stub_ace_ui_last_had_dialog;
 static int s_stub_ace_ui_last_had_list;
+static char s_stub_ace_ui_last_notice_head[64];
 
 int sr_msgdialog_overlay_active(void) { return s_stub_msg_active; }
 int sr_dialog_ui_msg_awaiting_draw(void) { return 0; }
@@ -5954,6 +6034,8 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
     s_stub_ace_ui_record_calls++;
     s_stub_ace_ui_last_had_dialog = frame && frame->dialog != NULL;
     s_stub_ace_ui_last_had_list = frame && frame->save_list != NULL;
+    snprintf(s_stub_ace_ui_last_notice_head, sizeof s_stub_ace_ui_last_notice_head, "%s",
+             frame->host_notice_head ? frame->host_notice_head : "");
     *dialog_drawn = s_stub_ace_ui_record_result;
     return s_stub_ace_ui_record_result;
 }
@@ -6144,6 +6226,74 @@ static void selftest_dialog_host_wiring(void) {
 }
 
 #ifdef SR_SDL3VK
+/* #3783: the memory notice. Once the GPU GE could not make a target's image for want of memory,
+ * the next accepted present makes it due and the UI pass draws it in the render notice's chip, by
+ * name; the start-up render notice keeps the chip while it shows; a pause hides both for the rest
+ * of the run; a window that cannot make the UI never draws it.
+ * MUTANT: gui_render_fallback_presented does not call gui_memory_notice_check -- never due.
+ * MUTANT: the UI pass leaves the memory notice out -- the chip stays empty.
+ * MUTANT: gui_render_notice_dismiss leaves the memory notice -- a pause does not hide it. */
+static void selftest_memory_notice(void) {
+    Sdl3VkUiPass pass;
+    const char *head, *text, *hint;
+    const RenderNotice saved = s_render_notice;
+    memset(&pass, 0, sizeof(pass));
+    pass.width = 480u;
+    pass.height = 272u;
+    memset(&s_render_notice, 0, sizeof(s_render_notice));
+    memset(&s_memory_notice, 0, sizeof(s_memory_notice));
+    s_stub_msg_active = 0;
+    s_stub_list_active = 0;
+    s_stub_osk_active = 0;
+    s_stub_ace_ui_record_result = 1;
+    s_stub_memory_ui_ok = 1;
+    memory_notice_words(&head, &text, &hint);
+    assert(strcmp(head, "Out of graphics memory") == 0 && strstr(text, "ran out of memory") &&
+           strstr(text, "may run slower") && strlen(text) <= 160u &&
+           strcmp(hint, "Esc or Guide opens the menu and hides this") == 0);
+
+    s_stub_memory_failed = 0;
+    gui_render_fallback_presented(1);
+    assert(!s_memory_notice.due);
+    s_stub_memory_failed = 1;
+    gui_render_fallback_presented(0);                 /* a present not accepted steps nothing */
+    assert(!s_memory_notice.due);
+    gui_render_fallback_presented(1);
+    assert(s_memory_notice.due && !s_memory_notice.unavailable && !s_memory_notice.dismissed);
+    s_stub_ace_ui_last_notice_head[0] = '\0';
+    assert(gui_ace_ui_pass(&pass) == 1 &&
+           strcmp(s_stub_ace_ui_last_notice_head, "Out of graphics memory") == 0);
+    s_stub_osk_active = 1;                            /* the keyboard stands where it would be */
+    s_stub_ace_ui_last_notice_head[0] = '\0';
+    (void)gui_ace_ui_pass(&pass);
+    assert(strcmp(s_stub_ace_ui_last_notice_head, "Out of graphics memory") != 0);
+    s_stub_osk_active = 0;
+
+    s_render_notice.fallback = NK_RENDER_FALLBACK_SOFTWARE_GE;
+    assert(gui_ace_ui_pass(&pass) == 1 &&
+           strcmp(s_stub_ace_ui_last_notice_head, "Drawn in software") == 0);
+    gui_render_notice_dismiss();                      /* any pause hides both */
+    assert(s_render_notice.dismissed && s_memory_notice.dismissed);
+    s_stub_ace_ui_last_notice_head[0] = '\0';
+    (void)gui_ace_ui_pass(&pass);
+    assert(s_stub_ace_ui_last_notice_head[0] == '\0');
+    gui_render_fallback_presented(1);                 /* said once: hidden stays hidden */
+    assert(s_memory_notice.dismissed);
+
+    memset(&s_render_notice, 0, sizeof(s_render_notice));
+    memset(&s_memory_notice, 0, sizeof(s_memory_notice));
+    s_stub_memory_ui_ok = 0;
+    gui_render_fallback_presented(1);
+    assert(s_memory_notice.due && s_memory_notice.unavailable &&
+           !memory_notice_shows(&s_memory_notice, 0) && !memory_notice_dismiss(&s_memory_notice));
+
+    s_stub_memory_ui_ok = 1;
+    s_stub_memory_failed = 0;
+    memset(&s_memory_notice, 0, sizeof(s_memory_notice));
+    s_render_notice = saved;
+    printf("gui_present_selftest: memory notice PASS\n");
+}
+
 /* Lines of path that are exactly line. */
 static int selftest_count_lines(const char *path, const char *line) {
     char text[512];
@@ -6477,6 +6627,7 @@ int main(int argc, char **argv) {
     selftest_render_fallback_line();
     selftest_render_notice_pause_request_hides();
     selftest_screen_keyboard_enter_finishes();
+    selftest_memory_notice();
 #endif
     return 0;
 }
