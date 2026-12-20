@@ -1803,6 +1803,47 @@ class AndroidAppContractTests(unittest.TestCase):
                     import_trace = "import " if imported is not None else ""
                     self.assertEqual(traced, f"{import_trace}{trace}{handler_trace}shutdown(no-exit-file) ")
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_the_perf_counters_file_turns_the_counters_on_for_a_title_from_the_app(self) -> None:
+        """#5088: in-app Play names a fixed set of variables (nk_launch.c), so a title started from
+        the app could not turn on SR_PERF, and only an adb start printed the PERF lines. A file
+        named perf-counters in the app's data folder (NK_ANDROID_DATA_DIR) now turns them on for
+        every title started while it is there, and the run log says why. Off without the file; a
+        value the launch or the process named, 0 included, is kept."""
+        with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
+            work = Path(tmp)
+            program = self._build_title_shim(work)
+            handler_trace = "[] " if "void sr_coro_call_on_thread_stack(" in _TITLE_SHIM_HARNESS else ""
+            with_file, without_file = work / "data-on", work / "data-off"
+            with_file.mkdir()
+            without_file.mkdir()
+            (with_file / "perf-counters").write_text("", encoding="utf-8")
+            on_line = f"performance counters on (SR_PERF=1): {with_file}/perf-counters is there"
+            cases = {
+                "file": ({}, f"NK_ANDROID_DATA_DIR={with_file}\n", "perf=1 ", True),
+                "no-file": ({}, f"NK_ANDROID_DATA_DIR={without_file}\n", "perf=(unset) ", False),
+                "no-data-dir": ({}, None, "perf=(unset) ", False),
+                "launch-zero": ({}, f"NK_ANDROID_DATA_DIR={with_file}\nSR_PERF=0\n", "perf=0 ", False),
+                "process-zero": ({"SR_PERF": "0"}, f"NK_ANDROID_DATA_DIR={with_file}\n", "perf=0 ", False),
+            }
+            for name, (extra, imported, trace, says_on) in cases.items():
+                with self.subTest(case=name):
+                    env = {key: value for key, value in os.environ.items()
+                           if key not in ("SR_PERF", "NK_ANDROID_DATA_DIR", "NK_TEST_IMPORTED_ENV",
+                                          "NK_ANDROID_PID_FILE", "NK_ANDROID_EXIT_FILE")}
+                    env.update(extra)
+                    env["NK_TEST_TRACE"] = str(work / f"trace-{name}")
+                    if imported is not None:
+                        env["NK_TEST_IMPORTED_ENV"] = imported
+                    ran = subprocess.run([str(program), "perf"], env=env, check=False, timeout=60,
+                                         stderr=subprocess.PIPE, text=True)
+                    self.assertEqual(ran.returncode, 11)
+                    traced = (work / f"trace-{name}").read_text(encoding="utf-8")
+                    import_trace = "import " if imported is not None else ""
+                    self.assertEqual(traced, f"{import_trace}{trace}{handler_trace}shutdown(no-exit-file) ")
+                    self.assertEqual(on_line in ran.stderr, says_on, ran.stderr)
+                    self.assertEqual("performance counters" in ran.stderr, says_on, ran.stderr)
+
     def test_the_apk_ships_the_project_fonts_where_the_launch_reads_them(self) -> None:
         """#4012: on Android no project font reached a game, so text drawn in a PSP system font
         was blank while the title page claimed stand-in fonts. The APK now carries the 18 PGFs
@@ -1895,6 +1936,9 @@ class AndroidAppContractTests(unittest.TestCase):
         # The project fonts the APK unpacks to <files>/font, for a direct launch (#4012).
         self.assertEqual(statements[3], "set_project_font_default();")
         self.assertEqual(statements[4], '(void)nk_platform_host_startup("nakagawa-title");')
+        # The perf-counters file (#5088), read once the log is open so the run log says why.
+        self.assertEqual(statements[5], "set_perf_counters_default();")
+        self.assertEqual(statements[6], "__wrap_exit(main(argc, argv));")
         self.assertIn("#include <SDL3/SDL_system.h>", shim)
         header = (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
         self.assertIn("bool nk_platform_android_import_environment(void *jni_env);", header)
@@ -4333,6 +4377,13 @@ int nk_shim_runtime_main(int argc, char **argv) {
         say(font ? font : "(unset)");
         say(" ");
         return 10;
+    }
+    if (strcmp(mode, "perf") == 0) {
+        const char *perf = getenv("SR_PERF");
+        say("perf=");
+        say(perf ? perf : "(unset)");
+        say(" ");
+        return 11;
     }
     if (strcmp(mode, "import") == 0) {
         say(s_startup_app_dir ? "startup-app=" : "startup-app=(unset)");

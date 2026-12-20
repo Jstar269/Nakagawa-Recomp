@@ -123,6 +123,24 @@ static void set_project_font_default(void) {
     set_env_default("SR_FONTDIR", font_dir);
 }
 
+/* The performance counters (SR_PERF, src/rt/perf.c) for a title started from the app (#5088). In-app
+   Play names a fixed set of variables (nk_launch.c), so only a title started through adb with
+   SR_PERF could print the PERF lines. A file named perf-counters in the app's data folder
+   (NK_ANDROID_DATA_DIR, files/Nakagawa, where the run logs are) turns them on for every title
+   started while it is there; a debug build lets adb create it (docs/ANDROID_DEVELOPMENT.md). The
+   counters go to the run log only, as on a PC. Off without the file, and a value the launch or the
+   process set is kept, so SR_PERF=0 turns them off for one run. Called once the log is open, so
+   the run log says why they are on. */
+static void set_perf_counters_default(void) {
+    const char *data_dir = getenv("NK_ANDROID_DATA_DIR");
+    char marker[1100];
+    if (!data_dir || !data_dir[0] || getenv("SR_PERF")) return;
+    int written = snprintf(marker, sizeof(marker), "%s/perf-counters", data_dir);
+    if (written <= 0 || (size_t)written >= sizeof(marker) || access(marker, F_OK) != 0) return;
+    set_env_default("SR_PERF", "1");
+    fprintf(stderr, "nk_android_title: performance counters on (SR_PERF=1): %s is there\n", marker);
+}
+
 /* The last step before the process ends: the log is drained first, so the launcher, which takes
    the exit file as the end of the run, has every line by then. Called with s_exit_lock held. */
 static void finish_process(int status) {
@@ -191,5 +209,6 @@ __attribute__((visibility("default"))) int nk_android_title_main(int argc, char 
     set_env_default("SR_GPU_GE", NK_PLAY_GPU_GE);
     set_project_font_default();
     (void)nk_platform_host_startup("nakagawa-title");
+    set_perf_counters_default();
     __wrap_exit(main(argc, argv));
 }
