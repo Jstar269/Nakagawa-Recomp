@@ -2805,6 +2805,15 @@ class TestPlayerPackageRoute(unittest.TestCase):
         failed at a different pixel each run, or stopped at FRAMES presents before the
         guest's last frame (#3159).
         """
+        self._assert_sealed_disc_route("iso")
+
+    def test_sealed_disc_goes_from_cso_to_play_through_the_player(self):
+        self._assert_sealed_disc_route("cso")
+
+    def test_sealed_disc_goes_from_psn_to_play_through_the_player(self):
+        self._assert_sealed_disc_route("pbp")
+
+    def _assert_sealed_disc_route(self, image_format: str) -> None:
         self.skip_if_toolchain_unavailable()
         before = tracked_status()
 
@@ -2834,6 +2843,17 @@ class TestPlayerPackageRoute(unittest.TestCase):
 
         user_root = self.root / "sealed-user-data"
         user_root.mkdir()
+        source_path = iso_path
+        if image_format == "cso":
+            source_path = self.root / "sealed-disc.cso"
+            source_path.write_bytes(COMPRESSED_BUILDERS["cso"](iso_path.read_bytes()))
+        elif image_format == "pbp":
+            source_path = self.root / "EBOOT.PBP"
+            wrapper = subprocess.run(
+                [str(self.validator), "--wrap-psn-fixture", DISC_ID, str(iso_path), str(source_path)],
+                cwd=ROOT, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(wrapper.returncode, 0, wrapper.stdout + wrapper.stderr)
         self.seed_object_cache(user_root)
         decrypted_dir = decrypted_module_dir(user_root, DISC_ID)
         assert decrypted_dir is not None
@@ -2845,7 +2865,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # STAGING_RESULT status=FAIL) after both ran; that is the current boundary.
         environment = self._isolated_profile_env()
         imported = subprocess.run(
-            [str(self.player), f"--user-data-root={user_root}", f"--iso={iso_path}",
+            [str(self.player), f"--user-data-root={user_root}", f"--iso={source_path}",
              "--stage-only"],
             cwd=ROOT, env=environment, capture_output=True, text=True, timeout=120,
         )
@@ -2854,6 +2874,13 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn(f"Disc ID: {DISC_ID}, Title: Synthetic Sealed Disc, Supported: 0",
                       imported.stdout)
         self.assertIn(f"STAGING_RESULT status=FAIL disc_id={DISC_ID}", imported.stdout)
+        source_fields = {}
+        if image_format != "iso":
+            expanded = list((user_root / "discs" / DISC_ID).glob("*.iso"))
+            self.assertEqual(len(expanded), 1, import_output)
+            self.assertEqual(expanded[0].read_bytes(), iso_path.read_bytes())
+            iso_path = expanded[0]
+            source_fields = {"source_image_path": str(source_path)}
         profile_path = user_root / "experimental" / DISC_ID / "profile.json"
         self.assertTrue(profile_path.is_file(), import_output)
         profile = json.loads(profile_path.read_text(encoding="utf-8"))
@@ -2871,6 +2898,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
                 "disc_id": DISC_ID, "title_id": profile["manifest"]["id"],
                 "title_name": "Synthetic Sealed Disc", "iso_path": str(iso_path),
                 "selected_executable": "EBOOT.BIN", "is_experimental": True,
+                **source_fields,
             }],
         }), encoding="utf-8")
         build_environment = os.environ.copy()
@@ -3273,7 +3301,77 @@ class TestPlayerPackageRoute(unittest.TestCase):
             "9179a38d7fac856165c8f9d27c41b522e06be654480e8d0a644d038e55886f85",
         )
 
+    def _assert_linux_scripted_package_route(self) -> None:
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            self.skipTest("NOT_RUN: the Linux player route needs a Vulkan display (Xvfb works)")
+        python = os.environ.get("PYTHON") or sys.executable
+        missing = [name for name in ("make", "gcc", "git", python) if not shutil.which(name)]
+        if missing:
+            self.skipTest("NOT_RUN: the Linux player route requires " + ", ".join(missing) + " on PATH")
+        before = tracked_status()
+        player = self.binary_dir / "nakagawa_player_ui_test"
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("SR_")}
+        environment.update(
+            PYTHON=python,
+            NK_INSTALL_ROOT=str(ROOT),
+            NK_BUILD_ROOT=str(self.root / "b"),
+            SR_WINDOW_HIDDEN="1",
+            SDL_AUDIODRIVER="dummy",
+        )
+        for kind in ("CACHE", "CONFIG", "DATA", "STATE"):
+            environment[f"XDG_{kind}_HOME"] = str(self.root / f"xdg-{kind.lower()}")
+        built = subprocess.run(
+            ["make", "--no-print-directory", f"-j{route_make_jobs()}", "CC=gcc",
+             f"BUILD_ROOT={self.binary_dir}", str(player)],
+            cwd=ROOT, env=environment, text=True, capture_output=True, timeout=600,
+        )
+        self.assertEqual(built.returncode, 0, (built.stdout + built.stderr)[-6000:])
+
+        elf = fixed_address_exec_elf(
+            align_executable(display_smoke_generator.build_prx(FRAMES, double_buffer=True)),
+            LOW_FIXED_ADDRESS_BASE,
+        )
+        iso = self.root / "display-smoke.iso"
+        create_test_iso_with_executables(iso, elf, disc_id=DISC_ID, title="Synthetic Display Smoke")
+        user = self.root / "scripted-player"
+        user.mkdir()
+        environment.update(SR_FBSNAP="1", SR_EXIT_AT_VBLANK="90")
+        actions = ";".join((
+            "WAIT_VIEW=experimental,20000", "WAIT_LAID_OUT=5000", "KEY_RETURN",  # Add to Library.
+            "WAIT_VIEW=library,20000", "WAIT_LAID_OUT=5000", "KEY_RETURN",  # Open the game.
+            "WAIT_LAID_OUT=5000", "KEY_RETURN",  # Build Package.
+            "WAIT_VIEW=building_package,15000", "WAIT_VIEW=ready_library,420000",
+            "WAIT_PACKAGE_STATUS=OK,15000", "WAIT_LAID_OUT=5000", "KEY_RETURN",  # Reopen the game.
+            "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=9000",  # Play and allow the guest to exit.
+        ))
+        played = subprocess.run(
+            [str(player), "--empty", f"--user-data-root={user}", f"--runtime-root={user}",
+             f"--iso={iso}", f"--ui-test-events={actions}",
+             f"--ui-test-screenshot={self.root / 'screen.bmp'}"],
+            cwd=ROOT, env=environment, text=True, capture_output=True, timeout=540,
+        )
+        output = (played.stdout + played.stderr)[-6000:]
+        self.assertEqual(played.returncode, 0, output)
+        self.assertIn("wait_view actual=building_package result=PASS", played.stdout)
+        self.assertIn("wait_package_status result=PASS", played.stdout)
+        self.assertIn("Game process exited with code 0", played.stdout)
+        log = self.kept_run_log(user)
+        self.assertIn(f"phase=guest_start mode=scheduler entry=0x{LOW_FIXED_ADDRESS_BASE:08x}", log)
+        self.assertIn("phase=render_path presenter=vulkan", log)
+        package = user / "packages" / DISC_ID
+        self.assertTrue((package / "package.json").is_file())
+        frames = {
+            display_smoke_generator._require_exact_present_pixels(snapshot, FRAMES, snapshot.name)
+            for snapshot in package.glob("snap_[0-9]*.ppm")
+        }
+        self.assertGreater(len(frames), 1)
+        self.assertIn(FRAMES - 1, frames)
+        self.assertEqual(tracked_status(), before)
+
     def test_build_validates_and_launches_through_the_player(self):
+        if sys.platform.startswith("linux"):
+            self._assert_linux_scripted_package_route()
+            return
         self.skip_if_toolchain_unavailable()
         # Builds with an empty object cache: the progress checks below count compiled parts.
         self.keep_object_cache(self.user_root)

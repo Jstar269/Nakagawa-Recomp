@@ -863,6 +863,7 @@ else:
                 "SR_DETERMINISTIC_CLOCK": "1",
                 "SR_FBSNAP": "8",
                 "SR_FBSNAP_WINDOWS": "28-130",
+                "SR_PAUSE_SCRIPT": "50:1500",
             }
             launched = self.run_phase(
                 "play through the real Vulkan presenter",
@@ -878,8 +879,24 @@ else:
             boot = (user / "logs" / f"game-{disc_id}-last.txt").read_text(encoding="utf-8", errors="replace")
             self.assertIn("phase=render_path presenter=vulkan ge=gpu ", boot)
             self.assertIn("COMPAT_PATCH_REPORT: fired=0 none", boot)
+            entered = re.search(r"^SR_PAUSE: entered source=script vcount=(\d+) vbl=(\d+) "
+                                r"vtime_us=(\d+) ", boot, re.M)
+            resumed = re.search(r"^SR_PAUSE: resumed vcount=(\d+) vbl=(\d+) vtime_us=(\d+) "
+                                r"paused_ms=(\d+) ", boot, re.M)
+            self.assertIsNotNone(entered, "the running guest never entered the pause menu")
+            self.assertIsNotNone(resumed, "the running guest never resumed")
+            assert entered is not None and resumed is not None
+            self.assertEqual(entered.groups(), resumed.groups()[:3],
+                             "guest VBlank or virtual time advanced during the pause")
+            self.assertGreaterEqual(int(resumed[4]), 1500)
+            self.assertNotIn("the overlay pages are unavailable", boot)
+            self.assertNotIn("the overlay image", boot)
+            self.assertRegex(boot[entered.end():resumed.start()],
+                             r"SR_PAUSE: stats canvas=[1-9]\d*x[1-9]\d* [^\n]* presents=[1-9]\d* ")
             captures = re.findall(r"FBSNAP f=(\d+) swapchain capture -> frame_v\1\.ppm \(result=(-?\d+)\)", boot)
             self.assertTrue(captures and all(result == "1" for _, result in captures), captures)
+            self.assertTrue(any(int(vcount) < int(entered[1]) for vcount, _ in captures), captures)
+            self.assertTrue(any(int(vcount) > int(resumed[1]) for vcount, _ in captures), captures)
             frames = sorted(package.glob("frame_v*.ppm"))
             self.assertEqual({frame.name for frame in frames}, {f"frame_v{vcount}.ppm" for vcount, _ in captures})
             textured, motion, faces = check_cube_frames(frames)
