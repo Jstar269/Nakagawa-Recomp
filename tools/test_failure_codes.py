@@ -476,10 +476,12 @@ _PLAYER_ROUTE_NOT_VISIBLE = {
 
 
 # This is a source scan, not proof of runtime reachability. It handles comments
-# (including spliced lines), literal-zero C if arms (blocks and simple statements),
-# literal #if 0 / #elif 0 arms, macro definition bodies, and nested or uncalled
-# Python functions outside the supported routes. It does not expand macros,
-# evaluate other conditions, or parse nested unbraced control flow.
+# (including spliced lines), literal-zero C if arms (blocks, simple statements and
+# nested unbraced if/else, for, while, do and switch statements), literal #if 0 /
+# #elif 0 arms, macro definition bodies, and nested or uncalled Python functions
+# outside the supported routes. It does not expand macros or evaluate other
+# conditions: an emitter written as another call's argument, where a macro could
+# discard it, stops the census by name (_c_call_sites).
 _C_DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w+)([^\r\n]*)")
 _C_COMMENT_OR_LITERAL = re.compile(
     r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
@@ -513,41 +515,72 @@ def _c_evidence_source(text: str) -> str:
     return "".join(lines)
 
 
+def _c_group_end(tokens: list[str], start: int) -> int | None:
+    """The position after the ")" that closes the "(" at start, or None."""
+    if tokens[start:start + 1] != ["("]:
+        return None
+    depth = 0
+    for pos in range(start, len(tokens)):
+        depth += {"(": 1, ")": -1}.get(tokens[pos], 0)
+        if depth == 0:
+            return pos + 1
+    return None
+
+
+def _c_statement_end(tokens: list[str], start: int) -> int | None:
+    """The position after the one C statement at start, or None when it cannot be told.
+
+    A block ends at its closing brace, a simple statement at its first top-level semicolon,
+    and an if (with the else that binds to it), for, while, switch or do statement after its
+    body. Give up at a scope or arm boundary rather than skip unrelated text.
+    """
+    head = tokens[start] if start < len(tokens) else None
+    if head == "{":
+        depth = 0
+        for pos in range(start, len(tokens)):
+            depth += {"{": 1, "}": -1}.get(tokens[pos], 0)
+            if depth == 0:
+                return pos + 1
+        return None
+    if head in {"if", "for", "while", "switch"}:
+        body = _c_group_end(tokens, start + 1)
+        end = None if body is None else _c_statement_end(tokens, body)
+        if head == "if" and end is not None and tokens[end:end + 1] == ["else"]:
+            return _c_statement_end(tokens, end + 1)
+        return end
+    if head == "do":
+        body = _c_statement_end(tokens, start + 1)
+        if body is None or tokens[body:body + 1] != ["while"]:
+            return None
+        condition = _c_group_end(tokens, body + 1)
+        if condition is None or tokens[condition:condition + 1] != [";"]:
+            return None
+        return condition + 1
+    depth = 0
+    for pos in range(start, len(tokens)):
+        part = tokens[pos]
+        if depth == 0:
+            if part == ";":
+                return pos + 1
+            if part in {"{", "}", "else"}:
+                return None
+        if part in {"(", "[", "{"}:
+            depth += 1
+        elif part in {")", "]", "}"}:
+            depth -= 1
+        if depth < 0:
+            return None
+    return None
+
+
 def _c_tokens(text: str) -> list[str]:
     tokens = _C_PART.findall(_c_evidence_source(text))
     visible: list[str] = []
     i = 0
     while i < len(tokens):
         if tokens[i:i + 4] == ["if", "(", "0", ")"]:
-            body = i + 4
-            end = body
-            if tokens[body:body + 1] == ["{"]:
-                end += 1
-                depth = 1
-                while end < len(tokens) and depth:
-                    depth += {"{": 1, "}": -1}.get(tokens[end], 0)
-                    end += 1
-            elif tokens[body:body + 1] and tokens[body] not in {
-                "if", "for", "while", "do", "switch",
-            }:
-                # An unbraced simple statement ends at its first top-level semicolon.
-                # Give up at a scope/arm boundary rather than skip unrelated text.
-                depth = 0
-                for pos in range(body, len(tokens)):
-                    part = tokens[pos]
-                    if depth == 0:
-                        if part == ";":
-                            end = pos + 1
-                            break
-                        if part in {"{", "}", "else"}:
-                            break
-                    if part in {"(", "[", "{"}:
-                        depth += 1
-                    elif part in {")", "]", "}"}:
-                        depth -= 1
-                    if depth < 0:
-                        break
-            if end > body:
+            end = _c_statement_end(tokens, i + 4)
+            if end is not None:
                 # Keep a separator for formatter-to-sink matching. A following else stays visible.
                 visible.append(";")
                 i = end
@@ -557,11 +590,44 @@ def _c_tokens(text: str) -> list[str]:
     return visible
 
 
+# The parenthesized heads that are not calls: an emitter in one of these still runs.
+_C_NOT_CALLS = frozenset({"if", "for", "while", "switch", "return"})
+
+
+def _c_enclosing_call(tokens: list[str], start: int) -> str | None:
+    """The name of the call or macro whose argument list holds the token at start, if any."""
+    depth = 0
+    for pos in range(start - 1, -1, -1):
+        part = tokens[pos]
+        if part in {")", "]", "}"}:
+            depth += 1
+        elif part in {"(", "[", "{"}:
+            if depth:
+                depth -= 1
+                continue
+            if part != "(" or pos == 0:
+                return None
+            name = tokens[pos - 1]
+            if re.fullmatch(r"[A-Za-z_]\w*", name) and name not in _C_NOT_CALLS:
+                return name
+        elif part == ";" and depth == 0:
+            return None
+    return None
+
+
 def _c_call_sites(tokens: list[str], name: str):
-    """Split calls into top-level arguments and keep their token positions."""
+    """Split calls into top-level arguments and keep their token positions.
+
+    An emitter that is another call's argument stops the scan: the census does not expand
+    macros, so it cannot tell whether a macro such as `#define DISCARD(x) ((void)0)` keeps it.
+    """
     for start, token in enumerate(tokens[:-1]):
         if token != name or tokens[start + 1] != "(":
             continue
+        caller = _c_enclosing_call(tokens, start)
+        assert caller is None, (
+            f"{name}(...) is an argument of {caller}(...): the census cannot tell whether "
+            f"{caller} keeps it; call {name} as its own statement")
         args: list[list[str]] = [[]]
         depth = 0
         for end in range(start + 2, len(tokens)):
@@ -839,6 +905,42 @@ class PlayerTests(unittest.TestCase):
         for statement in (dead + ";", "(sizeof(struct { int member; }), " + dead + ");"):
             with self.subTest(statement=statement):
                 self.assertEqual(_c_details("if (0) " + statement, "player_scan_disc_modules"), set())
+
+    def test_literal_dead_nested_unbraced_c_statement_is_not_a_diagnostic(self) -> None:
+        # Under if (0) a whole unbraced control statement is dead, an else that binds to the
+        # inner if included. The outer if's own else stays live.
+        dead = 'snprintf(boundary_message, boundary_message_size, "FAKE_NO_ROUTE: nested");'
+        live = 'snprintf(boundary_message, boundary_message_size, "SYNTHETIC_DETAIL_CODE: live");'
+        for statement in ("if (ready) " + dead, "if (ready) count++; else " + dead,
+                          "if (ready) if (other) count++; else " + dead,
+                          "for (i = 0; i < 2; i++) " + dead, "while (ready) " + dead,
+                          "do { " + dead + " } while (ready);", "switch (kind) { case 1: " + dead + " }"):
+            with self.subTest(statement=statement):
+                self.assertEqual(_c_details("if (0) " + statement + " " + live, "player_scan_disc_modules"),
+                                 {"SYNTHETIC_DETAIL_CODE"})
+        other = 'snprintf(boundary_message, boundary_message_size, "SYNTHETIC_OTHER_CODE: live");'
+        self.assertEqual(_c_details("if (0) if (ready) count++; else count--; else " + other + " " + live,
+                                    "player_scan_disc_modules"), {"SYNTHETIC_DETAIL_CODE", "SYNTHETIC_OTHER_CODE"})
+
+    def test_an_emitter_in_another_calls_arguments_stops_the_census(self) -> None:
+        # The census does not expand macros, so it cannot tell whether `#define DISCARD(x)
+        # ((void)0)` keeps its argument; sizeof never evaluates its own. An emitter written as
+        # another call's argument stops the census by name instead of counting as live.
+        detail = 'snprintf(boundary_message, boundary_message_size, "FAKE_NO_ROUTE: argument")'
+        for text, caller in (("#define DISCARD(x) ((void)0)\nDISCARD(" + detail + ");", "DISCARD"),
+                             ("(void)sizeof(" + detail + ");", "sizeof"),
+                             ("LOG(app, (" + detail + "));", "LOG")):
+            with self.subTest(text=text):
+                with self.assertRaisesRegex(AssertionError, rf"snprintf\(\.\.\.\) is an argument of {caller}\("):
+                    _c_details(text, "player_scan_disc_modules")
+        with self.assertRaisesRegex(AssertionError, r"player_app_set_error\(\.\.\.\) is an argument of IGNORE\("):
+            _ui_error_codes('IGNORE(player_app_set_error(app, "FAKE_NO_ROUTE", title));')
+        # A condition, a cast, a grouping and a return are not calls: those emitters still count.
+        live = 'snprintf(boundary_message, boundary_message_size, "SYNTHETIC_DETAIL_CODE: live")'
+        for text in ("if (!ready || " + live + " < 0) { return; }", "(void)" + live + ";",
+                     "((" + live + "));", "while (" + live + " < 0) { }", "return (" + live + ");"):
+            with self.subTest(text=text):
+                self.assertEqual(_c_details(text, "player_scan_disc_modules"), {"SYNTHETIC_DETAIL_CODE"})
 
     def test_literal_zero_unbraced_c_else_is_a_diagnostic(self) -> None:
         text = ('if (0) snprintf(boundary_message, boundary_message_size, "FAKE_NO_ROUTE: dead"); '
