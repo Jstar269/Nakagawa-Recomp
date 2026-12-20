@@ -7150,6 +7150,20 @@ static bool bundle_step_fails(void) { return s_bundle_fail_step != 0u && ++s_bun
 static bool bundle_step_fails(void) { return false; }
 #endif
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+static unsigned s_replace_fail_step;
+static unsigned s_replace_step;
+void nk_title_manifest_test_fail_android_replace_step(unsigned step) {
+    s_replace_fail_step = step;
+    s_replace_step = 0u;
+}
+static bool android_replace_step_fails(void) {
+    return s_replace_fail_step != 0u && ++s_replace_step == s_replace_fail_step;
+}
+#else
+static bool android_replace_step_fails(void) { return false; }
+#endif
+
 static uint32_t bundle_le32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
@@ -7440,11 +7454,16 @@ done:
     return result == BUNDLE_OK;
 }
 
-bool nk_title_manifest_import_android_package(
+/* Import, or Replace (#4498): the inbox package is staged and checked exactly as Import checks
+ * it, and the library changes only after that check passes. Replace swaps it for the installed
+ * package: the old folder is moved into the staging folder, the new one into its place, and the
+ * old one back if that second move fails; the staging folder, with the old build, goes last.
+ * Saves and everything else in the library stay as they are. */
+static bool android_package_install(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
     const char *disc_version, const char *iso_path, uint32_t player_abi_version,
-    char *reason, size_t reason_size
+    bool replace, char *reason, size_t reason_size
 ) {
     const char *failure = "The Android package inbox or library disc is unavailable.";
     char disc[10], package_relative[32], identity_parent_relative[40], identity_relative[80];
@@ -7464,9 +7483,12 @@ bool nk_title_manifest_import_android_package(
     if (!package_join_path(source, sizeof(source), inbox, package_relative) ||
         !nk_platform_dir_exists(source) || package_path_is_symlink(source) ||
         !package_path_is_within(inbox, source)) goto done;
-    failure = "The Android package cannot be imported over an existing library package.";
+    failure = replace ? NK_UI_STR(ADAPTER_REPLACE_NOTHING_INSTALLED)
+                      : "The Android package cannot be imported over an existing library package.";
     if (!package_join_path(target, sizeof(target), user_data_root, package_relative) ||
-        !nk_platform_path_missing(target)) goto done;
+        (replace ? !nk_platform_dir_exists(target) || package_path_is_symlink(target) ||
+                       !package_path_is_within(user_data_root, target)
+                 : !nk_platform_path_missing(target))) goto done;
     failure = "Could not create private staging for the Android package.";
     if (!nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
     snprintf(leaf, sizeof(leaf), ".android-import-%02x%02x%02x%02x%02x%02x%02x%02x",
@@ -7506,9 +7528,25 @@ bool nk_title_manifest_import_android_package(
     failure = NK_UI_STR(ADAPTER_IMPORT_INSTALL);
     if (!package_join_path(packages, sizeof(packages), user_data_root, "packages") ||
         !nk_platform_mkdir_p_private(packages) || !package_path_is_within(user_data_root, packages) ||
-        !nk_platform_sync_dir(user_data_root) ||
-        nk_rename_noreplace_utf8(staged_package, target) != 0 ||
-        !nk_platform_sync_dir(packages)) goto done;
+        !nk_platform_sync_dir(user_data_root)) goto done;
+    if (replace) {
+        char replaced[NK_MAX_PATH * 2];
+        failure = NK_UI_STR(ADAPTER_REPLACE_KEPT);
+        if (!package_join_path(replaced, sizeof(replaced), staging, "replaced") ||
+            android_replace_step_fails() || nk_rename_noreplace_utf8(target, replaced) != 0)
+            goto done;
+        if (android_replace_step_fails() || nk_rename_noreplace_utf8(staged_package, target) != 0) {
+            /* The old build goes back where it was; only if that fails too is the game left
+               without one, with the checked new build still in the inbox for Import. */
+            if (nk_rename_noreplace_utf8(replaced, target) != 0)
+                failure = NK_UI_STR(ADAPTER_REPLACE_LOST);
+            (void)nk_platform_sync_dir(packages);
+            goto done;
+        }
+    } else if (nk_rename_noreplace_utf8(staged_package, target) != 0) {
+        goto done;
+    }
+    if (!nk_platform_sync_dir(packages)) goto done;
     if (reason && reason_size) reason[0] = '\0';
     if (!nk_platform_remove_tree(staging, NULL))
         fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
@@ -7519,6 +7557,28 @@ done:
         fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
     if (failure && reason && reason_size) snprintf(reason, reason_size, "%s", failure);
     return false;
+}
+
+bool nk_title_manifest_import_android_package(
+    const char *inbox, const char *user_data_root, const char *disc_id,
+    const char *title_id, bool is_experimental, const char *selected_executable,
+    const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    char *reason, size_t reason_size
+) {
+    return android_package_install(inbox, user_data_root, disc_id, title_id, is_experimental,
+                                   selected_executable, disc_version, iso_path,
+                                   player_abi_version, false, reason, reason_size);
+}
+
+bool nk_title_manifest_replace_android_package(
+    const char *inbox, const char *user_data_root, const char *disc_id,
+    const char *title_id, bool is_experimental, const char *selected_executable,
+    const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    char *reason, size_t reason_size
+) {
+    return android_package_install(inbox, user_data_root, disc_id, title_id, is_experimental,
+                                   selected_executable, disc_version, iso_path,
+                                   player_abi_version, true, reason, reason_size);
 }
 
 /* -----------------------------------------------------------------------------

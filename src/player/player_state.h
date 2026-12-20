@@ -1427,6 +1427,10 @@ struct PlayerApp {
        that launch alone (player_app_launch_begin), whether it starts or not. A new request clears
        it, and so does the event loop when it drops the request without a launch. */
     char launch_without_pack[PLAYER_DISC_ID_KEY_LEN];
+    /* The game whose requested launch first replaces its installed package with the inbox's
+       (#4498), armed by the title page's Replace and play (player_app_request_replace_and_play)
+       and taken like launch_without_pack. */
+    char launch_replace_package[PLAYER_DISC_ID_KEY_LEN];
     /* "Start without these saves" (#2744), armed by the SAVES_NOT_MOVED card with its
        request_launch and taken by that launch alone, like launch_without_pack: the game's key
        and the old folders the user chose to leave out of the first move, one per line. */
@@ -2884,6 +2888,8 @@ typedef struct {
     size_t save_backup_library_count;
     /* Results, written by player_launch_work_run. */
     bool installed_android_package;
+    /* This launch replaces the installed package with the inbox's first (#4498). */
+    bool replace_android_package;
     PlayerLaunchStep failed_step;
     NkResult result;
     NkLaunchDataRootStatus data_root_status;
@@ -2907,8 +2913,12 @@ typedef struct {
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
 const char *player_package_not_ready_text(NkHostKind host);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
-/* `library` is the library file Remove reads again (player_android_inbox_library_path);
-   the steps are given only where it can be read. The rule the result follows is at
+/* The title page's Replace and play (#4498): asks for a launch of the game at `index` that
+   first replaces its installed package with the inbox's, once that passes Import's check.
+   False, with nothing armed, where there is no inbox or the launch is not taken. */
+bool player_app_request_replace_and_play(PlayerApp *app, int index);
+/* `library` is the library file (player_android_inbox_library_path); Replace and play is
+   offered only where it can be read. The rule the result follows is at
    player_android_package_recheck in player_state.c. */
 NkAndroidInboxComparison player_android_package_probe(
     const char *inbox, const char *root, const char *library, const GameRecord *game,
@@ -2921,21 +2931,20 @@ NkAndroidInboxComparison player_android_package_recheck(
     bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
 bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size);
-/* What the page shows while a check that found a change runs: a result that gave
-   steps or a refusal no longer holds, so it reads as being checked again, without
-   steps. True when it changed the report. */
+/* What the page shows while a check that found a change runs: a result that offered
+   Replace and play or a refusal no longer holds, so it reads as being checked again,
+   with no offer. True when it changed the report. */
 bool player_android_inbox_pending(NkAndroidInboxReport *report);
 bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown);
-/* What the title page says, in the order it is drawn; NULL lines are not drawn. The
-   steps (before, steps) are given only for DIFFERENT, where no other entry shares the
-   disc ID in this window (`disc_id_shared`) or in the library file (the report's
-   `library_shared`): Remove keeps a shared package. */
+/* What the title page says, in the order it is drawn; NULL lines are not drawn. Replace
+   and play (`replace`, its line; the page draws the button with it) is offered only for
+   DIFFERENT, where no other entry shares the disc ID in this window (`disc_id_shared`) or
+   in the library file (the report's `library_shared`): they share the package. */
 typedef struct {
     const char *state;
     const char *plays;
     const char *reason;
-    const char *before;
-    const char *steps;
+    const char *replace;
 } PlayerAndroidInboxNotice;
 bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *shown,
                                  const NkAndroidInboxReport *report, bool disc_id_shared,

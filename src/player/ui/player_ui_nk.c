@@ -6050,8 +6050,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.android_inbox_state = inbox_notice.state;
                 model.android_inbox_plays = inbox_notice.plays;
                 model.android_inbox_reason = inbox_notice.reason;
-                model.android_inbox_before = inbox_notice.before;
-                model.android_inbox_steps = inbox_notice.steps;
+                model.android_inbox_replace = inbox_notice.replace;
             }
             model.title_index = (size_t)index;
             player_ui_title_cheats(player, app, index, &model);

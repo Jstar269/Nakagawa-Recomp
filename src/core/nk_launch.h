@@ -317,6 +317,10 @@ bool nk_launch_package_dir_name(const NkGameEntry *game, char *out, size_t out_s
 /* Install a stock arm64 PC package for an existing library entry. */
 bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
                                       const NkGameEntry *game, char *reason, size_t reason_size);
+/* Replace that entry's installed package with the inbox's once it passes the same check
+   (nk_title_manifest_replace_android_package, #4498). */
+bool nk_launch_replace_android_package(const char *inbox, const char *user_data_root,
+                                       const NkGameEntry *game, char *reason, size_t reason_size);
 
 /* Validate the v1 package discovered for a concrete player library entry: the
  * authentic package, or the enhanced build game->enhancement_package_id names.

@@ -30,8 +30,7 @@
 #define TITLE_ID_STATUS_PILL TITLE_ID(0x000026u)
 #define TITLE_ID_STATUS_DETAIL TITLE_ID(0x00000Au)
 #define TITLE_ID_INBOX_NOTICE TITLE_ID(0x0000D1u)
-#define TITLE_ID_INBOX_STEPS TITLE_ID(0x0000D2u)
-#define TITLE_ID_INBOX_WARNING TITLE_ID(0x0000D3u)
+#define TITLE_ID_INBOX_REPLACE TITLE_ID(0x0000D2u)
 #define TITLE_ID_INBOX_PLAYS TITLE_ID(0x0000D4u)
 #define TITLE_ID_INBOX_REASON TITLE_ID(0x0000D5u)
 #define TITLE_ID_INBOX_FOLDER TITLE_ID(0x0000D6u)
@@ -955,14 +954,21 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     {TITLE_ID_INBOX_NOTICE, model->android_inbox_state, theme->paper},
                     {TITLE_ID_INBOX_PLAYS, model->android_inbox_plays, theme->muted},
                     {TITLE_ID_INBOX_REASON, model->android_inbox_reason, theme->muted},
-                    {TITLE_ID_INBOX_WARNING, model->android_inbox_before, theme->warning},
-                    {TITLE_ID_INBOX_STEPS, model->android_inbox_steps, theme->paper},
+                    {TITLE_ID_INBOX_REPLACE, model->android_inbox_replace, theme->paper},
                 };
                 for (size_t i = 0u; i < sizeof(lines) / sizeof(lines[0]); ++i) {
                     if (lines[i].text != NULL) {
                         nk_ui_text_role(ui, lines[i].id, lines[i].text, NK_UI_TYPE_BODY_S,
                                         lines[i].rgba);
                     }
+                }
+                /* Never the default focus: PLAY keeps it, and starts the installed build. */
+                if (model->android_inbox_replace != NULL &&
+                    nk_ui_button(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE,
+                                 NK_UI_STR(TITLE_INBOX_REPLACE_BUTTON),
+                                 NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
+                    result = action(PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE, model->title_index,
+                                    PLAYER_UI_PRIMARY_NONE);
                 }
             }
             if (scr_input_guide_present(&model->input_guide)) {
