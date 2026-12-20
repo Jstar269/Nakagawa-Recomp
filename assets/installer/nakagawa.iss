@@ -544,9 +544,9 @@ begin
   RemoveDir(Root);
   if Result <> '' then
   begin
-    Result := 'Some of your data could not be deleted: ' + Result + '. Delete what is left by hand.';
+    Result := 'Some of your data couldn''t be deleted: ' + Result + '. You can delete it yourself.';
     if DirExists(Root) then
-      Result := Result + #13#10 + 'Data folder still present: ' + Root;
+      Result := Result + #13#10 + 'Still there: ' + Root;
   end;
 end;
 

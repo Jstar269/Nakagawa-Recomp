@@ -1050,8 +1050,8 @@ class RealProbeTests(unittest.TestCase):
         self.assertTrue(outcome.is_file(), "the deletion outcome was not reported")
         self.assertEqual(
             outcome.read_text(encoding="utf-8"),
-            "Some of your data could not be deleted: saves. Delete what is left by hand.\n"
-            f"Data folder still present: {base}",
+            "Some of your data couldn't be deleted: saves. You can delete it yourself.\n"
+            f"Still there: {base}",
         )
         for name in ("config", "data", "cache", "logs"):
             self.assertFalse((base / name).exists(), name)
