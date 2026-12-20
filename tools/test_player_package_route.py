@@ -1670,6 +1670,8 @@ def run_on_a_desktop_of_its_own(
     visible, as (process ID, title).
     Standard output and error go to files, as ``capture_output`` would collect them.
     """
+    if sys.platform != "win32":
+        raise OSError("a desktop of its own is a Windows desktop object")
     import ctypes
     import msvcrt
     import uuid
