@@ -3913,14 +3913,25 @@ static void test_pad_selection(void) {
     assert(!nk_pad_should_select(stick, hat));
     assert(!nk_pad_should_select(remote, (NkPadCandidate){remote.id, 2, 0}));
 
-    /* A press queued by the remote after the controller took over is stale (#4517); the
-     * controller's own press, and one that names no device, are not. With no pad selected,
-     * every real device's press is stale. */
-    assert(nk_pad_event_is_stale(stick.id, remote.id));
-    assert(!nk_pad_event_is_stale(stick.id, stick.id));
-    assert(!nk_pad_event_is_stale(stick.id, 0));
-    assert(nk_pad_event_is_stale(none.id, remote.id));
-    assert(!nk_pad_event_is_stale(none.id, 0));
+    /* Every controller stays open beside the selected one (#4982); a remote only when it is
+     * selected, alone, so a controller still replaces it and no remote plays beside one. */
+    assert(nk_pad_should_keep_open(stick, hat));
+    assert(nk_pad_should_keep_open(hat, stick));
+    assert(nk_pad_should_keep_open(none, stick));
+    assert(nk_pad_should_keep_open(remote, stick));
+    assert(nk_pad_should_keep_open(none, remote));
+    assert(!nk_pad_should_keep_open(stick, remote));
+    assert(!nk_pad_should_keep_open(remote, single));
+    assert(!nk_pad_should_keep_open(stick, invalid));
+
+    /* A press queued by the remote after the controller took over, closing it, is stale
+     * (#4517); a press from any open pad, the selected one or not (#4982), and one that names
+     * no device, are not. */
+    assert(nk_pad_event_from_closed_pad(false, remote.id));
+    assert(!nk_pad_event_from_closed_pad(true, stick.id));
+    assert(!nk_pad_event_from_closed_pad(true, hat.id));
+    assert(!nk_pad_event_from_closed_pad(false, 0));
+    assert(!nk_pad_event_from_closed_pad(true, 0));
 }
 
 int main(void) {

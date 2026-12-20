@@ -3563,7 +3563,8 @@ void gui_pause_enter(void) {
                             "frozen frame and says why\n", s_pause_host_error);
     }
     nk_overlay_host_open(s_pause_host, sched_pause_source() == SR_PAUSE_SRC_PAD_LOST
-                                           ? NK_OVERLAY_OPEN_PAD_LOST : NK_OVERLAY_OPEN_USER);
+                                           ? NK_OVERLAY_OPEN_PAD_LOST : NK_OVERLAY_OPEN_USER,
+                         sdl3vk_pad_in_use());
 #endif
 }
 

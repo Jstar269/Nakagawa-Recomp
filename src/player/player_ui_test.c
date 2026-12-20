@@ -234,6 +234,227 @@ static int player_ui_test_hex_digit(char c) {
     return -1;
 }
 
+/* SDL virtual gamepads a script attaches (#4980, #4982), in slots 1 to UI_TEST_VPAD_SLOTS: a
+   DualSense, an Xbox pad, a TV remote or an Xbox Elite pad, told apart by SDL by their USB IDs
+   and, for the remote, by having no stick. NK_UI_TEST_VPADS=<kind>[,<kind>...] attaches some before the launcher
+   chooses its pad, as pads connected when the player starts. In a UI-test run the player opens
+   only these (player_ui_test_pad_allowed), so a real controller plugged into the PC never
+   reaches a test. */
+#define UI_TEST_VPAD_SLOTS 4
+enum {
+    UI_TEST_VPAD_ATTACH = 1,
+    UI_TEST_VPAD_DETACH,
+    UI_TEST_VPAD_DOWN,
+    UI_TEST_VPAD_UP,
+    UI_TEST_VPAD_AXIS
+};
+static const char *const k_ui_test_vpad_kinds[] = {"dualsense", "xbox", "remote", "elite"};
+static SDL_JoystickID s_ui_test_vpad_id[UI_TEST_VPAD_SLOTS + 1];
+static SDL_Joystick *s_ui_test_vpad_joy[UI_TEST_VPAD_SLOTS + 1];
+static bool s_ui_test_vpads_used;
+
+bool player_ui_test_pad_allowed(SDL_JoystickID id) {
+    for (int slot = 1; slot <= UI_TEST_VPAD_SLOTS; ++slot) {
+        if (id != 0 && s_ui_test_vpad_id[slot] == id) return true;
+    }
+    return false;
+}
+
+static int player_ui_test_vpad_kind(const char *name) {
+    for (size_t i = 0; i < sizeof(k_ui_test_vpad_kinds) / sizeof(k_ui_test_vpad_kinds[0]); ++i) {
+        if (strcmp(name, k_ui_test_vpad_kinds[i]) == 0) return (int)i;
+    }
+    return -1;
+}
+
+/* The pad actions of one VPAD_ step, run together before SDL's next event pump: so a press and
+   a pad's arrival can be queued in the order a test needs (player_ui_test_run_vpad). */
+#define UI_TEST_VPAD_STEP_OPS 4
+typedef struct { int op; int slot; int arg; int value; } PlayerUiTestVpadOp;
+static PlayerUiTestVpadOp s_ui_test_vpad_ops[UI_TEST_VPAD_STEP_OPS];
+static int s_ui_test_vpad_op_count;
+
+/* One action: <op>=<slot>, <op>=<slot>:<word> or AXIS=<slot>:<axis>:<value>, the slot one digit
+   from 1 to UI_TEST_VPAD_SLOTS. */
+static bool player_ui_test_parse_vpad_op(const char *spec, PlayerUiTestVpadOp *out) {
+    static const struct { const char *name; int op; bool word; } ops[] = {
+        {"ATTACH=", UI_TEST_VPAD_ATTACH, true}, {"DETACH=", UI_TEST_VPAD_DETACH, false},
+        {"DOWN=", UI_TEST_VPAD_DOWN, true}, {"UP=", UI_TEST_VPAD_UP, true},
+        {"AXIS=", UI_TEST_VPAD_AXIS, true},
+    };
+    memset(out, 0, sizeof(*out));
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
+        size_t length = strlen(ops[i].name);
+        const char *value = spec + length;
+        if (strncmp(spec, ops[i].name, length) != 0) continue;
+        if (value[0] < '1' || value[0] > '0' + UI_TEST_VPAD_SLOTS) return false;
+        out->op = ops[i].op;
+        out->slot = value[0] - '0';
+        if (!ops[i].word) return value[1] == '\0';
+        if (value[1] != ':') return false;
+        if (ops[i].op == UI_TEST_VPAD_ATTACH) {
+            out->arg = player_ui_test_vpad_kind(value + 2);
+            return out->arg >= 0;
+        }
+        if (ops[i].op == UI_TEST_VPAD_AXIS) {
+            /* SDL's own axis names (leftx, lefty, rightx, ...) and a value from -32768 to
+               32767. */
+            char axis[32];
+            const char *colon = strchr(value + 2, ':');
+            char *end = NULL;
+            long level;
+            if (colon == NULL || (size_t)(colon - (value + 2)) >= sizeof(axis)) return false;
+            memcpy(axis, value + 2, (size_t)(colon - (value + 2)));
+            axis[colon - (value + 2)] = '\0';
+            out->arg = (int)SDL_GetGamepadAxisFromString(axis);
+            level = strtol(colon + 1, &end, 10);
+            out->value = (int)level;
+            return out->arg != (int)SDL_GAMEPAD_AXIS_INVALID && end != colon + 1 && *end == '\0' &&
+                   level >= -32768 && level <= 32767;
+        }
+        /* SDL's own button names: a (south), b, x, y, start, dpup and the rest. */
+        out->arg = (int)SDL_GetGamepadButtonFromString(value + 2);
+        return out->arg != (int)SDL_GAMEPAD_BUTTON_INVALID;
+    }
+    return false;
+}
+
+/* VPAD_<action>[+<action>...]: up to UI_TEST_VPAD_STEP_OPS actions in one step. */
+static int player_ui_test_parse_vpad(char *spec, SDL_Event *event) {
+    int count = 0;
+    for (char *action = spec; action != NULL; ++count) {
+        char *next = strchr(action, '+');
+        if (next != NULL) *next++ = '\0';
+        if (count == UI_TEST_VPAD_STEP_OPS ||
+            !player_ui_test_parse_vpad_op(action, &s_ui_test_vpad_ops[count])) return -1;
+        action = next;
+    }
+    s_ui_test_vpad_op_count = count;
+    event->type = SDL_EVENT_USER;
+    event->user.code = PLAYER_UI_TEST_ACTION_VPAD;
+    return 1;
+}
+
+static bool player_ui_test_vpad_attach(int slot, int kind) {
+    static const struct { const char *name; Uint16 vendor; Uint16 product; bool stick; } pads[] = {
+        {"Nakagawa test DualSense", 0x054c, 0x0ce6, true},
+        {"Nakagawa test Xbox pad", 0x045e, 0x0b12, true},
+        {"Nakagawa test remote", 0x0000, 0x0000, false},
+        /* SDL's family name for an Elite Series 2 on Bluetooth LE (#4481). */
+        {"Xbox Elite Wireless Controller", 0x045e, 0x0b22, true},
+    };
+    SDL_VirtualJoystickDesc desc;
+    if (s_ui_test_vpad_id[slot] != 0 || kind < 0 || kind >= (int)(sizeof(pads) / sizeof(pads[0])))
+        return false;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.vendor_id = pads[kind].vendor;
+    desc.product_id = pads[kind].product;
+    desc.naxes = pads[kind].stick ? SDL_GAMEPAD_AXIS_COUNT : 0;
+    desc.axis_mask = pads[kind].stick ? (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u : 0u;
+    /* Physical button i is SDL_GamepadButton i under this mask. */
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1u;
+    desc.name = pads[kind].name;
+    /* SDL drops joystick input while no window of the app has focus, and a headless test
+       window never has it: the test's pads play as they would in a focused window. */
+    if (!s_ui_test_vpads_used) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    s_ui_test_vpads_used = true;
+    /* Allowed before SDL announces it, so the launcher may open it as it arrives. */
+    s_ui_test_vpad_id[slot] = SDL_AttachVirtualJoystick(&desc);
+    if (s_ui_test_vpad_id[slot] == 0) return false;
+    s_ui_test_vpad_joy[slot] = SDL_OpenJoystick(s_ui_test_vpad_id[slot]);
+    return s_ui_test_vpad_joy[slot] != NULL;
+}
+
+/* The pads as the launcher sees them, each time that changes: which slots it has open, the
+   controller Settings names (spaces as underscores), and the prompt glyphs it draws. */
+static void player_ui_test_report_pads(int frame_number, const PlayerApp *app) {
+    static const char *const styles[NK_UI_PROMPT_STYLE_COUNT] = {
+        "neutral", "letters_a_south", "letters_a_east", "keycaps", "shapes"};
+    static char last[256];
+    char line[sizeof(last)];
+    char open[UI_TEST_VPAD_SLOTS + 2];
+    char name[sizeof(app->settings.controller_name)];
+    size_t used = 0;
+    int style = g_ui_test_next_ui != NULL ? player_ui_nk_test_prompt_style(g_ui_test_next_ui) : -1;
+    if (!s_ui_test_vpads_used) return;
+    for (int slot = 1; slot <= UI_TEST_VPAD_SLOTS; ++slot) {
+        if (s_ui_test_vpad_id[slot] != 0 && SDL_GetGamepadFromID(s_ui_test_vpad_id[slot]) != NULL)
+            open[used++] = (char)('0' + slot);
+    }
+    if (used == 0) open[used++] = '-';
+    open[used] = '\0';
+    snprintf(name, sizeof(name), "%s",
+             app->settings.controller_name[0] ? app->settings.controller_name : "none");
+    for (char *c = name; *c; ++c) {
+        if (*c == ' ') *c = '_';
+    }
+    snprintf(line, sizeof(line), "open=%s connected=%d controller=%s prompts=%s", open,
+             app->settings.controller_connected ? 1 : 0, name,
+             style >= 0 && style < NK_UI_PROMPT_STYLE_COUNT ? styles[style] : "none");
+    if (strcmp(line, last) != 0) {
+        memcpy(last, line, strlen(line) + 1u);
+        printf("[PLAYER_UI_TEST] pads frame=%d %s\n", frame_number, line);
+    }
+}
+
+/* One VPAD_ step's actions, in order. A button set down here reaches the launcher at SDL's next
+   event pump, as a press does: a press and its release are separate steps so the press is not
+   lost between them. */
+static bool player_ui_test_run_vpad(void) {
+    for (int i = 0; i < s_ui_test_vpad_op_count; ++i) {
+        const PlayerUiTestVpadOp *step = &s_ui_test_vpad_ops[i];
+        bool ok = true;
+        switch (step->op) {
+        case UI_TEST_VPAD_ATTACH:
+            ok = player_ui_test_vpad_attach(step->slot, step->arg);
+            break;
+        case UI_TEST_VPAD_DETACH:
+            ok = s_ui_test_vpad_id[step->slot] != 0;
+            if (s_ui_test_vpad_joy[step->slot] != NULL) SDL_CloseJoystick(s_ui_test_vpad_joy[step->slot]);
+            if (ok) ok = SDL_DetachVirtualJoystick(s_ui_test_vpad_id[step->slot]);
+            s_ui_test_vpad_joy[step->slot] = NULL;
+            s_ui_test_vpad_id[step->slot] = 0;
+            break;
+        case UI_TEST_VPAD_DOWN:
+        case UI_TEST_VPAD_UP:
+            ok = s_ui_test_vpad_joy[step->slot] != NULL &&
+                 SDL_SetJoystickVirtualButton(s_ui_test_vpad_joy[step->slot], step->arg,
+                                              step->op == UI_TEST_VPAD_DOWN);
+            break;
+        case UI_TEST_VPAD_AXIS:
+            ok = s_ui_test_vpad_joy[step->slot] != NULL &&
+                 SDL_SetJoystickVirtualAxis(s_ui_test_vpad_joy[step->slot], step->arg,
+                                            (Sint16)step->value);
+            break;
+        default:
+            ok = false;
+            break;
+        }
+        if (!ok) {
+            fprintf(stderr, "[PLAYER_UI_TEST] vpad action %d slot %d failed: %s\n", step->op,
+                    step->slot, SDL_GetError());
+            return false;
+        }
+    }
+    return true;
+}
+
+void player_ui_test_attach_start_pads(const PlayerUiTest *t) {
+    char kinds[64];
+    const char *list = getenv("NK_UI_TEST_VPADS");
+    int slot = 1;
+    if (!t->mode || list == NULL || strlen(list) >= sizeof(kinds)) return;
+    memcpy(kinds, list, strlen(list) + 1u);
+    for (char *kind = strtok(kinds, ","); kind != NULL && slot <= UI_TEST_VPAD_SLOTS;
+         kind = strtok(NULL, ","), ++slot) {
+        if (!player_ui_test_vpad_attach(slot, player_ui_test_vpad_kind(kind)))
+            fprintf(stderr, "[PLAYER_UI_TEST] start pad %s in slot %d failed: %s\n", kind, slot,
+                    SDL_GetError());
+    }
+}
+
 int player_ui_test_next_event(const char *script, size_t *cursor,
                                     SDL_Event *event) {
     if (!script || !cursor || !event) return -1;
@@ -530,6 +751,10 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->type = SDL_EVENT_RENDER_DEVICE_RESET;
         return 1;
     }
+    /* VPAD_ATTACH=<slot>:<kind>, VPAD_DOWN=<slot>:<button>, VPAD_UP=<slot>:<button>,
+       VPAD_AXIS=<slot>:<axis>:<value> and VPAD_DETACH=<slot> drive SDL virtual gamepads
+       (player_ui_test_run_vpad). */
+    if (strncmp(token, "VPAD_", 5) == 0) return player_ui_test_parse_vpad(token + 5, event);
     /* ASSERT_DEVICE_RESETS=<n>: the next UI's backend has taken n device resets. */
     if (strncmp(token, "ASSERT_DEVICE_RESETS=", 21) == 0) {
         uint64_t count = 0;
@@ -1235,6 +1460,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
     } else if (app->active_view != VIEW_PREREQ_CONSENT) {
         consent_items_reported = false;
     }
+    player_ui_test_report_pads(frame_number, app);
 }
 
 /* ---- The seam main.c calls (player_ui_test.h). Each moved here from main.c unchanged. ---- */
@@ -2208,6 +2434,13 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             printf("[PLAYER_UI_TEST] assert_game_running result=%s\n",
                    app->is_game_running ? "PASS" : "FAIL");
             if (!app->is_game_running) {
+                t->failed = true;
+                t->quit_queued = true;
+                *running = false;
+            }
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_VPAD) {
+            if (!player_ui_test_run_vpad()) {
                 t->failed = true;
                 t->quit_queued = true;
                 *running = false;

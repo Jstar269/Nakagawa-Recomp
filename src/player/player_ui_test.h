@@ -69,7 +69,8 @@ enum {
     PLAYER_UI_TEST_ACTION_CLIPBOARD = -20261216,
     PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD = -20261217,
     PLAYER_UI_TEST_ACTION_JOB_RESULT = -20261218,
-    PLAYER_UI_TEST_ACTION_WAIT_NEWS = -20261219
+    PLAYER_UI_TEST_ACTION_WAIT_NEWS = -20261219,
+    PLAYER_UI_TEST_ACTION_VPAD = -20261220
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -248,6 +249,10 @@ PackageHttpOpen player_ui_test_adhoc_list_transport(void);
 PackageHttpOpen player_ui_test_cheat_db_transport(void);
 PackageHttpOpen player_ui_test_news_transport(void);
 bool player_ui_test_update_signing_keys(NkUpdateSigningKeys *out, bool *handled);
+/* SDL virtual gamepads (VPAD_* steps, NK_UI_TEST_VPADS): the pads connected at start are
+   attached before the launcher chooses its pad, and the launcher opens no other pad. */
+void player_ui_test_attach_start_pads(const PlayerUiTest *t);
+bool player_ui_test_pad_allowed(SDL_JoystickID id);
 
 #else /* shipped player: the hooks do nothing */
 
@@ -386,6 +391,8 @@ static inline bool player_ui_test_update_signing_keys(NkUpdateSigningKeys *out, 
     *handled = false;
     return false;
 }
+static inline void player_ui_test_attach_start_pads(const PlayerUiTest *t) { (void)t; }
+static inline bool player_ui_test_pad_allowed(SDL_JoystickID id) { (void)id; return true; }
 
 #endif /* NK_PLAYER_UI_REGRESSION_TEST */
 

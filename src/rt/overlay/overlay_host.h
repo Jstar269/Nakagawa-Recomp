@@ -17,6 +17,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 union SDL_Event;
 struct SDL_Renderer;
@@ -30,8 +31,10 @@ NkOverlayHost *nk_overlay_host_create(const char *ui_root, char *error, size_t e
 void nk_overlay_host_destroy(NkOverlayHost *host);
 
 /* A pause opens the menu, or the controller dialog for NK_OVERLAY_OPEN_PAD_LOST;
-   anything held from the game is forgotten. */
-void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason);
+   anything held from the game is forgotten. pad_in_use is the SDL id of the pad the game
+   was played with (sdl3vk_pad_in_use), 0 for none: the prompts follow it from the first
+   frame (#4981). Only the pads the game's input opened count as connected. */
+void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint32_t pad_in_use);
 void nk_overlay_host_close(NkOverlayHost *host);
 bool nk_overlay_host_is_open(const NkOverlayHost *host);
 

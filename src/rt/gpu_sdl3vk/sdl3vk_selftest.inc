@@ -966,8 +966,7 @@ int sdl3vk_pause_input_selftest(void) {
     }
     if (s_pad) {
         const SDL_JoystickID previous_id = SDL_GetGamepadID(s_pad);
-        SDL_CloseGamepad(s_pad);
-        s_pad = NULL;
+        pad_close_all();
         PAUSE_CHECK(previous_id && SDL_GetGamepadFromID(previous_id) == NULL,
                     "the pre-existing gamepad is still open");
     }
@@ -1177,14 +1176,57 @@ int sdl3vk_pause_input_selftest(void) {
     (void)pause_test_sample();
     (void)sdl3vk_take_pad_pulses();
 
-    /* Losing the open pad asks for the pause, and a pad still connected takes over: it was
-     * passed by when it arrived, since one was open then. */
+    /* A second controller plays too (#4982). It is opened as it arrives, and the pad in use
+     * stays the one that was. Its press reaches the game and makes it the pad in use, and the
+     * game reads both pads at once: a button either holds, and the stick of the pad that pushes
+     * it furthest, so the other pad's drift does not move it. */
     SDL_JoystickID id2 = SDL_AttachVirtualJoystick(&desc);
     SDL_Joystick *joy2 = id2 ? SDL_OpenJoystick(id2) : NULL;
     if (id2) pause_test_allow_pad(id2);
     PAUSE_CHECK(joy2 != NULL, "a second virtual gamepad is unavailable: %s", SDL_GetError());
     (void)pause_test_sample();
     PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id, "a second pad arriving replaced the open one");
+    PAUSE_CHECK(id2 && SDL_GetGamepadFromID(id2) != NULL, "a second controller was not opened as it arrived");
+    PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                "a second controller arriving asked for the pause");
+    if (joy2) {
+        SDL_SetJoystickVirtualButton(joy2, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        PAUSE_CHECK(pause_test_sample() & cross, "the second controller's press did not reach the game");
+        PAUSE_CHECK(sdl3vk_pad_in_use() == id2, "the controller pressed last is not the pad in use");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, true);
+        const uint32_t both = pause_test_sample();
+        PAUSE_CHECK((both & cross) && (both & circle), "the game does not read both controllers at once");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, false);
+        SDL_SetJoystickVirtualButton(joy2, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        PAUSE_CHECK((pause_test_sample() & (cross | circle)) == 0, "released buttons of two controllers still show");
+        SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, 3000);
+        SDL_SetJoystickVirtualAxis(joy2, SDL_GAMEPAD_AXIS_LEFTX, SDL_JOYSTICK_AXIS_MIN);
+        (void)pause_test_sample();
+        sdl3vk_analog(&lx, &ly);
+        PAUSE_CHECK(lx < 64, "one controller's pushed stick gave way to the other's drift (lx %u)", lx);
+        SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, 0);
+        SDL_SetJoystickVirtualAxis(joy2, SDL_GAMEPAD_AXIS_LEFTX, 0);
+        (void)pause_test_sample();
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        PAUSE_CHECK((pause_test_sample() & cross) && sdl3vk_pad_in_use() == id,
+                    "the first controller's press did not make it the pad in use again");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        (void)pause_test_sample();
+        (void)sdl3vk_take_pad_pulses();
+    }
+    /* Unplugging a controller not in use closes it, with no pause and no change of pad. */
+    SDL_JoystickID id3 = SDL_AttachVirtualJoystick(&desc);
+    if (id3) pause_test_allow_pad(id3);
+    (void)pause_test_sample();
+    PAUSE_CHECK(id3 && SDL_GetGamepadFromID(id3) != NULL, "a third controller was not opened as it arrived");
+    if (id3) SDL_DetachVirtualJoystick(id3);
+    (void)pause_test_sample();
+    PAUSE_CHECK(id3 && SDL_GetGamepadFromID(id3) == NULL, "the unplugged controller stayed open");
+    PAUSE_CHECK(sdl3vk_pad_in_use() == id, "unplugging a controller not in use moved the use");
+    PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                "unplugging a controller not in use asked for the pause");
+
+    /* Losing the pad in use asks for the pause, and a pad still connected takes over. */
     SDL_CloseJoystick(joy);
     SDL_DetachVirtualJoystick(id);
     (void)pause_test_sample();

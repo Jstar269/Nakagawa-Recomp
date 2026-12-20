@@ -3010,6 +3010,10 @@ int player_ui_nk_test_device_resets(const PlayerUiNk *player) {
     return (int)stats.device_resets;
 }
 
+int player_ui_nk_test_prompt_style(const PlayerUiNk *player) {
+    return player != NULL ? (int)nk_ui_input_prompt_style(&player->input.input) : -1;
+}
+
 int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown) {
     if (shown != NULL) *shown = false;
     if (player == NULL || player->backdrop_index == SIZE_MAX) return -1;

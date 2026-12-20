@@ -1229,12 +1229,16 @@ Clock ownership:
   The launcher and the SDL3/Vulkan presenter share the controller selection rule in
   `src/core/nk_input_profile.h`. SDL can report a keyboard or TV remote as a gamepad.
   Keep it usable until a device with at least two axes or one hat opens successfully.
-  A second controller does not displace the first. Both callers scan at startup and
-  after the selected device disconnects. Each owns its SDL handles. Switching from
-  a remote to a controller releases held launcher input and does not pause the game.
+  Every controller is opened and works (#4982); a remote is used only while no
+  controller is open. The game reads the open pads as one. The pad pressed last is the one in
+  use: Settings names it, the prompts follow it (#4981), and its loss pauses the game.
+  A controller that arrives does not take the use from the pad in use. Both callers scan
+  at startup and after the pad in use disconnects. Each owns its SDL handles. Switching
+  from a remote to a controller releases held launcher input and does not pause the
+  game, and neither does unplugging a controller that is not in use.
 
   In the SDL3/Vulkan window, `Esc`, `F1` or the controller's Guide button asks for the pause,
-  and so does losing the open controller (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). On
+  and so does losing the controller in use (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). On
   Android the system's Back (`SDLK_AC_BACK`) is `Esc`, in the game and in the overlay: the
   runtime traps it, so it never ends `TitleActivity`. On Android 16 and newer,
   `TitleActivity` registers a back callback that sends it to SDL. The
