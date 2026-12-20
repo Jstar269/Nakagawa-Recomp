@@ -839,10 +839,10 @@ DOC_RULE_MAX_BYTES = TEST_RULE_MAX_BYTES
 #: Wording that marks text as quoted or reproduced from elsewhere, beyond the test-file rule's
 #: origin wording.
 _DOC_RULE_QUOTED = re.compile(
-    r"(?i:\b(?:quoted|excerpted|reproduced|reprinted|verbatim)" + _SEP + r"(?:\w+" + _SEP + r")?from\b)"
+    r"\b(?:quoted|excerpted|reproduced|reprinted|verbatim)" + _SEP + r"(?:\w+" + _SEP + r")?from\b", re.IGNORECASE
 )
 #: A data URI (an image or any file inlined into the page).
-_DOC_RULE_DATA_URI = re.compile(r"(?i:\bdata:[a-z]+/[-+.a-z0-9]+(?:;[^,\s]*)?,)")
+_DOC_RULE_DATA_URI = re.compile(r"\bdata:[a-z]+/[-+.a-z0-9]+(?:;[^,\s]*)?,", re.IGNORECASE)
 #: An HTML element that runs, embeds or restyles anything: Markdown text has no use for one. The
 #: first group acts even bare; the second only with an attribute, so a placeholder such as
 #: ``<link>`` or ``<frame>`` in prose is no element.
