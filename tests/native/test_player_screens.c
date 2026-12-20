@@ -9868,6 +9868,95 @@ static void test_online_play_picker_cut_row_click(void) {
     g_flow_text_size_pct = saved;
 }
 
+/* #5052: a pad reaches Port offset on the picker. With PPSSPP's list shown, Down from the own
+   server's row lands on Port offset and Down again on the list's first row, and Up walks back
+   the same way, both where Port offset sits beside the row and where it sits under it (a long
+   typed host stacks them). With Online play off, Up from Back lands on Port offset.
+   Failing-before: Port offset carried the own row's neighbours, so Down from the own row and Up
+   from the list's first row passed it by, and Back's Up landed on the own row. */
+static void test_online_play_port_offset_walk(void) {
+    static const char *const hosts[] = {
+        NULL, ("weekend-league-relay-for-players-who-meet-every-friday-and-sund."
+               "the-longest-host-name-this-player-accepts-for-own-serve.example")};
+    static const struct { int w; int h; } sizes[] = {{960, 540}, {1280, 720}};
+    static const int text_sizes[] = {100, 150};
+    const NkUiId own = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER;
+    const NkUiId port = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT;
+    const NkUiId listed = PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE + 5u;
+    const int saved = g_flow_text_size_pct;
+    for (size_t k = 0u; k < sizeof(hosts) / sizeof(hosts[0]); ++k) {
+        g_online_play_host = hosts[k];
+        for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+            g_flow_text_size_pct = text_sizes[t];
+            for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+                static const struct { NkUiId from; NkUiNavDir dir; int to; } steps[] = {
+                    {PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER, NK_UI_DIR_DOWN, 1},
+                    {PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT, NK_UI_DIR_DOWN, 2},
+                    {PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE + 5u, NK_UI_DIR_UP, 1},
+                    {PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT, NK_UI_DIR_UP, 0}};
+                const NkUiId lands[] = {own, port, listed};
+                const int w = sizes[z].w;
+                const int h = sizes[z].h;
+                NkUi *ui = NULL;
+                NkUiRect row;
+                NkUiRect beside;
+                char message[240];
+                bool stacked = false;
+                bool ok = flow_case_layout(FLOW_SETTINGS_ONLINE_PLAY_SERVERS, w, h, &ui) != NULL &&
+                          ui != NULL && nk_ui_element_rect(ui, own, &row) &&
+                          nk_ui_element_rect(ui, port, &beside);
+                if (ok) {
+                    stacked = beside.y >= row.y + row.h - 0.5f;
+                    /* The long host is the stacked case this test is for. */
+                    ok = hosts[k] == NULL || stacked;
+                }
+                for (size_t s = 0u; ok && s < sizeof(steps) / sizeof(steps[0]); ++s) {
+                    nk_ui_focus(ui, steps[s].from);
+                    for (int f = 0; f < 3; ++f) {
+                        (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_SERVERS, w, h);
+                    }
+                    push_nav(ui, steps[s].dir);
+                    (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_SERVERS, w, h);
+                    ok = nk_ui_focused(ui) == lands[steps[s].to];
+                    if (!ok) {
+                        fprintf(stderr, "  %s from %08X landed on %08X, not %08X\n",
+                                steps[s].dir == NK_UI_DIR_DOWN ? "Down" : "Up",
+                                (unsigned)steps[s].from, (unsigned)nk_ui_focused(ui),
+                                (unsigned)lands[steps[s].to]);
+                    }
+                }
+                (void)snprintf(message, sizeof(message),
+                               "at %d x %d, %d%% text, Port offset %s the own row: Up and Down "
+                               "walk the own row, Port offset and the list's first row in turn",
+                               w, h, text_sizes[t], stacked ? "under" : "beside");
+                CHECK(ok, message);
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+        }
+    }
+    g_online_play_host = hosts[1];
+    g_online_play_picker_off = true;
+    g_flow_text_size_pct = 100;
+    {
+        NkUi *ui = NULL;
+        bool ok = flow_case_layout(FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 1280, 720, &ui) != NULL &&
+                  ui != NULL;
+        if (ok) {
+            nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_BACK);
+            (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 1280, 720);
+            push_nav(ui, NK_UI_DIR_UP);
+            (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 1280, 720);
+            ok = nk_ui_focused(ui) == port;
+        }
+        CHECK(ok, "with Online play off and Port offset under the own row, Up from Back lands "
+                  "on Port offset");
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    g_online_play_picker_off = false;
+    g_online_play_host = NULL;
+    g_flow_text_size_pct = saved;
+}
+
 /* The text drawn for element `id` with its line breaks taken out, in `out`; false where none is
    drawn. */
 static bool draw_text_of(const NkUiDrawList *draw, NkUiId id, char *out, size_t cap) {
@@ -18945,6 +19034,7 @@ int main(int argc, char **argv) {
     test_build_cache_moved_tools_folder_is_whole();
     test_online_play_picker_rows();
     test_online_play_picker_cut_row_click();
+    test_online_play_port_offset_walk();
     test_online_play_own_server_shown();
     test_online_play_list_heading_gaps();
     test_online_page_on_state_and_lead();
