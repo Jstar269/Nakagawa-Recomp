@@ -17,7 +17,7 @@
 > images receive program-header, entry, load-range, and BSS geometry checks;
 > retail `~PSP` containers are recognized but their encrypted inner ELF remains
 > a separate decryption capability. The library card drives the same route
-> without scripts: **BUILD PACKAGE** runs `tools/nk_cli.py build-package` with
+> without scripts: **BUILD GAME** runs `tools/nk_cli.py build-package` with
 > live stage progress, and **PLAY** starts a validated package (or a
 > non-experimental catalog title's developer runtime,
 > [#483](https://github.com/Jstar269/nakagawa-recomp/pull/483)).
@@ -205,12 +205,12 @@ is not built
 6. **One-Click Play**: The hero card exposes *"PLAY"* when a validating
    package is present or, for a non-experimental catalog title, when the
    launcher resolves that title's developer runtime ([#483](https://github.com/Jstar269/nakagawa-recomp/pull/483)).
-   Otherwise it shows *"REBUILD PACKAGE"* for a stale or an incompatible
+   Otherwise it shows *"REBUILD GAME"* for a stale or an incompatible
    package (the incompatible one with a line saying why it no longer fits),
-   *"BUILD PACKAGE"* for a missing one, `RUNTIME REQUIRED` for a staged entry with no runnable
+   *"BUILD GAME"* for a missing one, `RUNTIME REQUIRED` for a staged entry with no runnable
    runtime, and `PREPARATION UNAVAILABLE` when nothing is staged. When a package
-   status worker cannot start, the package card says *"The package could not be
-   checked."* and the button offers `RETRY PACKAGE CHECK`; ordinary background
+   status worker cannot start, the package card says *"The build couldn't be
+   checked."* and the button offers `CHECK BUILD AGAIN`; ordinary background
    rescans retry that failure only after a bounded backoff.
 
 ---

@@ -7685,6 +7685,64 @@ static void test_font_note_target_sizes(void) {
     g_flow_text_size_pct = saved_text;
 }
 
+/* Where Right from `from` on the font note's page lands, in a width x height window at text_pct
+   text size: 0 when `from` could not be focused. */
+static NkUiId font_note_right_from(NkUiId from, int width, int height, int text_pct) {
+    const int saved_text = g_flow_text_size_pct;
+    NkUi *ui = NULL;
+    NkUiId landed = 0u;
+    g_flow_text_size_pct = text_pct;
+    (void)flow_case_layout(FLOW_PAGE_TITLE_FONT_NOTE, width, height, &ui);
+    if (ui != NULL) {
+        NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        g_flow_width = scale.logical_w;
+        g_flow_height = scale.logical_h;
+        nk_ui_focus(ui, from);
+        for (int step = 0; step < 2; ++step) {
+            if (step) push_nav(ui, NK_UI_DIR_RIGHT);
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)draw_flow_case(ui, FLOW_PAGE_TITLE_FONT_NOTE);
+                (void)end_frame(ui);
+            }
+            if (!step && nk_ui_focused(ui) != from) break;
+            landed = nk_ui_focused(ui);
+        }
+        g_flow_width = 1280.0f;
+        g_flow_height = 800.0f;
+        nk_ui_destroy(ui);
+    }
+    g_flow_text_size_pct = saved_text;
+    return landed;
+}
+
+/* #5122: Right from the font note's Hide lands on Back, the action row's last button, at every
+   window and text size, and Right from its first button lands on Hide even where the row wraps.
+   Failing before: Hide had no right neighbour, so the buttons' widths decided: at 150 % text
+   Right from Hide moved nowhere and elsewhere it reached Back (and, by #5121's account, Enhanced
+   options in the ENHANCEMENTS card before a label there got shorter). */
+static void test_font_note_right_neighbours(void) {
+    static const int sizes[][2] = {{1280, 800}, {1280, 720}, {1920, 1080}, {960, 540}, {640, 480}};
+    static const int text_sizes[] = {100, 125, 150, 200};
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+            const int w = sizes[i][0], h = sizes[i][1], pct = text_sizes[t];
+            NkUiId hide = font_note_right_from(PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE, w, h, pct);
+            NkUiId get = font_note_right_from(PLAYER_UI_ID_TITLE_FONT_NOTE_GET, w, h, pct);
+            char why[160];
+            (void)snprintf(why, sizeof(why),
+                           "%dx%d at %d%% text: Right from Hide reaches Back (got %04X)", w, h,
+                           pct, (unsigned)hide);
+            CHECK(hide == PLAYER_UI_ID_TITLE_BACK, why);
+            (void)snprintf(why, sizeof(why),
+                           "%dx%d at %d%% text: Right from Get fonts reaches Hide (got %04X)", w,
+                           h, pct, (unsigned)get);
+            CHECK(get == PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE, why);
+        }
+    }
+}
+
 /* Draws `frames` more frames of a page in a window whose logical size `scale` gives, a
    quarter of a second apart on the caller's clock. */
 static const NkUiDrawList *enhanced_more_frames(NkUi *ui, FlowCase which, const NkUiScale *scale,
@@ -19488,6 +19546,7 @@ int main(int argc, char **argv) {
     test_enhanced_rows_stay_put();
     test_enhanced_target_sizes();
     test_font_note_target_sizes();
+    test_font_note_right_neighbours();
     test_enhanced_selected_value_styles();
     test_enhanced_walk_at_every_text_size();
     test_enhanced_title_with_an_ellipsis();
