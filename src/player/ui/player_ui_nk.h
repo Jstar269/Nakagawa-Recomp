@@ -175,6 +175,8 @@ typedef enum {
                                            (PlayerUiQueueOp), .title_index its game */
     PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS, /* the title page's font note: Get fonts from my PSP,
                                              which opens Settings > PSP fonts and looks for a PSP */
+    PLAYER_UI_ACTION_TURN_ON_ACE,
+    PLAYER_UI_ACTION_ACE_NOT_NOW,
     PLAYER_UI_ACTION_HIDE_FONT_NOTE,    /* the title page's font note: Hide, for .title_index's game */
     PLAYER_UI_ACTION_OPEN_LOVE_ALL,     /* About's Love All: the hidden credits */
     PLAYER_UI_ACTION_CANCEL_SAVES_MOVE, /* the start card's Cancel while the saves move (#2744) */
@@ -1423,6 +1425,8 @@ typedef struct {
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
        stand-in fonts, with Get fonts from my PSP and Hide; NULL hides it. */
     const char *font_note_text;
+    bool mode_by_play;
+    bool offer_ace;
     /* Cheats (#2639) is offered: one of the user's own games with a disc ID, never a showcase
        demo. The button's words say how many cheats a start applies while the Cheats setting
        is on ("Cheats (2 on)"); NULL reads "Cheats". */
@@ -1493,7 +1497,9 @@ enum {
     PLAYER_UI_ID_TITLE_OPEN_INPUT_FOLDER = 0x2008u,
     PLAYER_UI_ID_TITLE_REPORT = 0x2020u,
     PLAYER_UI_ID_TITLE_60FPS = 0x2009u,
-    PLAYER_UI_ID_TITLE_ACE = 0x200Au,                /* the ENHANCEMENTS card's play mode */
+    PLAYER_UI_ID_TITLE_ACE = 0x200Au,                /* Play mode */
+    PLAYER_UI_ID_TITLE_TURN_ON_ACE = 0x2011u,
+    PLAYER_UI_ID_TITLE_ACE_NOT_NOW = 0x2012u,
     PLAYER_UI_ID_TITLE_PLAY_OPTIONS = 0x200Bu,       /* the ENHANCEMENTS card's Enhanced options */
     PLAYER_UI_ID_TITLE_STEAM = 0x200Cu,              /* Add to Steam (#2152) */
     PLAYER_UI_ID_TITLE_RENDER_NOTICE_HIDE = 0x200Du, /* the render notice's Hide (#2151) */
@@ -1800,6 +1806,15 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model);
 PlayerUiAction player_ui_screen_title(NkUi *ui,
                                       const PlayerUiTitleModel *model);
+/* Whether the player has seen the title page's Try Ace card (#4263), read after nk_ui_end
+   with the frame's draw list: the window is seen (not minimised, hidden or covered), the page
+   is at rest (nk_ui_scroll_settled: not passing the card on its way elsewhere), and this
+   frame drew the whole card inside the page's visible body with nothing floating over it. A
+   page just opened, before its first draw, a card scrolled partly or wholly out of view or
+   under a bar, one shown only for the frame before the page scrolls back to the focus, one
+   covered by a dialog or another page, and one drawn in a window no one can see are not
+   seen. */
+bool player_ui_title_offer_seen(const NkUi *ui, const NkUiDrawList *list, bool window_seen);
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
 /* After a frame of the title page, for a UI regression run: prints each drawn achievement row's
    state, whether it has its icon slot, and whether a part was clipped (scr_title.c). */
@@ -2247,6 +2262,8 @@ size_t player_ui_nk_test_font_bytes(const PlayerUiNk *player);
 size_t player_ui_nk_test_dump(const PlayerUiNk *player, char *out, size_t cap);
 /* Test only: print each compatibility record's category tier and tier. */
 void player_ui_nk_test_report_compatibility(void);
+/* Test only: SDL refuses to present the next `count` frames drawn; 0 ends the refusals. */
+void player_ui_nk_test_fail_presents(unsigned count);
 #endif
 bool player_ui_nk_handle_event(PlayerUiNk *player,
                                const union SDL_Event *event);
@@ -2277,6 +2294,9 @@ const char *player_ui_nk_snd0_state_name(const PlayerUiNk *player);
 /* The next frame is presented whatever it shows (player_launcher_present_due): an event
    reached the loop, or a pass drew nothing. NULL player is a no-op. */
 void player_ui_nk_request_present(PlayerUiNk *player);
+/* Whether the player can see the window the next frames are drawn in (not minimised, hidden
+   or covered), for what counts as seen (player_ui_title_offer_seen). Seen until set. */
+void player_ui_nk_set_window_seen(PlayerUiNk *player, bool seen);
 /* Whether the last frame player_ui_nk_render finished was presented; false when it showed
    the same as the frame already in the window and was not drawn again. */
 bool player_ui_nk_last_presented(const PlayerUiNk *player);
@@ -2285,8 +2305,10 @@ bool player_ui_nk_last_presented(const PlayerUiNk *player);
 uint32_t player_ui_nk_presented_count(const PlayerUiNk *player);
 /* Lays out one launcher frame and presents it when something changed
    (player_launcher_present_due); an unchanged frame is laid out, not drawn, and still
-   counts as drawn. False when it could not be drawn; *out_action still holds an action the
-   frame committed, which the caller applies either way. */
+   counts as drawn. False when it could not be drawn, or SDL could not present it (nothing
+   it drew counts as shown, and the next frame is presented whatever it shows);
+   *out_action still holds an action the frame committed, which the caller applies either
+   way. */
 bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                          struct SDL_Renderer *renderer,
                          struct SDL_Window *window,

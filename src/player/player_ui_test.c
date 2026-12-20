@@ -212,6 +212,10 @@ static int s_ui_test_pick_count;
 static bool s_ui_test_pick_pending;
 static SDL_AtomicInt s_ui_test_cheat_db_background;
 static SDL_ThreadID s_ui_test_main_thread;
+/* ENHANCEMENT_ARRIVES=<disc ID>: the title whose declaration appears, and whether it has
+   (a disc check held for it waits on that). */
+static char s_ui_test_arrival_disc[MAX_DISC_ID_LEN];
+static SDL_AtomicInt s_ui_test_enhancement_arrived;
 
 /* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
    system clipboard, so a run never reads or changes the clipboard of the person running
@@ -280,6 +284,31 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.timestamp = timeout;
         return 1;
     }
+    /* WAIT_DISC_CHECK=<timeout ms>: until no disc check runs or waits, and a frame drawn after
+       the last one ended is laid out, so the check's library synchronization has been read
+       and drawn. The check hashes the image on a worker; a fixed wait raced a slow one. */
+    if (strncmp(token, "WAIT_DISC_CHECK=", 16) == 0) {
+        uint64_t timeout = 0;
+        if (!player_ui_test_parse_positive_u64(token + 16, &timeout) ||
+            timeout > UINT32_MAX) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK;
+        event->user.timestamp = timeout;
+        return 1;
+    }
+    /* PRESENT_FAILS=<n>: SDL refuses to present the next n frames the launcher draws, as a
+       window's frame can be refused (player_ui_nk_present); 0 ends the refusals. */
+    if (strncmp(token, "PRESENT_FAILS=", 14) == 0) {
+        uint64_t count = 0;
+        if (strcmp(token + 14, "0") != 0 &&
+            (!player_ui_test_parse_positive_u64(token + 14, &count) || count > UINT32_MAX)) {
+            return -1;
+        }
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_PRESENT_FAILS;
+        event->user.windowID = (Uint32)count;
+        return 1;
+    }
     /* WAIT_OUTDATED_SCAN=<timeout ms>: until the scan for games an older Nakagawa built has
        been applied, with none still running or asked for. The scan hashes the source tree
        on a worker, so it takes as long as the machine does; a fixed wait raced it. */
@@ -336,6 +365,14 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
     if (strcmp(token, "MODAL_EXPOSE_AFTER_RETURN") == 0) {
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN;
+        return 1;
+    }
+    /* The launcher window minimised, or shown again, as the player reads its flags
+       (player_ui_test_window_flags): the run keeps drawing, as a hidden test window does. */
+    if (strcmp(token, "WINDOW_MINIMIZED") == 0 || strcmp(token, "WINDOW_RESTORED") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED;
+        event->user.windowID = strcmp(token, "WINDOW_MINIMIZED") == 0 ? 1u : 0u;
         return 1;
     }
     if (strcmp(token, "DISPLAY_SCALE_CHANGED") == 0) {
@@ -610,6 +647,16 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         s_ui_test_pick_count = count;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
+        return 1;
+    }
+    /* ENHANCEMENT_ARRIVES=<disc ID>: the title's own Ace declaration appears in the user's
+       enhancements folder at this step, as one copied in while the player runs. The player
+       reads it at its next library synchronization, not here. */
+    if (strncmp(token, "ENHANCEMENT_ARRIVES=", 20) == 0) {
+        if (!token[20] || strlen(token + 20) >= sizeof(s_ui_test_arrival_disc)) return -1;
+        snprintf(s_ui_test_arrival_disc, sizeof(s_ui_test_arrival_disc), "%s", token + 20);
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES;
         return 1;
     }
     if (strncmp(token, "DROP_FILE=", 10) == 0) {
@@ -1257,6 +1304,35 @@ static unsigned s_ui_test_catalog_reload_completed;
 static bool s_ui_test_catalog_reload_started;
 static bool s_ui_test_catalog_reload_failed;
 
+/* ENHANCEMENT_ARRIVES: <data root>/enhancements/<disc>-60hz.json for the game's library title
+   id, the file a user copies in (docs/ENHANCEMENT_CONTRACT.md section 9.4). */
+static bool player_ui_test_write_enhancement(const PlayerApp *app, const char *disc_id) {
+    char root[NK_MAX_PATH];
+    char folder[NK_MAX_PATH];
+    char path[NK_MAX_PATH];
+    char leaf[MAX_DISC_ID_LEN];
+    const GameRecord *game = NULL;
+    for (int i = 0; i < app->game_count && i < MAX_LIBRARY_GAMES; i++) {
+        if (strcmp(app->games[i].disc_id, disc_id) == 0) game = &app->games[i];
+    }
+    if (!game || !game->title_id[0] || !player_app_data_root(app, root, sizeof(root))) {
+        return false;
+    }
+    snprintf(leaf, sizeof(leaf), "%s", disc_id);
+    for (char *c = leaf; *c; c++) {
+        if (*c >= 'A' && *c <= 'Z') *c = (char)(*c - 'A' + 'a');
+    }
+    int n = snprintf(folder, sizeof(folder), "%s/enhancements", root);
+    if (n < 0 || (size_t)n >= sizeof(folder) || !nk_platform_mkdir_p(folder)) return false;
+    n = snprintf(path, sizeof(path), "%s/%s-60hz.json", folder, leaf);
+    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    FILE *f = nk_fopen_utf8(path, "wb");
+    if (!f) return false;
+    int wrote = fprintf(f, "{\"id\": \"fixture-60hz\", \"target_title_id\": \"%s\"}",
+                        game->title_id);
+    return (fclose(f) == 0) & (wrote > 0);
+}
+
 void player_ui_test_init(PlayerUiTest *t) {
     memset(t, 0, sizeof(*t));
     s_ui_test_main_thread = SDL_GetCurrentThreadID();
@@ -1495,7 +1571,12 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
                          app->games[running_index].title_name);
             }
             app->child_window_ready = !starting;
+            app->child_first_frame = !starting;
         }
+    }
+    /* A running game or a bound executable has completed library discovery. */
+    if (t->fake_game_running || (t->mode && bind_test_eboot && strcmp(bind_test_eboot, "1") == 0)) {
+        player_app_refresh_title_enhancements(app);
     }
     /* RetroAchievements' signed-in states for the pictures of its rows and its title card
        (#1316). A UI regression run reaches no server, so the state is set here: "signed-in"
@@ -1820,10 +1901,12 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         if (events && strlen(events) < sizeof(app->boot_event_file_path) &&
             strlen(events) < sizeof(app->launch_session.boot_event_file_path)) {
             /* As on a launch from the title page, the normal window handoff
-               reads the file live, and GAME_EXIT takes the final drain. */
+               reads the file live, and GAME_EXIT takes the final drain. The file
+               says whether a frame came, so the run starts without one. */
             memcpy(app->boot_event_file_path, events, strlen(events) + 1u);
             memcpy(app->launch_session.boot_event_file_path, events, strlen(events) + 1u);
             app->child_window_ready = false;
+            app->child_first_frame = false;
         }
     }
     if (app->active_view == VIEW_ONLINE_SETTINGS && app->cheat_db.busy) {
@@ -1925,6 +2008,24 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         } else if (ui_test_now >= t->wait_deadline) {
             fprintf(stderr, "[PLAYER_UI_TEST] wait_laid_out result=FAIL frame=%d\n",
                     t->frame);
+            t->failed = true;
+            t->quit_queued = true;
+            *running = false;
+        } else {
+            ui_test_block_script = true;
+        }
+    }
+    if (t->waiting_for_disc_check) {
+        const bool idle = !app->disc_check.running && app->disc_check.count == 0;
+        if (!idle) t->wait_layout_frame = t->frame;
+        if (idle && t->frame > t->wait_layout_frame && g_ui_test_next_ui != NULL &&
+            player_ui_nk_test_laid_out(g_ui_test_next_ui)) {
+            printf("[PLAYER_UI_TEST] wait_disc_check result=PASS frame=%d\n", t->frame);
+            t->waiting_for_disc_check = false;
+        } else if (ui_test_now >= t->wait_deadline) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_disc_check result=FAIL running=%d "
+                    "waiting=%d frame=%d\n", app->disc_check.running ? 1 : 0,
+                    app->disc_check.count, t->frame);
             t->failed = true;
             t->quit_queued = true;
             *running = false;
@@ -2143,6 +2244,15 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_layout = true;
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK) {
+            t->wait_layout_frame = t->frame;
+            t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
+            t->waiting_for_disc_check = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_PRESENT_FAILS) {
+            player_ui_nk_test_fail_presents(scripted_event.user.windowID);
+            printf("[PLAYER_UI_TEST] present_fails count=%u\n", scripted_event.user.windowID);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN) {
             t->wait_started_ms = ui_test_now;
             t->wait_started_frame = t->frame;
@@ -2209,6 +2319,21 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                    matches ? "PASS" : "FAIL",
                    player_ui_test_view_name(app->active_view));
             if (!matches) {
+                t->failed = true;
+                t->quit_queued = true;
+                *running = false;
+            }
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED) {
+            t->window_minimized = scripted_event.user.windowID != 0u;
+            printf("[PLAYER_UI_TEST] window minimized=%d\n", t->window_minimized ? 1 : 0);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES) {
+            bool wrote = player_ui_test_write_enhancement(app, s_ui_test_arrival_disc);
+            printf("[PLAYER_UI_TEST] enhancement_arrives disc=%s result=%s\n",
+                   s_ui_test_arrival_disc, wrote ? "PASS" : "FAIL");
+            SDL_SetAtomicInt(&s_ui_test_enhancement_arrived, 1);
+            if (!wrote) {
                 t->failed = true;
                 t->quit_queued = true;
                 *running = false;
@@ -2739,6 +2864,17 @@ void player_ui_test_report_pick_taken(const char *what) {
 
 void player_ui_test_hold_disc_check(void) {
     const char *hold = getenv("NK_UI_TEST_DISC_CHECK_HOLD_MS");
+    if (hold && strcmp(hold, "arrival") == 0) {
+        /* Until the script's ENHANCEMENT_ARRIVES has run, so the check's library
+           synchronization is the first to read the declaration. The bound only keeps a
+           script without that step from hanging; the run's own timeout reports it. */
+        uint64_t expired = SDL_GetTicks() + 60000u;
+        while (SDL_GetAtomicInt(&s_ui_test_enhancement_arrived) == 0 &&
+               SDL_GetTicks() < expired) {
+            SDL_Delay(1u);
+        }
+        return;
+    }
     if (hold && hold[0]) SDL_Delay((Uint32)strtoul(hold, NULL, 10));
 }
 
