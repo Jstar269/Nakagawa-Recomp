@@ -721,6 +721,9 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
                 part == PLAYER_PART_CULL || part == PLAYER_PART_STICK ||
                 part == PLAYER_PART_PAD ||
                 part == PLAYER_PART_SHADOW ? "Ace only" : NULL;
+            /* As player_enhanced_part_experimental names them (test_player_state.c pins it). */
+            settings.enhanced_rows[i].experimental =
+                part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
             CHECK(k_enhanced_words[part].count > 0,
                   "every Settings > Enhanced part has its words in this test");
             settings.enhanced_rows[i].labels = k_enhanced_words[part].labels;
@@ -4799,6 +4802,74 @@ static bool enhanced_row_shows(FlowCase which, NkUiId row, int part, const char 
     return shows;
 }
 
+static bool drawn_text_rect(NkUi *ui, const NkUiDrawList *draw, int pixel_w, NkUiId id,
+                            NkUiRect *out, bool *clipped);
+static bool rect_inside(NkUiRect rect, NkUiRect view);
+
+/* #5067 (owner decision): an Experimental part's row carries the EXPERIMENTAL tag beside its
+   name, as an Ace-only part's carries ACE ONLY. Whether part `part`'s row, focused on the page
+   `which` in a width x height window at the current text size, draws that tag whole: its word
+   in full, neither cut to an ellipsis nor clipped, its box inside the row, after the row's name
+   and before the row's value. The panel beside the list tags the focused part EXPERIMENTAL
+   too. *stepper says whether the row shows its value as "< value >" (the stepper form). */
+static bool enhanced_experimental_tag_whole(FlowCase which, int width, int height, int part,
+                                            bool *stepper) {
+    const NkUiId row = PLAYER_UI_ID_ENHANCED_PART(part);
+    const NkUiId tag = nk_ui_child_id(row, 9u);
+    const NkUiId panel_tag = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001709u);
+    const NkUiId saved_focus = g_enhanced_focus_id;
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw;
+    const NkUiTextRun *word = NULL;
+    const NkUiTextRun *panel_word = NULL;
+    NkUiRect row_rect = {0}, tag_rect = {0}, value_rect = {0}, name_rect = {0}, text_rect = {0};
+    bool name_clipped = false, text_clipped = true;
+    bool whole;
+    g_enhanced_focus_id = row;
+    draw = flow_case_layout(which, width, height, &ui);
+    g_enhanced_focus_id = saved_focus;
+    *stepper = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || !command_shows(cmd)) continue;
+        if (cmd->element_id == nk_ui_child_id(tag, 1u)) word = (const NkUiTextRun *)cmd->custom;
+        if (cmd->element_id == nk_ui_child_id(panel_tag, 1u)) {
+            panel_word = (const NkUiTextRun *)cmd->custom;
+        }
+        if (cmd->element_id == nk_ui_child_id(row, 8u)) *stepper = true;
+    }
+    whole = ui != NULL && word != NULL && word->text != NULL &&
+            word->length == strlen("EXPERIMENTAL") &&
+            memcmp(word->text, "EXPERIMENTAL", word->length) == 0 &&
+            panel_word != NULL && panel_word->text != NULL &&
+            panel_word->length == strlen("EXPERIMENTAL") &&
+            memcmp(panel_word->text, "EXPERIMENTAL", panel_word->length) == 0 &&
+            nk_ui_element_rect(ui, row, &row_rect) && nk_ui_element_rect(ui, tag, &tag_rect) &&
+            (nk_ui_element_rect(ui, nk_ui_child_id(row, 4u), &value_rect) ||
+             nk_ui_element_rect(ui, nk_ui_child_id(row, 6u), &value_rect)) &&
+            drawn_text_rect(ui, draw, width, nk_ui_child_id(row, 2u), &name_rect,
+                            &name_clipped) &&
+            drawn_text_rect(ui, draw, width, nk_ui_child_id(tag, 1u), &text_rect,
+                            &text_clipped) &&
+            !text_clipped && rect_inside(tag_rect, row_rect) &&
+            rect_inside(text_rect, tag_rect) &&
+            tag_rect.x >= name_rect.x + name_rect.w - 0.5f &&
+            tag_rect.x + tag_rect.w <= value_rect.x + 0.5f;
+    if (!whole) {
+        fprintf(stderr, "  part %d's EXPERIMENTAL tag at %d x %d, %d%% text: row \"%.*s\", panel "
+                "\"%.*s\", clipped %d, tag %.1f+%.1f, name ends %.1f, value starts %.1f, row "
+                "%.1f+%.1f\n", part, width, height, g_flow_text_size_pct,
+                word != NULL && word->text != NULL ? (int)word->length : 0,
+                word != NULL && word->text != NULL ? word->text : "",
+                panel_word != NULL && panel_word->text != NULL ? (int)panel_word->length : 0,
+                panel_word != NULL && panel_word->text != NULL ? panel_word->text : "",
+                (int)text_clipped, tag_rect.x, tag_rect.w, name_rect.x + name_rect.w,
+                value_rect.x, row_rect.x, row_rect.w);
+    }
+    if (ui != NULL) nk_ui_destroy(ui);
+    return whole;
+}
+
 static void test_settings_pages(void) {
     static char dump[CASE_DUMP_CAP];
     /* The first sentence of the game page's lead; the rest is read on its own line. */
@@ -5443,16 +5514,58 @@ static void test_settings_pages(void) {
               strstr(dump, "ACE ONLY") != NULL &&
               strstr(dump, "Loading speed") != NULL,
           "Ace-only options carry a small condition tag");
+    /* #5067 (owner decision): Loading speed says it is Experimental by the tag beside its name,
+       not by a word at the start of its description, which shows only while the row has focus. */
     g_enhanced_focus_id = PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_LOAD);
     {
         bool ok = dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1200, dump, sizeof(dump));
         const char *panel = ok ? strstr(dump, "FOCUSED OPTION") : NULL;
-        const char *exp = panel != NULL ? strstr(panel, "Experimental.") : NULL;
-        const char *first = panel != NULL ? strstr(panel, "Automatic speeds up") : NULL;
-        CHECK(exp != NULL && first != NULL && exp < first,
-              "Loading speed panel description marks it Experimental before the old first words");
+        CHECK(panel != NULL && strstr(panel, "Automatic speeds up") != NULL &&
+                  strstr(panel, "Experimental.") == NULL,
+              "Loading speed's description no longer says Experimental. at its start");
     }
     g_enhanced_focus_id = 0u;
+    /* The tag stays whole beside the name at 100% and 150% text, in the stepper form too: on a
+       game's page Loading speed's four choices turn into "< value >" (#5067). */
+    {
+        static const struct { int width, height; } windows[] = {{1280, 720}, {960, 540}};
+        static const int text_sizes[] = {100, 125, 150};
+        static const struct { int part; PlayerUiEnhancedGroup tab; } parts[] = {
+            {PLAYER_PART_LOAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED},
+            {PLAYER_PART_TEXPACK, PLAYER_UI_ENHANCED_GROUP_PICTURE}};
+        static const FlowCase pages[] = {FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_TITLE};
+        const int saved = g_flow_text_size_pct;
+        bool whole = true;
+        bool load_stepper = false;
+        bool load_stepper_at_150 = false;
+        for (size_t p = 0u; p < sizeof(parts) / sizeof(parts[0]); ++p) {
+            g_enhanced_tab = parts[p].tab;
+            for (size_t g = 0u; g < sizeof(pages) / sizeof(pages[0]); ++g) {
+                for (size_t w = 0u; w < sizeof(windows) / sizeof(windows[0]); ++w) {
+                    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+                        bool stepper = false;
+                        g_flow_text_size_pct = text_sizes[t];
+                        if (!enhanced_experimental_tag_whole(pages[g], windows[w].width,
+                                                             windows[w].height, parts[p].part,
+                                                             &stepper)) {
+                            whole = false;
+                        }
+                        if (stepper && parts[p].part == PLAYER_PART_LOAD) {
+                            load_stepper = true;
+                            if (text_sizes[t] == 150) load_stepper_at_150 = true;
+                        }
+                    }
+                }
+            }
+        }
+        g_flow_text_size_pct = saved;
+        CHECK(whole, "Loading speed and Texture pack show the EXPERIMENTAL tag whole beside "
+                     "their names at every window and text size, and the panel tags them too");
+        /* Texture pack's values fit beside its name and tag at every size, so Loading speed is
+           the row whose stepper form is checked. */
+        CHECK(load_stepper && load_stepper_at_150,
+              "and the check covers Loading speed in its stepper form, at 150% text too");
+    }
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
     /* #2007: Settings has one row, which opens the page; the default and what Enhanced is live
        on that page. */
@@ -8374,6 +8487,34 @@ static void test_enhanced_selected_value_styles(void) {
                     }
                     CHECK(found, "each library On/Off part has a switch track in its stored state");
                     nk_ui_destroy(ui);
+                    continue;
+                }
+                if (title && part == PLAYER_PART_LOAD) {
+                    /* #5067: on a game's page Loading speed's four values do not fit beside its
+                       name and its EXPERIMENTAL tag, so the row shows "< value >" (the stepper
+                       form the owner's decision names), with the value it marks in that box. */
+                    const NkUiId stepper = nk_ui_child_id(PLAYER_UI_ID_ENHANCED_PART(part), 8u);
+                    const NkUiTextRun *shown = NULL;
+                    char want[64];
+                    if (word != NULL) {
+                        (void)snprintf(want, sizeof(want), "%s", word);
+                    } else {
+                        (void)snprintf(want, sizeof(want), NK_UI_STR(ADAPTER_MODE_LIBRARY_VALUE),
+                                       k_enhanced_parts[part].value);
+                    }
+                    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                        if (draw->cmd[i].kind == NK_UI_DRAW_TEXT &&
+                            draw->cmd[i].element_id == stepper) {
+                            shown = (const NkUiTextRun *)draw->cmd[i].custom;
+                        }
+                    }
+                    (void)snprintf(message, sizeof(message),
+                                   "page %d: Loading speed at %s shows that value as \"< value >\"",
+                                   (int)g, want);
+                    CHECK(shown != NULL && shown->text != NULL && shown->length == strlen(want) &&
+                              memcmp(shown->text, want, shown->length) == 0,
+                          message);
+                    if (ui != NULL) nk_ui_destroy(ui);
                     continue;
                 }
                 for (int box = 0; box < boxes; ++box) {
