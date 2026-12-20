@@ -437,6 +437,22 @@ static void present_frame_finished(PresentFrame *f) {
     f->submitted = 0;
     f->source = VK_NULL_HANDLE;
     if (f->serial > s_present_completed) s_present_completed = f->serial;
+    /* The swapchain images this submission drew to need no wait any more. Left in the table, the
+     * fence would stand for the slot's next submission, which draws to another image, and a
+     * present of this image would wait for that one instead (#4303). */
+    for (size_t i = 0; i < sizeof s_swap_img_fence / sizeof s_swap_img_fence[0]; i++)
+        if (s_swap_img_fence[i] == f->fence) s_swap_img_fence[i] = VK_NULL_HANDLE;
+}
+
+/* Claims swapchain image idx, just acquired, for slot f's coming submission and returns the fence
+ * to wait for before drawing to it: the slot's whose submission last drew to the image while that
+ * submission may still run, or VK_NULL_HANDLE. Every present path waits for its slot first
+ * (wait_present_frame), which clears that slot's images (present_frame_finished), so a fence in
+ * the table always stands for the submission that drew to its image. */
+static VkFence present_image_claim(uint32_t idx, PresentFrame *f) {
+    const VkFence wait = s_swap_img_fence[idx] != f->fence ? s_swap_img_fence[idx] : VK_NULL_HANDLE;
+    s_swap_img_fence[idx] = f->fence;
+    return wait;
 }
 
 static void present_frame_submitted(PresentFrame *f) {
@@ -4757,9 +4773,10 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             if (ar == VK_ERROR_DEVICE_LOST) s_renderer_terminal = 1;
             why = "swapchain acquire failed"; goto fail;
         }
-        if (s_swap_img_fence[idx] && s_swap_img_fence[idx] != f->fence) {
+        const VkFence image_fence = present_image_claim(idx, f);
+        if (image_fence) {
             uint64_t wait_started = sr_perf_now_ns();
-            VkResult iw = PSTEP_VK(PSTEP_IMAGE_WAIT, vkWaitForFences(s_dev, 1, &s_swap_img_fence[idx],
+            VkResult iw = PSTEP_VK(PSTEP_IMAGE_WAIT, vkWaitForFences(s_dev, 1, &image_fence,
                                                                      VK_TRUE, UINT64_MAX));
             if (wait_started) {
                 sr_perf_vulkan_wait(wait_started, 0);
@@ -4767,7 +4784,6 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             }
             if (iw != VK_SUCCESS) { why = "swapchain image fence wait failed"; goto fail_acquired; }
         }
-        s_swap_img_fence[idx] = f->fence;
 
         VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -5665,10 +5681,9 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
     /* From here to the submit a failure leaves the image acquired and f->sem_acq to be
      * signalled, as in present_common: the renderer is terminal (#1377). */
     const char *fail_why = NULL;
-    if (s_swap_img_fence[idx] && s_swap_img_fence[idx] != f->fence &&
-        vkWaitForFences(s_dev, 1, &s_swap_img_fence[idx], VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+    const VkFence image_fence = present_image_claim(idx, f);
+    if (image_fence && vkWaitForFences(s_dev, 1, &image_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
         fail_why = "swapchain image fence wait failed";
-    s_swap_img_fence[idx] = f->fence;
 
     VkCommandBuffer cmd = f->cmd;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -6239,10 +6254,9 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
         return -1;
     }
     const char *fail_why = NULL;
-    if (s_swap_img_fence[idx] && s_swap_img_fence[idx] != f->fence &&
-        vkWaitForFences(s_dev, 1, &s_swap_img_fence[idx], VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+    const VkFence image_fence = present_image_claim(idx, f);
+    if (image_fence && vkWaitForFences(s_dev, 1, &image_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
         fail_why = "swapchain image fence wait failed";
-    s_swap_img_fence[idx] = f->fence;
 
     VkCommandBuffer cmd = f->cmd;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
