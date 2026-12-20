@@ -14104,8 +14104,9 @@ class PlayerUiStringSourceTests(unittest.TestCase):
                 return token in cls.UPDATE_CHECK_FILE_NAMES
             if call == "fputs":
                 return token == '"Nakagawa is unpacking an update here.\\n"'
-            # The system's tar by its fixed paths on Linux (#5102) is data as well.
-            return token in {'"https://"', '"-xf"', '"-C"', '"/usr/bin/tar"', '"/bin/tar"'} and call == ""
+            # The system's tar by its fixed paths on Linux and its options (#5102) are data as well.
+            return token in {'"https://"', '"-xf"', '"-C"', '"/usr/bin/tar"', '"/bin/tar"',
+                             '"--no-same-owner"', '"--no-same-permissions"'} and call == ""
         if path == "src/rt/overlay/overlay_dev.c":
             # The GE's texture format mnemonics and a hexadecimal guest address, shown verbatim.
             return ((token in cls.OVERLAY_GE_FORMATS and re.fullmatch(r'\s*(?:"\w+",\s*)*', before) is not None)

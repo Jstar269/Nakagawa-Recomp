@@ -79,16 +79,20 @@ already are.
 - **INSTALL on Linux** (x86-64, Experimental until it has run on a real Linux desktop,
   [#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)) unpacks the checked `linux-x64.tar.gz`
   with the system's tar, `/usr/bin/tar` or else `/bin/tar` and never one found on `PATH`, into the same marked
-  staging folder (`<new folder>.partial`) Windows uses. The archive is signed, and the player still keeps
-  everything inside staging. GNU tar skips a member whose name holds `..` and stops with an error, strips a
+  staging folder (`<new folder>.partial`) Windows uses. tar runs with `--no-same-owner` and
+  `--no-same-permissions`, so even when Nakagawa runs as root no file gets the archive's owner or a setuid,
+  setgid or sticky bit, and a relative archive path is passed as `./<path>`, so a colon in its name is never
+  read as another computer's file. The archive is signed, and the player still keeps everything inside
+  staging. GNU tar skips a member whose name holds `..` and stops with an error, strips a
   leading `/` so an absolute name lands inside staging, and makes a symbolic link with an absolute or `..`
   target only after every other member, so nothing is written through it. The player then walks the unpacked
   tree without following links and removes it all when it holds a link, a second name of one file (a hard
   link), a device or other special file, or anything beside the archive's one top folder. It checks every
   file `SHA256SUMS.txt` lists and that `bin/nakagawa_player` is a program, and only then renames the top
   folder to the new version's folder. The tests unpack hostile archives (a `..` member, an absolute name,
-  links, a file written through a link) with the system's own tar: `test_linux_install` in
-  `tests/native/test_update_check.c`.
+  links, a file written through a link, a tree nested 32 folders deep, a setuid player owned by another
+  user, installed as a user namespace's root where the host allows one) with the system's own tar:
+  `test_linux_install` in `tests/native/test_update_check.c`.
 - **The keys.** The player embeds the two public keys from `assets/update_signing_key.pub` and
   `assets/update_signing_key_pq.pub` when those files are present at build time (`mk/pipeline.mk`). A build
   without them can't verify, and so can't install, an update. Committing them is an owner step, tracked in

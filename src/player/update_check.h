@@ -276,9 +276,22 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
    folder, and nothing under it may be a link (symbolic or hard), a device, a pipe or a
    socket, else UPDATE_INSTALL_INCOMPLETE; bin/nakagawa_player must be a program.
    That folder then becomes target_dir and the staging folder, holding only its mark, is
-   removed. Elsewhere UPDATE_PLATFORM_UNSUPPORTED. */
+   removed. The unpacker's arguments are nk_update_unpack_argv's. Elsewhere
+   UPDATE_PLATFORM_UNSUPPORTED. */
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
                        NkUpdateError *error);
+/* The unpacker's command line for nk_update_install, NULL-terminated in argv: tar_path, the
+   options, then -xf archive_arg -C staging. archive_arg receives the archive's path as tar
+   must read it. On Linux (#5102) the options are --no-same-owner and --no-same-permissions,
+   so GNU tar never applies the archive's owners, nor its setuid, setgid and sticky bits, even
+   when Nakagawa runs as root; and a relative archive path gets a "./" first, so a colon
+   before its first "/" is never read as another computer's file (host:file). argv keeps the
+   pointers it is given (tar_path may be filled in later). False when archive_arg is too
+   small or an argument is missing. */
+#define NK_UPDATE_UNPACK_ARGV_MAX 8
+bool nk_update_unpack_argv(const char *tar_path, const char *archive, const char *staging,
+                           char *archive_arg, size_t archive_arg_size,
+                           const char *argv[NK_UPDATE_UNPACK_ARGV_MAX]);
 /* Whether the running player was put in place by the Windows installer (Setup.exe):
    exe_dir is <install>/bin and Inno's uninstaller "unins000.exe" sits in <install>.
    Such a copy updates by running the new release's Setup.exe, which upgrades it in

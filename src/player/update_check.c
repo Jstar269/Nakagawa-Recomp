@@ -1525,6 +1525,36 @@ bool nk_update_install_supported(void) {
 #endif
 }
 
+bool nk_update_unpack_argv(const char *tar_path, const char *archive, const char *staging,
+                           char *archive_arg, size_t archive_arg_size,
+                           const char *argv[NK_UPDATE_UNPACK_ARGV_MAX]) {
+    size_t count = 0;
+    int written;
+    if (!tar_path || !archive || !staging || !archive_arg || archive_arg_size == 0u || !argv) {
+        return false;
+    }
+#if defined(UPDATE_INSTALL_LINUX)
+    /* GNU tar reads a name with a colon before its first "/" as another computer's file
+       (host:file), so the archive is always named by a path with a "/" first. */
+    written = snprintf(archive_arg, archive_arg_size, "%s%s", archive[0] == '/' ? "" : "./", archive);
+#else
+    written = snprintf(archive_arg, archive_arg_size, "%s", archive);
+#endif
+    argv[count++] = tar_path;
+#if defined(UPDATE_INSTALL_LINUX)
+    /* Run as root, GNU tar would give each file the archive's owner and keep its setuid,
+       setgid and sticky bits; the signed archive never needs either. */
+    argv[count++] = "--no-same-owner";
+    argv[count++] = "--no-same-permissions";
+#endif
+    argv[count++] = "-xf";
+    argv[count++] = archive_arg;
+    argv[count++] = "-C";
+    argv[count++] = staging;
+    argv[count] = NULL;
+    return written >= 0 && written < (int)archive_arg_size;
+}
+
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
                        NkUpdateError *error) {
     clear_error(error);
@@ -1539,6 +1569,7 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     char player[NK_MAX_PATH] = "";
     char missing[256];
     char text[512];
+    const char *unpack_argv[NK_UPDATE_UNPACK_ARGV_MAX];
     NkProcessHandle process;
     bool sums_found = false;
     bool too_long = false;
@@ -1553,17 +1584,14 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     if (!zip_path || !target_dir || !target_dir[0] ||
         snprintf(staging, sizeof(staging), "%s.partial", target_dir) >= (int)sizeof(staging) ||
         !staging_mark_path(staging, staging_mark, sizeof(staging_mark)) ||
+        /* tar_exe is filled in once the unpacker is found; argv keeps its address. */
+        !nk_update_unpack_argv(tar_exe, zip_path, staging, archive, sizeof(archive), unpack_argv) ||
 #if defined(UPDATE_INSTALL_LINUX)
-        /* GNU tar reads a name with a colon before its first "/" as another computer's
-           file (host:file), so the archive is always named by a path with a "/" first. */
-        snprintf(archive, sizeof(archive), "%s%s", zip_path[0] == '/' ? "" : "./", zip_path) >=
-            (int)sizeof(archive) ||
         top_length <= 0 ||
         snprintf(top, sizeof(top), "%.*s", top_length, target_dir + top_start) >= (int)sizeof(top) ||
         strcmp(top, ".") == 0 || strcmp(top, "..") == 0 ||
         snprintf(root, sizeof(root), "%s/%s", staging, top) >= (int)sizeof(root)
 #else
-        snprintf(archive, sizeof(archive), "%s", zip_path) >= (int)sizeof(archive) ||
         snprintf(root, sizeof(root), "%s", staging) >= (int)sizeof(root)
 #endif
     ) {
@@ -1587,9 +1615,8 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
         return false;
     }
     {
-        const char *argv[] = { tar_exe, "-xf", archive, "-C", staging, NULL };
         memset(&process, 0, sizeof(process));
-        if (!nk_platform_spawn_tool(tar_exe, argv, NULL, NULL, log_path, &process)) {
+        if (!nk_platform_spawn_tool(tar_exe, unpack_argv, NULL, NULL, log_path, &process)) {
             (void)remove_staging(staging);
 #if defined(UPDATE_INSTALL_WINDOWS)
             NkSpawnBlockReport block;

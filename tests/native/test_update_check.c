@@ -16,6 +16,10 @@
  * update-signing keys and verify nothing outside this test. Real minisign output and
  * NIST's SLH-DSA vectors are checked in tests/native/test_nk_sig.c. */
 
+#if defined(__linux__) && !defined(__ANDROID__)
+/* unshare(CLONE_NEWUSER): the Linux install run as a user namespace's root (#5102). */
+#define _GNU_SOURCE
+#endif
 #if !defined(_WIN32) && !defined(_WIN64)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -45,6 +49,11 @@
 #else
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <fcntl.h>
+#include <sched.h>
+#include <sys/wait.h>
 #endif
 
 /* A case the host could not run: main then exits 77, which the Makefile reports as
@@ -2471,6 +2480,44 @@ static void test_install_listed_names(void) {
 }
 #endif
 
+/* #5102 review: the unpacker's command line. On Linux it starts with --no-same-owner and
+   --no-same-permissions, so tar run as root never applies the archive's owners or its
+   setuid, setgid and sticky bits, and a relative archive path gets "./" first, so a colon
+   before its first "/" is never read as host:file. Failing-before: neither flag was passed. */
+static void test_unpack_argv(void) {
+    const char *argv[NK_UPDATE_UNPACK_ARGV_MAX];
+    char arg[64];
+    char tiny[8];
+    size_t count = 0;
+    assert(nk_update_unpack_argv("TAR", "/games/x:y.tar.gz", "/games/new.partial", arg, sizeof(arg),
+                                 argv));
+    while (count < NK_UPDATE_UNPACK_ARGV_MAX && argv[count]) count++;
+    assert(count < NK_UPDATE_UNPACK_ARGV_MAX && count >= 5u);
+    assert(strcmp(argv[0], "TAR") == 0);
+    assert(strcmp(argv[count - 4u], "-xf") == 0 && argv[count - 3u] == arg);
+    assert(strcmp(argv[count - 2u], "-C") == 0 && strcmp(argv[count - 1u], "/games/new.partial") == 0);
+    assert(strcmp(arg, "/games/x:y.tar.gz") == 0);
+#if defined(__linux__) && !defined(__ANDROID__)
+    assert(count == 7u);
+    assert(strcmp(argv[1], "--no-same-owner") == 0);
+    assert(strcmp(argv[2], "--no-same-permissions") == 0);
+    assert(nk_update_unpack_argv("TAR", "host:file.tar.gz", "s", arg, sizeof(arg), argv));
+    assert(strcmp(arg, "./host:file.tar.gz") == 0);
+    assert(nk_update_unpack_argv("TAR", "downloads/a.tar.gz", "s", arg, sizeof(arg), argv));
+    assert(strcmp(arg, "./downloads/a.tar.gz") == 0);
+#else
+    /* Windows' tar.exe gets the ZIP's path as it is. */
+    assert(count == 5u);
+    assert(nk_update_unpack_argv("TAR", "a.zip", "s", arg, sizeof(arg), argv));
+    assert(strcmp(arg, "a.zip") == 0);
+#endif
+    assert(!nk_update_unpack_argv("TAR", "/games/longer-than-tiny.tar.gz", "s", tiny, sizeof(tiny),
+                                  argv));
+    assert(!nk_update_unpack_argv(NULL, "a.tar.gz", "s", arg, sizeof(arg), argv));
+    assert(!nk_update_unpack_argv("TAR", "a.tar.gz", "s", arg, 0u, argv));
+    printf("[UPDATE_CHECK_TEST] unpack command line: PASS\n");
+}
+
 #if defined(__linux__) && !defined(__ANDROID__)
 /* ---- Linux install (#5102) ------------------------------------------------------- */
 
@@ -2493,6 +2540,9 @@ static void tar_append(TarBuffer *tar, const void *bytes, size_t size) {
     tar->size += size;
 }
 
+/* The owner and group each entry names (octal): root unless a case says otherwise. */
+static const char *g_tar_owner = "0000000";
+
 /* One entry: type '0' a file holding bytes, '1' a hard link and '2' a symbolic link to
    link, '5' a folder. A name of 100 bytes or more is split at a "/" into ustar's prefix. */
 static void tar_entry(TarBuffer *tar, const char *name, char type, const char *mode,
@@ -2513,8 +2563,8 @@ static void tar_entry(TarBuffer *tar, const char *name, char type, const char *m
         memcpy(header + 345, name, cut - 1u);
     }
     memcpy(header + 100, mode, 7);
-    memcpy(header + 108, "0000000", 7);
-    memcpy(header + 116, "0000000", 7);
+    memcpy(header + 108, g_tar_owner, 7);
+    memcpy(header + 116, g_tar_owner, 7);
     snprintf((char *)header + 124, 12, "%011o", (unsigned)size);
     memcpy(header + 136, "00000000000", 11);
     memset(header + 148, ' ', 8);
@@ -2627,6 +2677,74 @@ static void expect_dots_refused(const char *archive, const char *target, const c
             strstr(error.message, "escape.txt") != NULL));
     assert(nk_platform_path_missing(target));
     assert(nk_platform_path_missing(staging));
+}
+
+/* Writes text to one of this process's /proc files; false when the kernel refuses. */
+static bool write_proc_file(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY);
+    bool ok;
+    if (fd < 0) return false;
+    ok = write(fd, text, strlen(text)) == (ssize_t)strlen(text);
+    close(fd);
+    return ok;
+}
+
+/* #5102 review: Nakagawa run as root. A child becomes root of a user namespace of its own (its
+   real user mapped to 0) and installs a release whose player is setuid and whose files belong
+   to user 1234. Run as root, GNU tar would keep the setuid bit and try to give the files to
+   1234 (which fails in the namespace, so the install would stop): with --no-same-owner and
+   --no-same-permissions the install succeeds, the player keeps its execute bit, loses its
+   setuid bit and belongs to the user who installed it. NOT_RUN where the host gives no user
+   namespace. */
+static void test_linux_install_as_root(const char *archive, const char *target,
+                                       const char *log_path) {
+    TarBuffer tar = { NULL, 0, 0 };
+    pid_t child;
+    int status = 0;
+    g_tar_owner = "0002322"; /* 1234 */
+    tar_release(&tar, "0004755", NULL);
+    g_tar_owner = "0000000";
+    tar_write_gzip(&tar, archive);
+    fflush(stdout);
+    child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        char map[64];
+        char player[NATIVE_TEST_PATH_MAX + 96];
+        unsigned uid = (unsigned)getuid();
+        unsigned gid = (unsigned)getgid();
+        struct stat st;
+        NkUpdateError error;
+        if (unshare(CLONE_NEWUSER) != 0) _exit(77);
+        snprintf(map, sizeof(map), "0 %u 1\n", uid);
+        if (!write_proc_file("/proc/self/uid_map", map)) _exit(77);
+        (void)write_proc_file("/proc/self/setgroups", "deny\n");
+        snprintf(map, sizeof(map), "0 %u 1\n", gid);
+        if (!write_proc_file("/proc/self/gid_map", map) || getuid() != 0) _exit(77);
+        if (!nk_update_install(archive, target, log_path, &error)) {
+            printf("[UPDATE_CHECK_TEST] as root: %s: %s\n", error.code, error.message);
+            fflush(stdout);
+            _exit(1);
+        }
+        snprintf(player, sizeof(player), "%s/bin/nakagawa_player", target);
+        if (stat(player, &st) != 0) _exit(2);
+        if ((st.st_mode & (S_ISUID | S_ISGID)) != 0 || (st.st_mode & S_IXUSR) == 0) _exit(3);
+        if (st.st_uid != 0) _exit(4);
+        _exit(0);
+    }
+    assert(waitpid(child, &status, 0) == child);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
+        printf("[UPDATE_CHECK_TEST] NOT_RUN: install as root: this host gives no user namespace\n");
+        assert(nk_platform_path_missing(target));
+        return;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        printf("[UPDATE_CHECK_TEST] install as root failed (status %d)\n", status);
+        fflush(stdout);
+        assert(0);
+    }
+    assert(nk_platform_remove_tree(target, NULL));
+    printf("[UPDATE_CHECK_TEST] install as root: PASS\n");
 }
 
 /* #5102: Install on Linux unpacks the verified .tar.gz with the system's tar beside the
@@ -2798,6 +2916,60 @@ static void test_linux_install(void) {
 
         assert(nk_platform_remove_tree(canary, NULL));
     }
+
+    /* #5102 review: nesting. A release nests far less than 32 levels; the walk takes 31
+       folders under the release's folder and refuses the 32nd, naming it. */
+    {
+        char deep[512];
+        char named[512];
+        size_t used = (size_t)snprintf(deep, sizeof(deep), "%s", LINUX_TOP);
+        for (int level = 0; level < 31; level++) {
+            used += (size_t)snprintf(deep + used, sizeof(deep) - used, "/d");
+        }
+        snprintf(deep + used, sizeof(deep) - used, "/deep.txt");
+        tar_release(&tar, NULL, NULL);
+        tar_entry(&tar, deep, '0', "0000644", "deep\n", NULL);
+        tar_write_gzip(&tar, archive);
+        if (!nk_update_install(archive, target, log_path, &error)) {
+            printf("[UPDATE_CHECK_TEST] 31 folders deep: %s: %s\n", error.code, error.message);
+            fflush(stdout);
+            assert(0);
+        }
+        assert(nk_platform_remove_tree(target, NULL));
+        snprintf(named, sizeof(named), "%.*s/d", (int)used, deep);
+        used += (size_t)snprintf(deep + used, sizeof(deep) - used, "/d");
+        snprintf(deep + used, sizeof(deep) - used, "/deep.txt");
+        tar_release(&tar, NULL, NULL);
+        tar_entry(&tar, deep, '0', "0000644", "deep\n", NULL);
+        tar_write_gzip(&tar, archive);
+        expect_refused(archive, target, staging, log_path, "UPDATE_INSTALL_INCOMPLETE", named);
+    }
+
+    /* #5102 review: a relative archive path with a colon before its first "/" is read as this
+       computer's file, not as host:file: it installs. */
+    {
+        char cwd[NATIVE_TEST_PATH_MAX];
+        char colon_archive[NATIVE_TEST_PATH_MAX + 64];
+        bool installed;
+        snprintf(colon_archive, sizeof(colon_archive), "%s/nakagawa:release.tar.gz", root);
+        tar_release(&tar, NULL, NULL);
+        tar_write_gzip(&tar, colon_archive);
+        assert(getcwd(cwd, sizeof(cwd)) != NULL);
+        assert(chdir(root) == 0);
+        installed = nk_update_install("nakagawa:release.tar.gz", target, log_path, &error);
+        assert(chdir(cwd) == 0);
+        if (!installed) {
+            printf("[UPDATE_CHECK_TEST] colon name: %s: %s\n", error.code, error.message);
+            fflush(stdout);
+            assert(0);
+        }
+        snprintf(path, sizeof(path), "%s/bin/nakagawa_player", target);
+        assert(nk_platform_file_exists(path));
+        assert(nk_platform_remove_tree(target, NULL));
+        assert(nk_remove_utf8(colon_archive) == 0);
+    }
+
+    test_linux_install_as_root(archive, target, log_path);
     assert(nk_remove_utf8(archive) == 0);
     printf("[UPDATE_CHECK_TEST] linux install: PASS\n");
 }
@@ -2823,6 +2995,7 @@ int main(void) {
 #if defined(_WIN32) || defined(_WIN64)
     test_install_listed_names();
 #endif
+    test_unpack_argv();
 #if defined(__linux__) && !defined(__ANDROID__)
     test_linux_install();
 #endif
