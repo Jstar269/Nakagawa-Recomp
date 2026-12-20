@@ -175,6 +175,35 @@ def available_physical_memory() -> int | None:
                     return int(line.split()[1]) * 1024
     except (OSError, ValueError, IndexError):
         pass
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["vm_stat"], capture_output=True, text=True, check=False, timeout=5
+            )
+            if proc.returncode == 0 and proc.stdout:
+                page_size = os.sysconf("SC_PAGE_SIZE")
+                m_page = re.search(r"page size of (\d+) bytes", proc.stdout)
+                if m_page:
+                    page_size = int(m_page.group(1))
+                reclaimable_keys = (
+                    "Pages free:",
+                    "Pages inactive:",
+                    "Pages speculative:",
+                    "Pages purgeable:",
+                )
+                pages = 0
+                found_any = False
+                for line in proc.stdout.splitlines():
+                    for key in reclaimable_keys:
+                        if line.startswith(key):
+                            val = line[len(key):].strip().rstrip(".")
+                            if val.isdigit():
+                                pages += int(val)
+                                found_any = True
+                if found_any and page_size > 0:
+                    return pages * page_size
+        except (AttributeError, OSError, ValueError, subprocess.SubprocessError):
+            pass
     try:
         return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (AttributeError, OSError, ValueError):
@@ -2621,13 +2650,38 @@ def build_package(
                 "output-dir contains build-report.json without its matching package.json",
             )
 
-        make_name = make_command or ("mingw32-make" if os.name == "nt" else "make")
+        if make_command:
+            make_name = make_command
+        elif os.name == "nt":
+            make_name = "mingw32-make"
+        elif sys.platform == "darwin":
+            make_name = "gmake" if shutil.which("gmake") else "make"
+        else:
+            make_name = "make"
         make_executable = shutil.which(make_name)
         if make_executable is None:
+            hint = " (install via: brew install make)" if sys.platform == "darwin" and make_name == "gmake" else ""
             raise PackageRouteError(
-                "PACKAGE_TOOLCHAIN_MISSING", f"{make_name} is not available on PATH"
+                "PACKAGE_TOOLCHAIN_MISSING", f"{make_name} is not available on PATH{hint}"
             )
-        cc_name = os.environ.get("CC", "gcc" if target == "host" else "")
+        if sys.platform == "darwin" and make_command is None:
+            ver_proc = subprocess.run(
+                [make_executable, "--version"],
+                capture_output=True, text=True, check=False, timeout=5,
+            )
+            ver_match = re.search(r"GNU Make\s+(\d+)\.(\d+)", (ver_proc.stdout or "") + (ver_proc.stderr or ""))
+            if ver_match and int(ver_match.group(1)) < 4:
+                raise PackageRouteError(
+                    "PACKAGE_TOOLCHAIN_MISSING",
+                    f"GNU Make 4.0 or newer is required (found {ver_match.group(1)}.{ver_match.group(2)} "
+                    f"at {make_executable}); install Homebrew GNU Make with: brew install make (provides gmake)",
+                )
+        default_cc = (
+            ("gcc" if shutil.which("gcc") else "clang")
+            if target == "host" and sys.platform == "darwin"
+            else ("gcc" if target == "host" else "")
+        )
+        cc_name = os.environ.get("CC", default_cc)
         if not cc_name:
             raise PackageRouteError(
                 "PACKAGE_TOOLCHAIN_MISSING",

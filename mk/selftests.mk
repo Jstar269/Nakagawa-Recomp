@@ -470,8 +470,8 @@ dialog-ui-selftest:
 # unset and must never be committed. No game inputs required.
 
 atrac3p-selftest:
-	$(CC) $(CFLAGS) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
-		-Isrc/rt/atrac3p/libavutil $(LDFLAGS) \
+	$(CC) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
+		-Isrc/rt/atrac3p/libavutil $(CFLAGS) $(LDFLAGS) \
 		-o $(BUILD_DIR)/atrac3p_selftest.exe \
 		tests/native/atrac3p_selftest.c $(ATRAC3P_SRCS) src/rt/vfpu_tables.c -lm
 	$(BUILD_DIR)/atrac3p_selftest.exe
@@ -484,8 +484,8 @@ atrac3p-selftest:
 # no fixtures required. With NK_PCM_WAV_DIR=<dir> it also writes the decoded canary
 # PCM there as WAV files (tests/native/pcm_wav_dump.c), to listen to while debugging.
 atrac3p-bridge-selftest:
-	$(CC) $(CFLAGS) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
-		-Isrc/rt/atrac3p/libavutil -Itests/native $(LDFLAGS) \
+	$(CC) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
+		-Isrc/rt/atrac3p/libavutil -Itests/native $(CFLAGS) $(LDFLAGS) \
 		-o $(BUILD_DIR)/atrac3p_bridge_selftest.exe \
 		tests/native/atrac3p_bridge_selftest.c src/rt/atrac3p_bridge.c src/rt/perf.c tests/native/pcm_wav_dump.c \
 		$(ATRAC3P_SRCS) src/rt/vfpu_tables.c -lm
@@ -500,8 +500,8 @@ atrac3p-bridge-selftest:
 ATRAC3P_TITLE ?= place_game_here/EXTRACTED/PSP_GAME/USRDIR/data/sound/bgm/bgm_title.sgb
 
 atrac3p-title-accept:
-	$(CC) $(CFLAGS) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
-		-Isrc/rt/atrac3p/libavutil $(LDFLAGS) \
+	$(CC) -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec \
+		-Isrc/rt/atrac3p/libavutil $(CFLAGS) $(LDFLAGS) \
 		-o $(BUILD_DIR)/atrac3p_title_accept.exe \
 		src/rt/atrac3p_title_accept.c src/rt/atrac3p_bridge.c src/rt/perf.c \
 		$(ATRAC3P_SRCS) src/rt/vfpu_tables.c -lm
@@ -1096,8 +1096,8 @@ endef
 
 # The thread selftest and its variants (the dialog renderer's, the AOT boundary's) each keep their
 # own objects, so switching between them relinks without recompiling.
-HLE_THREAD_SELFTEST_CFLAGS = $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
-	$(HLE_INCLUDES) $(HLE_SELFTEST_CODE_FLAGS)
+HLE_THREAD_SELFTEST_CFLAGS = $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
+	$(HLE_SELFTEST_CODE_FLAGS)
 HLE_THREAD_SELFTEST_OBJ_DIR := $(BUILD_DIR)/selftest-obj/$(basename $(notdir $(HLE_THREAD_SELFTEST_BIN)))$(if $(HLE_AOT_BOUNDARY_DEFINE),-aot-boundary)
 HLE_THREAD_SELFTEST_INPUTS := $(HLE_THREAD_SELFTEST_SOURCE) $(HLE_THREAD_SELFTEST_EXTRA) $(HLE_SELFTEST_LINK_INPUTS)
 HLE_THREAD_SELFTEST_OBJS := $(call nk_selftest_objs,$(HLE_THREAD_SELFTEST_OBJ_DIR),$(HLE_THREAD_SELFTEST_INPUTS))
@@ -1177,7 +1177,7 @@ hle-title-selftest:
 # -Wno-unused-function: unused static helpers, mostly src/rt/hle.c; 225 warnings without it across the three hle-title-selftest configs (#735 item 9).
 # Each configuration compiles its objects beside the others' (see hle-thread-selftest-build); its
 # compile record runs the configuration tool first and holds the header it writes.
-HLE_TITLE_SELFTEST_CFLAGS = $(CFLAGS) -I$(HLE_TITLE_SELFTEST_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) $(HLE_SELFTEST_CODE_FLAGS)
+HLE_TITLE_SELFTEST_CFLAGS = $(HLE_INCLUDES) $(CFLAGS) -I$(HLE_TITLE_SELFTEST_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_SELFTEST_CODE_FLAGS)
 HLE_TITLE_SELFTEST_OBJ_DIR := $(BUILD_DIR)/selftest-obj/hle-title-$(HLE_TITLE_CONFIG)
 HLE_TITLE_SELFTEST_INPUTS := tests/native/hle_thread_selftest.c $(HLE_SELFTEST_LINK_INPUTS)
 HLE_TITLE_SELFTEST_OBJS := $(call nk_selftest_objs,$(HLE_TITLE_SELFTEST_OBJ_DIR),$(HLE_TITLE_SELFTEST_INPUTS))
@@ -1238,7 +1238,7 @@ $(PSP_ORACLE_SMOKE_HEADER) $(PSP_ORACLE_SMOKE_CHUNK) $(PSP_ORACLE_SMOKE_ADAPTER)
 #   -Wno-infinite-recursion: a generated guest loop in smoke_recomp_0.c ends in a dead tail call after an unconditional branch.
 #   -Wno-sign-compare -Wno-unused-parameter -Wno-parentheses -Wno-pointer-sign: FFmpeg n4.4 ATRAC3/ATRAC3+ subset sources in src/rt/atrac3p; import deltas are documented there.
 $(PSP_ORACLE_SMOKE_EXE): $(PSP_ORACLE_SMOKE_STAMP) $(H264_SUB_OBJS) $(PSP_ORACLE_SMOKE_HEADER) $(PSP_ORACLE_SMOKE_CHUNK) $(PSP_ORACLE_SMOKE_ADAPTER) tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_lan_host.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/core/nk_memstick_layout.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) $(RT_GE_O) $(GENERIC_TITLE_CONFIG_HEADER)
-	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) -DSR_PSP_ORACLE_SMOKE \
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(HLE_SELFTEST_DEFINES) -DSR_PSP_ORACLE_SMOKE \
 		-ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables \
 		-Wno-unused-function -Wno-format-truncation -Wno-missing-field-initializers \
 		-Wno-infinite-recursion -Wno-sign-compare -Wno-unused-parameter -Wno-parentheses -Wno-pointer-sign \
@@ -2860,7 +2860,7 @@ selftest:
 # the backend this build selects: Media Foundation on Windows, the FFmpeg subset where
 # H264_FFMPEG=1. With neither, h264_null.c fails closed and the decode cases report SKIP.
 videocodec-selftest: $(GENERIC_TITLE_CONFIG_HEADER) $(H264_SUB_OBJS)
-	$(CC) $(CFLAGS) $(HLE_INCLUDES) -I$(GENERIC_TITLE_CONFIG_DIR) $(LDFLAGS) -o $(BUILD_DIR)/videocodec_selftest.exe \
+	$(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(LDFLAGS) -o $(BUILD_DIR)/videocodec_selftest.exe \
 		tests/native/videocodec_selftest.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c \
 		src/rt/psmf_producer.c src/rt/h264_null.c src/rt/h264_mf.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) $(PSMF_MEDIA_LIBS) -lm

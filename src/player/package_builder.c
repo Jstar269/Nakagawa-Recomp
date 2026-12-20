@@ -3007,9 +3007,29 @@ static bool find_python_pass(bool only_315, char *out_path, size_t out_size) {
         "/usr/local/bin/python3",
         "/usr/bin/python"
     };
-    const char *const *kPosixCandidates = only_315 ? kPosix315 : kPosixAny;
-    const size_t posix_count = only_315 ? sizeof(kPosix315) / sizeof(kPosix315[0])
-                                        : sizeof(kPosixAny) / sizeof(kPosixAny[0]);
+    static const char *kMac315[] = {
+        "/opt/homebrew/bin/python3.15",
+        "/usr/local/bin/python3.15",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "/usr/bin/python3"
+    };
+    static const char *kMacAny[] = {
+        "/opt/homebrew/bin/python3.14",
+        "/usr/local/bin/python3.14",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "/usr/bin/python3"
+    };
+    const bool is_macos = nk_platform_host_kind() == NK_HOST_MACOS;
+    const char *const *kPosixCandidates = is_macos
+        ? (only_315 ? kMac315 : kMacAny)
+        : (only_315 ? kPosix315 : kPosixAny);
+    const size_t posix_count = is_macos
+        ? (only_315 ? sizeof(kMac315) / sizeof(kMac315[0])
+                    : sizeof(kMacAny) / sizeof(kMacAny[0]))
+        : (only_315 ? sizeof(kPosix315) / sizeof(kPosix315[0])
+                    : sizeof(kPosixAny) / sizeof(kPosixAny[0]));
     for (size_t i = 0; !ignore_external_python && i < posix_count; i++) {
         if (accept_python_candidate(kPosixCandidates[i], only_315, out_path, out_size)) {
             return true;
@@ -3146,8 +3166,21 @@ bool package_builder_find_tool(const char *name, char *out_path, size_t out_size
         name_count = 2;
     }
 #else
-    const char *names[1] = { name };
-    size_t name_count = 1;
+    const char *names[2];
+    size_t name_count;
+    if (nk_platform_host_kind() == NK_HOST_MACOS && strcmp(name, "make") == 0) {
+        /* macOS ships GNU Make 3.81 as /usr/bin/make; Homebrew installs GNU Make 4+ as gmake. */
+        names[0] = "gmake";
+        names[1] = "make";
+        name_count = 2;
+    } else if (nk_platform_host_kind() == NK_HOST_MACOS && strcmp(name, "gcc") == 0) {
+        names[0] = "gcc";
+        names[1] = "clang";
+        name_count = 2;
+    } else {
+        names[0] = name;
+        name_count = 1;
+    }
 #endif
     return scan_path_for_names(names, name_count, out_path, out_size);
 }
