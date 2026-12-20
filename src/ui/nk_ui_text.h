@@ -577,6 +577,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_REBUILD_INCLUDE_ALL "Rebuild every old version of these games"
 #define NK_UI_EN_REBUILD_CANCEL "Cancel"
 #define NK_UI_EN_REBUILD_REBUILD_ALL "Rebuild all"
+/* The prompt's main button when other old versions are offered beside it (#5053). */
+#define NK_UI_EN_REBUILD_REBUILD_CURRENT "Rebuild current versions"
 #define NK_UI_EN_REMOVE_MOVE "Move"
 #define NK_UI_EN_REMOVE_SELECT "Select"
 #define NK_UI_EN_REMOVE_CANCEL "Cancel"
