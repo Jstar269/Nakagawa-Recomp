@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -83,6 +84,61 @@ def _aot_gap_report(cache: dict, region_count: int) -> str:
 
 
 class PackageCacheTests(unittest.TestCase):
+    def test_build_rejects_reparse_metadata_before_using_package_folders(self) -> None:
+        root = self.root.resolve()
+        disc = "ABCD12345"
+        cache_dir = root / "cache" / "packages" / disc
+        pc_package = root / "packages" / disc
+        android_package = nk_cli.android_export_root(root, disc) / "packages" / disc
+        for path in (cache_dir, pc_package, android_package):
+            path.mkdir(parents=True)
+
+        state = types.SimpleNamespace(
+            actual_hash="a" * 64, cache_dir=cache_dir, cached_header=None, disc_id=disc,
+            entry={"title_id": "synthetic-allegrex-v1"}, manifest={},
+            manifest_cache_path=root / "manifest.json", module_dir=None,
+            reporter=mock.Mock(is_json_stdout=True), stage_observer=None,
+            title_input_identity={"disc": {"id": disc, "disc_version": None}},
+            user_root=root, decrypted_eboot=None, expected_hash=None, iso_path=None,
+            manifest_selected=None, manifest_source=None, preflight=None, selected=None,
+            uses_decrypted_eboot=False,
+        )
+        lstat = Path.lstat
+        for candidate, target, stage in (
+            (pc_package.parent, "host", nk_cli._package_cache_check),
+            (pc_package, "host", nk_cli._package_cache_check),
+            (android_package.parents[1], "android", nk_cli._package_cache_check),
+            (cache_dir.parent, "host", nk_cli._package_extract),
+            (cache_dir, "host", nk_cli._package_extract),
+        ):
+            with self.subTest(target=target, component=candidate.relative_to(root)):
+                state.args = mock.Mock(target=target, code_hook_package=None, ace_cull=False)
+
+                def inspect(path: Path, checked: Path = candidate) -> os.stat_result | types.SimpleNamespace:
+                    if path == checked:
+                        return types.SimpleNamespace(
+                            st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                    return lstat(path)
+
+                with (
+                    mock.patch.object(Path, "lstat", inspect),
+                    mock.patch.object(nk_cli, "_select_enhancement_package",
+                                      return_value=(None, pc_package)),
+                    mock.patch.object(nk_cli, "_restore_interrupted_swap") as restore,
+                    mock.patch.object(nk_cli, "_current_package_cache_key") as read_key,
+                    mock.patch.object(Path, "mkdir") as mkdir,
+                    mock.patch.object(Path, "write_text") as write_text,
+                ):
+                    # Keep the old path read-only if it gets past the guard.
+                    restore.side_effect = read_key.side_effect = mkdir.side_effect = AssertionError(
+                        "package route passed its directory guard")
+                    with self.assertRaisesRegex(nk_cli.PackageBuildError, "without links"):
+                        stage(state)
+                    restore.assert_not_called()
+                    read_key.assert_not_called()
+                    mkdir.assert_not_called()
+                    write_text.assert_not_called()
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="package_cache_")
         self.root = Path(self.temp.name)

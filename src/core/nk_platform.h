@@ -153,9 +153,8 @@ bool nk_platform_sync_file(FILE *f);
 bool nk_platform_random_bytes(void *out, size_t n);
 /* Put dir's own entries (names added, renamed or removed in it) on the disk:
  * fsync on the directory on POSIX, where a file system that cannot sync a
- * directory (EINVAL) counts as done. NTFS journals directory changes and
- * nk_rename_utf8 renames with MOVEFILE_WRITE_THROUGH, so Win32 has nothing to
- * do and returns true when dir exists. */
+ * directory (EINVAL) counts as done. Win32 calls FlushFileBuffers on an open
+ * directory handle and returns false if the flush could not be confirmed. */
 bool nk_platform_sync_dir(const char *dir);
 /* Call fn(root, ctx) for the root of each drive the computer has mounted that a user could
  * plug in or carry: on Win32 the root of every fixed or removable drive letter; on macOS each
