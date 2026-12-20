@@ -2607,7 +2607,7 @@ def _package_codegen_options(manifest: dict, environment: dict[str, str]) -> dic
     # Mirrors the planner: the LLVM IR backend (#330) names its sources and toolchain.
     options.update(package_cache.llvm_backend_options(environment, repository_root=ROOT))
     # Mirrors the planner: how many code captures the build translates (#4010).
-    options.update(package_cache.code_capture_options(options["codegen_user_args"]))
+    options.update(package_cache.code_capture_options(options["codegen_user_args"], repository_root=ROOT))
     return options
 
 
@@ -2662,6 +2662,8 @@ def _current_package_cache_key(
         options = _package_codegen_options(manifest, environment)
         # Mirrors the planner: an Android package names the APK libSDL3.so it links (#3967).
         sdl3_library_sha256 = package_cache.android_sdl3_library_sha256(environment, target=target)
+    except package_cache.CodeCaptureCacheError as exc:
+        raise PackageBuildError(f"{CODE_CAPTURE_INVALID}: {exc}") from exc
     except package_cache.PackageCacheError as exc:
         raise PackageBuildError(str(exc)) from exc
     return package_cache.build_cache_key(
