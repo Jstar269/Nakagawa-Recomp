@@ -2977,7 +2977,9 @@ class TestPresenterContract(unittest.TestCase):
     def test_display_refusal_judgement_needs_a_named_stop_before_the_game(self):
         """#4545: a window launch whose surface format list never settles passes only with status 2,
         the DISPLAY_UNSUPPORTED line, one display-unsupported stop event and no start of the game
-        or of a window; a run that never read the list (no Vulkan window) is NOT_RUN, not a pass."""
+        or of a window; a run that never read the list (no Vulkan window) is NOT_RUN, not a pass.
+        NOT_RUN needs the line saying the Vulkan presenter did not start, a window event of
+        another presenter and a clean exit (#4724)."""
         stop = display_generator.DISPLAY_REFUSAL_STOP
         reads = "DISPLAY_REFUSAL_TITLE surface_formats=count\nDISPLAY_REFUSAL_TITLE surface_formats=read\n" * 8
         refused = (reads + "sdl3vk: no swapchain: ...; the list was still incomplete after 8 reads; "
@@ -2986,9 +2988,31 @@ class TestPresenterContract(unittest.TestCase):
                    "changing while it was read, so ...; the game is not started\n")
         cases = {
             "pass": (2, [stop], "", refused, None),
-            "no window on this host": (0, ["BOOT_EVENT phase=guest_start mode=scheduler"],
+            "no window on this host": (0, ["BOOT_EVENT phase=window_unavailable backend=none",
+                                           "BOOT_EVENT phase=guest_start mode=scheduler"],
                                        "DISPLAY_REFUSAL_TITLE guest_started=1\n",
                                        "gui_init: SDL3/Vulkan init failed\n", "NOT_RUN"),
+            # #4724: NOT_RUN only with the presenter's named line, another presenter's window
+            # event and a clean exit.
+            "a GDI window instead": (0, ["BOOT_EVENT phase=window_ready backend=gdi",
+                                         "BOOT_EVENT phase=guest_start mode=scheduler"],
+                                     "DISPLAY_REFUSAL_TITLE guest_started=1\n",
+                                     "gui_init: SDL3/Vulkan init failed; falling back to GDI\n",
+                                     "NOT_RUN"),
+            "no image beside the title": (2, [], "", "cannot open display-smoke-v1_image.bin\n",
+                                          "exited 2 without reading"),
+            "a crash before the presenter": (-11, [], "", "", "exited -11 without reading"),
+            "no window event": (0, ["BOOT_EVENT phase=guest_start mode=scheduler"],
+                                "DISPLAY_REFUSAL_TITLE guest_started=1\n",
+                                "gui_init: SDL3/Vulkan init failed\n", "exited 0 without reading"),
+            "no named presenter line": (0, ["BOOT_EVENT phase=window_unavailable backend=none",
+                                            "BOOT_EVENT phase=guest_start mode=scheduler"],
+                                        "DISPLAY_REFUSAL_TITLE guest_started=1\n", "",
+                                        "exited 0 without reading"),
+            "no window, then a failed run": (1, ["BOOT_EVENT phase=window_unavailable backend=none",
+                                                 "BOOT_EVENT phase=guest_start mode=scheduler"],
+                                             "", "gui_init: SDL3/Vulkan init failed\n",
+                                             "without a Vulkan window and then exited 1, not 0"),
             "game ran without a window": (0, ["BOOT_EVENT phase=window_unavailable backend=none",
                                               "BOOT_EVENT phase=guest_start mode=scheduler"],
                                           "DISPLAY_REFUSAL_TITLE guest_started=1\n",

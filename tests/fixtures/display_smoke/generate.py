@@ -1686,6 +1686,23 @@ def display_refusal(build_dir: Path) -> int:
         raise RuntimeError("a Vulkan window opened without reading its surface formats through the "
                            "title's wrap, so the route tested nothing")
     if reads == 0:
+        # NOT_RUN needs the runtime's own word that the Vulkan presenter did not start (#4724):
+        # its named line, a window event of another presenter (the GDI window on Windows, or no
+        # window elsewhere), and the clean exit of the run that followed. An exit before the
+        # presenter (a missing image, a crash, a failed start) is a failure, not such a host.
+        presenter_failed = "gui_init: SDL3/Vulkan init failed" in output
+        other_window = ("phase=window_unavailable" in events
+                        or "phase=window_ready backend=gdi" in events)
+        if not (presenter_failed and other_window):
+            sys.stderr.write(output + events)
+            raise RuntimeError(f"the display-refusal title exited {completed.returncode} without reading "
+                               "its surface formats, and without the line saying the Vulkan presenter "
+                               "did not start and a window event of another presenter, so no "
+                               "presenter was tried")
+        if completed.returncode != 0:
+            sys.stderr.write(output + events)
+            raise RuntimeError(f"the display-refusal title ran without a Vulkan window and then exited "
+                               f"{completed.returncode}, not 0")
         print("DISPLAY_SMOKE_DISPLAY_REFUSAL status=NOT_RUN reason=no_vulkan_device_or_window "
               f"exit={completed.returncode}")
         return 0
