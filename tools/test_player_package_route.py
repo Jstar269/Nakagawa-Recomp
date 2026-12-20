@@ -3379,6 +3379,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         validated = self.run_validator()
         self.assertEqual(validated.returncode, 0, validated.stdout + validated.stderr)
         self.assertIn("PACKAGE_STATUS=OK", validated.stdout)
+        self.write_player_library()
 
         package_dir = self.user_root / "packages" / DISC_ID
         legacy_snapshots = "snap_[0-9]*.ppm"
