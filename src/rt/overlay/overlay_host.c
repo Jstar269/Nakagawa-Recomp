@@ -308,26 +308,37 @@ void nk_overlay_host_destroy(NkOverlayHost *host) {
     free(host);
 }
 
-void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason) {
+/* Tells the input model of a pad the game's input has open, the way it would have heard of it. */
+static void host_note_pad(NkOverlayHost *host, SDL_JoystickID id) {
+    SDL_Event added;
+    NkUiEvent ignored[4];
+    memset(&added, 0, sizeof(added));
+    added.type = SDL_EVENT_GAMEPAD_ADDED;
+    added.gdevice.which = id;
+    (void)nk_ui_sdl_input_translate(&host->input, &added, (double)SDL_GetTicksNS() / 1e9,
+                                    ignored, sizeof(ignored) / sizeof(ignored[0]));
+}
+
+void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint32_t pad_in_use) {
     int count = 0;
     SDL_JoystickID *pads;
     if (host == NULL) return;
     nk_overlay_open(&host->state, reason);
     host->page_frames = 0;
-    /* The pads connected now, each told to the input model the way it would have
-       heard of them: their connections went to the game's input while it ran. */
+    /* The pads the game's input has open, each told to the input model: their connections
+       went to the game's input while it ran. A pad it left closed sends no input, so it is
+       not one (#4981); the pad in use is told last, so the prompts follow it. */
     nk_ui_sdl_input_init(&host->input);
     pads = SDL_GetGamepads(&count);
     for (int i = 0; pads != NULL && i < count; ++i) {
-        SDL_Event added;
-        NkUiEvent ignored[4];
-        memset(&added, 0, sizeof(added));
-        added.type = SDL_EVENT_GAMEPAD_ADDED;
-        added.gdevice.which = pads[i];
-        (void)nk_ui_sdl_input_translate(&host->input, &added, (double)SDL_GetTicksNS() / 1e9,
-                                        ignored, sizeof(ignored) / sizeof(ignored[0]));
+        if (pads[i] != pad_in_use && SDL_GetGamepadFromID(pads[i]) != NULL) {
+            host_note_pad(host, pads[i]);
+        }
     }
     SDL_free(pads);
+    if (pad_in_use != 0u && SDL_GetGamepadFromID((SDL_JoystickID)pad_in_use) != NULL) {
+        host_note_pad(host, (SDL_JoystickID)pad_in_use);
+    }
 }
 
 void nk_overlay_host_close(NkOverlayHost *host) {
@@ -346,9 +357,12 @@ bool nk_overlay_host_is_open(const NkOverlayHost *host) {
     return host != NULL && host->state.open;
 }
 
-bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event) {
+bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event, uint32_t pad_in_use) {
     NkUiEvent translated[8];
     size_t count;
+    bool keep_device = false;
+    int kept_device = NK_UI_DEVICE_KEYBOARD_MOUSE;
+    NkUiPadFamily kept_family = NK_UI_PAD_NEUTRAL;
     if (host == NULL || event == NULL) return false;
     if (event->type == SDL_EVENT_RENDER_DEVICE_RESET) {
         /* Every texture the backend made is gone (SDL3: they must be recreated), open
@@ -357,9 +371,30 @@ bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event) {
         return host->state.open;
     }
     if (!host->state.open) return false;
+    /* A pad that arrives while the menu is open and that the game's input leaves closed (a
+       remote beside a controller) sends no input: it neither leads the prompts nor counts as
+       connected (#4981). */
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED &&
+        SDL_GetGamepadFromID(event->gdevice.which) == NULL) {
+        return false;
+    }
+    /* One the game opens beside the pad in use (a second controller, #4982) counts as
+       connected, but the device used last keeps the prompts until the new pad is used. */
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED && pad_in_use != 0u &&
+        (uint32_t)event->gdevice.which != pad_in_use && host->input.input.have_device) {
+        keep_device = true;
+        kept_device = nk_ui_input_last_device(&host->input.input);
+        kept_family = nk_ui_input_last_family(&host->input.input);
+    }
     count = nk_ui_sdl_input_translate(&host->input, event, (double)SDL_GetTicksNS() / 1e9,
                                       translated, sizeof(translated) / sizeof(translated[0]));
     for (size_t i = 0u; i < count; ++i) nk_ui_push_event(host->ui, &translated[i]);
+    if (keep_device) {
+        size_t kept = nk_ui_input_device_change(&host->input.input, kept_device, kept_family,
+                                                true, translated,
+                                                sizeof(translated) / sizeof(translated[0]));
+        for (size_t i = 0u; i < kept; ++i) nk_ui_push_event(host->ui, &translated[i]);
+    }
     /* A pad coming or going changes the controller dialog and the prompt set even
        when it brings no UI event. */
     return count > 0u || event->type == SDL_EVENT_GAMEPAD_ADDED ||

@@ -96,7 +96,7 @@ static SDL_Gamepad     *s_pad;
  * selftest turns it on and allows only the virtual pads it attaches itself, so a real controller
  * plugged into the PC is never read during its check. */
 static int              s_pad_filter_on;
-static SDL_JoystickID   s_pad_filter_ids[4];
+static SDL_JoystickID   s_pad_filter_ids[8];
 static int              s_pad_filter_count;
 
 /* Whether the input layer may open this pad: always, unless the pad filter is on and the pad is
@@ -115,34 +115,90 @@ static NkPadCandidate pad_candidate(SDL_Gamepad *pad) {
                             joy ? SDL_GetNumJoystickHats(joy) : 0};
 }
 
-/* SDL opens Android HID devices through Java. Keep a working remote until a
- * controller actually opens, and never displace a controller for a peer. */
+/* SDL opens Android HID devices through Java. Every controller is opened and plays (#4982);
+ * s_pad is the one in use, which a loss pauses for. Keep a working remote until a controller
+ * actually opens, and never displace the pad in use for a peer that arrives. SDL keeps the
+ * open set: SDL_GetGamepadFromID answers for a pad this layer opened. */
 static void pad_consider_on_this_stack(void *arg) {
     const SDL_JoystickID id = *(const SDL_JoystickID *)arg;
-    if (!id || !pad_allowed(id)) return;
+    if (!id || !pad_allowed(id) || SDL_GetGamepadFromID(id)) return;
     const NkPadCandidate current = pad_candidate(s_pad);
-    if (current.id == id || nk_pad_is_controller(current)) return;
     SDL_Gamepad *next = SDL_OpenGamepad(id);
     if (!next) return;
-    if (!nk_pad_should_select(current, pad_candidate(next))) {
+    const NkPadCandidate candidate = pad_candidate(next);
+    if (!nk_pad_should_keep_open(current, candidate)) {
         SDL_CloseGamepad(next);
         return;
     }
-    if (s_pad) SDL_CloseGamepad(s_pad);
-    s_pad = next;
+    if (nk_pad_should_select(current, candidate)) {
+        if (s_pad) SDL_CloseGamepad(s_pad);   /* only a remote is ever replaced */
+        s_pad = next;
+    }
 }
 
 static void pad_consider(SDL_JoystickID id) {
     sr_coro_call_on_thread_stack(pad_consider_on_this_stack, &id);
 }
 
-/* An earlier remote must not mask a controller at startup or after a loss. */
+/* An earlier remote must not mask a controller at startup or after a loss. A pad still open
+ * takes over the use from the one that went, before the others are opened. */
 static void pad_rescan(SDL_JoystickID removed) {
     int count = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&count);
-    for (int i = 0; ids && i < count; i++) {
+    for (int i = 0; ids && !s_pad && i < count; i++)
+        if (ids[i] != removed && pad_allowed(ids[i])) s_pad = SDL_GetGamepadFromID(ids[i]);
+    for (int i = 0; ids && i < count; i++)
         if (ids[i] != removed) pad_consider(ids[i]);
-        if (nk_pad_is_controller(pad_candidate(s_pad))) break;
+    SDL_free(ids);
+}
+
+/* Closes every pad this layer opened, the one in use included. */
+static void pad_close_all_on_this_stack(void *unused) {
+    (void)unused;
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    for (int i = 0; ids && i < count; i++) {
+        SDL_Gamepad *pad = SDL_GetGamepadFromID(ids[i]);
+        if (pad && pad != s_pad) SDL_CloseGamepad(pad);
+    }
+    SDL_free(ids);
+    if (s_pad) SDL_CloseGamepad(s_pad);
+    s_pad = NULL;
+}
+
+static void pad_close_all(void) {
+    sr_coro_call_on_thread_stack(pad_close_all_on_this_stack, NULL);
+}
+
+/* The PSP has one pad, so the game reads every open pad as one (#4982): a button is down when
+ * any pad holds it, and each stick and trigger comes from the pad that pushes it furthest, so a
+ * resting pad's small drift never moves the other pad's stick. */
+static void pad_read_all(bool buttons[NK_HOST_BUTTON_COUNT], int16_t axes[NK_HOST_AXIS_COUNT]) {
+    static const int sticks[][2] = {{SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY},
+                                    {SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY}};
+    int64_t stick_reach[2] = {-1, -1};
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    memset(buttons, 0, sizeof(bool) * NK_HOST_BUTTON_COUNT);
+    memset(axes, 0, sizeof(int16_t) * NK_HOST_AXIS_COUNT);
+    for (int p = 0; ids && p < count; p++) {
+        SDL_Gamepad *pad = SDL_GetGamepadFromID(ids[p]);
+        if (!pad) continue;
+        for (int i = 0; i < NK_HOST_BUTTON_COUNT; i++)
+            buttons[i] = buttons[i] || SDL_GetGamepadButton(pad, (SDL_GamepadButton)i);
+        for (int s = 0; s < 2; s++) {
+            const int64_t x = SDL_GetGamepadAxis(pad, (SDL_GamepadAxis)sticks[s][0]);
+            const int64_t y = SDL_GetGamepadAxis(pad, (SDL_GamepadAxis)sticks[s][1]);
+            if (x * x + y * y > stick_reach[s]) {
+                stick_reach[s] = x * x + y * y;
+                axes[sticks[s][0]] = (int16_t)x;
+                axes[sticks[s][1]] = (int16_t)y;
+            }
+        }
+        for (int t = SDL_GAMEPAD_AXIS_LEFT_TRIGGER; t <= SDL_GAMEPAD_AXIS_RIGHT_TRIGGER; t++) {
+            const int16_t v = SDL_GetGamepadAxis(pad, (SDL_GamepadAxis)t);
+            if (v > axes[t]) axes[t] = v;
+        }
     }
     SDL_free(ids);
 }
@@ -3156,14 +3212,33 @@ static void poll_input_on_this_stack(void *arg) {
             break;
 #endif
         case SDL_EVENT_GAMEPAD_ADDED:
-            /* Considered even while a remote is open (#4287). A game controller that is
-             * selected takes over from the touch pad: a finger held as it connects lets go,
-             * so no touch button stays held (#4211). */
+            /* Considered even while a remote is open (#4287), and while a controller is: a
+             * second controller plays too (#4982). A game controller that is selected takes
+             * over from the touch pad: a finger held as it connects lets go, so no touch
+             * button stays held (#4211). */
             pad_consider(ev.gdevice.which);
             touch_pad_follow_pad();
             break;
-        case SDL_EVENT_GAMEPAD_REMOVED:
-            if (s_pad && SDL_GetGamepadID(s_pad) == ev.gdevice.which) {
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
+            /* The pad pressed last is the one in use (#4982), so the pad being played with is
+             * the one whose loss pauses the game. */
+            SDL_Gamepad *pressed = SDL_GetGamepadFromID(ev.gbutton.which);
+            if (pressed) s_pad = pressed;
+            break;
+        }
+        case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+            /* So is a pad steered with: a stick or trigger pushed halfway uses it as a press does. */
+            SDL_Gamepad *moved = nk_pad_axis_claims_use(ev.gaxis.value)
+                                     ? SDL_GetGamepadFromID(ev.gaxis.which) : NULL;
+            if (moved) s_pad = moved;
+            break;
+        }
+        case SDL_EVENT_GAMEPAD_REMOVED: {
+            SDL_Gamepad *gone = SDL_GetGamepadFromID(ev.gdevice.which);
+            if (gone && gone != s_pad) {
+                /* A pad open beside the one in use (#4982) goes without a pause. */
+                SDL_CloseGamepad(gone);
+            } else if (s_pad && SDL_GetGamepadID(s_pad) == ev.gdevice.which) {
                 /* Remember whether this was a controller while it was still attached. The
                  * touch flag records that classification even when touch is disabled. */
                 const bool lost_controller = s_touch_pad_yields;
@@ -3173,6 +3248,7 @@ static void poll_input_on_this_stack(void *arg) {
                 if (lost_controller) pause_request_latch(SDL3VK_PAUSE_REQUEST_PAD_LOST);
             }
             break;
+        }
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             s_keyboard.width = 0;
             aim_reset();
@@ -3277,10 +3353,12 @@ static void poll_input_on_this_stack(void *arg) {
             break;
         }
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
-            /* A press queued by a device that lost the selection (a remote a controller just
+            /* A press queued by a device that is closed now (a remote a controller just
              * replaced, #4287) is ignored, Guide included (#4517). Events are taken in
-             * order, so a press from before the takeover still counts. */
-            if (nk_pad_event_is_stale(s_pad ? SDL_GetGamepadID(s_pad) : 0, ev.gbutton.which)) break;
+             * order, so a press from before the takeover still counts. Every open pad's press
+             * is heard (#4982). */
+            if (nk_pad_event_from_closed_pad(SDL_GetGamepadFromID(ev.gbutton.which) != NULL,
+                                             ev.gbutton.which)) break;
             /* Guide asks for the pause and is consumed, whatever the profile binds to it. */
             if (ev.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) {
                 pause_request_latch(SDL3VK_PAUSE_REQUEST_USER);
@@ -3336,14 +3414,9 @@ static void poll_input_on_this_stack(void *arg) {
     s_pad_present = s_pad != NULL;
     if (s_pad) {
         bool host_buttons[NK_HOST_BUTTON_COUNT];
-        for (int i = 0; i < NK_HOST_BUTTON_COUNT; i++) {
-            host_buttons[i] = SDL_GetGamepadButton(s_pad, (SDL_GamepadButton)i);
-        }
-        host_buttons[NK_HOST_BUTTON_GUIDE] = false;   /* the pause button, never the game's */
         int16_t host_axes[NK_HOST_AXIS_COUNT];
-        for (int i = 0; i < NK_HOST_AXIS_COUNT; i++) {
-            host_axes[i] = SDL_GetGamepadAxis(s_pad, (SDL_GamepadAxis)i);
-        }
+        pad_read_all(host_buttons, host_axes);
+        host_buttons[NK_HOST_BUTTON_GUIDE] = false;   /* the pause button, never the game's */
         uint32_t pad_buttons = 0;
         const NkInputProfile *prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
         sdl3vk_map_gamepad(prof, host_buttons, host_axes, &pad_buttons, &lx, &ly);
@@ -3509,6 +3582,7 @@ uint32_t sdl3vk_consume_button_pulses(void) {
 }
 void sdl3vk_analog(uint8_t *lx, uint8_t *ly) { if (lx) *lx = s_lx; if (ly) *ly = s_ly; }
 int  sdl3vk_pad_present(void) { return s_pad_present; }
+uint32_t sdl3vk_pad_in_use(void) { return s_pad ? (uint32_t)SDL_GetGamepadID(s_pad) : 0u; }
 
 uint32_t sdl3vk_take_pad_pulses(void) {
     uint32_t pulses = s_pad_pulse;
@@ -6458,7 +6532,7 @@ static void shutdown_on_this_stack(void *unused) {
         vkDestroyInstance(s_inst, NULL);
         s_inst = VK_NULL_HANDLE;
     }
-    if (s_pad)         { SDL_CloseGamepad(s_pad); s_pad = NULL; }
+    pad_close_all();
     touch_pad_follow_pad();
     pump_remove_hold_observers();
     if (s_win)         { SDL_DestroyWindow(s_win); s_win = NULL; }

@@ -121,17 +121,17 @@ static bool key(SDL_Keycode code) {
     e.type = SDL_EVENT_KEY_DOWN;
     e.key.key = code;
     e.key.down = true;
-    changed = nk_overlay_host_event(g_host, (const union SDL_Event *)&e);
+    changed = nk_overlay_host_event(g_host, (const union SDL_Event *)&e, 0u);
     e.type = SDL_EVENT_KEY_UP;
     e.key.down = false;
-    (void)nk_overlay_host_event(g_host, (const union SDL_Event *)&e);
+    (void)nk_overlay_host_event(g_host, (const union SDL_Event *)&e, 0u);
     return changed;
 }
 
 static void test_menu_to_settings_and_back(void) {
     size_t card_pixels = 0;
     int x, y;
-    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     CHECK(nk_overlay_host_is_open(g_host), "open: the host is open");
     CHECK(settle(), "open: the menu draws");
     CHECK(g_last.kind == NK_OVERLAY_ACT_NONE, "open: drawing chooses nothing");
@@ -170,12 +170,12 @@ static void test_menu_to_settings_and_back(void) {
 }
 
 static void test_f1_resumes_and_queue_is_dropped(void) {
-    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     CHECK(settle(), "f1: draw");
     CHECK(key(SDLK_F1), "f1: press");
     /* Closed before the frame that would have taken it: the next pause must not see it. */
     nk_overlay_host_close(g_host);
-    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     CHECK(settle(), "f1: the next pause draws");
     CHECK(g_last.kind == NK_OVERLAY_ACT_NONE, "f1: a press queued before close does not resume the next pause");
     CHECK(key(SDLK_F1), "f1: press again");
@@ -185,11 +185,11 @@ static void test_f1_resumes_and_queue_is_dropped(void) {
     /* Audit 2026-11-17: the pause closes right after a page's first frame, whose controls
        were not laid out yet, so a move and Esc that arrive then are held for the laid-out
        graph. The next pause must not see them: it opens on its menu, not resumed. */
-    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     CHECK(draw(), "held: the menu's first frame");
     CHECK(key(SDLK_DOWN) && key(SDLK_ESCAPE), "held: a move and Esc after the first frame");
     nk_overlay_host_close(g_host);
-    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     CHECK(settle(), "held: the next pause draws");
     CHECK(g_last.kind == NK_OVERLAY_ACT_NONE && nk_overlay_host_is_open(g_host),
           "held: input held at close does not resume the next pause");
@@ -200,7 +200,7 @@ static bool render_reset(void) {
     SDL_Event e;
     memset(&e, 0, sizeof(e));
     e.type = SDL_EVENT_RENDER_DEVICE_RESET;
-    return nk_overlay_host_event(g_host, (const union SDL_Event *)&e);
+    return nk_overlay_host_event(g_host, (const union SDL_Event *)&e, 0u);
 }
 
 /* SDL_EVENT_RENDER_DEVICE_RESET (a D3D device lost to a driver reset) loses every
@@ -212,7 +212,7 @@ static void test_render_device_reset_drops_the_textures(void) {
     NkUiSdlrStats stats;
     memset(&before, 0, sizeof(before));
     memset(&stats, 0, sizeof(stats));
-    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     CHECK(settle(), "device reset: draws");
     nk_ui_sdlr_get_stats(nk_overlay_host_backend(g_host), &before);
     CHECK(before.atlas_pages > 0u && before.atlas_uploads > 0u && before.device_resets == 0u,
@@ -233,7 +233,7 @@ static void test_render_device_reset_drops_the_textures(void) {
 }
 
 static void test_pad_lost_and_resize(void) {
-    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_PAD_LOST);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_PAD_LOST, 0u);
     CHECK(settle(), "pad lost: draws");
     CHECK(!g_model.pad_connected, "pad lost: no pad is connected");
     /* Esc keeps the game paused: the menu, never the game. */
@@ -248,6 +248,146 @@ static void test_pad_lost_and_resize(void) {
     CHECK(draw(), "resize: draw");
     CHECK(g_last.kind == NK_OVERLAY_ACT_RESUME, "resize: esc on the menu resumes");
     nk_overlay_host_close(g_host);
+}
+
+/* A virtual pad SDL tells apart by its USB IDs: 054c:0ce6 is a DualSense (Cross on the south
+   button), 045e:0b12 an Xbox pad (A). 0 when SDL cannot attach one. */
+static SDL_JoystickID attach_pad(const char *name, Uint16 vendor, Uint16 product) {
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.vendor_id = vendor;
+    desc.product_id = product;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1u;
+    desc.name = name;
+    return SDL_AttachVirtualJoystick(&desc);
+}
+
+/* A pad event fed to the open menu, after the presenter has seen it: in_use is its pad in use. */
+static void pad_event(Uint32 type, SDL_JoystickID which, uint32_t in_use) {
+    SDL_Event e;
+    memset(&e, 0, sizeof(e));
+    e.type = type;
+    e.gdevice.which = which;
+    (void)nk_overlay_host_event(g_host, &e, in_use);
+}
+
+static void pad_press(SDL_JoystickID which, SDL_GamepadButton button, uint32_t in_use) {
+    SDL_Event e;
+    memset(&e, 0, sizeof(e));
+    e.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+    e.gbutton.which = which;
+    e.gbutton.button = (Uint8)button;
+    e.gbutton.down = true;
+    (void)nk_overlay_host_event(g_host, &e, in_use);
+    e.type = SDL_EVENT_GAMEPAD_BUTTON_UP;
+    e.gbutton.down = false;
+    (void)nk_overlay_host_event(g_host, &e, in_use);
+}
+
+/* #4981: with a second controller connected, the pause menu's prompts follow the pad in use
+   from its first frame, as the game's input hands it over, and a pad the game's input left
+   closed never leads them. Failing before: the menu took the pads in SDL's order and the one
+   listed last led, the DualSense in use drew the Xbox pad's letters, and a pad the game left
+   closed drew the neutral dots. */
+static void test_prompts_follow_the_pad_in_use(void) {
+    SDL_JoystickID dualsense, xbox, remote;
+    SDL_Gamepad *dualsense_pad, *xbox_pad;
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        printf("overlay host: SKIP the pad prompts: no SDL gamepad subsystem: %s\n", SDL_GetError());
+        return;
+    }
+    dualsense = attach_pad("Overlay test DualSense", 0x054c, 0x0ce6);
+    xbox = attach_pad("Overlay test Xbox pad", 0x045e, 0x0b12);
+    dualsense_pad = dualsense ? SDL_OpenGamepad(dualsense) : NULL;
+    CHECK(dualsense_pad != NULL && xbox != 0, "pads: two virtual pads");
+
+    /* The DualSense in use, the Xbox pad connected but not opened by the game. */
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)dualsense);
+    CHECK(settle(), "pads: draws");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_SHAPES,
+          "pads: a pad the game left closed does not lead the prompts");
+    CHECK(g_model.pad_connected, "pads: the pad in use is connected");
+    nk_overlay_host_close(g_host);
+
+    /* Both open, as the game opens every controller (#4982): the pad in use leads, whichever
+       SDL lists last. */
+    xbox_pad = xbox ? SDL_OpenGamepad(xbox) : NULL;
+    CHECK(xbox_pad != NULL, "pads: the Xbox pad opens");
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)dualsense);
+    CHECK(settle(), "pads: draws with both open");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_SHAPES,
+          "pads: the DualSense in use leads with the Xbox pad open after it");
+    nk_overlay_host_close(g_host);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)xbox);
+    CHECK(settle(), "pads: draws with the Xbox pad in use");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "pads: the Xbox pad in use leads");
+
+    /* A pad that arrives while the menu is open and that the game leaves closed. */
+    remote = attach_pad("Overlay test pad left closed", 0x0000, 0x0000);
+    if (remote != 0) {
+        SDL_Event added;
+        memset(&added, 0, sizeof(added));
+        added.type = SDL_EVENT_GAMEPAD_ADDED;
+        added.gdevice.which = remote;
+        (void)nk_overlay_host_event(g_host, &added, (uint32_t)xbox);
+        CHECK(settle(), "pads: draws after a closed pad arrives");
+        CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
+              "pads: a pad that arrives closed does not take the prompts");
+        SDL_DetachVirtualJoystick(remote);
+    }
+    nk_overlay_host_close(g_host);
+
+    /* A controller the game opens beside the pad in use while the menu is open (#4982): it
+       counts as connected, and the prompts stay with the pad in use until the new pad is
+       used. Failing before: the arrival led, and the DualSense in use drew the Xbox letters. */
+    if (xbox_pad != NULL) SDL_CloseGamepad(xbox_pad);
+    if (xbox != 0) SDL_DetachVirtualJoystick(xbox);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)dualsense);
+    CHECK(settle(), "pads: draws before a controller arrives");
+    xbox = attach_pad("Overlay test Xbox pad", 0x045e, 0x0b12);
+    xbox_pad = xbox ? SDL_OpenGamepad(xbox) : NULL;
+    CHECK(xbox_pad != NULL, "pads: the arriving Xbox pad opens");
+    pad_event(SDL_EVENT_GAMEPAD_ADDED, xbox, (uint32_t)dualsense);
+    CHECK(settle(), "pads: draws after an open controller arrives");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_SHAPES,
+          "pads: a controller that arrives open beside the pad in use does not take the prompts");
+    CHECK(g_model.pad_connected, "pads: a controller still connected after another arrives");
+    pad_press(xbox, SDL_GAMEPAD_BUTTON_DPAD_DOWN, (uint32_t)xbox);
+    CHECK(settle(), "pads: draws after the new controller's press");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "pads: the new controller's press gives it the prompts");
+    pad_press(dualsense, SDL_GAMEPAD_BUTTON_DPAD_UP, (uint32_t)dualsense);
+    CHECK(settle(), "pads: draws after the DualSense's press");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_SHAPES,
+          "pads: the DualSense's press takes the prompts back");
+    /* Unplugged, the pad not in use goes without changing them: the presenter closed it. */
+    if (xbox_pad != NULL) SDL_CloseGamepad(xbox_pad);
+    xbox_pad = NULL;
+    pad_event(SDL_EVENT_GAMEPAD_REMOVED, xbox, (uint32_t)dualsense);
+    CHECK(settle(), "pads: draws after the pad not in use goes");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_SHAPES,
+          "pads: the pad not in use goes without changing the prompts");
+    if (xbox != 0) SDL_DetachVirtualJoystick(xbox);
+    /* A controller the game takes as its pad in use as it arrives (as it takes one over a
+       remote) leads at once. */
+    xbox = attach_pad("Overlay test Xbox pad", 0x045e, 0x0b12);
+    xbox_pad = xbox ? SDL_OpenGamepad(xbox) : NULL;
+    pad_event(SDL_EVENT_GAMEPAD_ADDED, xbox, (uint32_t)xbox);
+    CHECK(settle(), "pads: draws after the game takes the arriving controller");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "pads: a controller that arrives as the pad in use takes the prompts");
+    nk_overlay_host_close(g_host);
+
+    if (xbox_pad != NULL) SDL_CloseGamepad(xbox_pad);
+    if (dualsense_pad != NULL) SDL_CloseGamepad(dualsense_pad);
+    if (xbox != 0) SDL_DetachVirtualJoystick(xbox);
+    if (dualsense != 0) SDL_DetachVirtualJoystick(dualsense);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
 
 /* #4621: the pause pages on a handheld (a 1920x1080 window at display scale 2.625, as on a
@@ -289,7 +429,7 @@ static bool canvas_frame(int w, int h, float display_scale, float share,
     model.disc_id = "TEST00001";
     out->changed_ms = 0.0;
     out->moved_pixels = 0;
-    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     /* The frames that lay the page out and fill the glyph atlas, until nothing is due: the page
        can then be navigated (it moves focus by the rectangles of the frame before). Then the
        highlight moves down, and that changed frame is the one measured. As in gui_pause_compose
@@ -456,7 +596,7 @@ static bool has_high_contrast_ring(void) {
 
 static void test_high_contrast_focus(void) {
     set_test_env("SR_HIGH_CONTRAST_FOCUS", "on");
-    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     CHECK(settle(), "high contrast: menu draws");
     CHECK(has_high_contrast_ring(), "high contrast on: white ring between black keylines");
     set_test_env("SR_HIGH_CONTRAST_FOCUS", "off");
@@ -485,7 +625,7 @@ static void test_reduce_motion_follows_the_player(void) {
           "reduce motion: a run started by hand, or an unknown value, follows the system");
 
     set_reduce_motion("off");
-    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     CHECK(settle(), "reduce motion off: draws");
     CHECK(settle(), "reduce motion off: settles");
     CHECK(key(SDLK_DOWN), "reduce motion off: a focus move");
@@ -495,7 +635,7 @@ static void test_reduce_motion_follows_the_player(void) {
     nk_overlay_host_close(g_host);
 
     set_reduce_motion("on");
-    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     CHECK(settle(), "reduce motion on: draws");
     CHECK(settle(), "reduce motion on: settles");
     CHECK(key(SDLK_DOWN), "reduce motion on: a focus move");
@@ -765,6 +905,7 @@ int main(int argc, char **argv) {
     test_render_device_reset_drops_the_textures();
     test_high_contrast_focus();
     test_pad_lost_and_resize();
+    test_prompts_follow_the_pad_in_use();
     test_reduce_motion_follows_the_player();
     test_canvas_composes_fewer_pixels();
     {
