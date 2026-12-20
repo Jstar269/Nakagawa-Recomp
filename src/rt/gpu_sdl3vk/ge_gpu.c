@@ -13,8 +13,8 @@
  * Architecture: ge.c keeps doing vertex decode + T&L + clipping + primitive acceptance
  * (the parts validated against PPSSPP), then hands SCREEN-SPACE primitives to this
  * backend through the GeGpuHooks seam. Primitives render on the GPU, except the states it
- * cannot draw exactly (gpu_state_unsupported_reason, textured lines, clear-mode points, textured
- * points with mip levels): those go to
+ * cannot draw exactly (gpu_state_unsupported_reason, textured lines, clear-mode lines and points,
+ * textured points with mip levels): those go to
  * ge.c's software rasterizer, counted by reason (GEGPU_FALLBACK_*); unmappable blend modes
  * are approximated (see build_state). GE framebuffers are PERSISTENT GPU images (color RGBA8 + shared D16
  * depth keyed by zbp): no guest-VRAM upload/readback per flush. Guest VRAM is read only
@@ -97,7 +97,7 @@
  *  - Lines: a line runs ge.c draw_line_vtx's DDA here and draws its pixels as one-pixel
  *    quads (hook_line), a textured one at the texel each pixel samples in ge.c. A point is a
  *    one-pixel quad with ge.c's values (hook_point). Lines whose filter pick is linear,
- *    textures with mip levels on a line or a point, and clear-mode points fall back to ge.c.
+ *    textures with mip levels on a line or a point, and clear-mode lines and points fall back to ge.c.
  *  - Render scale (default 1): SR_RESOLUTION_SCALE carries the player's Settings >
  *    Internal Render Resolution choice (1..4); SR_GPU_SCALE overrides it as an
  *    explicit diagnostic (sr_parse_render_scale in ge_gpu.h). Targets/depth/snapshot images are
@@ -10140,15 +10140,15 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
  * (line_tex_reads_own_fb), which ge.c samples in guest VRAM as the primitive's earlier lines left it
  * and, past the target's last row, as whatever VRAM holds there, where the GPU path samples a
  * snapshot of the target image; and a colour test on a texel colour psp.frag cannot reproduce
- * exactly (color_test_colour_inexact). An antialiased line, textured or not, stays on ge.c too
- * (line_forced).
+ * exactly (color_test_colour_inexact). An antialiased line, textured or not, stays on ge.c too, and
+ * so does a line in clear mode (line_forced).
  *
  * Outside clear mode a line whose state reads the destination opens a new batch when it lands on a
  * pixel an earlier line of its batch drew (dst_batch_place), as a point does. These claims are
  * parity with ge.c, not PSP measurements: the PSP's texture coordinate along a line is unmeasured. */
 
-/* SR_GPU_LINE_MUTANT (gpu-line-mutants in mk/selftests.mk) breaks the textured line path one way
- * per value, each of which the lines case must catch; 0, the default, is the real code. */
+/* SR_GPU_LINE_MUTANT (gpu-line-mutants in mk/selftests.mk) breaks the line path one way per value,
+ * each of which the lines or fallback-reasons case must catch; 0, the default, is the real code. */
 #ifndef SR_GPU_LINE_MUTANT
 #define SR_GPU_LINE_MUTANT 0
 #endif
@@ -10299,10 +10299,17 @@ static int line_tex_forced(const GeVtx *A, const GeVtx *B, int persp) {
     return line_ctest_cause(persp) >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1;
 }
 
-/* Why a line stays on ge.c, or -1 when the GPU draws it exactly. An antialiased line
- * (ANTIALIASENABLE outside clear mode, ge.c line_aa_on) replaces its alpha with its coverage and
- * samples a texel point of its own (PSP-GE-AALINE-001, #3325), which only ge.c draws. */
+/* Why a line stays on ge.c, or -1 when the GPU draws it exactly. A line in clear mode stays on ge.c
+ * (#3249): ge.c draws it with its depth, stencil, alpha and colour tests and its ordinary writes
+ * (draw_line_vtx has no clear branch), where the GPU path's clear state is a sprite's (no tests,
+ * the CLEAR bits choosing what it writes). Which of the two a PSP does is unmeasured, so the line
+ * keeps ge.c's picture until a PSP cell decides. An antialiased line (ANTIALIASENABLE outside clear
+ * mode, ge.c line_aa_on) replaces its alpha with its coverage and samples a texel point of its own
+ * (PSP-GE-AALINE-001, #3325), which only ge.c draws. */
 static int line_forced(const GeVtx *A, const GeVtx *B, int persp) {
+#if SR_GPU_LINE_MUTANT != 15
+    if (s_ge->clear) return GEGPU_FALLBACK_LINE;
+#endif
 #if SR_GPU_LINE_MUTANT != 13
     if (s_ge->line_aa && !s_ge->clear) return GEGPU_FALLBACK_LINE;
 #endif
