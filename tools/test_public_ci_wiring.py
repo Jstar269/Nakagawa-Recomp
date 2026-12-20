@@ -8404,6 +8404,22 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
         with self._fake_scanner(broken_rule_config=False), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
 
+    def test_history_canary_scans_only_what_head_reaches(self) -> None:
+        """A bare `git .` scan defaults to `git log --all`, and the CI checkout fetches
+        every branch, so one unrelated branch's finding failed every pull request."""
+        import betterleaks_canary
+
+        commands: list[list[str]] = []
+        with self._fake_scanner(broken_rule_config=False) as fake, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
+            commands = [call.args[0] for call in fake.call_args_list
+                        if call.args and call.args[0] and call.args[0][0] == self.FAKE]
+        checkout = [command for command in commands if command[1:3] == ["git", "."]]
+        self.assertEqual(len(checkout), 1, commands)
+        options = [part for part in checkout[0] if part.startswith("--log-opts=")]
+        self.assertEqual(options, [f"--log-opts={betterleaks_canary.HISTORY_LOG_OPTIONS} HEAD"])
+        self.assertFalse(any("--all" in part for part in checkout[0]))
+
     def test_config_that_does_not_load_fails_the_positive_canary(self) -> None:
         import betterleaks_canary
 
