@@ -16,8 +16,10 @@
 #include "nk_platform.h"
 #include "prx_loader.h"
 #include "pgf_api.h"
+#include "pgd_api.h"
 #include "archive_vfs.h"
 #include "nk_psp_aes.h"
+#include "nk_psp_amctrl.h"
 #include "nk_psp_builtin_keys.h"
 #include "nk_psp_container.h"
 #include "nk_psp_ec.h"
@@ -5473,6 +5475,245 @@ static void test_fuzz_cheats(unsigned iters) {
     if (iters >= 100u) assert(with_on > iters / 4u && with_refused > iters / 4u);
 }
 
+/* ---- PSP-EDAT data files (#5124) -------------------------------------------
+ * A synthetic EDAT: the 0x90-byte "\0PSPEDAT" header, then a PGD (flag 2, version key in
+ * MAC_70) whose data is cipher type 1. Every key below is made up here: the DNAS key, the
+ * three amctrl constants and the three KIRK rows the DRM BB MAC and cipher use. The fixture is
+ * sealed with the reader's own MAC and cipher (the cipher is a keystream, so its decrypt mode
+ * also seals), and the reader must take the version key back out of MAC_70 to read it. */
+enum { EDATA_CAP = 0x120 + 0x400, EDATA_PLAIN = 69 };
+
+typedef struct {
+    const uint8_t *bytes;
+    uint32_t size;
+} EdataStored;
+
+/* The reader may never ask for a byte past the stored file. */
+static int edata_read_at(void *source, uint32_t offset, uint8_t *dst, uint32_t len) {
+    const EdataStored *f = (const EdataStored *)source;
+    assert((uint64_t)offset + len <= f->size);
+    memcpy(dst, f->bytes + offset, len);
+    return (int)len;
+}
+
+static NkKeystore *edata_keys(unsigned dnas_id) {
+    static const int rows[3] = { 0x38, 0x39, 0x63 };
+    static const char *const values[4] = { "amctrl.loc_1CD4", "amctrl.loc_1CE4",
+                                            "amctrl.loc_1CF4", "amctrl.dnas_key1A90" };
+    char json[1024];
+    size_t at = (size_t)snprintf(json, sizeof(json),
+                                 "{\"format\":\"" FUZZ_KEYSTORE_FORMAT "\",\"entries\":{");
+    for (unsigned i = 0; i < 7u; i++) {
+        uint8_t fake[16];
+        char hex[33];
+        fuzz_fake_key(fake, i == 6u ? dnas_id : 70u + i);
+        fuzz_hex_encode(fake, sizeof(fake), hex);
+        if (i < 3u)
+            at += (size_t)snprintf(json + at, sizeof(json) - at, "%s\"kirk.keyvault.%d\":\"%s\"",
+                                   i ? "," : "", rows[i], hex);
+        else
+            at += (size_t)snprintf(json + at, sizeof(json) - at, ",\"%s\":\"%s\"",
+                                   values[i - 3u], hex);
+        assert(at < sizeof(json));
+    }
+    at += (size_t)snprintf(json + at, sizeof(json) - at, "}}");
+    assert(at < sizeof(json));
+    NkKeystore *ks = nk_keystore_create();
+    char err[256];
+    assert(ks != NULL);
+    assert(nk_keystore_load_json(ks, json, at, err, sizeof(err)) == NK_PSP_OK);
+    return ks;
+}
+
+static void edata_put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+/* MAC over the first end bytes of the PGD header, stored at end; type 3 wraps it again. */
+static void edata_mac(NkPspCtx *ctx, uint8_t *h, int type, int end, const uint8_t *key) {
+    MAC_KEY mac;
+    assert(sceDrmBBMacInit(ctx, &mac, type) == 0);
+    assert(sceDrmBBMacUpdate(ctx, &mac, h, end) == 0);
+    assert(sceDrmBBMacFinal(ctx, &mac, h + end, key) == 0);
+    if (type == 3) assert(kirk4(ctx, h + end, h + end, 16, 0x63) == KIRK_OPERATION_SUCCESS);
+}
+
+/* Seal an EDAT into file (EDATA_CAP bytes) with the descriptor fields given, the plaintext
+ * 3i+7 and the version key vkey. Returns the stored size the fields describe. */
+static uint32_t edata_make(NkPspCtx *ctx, uint8_t *file, int type, uint32_t data_size,
+                           uint32_t block_size, uint32_t data_offset, const uint8_t vkey[16]) {
+    const uint8_t *fixed = NULL;
+    size_t len = 0;
+    CIPHER_KEY cipher;
+    uint8_t *h = file + 0x90;
+    memset(file, 0, EDATA_CAP);
+    memcpy(file, "\0PSPEDAT", 8);
+    file[0x08] = 3;
+    memcpy(file + 0x10, "EP0000-FUZZ00000_00-SYNTHETICEDAT000", 36);
+    memcpy(h, "\0PGD", 4);
+    h[4] = type == 1 ? 1 : 2;
+    h[8] = 1;
+    for (unsigned i = 0; i < 16; i++) {
+        h[0x10 + i] = (uint8_t)(42 + i);
+        h[0x30 + i] = (uint8_t)(90 - i);
+    }
+    edata_put32(h + 0x44, data_size);
+    edata_put32(h + 0x48, block_size);
+    edata_put32(h + 0x4c, data_offset);
+    /* The plaintext is written only where all of it fits the buffer. */
+    uint32_t padded = data_size <= EDATA_CAP ? (data_size + 15u) & ~15u : UINT32_MAX;
+    if (data_offset >= 0x90u && data_offset <= EDATA_CAP - 0x90u &&
+        padded <= EDATA_CAP - 0x90u - data_offset) {
+        uint8_t *data = h + data_offset;
+        for (uint32_t i = 0; i < data_size; i++) data[i] = (uint8_t)(3u * i + 7u);
+        assert(sceDrmBBCipherInit(ctx, &cipher, 1, 2, h + 0x30, vkey, 0) == 0);
+        if (padded) assert(sceDrmBBCipherUpdate(ctx, &cipher, data, (int)padded) == 0);
+        assert(sceDrmBBCipherFinal(&cipher) == 0);
+    }
+    assert(sceDrmBBCipherInit(ctx, &cipher, 1, 2, h + 0x10, vkey, 0) == 0);
+    assert(sceDrmBBCipherUpdate(ctx, &cipher, h + 0x30, 0x30) == 0);
+    assert(sceDrmBBCipherFinal(&cipher) == 0);
+    edata_mac(ctx, h, type, 0x70, vkey);
+    assert(nk_psp_need(ctx, "amctrl.dnas_key1A90", &fixed, &len) == 0 && len == 16);
+    edata_mac(ctx, h, type, 0x80, fixed);
+    uint64_t end = 0x90u + (uint64_t)data_offset + ((uint64_t)data_size + 15u) / 16u * 16u;
+    return end > UINT32_MAX ? UINT32_MAX : (uint32_t)end;
+}
+
+static SrPgd *edata_open(const uint8_t *file, uint32_t size, const NkKeystore *ks, SrPgdError *error) {
+    *error = SR_PGD_ERROR_COUNT;
+    SrPgd *p = sr_pgd_open_edata(file, size, ks, error);
+    assert(p || *error < SR_PGD_ERROR_COUNT);
+    return p;
+}
+
+/* Every block of an opened file reads back the plaintext, and nothing past it is served. */
+static void edata_expect_plain(SrPgd *p, const uint8_t *file, uint32_t size) {
+    EdataStored stored = { file, size };
+    uint32_t bs = sr_pgd_block_size(p), total = sr_pgd_data_size(p), seen = 0;
+    for (uint32_t index = 0; seen < total; index++) {
+        const uint8_t *blk = sr_pgd_block(p, edata_read_at, &stored, index);
+        uint32_t len = sr_pgd_block_len(p, index);
+        assert(blk != NULL && len > 0u && len <= bs);
+        for (uint32_t i = 0; i < len; i++) assert(blk[i] == (uint8_t)(3u * (seen + i) + 7u));
+        seen += len;
+    }
+    assert(seen == total);
+    assert(sr_pgd_block(p, edata_read_at, &stored, (total + bs - 1u) / bs) == NULL);
+}
+
+static void test_fuzz_edata(unsigned iters) {
+    printf("[FUZZ] Testing PSP-EDAT data files (%u iterations)...\n", iters);
+    fflush(stdout);
+    static uint8_t file[EDATA_CAP];
+    NkKeystore *ks = edata_keys(80u), *other = edata_keys(81u);
+    NkPspCtx ctx;
+    SrPgdError error;
+    uint8_t vkey[16];
+    for (unsigned i = 0; i < 16; i++) vkey[i] = (uint8_t)(5 * i + 1);
+    nk_psp_ctx_init(&ctx, ks);
+
+    /* The right keys: both fixed-key MAC types, the version key taken from MAC_70, blocks across
+     * a boundary and a short last block. */
+    for (int type = 1; type <= 3; type += 2) {
+        uint32_t size = edata_make(&ctx, file, type, EDATA_PLAIN, 32u, 0x90u, vkey);
+        SrPgd *p = edata_open(file, size, ks, &error);
+        assert(p != NULL && sr_pgd_data_size(p) == EDATA_PLAIN && sr_pgd_block_size(p) == 32u);
+        edata_expect_plain(p, file, size);
+        sr_pgd_free(p);
+    }
+    assert(sr_pgd_is_edata(file, 8) && !sr_pgd_is_edata(file, 7) && !sr_pgd_is_edata(file + 1, 8));
+
+    /* The wrong key: a file sealed under another DNAS key fails MAC_80, of both types. */
+    for (int type = 1; type <= 3; type += 2) {
+        uint32_t size = edata_make(&ctx, file, type, EDATA_PLAIN, 32u, 0x90u, vkey);
+        assert(edata_open(file, size, other, &error) == NULL && error == SR_PGD_MAC_MISMATCH);
+    }
+
+    /* Damaged headers, each refused with its own cause. */
+    uint32_t size = edata_make(&ctx, file, 1, EDATA_PLAIN, 32u, 0x90u, vkey);
+    static const struct { uint32_t at; SrPgdError want; } flips[] = {
+        {0x00, SR_PGD_HEADER_INVALID},       /* the EDAT magic */
+        {0x07, SR_PGD_HEADER_INVALID},
+        {0x90, SR_PGD_EDATA_NOT_DATA},       /* the PGD magic: a module, say */
+        {0x93, SR_PGD_EDATA_NOT_DATA},
+        {0x94, SR_PGD_MAC_MISMATCH},         /* the key index */
+        {0x98, SR_PGD_CONTEXT_REQUIRED},     /* drm type 2 needs the console's own value */
+        {0xa0, SR_PGD_MAC_MISMATCH},         /* the header key */
+        {0xc4, SR_PGD_MAC_MISMATCH},         /* the encrypted descriptor */
+        {0x100, SR_PGD_MAC_MISMATCH},        /* MAC_70, which MAC_80 covers */
+        {0x110, SR_PGD_MAC_MISMATCH},        /* MAC_80 */
+    };
+    for (size_t i = 0; i < sizeof(flips) / sizeof(flips[0]); i++) {
+        file[flips[i].at] ^= flips[i].at == 0x98 ? 3u : 1u;
+        assert(edata_open(file, size, ks, &error) == NULL && error == flips[i].want);
+        file[flips[i].at] ^= flips[i].at == 0x98 ? 3u : 1u;
+    }
+    SrPgd *whole = edata_open(file, size, ks, &error);
+    assert(whole != NULL);
+    sr_pgd_free(whole);
+    assert(edata_open(file, SR_EDATA_PROBE_BYTES - 1u, ks, &error) == NULL &&
+           error == SR_PGD_TRUNCATED);
+    assert(edata_open(file, size - 1u, ks, &error) == NULL && error == SR_PGD_TRUNCATED);
+    assert(sr_pgd_open_edata(NULL, size, ks, &error) == NULL && error == SR_PGD_HEADER_INVALID);
+
+    /* Authentic descriptors with bad fields: the MACs pass, the fields do not. */
+    static const struct { uint32_t data_size, block_size, data_offset; SrPgdError want; } bad[] = {
+        {EDATA_PLAIN, 0u, 0x90u, SR_PGD_HEADER_INVALID},           /* no block size */
+        {EDATA_PLAIN, 48u, 0x90u, SR_PGD_HEADER_INVALID},          /* not a power of two */
+        {EDATA_PLAIN, 8u, 0x90u, SR_PGD_HEADER_INVALID},           /* below 16 */
+        {EDATA_PLAIN, 0x200000u, 0x90u, SR_PGD_HEADER_INVALID},    /* past 1 MiB */
+        {EDATA_PLAIN, 0x80000000u, 0x90u, SR_PGD_HEADER_INVALID},
+        {EDATA_PLAIN, 32u, 0x80u, SR_PGD_HEADER_INVALID},          /* data inside the header */
+        {EDATA_PLAIN, 32u, 0u, SR_PGD_HEADER_INVALID},
+        {EDATA_PLAIN, 32u, 0xfffffff0u, SR_PGD_TRUNCATED},          /* offset that wraps 32 bits */
+        {0xffffffffu, 32u, 0x90u, SR_PGD_TRUNCATED},                /* size that wraps when padded */
+        {0xfffffff0u, 0x100000u, 0x90u, SR_PGD_TRUNCATED},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        (void)edata_make(&ctx, file, 3, bad[i].data_size, bad[i].block_size, bad[i].data_offset, vkey);
+        assert(edata_open(file, EDATA_CAP, ks, &error) == NULL && error == bad[i].want);
+        assert(edata_open(file, UINT32_MAX, ks, &error) == NULL);
+    }
+    /* An empty file of data opens and serves nothing. */
+    size = edata_make(&ctx, file, 1, 0u, 16u, 0x90u, vkey);
+    whole = edata_open(file, size, ks, &error);
+    assert(whole != NULL && sr_pgd_data_size(whole) == 0u);
+    edata_expect_plain(whole, file, size);
+    sr_pgd_free(whole);
+
+    /* Fuzz: authentic descriptors with random fields and random stored sizes, then random bytes
+     * anywhere in the first 0x120. An open either names a cause or yields a view whose every
+     * block lies inside the stored file (the reader asserts it) and reads back the plaintext. */
+    unsigned opened = 0;
+    for (unsigned it = 0; it < iters; it++) {
+        uint32_t bs = 1u << (fuzz_rand32() % 22u);
+        uint32_t ds = fuzz_rand32() % 4u ? fuzz_rand32() % 0x300u : fuzz_rand32();
+        uint32_t off = fuzz_rand32() % 4u ? 0x80u + fuzz_rand32() % 0x60u : fuzz_rand32();
+        uint32_t want = edata_make(&ctx, file, fuzz_rand32() % 2u ? 1 : 3, ds, bs, off, vkey);
+        uint32_t stored = fuzz_rand32() % 3u ? want : fuzz_rand32() % (EDATA_CAP + 1u);
+        if (stored > EDATA_CAP) stored = EDATA_CAP;
+        if (fuzz_rand32() % 4u == 0u) {
+            unsigned flips = 1u + fuzz_rand32() % 4u;
+            for (unsigned f = 0; f < flips; f++)
+                file[fuzz_rand32() % SR_EDATA_PROBE_BYTES] ^= (uint8_t)(1u + fuzz_rand32() % 255u);
+        }
+        SrPgd *p = edata_open(file, stored, ks, &error);
+        if (!p) continue;
+        opened++;
+        uint64_t padded = ((uint64_t)sr_pgd_data_size(p) + 15u) & ~UINT64_C(15);
+        assert(0x90u + (uint64_t)sr_pgd_data_offset(p) + padded <= stored);
+        assert(sr_pgd_data_offset(p) >= 0x90u && sr_pgd_block_size(p) >= 16u &&
+               sr_pgd_block_size(p) <= 0x100000u);
+        /* Only header bytes were damaged, so an open that passed the MACs reads it all back. */
+        edata_expect_plain(p, file, stored);
+        sr_pgd_free(p);
+    }
+    printf("  -> PSP-EDAT: %u of %u fuzz cases opened inside their stored size.\n", opened, iters);
+    nk_keystore_free(other);
+    nk_keystore_free(ks);
+}
+
 int main(int argc, char **argv) {
     unsigned iters = 100;
 
@@ -5496,11 +5737,11 @@ int main(int argc, char **argv) {
 
     /* The slower stages run at most a fixed number of iterations. Each cap is stated up
      * front and in the final line, so a deep run never reads as deeper than it was. */
-    enum { STAGE_COUNT = 13 };
+    enum { STAGE_COUNT = 14 };
     static const struct { const char *name; unsigned cap; } stages[STAGE_COUNT] = {
         {"iso", 1000u}, {"elf", 1000u}, {"package", 1000u}, {"library", 500u}, {"pgf", 4000u},
         {"archive", 4000u}, {"decrypt", 4000u}, {"keystore", 1000u}, {"inflate", 2000u},
-        {"kirk", 2000u}, {"kle", 2000u}, {"npumdimg", 2000u}, {"ec", 2000u}};
+        {"kirk", 2000u}, {"kle", 2000u}, {"npumdimg", 2000u}, {"ec", 2000u}, {"edata", 2000u}};
     unsigned run[STAGE_COUNT];
     char capped[512] = "";
     for (unsigned s = 0; s < STAGE_COUNT; s++) {
@@ -5539,6 +5780,7 @@ int main(int argc, char **argv) {
     test_fuzz_kirk(run[9]);
     test_fuzz_kle(run[10]);
     test_fuzz_npumdimg(run[11]);
+    test_fuzz_edata(run[13]);
     test_kirk_ecdsa_curve_names();
     test_ec_mod_n_is_bounded(run[12]);
     test_ec_verify();
