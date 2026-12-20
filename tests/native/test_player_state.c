@@ -4407,13 +4407,27 @@ static int player_state_package_builder_child(int argc, char **argv) {
 
 /* The build tools' fetcher as package_builder_start_prerequisite_fetch starts it. It writes
    the two tools and the queue fixture's install record before reporting completion.
-   In "cancelled" mode it stops before writing either. */
+   In "cancelled" mode it writes neither: it runs until the launcher's cancel signal, as the
+   real fetcher does, so the cancel question has a running download to ask about (#4905).
+   The 30 s bound only ends a fixture whose signal never comes. */
 static int player_state_prerequisite_fetcher_child(void) {
     const char *data_root = getenv("NK_PREREQ_DATA_ROOT");
     const char *progress_path = getenv("NK_PREREQ_PROGRESS_FILE");
     const char *mode = getenv("NAKAGAWA_TEST_PREREQ_FETCH_MODE");
     if (!data_root || !data_root[0] || !progress_path || !progress_path[0]) return 99;
-    if (mode && strcmp(mode, "cancelled") == 0) return 1;
+    if (mode && strcmp(mode, "cancelled") == 0) {
+        const char *cancel_path = getenv("NK_PREREQ_CANCEL_FILE");
+        if (!cancel_path || !cancel_path[0]) return 99;
+        for (int i = 0; i < 3000 && !nk_platform_file_exists(cancel_path); i++) {
+#if defined(_WIN32) || defined(_WIN64)
+            Sleep(10);
+#else
+            const struct timespec delay = { 0, 10000000L };
+            (void)nanosleep(&delay, NULL);
+#endif
+        }
+        return 1;
+    }
     static const char *const tools[] = { "gcc.exe", "mingw32-make.exe" };
     char sep = nk_platform_path_separator();
     char bin[NK_MAX_PATH];
@@ -8388,7 +8402,23 @@ static void queue_run_tool_download(PlayerApp *app, const char *user_root, bool 
     assert(app->build_session.is_building);
     player_app_rebuild_queue_step(app);
     if (cancel) {
-        player_app_prereq_cancel(app);
+        /* Back asks first (#4882): Keep leaves the download and the queue's build waiting on
+           it as they were; Back again and Cancel download stop it, as main.c's actions do
+           (player_app_back_from_build, player_app_answer_cancel_job), and main.c then
+           signals the fetcher (player_update_prerequisite_operation). */
+        assert(app->active_view == VIEW_PREREQ_PROGRESS);
+        player_app_back_from_build(app);
+        assert(app->asking_cancel && !app->prerequisites.cancel_requested);
+        player_app_answer_cancel_job(app, false);
+        assert(!app->asking_cancel && !app->prerequisites.cancel_requested);
+        assert(app->prerequisites.phase == PLAYER_PREREQ_DOWNLOAD &&
+               app->active_view == VIEW_PREREQ_PROGRESS && app->build_session.is_building);
+        player_app_rebuild_queue_step(app);
+        assert(app->rebuild_queue.active && !app->rebuild_queue.paused);
+        player_app_back_from_build(app);
+        assert(app->asking_cancel);
+        player_app_answer_cancel_job(app, true);
+        assert(!app->asking_cancel && app->prerequisites.cancel_requested);
         package_builder_request_prerequisite_cancel(&app->build_session,
                                                     app->build_session.cancel_file_path);
     }
@@ -10072,6 +10102,69 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
     assert(nk_remove_utf8(second_iso) == 0);
 }
 
+/* #4494: Retry download on the card of the tools download the queue's own start opened
+   (player_rebuild_queue_retry_tools) does nothing to the queue while a build the player
+   started from a game's page still runs and no queue entry is active. The queue stays
+   paused with its game waiting, and the running build stays the player's. The person's
+   Retry still opens the consent card. On entry nothing is queued. */
+static void test_queue_retry_tools_waits_for_running_build(PlayerApp *app) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    const GameRecord *waiting = &app->games[0];
+    char queue_path[MAX_PATH_LEN];
+    assert(player_app_rebuild_queue_path(app, queue_path, sizeof(queue_path)));
+    assert(!queue->active && !app->build_session.is_building);
+    /* The queue as its step leaves it after its game's tools download failed: paused, the
+       game waiting, and that card's Retry download marked as the queue's. */
+    memset(queue, 0, sizeof(*queue));
+    queue->active = true;
+    queue->paused = true;
+    queue->count = 1;
+    snprintf(queue->entries[0].disc_id, sizeof(queue->entries[0].disc_id), "%s",
+             waiting->disc_id);
+    queue->entries[0].kind = PLAYER_QUEUE_BUILD;
+    queue->entries[0].state = PLAYER_REBUILD_PENDING;
+    assert(player_app_rebuild_queue_save(app));
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    snprintf(app->prerequisites.disc_id, sizeof(app->prerequisites.disc_id), "%s",
+             waiting->disc_id);
+    snprintf(app->prerequisites.iso_path, sizeof(app->prerequisites.iso_path), "%s",
+             waiting->iso_path);
+    app->prerequisites.from_queue = true;
+    player_app_prereq_fail(app, "PREREQUISITE_INSTALL_FAILED", NULL);
+    assert(app->active_view == VIEW_ERROR &&
+           app->last_error.return_view == VIEW_PREREQ_CONSENT);
+    app->prerequisites.queue_retry = true;
+    /* Another game's build, from its page, runs meanwhile. */
+    package_builder_init_session(&app->build_session, "ULUS99997", "Running build fixture");
+    app->build_session.is_building = true;
+    const uint64_t running = app->build_session.session_generation;
+    assert(running != 0 && !player_app_rebuild_queue_owns_build(app));
+
+    player_app_prereq_retry(app);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT &&
+           app->active_view == VIEW_PREREQ_CONSENT);
+    /* Failing with the guard on the running build removed: the waiting game became the
+       queue's active build with no session, and the queue was no longer paused. */
+    assert(queue->active && queue->paused && queue->count == 1);
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    assert(strcmp(queue->entries[0].disc_id, waiting->disc_id) == 0);
+    assert(player_app_build_queue_place(app, waiting->disc_id, NULL) == 1);
+    assert(queue->build_generation == 0 && !player_app_rebuild_queue_owns_build(app));
+    assert(app->build_session.is_building && app->build_session.session_generation == running);
+    assert(strcmp(app->build_session.disc_id, "ULUS99997") == 0);
+    player_app_rebuild_queue_step(app);
+    assert(queue->paused && queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    assert(app->build_session.session_generation == running);
+
+    app->build_session.is_building = false;
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    app->last_error.error_code[0] = '\0';
+    app->active_view = VIEW_LIBRARY;
+    reset_build_queue(app, queue_path);
+    printf("[PLAYER_STATE_TEST] Retry download on the queue's tools card leaves the queue alone "
+           "while the player's own build runs PASS\n");
+}
+
 /* Games built by an older Nakagawa (owner decision, 2026-10-29), through the
  * same package-builder child as the rebuild test above. `app` holds one
  * experimental title with a valid package and a disc in place; install_root
@@ -10347,14 +10440,25 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
            strcmp(card.word, "Disc missing") == 0);
     printf("[PLAYER_STATE_TEST] a failed rebuild keeps the old package; a missing disc is skipped PASS\n");
 
-    /* A rebuild that passes leaves a package this Nakagawa built. */
+    /* A rebuild that passes leaves a package this Nakagawa built. #4793: the game's PLAY
+       reminder is open when the queue starts its rebuild. The next step closes the reminder,
+       and the game's card says the queue rebuilds it (REBUILDING on its page). */
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    app->request_launch = false;
+    assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
     assert(player_app_rebuild_enqueue(app, "ULUS99998"));
     assert(app->rebuild_queue.count == 1);                    /* a new run */
     player_app_rebuild_queue_step(app);
-    assert(app->build_session.is_building);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(app->rebuild_queue.entries[0].state == PLAYER_REBUILD_ACTIVE);
+    player_app_rebuild_queue_step(app);                       /* the next frame */
+    assert(!player_app_rebuild_reminder_visible(app) && !app->outdated.reminder_visible);
+    assert(!app->request_launch);
+    assert(player_app_rebuild_card(app, &app->games[0], &card) && card.rebuilding);
+    assert(strcmp(card.word, "Rebuilding") == 0);
     poll_player_package_build_to_terminal(app);
     assert(app->build_session.is_complete);
+    assert(!player_app_rebuild_reminder_visible(app));        /* closed for good */
     assert(player_app_rebuild_queue_owns_build(app));
     player_app_runtime_package_cache_invalidate(app);
     /* The check main.c runs after a build, and its outcome. */
@@ -10391,6 +10495,7 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     test_build_queue(app, user_root);
     test_build_queue_waits_for_own_build_check(app, user_root);
     test_build_queue_tool_download(app, user_root);
+    test_queue_retry_tools_waits_for_running_build(app);
     test_remove_tools_between_queued_builds(app, user_root);
 
     app->game_count = 1;
