@@ -1647,7 +1647,9 @@ static SettingsLicenseDocCache *settings_license_doc_cache_get(
         : 0u;
     float text_scale = nk_ui_text_scale(ui);
     float density = nk_ui_density(ui);
-    SettingsLicenseDocCache *cache = (SettingsLicenseDocCache *)nk_ui_screen_cache(ui);
+    /* Only this viewer's own cache: one another screen set is replaced below, never read. */
+    SettingsLicenseDocCache *cache = (SettingsLicenseDocCache *)nk_ui_screen_cache_of(
+        ui, settings_license_doc_cache_destroy);
     if (cache != NULL && cache->valid &&
         cache->doc_kind == model->license_doc_kind &&
         cache->lines_ptr == model->license_doc_lines &&
@@ -1721,6 +1723,10 @@ static SettingsLicenseDocCache *settings_license_doc_cache_get(
     cache->total_height = (float)cache->row_count * line_h;
     cache->valid = true;
     return cache;
+}
+
+void player_ui_settings_license_doc_cache_free(NkUi *ui) {
+    nk_ui_free_screen_cache_of(ui, settings_license_doc_cache_destroy);
 }
 
 static void settings_enhanced_scrollbar(NkUi *ui, NkUiId id, NkUiId list) {
@@ -4475,8 +4481,8 @@ PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *
     float width;
     float height;
     if (ui == NULL || model == NULL) return result;
-    if (model->page != PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC && nk_ui_screen_cache(ui) != NULL) {
-        nk_ui_set_screen_cache(ui, NULL, NULL);
+    if (model->page != PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC) {
+        player_ui_settings_license_doc_cache_free(ui);
     }
     width = model->logical_width > 80.0f ? model->logical_width : 1280.0f;
     height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
