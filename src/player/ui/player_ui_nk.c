@@ -2308,7 +2308,7 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
                 used += (size_t)snprintf(player->pad_live[3] + used,
                                          sizeof(player->pad_live[3]) - used, "%s%s",
                                          pressed > 0 ? ", " : "",
-                                         nk_host_button_name((NkHostGamepadButton)b));
+                                         input_settings_pad_button_name(input, b));
                 ++pressed;
             }
             if (pressed == 0) {

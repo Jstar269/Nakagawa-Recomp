@@ -323,6 +323,12 @@ void input_settings_format_binding(const InputSettingsState *state, int control_
 void input_settings_set_pad_names(InputSettingsState *state, InputPadNames names);
 
 /**
+ * @brief A pad button's name in the binding words' terms (#5091): the label the pad of
+ * `state->pad_names` prints on it ("Cross", "LB", "Right Paddle 1"), never its profile name.
+ */
+const char *input_settings_pad_button_name(const InputSettingsState *state, int button);
+
+/**
  * @brief Start a "press a button to bind" capture for a control the device being
  * edited can bind (input_settings_control_bindable): a controller button, or a key.
  */

@@ -83,26 +83,31 @@ static const NkKeyBinding *control_keys_const(const NkInputProfile *profile, int
    Switch-type one for the same south button. A pad of no known family gets the label
    with its other common name in brackets. Each is short enough that a control's two
    inputs together fit its button on the Controls page (INPUT_SETTINGS_BINDING_TEXT_MAX).
-   A button with no row is named by its profile name. */
+   Every button the profile knows has a row: none is shown by its profile name. */
 static const char *const kPadButtonWords[NK_HOST_BUTTON_COUNT][INPUT_PAD_NAMES_COUNT] = {
-    /*                                  neutral              A south        A east               shapes */
-    [NK_HOST_BUTTON_SOUTH]          = {"A (Cross)",         "A",           "B",                 "Cross"},
-    [NK_HOST_BUTTON_EAST]           = {"B (Circle)",        "B",           "A",                 "Circle"},
-    [NK_HOST_BUTTON_WEST]           = {"X (Square)",        "X",           "Y",                 "Square"},
-    [NK_HOST_BUTTON_NORTH]          = {"Y (Triangle)",      "Y",           "X",                 "Triangle"},
-    [NK_HOST_BUTTON_BACK]           = {"Back (Select)",     "View",        "Minus",             "Create"},
-    [NK_HOST_BUTTON_GUIDE]          = {"Guide (Home)",      "Guide",       "Home",              "PS button"},
-    [NK_HOST_BUTTON_START]          = {"Start",             "Menu",        "Plus",              "Options"},
-    [NK_HOST_BUTTON_LEFT_STICK]     = {"Left Stick Click",  "LS",          "Left Stick Click",  "L3"},
-    [NK_HOST_BUTTON_RIGHT_STICK]    = {"Right Stick Click", "RS",          "Right Stick Click", "R3"},
-    [NK_HOST_BUTTON_LEFT_SHOULDER]  = {"LB (L1)",           "LB",          "L",                 "L1"},
-    [NK_HOST_BUTTON_RIGHT_SHOULDER] = {"RB (R1)",           "RB",          "R",                 "R1"},
-    [NK_HOST_BUTTON_DPAD_UP]        = {"D-Pad Up",          "D-Pad Up",    "D-Pad Up",          "D-Pad Up"},
-    [NK_HOST_BUTTON_DPAD_DOWN]      = {"D-Pad Down",        "D-Pad Down",  "D-Pad Down",        "D-Pad Down"},
-    [NK_HOST_BUTTON_DPAD_LEFT]      = {"D-Pad Left",        "D-Pad Left",  "D-Pad Left",        "D-Pad Left"},
-    [NK_HOST_BUTTON_DPAD_RIGHT]     = {"D-Pad Right",       "D-Pad Right", "D-Pad Right",       "D-Pad Right"},
-    [NK_HOST_BUTTON_MISC1]          = {"Misc Button",       "Share",       "Capture",           "Mic"},
-    [NK_HOST_BUTTON_TOUCHPAD]       = {"Touchpad",          "Touchpad",    "Touchpad",          "Touchpad"}
+    /*                                  neutral              A south           A east               shapes */
+    [NK_HOST_BUTTON_SOUTH]          = {"A (Cross)",         "A",              "B",                 "Cross"},
+    [NK_HOST_BUTTON_EAST]           = {"B (Circle)",        "B",              "A",                 "Circle"},
+    [NK_HOST_BUTTON_WEST]           = {"X (Square)",        "X",              "Y",                 "Square"},
+    [NK_HOST_BUTTON_NORTH]          = {"Y (Triangle)",      "Y",              "X",                 "Triangle"},
+    [NK_HOST_BUTTON_BACK]           = {"Back (Select)",     "View",           "Minus",             "Create"},
+    [NK_HOST_BUTTON_GUIDE]          = {"Guide (Home)",      "Guide",          "Home",              "PS button"},
+    [NK_HOST_BUTTON_START]          = {"Start",             "Menu",           "Plus",              "Options"},
+    [NK_HOST_BUTTON_LEFT_STICK]     = {"Left Stick Click",  "LS",             "Left Stick Click",  "L3"},
+    [NK_HOST_BUTTON_RIGHT_STICK]    = {"Right Stick Click", "RS",             "Right Stick Click", "R3"},
+    [NK_HOST_BUTTON_LEFT_SHOULDER]  = {"LB (L1)",           "LB",             "L",                 "L1"},
+    [NK_HOST_BUTTON_RIGHT_SHOULDER] = {"RB (R1)",           "RB",             "R",                 "R1"},
+    [NK_HOST_BUTTON_DPAD_UP]        = {"D-Pad Up",          "D-Pad Up",       "D-Pad Up",          "D-Pad Up"},
+    [NK_HOST_BUTTON_DPAD_DOWN]      = {"D-Pad Down",        "D-Pad Down",     "D-Pad Down",        "D-Pad Down"},
+    [NK_HOST_BUTTON_DPAD_LEFT]      = {"D-Pad Left",        "D-Pad Left",     "D-Pad Left",        "D-Pad Left"},
+    [NK_HOST_BUTTON_DPAD_RIGHT]     = {"D-Pad Right",       "D-Pad Right",    "D-Pad Right",       "D-Pad Right"},
+    [NK_HOST_BUTTON_MISC1]          = {"Misc Button",       "Share",          "Capture",           "Mic"},
+    /* The paddles have one name on every pad, numbered as SDL numbers them (#5091). */
+    [NK_HOST_BUTTON_RIGHT_PADDLE1]  = {"Right Paddle 1",    "Right Paddle 1", "Right Paddle 1",    "Right Paddle 1"},
+    [NK_HOST_BUTTON_LEFT_PADDLE1]   = {"Left Paddle 1",     "Left Paddle 1",  "Left Paddle 1",     "Left Paddle 1"},
+    [NK_HOST_BUTTON_RIGHT_PADDLE2]  = {"Right Paddle 2",    "Right Paddle 2", "Right Paddle 2",    "Right Paddle 2"},
+    [NK_HOST_BUTTON_LEFT_PADDLE2]   = {"Left Paddle 2",     "Left Paddle 2",  "Left Paddle 2",     "Left Paddle 2"},
+    [NK_HOST_BUTTON_TOUCHPAD]       = {"Touchpad",          "Touchpad",       "Touchpad",          "Touchpad"}
 };
 
 static const char *const kPadTriggerWords[2][INPUT_PAD_NAMES_COUNT] = {
@@ -198,6 +203,11 @@ void input_settings_set_pad_names(InputSettingsState *state, InputPadNames names
     if (!state) return;
     state->pad_names = (unsigned)names < (unsigned)INPUT_PAD_NAMES_COUNT ? names
                                                                        : INPUT_PAD_NAMES_NEUTRAL;
+}
+
+const char *input_settings_pad_button_name(const InputSettingsState *state, int button) {
+    return friendly_host_button_name((NkHostGamepadButton)button,
+                                     state ? state->pad_names : INPUT_PAD_NAMES_NEUTRAL);
 }
 
 void input_settings_format_key(int key, char *buf, size_t buf_sz) {

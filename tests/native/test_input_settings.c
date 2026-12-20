@@ -286,6 +286,48 @@ static void test_binding_words_follow_the_pad(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 1c PASSED!\n");
 }
 
+/* #5091: Live input names a held button the way the pad prints it, never by its profile
+ * name ("south", "left_shoulder"), and so do the binding rows for the paddles. Failing
+ * before: the paddles read "right_paddle1" and so on in every family, on the rows and in
+ * Live input, which printed every button by its profile name. */
+static void test_pad_button_names_are_plain(void) {
+    printf("[INPUT_SETTINGS_TEST] Subtest 1d: Every pad button has a plain name...\n");
+    InputSettingsState state;
+    char words[128];
+    input_settings_init(&state);
+    for (int names = 0; names < INPUT_PAD_NAMES_COUNT; names++) {
+        input_settings_set_pad_names(&state, (InputPadNames)names);
+        for (int button = 0; button < NK_HOST_BUTTON_COUNT; button++) {
+            const char *name = input_settings_pad_button_name(&state, button);
+            if (strcmp(name, nk_host_button_name((NkHostGamepadButton)button)) == 0) {
+                printf("[INPUT_SETTINGS_TEST] pad names %d: button %d is \"%s\"\n", names, button,
+                       name);
+            }
+            assert(name[0] != '\0');
+            assert(strcmp(name, nk_host_button_name((NkHostGamepadButton)button)) != 0);
+            assert(strlen(name) <= INPUT_SETTINGS_BINDING_TEXT_MAX);
+        }
+    }
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_SOUTH), "Cross") == 0);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_RIGHT_SHOULDER), "R1") == 0);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_A_SOUTH);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_SOUTH), "A") == 0);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_LEFT_SHOULDER), "LB") == 0);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_RIGHT_PADDLE1),
+                  "Right Paddle 1") == 0);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_LEFT_PADDLE2),
+                  "Left Paddle 2") == 0);
+    /* A paddle on a binding row. */
+    NkBindingSource paddle = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_RIGHT_PADDLE2, 0 };
+    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_HOLD, paddle));
+    input_settings_format_binding(&state, INPUT_CONTROL_BTN_HOLD, words, sizeof(words));
+    assert(strcmp(words, "Right Paddle 2") == 0);
+    /* No state names an unknown pad's buttons. */
+    assert(strcmp(input_settings_pad_button_name(NULL, NK_HOST_BUTTON_SOUTH), "A (Cross)") == 0);
+    printf("[INPUT_SETTINGS_TEST] Subtest 1d PASSED!\n");
+}
+
 /* -----------------------------------------------------------------------------
  * 2. Corrupt File -> Defaults + Diagnostic
  * -------------------------------------------------------------------------- */
@@ -2257,6 +2299,7 @@ int main(void) {
     test_default_load();
     test_binding_words_fit();
     test_binding_words_follow_the_pad();
+    test_pad_button_names_are_plain();
     test_corrupt_file_load_diagnostic();
     test_bind_rebind_and_capture();
     test_capture_refuses_a_button_outside_the_profile();

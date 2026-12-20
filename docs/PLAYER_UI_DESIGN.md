@@ -1012,7 +1012,7 @@ while a button is awaited, or which controller is connected. Two cards side by s
   X) or the arrow keys. A control with nothing bound has no glyph.
 - STICK AND TRIGGERS: PSP STICK with LEFT STICK or RIGHT STICK (which controller stick drives it), dead zone and
   trigger threshold with - and +, CALIBRATE STICK, and LIVE INPUT in `DATA`: the raw stick, the PSP value it maps to,
-  the triggers and the buttons held.
+  the triggers and the buttons held, named as the binding words name them (#5091).
 
 An input another control already uses moves to the control chosen, and that control takes the chosen one's input in
 its place, so one input never drives two controls and every mapping can be saved. The status line names what changed

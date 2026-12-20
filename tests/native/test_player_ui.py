@@ -1443,6 +1443,19 @@ class ControlsPadWordsWiringSourceTests(unittest.TestCase):
         self.assertLess(call.start(), render.index("input_settings_format_binding("),
                         "the binding words are formatted before the page names the pad")
 
+    def test_live_input_names_held_buttons_plainly(self) -> None:
+        """#5091: the held buttons in Live input read as the pad prints them ("Cross", "LB"),
+        not by their profile names ("south", "left_shoulder"). The names are tested in
+        test_input_settings.c (test_pad_button_names_are_plain)."""
+        adapter = _c_code("src/player/ui/player_ui_nk.c")
+        render = _c_function_body(adapter, "player_ui_render_controller")
+        held = render[render.index("ADAPTER_CONTROL_BUTTONS_DOWN"):
+                      render.index("ADAPTER_CONTROL_NO_BUTTONS_DOWN")]
+        self.assertIn("input_settings_pad_button_name(input, b)", held,
+                      "Live input no longer names a held button in the pad's words")
+        self.assertNotIn("nk_host_button_name(", adapter,
+                         "the launcher shows a pad button by its profile name")
+
 
 class LegacyRendererSourceTests(unittest.TestCase):
     """The old renderer is gone (#2071): nk_ui is the launcher, with no switch back."""
