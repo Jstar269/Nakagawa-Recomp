@@ -1692,6 +1692,198 @@ class TestObjectCacheSeed(unittest.TestCase):
                              "the planner's memory bound still holds under a larger share")
 
 
+def run_on_a_desktop_of_its_own(
+    arguments: list[str], *, cwd: Path, env: Mapping[str, str], timeout: float,
+) -> tuple[subprocess.CompletedProcess, int, list[tuple[int, str]]]:
+    """Windows: run *arguments* on a desktop this call creates, and list the windows shown there.
+
+    The desktop is a virtual display only this test sees (#4976). A window the process and its
+    children create there is a real Win32 window on the real video driver: it is shown, sized
+    and presented to as on the person's desktop, but it never appears on that desktop and
+    cannot take its focus. Its processes inherit the desktop from the first one
+    (``STARTUPINFO.lpDesktop``). While the process runs, the desktop's top-level windows are
+    read every 50 ms; the result gives the first process's ID and lists each window that was
+    visible, as (process ID, title).
+    Standard output and error go to files, as ``capture_output`` would collect them.
+    """
+    if sys.platform != "win32":
+        raise OSError("a desktop of its own is a Windows desktop object")
+    import ctypes
+    import msvcrt
+    import uuid
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class StartupInfo(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR),
+            ("lpDesktop", wintypes.LPWSTR), ("lpTitle", wintypes.LPWSTR),
+            ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD),
+            ("dwXCountChars", wintypes.DWORD), ("dwYCountChars", wintypes.DWORD),
+            ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD),
+            ("lpReserved2", ctypes.c_void_p), ("hStdInput", wintypes.HANDLE),
+            ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE),
+        ]
+
+    class ProcessInformation(ctypes.Structure):
+        _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+                    ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
+
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.CreateDesktopW.restype = wintypes.HANDLE
+    user32.CreateDesktopW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p,
+                                      wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+    user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+    user32.GetProcessWindowStation.restype = wintypes.HANDLE
+    user32.GetUserObjectInformationW.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                 wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    user32.EnumDesktopWindows.argtypes = [wintypes.HANDLE, enum_proc, wintypes.LPARAM]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CreateProcessW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL,
+        wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(StartupInfo),
+        ctypes.POINTER(ProcessInformation)]
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    generic_all = 0x10000000
+    uoi_name = 2
+    startf_usestdhandles = 0x00000100
+    create_unicode_environment = 0x00000400
+    create_no_window = 0x08000000
+    wait_timeout = 0x00000102
+
+    station = ctypes.create_unicode_buffer(256)
+    needed = wintypes.DWORD()
+    if not user32.GetUserObjectInformationW(user32.GetProcessWindowStation(), uoi_name, station,
+                                            ctypes.sizeof(station), ctypes.byref(needed)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    name = f"nk-test-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    desktop = user32.CreateDesktopW(name, None, None, 0, generic_all, None)
+    if not desktop:
+        raise ctypes.WinError(ctypes.get_last_error())
+    shown: list[tuple[int, str]] = []
+
+    @enum_proc
+    def note_window(hwnd, _lparam):
+        if user32.IsWindowVisible(hwnd):
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            title = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, title, len(title))
+            if (pid.value, title.value) not in shown:
+                shown.append((pid.value, title.value))
+        return True
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="nk-desktop-run-") as scratch, \
+                open(os.devnull, "rb") as stdin, \
+                open(Path(scratch) / "stdout", "w+b") as stdout, \
+                open(Path(scratch) / "stderr", "w+b") as stderr:
+            handles = [msvcrt.get_osfhandle(stream.fileno()) for stream in (stdin, stdout, stderr)]
+            for handle in handles:
+                os.set_handle_inheritable(handle, True)
+            startup = StartupInfo()
+            startup.cb = ctypes.sizeof(startup)
+            startup.lpDesktop = f"{station.value}\\{name}"
+            startup.dwFlags = startf_usestdhandles
+            startup.hStdInput, startup.hStdOutput, startup.hStdError = handles
+            block = "".join(f"{key}={value}\0" for key, value in
+                            sorted(env.items(), key=lambda item: item[0].upper())) + "\0"
+            command = ctypes.create_unicode_buffer(subprocess.list2cmdline(arguments))
+            info = ProcessInformation()
+            if not kernel32.CreateProcessW(
+                    None, command, None, None, True,
+                    create_unicode_environment | create_no_window,
+                    ctypes.create_unicode_buffer(block), str(cwd),
+                    ctypes.byref(startup), ctypes.byref(info)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                deadline = time.monotonic() + timeout
+                while kernel32.WaitForSingleObject(info.hProcess, 50) == wait_timeout:
+                    user32.EnumDesktopWindows(desktop, note_window, 0)
+                    if time.monotonic() > deadline:
+                        kernel32.TerminateProcess(info.hProcess, 1)
+                        raise subprocess.TimeoutExpired(arguments, timeout)
+                code = wintypes.DWORD()
+                kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code))
+            finally:
+                kernel32.CloseHandle(info.hThread)
+                kernel32.CloseHandle(info.hProcess)
+            outputs = []
+            for stream in (stdout, stderr):
+                stream.seek(0)
+                outputs.append(stream.read().decode("utf-8", errors="replace").replace("\r\n", "\n"))
+    finally:
+        user32.CloseDesktop(desktop)
+    return (subprocess.CompletedProcess(arguments, code.value, outputs[0], outputs[1]),
+            info.dwProcessId, shown)
+
+
+def shown_window_frames(events: str, package_dir: Path, frame_count: int) -> list[int]:
+    """Read only the presenter captures identified by accepted presents in the trace."""
+    # Windowed FBSNAP keeps each presenter capture by vblank instead of rotating eight files.
+    presents = re.findall(r"\bHOST_PRESENT_SUBMITTED f=(\d+) buf=", events)
+    if len(presents) != frame_count or len(set(presents)) != frame_count:
+        raise RuntimeError(f"missing or ambiguous accepted presents: {presents}")
+    captures = re.findall(r"\bFBSNAP f=(\d+) swapchain capture -> frame_v\1\.ppm \(result=1\)", events)
+    if captures != presents:
+        raise RuntimeError(f"each accepted present needs its own presenter capture: {presents} vs {captures}")
+    frames = [
+        display_smoke_generator._require_exact_present_pixels(
+            package_dir / f"frame_v{vblank}.ppm", frame_count, f"shown-window present at vblank {vblank}"
+        )
+        for vblank in presents
+    ]
+    if frames[0] != 0:
+        raise RuntimeError(f"the first accepted present must show guest frame 0, saw {frames[0]}")
+    return frames
+
+
+class TestShownWindowEvidence(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.package = Path(temp.name)
+        self.events = (
+            "HOST_PRESENT_SUBMITTED f=10 buf=0x04000000 fmt=3 stride=512\n"
+            "FBSNAP f=10 swapchain capture -> frame_v10.ppm (result=1)\n"
+            "HOST_PRESENT_SUBMITTED f=11 buf=0x04080000 fmt=3 stride=512\n"
+            "FBSNAP f=11 swapchain capture -> frame_v11.ppm (result=1)\n"
+        )
+
+    def frame(self, name: str, index: int) -> None:
+        width, height = display_smoke_generator.DISPLAY_WIDTH, display_smoke_generator.DISPLAY_HEIGHT
+        (self.package / name).write_bytes(
+            f"P6\n{width} {height}\n255\n".encode("ascii")
+            + display_smoke_generator._expected_present_pixels(index)
+        )
+
+    def test_missing_first_presenter_capture_cannot_use_guest_dump(self) -> None:
+        self.frame("snap_v10.ppm", 0)
+        self.frame("frame_v11.ppm", 1)
+        events = self.events.replace("frame_v10.ppm (result=1)", "SKIPPED (no present serviced this frame)")
+        with self.assertRaisesRegex(RuntimeError, "each accepted present needs its own presenter capture"):
+            shown_window_frames(events, self.package, 2)
+
+    def test_first_presenter_capture_must_be_guest_frame_zero(self) -> None:
+        self.frame("frame_v10.ppm", 1)
+        self.frame("frame_v11.ppm", 1)
+        with self.assertRaisesRegex(RuntimeError, "first accepted present must show guest frame 0"):
+            shown_window_frames(self.events, self.package, 2)
+        self.frame("frame_v10.ppm", 0)
+        self.assertEqual(shown_window_frames(self.events, self.package, 2), [0, 1])
+
+
 class TestPlayerPackageRoute(unittest.TestCase):
     binary_dir: ClassVar[Path]  # One scratch build root is assigned for the class.
     object_snapshot: ClassVar[Path]  # The class's compiled objects; see keep_object_cache.
@@ -2014,8 +2206,12 @@ class TestPlayerPackageRoute(unittest.TestCase):
     def run_launch(
         self, perf_csv: Path, *, accept_presented_frames: int | None = None,
         headless_timeout_ms: int | None = None, user_data_root: Path | None = None,
-        extra_environment: dict[str, str] | None = None,
+        extra_environment: dict[str, str] | None = None, own_desktop: bool = False,
     ) -> subprocess.CompletedProcess:
+        """Launch index 0 through the player, headless. With *own_desktop* (Windows), the player
+        runs on a desktop of its own (run_on_a_desktop_of_its_own) with the game's window shown,
+        and the player's process ID and the visible windows seen there are kept in
+        ``self.desktop_windows``."""
         environment = os.environ.copy()
         environment["LOCALAPPDATA"] = str(self.local_appdata)
         environment.update(extra_environment or {})
@@ -2028,8 +2224,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # The same presenter with its window hidden (SR_WINDOW_HIDDEN, sdl3vk.c):
         # nobody watches this run. Shown, the child's window joined the taskbar
         # group of any Nakagawa player open on the PC as a blank "Nakagawa
-        # Recomp" window for the length of the launch.
-        environment["SR_WINDOW_HIDDEN"] = "1"
+        # Recomp" window for the length of the launch. On a desktop of its own nobody else
+        # sees, the window is shown.
+        environment["SR_WINDOW_HIDDEN"] = "0" if own_desktop else "1"
         # The opt-in child evidence channels. SR_PERF_CSV is how a launcher
         # proves the guest consumed vblanks without reading the child's stderr,
         # which is not a stable API of either process backend.
@@ -2050,6 +2247,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
             )
         if headless_timeout_ms is not None:
             arguments.append(f"--headless-timeout-ms={headless_timeout_ms}")
+        if own_desktop:
+            launched, player_pid, windows = run_on_a_desktop_of_its_own(
+                arguments, cwd=ROOT, env=environment, timeout=LAUNCH_TIMEOUT_MS / 1000)
+            self.desktop_windows = (player_pid, windows)
+            return launched
         return subprocess.run(
             arguments,
             cwd=ROOT, env=environment, capture_output=True, text=True,
@@ -3248,6 +3450,74 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), f"Package build refused: {expected_message}\n")
         profile_writer.assert_not_called()
         self.assertEqual(profile_path.read_bytes(), original_profile)
+
+    @unittest.skipUnless(os.name == "nt", "WINDOWS_ONLY: the window opens on a Windows desktop "
+                                          "object of its own (CreateDesktopW)")
+    def test_built_package_presents_in_a_shown_window_on_a_desktop_of_its_own(self):
+        """#4976: a built package shows its window on the real video driver and presents frames.
+
+        Every other launch here hides the window (SR_WINDOW_HIDDEN=1), so no test showed one. This
+        launch shows it on a desktop the test creates, a virtual display only the test sees
+        (run_on_a_desktop_of_its_own): the runtime creates its window on the real driver (no
+        dummy or offscreen SDL driver), shows it, and presents to it, while nothing opens on
+        the person's desktop. The test sees the game's window visible there, and checks the
+        frames it presented pixel for pixel through the runtime's own frame capture (SR_FBSNAP).
+
+        The guest is the recipe's double-buffered layout, as in the sealed-disc launch: a shown
+        window presents at its own VBLANK, and with the single-buffered layout a VBLANK that
+        comes while the guest draws presents that picture part drawn (#2997). The first local
+        run with the single-buffered guest failed that way: one pixel of frame 2 still held
+        frame 1.
+        """
+        self.skip_if_toolchain_unavailable()
+        (self.fixture_dir / "guest.prx").write_bytes(
+            display_smoke_generator.build_prx(FRAMES, double_buffer=True))
+        self._bind_fixed_address_main(DISPLAY_SMOKE_BASE)
+        # Its subject is the launch, not what compiles.
+        self.seed_object_cache(self.user_root)
+        built = self.run_build_action(self.user_root)
+        self.assertEqual(built.returncode, 0, self.build_failure_message(built))
+        self.assertIn("PACKAGE_BUILD_ROUTE status=PASS", built.stdout)
+        validated = self.run_validator()
+        self.assertEqual(validated.returncode, 0, validated.stdout + validated.stderr)
+        self.assertIn("PACKAGE_STATUS=OK", validated.stdout)
+        self.write_player_library()
+
+        package_dir = self.user_root / "packages" / DISC_ID
+        self.assertEqual(sorted(package_dir.glob("frame_v*.ppm")), [])
+        launched = self.run_launch(
+            self.sandbox / "shown-perf.csv", accept_presented_frames=FRAMES,
+            extra_environment={
+                "SR_FBSNAP": "1", "SR_FBSNAP_AFTER": "0", "SR_FBSNAP_WINDOWS": "1-4294967295",
+                "SR_PRESENT_TRACE": "1",
+            }, own_desktop=True,
+        )
+        output = launched.stdout + launched.stderr
+        self.assertEqual(launched.returncode, 0, output[-4000:])
+        self.assertIn("[PLAYER] Launch index 0: PLAY NOW available", launched.stdout)
+        self.assertIn("HEADLESS_ACCEPTANCE status=PASS", launched.stdout)
+        self.assertIn(f"presented_frames={FRAMES}", launched.stdout)
+        self.assertIn("child_exit=42", launched.stdout)
+
+        # The game's window was shown: a visible top-level window of a process the player
+        # started, titled as the runtime titles its window (SR_WINDOW_TITLE_APP).
+        events = self.kept_run_log(self.local_appdata / "Nakagawa")
+        player_pid, windows = self.desktop_windows
+        game_windows = [(pid, title) for pid, title in windows
+                        if pid != player_pid and title.startswith("Nakagawa")]
+        self.assertTrue(game_windows, f"no game window was shown on the test's desktop: "
+                                      f"{windows}\n{events[-4000:]}")
+        # On the real driver: the runtime opened a window backend, not the offscreen one.
+        self.assertIn("BOOT_EVENT phase=window_ready backend=", events)
+        self.assertNotIn("backend=offscreen", events)
+        self.assertIn(f"BOOT_EVENT phase=headless_acceptance status=PASS presented_frames={FRAMES}",
+                      events)
+        try:
+            frames_seen = shown_window_frames(events, package_dir, FRAMES)
+        except RuntimeError as exc:
+            self.fail(str(exc))
+        self.assertGreater(len(set(frames_seen)), 1, f"the guest's frames never advanced: {frames_seen}")
+        self.assertIn(FRAMES - 1, frames_seen, f"the guest's last frame was not presented: {frames_seen}")
 
     def test_catalogued_display_smoke_plan_matches_main_bytes(self):
         """Keep the catalogued package plan byte-identical to the current-main baseline.
