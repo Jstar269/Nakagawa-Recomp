@@ -443,7 +443,7 @@ Only actions the screen handles appear in its prompt bar.
 Top bar with LIBRARY, ABOUT and SETTINGS tabs (SETTINGS opens the Settings view, whose page shows that tab active;
 Start or F1, the menu prompt, opens it too); `LIBRARY` in `DISPLAY` with the count of the user's games in `CAPTION` beside it ("7 titles"); a pager
 (small PREVIOUS and NEXT buttons around "PAGE 1 OF 2") on the right of that row when the grid spans pages; the card
-grid of the user's games, ending with the add card ("Add a disc image you own", "Choose an .iso file"); prompt bar with MOVE, OPEN and
+grid of the user's games, ending with the add card ("Add a disc image you own", "Choose a disc image"); prompt bar with MOVE, OPEN and
 SETTINGS and no corner text. Past 1600 px of content the side margins grow, so a wide window centres the heading,
 the grid and TEST THIS PC in one column, as Settings centres its cards. The first card, never the pager, has the first
 focus. Page Down and Page Up, the pad's
@@ -1281,7 +1281,7 @@ so an improvement or a further drop fails the test until both are updated.
 | Text or edge | On | Ratio | Target | Where |
 | --- | --- | --- | --- | --- |
 | `dim` | `ground` | 4.16 | 4.5 | in ground-filled boxes, the update link in Settings and the file being copied in first run; disabled button labels; a dimmed row's chips and arrows |
-| `dim` | `panel` | 3.86 | 4.5 | the empty library's "Or drop an .iso onto this window."; the title page's developer line, in a card; the build-tool download's per-item line; disabled buttons on a card |
+| `dim` | `panel` | 3.86 | 4.5 | the empty library's "Or drop a disc image onto this window."; the title page's developer line, in a card; the build-tool download's per-item line; disabled buttons on a card |
 | `dim` | `control` | 3.55 | 4.5 | a disabled primary button |
 | `selected_neutral_edge_dimmed` | `control` | 2.64 | 3 | a dimmed row's current value against its own `surface_high` box (accepted when it was added, as a dimmed row is inert) |
 

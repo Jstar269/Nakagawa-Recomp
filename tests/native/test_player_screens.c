@@ -17322,16 +17322,16 @@ static void test_host_words_on_android(void) {
                                                                &library.columns);
     (void)library_frame_dump(ui, &library, NULL);
     frame = library_frame_dump(ui, &library, NULL);
-    CHECK(strstr(frame, "ready to play on this device.") != NULL &&
-              strstr(frame, "Or drop an .iso onto this window.") != NULL &&
+    CHECK(strstr(frame, "play on this device.") != NULL &&
+              strstr(frame, "Or drop a disc image onto this window.") != NULL &&
               strstr(frame, "\"TEST THIS PC\"") != NULL,
           "a PC's empty library shows its setup help, offers the drop and Test this PC");
     library.host = NK_HOST_ANDROID;
     (void)library_frame_dump(ui, &library, NULL);
     frame = library_frame_dump(ui, &library, NULL);
-    CHECK(strstr(frame, "ready to play on this device.") != NULL &&
+    CHECK(strstr(frame, "play on this device.") != NULL &&
               strstr(frame, "this PC") == NULL && strstr(frame, "THIS PC") == NULL &&
-              strstr(frame, "drop an .iso") == NULL && strstr(frame, "this window") == NULL &&
+              strstr(frame, "drop a disc image") == NULL && strstr(frame, "this window") == NULL &&
               strstr(frame, "\"TEST THIS DEVICE\"") != NULL,
           "on Android the empty library says this device and offers no drop");
 
@@ -17347,7 +17347,7 @@ static void test_host_words_on_android(void) {
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
         CHECK(strstr(dump, "this PC") == NULL && strstr(dump, "A PC ") == NULL &&
-                  strstr(dump, "this window") == NULL && strstr(dump, "drop an") == NULL,
+                  strstr(dump, "this window") == NULL && strstr(dump, "drop one") == NULL,
               "on Android the wizard never says this PC, a PC or this window");
         if (step == 0) {
             CHECK(strstr(dump, "copies its files to this device.") != NULL &&
@@ -17375,7 +17375,7 @@ static void test_host_words_on_android(void) {
         } else {
             CHECK(step == 0 ? strstr(dump, "Your games stay on this PC.") != NULL &&
                                   strstr(dump, "Keyboard and mouse, or a controller") != NULL
-                            : strstr(dump, "or drop an .iso file onto this window.") != NULL,
+                            : strstr(dump, "or drop one onto this window.") != NULL,
                   "a PC's wizard keeps its words");
         }
     }

@@ -157,7 +157,7 @@ is not built
 
 1. **Immediate Window Appearance**: The SDL3 window presents the UI before any disc read, indexing or extraction. Its latency is not measured.
 2. **Game Library View**: Displays supported games. If the library has no game, a card says *"Add your first game"* and offers START SETUP WIZARD and CHOOSE A DISC IMAGE; once it has games, the grid ends with an *"Add a disc image you own"* tile.
-3. **Native File Selection**: CHOOSE A DISC IMAGE, or that tile (*"Choose an .iso file"*), invokes SDL3's native file-dialog API; the platform backend supplies the operating-system picker behavior.
+3. **Native File Selection**: CHOOSE A DISC IMAGE, or that tile (*"Choose a disc image"*), invokes SDL3's native file-dialog API; the platform backend supplies the operating-system picker behavior.
 4. **Instant ISO Qualification**: The inspector reads the ISO9660 PVD and `PARAM.SFO` in memory, extracting `DISC_ID` (e.g. `UCUS98701`) and Title. The region is not read from `PARAM.SFO`: a catalog title's manifest names it, and an experimental profile takes it from the disc ID's prefix.
 5. **Transactional Preparation**: one staging transaction (`player_stage_title`
    in `src/player/setup_staging.c`) serves every route that sets up a disc's files:
