@@ -1478,7 +1478,8 @@ static size_t split_build(void) {
     return at;
 }
 
-static void split_read(Raw *x, size_t *got, size_t *wrong, size_t total) {
+static void read_matching(Raw *x, size_t *got, size_t *wrong,
+                          const uint8_t *expected, size_t total) {
     uint8_t tmp[8192];
     for (;;) {
 #ifdef _WIN32
@@ -1486,9 +1487,12 @@ static void split_read(Raw *x, size_t *got, size_t *wrong, size_t total) {
 #else
         const ssize_t n = recv(x->fd, tmp, sizeof tmp, 0);
 #endif
-        if (n <= 0) return;
+        if (n <= 0) {
+            if (n == 0 || !t_would_block()) x->closed = 1;
+            return;
+        }
         for (size_t i = 0u; i < (size_t)n; i++)
-            if (*got + i >= total || tmp[i] != g_split[*got + i]) (*wrong)++;
+            if (*got + i >= total || tmp[i] != expected[*got + i]) (*wrong)++;
         *got += (size_t)n;
     }
 }
@@ -1510,7 +1514,7 @@ static void test_split_blocks(void) {
     const uint64_t first_end = test_now_ms() + 2000u;
     while (got < 20000u && test_now_ms() < first_end) {
         nk_lan_host_pump(r.h);
-        split_read(&rcv, &got, &wrong, total);
+        read_matching(&rcv, &got, &wrong, g_split, total);
         test_sleep_ms(1u);
     }
     CHECK(got == 20000u, "split blocks: the small blocks arrive before the big one is sent (%u)", (unsigned)got);
@@ -1526,7 +1530,7 @@ static void test_split_blocks(void) {
             if (n > 0) off += (size_t)n;
         }
         nk_lan_host_pump(r.h);
-        split_read(&rcv, &got, &wrong, total);
+        read_matching(&rcv, &got, &wrong, g_split, total);
     }
     nk_lan_host_work_for_test(r.h, &w);
     CHECK(off == total && got == total && wrong == 0u,
@@ -1538,15 +1542,41 @@ static void test_split_blocks(void) {
     CHECK(stats(&r).closed_bad_packet == 0u && stats(&r).closed_flood == 0u && stats(&r).closed_slow == 0u &&
               !raw_closed(&rcv) && !raw_closed(&snd),
           "split blocks: nothing is closed");
-    raw_close(&rcv);
+
+    enum { COUNT = 30000, BLOCK = NK_RELAY_PTP_DATA_HEADER_SIZE + 2u };
+    for (unsigned i = 0u; i < COUNT; ++i) {
+        uint8_t *frame = g_split + i * BLOCK;
+        (void)nk_relay_ptp_data_header(frame, 2u);
+        frame[BLOCK - 2u] = (uint8_t)i;
+        frame[BLOCK - 1u] = (uint8_t)(i >> 8);
+    }
+    const size_t numbered_bytes = (size_t)COUNT * BLOCK;
+    const uint64_t numbered_end = test_now_ms() + 5000u;
+    uint32_t full_pumps = 0u;
+    off = got = wrong = 0u;
+    while ((off < numbered_bytes || got < numbered_bytes) && test_now_ms() < numbered_end) {
+        if (off < numbered_bytes) {
+            const long n = raw_send_some(&snd, g_split + off, numbered_bytes - off);
+            if (n > 0) off += (size_t)n;
+        }
+        nk_lan_host_pump(r.h);
+        nk_lan_host_work_for_test(r.h, &w);
+        if (w.frames_last_pump == NK_LAN_HOST_FRAMES_PER_PUMP) full_pumps++;
+        read_matching(&rcv, &got, &wrong, g_split, numbered_bytes);
+    }
     raw_close(&snd);
+    SPIN_UNTIL(&r, (read_matching(&rcv, &got, &wrong, g_split, numbered_bytes), rcv.closed), 2000u);
+    CHECK(full_pumps >= 3u && off == numbered_bytes && got == numbered_bytes && wrong == 0u && rcv.closed,
+          "numbered PTP blocks: all %u arrive once and in order (%u full pumps, %u wrong bytes)",
+          (unsigned)COUNT, (unsigned)full_pumps, (unsigned)wrong);
+    raw_close(&rcv);
     raw_close(&lb);
     raw_close(&a);
     raw_close(&b);
     rig_stop(&r);
 }
 
-/* 3000 empty datagrams, more than one pump relays, then the sender closes at once: the ones the
+/* 3000 numbered datagrams, more than one pump relays, then the sender closes at once: the ones the
  * budget left waiting are still relayed in the next pumps before the connection closes. */
 static void test_pdp_over_budget_then_close(void) {
     NkLanHostLimits lim;
@@ -1562,22 +1592,122 @@ static void test_pdp_over_budget_then_close(void) {
     raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
     SPIN_UNTIL(&r, stats(&r).data_conns == 2u, 2000u);
     rig_spin(&r, 20u);
-    enum { COUNT = 3000 };
-    static uint8_t burst[COUNT * NK_RELAY_PDP_HEADER_SIZE];
-    for (unsigned i = 0u; i < COUNT; i++)
-        (void)nk_relay_pdp_header(burst + i * NK_RELAY_PDP_HEADER_SIZE, MAC_B, 0x5000u, 0u);
+    enum { COUNT = 3000, FRAME = NK_RELAY_PDP_HEADER_SIZE + 2u };
+    static uint8_t burst[COUNT * FRAME], expected[COUNT * FRAME];
+    for (unsigned i = 0u; i < COUNT; i++) {
+        uint8_t *sent = burst + i * FRAME;
+        uint8_t *received = expected + i * FRAME;
+        (void)nk_relay_pdp_header(sent, MAC_B, 0x5000u, 2u);
+        (void)nk_relay_pdp_header(received, MAC_A, 0x5000u, 2u);
+        sent[FRAME - 2u] = received[FRAME - 2u] = (uint8_t)i;
+        sent[FRAME - 1u] = received[FRAME - 1u] = (uint8_t)(i >> 8);
+    }
     const uint32_t delivered0 = stats(&r).pdp_delivered;
     CHECK(raw_send(&r, &pa, burst, sizeof burst), "datagrams over the budget: they are sent");
     raw_close(&pa);
-    SPIN_UNTIL(&r, (raw_poll(&pb), pb.in_total >= (size_t)COUNT * NK_RELAY_PDP_HEADER_SIZE) &&
-                       stats(&r).data_conns == 1u,
-               3000u);
-    CHECK(stats(&r).pdp_delivered - delivered0 == (uint32_t)COUNT &&
-              pb.in_total == (size_t)COUNT * NK_RELAY_PDP_HEADER_SIZE,
-          "datagrams over the budget: all %u reach the receiver (%u)", (unsigned)COUNT,
-          (unsigned)(stats(&r).pdp_delivered - delivered0));
+    size_t got = 0u, wrong = 0u;
+    uint32_t most = 0u;
+    const uint64_t end = test_now_ms() + 3000u;
+    while ((got < sizeof expected || stats(&r).data_conns != 1u) && test_now_ms() < end) {
+        NkLanHostWorkForTest work;
+        nk_lan_host_pump(r.h);
+        nk_lan_host_work_for_test(r.h, &work);
+        if (work.frames_last_pump > most) most = work.frames_last_pump;
+        read_matching(&pb, &got, &wrong, expected, sizeof expected);
+    }
+    CHECK(most == NK_LAN_HOST_FRAMES_PER_PUMP &&
+              stats(&r).pdp_delivered - delivered0 == (uint32_t)COUNT &&
+              got == sizeof expected && wrong == 0u,
+          "datagrams over the budget: all %u reach the receiver once and in order (%u wrong bytes)",
+          (unsigned)COUNT, (unsigned)wrong);
     CHECK(stats(&r).data_conns == 1u && !raw_closed(&pb), "datagrams over the budget: then the sender's end closes");
     raw_close(&pb);
+    raw_close(&a);
+    raw_close(&b);
+    rig_stop(&r);
+}
+
+/* Separate receivers keep the host's per-socket send queue below its limit. Each pair is
+ * bound and verified before opening the next pair. This keeps the test below the limit on
+ * unbound connections even though the data sent to all pairs in one pump exceeds 1 MiB. */
+static void test_pdp_byte_budget(void) {
+    enum { PAIRS = 20, COUNT = 6, PAYLOAD = 10u * 1024u, FRAME = NK_RELAY_PDP_HEADER_SIZE + PAYLOAD };
+    static uint8_t burst[PAIRS][COUNT * FRAME], expected[PAIRS][COUNT * FRAME];
+    Raw a = {.fd = T_INV}, b = {.fd = T_INV};
+    Raw senders[PAIRS], receivers[PAIRS];
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    unsigned opened = 0u;
+    if (!raw_login(&r, &a, MAC_A, "Sender", PRODUCT, 0u) ||
+        !raw_login(&r, &b, MAC_B, "Reader", PRODUCT, 0u)) {
+        CHECK(false, "PDP byte budget: both players log in");
+        goto done;
+    }
+    for (unsigned i = 0u; i < PAIRS; ++i) {
+        const uint16_t port = (uint16_t)(0x6000u + i);
+        raw_data(&r, &receivers[i], NK_RELAY_INIT_PDP, MAC_B, port, NULL, 0u, 0u, 0);
+        SPIN_UNTIL(&r, stats(&r).data_conns == 2u * i + 1u, 2000u);
+        raw_data(&r, &senders[i], NK_RELAY_INIT_PDP, MAC_A, port, NULL, 0u, 0u, 0);
+        ++opened;
+        const uint8_t marker = (uint8_t)i;
+        const bool sent = raw_pdp_send(&r, &senders[i], MAC_B, port, &marker, 1u);
+        SPIN_UNTIL(&r, raw_has(&receivers[i], NK_RELAY_PDP_HEADER_SIZE + 1u), 2000u);
+        const bool bound = sent && receivers[i].in_len == NK_RELAY_PDP_HEADER_SIZE + 1u &&
+                           receivers[i].in[NK_RELAY_PDP_HEADER_SIZE] == marker;
+        if (!bound) {
+            CHECK(false, "PDP byte budget: pair %u binds", i);
+            goto done;
+        }
+        for (unsigned j = 0u; j < COUNT; ++j) {
+            uint8_t *tx = burst[i] + j * FRAME;
+            uint8_t *rx = expected[i] + j * FRAME;
+            (void)nk_relay_pdp_header(tx, MAC_B, port, PAYLOAD);
+            (void)nk_relay_pdp_header(rx, MAC_A, port, PAYLOAD);
+            for (unsigned k = NK_RELAY_PDP_HEADER_SIZE; k < FRAME; ++k)
+                tx[k] = rx[k] = (uint8_t)(i * COUNT + j + 3u * k);
+        }
+    }
+    const uint32_t delivered = stats(&r).pdp_delivered;
+    const uint32_t frame_ceiling = (NK_LAN_HOST_BYTES_PER_PUMP + FRAME - 1u) / FRAME;
+    for (unsigned i = 0u; i < PAIRS; ++i) {
+        const int send_buffer = 2 * (int)sizeof burst[i];
+        if (setsockopt(senders[i].fd, SOL_SOCKET, SO_SNDBUF, (const char *)&send_buffer,
+                       sizeof send_buffer) != 0) {
+            CHECK(false, "PDP byte budget: pair %u sets its send buffer", i);
+            goto done;
+        }
+        /* Queue the burst without calling a helper that can pump the host while sending. */
+        if (raw_send_some(&senders[i], burst[i], sizeof burst[i]) != (long)sizeof burst[i]) {
+            CHECK(false, "PDP byte budget: pair %u queues its datagrams before the pump", i);
+            goto done;
+        }
+    }
+    size_t got[PAIRS] = {0}, wrong = 0u;
+    uint32_t most = 0u;
+    const uint64_t end = test_now_ms() + 5000u;
+    bool complete;
+    do {
+        NkLanHostWorkForTest work;
+        nk_lan_host_pump(r.h);
+        nk_lan_host_work_for_test(r.h, &work);
+        if (work.frames_last_pump > most) most = work.frames_last_pump;
+        complete = true;
+        for (unsigned i = 0u; i < PAIRS; ++i) {
+            read_matching(&receivers[i], &got[i], &wrong, expected[i], sizeof expected[i]);
+            if (got[i] != sizeof expected[i]) complete = false;
+        }
+    } while (!complete && test_now_ms() < end);
+    CHECK(most == frame_ceiling,
+          "PDP byte budget: the budget binds at %u frames (maximum observed %u)",
+          (unsigned)frame_ceiling, (unsigned)most);
+    CHECK(complete && wrong == 0u && stats(&r).pdp_delivered - delivered == PAIRS * COUNT,
+          "PDP byte budget: all %u datagrams arrive once and in order (%u wrong bytes)",
+          (unsigned)(PAIRS * COUNT), (unsigned)wrong);
+done:
+    for (unsigned i = 0u; i < opened; ++i) {
+        raw_close(&senders[i]);
+        raw_close(&receivers[i]);
+    }
     raw_close(&a);
     raw_close(&b);
     rig_stop(&r);
@@ -1724,6 +1854,7 @@ int main(void) {
     test_tiny_blocks();
     test_split_blocks();
     test_pdp_over_budget_then_close();
+    test_pdp_byte_budget();
     test_limits();
     test_sources_outside_the_network();
     test_stop_ends_everything();
