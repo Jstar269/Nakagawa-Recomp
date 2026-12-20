@@ -19934,12 +19934,14 @@ static int coherence_run_target_image_fail(void) {
     const int made_c = tif_sprite(zba, 0, &unused);
     const Target *t = target_find_by_fba(AUD_X);
     const int target_made = t && t->gpu_valid;
+    atomic_store(&s_target_memory_failed, 0);
     for (int k = 0; k < TRIES; k++) {
         hook_d[k] = tif_sprite(zba2, 1, &tried_d[k]);
         int found = 0;
         for (int i = 0; i < MAX_DEP; i++) found |= s_deps[i].used && s_deps[i].zba == zba2;
         empty_d = empty_d && !found && tif_slots_empty();
     }
+    const int latched_d = gegpu_target_memory_failed();
     const int made_d = tif_sprite(zba2, 0, &unused);
     if (s_nbatch) (void)submit_pending();
     /* Textures: as tex-make-fail's first leg, at an address no case has cached. */
@@ -20001,9 +20003,10 @@ static int coherence_run_target_image_fail(void) {
                 " -- the exit line counts no failed image" : "");
         return 0;
     }
-    if (!latched_c || latched_t) {
-        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the memory notice's latch: set by the render target's "
-                "failure %d (want 1), by the textures' %d (want 0)\n", name, latched_c, latched_t);
+    if (!latched_c || !latched_d || latched_t) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the memory notice's latch: "
+                "color %d (want 1), depth %d (want 1), texture %d (want 0)\n",
+                name, latched_c, latched_d, latched_t);
         return 0;
     }
     printf("gpu coherence selftest: PASS %s images whose memory could not be allocated left no object behind; "

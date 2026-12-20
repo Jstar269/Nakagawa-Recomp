@@ -427,6 +427,8 @@ static int gui_present_busy(int gpu_action, int cpu_result) {
  * of the run. The render notice of a start-up fallback keeps the chip while it shows. It is drawn
  * by the UI pass only: the GDI window has no GPU renderer, so it never runs out of GPU memory. */
 typedef struct {
+    int drawn;        /* recorded in the current UI pass */
+    int shown;        /* a present accepted a pass that drew the notice */
     int due;          /* the GPU GE could not make an image for want of memory: there is one */
     int unavailable;  /* this run cannot draw it (no in-game UI): said once */
     int dismissed;    /* the person hid it, for the rest of the run */
@@ -449,7 +451,7 @@ static int memory_notice_shows(const MemoryNotice *n, int keyboard_open) {
 
 /* The person hides it: 1 when there was one to hide. */
 static int memory_notice_dismiss(MemoryNotice *n) {
-    if (!n->due || n->unavailable || n->dismissed) return 0;
+    if (!n->shown || n->dismissed) return 0;
     n->dismissed = 1;
     return 1;
 }
@@ -690,7 +692,7 @@ static void gui_memory_notice_check(void) {
                         "unavailable (%s)\n", error[0] ? error : "unknown");
         return;
     }
-    fprintf(stderr, "RENDER_NOTICE: gpu_memory is shown over the picture until hidden\n");
+    fprintf(stderr, "RENDER_NOTICE: gpu_memory queued for the in-game UI\n");
 }
 
 static void gui_render_fallback_presented(int accepted) {
@@ -1584,6 +1586,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     uint64_t now = SDL_GetTicksNS();
     s_ui_dialog_asked = 0;
     s_ui_dialog_drawn = 0;
+    s_memory_notice.drawn = 0;
     memset(&f, 0, sizeof(f));
     f.pixel_w = (int)p->width;
     f.pixel_h = (int)p->height;
@@ -1633,16 +1636,14 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     if (sr_msgdialog_overlay_active()) f.dialog = sr_msgdialog_overlay_view();
     if (sr_savelist_overlay_active()) f.save_list = sr_savelist_overlay_view();
     /* The render notice (#2151), in any mode, until the person hides it. */
-    {
-        const int keyboard_open = sr_osk_overlay_active() || sr_dialog_ui_active();
-        const int render_shown = render_notice_shows(&s_render_notice, keyboard_open);
-        if (render_shown)
-            (void)render_notice_words(s_render_notice.fallback, &f.host_notice_head, &f.host_notice,
-                                      &f.host_notice_hint);
-        /* The memory notice (#3783), in any mode, until the person hides it. */
-        else if (memory_notice_shows(&s_memory_notice, keyboard_open))
-            memory_notice_words(&f.host_notice_head, &f.host_notice, &f.host_notice_hint);
-    }
+    const int keyboard_open = sr_osk_overlay_active() || sr_dialog_ui_active();
+    const int render_shown = render_notice_shows(&s_render_notice, keyboard_open);
+    const int memory_shown = !render_shown && memory_notice_shows(&s_memory_notice, keyboard_open);
+    if (render_shown)
+        (void)render_notice_words(s_render_notice.fallback, &f.host_notice_head, &f.host_notice,
+                                  &f.host_notice_hint);
+    else if (memory_shown)
+        memory_notice_words(&f.host_notice_head, &f.host_notice, &f.host_notice_hint);
     /* The player's message for the toast, read and prepared before the present
      * (gui_host_toast_poll): the pass only draws it. */
     if (s_host_toast_text[0] && now < s_host_toast_until_ns) {
@@ -1694,17 +1695,18 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     t.image_index = p->image_index;
     t.swapchain_gen = p->swapchain_gen;
     {
-        int dialog_drawn;
-        const int drawn = ace_ui_record(s_ace_ui, &t, &f, &dialog_drawn);
+        int dialog_drawn, notice_drawn;
+        const int drawn = ace_ui_record(s_ace_ui, &t, &f, &dialog_drawn, &notice_drawn);
         char notice_line[256];
         /* A present that asked for the cheats marker and did not get it drawn (the pass, its
          * targets or its vertex data could not be made): the cheats stop (cheats.h). */
         if (f.cheats_marker) sr_cheats_marker_drawn(drawn);
         /* Keep this frame's dialog result until the presenter reports its disposition. */
         s_ui_dialog_drawn = dialog_drawn;
+        s_memory_notice.drawn = memory_shown && notice_drawn;
         /* The same for the render notice: the run said at start that it is shown, so it says
          * once when a present could not draw it (#2151). */
-        if (render_notice_draw_result(&s_render_notice, f.host_notice != NULL, drawn, notice_line,
+        if (render_notice_draw_result(&s_render_notice, render_shown, drawn, notice_line,
                                       sizeof(notice_line)))
             fprintf(stderr, "%s\n", notice_line);
         return drawn;
@@ -1716,6 +1718,11 @@ static void gui_ace_ui_done(int presented, int terminal) {
     const int drawn = s_ui_dialog_drawn;
     s_ui_dialog_asked = 0;
     s_ui_dialog_drawn = 0;
+    if (presented && s_memory_notice.drawn && !s_memory_notice.shown) {
+        s_memory_notice.shown = 1;
+        fprintf(stderr, "RENDER_NOTICE: gpu_memory is shown over the picture until hidden\n");
+    }
+    s_memory_notice.drawn = 0;
     if (terminal && sr_dialog_ui_active()) {
         s_dialog_ui_unavailable = 1;
         sr_dialog_ui_abandon("the renderer is terminal");
@@ -5988,6 +5995,7 @@ void sr_dialog_ui_drawn(int drawn) {
 static MsgDialogOverlay s_stub_msg_view;
 static SaveListOverlay s_stub_list_view;
 static int s_stub_ace_ui_record_result = 1;
+static int s_stub_ace_ui_omits_notice;
 static unsigned s_stub_ace_ui_record_calls;
 static int s_stub_ace_ui_last_had_dialog;
 static int s_stub_ace_ui_last_had_list;
@@ -6027,7 +6035,8 @@ int ace_ui_frame_wants(const AceUiFrame *frame) {
     return frame && (frame->dialog != NULL || frame->save_list != NULL ||
                      frame->host_notice != NULL || frame->cheats_marker != NULL);
 }
-int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame, int *dialog_drawn) {
+int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
+                  int *dialog_drawn, int *notice_drawn) {
     (void)ui;
     (void)target;
     assert(frame && frame->high_contrast);
@@ -6037,6 +6046,7 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
     snprintf(s_stub_ace_ui_last_notice_head, sizeof s_stub_ace_ui_last_notice_head, "%s",
              frame->host_notice_head ? frame->host_notice_head : "");
     *dialog_drawn = s_stub_ace_ui_record_result;
+    *notice_drawn = frame->host_notice && s_stub_ace_ui_record_result && !s_stub_ace_ui_omits_notice;
     return s_stub_ace_ui_record_result;
 }
 
@@ -6228,8 +6238,8 @@ static void selftest_dialog_host_wiring(void) {
 #ifdef SR_SDL3VK
 /* #3783: the memory notice. Once the GPU GE could not make a target's image for want of memory,
  * the next accepted present makes it due and the UI pass draws it in the render notice's chip, by
- * name; the start-up render notice keeps the chip while it shows; a pause hides both for the rest
- * of the run; a window that cannot make the UI never draws it.
+ * name. The start-up render notice keeps the chip while it shows. A pause hides the memory notice
+ * after it was presented. A window that cannot make the UI never draws it.
  * MUTANT: gui_render_fallback_presented does not call gui_memory_notice_check -- never due.
  * MUTANT: the UI pass leaves the memory notice out -- the chip stays empty.
  * MUTANT: gui_render_notice_dismiss leaves the memory notice -- a pause does not hide it. */
@@ -6255,24 +6265,39 @@ static void selftest_memory_notice(void) {
     s_stub_memory_failed = 0;
     gui_render_fallback_presented(1);
     assert(!s_memory_notice.due);
+    s_render_notice.fallback = NK_RENDER_FALLBACK_SOFTWARE_GE;
     s_stub_memory_failed = 1;
     gui_render_fallback_presented(0);                 /* a present not accepted steps nothing */
     assert(!s_memory_notice.due);
     gui_render_fallback_presented(1);
     assert(s_memory_notice.due && !s_memory_notice.unavailable && !s_memory_notice.dismissed);
+    assert(gui_ace_ui_pass(&pass) == 1 &&
+           strcmp(s_stub_ace_ui_last_notice_head, "Drawn in software") == 0);
+    gui_ace_ui_done(1, 0);
+    gui_render_notice_dismiss();
+    assert(s_render_notice.dismissed && !s_memory_notice.dismissed);
+
     s_stub_ace_ui_last_notice_head[0] = '\0';
     assert(gui_ace_ui_pass(&pass) == 1 &&
            strcmp(s_stub_ace_ui_last_notice_head, "Out of graphics memory") == 0);
+    gui_ace_ui_done(0, 0);
+    gui_render_notice_dismiss();
+    assert(!s_memory_notice.dismissed);
+    s_stub_ace_ui_omits_notice = 1;
+    assert(gui_ace_ui_pass(&pass) == 1);
+    gui_ace_ui_done(1, 0);
+    gui_render_notice_dismiss();
+    assert(!s_memory_notice.dismissed);
+    s_stub_ace_ui_omits_notice = 0;
+    assert(gui_ace_ui_pass(&pass) == 1);
+    gui_ace_ui_done(1, 0);
     s_stub_osk_active = 1;                            /* the keyboard stands where it would be */
     s_stub_ace_ui_last_notice_head[0] = '\0';
     (void)gui_ace_ui_pass(&pass);
     assert(strcmp(s_stub_ace_ui_last_notice_head, "Out of graphics memory") != 0);
     s_stub_osk_active = 0;
 
-    s_render_notice.fallback = NK_RENDER_FALLBACK_SOFTWARE_GE;
-    assert(gui_ace_ui_pass(&pass) == 1 &&
-           strcmp(s_stub_ace_ui_last_notice_head, "Drawn in software") == 0);
-    gui_render_notice_dismiss();                      /* any pause hides both */
+    gui_render_notice_dismiss();
     assert(s_render_notice.dismissed && s_memory_notice.dismissed);
     s_stub_ace_ui_last_notice_head[0] = '\0';
     (void)gui_ace_ui_pass(&pass);
