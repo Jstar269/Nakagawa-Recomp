@@ -318,6 +318,38 @@ static void test_capture_refuses_a_button_outside_the_profile(void) {
     assert(!state.note_error);
 }
 
+/* #4984: a game never receives the Guide button (the PS button, the Xbox button): the
+ * window takes it as the pause button. Failing before: a captured Guide became the
+ * control's binding, a PSP button that did nothing and opened the pause menu. Now the
+ * press is refused with a note naming why, and the control keeps what it had. */
+static void test_capture_refuses_guide(void) {
+    printf("[INPUT_SETTINGS_TEST] Subtest: a captured Guide button is refused\n");
+    InputSettingsState state;
+    input_settings_init(&state);
+    const NkInputProfile profile_before = state.profile;
+    NkBindingSource guide = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_GUIDE, 0 };
+
+    assert(input_settings_start_capture(&state, INPUT_CONTROL_BTN_CROSS));
+    assert(!input_settings_feed_capture_source(&state, guide));
+    assert(!input_settings_is_capturing(&state));
+    assert(memcmp(&state.profile, &profile_before, sizeof(profile_before)) == 0);
+    assert(!state.dirty);
+    assert(state.note_error);
+    assert(strcmp(state.note, "That button opens the pause menu. Choose another one.") == 0);
+
+    /* Binding it to HOME, which the default leaves unbound, is refused the same way. */
+    assert(!input_settings_assign_binding(&state, INPUT_CONTROL_BTN_HOME, guide));
+    assert(memcmp(&state.profile, &profile_before, sizeof(profile_before)) == 0);
+
+    /* The next button the user presses still binds, and clears the note. */
+    NkBindingSource touchpad = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_TOUCHPAD, 0 };
+    assert(input_settings_start_capture(&state, INPUT_CONTROL_BTN_HOME));
+    assert(input_settings_feed_capture_source(&state, touchpad));
+    assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME].primary.index ==
+           NK_HOST_BUTTON_TOUCHPAD);
+    assert(!state.note_error && state.note[0] == '\0');
+}
+
 /* -----------------------------------------------------------------------------
  * 4. A taken input swaps, and the note names the other control (#1299)
  * -------------------------------------------------------------------------- */
@@ -994,10 +1026,10 @@ static void test_per_title_scope_and_atomic_save(void) {
     assert(!input_settings_has_title_mapping(&state, "UCUS98701"));
 
     /* A distinctive global binding to prove the per-title edit cannot touch it. */
-    NkBindingSource guide;
-    guide.type = NK_BINDING_HOST_BUTTON;
-    guide.index = NK_HOST_BUTTON_GUIDE;
-    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_CROSS, guide));
+    NkBindingSource touchpad;
+    touchpad.type = NK_BINDING_HOST_BUTTON;
+    touchpad.index = NK_HOST_BUTTON_TOUCHPAD;
+    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_CROSS, touchpad));
     assert(input_settings_save(&state, file_path) == NK_OK);
 
     /* Choosing a disc's own mapping seeds it from the global mapping, so the
@@ -1007,8 +1039,8 @@ static void test_per_title_scope_and_atomic_save(void) {
     assert(strcmp(input_settings_scope_label(&state), "UCUS98701") == 0);
     assert(input_settings_has_title_mapping(&state, "UCUS98701"));
     assert(state.file.title_count == 1);
-    assert(state.profile.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_GUIDE);
-    assert(state.file.global.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_GUIDE);
+    assert(state.profile.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_TOUCHPAD);
+    assert(state.file.global.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_TOUCHPAD);
 
     /* Editing in the per-title scope changes only that disc. */
     NkBindingSource left_stick;
@@ -1017,13 +1049,13 @@ static void test_per_title_scope_and_atomic_save(void) {
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_CROSS, left_stick));
     input_settings_set_deadzone(&state, NK_PSP_AXIS_ANALOG_X, 5000);
     assert(state.profile.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_LEFT_STICK);
-    assert(state.file.global.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_GUIDE);
+    assert(state.file.global.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_TOUCHPAD);
     assert(state.file.global.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == NK_INPUT_DEFAULT_DEADZONE_INNER);
 
     /* The global scope still shows the global mapping, unchanged. */
     assert(input_settings_set_scope(&state, NULL));
     assert(!input_settings_is_title_scope(&state));
-    assert(state.profile.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_GUIDE);
+    assert(state.profile.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_TOUCHPAD);
     assert(state.profile.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == NK_INPUT_DEFAULT_DEADZONE_INNER);
 
     /* Toggling flips between the two, which is what the library card and
@@ -1057,7 +1089,7 @@ static void test_per_title_scope_and_atomic_save(void) {
     InputSettingsState reloaded;
     assert(input_settings_load(&reloaded, file_path) == NK_OK);
     assert(reloaded.file.title_count == 1);
-    assert(reloaded.file.global.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_GUIDE);
+    assert(reloaded.file.global.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_TOUCHPAD);
     assert(reloaded.file.global.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == NK_INPUT_DEFAULT_DEADZONE_INNER);
     char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
     const NkInputProfile *resolved =
@@ -2174,6 +2206,7 @@ int main(void) {
     test_corrupt_file_load_diagnostic();
     test_bind_rebind_and_capture();
     test_capture_refuses_a_button_outside_the_profile();
+    test_capture_refuses_guide();
     test_conflict_detection();
     test_deadzone_and_trigger_bounds();
     test_reset_to_defaults();
