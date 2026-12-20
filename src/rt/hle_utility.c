@@ -1727,6 +1727,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
     hle_mp3_guest_reset();            /* sceMp3 handles, their decoders and the resource flag */
     hle_sas_guest_reset();
     hle_videocodec_guest_reset();     /* sceVideocodec, sceAudiocodec and the ME RAM model */
+    hle_mp4_guest_reset();            /* sceMp4 lifecycle state */
 
     sr_msgdialog_overlay_abandon();
     sr_savelist_overlay_abandon();

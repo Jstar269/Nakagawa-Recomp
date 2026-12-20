@@ -175,6 +175,23 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "PPSSPP-derived, not PSP-measured. Bytes used are the leading zero bytes plus the frame, as PPSSPP's bundled FFmpeg and JPCSP both report (a PPSSPP build on libavcodec 57.48.101 or later reports the whole window). A non-header start, too few bytes or an ID3v1 tag returns 0 with no PCM as in PPSSPP, where JPCSP returns 0x80672001. A frame running past the 4096-byte window stops by name. A reserved handle without low-level Init decodes with its own decoder. Bad pointers return -1, and the 4096 source bytes and 4608 PCM bytes must be mapped (runtime safety policy).",
     },
+    # sceMp4 lifecycle init/finish (PPSSPP-derived, not PSP-measured).
+    "h_Mp4Init": {
+        "status": "partial",
+        "evidence": [
+            "PPSSPP 22ceb12c0afa96a801a48feb4f9f69bcbb986d19 Core/HLE/sceMp4.cpp sceMp4Init",
+            "tests/native/hle_thread_selftest.c:test_mp4_init_finish_lifecycle",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured. Lifecycle init/finish state only; demux/decode sceMp4 NIDs remain unregistered visible stops.",
+    },
+    "h_Mp4Finish": {
+        "status": "partial",
+        "evidence": [
+            "PPSSPP 22ceb12c0afa96a801a48feb4f9f69bcbb986d19 Core/HLE/sceMp4.cpp sceMp4Finish",
+            "tests/native/hle_thread_selftest.c:test_mp4_init_finish_lifecycle",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured. Lifecycle init/finish state only; demux/decode sceMp4 NIDs remain unregistered visible stops.",
+    },
     "h_ReferProfilerNull": {
         "status": "partial",
         "limitation": "no profiler is modeled, so both sceKernelReferThreadProfiler and sceKernelReferGlobalProfiler always report NULL, like firmware with profiling off; NULL-ness on retail firmware is not hardware-measured",
@@ -3680,6 +3697,7 @@ SUBSYSTEM_BY_PREFIX = {
     # --- video and stream demux ---
     "sceMpeg": "mpeg",
     "scePsmf": "mpeg",
+    "sceMp4": "mpeg",
     # --- the Media Engine video boundary under a disc mpeg.prx (#286) ---
     "sceMpegBase": "videocodec",
     "sceMpegbase": "videocodec",
