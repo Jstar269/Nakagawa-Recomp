@@ -723,7 +723,10 @@ skip counted at coefficient 0) and requires each to fail with its own message.
 
 Every `ci.yml` step that installs Ubuntu packages (the native parts' and `c_coverage`'s
 dependencies, and `libc6-dev-i386` for the quick checks' 32-bit format check) runs one helper, the
-workflow-level `NK_APT_INSTALL`. It installs only the packages that are missing, so an
+workflow-level `NK_APT_INSTALL`. So does the candidate Linux build of `provenance-attestation.yml`, the
+release's Linux bundle, from a byte-for-byte copy of the helper and its mirror list in that workflow
+([#4590](https://github.com/Jstar269/nakagawa-recomp/issues/4590)); no other workflow installs Ubuntu
+packages. It installs only the packages that are missing, so an
 image that carries them needs no mirror. Otherwise it probes each mirror in
 `NK_APT_MIRRORS` once for the release's `InRelease`, points the Ubuntu sources at the
 mirrors that answered, in list order, and makes up to three attempts, moving the head mirror to
@@ -757,8 +760,9 @@ never reach the pool's image or the next job, and every job repeats the fetch un
 image carries the package.
 
 `tools/test_public_ci_wiring.py` (`AptInstallHelperTests`) runs the helper against stubs. It
-fails if a `ci.yml` step calls `apt-get` itself, if a failing source outside Ubuntu fails the
-install, if the helper drops a source's `Signed-By`, or if
+fails if a step of any workflow or action runs `apt-get` (or `apt install` or `apt update`) itself, if
+a workflow's copy of the helper or the mirror list is not `ci.yml`'s byte for byte, if a failing source
+outside Ubuntu fails the install, if the helper drops a source's `Signed-By`, or if
 any workflow switches apt's signature check off: `--allow-unauthenticated`,
 `--allow-insecure-repositories`, `--allow-downgrade-to-insecure-repositories`, `force-yes`
 as a flag or setting, a `trusted` source option with any value, or an `AllowInsecure*`,

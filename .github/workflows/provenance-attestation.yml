@@ -91,6 +91,129 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # A copy of ci.yml's apt helper and mirror list (#4590): the candidate Linux build installs its
+  # packages the way every ci.yml step does, so one slow or failing Ubuntu mirror moves the install
+  # to the next instead of failing the release attestation. tools/test_public_ci_wiring.py
+  # (AptInstallHelperTests) fails unless both values below are ci.yml's, byte for byte.
+  # Every step that installs Ubuntu packages runs the one helper below:
+  #   bash -c "$NK_APT_INSTALL" nk-apt-install [APT-GET-OPTION...] PACKAGE...
+  # On 2026-11-11 the hosted runners could reach none of Canonical's hosts (the Azure
+  # mirror timed out, then archive.ubuntu.com and security.ubuntu.com failed to resolve),
+  # and the image's own mirror list holds only those three, so every apt step failed. The
+  # list below adds mirrors outside ubuntu.com. apt verifies every index against the
+  # Ubuntu archive key whichever mirror serves it, so a mirror changes speed, not trust.
+  NK_APT_MIRRORS: >-
+    http://azure.archive.ubuntu.com/ubuntu/
+    http://archive.ubuntu.com/ubuntu/
+    http://mirrors.edge.kernel.org/ubuntu/
+    http://mirrors.mit.edu/ubuntu/
+    http://ftp.osuosl.org/pub/ubuntu/
+  # The helper installs only the packages that are missing, so an image that carries them
+  # needs no mirror. Otherwise it probes each mirror once for this release's index, points
+  # the Ubuntu sources at the ones that answered (in the order above), and makes up to
+  # three bounded attempts, moving the mirror at the head of the list to its end after a
+  # failed one. It fails, never skips, when no mirror answers or every attempt fails.
+  # NK_APT_ROOT exists only for tools/test_public_ci_wiring.py, which runs the helper
+  # against a scratch tree.
+  NK_APT_INSTALL: |
+    set -euo pipefail
+    root="${NK_APT_ROOT:-}"
+    apt_etc="$root/etc/apt"
+    list="$apt_etc/apt-mirrors.txt"
+    options=()
+    packages=()
+    for arg in "$@"; do
+      case "$arg" in
+        -*) options+=("$arg") ;;
+        *) packages+=("$arg") ;;
+      esac
+    done
+    if [ "${#packages[@]}" -eq 0 ]; then
+      echo "::error::nk-apt-install: no package named" >&2
+      exit 2
+    fi
+    missing=()
+    for package in "${packages[@]}"; do
+      status="$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)"
+      if [ "$status" != installed ]; then
+        missing+=("$package")
+      fi
+    done
+    if [ "${#missing[@]}" -eq 0 ]; then
+      echo "nk-apt-install: already installed: ${packages[*]}"
+      exit 0
+    fi
+    codename="$(. "$root/etc/os-release" && echo "${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}")"
+    if [ -z "$codename" ]; then
+      echo "::error::nk-apt-install: $root/etc/os-release names no release" >&2
+      exit 1
+    fi
+    reachable=()
+    for mirror in ${NK_APT_MIRRORS:?}; do
+      mirror="${mirror%/}/"
+      if curl -fsS --connect-timeout 10 --max-time 20 -o /dev/null "${mirror}dists/$codename/InRelease"; then
+        reachable+=("$mirror")
+      else
+        echo "nk-apt-install: $mirror did not serve dists/$codename/InRelease; not using it" >&2
+      fi
+    done
+    if [ "${#reachable[@]}" -eq 0 ]; then
+      echo "::error::nk-apt-install: no Ubuntu mirror answered for $codename (tried: $NK_APT_MIRRORS)" >&2
+      exit 1
+    fi
+    printf '%s\n' 'Acquire::Retries "5";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' \
+      | sudo tee "$apt_etc/apt.conf.d/79-nk-apt-network" >/dev/null
+    # The hosted image's Ubuntu sources already read mirror+file:/etc/apt/apt-mirrors.txt;
+    # point any plain Canonical URI (another image) at the same list.
+    for sources in "$apt_etc/sources.list" "$apt_etc"/sources.list.d/*.sources "$apt_etc"/sources.list.d/*.list; do
+      if [ -f "$sources" ]; then
+        sudo sed -i -E "s#https?://((azure\.)?archive|security)\.ubuntu\.com/ubuntu/?#mirror+file:$list#g" "$sources"
+      fi
+    done
+    # apt reads only the source files that name the Ubuntu mirror list, through a configuration of
+    # this helper's own (APT_CONFIG),
+    # which leaves the system's files as they are. Every package these steps install comes from
+    # Ubuntu, and `apt-get update` fails when any source fails: on 2026-12-12 a source the hosted
+    # image adds (packages.microsoft.com) answered 403 to all three attempts and failed the step,
+    # though the Ubuntu mirrors answered. Every index is still verified against its key.
+    only="$apt_etc/nk-apt-ubuntu-only"
+    sudo rm -rf "$only"
+    sudo mkdir -p "$only/sources.list.d"
+    { grep -F "mirror+file:" "$apt_etc/sources.list" 2>/dev/null || true; } | sudo tee "$only/sources.list" >/dev/null
+    for sources in "$apt_etc"/sources.list.d/*.sources "$apt_etc"/sources.list.d/*.list; do
+      if [ -f "$sources" ] && grep -qF "mirror+file:" "$sources"; then
+        sudo cp "$sources" "$only/sources.list.d/"
+      elif [ -f "$sources" ]; then
+        echo "nk-apt-install: not reading ${sources##*/}, which names no Ubuntu mirror" >&2
+      fi
+    done
+    if [ ! -s "$only/sources.list" ] && [ -z "$(ls -A "$only/sources.list.d")" ]; then
+      echo "::error::nk-apt-install: no apt source names the Ubuntu mirror list" >&2
+      exit 1
+    fi
+    printf '%s\n' "Dir::Etc::SourceList \"$only/sources.list\";" "Dir::Etc::SourceParts \"$only/sources.list.d\";" \
+      | sudo tee "$only/apt.conf" >/dev/null
+    apt_config=(env "APT_CONFIG=$only/apt.conf")
+    # Only the network phases are killed when slow: the index update and a --download-only
+    # install. The real install then unpacks and configures from the local archive with no kill
+    # timeout (the job's own limit bounds it), because a kill while dpkg unpacks or configures
+    # leaves dpkg interrupted, and every later attempt would fail on "dpkg was interrupted"
+    # whichever mirror it used. A retry first finishes any such interrupted dpkg run.
+    for attempt in 1 2 3; do
+      printf '%s\n' "${reachable[@]}" | sudo tee "$list" >/dev/null
+      echo "nk-apt-install: attempt $attempt of 3, mirrors in order: ${reachable[*]}"
+      if { [ "$attempt" -eq 1 ] || sudo dpkg --configure -a; } \
+          && sudo "${apt_config[@]}" timeout 180 apt-get update \
+          && sudo "${apt_config[@]}" timeout 480 apt-get install -y --download-only "${options[@]}" "${missing[@]}" \
+          && sudo "${apt_config[@]}" apt-get install -y "${options[@]}" "${missing[@]}"; then
+        exit 0
+      fi
+      reachable=("${reachable[@]:1}" "${reachable[0]}")
+    done
+    echo "::error::nk-apt-install: installing ${missing[*]} failed on every attempt" >&2
+    exit 1
+
 jobs:
   attest:
     # This job name is RESERVED, not required. tools/provenance_attest_verify.py
@@ -629,11 +752,13 @@ jobs:
           {
             echo '### Trusted provenance attestation'
             echo
-            echo '> **OBSERVATION MODE — this is not enforcement.** This check is'
-            echo '> deliberately NOT a required status check until its producer'
-            echo '> identity is protected. The verifier generated the ledger/export'
-            echo '> outside the candidate checkout; any legacy copies were untrusted'
-            echo '> compatibility data. See docs/PROVENANCE_MERGE_GATE.md.'
+            echo '> **A failed attestation blocks the merge.** The ruleset does not'
+            echo '> require this check by name, since a name alone does not prove which'
+            echo '> job produced it. It requires the Trusted CI verdict, which passes'
+            echo '> only when this job succeeded at the exact head in a trusted run of'
+            echo '> this workflow. The verifier generated the ledger/export outside the'
+            echo '> candidate checkout; any legacy copies were untrusted compatibility'
+            echo '> data. See docs/PROVENANCE_MERGE_GATE.md.'
             echo
             echo "Trusted authority: ${AUTHORITY_SHA:-unavailable}"
             echo
@@ -1232,12 +1357,16 @@ jobs:
       # SDL3 opens X11, Wayland, PipeWire, PulseAudio, ALSA, udev and D-Bus at run
       # time by library name, and leaves out each one whose headers are absent when
       # it is configured. The staged library is checked for all of them below (#4055).
+      #
+      # NK_APT_INSTALL is the workflow's apt helper, ci.yml's copy (#4590): it installs only the
+      # packages that are missing, bounds each attempt's index update (3 minutes) and download (8),
+      # and moves to the next Ubuntu mirror that answered after a failed attempt, three attempts in
+      # all. The unpack and configure have no per-attempt bound: this step's own limit ends a hung one.
       - name: Install the build tools and the desktop development packages
-        timeout-minutes: 20
+        timeout-minutes: 30
         run: |
           set -euo pipefail
-          sudo timeout 300 apt-get update
-          sudo timeout 900 apt-get install -y --no-install-recommends \
+          bash -c "$NK_APT_INSTALL" nk-apt-install --no-install-recommends \
             build-essential cmake ninja-build pkg-config git \
             libvulkan-dev libegl-dev libgl-dev libgles-dev libdrm-dev libgbm-dev \
             libx11-dev libxext-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev \

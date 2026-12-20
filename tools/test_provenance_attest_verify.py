@@ -2909,11 +2909,26 @@ class LiveRepositoryTests(unittest.TestCase):
         self.assertNotIn("contents/${TRUSTED_LEDGER_PATH}?ref=${TRUSTED_REF}", raw)
         self.assertIn('--authority-revision "${AUTHORITY_SHA}"', raw)
 
-    def test_the_gate_is_documented_as_observation_mode(self) -> None:
-        """Enforcement stays off while context-name spoofing is unresolved."""
-        self.assertIn("OBSERVATION MODE", (ROOT / TRUSTED_WORKFLOW).read_text(encoding="utf-8"))
+    def test_the_summary_names_the_verdict_and_the_context_stays_unrequired(self) -> None:
+        """#4590: the summary said OBSERVATION MODE, not enforcement, but the Trusted CI verdict, which the
+        ruleset requires, fails a head whose attestation failed. The context itself stays out of the
+        ruleset while context-name spoofing is unresolved."""
+        import ci_trust_verdict  # noqa: PLC0415
+
+        raw = (ROOT / TRUSTED_WORKFLOW).read_text(encoding="utf-8")
+        self.assertNotIn("OBSERVATION MODE", raw)
+        self.assertNotIn("not enforcement", raw)
+        summary = " ".join(re.findall(r"(?m)^ +echo '> (.*)'$", raw))
+        self.assertIn("A failed attestation blocks the merge.", summary)
+        self.assertIn("The ruleset does not require this check by name", summary)
+        self.assertIn("It requires the Trusted CI verdict, which passes only when this job succeeded at the exact head",
+                      summary)
+        # What the summary says is what the verdict does: this workflow's job is one of its producers.
+        self.assertIn(("Trusted provenance attestation", TRUSTED_WORKFLOW),
+                      [(producer.context, producer.workflow) for producer in ci_trust_verdict.PRODUCERS])
         doc = (ROOT / "docs" / "PROVENANCE_MERGE_GATE.md").read_text(encoding="utf-8")
         self.assertIn("**3. Required status check — do not add it.**", doc)
+        self.assertNotIn("observation mode", doc.lower())
 
     def test_every_third_party_action_is_pinned_to_a_commit_sha(self) -> None:
         raw = (ROOT / TRUSTED_WORKFLOW).read_text(encoding="utf-8")
