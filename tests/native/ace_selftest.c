@@ -1730,10 +1730,16 @@ static void cell_display_rate(void) {
     CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K3, 1), clock / 3.0) &&
               rate_near(ace_display_rate_hz(ACE_RATE_K1, 1), clock),
           "smooth motion changes no class but 30 Hz");
+    /* #5089: smooth motion makes in-betweens for 30 Hz only, so a 15 Hz class still shows 14.985
+     * pictures a second with it on. */
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K4, 1), clock / 4.0),
+          "15 Hz with smooth motion asks 14.985: %f", (double)ace_display_rate_hz(ACE_RATE_K4, 1));
     const AceRate none[] = { ACE_RATE_NONE, ACE_RATE_STATIC, ACE_RATE_VARIABLE };
     for (unsigned i = 0; i < sizeof none / sizeof none[0]; i++)
-        CHECK(rate_near(ace_display_rate_hz(none[i], 0), clock), "%s asks the clock's 59.94: %f",
-              ace_rate_name(none[i]), (double)ace_display_rate_hz(none[i], 0));
+        for (int smooth = 0; smooth <= 1; smooth++)
+            CHECK(rate_near(ace_display_rate_hz(none[i], smooth), clock),
+                  "%s (smooth motion %s) asks the clock's 59.94: %f", ace_rate_name(none[i]),
+                  smooth ? "on" : "off", (double)ace_display_rate_hz(none[i], smooth));
 }
 
 static void cell_detector(void) {
