@@ -236,7 +236,11 @@ copied to the wrong place does not read as copied; the runner validates the requ
 guard counts, and complete two-record pair before that session qualifies.
 These partition-owned spans control for transfer size without assuming that
 unallocated VRAM is available to the probe. The probe itself does not promote
-results to public hardware evidence.
+results to public hardware evidence. The `0x800000` cell is **MEASURED** on
+2026-12-20 (PSP-3000, system software 6.61, XMB context, boot 334, `c25ed74c4`;
+both records PASS and acceptance-eligible): both APIs returned 0 and copied all
+8 MiB, slowest call 54.4 ms ([HARDWARE_ORACLE.md](../../../docs/HARDWARE_ORACLE.md#measured-to-date-index--exact-cells-only-do-not-generalize)).
+The `0x200000` and `0x400000` cells are not run.
 
 The existing runner can retain and validate one selected size after launching
 the PRX. Build one `dma-size-matrix-cell` PRX for a supported request and use

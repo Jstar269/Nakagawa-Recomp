@@ -5278,7 +5278,11 @@ class PspDmacProbeTests(unittest.TestCase):
         dmac = next(entry for entry in manifest["tests"] if entry["id"] == "PSP-DMAC-001")
         self.assertEqual(dmac["issues"], [23, 303])
         self.assertEqual(dmac["hardware_evidence"], "MEASURED")
-        self.assertEqual(len(dmac["case_ids"]), 43)
+        self.assertEqual(len(dmac["case_ids"]), 45)
+        # #303: the 8 MiB single-size cells measured on 2026-12-20 are cited.
+        for case in ("size-matrix-memcpy-0x00800000", "size-matrix-try-0x00800000"):
+            self.assertIn(case, dmac["case_ids"])
+            self.assertIn(case, dmac["evidence_cases"])
         self.assertIn("dma-invalid-tail-s0", dmac["diagnostic_case_ids"])
         self.assertIn("invalid-tail-s0-a-memcpy", dmac["case_ids"])
         self.assertIn("invalid-tail-b1-delta-0001", dmac["case_ids"])
