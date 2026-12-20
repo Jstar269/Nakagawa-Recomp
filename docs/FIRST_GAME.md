@@ -91,7 +91,7 @@ one. **About** shows the data folder in use and says when it is the portable one
 
 This guide writes player labels in mixed case. Buttons and some headings appear in capitals, so **Test this PC**
 appears as **TEST THIS PC**.
-For example, **Choose an .iso file** appears as CHOOSE AN .ISO FILE on the populated library.
+For example, **Choose a disc image** appears as CHOOSE A DISC IMAGE on the empty library.
 The library opens after the nickname prompt, if it appeared. In **Test this PC**, open **Nakagawa 3D Showcase**
 or **Nakagawa Breakout Showcase**. Choose **Play** on the demo's page. The Windows release ZIP includes both demos
 and they need no game ([`SHOWCASE.md`](SHOWCASE.md)). If you opened the wizard instead, choose **Skip to library**
@@ -122,10 +122,10 @@ On an empty library, use the setup wizard:
 6. Choose **Copy files and continue**. Wait while **Copying the game's files** is open. When copying succeeds, the
    library opens with the game's card.
 
-**If the library already lists games**, open **Add a disc image you own** and choose **Choose an .iso file**.
-On an empty library you can use **Choose a disc image** instead. You can also drop the `.iso` onto either library
-view. On **Game found**, check the title and **UCUS98701**, then choose **Add to library**. On a fresh copy of this
-supported disc the player opens **Copying the game's files**, then returns to the library.
+**If the library already lists games**, open **Add a disc image you own** and choose **Choose a disc image**.
+On an empty library you can use the **Choose a disc image** button instead. You can also drop the `.iso` onto either
+library view. On **Game found**, check the title and **UCUS98701**, then choose **Add to library**. On a fresh copy
+of this supported disc the player opens **Copying the game's files**, then returns to the library.
 
 The player finds the game from the disc's `PARAM.SFO` and decrypts the game's encrypted program files from your own
 disc, on your PC. You do not need to extract the ISO or supply an `EBOOT.elf` for this disc. If it names a file it

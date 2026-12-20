@@ -25,8 +25,8 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    can lose the library and saves. On a new profile, if **Choose a nickname** appears, choose **Skip** to keep
    **Player**, or enter one and choose **Done**. The library opens with no games until you add one.
 2. **Add your disc on both copies.** Keep the same disc image on your PC and a copy your handheld can read.
-   On an empty library, choose **Choose a disc image**; on a populated library, use **Choose an .iso file**
-   on **Add a disc image you own**. Pick the image and wait for the disc check. Check the title and disc ID,
+   Choose **Choose a disc image**: the button on an empty library, or the line on **Add a disc image you own**
+   once the library lists games. Pick the image and wait for the disc check. Check the title and disc ID,
    then choose **Add to library** if offered, and let any copying finish. A supported disc that is ready to
    add shows **Game found**. An untested disc can show **Not tested yet** and still offer **Add to library**.
    If the card shows **Needs your files**, that disc cannot be added on Android yet because its folder is
@@ -1210,8 +1210,8 @@ translation, with no "isn't responding" dialog; on a device it is not yet measur
 The system document picker can supply a display name independently of its document ID. The
 launcher uses that name and checks the provider's declared length when one is available,
 including for a non-seekable stream. The disc wizard and the library's disc picker show the same copy and
-local write-check progress. In the library, use **Choose a disc image** when it is empty or **Choose an .iso file**
-on the **Add a disc image you own** card when it already lists games.
+local write-check progress. In the library, use **Choose a disc image**: the button when it is empty, or the line on the
+**Add a disc image you own** card when it already lists games.
 
 **Choose font files** takes several documents in one pick, at most 64; a larger pick is refused
 whole, by its count, before anything is copied. Each picked PGF is copied to the launcher's own
