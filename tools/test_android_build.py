@@ -1112,8 +1112,9 @@ class AndroidAppContractTests(unittest.TestCase):
     def test_the_apk_licence_check_refuses_a_missing_empty_truncated_or_changed_text(self) -> None:
         """apk_licence_problems on a constructed APK passes a complete one and names each defect of
         one text. AndroidApkLicenceTextTests runs the same check on a built APK, only when
-        NK_ANDROID_EXPORT_APK names one (it skips otherwise, and hosted CI does not build one for
-        it); without NK_ANDROID_DEPS_DIR it checks the SDL3_ttf texts present and not empty only."""
+        NK_ANDROID_EXPORT_APK names one (it skips otherwise; hosted CI's android_build job names the
+        APK it builds); without NK_ANDROID_DEPS_DIR it checks the SDL3_ttf texts present and not
+        empty only."""
         unpinned = apk_expected_licence_texts(None)
         # The inventory is the project's root documents and the SDL3_ttf texts, from their own
         # files: nothing the Gradle script stages adds to it or changes its bytes.
@@ -1163,6 +1164,43 @@ class AndroidAppContractTests(unittest.TestCase):
         # A staging that copies CREDITS.md under NOTICE.md's name ships the wrong notice.
         swapped = {**complete, "NOTICE.md": complete["CREDITS.md"]}
         self.assertEqual(apk_licence_problems(apk(swapped), complete), ["NOTICE.md: not the expected text"])
+
+    def test_the_export_route_and_the_apk_licence_check_never_pass_on_nothing_when_required(self) -> None:
+        """#4644, #4977: hosted CI runs both on the APK it builds, with NK_ANDROID_EXPORT_REQUIRED=1, so a
+        lost APK, NDK or SDL3_ttf checkout fails the step instead of reporting NOT_RUN. Without the
+        variable each still reports NOT_RUN and why, as on a PC without an Android toolchain."""
+        route = (AndroidPackageExportRouteTests,
+                 "test_a_pc_build_for_android_writes_the_inbox_and_keeps_the_pc_package")
+        licence = (AndroidApkLicenceTextTests, "test_the_apk_carries_every_licence_text_byte_for_byte")
+        with tempfile.TemporaryDirectory(prefix="nk-android-export-") as scratch:
+            empty = Path(scratch) / "no sdk"
+            empty.mkdir()
+            apk = Path(scratch) / "app-debug.apk"
+            apk.write_bytes(b"")
+            # No NDK anywhere the build looks for one.
+            no_ndk = {"ANDROID_NDK_HOME": "", "ANDROID_NDK_ROOT": "", "ANDROID_HOME": "", "ANDROID_SDK_ROOT": "",
+                      "LOCALAPPDATA": str(empty), "HOME": str(empty)}
+            cases = (
+                (route, {ANDROID_EXPORT_APK: ""}, f"{ANDROID_EXPORT_APK} names no arm64 Nakagawa APK"),
+                (route, {ANDROID_EXPORT_APK: str(apk), **no_ndk}, "ANDROID_NDK_MISSING: "),
+                (licence, {ANDROID_EXPORT_APK: ""}, f"{ANDROID_EXPORT_APK} names no Nakagawa APK"),
+            )
+            for (case_class, name), env, reason in cases:
+                with self.subTest(test=case_class.__name__, reason=reason):
+                    result, _ = _run_alignment_case(case_class, name, {**env, ANDROID_EXPORT_REQUIRED: ""})
+                    self.assertEqual((result.failures, result.errors), ([], []))
+                    self.assertEqual(len(result.skipped), 1)
+                    self.assertTrue(result.skipped[0][1].startswith(f"NOT_RUN: {reason}"), result.skipped[0][1])
+                    result, _ = _run_alignment_case(case_class, name, {**env, ANDROID_EXPORT_REQUIRED: "1"})
+                    self.assertEqual((len(result.failures), result.errors, result.skipped), (1, [], []))
+                    self.assertIn(f"{ANDROID_EXPORT_REQUIRED}=1: {reason}", result.failures[0][1])
+            # Required, the licence check also needs the pinned checkout: without it the SDL3_ttf texts
+            # would be checked present and not empty only. It fails before it reads the APK.
+            result, _ = _run_alignment_case(*licence, {ANDROID_EXPORT_APK: str(apk), ANDROID_DEPS_DIR: "",
+                                                       ANDROID_EXPORT_REQUIRED: "1"})
+            self.assertEqual((len(result.failures), result.errors, result.skipped), (1, [], []))
+            self.assertIn(f"{ANDROID_EXPORT_REQUIRED}=1: {ANDROID_DEPS_DIR} names no pinned SDL3_ttf checkout",
+                          result.failures[0][1])
 
     @staticmethod
     def _sdl_orientation_request(hint: str, resizable: bool) -> str:
@@ -3253,8 +3291,20 @@ class AndroidPackageExportTests(unittest.TestCase):
 
 
 # A local run of the whole export route: the arm64 Nakagawa APK whose libSDL3.so the package
-# links, and the NDK (found as the build finds it). Without them the route reports NOT_RUN.
+# links, and the NDK (found as the build finds it). Without them the route reports NOT_RUN. Hosted
+# CI's android_build job names the APK it built and sets NK_ANDROID_EXPORT_REQUIRED=1 (#4644,
+# #4977), which turns a missing input of this route or of the APK licence check into a failure.
 ANDROID_EXPORT_APK = "NK_ANDROID_EXPORT_APK"
+ANDROID_EXPORT_REQUIRED = "NK_ANDROID_EXPORT_REQUIRED"
+
+
+def _export_not_run(case: unittest.TestCase, reason: str) -> NoReturn:
+    """Report an export route or APK licence check that cannot run: a skip that says NOT_RUN and
+    why, or with NK_ANDROID_EXPORT_REQUIRED=1 a failure, so a required check never passes by
+    checking nothing."""
+    if os.environ.get(ANDROID_EXPORT_REQUIRED) == "1":
+        case.fail(f"{ANDROID_EXPORT_REQUIRED}=1: {reason}")
+    case.skipTest(f"NOT_RUN: {reason}")
 
 
 class AndroidPackageExportRouteTests(unittest.TestCase):
@@ -3265,11 +3315,11 @@ class AndroidPackageExportRouteTests(unittest.TestCase):
 
         apk = os.environ.get(ANDROID_EXPORT_APK)
         if not apk:
-            self.skipTest(f"NOT_RUN: {ANDROID_EXPORT_APK} names no arm64 Nakagawa APK")
+            _export_not_run(self, f"{ANDROID_EXPORT_APK} names no arm64 Nakagawa APK")
         try:
             clang = nk_cli._resolve_android_ndk_clang(None, os.environ)
         except nk_cli.PackageBuildError as exc:
-            self.skipTest(f"NOT_RUN: {exc}")
+            _export_not_run(self, str(exc))
         import test_player_package_route as route  # noqa: PLC0415
 
         temporary = tempfile.TemporaryDirectory(prefix="nk-android-export-route-")
@@ -3349,15 +3399,19 @@ ANDROID_DEPS_DIR = "NK_ANDROID_DEPS_DIR"
 class AndroidApkLicenceTextTests(unittest.TestCase):
     """A built APK carries every licence text, byte for byte (#4541). It runs only when
     NK_ANDROID_EXPORT_APK names an APK built from this checkout (`gradle -p android assembleDebug
-    -Pnk.abis=arm64-v8a`) and skips otherwise; hosted CI does not run it yet. It needs only the
-    APK, so a host without the NDK still runs it. The SDL3_ttf texts are checked byte for byte
-    when NK_ANDROID_DEPS_DIR names the pinned checkout, and present and not empty without it."""
+    -Pnk.abis=arm64-v8a`) and skips otherwise; hosted CI's android_build job runs it on the APK it
+    builds (#4644). It needs only the APK, so a host without the NDK still runs it. The SDL3_ttf
+    texts are checked byte for byte when NK_ANDROID_DEPS_DIR names the pinned checkout, and present
+    and not empty without it; NK_ANDROID_EXPORT_REQUIRED=1 requires that checkout too."""
 
     def test_the_apk_carries_every_licence_text_byte_for_byte(self) -> None:
         apk = os.environ.get(ANDROID_EXPORT_APK)
         if not apk:
-            self.skipTest(f"NOT_RUN: {ANDROID_EXPORT_APK} names no Nakagawa APK")
+            _export_not_run(self, f"{ANDROID_EXPORT_APK} names no Nakagawa APK")
         deps = os.environ.get(ANDROID_DEPS_DIR)
+        if not deps and os.environ.get(ANDROID_EXPORT_REQUIRED) == "1":
+            self.fail(f"{ANDROID_EXPORT_REQUIRED}=1: {ANDROID_DEPS_DIR} names no pinned SDL3_ttf checkout, so its "
+                      "texts would be checked present and not empty only")
         expected = apk_expected_licence_texts(Path(deps) if deps else None)
         self.assertEqual(apk_licence_problems(Path(apk), expected), [])
 

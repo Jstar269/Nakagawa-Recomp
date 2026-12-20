@@ -838,6 +838,19 @@ address, to tell an API 29 device from API 30. Any other unresolved weak symbol 
 skipping. The packages are not kept and nothing runs them: this is compile and link evidence for
 two synthetic fixtures, not a device result.
 
+Two more checks then run on the APK the job built, each with `NK_ANDROID_EXPORT_REQUIRED=1`, which
+turns a missing input into a failure instead of a `NOT_RUN` skip, and each step passes only on
+unittest's bare `OK`. `AndroidApkLicenceTextTests` compares every licence text in the APK, byte for
+byte, with the project's root documents and with the SDL3_ttf texts of the pinned checkout Gradle
+fetched (`NK_ANDROID_DEPS_DIR`, [#4644](https://github.com/Jstar269/nakagawa-recomp/issues/4644)).
+`AndroidPackageExportRouteTests` runs Build for Android's export route end to end
+(`tools/nk_cli.py build-package --target android`,
+[#4977](https://github.com/Jstar269/nakagawa-recomp/issues/4977)): a source-owned title built with
+the pinned NDK against the APK's `libSDL3.so` and written to the folder the phone imports, then
+exported again for a copy of the APK whose `libSDL3.so` differs, which must relink. The step names
+the pinned NDK in `ANDROID_NDK_HOME`, because the runner image's own value names another version
+and the build looks there first. Neither check runs anything on a device.
+
 The full-tree pre-commit run retains the publication audit and the Betterleaks
 current-tree scan; the hook runs Betterleaks in directory mode over the files it
 is given (every tracked file under `--all-files`, the staged files at the commit

@@ -2482,6 +2482,68 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertIn(f"sysroot/usr/lib/aarch64-linux-android/{min_sdk}", check)
         self.assertIn("-m unittest -v tools.test_android_build.AndroidShowcaseBuildTests", check)
 
+    APK_STEPS: ClassVar[dict[str, str]] = {
+        # #4644: the APK licence-text check, and #4977: the Build for Android export route.
+        "Check the licence texts in the debug APK": "AndroidApkLicenceTextTests",
+        "Run the Build for Android export route": "AndroidPackageExportRouteTests",
+    }
+
+    def test_job_runs_the_licence_check_and_the_export_route_on_the_apk_it_built(self) -> None:
+        """#4644, #4977: both tests reported NOT_RUN in every hosted run, because no job named an APK.
+        The job now runs each on the APK it built, after the showcase check, required: a missing input
+        fails the test, and the step passes only on unittest's bare OK, so no skip is reported green."""
+        block = _ci_job_blocks()["android_build"]
+        text = "\n".join(block)
+        positions = [_ci_step_index(block, name) for name in
+                     ("Build the Android launcher APK for arm64-v8a", "Check the showcase title libraries",
+                      *self.APK_STEPS)]
+        self.assertEqual(positions, sorted(positions))
+        apk = 'NK_ANDROID_EXPORT_APK="$GITHUB_WORKSPACE/android/app/build/outputs/apk/debug/app-debug.apk"'
+        self.assertIn("path: android/app/build/outputs/apk/debug/app-debug.apk", text)
+        for name, test_class in self.APK_STEPS.items():
+            with self.subTest(step=name):
+                step = _named_step(text, name)
+                fields = _step_fields(step)
+                self.assertNotIn("if", fields)
+                self.assertNotIn("continue-on-error", fields)
+                self.assertIn('NK_ANDROID_EXPORT_REQUIRED: "1"', step)
+                script = _step_script(step)
+                self.assertIn("set -euo pipefail", script)
+                self.assertIn(apk, script)
+                self.assertIn(f"python3 -m unittest -v tools.test_android_build.{test_class} 2>&1 | tee", script)
+        licence = _step_script(_named_step(text, "Check the licence texts in the debug APK"))
+        # The SDL3_ttf texts are checked byte for byte against the checkout Gradle fetched.
+        self.assertIn('"-Pnk.depsDir=$RUNNER_TEMP/android-deps"', self.job)
+        self.assertIn('NK_ANDROID_DEPS_DIR="$RUNNER_TEMP/android-deps"', licence)
+        export = _step_script(_named_step(text, "Run the Build for Android export route"))
+        # The pinned NDK, not the runner image's ANDROID_NDK_HOME, which the build would look at first.
+        self.assertIn(f'ndk_version={self._pinned()["ndk"]}', export)
+        self.assertIn('ndk="$ANDROID_HOME/ndk/$ndk_version"', export)
+        self.assertIn('ANDROID_NDK_HOME="$ndk" ANDROID_NDK_ROOT="$ndk"', export)
+        self.assertIn('ANDROID_SDL3_INCLUDE="$RUNNER_TEMP/android-deps/SDL/include"', export)
+
+    def test_the_apk_steps_pass_only_on_a_bare_ok(self) -> None:
+        """Each APK step runs with python3 replaced by unittest's last line for each outcome: a skip that
+        reached the end anyway, a failure or an error fails the step, and only a bare OK passes."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        text = "\n".join(_ci_job_blocks()["android_build"])
+        outcomes = {"OK": 0, "OK (skipped=1)": 1, "FAILED (failures=1)": 1, "FAILED (errors=1)": 1}
+        for name in self.APK_STEPS:
+            script = _step_script(_named_step(text, name))
+            for last, status in outcomes.items():
+                with self.subTest(step=name, last=last), tempfile.TemporaryDirectory(prefix="apk step ") as tmp:
+                    failed = last.startswith("FAILED")
+                    stub = f'python3() {{ printf "Ran 1 test\\n\\n%s\\n" "{last}"; return {int(failed)}; }}\n'
+                    env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "GITHUB_WORKSPACE": _bash_path(tmp),
+                           "ANDROID_HOME": _bash_path(tmp)}
+                    done = subprocess.run([bash, "--noprofile", "--norc", "-e", "-c", stub + script], env=env,
+                                          capture_output=True, text=True, timeout=60)
+                    self.assertEqual(done.returncode, status, done.stdout + done.stderr)
+                    if last == "OK (skipped=1)":
+                        self.assertIn("must run without a skip", done.stderr)
+
     def test_ci_required_reads_the_android_build(self) -> None:
         required_job = "\n".join(_ci_job_blocks()["ci_required"])
         self.assertRegex(required_job, r"needs: \[[^\]]*\bandroid_build\b[^\]]*\]")

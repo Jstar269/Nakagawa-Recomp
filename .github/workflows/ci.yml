@@ -3501,6 +3501,47 @@ jobs:
           NK_ANDROID_NDK_STUB_DIR="$sysroot/usr/lib/aarch64-linux-android/29" \
             python3 -m unittest -v tools.test_android_build.AndroidShowcaseBuildTests
 
+      # #4644: every licence text the APK carries is checked on the APK this job built, byte for byte
+      # against its source: the project's root documents from the checkout, and the SDL3_ttf texts
+      # from the pinned checkout Gradle fetched (nk.depsDir). NK_ANDROID_EXPORT_REQUIRED turns a
+      # missing APK or checkout into a failure instead of a skip, and a bare OK rules out any other skip.
+      - name: Check the licence texts in the debug APK
+        env:
+          NK_ANDROID_EXPORT_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/apk-licence-texts.log"
+          NK_ANDROID_EXPORT_APK="$GITHUB_WORKSPACE/android/app/build/outputs/apk/debug/app-debug.apk" \
+          NK_ANDROID_DEPS_DIR="$RUNNER_TEMP/android-deps" \
+            python3 -m unittest -v tools.test_android_build.AndroidApkLicenceTextTests 2>&1 | tee "$log"
+          if ! tail -n 1 "$log" | grep -qx 'OK'; then
+            echo "the APK licence check must run without a skip" >&2
+            exit 1
+          fi
+
+      # #4977: Build for Android's export route end to end (tools/nk_cli.py build-package --target
+      # android), as a user's PC runs it: a source-owned title built with the pinned NDK against this
+      # APK's libSDL3.so, written to the folder the phone imports while the PC package is kept, then
+      # exported again for an APK whose libSDL3.so differs, which must relink. The runner image's own
+      # ANDROID_NDK_HOME names another NDK and the build looks there first, so the step names the
+      # pinned one. As in the step above, a missing input fails and a bare OK rules out a skip.
+      - name: Run the Build for Android export route
+        env:
+          NK_ANDROID_EXPORT_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          ndk_version=30.0.16248370
+          ndk="$ANDROID_HOME/ndk/$ndk_version"
+          log="$RUNNER_TEMP/android-export-route.log"
+          NK_ANDROID_EXPORT_APK="$GITHUB_WORKSPACE/android/app/build/outputs/apk/debug/app-debug.apk" \
+          ANDROID_NDK_HOME="$ndk" ANDROID_NDK_ROOT="$ndk" \
+          ANDROID_SDL3_INCLUDE="$RUNNER_TEMP/android-deps/SDL/include" \
+            python3 -m unittest -v tools.test_android_build.AndroidPackageExportRouteTests 2>&1 | tee "$log"
+          if ! tail -n 1 "$log" | grep -qx 'OK'; then
+            echo "the Build for Android export route must run without a skip" >&2
+            exit 1
+          fi
+
   windows_runtime:
     name: Windows runtime compile gate (${{ matrix.group }})
     runs-on: windows-2025
