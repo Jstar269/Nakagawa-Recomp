@@ -709,6 +709,12 @@ target_compile_definitions(test_package_builder PRIVATE
 if(WIN32)
     target_link_libraries(test_package_builder PRIVATE winhttp bcrypt)
 endif()
+# The refused-stop case wraps kill (#4613), as the Makefile's PACKAGE_BUILDER_WRAP_KILL does;
+# MSVC's and Apple's linkers have no --wrap, so there the test prints a SKIP for that case.
+if(NOT MSVC AND NOT APPLE)
+    target_compile_definitions(test_package_builder PRIVATE NK_TEST_WRAP_KILL)
+    target_link_options(test_package_builder PRIVATE "-Wl,--wrap=kill")
+endif()
 # The test resolves the CLI relative to the working directory, so it must run
 # from the repository root (where tools/nk_cli.py lives), not from the build dir.
 add_test(NAME package_builder_test COMMAND test_package_builder)
