@@ -4344,9 +4344,6 @@ def _synthetic(label: str, n: int) -> bytes:
     return hashlib.sha256(b"nk5126 synthetic " + label.encode("ascii")).digest()[:n]
 
 
-def _xor(a: bytes, b: bytes) -> bytes:
-    return bytes(x ^ y for x, y in zip(a, b, strict=True))
-
 
 def per_console_key(seed_key: bytes, fuse_id: bytes) -> bytes:
     """KIRK's seed-1 key (commands 5 and 8) from a Fuse ID, written from psdevwiki's
@@ -4466,6 +4463,10 @@ class TestConsoleBoundDrm(unittest.TestCase):
     independent Python reference above, so the C side is checked against it: the
     right Fuse ID decrypts, a wrong one fails the MAC, a missing one is refused by
     name, a malformed console file adds nothing, and no output carries the value."""
+
+    tmp: Path
+    values: dict[str, bytes]
+    exe: Path
 
     FUSE = _synthetic("fuse id", 8)
     OTHER_FUSE = _synthetic("another console", 8)
