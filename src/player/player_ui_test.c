@@ -1587,6 +1587,28 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
         app->prerequisite_job_started = true;
         player_app_prereq_update_progress(app, "Synthetic tool", 30, 100, 30, 100);
     }
+    if (t->mode && getenv("NK_UI_TEST_QUEUE_TOOLS_CANCELLED") && app->game_count >= 2 &&
+        player_app_prereq_begin(app, 0, false, true)) {
+        /* #4733: what the build queue's own start leaves on Windows when its first game has
+           no build tools: that entry active with no build, and the tools question for it.
+           Back on the question cancels it, and the queue's next step pauses the queue. No
+           build or download runs. */
+        PlayerRebuildQueue *queue = &app->rebuild_queue;
+        memset(queue, 0, sizeof(*queue));
+        for (int i = 0; i < 2; i++) {
+            snprintf(queue->entries[i].disc_id, sizeof(queue->entries[i].disc_id), "%.*s",
+                     (int)sizeof(queue->entries[i].disc_id) - 1, app->games[i].disc_id);
+            queue->entries[i].state = i == 0 ? PLAYER_REBUILD_ACTIVE : PLAYER_REBUILD_PENDING;
+            queue->entries[i].kind = PLAYER_QUEUE_BUILD;
+        }
+        queue->count = 2;
+        queue->active = true;
+        app->prerequisites.from_queue = true;
+        player_app_prereq_cancel(app);
+        printf("[PLAYER_UI_TEST] queue_tools_cancelled first=%s second=%s phase=%d\n",
+               queue->entries[0].disc_id, queue->entries[1].disc_id,
+               (int)app->prerequisites.phase);
+    }
     if (t->error_code) {
         if (strcmp(t->error_code, "CLI_NOT_FOUND") == 0) {
             player_app_set_cli_not_found_error(app, "Back to library",
@@ -2434,11 +2456,37 @@ static void player_ui_test_report_about_text(void) {
     fflush(stdout);
 }
 
+/* #4733: the text the build queue screen drew, so a run can read its lead line as the queue
+   is reordered or emptied. */
+static void player_ui_test_report_queue_text(const PlayerApp *app) {
+    static uint64_t last_hash;
+    static bool drawn;
+    uint64_t hash;
+    if (g_ui_test_next_ui == NULL ||
+        player_ui_nk_test_route(g_ui_test_next_ui) != PLAYER_UI_ROUTE_QUEUE) {
+        last_hash = 0u;
+        drawn = false;
+        return;
+    }
+    /* The screen it opened from drew the frame the route changed on. */
+    if (!drawn) {
+        drawn = true;
+        return;
+    }
+    const char *text = player_ui_test_drawn_text(&hash);
+    if (hash == last_hash) return;
+    last_hash = hash;
+    printf("[PLAYER_UI_TEST] queue_text count=%d paused=%d text=%s\n", app->rebuild_queue.count,
+           app->rebuild_queue.paused ? 1 : 0, text);
+    fflush(stdout);
+}
+
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
                               bool running, const char *invalid_disc_message) {
     if (t->mode) {
         player_ui_test_report_update_text(app);
         player_ui_test_report_about_text();
+        player_ui_test_report_queue_text(app);
         t->frame++;
         player_ui_test_report_list_order(app);
         uint64_t validations = player_app_ui_test_validation_calls();
