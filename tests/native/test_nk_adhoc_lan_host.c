@@ -1244,6 +1244,102 @@ static void test_slow_pdp_reader(void) {
     rig_stop(&r);
 }
 
+/* Takes every datagram waiting on a real client's PDP socket: each must come from MAC_A's port
+ * 0x5000, carry the next round in its first four bytes and `peer` in its fifth. */
+static void take_rounds(NkAdhocTransport *t, int h, uint8_t peer, unsigned *got, unsigned *wrong) {
+    static uint8_t buf[NK_RELAY_PDP_MAX];
+    for (;;) {
+        uint8_t mac[6];
+        uint16_t port = 0u;
+        uint32_t len = 0u;
+        if (t->ops->pdp_recv(t, h, mac, &port, buf, sizeof buf, &len) != NK_NET_OK) return;
+        const unsigned round = (unsigned)buf[0] | (unsigned)buf[1] << 8 | (unsigned)buf[2] << 16;
+        if (len == NK_RELAY_PDP_MAX && memcmp(mac, MAC_A, 6) == 0 && port == 0x5000u && round == *got &&
+            buf[4] == peer)
+            (*got)++;
+        else
+            (*wrong)++;
+    }
+}
+
+/* One player's single PDP socket sends to three others, one datagram each per round, as a game's
+ * broadcast does (#4951). The protocol keys a PDP stream by MAC and port, so that socket is one
+ * connection to the host whatever the number of receivers; each receiver has its own queue there.
+ * The third receiver never reads: datagrams to it are dropped and it is then disconnected, while
+ * the other two get every datagram, in order, and nobody else is disconnected. */
+static void test_one_slow_peer_of_three(void) {
+    NkLanHostLimits lim;
+    memset(&lim, 0, sizeof lim);
+    lim.slow_ms = 300u;
+    lim.data_frames_per_s = 1000000u;
+    lim.data_bytes_per_s = 0x7fffffffu;
+    Rig r;
+    if (!rig_start(&r, &lim)) return;
+    const uint8_t *macs[3] = {MAC_A, MAC_B, MAC_C};
+    static const char *const nicks[3] = {"Sender", "Two", "Three"};
+    NkAdhocTransport *t[3];
+    for (unsigned i = 0u; i < 3u; i++) {
+        t[i] = rig_client(&r);
+        CHECK(t[i] && t[i]->ops->login(t[i], macs[i], nicks[i], PRODUCT) == NK_NET_OK, "player %u logs in", i);
+        if (!t[i]) {
+            rig_stop(&r);
+            return;
+        }
+    }
+    SPIN_UNTIL(&r, stats(&r).players == 3u, 3000u);
+    Raw d, pd;
+    CHECK(raw_login(&r, &d, MAC_D, "Sleeper", PRODUCT, 0u), "the sleeper logs in");
+    int ph[3];
+    for (unsigned i = 0u; i < 3u; i++) ph[i] = t[i]->ops->pdp_open(t[i], 0x5000u);
+    raw_data(&r, &pd, NK_RELAY_INIT_PDP, MAC_D, nk_relay_port_out(0x5000u, NK_RELAY_PORT_OFFSET), NULL, 0u, 0u,
+             2048);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 4u, 2000u);
+    rig_spin(&r, 30u);
+    CHECK(stats(&r).data_conns == 4u, "four PDP sockets on port 0x5000");
+
+    static uint8_t msg[NK_RELAY_PDP_MAX];
+    memset(msg, 0x5a, sizeof msg);
+    const uint8_t *to[3] = {MAC_B, MAC_C, MAC_D};
+    unsigned rounds = 0u, send_failed = 0u, after_close = 0u;
+    unsigned got[2] = {0u, 0u}, wrong[2] = {0u, 0u};
+    const uint64_t end = test_now_ms() + 3000u;
+    /* Rounds until the sleeper is disconnected, and twenty more after it. */
+    while (test_now_ms() < end && after_close < 20u) {
+        msg[0] = (uint8_t)rounds;
+        msg[1] = (uint8_t)(rounds >> 8);
+        msg[2] = (uint8_t)(rounds >> 16);
+        for (unsigned k = 0u; k < 3u; k++) {
+            msg[4] = (uint8_t)k;
+            if (t[0]->ops->pdp_send(t[0], ph[0], to[k], 0x5000u, msg, sizeof msg) != NK_NET_OK) send_failed++;
+        }
+        rounds++;
+        rig_pump(&r);
+        take_rounds(t[1], ph[1], 0u, &got[0], &wrong[0]);
+        take_rounds(t[2], ph[2], 1u, &got[1], &wrong[1]);
+        if (stats(&r).closed_slow > 0u) after_close++;
+        test_sleep_ms(1u);
+    }
+    SPIN_UNTIL(&r,
+               (take_rounds(t[1], ph[1], 0u, &got[0], &wrong[0]), take_rounds(t[2], ph[2], 1u, &got[1], &wrong[1]),
+                got[0] == rounds && got[1] == rounds),
+               2000u);
+    const NkLanHostStats s = stats(&r);
+    CHECK(send_failed == 0u, "the sender's %u sends all succeed (%u failed)", 3u * rounds, send_failed);
+    CHECK(s.pdp_dropped_full > 0u, "datagrams to the receiver that never reads are dropped (%u)", s.pdp_dropped_full);
+    CHECK(s.closed_slow == 1u, "the receiver that never reads is disconnected (%u)", s.closed_slow);
+    CHECK(got[0] == rounds && wrong[0] == 0u, "Two gets all %u datagrams in order (%u, %u wrong)", rounds, got[0],
+          wrong[0]);
+    CHECK(got[1] == rounds && wrong[1] == 0u, "Three gets all %u datagrams in order (%u, %u wrong)", rounds,
+          got[1], wrong[1]);
+    CHECK(s.pdp_delivered + s.pdp_dropped_full + s.pdp_no_receiver == 3u * rounds,
+          "every datagram is delivered, dropped at the full receiver, or finds it gone");
+    CHECK(s.closed_flood == 0u && s.data_conns == 3u && s.players == 4u,
+          "the sender and the two readers stay connected (%u data, %u players)", s.data_conns, s.players);
+    raw_close(&pd);
+    raw_close(&d);
+    rig_stop(&r);
+}
+
 /* ---- a stream end with blocks still queued to it ------------------------------------------- */
 
 #define DRAIN_BLOCK 4096u
@@ -1514,6 +1610,7 @@ int main(void) {
     test_slow_lobby_reader();
     test_hostile_data();
     test_slow_pdp_reader();
+    test_one_slow_peer_of_three();
     test_stream_drain(true);
     test_stream_drain(false);
     test_limits();
