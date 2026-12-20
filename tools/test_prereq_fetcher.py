@@ -2397,6 +2397,13 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         shipped = seam[seam.index("#else /* shipped player: the hooks do nothing */"):]
         self.assertIn("static inline PlayerUiTestHttpRequest player_ui_test_achievements_transport"
                       "(void) {\n    return NULL;\n}", shipped)
+        # A UI regression build's seam is the one that answers from files, never NULL: a NULL
+        # there would send the leg through WinHTTP on Windows (#5286).
+        ui_test = (REPO_ROOT / "src" / "player" / "player_ui_test.c").read_text(encoding="utf-8")
+        self.assertIn("PlayerUiTestHttpRequest player_ui_test_achievements_transport(void) {\n"
+                      "    return player_ach_test_request;\n}", ui_test)
+        self.assertRegex(ui_test, r"\nstatic bool player_ach_test_request\(void \*options, "
+                                  r"const char \*url, const char \*allowed_hosts,")
         self.assertCountEqual(uses, ["package_builder_native_transport_request",
                                      "package_builder_native_transport_request",
                                      "package_builder_native_transport_request",
@@ -2584,9 +2591,12 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         for op in ("read", "write", "delete"):
             wrapper = main[main.index(f"static bool player_ach_credential_{op}("):]
             wrapper = wrapper[:wrapper.index("\n}\n")]
-            self.assertIn("return PLAYER_UI_TEST_BUILD", wrapper)
-            self.assertIn(f"player_ui_test_credential_{op}(", wrapper)
-            self.assertIn(f"nk_platform_credential_{op}(k_ach_credential_target", wrapper)
+            # The UI regression build takes the run's memory and the shipped player the
+            # platform's store, in that order: swapped arms would write a UI run's synthetic
+            # token to the PC's store (#5286).
+            self.assertRegex(wrapper, rf"return PLAYER_UI_TEST_BUILD\s*"
+                                      rf"\?\s*player_ui_test_credential_{op}\([^?:]*\)\s*"
+                                      rf":\s*nk_platform_credential_{op}\(k_ach_credential_target")
         self.assertEqual(len(re.findall(r"\bnk_platform_credential_(?:read|write|delete)\(", main)),
                          3)
         # The queue is one account's, so the user's Sign out discards what is still waiting
