@@ -1008,7 +1008,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "prereq_items=%zu prereq_bytes=%llu game_running=%d build_stage=%d "
            "running=%d pixels=%016llx "
            "render_ns=%llu package_validations=%llu "
-           "online_mode=%d developer_mode=%d online_play=%d online_play_server=%s "
+           "developer_mode=%d online_play=%d online_play_server=%s "
            "dev_log_lines=%zu next_primary=%d next_primary_label=%s next_detail=%s "
            "next_preflight=%s next_preflight_code=%s next_preflight_detail=%s "
            "next_preflight_action=%s next_build_built=%d "
@@ -1080,7 +1080,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            (unsigned long long)player_ui_test_frame_hash(renderer),
            (unsigned long long)render_elapsed_ns,
            (unsigned long long)validation_calls,
-           app->settings.online_mode ? 1 : 0, app->settings.developer_mode ? 1 : 0,
+           app->settings.developer_mode ? 1 : 0,
            app->settings.online_play ? 1 : 0,
            app->settings.online_play_server[0] ? app->settings.online_play_server : "none",
            player_dev_log_count(app), next_primary, next_primary_label, next_detail,

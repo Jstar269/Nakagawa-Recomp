@@ -3031,7 +3031,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         const bool rows_open = nk_ui_begin_container(ui, SET_ID_ONLINE_ROWS, &rows_scroll, NULL);
         if (rows_open && scr_wizard_box_begin(ui, 0u)) {
             /* Discord status shows when this build can show it, or while it is stored On
-               (so it can be turned off), as the Online mode row does (#2007). */
+               (so it can be turned off), as the other stored-On rows do (#2007). */
             bool discord_row = model->discord_available || model->discord_presence;
             const char *discord_sentence = model->discord_available
                 ? SCR_DISCORD_SENTENCE : SCR_DISCORD_STORED_ON_SENTENCE;
@@ -3047,12 +3047,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                opens its card, as Online play's switch does. */
             const char *local_play_sentence =
                 safe_text(model->local_play_sentence, NK_UI_STR(SETTINGS_LOCAL_PLAY_OFF_SENTENCE));
-            WizardRow rows[12]; /* includes Online mode, Discord status, Show news and the account row */
+            WizardRow rows[12]; /* includes Discord status, Show news and the account row */
             size_t row_count = 0u;
-            if (model->online_mode) {
-                rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_ONLINE_MODE), NK_UI_STR(SETTINGS_ON),
-                                                SCR_ONLINE_STORED_ON_SENTENCE};
-            }
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_DEVELOPER_MODE),
                                             settings_on_off(model->developer_mode),
                                             WIZARD_DEVELOPER_SENTENCE};
@@ -3118,15 +3114,6 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT;
             }
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_CHEAT_DB;
-            if (model->online_mode) {
-                column.down = PLAYER_UI_ID_SETTINGS_DEVELOPER;
-            }
-            if (model->online_mode &&
-                scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_ONLINE_MODE, SET_ID_TEXT + 0x80u,
-                                  NK_UI_STR(SETTINGS_ONLINE_MODE), SCR_ONLINE_STORED_ON_SENTENCE, true,
-                                  inner - 32.0f, &column)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_ONLINE);
-            }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_DEVELOPER);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_DEVELOPER, SET_ID_TEXT + 0x90u,
                               NK_UI_STR(SETTINGS_DEVELOPER_MODE), WIZARD_DEVELOPER_SENTENCE,
