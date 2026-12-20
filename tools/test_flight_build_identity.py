@@ -1184,18 +1184,21 @@ class IncrementalIdentityTests(unittest.TestCase):
     with ``SR_SOURCE_COMMIT`` and ``SOURCE_DATE_EPOCH``.
     """
 
-    def _make_recorder(self, build_root: Path, *overrides: str) -> None:
+    RECORDERS = ("flight_recorder.o", "portable-core/flight_recorder.o")
+
+    def _make_recorder(
+        self, build_root: Path, *overrides: str, targets: tuple[str, ...] = RECORDERS,
+    ) -> subprocess.CompletedProcess[str]:
         make = _find_make()
         environment = dict(os.environ)
         environment.pop("SOURCE_DATE_EPOCH", None)
         environment.pop("SR_SOURCE_COMMIT", None)
         build_dir = (build_root / "identity").as_posix()
-        result = subprocess.run(
+        return subprocess.run(
             [make, "--no-print-directory", f"BUILD_ROOT={build_root.as_posix()}",
-             f"BUILD_DIR={build_dir}", *overrides, f"{build_dir}/flight_recorder.o"],
+             f"BUILD_DIR={build_dir}", *overrides, *(f"{build_dir}/{target}" for target in targets)],
             cwd=ROOT, capture_output=True, text=True, timeout=600, env=environment, check=False,
         )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     @requires_compiler
     def test_a_new_identity_rebuilds_the_recorder_incrementally(self):
@@ -1203,25 +1206,61 @@ class IncrementalIdentityTests(unittest.TestCase):
             self.skipTest("GNU Make is not on PATH")
         build_root = _scratch_build_root(self, "identity-incremental")
         build_dir = build_root / "identity"
-        recorder = build_dir / "flight_recorder.o"
+        recorders = [build_dir / target for target in self.RECORDERS]
+        identity = (f"SR_SOURCE_COMMIT={FAKE_COMMIT}", f"SOURCE_DATE_EPOCH={FAKE_EPOCH}")
 
-        self._make_recorder(build_root, "SR_SOURCE_COMMIT=")
+        result = self._make_recorder(build_root, "SR_SOURCE_COMMIT=")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(sorted(path.name for path in build_dir.glob(".flight-identity-*")),
                          [".flight-identity-none-none"])
-        self.assertNotIn(FAKE_COMMIT.encode("ascii"), recorder.read_bytes())
+        for recorder in recorders:
+            self.assertNotIn(FAKE_COMMIT.encode("ascii"), recorder.read_bytes())
+            # Make must rebuild even when the new stamp is older than the existing object.
+            stat = recorder.stat()
+            os.utime(recorder, ns=(stat.st_atime_ns, stat.st_mtime_ns + 3600 * 10**9))
 
-        self._make_recorder(build_root, f"SR_SOURCE_COMMIT={FAKE_COMMIT}",
-                            f"SOURCE_DATE_EPOCH={FAKE_EPOCH}")
+        result = self._make_recorder(build_root, *identity)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(sorted(path.name for path in build_dir.glob(".flight-identity-*")),
                          [f".flight-identity-{FAKE_COMMIT}-{FAKE_EPOCH}"])
-        self.assertIn(FAKE_COMMIT.encode("ascii"), recorder.read_bytes(),
-                      "the incremental build kept the recorder of the earlier identity")
+        for target, recorder in zip(self.RECORDERS, recorders, strict=True):
+            with self.subTest(target=target):
+                self.assertTrue(FAKE_COMMIT.encode("ascii") in recorder.read_bytes(),
+                                f"{target} still records the earlier identity")
 
         # The same identity again rebuilds nothing.
-        before = recorder.stat().st_mtime_ns
-        self._make_recorder(build_root, f"SR_SOURCE_COMMIT={FAKE_COMMIT}",
-                            f"SOURCE_DATE_EPOCH={FAKE_EPOCH}")
-        self.assertEqual(recorder.stat().st_mtime_ns, before)
+        before = [recorder.stat().st_mtime_ns for recorder in recorders]
+        result = self._make_recorder(build_root, *identity)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([recorder.stat().st_mtime_ns for recorder in recorders], before)
+
+    @requires_compiler
+    def test_a_failed_identity_stamp_fails_each_recorder_build(self):
+        if not _find_make():
+            self.skipTest("GNU Make is not on PATH")
+        build_root = _scratch_build_root(self, "identity-stamp-failure")
+        profile_tool = build_root.parent / "refuse_flight_stamp.py"
+        profile_tool.write_text(
+            "import runpy\n"
+            "import sys\n"
+            "if sys.argv[1:2] == ['stamp'] and '.flight-identity-*' in sys.argv:\n"
+            "    sys.exit('test refusal to write the flight identity stamp')\n"
+            "runpy.run_path('tools/build_profile.py', run_name='__main__')\n",
+            encoding="utf-8",
+        )
+        result = self._make_recorder(build_root, "SR_SOURCE_COMMIT=")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        for target in self.RECORDERS:
+            with self.subTest(target=target):
+                result = self._make_recorder(
+                    build_root, f"SR_SOURCE_COMMIT={FAKE_COMMIT}", f"SOURCE_DATE_EPOCH={FAKE_EPOCH}",
+                    f"BUILD_PROFILE_TOOL={profile_tool.as_posix()}", targets=(target,),
+                )
+                output = result.stdout + result.stderr
+                self.assertIn("test refusal to write the flight identity stamp", output)
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("Could not record the flight recorder build identity", output)
 
 
 class MakeIdentityResolutionTests(unittest.TestCase):

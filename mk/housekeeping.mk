@@ -24,6 +24,13 @@ $(PLAYER_UI_FLAGS_STAMP).required:
 	$(error Could not install player UI compile profile $(PLAYER_UI_FLAGS_STAMP))
 endif
 endif
+# A failed optional include must also stop either recorder object from using a stale identity.
+ifeq ($(wildcard $(FLIGHT_IDENTITY_STAMP)),)
+.PHONY: $(FLIGHT_IDENTITY_STAMP).required
+$(BUILD_DIR)/flight_recorder.o $(PORTABLE_CORE_DIR)/flight_recorder.o: | $(FLIGHT_IDENTITY_STAMP).required
+$(FLIGHT_IDENTITY_STAMP).required:
+	$(error Could not record the flight recorder build identity $(FLIGHT_IDENTITY_STAMP))
+endif
 endif
 endif
 -include $(DEP_FILES)
