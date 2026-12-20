@@ -14087,6 +14087,33 @@ static void test_build_cache_notices_have_one_owner(void) {
                   "Shared library cache cleared. The next build compiles its libraries again.") == 0);
     assert(!nk_platform_dir_exists(libraries) && nk_platform_file_exists(objects));
     assert(strcmp(app->settings_notice, warning) == 0);
+#if defined(_WIN32) || defined(_WIN64)
+    /* #4799: a shared library another program holds open cannot be removed. The notice says
+       so, the file is still there, and the settings warning is kept; once it is let go, the
+       next clear removes it. */
+    write_bundle_state_file(app->runtime_root, "cache/shared-libraries/nk_lib_held.c", "x");
+    char held[NK_MAX_PATH];
+    n = snprintf(held, sizeof(held), "%s%cnk_lib_held.c", libraries, sep);
+    assert(n > 0 && (size_t)n < sizeof(held));
+    WCHAR held_wide[NK_MAX_PATH];
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, held, -1, held_wide, NK_MAX_PATH) > 0);
+    /* No sharing, delete included: what a running compiler's open file does to the remover. */
+    HANDLE hold = CreateFileW(held_wide, GENERIC_READ, 0, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(hold != INVALID_HANDLE_VALUE);
+    player_app_clear_shared_library_cache(app);
+    assert(strcmp(app->settings_result,
+                  "Some shared libraries could not be removed. Wait for any build to finish, "
+                  "then retry.") == 0);
+    assert(nk_platform_file_exists(held));
+    assert(strcmp(app->settings_notice, warning) == 0);
+    assert(CloseHandle(hold));
+    player_app_clear_shared_library_cache(app);
+    assert(strcmp(app->settings_result,
+                  "Shared library cache cleared. The next build compiles its libraries again.") == 0);
+    assert(!nk_platform_dir_exists(libraries) && nk_platform_file_exists(objects));
+    assert(strcmp(app->settings_notice, warning) == 0);
+#endif
 
     /* Another action on the page, or leaving it, clears the result; the warning stays. */
     player_app_toggle_share_system_libraries(app);
@@ -14108,6 +14135,21 @@ static void test_build_cache_notices_have_one_owner(void) {
     assert(strncmp(app->settings_result, "Build tools removed.", 20) == 0);
     assert(strstr(app->settings_result, "asks before downloading") != NULL);
     assert(!app->prerequisites.item_count && !app->prerequisites.items.items[0].installed);
+    assert(strcmp(app->settings_notice, warning) == 0);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(app->settings_result[0] == '\0');
+
+    /* #4798: with no build tools downloaded, Remove build tools says there was nothing to
+       remove, not that tools were removed. */
+    char tools_folder[NK_MAX_PATH];
+    n = snprintf(tools_folder, sizeof(tools_folder), "%s%cprerequisites", app->runtime_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(tools_folder));
+    uint64_t tools_folder_size = 0;
+    assert(nk_platform_inspect_entry(tools_folder, &tools_folder_size) == NK_ENTRY_MISSING);
+    player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
+    player_app_remove_prerequisites(app);
+    assert(app->active_view == VIEW_BUILD_CACHE);
+    assert(strcmp(app->settings_result, "There are no downloaded build tools to remove.") == 0);
     assert(strcmp(app->settings_notice, warning) == 0);
     player_app_set_view(app, VIEW_SETTINGS);
     assert(app->settings_result[0] == '\0');
@@ -14511,10 +14553,11 @@ static void test_release_install_build_starts_no_outside_python(const char *self
     assert(app->build_session.is_building);
     poll_player_package_build_to_terminal(app);
 
-    write_bundle_state_file(user_root, "prerequisites/installed.json",
+    static const char installed_record[] =
         "{\"schema_version\":1,\"installed\":{\"gcc\":{\"version\":\"1\",\"notices\":[],"
         "\"package\":{\"name\":\"gcc\",\"version\":\"1\",\"dlls\":{"
-        "\"ucrt64/bin/helper.dll\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}}}}");
+        "\"ucrt64/bin/helper.dll\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}}}}";
+    write_bundle_state_file(user_root, "prerequisites/installed.json", installed_record);
     write_bundle_state_file(user_root, "prerequisites/msys64/ucrt64/bin/gcc.exe", "gcc");
     write_bundle_state_file(user_root, "prerequisites/msys64/ucrt64/bin/mingw32-make.exe", "make");
     write_bundle_state_file(user_root, "prerequisites/msys64/ucrt64/bin/helper.dll", "helper");
@@ -14590,8 +14633,69 @@ static void test_release_install_build_starts_no_outside_python(const char *self
     assert(player_app_start_package_build(app, 0));
     assert(app->build_session.is_building && app->active_view != VIEW_PREREQ_CONSENT);
     poll_player_package_build_to_terminal(app);
+    /* #4562: the folder the junction names is gone, most likely on a drive that is not
+       connected. The card leads with that and says what to do; Remove build tools is the
+       way out if the folder is gone for good. */
+    char parked_tools[NK_MAX_PATH + 64];
+    snprintf(parked_tools, sizeof(parked_tools), "%s%cparked-tools", root, sep);
+    assert(rename(moved_tools, parked_tools) == 0);
+    static const char unplugged_lead[] =
+        "The build tools folder below links to a folder Nakagawa can't find. Connect the drive "
+        "it is on, then ";
+    assert(!player_app_open_prerequisite_about(app));
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+    assert(strncmp(app->last_error.message, unplugged_lead, strlen(unplugged_lead)) == 0);
+    assert(strstr(app->last_error.message, "then open these notices again."));
+    assert(strstr(app->last_error.message, "Remove build tools in Settings."));
+    assert(!strstr(app->last_error.message, "Move it out of the way"));
+    assert(strstr(app->last_error.details, "cannot be found; is its drive connected?"));
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(!player_app_start_package_build(app, 0));
+    assert(app->active_view == VIEW_ERROR && !app->build_session.is_building);
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+    assert(strncmp(app->last_error.message, unplugged_lead, strlen(unplugged_lead)) == 0);
+    assert(strstr(app->last_error.message, "then choose Try again."));
+    const char *unplugged_retry = player_error_retry_label(&app->last_error);
+    assert(unplugged_retry && strcmp(unplugged_retry, "Try again") == 0);
+    assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
+    /* The drive is back: Try again builds. */
+    assert(rename(parked_tools, moved_tools) == 0);
+    assert(player_app_retry_from_error(app));
+    assert(app->build_session.is_building && app->active_view != VIEW_PREREQ_CONSENT);
+    poll_player_package_build_to_terminal(app);
     assert(nk_platform_remove_tree(tools_folder, NULL));
     assert(rename(moved_tools, tools_folder) == 0);
+    /* #4562: a record past what the player checks is found the same on every try, so the card
+       points to Remove build tools, not to the drive and Try again. */
+    {
+        char many[8192];
+        size_t used = (size_t)snprintf(many, sizeof(many),
+            "{\"schema_version\":1,\"installed\":{\"gcc\":{\"version\":\"1\",\"notices\":[");
+        for (int i = 0; i < 65; ++i) {
+            used += (size_t)snprintf(many + used, sizeof(many) - used,
+                                     "%s\"notices/gcc/file%d\"", i ? "," : "", i);
+            assert(used < sizeof(many));
+        }
+        used += (size_t)snprintf(many + used, sizeof(many) - used, "]}}}");
+        assert(used < sizeof(many));
+        write_bundle_state_file(user_root, "prerequisites/installed.json", many);
+    }
+    assert(!player_app_open_prerequisite_about(app));
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_UNCHECKED") == 0);
+    assert(strstr(app->last_error.message, "Choose Remove build tools in Settings, then build "
+                                           "a game."));
+    assert(!strstr(app->last_error.message, "drive"));
+    assert(strstr(app->last_error.details, "more files than the player checks"));
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(!player_app_start_package_build(app, 0));
+    assert(app->active_view == VIEW_ERROR && !app->build_session.is_building);
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_UNCHECKED") == 0);
+    assert(strstr(app->last_error.message, "Choose Remove build tools in Settings, then build "
+                                           "the game again."));
+    assert(!strstr(app->last_error.message, "drive"));
+    assert(player_error_retry_label(&app->last_error) == NULL);
+    assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
+    write_bundle_state_file(user_root, "prerequisites/installed.json", installed_record);
     /* A partial removal leaves the tools and their record but loses a supporting DLL. */
     assert(nk_remove_utf8(helper) == 0);
     assert(player_app_open_prerequisite_about(app));
@@ -14641,11 +14745,59 @@ static void test_release_install_build_starts_no_outside_python(const char *self
 #endif
 }
 
-/* #4205: the downloaded tools are the only toolchain, and the data folder's path contains
- * ';'. The build resolver rejects a download folder that cannot be one PATH entry, so the
- * preflight must not count its gcc.exe and mingw32-make.exe as available: with no developer
- * toolchain on PATH it refuses before the build starts, names the ';' and says what to do.
- * No build starts, so there is no build output and no fallback note to show. */
+#if defined(_WIN32) || defined(_WIN64)
+/* One BUILD PACKAGE that the toolchain preflight must refuse with the ';' card: no build, no
+   build output, and no download offered. */
+static void semicolon_build_refused(PlayerApp *app, const char *what) {
+    bool started = player_app_start_package_build(app, 0);
+    if (started) {
+        /* The bug: preflight passed and the build began. Stop its child before failing. */
+        player_app_cancel_package_build(app);
+    }
+    if (started || strcmp(app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") != 0)
+        fprintf(stderr, "[PLAYER_STATE_TEST] ';' refusal, %s: started %d, card %s, phase %d\n",
+                what, (int)started, app->last_error.error_code, (int)app->prerequisites.phase);
+    assert(!started);
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
+    assert(strstr(app->last_error.message,
+                  "data folder's path contains a semicolon (';')") != NULL);
+    assert(strstr(app->last_error.message, "portable.txt") != NULL);
+    assert(strstr(app->last_error.message, "then try again") != NULL);
+    assert(!app->build_session.is_building);
+    assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
+    assert(!app->prerequisite_fetcher_started && !app->prerequisite_job_started);
+    /* No build started, so there is no build output and no fallback note to show. */
+    assert(app->build_session.output_line_count == 0);
+}
+
+/* One BUILD PACKAGE that starts on a toolchain outside the data folder: the build says why it
+   does not use the download, then runs to its end. */
+static void semicolon_build_starts(PlayerApp *app, const char *what) {
+    bool started = player_app_start_package_build(app, 0);
+    if (!started)
+        fprintf(stderr, "[PLAYER_STATE_TEST] ';' fallback, %s: card %s: %.200s\n", what,
+                app->last_error.error_code, app->last_error.message);
+    assert(started && app->build_session.is_building);
+    assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
+    bool noted = false;
+    for (int i = 0; i < app->build_session.output_line_count; i++) {
+        const char *line = package_builder_get_output_line(&app->build_session, i);
+        noted = noted || (line && strstr(line, "[build] NOTE: the data folder's path contains ';'"));
+    }
+    assert(noted);
+    poll_player_package_build_to_terminal(app);
+}
+#endif
+
+/* #4205: the data folder's path contains ';'. The build resolver rejects a download folder
+ * that cannot be one PATH entry, so the preflight must not count the gcc.exe and
+ * mingw32-make.exe downloaded there as available. It looks where the build looks (#4714):
+ * with no other gcc and make on PATH, through MSYS_PATH or at the default MSYS2 install, it
+ * refuses before the build starts, names the ';' and says what to do. It refuses when either
+ * tool alone is missing (#4712), and before any download is offered, since the build could not
+ * use that download either (#4713). With the toolchain only in MSYS_PATH or at the default
+ * install the build starts on it, as the build would find it. */
 static void test_semicolon_data_folder_downloaded_tools_refused(const char *self_executable) {
 #if defined(_WIN32) || defined(_WIN64)
     printf("[PLAYER_STATE_TEST] #4205: downloaded tools under a data folder with ';' are refused before the build\n");
@@ -14657,6 +14809,11 @@ static void test_semicolon_data_folder_downloaded_tools_refused(const char *self
     char prereqs[NK_MAX_PATH + 64];
     char iso_path[NK_MAX_PATH + 48];
     char empty_path[NK_MAX_PATH + 48];
+    char only_gcc[NK_MAX_PATH + 48];
+    char only_make[NK_MAX_PATH + 48];
+    char msys_prefix[NK_MAX_PATH + 48];
+    char download[NK_MAX_PATH + 96];
+    char manifest[NK_MAX_PATH + 96];
     assert(nk_platform_get_path(NK_PATH_CACHE, root, NK_MAX_PATH));
     size_t root_len = strlen(root);
     snprintf(root + root_len, sizeof(root) - root_len, "%csemicolon-tools", sep);
@@ -14666,13 +14823,31 @@ static void test_semicolon_data_folder_downloaded_tools_refused(const char *self
     snprintf(prereqs, sizeof(prereqs), "%s%crelease%cprereqs", root, sep, sep);
     snprintf(iso_path, sizeof(iso_path), "%s%csemicolon.iso", root, sep);
     snprintf(empty_path, sizeof(empty_path), "%s%cempty-path", root, sep);
+    snprintf(only_gcc, sizeof(only_gcc), "%s%conly-gcc", root, sep);
+    snprintf(only_make, sizeof(only_make), "%s%conly-make", root, sep);
+    snprintf(msys_prefix, sizeof(msys_prefix), "%s%cmsys2%cucrt64", root, sep, sep);
+    snprintf(download, sizeof(download), "%s%cprerequisites", data_root, sep);
+    snprintf(manifest, sizeof(manifest), "%s%cassets%cprereq_manifest.json", install_root, sep,
+             sep);
     assert(nk_platform_mkdir_p(data_root));
     assert(nk_platform_mkdir_p(empty_path));
     write_bundle_state_file(root, "release/bin/tools/nk_cli.py", "# synthetic CLI\n");
-    /* Only the downloaded tools: gcc.exe and mingw32-make.exe in the data folder. */
-    write_bundle_state_file(data_root, "prerequisites/msys64/ucrt64/bin/gcc.exe", "fixture\n");
-    write_bundle_state_file(data_root, "prerequisites/msys64/ucrt64/bin/mingw32-make.exe",
-                            "fixture\n");
+    /* A download the consent card could offer: without the ';' check, an empty data folder
+       is asked to download it. */
+    write_bundle_state_file(root, "release/bin/assets/prereq_manifest.json",
+        "{\"schema_version\":1,\"total_download_bytes\":100,\"artifacts\":["
+        "{\"id\":\"gcc\",\"name\":\"Synthetic gcc\",\"version\":\"1\","
+        "\"url\":\"https://example.com/gcc.pkg.tar.zst\",\"allowed_hosts\":[\"example.com\"],"
+        "\"filename\":\"gcc.pkg.tar.zst\",\"size_bytes\":100,"
+        "\"sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\","
+        "\"license\":\"GPL-3.0-or-later\",\"status\":\"ready\"}]}");
+    /* One tool each on PATH, and a whole MSYS2 UCRT64 install (gcc, make and the SDL3
+       headers the build's lookup asks for) that is not on PATH. */
+    write_bundle_state_file(root, "only-gcc/gcc.exe", "fixture\n");
+    write_bundle_state_file(root, "only-make/mingw32-make.exe", "fixture\n");
+    write_bundle_state_file(root, "msys2/ucrt64/bin/gcc.exe", "fixture\n");
+    write_bundle_state_file(root, "msys2/ucrt64/bin/mingw32-make.exe", "fixture\n");
+    write_bundle_state_file(root, "msys2/ucrt64/include/SDL3/SDL.h", "fixture\n");
     assert(!nk_platform_dir_exists(prereqs));
 
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
@@ -14705,36 +14880,54 @@ static void test_semicolon_data_folder_downloaded_tools_refused(const char *self
     bool had_path = false;
     bool had_python = false;
     bool had_override = false;
+    bool had_msys = false;
     char *saved_path = capture_environment_value("PATH", &had_path);
     char *saved_python = capture_environment_value("PYTHON", &had_python);
     char *saved_override = capture_environment_value("NK_INSTALL_ROOT", &had_override);
+    char *saved_msys = capture_environment_value("MSYS_PATH", &had_msys);
     nk_ps_set_env("PATH", empty_path);
     nk_ps_set_env("PYTHON", self_executable); /* answers the 3.14/3.15 version probe */
     nk_ps_set_env("NK_INSTALL_ROOT", NULL);
+    nk_ps_set_env("MSYS_PATH", NULL);
 
-    bool started = player_app_start_package_build(app, 0);
-    if (started) {
-        /* The bug: preflight passed and the build began. Stop its child before failing. */
-        player_app_cancel_package_build(app);
-    }
-    assert(!started);
-    assert(app->active_view == VIEW_ERROR);
-    assert(strcmp(app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
-    assert(strstr(app->last_error.message,
-                  "data folder's path contains a semicolon (';')") != NULL);
-    assert(strstr(app->last_error.message, "portable.txt") != NULL);
-    assert(strstr(app->last_error.message, "then try again") != NULL);
-    assert(!app->build_session.is_building);
-    assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
-    /* No build started, so there is no build output and no fallback note to show. */
-    assert(app->build_session.output_line_count == 0);
+    /* #4713: nothing downloaded yet and no other tools. The download would land in the same
+       folder, so the refusal comes first: nothing is offered and nothing is written there. */
+    semicolon_build_refused(app, "nothing downloaded, no other tools");
+    assert(!nk_platform_dir_exists(download));
+
+    /* Only the downloaded tools: gcc.exe and mingw32-make.exe in the data folder. */
+    write_bundle_state_file(data_root, "prerequisites/msys64/ucrt64/bin/gcc.exe", "fixture\n");
+    write_bundle_state_file(data_root, "prerequisites/msys64/ucrt64/bin/mingw32-make.exe",
+                            "fixture\n");
+    semicolon_build_refused(app, "downloaded tools, nothing on PATH");
+    /* #4712: either tool missing is enough to refuse: only gcc on PATH, then only make. */
+    nk_ps_set_env("PATH", only_gcc);
+    semicolon_build_refused(app, "downloaded tools, only gcc on PATH");
+    nk_ps_set_env("PATH", only_make);
+    semicolon_build_refused(app, "downloaded tools, only make on PATH");
+
+    /* #4714: the toolchain only in MSYS_PATH, then only at the default MSYS2 install, is where
+       the build finds it, so the preflight lets the build start on it. The record-less
+       download would otherwise be offered again, so the manifest goes first. */
+    assert(nk_remove_utf8(manifest) == 0);
+    nk_ps_set_env("PATH", empty_path);
+    nk_ps_set_env("MSYS_PATH", msys_prefix);
+    semicolon_build_starts(app, "toolchain only in MSYS_PATH");
+    nk_ps_set_env("MSYS_PATH", NULL);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    package_builder_msys_default_prefix = msys_prefix;
+    semicolon_build_starts(app, "toolchain only at the default MSYS2 install");
+    package_builder_msys_default_prefix = NULL;
+#endif
 
     restore_environment_value("PATH", saved_path, had_path);
     restore_environment_value("PYTHON", saved_python, had_python);
     restore_environment_value("NK_INSTALL_ROOT", saved_override, had_override);
+    restore_environment_value("MSYS_PATH", saved_msys, had_msys);
     free(saved_path);
     free(saved_python);
     free(saved_override);
+    free(saved_msys);
     free(app);
     assert(native_test_remove_tree(root));
     printf("[PLAYER_STATE_TEST] #4205: semicolon data folder preflight refusal PASS\n");
@@ -28154,6 +28347,12 @@ static void test_fonts_disc_action(const char *updater_iso) {
 }
 
 int main(int argc, char **argv) {
+    /* The build tools lookups see only what a test puts on PATH or names in MSYS_PATH, never
+       a developer's MSYS2 install at the default folder (#4714). */
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    package_builder_msys_default_prefix = NULL;
+#endif
+    nk_ps_set_env("MSYS_PATH", NULL);
     const bool ace_declarations_only = argc == 2 && strcmp(argv[1], "--ace-declarations") == 0;
     if (argc == 2 && strcmp(argv[1], "--news-consent") == 0) {
         native_test_create_root("news-consent");
@@ -28173,8 +28372,10 @@ int main(int argc, char **argv) {
         char self[NK_MAX_PATH];
         assert(nk_platform_get_executable_path(self, sizeof(self)));
         test_tree_helpers_walk_a_deep_tree();
+        test_build_cache_notices_have_one_owner();
         test_bundled_prerequisite_build(self);
         test_release_install_build_starts_no_outside_python(self);
+        test_semicolon_data_folder_downloaded_tools_refused(self);
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--build-cancel") == 0) {

@@ -270,6 +270,19 @@ NkEntryKind (*package_builder_inspect_entry)(const char *, uint64_t *) = nk_plat
 #define package_builder_inspect_entry nk_platform_inspect_entry
 #endif
 
+/* The default MSYS2 UCRT64 install (docs/SETUP.md, "PATH order"): the build and its
+   preflight look in it after MSYS_PATH. */
+#if defined(_WIN32) || defined(_WIN64)
+#define PACKAGE_MSYS_DEFAULT_PREFIX "C:/msys64/ucrt64"
+#else
+#define PACKAGE_MSYS_DEFAULT_PREFIX NULL
+#endif
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+const char *package_builder_msys_default_prefix = PACKAGE_MSYS_DEFAULT_PREFIX;
+#else
+#define package_builder_msys_default_prefix PACKAGE_MSYS_DEFAULT_PREFIX
+#endif
+
 /* Keep the worst finding, and the first one at that status. */
 #if defined(__GNUC__)
 static PackageToolsStatus tools_note(PackagePrerequisiteList *list, PackageToolsStatus status,
@@ -283,7 +296,18 @@ static PackageToolsStatus tools_note(PackagePrerequisiteList *list, PackageTools
         vsnprintf(list->problem, sizeof(list->problem), format, args);
         va_end(args);
         list->status = status;
+        list->cause = PACKAGE_TOOLS_CAUSE_NONE;
     }
+    return status;
+}
+
+/* tools_note for a finding whose likely cause is known (#4562). */
+static PackageToolsStatus tools_note_cause(PackagePrerequisiteList *list,
+                                           PackageToolsStatus status, PackageToolsCause cause,
+                                           const char *problem) {
+    bool recorded = status > list->status;
+    tools_note(list, status, "%s", problem);
+    if (recorded) list->cause = cause;
     return status;
 }
 
@@ -351,9 +375,9 @@ static bool prerequisite_inventory_valid(const NkJsonNode *installed,
         size_t entries = count + (nk_json_is_object(dlls) ? dlls->u.obj.count : 0);
         total += entries;
         if (entries > 64 || total > 256) {
-            tools_note(list, PACKAGE_TOOLS_UNCHECKED,
-                       "installed.json lists more files than the player checks (64 a tool, 256 "
-                       "in all)");
+            tools_note_cause(list, PACKAGE_TOOLS_UNCHECKED, PACKAGE_TOOLS_CAUSE_RECORD_UNCHECKABLE,
+                             "installed.json lists more files than the player checks (64 a "
+                             "tool, 256 in all)");
             return false;
         }
         if (notices && !nk_json_is_array(notices)) {
@@ -432,10 +456,14 @@ static PackageToolsStatus prerequisite_files(PackagePrerequisiteList *list, cons
         char folder[sizeof(item->version)];
         /* The pinned version always reads (test_package_builder ties the two), so one
            that does not is no reason to download the same version again. */
-        if (!package_builder_gcc_version_folder(version, folder, sizeof(folder)))
-            return tools_note(list, PACKAGE_TOOLS_UNCHECKED,
-                              "installed.json gives GCC version %.47s, which the player cannot "
-                              "read", version);
+        if (!package_builder_gcc_version_folder(version, folder, sizeof(folder))) {
+            char problem[128];
+            snprintf(problem, sizeof(problem),
+                     "installed.json gives GCC version %.47s, which the player cannot read",
+                     version);
+            return tools_note_cause(list, PACKAGE_TOOLS_UNCHECKED,
+                                    PACKAGE_TOOLS_CAUSE_RECORD_UNCHECKABLE, problem);
+        }
         char cc1[160], collect[160];
         const char *dir = "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32";
         snprintf(cc1, sizeof(cc1), "%s/%s/cc1.exe", dir, folder);
@@ -477,6 +505,7 @@ static void mark_prerequisites(PackagePrerequisiteList *list, const char *root_p
                                bool downloaded) {
     list->status = PACKAGE_TOOLS_OK;
     list->problem[0] = '\0';
+    list->cause = PACKAGE_TOOLS_CAUSE_NONE;
     for (size_t i = 0; i < list->count; i++) list->items[i].installed = false;
     char path[NK_MAX_PATH];
     uint64_t size = 0;
@@ -488,8 +517,9 @@ static void mark_prerequisites(PackagePrerequisiteList *list, const char *root_p
            the check passes is inside that folder. */
         kind = nk_platform_inspect_target(root_path, &size);
         if (kind == NK_ENTRY_MISSING) {
-            tools_note(list, PACKAGE_TOOLS_BLOCKED, "the build tools folder is a link or junction "
-                       "to a folder that cannot be found; is its drive connected?");
+            tools_note_cause(list, PACKAGE_TOOLS_BLOCKED, PACKAGE_TOOLS_CAUSE_LINK_TARGET_MISSING,
+                             "the build tools folder is a link or junction to a folder that "
+                             "cannot be found; is its drive connected?");
             return;
         }
         if (kind == NK_ENTRY_FILE) kind = NK_ENTRY_OTHER;
@@ -606,13 +636,16 @@ void package_builder_mark_prerequisites_installed(PackagePrerequisiteList *list,
 }
 
 PackageToolsStatus package_builder_per_user_tools_status(const char *cli_path, const char *data_root,
-                                                         char *problem, size_t problem_size) {
+                                                         char *problem, size_t problem_size,
+                                                         PackageToolsCause *cause) {
     PackagePrerequisiteList list;
     if (problem && problem_size) problem[0] = '\0';
+    if (cause) *cause = PACKAGE_TOOLS_CAUSE_NONE;
     if (!cli_path || !*cli_path || !data_root || !*data_root ||
         !package_builder_load_prerequisites(cli_path, &list, NULL, 0)) return PACKAGE_TOOLS_OK;
     package_builder_mark_prerequisites_installed(&list, data_root);
     if (problem && problem_size) snprintf(problem, problem_size, "%s", list.problem);
+    if (cause) *cause = list.cause;
     return list.status;
 }
 
@@ -2034,7 +2067,17 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
         if (error_message && error_message_size) snprintf(error_message, error_message_size,
             "The downloaded build-tools path is too long. No files were removed.");
         return false;
-    } else if (error_message && error_message_size && bootstrap_path_is_link(path)) {
+    }
+    /* No download folder: nothing to remove, and the player is told so rather than that
+       tools were removed (#4798). A link of that name, even one whose folder is gone, is
+       not missing here. */
+    uint64_t entry_size = 0;
+    if (nk_platform_inspect_entry(path, &entry_size) == NK_ENTRY_MISSING) {
+        if (error_code && error_code_size)
+            snprintf(error_code, error_code_size, "TOOLS_NOT_DOWNLOADED");
+        return true;
+    }
+    if (error_message && error_message_size && bootstrap_path_is_link(path)) {
         /* Resolve only the top-level link, for display before its name disappears.
            Never pass the resolved folder to the remover. */
         char folder[NK_MAX_PATH];
@@ -3152,6 +3195,14 @@ bool package_builder_find_tool(const char *name, char *out_path, size_t out_size
     return scan_path_for_names(names, name_count, out_path, out_size);
 }
 
+static bool builder_resolve_toolchain_bin(const char *prerequisites_root,
+                                          const char *data_root,
+                                          const char *path_env,
+                                          const char *msys_hint,
+                                          const char *msys_default_prefix,
+                                          char *out, size_t out_size, bool *downloaded,
+                                          bool *download_path_not_one_entry);
+
 bool package_builder_find_tool_in_root(const char *name, const char *data_root,
                                        char *out_path, size_t out_size) {
     if (out_path && out_size) out_path[0] = '\0';
@@ -3166,12 +3217,31 @@ bool package_builder_find_tool_in_root(const char *name, const char *data_root,
         /* #4205: a data folder whose path has the PATH list separator (';') cannot
            be one PATH entry, so the build resolver never selects its download and
            the child cannot run it. Do not count its tools as available here; the
-           PATH lookup below still finds a developer toolchain to fall back on. */
+           lookups below still find a developer toolchain to fall back on. */
         if (n > 0 && (size_t)n < sizeof(executable) && nk_platform_file_exists(executable) &&
             strchr(executable, nk_platform_path_list_separator()) == NULL) {
             if (nk_platform_absolute_path(executable, out_path, out_size)) return true;
             safe_str_copy(out_path, out_size, executable);
             return true;
+        }
+    }
+    /* #4714: with no usable download, the build puts a system MSYS2 UCRT64 bin first on
+       PATH, found on PATH, through MSYS_PATH or at the default install, so a tool there is
+       one the build runs. The same lookup the build makes, so the two agree. */
+    if (name && name[0] && out_path && out_size) {
+        char bin[NK_MAX_PATH];
+        char executable[NK_MAX_PATH];
+        bool downloaded = false;
+        if (builder_resolve_toolchain_bin(NULL, data_root, getenv("PATH"), getenv("MSYS_PATH"),
+                                          package_builder_msys_default_prefix, bin, sizeof(bin),
+                                          &downloaded, NULL) && !downloaded) {
+            int n = snprintf(executable, sizeof(executable), "%s%c%s.exe", bin,
+                             nk_platform_path_separator(), name);
+            if (n > 0 && (size_t)n < sizeof(executable) && nk_platform_file_exists(executable)) {
+                if (nk_platform_absolute_path(executable, out_path, out_size)) return true;
+                safe_str_copy(out_path, out_size, executable);
+                return true;
+            }
         }
     }
 #else
@@ -3575,11 +3645,11 @@ bool package_builder_resolve_toolchain_bin(const char *prerequisites_root,
                                          msys_default_prefix, out, out_size, NULL, NULL);
 }
 
-/* Whether the per-user download has a gcc under data_root but the resolver must reject
-   that toolchain because its bin folder contains the PATH list separator (';') and so
-   cannot be one PATH entry (#4205). The player's preflight refuses before the build
-   starts when that download is the only toolchain and no developer one is on PATH. */
-bool package_builder_downloaded_tools_in_separator_path(const char *data_root) {
+/* Whether the per-user download's bin folder contains the PATH list separator (';'), so the
+   resolver rejects a toolchain there as not one PATH entry (#4205). Downloaded or not: the
+   player's preflight refuses before the build starts, and before it offers a download the
+   build could not use (#4713), when no other toolchain is where the build looks. */
+bool package_builder_download_path_not_one_entry(const char *data_root) {
     /* Only a host with the per-user download (Windows) can have downloaded tools. */
     if (!package_builder_toolchain_download_available()) return false;
     if (!data_root || !data_root[0]) return false;
@@ -3588,8 +3658,7 @@ bool package_builder_downloaded_tools_in_separator_path(const char *data_root) {
     int n = snprintf(bin, sizeof(bin), "%s%cprerequisites%cmsys64%cucrt64%cbin",
                      data_root, sep, sep, sep, sep);
     return n > 0 && (size_t)n < sizeof(bin) &&
-           strchr(bin, nk_platform_path_list_separator()) != NULL &&
-           builder_root_bin_has_gcc(bin);
+           strchr(bin, nk_platform_path_list_separator()) != NULL;
 }
 
 bool package_builder_compose_build_path(const char *toolchain_bin, const char *path_env,
@@ -3734,7 +3803,7 @@ NkResult package_builder_start(
        a UCRT64 bin already on PATH, then an explicit MSYS_PATH, then the default
        install (docs/SETUP.md, "PATH order"). */
     msys_hint = getenv("MSYS_PATH");
-    msys_default = "C:/msys64/ucrt64";
+    msys_default = package_builder_msys_default_prefix;
 #endif
     const char *old_path = getenv("PATH");
     bool downloaded;

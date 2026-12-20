@@ -1974,6 +1974,14 @@ static void test_remove_downloaded_tools_preserves_other_app_data(void) {
     assert(error_message[0] == '\0');
     assert(!nk_platform_dir_exists(prerequisites_root));
     assert(nk_platform_file_exists(retained_file));
+    /* #4798: removing again finds no download folder. That is no failure, and the code says
+       nothing was there to remove, so the player does not report tools removed. */
+    assert(package_builder_remove_downloaded_tools(
+        data_root, error_code, sizeof(error_code),
+        error_message, sizeof(error_message)));
+    assert(strcmp(error_code, "TOOLS_NOT_DOWNLOADED") == 0);
+    assert(error_message[0] == '\0');
+    assert(nk_platform_file_exists(retained_file));
     assert(nk_remove_utf8(retained_file) == 0);
     assert(native_test_remove_tree(data_root));
 }
@@ -2512,12 +2520,13 @@ static void test_release_install_runs_only_its_own_python(void) {
 }
 #endif
 
-/* The last check's problem line (package_builder_per_user_tools_status). */
+/* The last check's problem line and its likely cause (package_builder_per_user_tools_status). */
 static char g_tools_problem[PACKAGE_TOOLS_PROBLEM_MAX];
+static PackageToolsCause g_tools_cause;
 
 static PackageToolsStatus tools_status(const char *cli_path, const char *data_root) {
     return package_builder_per_user_tools_status(cli_path, data_root, g_tools_problem,
-                                                 sizeof(g_tools_problem));
+                                                 sizeof(g_tools_problem), &g_tools_cause);
 }
 
 static bool tools_problem_says(const char *text) {
@@ -2697,9 +2706,12 @@ static void test_prereq_package_record_required(void) {
     tools_test_link(prereqs_root, gone);
     assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_BLOCKED);
     assert(tools_problem_says("cannot be found"));
+    /* #4562: its likely cause is a drive that is not connected, and the card leads with it. */
+    assert(g_tools_cause == PACKAGE_TOOLS_CAUSE_LINK_TARGET_MISSING);
     assert(nk_platform_remove_tree(prereqs_root, NULL));
     assert(rename(moved, prereqs_root) == 0);
     assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    assert(g_tools_cause == PACKAGE_TOOLS_CAUSE_NONE);
 
     /* The GCC folder is named for the version without an MSYS2 epoch or package release,
        and a version the player cannot read is no reason to download the same one again. */
@@ -2715,6 +2727,8 @@ static void test_prereq_package_record_required(void) {
         "\"package\":{\"dlls\":{}}}}}");
     assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_UNCHECKED);
     assert(tools_problem_says("GCC version 16.2.0rc1-6"));
+    /* #4562: checking again finds the same record, so only removing the tools helps. */
+    assert(g_tools_cause == PACKAGE_TOOLS_CAUSE_RECORD_UNCHECKABLE);
 
     /* The target really exists. Neither a sibling's notice nor a redirected
        directory under our own ID can supply this artifact's notice. */
@@ -2743,6 +2757,7 @@ static void test_prereq_package_record_required(void) {
        writes the same record again, so it is not offered. */
     assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_UNCHECKED);
     assert(tools_problem_says("more files than the player checks"));
+    assert(g_tools_cause == PACKAGE_TOOLS_CAUSE_RECORD_UNCHECKABLE);
 
     char target[NATIVE_TEST_PATH_MAX];
     bundle_test_path(target, sizeof(target), prereqs_root, "notices/other");

@@ -10038,15 +10038,34 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
 
 /* The build tools could not be checked (UNCHECKED), or hold something a download cannot
    replace (BLOCKED): neither is offered a download (#4477). The card names the folder and
-   what the check found, and says what the player can do; from a build, Try again checks
-   once more. */
-static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status, const char *root,
+   what the check found, and says what the player can do, the likely cause first where the
+   check knows it (#4562); from a build, Try again checks once more, except for a record
+   the player cannot check, which only Remove build tools changes. */
+static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status,
+                                 PackageToolsCause cause, const char *root,
                                  const char *problem, bool settings, bool retry_build) {
     const bool unchecked = status == PACKAGE_TOOLS_UNCHECKED;
     const char *back = settings ? "Back to settings" : "Back to library";
     const PlayerView view = settings ? VIEW_SETTINGS : VIEW_LIBRARY;
     const char *message;
-    if (unchecked) {
+    if (unchecked && cause == PACKAGE_TOOLS_CAUSE_RECORD_UNCHECKABLE) {
+        message = settings
+            ? "Nakagawa can't check the list of installed build tools in the folder below, so "
+              "it downloaded and changed nothing. Choose Remove build tools in Settings, then "
+              "build a game."
+            : "Nakagawa can't check the list of installed build tools in the folder below, so "
+              "it downloaded and changed nothing. Choose Remove build tools in Settings, then "
+              "build the game again.";
+        retry_build = false;
+    } else if (!unchecked && cause == PACKAGE_TOOLS_CAUSE_LINK_TARGET_MISSING) {
+        message = settings
+            ? "The build tools folder below links to a folder Nakagawa can't find. Connect the "
+              "drive it is on, then open these notices again. If that folder is gone, choose "
+              "Remove build tools in Settings."
+            : "The build tools folder below links to a folder Nakagawa can't find. Connect the "
+              "drive it is on, then choose Try again. If that folder is gone, choose Remove "
+              "build tools in Settings.";
+    } else if (unchecked) {
         message = settings
             ? "Nakagawa couldn't finish checking the build tools in the folder below, so it "
               "downloaded and changed nothing. Make sure the folder's drive is connected and "
@@ -10216,13 +10235,15 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     PackageToolsStatus tools = PACKAGE_TOOLS_OK;
     if (bundle_status == PACKAGE_BUNDLE_ABSENT && package_builder_toolchain_download_available()) {
         char problem[PACKAGE_TOOLS_PROBLEM_MAX];
+        PackageToolsCause cause;
         tools = package_builder_per_user_tools_status(cli_path, user_data_root, problem,
-                                                      sizeof(problem));
+                                                      sizeof(problem), &cause);
         if (tools == PACKAGE_TOOLS_UNCHECKED || tools == PACKAGE_TOOLS_BLOCKED) {
             char folder[NK_MAX_PATH + 16];
             player_tools_folder(user_data_root, folder, sizeof(folder));
             /* Try again starts this PC's build, so a build for Android offers none. */
-            return player_tools_problem(app, tools, folder, problem, false, android_apk == NULL);
+            return player_tools_problem(app, tools, cause, folder, problem, false,
+                                        android_apk == NULL);
         }
     }
     bool have_python;
@@ -10245,18 +10266,19 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                       make_path, sizeof(make_path));
     }
     bool missing_toolchain = !have_gcc || !have_make || tools == PACKAGE_TOOLS_INCOMPLETE;
-    /* #4205: the downloaded tools are in a data folder whose path contains ';', so the
-       build's resolver rejects them (the folder cannot be one PATH entry). With no
-       developer toolchain on PATH, refuse here before the build starts instead of
-       spawning a build that can find neither gcc nor make. */
+    /* #4205: the data folder's path contains ';', so the build's resolver rejects tools
+       downloaded into it (the folder cannot be one PATH entry). With no other gcc and make
+       where the build looks, refuse here before the build starts instead of spawning a
+       build that can find neither, and before offering a download the build could not use
+       (#4713). */
     if (bundle_status != PACKAGE_BUNDLE_VALID &&
-        package_builder_downloaded_tools_in_separator_path(user_data_root) &&
+        package_builder_download_path_not_one_entry(user_data_root) &&
         (!have_gcc || !have_make)) {
         player_app_set_error(
             app, "BUILD_TOOLCHAIN_MISSING", "Build tools not found",
-            "Your data folder's path contains a semicolon (';'), so Nakagawa cannot use the "
+            "Your data folder's path contains a semicolon (';'), so Nakagawa cannot use "
             "build tools downloaded into it: that folder cannot be one PATH entry. No other "
-            "gcc and make were found on PATH. Start Nakagawa in portable mode from a folder "
+            "gcc and make were found. Start Nakagawa in portable mode from a folder "
             "whose path has no ';' (portable.txt beside nakagawa_player.exe), or put an MSYS2 "
             "UCRT64 bin folder on PATH, then try again.",
             "Back to library", VIEW_LIBRARY);
@@ -10903,8 +10925,12 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
         package_builder_mark_prerequisites_installed(&list, data_root);
         player_tools_folder(data_root, folder, sizeof(folder));
     }
+    /* Remove build tools removes only the download, so its advice is never for a bundle. */
     if (list.status == PACKAGE_TOOLS_UNCHECKED || list.status == PACKAGE_TOOLS_BLOCKED)
-        return player_tools_problem(app, list.status, folder, list.problem, true, false);
+        return player_tools_problem(app, list.status,
+                                    bundle == PACKAGE_BUNDLE_VALID ? PACKAGE_TOOLS_CAUSE_NONE
+                                                                   : list.cause,
+                                    folder, list.problem, true, false);
     app->prerequisites.items = list;
     snprintf(app->prerequisites.bundle_root, sizeof(app->prerequisites.bundle_root), "%s",
              bundle_root);
@@ -11270,8 +11296,11 @@ void player_app_remove_prerequisites(PlayerApp *app) {
            PATH and a new download alike. Build tools and cache shows it, where the removal
            was asked (#4762); with a game the queue would still build waiting, it says what
            that build will need (#4457). */
+        /* With nothing downloaded, nothing was removed, and the notice says so (#4798). */
         snprintf(app->settings_result, sizeof(app->settings_result), "%s",
                  message[0] ? message
+                 : strcmp(code, "TOOLS_NOT_DOWNLOADED") == 0
+                     ? "There are no downloaded build tools to remove."
                  : queue_pending && package_builder_toolchain_download_available()
                      ? "Build tools removed. The queue's next build looks for tools again and "
                        "may ask to download them."
