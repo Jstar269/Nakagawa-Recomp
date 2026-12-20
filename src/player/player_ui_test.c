@@ -1122,8 +1122,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            app->news_feed.count);
 
     /* RetroAchievements (#1316): its status line each time it changes, in hex so every byte
-       reads back exactly. A UI regression run refuses the feature's actions, and this is where
-       a test reads that it did. */
+       reads back exactly. A UI regression run refuses the feature's actions unless
+       NK_UI_TEST_ACH_DIR names its answers (#4760), and this is where a test reads what it did. */
     static char last_achievements_status[sizeof(app->achievements_status)];
     if (strcmp(last_achievements_status, app->achievements_status) != 0) {
         snprintf(last_achievements_status, sizeof(last_achievements_status), "%s",
@@ -1240,6 +1240,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
 /* ---- The seam main.c calls (player_ui_test.h). Each moved here from main.c unchanged. ---- */
 
 #include "nk_platform.h"
+#include "nk_psp_keystore.h"
 #include "nk_title_manifest.h"
 #include "update_check.h"
 #include "cover_art.h"
@@ -1497,9 +1498,9 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
         }
     }
     /* RetroAchievements' signed-in states for the pictures of its rows and its title card
-       (#1316). A UI regression run never signs in or reaches a server, so the state is set
-       here: "signed-in" is an account with no set loaded; "list:<disc ID>" adds a Casual Mode set
-       of eight synthetic achievements for that title, as the player lists one. */
+       (#1316). A UI regression run reaches no server, so the state is set here: "signed-in"
+       is an account with no set loaded; "list:<disc ID>" adds a Casual Mode set of eight
+       synthetic achievements for that title, as the player lists one. */
     const char *achievements = t->mode ? getenv("NK_UI_TEST_ACHIEVEMENTS") : NULL;
     if (achievements && achievements[0]) {
         app->achievements_store_available = true;
@@ -1578,6 +1579,12 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
             snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
                      "12 achievements available.");
         }
+    } else if (t->mode && player_ui_test_achievements_from_files()) {
+        /* NK_UI_TEST_ACH_DIR (#4760): the client runs against that folder's files and keeps
+           its token in this run's memory, so the switch is offered on any PC, signed out. */
+        app->achievements_store_available = true;
+        snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
+                 "Sign in to connect.");
     }
     const char *tools = getenv("NK_UI_TEST_TOOLS");
     if (t->mode && tools && player_app_prereq_begin(app, 0, false, true) &&
@@ -2979,6 +2986,150 @@ static bool player_news_test_open(void *context, const char *url, const char *al
 
 PackageHttpOpen player_ui_test_news_transport(void) {
     return player_news_test_open;
+}
+
+/* RetroAchievements in a UI regression run (#4760). The player's own leg
+   (player_ach_http_thread_main) sends every request here, and nothing leaves the PC: a POST is
+   answered by NK_UI_TEST_ACH_DIR/<r>.json, r being the request's name in its "r" field, a GET by
+   the file named as the URL's last part. Each request prints one line: its method, the URL
+   without its query, the allowed host, the content type, the user agent and the names of its
+   form fields, never their values, so no password or token is printed.
+   NK_UI_TEST_ACH_FINAL_URL stands for an answer from another address, as a transport reports
+   one it was redirected to. */
+static bool ui_test_ach_name_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '_';
+}
+
+/* text[0..length) as the answer's file name when it is one: name characters and dots, not
+   starting with a dot, so it stays inside the folder. */
+static bool ui_test_ach_file_name(const char *text, size_t length, bool dots, char *out,
+                                  size_t out_size) {
+    bool ok = length > 0u && length < out_size && text[0] != '.';
+    for (size_t i = 0u; ok && i < length; i++)
+        ok = ui_test_ach_name_char(text[i]) || (dots && text[i] == '.');
+    if (ok) {
+        memcpy(out, text, length);
+        out[length] = '\0';
+    }
+    return ok;
+}
+
+static bool player_ach_test_request(void *options, const char *url, const char *allowed_hosts,
+                                    const char *method, const char *content_type,
+                                    const void *body, size_t body_size,
+                                    PackageHttpResponse *out) {
+    const PackageHttpOptions *http = (const PackageHttpOptions *)options;
+    const char *user_agent = http && http->user_agent ? http->user_agent : "(none)";
+    const char *dir = getenv("NK_UI_TEST_ACH_DIR");
+    const char *final_url = getenv("NK_UI_TEST_ACH_FINAL_URL");
+    const char *form = (const char *)body;
+    const bool post = method && strcmp(method, "POST") == 0;
+    char fields[256] = "";
+    size_t fields_length = 0u;
+    char name[96] = "";
+    char path[NK_MAX_PATH];
+    if (!url || !out) return false;
+    memset(out, 0, sizeof(*out));
+    const size_t url_length = strcspn(url, "?");
+    for (size_t at = 0u; post && form && at < body_size;) {
+        const size_t key = at;
+        while (at < body_size && form[at] != '=' && form[at] != '&') at++;
+        const size_t key_length = at - key;
+        if (at < body_size && form[at] == '=') at++;
+        const size_t value = at;
+        while (at < body_size && form[at] != '&') at++;
+        const size_t value_length = at - value;
+        if (at < body_size) at++;
+        /* Only a name is printed: anything else in a key's place is shown as "?". */
+        char shown[32];
+        if (!ui_test_ach_file_name(form + key, key_length, false, shown, sizeof shown))
+            snprintf(shown, sizeof shown, "?");
+        const size_t shown_length = strlen(shown);
+        if (fields_length + shown_length + 2u < sizeof fields) {
+            if (fields_length) fields[fields_length++] = ',';
+            memcpy(fields + fields_length, shown, shown_length + 1u);
+            fields_length += shown_length;
+        }
+        if (key_length == 1u && form[key] == 'r')
+            (void)ui_test_ach_file_name(form + value, value_length, false, name, sizeof name);
+    }
+    if (!post) {
+        const char *leaf = url + url_length;
+        while (leaf > url && leaf[-1] != '/') leaf--;
+        (void)ui_test_ach_file_name(leaf, (size_t)(url + url_length - leaf), true, name,
+                                    sizeof name);
+    }
+    printf("[PLAYER_UI_TEST] ach_request method=%s url=%.*s allow=%s content_type=%s "
+           "user_agent=%s fields=%s\n", method ? method : "(none)", (int)url_length, url,
+           allowed_hosts ? allowed_hosts : "(none)", content_type ? content_type : "(none)",
+           user_agent, fields[0] ? fields : "(none)");
+    fflush(stdout);
+    if (!dir || !dir[0] || !name[0]) return false;
+    const int written = snprintf(path, sizeof(path), "%s%c%s%s", dir,
+                                 nk_platform_path_separator(), name, post ? ".json" : "");
+    if (written <= 0 || (size_t)written >= sizeof(path) ||
+        !player_ui_test_file_response(path, url, out)) return false;
+    if (final_url && final_url[0]) {
+        PlayerUpdateTestResponse *response = (PlayerUpdateTestResponse *)out->context;
+        snprintf(response->final_url, sizeof(response->final_url), "%s", final_url);
+    }
+    out->http_status = 200;
+    return true;
+}
+
+PlayerUiTestHttpRequest player_ui_test_achievements_transport(void) {
+    return player_ach_test_request;
+}
+
+bool player_ui_test_achievements_from_files(void) {
+    const char *dir = getenv("NK_UI_TEST_ACH_DIR");
+    return dir && dir[0];
+}
+
+/* The run's own credential store: the account name and token one sign-in brought, in memory
+   only, wiped by a delete. It prints whether each call worked and the token's length, never
+   the token. */
+static char s_ui_test_ach_username[256];
+static char s_ui_test_ach_token[1024];
+static bool s_ui_test_ach_stored;
+
+bool player_ui_test_credential_read(char *username, size_t username_size, char *token,
+                                    size_t token_size) {
+    const size_t username_length = strlen(s_ui_test_ach_username);
+    const size_t token_length = strlen(s_ui_test_ach_token);
+    const bool ok = s_ui_test_ach_stored && username && token &&
+                    username_length < username_size && token_length < token_size;
+    if (ok) {
+        memcpy(username, s_ui_test_ach_username, username_length + 1u);
+        memcpy(token, s_ui_test_ach_token, token_length + 1u);
+    }
+    printf("[PLAYER_UI_TEST] ach_credential read=%d\n", ok ? 1 : 0);
+    fflush(stdout);
+    return ok;
+}
+
+bool player_ui_test_credential_write(const char *username, const char *token) {
+    const bool ok = username && token && strlen(username) < sizeof(s_ui_test_ach_username) &&
+                    strlen(token) < sizeof(s_ui_test_ach_token);
+    if (ok) {
+        snprintf(s_ui_test_ach_username, sizeof(s_ui_test_ach_username), "%s", username);
+        snprintf(s_ui_test_ach_token, sizeof(s_ui_test_ach_token), "%s", token);
+        s_ui_test_ach_stored = true;
+    }
+    printf("[PLAYER_UI_TEST] ach_credential write=%d token_bytes=%u\n", ok ? 1 : 0,
+           ok ? (unsigned)strlen(token) : 0u);
+    fflush(stdout);
+    return ok;
+}
+
+bool player_ui_test_credential_delete(void) {
+    nk_secure_zero(s_ui_test_ach_username, sizeof(s_ui_test_ach_username));
+    nk_secure_zero(s_ui_test_ach_token, sizeof(s_ui_test_ach_token));
+    s_ui_test_ach_stored = false;
+    printf("[PLAYER_UI_TEST] ach_credential delete=1\n");
+    fflush(stdout);
+    return true;
 }
 
 /* One key file of NK_UI_TEST_UPDATE_DIR, read whole. False when it is absent or
