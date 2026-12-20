@@ -138,6 +138,9 @@ In the release commit, update every page that names the latest release (keep dow
 - `docs/RELEASE_NOTES_v0.0.4.md`: change `Status: CURRENT` to `Status: HISTORICAL` and link the new release notes.
 - `docs/RELEASE_NOTES_v0.0.1.md`, `docs/RELEASE_NOTES_v0.0.2.md`, `docs/RELEASE_NOTES_v0.0.3.md`: update the header's "The current release is ..." line and notes link.
 
+After the release is published, follow the release-day steps in [`PUBLISHING.md`](PUBLISHING.md#release-day) for
+every listing outside GitHub.
+
 ### Download and verify the Build L2 bundle
 
 After the maintainer freezes the approved 40-character `main` SHA and the workflow run succeeds, download that run's `nakagawa-windows-x64-binaries-<SHA>` artifact. Set `$CandidateSha` to the approved full SHA and `$RunId` to the successful workflow run ID:
