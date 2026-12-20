@@ -42,7 +42,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    this image. If **Android NDK needed** appears, follow that card and choose **Check again**;
    Nakagawa does not download the NDK. If it asks for its Windows build tools, **Download** approves that
    separate download and **Cancel** stops it. This makes the stock Android package, not the PC package or an
-   Enhanced or Ace build. On **Android package ready**, choose **Open folder**.
+   Enhanced or Ace build. On **Android build ready**, choose **Open folder**.
 4. **Copy the exported file.** From the export folder (`exports/android/<DISC_ID>/` in the PC's Nakagawa
    data folder), copy `<DISC_ID>.nkandroid` to the handheld, for example by USB. On the game's page in the app,
    choose **Choose exported file** and pick that file. The app adds the package to its inbox itself; the page
@@ -53,7 +53,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    `package-import/title-input-identities/<DISC_ID>/title-input-identity.json`. Don't copy the whole
    `<DISC_ID>` export folder as another layer, and don't substitute files from the PC's normal package folder.
    If your transfer method cannot write there, see the [PC transfer example](#build-the-package-on-the-pc-experimental).
-5. **Start the game.** Open the matching disc's page. Wait if it says **CHECKING PACKAGE**. Choose
+5. **Start the game.** Open the matching disc's page. Wait if it says **CHECKING BUILD**. Choose
    **IMPORT AND PLAY** if it appears; if the installed package is ready, choose **PLAY**. Import does not
    replace a package already installed. If neither launch button is available, finish or retry the package
    check if the page offers that action, then check the two inbox paths and the disc image. An existing but
@@ -590,7 +590,7 @@ dialog, never in the PC build's card or the PC package's status, and logs to
 copy it to the device and **Open folder**. A missing or unusable NDK opens one screen that names
 the NDK version and how to install it, with **Check again**; any other refusal shows its words
 and the log ([Build for Android](PLAYER_UI_DESIGN.md#build-for-android-built)). If the build
-tools are missing, the dialog opens BUILD PACKAGE's consent card first: nothing downloads
+tools are missing, the dialog opens BUILD GAME's consent card first: nothing downloads
 until you choose **Download**, and the build for Android starts when the tools are installed.
 Two images with one disc ID (a retail disc and its translation) share the export folder, as the
 app keeps one package per disc ID: the one built last is there. Until the player closes, the

@@ -118,7 +118,7 @@ On an empty library, use the setup wizard:
    onto this page. Nakagawa reads the disc and opens **Check the disc**.
 5. Check the title and disc ID. Use **Hot Shots Tennis: Get a Grip**, **UCUS98701**. A **Known game** or **On the list**
    badge means the player recognizes the disc; it does not identify the tested revision. If you see **Not tested yet**,
-   **Not recognised**, or a different ID, do not assume this walkthrough applies.
+   **Not recognized**, or a different ID, do not assume this walkthrough applies.
 6. Choose **Copy files and continue**. Wait while **Copying the game's files** is open. When copying succeeds, the
    library opens with the game's card.
 
@@ -135,8 +135,8 @@ ZIP checksum in section 2.
 
 ## 6. Build, play and use the controls
 
-1. Open the game's card. If the button reads **Checking package**, wait for the check to finish.
-2. Choose **Build package** or **Rebuild package**, whichever the game's page offers. If it already offers **Play**,
+1. Open the game's card. If the button reads **Checking build**, wait for the check to finish.
+2. Choose **Build game** or **Rebuild game**, whichever the game's page offers. If it already offers **Play**,
    skip the build.
 3. If you started a build, wait for it to finish. Choose **Play** when available.
 
@@ -190,7 +190,7 @@ This is a game-logic target, not a measured frame rate on your PC. Play one matc
    Authentic, the button starts at **Play mode: Authentic (library default)**. Pressing it once selects
    **Play mode: Authentic**, then **Play mode: Enhanced**, then **Play mode: Ace**.
 3. If you want the faster game logic, check that **60 FPS game logic: On** is shown. Wait for the package check.
-4. If **Build package** appears for the Ace build, choose it. If it needs **Rebuild package**, use that instead.
+4. If **Build game** appears for the Ace build, choose it. If it needs **Rebuild game**, use that instead.
 5. Choose **Play** when it is available.
 
 To switch back, press the play-mode button until it reads **Play mode: Authentic**, or use

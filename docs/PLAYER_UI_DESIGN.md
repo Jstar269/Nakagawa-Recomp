@@ -178,9 +178,9 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
   active scope respond: nothing under a dialog. A button with `NK_UI_BUTTON_ROW` keeps Left and Right in
   its row, so a row of actions under cards of different heights is walked end to end.
 - When the screen changes and the old focus is gone, focus lands on the page's first enabled control that may be the
-  default: the title page's PLAY or BUILD PACKAGE, the new card after ADD TO LIBRARY. Top-bar tabs
+  default: the title page's PLAY or BUILD GAME, the new card after ADD TO LIBRARY. Top-bar tabs
   (`NK_UI_BUTTON_NOT_DEFAULT`) and danger buttons never are; a screen whose only control is a danger button (CANCEL
-  BUILD while a build runs) starts with nothing focused, and a move reaches it. PLAY or BUILD PACKAGE gets focus back
+  BUILD while a build runs) starts with nothing focused, and a move reaches it. PLAY or BUILD GAME gets focus back
   when it comes back on after STARTING… or a package check, unless the user moved meanwhile.
 
 ### Scrolling
@@ -509,7 +509,7 @@ since its file may hold other bytes now.
 
 ### Title detail (C5, built)
 
-Aside: the hero, then a PACKAGE card (eyebrow, status pill, the status detail in `BODY_S` `muted`, and any input
+Aside: the hero, then a GAME BUILD card (eyebrow, status pill, the status detail in `BODY_S` `muted`, and any input
 note in an inset `info` box). The detail follows the package state (ready, checking, building, check failed,
 missing, starting, running), never the primary action: while its game runs, a ready package says "Running now.
 Stop the game to rebuild or change settings." The input note about decrypted files shows only while the package
@@ -680,7 +680,7 @@ stock package only, written to `<user data>/exports/android/<DISC_ID>`. The eyeb
 (EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Builds
 this game for the Nakagawa app on Android, here on this PC. You copy it to your phone yourself: Nakagawa sends nothing
 anywhere. If its build tools are missing, it asks before downloading them; it never downloads the Android NDK. It is
-the original game; Enhanced and Ace aren't in it." (The build tools download is BUILD PACKAGE's, behind its consent
+the original game; Enhanced and Ace aren't in it." (The build tools download is BUILD GAME's, behind its consent
 card, per build.) A box follows: NAKAGAWA APK
 in `LABEL_S` `muted` over the chosen APK's file name in `DATA`, or "None chosen." and what to choose. The APK chosen is
 kept for every game until the player closes. One row of buttons: CHOOSE APK (the system's file picker for `.apk`
@@ -696,7 +696,7 @@ build is doing ("Building for Android: *step* (*n* of *m* parts)") and that Back
 card shows again when it is opened. The build never shows the PC build's card, changes the game's status or package,
 or joins the build queue; a build tools download it needs comes first, and the build for Android starts when it ends.
 When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
-build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID PACKAGE READY in `LABEL_S`
+build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID BUILD READY in `LABEL_S`
 `ready`, the export's folder in `DATA`, how to put it on the device (copy its `.nkandroid` file there and choose
 Choose exported file on the game's page, then Import and play; or copy its `packages` and `title-input-identities`
 folders into `Android/data/io.github.jstar269.nakagawa/files/package-import/`), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
@@ -736,7 +736,7 @@ Reached from the top bar's ABOUT tab (L / R or Q / E switch tabs; Back returns t
   accent: `v`, then `NK_PLAYER_VERSION`, then the build date as `(MM-DD-YYYY)`, for example `v0.0.2 (11-07-2026)`;
 - a `BODY_L` `muted` line saying what it is, one short sentence ("A new, recompiled life for your PSP games.");
   the privacy promise is on the Welcome step, not here;
-- a LICENCE card (GNU GPL version 3, and a THIRD-PARTY NOTICES button that opens the existing licences screen) beside
+- a LICENSE card (GNU GPL version 3, and a THIRD-PARTY NOTICES button that opens the existing licences screen) beside
   a CREDITS card (the upstream lineage in three lines, pointing at `CREDITS.md` and `NOTICE.md`);
 - the non-affiliation notice ending "No game data is included.", the project link in `DATA`, and the short source
   commit as a `FOOTNOTE`;
@@ -774,7 +774,7 @@ buttons are CHECK AGAIN (primary, the first focus), OPEN FOLDER (it makes the fo
 reads the same disc image again, with no file picker and no new import, and the card becomes NOT TESTED YET with ADD
 TO LIBRARY once every file is in place. It never asks for a key and never says how to decrypt. The wizard's Verify
 step shows the same box, with CHECK AGAIN, OPEN FOLDER, CHOOSE A DIFFERENT ONE and CANCEL, and the title page shows
-it under the action row while BUILD PACKAGE waits for the files, with CHECK AGAIN and OPEN FOLDER.
+it under the action row while BUILD GAME waits for the files, with CHECK AGAIN and OPEN FOLDER.
 
 ### Settings (C6)
 
@@ -1137,7 +1137,7 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
   Stride and Format (and Capture when the run recorded VRAM captures), the decoded window, and a `FOOTNOTE` that the
   view is read-only. BACK.
 - Profile (developer mode, 760 px): the same eyebrow, "Profile", the host's formatted performance counters as label
-  and value rows ("No interval has closed yet." before the first), and one bar per second for cpu, ge wait, present
+  and value rows ("No data yet." before the first), and one bar per second for cpu, ge wait, present
   and idle. BACK.
 - Quit to library (560 px): `▲ QUIT TO LIBRARY` in `warning`, "Quit" and the game's name, "Anything the game has not saved is
   lost.", then KEEP PLAYING (primary, the default) and QUIT TO LIBRARY (danger, never the default). While a save is
