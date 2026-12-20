@@ -27449,7 +27449,15 @@ static void test_memstick_refusal_cards(const char *self) {
     assert(strstr(app->last_error.message, "Copy details has the steps"));
     assert(!strstr(app->last_error.message, "docs/"));
     assert(!strstr(app->last_error.message, "MIGRATION_DESTINATION_CONFLICT"));
-    assert(strstr(app->last_error.details, "docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT"));
+    /* Neither the page nor the code reaches the card's Details box; Copy details has both. */
+    assert(app->last_error.details[0] == '\0');
+    assert(strcmp(player_error_card_details(&app->last_error), "") == 0);
+    {
+        char report[8192];
+        assert(player_app_format_error_report(app, "test", report, sizeof(report)) > 0);
+        assert(strstr(report, "Reason: SAVES_NOT_MOVED: MIGRATION_DESTINATION_CONFLICT"));
+        assert(strstr(report, "Steps: docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT\n"));
+    }
     assert(!strstr(app->last_error.message, "any files already copied"));
 
     /* N2 evidence (#4455 review): the conflict is not a one-off. Every later start refuses the
@@ -27594,6 +27602,13 @@ static void test_memstick_refusal_cards(const char *self) {
         assert(!player_app_launch_finish(app, work));
         memstick_refusal_card_is(app, refusals[i].raw, refusals[i].title, refusals[i].message);
         assert(strcmp(app->last_error.boundary_text, refusals[i].raw) == 0);
+        /* Only the conflict card keeps its code and steps off the card; every other stick card
+           shows its code in the Details box as before and has no Steps line. */
+        const bool conflict = strstr(refusals[i].raw, "MIGRATION_DESTINATION_CONFLICT") != NULL;
+        assert(app->last_error.card_without_details == conflict);
+        assert((app->last_error.report_steps[0] != '\0') == conflict);
+        assert(strcmp(player_error_card_details(&app->last_error),
+                      conflict ? "" : refusals[i].raw) == 0);
         assert(app->last_error.leave_out_saves[0] == '\0');
         assert(!strstr(app->last_error.message, "Start without"));
     }

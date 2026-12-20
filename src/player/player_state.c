@@ -6452,6 +6452,8 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
     snprintf(app->last_error.title, sizeof(app->last_error.title), "%s", title ? title : "Operation failed");
     snprintf(app->last_error.message, sizeof(app->last_error.message), "%s", msg ? msg : "An unexpected error occurred.");
     app->last_error.details[0] = '\0';
+    app->last_error.report_steps[0] = '\0';
+    app->last_error.card_without_details = false;
     snprintf(app->last_error.recovery_action_label, sizeof(app->last_error.recovery_action_label), "%s", recovery_label ? recovery_label : "Back to library");
     app->last_error.return_view = return_view;
     app->last_error.pick_again = false;
@@ -6779,6 +6781,12 @@ const char *player_error_badge(const ErrorState *error) {
 bool player_error_leads_with_message(const ErrorState *error) {
     if (!error) return false;
     return strcmp(player_error_badge(error), "Problem") != 0;
+}
+
+const char *player_error_card_details(const ErrorState *error) {
+    if (!error || error->card_without_details) return "";
+    if (error->details[0] != '\0') return error->details;
+    return player_error_leads_with_message(error) ? error->boundary_text : "";
 }
 
 const char *player_error_retry_label(const ErrorState *error) {
@@ -7217,6 +7225,7 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     }
     player_report_append(raw, sizeof(raw), &used, "Stage: ", error->failed_stage);
     player_report_append(raw, sizeof(raw), &used, "Reason: ", error->boundary_text);
+    player_report_append(raw, sizeof(raw), &used, "Steps: ", error->report_steps);
     player_report_append(raw, sizeof(raw), &used, "Details: ", error->details);
     /* The launch card summarizes long lists. Copy the same stock IDs the retry would use. */
     player_report_append(raw, sizeof(raw), &used, "Save folders: ", error->leave_out_saves);
@@ -8679,10 +8688,14 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     }
     player_app_set_error(app, "SAVES_NOT_MOVED", title, message, "Back to library", VIEW_LIBRARY);
     player_set_boundary_text(app, reason);
-    /* The card stays short; Copy details carries the code (Reason) and where the steps are. */
-    if (strcmp(message, NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE)) == 0)
-        snprintf(app->last_error.details, sizeof(app->last_error.details), "%s",
+    /* The card stays short (owner's decision on #5135): Copy details carries the code (its
+       Reason line) and where the steps are (its Steps line); the card's Details box shows
+       neither. */
+    if (strcmp(message, NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE)) == 0) {
+        snprintf(app->last_error.report_steps, sizeof(app->last_error.report_steps), "%s",
                  NK_UI_STR(ERROR_SAVES_CONFLICT_STEPS));
+        app->last_error.card_without_details = true;
+    }
     app->last_error.about_launch = true;
     char key[PLAYER_DISC_ID_KEY_LEN];
     if (folders[0] && player_disc_id_key(work->game.disc_id, key)) {

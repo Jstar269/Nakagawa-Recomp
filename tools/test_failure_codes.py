@@ -1045,7 +1045,7 @@ class DestinationConflictStepsTests(unittest.TestCase):
         steps = re.search(r'#define NK_UI_EN_ERROR_SAVES_CONFLICT_STEPS ("[^"]*")', self.CARD)
         self.assertIsNotNone(steps)
         assert steps is not None
-        self.assertIn("docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT", steps.group(1))
+        self.assertEqual('"docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT"', steps.group(1))
         self.assertLess(len(card.encode("utf-8")), 512)  # ErrorState.message
 
     def test_the_row_moves_exactly_what_the_native_test_moves(self) -> None:
