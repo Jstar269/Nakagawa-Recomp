@@ -1650,8 +1650,13 @@ static void posix_child_terminate(NkProcessHandle *process) {
     if (!process->is_active && kill(-pid, 0) != 0) return;
 
     if (kill(-pid, SIGTERM) != 0 && errno != ESRCH) {
-        /* Not ours to signal; there is nothing useful left to do. */
-        process->is_active = false;
+        /* The host refused the signal (EPERM from a sandbox or a policy), so the child was
+           not seen to end. is_active stays as it was, as a timeout leaves it: clearing it
+           here reported a build that may still be running as ended, and its caller dropped
+           the handle and the guard on the build tools with it (#4613). */
+        int saved = errno;
+        fprintf(stderr, "[PLATFORM] PROCESS_STOP_REFUSED: process %ld was not stopped: %s\n",
+                (long)pid, strerror(saved));
         return;
     }
 
