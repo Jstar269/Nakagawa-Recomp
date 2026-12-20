@@ -6274,6 +6274,32 @@ class NativePlayerUiTests(unittest.TestCase):
                         self.assertTrue(shown and shown[-1].startswith(disc), (picture, shown))
                         self.assertFalse(self.enhanced_pages(run), (picture, "left the page"))
 
+    def test_next_ui_achievements_screenshot_routes_reach_back(self) -> None:
+        """#4861: each Settings route in RA_SCREENSHOTS counts Down presses down the Online and
+        developer page, past the Achievements rows to Back. The screenshot run checks that only
+        when it is asked for, so this walks the same routes without screenshots, at both text
+        sizes: a row added to the page leaves a route short of Back and fails here.
+
+        Failing before: with one Down fewer in each route (a new row's shift), no test that
+        runs without NAKAGAWA_PLAYER_UI_RA_SCREENSHOTS failed."""
+        if os.name != "nt":
+            self.skipTest("the Achievements switch needs Windows Credential Manager")
+        for name, view, events, kwargs, fixture in self.RA_SCREENSHOTS:
+            if view != "settings":
+                continue
+            for text_size in sorted({size for _, _, size in self.RA_WINDOWS}):
+                with self.subTest(route=name, text_size=text_size):
+                    run_kwargs = dict(kwargs)
+                    settings = dict(run_kwargs.pop("settings", {}))  # type: ignore[call-overload]
+                    if text_size != 100:
+                        settings["text_size"] = text_size
+                    env = {"NK_UI_TEST_ACHIEVEMENTS": fixture} if fixture else None
+                    run = self.next_ui_run(view, events + ("WAIT_MS=250",), settings=settings,
+                                           env_extra=env, **run_kwargs)
+                    trail = self.focus_trail(run)
+                    self.assertEqual(trail[-1], self.SETTINGS_FOCUS["back"], (name, text_size, trail))
+                    self.assertIn(self.SETTINGS_ACHIEVEMENTS, trail, (name, text_size, trail))
+
     def test_next_ui_motion_tab_changes_frame_pacing(self) -> None:
         """Frame pacing keeps its fps_cap values under Enhanced > Motion: E moves from Picture
         to the Motion tab, Down from the tab is Smooth motion and then Frame pacing, and the
