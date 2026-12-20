@@ -126,8 +126,11 @@ An SLSA Build L3 isolated builder is not part of this Build L2 procedure.
 In the release commit, update every page that names the latest release (keep download-check names in step with `tools/test_release_notes_download_checks.py`):
 
 - `docs/FIRST_GAME.md`: update the latest release name, ZIP and `.sha256` names, `Get-FileHash` command and published hash, release-notes links, build-tools and update wording, and any `On main` or draft-notes references.
-- `docs/README.md`: point the current-release and latest-notes entries to the new release, and update the status table (`DRAFT` to `CURRENT`, previous release to `HISTORICAL`).
-- `docs/index.html`: update the meta descriptions, hero status and download button, download table's `Latest` row (version, date, size, tag link), ZIP/installer and update notes, "What's new" section, release-notes links, and next-release line.
+- `README.md`: point both download links (the top line and **Download the latest release**) to the new release's tag, and the "how to check the download" link to its release notes.
+- `ACCESSIBILITY.md`: update the current-release and next-release sentences near the top.
+- `docs/README.md`: point the current-release and latest-notes entries to the new release, update the status table (`DRAFT` to `CURRENT`, previous release to `HISTORICAL`), and change the example tag in the "Which version is this?" banner.
+- `docs/SETUP.md` and `docs/YOUR_OWN_GAMES.md`: change the example tag in the "Which version is this?" banner.
+- `docs/index.html`: update the meta descriptions, hero status and download button; add the new release as the first row of the download table, with the `Latest` badge (version, date, size, tag link); keep the previous release's row and remove its `Latest` badge (the page fills the first row's button and outlines the rest by position, so no button is edited by hand); then update the ZIP/installer and update notes, "What's new" section, release-notes links, and next-release line.
 - `SECURITY.md`: add the new supported release row with its release-notes link, and mark the previous release superseded with no fixes.
 - `.github/ISSUE_TEMPLATE/bug_report.yml`: update the example version and placeholder in the `Version` field.
 - `.github/ISSUE_TEMPLATE/smoke_test_report.yml`: update the example version and placeholder in the `Version` field.
