@@ -1232,6 +1232,43 @@ class TestBundleRuntimeDlls(unittest.TestCase):
 
 
 class TestReleaseDocumentation(unittest.TestCase):
+    def test_player_words_name_every_kind_of_disc_the_picker_takes(self):
+        """#5075: the player's words never limit a game to .iso.
+
+        The kinds are read from the code: the file picker's disc filter and the compressed
+        kinds nk_disc_format_extension names, so a kind added there must reach the words too.
+        """
+        host = launcher_c_source(ROOT / "src/player/player_host.c")
+        picker = re.search(r"\bdisc_filters\[\]\s*=\s*\{\s*\{\s*\"[^\"]*\"\s*,\s*\"([^\"]+)\"",
+                           host)
+        self.assertIsNotNone(picker, "player_host.c has no disc filter to read")
+        kinds = picker[1].split(";")
+        expand = launcher_c_source(ROOT / "src/core/nk_disc_expand.c")
+        body = re.search(r"\bnk_disc_format_extension\(NkDiscFormat \w+\)\s*\{(.*?)\n\}", expand,
+                         re.S)
+        self.assertIsNotNone(body, "nk_disc_expand.c has no nk_disc_format_extension to read")
+        compressed = [kind for kind in re.findall(r'return "(\w*)";', body[1]) if kind]
+        self.assertTrue(compressed, "nk_disc_format_extension names no compressed kind")
+        self.assertIn("iso", kinds)
+        for kind in compressed:
+            self.assertIn(kind, kinds, f"the file picker does not offer .{kind}")
+
+        def names_every_kind(text: str) -> bool:
+            return all(re.search(rf"\.{kind}\b", text, re.I) for kind in kinds)
+
+        english = launcher_english_catalog(ROOT)
+        requirement = english["WIZARD_DISC_REQUIREMENT"]
+        for kind in kinds:
+            self.assertRegex(requirement, rf"(?i)\.{kind}\b",
+                             f"the wizard's requirement line does not name .{kind}")
+        # Any other sentence that says .iso either names every kind too, or speaks of the
+        # expanded copy the player makes on the device, which is always an .iso.
+        expanded_copy = {"WIZARD_EXPAND_FORMAT", "WIZARD_EXPAND_DEVICE_FORMAT"}
+        iso_only = sorted(key for key, value in english.items()
+                          if re.search(r"\.iso\b", value, re.I) and not names_every_kind(value)
+                          and key not in expanded_copy)
+        self.assertEqual(iso_only, [], "player sentences that offer only .iso")
+
     def test_release_docs_match_current_player_boundaries(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         # The README is a short page that links to the guides (#4701). The rating table it used to
@@ -1281,8 +1318,7 @@ class TestReleaseDocumentation(unittest.TestCase):
         wizard = launcher_c_source(ROOT / "src/player/ui/scr_wizard.c")
         self.assertRegex(wizard, r"\bwizard_text\(ui,\s*3u,\s*"
                                   r"NK_UI_STR\(WIZARD_DISC_REQUIREMENT\)\s*,")
-        self.assertEqual(english["WIZARD_DISC_REQUIREMENT"],
-                         '"A disc image (.iso) of a PSP game you own"')
+        self.assertIn("A disc image of a PSP game you own", english["WIZARD_DISC_REQUIREMENT"])
         wizard_copy = re.sub(r"\bNK_UI_STR\((\w+)\)", lambda match: english[match[1]], wizard)
         self.assertNotIn("A decrypted .iso", wizard_copy)
         for text in (readme, glance, quick_start):
