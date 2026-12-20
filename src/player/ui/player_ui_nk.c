@@ -2849,17 +2849,13 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
     if (app->active_view != VIEW_PREREQ_ABOUT) {
         player->bundled_license_docs_ready = false;
         player->last_license_doc_open = false;
-        if (nk_ui_screen_cache(player->ui) != NULL) {
-            nk_ui_set_screen_cache(player->ui, NULL, NULL);
-        }
+        player_ui_settings_license_doc_cache_free(player->ui);
     } else if (app->license_doc.open != player->last_license_doc_open) {
         player->last_license_doc_open = app->license_doc.open;
         if (app->license_doc.open) {
             nk_ui_focus(player->ui, PLAYER_UI_ID_SETTINGS_BACK);
         } else {
-            if (nk_ui_screen_cache(player->ui) != NULL) {
-                nk_ui_set_screen_cache(player->ui, NULL, NULL);
-            }
+            player_ui_settings_license_doc_cache_free(player->ui);
             NkUiId doc_btn = app->license_doc.kind == PLAYER_LICENSE_DOC_NOTICE
                 ? PLAYER_UI_ID_SETTINGS_DOC_NOTICE
                 : app->license_doc.kind == PLAYER_LICENSE_DOC_CREDITS

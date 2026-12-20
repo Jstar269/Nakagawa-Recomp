@@ -1113,6 +1113,16 @@ void nk_ui_set_screen_cache(NkUi *ui, void *cache, void (*destroy)(void *cache))
     ui->screen_cache_destroy = cache != NULL ? destroy : NULL;
 }
 
+void *nk_ui_screen_cache_of(const NkUi *ui, void (*destroy)(void *cache)) {
+    return ui != NULL && destroy != NULL && ui->screen_cache_destroy == destroy
+               ? ui->screen_cache
+               : NULL;
+}
+
+void nk_ui_free_screen_cache_of(NkUi *ui, void (*destroy)(void *cache)) {
+    if (nk_ui_screen_cache_of(ui, destroy) != NULL) nk_ui_set_screen_cache(ui, NULL, NULL);
+}
+
 void nk_ui_report_screen_cache_error(NkUi *ui) {
     if (ui == NULL) {
         return;
