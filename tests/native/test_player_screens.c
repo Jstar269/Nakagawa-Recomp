@@ -490,6 +490,8 @@ static bool g_pseudo_report_text;
 static const char *g_online_play_host = NULL;
 /* The picker's PPSSPP list is its shipped copy (the download unavailable). */
 static bool g_online_play_list_shipped = false;
+/* Whether the build can download PPSSPP's list (#4954): Windows today, not Android or Linux. */
+static bool g_online_play_list_downloadable = true;
 /* What the card's server reads as, where a case names its own (the player's model reads it
    with nk_adhoc_relay_parse_server, unit-tested in test_nk_adhoc_relay.c). */
 static const char *g_online_play_card_host = NULL;
@@ -870,6 +872,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             g_online_play_list_shipped ? "Live list unavailable: the list server did not answer."
                                        : "Downloaded now from the list's host.";
         settings.online_play_list_live = !g_online_play_list_shipped;
+        settings.online_play_list_downloadable = g_online_play_list_downloadable;
     }
     settings.share_system_libraries = true;
     settings.build_speed = "Background";
@@ -11373,6 +11376,22 @@ static void test_online_play_text_is_never_cut(void) {
                   message);
         }
         g_flow_text_size_pct = saved;
+    }
+    {
+        /* #4954: a build that cannot download the list says so on the card, whole, in place
+           of the sentence that names the list's host (the case above). */
+        static const char *const shipped[] = {"This version can't", "the one that came"};
+        g_online_play_list_downloadable = false;
+        g_flow_text_size_pct = 150;
+        CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540,
+                                   PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, shipped,
+                                   sizeof(shipped) / sizeof(shipped[0])) &&
+                  strstr(NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_SHIPPED),
+                         NK_ADHOC_LIST_HOST) == NULL,
+              "without a download the Online play card says the shipped list is used, whole at "
+              "960 x 540, 150% text");
+        g_flow_text_size_pct = saved;
+        g_online_play_list_downloadable = true;
     }
     CHECK(online_play_console_button_stays_in_view(),
           "the notice NEW CONSOLE ID leaves does not push the focused button past the card's "

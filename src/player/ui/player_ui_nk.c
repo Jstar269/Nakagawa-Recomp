@@ -1805,6 +1805,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         model.online_play_list_status = app->online_play_list_status;
         model.online_play_list_busy = app->online_play_list_busy;
         model.online_play_list_live = app->online_play_list_live;
+        model.online_play_list_downloadable = app->online_play_list_downloadable;
         model.online_play_card_server = app->online_play_card_server;
         {
             /* The card names exactly what a game will contact: the runtime's own parser

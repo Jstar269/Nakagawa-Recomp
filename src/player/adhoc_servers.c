@@ -208,6 +208,10 @@ NkAdhocListStatus nk_adhoc_list_load_shipped(NkAdhocServerList *out, NkAdhocList
     return nk_adhoc_list_parse(s_shipped_json, sizeof(s_shipped_json) - 1u, out, log, log_context);
 }
 
+bool nk_adhoc_list_downloadable(PackageHttpOpen transport) {
+    return transport != NULL || package_builder_native_transport() != NULL;
+}
+
 NkAdhocListStatus nk_adhoc_list_fetch(PackageHttpOpen transport, void *transport_context,
                                       bool online_play_on, NkAdhocServerList *out,
                                       NkAdhocListLogFn log, void *log_context) {

@@ -1097,6 +1097,7 @@ typedef struct {
     const char *online_play_list_status;
     bool online_play_list_busy;           /* a download is running: Refresh waits */
     bool online_play_list_live;           /* the list was downloaded, not the shipped copy */
+    bool online_play_list_downloadable;   /* this build can download it (nk_adhoc_list_downloadable) */
     /* Local play (#4085, Experimental): its switch on the Online and developer page, and its card,
        which the card page shows instead of Online play's while local_play_card is set. */
     bool local_play;

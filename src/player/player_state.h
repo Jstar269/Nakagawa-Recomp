@@ -1355,6 +1355,7 @@ struct PlayerApp {
     NkAdhocServerList online_play_list;
     char online_play_list_status[192];
     bool online_play_list_live;     /* the downloaded list, not the shipped copy */
+    bool online_play_list_downloadable; /* this build can download it (main.c, at start) */
     bool online_play_list_busy;     /* a download is running */
     /* The console ID the page shows (main.c reads it on opening the page), and the last
        New console ID's result. */

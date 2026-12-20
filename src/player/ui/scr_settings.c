@@ -3594,8 +3594,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             nk_ui_text_role(ui, SET_ID_TEXT + 0x78Au,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_PLAINTEXT),
                             NK_UI_TYPE_BODY_S, theme->paper);
+            /* The host is named only where the list is downloaded from it (#4954). */
             nk_ui_text_role(ui, SET_ID_TEXT + 0x78Fu,
-                            NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_FETCH),
+                            model->online_play_list_downloadable
+                                ? NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_FETCH)
+                                : NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_SHIPPED),
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x78Bu,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_UNSHARED_DATA),

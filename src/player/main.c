@@ -2588,6 +2588,14 @@ static void player_adhoc_list_drop_presets(NkAdhocServerList *list) {
     list->count = kept;
 }
 
+/* What the picker says with Online play off: how to get PPSSPP's list, where this build can
+   download it. */
+static const char *player_online_play_off_reason(const PlayerApp *app) {
+    return app->online_play_list_downloadable
+        ? "Turn Online play on to download PPSSPP's current list."
+        : nk_adhoc_list_status_text(NK_ADHOC_LIST_UNSUPPORTED);
+}
+
 static void player_online_play_load_shipped(PlayerApp *app, const char *why) {
     NkAdhocListStatus status = nk_adhoc_list_load_shipped(&app->online_play_list,
                                                           player_adhoc_list_app_log, app);
@@ -2612,8 +2620,12 @@ static int SDLCALL player_adhoc_list_thread_main(void *userdata) {
 static void player_online_play_list_start(PlayerApp *app, bool refresh) {
     PlayerAdhocListJob *job;
     if (!player_app_online_play_consented(&app->settings)) {
-        player_online_play_load_shipped(app, "Turn Online play on to download PPSSPP's "
-                                             "current list.");
+        player_online_play_load_shipped(app, player_online_play_off_reason(app));
+        return;
+    }
+    if (!app->online_play_list_downloadable) {
+        /* No transport: no thread, and no "Downloading" line for a download that cannot start. */
+        player_online_play_load_shipped(app, nk_adhoc_list_status_text(NK_ADHOC_LIST_UNSUPPORTED));
         return;
     }
     if (s_adhoc_list_job != NULL || (app->online_play_list_live && !refresh)) return;
@@ -2654,8 +2666,7 @@ static void player_online_play_list_poll(PlayerApp *app) {
     }
     if (!player_app_online_play_consented(&app->settings)) {
         /* Turned off while it downloaded: what came is not used. */
-        player_online_play_load_shipped(app, "Turn Online play on to download PPSSPP's "
-                                             "current list.");
+        player_online_play_load_shipped(app, player_online_play_off_reason(app));
     } else if (job->status == NK_ADHOC_LIST_OK) {
         app->online_play_list = job->list;
         player_adhoc_list_drop_presets(&app->online_play_list);
@@ -8014,6 +8025,10 @@ static void player_run_init(PlayerRun *run) {
         player_app_discover_showcase(&run->app, executable_directory);
     }
     player_ui_test_init(&run->ui_test);
+    /* The fetch's own rule (nk_adhoc_list_fetch): the UI test's transport, else the native one.
+       A build with neither uses the shipped list, and the card and the picker say so (#4954). */
+    run->app.online_play_list_downloadable =
+        nk_adhoc_list_downloadable(player_ui_test_adhoc_list_transport());
     run->launch_index = -1;
     run->override_w = 1280;
     run->override_h = 720;
