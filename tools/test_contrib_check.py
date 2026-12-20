@@ -325,7 +325,9 @@ class TestRouting(unittest.TestCase):
         self.assertEqual(
             # A document no tools module names; its name is split so that this module does
             # not name it either (#3361 selects the readers of a named one).
-            contrib_check.python_test_modules(["ACCESSIBILITY" + ".md", "Makefile", "mk/build_common.mk"]),
+            contrib_check.python_test_modules(
+                ["docs/NATIVE_PLAYER_IMPLEMENTATION" + "_PROGRESS.md", "Makefile", "mk/build_common.mk"]
+            ),
             [],
         )
 
