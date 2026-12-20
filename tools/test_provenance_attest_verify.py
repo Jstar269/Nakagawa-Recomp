@@ -2921,8 +2921,10 @@ class LiveRepositoryTests(unittest.TestCase):
         summary = " ".join(re.findall(r"(?m)^ +echo '> (.*)'$", raw))
         self.assertIn("A failed attestation blocks the merge.", summary)
         self.assertIn("The ruleset does not require this check by name", summary)
-        self.assertIn("It requires the Trusted CI verdict, which passes only when this job succeeded at the exact head",
+        self.assertIn("The CI verdict it requires instead passes only when this job succeeded at the exact head",
                       summary)
+        # The verdict's own context is named by no workflow but its producer (CI_CONTEXT_COLLISION).
+        self.assertNotIn(ci_trust_verdict.VERDICT_CONTEXT, raw)
         # What the summary says is what the verdict does: this workflow's job is one of its producers.
         self.assertIn(("Trusted provenance attestation", TRUSTED_WORKFLOW),
                       [(producer.context, producer.workflow) for producer in ci_trust_verdict.PRODUCERS])

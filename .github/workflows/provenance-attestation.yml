@@ -754,7 +754,7 @@ jobs:
             echo
             echo '> **A failed attestation blocks the merge.** The ruleset does not'
             echo '> require this check by name, since a name alone does not prove which'
-            echo '> job produced it. It requires the Trusted CI verdict, which passes'
+            echo '> job produced it. The CI verdict it requires instead passes'
             echo '> only when this job succeeded at the exact head in a trusted run of'
             echo '> this workflow. The verifier generated the ledger/export outside the'
             echo '> candidate checkout; any legacy copies were untrusted compatibility'
