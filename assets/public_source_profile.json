@@ -290,6 +290,7 @@
     "docs/FAILURE_CODES.md",
     "docs/FIRST_GAME.md",
     "docs/FORKING.md",
+    "docs/GHIDRA_WORKFLOW.md",
     "docs/HARDWARE_ORACLE.md",
     "docs/HARDWARE_RUNNER_AUTONOMY.md",
     "docs/HLE_AND_WORKAROUND_INVENTORY.md",

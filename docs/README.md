@@ -77,6 +77,8 @@ Each row is something you are about to do. Find yours and read what it points to
   records the schema history.
 - [`DEBUGGING.md`](DEBUGGING.md) — diagnostics and safe local troubleshooting.
 - [`PORTING.md`](PORTING.md) — generic title-manifest/code-generation boundaries.
+- [`GHIDRA_WORKFLOW.md`](GHIDRA_WORKFLOW.md) — Ghidra beside the analyzer on a program of your own, with
+  the public `gu-cube` sample as the example, and how names and entries come back to the build.
 - [`PLATFORMS.md`](PLATFORMS.md) covers platform support tiers, the host contract and how to add a target.
 - [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md) — portability plan.
 - [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md) — Linux/WSL development commands and gate inventory (issue #306).
@@ -252,6 +254,7 @@ Every substantial document carries one status.
 | `decisions/0007-no-vfpu-simd.md` | CURRENT | Decision record: No VFPU SIMD fast paths (#292) |
 | `FAILURE_CODES.md` | CURRENT | Failure-code taxonomy: every emitted code by stage; `assets/failure_codes.json` is its machine-readable form |
 | `PORTING.md` | CURRENT | Title-manifest/codegen boundaries; second-title readiness record |
+| `GHIDRA_WORKFLOW.md` | CURRENT | Contributor guide: the headless Ghidra driver, the cross-check and the analysis IR on the public `gu-cube` sample |
 | `TITLE_CODEGEN_PLAN.md` | CURRENT | Manifest-to-build ownership chain |
 | `PLATFORMS.md` | CURRENT | Platform support tiers, host contract and bring-up order |
 | `PLATFORM_PORTABILITY.md` | CURRENT | Portability plan; host-neutral gate is not platform support |
