@@ -6636,7 +6636,7 @@ class TestProductStatusCopy(unittest.TestCase):
         )
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*0x50000202u,", "ABOUT_LICENCE_SUMMARY",
-            "Free and open source. Third-party parts keep their own licences.", english,
+            "Free and open source. Third-party parts keep their own licenses.", english,
         )
         self._assert_ui_copy(
             about, r"\bnk_ui_text_role\(ui,\s*ABOUT_ID_NOTICE,", "ABOUT_TRADEMARK_NOTICE",

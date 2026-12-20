@@ -45,7 +45,7 @@ of 2026-11-02, whole history, hosted runners):
 
 | Workflow | Per push before | Now | Measured cost |
 | --- | --- | --- | --- |
-| `CodeQL wake` then `Trusted CodeQL` | 1 wake + prepare + 3 analyses + upload (6 jobs) | none on a pull request head that is not a `batch/` branch of this repository; on a batch head, 6 jobs when the diff touches C/C++, Python or workflow files, otherwise 3 (wake, prepare, upload) | `codeql.yml` is 38.5k hosted minutes over 2,732 runs, about 14 minutes a run |
+| `CodeQL wake` then `Trusted CodeQL` | 1 wake + prepare + 3 analyses + upload (6 jobs) | none on a pull request head that is not a `batch/` branch of this repository; on a batch head, 7 jobs (wake, prepare, 4 analyses, upload) when the diff touches C/C++, Java, Python or workflow files, otherwise 3 (wake, prepare, upload) | `codeql.yml` is 38.5k hosted minutes over 2,732 runs, about 14 minutes a run |
 | `ClusterFuzzLite` | 1 job, every pull request | 1 job only when the fuzz target's inputs change; none otherwise | 6.8k minutes over 1,767 runs, about 3.8 minutes a run |
 | `OSV-Scanner`, `Dependency Review`, `Trusted provenance attestation` | 1 job each | unchanged | cheap per run (4.5-5.6k runs) but supply-chain controls |
 | `Trusted CI verdict` | about 4 runs, 1 job each | 2 runs (a new head, CI's completion); none for a superseded head's cancelled CI. `ready_for_review` starts none itself; the CI run it starts re-judges the head when it completes | 16 s average run |
@@ -316,15 +316,17 @@ On a batch head or a dispatched pull request, `prepare` and `upload` always run,
 `prepare` decides, from the default branch's `tools/ci_paths.py --codeql-scope BASE
 MERGE`, whether the diff can change a result:
 
-- **Analysed in full:** any added, changed, deleted or renamed C/C++ source or header, Python
+- **Analysed in full:** any added, changed, deleted or renamed C/C++ source or header, Java
+  source, `AndroidManifest.xml`, Python
   file, workflow, action or `.github/codeql/` file; an unreadable diff or any name that cannot
   be classified with confidence (the diff is read with `git diff -z`, so names are verbatim;
   a quote, backslash, control character or edge whitespace still forces a scan); a
   merge-queue group; a push to `main`; the weekly schedule; and a manual dispatch with `force_scan`.
 - **Skipped:** a diff made only of other files (documentation, assets, `Makefile` and `mk/`,
-  JSON, PowerShell). `build-mode: none` means the C analysis reads source files and never
-  builds, so a build file cannot change it. The `upload` job then writes one empty SARIF
-  result for each of the three categories, each carrying a note that the analysis was
+  JSON, PowerShell, Gradle build files). `build-mode: none` means the C analysis reads source
+  files and never builds, so a build file cannot change it, and the Java analysis is given no
+  build file at all ([The Java analysis](#the-java-analysis)). The `upload` job then writes one empty SARIF
+  result for each of the four categories, each carrying a note that the analysis was
   skipped and why, and sends it through the same stale-head checks and the same upload as a
   real result. The required `CodeQL` check reports on the exact merge commit as before.
 
@@ -1967,10 +1969,10 @@ The trusted workflow never checks out or executes candidate files. For a pull re
 exact merge tree as blobs and binds the upload to the merge ref; for a push or
 schedule it scans the `main` commit. For a merge-queue group it reads the group
 commit's tree as blobs and binds the upload to the queue ref and the group commit
-(see [Merge-queue groups](#merge-queue-groups)). It analyzes `actions`, `c-cpp` and `python`
-without uploading partial results and uploads all three in one SARIF. Each run's
+(see [Merge-queue groups](#merge-queue-groups)). It analyzes `actions`, `c-cpp`, `java-kotlin` and `python`
+without uploading partial results and uploads all four in one SARIF. Each run's
 `automationDetails.id` is `/language:<lang>/`: code scanning stores a run under the
-part of the id before its last `/`, so the trailing slash keeps the three languages
+part of the id before its last `/`, so the trailing slash keeps the four languages
 in separate categories instead of letting one replace the others. TRAP caching is off:
 a run that restored the cache was observed to extract no C/C++ file at all. Each API call of the
 upload step (the stale-target check, the upload and the processing-status reads) is retried on a
@@ -1978,6 +1980,33 @@ upload step (the stale-target check, the upload and the processing-status reads)
 or a fifth 5xx, fails the step and names the call. An edit to this
 workflow reaches pull requests only after it lands on `main`, or through a manual
 dispatch run with `--ref` naming the branch.
+
+### The Java analysis
+
+The `java-kotlin` leg analyses the Java sources of the Android app (`android/`) and of the
+Ghidra helper scripts (`tools/ghidra_scripts/`) with `build-mode: none`, like the other legs.
+For Java that mode alone does not keep the rule above, for two reasons:
+
+- The extractor still runs Gradle or Maven on every build definition it finds, to ask for the
+  dependencies, and a build definition is code.
+- The extractor scans the job's whole working directory, not only the source root. That
+  directory also holds the default-branch checkout, so the extractor would read both trees,
+  run the checkout's Gradle project, and keep one file of each pair that defines the same
+  class, the checkout's or the candidate's.
+
+So before CodeQL starts, the leg leaves two things in its working directory: the checkout's
+`.git` (`git sparse-checkout` takes the checkout's files out), and the candidate's copy reduced
+to its Java sources (`*.java`) and `AndroidManifest.xml` files. With no build definition left,
+no build tool runs, and the extractor infers the libraries from the package names the sources
+import. The step fails the leg if anything else is still in the working directory, or if no
+source is left to analyse. `tools/test_public_ci_wiring.py` (`CodeqlJavaLegTests`) runs the
+step's script on a sample checkout.
+
+What this costs: the analysis sees no generated code and resolves the Android and library
+types less exactly than a real Gradle build would, so a query that needs a precise type can
+miss a result. Kotlin needs a build, so a Kotlin source would not be analysed; the app has
+none. A change to a Gradle file or a resource cannot change the result, so it does not start
+an analysis by itself.
 
 ## Merge-queue groups
 
@@ -2686,7 +2715,7 @@ already the maintainer's:
   but a pull request they open or a push they make isn't the owner's event, so its runs stay on
   hosted runners. The code on the owner's own branches already runs on the owner's PC.
 
-Trusted CodeQL (`.github/workflows/codeql.yml`) sends its three analyses there for the
+Trusted CodeQL (`.github/workflows/codeql.yml`) sends its four analyses there for the
 same targets: its `prepare` job, which stays hosted, runs the default branch's
 classifier (`python tools/ci_paths.py --codeql-runner`) and the `analyze` jobs run on
 the runner it names. That workflow always runs the default branch's definition and
