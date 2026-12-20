@@ -19134,8 +19134,15 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
     if (written <= 0 || (size_t)written >= sizeof(tmp_path)) return false;
     FILE *f = nk_fopen_utf8(tmp_path, "wb");
     if (!f) return false;
+    int schema = PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION;
+    for (int i = 0; i < app->rebuild_queue.count; i++) {
+        if (app->rebuild_queue.entries[i].image) {
+            schema = PLAYER_REBUILD_QUEUE_SCHEMA_VERSION;
+            break;
+        }
+    }
     fprintf(f, "{\n  \"format\": \"%s\",\n  \"schema_version\": %d,\n  \"titles\": [",
-            PLAYER_REBUILD_QUEUE_FORMAT, PLAYER_REBUILD_QUEUE_SCHEMA_VERSION);
+            PLAYER_REBUILD_QUEUE_FORMAT, schema);
     for (int i = 0; i < app->rebuild_queue.count; i++) {
         /* Disc IDs are checked to be plain letters, digits, - and _ when they
            are read back, so they need no escaping. */
@@ -19144,6 +19151,7 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
                 i ? "," : "", entry->disc_id, player_queue_kind_name(entry->kind),
                 player_rebuild_state_name(entry->state));
         if (entry->pinned) fprintf(f, ", \"variant\": \"%s\"", entry->variant);
+        if (entry->image) fprintf(f, ", \"image\": \"%016llx\"", (unsigned long long)entry->image);
         fputc('}', f);
     }
     fprintf(f, "\n  ]\n}\n");
@@ -19154,6 +19162,12 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
         return false;
     }
     return player_rebuild_queue_sync_paused(app);
+}
+
+static uint64_t player_rebuild_read_image(const NkJsonNode *node) {
+    const char *key = nk_json_get_string(node);
+    if (!key || strlen(key) != 16u || strspn(key, "0123456789abcdefABCDEF") != 16u) return 0u;
+    return (uint64_t)strtoull(key, NULL, 16);
 }
 
 bool player_app_rebuild_queue_load(PlayerApp *app) {
@@ -19218,9 +19232,13 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
         PlayerRebuildState state;
         /* Schema 1 queued only rebuilds and had no kind. */
         PlayerQueueKind kind = PLAYER_QUEUE_REBUILD;
-        const NkJsonNode *target = schema == 3 ? nk_json_obj_get(item, "variant") : NULL;
+        const NkJsonNode *target = schema >= PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION
+            ? nk_json_obj_get(item, "variant") : NULL;
+        const NkJsonNode *image_node = schema >= PLAYER_REBUILD_QUEUE_SCHEMA_VERSION
+            ? nk_json_obj_get(item, "image") : NULL;
         const char *variant = target ? nk_json_get_string(target) : NULL;
-        size_t members = schema == 1 ? 2u : target ? 4u : 3u;
+        const uint64_t image = image_node ? player_rebuild_read_image(image_node) : 0u;
+        size_t members = schema == 1 ? 2u : 3u + (target != NULL) + (image_node != NULL);
         if (!item || item->type != NK_JSON_OBJECT || item->u.obj.count != members ||
             !player_rebuild_disc_id_valid(disc_id) ||
             !player_rebuild_state_from_name(
@@ -19229,6 +19247,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
                 nk_json_get_string(nk_json_obj_get(item, "kind")), &kind)) ||
             (target && (!variant || kind != PLAYER_QUEUE_REBUILD ||
                         (*variant && !nk_title_manifest_enhancement_variant_valid(variant)))) ||
+            (image_node && !image) ||
             player_rebuild_find_count(queue, count, disc_id, variant) >= 0) {
             why = "has an invalid title";
             break;
@@ -19238,7 +19257,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
         queue->entries[count].state = state;
         queue->entries[count].kind = kind;
         queue->entries[count].pinned = target != NULL;
-        queue->entries[count].image = 0u;
+        queue->entries[count].image = image;
         snprintf(queue->entries[count].variant, sizeof(queue->entries[count].variant), "%s",
                  variant ? variant : "");
         count++;
@@ -19263,7 +19282,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
                        queue->held ? "loaded, paused," : "resumed", count,
                        schema == 1 ? " (from a schema 1 rebuild queue)" : "");
     /* Legacy entries still follow PLAY when their turn comes. */
-    if (schema < PLAYER_REBUILD_QUEUE_SCHEMA_VERSION && !player_app_rebuild_queue_save(app)) {
+    if (schema < PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION && !player_app_rebuild_queue_save(app)) {
         player_dev_log_add(app, "rebuild", "the old queue file could not be rewritten");
     }
     return true;

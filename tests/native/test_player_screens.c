@@ -9989,6 +9989,10 @@ static void test_shared_disc_id_image_labels(void) {
     static char dump[CASE_DUMP_CAP];
     static const char long_label[] =
         "a-much-longer-folder-name-for-the-fan-translation-of-this-disc/Game.iso";
+    static const char retail_label[] =
+        "a-very-long-common-folder-name-for-the-shared-disc-retail/Game.iso";
+    static const char modified_label[] =
+        "a-very-long-common-folder-name-for-the-shared-disc-modified/Game.iso";
     NkUiConfig config;
     NkUiTextBackend text = screen_test_text_backend();
     NkUiViewport viewport = {1280, 720, 1.0f, 0, 100, 1280.0f, 720.0f};
@@ -10064,6 +10068,28 @@ static void test_shared_disc_id_image_labels(void) {
                        sizeof(shown)) && strcmp(shown, k_titles[1].disc_id) == 0,
           "a card with no other image of its disc ID still shows the disc ID");
 
+    /* The distinguishing text is beyond the tile's one-line width. Read each
+       path before activation, first from focus and then by moving the pointer. */
+    labels[2] = retail_label;
+    labels[3] = modified_label;
+    nk_ui_focus(ui, PLAYER_UI_ID_LIBRARY_ITEM(2));
+    nk_ui_begin(ui, 0.0);
+    PlayerUiAction selected = player_ui_screen_library(ui, &model);
+    draw = end_frame(ui);
+    CHECK(selected.kind == PLAYER_UI_ACTION_NONE && draw_shows_whole(draw, retail_label, 1280, 720),
+          "a focused shared-disc card shows the path beyond the common folder prefix");
+    NkUiEvent hover = {0};
+    hover.type = NK_UI_EV_POINTER;
+    hover.x = card_rect.x + card_rect.w * 0.5f;
+    hover.y = card_rect.y + card_rect.h * 0.5f;
+    nk_ui_push_event(ui, &hover);
+    nk_ui_begin(ui, 0.0);
+    selected = player_ui_screen_library(ui, &model);
+    draw = end_frame(ui);
+    CHECK(selected.kind == PLAYER_UI_ACTION_NONE && draw_shows_whole(draw, modified_label, 1280, 720) &&
+              !draw_shows_whole(draw, retail_label, 1280, 720),
+          "hovering the other shared-disc card shows its path before clicking");
+
     memset(&remove, 0, sizeof(remove));
     remove.title = titles[2].title;
     remove.disc_id = titles[2].disc_id;
@@ -10083,6 +10109,16 @@ static void test_shared_disc_id_image_labels(void) {
     CHECK(dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) && g_ended_ok &&
               dump_says(dump, "This is the image at retail/Game.iso."),
           "Remove from library says which image leaves");
+    char deep_label[NK_MAX_PATH];
+    memset(deep_label, 'p', 400u);
+    memcpy(deep_label + 400u, "/Modified.iso", sizeof("/Modified.iso"));
+    remove.image_label = deep_label;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_remove(ui, &remove);
+    (void)end_frame(ui);
+    CHECK(dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) && g_ended_ok &&
+              dump_says(dump, "Modified.iso."),
+          "Remove from library retains the distinguishing end of a long path");
     nk_ui_destroy(ui);
 }
 

@@ -1137,8 +1137,8 @@ typedef struct {
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     /* The image whose page queued it (#4923), as a hash of its iso_path: two images can
        share a disc ID and its package folder, and the build reads this one. A whole path
-       would add 2 MB to a queue of NK_MAX_GAMES entries. 0, for Rebuild all and a queue
-       resumed from its file, is the first card with the disc ID. Session only. */
+       would add 2 MB to a queue of NK_MAX_GAMES entries. 0, for Rebuild all and old
+       entries without an image, is the first card with the disc ID. */
     uint64_t image;
 } PlayerRebuildEntry;
 
@@ -1151,6 +1151,7 @@ typedef struct {
  * running when the player closed is saved as "pending" and starts again.
  * Schema 1 had no kind: every title in it is a rebuild, and the next save
  * writes schema 3. Schema 3 adds an optional "variant" for pinned rebuilds.
+ * A queue with an image selection uses schema 4 and a hexadecimal "image" key.
  * Without it (including schemas 1 and 2), follow PLAY. A file with another
  * format or an unknown member is not resumed. A file with a newer schema_version is not resumed and never
  * replaced or removed: this player's queue then lasts until it closes. The
@@ -1162,7 +1163,8 @@ typedef struct {
  * The marker exists only while a queue is paused; a marker with no queue file
  * beside it is stale (an older player finished the queue) and goes at start. */
 #define PLAYER_REBUILD_QUEUE_FORMAT "nakagawa-rebuild-queue"
-#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 3
+#define PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION 3
+#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 4
 #define PLAYER_REBUILD_QUEUE_FILE "rebuild-queue.json"
 #define PLAYER_REBUILD_QUEUE_PAUSED_FILE "rebuild-queue-paused"
 
