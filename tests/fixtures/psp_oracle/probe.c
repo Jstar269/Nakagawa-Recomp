@@ -1568,11 +1568,12 @@ struct dmac_size_buffer {
     uint32_t allocation_bytes;
 };
 
-/* The copied pattern: bytes 0x10..0x4f (never a sentinel or guard byte), with
-   offset bits 6 and up folded in, so a chunk copied to the wrong 64-byte
-   multiple does not read as the right bytes, as it would with a 64-byte cycle. */
+/* The copied pattern: bytes 0x10..0x4f (never a sentinel or guard byte). Byte
+   k of each 4-byte word holds 6-bit field k of the word's index, so every word
+   of a span up to 64 MiB is unique and a word copied to any other place reads
+   as wrong (a 64-byte cycle could not tell at #303's sizes). */
 static uint8_t dmac_size_pattern(uint32_t offset) {
-    return dmac_pattern(offset ^ (offset >> 6) ^ (offset >> 12) ^ (offset >> 18));
+    return dmac_pattern((offset >> 2) >> (6u * (offset & 3u)));
 }
 
 static void dmac_size_cache_sync(void *address, uint32_t size) {

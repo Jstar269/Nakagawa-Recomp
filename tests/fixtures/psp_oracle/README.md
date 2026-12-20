@@ -227,8 +227,9 @@ API records for exactly one selected size and is used for incremental hardware
 sessions. It also takes `0x200000`, `0x400000` and `0x800000` (2, 4 and 8 MiB),
 which the full matrix leaves out: #303's large transfers, which the maintainer's
 2026-12-01 safety plan allows with both spans in partition-2 blocks the probe
-owns. The copied pattern folds offset bits 6 and up into each byte, so a chunk
-copied to the wrong 64-byte multiple does not read as copied; the runner validates the requested size, block ownership fields,
+owns. In the copied pattern, byte k of each 4-byte word holds 6-bit field k of
+the word's index, so every word of a span up to 64 MiB is unique and a word
+copied to the wrong place does not read as copied; the runner validates the requested size, block ownership fields,
 guard counts, and complete two-record pair before that session qualifies.
 These partition-owned spans control for transfer size without assuming that
 unallocated VRAM is available to the probe. The probe itself does not promote

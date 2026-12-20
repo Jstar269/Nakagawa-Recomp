@@ -1985,7 +1985,8 @@ class PspDmacProtocolTests(unittest.TestCase):
     def test_size_matrix_single_size_validator_takes_the_large_cell_sizes(self) -> None:
         # #303: 2, 4 and 8 MiB run only as single-size launches; the full matrix keeps 16 cells.
         for size in (0x200000, 0x400000, 0x800000):
-            text = dmac_matrix_cell_stream(size).replace("out16=0x8c01000", "out16=0x9801000")
+            # Two blocks inside the user partition (0x08800000-0x0a000000) that do not overlap.
+            text = dmac_matrix_cell_stream(size).replace("out16=0x8c01000", "out16=0x9401000")
             self.assertEqual(len(validate_dmac_size_matrix_size(text, size).results), 2)
         # Two 8 MiB blocks 4 MiB apart overlap, and the validator says so.
         with self.assertRaises(ProtocolError):
@@ -4788,17 +4789,37 @@ class PspDmacProbeTests(unittest.TestCase):
         self.assert_probe_contains("DMAC_SIZE_ALIGNMENT 0x1000u")
         self.assert_probe_contains("DMAC_SIZE_REDZONE_BYTES 0x1000u")
         for size in ("0x0000bfffu", "0x0000c000u", "0x0000c001u", "0x0000d000u",
-                     "0x0000f000u", "0x0000ffffu", "0x00010000u", "0x00100000u",
-                     "0x00200000u", "0x00400000u", "0x00800000u"):
+                     "0x0000f000u", "0x0000ffffu", "0x00010000u", "0x00100000u"):
             self.assert_probe_contains(size)
-        # The copied pattern folds in offset bits 6 and up, so a chunk copied to another 64-byte
-        # multiple does not match (#303's large transfers).
-        self.assert_probe_contains(
-            "return dmac_pattern(offset ^ (offset >> 6) ^ (offset >> 12) ^ (offset >> 18));")
+        # The single-size allow-list takes 2, 4 and 8 MiB (#303's 1 to 8 MiB safety plan) and
+        # nothing larger; the full matrix list does not take them.
+        allow = self.probe.split("#if defined(DMAC_SIZE_REQUEST)", 1)[1].split(
+            "#error DMAC_SIZE_REQUEST must be one of the supported matrix sizes", 1)[0]
+        for size in ("0x00200000u", "0x00400000u", "0x00800000u"):
+            self.assertIn(f"DMAC_SIZE_REQUEST != {size}", allow)
+        self.assertEqual(
+            [int(value, 16) for value in re.findall(r"DMAC_SIZE_REQUEST != (0x[0-9a-f]{8})u", allow)],
+            [0xBFFF, 0xC000, 0xC001, 0xD000, 0xF000, 0xFFFF, 0x10000, 0x100000,
+             0x200000, 0x400000, 0x800000])
+        full = self.probe.split("static const uint32_t dmac_size_requests[] = {\n", 1)[1].split("};", 1)[0]
+        self.assertNotIn("0x00200000u", full)
+        self.assertNotIn("0x00800000u", full)
+        # Byte k of each word holds 6-bit field k of the word index, so every word of an
+        # 8 MiB span is unique (#303's large transfers).
+        self.assert_probe_contains("return dmac_pattern((offset >> 2) >> (6u * (offset & 3u)));")
         body = self.probe.split("static void dmac_size_reset_source", 1)[1].split(
             "static uint32_t dmac_size_guard_mutations", 1)[0]
         self.assertNotIn("dmac_pattern(offset)", body)
         self.assertEqual(body.count("dmac_size_pattern(offset)"), 3)
+
+        def pattern(offset: int) -> int:  # the C helper over dmac_pattern (0x10 + low 6 bits)
+            return 0x10 + (((offset >> 2) >> (6 * (offset & 3))) & 0x3F)
+
+        for word in (0, 1, 0x40, 0x1040, 0x41041, 0x1FFFFF):
+            data = [pattern(word * 4 + k) for k in range(4)]
+            self.assertTrue(all(0x10 <= byte <= 0x4F for byte in data))
+            decoded = sum((byte - 0x10) << (6 * k) for k, byte in enumerate(data))
+            self.assertEqual(decoded, word)
         for needle in (
             "DMAC_SIZE_REQUEST",
             "sceKernelDcacheWritebackRange",
