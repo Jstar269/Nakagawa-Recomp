@@ -4903,6 +4903,99 @@ static void test_user_folders_open_from_settings(void) {
     printf("[PLAYER_STATE_TEST] data and logs folders open from Settings PASS\n");
 }
 
+/* #4810: the first skipped file's name was copied into its field at a byte, so a long name
+   of multibyte characters could end inside one in the drop summary. It is now shortened
+   between characters, as a too-long path's name is, and keeps its end. */
+static void test_drop_summary_shortens_a_skipped_name_between_characters(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    char name[160], skipped[NK_MAX_PATH];
+    const char *wide = "\xE6\x97\xA5"; /* one three-byte character */
+    size_t at = 0;
+    assert(app != NULL);
+    name[at++] = 'a';
+    for (int i = 0; i < 40; i++) {
+        memcpy(name + at, wide, 3u);
+        at += 3u;
+    }
+    memcpy(name + at, "-notes.txt", 11u);
+    snprintf(skipped, sizeof(skipped), "/drops/%s", name);
+    app->active_view = VIEW_LIBRARY;
+    player_app_drop_begin(app);
+    player_app_drop_add(app, "/drops/one.iso");
+    player_app_drop_add(app, skipped);
+    player_app_drop_finish(app);
+    if (!report_utf8_valid(app->drop_notice)) {
+        fprintf(stderr, "drop summary: %s\n", app->drop_notice);
+    }
+    assert(report_utf8_valid(app->drop_notice));
+    assert(strstr(app->drop_notice, "Skipped 1 file") != NULL);
+    assert(strstr(app->drop_notice, "...") != NULL);
+    assert(strstr(app->drop_notice, "-notes.txt") != NULL);
+    free(app);
+    printf("[PLAYER_STATE_TEST] a skipped file's long name is shortened between characters PASS\n");
+}
+
+/* #4884: a cancel that returned to the library said nothing there: the build tools question
+   (or its download), a build, and a conversion started from the library. Each now leaves one
+   line on the library, shown once. */
+static void test_a_cancel_says_so_on_the_library(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    static char joined[8192];
+    assert(app != NULL);
+
+    /* Cancel on the build tools question. */
+    app->active_view = VIEW_PREREQ_CONSENT;
+    app->prerequisites.phase = PLAYER_PREREQ_CONSENT;
+    player_app_back_from_build(app);
+    assert(app->active_view == VIEW_LIBRARY);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_CANCELLED);
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    assert(strstr(joined, NK_UI_STR(LIBRARY_TOOLS_CANCELED)) != NULL);
+    /* Once: leaving the library clears it, and it does not come back. */
+    player_app_set_view(app, VIEW_SETTINGS);
+    player_app_set_view(app, VIEW_LIBRARY);
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    assert(joined[0] == '\0');
+
+    /* Cancel build, then Cancel on its question. */
+    package_builder_init_session(&app->build_session, "ULUS99997", "Cancel Fixture");
+    app->build_session.is_building = true;
+    app->active_view = VIEW_BUILDING_PACKAGE;
+    player_app_back_from_build(app);
+    assert(app->asking_cancel);
+    player_app_answer_cancel_job(app, true);
+    assert(app->build_session.is_cancelled && app->active_view == VIEW_LIBRARY);
+    (void)player_app_apply_build_outcome(app);
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    assert(strstr(joined, NK_UI_STR(LIBRARY_BUILD_CANCELED)) != NULL);
+    player_app_set_view(app, VIEW_SETTINGS);
+    player_app_set_view(app, VIEW_LIBRARY);
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    assert(joined[0] == '\0');
+    /* A build that had failed keeps its card: the cancel line is not added for it. */
+    package_builder_init_session(&app->build_session, "ULUS99997", "Cancel Fixture");
+    app->build_session.is_failed = true;
+    app->build_session.is_cancelled = true;
+    app->active_view = VIEW_BUILDING_PACKAGE;
+    assert(player_app_apply_build_outcome(app));
+    assert(app->active_view == VIEW_ERROR && app->cancel_notice[0] == '\0');
+
+    /* A conversion started from the library and canceled: its own message, on the library. */
+    app->active_view = VIEW_LIBRARY;
+    app->wizard.status_message[0] = '\0';
+    player_app_psn_conversion_canceled(app, "The conversion was canceled before anything was "
+                                            "written.");
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    assert(strstr(joined, "The conversion was canceled") != NULL);
+    assert(app->wizard.status_message[0] == '\0');
+    /* From the wizard, the wizard's status line says it, as before. */
+    player_app_set_view(app, VIEW_SETUP_WIZARD);
+    player_app_psn_conversion_canceled(app, "Import canceled.");
+    assert(strcmp(app->wizard.status_message, "Import canceled.") == 0);
+    free(app);
+    printf("[PLAYER_STATE_TEST] a cancel says so on the library PASS\n");
+}
+
 /* #2007: several dropped files are queued and reported once. */
 static void test_dropped_files_are_queued_and_summarised(void) {
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
@@ -5129,7 +5222,8 @@ static void test_dropped_file_with_long_path_is_refused_by_name(void) {
     player_app_drop_add(app, "/drops/notes.txt");
     player_app_drop_finish(app);
     assert(strstr(app->drop_notice, "3 files were dropped") != NULL);
-    assert(strstr(app->drop_notice, "The disc image opens now") != NULL);
+    /* The one image opens before the library shows the summary again (#4884). */
+    assert(strstr(app->drop_notice, "opens now") == NULL);
     assert(strstr(app->drop_notice, "Skipped long_game.iso") != NULL);
     assert(strstr(app->drop_notice, "its folder path is too long") != NULL);
     assert(strstr(app->drop_notice, "notes.txt") != NULL);
@@ -10200,12 +10294,16 @@ static void test_build_card_disk_rule(const char *self_executable) {
                                                      &release_was_set);
 
     /* A low measurement keeps the failure and adds the drive line, never "ran out of disk
-       space", on every way a build ends without the driver's code. */
-    static const struct { const char *mode; const char *boundary_start; } low[] = {
+       space", on every way a build ends without the driver's code. The card's reason is
+       compared whole (#4893): a sentence added to it while the card is put together, as
+       "Run setup again to continue." once was, fails here. */
+    static const struct { const char *mode; const char *boundary; } low[] = {
         {"fail-now", "Compiler missing."},
         {"pass-then-exit-three", "The build helper ended unexpectedly during package (exit 3)."},
-        {"clean-exit-unconfirmed", "The build process ended without confirming a package."},
-        {"fail-quoted-code", "PACKAGE_BUILD_FAILED: ../tag.c:1:2: error: #error"},
+        {"clean-exit-unconfirmed",
+         "The build process ended without confirming a package. Check the build log."},
+        {"fail-quoted-code", "PACKAGE_BUILD_FAILED: ../tag.c:1:2: error: #error "
+                             "PACKAGE_DISK_FULL: deliberate test (exit code 2)"},
     };
     for (size_t i = 0; i < sizeof(low) / sizeof(low[0]); i++) {
         for (int full = 0; full < 2; full++) {
@@ -10213,8 +10311,7 @@ static void test_build_card_disk_rule(const char *self_executable) {
             apply_disk_rule_outcome(app, low[i].mode);
             const ErrorState *card = &app->last_error;
             bool ok = strcmp(card->error_code, "PACKAGE_BUILD_FAILED") == 0 &&
-                      strncmp(card->boundary_text, low[i].boundary_start,
-                              strlen(low[i].boundary_start)) == 0 &&
+                      strcmp(card->boundary_text, low[i].boundary) == 0 &&
                       strstr(card->message, "The build stopped before the game was ready.") ==
                           card->message &&
                       strstr(card->message, "disk space") == NULL &&
@@ -28430,6 +28527,8 @@ int main(int argc, char **argv) {
     test_wizard_refusal_line_has_no_code();
     test_link_and_library_failures_are_cards();
     test_user_folders_open_from_settings();
+    test_drop_summary_shortens_a_skipped_name_between_characters();
+    test_a_cancel_says_so_on_the_library();
     test_dropped_files_are_queued_and_summarised();
     test_dropped_file_with_long_path_is_refused_by_name();
     test_platform_seam_answers_for_this_host();

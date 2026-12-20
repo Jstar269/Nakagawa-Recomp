@@ -6189,6 +6189,12 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
     return true;
 }
 
+/* What a cancel left the person with, for the library to show once (#4884). */
+static void player_app_note_cancel(PlayerApp *app, const char *text) {
+    snprintf(app->cancel_notice, sizeof(app->cancel_notice), "%s", text ? text : "");
+    app->cancel_notice_visible = app->cancel_notice[0] && app->active_view == VIEW_LIBRARY;
+}
+
 void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->request_launch)
@@ -6221,6 +6227,12 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
         app->save_refused_notice_visible = false;
     }
     if (view == VIEW_LIBRARY && app->save_refused_notice[0]) app->save_refused_notice_visible = true;
+    /* And a cancel that returned here (#4884). */
+    if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->cancel_notice_visible) {
+        app->cancel_notice[0] = '\0';
+        app->cancel_notice_visible = false;
+    }
+    if (view == VIEW_LIBRARY && app->cancel_notice[0]) app->cancel_notice_visible = true;
     if (view != VIEW_ACE_SETTINGS) app->enhanced_page_disc[0] = '\0';
     if (view != VIEW_PSP_FONTS) {
         app->fonts_page_from_title = false;
@@ -6334,8 +6346,9 @@ void player_app_drop_finish(PlayerApp *app) {
             }
             kept++;
         } else if (!first_skipped[0]) {
-            snprintf(first_skipped, sizeof(first_skipped), "%s",
-                     player_path_base_name(app->drop_paths[i]));
+            /* Shortened between characters, as a too-long path's name is (#4810). */
+            player_shorten_file_name(player_path_base_name(app->drop_paths[i]), first_skipped,
+                                     sizeof(first_skipped));
         }
     }
     /* past the queue's limit; the files whose path is too long are named on their own */
@@ -6355,9 +6368,7 @@ void player_app_drop_finish(PlayerApp *app) {
             used += (size_t)snprintf(out + used, cap - used,
                                      " None is a disc image (.iso, .cso, .zso, .chd or .pbp), "
                                      "so nothing was opened.");
-        } else if (kept == 1) {
-            used += (size_t)snprintf(out + used, cap - used, " The disc image opens now.");
-        } else {
+        } else if (kept > 1) {
             used += (size_t)snprintf(out + used, cap - used,
                                      " The %zu disc images open one at a time: add each "
                                      "game, then the next one opens.", kept);
@@ -8513,7 +8524,8 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
     const char *notices[] = {app->content_import_notice,
                              app->save_backup_failed ? NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED) : "",
                              app->data_folder_notice, app->library_notice, app->drop_notice,
-                             app->cli_notice, app->kept_copies_notice, app->save_refused_notice};
+                             app->cli_notice, app->kept_copies_notice, app->save_refused_notice,
+                             app->cancel_notice};
     for (size_t i = 0u; i < sizeof(notices) / sizeof(notices[0]); ++i) {
         if (notices[i][0] == '\0') continue;
         size_t used = strlen(out);
@@ -10791,6 +10803,7 @@ void player_app_prereq_finish_cancel(PlayerApp *app) {
     app->prerequisite_bootstrap_ready = false;
     app->prerequisite_cancel_sent = false;
     app->active_view = VIEW_LIBRARY;
+    player_app_note_cancel(app, NK_UI_STR(LIBRARY_TOOLS_CANCELED));
 }
 
 bool player_app_prereq_take_resume(PlayerApp *app) {
@@ -14345,10 +14358,12 @@ bool player_app_apply_build_outcome(PlayerApp *app) {
             session->failure_boundary[0] ? session->failure_boundary
                                          : "Package build failed.",
             session->log_file_path);
-    } else if (app->active_view == VIEW_BUILDING_PACKAGE) {
-        player_app_set_view(app, VIEW_LIBRARY);
     } else {
-        return false;
+        /* Cancel build, on the build screen or after it was left: said once on the library
+           (#4884), as the game's page offers the build again. */
+        player_app_note_cancel(app, NK_UI_STR(LIBRARY_BUILD_CANCELED));
+        if (app->active_view != VIEW_BUILDING_PACKAGE) return false;
+        player_app_set_view(app, VIEW_LIBRARY);
     }
     return true;
 }
@@ -16393,6 +16408,16 @@ void player_app_psn_conversion_finish(PlayerApp *app) {
     if (app->active_view == VIEW_SETUP_WIZARD) {
         app->wizard.step = WIZARD_STEP_SELECT_GAME;
         app->wizard.iso_selected = false;
+    }
+}
+
+void player_app_psn_conversion_canceled(PlayerApp *app, const char *message) {
+    if (app == NULL || message == NULL || !message[0]) return;
+    if (app->active_view == VIEW_SETUP_WIZARD) {
+        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "%.200s",
+                 message);
+    } else {
+        player_app_note_cancel(app, message);
     }
 }
 

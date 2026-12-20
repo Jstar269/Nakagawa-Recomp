@@ -484,6 +484,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_BUILD_MOVE "Move"
 #define NK_UI_EN_BUILD_QUEUE_HEADING "Build queue"
 #define NK_UI_EN_BUILD_QUEUE_TOOLS_CANCELLED "You canceled the build tools request. Resume asks again for the same game."
+#define NK_UI_EN_LIBRARY_TOOLS_CANCELED "You canceled the build tools download. The next build asks again."
+#define NK_UI_EN_LIBRARY_BUILD_CANCELED "Build canceled. You can start it again from the game's page."
 #define NK_UI_EN_BUILD_QUEUE_EMPTY_FORMAT "%s"
 #define NK_UI_EN_BUILD_QUEUE_EMPTY "Nothing is waiting to build"
 #define NK_UI_EN_BUILD_QUEUE_SINGLE_FORMAT "%s"

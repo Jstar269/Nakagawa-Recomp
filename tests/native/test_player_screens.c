@@ -11796,7 +11796,7 @@ static void test_title_play_then_fonts(void) {
         }
         PlayerUiTitle older = k_titles[0];
         char warning[32];
-        older.library_status = "Out of date";
+        older.library_status = "Older build"; /* player_state.c's word for it (#4877) */
         older.status_marker = "▲";
         older.status_rgba = nk_ui_theme_n1()->warning;
         older.rebuild_offered = true;
@@ -11806,8 +11806,8 @@ static void test_title_play_then_fonts(void) {
         const NkUiDrawList *draw = end_frame(ui);
         CHECK(find_command(draw, package, NK_UI_DRAW_RECTANGLE, 0u) &&
                   draw_text_of(draw, nk_ui_child_id(package, 2u), warning, sizeof(warning)) &&
-                  strcmp(warning, "OUT OF DATE") == 0,
-              "a playable older build keeps OUT OF DATE on the package card beside Rebuild");
+                  strcmp(warning, "OLDER BUILD") == 0,
+              "a playable older build keeps OLDER BUILD on the package card beside Rebuild");
         model.title = &k_titles[1];
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_title(ui, &model);
