@@ -26615,12 +26615,39 @@ static void test_memstick_stock_entry(const char *self) {
 
     assert(nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)));
     assert(native_test_path_within(saves, root));
+    assert(nk_platform_mkdir_p(saves));
+    /* The shared stick uses the real saves path. The per-game folder may use a TEMP alias. */
+    char real_saves[NK_MAX_PATH];
+    assert(nk_platform_real_path(saves, real_saves, sizeof(real_saves)));
     NkMemstickPaths paths;
-    assert(nk_memstick_layout_paths(saves, &paths));
+    assert(nk_memstick_layout_paths(real_saves, &paths));
 
     char own[NK_MAX_PATH + 32];
     snprintf(own, sizeof(own), "%s%c%s", saves, sep, game.disc_id);
     native_test_set_env("SR_MEMSTICK", "");
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    {
+        NkMemstickPaths initial_paths;
+        char selected[NK_MAX_PATH * 2];
+        static NkLaunchSession refused;
+        assert(nk_memstick_layout_paths(saves, &initial_paths));
+        assert(nk_platform_path_is_absolute(initial_paths.stick));
+        assert(!nk_platform_dir_exists(initial_paths.stick));
+        /* POSIX realpath needs the folder to exist. The launch check uses its spelling
+           before creation on that host. */
+        const char *candidate = nk_platform_absolute_path(initial_paths.stick, selected,
+                                                           sizeof(selected))
+            ? selected : initial_paths.stick;
+        nk_launch_test_set_memstick_volume_root(candidate);
+        NkResult result = nk_launch_prepare_session(&refused, &game, root);
+        nk_launch_test_set_memstick_volume_root(NULL);
+        assert(result == NK_ERROR_MEMSTICK_ROOT_REFUSED);
+        assert(refused.package_launch && refused.memstick_root[0] == '\0');
+        assert(strstr(refused.last_error, "top folder of a whole drive") != NULL);
+        assert(!nk_platform_dir_exists(initial_paths.stick));
+        printf("[PLAYER_STATE_TEST] package shared Memory Stick root refused\n");
+    }
+#endif
     native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", report);
     native_test_set_env("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
     native_test_set_env("NK_REPEAT_LAUNCH_ABORT", "");
@@ -26823,7 +26850,7 @@ static void test_memstick_stock_entry(const char *self) {
         observed = read_repeat_launch_report(report);
     }
     char claims[NK_MAX_PATH];
-    assert(nk_memstick_claims_file(saves, game.disc_id, claims));
+    assert(nk_memstick_claims_file(paths.saves, game.disc_id, claims));
     assert(observed.valid && strcmp(observed.memstick, paths.stick) == 0);
     assert(strcmp(observed.claims, claims) == 0);
 
@@ -26922,7 +26949,9 @@ static void test_memstick_stock_entry(const char *self) {
         assert(player_app_open_save_folder_path(app, 0, folder, sizeof(folder), error,
                                                 sizeof(error)));
         snprintf(expected, sizeof(expected), "%s%cPSP%cSAVEDATA", paths.stick, sep, sep);
-        assert(strcmp(folder, expected) == 0);
+        char real_folder[NK_MAX_PATH];
+        assert(nk_platform_real_path(folder, real_folder, sizeof(real_folder)));
+        assert(strcmp(real_folder, expected) == 0);
         assert(remove(report) == 0);
         assert(player_app_launch_game(app, 0));
         assert(strcmp(app->launch_session.memstick_root, paths.stick) == 0);

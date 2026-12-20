@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import title_codegen_plan
 import title_manifest
 import test_public_title_isolation
+from test_build_truth import _make_safe_temp_dir
 from test_ci_test_shards import _posix_sh_env
 from test_codegen_runtime_modules import OVERLAY_LINK, basic_code_overlay
 from test_import_name_safety import build_synthetic_import_prx
@@ -65,10 +66,8 @@ class AceDeclarationSnapshotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             reused = root / "reused"
-            if title_codegen_plan._make_unsafe(reused.as_posix()) or (
-                os.name == "nt" and len(reused.as_posix()) + 85 >= 260
-            ):
-                self.skipTest("requires a Make-safe temporary output path")
+            make_root = _make_safe_temp_dir("nk-ace-")
+            self.addCleanup(shutil.rmtree, make_root)
             elf = root / "fixture.elf"
             elf.write_bytes(b"synthetic executable")
             declaration = root / "timing.json"
@@ -92,7 +91,8 @@ class AceDeclarationSnapshotTests(unittest.TestCase):
                 raise StopAtCacheOptions
 
             with (
-                mock.patch.dict(os.environ, {"CC": "gcc"}, clear=True),
+                mock.patch.dict(os.environ, {"CC": "gcc", "NK_BUILD_ROOT": str(make_root),
+                                            "PATH": os.environ.get("PATH", "")}, clear=True),
                 mock.patch.object(title_codegen_plan, "_make_input_images",
                                   return_value=([], {}, [], [])),
                 mock.patch.object(title_codegen_plan, "_version_identity",
@@ -130,10 +130,8 @@ class AceDeclarationSnapshotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             output = root / "out"
-            if title_codegen_plan._make_unsafe(output.as_posix()) or (
-                os.name == "nt" and len(output.as_posix()) + 85 >= 260
-            ):
-                self.skipTest("requires a Make-safe temporary output path")
+            make_root = _make_safe_temp_dir("nk-ace-")
+            self.addCleanup(shutil.rmtree, make_root)
             elf = root / "fixture.elf"
             elf.write_bytes(b"synthetic executable")
             declaration = root / "timing.json"
@@ -166,7 +164,11 @@ class AceDeclarationSnapshotTests(unittest.TestCase):
                 self.assertNotIn("enhancement_symbol_map_sha256", options)
                 return {}, options, {}
 
+            run = subprocess.run
+
             def inspect_make(command, **kwargs):
+                if "pipeline" not in command:
+                    return run(command, **kwargs)
                 snapshot, = snapshots
                 self.assertNotEqual(snapshot, guest_map)
                 self.assertEqual(snapshot.read_bytes(), original)
@@ -179,7 +181,9 @@ class AceDeclarationSnapshotTests(unittest.TestCase):
 
             with (
                 mock.patch.dict(os.environ, {"CC": "gcc", "SYMBOL_MAP": "ignored.map",
-                                            "CODEGEN_USER_ARGS": arguments}, clear=True),
+                                            "CODEGEN_USER_ARGS": arguments,
+                                            "NK_BUILD_ROOT": str(make_root),
+                                            "PATH": os.environ.get("PATH", "")}, clear=True),
                 mock.patch.object(title_codegen_plan, "_version_identity",
                                   return_value=("tool", "tool 1")),
                 mock.patch.object(title_codegen_plan.shutil, "which", return_value="tool"),
@@ -211,7 +215,8 @@ class AceDeclarationSnapshotTests(unittest.TestCase):
                                            wraps=title_codegen_plan.shutil.copyfile) as copy:
                         staged = title_codegen_plan._stage_ace_declaration(
                             source, root / "stage", name, read_symbol_map=read_map)
-                    copy.assert_called_once_with(source, staged)
+                    # Staging resolves the source even when TEMP uses an 8.3 alias.
+                    copy.assert_called_once_with(source.resolve(), staged)
                     self.assertFalse(staged.with_suffix(".symbols.json").exists())
 
 
@@ -420,11 +425,11 @@ class TitleCodegenPlanTests(unittest.TestCase):
     def test_planned_compile_objects_reads_a_make_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             cwd = Path(temp)
-            absolute = (cwd / "abs").as_posix()
+            absolute = (cwd / "absolute path").as_posix()
             listing = "\n".join((
                 '"python" tools/shader_embed.py verify',
                 "gcc -O2 -MMD -MP -c src/rt/hle.c -o build/x/hle.o",
-                f"gcc -O2 -I{absolute} -c {absolute}/game_recomp_0.c -o {absolute}/game_recomp_0.o",
+                f'gcc -O2 -I"{absolute}" -c "{absolute}/game_recomp_0.c" -o "{absolute}/game_recomp_0.o"',
                 "gcc -O2 -c src/rt/hle.c -o build/x/hle.o",  # repeated: counted once
                 "gcc -O2 -o build/x/game.exe @build/x/link-objects.rsp -lm",  # the link
                 "gcc -c src/rt/ge.c -o \"build/x/ge.o\"",
@@ -1112,19 +1117,28 @@ class TitleCodegenPlanTests(unittest.TestCase):
             compile_calls.append(kwargs)
             raise Stop
 
+        run = subprocess.run
+
+        def generate(command, **kwargs):
+            if "pipeline" not in command:
+                return run(command, **kwargs)
+            # Make may generate into a workspace separate from the package output.
+            build = Path(kwargs["env"]["BUILD_DIR"])
+            (build / "synthetic_recomp_0.c").write_bytes(b"x" * 9_000_000)
+            return subprocess.CompletedProcess(command, 0)
+
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "manifest.json").write_text("{}", encoding="utf-8")
             (root / "game.elf").write_bytes(b"ELF")
             out = root / "out"
             out.mkdir()
-            (out / "synthetic_recomp_0.c").write_bytes(b"x" * 9_000_000)
             environment = {"CHUNK_TARGET_BYTES": "4000000",
                            title_codegen_plan.COMPILE_PROGRESS_FILE_ENV: str(root / "progress.jsonl")}
             captured = io.StringIO()
             with mock.patch.dict(os.environ, environment),                     mock.patch.object(title_codegen_plan, "_make_input_images",
-                                      return_value=({}, {}, [], [])),                     mock.patch.object(title_codegen_plan, "_make_build_targets",
-                                      return_value=("compile",)),                     mock.patch.object(title_codegen_plan, "_cache_key_for_build",
+                                      return_value=({}, {}, [], [])),                     mock.patch.object(title_codegen_plan.subprocess, "run",
+                                      side_effect=generate),                     mock.patch.object(title_codegen_plan, "_cache_key_for_build",
                                       return_value=({"key": "synthetic"}, {}, {})),                     mock.patch.object(title_codegen_plan, "_version_identity",
                                       return_value=("tool", "tool 1")),                     mock.patch.object(title_codegen_plan.shutil, "which",
                                       side_effect=lambda name: name),                     mock.patch.object(title_codegen_plan, "available_physical_memory",
@@ -1895,14 +1909,21 @@ class TitleCodegenPlanTests(unittest.TestCase):
             self.assertFalse(out_c.exists())
 
     def test_resolve_make_safe_build_root_priority(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory(prefix="build root ") as temp:
             temp_path = Path(temp)
             spaced_dest = temp_path / "spaced folder" / "output_package"
             spaced_dest.parent.mkdir(parents=True)
-            safe_env_root = temp_path / "safe_env_root"
-            safe_env_root.mkdir()
-            short_mock = temp_path / "SHORTP~1"
-            short_mock.mkdir()
+
+            # TEMP itself can contain spaces, even behind an 8.3 alias. The
+            # selector only reads these two candidates, so use the drive root
+            # (or /) and a mock alias independent of the temporary directory.
+            safe_env_root = Path(Path.cwd().anchor)
+
+            class ShortAlias(Path):
+                def resolve(self, strict: bool = False):
+                    return spaced_dest.parent
+
+            short_mock = ShortAlias(safe_env_root / "SHORTP~1")
 
             # Priority 1: NK_BUILD_ROOT wins when set and safe
             with mock.patch.dict(os.environ, {"NK_BUILD_ROOT": str(safe_env_root)}):
@@ -1915,14 +1936,14 @@ class TitleCodegenPlanTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"NK_BUILD_ROOT": str(unsafe_env_root)}):
                 with mock.patch("title_codegen_plan._windows_short_path", return_value=short_mock):
                     res = title_codegen_plan._resolve_make_safe_build_root(spaced_dest)
-                    self.assertEqual(res, short_mock.resolve())
+                    self.assertEqual(res, short_mock)
 
             # Priority 3: When NK_BUILD_ROOT is unset, short_path wins
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("NK_BUILD_ROOT", None)
                 with mock.patch("title_codegen_plan._windows_short_path", return_value=short_mock):
                     res = title_codegen_plan._resolve_make_safe_build_root(spaced_dest)
-                    self.assertEqual(res, short_mock.resolve())
+                    self.assertEqual(res, short_mock)
 
             # Priority 4: When neither is available, fails with actionable PACKAGE_UNSUPPORTED_PATH
             with mock.patch.dict(os.environ, {}, clear=False):
@@ -1967,9 +1988,8 @@ class CompileObjectReuseTests(unittest.TestCase):
             self.skipTest("POSIX_SH_MISSING: no POSIX sh on PATH or in the Git for Windows install; "
                           "the compile-phase recipes use mkdir -p (docs/SETUP.md PATH order)")
         assert self.make is not None
-        scratch = tempfile.TemporaryDirectory(prefix="nk-object-reuse-")
-        self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = _make_safe_temp_dir("nk-object-reuse-")
+        self.addCleanup(shutil.rmtree, self.root)
         (self.root / "Makefile").write_text(self.MAKEFILE, encoding="utf-8", newline="\n")
         (self.root / "shared.h").write_text("#define VALUE 1\n", encoding="utf-8")
         (self.root / "a.c").write_text('#include "shared.h"\nint a(void) { return VALUE; }\n',
@@ -2181,10 +2201,15 @@ class CompileObjectReuseTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "PACKAGE_INVALID_CODEGEN_REPORT")
         self.assertIn("unreadable", str(raised.exception))
 
+
+class GeneratedUnitTests(unittest.TestCase):
+    """Copy and name checks need neither Make nor a Make-safe temporary path."""
+
     def test_a_reused_copy_leaves_no_earlier_generated_unit_behind(self) -> None:
         # #1730: a package can build in its output folder; an earlier build's single library
         # unit beside the copy's cut units would define the module's bodies twice.
-        source, destination = self.root / "source", self.root / "destination"
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="reused copy ")))
+        source, destination = root / "source", root / "destination"
         source.mkdir()
         destination.mkdir()
         for name in title_codegen_plan._aot_required_outputs("g") | {

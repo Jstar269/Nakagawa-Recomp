@@ -548,8 +548,13 @@ typedef enum {
 typedef void (*NkLaunchRunLogCheckpointFn)(NkLaunchRunLogPoint point, const char *staged_path,
                                            void *ctx);
 void nk_launch_test_set_run_log_checkpoint(NkLaunchRunLogCheckpointFn fn, void *ctx);
-/* While true, every look-up of the staging file's volume and file number fails (reads 0). */
-void nk_launch_test_set_run_log_identity_unreadable(bool unreadable);
+/* Bit 0 fails the next identity read, bit 1 fails the following read. */
+void nk_launch_test_fail_run_log_identity_reads(unsigned mask);
+#endif
+
+#if defined(NK_LAUNCH_TEST_SEAMS) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Treat the selected absolute path as the root of a volume in the next launch. */
+void nk_launch_test_set_memstick_volume_root(const char *path);
 #endif
 
 /* The card for a program the OS refused to start because a security product or
