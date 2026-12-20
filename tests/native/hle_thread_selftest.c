@@ -6119,7 +6119,7 @@ static void test_io_pgd_resetup_and_block_failure(void) {
     const char *dropped = strstr(output, "SEMANTIC_BOUNDARY: PGD_RESETUP_FAILED: sceIoIoctl ");
     expect(first == invalid && second == invalid, "PGD re-setup: a failed one returns 0x80510204");
     expect(dropped && strstr(dropped, "(0x80510204)") &&
-           !strstr(dropped + 1, "PGD_RESETUP_FAILED"),
+           count_occurrences(output, "PGD_RESETUP_FAILED") == 1,
            "PGD re-setup: the dropped view is named once in the log");
     expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Disc read error") == 0 &&
            strstr(s_test_toast_text, "protected file") != NULL,
@@ -6148,7 +6148,7 @@ static void test_io_pgd_resetup_and_block_failure(void) {
     expect(across == io_error && again == io_error,
            "PGD block failure: the read returns 0x80010005, not a partial count");
     expect(ms_cell_seek64(fd, 0, 1, &high) == 0, "PGD block failure: the position stays");
-    expect(failed && !strstr(failed + 1, "PGD_BLOCK_READ_FAILED"),
+    expect(failed && count_occurrences(output, "PGD_BLOCK_READ_FAILED") == 1,
            "PGD block failure: named once in the log");
     expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Disc read error") == 0 &&
            strstr(s_test_toast_text, "protected file") != NULL,
@@ -22712,6 +22712,9 @@ static void test_savedata_recovery_refused_named(void) {
     /* The power loss on the slot under test, with the run's boot-event file set from the start:
      * the SAVE stops at the cut, then the file system loses the journal's directory entry. */
     hle_test_setenv("SR_BOOT_EVENT_FILE", events);
+    /* Toasts counted over the same span as the boot events: a host that refuses the stopped
+     * SAVE's own clean-up refuses the slot already inside that SAVE, before the LOAD below. */
+    const unsigned toasts = s_test_toasts;
     expect(sdt_full_save_as("NKREFUSE", "SLOT", "OLDSAVE") == 0u && sdt_all(slot, 1) &&
                sdt_load_as("NKREFUSE", "SLOT") == 0u && !strcmp(sdt_loaded(), "OLDSAVE-DATA.BIN"),
            "the slot's previous SAVE and its LOAD succeed");
@@ -22728,11 +22731,11 @@ static void test_savedata_recovery_refused_named(void) {
                strstr(before, ".nakagawa-prev-DATA.BIN") != NULL,
            "the slot holds a previous copy with no transaction record");
 
-    const unsigned toasts = s_test_toasts;
     const uint32_t load1 = sdt_load_as("NKREFUSE", "SLOT");
     const uint32_t save1 = sdt_full_save_as("NKREFUSE", "SLOT", "NEWSAVE");
     const uint32_t load2 = sdt_load_as("NKREFUSE", "SLOT");
-    /* #4850: the person is told in the game when it happens, once, by the save's folder name.
+    /* #4850: the person is told in the game when it happens, once in the run, by the save's
+     * folder name.
      * MUTANT: sd_note_verdict calls no gui_toast -- nothing is said during play.
      * MUTANT: the toast names d->dir -- it carries the host path. */
     snprintf(what, sizeof(what), "the refusal is said once in the game, by the folder name "
