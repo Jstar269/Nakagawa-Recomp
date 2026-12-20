@@ -2104,6 +2104,19 @@ class TestFlightSmokeProjection(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "after the final SetFrameBuf"):
             display_generator._require_flight_event_counts(bundle, 60, "exit")
 
+    def test_a_host_present_before_the_first_set_framebuf_is_refused(self):
+        """#4889: a present ahead of the first flip is refused, though the count is in range."""
+        bundle = self._count_bundle(60, 31)
+        events = bundle["events"]
+        first_flip = next(index for index, event in enumerate(events)
+                          if event["class"] == "present" and event["kind"] == 28)
+        early = next(e for e in events if e["class"] == "present" and e["kind"] == 29)
+        events.remove(early)
+        early["arg3"] = events[first_flip]["arg3"] - 1
+        events.insert(first_flip, early)
+        with self.assertRaisesRegex(RuntimeError, "host present before the first SetFrameBuf$"):
+            display_generator._require_flight_event_counts(bundle, 60, "startup")
+
     def test_guest_event_counts_and_set_framebuf_arguments_stay_exact(self):
         bundle = self._count_bundle(60, 31)
         set_framebuf = next(
