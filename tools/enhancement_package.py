@@ -1481,8 +1481,8 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
             if ("column" in cell) == ("column_index" in cell):
                 fail(cpath, "a csv cell names exactly one of column or column_index")
             if "column" in cell:
-                column = require_str(cell["column"], f"{cpath}.column", "column")
-                if not CSV_COLUMN_RE.match(column):
+                column = cell["column"]
+                if not CSV_COLUMN_RE.match(require_str(column, f"{cpath}.column", "column")):
                     fail(f"{cpath}.column",
                          f"column {quoted(column)} must be an ASCII header name matching {CSV_COLUMN_RE.pattern}")
             else:
@@ -1675,10 +1675,10 @@ def _checked_as_version_1(check: Callable[[], Any], own: Mapping[str, str] | Non
 def _check_transform_v2(value: Any, path: str, allowed: Mapping[str, str], role: str) -> str:
     if isinstance(value, str) and value in _V1_NAME_IN_V2 and value not in allowed:
         fail(path, f"{value!r} is a version 1 transform name; a version 2 package says {_V1_NAME_IN_V2[value]}")
-    require_str(value, path, "transform")
-    if value not in allowed:
-        fail(path, f"Unknown {role} transform: {quoted(value)}; a version 2 package takes one of {sorted(allowed)}")
-    return value
+    transform = require_str(value, path, "transform")
+    if transform not in allowed:
+        fail(path, f"Unknown {role} transform: {quoted(transform)}; a version 2 package takes one of {sorted(allowed)}")
+    return transform
 
 
 def _check_text_v2(obj: Mapping[str, Any], key: str, path: str, limit: int) -> None:
