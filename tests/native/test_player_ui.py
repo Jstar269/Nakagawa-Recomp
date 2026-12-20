@@ -3111,7 +3111,8 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_build_cache_notices_are_said_once_and_warnings_show_on_settings(self) -> None:
         """#4762 and #4763: Remove build tools says so on the page it returns to; Clear shared
         library cache's notice goes when the player leaves the page; a settings-file warning
-        shows on Settings, and on this page after the result."""
+        shows on Settings, and on this page after the result (#4560: a newer Nakagawa's file
+        too)."""
         reopen = ("KEY_ESCAPE", "WAIT_VIEW=settings,5000", "KEY_RETURN",
                   "WAIT_VIEW=build_cache,5000", "WAIT_LAID_OUT=5000", "WAIT_MS=200")
         # Share libraries, Build speed, Clear: two Tabs, Return. Opened from Settings.
@@ -3140,22 +3141,42 @@ class NativePlayerUiTests(unittest.TestCase):
             ["Build tools removed. The next build asks before downloading them again.", ""],
             notices)
 
-        # A warning about the settings file is on Settings, and after a result on this page.
-        warned = self.next_ui_run(
-            "settings",
-            ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS
-            + ("KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_LAID_OUT=5000",
-               "KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=200"),
-            settings={"schema_version": 0},
+        # A warning about the settings file is on Settings, and after a result on this page:
+        # one the player restored defaults for, and (#4560) one a newer Nakagawa's file gives,
+        # which Clear once overwrote for the rest of the session.
+        header = (ROOT / "src" / "player" / "player_state.h").read_text(encoding="utf-8")
+        found = re.search(r"#define\s+NK_PLAYER_SETTINGS_SCHEMA_VERSION\s+(\d+)", header)
+        self.assertIsNotNone(found, "player_state.h no longer defines NK_PLAYER_SETTINGS_SCHEMA_VERSION")
+        assert found is not None
+        newer = int(found[1]) + 1
+        cases = (
+            ({"schema_version": 0}, "Unsupported settings schema version; defaults restored."),
+            ({"schema_version": newer, "fps_cap": 30},
+             f"Settings are from a newer Nakagawa (format {newer}); they are kept as they are, "
+             "and changes here are not saved."),
         )
-        warning = "Unsupported settings schema version; defaults restored."
-        self.assertIn(f"[PLAYER_UI_TEST] next_ui_settings_notice {warning}", str(warned["stdout"]))
-        notices = self.cache_page_notices(warned)
-        self.assertEqual(notices[0], warning, notices)
-        self.assertEqual(
-            notices[-1],
-            "Shared library cache cleared. The next build compiles its libraries again. " + warning,
-            notices)
+        for settings, warning in cases:
+            with self.subTest(schema_version=settings["schema_version"]):
+                warned = self.next_ui_run(
+                    "settings",
+                    ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS
+                    + ("KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
+                       "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=200"),
+                    settings=settings,
+                )
+                self.assertIn(f"[PLAYER_UI_TEST] next_ui_settings_notice {warning}",
+                              str(warned["stdout"]))
+                notices = self.cache_page_notices(warned)
+                self.assertEqual(notices[0], warning, notices)
+                self.assertEqual(
+                    notices[-1],
+                    "Shared library cache cleared. The next build compiles its libraries again. "
+                    + warning,
+                    notices)
+        # The newer file itself is still there as it was when the session ends.
+        self.assertIsInstance(warned["settings_json"], bytes, warned["stdout"])
+        assert isinstance(warned["settings_json"], bytes)
+        self.assertEqual(json.loads(warned["settings_json"])["schema_version"], newer)
 
     def test_next_ui_library_card_shows_the_disc_icon_once_read(self) -> None:
         """The next UI reads ICON0.PNG from the disc in the background and shows
