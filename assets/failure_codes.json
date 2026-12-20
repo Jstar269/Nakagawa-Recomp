@@ -1788,6 +1788,12 @@
         "player"
       ]
     },
+    "LIBRARY_TITLE_NOT_FOUND": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "LIBRARY_WRITE_FAILED": {
       "stage": "host",
       "in": [
@@ -2008,6 +2014,12 @@
       "stage": "host",
       "in": [
         "library"
+      ]
+    },
+    "TITLE_SETTINGS_FULL": {
+      "stage": "host",
+      "in": [
+        "player"
       ]
     },
     "TITLE_TIME_BUDGET": {
