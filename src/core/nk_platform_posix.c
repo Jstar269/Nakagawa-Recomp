@@ -10,6 +10,9 @@
    clean. _XOPEN_SOURCE 700 is the portable spelling and implies POSIX.1-2008;
    glibc's _DEFAULT_SOURCE would also expose it but does not carry to musl or
    the BSDs. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 /* flock() is BSD, not POSIX: glibc declares it only with _DEFAULT_SOURCE; musl
@@ -40,6 +43,11 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/syscall.h>   /* SYS_renameat2: nk_rename_noreplace_utf8 */
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h> /* case-insensitive Unicode file-name comparison */
+#include <dlfcn.h>         /* dynamic lookup of libiconv and CoreFoundation */
+#include <iconv.h>         /* CP932 -> UTF-8 for APFS filenames */
+#include <mach-o/dyld.h>   /* _NSGetExecutablePath: nk_platform_get_executable_path */
 #endif
 /* renameat2's flag (linux/fs.h), named here so no kernel header is needed. */
 #define NK_RENAME_NOREPLACE 1u
@@ -86,11 +94,110 @@ char nk_platform_path_list_separator(void) {
 }
 
 bool nk_platform_paths_fold_case(void) {
+#if defined(__APPLE__)
+    /* APFS and HFS+ are case-insensitive by default on macOS. */
+    return true;
+#else
     return false;
+#endif
 }
 
+#if defined(__APPLE__)
+/* Resolve CoreFoundation and libiconv from Apple's dyld shared cache so callers
+ * that compile nk_platform_posix.c directly (standalone selftests, tools) never
+ * need extra macOS-only link flags (-liconv -framework CoreFoundation). */
+typedef CFStringRef (*NkCfStringCreateFn)(CFAllocatorRef, const char *, CFStringEncoding);
+typedef CFComparisonResult (*NkCfStringCompareFn)(CFStringRef, CFStringRef, CFStringCompareFlags);
+typedef void (*NkCfReleaseFn)(CFTypeRef);
+typedef iconv_t (*NkIconvOpenFn)(const char *, const char *);
+typedef size_t (*NkIconvFn)(iconv_t, char **, size_t *, char **, size_t *);
+typedef int (*NkIconvCloseFn)(iconv_t);
+
+static pthread_once_t s_darwin_dylib_once = PTHREAD_ONCE_INIT;
+static NkCfStringCreateFn s_cf_create = NULL;
+static NkCfStringCompareFn s_cf_compare = NULL;
+static NkCfReleaseFn s_cf_release = NULL;
+static NkIconvOpenFn s_iconv_open = NULL;
+static NkIconvFn s_iconv = NULL;
+static NkIconvCloseFn s_iconv_close = NULL;
+
+static void nk_darwin_load_sym(void *handle, const char *name, void *out_fn, size_t fn_size) {
+    void *sym = handle ? dlsym(handle, name) : NULL;
+    if (sym) memcpy(out_fn, &sym, fn_size);
+}
+
+static void nk_darwin_init_dylibs(void) {
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+                      RTLD_LAZY | RTLD_LOCAL);
+    if (cf) {
+        nk_darwin_load_sym(cf, "CFStringCreateWithCString", &s_cf_create, sizeof(s_cf_create));
+        nk_darwin_load_sym(cf, "CFStringCompare", &s_cf_compare, sizeof(s_cf_compare));
+        nk_darwin_load_sym(cf, "CFRelease", &s_cf_release, sizeof(s_cf_release));
+    }
+    void *ic = dlopen("/usr/lib/libiconv.2.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (ic) {
+        nk_darwin_load_sym(ic, "iconv_open", &s_iconv_open, sizeof(s_iconv_open));
+        if (!s_iconv_open) nk_darwin_load_sym(ic, "libiconv_open", &s_iconv_open, sizeof(s_iconv_open));
+        nk_darwin_load_sym(ic, "iconv", &s_iconv, sizeof(s_iconv));
+        if (!s_iconv) nk_darwin_load_sym(ic, "libiconv", &s_iconv, sizeof(s_iconv));
+        nk_darwin_load_sym(ic, "iconv_close", &s_iconv_close, sizeof(s_iconv_close));
+        if (!s_iconv_close) nk_darwin_load_sym(ic, "libiconv_close", &s_iconv_close, sizeof(s_iconv_close));
+    }
+}
+#endif
+
 int nk_platform_compare_file_names(const char *a, const char *b) {
+#if defined(__APPLE__)
+    pthread_once(&s_darwin_dylib_once, nk_darwin_init_dylibs);
+    if (s_cf_create && s_cf_compare && s_cf_release) {
+        CFStringRef sa = s_cf_create(NULL, a, kCFStringEncodingUTF8);
+        CFStringRef sb = s_cf_create(NULL, b, kCFStringEncodingUTF8);
+        if (sa && sb) {
+            CFComparisonResult order = s_cf_compare(sa, sb, kCFCompareCaseInsensitive);
+            s_cf_release(sa);
+            s_cf_release(sb);
+            if (order == kCFCompareLessThan) return -1;
+            if (order == kCFCompareGreaterThan) return 1;
+            return 0;
+        }
+        if (sa) s_cf_release(sa);
+        if (sb) s_cf_release(sb);
+        if (sa != sb) return sa ? -1 : 1;
+    }
+#endif
     return strcmp(a, b);
+}
+
+bool nk_platform_sjis_to_host_path(const char *member, char *out_path, size_t out_size) {
+    if (!member || !out_path || out_size == 0) return false;
+#if defined(__APPLE__)
+    pthread_once(&s_darwin_dylib_once, nk_darwin_init_dylibs);
+    if (!s_iconv_open || !s_iconv || !s_iconv_close) return false;
+    iconv_t cd = s_iconv_open("UTF-8", "CP932");
+    if (cd == (iconv_t)-1) return false;
+    size_t in_left = strlen(member);
+    char *in_ptr = (char *)(uintptr_t)member;
+    char *out_ptr = out_path;
+    size_t out_left = out_size - 1u;
+    size_t converted = s_iconv(cd, &in_ptr, &in_left, &out_ptr, &out_left);
+    int ok = converted != (size_t)-1 && in_left == 0u;
+    if (ok) {
+        size_t flush_res = s_iconv(cd, NULL, NULL, &out_ptr, &out_left);
+        if (flush_res == (size_t)-1) ok = 0;
+    }
+    s_iconv_close(cd);
+    if (!ok) {
+        out_path[0] = '\0';
+        return false;
+    }
+    *out_ptr = '\0';
+    return true;
+#else
+    size_t length = strlen(member);
+    if (length >= out_size) return false;
+    memcpy(out_path, member, length + 1u);
+    return true;
+#endif
 }
 
 /* POSIX file names are byte strings and this project's paths are UTF-8, so the
@@ -117,6 +224,9 @@ int nk_rename_noreplace_utf8(const char *from, const char *to) {
 #if defined(__linux__) && defined(SYS_renameat2)
     /* A file system without hard links (FAT, some network shares): the kernel's no-replace rename. */
     if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, NK_RENAME_NOREPLACE) == 0) return 0;
+    if (errno == EEXIST) return 1;
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    if (renamex_np(from, to, RENAME_EXCL) == 0) return 0;
     if (errno == EEXIST) return 1;
 #endif
     return -1;
@@ -391,7 +501,17 @@ bool nk_platform_sync_file(FILE *f) {
     if (!f || fflush(f) != 0) return false;
     int fd = fileno(f);
     if (fd < 0) return false;
+#if defined(__APPLE__)
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
+    /* Some non-Apple filesystems (e.g. FAT32/exFAT, SMB/NFS, RAM disks) return
+     * ENOTSUP, EINVAL, or ENOTTY for F_FULLFSYNC; fall back to fsync there. */
+    if (errno == ENOTSUP || errno == EINVAL || errno == ENOTTY) return fsync(fd) == 0;
+    return false;
+#else
     return fsync(fd) == 0;
+#endif
 }
 
 bool nk_platform_random_bytes(void *out, size_t n) {
@@ -1106,6 +1226,24 @@ bool nk_platform_get_executable_path(char *out_path, size_t max_len) {
     }
     out_path[length] = '\0';
     return true;
+#elif defined(__APPLE__)
+    uint32_t raw_cap = 0;
+    (void)_NSGetExecutablePath(NULL, &raw_cap);
+    if (raw_cap == 0) return false;
+    char *raw = (char *)malloc(raw_cap);
+    if (!raw) return false;
+    if (_NSGetExecutablePath(raw, &raw_cap) != 0) {
+        free(raw);
+        return false;
+    }
+    char *resolved = realpath(raw, NULL);
+    const char *src = resolved ? resolved : raw;
+    size_t len = strlen(src);
+    bool ok = len > 0 && len < max_len;
+    if (ok) memcpy(out_path, src, len + 1u);
+    free(resolved);
+    free(raw);
+    return ok;
 #else
     return false;
 #endif
@@ -1230,7 +1368,11 @@ void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint6
     if (file_id) *file_id = 0;
     if (!path || !*path || stat(path, &data) != 0) return;
     if (changed) {
+#if defined(__APPLE__)
+        *changed = (uint64_t)data.st_ctimespec.tv_sec * 1000000000ull + (uint64_t)data.st_ctimespec.tv_nsec;
+#else
         *changed = (uint64_t)data.st_ctim.tv_sec * 1000000000ull + (uint64_t)data.st_ctim.tv_nsec;
+#endif
     }
     if (volume) *volume = (uint64_t)data.st_dev;
     if (file_id) *file_id = (uint64_t)data.st_ino;

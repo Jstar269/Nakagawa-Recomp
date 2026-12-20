@@ -467,8 +467,8 @@ static int test_text_break_keeps_every_line_in_its_box(void) {
     static const char *const texts[] = {
         "ULUS10000_Remastered_HD_Texture_Pack_v2.1_final_with_widescreen_HUD",
         "Folder: C:/Games/PSP/texture-packs/ULUS10000/replacements/high-resolution and more",
-        "Texturfilterungsqualit\xC3\xA4tsstufenauswahlmen\xC3\xBC und "
-        "Texturfilterungsqualit\xC3\xA4tsstufenauswahlmen\xC3\xBC",
+        ("Texturfilterungsqualit\xC3\xA4tsstufenauswahlmen\xC3\xBC und "
+         "Texturfilterungsqualit\xC3\xA4tsstufenauswahlmen\xC3\xBC"),
         "Short words only, which the layout wraps by itself.",
     };
     static char broken[1024];

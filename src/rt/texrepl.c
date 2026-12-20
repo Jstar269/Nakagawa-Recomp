@@ -1382,6 +1382,13 @@ static unsigned char *read_regular(const NkTexRepl *p, const char *path, size_t 
         final = (char *)malloc((size_t)tn + 1);
         if (final) memcpy(final, target, (size_t)tn + 1);
     } else
+#elif defined(__APPLE__) && defined(F_GETPATH)
+    char target[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, target) == 0) {
+        size_t tn = strlen(target);
+        final = (char *)malloc(tn + 1);
+        if (final) memcpy(final, target, tn + 1);
+    } else
 #endif
     {
         final = realpath(path, NULL);   /* the handle's own path where the system cannot say */

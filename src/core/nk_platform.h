@@ -653,6 +653,11 @@ bool nk_platform_resolve_windows_data_base(
 );
 #endif
 
+/* Convert a validated Shift-JIS (CP932) archive member path to the host path encoding.
+ * Windows and macOS (APFS/HFS+ requires valid UTF-8 filenames) transcode CP932 to UTF-8;
+ * other POSIX hosts copy the format-native bytes unchanged. */
+bool nk_platform_sjis_to_host_path(const char *member, char *out_path, size_t out_size);
+
 /* Resolve `path` to an absolute path in `out_path`.
  *
  * The runtime refuses a relative SR_DATAROOT ("configured but is not a valid

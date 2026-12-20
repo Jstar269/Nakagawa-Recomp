@@ -47,15 +47,6 @@ void nk_ui_sdl_input_set_event_origin(NkUiSdlInput *state, float x, float y) {
     }
 }
 
-/* A window-event position in logical UI pixels: from the UI's origin, then scaled. */
-static inline float nk_ui_sdl_x(const NkUiSdlInput *state, float x) {
-    return (x - state->event_origin_x) * state->event_scale;
-}
-
-static inline float nk_ui_sdl_y(const NkUiSdlInput *state, float y) {
-    return (y - state->event_origin_y) * state->event_scale;
-}
-
 #ifndef NK_UI_WITH_SDL3
 
 NkUiButtonLabel nk_ui_sdl_button_label(int sdl_gamepad_button_label) {
@@ -74,6 +65,15 @@ size_t nk_ui_sdl_input_translate(NkUiSdlInput *state, const union SDL_Event *eve
 }
 
 #else
+
+/* A window-event position in logical UI pixels: from the UI's origin, then scaled. */
+static inline float nk_ui_sdl_x(const NkUiSdlInput *state, float x) {
+    return (x - state->event_origin_x) * state->event_scale;
+}
+
+static inline float nk_ui_sdl_y(const NkUiSdlInput *state, float y) {
+    return (y - state->event_origin_y) * state->event_scale;
+}
 
 NkUiButtonLabel nk_ui_sdl_button_label(int label) {
     switch (label) {

@@ -21,6 +21,9 @@
  */
 
 #if !defined(_WIN32) && !defined(_WIN64)
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -339,6 +342,10 @@ void native_test_create_root(const char *tag) {
         created = result == 1;
     }
     assert(created);
+    char resolved_root[NATIVE_TEST_PATH_MAX];
+    if (nk_platform_real_path(g_test_root, resolved_root, sizeof(resolved_root))) {
+        memcpy(g_test_root, resolved_root, strlen(resolved_root) + 1u);
+    }
     g_test_root_owned = true;
     (void)atexit(cleanup_test_root);
 }

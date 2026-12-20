@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
 #include "nk_shared_helpers.h"
 #include "nk_platform.h"
 
@@ -10,6 +14,8 @@
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
+#else
+#include <sys/stat.h>
 #endif
 
 typedef struct NkSharedPathJoinPlan {
@@ -985,4 +991,47 @@ int nk_shared_boot_event_format_path(char *out, size_t out_capacity,
         return 0;
     }
     return written;
+}
+
+bool nk_shared_posix_stat_times_ns(const char *path, bool require_regular,
+                                   uint64_t *out_size, uint64_t *out_mtime_ns,
+                                   uint64_t *out_ctime_ns, uint64_t *out_dev,
+                                   uint64_t *out_ino) {
+#if defined(_WIN32) || defined(_WIN64)
+    (void)path;
+    (void)require_regular;
+    (void)out_size;
+    (void)out_mtime_ns;
+    (void)out_ctime_ns;
+    (void)out_dev;
+    (void)out_ino;
+    return false;
+#else
+    struct stat data;
+    if (!path || !*path || stat(path, &data) != 0) return false;
+    if (require_regular && !S_ISREG(data.st_mode)) return false;
+    if (out_size) *out_size = (uint64_t)data.st_size;
+#if defined(__APPLE__)
+    if (out_mtime_ns) {
+        *out_mtime_ns = (uint64_t)data.st_mtimespec.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_mtimespec.tv_nsec;
+    }
+    if (out_ctime_ns) {
+        *out_ctime_ns = (uint64_t)data.st_ctimespec.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_ctimespec.tv_nsec;
+    }
+#else
+    if (out_mtime_ns) {
+        *out_mtime_ns = (uint64_t)data.st_mtim.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_mtim.tv_nsec;
+    }
+    if (out_ctime_ns) {
+        *out_ctime_ns = (uint64_t)data.st_ctim.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_ctim.tv_nsec;
+    }
+#endif
+    if (out_dev) *out_dev = (uint64_t)data.st_dev;
+    if (out_ino) *out_ino = (uint64_t)data.st_ino;
+    return true;
+#endif
 }
