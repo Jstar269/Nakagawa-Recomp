@@ -18353,7 +18353,9 @@ static bool dump_text_says(const char *dump, const char *sentence) {
 }
 
 /* Button text in draw order is the golden for each confirmation. The
-   second page action cancels without answering a launch or update prompt. */
+   second page action cancels without answering a launch or update prompt. With
+   another old version offered, the main button that queues each game's current
+   version says so rather than "Rebuild all" (#5053). */
 static void test_rebuild_choice_goldens(void) {
     static const struct {
         PlayerUiRebuildOp origin;
@@ -18363,9 +18365,11 @@ static void test_rebuild_choice_goldens(void) {
         const char *with_others;
     } goldens[] = {
         {PLAYER_UI_REBUILD_NONE, PLAYER_UI_REBUILD_ALL, PLAYER_UI_REBUILD_LATER,
-         "REBUILD ALL LATER", "REBUILD ALL LATER REBUILD EVERY OLD VERSION OF THESE GAMES"},
+         "REBUILD ALL LATER",
+         "REBUILD CURRENT VERSIONS LATER REBUILD EVERY OLD VERSION OF THESE GAMES"},
         {PLAYER_UI_REBUILD_ALL, PLAYER_UI_REBUILD_ALL, PLAYER_UI_REBUILD_NONE,
-         "REBUILD ALL CANCEL", "REBUILD ALL CANCEL REBUILD EVERY OLD VERSION OF THESE GAMES"},
+         "REBUILD ALL CANCEL",
+         "REBUILD CURRENT VERSIONS CANCEL REBUILD EVERY OLD VERSION OF THESE GAMES"},
         {PLAYER_UI_REBUILD_NONE, PLAYER_UI_REBUILD_NOW, PLAYER_UI_REBUILD_PLAY_ANYWAY,
          "REBUILD NOW PLAY ANYWAY", "REBUILD NOW PLAY ANYWAY REBUILD ALL OLD VERSIONS"},
         {PLAYER_UI_REBUILD_TITLE, PLAYER_UI_REBUILD_TITLE, PLAYER_UI_REBUILD_NONE,
@@ -18396,9 +18400,12 @@ static void test_rebuild_choice_goldens(void) {
                 (void)end_frame(ui);
             }
             (void)dump_frame(ui, dump, sizeof(dump));
-            CHECK(dump_text_says(dump, goldens[i].buttons) &&
-                  dump_text_says(dump, goldens[i].with_others) == model.offer_others,
+            CHECK(model.offer_others ? dump_text_says(dump, goldens[i].with_others)
+                                     : dump_text_says(dump, goldens[i].buttons) &&
+                                           !dump_text_says(dump, goldens[i].with_others),
                   "the confirmation offers extra packages only when another build is old");
+            CHECK(!model.offer_others || strstr(dump, "\"REBUILD ALL\"") == NULL,
+                  "with another old version offered, no button says Rebuild all");
             CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_REBUILD_PRIMARY, "extra packages are opt-in");
             nk_ui_destroy(ui);
             PlayerUiAction primary = activate_rebuild_button(PLAYER_UI_ID_REBUILD_PRIMARY, &model);
