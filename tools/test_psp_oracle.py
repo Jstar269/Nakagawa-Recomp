@@ -7567,7 +7567,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         r"DeleteFpl|CreateVTimer|ReferVTimerStatus|GetVTimerTime|StartVTimer|StopVTimer|"
         r"DeleteVTimer|DelayThread|GetVTimerBase|GetSystemTimeWide|CreateVpl|TryAllocateVpl|"
         r"FreeVpl|DeleteVpl|SetAlarm|CancelAlarm|SetVTimerHandler)|"
-        r"sceAudio(?:SRC(?:ChReserve|ChRelease|OutputBlocking)|Output2(?:Reserve|Release)|"
+        r"sceAudio(?:SRC(?:ChReserve|ChRelease|OutputBlocking)|"
+        r"Output2(?:Reserve|Release|OutputBlocking|GetRestSample)|"
         r"Ch(?:Reserve|Release)|OutputBlocking|GetChannelRestLen(?:gth)?)|"
         r"scePowerGet\w+|sceHprmIs\w+|sceCtrl\w*Latch|"
         r"sceUtilityGetSystemParam\w+|sceUtilitySavedataInitStart|sceIoGetstat|"
@@ -7914,6 +7915,19 @@ class HleMeasureProbeTests(unittest.TestCase):
         self.assertEqual(self._unstepped_measured_lines(stepless)[0],
                          [f"line {stepless.count(chr(10), 0, stepless.rindex(call)) + 1} "
                           f"has no hle_step before it: {call.strip()}"])
+
+    def test_each_output2_call_outside_the_audio_short_measurement_needs_its_own_step(self) -> None:
+        # hle-audio-rest-short measures all four Output2 calls. Only hle_ashort_measure is
+        # exempt: the same call in another function with no step before it is reported.
+        for call in ("    (void)sceAudioOutput2Reserve(64);",
+                     "    (void)sceAudioOutput2OutputBlocking(PSP_AUDIO_VOLUME_MAX, s_hle_ashort_ramp);",
+                     "    (void)sceAudioOutput2GetRestSample();",
+                     "    (void)sceAudioOutput2Release();"):
+            with self.subTest(call=call.strip()):
+                copied = self.probe + "\nstatic void hle_unstepped_output2(void)\n{\n" + call + "\n}\n"
+                self.assertEqual(self._unstepped_measured_lines(copied)[0],
+                                 [f"line {copied.count(chr(10), 0, copied.rindex(call)) + 1} "
+                                  f"has no hle_step before it: {call.strip()}"])
 
     def test_a_writer_anywhere_in_the_audio_short_measurement_is_refused(self) -> None:
         # The hle-audio-rest-short exemption is the whole of hle_ashort_measure, its release
