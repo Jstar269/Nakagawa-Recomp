@@ -1389,8 +1389,13 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     nk_platform_close_process(&process);
     if (exit_code != 0) {
         (void)remove_staging(staging);
-        snprintf(text, sizeof(text),
-                 NK_UI_STR(UPDATE_UNPACK_FAILED_BODY), exit_code, log_path ? log_path : NK_UI_STR(UPDATE_LOGS_FOLDER));
+        /* The tool's output went to log_path only when there was one (#5216): with no log
+           folder, no sentence points the user at output that was never kept. */
+        if (log_path && log_path[0]) {
+            snprintf(text, sizeof(text), NK_UI_STR(UPDATE_UNPACK_FAILED_BODY), exit_code, log_path);
+        } else {
+            snprintf(text, sizeof(text), NK_UI_STR(UPDATE_UNPACK_FAILED_NO_LOG_BODY), exit_code);
+        }
         set_error(error, "UPDATE_UNPACK_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
         return false;
     }
