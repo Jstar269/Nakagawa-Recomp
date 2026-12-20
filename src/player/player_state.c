@@ -8679,6 +8679,10 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     }
     player_app_set_error(app, "SAVES_NOT_MOVED", title, message, "Back to library", VIEW_LIBRARY);
     player_set_boundary_text(app, reason);
+    /* The card stays short; Copy details carries the code (Reason) and where the steps are. */
+    if (strcmp(message, NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE)) == 0)
+        snprintf(app->last_error.details, sizeof(app->last_error.details), "%s",
+                 NK_UI_STR(ERROR_SAVES_CONFLICT_STEPS));
     app->last_error.about_launch = true;
     char key[PLAYER_DISC_ID_KEY_LEN];
     if (folders[0] && player_disc_id_key(work->game.disc_id, key)) {

@@ -1038,10 +1038,14 @@ class DestinationConflictStepsTests(unittest.TestCase):
         self.assertIsNotNone(match)
         assert match is not None
         card = "".join(re.findall(r'"([^"]*)"', match.group(1)))
-        self.assertIn("will not start until this is cleared by hand", card)
-        self.assertIn("docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT, has the steps", card)
-        self.assertIn("Leave the original save folders in place", card)
+        self.assertIn("Leave your original save folders where they are", card)
+        self.assertIn("Copy details has the steps", card)
+        self.assertNotIn("docs/", card)
         self.assertNotIn("already copied", card)
+        steps = re.search(r'#define NK_UI_EN_ERROR_SAVES_CONFLICT_STEPS ("[^"]*")', self.CARD)
+        self.assertIsNotNone(steps)
+        assert steps is not None
+        self.assertIn("docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT", steps.group(1))
         self.assertLess(len(card.encode("utf-8")), 512)  # ErrorState.message
 
     def test_the_row_moves_exactly_what_the_native_test_moves(self) -> None:

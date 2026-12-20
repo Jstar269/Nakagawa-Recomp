@@ -27441,13 +27441,15 @@ static void test_memstick_refusal_cards(const char *self) {
     memstick_old_files_unchanged(untouched, 3u);
     assert(!strstr(app->last_error.title, "Two different copies"));
     assert(!strstr(app->last_error.message, "Keep both"));
-    /* The card says the block stays until it is cleared by hand and where the steps are, and it
-       no longer asks the person to keep the copies that block. It fits the card's message. */
+    /* The card stays short (owner's wording, #5135): it says the game wasn't started, to leave
+       the old folders, and that Copy details has the steps. The docs page and the code name are
+       in Copy details, not on the card, and it no longer asks the person to keep the copies. */
     assert(strlen(NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE)) < sizeof(app->last_error.message));
-    assert(strstr(app->last_error.message, "will not start until this is cleared by hand"));
-    assert(strstr(app->last_error.message,
-                  "docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT, has the steps"));
-    assert(strstr(app->last_error.message, "Leave the original save folders in place"));
+    assert(strstr(app->last_error.message, "Leave your original save folders where they are"));
+    assert(strstr(app->last_error.message, "Copy details has the steps"));
+    assert(!strstr(app->last_error.message, "docs/"));
+    assert(!strstr(app->last_error.message, "MIGRATION_DESTINATION_CONFLICT"));
+    assert(strstr(app->last_error.details, "docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT"));
     assert(!strstr(app->last_error.message, "any files already copied"));
 
     /* N2 evidence (#4455 review): the conflict is not a one-off. Every later start refuses the
