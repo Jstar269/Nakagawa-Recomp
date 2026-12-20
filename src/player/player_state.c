@@ -15850,7 +15850,7 @@ static bool player_homebrew_package_inspect(const char *pbp_path, const NkPbpInf
         player_psn_result(code, code_size, "PBP_ENCRYPTED_EXECUTABLE_UNSUPPORTED", message,
                           message_size,
                           "%s holds an encrypted program. Only unencrypted homebrew is imported "
-                          "from a package; add a disc image (.iso) of a game instead.", label);
+                          "from a package; add a disc image of a game instead.", label);
         return false;
     }
     if (rc == NK_PSP_ERR_UNSUPPORTED && program.kind == NK_PBP_HB_KERNEL_MODE) {
@@ -15967,8 +15967,8 @@ bool player_psn_package_inspect(const char *pbp_path, PlayerPsnPackage *package,
         }
         player_psn_result(code, code_size, "PBP_PACKAGE_UNSUPPORTED", message, message_size,
                           "%s is a PSP package Nakagawa can't open yet. Only PSN releases "
-                          "of UMD games are converted; add a disc image (.iso) of the game "
-                          "instead.", label);
+                          "of UMD games are converted; add a disc image of the game instead.",
+                          label);
         return false;
     case NK_PSP_ERR_INPUT:
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
@@ -17804,7 +17804,7 @@ static void player_build_compatibility_preflight_for_game(
                              NULL, 0);
         player_preflight_set_plain(preflight,
             "This game's disc image path names a Windows device, not a file. Add the "
-            "disc again from its .iso file.");
+            "disc again from its disc image.");
     } else if (!disc_readable) {
         player_preflight_add(preflight, "DISC_SFO", PREFLIGHT_UNSUPPORTED,
                              "Disc metadata could not be read safely; PARAM.SFO and executables were not trusted.",

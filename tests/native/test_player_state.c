@@ -17106,6 +17106,17 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
         free(pbp);
         psn_test_refused(other_path, "PBP_ENCRYPTED_EXECUTABLE_UNSUPPORTED",
                          "holds an encrypted program");
+        /* The way out names a disc image in any accepted format, not only .iso (#5281). */
+        {
+            PlayerPsnPackage refused_package;
+            char refused_code[64];
+            char refused_message[512];
+            assert(!player_psn_package_inspect(other_path, &refused_package, refused_code,
+                                               sizeof(refused_code), refused_message,
+                                               sizeof(refused_message)));
+            assert(strstr(refused_message, "add a disc image of a game instead.") != NULL);
+            assert(strstr(refused_message, ".iso") == NULL);
+        }
 
         memset(encrypted, 0x5A, sizeof(encrypted));
         pbp = homebrew_pbp("Not a program", encrypted, sizeof(encrypted), NULL, 0, &pbp_len);
