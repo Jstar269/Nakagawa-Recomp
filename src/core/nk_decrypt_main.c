@@ -366,7 +366,7 @@ static int load_keys(NkKeystore *ks, const char *key_path)
         return 0;
     }
     if (nk_keystore_load_file(ks, key_path, key_err, sizeof(key_err)) != NK_PSP_OK) {
-        printf("KEYFILE_INVALID %s\n", key_err);
+        printf("KEY_FILE_INVALID %s\n", key_err);
         return 6;
     }
     return 0;
