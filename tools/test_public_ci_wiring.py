@@ -587,6 +587,43 @@ class PublicCiWiringTests(unittest.TestCase):
                 for named in ("gpu-timestamps", "interlock", "ge-first-bad-draw-selftest"):
                     self.assertIn(named, text)
 
+    def test_gpu_coherence_step_fails_when_the_submit_batch_twin_leg_skips(self) -> None:
+        """#3993: the --twin native --scale 4 submit-batch leg prints a SKIP line and exits 0 when the device
+        refuses the host twin (or the twin is not running), and then checks none of the twin's passes. The
+        step failed only on a dst-read mutant's SKIP, so on such a device it stayed green. Hosted lavapipe
+        provides the twin, so the step now fails on that line. The step runs here with the make run
+        replaced by a log of each kind."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        step = _named_step("\n".join(_ci_job_blocks()["native_tools"]), "Run GPU coherence selftest on lavapipe")
+        # xvfb-run stands for the whole make run: it prints the log the case names.
+        script = 'xvfb-run() { cat "$NK_TEST_MAKE_LOG"; }\n' + _step_script(step)
+        twin_pass = "gpu coherence selftest: PASS submit-batch twin=on twin_ops=201 scale=4\n"
+        # The SKIP kinds the recipe passes with status 0 and the step keeps green (docs/CI.md).
+        passed = ("SKIP gpu-coherence-selftest gpu-timestamps (exit 77: the GE queue has no timestamp queries)\n"
+                  "gpu coherence selftest: SKIP gpu-timestamps (the GE queue has no timestamp queries)\n")
+        refused = ("gpu coherence selftest: SKIP submit-batch: the host twin was requested (SR_GPU_TWIN_COLOR=native) "
+                   "but this device refused it; the twin's passes are not checked\n")
+        not_running = refused.replace("this device refused it", "it is not running")
+        cases = {
+            "the twin leg ran": (twin_pass + passed, 0, ""),
+            "the device refused the twin": (refused + passed, 1, "the submit-batch twin leg skipped on lavapipe"),
+            "the twin is not running": (not_running, 1, "the submit-batch twin leg skipped on lavapipe"),
+            "a dst-read mutant skipped": (twin_pass + "dst-read mutant 4: SKIP (exit 77)\n", 1,
+                                          "its kill was not proven"),
+        }
+        for name, (log, status, message) in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory(prefix="gpu coherence ") as tmp:
+                make_log = Path(tmp) / "make.log"
+                make_log.write_text(log, encoding="utf-8")
+                env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "NK_LAVAPIPE_ICD": "/icd.json",
+                       "NK_TEST_MAKE_LOG": _bash_path(make_log)}
+                done = subprocess.run([bash, "--noprofile", "--norc", "-e", "-c", script], env=env,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, status, done.stdout + done.stderr)
+                self.assertIn(message, done.stderr)
+
     def test_lavapipe_is_found_once_per_job_and_every_vulkan_step_selects_it(self) -> None:
         """The find / fail-if-missing / export block was pasted into seven steps.
 

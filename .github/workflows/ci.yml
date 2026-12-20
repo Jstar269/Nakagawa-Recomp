@@ -2017,6 +2017,9 @@ jobs:
       # mutants need, so a SKIP here is a kill proof that did not run (audit 2026-11-17
       # F-1cbdad44). The recipe still passes the gpu-timestamps legs' SKIP (its own and the
       # twin's) and ge-first-bad-draw-selftest's (GE_FBD_SKIP_STATUS=0); those stay green here.
+      # The submit-batch leg with the native twin (#3559) prints its SKIP line and exits 0 when
+      # the device refuses the host twin or the twin is not running, and then checks none of the
+      # twin's passes. Lavapipe provides the twin, so that line fails the step too (#3993).
       - name: Run GPU coherence selftest on lavapipe
         if: matrix.part == 'gpu'
         run: |
@@ -2026,6 +2029,10 @@ jobs:
             make CC=gcc gpu-coherence-selftest vram-view-identity-selftest 2>&1 | tee "$RUNNER_TEMP/gpu-coherence.log"
           if grep -E '^dst-read mutant .*: SKIP' "$RUNNER_TEMP/gpu-coherence.log"; then
             echo "a dst-read mutant skipped on lavapipe: its kill was not proven" >&2
+            exit 1
+          fi
+          if grep -E '^gpu coherence selftest: SKIP submit-batch: ' "$RUNNER_TEMP/gpu-coherence.log"; then
+            echo "the submit-batch twin leg skipped on lavapipe: the host twin's passes were not checked" >&2
             exit 1
           fi
 
