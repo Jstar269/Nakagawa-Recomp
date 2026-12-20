@@ -723,9 +723,13 @@ refused. A `LABEL_S` `muted` line counts the list ("CHEATS 1-4 OF 12"), with PRE
 the page, at its right, so paging stays on screen however long the reasons below are. A box then lists four at a time: each row
 shows the cheat's name in `paper` and the same switch. A cheat that cannot run also shows CANNOT RUN or
 ON, CANNOT RUN in `DATA` and the reason in `BODY_S`, both in `warning`. It can be switched off, but cannot be
-switched on. At the 960 x 540 minimum window a page whose four rows all carry reasons is taller than the
-card, which then scrolls; the buttons and every row's switch stay on screen before any scroll. Back closes the card. Prompt
-bar: MOVE, SELECT, BACK.
+switched on. At the 960 x 540 minimum window a page whose rows carry reasons can be taller than the card, which
+then scrolls. On the test page (four rows, two of them with reasons, under a refused change), at 100% text the
+buttons, PREVIOUS, NEXT and every row's switch are on screen before any scroll, and the last reason is reached by
+scrolling. At 150% text the buttons, PREVIOUS, NEXT and only the first row's switch are; the card scrolls to the
+other three switches (`test_cheats_panel` and the switch places in `tests/native/test_player_screens.c`). Each reason adds lines
+above the rows after it, so a page with more reasons needs the scroll sooner. Back closes the card. Prompt bar: MOVE,
+SELECT, BACK.
 
 ### About (built)
 
@@ -1217,13 +1221,26 @@ wording, do not exist yet.
 - Focus ring 7.2:1 on the ground, at least 6.1:1 on any surface, 4.4:1 over the brightest wave point and 3.7:1 on
   the scrim over a white game frame; high-contrast focus for any background, from Settings > Accessibility or a
   Windows contrast theme.
-- Targets are at least 44 px high, except small controls (34 px at 100% text): the library's heading-row buttons
-  and the on-screen keyboard's keys, small so that a row of cards still fits under the find box at 1280 x 720. The
+- Targets are at least 44 px high, except small controls (`NK_UI_BUTTON_SMALL`, 34 px at 100% text). A control
+  is small by one rule: it acts on one row or item of a list, pages a list, or is a secondary button beside a
+  card's main actions or on a notice. A screen's or card's main actions stay 44 px, and so do the value buttons of
+  Settings > Accessibility. Under that rule, the small controls are the value, switch and - / + buttons on the rows
+  of the main Settings page and the Controls page (with the Controls page's stick, controller and calibrate
+  buttons), the storage rows' buttons in Settings, the build queue's row buttons, a save's RESTORE and the Saves
+  card's NEWER and OLDER, a cheat's switch and the Cheats card's PREVIOUS and NEXT, the account buttons of Add to
+  Steam, Build for Android's OPEN FOLDER, the game page's HIDE on its picture notice, the setup wizard's font
+  buttons, the buttons on the library's update, disc check and rebuild notices, and the error card's SEE EXISTING
+  REPORTS (with REPORT THIS GAME too when the card offers a known issue). Two more are small to save room: the
+  library's heading-row buttons (FIND, SORT and the page buttons) and the on-screen keyboard's keys, so that a row
+  of cards still fits under the find box at 1280 x 720. The in-game menu's entries under RESUME turn small only
+  when the full-size menu does not fit the game window (`overlay_pause.c`); RESUME keeps the standard height. The
   interface size (100 to 200%) scales the whole layout through the density, and the text size (100, 125 or 150%)
   scales type alone, with the layout reflowing around it.
 - Reduce motion holds the waves and makes transitions cuts; Automatic follows Windows' Animation effects and Android's
   Remove animations.
-- Launcher sounds are off by default and never replace a visual cue.
+- The menu sounds (**UI sounds**) and **Launcher music** are off by default; **Game page music**, a game's own
+  startup clip on its page, is on by default ([Components](#components) describes all three). No sound replaces a
+  visual cue.
 - Colour never carries meaning alone: a status is a marker shape and a word, a selected value has an edge or a fill
   as well as its text colour, and a key the on-screen keyboard cannot type loses its outline as well as dimming.
 - Not there yet: no screen-reader support

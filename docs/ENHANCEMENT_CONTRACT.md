@@ -1760,8 +1760,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   - *`[hashranges]` images.* The range changes the hash as in PPSSPP, but the image must still be a whole factor of
     the whole texture (`nk_texrepl_factor` on the texture's own size): an image drawn for the range only, which
     PPSSPP stretches over the range, is counted `bad_factor` and not drawn.
-  - *Image size.* PPSSPP draws an image of any size; here it must be 2 to 6 times the texture on both axes and at
-    most 2048 texels a side. Same-size images (factor 1), larger factors and uneven ones are not drawn.
+  - *Image size.* PPSSPP draws an image of any scale or aspect ratio (PPSSPP 2.0 refuses an empty image or a side
+    over 8192 texels); here it must be 2 to 6 times the texture on both axes and at most 2048 texels a side. Same-size images (factor 1), larger factors and uneven ones are not drawn.
   - *Mipmapped textures.* A guest texture with more than one level is never replaced, even by a pack that lists
     its levels: the reader gives the levels, but the renderer does not use them yet.
   - *Image formats.* DDS, KTX2 and ZIM files match but are not decoded, so their textures are drawn as the game
@@ -1785,7 +1785,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     ([#4137](https://github.com/Jstar269/nakagawa-recomp/issues/4137)).
   - *Render targets and unreadable sources.* A texture the game renders to, or whose bytes the renderer cannot
     read directly (`tex_source_ptr`), is never hashed or replaced.
-  - *Case in a folder.* PPSSPP's folder reader ignores case on every system; this reader opens a folder pack's
+  - *Case in a folder.* PPSSPP 2.0's folder reader ignores case on every system, except for a pack reached through
+    an Android content URI, where it leaves case to that storage, which already ignores it; this reader opens a folder pack's
     files by their exact name, so on a case-sensitive file system (Linux, Android) a `[hashes]` value whose case
     differs from the file's does not load. ZIP packs ignore case everywhere.
   - *Refused here, loaded there.* Lines PPSSPP keeps as comments refuse the pack here: a line with no `=` or
