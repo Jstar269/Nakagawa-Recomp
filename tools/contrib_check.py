@@ -3187,11 +3187,12 @@ DEFAULT_HEAVY_JOBS = 3
 
 
 def _unit_lanes(modules: list[str]) -> int:
-    """The most test-module processes the Python step runs at once (``CONTRIB_TEST_JOBS``)."""
+    """Reserve only the lanes the weighted planner will run concurrently."""
     try:
-        return max(1, min(_unit_jobs(), len(modules)))
-    except ValueError:
-        return 1  # the Python step reports the bad value itself
+        parallel, alone = plan_unit_batches(modules, ci_test_shards.load_weight_data(), _unit_jobs())
+        return max(len(parallel), len(alone))
+    except (ci_test_shards.ShardDataError, ValueError):
+        return 1  # unit_gate reports the planning error
 
 
 def _gate_jobs(busy: int) -> int:

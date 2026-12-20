@@ -1937,9 +1937,15 @@ class TestFixedGatesRunInABoundedPool(unittest.TestCase):
         self.assertEqual(gate_peak, contrib_check.DEFAULT_HEAVY_JOBS - 1, text)
         self.assertEqual(all_peak, contrib_check.DEFAULT_HEAVY_JOBS, text)
         self.assertIn("the other gates run alongside the Python step, at most 2 at once", text)
+        # Two light modules share one lane with both job settings unset.
+        _gates, text, gate_peak, _ = self.run_gates(["tools.test_ci_paths", "tools.test_ci_required"])
+        self.assertIn("at most 2 at once", text)
+        self.assertEqual(gate_peak, 2, text)
+
         # Two parallel test lanes leave room for one gate.
-        _gates, text, gate_peak, all_peak = self.run_gates(
-            ["tools.test_ci_paths", "tools.test_ci_required"], env={contrib_check.UNIT_JOBS_ENV: "2"})
+        with mock.patch.object(contrib_check, "UNIT_SECONDS_PER_PROCESS", 0.001):
+            _gates, text, gate_peak, _ = self.run_gates(
+                ["tools.test_ci_paths", "tools.test_ci_required"], env={contrib_check.UNIT_JOBS_ENV: "2"})
         self.assertIn("at most 1 at once", text)
         self.assertEqual(gate_peak, 1, text)
 
@@ -3122,6 +3128,21 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
         self.assertEqual(gate.status, contrib_check.FAIL)
         self.assertIn("tools.test_heavy_b", gate.detail)
         self.assertIn("FAILED (failures=1)", gate.detail)
+
+    def test_a_skip_in_the_first_lane_does_not_hide_a_failure_in_the_second(self) -> None:
+        skipped = _PASSED.replace("... ok", "... skipped 'unavailable'").replace("OK", "OK (skipped=1)")
+        failure = "second lane diagnostic\nFAILED (failures=1)"
+
+        def outcome(selected, _timeout):
+            if "tools.test_heavy_a" in selected:
+                return _Completed(0, "", skipped)
+            return _Completed(1, "", failure)
+
+        gate, _calls = self._gate(self._modules("test_heavy_a", "test_heavy_b"), jobs="2", outcome=outcome)
+        self.assertEqual(gate.status, contrib_check.FAIL)
+        self.assertIn("tools.test_heavy_a", gate.detail)
+        self.assertIn("tools.test_heavy_b", gate.detail)
+        self.assertIn(failure, gate.output)
 
     def test_a_bad_job_count_fails_instead_of_guessing(self) -> None:
         for value in ("0", "-2", "many"):
