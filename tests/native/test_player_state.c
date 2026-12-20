@@ -11866,6 +11866,93 @@ static void test_tree_helpers_walk_a_deep_tree(void) {
     printf("PASS: tree size and removal walk a 48-level tree and keep the named child\n");
 }
 
+/* A second name (hard link) for the file at from. */
+static void removal_test_link(const char *from, const char *to) {
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wfrom[NK_MAX_PATH * 2], wto[NK_MAX_PATH * 2];
+    assert(MultiByteToWideChar(CP_UTF8, 0, from, -1, wfrom, NK_MAX_PATH * 2) > 0);
+    assert(MultiByteToWideChar(CP_UTF8, 0, to, -1, wto, NK_MAX_PATH * 2) > 0);
+    assert(CreateHardLinkW(wto, wfrom, NULL));
+#else
+    assert(link(from, to) == 0);
+#endif
+}
+
+/* #4557: a file with two names takes its space once. The package build shares a
+   package's files with its cache entry by hard link, and the copied disc files hold
+   the disc image as a hard link of the user's own. Remove shows only what deleting
+   frees: nothing for a file the user's image or another game also names, and a file
+   that also lies in the disc copy under that choice. */
+static void test_hard_links_count_once(void) {
+    char root[NK_MAX_PATH], sub[NK_MAX_PATH * 2], first[NK_MAX_PATH * 2];
+    char second[NK_MAX_PATH * 2], other[NK_MAX_PATH * 2], name[NK_MAX_PATH * 2];
+    char target[NK_MAX_PATH * 2];
+    uint64_t bytes = 0u;
+    RemovalFixture f;
+    PlayerRemovalPlan plan;
+    PlayerApp *app;
+    char error[NK_MAX_PATH + 128];
+
+    removal_test_path(root, sizeof(root), native_test_get_root(), "links4557", NULL, NULL);
+    removal_test_path(sub, sizeof(sub), root, "sub", NULL, NULL);
+    removal_test_tree(root, "a.bin", 64);
+    removal_test_tree(sub, "c.bin", 5);
+    removal_test_path(first, sizeof(first), root, "a.bin", NULL, NULL);
+    removal_test_path(second, sizeof(second), sub, "b.bin", NULL, NULL);
+    removal_test_link(first, second);
+    assert(nk_platform_tree_size(root, NULL, &bytes) && bytes == 69u);
+    assert(nk_platform_tree_size(root, "sub", &bytes) && bytes == 64u);
+    {
+        /* Each walk is tagged, and the names are all kept for a copy's size. */
+        NkTreeTally tally;
+        memset(&tally, 0, sizeof(tally));
+        tally.want_links = true;
+        assert(nk_platform_tree_tally(&tally, root, "sub", 0u));
+        assert(nk_platform_tree_tally(&tally, sub, NULL, 1u));
+        assert(tally.name_bytes == 64u + 64u + 5u);
+        assert(!nk_platform_tree_tally(&tally, root, NULL, 32u));
+        assert(tally.name_bytes == 64u + 64u + 5u);
+        nk_platform_tree_tally_free(&tally);
+    }
+    assert(nk_platform_remove_tree(root, NULL));
+
+    removal_fixture_make(&f, "RMV04557");
+    /* The package's file and its cache entry's: one file. */
+    removal_test_path(first, sizeof(first), f.package, "package.json", NULL, NULL);
+    removal_test_path(second, sizeof(second), f.cache_packages, "package.json", NULL, NULL);
+    removal_test_link(first, second);
+    /* The copied disc files' image is the user's own disc image. */
+    removal_test_path(name, sizeof(name), f.games, "game.iso", NULL, NULL);
+    removal_test_link(f.iso, name);
+    /* A file of the disc copy the copied disc files also hold. */
+    removal_test_path(first, sizeof(first), f.discs, "expanded.iso", NULL, NULL);
+    removal_test_path(name, sizeof(name), f.games, "expanded.iso", NULL, NULL);
+    removal_test_link(first, name);
+    /* A file another game's build cache also holds. */
+    removal_test_path(other, sizeof(other), f.build_root, "cache", "packages", "RMV01305");
+    removal_test_tree(other, "shared.bin", 50);
+    removal_test_path(target, sizeof(target), other, "shared.bin", NULL, NULL);
+    removal_test_path(name, sizeof(name), f.package, "shared.bin", NULL, NULL);
+    removal_test_link(target, name);
+
+    app = removal_test_app(&f, "RMV04557");
+    assert(player_app_plan_game_removal(app, 0, &plan));
+    assert(plan.kind_bytes[PLAYER_REMOVAL_PACKAGE] == 3000u);
+    assert(plan.kind_bytes[PLAYER_REMOVAL_BUILD_CACHE] == 300u);
+    assert(plan.kind_bytes[PLAYER_REMOVAL_EXTRACTED] == 1007u);
+    assert(plan.has_saves && plan.saves_bytes == 42u);
+    assert(plan.has_disc_copy && plan.disc_copy_bytes == 20u);
+
+    assert(player_app_remove_game_and_data(app, 0,
+                                           PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_ALSO_DISC_COPY,
+                                           error, sizeof(error)));
+    assert(nk_platform_file_exists(f.iso) && nk_platform_file_exists(target));
+    assert(nk_platform_remove_tree(other, NULL));
+    remove(app->library.library_path);
+    free(app);
+    printf("PASS: a hard-linked file counts once, and only where deleting frees it\n");
+}
+
 #if defined(_WIN32) || defined(_WIN64)
 /* Walkthrough blocker #4: Remove from library on a package cache deeper than
    MAX_PATH. The player has no long-path manifest and a default Windows install
@@ -28390,6 +28477,7 @@ int main(int argc, char **argv) {
     test_homebrew_stop_cards_name_their_limit();
     test_stage_discard_removes_a_deep_tree();
     test_tree_helpers_walk_a_deep_tree();
+    test_hard_links_count_once();
 #if defined(_WIN32) || defined(_WIN64)
     test_remove_tree_deeper_than_max_path();
 #endif

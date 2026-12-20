@@ -5775,19 +5775,57 @@ static bool player_removal_add(PlayerRemovalPlan *plan, PlayerRemovalKind kind,
     entry->saves = saves;
     entry->disc_copy = group == PLAYER_REMOVAL_DISC_COPY;
     entry->bytes = 0;
-    if (!nk_platform_tree_size(entry->path, keep_child, &entry->bytes)) entry->bytes = 0;
     plan->path_count++;
-    if (saves) {
-        plan->has_saves = true;
-        plan->saves_bytes += entry->bytes;
-    } else if (entry->disc_copy) {
-        plan->has_disc_copy = true;
-        plan->disc_copy_bytes += entry->bytes;
-    } else {
-        plan->kind_present[kind] = true;
-        plan->kind_bytes[kind] += entry->bytes;
-    }
+    if (saves) plan->has_saves = true;
+    else if (entry->disc_copy) plan->has_disc_copy = true;
+    else plan->kind_present[kind] = true;
     return true;
+}
+
+/* A file under several of the plan's folders counts in one: the disc copy's or the
+   saves' when it is in one of those, since it goes only with them. */
+static int player_removal_rank(const PlayerRemovalPath *path) {
+    return path->disc_copy ? 2 : path->saves ? 1 : 0;
+}
+
+static void player_removal_file(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
+    PlayerRemovalPlan *plan = (PlayerRemovalPlan *)ctx;
+    PlayerRemovalPath *owner = NULL;
+    /* Another name keeps the file (the user's own disc image, another game's
+       build): deleting these folders frees nothing of it. */
+    if (!every_name) return;
+    for (size_t i = 0; i < plan->path_count; ++i) {
+        if ((walks & (1u << i)) &&
+            (!owner || player_removal_rank(&plan->paths[i]) > player_removal_rank(owner)))
+            owner = &plan->paths[i];
+    }
+    if (owner) owner->bytes += bytes;
+}
+
+_Static_assert(PLAYER_REMOVAL_PATH_CAP <= 32, "a tally walk is one bit of a 32-bit mask");
+
+/* What deleting each folder frees (#4557). The build shares a package's files with
+   its cache entry by hard link, and the copied disc files hold the disc image as a
+   hard link of the user's own, so each file counts once, and only when every name
+   it has is in the plan. A folder that cannot be read counts nothing. */
+static void player_removal_measure(PlayerRemovalPlan *plan) {
+    NkTreeTally tally;
+    memset(&tally, 0, sizeof(tally));
+    tally.want_links = true;
+    for (size_t i = 0; i < plan->path_count; ++i) {
+        const PlayerRemovalPath *entry = &plan->paths[i];
+        (void)nk_platform_tree_tally(&tally, entry->path,
+                                     entry->keep_child[0] ? entry->keep_child : NULL,
+                                     (uint32_t)i);
+    }
+    nk_platform_tree_tally_files(&tally, player_removal_file, plan);
+    nk_platform_tree_tally_free(&tally);
+    for (size_t i = 0; i < plan->path_count; ++i) {
+        const PlayerRemovalPath *entry = &plan->paths[i];
+        if (entry->saves) plan->saves_bytes += entry->bytes;
+        else if (entry->disc_copy) plan->disc_copy_bytes += entry->bytes;
+        else plan->kind_bytes[entry->kind] += entry->bytes;
+    }
 }
 
 /* Lists packages/ for one title's enhanced builds: the folders named prefix
@@ -5922,6 +5960,7 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
                                     saves_root, disc, NULL, NULL) && ok;
         }
     }
+    player_removal_measure(plan);
     return ok;
 }
 

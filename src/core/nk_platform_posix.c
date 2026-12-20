@@ -172,28 +172,6 @@ NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size) {
     return inspect_entry_posix(path, size, true);
 }
 
-static bool tree_size_posix(const char *path, uint64_t *bytes) {
-    uint64_t size;
-    NkEntryKind kind = nk_platform_inspect_entry(path, &size);
-    if (kind == NK_ENTRY_FILE) *bytes += size;
-    if (kind != NK_ENTRY_DIRECTORY) return kind != NK_ENTRY_UNKNOWN;
-    DIR *dir = opendir(path);
-    if (!dir) return false;
-    struct dirent *ent;
-    bool ok = true;
-    while ((ent = readdir(dir)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        char child[4096];
-        int n = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-        if (n < 0 || (size_t)n >= sizeof(child) || !tree_size_posix(child, bytes)) {
-            ok = false;
-            break;
-        }
-    }
-    closedir(dir);
-    return ok;
-}
-
 static bool remove_tree_posix(const char *path) {
     /* unlink() removes a file or symlink as itself and fails on a directory. */
     if (unlink(path) == 0 || errno == ENOENT || errno == ENOTDIR) return true;
@@ -250,19 +228,149 @@ static bool tree_walk_top(const char *path, const char *skip_child,
     return ok;
 }
 
-static bool tree_size_step(const char *path, void *ctx) {
-    return tree_size_posix(path, (uint64_t *)ctx);
-}
-
 static bool remove_tree_step(const char *path, void *ctx) {
     (void)ctx;
     return remove_tree_posix(path);
 }
 
+/* One walk of nk_platform_tree_tally: the folder it is in, one path cut back
+   after each level. */
+typedef struct {
+    NkTreeTally *tally;
+    char path[4096];
+    size_t top_length;
+    const char *skip_child;
+    uint32_t walk;
+    bool ok;
+} TreeTallyWalk;
+
+static bool tree_tally_add(NkTreeTally *tally, const NkTreeName *name) {
+    if (tally->count == tally->capacity) {
+        size_t capacity = tally->capacity ? tally->capacity * 2u : 256u;
+        NkTreeName *grown = (NkTreeName *)realloc(tally->names, capacity * sizeof(*grown));
+        if (!grown) return false;
+        tally->names = grown;
+        tally->capacity = capacity;
+    }
+    tally->names[tally->count++] = *name;
+    tally->name_bytes += name->bytes;
+    return true;
+}
+
+/* An entry the listing cannot size counts as nothing. */
+static bool tree_tally_skipped(const char *name, void *ctx) {
+    (void)name;
+    (void)ctx;
+    return true;
+}
+
+static bool tree_tally_entry(const NkDirSizedEntry *entry, void *ctx) {
+    TreeTallyWalk *w = (TreeTallyWalk *)ctx;
+    size_t length = strlen(w->path);
+    int n;
+    if (entry->kind == NK_DIR_ENTRY_LINK ||
+        (length == w->top_length && w->skip_child && strcmp(entry->name, w->skip_child) == 0))
+        return true;
+    if (entry->kind == NK_DIR_ENTRY_FILE) {
+        NkTreeName name = {entry->volume, entry->id_high, entry->id_low, entry->bytes,
+                           entry->links, w->walk};
+        w->ok = tree_tally_add(w->tally, &name);
+        return w->ok;
+    }
+    n = snprintf(w->path + length, sizeof(w->path) - length, "/%s", entry->name);
+    w->ok = n > 0 && (size_t)n < sizeof(w->path) - length &&
+            nk_platform_list_dir_sized(w->path, tree_tally_entry, tree_tally_skipped, w) && w->ok;
+    w->path[length] = '\0';
+    return w->ok;
+}
+
+bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *skip_child,
+                            uint32_t walk) {
+    uint64_t size = 0u;
+    NkEntryKind kind;
+    size_t count;
+    uint64_t name_bytes;
+    bool ok;
+    if (!tally || !path || !*path || walk >= 32u) return false;
+    count = tally->count;
+    name_bytes = tally->name_bytes;
+    kind = nk_platform_inspect_entry(path, &size);
+    if (kind == NK_ENTRY_FILE) {
+        NkTreeName name = {0u, 0u, 0u, size, 0u, walk};
+        ok = tree_tally_add(tally, &name);
+    } else if (kind == NK_ENTRY_DIRECTORY) {
+        TreeTallyWalk w;
+        int n = snprintf(w.path, sizeof(w.path), "%s", path);
+        w.tally = tally;
+        w.top_length = n > 0 ? (size_t)n : 0u;
+        w.skip_child = skip_child;
+        w.walk = walk;
+        w.ok = true;
+        ok = n > 0 && (size_t)n < sizeof(w.path) &&
+             nk_platform_list_dir_sized(w.path, tree_tally_entry, tree_tally_skipped, &w) && w.ok;
+    } else {
+        ok = kind != NK_ENTRY_UNKNOWN;
+    }
+    if (!ok) {
+        tally->count = count;
+        tally->name_bytes = name_bytes;
+    }
+    return ok;
+}
+
+static bool tree_name_identified(const NkTreeName *name) {
+    return (name->volume | name->id_high | name->id_low) != 0u;
+}
+
+static int tree_name_order(const void *a, const void *b) {
+    const NkTreeName *x = (const NkTreeName *)a, *y = (const NkTreeName *)b;
+    if (x->volume != y->volume) return x->volume < y->volume ? -1 : 1;
+    if (x->id_high != y->id_high) return x->id_high < y->id_high ? -1 : 1;
+    if (x->id_low != y->id_low) return x->id_low < y->id_low ? -1 : 1;
+    return 0;
+}
+
+/* The names of one file sort next to each other. A name with no identity is a
+   file of its own. */
+void nk_platform_tree_tally_files(NkTreeTally *tally, NkTreeFileFn fn, void *ctx) {
+    if (!tally || !fn) return;
+    if (tally->count > 1u) qsort(tally->names, tally->count, sizeof(*tally->names), tree_name_order);
+    for (size_t i = 0u; i < tally->count;) {
+        const NkTreeName *file = &tally->names[i];
+        uint32_t walks = 0u, names = 0u, links = 0u;
+        do {
+            walks |= 1u << tally->names[i].walk;
+            if (tally->names[i].links > links) links = tally->names[i].links;
+            ++names;
+            ++i;
+        } while (i < tally->count && tree_name_identified(file) &&
+                 tree_name_order(file, &tally->names[i]) == 0);
+        fn(file->bytes, walks, links == 0u || names >= links, ctx);
+    }
+}
+
+void nk_platform_tree_tally_free(NkTreeTally *tally) {
+    if (!tally) return;
+    free(tally->names);
+    memset(tally, 0, sizeof(*tally));
+}
+
+static void tree_size_file(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
+    (void)walks;
+    (void)every_name;
+    *(uint64_t *)ctx += bytes;
+}
+
 bool nk_platform_tree_size(const char *path, const char *skip_child, uint64_t *out_bytes) {
+    NkTreeTally tally;
+    bool ok;
     if (!out_bytes) return false;
     *out_bytes = 0;
-    return tree_walk_top(path, skip_child, tree_size_step, out_bytes, NULL);
+    memset(&tally, 0, sizeof(tally));
+    ok = nk_platform_tree_tally(&tally, path, skip_child, 0u);
+    if (ok) nk_platform_tree_tally_files(&tally, tree_size_file, out_bytes);
+    nk_platform_tree_tally_free(&tally);
+    return ok;
 }
 
 bool nk_platform_remove_tree(const char *path, const char *skip_child) {
@@ -373,6 +481,7 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
             entry.bytes = st.st_size > 0 ? (uint64_t)st.st_size : 0u;
             entry.volume = (uint64_t)st.st_dev;
             entry.id_low = (uint64_t)st.st_ino;
+            entry.links = st.st_nlink > UINT32_MAX ? UINT32_MAX : (uint32_t)st.st_nlink;
         } else if (sized && S_ISDIR(st.st_mode)) {
             entry.kind = NK_DIR_ENTRY_DIR;
         } else if (sized && S_ISLNK(st.st_mode)) {

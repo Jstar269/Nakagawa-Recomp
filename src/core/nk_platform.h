@@ -137,6 +137,9 @@ typedef struct {
        number and file ID on Win32, st_dev and st_ino on POSIX. All zero when the
        file system gives none. */
     uint64_t volume, id_high, id_low;
+    /* A file's number of names (hard links) on its volume: st_nlink on POSIX. 0 on
+       Win32, whose listing does not carry it. */
+    uint32_t links;
 } NkDirSizedEntry;
 typedef bool (*NkDirSizedFn)(const NkDirSizedEntry *entry, void *ctx);
 /* nk_platform_list_dir_report_skipped for a walk that adds up sizes, with no call
@@ -188,11 +191,46 @@ typedef enum {
  * exist or cannot be resolved. */
 bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volume_root,
                              char *resolved, size_t resolved_size);
-/* The bytes of every regular file under path (path itself when it is a file),
- * without following a symlink, junction or other reparse point: one counts as
- * nothing. A top-level child of path named skip_child (NULL for none) is left
- * out. A missing path is 0 bytes and true; false means a part could not be read. */
+/* The space the regular files under path take (path itself when it is a file):
+ * each file once, however many names (hard links) it has there (#4557). Built on
+ * nk_platform_list_dir_sized, so the sizes come from the listing. A symlink,
+ * junction or other reparse point is not followed and counts as nothing, and so
+ * does an entry the listing cannot size. A top-level child of path named
+ * skip_child (NULL for none) is left out. A missing path is 0 bytes and true;
+ * false means a part could not be read. */
 bool nk_platform_tree_size(const char *path, const char *skip_child, uint64_t *out_bytes);
+/* One name of a file, met by nk_platform_tree_tally. */
+typedef struct {
+    uint64_t volume, id_high, id_low; /* as NkDirSizedEntry; all zero: no identity */
+    uint64_t bytes;
+    uint32_t links; /* the file's names on its volume; 0 when not asked for */
+    uint32_t walk;
+} NkTreeName;
+/* The files under one or more trees, each walk tagged by the caller. Start it
+ * zeroed; free it with nk_platform_tree_tally_free. */
+typedef struct {
+    /* Set before the first walk to learn each file's number of names too, so that
+       nk_platform_tree_tally_files can tell a file that also has a name outside
+       the walks. The POSIX listing carries it; Win32 opens each file for it. */
+    bool want_links;
+    /* Every name met: what a copy of the trees writes, links not kept. */
+    uint64_t name_bytes;
+    NkTreeName *names;
+    size_t count, capacity;
+} NkTreeTally;
+/* Adds the regular files under path (path itself when it is a file, which then
+ * has no identity), as nk_platform_tree_size walks them, tagged walk (below 32).
+ * A missing path adds nothing and is true. False when a part could not be read;
+ * nothing of this walk is kept then. */
+bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *skip_child,
+                            uint32_t walk);
+/* Called once per file the walks met: its bytes, the walks that met one of its
+ * names (bit 1u << walk), and whether they met every name it has (true when its
+ * number of names is not known). */
+typedef void (*NkTreeFileFn)(uint64_t bytes, uint32_t walks, bool every_name, void *ctx);
+/* Calls fn for each file of tally (it sorts the names it holds). */
+void nk_platform_tree_tally_files(NkTreeTally *tally, NkTreeFileFn fn, void *ctx);
+void nk_platform_tree_tally_free(NkTreeTally *tally);
 /* Delete path and everything under it, without following a symlink, junction or
  * other reparse point: the link itself is removed, never its target. A
  * top-level child named skip_child (NULL for none) is kept, and then so is
