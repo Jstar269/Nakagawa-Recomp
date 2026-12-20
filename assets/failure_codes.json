@@ -400,79 +400,92 @@
     "PSAR_FONT_CACHE_CONFLICT": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_DECODE": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_FIRMWARE_CONFLICT": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_FORMAT": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_LAYOUT": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_MEMORY": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_NAME": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_NONE": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_NO_UPDATER": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_READ_FAILED": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_RECOVERY_REQUIRED": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_VERSION": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_WRITE_FAILED": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSONE_CLASSIC_UNSUPPORTED": {

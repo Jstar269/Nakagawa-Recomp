@@ -17181,18 +17181,57 @@ bool player_app_fonts_import_from_disc(PlayerApp *app) {
     }
     if (!player_app_font_root(root, sizeof(root))) root[0] = '\0';
     ok = nk_psp_import_fonts(game->iso_path, true, root, &result);
-    if (ok) {
-        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s",
-                 result.message);
-        app->wizard.font_message_kind = !result.warning && result.count >= NK_FONT_PSP_FONT_COUNT
-                                            ? PLAYER_NOTE_DONE : PLAYER_NOTE_WARNING;
-    } else {
-        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s (%s)",
-                 result.message, result.status);
-        app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
-    }
+    player_app_note_disc_font_import(app, ok, &result);
     player_app_refresh_font_status(app);
     return ok;
+}
+
+/* What the player can do after each refusal of the disc font import (#5215). A status not
+   listed here gets the last step. */
+static const struct {
+    const char *status;
+    const char *step;
+} kPlayerDiscFontSteps[] = {
+    {"PSAR_FONT_RECOVERY_REQUIRED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_RETRY)},
+    {"PSAR_FONT_WRITE_FAILED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_WRITE)},
+    {"PSAR_FONT_READ_FAILED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_READ)},
+    {"PSAR_FONT_CACHE_CONFLICT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_CONFLICT)},
+    {"PSAR_FONT_FIRMWARE_CONFLICT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_CONFLICT)},
+    {"PSAR_FONT_MEMORY", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_MEMORY)},
+    {"PSAR_FONT_NO_UPDATER", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+    {"PSAR_FONT_FORMAT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+    {"PSAR_FONT_LAYOUT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+    {"PSAR_FONT_DECODE", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+    {"PSAR_FONT_NAME", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+    {"PSAR_FONT_VERSION", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+    {"PSAR_FONT_NONE", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+};
+
+void player_app_note_disc_font_import(PlayerApp *app, bool ok, const NkPsarFontResult *result) {
+    const char *status;
+    const char *step = NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_OTHER);
+    if (!app || !result) return;
+    if (ok) {
+        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s",
+                 result->message);
+        app->wizard.font_message_kind = !result->warning && result->count >= NK_FONT_PSP_FONT_COUNT
+                                            ? PLAYER_NOTE_DONE : PLAYER_NOTE_WARNING;
+        return;
+    }
+    status = result->status ? result->status : "";
+    for (size_t i = 0; i < sizeof(kPlayerDiscFontSteps) / sizeof(kPlayerDiscFontSteps[0]); i++) {
+        if (strcmp(status, kPlayerDiscFontSteps[i].status) == 0) {
+            step = kPlayerDiscFontSteps[i].step;
+            break;
+        }
+    }
+    /* The step leads; the importer's own reason and its registered code follow on their own
+       line, and go to the developer log whole, for a report. */
+    snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s\n%s%s%s%s", step,
+             result->message, status[0] ? " (" : "", status, status[0] ? ")" : "");
+    app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
+    player_dev_log_add(app, "fonts", "Get fonts from a game disc failed: %s: %s", status,
+                       result->message);
 }
 
 /* How many bytes of text fit in max without cutting a UTF-8 character in two. */
