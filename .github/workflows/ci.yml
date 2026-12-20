@@ -2019,7 +2019,9 @@ jobs:
       # twin's) and ge-first-bad-draw-selftest's (GE_FBD_SKIP_STATUS=0); those stay green here.
       # The submit-batch leg with the native twin (#3559) prints its SKIP line and exits 0 when
       # the device refuses the host twin or the twin is not running, and then checks none of the
-      # twin's passes. Lavapipe provides the twin, so that line fails the step too (#3993).
+      # twin's passes. Lavapipe provides the twin, so that line fails the step too, and the step
+      # requires the leg's PASS line, which the selftest prints only after the twin recorded ops in
+      # the case at the recipe's scale 4: no line at all fails as well (#3993).
       - name: Run GPU coherence selftest on lavapipe
         if: matrix.part == 'gpu'
         run: |
@@ -2033,6 +2035,11 @@ jobs:
           fi
           if grep -E '^gpu coherence selftest: SKIP submit-batch: ' "$RUNNER_TEMP/gpu-coherence.log"; then
             echo "the submit-batch twin leg skipped on lavapipe: the host twin's passes were not checked" >&2
+            exit 1
+          fi
+          if ! grep -Eq '^gpu coherence selftest: PASS submit-batch twin=on twin_ops=[1-9][0-9]* scale=4$' \
+              "$RUNNER_TEMP/gpu-coherence.log"; then
+            echo "no submit-batch PASS line with the host twin on: the twin's passes were not checked" >&2
             exit 1
           fi
 

@@ -587,12 +587,14 @@ class PublicCiWiringTests(unittest.TestCase):
                 for named in ("gpu-timestamps", "interlock", "ge-first-bad-draw-selftest"):
                     self.assertIn(named, text)
 
-    def test_gpu_coherence_step_fails_when_the_submit_batch_twin_leg_skips(self) -> None:
+    def test_gpu_coherence_step_fails_unless_the_submit_batch_twin_leg_passes(self) -> None:
         """#3993: the --twin native --scale 4 submit-batch leg prints a SKIP line and exits 0 when the device
         refuses the host twin (or the twin is not running), and then checks none of the twin's passes. The
         step failed only on a dst-read mutant's SKIP, so on such a device it stayed green. Hosted lavapipe
-        provides the twin, so the step now fails on that line. The step runs here with the make run
-        replaced by a log of each kind."""
+        provides the twin, so the step now requires the leg's own PASS line, which the selftest prints
+        only after the twin recorded ops in the case; failing on the SKIP sentence alone would pass a log
+        with no twin line at all (review of #5210). The step runs here with the make run replaced by a
+        log of each kind."""
         bash, reason = _step_bash()
         if bash is None:
             self.skipTest(reason)
@@ -612,7 +614,17 @@ class PublicCiWiringTests(unittest.TestCase):
             "the twin is not running": (not_running, 1, "the submit-batch twin leg skipped on lavapipe"),
             "a dst-read mutant skipped": (twin_pass + "dst-read mutant 4: SKIP (exit 77)\n", 1,
                                           "its kill was not proven"),
+            "no twin line at all": (passed, 1, "no submit-batch PASS line with the host twin on"),
+            "the twin recorded no op": (twin_pass.replace("twin_ops=201", "twin_ops=0") + passed, 1,
+                                        "no submit-batch PASS line with the host twin on"),
+            "the twin ran at another scale": (twin_pass.replace("scale=4", "scale=1") + passed, 1,
+                                              "no submit-batch PASS line with the host twin on"),
+            "the line is not at the start": ("make: " + twin_pass + passed, 1,
+                                             "no submit-batch PASS line with the host twin on"),
         }
+        # The scale the step requires is the one the recipe runs the twin leg at.
+        recipe = (ROOT / "mk" / "selftests.mk").read_text(encoding="utf-8")
+        self.assertIn("$(GPU_COHERENCE_RUN) --validation --twin native --scale 4 --case submit-batch\n", recipe)
         for name, (log, status, message) in cases.items():
             with self.subTest(case=name), tempfile.TemporaryDirectory(prefix="gpu coherence ") as tmp:
                 make_log = Path(tmp) / "make.log"
