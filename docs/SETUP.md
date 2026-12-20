@@ -38,8 +38,8 @@ of your own, not to build the player or run its tests). The versions are floors;
 Only to build the two showcase demos from source, add **WSL 2** with Ubuntu and **PSPDEV v20261101**; see
 [Showcase demos on Windows](#showcase-demos-on-windows-wsl-2-and-pspdev).
 
-If the build tools are missing, the player's **BUILD PACKAGE** can download the exact versions it needs, after a
-consent card lists each download ([details](#player-build-package-prerequisites)).
+If the build tools are missing, the player's **BUILD GAME** can download the exact versions it needs, after a
+consent card lists each download ([details](#player-build-game-prerequisites)).
 
 **Which PowerShell.** Type the PowerShell commands in this guide into PowerShell 7.6+ (`pwsh`). The
 build itself still calls the built-in Windows PowerShell 5.1 (`powershell.exe`) for one step,
@@ -52,7 +52,7 @@ report bundle) use PowerShell 7 (`pwsh`) when it is on `PATH` and fall back to W
 ## System requirements
 
 Measured on a Windows 11 x64 PC building and running Hot Shots Tennis with the player's
-**BUILD PACKAGE**:
+**BUILD GAME**:
 
 | | Minimum | Recommended |
 | --- | --- | --- |
@@ -89,9 +89,10 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   option is one row with all of its values. Up and Down move from row to row, Left and Right change the focused
   row's value, and a click picks a value; Q and E, or a controller's shoulder buttons, change tabs. A panel on the
   right shows the focused option's value, description and caveats, and the graphics preset's note. On a game's page,
-  inherited values appear as `Library (value)` and a game's own value is highlighted. Ace-only options carry a tag,
-  and options that cannot apply as the page stands stay visible but dimmed, with the reason in the panel. Frame
-  pacing is on Motion. A game's Texture pack folder and Remove texture pack rows are the last rows of Picture.
+  inherited values appear as `Library (value)` and a game's own value is highlighted. Ace-only and Experimental
+  options carry a tag beside their names, and options that cannot apply as the page stands stay visible but dimmed,
+  with the reason in the panel. Frame pacing is on Motion. A game's Texture pack folder and Remove texture pack rows
+  are the last rows of Picture.
 - **Loading speed.** Under **Settings > Enhanced > Advanced**, choose **Automatic** to fast-forward through
   detected silent disc loads. You can set it for the library or override it for one game. It works in Enhanced
   and Ace without an Ace package for the game. Rebuild older game packages to enable Automatic. They keep
@@ -541,7 +542,7 @@ Record the Wine or Proton version, the graphics driver and each step's result as
 
 Known unknowns, each to be recorded by the first run rather than assumed:
 
-- **BUILD PACKAGE.** The player compiles a game on your machine with the bundled `prereqs/` toolchain
+- **BUILD GAME.** The player compiles a game on your machine with the bundled `prereqs/` toolchain
   (`gcc.exe` and `mingw32-make.exe`). Whether that toolchain starts under Wine, and how long a build takes
   there, has not been measured.
 - **Audio and gamepads** depend on the Wine audio driver and on SDL3's gamepad support under Wine.
@@ -562,7 +563,7 @@ GPU, no audio device, no game disc.
 | The synthetic display-smoke fixture, built natively, run under Wine with `--sched` | `PASS` (`DRIVER_EXPECT_U32 ... status=PASS`) |
 | The same fixture with `--gui` in a window, and with `--sched --gui` offscreen | `PASS` |
 | Scan a folder of real discs | `NOT_RUN` (no disc; the scan is not exercised by the synthetic route) |
-| BUILD PACKAGE with the bundled `prereqs/` toolchain | `NOT_RUN` (the local ZIP has no `prereqs/`) |
+| BUILD GAME with the bundled `prereqs/` toolchain | `NOT_RUN` (the local ZIP has no `prereqs/`) |
 | Audio, gamepad, **CHECK FOR UPDATES** | `NOT_RUN` |
 | Proton | `NOT_RUN` (not installed) |
 
@@ -732,13 +733,13 @@ usable is an error, never a reason to look further. A usable
 installation contains the Vulkan headers and loader import library required by the build. Do not
 copy a patch version from another machine into setup instructions.
 
-None of this applies to **BUILD PACKAGE** from the release ZIP. The player sets `VULKAN_SDK` to the
+None of this applies to **BUILD GAME** from the release ZIP. The player sets `VULKAN_SDK` to the
 bundled `prereqs\msys64\ucrt64` folder and removes `VK_SDK_PATH`, so the title builds against the
 ZIP's own Vulkan headers and loader import library whether or not a Vulkan SDK is installed. A ZIP
 whose `prereqs` folder lacks `include\vulkan\vulkan.h` or `lib\libvulkan-1.dll.a` is refused with
 `PREREQUISITE_BUNDLE_INVALID` naming the missing file.
 
-On Windows, when **BUILD PACKAGE** puts the per-user download's `bin` first on the build child's
+On Windows, when **BUILD GAME** puts the per-user download's `bin` first on the build child's
 `PATH`, it uses that download's Vulkan headers and loader import library, even from a source
 checkout. The player sets `VULKAN_SDK` to `<data folder>\prerequisites\msys64\ucrt64` and removes
 `VK_SDK_PATH` in the child only. A checkout using your own toolchain inherits both variables unchanged.
@@ -781,7 +782,7 @@ Some folders hold a second copy of a tool that the build also calls, so the orde
   (for example, `C:/path/to/Python315/python.exe`); Make recipes and the player package builder use
   that explicit path even when MSYS2 is first on `PATH`. Run direct tooling commands through the
   same `PYTHON` path. Install the declared Python tooling dependencies before adding MSYS2 to `PATH`.
-- **The player's package build.** BUILD PACKAGE puts one UCRT64 toolchain's `bin` in front of the build
+- **The player's package build.** BUILD GAME puts one UCRT64 toolchain's `bin` in front of the build
   child's `PATH`, so Python, `mingw32-make` and `gcc` come from the same place: the release bundle, else
   the per-user download, else a system MSYS2 UCRT64 install, tried in this order: a UCRT64 `bin`
   already on `PATH`, then `MSYS_PATH`, then `C:\msys64\ucrt64`. A bundled or downloaded toolchain
@@ -999,6 +1000,8 @@ A PSN release of a UMD game (an `EBOOT.PBP` whose `DATA.PSAR` is an NPUMDIMG dis
 
 For PGD-protected files on the disc image you added, the game supplies a 16-byte key at run time. Nakagawa checks both header MACs and decrypts the requested blocks in memory, on your device. It writes no decrypted file. The reader (`src/rt/pgd.c`) is in every runtime build and runs by itself whenever a game asks for PGD data: there is no setting ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)). It follows PPSSPP and has not been compared with a PSP. A file it can't open stops by name, and console-bound PGD is unsupported.
 
+PSP-EDAT data files (`.EDAT`, a file that starts with `\0PSPEDAT`) are decrypted the same way: in memory, on your device, when the game asks with `sceNpDrmEdataSetupKey`, and with no setting ([#5124](https://github.com/Jstar269/Nakagawa-Recomp/issues/5124)). PSN add-on content and some PSN releases keep their data in this form. The file can be on the disc image you added or in the game's Memory Stick folder, opened read-only. The EDAT header is followed by a PGD, and its key comes from the file itself, so no key file and no setting are involved and no new key value was added to the built-in tables. Nakagawa writes no decrypted file. These stop by name instead: an EDAT that wraps no PGD data, such as an NPDRM module (`EDATA_NOT_DATA`); one bound to the console that bought it (`EDATA_CONTEXT_REQUIRED`, [#5126](https://github.com/Jstar269/Nakagawa-Recomp/issues/5126)); a damaged or cut-short header (`EDATA_MAC_MISMATCH`, `EDATA_HEADER_INVALID`, `EDATA_TRUNCATED`); and a file from anywhere else, or a Memory Stick file open for writing (`EDATA_SOURCE_UNSUPPORTED`). A file without the EDAT header is left as it is. This follows PPSSPP and has not been compared with a PSP.
+
 ### Your own firmware
 
 **Experimental.** You can try importing the 18 system fonts from an updater you own
@@ -1038,6 +1041,42 @@ The result gives the number of valid fonts found. Missing fonts use the usual fa
 See [failure codes](FAILURE_CODES.md#decrypt) for refusals. Under [the firmware rule](../AGENTS.md#5-private-and-public-boundaries)
 the importer downloads and uploads nothing, uses no console-specific values, runs no firmware and writes nothing
 to a PSP.
+
+### Console-bound content (your PSP's Fuse ID)
+
+Some protected game data is tied to the PSP that bought or installed it
+([#5126](https://github.com/Jstar269/nakagawa-recomp/issues/5126)). Its DRM, the DRM BB MAC and cipher of type 2,
+uses a key the PSP derives from its own Fuse ID, a value each console carries. Nakagawa never uses a default Fuse ID
+and never guesses one. It decrypts such data only with the Fuse ID of your own PSP, which only you can supply.
+
+**Not used in play yet.** In this version the decryption engine can use your Fuse ID, and its tests run with made-up
+values only. The readers that open console-bound files while a game runs, PGD and PSP-EDAT, don't read it yet, so
+console-bound PGD is still unsupported in play. A later change connects them.
+
+Your Fuse ID goes in one file, `<user data>/keys/console_fuse_id.json`, which you write yourself:
+
+```json
+{"format": "nakagawa-psp-keystore-1", "entries": {"console.fuse_id": "<your Fuse ID>"}}
+```
+
+Write the Fuse ID as 16 hexadecimal digits, without `0x`, the way a system-information program on your PSP shows
+it. The file holds this one entry. If it holds any other entry, a value of another length, or anything that is not a
+hexadecimal digit, the whole file is refused and nothing in it is used. The refusal never repeats what the file
+holds. Without the file, console-bound data stops as `CONTEXT_REQUIRED`, and the message says that this file is what
+it needs.
+
+What happens to the value:
+
+- It stays on your device, in that file. Nakagawa never writes it anywhere else and never commits, packages,
+  exports, uploads or sends it.
+- Logs, messages and **Copy details** text never show it. They say only whether one is there.
+- Problem reports skip the `keys` folder and every file whose name mentions a Fuse ID.
+- Delete the file to remove it. Keep it private to your user account, like the rest of the data folder.
+
+The built-in tables in `src/core/nk_psp_builtin_keys.c` carry the two values this needs besides your Fuse ID, both
+also carried by PPSSPP 2.0: KIRK's per-console seed key (`kirk.cmd16.key`) and keyvault row `0x3A`. They hold no
+console's value. The type-3 DRM BB patch tag, the SPRX decrypt-mode pad and the KIRK command-2 results stay left out
+([`src/core/PROVENANCE.md`](../src/core/PROVENANCE.md)).
 
 ### Compressed disc images
 
@@ -1114,13 +1153,16 @@ ZIP. v0.0.3 and v0.0.4 do not carry it. It needs no administrator and installs t
 folder). It adds a Start-menu entry and, if you tick it, a Desktop one, both with the player's taskbar identity, and
 an entry under Apps & features. It makes no network call.
 
-- **Update:** run the next release's Setup; it uses the same folder. It replaces the program files with the new
-  release's, then deletes each file the previous release installed there (as listed in that install's own
-  `SHA256SUMS.txt`) that the new release no longer carries, but only if the file is unchanged since Setup installed
-  it, and removes the folders that leaves empty. Files you added or changed in the install folder, a portable
-  `bin\data` and `bin\portable.txt` are kept, nothing is deleted through a junction or symbolic link, and
-  `%LOCALAPPDATA%\Nakagawa` (your games, saves and settings) is not touched. The player's Settings page offers the
-  release page for a copy Setup installed, not a ZIP download.
+- **Update:** run the next release's Setup; it uses the same folder. Setup replaces every file the new release
+  ships, even one you edited, so copy an edited file somewhere else first to keep your version. It then deletes
+  each file the previous release installed there (as listed in that install's own `SHA256SUMS.txt`) that the new
+  release no longer ships, but only if the file is unchanged since Setup installed it, and removes the folders that
+  leaves empty. Setup skips that cleanup, and deletes nothing, when the folder is not the one Setup last installed
+  to or has no `unins000.dat`, or when the old or new `SHA256SUMS.txt` is missing or not valid. Files you added,
+  files you edited that the new release no longer ships, a portable `bin\data` and `bin\portable.txt` stay,
+  nothing is deleted through a junction or symbolic link, and `%LOCALAPPDATA%\Nakagawa` (your games, saves and
+  settings) is not touched. The player's Settings page offers the release page for a copy Setup installed, not a
+  ZIP download.
 - **Uninstall:** Apps & features, or `unins000.exe` in the install folder. It removes the program and keeps
   `%LOCALAPPDATA%\Nakagawa` (the `config`, `data`, `cache`, `logs` and `saves` folders) unless you tick "Also delete my
   games, saves and settings" on the uninstall page and confirm a second time; a silent uninstall never deletes them. A
@@ -1383,7 +1425,7 @@ To verify that system fonts are in place:
 3. The player checks the disc. If the game's code is encrypted, Nakagawa decrypts your own disc on your PC into that
    game's folder. If a file can't be decrypted, the player names it and the reason, and you can add a decrypted copy
    from your own disc instead.
-4. Press **BUILD PACKAGE**, then **PLAY**. If your PC doesn't have the build tools yet, consent once and the player
+4. Press **BUILD GAME**, then **PLAY**. If your PC doesn't have the build tools yet, consent once and the player
    downloads the exact versions it needs.
 
 The release ZIP includes two showcase demos that need no game files. From a checkout,
@@ -1888,9 +1930,9 @@ mingw32-make showcase showcase-smoke     # build the showcase demos (WSL 2 + PSP
 What hosted CI runs, and what each check proves, is defined in [`CI.md`](CI.md);
 the pipeline itself is described in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
-### Player BUILD PACKAGE prerequisites
+### Player BUILD GAME prerequisites
 
-**BUILD PACKAGE** in the native player re-runs this toolchain from inside the app, so
+**BUILD GAME** in the native player re-runs this toolchain from inside the app, so
 it needs all of the following:
 
 - `tools/nk_cli.py` reachable. The player searches, in order: the `NK_INSTALL_ROOT`
@@ -1904,18 +1946,18 @@ it needs all of the following:
   the build child; it never edits system `PATH` or the registry. A relative `PATH`
   entry is skipped, because it names a folder under the one the player started from.
 - On a Windows release install (the player in `bin/` with `source/` beside it, from the
-  ZIP or the installer), BUILD PACKAGE and **Report a problem** run only the release's
+  ZIP or the installer), BUILD GAME and **Report a problem** run only the release's
   own Python in `prereqs/` or the one the player downloaded into its data folder. They
   never start a Python named by `PYTHON`, found in `C:\msys64` or found on `PATH`, not
   even to check its version ([#3749](https://github.com/Jstar269/nakagawa-recomp/issues/3749)).
-  Without one of their own, BUILD PACKAGE offers the download and **Report a problem**
+  Without one of their own, BUILD GAME offers the download and **Report a problem**
   says that Python isn't available. A source checkout keeps the full search.
 - PowerShell for the asset-copy step, which uses `powershell.exe` (5.1) through
   `POWERSHELL` in the `Makefile`. Windows' own `tar.exe` (in `System32`) unpacks the
   downloaded Python archive, so nothing needs installing for either.
 
 A release folder can carry the pinned prerequisites itself, in `prereqs/` beside `bin/` and
-`source/` ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)). BUILD PACKAGE
+`source/` ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)). BUILD GAME
 then uses that folder ahead of `PATH` and the per-user download, so it shows no consent card
 and opens no network connection. Before each build the player checks the folder against
 `source/assets/prereq_manifest.json`: `prereqs/installed.json` must record exactly the pinned
@@ -1926,10 +1968,10 @@ its recorded size. A folder that fails the check is refused with
 downloaded in its place: extract the release zip again into a short folder path. The player
 does not hash the bundled files, about 7,600 files and 700 MB, because that would hold BUILD
 PACKAGE for seconds; packaging verifies them. **Settings → Third-party notices** then lists the
-bundled components; **Open licence texts** opens `prereqs/notices`. **Remove build tools** never
+bundled components; **Open license texts** opens `prereqs/notices`. **Remove build tools** never
 touches `prereqs/`.
 
-When a pinned Windows prerequisite is missing, BUILD PACKAGE opens one consent
+When a pinned Windows prerequisite is missing, BUILD GAME opens one consent
 card showing each component's name, version, source host, download size, and
 licence, plus the total. Nothing is downloaded until **DOWNLOAD** is selected;
 the answer applies only to that build. If CPython is missing, the native player
@@ -1985,7 +2027,7 @@ kept from a refused archive.
 
 Downloaded tools, verified archives and extracted licence texts live under the active Nakagawa data folder
 in `prerequisites/`. **Settings > Third-party notices** lists components, versions and licences;
-**Open licence texts** opens the notice folder when tools are listed. To remove downloaded tools, open
+**Open license texts** opens the notice folder when tools are listed. To remove downloaded tools, open
 **Settings > Build tools and cache > Remove build tools**, then choose **Remove tools** on the confirmation
 card. If a download or install is running, wait for it to finish or cancel it first. If a package is building,
 wait for the build to finish. Removal does not touch bundled tools, the library, disc images, saves or built
@@ -2017,7 +2059,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 
 | What | Host | When | Controlled by |
 | --- | --- | --- | --- |
-| Build-tool download | `www.python.org`, `repo.msys2.org` (HTTPS) | Only after you select **DOWNLOAD** on the BUILD PACKAGE consent card, which BUILD FOR ANDROID opens too when the tools are missing | That consent card, per build |
+| Build-tool download | `www.python.org`, `repo.msys2.org` (HTTPS) | Only after you select **DOWNLOAD** on the BUILD GAME consent card, which BUILD FOR ANDROID opens too when the tools are missing | That consent card, per build |
 | Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default) | That button, and that switch |
 | Update download | `github.com`, which redirects to `release-assets.githubusercontent.com` (HTTPS) | Only after a check finds a newer version and you select **DOWNLOAD** | That button, per download |
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
