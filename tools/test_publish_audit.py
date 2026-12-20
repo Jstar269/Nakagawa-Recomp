@@ -3947,6 +3947,38 @@ class CommittedTreeMaterializationTests(unittest.TestCase):
             self.assertFalse(written[0].exists(), written[0])
 
 
+def _commit_pinned_tree(repo: Path, manifest: str, profile_path: str, files: dict[str, bytes],
+                        components: list[dict] | None, declared: tuple[str, ...] = (),
+                        profile: bool = True) -> str:
+    """Commit exactly ``files`` plus a manifest of ``components`` (none when ``None``).
+
+    With ``profile`` the commit carries a publication profile whose ``include_paths`` are the
+    commit's own paths plus ``declared``.
+    """
+    for path in sorted(repo.rglob("*"), reverse=True):
+        if ".git" in path.relative_to(repo).parts:
+            continue
+        if path.is_file():
+            path.unlink()
+        else:
+            path.rmdir()
+    tree = dict(files)
+    if components is not None:
+        tree[manifest] = (json.dumps({"components": components}, indent=2) + "\n").encode("utf-8")
+    if profile:
+        include = sorted({*tree, profile_path, *declared})
+        tree[profile_path] = (json.dumps({"include_paths": include}, indent=2) + "\n").encode("utf-8")
+    for rel, data in tree.items():
+        target = repo.joinpath(*rel.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    run_git(["add", "-A"], cwd=repo, check=True, capture_output=True)
+    run_git(["commit", "-q", "--allow-empty", "-m", "tree"], cwd=repo, check=True, capture_output=True)
+    head: str = run_git(["rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True,
+                        text=True).stdout.strip()
+    return head
+
+
 class BinaryWaiverPinTests(unittest.TestCase):
     """A binary waiver approves bytes, not a path.
 
@@ -4003,34 +4035,8 @@ class BinaryWaiverPinTests(unittest.TestCase):
 
     def _commit(self, files: dict[str, bytes], components: list[dict] | None,
                 declared: tuple[str, ...] = (), profile: bool = True) -> str:
-        """Commit exactly ``files`` plus a manifest of ``components`` (none when ``None``).
-
-        With ``profile`` the commit carries a publication profile whose ``include_paths`` are the
-        commit's own paths plus ``declared``.
-        """
-        for path in sorted(self.repo.rglob("*"), reverse=True):
-            if ".git" in path.relative_to(self.repo).parts:
-                continue
-            if path.is_file():
-                path.unlink()
-            else:
-                path.rmdir()
-        tree = dict(files)
-        if components is not None:
-            tree[self.MANIFEST] = (json.dumps({"components": components}, indent=2) + "\n").encode("utf-8")
-        if profile:
-            include = sorted({*tree, self.PROFILE, *declared})
-            tree[self.PROFILE] = (json.dumps({"include_paths": include}, indent=2) + "\n").encode("utf-8")
-        for rel, data in tree.items():
-            target = self.repo.joinpath(*rel.split("/"))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-        run_git(["add", "-A"], cwd=self.repo, check=True, capture_output=True)
-        run_git(["commit", "-q", "--allow-empty", "-m", "tree"], cwd=self.repo, check=True, capture_output=True)
-        head: str = run_git(["rev-parse", "HEAD"], cwd=self.repo, check=True, capture_output=True,
-                            text=True).stdout.strip()
-        return head
-
+        """Commit exactly ``files`` plus a manifest of ``components`` (see _commit_pinned_tree)."""
+        return _commit_pinned_tree(self.repo, self.MANIFEST, self.PROFILE, files, components, declared, profile)
     def _run(self, candidate: str, base: str | None, public_scope: bool = True) -> tuple[int, str]:
         import contextlib  # noqa: PLC0415
         import io  # noqa: PLC0415
@@ -4381,7 +4387,10 @@ class PendingBinaryTests(unittest.TestCase):
     MANIFEST = BinaryWaiverPinTests.MANIFEST
     PROFILE = BinaryWaiverPinTests.PROFILE
     _component = staticmethod(BinaryWaiverPinTests._component)
-    _commit = BinaryWaiverPinTests._commit
+
+    def _commit(self, files: dict[str, bytes], components: list[dict] | None,
+                declared: tuple[str, ...] = (), profile: bool = True) -> str:
+        return _commit_pinned_tree(self.repo, self.MANIFEST, self.PROFILE, files, components, declared, profile)
 
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory(prefix="nk-pending-binary-")
