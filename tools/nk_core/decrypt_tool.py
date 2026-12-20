@@ -155,7 +155,8 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
     keeps its own name there, where ``inspect_compatibility_preflight`` and the bring-up look
     for them. A decrypted copy already there is kept. Returns one row per encrypted file: the
     disc member, the name written, the engine's exit status (0 for a kept copy), its decrypt
-    code (``status_code``; None on success) and its last message line. A file the engine
+    code (``status_code``; None on success) and its last message line. A kept copy's row also
+    has ``kept`` set to True, so a caller can tell it from a file decrypted now. A file the engine
     refuses (a firmware refusal included) stays encrypted and the bring-up names that
     boundary. A member gone from the image after discovery is a row with status -1 and code
     ``DISC_DECRYPT_MEMBER_MISSING``; the other members are still decrypted.
@@ -227,7 +228,7 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
             if destination.is_file() and \
                     ii._classify_decrypted_elf_file(destination, module=(name != "EBOOT.elf")) == \
                     "PLAIN_MIPS_ELF32":
-                rows.append({**row, "status": 0, "code": None,
+                rows.append({**row, "status": 0, "code": None, "kept": True,
                              "message": "kept the decrypted copy already there"})
                 continue
             with iso.open("rb") as stream:

@@ -7375,11 +7375,15 @@ def _disc_check(iso_path: Path, user_root: Path, disc_id: str,
         say(f"The disc check could not run: {exc}")
         return
     refused = [row for row in rows if row["status"] != 0]
+    kept = sum(1 for row in rows if row["status"] == 0 and row.get("kept"))
     for row in refused:
         say(f"The disc check did not decrypt {row['name']} [{row['code']}]: {row['message']}")
     if rows:
-        say(f"The disc check decrypted {len(rows) - len(refused)} of {len(rows)} "
-            "encrypted file(s) on this disc.")
+        # A decrypted copy already there is counted as kept, not as decrypted now.
+        kept_text = (f" and kept {kept} decrypted file(s) that were already there"
+                     if kept else "")
+        say(f"The disc check decrypted {len(rows) - len(refused) - kept} of {len(rows)} "
+            f"encrypted file(s) on this disc{kept_text}.")
 
 
 def _bringup_inspect(st):

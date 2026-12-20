@@ -706,6 +706,9 @@ class LibraryBuildTests(unittest.TestCase):
         again = decrypt_tool.decrypt_disc(encrypted, self.data, "TEST70060", runner=runner)
         self.assertEqual(len(seen), 1, "a decrypted copy already there is kept")
         self.assertEqual(again[0]["message"], "kept the decrypted copy already there")
+        # A kept copy is told apart from a file decrypted now (#5127 review).
+        self.assertIs(again[0].get("kept"), True)
+        self.assertNotIn("kept", rows[0])
         self.assertEqual(decrypt_tool.decrypt_disc(plain, self.data, "TEST70061", runner=runner),
                          [], "a plain executable needs nothing")
 
