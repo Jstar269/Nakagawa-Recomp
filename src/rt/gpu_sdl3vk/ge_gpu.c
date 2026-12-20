@@ -10438,8 +10438,8 @@ static float point_texel_axis(float u, int linear) {
  * differs, so batch_extends keeps them apart), and submit_list copies the destination for it where
  * the copy is stale. A point's quad covers one guest pixel at every render scale. s_point_stamp
  * marks the pixels of the open batch; s_point_open says which batch that is, and any other batch
- * last in the list (another primitive, a flush) opens a new one. A widescreen wing canvas draws
- * from s_wbatch, which s_point_open does not follow: there each such point is a batch of its own.
+ * last in the list (another primitive, a flush) opens a new one. Points and lines draw only on the
+ * main canvas (the wing hooks record triangles and sprites), so the open batch is always in s_batch.
  * Lines outside clear mode follow the same rule by the pixels they draw (dst_batch_place): a line
  * never draws one pixel twice, and one that lands on a pixel an earlier line of the batch drew
  * opens the next batch. */
