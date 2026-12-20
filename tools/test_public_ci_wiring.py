@@ -2407,7 +2407,8 @@ class AndroidBuildWiringTests(unittest.TestCase):
 
     def test_job_builds_and_checks_the_showcase_for_arm64(self) -> None:
         """#3444 stage 1: the job compiles the showcase packages' generated C for
-        aarch64-linux-android with the NDK Clang at the app's minimum API, against the SDL3 the
+        aarch64-linux-android with the NDK Clang at the API level a title library links for
+        (tools/nk_cli.py ANDROID_TITLE_API, no higher than the app's minSdk), against the SDL3 the
         APK just built, and requires tools/test_android_build.py's library checks to run."""
         block = _ci_job_blocks()["android_build"]
         names = ["Build the Android launcher APK for arm64-v8a",
@@ -2426,12 +2427,17 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertEqual(pspdev("android_build"), pspdev("native_tools"))
         python = "\n".join(_required(_ci_step(block, "Set up Python"), "Set up Python"))
         self.assertRegex(python, r"uses: actions/setup-python@[0-9a-f]{40} # v\d")
-        min_sdk = _matched(re.search(r"minSdk\s*=\s*(\d+)", self.gradle)).group(1)
+        min_sdk = int(_matched(re.search(r"minSdk\s*=\s*(\d+)", self.gradle)).group(1))
+        nk_cli = (ROOT / "tools" / "nk_cli.py").read_text(encoding="utf-8")
+        title_api = int(_matched(re.search(r"(?m)^ANDROID_TITLE_API = (\d+)\b", nk_cli)).group(1))
+        # A title library built for a higher API than the app's minimum would not load on every
+        # device the app installs on.
+        self.assertLessEqual(title_api, min_sdk)
         build = "\n".join(_required(_ci_step(block, "Build the showcase packages for arm64 Android"),
                                     "showcase build step"))
         self.assertIn("tests/fixtures/showcase/showcase.py build-prx --out-dir", build)
         self.assertIn("tests/fixtures/showcase/showcase.py build --target android --prebuilt-prx-dir", build)
-        self.assertIn(f"bin/aarch64-linux-android{min_sdk}-clang", build)
+        self.assertIn(f"bin/aarch64-linux-android{title_api}-clang", build)
         self.assertIn('"$ANDROID_HOME/ndk/$ndk_version/', build)
         self.assertIn(f'ndk_version={self._pinned()["ndk"]}', build)
         # The SDL3 the packages link against is the APK's own, with the headers Gradle fetched.
@@ -2442,7 +2448,7 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertIn('NK_ANDROID_SHOWCASE_REQUIRED: "1"', check)
         for variable in ("NK_ANDROID_SHOWCASE_DEMO_ROOT", "ANDROID_SDL3_LIBDIR", "NK_ANDROID_NDK_STUB_DIR"):
             self.assertIn(f"{variable}=", check)
-        self.assertIn(f"sysroot/usr/lib/aarch64-linux-android/{min_sdk}", check)
+        self.assertIn(f"sysroot/usr/lib/aarch64-linux-android/{title_api}", check)
         self.assertIn("-m unittest -v tools.test_android_build.AndroidShowcaseBuildTests", check)
 
     def test_ci_required_reads_the_android_build(self) -> None:
@@ -7190,7 +7196,8 @@ class CodeqlJavaLegTests(unittest.TestCase):
         names = [line.strip()[len("- name: "):] for line in self.analyze if line.strip().startswith("- name: ")]
         self.assertEqual(
             names[: names.index("Initialize CodeQL") + 1],
-            ["Check out trusted default branch", "Download materialized source data", self.STEP, "Initialize CodeQL"],
+            ["Check out trusted default branch", "Download materialized source data", CodeqlOneCopyTests.STEP,
+             self.STEP, "Initialize CodeQL"],
         )
 
     def test_only_the_candidates_java_sources_and_android_manifests_are_left(self) -> None:
@@ -7469,6 +7476,144 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
 
     def test_reserved_provenance_context_is_not_named_here(self) -> None:
         self.assertNotIn("Trusted provenance attestation", self.text)
+
+
+class CodeqlOneCopyTests(unittest.TestCase):
+    """The C/C++ and Python legs analyse the candidate's copy alone, not the default-branch checkout beside it.
+
+    With build-mode none these extractors index the job's whole working directory, not only
+    the source root. The analyze job checks out the default branch there and downloads the
+    candidate's copy into codeql-source/, so the dispatched run 50521624738 indexed every
+    C/C++ file and Python module twice, and a candidate source could be analysed against the
+    checkout's copy of a header (#5132). Before CodeQL starts, these legs must leave only the
+    checkout's .git and the candidate's copy.
+    """
+
+    STEP = "Leave only the candidate's copy in the working directory"
+    #: What the default-branch checkout tracks in this sample.
+    CHECKOUT = (
+        ".github/workflows/codeql.yml",
+        "Makefile",
+        "src/core/nk_a.c",
+        "src/core/nk_a.h",
+        "tools/ci_paths.py",
+    )
+
+    def setUp(self) -> None:
+        self.analyze = _workflow_job_blocks("codeql.yml")["analyze"]
+
+    def _step(self) -> list[str]:
+        step = _ci_step(self.analyze, self.STEP)
+        self.assertIsNotNone(step, "the C/C++ and Python legs must empty the checkout before CodeQL starts")
+        assert step is not None
+        return step
+
+    def _run(self, copy: Sequence[str] | None, *, untracked: Sequence[str] = (),
+             ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """Run the step's own script where the job runs it; return what it left there.
+
+        The working directory is a checkout that tracks ``CHECKOUT``, holding ``copy`` under
+        codeql-source/ (no such directory when it is None) and ``untracked`` beside it,
+        neither known to git.
+        """
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        script = _step_script("\n".join(self._step()))
+        # No variable of an enclosing git command (a hook runs these tests) may point this
+        # run at another repository.
+        env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+        env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
+        # Git for Windows' bash rewrites an argument that starts with "/" into a Windows path;
+        # the hosted bash passes the sparse pattern to git as written.
+        env.update({"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "work"
+            root.mkdir()
+            env["GIT_CEILING_DIRECTORIES"] = _bash_path(temporary)
+
+            def write(relative: str) -> None:
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("x\n", encoding="utf-8")
+
+            def git(*args: str) -> str:
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                       "-c", "commit.gpgsign=false", *args], cwd=root, env=env, check=True,
+                                      capture_output=True, text=True).stdout.strip()
+
+            git("init", "-q", "-b", "main")
+            for relative in self.CHECKOUT:
+                write(relative)
+            git("add", "-A")
+            git("commit", "-q", "-m", "the default branch")
+            head = git("rev-parse", "HEAD")
+            for relative in untracked:
+                write(relative)
+            if copy is not None:
+                (root / "codeql-source").mkdir()
+                for relative in copy:
+                    write(f"codeql-source/{relative}")
+            step = Path(temporary) / "step.sh"
+            step.write_text(script, encoding="utf-8", newline="\n")
+            done = subprocess.run([bash, _bash_path(step)], cwd=root, env=env, capture_output=True, text=True,
+                                  encoding="utf-8", timeout=120, check=False)
+            left = sorted(path.relative_to(root).as_posix() + ("/" if path.is_dir() else "")
+                          for path in root.rglob("*") if ".git" not in path.relative_to(root).parts[:1])
+            # The analysis reads the commit from the checkout's .git, so it must stay whole.
+            self.assertEqual(git("rev-parse", "HEAD"), head, "the checkout's .git must stay")
+            return done, left
+
+    def test_the_c_cpp_and_python_legs_empty_the_checkout_before_codeql_starts(self) -> None:
+        # The actions leg is left out: its extractor reads .github/workflows/ at the top of
+        # the working directory only, so without the checkout it would find no workflow.
+        step = "\n".join(self._step())
+        self.assertIn("        if: ${{ matrix.language == 'c-cpp' || matrix.language == 'python' }}", step)
+        names = [line.strip()[len("- name: "):] for line in self.analyze if line.strip().startswith("- name: ")]
+        self.assertLess(names.index("Download materialized source data"), names.index(self.STEP))
+        self.assertLess(names.index(self.STEP), names.index("Initialize CodeQL"))
+
+    def test_only_the_checkouts_git_and_the_candidates_copy_are_left(self) -> None:
+        done, left = self._run(["src/core/nk_a.c", "src/core/nk_a.h", "src/core/nk_b.c", "tools/ci_paths.py",
+                                ".github/workflows/codeql.yml"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # Every file of the copy stays, and nothing of the checkout is left beside it.
+        self.assertEqual(
+            left,
+            [
+                "codeql-source/",
+                "codeql-source/.github/",
+                "codeql-source/.github/workflows/",
+                "codeql-source/.github/workflows/codeql.yml",
+                "codeql-source/src/",
+                "codeql-source/src/core/",
+                "codeql-source/src/core/nk_a.c",
+                "codeql-source/src/core/nk_a.h",
+                "codeql-source/src/core/nk_b.c",
+                "codeql-source/tools/",
+                "codeql-source/tools/ci_paths.py",
+            ],
+        )
+
+    def test_a_missing_copy_fails_the_leg(self) -> None:
+        done, _ = self._run(None)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the materialized source directory is missing", done.stderr)
+
+    def test_an_empty_copy_fails_the_leg(self) -> None:
+        # Once the checkout is out of the way, an empty copy would leave CodeQL nothing at all.
+        done, left = self._run([])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the materialized source directory is empty", done.stderr)
+        self.assertEqual(left, ["codeql-source/"])
+
+    def test_a_file_the_checkout_does_not_track_fails_the_leg(self) -> None:
+        # A leftover of an earlier job on a runner that keeps its working directory: git does
+        # not know it, so the sparse checkout leaves it, and the leg must not analyse beside it.
+        done, left = self._run(["src/core/nk_a.c"], untracked=["stale/nk_old.c"])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the working directory still holds other files: stale", done.stderr)
+        self.assertIn("stale/nk_old.c", left)
 
 
 class ClusterFuzzLiteWiringTests(unittest.TestCase):

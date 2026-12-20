@@ -1625,6 +1625,43 @@ static int test_prompt_bounds(void) {
     return 1;
 }
 
+/* Without its pictures a PlayStation-type pad still shows its own face buttons
+   (#5092): cross, circle, square and triangle, each its own drawing and none of
+   them the neutral set's position dots. */
+static int test_prompt_shapes_fallback(void) {
+    static const NkUiPromptAction faces[4] = {
+        NK_UI_PROMPT_ACT_CONFIRM, NK_UI_PROMPT_ACT_BACK, NK_UI_PROMPT_ACT_OPTIONS,
+        NK_UI_PROMPT_ACT_DETAILS
+    };
+    static const float densities[2] = {1.0f, 2.0f};
+    static char shapes[4][4096];
+    static char dots[4096];
+    int d;
+    int i;
+    int j;
+    for (d = 0; d < 2; ++d) {
+        for (i = 0; i < 4; ++i) {
+            CHECK(dump_prompt(NK_UI_PROMPT_SHAPES, faces[i], 24.0f, densities[d], shapes[i],
+                              sizeof(shapes[i])) &&
+                      dump_prompt(NK_UI_PROMPT_NEUTRAL, faces[i], 24.0f, densities[d], dots,
+                                  sizeof(dots)),
+                  "shape and dot glyphs draw");
+            CHECK(strcmp(shapes[i], dots) != 0,
+                  "a PlayStation-type face button is its shape, not the position dots");
+            CHECK(strstr(shapes[i], "9AA4B2") == NULL && strstr(shapes[i], "18202BFF") != NULL &&
+                      strstr(shapes[i], "F5F7FAFF") != NULL,
+                  "a shape is drawn in the foreground on the button face, with no muted dots");
+        }
+        for (i = 0; i < 4; ++i) {
+            for (j = i + 1; j < 4; ++j) {
+                CHECK(strcmp(shapes[i], shapes[j]) != 0,
+                      "cross, circle, square and triangle are four different glyphs");
+            }
+        }
+    }
+    return 1;
+}
+
 /* A binding's glyph (#1299): its label replaces the action's own text, keycaps and
    shoulder pills grow with it, and the glyph stays inside its box. */
 static int test_prompt_labels(void) {
@@ -2463,7 +2500,8 @@ int main(int argc, char **argv) {
         !test_event_construction() ||
         !test_prompt_style_follows_device() || !test_touch_input() ||
         !test_utf8() || !test_label_table() || !test_prompt_bounds() ||
-        !test_prompt_labels() || !test_prompt_images() || !test_glyph_goldens()) {
+        !test_prompt_shapes_fallback() || !test_prompt_labels() || !test_prompt_images() ||
+        !test_glyph_goldens()) {
         return 1;
     }
     puts("nk_ui focus graph, input model, label table, prompt glyph goldens and images passed");

@@ -3775,6 +3775,58 @@ static void test_child_window_ready_after_long_output(void) {
     printf("[PLAYER_STATE_TEST] window_ready is seen after long runtime output PASS\n");
 }
 
+/* #4747: a game launched to host a Local play room said "this device hosts the room" for as
+ * long as it ran, from its launch settings, even after the runtime closed the room (Local play
+ * turned off, or the game ending its ad hoc session). The line now follows the runtime's own
+ * open and closed events.
+ *
+ * Failing before: there was no event, and the page read only the launch settings. */
+static void test_local_play_hosting_follows_the_room(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: Local play hosting follows the room's open and closed events\n");
+    assert(nk_local_play_room_event_parse(NK_LOCAL_PLAY_ROOM_OPEN_EVENT) == 1);
+    assert(nk_local_play_room_event_parse(NK_LOCAL_PLAY_ROOM_OPEN_EVENT " t_ns=12") == 1);
+    assert(nk_local_play_room_event_parse(NK_LOCAL_PLAY_ROOM_CLOSED_EVENT " t_ns=12") == 0);
+    assert(nk_local_play_room_event_parse(NK_LOCAL_PLAY_ROOM_OPEN_EVENT "x") == -1);
+    assert(nk_local_play_room_event_parse(NK_LOCAL_PLAY_ROOM_OPEN_EVENT " t_ns=") == -1);
+    assert(nk_local_play_room_event_parse("[runtime] " NK_LOCAL_PLAY_ROOM_OPEN_EVENT) == -1);
+
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    app->is_game_running = true;
+    snprintf(app->launch_session.config.local_play_host,
+             sizeof(app->launch_session.config.local_play_host), "%s", "192.168.1.20/24");
+    snprintf(app->boot_event_file_path, sizeof(app->boot_event_file_path),
+             "%s%clocal-play-room-events.txt", native_test_get_root(),
+             nk_platform_path_separator());
+    FILE *f = nk_fopen_utf8(app->boot_event_file_path, "wb");
+    assert(f != NULL);
+    fprintf(f, "BOOT_EVENT phase=init public_safe=1\n");
+    assert(fclose(f) == 0);
+    (void)player_app_child_window_ready(app);
+    assert(!player_app_local_play_hosting(app));  /* launched to host, room not open yet */
+
+    static const char *const steps[][2] = {
+        {NK_LOCAL_PLAY_ROOM_OPEN_EVENT " t_ns=100\n", "1"},
+        {"HLE: Local play stopped hosting (turned off in the launcher)\n", "1"},
+        {NK_LOCAL_PLAY_ROOM_CLOSED_EVENT "\n", "0"},
+        {NK_LOCAL_PLAY_ROOM_OPEN_EVENT "\n", "1"},
+    };
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+        f = nk_fopen_utf8(app->boot_event_file_path, "ab");
+        assert(f != NULL);
+        fputs(steps[i][0], f);
+        assert(fclose(f) == 0);
+        (void)player_app_child_window_ready(app);
+        assert(player_app_local_play_hosting(app) == (steps[i][1][0] == '1'));
+    }
+    /* A launch that did not ask to host never says it hosts, whatever the log holds. */
+    app->launch_session.config.local_play_host[0] = '\0';
+    assert(!player_app_local_play_hosting(app));
+    assert(nk_remove_utf8(app->boot_event_file_path) == 0);
+    free(app);
+    printf("[PLAYER_STATE_TEST] Local play hosting follows the room's open and closed events PASS\n");
+}
+
 /* Audit 2026-11-17: the Ace report was opened with the narrow fopen, which reads a
  * path in the ANSI code page on Windows, so under a non-ASCII data folder the "Last
  * session" line never showed.
@@ -5000,6 +5052,71 @@ static void test_dropped_files_are_queued_and_summarised(void) {
     assert(app->drop_notice[0] == '\0' && !player_app_drop_take(app, path, sizeof(path)));
     free(app);
     printf("[PLAYER_STATE_TEST] dropped files are queued and summarised PASS\n");
+}
+
+/* True when text names the file kind ext as ".ext" (any case), not inside a longer word. */
+static bool text_names_file_kind(const char *text, const char *ext) {
+    const size_t ext_len = strlen(ext);
+    for (const char *at = text; *at; at++) {
+        size_t i = 0;
+        if (*at != '.') continue;
+        while (i < ext_len && at[1 + i] &&
+               tolower((unsigned char)at[1 + i]) == tolower((unsigned char)ext[i])) {
+            i++;
+        }
+        if (i == ext_len && !isalnum((unsigned char)at[1 + ext_len])) return true;
+    }
+    return false;
+}
+
+/* #5075: the wizard's requirement line and the drop refusal name every kind of file the
+   player takes as a game: a plain .iso, each compressed kind nk_disc_expand knows (read
+   from its own list, so a new kind can't be left out of the words) and a PSN EBOOT.PBP. */
+static void test_disc_sentences_name_every_accepted_format(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    char dir[NK_MAX_PATH - 16];
+    char iso[NK_MAX_PATH], text[NK_MAX_PATH];
+    const char sep = nk_platform_path_separator();
+    const char *requirement = NK_UI_STR(WIZARD_DISC_REQUIREMENT);
+    const char *kinds[8];
+    size_t kind_count = 0;
+    int format;
+    assert(app != NULL);
+    snprintf(dir, sizeof(dir), "%s%cdrop_kinds", native_test_get_root(), sep);
+    assert(nk_platform_mkdir_p(dir));
+    snprintf(iso, sizeof(iso), "%s%cgame.iso", dir, sep);
+    snprintf(text, sizeof(text), "%s%cnotes.txt", dir, sep);
+    write_text_file(iso, "x");
+    write_text_file(text, "not a disc");
+    /* A plain image is known by its name alone. */
+    assert(player_path_looks_like_disc_image(iso));
+    kinds[kind_count++] = "iso";
+    for (format = NK_DISC_FORMAT_NONE + 1; nk_disc_format_extension((NkDiscFormat)format)[0];
+         format++) {
+        assert(kind_count < sizeof(kinds) / sizeof(kinds[0]) - 1u);
+        kinds[kind_count++] = nk_disc_format_extension((NkDiscFormat)format);
+    }
+    assert(kind_count >= 4u); /* .iso and the three compressed kinds known today */
+    kinds[kind_count++] = "pbp";
+
+    app->active_view = VIEW_LIBRARY;
+    player_app_drop_begin(app);
+    player_app_drop_add(app, text);
+    player_app_drop_add(app, text);
+    player_app_drop_finish(app);
+    assert(strstr(app->drop_notice, "None is a disc image") != NULL);
+    for (size_t i = 0; i < kind_count; i++) {
+        if (!text_names_file_kind(requirement, kinds[i])) {
+            fprintf(stderr, "the wizard's requirement line does not name .%s: %s\n", kinds[i],
+                    requirement);
+            assert(!"the requirement line names every accepted kind of file");
+        }
+        assert(text_names_file_kind(app->drop_notice, kinds[i]));
+    }
+    /* The check itself: a word that only starts with the kind does not count. */
+    assert(!text_names_file_kind("an .isotope", "iso") && text_names_file_kind("EBOOT.PBP", "pbp"));
+    free(app);
+    printf("[PLAYER_STATE_TEST] disc sentences name every accepted format PASS\n");
 }
 
 /* #4737: a synthetic path of exactly `length` bytes ending in `name`, as no real drag makes. */
@@ -8446,6 +8563,130 @@ static void linux_tools_just_installed(PlayerApp *app) {
 }
 #endif
 
+/* #4507: a Build for Android of a queued game is never the queue's build. The queue claims
+ * its build when it starts it, and an export from the game's page makes no package for this
+ * PC, so it settles nothing of the queue's. queue_first: the first game's entry is active
+ * with no build of its own, as the queue's start leaves it when Back answers its build tools
+ * question; desktop Linux has no tools download, so the state is set here, on every host.
+ * While the export of that game runs, its entry waits again and the queue pauses, as for any
+ * queued start that never ran: no card shows the export as the queue's build. Resume builds
+ * it for this PC, then the game behind it. Otherwise both games are queued while the export
+ * runs: they wait for it, then build by themselves. The calls between the queue's steps are
+ * main.c's, in its order. On entry nothing is queued and the queue's two games, 0 and 3,
+ * have their disc images (test_build_queue_tool_download). */
+static void test_android_export_beside_build_queue(PlayerApp *app, const char *user_root,
+                                                   bool queue_first) {
+    const char sep = nk_platform_path_separator();
+    char path[NATIVE_TEST_PATH_MAX + 192];
+    char reason[2048];
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    PlayerRebuildCard card;
+    assert(!queue->active);
+    snprintf(path, sizeof(path), "%s%cpackages%cULUS99998", user_root, sep, sep);
+    if (nk_platform_dir_exists(path)) assert(test_remove_tree(path));
+    player_app_runtime_package_cache_invalidate(app);
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    player_app_set_view(app, VIEW_LIBRARY);
+    app->last_error.error_code[0] = '\0';
+    if (queue_first) {
+        assert(player_app_build_queue_add(app, 0));
+        assert(player_app_build_queue_add(app, 3));
+        queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
+        queue->build_generation = 0;
+        assert(player_app_prereq_begin(app, 0, false, true));
+        app->prerequisites.from_queue = true;
+        player_app_prereq_cancel(app);
+        assert(app->prerequisites.phase == PLAYER_PREREQ_CANCELLED);
+        assert(!app->build_session.is_building && queue->build_generation == 0);
+    }
+
+    memset(&app->android_export, 0, sizeof(app->android_export));
+    int n = snprintf(app->android_export.apk_path, sizeof(app->android_export.apk_path),
+                     "%s%cqueue-fixture.apk", user_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(app->android_export.apk_path));
+    write_text_file(app->android_export.apk_path, "fixture\n");
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "android");
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", app->android_export.apk_path);
+    assert(player_app_start_android_export(app, 0));
+    const uint64_t export_generation = app->build_session.session_generation;
+    /* The export reports its own compile progress; no queue card may show it. */
+    app->build_session.current_stage = PACKAGE_BUILD_STAGE_COMPILE;
+    app->build_session.parts_completed = 2;
+    app->build_session.parts_total = 4;
+    assert(package_builder_compile_fraction(&app->build_session) >= 0.0f);
+    if (!queue_first) {
+        assert(player_app_build_queue_add(app, 0));
+        assert(player_app_build_queue_add(app, 3));
+    }
+    player_app_rebuild_queue_step(app);
+    /* Failing before (queue_first): the entry stayed active through the export, and its card
+       said the queue was building the game, with the export's progress. */
+    assert(queue->active && queue->build_generation == 0);
+    assert(!player_app_rebuild_queue_owns_build(app));
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
+           queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    assert(queue->paused == queue_first);
+    assert(app->build_session.is_building &&
+           app->build_session.session_generation == export_generation);
+    assert(player_app_android_export_state_for(app, 0) == PLAYER_ANDROID_EXPORT_BUILDING);
+    assert(player_app_rebuild_card(app, &app->games[0], &card));
+    assert(!card.rebuilding && strcmp(card.word, "Queued") == 0 && card.fraction < 0.0f);
+    assert(card.queue_place == 1 && card.queue_total == 2);
+    player_app_rebuild_queue_step(app);
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING && queue->build_generation == 0);
+
+    /* The export ends: its result goes to its own dialog, and no package for this PC. */
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    assert(player_app_apply_android_export_outcome(app));
+    assert(!player_app_apply_build_outcome(app));
+    assert(player_app_android_export_state_for(app, 0) == PLAYER_ANDROID_EXPORT_READY);
+    assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
+    player_app_runtime_package_cache_invalidate(app);
+    assert(player_app_validate_runtime_package(app, &app->games[0], NULL, reason,
+                                               sizeof(reason)) == NK_RUNTIME_PACKAGE_MISSING);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ANDROID_APK", NULL);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    player_app_rebuild_queue_step(app);
+    if (queue_first) {
+        assert(queue->paused && !app->build_session.is_building);
+        assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
+        assert(player_app_build_queue_resume(app));
+        player_app_rebuild_queue_step(app);
+    }
+    /* The first game builds for this PC, as the queue's own build. */
+    assert(!queue->paused && app->build_session.is_building);
+    assert(player_app_rebuild_queue_owns_build(app));
+    assert(!player_app_build_session_is_android_export(app));
+    assert(app->build_session.session_generation != export_generation);
+    assert(strcmp(app->build_session.disc_id, "ULUS99998") == 0);
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    player_app_runtime_package_cache_invalidate(app);
+    assert(player_app_validate_runtime_package(app, &app->games[0], NULL, reason,
+                                               sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+    player_app_rebuild_queue_build_checked(app, true);
+    assert(queue->entries[0].state == PLAYER_REBUILD_DONE);
+    /* The game behind it builds by itself. */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    player_app_rebuild_queue_step(app);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(strcmp(app->build_session.disc_id, "ULUS99995") == 0);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    /* The reuse child writes no package for it, so its check fails and the queue ends. */
+    player_app_rebuild_queue_build_checked(app, false);
+    assert(queue->entries[1].state == PLAYER_REBUILD_FAILED && !queue->active);
+    assert(nk_remove_utf8(app->android_export.apk_path) == 0);
+    memset(&app->android_export, 0, sizeof(app->android_export));
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    memset(queue, 0, sizeof(*queue));
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    printf("[PLAYER_STATE_TEST] a Build for Android %s the build queue is never the queue's "
+           "build PASS\n", queue_first ? "beside an active entry of" : "with games queued in");
+}
+
 /* #4309: a queued build that first has to download the build tools. The download runs in
  * the build session the queue's start made, and the queue took it for the build: the build
  * that followed was never the queue's, so the queue paused after that one game, and a
@@ -8797,6 +9038,8 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
 #endif
     memset(&app->prerequisites, 0, sizeof(app->prerequisites));
     memset(queue, 0, sizeof(*queue));
+    test_android_export_beside_build_queue(app, user_root, true);
+    test_android_export_beside_build_queue(app, user_root, false);
     assert(nk_remove_utf8(second_iso) == 0);
 }
 
@@ -14951,7 +15194,7 @@ static void test_news_consent(void) {
 
     assert(player_app_load_settings(app, path) == NK_OK);
     assert(!app->settings.online_news && "v0.0.1 stored news does not grant consent");
-    assert(!app->settings.online_mode && app->settings.online_reports);
+    assert(app->settings.online_reports);
     assert(versioned_file_equals(path, fixture));
 
     assert(player_app_save_settings(app, path) == NK_OK);
@@ -14983,7 +15226,7 @@ static void test_news_consent(void) {
         write_text_file(path, json);
         assert(player_app_load_settings(app, path) == NK_OK);
         assert(!app->settings.online_news);
-        assert(app->settings.online_mode && app->settings.online_reports);
+        assert(app->settings.online_reports);
     }
     write_text_file(path, "{\"schema_version\": 2, \"online_news\": true, \"news_area_version\": 2}");
     assert(player_app_load_settings(app, path) == NK_OK && app->settings.online_news);
@@ -18101,8 +18344,18 @@ static void test_play_mode_settings(void) {
         /* Audit 2026-11-17, F-bf5c0482: the table's ace_only is what tags and dims a game's
            row, and the part's sentence says it (the screen test's fixture reads the sentence). */
         assert(info->ace_only == (strncmp(info->sentence, "Ace only", 8) == 0));
+        /* #5067 (owner decision): an Experimental part says so by the tag beside its row's name
+           (player_enhanced_part_experimental), not in its name or at the start of its sentence.
+           Loading speed and the library's Texture pack switch are the Experimental parts; the
+           screen test's fixture tags the same two. */
+        assert(player_enhanced_part_experimental(p) ==
+               (p == PLAYER_PART_LOAD || p == PLAYER_PART_TEXPACK));
+        assert(strstr(info->name, "Experimental") == NULL &&
+               strncmp(info->sentence, "Experimental", 12) != 0);
     }
     assert(player_enhanced_part(PLAYER_PART_COUNT) == NULL);
+    assert(!player_enhanced_part_experimental(-1) &&
+           !player_enhanced_part_experimental(PLAYER_PART_COUNT));
     /* The screen test's fixture is the page a new settings file shows: same names, fresh-value
        words and sentences as the shipped table. */
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
@@ -28431,6 +28684,7 @@ int main(int argc, char **argv) {
     test_link_and_library_failures_are_cards();
     test_user_folders_open_from_settings();
     test_dropped_files_are_queued_and_summarised();
+    test_disc_sentences_name_every_accepted_format();
     test_dropped_file_with_long_path_is_refused_by_name();
     test_platform_seam_answers_for_this_host();
     test_platform_cards_name_this_platform();
@@ -28501,6 +28755,7 @@ int main(int argc, char **argv) {
     test_settings_file_that_could_not_be_read_is_kept();
     test_settings_save_that_did_not_reach_the_disk_keeps_the_file();
     test_child_window_ready_after_long_output();
+    test_local_play_hosting_follows_the_room();
     test_ace_last_session_under_non_ascii_root();
     test_disc_check_after_add();
 
@@ -33072,15 +33327,14 @@ int main(int argc, char **argv) {
         /* Online and developer options: all off by default (#4834). Settings saved by this
            build keep each option's value, and none of them moves network_mode off offline. */
         player_app_init(s_app2);
-        assert(!s_app2->settings.online_mode && !s_app2->settings.developer_mode);
+        assert(!s_app2->settings.developer_mode);
         assert(!s_app2->settings.online_news && !s_app2->settings.online_reports);
-        s_app2->settings.online_mode = true;
         s_app2->settings.online_news = true;
         s_app2->settings.developer_mode = true;
         assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
         player_app_init(s_app2);
         assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
-        assert(s_app2->settings.online_mode && s_app2->settings.developer_mode);
+        assert(s_app2->settings.developer_mode);
         assert(s_app2->settings.online_news && !s_app2->settings.online_reports);
         s_app2->settings.online_news = false;
         s_app2->settings.online_reports = true;
@@ -33100,7 +33354,6 @@ int main(int argc, char **argv) {
                 const char *key;
                 bool on;
             } network_options[] = {
-                {"online_mode", s_app2->settings.online_mode},
                 {"online_news", s_app2->settings.online_news},
                 {"online_reports", s_app2->settings.online_reports},
                 {"online_play", s_app2->settings.online_play},
@@ -33148,11 +33401,38 @@ int main(int argc, char **argv) {
         }
         write_text_file(test_settings_path,
                         "{\"schema_version\": 2, \"network_mode\": \"online\", "
-                        "\"online_mode\": \"yes\", \"developer_mode\": 1}");
+                        "\"developer_mode\": 1}");
         player_app_init(s_app2);
         assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
-        assert(!s_app2->settings.online_mode && !s_app2->settings.developer_mode);
+        assert(!s_app2->settings.developer_mode);
         assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
+
+        /* The Online mode setting was removed (#4834): a file that still has "online_mode", on or
+           of any type, loads without error, the key changes nothing else, and a save does not
+           write it back. */
+        {
+            static const char *const old_values[] = {"true", "false", "\"yes\""};
+            for (size_t k = 0; k < sizeof(old_values) / sizeof(old_values[0]); ++k) {
+                char old_file[256];
+                char *saved;
+                int wrote = snprintf(old_file, sizeof(old_file),
+                                     "{\"schema_version\": 2, \"online_mode\": %s, "
+                                     "\"online_news\": true, \"news_area_version\": 1, "
+                                     "\"developer_mode\": true}",
+                                     old_values[k]);
+                assert(wrote > 0 && (size_t)wrote < sizeof(old_file));
+                write_text_file(test_settings_path, old_file);
+                player_app_init(s_app2);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(s_app2->settings.online_news && s_app2->settings.developer_mode);
+                assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
+                assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+                saved = read_text_file(test_settings_path);
+                assert(saved != NULL && strstr(saved, "online_mode") == NULL);
+                assert(strstr(saved, "\"online_news\": true") != NULL);
+                free(saved);
+            }
+        }
 
         /* Online play (#1139): off by default on socom.cc. The consent card is the only way to
            turn it on: the switch opens the card for the server in use, and only TURN ON on the
@@ -33968,23 +34248,20 @@ int main(int argc, char **argv) {
         assert(!dev->dev_log.inspect_layout);
         dev->settings.developer_mode = true;
         dev->active_view = VIEW_ONLINE_SETTINGS;
-        dev->settings.online_mode = true;
 
         /* The wizard step: Welcome -> Options -> Select game, and skipping
-           turns both off. Every first run passes through it: it needs no game. */
+           turns developer mode off. Every first run passes through it: it needs no game. */
         dev->active_view = VIEW_SETUP_WIZARD;
         dev->wizard.step = WIZARD_STEP_WELCOME;
         player_app_wizard_next(dev);
         assert(dev->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
         player_app_wizard_skip_options(dev);
         assert(dev->wizard.step == WIZARD_STEP_SELECT_GAME);
-        assert(!dev->settings.online_mode && !dev->settings.developer_mode);
+        assert(!dev->settings.developer_mode);
         player_app_wizard_back(dev);
         assert(dev->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
-        player_app_set_online_mode(dev, true);
         player_app_wizard_next(dev);
         assert(dev->wizard.step == WIZARD_STEP_SELECT_GAME);
-        assert(dev->settings.online_mode);
         assert(dev->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
         free(dev);
     }

@@ -1505,6 +1505,12 @@ const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
     return part >= 0 && part < PLAYER_PART_COUNT ? &k_enhanced_parts[part] : NULL;
 }
 
+/* The Experimental parts (#5067): their rows carry the "Experimental" tag beside the name. A new
+   Experimental part is added here, not named in its row's name or sentence. */
+bool player_enhanced_part_experimental(int part) {
+    return part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
+}
+
 /* The index of `value` in the part's list, or -1. */
 static int enhanced_part_value_index(int part, int value) {
     const PlayerEnhancedPartInfo *info = player_enhanced_part(part);
@@ -1593,7 +1599,6 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->controller_name[0] = '\0';
     settings->controller_connected = false;
     settings->network_mode = NK_NETWORK_MODE_OFFLINE;
-    settings->online_mode = false;
     settings->online_news = false;
     settings->online_reports = false;
     settings->share_system_libraries = true;
@@ -2349,13 +2354,13 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     /* network_mode is not read: "offline" is the only mode this build accepts, so
        any stored value, known or not, stays at the offline default. The online
        and developer switches are the user's choices, read as booleans; a value
-       of another type keeps the default (off). */
+       of another type keeps the default (off). An "online_mode" that an older
+       file still holds is ignored: that setting was removed (#4834). */
     {
-        static const char *const keys[4] = {"online_mode", "online_news", "online_reports",
-                                            "developer_mode"};
-        bool *fields[4] = {&app->settings.online_mode, &app->settings.online_news,
-                           &app->settings.online_reports, &app->settings.developer_mode};
-        for (int k = 0; k < 4; ++k) {
+        static const char *const keys[3] = {"online_news", "online_reports", "developer_mode"};
+        bool *fields[3] = {&app->settings.online_news, &app->settings.online_reports,
+                           &app->settings.developer_mode};
+        for (int k = 0; k < 3; ++k) {
             NkJsonNode *node = nk_json_obj_get(root, keys[k]);
             bool value = false;
             if (node && nk_json_get_bool(node, &value)) *fields[k] = value;
@@ -2815,7 +2820,6 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"launcher_window_width\": %d,\n", app->settings.launcher_window_width);
     fprintf(f, "  \"launcher_window_height\": %d,\n", app->settings.launcher_window_height);
     fprintf(f, "  \"network_mode\": \"offline\",\n");
-    fprintf(f, "  \"online_mode\": %s,\n", app->settings.online_mode ? "true" : "false");
     fprintf(f, "  \"online_news\": %s,\n", app->settings.online_news ? "true" : "false");
     fprintf(f, "  \"news_area_version\": %d,\n", PLAYER_NEWS_AREA_VERSION);
     fprintf(f, "  \"online_reports\": %s,\n", app->settings.online_reports ? "true" : "false");
@@ -3304,6 +3308,14 @@ static bool player_boot_event_is_first_frame(const char *line) {
     return !*p || (player_event_decimal(&p, " t_ns=") && !*p);
 }
 
+bool player_app_local_play_hosting(const PlayerApp *app) {
+    /* The launch asked to host, and the runtime said its room is open and has not said it
+       closed (#4747): turning Local play off, or the game ending its ad hoc session, closes it
+       while the game runs. */
+    return app && app->is_game_running && app->launch_session.config.local_play_host[0] != '\0' &&
+           app->local_play_room_open;
+}
+
 bool player_app_child_window_ready(PlayerApp *app) {
     if (!app || app->child_window_ready || !app->boot_event_file_path[0]) {
         return app && app->child_window_ready;
@@ -3382,6 +3394,7 @@ static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
     app->child_first_frame = false;
+    app->local_play_room_open = false;
     char kept_log[NK_MAX_PATH] = "";
     if (app->boot_event_file_path[0]) {
         /* The run's output stays in the logs folder (#1303). */
@@ -5034,14 +5047,6 @@ void player_app_cycle_build_speed(PlayerApp *app) {
     app->settings_result[0] = '\0';
     player_dev_log_add(app, "settings", "build speed %s",
                        package_build_speed_key(app->settings.build_speed));
-    maybe_persist_settings(app);
-}
-
-void player_app_set_online_mode(PlayerApp *app, bool on) {
-    if (!app) return;
-    app->settings.online_mode = on;
-    player_dev_log_add(app, "settings", "online mode %s (this build makes no connection)",
-                       on ? "on" : "off");
     maybe_persist_settings(app);
 }
 
@@ -8146,6 +8151,7 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
        thread that owns the app; the work only reads the resulting paths. */
     app->child_window_ready = false;
     app->child_first_frame = false;
+    app->local_play_room_open = false;
     app->launch_running_check_logged = false;
     app->child_boot_event_seen = false;
     app->child_boot_wait_noted = false;
@@ -9071,6 +9077,7 @@ void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size) {
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
     app->child_first_frame = false;
+    app->local_play_room_open = false;
     player_clear_stalled_game_notice(app, true);
     if (app->boot_event_file_path[0]) {
         /* The run's output stays in the logs folder (#1303). */
@@ -9126,6 +9133,7 @@ void player_app_stop_stalled_game(PlayerApp *app) {
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
     app->child_first_frame = false;
+    app->local_play_room_open = false;
 
     char kept_log[NK_MAX_PATH] = "";
     if (app->boot_event_file_path[0]) {
@@ -9909,6 +9917,8 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
                 if (live && !app->startup_stop[0]) player_consume_stall_event_line(app, line);
                 player_app_consume_render_path_line(app, line);
                 player_consume_savedata_event_line(app, line);
+                const int room = nk_local_play_room_event_parse(line);
+                if (room >= 0) app->local_play_room_open = room == 1;
                 if (live && player_app_boot_event_is_window_ready(line)) {
                     app->child_window_ready = true;
                 }
@@ -10030,6 +10040,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     nk_launch_stop(&app->launch_session);
     app->child_window_ready = false;
     app->child_first_frame = false;
+    app->local_play_room_open = false;
     player_dev_log_add(app, "runtime", "game exited with code %d after %llu ms", code,
                        (unsigned long long)elapsed_ms);
     if (app->boot_event_file_path[0]) {
@@ -14794,7 +14805,6 @@ void player_app_wizard_back(PlayerApp *app) {
 
 void player_app_wizard_skip_options(PlayerApp *app) {
     if (!app || app->wizard.step != WIZARD_STEP_ONLINE_OPTIONS) return;
-    if (app->settings.online_mode) player_app_set_online_mode(app, false);
     if (app->settings.developer_mode) player_app_set_developer_mode(app, false);
     app->wizard.step = WIZARD_STEP_SELECT_GAME;
 }
@@ -19616,7 +19626,11 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
     int active = player_rebuild_active_index(queue);
     if (active >= 0) {
         PlayerRebuildEntry *entry = &queue->entries[active];
-        if (app->build_session.is_building) {
+        /* A Build for Android holds the session while this entry has no build of its
+           own: it makes no package for this PC and is never the queue's (#4507). */
+        bool android_instead = queue->build_generation == 0 && app->build_session.is_building &&
+                               player_app_build_session_is_android_export(app);
+        if (app->build_session.is_building && !android_instead) {
             /* Only start and prerequisite resume can assign ownership. A
                different build of this same disc may be running instead. */
             return;
@@ -19627,9 +19641,11 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                check after it (player_app_rebuild_queue_build_checked). */
             return;
         }
-        if (queue->build_generation == 0 && player_prerequisite_flow_active(app)) return;
-        /* Its build never ran: the tool download was cancelled, or a card
-           says why it could not start. Wait for Rebuild all again. */
+        if (!android_instead && queue->build_generation == 0 &&
+            player_prerequisite_flow_active(app)) return;
+        /* Its build never ran: the tool download was cancelled, a card says
+           why it could not start, or a Build for Android runs in its place.
+           Wait for Rebuild all again. */
         entry->state = PLAYER_REBUILD_PENDING;
         queue->paused = true;
         queue->build_generation = 0;
