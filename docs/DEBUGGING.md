@@ -1011,7 +1011,9 @@ Cross or Enter types the highlighted key, Circle or Esc cancels, Start or Tab co
 L/R switch letter case. A physical keyboard also types directly, and Backspace deletes. The
 field's maximum length and its inputtype (`SceUtilityOskData` at +0x10, PSPSDK layout) limit
 what it accepts. While it is open the title's pad reads nothing, including the sample whose
-press confirms or cancels it, and guest time keeps running.
+press confirms or cancels it, and guest time keeps running. A button still held when the
+keyboard closes stays out of the title's pad until it is released, so the press that closed it
+never reaches the title as a new press.
 
 A route answers the in-window keyboard with ordinary `PRESS` steps. The keyboard reads every
 controller sample while it is open, as the system keyboard polls the pad on a PSP, so a press

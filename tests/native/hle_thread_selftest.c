@@ -18094,15 +18094,34 @@ static void test_osk_overlay_closing_press_stays_with_keyboard(void) {
            "the held START confirms the keyboard");
     expect(osk_latched_buttons(&cpu) == 0u,
            "the START that closed the keyboard does not reach the title's controller ring");
+
+    /* START is still held on the next frame: a route's PRESS holds it for several samples and a
+     * person's tap lasts about six frames. The keyboard is closed now, but the title read nothing
+     * while it was open, so the held START would reach it as a new press (#5246). */
+    s_osk_test_pulse = 0u;
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "a START still held after the keyboard closed does not reach the title as a new press");
+    /* A late refresh of that sample (contract 11.3.9) reads the same held START from the host. */
+    (void)ctrl_refresh_newest(NK_PSP_BTN_START_BIT, 128u, 128u, 2u, 0u);
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "a late refresh does not hand the title the START still held from the keyboard");
     s_test_gui_buttons = 0u;
     s_test_gui_on = 0;
 
-    /* The next frame is the title's again. */
-    s_osk_test_pulse = 0u;
+    /* Released, the pad is the title's again. */
     sr_ctrl_sample();
     expect(osk_latched_buttons(&cpu) == 0u, "a released pad latches nothing on the next frame");
     expect(sr_syscall(&cpu, NID_OSK_SHUTDOWN) == 0u && osk_poll(&cpu) == 4u && osk_poll(&cpu) == 0u,
            "the confirmed keyboard shuts down");
+    s_test_gui_on = 1;
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == NK_PSP_BTN_START_BIT,
+           "a new START press after the release reaches the title");
+    s_test_gui_buttons = 0u;
+    s_test_gui_on = 0;
+    sr_ctrl_sample();
     sr_ctrl_test_reset_live_input();
     s_osk_overlay_mode = 0;
 }
@@ -20968,6 +20987,14 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
            "draw-fail: pause is accepted once the undrawable message dialog is abandoned");
     dialog_draw_fail_clear_pause();
+    /* The START held while the dialog owned the pad stays out of the title until it is
+     * released (#5246); the next press is the title's. */
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "draw-fail: a START held since the message dialog was open stays out of the title");
+    s_test_gui_buttons = 0u;
+    sr_ctrl_sample();
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
     sr_ctrl_sample();
     expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
            "draw-fail: pad reaches the title again after message dialog draw failure");
@@ -21014,6 +21041,14 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
            "draw-fail: pause is accepted once the undrawable save list is abandoned");
     dialog_draw_fail_clear_pause();
+    /* The START held while the dialog owned the pad stays out of the title until it is
+     * released (#5246); the next press is the title's. */
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "draw-fail: a START held since the save list was open stays out of the title");
+    s_test_gui_buttons = 0u;
+    sr_ctrl_sample();
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
     sr_ctrl_sample();
     expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
            "draw-fail: pad reaches the title again after save list draw failure");
