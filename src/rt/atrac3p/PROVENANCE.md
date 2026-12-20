@@ -361,11 +361,13 @@ contract:
   MOut calls) stay `NOT_MEASURED`; counting a partial last frame (the data
   bytes rounded up to frames) stays `INFERRED`, because every measured track
   held whole frames; and bounding the data chunk by the RIFF size is
-  project-authored. The HLE's first-call count matches the sweep's for every
-  fitting track from 1387 to 3072, and every call matches where the samples
-  fill the data exactly; where the data holds more, the HLE ends one call
-  early with a whole frame (#3776). Which decoded samples the calls carry is
-  not measured (the frames are silent). Delays `1798 .. 1854` (the length
+  project-authored. The HLE matches every call of the sweep's fitting tracks
+  from 1387 to 3072, with the end flag and `sceAtracGetNextDecodePosition`:
+  a play-once track outputs exactly its fact samples, so where the data
+  holds more than samples + `d` + 69 the last call returns the rest with the
+  end flag (#3776). A streamed track follows the same count, `UNMEASURED`.
+  Which decoded samples the calls carry is not measured (the frames are
+  silent). Delays `1798 .. 1854` (the length
   rule is applied) and a 12-byte `fact` chunk (the full decoder frame is
   kept) stay `NOT_MEASURED`, and the HLE reports `ATRAC3_NOT_MEASURED` once.
 

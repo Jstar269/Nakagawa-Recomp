@@ -1219,10 +1219,11 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
  * tracks at 1387 .. 3072: the first call returns 1024 - ((d + 69) mod 1024), later calls 1024,
  * and the call that reaches the fact sample count returns the rest with the end flag, also where
  * d + 69 reaches two frames or more (delay 1979 over 4 frames: 1024, 1024; delay 3000 over 5
- * frames: 3, 1024, 1024).  The HLE matches that where the samples fill the data exactly; where the
- * data holds more, its position counts the dropped samples and it ends one call early with a
- * whole frame (#3776).  Which decoded samples those calls carry is not measured (the frames
- * are silent), and 1798 .. 1854 is not measured at all, so above 1797 the length rule is applied
+ * frames: 3, 1024, 1024), and also where the data holds more frames than that (3 frames, 1024
+ * samples, delay 1387: 592, then 432 with the end flag).  The track's output is exactly its fact
+ * sample count, so the end is measured against the samples returned, not the decoder position
+ * (atrac_output_position, #3776).  Which decoded samples those calls carry is not measured (the
+ * frames are silent), and 1798 .. 1854 is not measured at all, so above 1797 the length rule is applied
  * and ATRAC3_NOT_MEASURED is reported once.  A 12-byte fact chunk is not measured either and
  * keeps the complete decoder frame. */
 #define ATRAC3_FIRST_FRAME_MIN_DELAY 955u        /* smallest nonzero delay the first decode accepts */
@@ -1264,6 +1265,32 @@ static uint32_t atrac3_first_frame_rule(const Atrac *a, int *skip) {
         reported = 1;
     }
     return 0;
+}
+
+/* The position a play-once plain AT3 track's end is measured against: the samples the guest has
+ * received, which leave out the leading samples the first call dropped.  MEASURED on a PSP-3000
+ * (system software 6.61, XMB context; #3703, PSP-AT3-002 at3-delay-sweep, 2026-12-04, plain stereo
+ * 304-byte frames loaded whole with sceAtracSetData,
+ * https://github.com/Jstar269/Nakagawa-Recomp/issues/3703#issuecomment-7420436404): a track
+ * outputs exactly its fact sample count, the call that reaches it returns the rest with the end
+ * flag, and sceAtracGetNextDecodePosition counts the samples returned so far.  A streamed track
+ * follows the same count, UNMEASURED.  A track that still loops (loopNum != 0) and ATRAC3+ keep
+ * the decoder position, as before (#3776). */
+static int atrac_output_position(const Atrac *a) {
+    if (a->codecType == ATRAC_CODEC_AT3 && a->loopNum == 0)
+        return a->posSample - a->at3SkipApplied;
+    return a->posSample;
+}
+/* Whether the track has nothing more to return: its output reached the fact sample count, or
+ * the decoder position did (the rule before #3776) and the file holds no further frame.  The
+ * second case is a track whose data is shorter than its fact samples + delay + 69, which
+ * sceAtracSetData refuses from delay 1387 (#3703); below that its end is not measured, and it
+ * keeps the end it had before #3776 instead of asking for a frame the file does not have. */
+static int atrac_at_end(const Atrac *a) {
+    if (atrac_output_position(a) >= a->endSample) return 1;
+    if (a->posSample < a->endSample || a->bytesPerFrame == 0u) return 0;
+    uint64_t next_end = (uint64_t)atrac_file_offset_by_sample(a, a->posSample) + a->bytesPerFrame;
+    return next_end > a->fileSize;
 }
 
 /* The short read must be recoverable through AddStreamData. A ring uses the
@@ -1311,7 +1338,7 @@ static uint32_t atrac_decode_data(CpuState *s) {
      * PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
      * Core/HLE/AtracCtx.cpp Atrac::DecodeData returns SCE_ERROR_ATRAC_ALL_DATA_DECODED,
      * 0x80630024, once currentSample_ >= endSample with loopNum 0, for either codec). */
-    if (a->posSample >= a->endSample && a->loopNum == 0) {
+    if (a->loopNum == 0 && atrac_at_end(a)) {
         if (a->codecType != ATRAC_CODEC_AT3) {
             static int noted;
             if (!noted) {
@@ -1384,11 +1411,17 @@ static uint32_t atrac_decode_data(CpuState *s) {
         return ATRAC_ERROR_BUFFER_IS_EMPTY;
     }
     if (st > 0) {
-        /* The guest receives the kept samples. The stream position still
-         * advances by the whole decoder frame, as before this trim existed:
-         * the PSP's position after a shortened first call is NOT_MEASURED
-         * (#1096), so the frame-offset bookkeeping is left unchanged. */
+        /* The guest receives the kept samples. The decoder position still advances by the whole
+         * decoder frame, because the frame offsets are counted from it; the samples returned are
+         * that position less the first call's dropped samples (atrac_output_position). A
+         * play-once plain AT3 call returns no more than the samples left to the fact sample count
+         * (#3703, #3776). The PCM past the returned count is left as decoded: what the PSP leaves
+         * in the buffer there is not measured. */
+        const int returned_before = atrac_output_position(a);
         n = decoded_samples - skip;
+        if (a->codecType == ATRAC_CODEC_AT3 && a->loopNum == 0 &&
+            n > a->endSample - returned_before)
+            n = a->endSample - returned_before;
         if (a->at3FirstFramePending) a->at3SkipApplied = skip;
         a->at3FirstFramePending = 0;
         if (atrac_streamed_state(a)) atrac_consume_frame(a);
@@ -1410,7 +1443,7 @@ static uint32_t atrac_decode_data(CpuState *s) {
             a->posSample = a->loopStartSample >= 0 ? a->loopStartSample : 0;
             if (a->loopNum > 0) a->loopNum--;
             (void)atrac_reset_decoder(a);   /* loop rewind: no cross-frame leak */
-        } else if (a->posSample >= a->endSample) {
+        } else if (atrac_at_end(a)) {
             if (a->loopNum == 0) finished = 1;
             else {
                 a->posSample = a->loopStartSample >= 0 ? a->loopStartSample : 0;
@@ -1567,7 +1600,10 @@ static uint32_t h_AtracGetNextSample(CpuState *s) {
         MEM_W32(A1, (uint32_t)(ATRAC3_SAMPLES_PER_FRAME - atrac3_first_frame_drop(a->at3FactDelay)));
         return 0;
     }
-    int remain = a->endSample - a->posSample;
+    /* What the next call returns (atrac_decode_data): the rest of the fact samples, at most a
+     * frame. The short final count of a play-once AT3 track follows the #3703 calls; this call's
+     * own answer there is not measured (#3776). */
+    int remain = atrac_at_end(a) ? 0 : a->endSample - atrac_output_position(a);
     if (remain < 0) remain = 0;
     if (remain > atrac_samples_per_frame(a)) remain = atrac_samples_per_frame(a);
     MEM_W32(A1, (uint32_t)remain);
@@ -1636,7 +1672,7 @@ static uint32_t h_AtracAddStreamData(CpuState *s) {
  * leading samples are taken off the decoder position. */
 static uint32_t h_AtracGetNextDecodePosition(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
-    if (a->posSample >= a->endSample) return ATRAC_ERROR_ALLDATA_DECODED;
+    if (atrac_at_end(a)) return ATRAC_ERROR_ALLDATA_DECODED;
     int pos = a->posSample - a->at3SkipApplied;
     if (A1) MEM_W32(A1, (uint32_t)(pos > 0 ? pos : 0));
     return 0;
