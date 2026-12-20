@@ -2645,8 +2645,8 @@ static bool settings_online_play_port(NkUi *ui, const char *label, NkUiId up, Nk
 }
 
 /* Where Up and Down from `id` land in the picker's walk `order` (shipped servers, the own
-   server, the list's): its neighbours, named, because a move by position skips a row the list
-   has scrolled out of view. 0 past either end: by position (Back below). */
+   server, its Port offset, the list's): its neighbours, named, because a move by position
+   skips a row the list has scrolled out of view. 0 past either end: by position (Back below). */
 static void settings_online_play_links(const NkUiId *order, size_t count, NkUiId id, NkUiId *up,
                                        NkUiId *down) {
     *up = 0u;
@@ -3780,7 +3780,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         OnlinePlayRowLayout shipped;
         OnlinePlayRowLayout from_list;
         OnlinePlayRowLayout own;
-        NkUiId order[PLAYER_UI_ONLINE_PLAY_SERVERS_MAX + 1u];
+        NkUiId order[PLAYER_UI_ONLINE_PLAY_SERVERS_MAX + 2u];
         size_t order_count = 0u;
         NkUiId up = 0u;
         NkUiId down = 0u;
@@ -3830,7 +3830,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 if (pass == 1 && !model->online_play) continue;
                 order[order_count++] = (NkUiId)(PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE + i);
             }
-            if (pass == 0) order[order_count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER;
+            /* Port offset follows the own row in the walk, beside it or under it (#5052):
+               with the own row's neighbours, Up and Down passed it by, and under the row
+               Left and Right do not reach it. */
+            if (pass == 0) {
+                order[order_count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER;
+                order[order_count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT;
+            }
         }
         shipped = settings_online_play_layout(ui, shipped_beside, NULL, row_width);
         from_list = settings_online_play_layout(ui, listed_beside, NULL, row_width);
@@ -3873,7 +3879,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 items[item_count++] = SET_ID_ONLINE_PLAY_OFF_LINE;
             }
             for (size_t i = 0u; i < order_count; ++i) {
-                if (order[i] != PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER) {
+                if (order[i] != PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER &&
+                    order[i] != PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT) {
                     items[item_count++] = order[i];
                 }
             }
@@ -3964,6 +3971,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                         own_width, own, up, down)) {
                                     *result = settings_op(PLAYER_UI_SETTINGS_EDIT_ONLINE_PLAY_SERVER);
                                 }
+                                settings_online_play_links(order, order_count,
+                                                           PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT,
+                                                           &up, &down);
                                 if (settings_online_play_port(ui, port_label, up, down)) {
                                     *result = settings_op(PLAYER_UI_SETTINGS_EDIT_ONLINE_PLAY_PORT);
                                 }

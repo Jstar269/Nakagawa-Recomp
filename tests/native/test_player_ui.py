@@ -5353,8 +5353,8 @@ class NativePlayerUiTests(unittest.TestCase):
               "online_play_server": "socom.cc", "online_play_consent": "socom.cc"}
         listed = {"servers": [{"name": "Any relay", "host": "relay-any.example.org",
                                "location": "Testland", "data_mode": "AemuPostoffice"}]}
-        # Five shipped rows, the own server's, then the list's only row.
-        to_row = ("WAIT_MS=900",) + ("KEY_DOWN", "WAIT_MS=60") * 6 + ("KEY_RETURN", "WAIT_MS=200")
+        # Five shipped rows, the own server's, its Port offset (#5052), then the list's only row.
+        to_row = ("WAIT_MS=900",) + ("KEY_DOWN", "WAIT_MS=60") * 7 + ("KEY_RETURN", "WAIT_MS=200")
         with tempfile.TemporaryDirectory(prefix=".adhoc-list-", dir=ROOT) as tmp:
             fixture = Path(tmp) / "adhoc-servers.json"
             fixture.write_text(json.dumps(listed), encoding="utf-8")
