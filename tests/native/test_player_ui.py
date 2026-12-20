@@ -12198,12 +12198,13 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual((card.get("kind"), card.get("add")), (kind, "1"), card)
 
     def test_focus_disc_reports_are_distinct_from_untested_games(self) -> None:
-        """#4320: use the real library and title models with synthetic, unbuilt discs."""
+        """#4320: use the real library and title models with synthetic, unbuilt discs. A game
+        nothing is known about has no words at all: its page shows no What to expect card."""
         for disc, evidence in (
             ("ULUS10390", "Bespin"), ("ULUS-10390", "Bespin"),
             ("UCUS98744", "tutorial"), ("UCUS-98744", "tutorial"),
             ("UCUS98701", "Story Mode"), ("UCUS-98701", "Story Mode"),
-            ("SCAL00000", "No one has tried"),
+            ("SCAL00000", None),
         ):
             with self.subTest(disc=disc):
                 run = self.run_player(
@@ -12212,7 +12213,11 @@ class NativePlayerUiTests(unittest.TestCase):
                 )
                 frames = run["frames"]
                 assert isinstance(frames, list)
-                self.assertIn(evidence, frames[-1]["next_expect"].replace("_", " "))
+                expect = frames[-1]["next_expect"].replace("_", " ")
+                if evidence is None:
+                    self.assertEqual(expect, "none")
+                else:
+                    self.assertIn(evidence, expect)
                 statuses = re.findall(r"next_ui_library_status index=0 status=([^\r\n]+)",
                                       str(run["stdout"]))
                 self.assertTrue(statuses)

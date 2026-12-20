@@ -4310,7 +4310,9 @@ static const char *player_ui_compatibility_words(const GameRecord *game,
                                                  const char **expect,
                                                  const char **known_issues,
                                                  PlayerUiTier *record_tier) {
-    *expect = NK_UI_STR(ADAPTER_COMPAT_NO_TEST);
+    /* NULL words: nothing is known about this game, and its page shows no What to expect card,
+       only one plain line by PLAY (#4320). */
+    *expect = NULL;
     *known_issues = "";
     *record_tier = PLAYER_UI_TIER_NONE;
     if (game == NULL) return "Untested";
@@ -4325,7 +4327,6 @@ static const char *player_ui_compatibility_words(const GameRecord *game,
             *expect = NK_UI_STR(ADAPTER_COMPAT_STARTED_UNVERIFIED);
             return "Experimental";
         }
-        *expect = NK_UI_STR(ADAPTER_COMPAT_NO_BOOT_EVIDENCE);
         return "Untested";
     }
     switch (game->status) {

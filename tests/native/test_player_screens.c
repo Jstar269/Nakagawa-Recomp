@@ -14255,6 +14255,78 @@ static void test_title_enhancement_card(void) {
     nk_ui_destroy(ui);
 }
 
+/* #4320 (the owner, 2026-12-11): a game nothing is known about has no What to expect card;
+   one plain line right under the action row says there are no test results and the game may
+   not start. A game with real words keeps its card and has no such line, and a running game
+   is not told that it may not start. */
+static void test_title_unknown_game_has_no_expect_card(void) {
+    const NkUiId card_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000005u);
+    const char *line = NK_UI_EN_TITLE_COMPATIBILITY_NO_RESULTS;
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    for (int known = 0; known < 2; ++known) {
+        for (int running = 0; running < 2; ++running) {
+            PlayerUiTitle title = k_titles[0];
+            PlayerUiTitleModel model;
+            const NkUiDrawList *draw;
+            bool card = false;
+            int primary_bottom = -1;
+            int line_top = -1;
+            NkUi *ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "unknown-game title ui created");
+            if (ui == NULL) continue;
+            set_test_viewport(ui, 1280, 800);
+            title.compatibility_tier = known ? PLAYER_UI_TIER_IN_GAME : PLAYER_UI_TIER_NONE;
+            title.compatibility_expect = known ? "Plays a synthetic stage." : NULL;
+            title.compatibility_known_issues = known ? "" : NULL;
+            title.compatibility_category = NULL;
+            if (running) {
+                title.package_state = PLAYER_UI_PACKAGE_RUNNING;
+                title.primary_action_label = "STOP GAME";
+                title.primary_action = PLAYER_UI_PRIMARY_STOP_GAME;
+            }
+            memset(&model, 0, sizeof(model));
+            model.title = &title;
+            model.logical_width = 1280.0f;
+            model.logical_height = 800.0f;
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_title(ui, &model);
+            draw = end_frame(ui);
+            CHECK(draw != NULL, "draw the unknown-game title");
+            for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                const NkUiDrawCmd *cmd = &draw->cmd[i];
+                const NkUiTextRun *run = cmd->kind == NK_UI_DRAW_TEXT
+                                             ? (const NkUiTextRun *)cmd->custom : NULL;
+                if (!command_shows(cmd)) continue;
+                if (cmd->element_id == card_id) card = true;
+                if (cmd->element_id == PLAYER_UI_ID_TITLE_PRIMARY && cmd->bounds[3] > primary_bottom) {
+                    primary_bottom = cmd->bounds[3];
+                }
+                if (run != NULL && run->text != NULL && run->length == strlen(line) &&
+                    memcmp(run->text, line, run->length) == 0) {
+                    line_top = cmd->bounds[1];
+                }
+            }
+            CHECK(card == (known != 0),
+                  known ? "a game with real words keeps its What to expect card"
+                        : "a game nothing is known about has no What to expect card");
+            CHECK(draw_shows_whole(draw, line, 1280, 800) == (!known && !running),
+                  !known && !running ? "a game nothing is known about says so in one line"
+                  : known ? "a game with real words has no no-results line"
+                          : "a running game is not told that it may not start");
+            if (!known && !running) {
+                CHECK(primary_bottom > 0 && line_top >= primary_bottom &&
+                          line_top - primary_bottom <= 48,
+                      "the no-results line sits right under PLAY");
+            }
+            CHECK(draw_shows(draw, "No one has tried") == false,
+                  "the old untried sentence is gone");
+            nk_ui_destroy(ui);
+        }
+    }
+}
+
 static void test_title_with_a_running_game(void) {
     static char dump[CASE_DUMP_CAP];
     NkUiConfig config;
@@ -18853,6 +18925,7 @@ int main(int argc, char **argv) {
     test_settings_main_page_keeps_its_shape();
     test_title_play_then_fonts();
     test_design_system_layout();
+    test_title_unknown_game_has_no_expect_card();
     test_title_with_a_running_game();
     test_title_enhancement_card();
     test_stalled_game_offers_stop_once();
