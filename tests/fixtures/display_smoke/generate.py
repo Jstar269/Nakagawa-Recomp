@@ -1814,13 +1814,19 @@ def run_quit(build_dir: Path, win32: bool | None = None) -> int:
 
 
 #: How many consecutive vblanks run_vramdump asks the capture run to dump (SR_VRAMDUMP_MAX_VBLANKS),
-#: from the first vblank the runtime counts. The first presented frame has been seen at vblank 1
-#: on an idle machine, 2 or 3 with 16 busy processes competing (80 runs) and in both hosted
-#: failures of #2200, and 6 on a loaded WSL2 host (#3650). Which vblank it is follows the host's
-#: load, so the capture is judged on what it proves, not on how early it came; the step reports
-#: the vblank on its PASS line.
+#: from the first vblank the runtime counts. On the host clock the first presented frame moved
+#: with the host's load: vblank 1 on an idle machine, 2 or 3 with 16 busy processes competing
+#: (80 runs) and in both hosted failures of #2200, 6 on a loaded WSL2 host, and past the window
+#: with busy loops sharing the runtime's core (#3650). Both runs now use the deterministic clock
+#: (VRAMDUMP_CLOCK), where guest time no longer follows the host's. The capture is still judged on
+#: what it proves, not on how early it came; the step reports the vblank on its PASS line.
 VRAMDUMP_WINDOW = 8
 VRAMDUMP_FIRST_VBLANK = 1
+#: The clock run_vramdump runs the fixture on (#3650): the deterministic clock, not paced, as the
+#: recording step runs it, so which vblank presents first does not depend on how busy the host is.
+#: The runtime reports PASS only for a vblank whose frame the presenter accepted, which matters
+#: here: on this clock the presenter declines most guest flips.
+VRAMDUMP_CLOCK = {"SR_DETERMINISTIC_CLOCK": "1", "SR_NOVBPACE": None}
 
 
 def first_presented_vblank(output: str) -> int | None:
@@ -1832,9 +1838,9 @@ def first_presented_vblank(output: str) -> int | None:
 def vramdump_capture_failure(output: str, window: range) -> str | None:
     """Why a capture run's output does not prove a present-aligned VRAM capture, or None.
 
-    Which vblank a run presents first is not fixed: it moves with how busy the machine is, so
-    the capture run cannot be required to present the vblank the baseline run happened to
-    present first (#2200), nor by a fixed latest vblank (#3650). What stays strict is what the
+    Which vblank a run presents first is not something this check pins: on the host clock it
+    moved with how busy the machine was (#2200, #3650), so the capture run is not required to
+    present the vblank the baseline run presented first, nor by a fixed latest vblank. What stays strict is what the
     capture proves, judged on the capture run's own trace (``SR_PRESENT_TRACE``): the window holds
     the vblank it presented first (the frame ``frame_first.ppm`` is of), every
     ``VRAMDUMP vblank=N PASS`` is a vblank it presented and one that was requested, that first
@@ -1941,6 +1947,11 @@ def run_vramdump(build_dir: Path) -> int:
             "SR_VIDEO": "offscreen", "SR_PRESENT_TRACE": "1",
             "SR_FIRST_FRAME_DUMP": "1",
         })
+        for name, value in VRAMDUMP_CLOCK.items():
+            if value is None:
+                env.pop(name, None)
+            else:
+                env[name] = value
         if capture_vblank is not None:
             env["SR_VRAMDUMP"] = capture_vblank
             env["SR_VRAMDUMP_DIR"] = str(work_dir / "capture")
@@ -1985,13 +1996,19 @@ def run_vramdump(build_dir: Path) -> int:
         if not baseline_ppm.is_file() or not capture_ppm.is_file():
             raise RuntimeError("offscreen host sink did not publish its first-frame PPM")
         # Each run's first frame must be exactly one guest frame of the stripe pattern (the one
-        # its first pixel names). They are the same frame in every run measured, 0, whatever
-        # vblank was presented first; checking each against its own frame keeps that a fact the
-        # check verifies, not one it assumes (#2200).
+        # its first pixel names), checked against its own frame (#2200). Both runs are on the
+        # deterministic clock, so the guest frame each presents first is the same whatever the
+        # host's load: a capture run that shows another first frame is refused by name, a check
+        # on guest content that no host timing moves (#3650).
         frames = int(_read_manifest(build_dir / "fixture")["frames"])
         baseline_frame = _require_exact_present_pixels(baseline_ppm, frames, "baseline")
         capture_frame = _require_exact_present_pixels(capture_ppm, frames, "capture")
-        if baseline_frame == capture_frame and baseline_ppm.read_bytes() != capture_ppm.read_bytes():
+        if capture_frame != baseline_frame:
+            raise RuntimeError(
+                f"the capture run's first presented picture is guest frame {capture_frame}, but the "
+                f"baseline run's is guest frame {baseline_frame}; on the deterministic clock both "
+                "runs present the same first frame")
+        if baseline_ppm.read_bytes() != capture_ppm.read_bytes():
             raise RuntimeError("enabling SR_VRAMDUMP changed the presented PPM bytes")
         captured_output = captured.stdout + captured.stderr
         if failure := vramdump_capture_failure(captured_output, window):

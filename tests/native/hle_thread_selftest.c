@@ -51141,6 +51141,116 @@ static void test_display_gpu_scanout_cpu_writes(void) {
     s_test_gui_on = 0;
 }
 
+/* SR_VRAMDUMP's PASS names a vblank whose frame was presented (#3650): the display smoke
+ * judges each "VRAMDUMP vblank=N PASS" against the run's HOST_PRESENT_SUBMITTED lines. The
+ * presenter may decline a frame after every check the display makes (an output slot already
+ * used in this scanout, a busy display), and on the deterministic clock it declines most guest
+ * flips. Before #3650 the capture was written and reported PASS ahead of the present, so a
+ * declined frame was labelled as presented. The selection is read once per process from the
+ * environment, so this runs in a child that the parent starts with SR_VRAMDUMP set. Vblanks
+ * 1..4: an immediate flip the presenter declines (1), one it accepts (2), a latched flip it
+ * declines at the vblank (3) and one it accepts (4). */
+#define VRAMDUMP_PRESENT_SELECTION "1,2,3,4"
+
+static int vramdump_present_paths(char *dir, char *log, size_t capacity) {
+    char root[MAX_PATH];
+    if (!hle_scratch_root(root, sizeof(root))) return 0;
+    const int d = snprintf(dir, capacity, "%s/vramdump_present_%lu", root, (unsigned long)getpid());
+    const int l = snprintf(log, capacity, "%s/vramdump_present_%lu.log", root, (unsigned long)getpid());
+    return d > 0 && (size_t)d < capacity && l > 0 && (size_t)l < capacity;
+}
+
+static int vramdump_present_sidecar_exists(const char *dir, uint32_t vblank) {
+    char path[MAX_PATH];
+    const int n = snprintf(path, sizeof(path), "%s/vram_%u.json", dir, (unsigned)vblank);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return 0;
+    FILE *f = fopen(path, "rb");
+    if (f) fclose(f);
+    return f != NULL;
+}
+
+static int run_vramdump_present_child(void) {
+    const char *log = getenv("NK_TEST_VRAMDUMP_LOG");
+    if (!log || !log[0] || !freopen(log, "w", stderr)) return 96;
+    const uint32_t front = 0x04000000u, back = 0x04088000u;
+    reset_fixture();
+    sr_hle_init();
+    s_test_gui_on = 1;
+    expect(sr_display_vcount() == 0u, "vramdump present: the child starts at vblank 0");
+
+    sr_display_advance_vcount(1u);
+    unsigned long presents = s_test_gui_present_calls;
+    s_test_gui_refuse_once = 1;
+    expect(display_set(front, 512, 3, 0) == 0u && s_test_gui_present_calls == presents + 1u &&
+               !s_test_gui_refuse_once,
+           "vramdump present: the presenter is handed the immediate flip at vblank 1 and declines it");
+    sr_display_advance_vcount(1u);
+    presents = s_test_gui_present_calls;
+    expect(display_set(back, 512, 3, 0) == 0u && s_test_gui_present_calls == presents + 1u,
+           "vramdump present: the presenter takes the immediate flip at vblank 2");
+
+    s_test_gui_refuse_once = 1;
+    expect(display_set(front, 512, 3, 1) == 0u, "vramdump present: a latched flip is queued for vblank 3");
+    sr_display_advance_vcount(1u);
+    presents = s_test_gui_present_calls;
+    sr_vblank_tick();
+    expect(s_test_gui_present_calls == presents + 1u && !s_test_gui_refuse_once,
+           "vramdump present: the presenter is handed the latched flip at vblank 3 and declines it");
+    expect(display_set(back, 512, 3, 1) == 0u, "vramdump present: a latched flip is queued for vblank 4");
+    sr_display_advance_vcount(1u);
+    presents = s_test_gui_present_calls;
+    sr_vblank_tick();
+    expect(s_test_gui_present_calls == presents + 1u,
+           "vramdump present: the presenter takes the latched flip at vblank 4");
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();
+    s_test_gui_on = 0;
+    fprintf(stderr, "vramdump-present-child: %d checks, %d failures\n", s_checks, s_failures);
+    fflush(stderr);
+    return s_failures ? 1 : 0;
+}
+
+static void test_vramdump_only_captures_presented_frames(const char *self) {
+    char dir[MAX_PATH], log[MAX_PATH];
+    if (!self || !vramdump_present_paths(dir, log, sizeof(dir)) || !hle_make_directory(dir)) {
+        expect(0, "vramdump present: the selftest knows its own path and its scratch directory");
+        return;
+    }
+    remove(log);
+    char *saved_selection = hle_test_env_save("SR_VRAMDUMP");
+    char *saved_dir = hle_test_env_save("SR_VRAMDUMP_DIR");
+    hle_test_setenv("SR_VRAMDUMP", VRAMDUMP_PRESENT_SELECTION);
+    hle_test_setenv("SR_VRAMDUMP_DIR", dir);
+    hle_test_setenv("NK_TEST_VRAMDUMP_LOG", log);
+    const int status = aot_spawn_self(self, "--vramdump-present-child");
+    hle_test_setenv("NK_TEST_VRAMDUMP_LOG", NULL);
+    hle_test_env_restore("SR_VRAMDUMP_DIR", saved_dir);
+    hle_test_env_restore("SR_VRAMDUMP", saved_selection);
+
+    static char text[16384];
+    char msg[200];
+    (void)adh_read_file(log, text, sizeof(text));
+    snprintf(msg, sizeof(msg), "vramdump present: the child's own checks pass (status %d)", status);
+    expect(status == 0, msg);
+    expect(strstr(text, "VRAMDUMP enabled selections=4\n") != NULL,
+           "vramdump present: the child read the four selected vblanks");
+    expect(strstr(text, "VRAMDUMP vblank=2 PASS\n") != NULL &&
+               strstr(text, "VRAMDUMP vblank=4 PASS\n") != NULL &&
+               vramdump_present_sidecar_exists(dir, 2u) && vramdump_present_sidecar_exists(dir, 4u),
+           "vramdump present: an accepted immediate flip and an accepted latched flip are captured");
+    expect(strstr(text, "VRAMDUMP vblank=1 PASS") == NULL && !vramdump_present_sidecar_exists(dir, 1u),
+           "vramdump present: an immediate flip the presenter declined is not captured or reported PASS");
+    expect(strstr(text, "VRAMDUMP vblank=3 PASS") == NULL && !vramdump_present_sidecar_exists(dir, 3u),
+           "vramdump present: a latched flip the presenter declined is not captured or reported PASS");
+    expect(strstr(text, "VRAMDUMP vblank=1 NOT_CAPTURED") != NULL &&
+               strstr(text, "VRAMDUMP vblank=3 NOT_CAPTURED") != NULL,
+           "vramdump present: each declined vblank is reported NOT_CAPTURED once it has passed");
+    expect(strstr(text, " FAIL") == NULL, "vramdump present: no capture reported FAIL");
+    if (s_failures) fputs(text, stderr);
+    (void)nk_platform_remove_tree(dir, NULL);
+    remove(log);
+}
+
 /* sceDisplayGetMode checks each output pointer before it writes any of them: one unwritable
  * output refuses the call with 0x80000103 and leaves the others alone. That answer is
  * JPCSP-derived, so the refusal names its label once per run (Section 7). */
@@ -83123,6 +83233,14 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--adhocctl-handler-fault-child") == 0)
         return run_adhocctl_handler_fault_child();
+    if (argc > 1 && strcmp(argv[1], "--vramdump-present-child") == 0)
+        return run_vramdump_present_child();
+    if (argc > 1 && strcmp(argv[1], "--vramdump-present") == 0) {
+        test_vramdump_only_captures_presented_frames(argv[0]);
+        fprintf(stderr, "vramdump-present: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-host") == 0)
         return run_adhoc_two_process_child(ADH2P_ROLE_HOST);
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-join") == 0)
@@ -83640,6 +83758,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_display_static_scanout_host_hook();
     test_display_static_scanout_transient_interrupt();
     test_display_gpu_scanout_cpu_writes();
+    test_vramdump_only_captures_presented_frames(argc > 0 ? argv[0] : NULL);
     test_display_narrow_stride_span();
     test_display_get_mode_span();
     test_time_domains_are_coherent();

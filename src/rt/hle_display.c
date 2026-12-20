@@ -353,17 +353,19 @@ static uint32_t display_scanout_bytes(const DisplayFrameState *fb) {
     return (uint32_t)fb->stride * (fb->fmt == 3 ? 4u : 2u) * SCANOUT_HEIGHT;
 }
 
-static void display_present_frame(void) {
+/* Returns 1 when the presenter accepted the active framebuffer (the frame a present trace
+ * reports as HOST_PRESENT_SUBMITTED), 0 when nothing was presented. */
+static int display_present_frame(void) {
     if (!display_scanout_matches()) {
         if (s_shown_scanout.gpu) ge_watch_cpu_scanout(0, 0, 0, 0);
         s_shown_scanout.frame.addr = 0;
         s_shown_scanout.gpu = 0;
     }
-    if (!gui_on() || !s_display_active.addr) return;
+    if (!gui_on() || !s_display_active.addr) return 0;
     if (!display_host_span_valid(&s_display_active)) {
         fprintf(stderr, "DISPLAY_PRESENT: refusing invalid span addr=0x%08x stride=%d fmt=%d\n",
                 s_display_active.addr, s_display_active.stride, s_display_active.fmt);
-        return;
+        return 0;
     }
     /* The same buffer shown again is a new game frame when the CPU wrote it since the last present
      * (the GE's own drawing is noted at the draw): the shown-scanout baseline is read before it
@@ -385,6 +387,7 @@ static void display_present_frame(void) {
                     s_display_active.stride);
         ge_transition_trace_check("present", s_vcount);
     }
+    return presented;
 }
 
 /* A probe verdict that ends a reported dark stretch is a boot event for the player. */
@@ -427,8 +430,9 @@ static uint64_t s_flip_counted_seq;
 /* Present the active framebuffer, then close this frame's capture (fbcap.h): the presenter
  * that showed the frame has already serviced an armed capture, and an arm nobody serviced
  * (a skipped output slot, a presenter that declined the frame) resolves here as "nothing
- * attempted", so a later present can never publish this frame's path with newer pixels. */
-static void display_present_active(int guest_flip) {
+ * attempted", so a later present can never publish this frame's path with newer pixels.
+ * Returns whether the presenter accepted the frame (display_present_frame). */
+static int display_present_active(int guest_flip) {
     /* Dark-picture watch (fbcap.h): every SR_PICTURE_PROBE_EVERY VBLANKs, a present no file
      * capture wanted carries a picture probe. A presenter that serves it from host memory
      * does so inside this present, so its result is taken right after; one that reads it
@@ -473,7 +477,7 @@ static void display_present_active(int guest_flip) {
         sr_videorec_guest_flip();
         DISPLAY_NOTE_GUEST_FLIP();
     }
-    display_present_frame();
+    const int presented = display_present_frame();
     sr_capture_cancel();
     uint32_t brightest;
     if (probe && sr_capture_probe_take(&brightest)) {
@@ -484,6 +488,7 @@ static void display_present_active(int guest_flip) {
         s_picture_probe_vcount = s_vcount;
         sr_picture_watch_probe_sent(&s_picture_watch, s_vcount);
     }
+    return presented;
 }
 
 /* ---- route observation (issue #64) ------------------------------------------------
@@ -669,13 +674,17 @@ invalid:
             SR_VRAMDUMP_MAX_VBLANKS);
 }
 
-static void vramdump_try_present(uint32_t vcount, const DisplayFrameState *fb) {
+/* Called right after display_present_active() with its answer. PASS must only ever mean a
+ * presented frame, and only the presenter knows whether it took this one: it may decline
+ * after every check made here (an output slot already used in this scanout, a busy display),
+ * which happens to most guest flips on the deterministic clock (#3650). So the capture is
+ * written only for a present the presenter accepted, from the framebuffer it was handed; no
+ * guest code has run since. A selected vblank with no accepted present stays selected, and
+ * vramdump_note_vblank() reports it NOT_CAPTURED once it has passed. */
+static void vramdump_after_present(uint32_t vcount, const DisplayFrameState *fb, int presented) {
     vramdump_init_once();
-    if (!s_vramdump_count || !fb) return;
-    /* PASS must only ever mean a presented frame: apply the conditions
-     * display_present_active() applies before it hands a frame to the presenter. A
-     * vblank where it would decline stays selected and is reported NOT_CAPTURED. */
-    if (!gui_on() || !fb->addr || !display_host_span_valid(fb)) return;
+    if (!s_vramdump_count || !fb || !presented) return;
+    if (!fb->addr || !display_host_span_valid(fb)) return;
     for (unsigned i = 0; i < s_vramdump_count; i++) {
         unsigned bit = 1u << i;
         if (s_vramdump_vblanks[i] != vcount || (s_vramdump_done & bit)) continue;
@@ -808,8 +817,8 @@ static const char *fbcap_arm_for_present(uint32_t vcount, const DisplayFrameStat
         sr_screenshot_clear();
         fprintf(stderr, "SCREENSHOT: not saved (SR_FBDUMP or SR_FBSNAP owns the capture slot)\n");
     }
-    /* Arm only a frame display_present_active() will hand to a presenter -- the same gate
-     * vramdump_try_present() applies. With no presenter (no --gui, or none initialised)
+    /* Arm only a frame display_present_active() will hand to a presenter. With no presenter
+     * (no --gui, or none initialised)
      * there is nothing to capture, so neither the capture nor its legacy VRAM-side
      * snapshot is taken. */
     if (!gui_on() || !framebuf_set || !display_host_span_valid(fb)) return NULL;
@@ -1028,9 +1037,8 @@ static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
         /* Issue #57: arm any due present capture BEFORE the present so the recorded
          * frame is exactly the one being presented. */
         fbcap_arm_for_present(s_vcount, &s_display_active, 1, s_framebuf != 0);
-        vramdump_try_present(s_vcount, &s_display_active);
         psmf_av_video_presented(s_display_active.addr, s_display_active.stride, s_display_active.fmt);
-        display_present_active(1);
+        vramdump_after_present(s_vcount, &s_display_active, display_present_active(1));
         screenshot_after_present();
     } else {
         s_setfb.latched++;
@@ -1343,9 +1351,8 @@ void sr_vblank_tick(void) {
          * double-buffering title (which flips at VBLANK, not synchronously) with no
          * present-truthful capture at all. */
         fbcap_arm_for_present(s_vcount, &s_display_active, 1, s_framebuf != 0);
-        vramdump_try_present(s_vcount, &s_display_active);
         psmf_av_video_presented(s_display_active.addr, s_display_active.stride, s_display_active.fmt);
-        display_present_active(1);
+        vramdump_after_present(s_vcount, &s_display_active, display_present_active(1));
         screenshot_after_present();
         display_after_present(s_vcount);
     } else if (display_static_scanout_changed()) {
