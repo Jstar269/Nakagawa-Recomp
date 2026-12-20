@@ -4817,6 +4817,31 @@ static bool rect_inside(NkUiRect rect, NkUiRect view);
    in full, neither cut to an ellipsis nor clipped, its box inside the row, after the row's name
    and before the row's value. The panel beside the list tags the focused part EXPERIMENTAL
    too. *stepper says whether the row shows its value as "< value >" (the stepper form). */
+/* The words of one small tag beside part `part`'s name on the page, "" for none: `child` 3 is the
+   row's condition tag (ACE ONLY), 9 its EXPERIMENTAL tag. The row is focused, as when it is read. */
+static void enhanced_row_tag(FlowCase which, int part, uint32_t child, char *out,
+                             size_t out_size) {
+    const NkUiId row = PLAYER_UI_ID_ENHANCED_PART(part);
+    const NkUiId saved_focus = g_enhanced_focus_id;
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw;
+    out[0] = '\0';
+    g_enhanced_focus_id = row;
+    draw = flow_case_layout(which, 1600, 1200, &ui);
+    g_enhanced_focus_id = saved_focus;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || !command_shows(cmd) ||
+            cmd->element_id != nk_ui_child_id(nk_ui_child_id(row, child), 1u)) {
+            continue;
+        }
+        const NkUiTextRun *word = (const NkUiTextRun *)cmd->custom;
+        if (word != NULL && word->text != NULL) {
+            snprintf(out, out_size, "%.*s", (int)word->length, word->text);
+        }
+    }
+}
+
 static bool enhanced_experimental_tag_whole(FlowCase which, int width, int height, int part,
                                             bool *stepper) {
     const NkUiId row = PLAYER_UI_ID_ENHANCED_PART(part);
@@ -5515,10 +5540,28 @@ static void test_settings_pages(void) {
               strstr(dump, "\xE2\x80\xA6\"") == NULL,
           "a title page makes inherited values visible as Library values");
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_ADVANCED;
-    CHECK(dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1200, dump, sizeof(dump)) &&
-              strstr(dump, "ACE ONLY") != NULL &&
-              strstr(dump, "Loading speed") != NULL,
-          "Ace-only options carry a small condition tag");
+    /* Each row on the Advanced tab carries its own tag: an Ace-only part says ACE ONLY beside its
+       name, and Loading speed, which is not Ace only, says EXPERIMENTAL (#5068, #5067). */
+    {
+        static const struct { int part; const char *ace, *experimental; } tags[] = {
+            {PLAYER_PART_CULL, "ACE ONLY", ""},
+            {PLAYER_PART_PAD, "ACE ONLY", ""},
+            {PLAYER_PART_SHADOW, "ACE ONLY", ""},
+            {PLAYER_PART_LOAD, "", "EXPERIMENTAL"}};
+        bool tagged = true;
+        for (size_t t = 0u; t < sizeof(tags) / sizeof(tags[0]); ++t) {
+            char ace[32], experimental[32];
+            enhanced_row_tag(FLOW_SETTINGS_ACE_TITLE, tags[t].part, 3u, ace, sizeof(ace));
+            enhanced_row_tag(FLOW_SETTINGS_ACE_TITLE, tags[t].part, 9u, experimental,
+                             sizeof(experimental));
+            if (strcmp(ace, tags[t].ace) != 0 || strcmp(experimental, tags[t].experimental) != 0) {
+                fprintf(stderr, "part %d: tags \"%s\" and \"%s\", wanted \"%s\" and \"%s\"\n",
+                        tags[t].part, ace, experimental, tags[t].ace, tags[t].experimental);
+                tagged = false;
+            }
+        }
+        CHECK(tagged, "Ace-only options carry a small condition tag, and Loading speed does not");
+    }
     /* #5067 (owner decision): Loading speed says it is Experimental by the tag beside its name,
        not by a word at the start of its description, which shows only while the row has focus. */
     g_enhanced_focus_id = PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_LOAD);
