@@ -19,6 +19,7 @@ import re
 import signal
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from typing import Any
@@ -646,6 +647,37 @@ def _process_running(pid: int) -> bool:
     return state not in {"Z", "X"}
 
 
+def _process_gone_within(pid: int, seconds: float) -> bool:
+    """True once the process is no longer running, reading /proc for up to ``seconds``.
+
+    SIGKILL closes a process's files a moment before it becomes a zombie, so the pipe the test
+    reads can close while /proc still shows the process running (#5165).
+    """
+    deadline = time.monotonic() + seconds
+    while _process_running(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+class ProcessGoneWithinTests(unittest.TestCase):
+    """The bounded wait the grandchild-stop test uses, with the /proc read faked (#5165)."""
+
+    def test_a_process_still_exiting_at_the_first_read_counts_as_gone_once_it_exits(self):
+        reads = iter([True, True, False])
+        with mock.patch(f"{__name__}._process_running", side_effect=lambda _pid: next(reads)):
+            self.assertTrue(_process_gone_within(4242, 5.0))
+        self.assertIsNone(next(reads, None))
+
+    def test_a_process_still_running_at_the_bound_is_reported_running(self):
+        clock = iter([0.0, 0.0, 1.0, 2.0, 3.0])
+        with mock.patch(f"{__name__}._process_running", return_value=True), \
+                mock.patch(f"{__name__}.time.monotonic", side_effect=lambda: next(clock)), \
+                mock.patch(f"{__name__}.time.sleep"):
+            self.assertFalse(_process_gone_within(4242, 2.0))
+
+
 @unittest.skipUnless(
     os.name == "posix" and Path("/proc/self/stat").is_file(),
     "real POSIX process groups need /proc to see the grandchild; Windows stops the tree with taskkill",
@@ -663,7 +695,7 @@ class PosixGroupStopTests(unittest.TestCase):
         grandchild = int(next(line for line in output.splitlines() if line.startswith("GRANDCHILD=")).split("=", 1)[1])
         self.assertTrue(timed_out)
         self.assertLess(duration_ms, 10000)
-        self.assertFalse(_process_running(grandchild))
+        self.assertTrue(_process_gone_within(grandchild, 5.0))
 
 
 class PublicNkCliSurfaceTests(unittest.TestCase):
