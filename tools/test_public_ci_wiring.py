@@ -2407,7 +2407,8 @@ class AndroidBuildWiringTests(unittest.TestCase):
 
     def test_job_builds_and_checks_the_showcase_for_arm64(self) -> None:
         """#3444 stage 1: the job compiles the showcase packages' generated C for
-        aarch64-linux-android with the NDK Clang at the app's minimum API, against the SDL3 the
+        aarch64-linux-android with the NDK Clang at the API level a title library links for
+        (tools/nk_cli.py ANDROID_TITLE_API, no higher than the app's minSdk), against the SDL3 the
         APK just built, and requires tools/test_android_build.py's library checks to run."""
         block = _ci_job_blocks()["android_build"]
         names = ["Build the Android launcher APK for arm64-v8a",
@@ -2426,12 +2427,17 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertEqual(pspdev("android_build"), pspdev("native_tools"))
         python = "\n".join(_required(_ci_step(block, "Set up Python"), "Set up Python"))
         self.assertRegex(python, r"uses: actions/setup-python@[0-9a-f]{40} # v\d")
-        min_sdk = _matched(re.search(r"minSdk\s*=\s*(\d+)", self.gradle)).group(1)
+        min_sdk = int(_matched(re.search(r"minSdk\s*=\s*(\d+)", self.gradle)).group(1))
+        nk_cli = (ROOT / "tools" / "nk_cli.py").read_text(encoding="utf-8")
+        title_api = int(_matched(re.search(r"(?m)^ANDROID_TITLE_API = (\d+)\b", nk_cli)).group(1))
+        # A title library built for a higher API than the app's minimum would not load on every
+        # device the app installs on.
+        self.assertLessEqual(title_api, min_sdk)
         build = "\n".join(_required(_ci_step(block, "Build the showcase packages for arm64 Android"),
                                     "showcase build step"))
         self.assertIn("tests/fixtures/showcase/showcase.py build-prx --out-dir", build)
         self.assertIn("tests/fixtures/showcase/showcase.py build --target android --prebuilt-prx-dir", build)
-        self.assertIn(f"bin/aarch64-linux-android{min_sdk}-clang", build)
+        self.assertIn(f"bin/aarch64-linux-android{title_api}-clang", build)
         self.assertIn('"$ANDROID_HOME/ndk/$ndk_version/', build)
         self.assertIn(f'ndk_version={self._pinned()["ndk"]}', build)
         # The SDL3 the packages link against is the APK's own, with the headers Gradle fetched.
@@ -2442,7 +2448,7 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertIn('NK_ANDROID_SHOWCASE_REQUIRED: "1"', check)
         for variable in ("NK_ANDROID_SHOWCASE_DEMO_ROOT", "ANDROID_SDL3_LIBDIR", "NK_ANDROID_NDK_STUB_DIR"):
             self.assertIn(f"{variable}=", check)
-        self.assertIn(f"sysroot/usr/lib/aarch64-linux-android/{min_sdk}", check)
+        self.assertIn(f"sysroot/usr/lib/aarch64-linux-android/{title_api}", check)
         self.assertIn("-m unittest -v tools.test_android_build.AndroidShowcaseBuildTests", check)
 
     def test_ci_required_reads_the_android_build(self) -> None:

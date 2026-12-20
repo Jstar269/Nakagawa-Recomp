@@ -825,7 +825,8 @@ The same job then compiles a real generated-C title for `aarch64-linux-android` 
 It installs PSPDEV with the same step and lock as `native_tools`, builds the two source-owned
 showcase PRXs (`showcase.py build-prx`), and builds their packages with
 `showcase.py build --target android --prebuilt-prx-dir`, using the pinned NDK's
-`aarch64-linux-android29-clang` (the app's `minSdk`), the `libSDL3.so` from the APK it just built,
+`aarch64-linux-android29-clang` (the API level a title library links for, `ANDROID_TITLE_API` in
+`tools/nk_cli.py`, which is no higher than the app's `minSdk`), the `libSDL3.so` from the APK it just built,
 and the SDL3 headers Gradle fetched. `python -m unittest tools.test_android_build.AndroidShowcaseBuildTests`
 then checks each package: its `lib<game>.so` is an AArch64 shared object with a `PT_LOAD`
 segment and one `PT_DYNAMIC` segment at its `.dynamic` section, exports
