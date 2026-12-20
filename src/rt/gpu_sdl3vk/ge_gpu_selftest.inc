@@ -6888,7 +6888,11 @@ static void ptp_transform_setup(StpList *l, int outside) {
  * GEQUAL depth test with depth writes over a striped depth buffer, a line strip, lines under
  * the color test, and antialiased lines (ANTIALIASENABLE, #3325; Gouraud, blended by source alpha),
  * which hook_line must hand to ge.c (line_forced), every one of them for the line reason, so that
- * only ge.c draws the coverage alpha. Textured kinds (#3284; REPLACE with the texel's alpha, so each pixel shows the
+ * only ge.c draws the coverage alpha. A clear-mode kind (#3249) draws Gouraud lines with CLEAR =
+ * 1|0x700 over the striped depth list's fill: ge.c runs its GEQUAL depth test and ordinary writes
+ * for them where the GPU path's sprite clear state would test nothing, so hook_line must hand every
+ * one to ge.c for the line reason, the first with the one readback of the GPU-drawn fill, and the
+ * guest picture and depth ge.c leaves must equal a software-only run's. Textured kinds (#3284; REPLACE with the texel's alpha, so each pixel shows the
  * texel ge.c picked): nearest with the texture repeated, with coordinates over three repeats and,
  * on the pixel-centre lines, one texel per pixel from a texel edge, which lands each pixel's
  * coordinate on or a few ulps below an edge; nearest clamped, with coordinates beyond both edges;
@@ -6906,14 +6910,15 @@ static void ptp_transform_setup(StpList *l, int outside) {
  * screen, which no line draws, and the odd ones the pixel below and to the right of their own,
  * which this line or an earlier one may have drawn). */
 enum { LTP_FLAT_8888, LTP_GOURAUD_8888, LTP_GOURAUD_5650, LTP_GOURAUD_4444, LTP_DEPTH_8888,
-       LTP_STRIP_8888, LTP_CTEST_8888, LTP_AA_8888, LTP_TEX_8888, LTP_TEXCLAMP_8888, LTP_TEXMAG_8888,
-       LTP_TEXMIN_8888, LTP_TEXXFORM_8888, LTP_TEXBLEND_5551, LTP_TEXFEEDBACK_8888, LTP_TEXLIN_8888,
-       LTP_KINDS };
+       LTP_STRIP_8888, LTP_CTEST_8888, LTP_AA_8888, LTP_CLEAR_8888, LTP_TEX_8888, LTP_TEXCLAMP_8888,
+       LTP_TEXMAG_8888, LTP_TEXMIN_8888, LTP_TEXXFORM_8888, LTP_TEXBLEND_5551, LTP_TEXFEEDBACK_8888,
+       LTP_TEXLIN_8888, LTP_KINDS };
 #define LTP_LINES 160u
 
 static int ltp_textured(int kind) { return kind >= LTP_TEX_8888; }
 static int ltp_stays(int kind) {
-    return kind == LTP_TEXLIN_8888 || kind == LTP_TEXFEEDBACK_8888 || kind == LTP_AA_8888;
+    return kind == LTP_TEXLIN_8888 || kind == LTP_TEXFEEDBACK_8888 || kind == LTP_AA_8888 ||
+           kind == LTP_CLEAR_8888;
 }
 
 static uint32_t ltp_fmt(int kind) {
@@ -6996,7 +7001,8 @@ static void ltp_texture(StpList *l, int kind, uint32_t base) {
 
 static uint32_t ltp_list(uint32_t base, int kind) {
     const int transform = ltp_transform(kind), twice = kind == LTP_TEXBLEND_5551;
-    const int depth = kind == LTP_DEPTH_8888 || transform, strip = kind == LTP_STRIP_8888;
+    const int clear = kind == LTP_CLEAR_8888;
+    const int depth = kind == LTP_DEPTH_8888 || clear || transform, strip = kind == LTP_STRIP_8888;
     const int textured = ltp_textured(kind);
     StpList l; stp_begin(&l, base, ltp_fmt(kind), depth);
     stp_emit(&l, 0x24, 0);                               /* no stencil test */
@@ -7073,7 +7079,9 @@ static uint32_t ltp_list(uint32_t base, int kind) {
             v[k] = (ParityGuestVtx){ wrap_hash(0x5A1u + k) | 0xFF000000u, x, y, z };
         }
         stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
+        if (clear) stp_emit(&l, 0xD3, 1u | 0x700u);    /* clear mode: colour, alpha and depth bits */
         stp_emit(&l, 0x04, ((strip ? 2u : 1u) << 16) | n);
+        if (clear) stp_emit(&l, 0xD3, 0);
         if (kind == LTP_AA_8888) { stp_emit(&l, 0x25, 0); stp_emit(&l, 0x21, 0); }
     }
     stp_emit(&l, 0x27, 0);
@@ -7087,7 +7095,8 @@ static int dro_interlock_refused(void);
 static int coherence_run_lines(void) {
     static const char *const names[LTP_KINDS] = { "flat-8888", "gouraud-8888", "gouraud-5650",
                                                   "gouraud-4444", "depth-8888", "strip-8888",
-                                                  "color-test-8888", "aa-8888", "textured-8888", "tex-clamp-8888",
+                                                  "color-test-8888", "aa-8888", "clear-8888", "textured-8888",
+                                                  "tex-clamp-8888",
                                                   "tex-min-linear-8888", "tex-mag-linear-8888",
                                                   "tex-transform-8888", "tex-blend-twice-5551",
                                                   "tex-feedback-8888", "tex-linear-8888" };
@@ -7103,22 +7112,31 @@ static int coherence_run_lines(void) {
     }
     GeState saved = *s_ge;
     int ok = 1;
-    unsigned differing = 0, min_drawn = UINT32_MAX;
+    unsigned differing = 0, min_drawn = UINT32_MAX, clear_writes = 0;
     for (int kind = 0; kind < LTP_KINDS; kind++) {
         const uint32_t fmt = ltp_fmt(kind), bpp = fmt == 3u ? 4u : 2u;
-        const int stays = ltp_stays(kind), zkind = kind == LTP_DEPTH_8888 || ltp_transform(kind);
+        const int stays = ltp_stays(kind), clear = kind == LTP_CLEAR_8888;
+        const int zkind = kind == LTP_DEPTH_8888 || clear || ltp_transform(kind);
         const char *name = names[kind];
         const GeGpuReplayStats before = s_replay_stats;
         const unsigned long long line_before = s_fallback_sw_prims[GEGPU_FALLBACK_LINE];
         const int sync = ctp_run(base, fmt, ltp_list(base, kind), 1, gpu_out);
         const GeGpuReplayStats after = s_replay_stats;
         const unsigned long long line_fell = s_fallback_sw_prims[GEGPU_FALLBACK_LINE] - line_before;
-        /* The depth lists' lines write depth: read the GPU's back into s_zbuf and keep it. */
+        const unsigned long long line_reads = after.fallback_readbacks[GEGPU_FALLBACK_LINE] -
+                                              before.fallback_readbacks[GEGPU_FALLBACK_LINE];
+        /* The depth lists' lines write depth: read the GPU's back into s_zbuf and keep it. After
+         * the clear-mode list's handover no GPU target is left, and ge.c's depth buffer holds the
+         * GPU-drawn fill under the lines ge.c drew. */
         int zok = 1;
         if (zkind && sync == GEGPU_SYNC_OK) {
             Target *t = target_find_by_fba(vram_off(base));
             zok = t && t->dep && depth_to_cpu(t->dep);
             if (zok) memcpy(gpu_z, s_zbuf, FB_W * FB_H * 2u);
+        } else if (zkind) {
+            const uint16_t *z = clear && sync == GEGPU_SYNC_NO_TARGET ? ge_zbuf_ptr() : NULL;
+            zok = z != NULL;
+            if (zok) memcpy(gpu_z, z, FB_W * FB_H * 2u);
         }
         (void)ctp_run(base, fmt, ltp_list(base, kind), 0, sw_out);
         if (zkind) {
@@ -7142,11 +7160,18 @@ static int coherence_run_lines(void) {
                     stays ? "all" : "0");
             ok = 0;
         }
-        if (!stays && sync != GEGPU_SYNC_OK) {
+        if ((!stays || clear) && sync != GEGPU_SYNC_OK && !(clear && sync == GEGPU_SYNC_NO_TARGET)) {
             fprintf(stderr, "gpu coherence selftest [lines]: %s list: the GPU target did not sync "
                             "(status %d)\n", name, sync);
             ok = 0;
             break;
+        }
+        /* The first clear-mode line hands the GPU-drawn fill to ge.c; the target is not the GPU's
+         * after that, so the later lines read nothing back. */
+        if (clear && line_reads != 1u) {
+            fprintf(stderr, "gpu coherence selftest [lines]: %s list read the target back %llu times for "
+                            "the line reason, want 1\n", name, line_reads);
+            ok = 0;
         }
         unsigned drawn = 0, kind_diff = 0;
         for (uint32_t i = 0; i < FB_W * FB_H; i++) {
@@ -7155,12 +7180,23 @@ static int coherence_run_lines(void) {
             const uint32_t bg = fmt == 3u ? wrap_hash(0x3C1u + i * 40503u)
                                           : (uint32_t)(uint16_t)wrap_hash(0x3C1u + i * 40503u);
             if (w != bg) drawn++;
-            if (stays && sync != GEGPU_SYNC_OK) continue;   /* ge.c drew it: nothing to compare */
+            /* The clear-mode lines' own writes: a pixel whose colour and depth both differ from the
+             * fill's (the lines that pass ge.c's depth test). */
+            if (clear && i % FB_W < 480u && (w & 0xFFFFFFu) != 0x808080u &&
+                s_zbuf[i] != (((i % FB_W) & 4u) ? 49152u : 16384u))
+                clear_writes++;
+            /* ge.c drew it: nothing to compare, except the clear-mode list, whose guest picture is
+             * the GPU-drawn fill handed to ge.c and ge.c's lines over it. */
+            if (stays && !clear && sync != GEGPU_SYNC_OK) continue;
             memcpy(&g, gpu_out + i * bpp, bpp);
             if (i % FB_W >= 480u || g == w) continue;
             if (!kind_diff++)
                 fprintf(stderr, "gpu coherence selftest [lines]: %s x=%u y=%u gpu=%08x ge_c=%08x\n",
                         name, i % FB_W, i / FB_W, g, w);
+        }
+        if (clear && !clear_writes) {
+            fprintf(stderr, "gpu coherence selftest [lines]: %s list's lines wrote no colour and depth\n", name);
+            ok = 0;
         }
         if (kind_diff) {
             fprintf(stderr, "gpu coherence selftest [lines]: %s: %u pixels differ from ge.c\n", name, kind_diff);
@@ -7182,7 +7218,8 @@ static int coherence_run_lines(void) {
     }
     printf("gpu coherence selftest: PASS %-22s lists=%d on the GPU: fallback_prims=0, exact (depth too "
            "where written); linear-textured, own-framebuffer-textured and antialiased lists on ge.c; "
-           "min drawn=%u\n", "lines", LTP_KINDS - 3, min_drawn);
+           "clear-mode list on ge.c after one readback, colour and depth exact (%u line writes); "
+           "min drawn=%u\n", "lines", LTP_KINDS - 4, clear_writes, min_drawn);
     return 1;
 }
 
@@ -7742,13 +7779,16 @@ static int coherence_run_fallback_reasons(void) {
         }
     }
     s_ge->fog_enable = 0;
-    /* An antialiased line (line_forced) stays on ge.c, textured or not, in either mode; clear mode
-     * and the bit off keep the GPU's own verdict. */
+    /* An antialiased line (line_forced) stays on ge.c, textured or not, in either mode, and so does
+     * any line in clear mode (#3249); with the bit off outside clear mode the GPU keeps its own
+     * verdict. */
     struct { const char *what; int aa, tex, clear, persp; int want; } aal[] = {
         {"antialiased line, untextured", 1, 0, 0, 0, GEGPU_FALLBACK_LINE},
         {"antialiased line, nearest texture", 1, 1, 0, 0, GEGPU_FALLBACK_LINE},
         {"antialiased line, transform mode", 1, 1, 0, 1, GEGPU_FALLBACK_LINE},
-        {"antialiased line in clear mode", 1, 0, 1, 0, -1},
+        {"antialiased line in clear mode", 1, 0, 1, 0, GEGPU_FALLBACK_LINE},
+        {"line in clear mode, untextured", 0, 0, 1, 0, GEGPU_FALLBACK_LINE},
+        {"line in clear mode, texture enabled, transform mode", 0, 1, 1, 1, GEGPU_FALLBACK_LINE},
         {"line with antialiasing off, nearest texture", 0, 1, 0, 0, -1},
     };
     s_ge->tex_filter = 0u; s_ge->tex_func = 3u; s_ge->tex_max_level = 0u; s_ge->color_test_enable = 0;
