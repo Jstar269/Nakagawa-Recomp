@@ -69,6 +69,24 @@ static void player_cheat_db_close(PlayerApp *app);
 
 static const char k_invalid_disc_message[] = "This file isn't a PSP disc image.";
 static const char k_ach_credential_target[] = NK_APP_COMPACT_ID "/RetroAchievements";
+/* The token's store: Windows Credential Manager, or in a UI regression build the run's own
+   memory (player_ui_test_credential_*, #4760), so no test reads or writes the PC's store. */
+static bool player_ach_credential_read(char *username, size_t username_size, char *token,
+                                       size_t token_size) {
+    return PLAYER_UI_TEST_BUILD
+               ? player_ui_test_credential_read(username, username_size, token, token_size)
+               : nk_platform_credential_read(k_ach_credential_target, username, username_size,
+                                             token, token_size);
+}
+static bool player_ach_credential_write(const char *username, const char *token) {
+    return PLAYER_UI_TEST_BUILD
+               ? player_ui_test_credential_write(username, token)
+               : nk_platform_credential_write(k_ach_credential_target, username, token);
+}
+static bool player_ach_credential_delete(void) {
+    return PLAYER_UI_TEST_BUILD ? player_ui_test_credential_delete()
+                                : nk_platform_credential_delete(k_ach_credential_target);
+}
 #define PLAYER_ACH_HTTP_BODY_MAX (4u * 1024u * 1024u)
 /* Badge pictures (nk_ach_request_badge): the decoded ones this run keeps
    (PLAYER_ACH_BADGE_SLOTS, player_state.h), and their files in <data>/achievements-badges, at
@@ -1822,9 +1840,6 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             (void)player_ui_wizard_save_title(app);
             if (app->active_view != VIEW_ERROR) player_app_wizard_cancel(app);
             break;
-        case PLAYER_UI_WIZARD_TOGGLE_ONLINE:
-            player_app_set_online_mode(app, !app->settings.online_mode);
-            break;
         case PLAYER_UI_WIZARD_TOGGLE_DEVELOPER:
             player_app_set_developer_mode(app, !app->settings.developer_mode);
             break;
@@ -3237,9 +3252,6 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE: (void)player_app_local_play_card_host(app); break;
         case PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW: player_app_online_play_not_now(app); break;
         case PLAYER_UI_SETTINGS_NEW_CONSOLE_ID: player_online_play_new_console_id(app); break;
-        case PLAYER_UI_SETTINGS_TOGGLE_ONLINE:
-            player_app_set_online_mode(app, !app->settings.online_mode);
-            break;
         case PLAYER_UI_SETTINGS_TOGGLE_NEWS:
             player_app_toggle_online_feature(app, 0);
             if (!app->settings.online_news) player_news_clear(app);
@@ -3774,10 +3786,12 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
 
 /* nk_ui draws the frame at the window's real size, from the output's pixels. */
 static bool player_run_sign_in_pending(const PlayerRun *run);
+static bool player_run_window_seen(const PlayerRun *run);
 
 static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerApp *app,
                                     SDL_Renderer *renderer, SDL_Window *window) {
     PlayerUiAction action = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    player_ui_nk_set_window_seen(next_ui, player_run_window_seen(run));
     /* The sign-in form's SIGN IN waits while a sign-in is on its way (#1316). */
     app->achievements_sign_in_pending = player_run_sign_in_pending(run);
     bool drawn = player_ui_nk_view_active(next_ui, app) &&
@@ -6431,16 +6445,7 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
             "The app-data log folder could not be created. Free disk space or check permissions, then retry.");
         return;
     }
-    app->prerequisite_session_generation = app->build_session.session_generation;
-    NkResult result = package_builder_start_prerequisite_fetch(
-        &app->build_session, python_path, cli_path, data_root, log_dir,
-        app->prerequisite_bootstrap_ready);
-    if (result != NK_OK) {
-        player_app_prereq_start_failed(app, &app->build_session);
-        return;
-    }
-    app->prerequisite_fetcher_started = true;
-    app->prerequisites.current_item[0] = '\0';
+    (void)player_app_prereq_start_fetch(app, python_path, cli_path, data_root, log_dir);
 }
 
 static void player_update_prerequisite_operation(PlayerApp *app) {
@@ -6847,6 +6852,9 @@ static int SDLCALL player_ach_http_thread_main(void *userdata) {
     const char *method = job->post_data ? "POST" : "GET";
     size_t capacity = 0u;
     bool body_ok = true;
+    /* A UI regression build answers from its own files and sends nothing (#4760). */
+    PlayerUiTestHttpRequest send = player_ui_test_achievements_transport();
+    if (!send) send = package_builder_native_transport_request;
     if (!job->user_agent[0]) {
         /* No user agent in RetroAchievements' form: nothing is sent (nk_ach_user_agent). */
         job->response_status = NK_ACH_HTTP_CLIENT_ERROR;
@@ -6854,10 +6862,9 @@ static int SDLCALL player_ach_http_thread_main(void *userdata) {
     }
     /* A badge this PC already keeps is not asked for again. */
     if (job->badge && player_ach_job_cache_read(job, &capacity)) goto finished;
-    if (!package_builder_native_transport_request(
-            &options, job->url, job->badge ? NK_ACH_BADGE_HOST : NK_ACH_HOST, method,
-            job->content_type[0] ? job->content_type : NULL,
-            job->post_data, job->post_data_size, &response)) {
+    if (!send(&options, job->url, job->badge ? NK_ACH_BADGE_HOST : NK_ACH_HOST, method,
+              job->content_type[0] ? job->content_type : NULL,
+              job->post_data, job->post_data_size, &response)) {
         /* A request the transport refused before sending is refused again the same way, so
            rc_client is told to give up, with the reason as its error text. */
         job->response_status = NK_ACH_HTTP_RETRY;
@@ -7429,8 +7436,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
                 }
                 if (run->achievements_signout_pending) {
                     /* Tried again: an account whose token is still stored keeps its records. */
-                    player_achievements_end_account(
-                        run, nk_platform_credential_delete(k_ach_credential_target));
+                    player_achievements_end_account(run, player_ach_credential_delete());
                     run->achievements_signout_pending = false;
                     app->achievements_signed_in = false;
                     app->achievements_account[0] = '\0';
@@ -7451,7 +7457,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
                 const bool have_token = nk_ach_copy_user_token(run->achievements, token,
                                                                 sizeof token);
                 const bool stored = have_user && have_token &&
-                    nk_platform_credential_write(k_ach_credential_target, username, token);
+                    player_ach_credential_write(username, token);
                 nk_secure_zero(token, sizeof token);
                 if (!stored) {
                     nk_ach_logout(run->achievements);
@@ -7483,8 +7489,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
                     run->achievements_login_abandoned = false;
                 } else if (run->achievements_signout_pending) {
                     run->achievements_signout_pending = false;
-                    player_achievements_end_account(
-                        run, nk_platform_credential_delete(k_ach_credential_target));
+                    player_achievements_end_account(run, player_ach_credential_delete());
                 } else if (!app->settings.achievements_enabled) {
                     /* The switch was turned off while this sign-in was on its way (its
                        nk_ach_logout aborted it): "RetroAchievements is off." stays, and the
@@ -7620,8 +7625,7 @@ static void player_achievements_sign_in_stored(PlayerRun *run) {
     PlayerApp *app = &run->app;
     char username[256] = "";
     char token[1024] = "";
-    if (!nk_platform_credential_read(k_ach_credential_target, username, sizeof username,
-                                     token, sizeof token)) {
+    if (!player_ach_credential_read(username, sizeof username, token, sizeof token)) {
         app->achievements_signed_in = false;
         player_achievements_rest_status(run, "Sign in to connect.");
         return;
@@ -7879,7 +7883,7 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
 
 static void player_achievements_sign_out(PlayerRun *run) {
     if (!run) return;
-    bool removed = nk_platform_credential_delete(k_ach_credential_target);
+    bool removed = player_ach_credential_delete();
     player_achievements_release_channel(run);
     player_achievements_clear_list(run);
     run->app.achievements_signed_in = false;
@@ -7917,10 +7921,11 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
         (void)player_app_open_achievements_card(app);
         return;
     }
-    if (player_ui_test_active(&run->ui_test)) {
+    if (player_ui_test_active(&run->ui_test) && !player_ui_test_achievements_from_files()) {
         /* A native UI regression run stays offline and reads no credential: the card's AGREE,
            SIGN IN, the switch's Off and Sign out are refused, and say so. The form's password
-           is wiped all the same. */
+           is wiped all the same. A run that names NK_UI_TEST_ACH_DIR (#4760) lets them work:
+           its requests are answered from that folder's files and its token stays in memory. */
         if (op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT) {
             char username[PLAYER_UI_RA_USERNAME_MAX + 1u];
             char password[PLAYER_UI_RA_PASSWORD_MAX + 1u];
@@ -7951,7 +7956,7 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
                    dropped, so no sign-in is pending any more; when it is still stored, the
                    records stay and the aborted sign-in answers as LOGIN_FAILED. */
                 run->achievements_signout_pending = false;
-                const bool removed = nk_platform_credential_delete(k_ach_credential_target);
+                const bool removed = player_ach_credential_delete();
                 player_achievements_end_account(run, removed);
                 if (removed) run->achievements_login_pending = false;
             } else if (run->achievements) {
@@ -9468,13 +9473,22 @@ static void player_frame_begin(PlayerRun *run) {
     (void)input_settings_save_if_dirty(&app->input_settings);
 }
 
+/* Whether the player can see the launcher's window now: minimised, hidden or covered is not
+   seen. A run with no interactive window (a screenshot, a UI test) has a window no one looks
+   at, kept hidden: it counts as seen unless its script minimised it (WINDOW_MINIMIZED). */
+static bool player_run_window_seen(const PlayerRun *run) {
+    SDL_WindowFlags flags = run->interactive_window
+        ? (run->window ? SDL_GetWindowFlags(run->window) : 0)
+        : player_ui_test_window_flags(&run->ui_test);
+    return (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) == 0;
+}
+
 /* This pass's pace (player_launcher_pace, #3740), from the window's state now: minimised,
    hidden or covered is not seen; input focus is focused. */
 static PlayerLauncherPace player_run_pace(PlayerRun *run, uint32_t ui_wait_ms) {
     SDL_WindowFlags flags = run->window ? SDL_GetWindowFlags(run->window) : 0;
-    bool seen = (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) == 0;
     bool focused = (flags & SDL_WINDOW_INPUT_FOCUS) != 0;
-    return player_launcher_pace(run->interactive_window, seen, focused,
+    return player_launcher_pace(run->interactive_window, player_run_window_seen(run), focused,
                                 run->app.is_game_running, ui_wait_ms);
 }
 
@@ -9505,6 +9519,7 @@ static void player_redraw_from_expose(PlayerRun *run) {
     memcpy(run->expose_enhanced_disc, app->enhanced_page_disc, sizeof(run->expose_enhanced_disc));
     player_ui_nk_request_present(run->next_ui);
     if (player_ui_nk_view_active(run->next_ui, app)) {
+        player_ui_nk_set_window_seen(run->next_ui, player_run_window_seen(run));
         (void)player_ui_nk_render(run->next_ui, app, run->renderer, run->window, &action);
     }
     /* Rendering can fail after the UI commits its action. */

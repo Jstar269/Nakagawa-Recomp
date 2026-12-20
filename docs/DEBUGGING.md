@@ -542,7 +542,7 @@ repository ignores `*.nkcap`, and a capture is never committed or published.
 The player's launcher sets `SR_CODE_CAPTURE` for every title it starts, to the title's own folder
 `<user data>/cache/bringup/<DISC_ID>/captures` (created on launch, removed with the title's build
 cache). A value you set yourself is kept, and an empty one turns the capture off where the platform
-keeps empty variables. The player's BUILD PACKAGE and REBUILD PACKAGE (`nk_cli.py build-package`)
+keeps empty variables. The player's BUILD GAME and REBUILD GAME (`nk_cli.py build-package`)
 translate every capture that folder holds, so a rebuild takes the call the last run stopped at
 (#4010). This translation in the player's build is Experimental: it is shown on synthetic captures
 only, not yet measured on a retail title (#1933). Each capture must parse and carry the name the

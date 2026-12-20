@@ -186,6 +186,8 @@
     .video .play rect { fill: rgba(20, 24, 30, 0.82); }
     .video:hover .play rect, .video:focus-visible .play rect { fill: var(--accent); }
     .video .play polygon { fill: #ffffff; }
+    /* On the accent the triangle takes the accent's own text colour: white is 2.7:1 on the dark theme's accent. */
+    .video:hover .play polygon, .video:focus-visible .play polygon { fill: var(--accent-fg); }
 
     /* What's new and Why Nakagawa: a short list, in the same measure as a paragraph. */
     ul.new { margin: 0; padding-left: 1.25em; max-width: 64ch; display: grid; gap: 10px; }
@@ -343,7 +345,7 @@
         <ol class="steps">
           <li><div><h3>Add your game</h3><p>Extract the download, start <code>bin\nakagawa_player.exe</code> and drag in
             a disc image of a game you own. The player checks it and gets it ready, all on your PC.</p></div></li>
-          <li><div><h3>Build it</h3><p>Press <b>BUILD PACKAGE</b>. The player translates the game's code into C and compiles
+          <li><div><h3>Build it</h3><p>Press <b>BUILD GAME</b>. The player translates the game's code into C and compiles
             it into a Windows program. It takes a few minutes and needs no internet.</p></div></li>
           <li><div><h3>Play</h3><p>Press <b>PLAY</b> to start the game, as released in Authentic mode, or in Enhanced mode
             with options such as Smooth motion and Widescreen. A game that has an Ace package also offers Ace mode.

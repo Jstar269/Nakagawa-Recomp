@@ -12,7 +12,7 @@ This page covers building and running the Android app from source. The plan it b
 
 ## Play on an Android handheld (Experimental)
 
-This is the player route for a 64-bit ARM handheld with Android 10 or later and Vulkan 1.1. The launcher APK
+This is the player route for a 64-bit ARM handheld with Android 11 or later and Vulkan 1.1. The launcher APK
 does not include games, demos or a compiler. You build your own game on a PC first. With a debug build of the
 app, four retail games have started this way on one phone and reached their first screens. None of the four was
 played beyond those screens in this test, so gameplay from an unchanged PC export remains unverified. The one
@@ -25,8 +25,8 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    can lose the library and saves. On a new profile, if **Choose a nickname** appears, choose **Skip** to keep
    **Player**, or enter one and choose **Done**. The library opens with no games until you add one.
 2. **Add your disc on both copies.** Keep the same disc image on your PC and a copy your handheld can read.
-   On an empty library, choose **Choose a disc image**; on a populated library, use **Choose an .iso file**
-   on **Add a disc image you own**. Pick the image and wait for the disc check. Check the title and disc ID,
+   Choose **Choose a disc image**: the button on an empty library, or the line on **Add a disc image you own**
+   once the library lists games. Pick the image and wait for the disc check. Check the title and disc ID,
    then choose **Add to library** if offered, and let any copying finish. A supported disc that is ready to
    add shows **Game found**. An untested disc can show **Not tested yet** and still offer **Add to library**.
    If the card shows **Needs your files**, that disc cannot be added on Android yet because its folder is
@@ -42,7 +42,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    this image. If **Android NDK needed** appears, follow that card and choose **Check again**;
    Nakagawa does not download the NDK. If it asks for its Windows build tools, **Download** approves that
    separate download and **Cancel** stops it. This makes the stock Android package, not the PC package or an
-   Enhanced or Ace build. On **Android package ready**, choose **Open folder**.
+   Enhanced or Ace build. On **Android build ready**, choose **Open folder**.
 4. **Copy the exported file.** From the export folder (`exports/android/<DISC_ID>/` in the PC's Nakagawa
    data folder), copy `<DISC_ID>.nkandroid` to the handheld, for example by USB. On the game's page in the app,
    choose **Choose exported file** and pick that file. The app adds the package to its inbox itself; the page
@@ -53,7 +53,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    `package-import/title-input-identities/<DISC_ID>/title-input-identity.json`. Don't copy the whole
    `<DISC_ID>` export folder as another layer, and don't substitute files from the PC's normal package folder.
    If your transfer method cannot write there, see the [PC transfer example](#build-the-package-on-the-pc-experimental).
-5. **Start the game.** Open the matching disc's page. Wait if it says **CHECKING PACKAGE**. Choose
+5. **Start the game.** Open the matching disc's page. Wait if it says **CHECKING BUILD**. Choose
    **IMPORT AND PLAY** if it appears; if the installed package is ready, choose **PLAY**. Import does not
    replace a package already installed. If neither launch button is available, finish or retry the package
    check if the page offers that action, then check the two inbox paths and the disc image. An existing but
@@ -126,8 +126,8 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   (`sdl3vk_wants_fullscreen` in `src/rt/gpu_sdl3vk/sdl3vk.c`). SDL turns it into sticky
   immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
   an edge shows them for a moment, over the game), and the window covers the whole display, the
-  bars' places and a display cutout included (`TitleActivity` asks for the cutout's short edges
-  on Android 10; SDL asks for every edge from Android 11). The picture is fitted to that
+  bars' places and a display cutout included (SDL asks Android for every edge of the cutout as
+  it applies the fullscreen style). The picture is fitted to that
   window by Settings > Scaling, as in a desktop's fullscreen: on a 1920x1080 screen, Sharp and
   Bilinear draw 1905x1080, leaving 7 pixels at each side because the PSP's 480x272 picture is
   slightly narrower than 16:9, and Integer draws 1440x816. A cutout's strip stays clear of it
@@ -590,7 +590,7 @@ dialog, never in the PC build's card or the PC package's status, and logs to
 copy it to the device and **Open folder**. A missing or unusable NDK opens one screen that names
 the NDK version and how to install it, with **Check again**; any other refusal shows its words
 and the log ([Build for Android](PLAYER_UI_DESIGN.md#build-for-android-built)). If the build
-tools are missing, the dialog opens BUILD PACKAGE's consent card first: nothing downloads
+tools are missing, the dialog opens BUILD GAME's consent card first: nothing downloads
 until you choose **Download**, and the build for Android starts when the tools are installed.
 Two images with one disc ID (a retail disc and its translation) share the export folder, as the
 app keeps one package per disc ID: the one built last is there. Until the player closes, the
@@ -603,7 +603,9 @@ the export after a restart, so then Build replaces the folder without that note.
   keeps in `cache/android-sdl3/` by its SHA-256. A package built against one APK is for that
   APK: the package's cache key carries that SHA-256, so building again with another APK builds
   the package again, as it does for an export made before the key carried it.
-- **The compiler** is the Android NDK's Clang for `aarch64-linux-android29`. Nakagawa does not
+- **The compiler** is the Android NDK's Clang for `aarch64-linux-android29`. The app itself needs
+  Android 11 (`minSdk` 30); a title library links for API 29, which every device the app installs
+  on provides, so a package built before the minimum moved still loads. Nakagawa does not
   download the NDK; install it with the Android SDK manager (under Google's terms). The build
   takes the NDK `--android-ndk` names, else `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`, else NDK
   `30.0.16248370`, the version the Gradle build pins, in the Android SDK (`ANDROID_HOME`,
@@ -789,7 +791,7 @@ an arm64 library loaded by path under translation. The title library now applies
 
 ## Test on a device
 
-A physical arm64 device (Android 10 or later) can run the debug APK. Two routes:
+A physical arm64 device (Android 11 or later) can run the debug APK. Two routes:
 
 | Route | Needs | Gives |
 | --- | --- | --- |
@@ -1080,7 +1082,7 @@ file and `NK_ANDROID_TEST_DIR`, a folder under `/data/local/tmp`:
 cmake -S . -B build/android-arm64-ctest -G Ninja \
   -DCMAKE_MAKE_PROGRAM=$ANDROID_HOME/cmake/4.1.2/bin/ninja.exe \
   -DCMAKE_TOOLCHAIN_FILE=$ANDROID_HOME/ndk/30.0.16248370/build/cmake/android.toolchain.cmake \
-  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DBUILD_PLAYER=OFF \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DBUILD_PLAYER=OFF \
   -DNK_ANDROID_TEST_DIR=/data/local/tmp/<folder>
 cmake --build build/android-arm64-ctest
 ANDROID_SERIAL=<serial> ctest --test-dir build/android-arm64-ctest --output-on-failure
@@ -1211,8 +1213,8 @@ translation, with no "isn't responding" dialog; on a device it is not yet measur
 The system document picker can supply a display name independently of its document ID. The
 launcher uses that name and checks the provider's declared length when one is available,
 including for a non-seekable stream. The disc wizard and the library's disc picker show the same copy and
-local write-check progress. In the library, use **Choose a disc image** when it is empty or **Choose an .iso file**
-on the **Add a disc image you own** card when it already lists games.
+local write-check progress. In the library, use **Choose a disc image**: the button when it is empty, or the line on the
+**Add a disc image you own** card when it already lists games.
 
 **Choose font files** takes several documents in one pick, at most 64; a larger pick is refused
 whole, by its count, before anything is copied. Each picked PGF is copied to the launcher's own
@@ -1250,7 +1252,7 @@ holding the import lock can refuse another disc import until its call returns or
 - **Icon.** `android:icon` is `res/mipmap-anydpi/ic_launcher.xml`, an adaptive icon: the mark of
   `docs/images/brand/nakagawa-mark-dark.svg` (`res/drawable/ic_launcher_foreground.xml`, 48 dp
   inside the 66 dp safe zone every launcher mask keeps) on the Windows icon's ink colour, and the
-  same mark as the monochrome layer Android 13 and later draw as a themed icon. With minSdk 29
+  same mark as the monochrome layer Android 13 and later draw as a themed icon. With minSdk 30
   every device draws the adaptive icon, so there are no density PNGs. Android 12 and later show
   it on the splash screen too.
 - **Backup.** `allowBackup="false"` stops cloud backup, and `android:dataExtractionRules`

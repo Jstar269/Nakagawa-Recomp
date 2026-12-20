@@ -1505,6 +1505,12 @@ const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
     return part >= 0 && part < PLAYER_PART_COUNT ? &k_enhanced_parts[part] : NULL;
 }
 
+/* The Experimental parts (#5067): their rows carry the "Experimental" tag beside the name. A new
+   Experimental part is added here, not named in its row's name or sentence. */
+bool player_enhanced_part_experimental(int part) {
+    return part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
+}
+
 /* The index of `value` in the part's list, or -1. */
 static int enhanced_part_value_index(int part, int value) {
     const PlayerEnhancedPartInfo *info = player_enhanced_part(part);
@@ -1593,7 +1599,6 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->controller_name[0] = '\0';
     settings->controller_connected = false;
     settings->network_mode = NK_NETWORK_MODE_OFFLINE;
-    settings->online_mode = false;
     settings->online_news = false;
     settings->online_reports = false;
     settings->share_system_libraries = true;
@@ -1656,10 +1661,11 @@ static void title_play_blank(PlayerTitlePlay *entry) {
     entry->mode = PLAYER_PLAY_LIBRARY;
     for (int p = 0; p < PLAYER_PART_COUNT; p++) entry->part[p] = -1;
     entry->logic_60 = -1;
+    entry->ace_offer = PLAYER_ACE_OFFER_NONE;
 }
 
 static bool title_play_differs(const PlayerTitlePlay *t) {
-    if (t->mode != PLAYER_PLAY_LIBRARY || t->logic_60 >= 0) return true;
+    if (t->mode != PLAYER_PLAY_LIBRARY || t->logic_60 >= 0 || t->ace_offer) return true;
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
         if (t->part[p] >= 0) return true;
     }
@@ -1795,6 +1801,9 @@ static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode
             continue;
         }
         entry.mode = play_mode_from_word(nk_json_get_string(nk_json_obj_get(member->val, "mode")));
+        const char *offer = nk_json_get_string(nk_json_obj_get(member->val, "ace_offer"));
+        if (offer && strcmp(offer, "pending") == 0) entry.ace_offer = PLAYER_ACE_OFFER_PENDING;
+        if (offer && strcmp(offer, "shown") == 0) entry.ace_offer = PLAYER_ACE_OFFER_SHOWN;
         for (int p = 0; p < PLAYER_PART_COUNT; p++) {
             const NkJsonNode *node = nk_json_obj_get(member->val, k_enhanced_parts[p].key);
             if (!node) continue;
@@ -2051,6 +2060,10 @@ static void play_settings_write(FILE *f, const PlayerSettings *settings) {
             }
         }
         if (t->logic_60 >= 0) fprintf(f, ", \"logic_60\": \"off\"");
+        if (t->ace_offer) {
+            fprintf(f, ", \"ace_offer\": \"%s\"",
+                    t->ace_offer == PLAYER_ACE_OFFER_PENDING ? "pending" : "shown");
+        }
         fprintf(f, "}");
     }
     fprintf(f, "},\n");
@@ -2341,13 +2354,13 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     /* network_mode is not read: "offline" is the only mode this build accepts, so
        any stored value, known or not, stays at the offline default. The online
        and developer switches are the user's choices, read as booleans; a value
-       of another type keeps the default (off). */
+       of another type keeps the default (off). An "online_mode" that an older
+       file still holds is ignored: that setting was removed (#4834). */
     {
-        static const char *const keys[4] = {"online_mode", "online_news", "online_reports",
-                                            "developer_mode"};
-        bool *fields[4] = {&app->settings.online_mode, &app->settings.online_news,
-                           &app->settings.online_reports, &app->settings.developer_mode};
-        for (int k = 0; k < 4; ++k) {
+        static const char *const keys[3] = {"online_news", "online_reports", "developer_mode"};
+        bool *fields[3] = {&app->settings.online_news, &app->settings.online_reports,
+                           &app->settings.developer_mode};
+        for (int k = 0; k < 3; ++k) {
             NkJsonNode *node = nk_json_obj_get(root, keys[k]);
             bool value = false;
             if (node && nk_json_get_bool(node, &value)) *fields[k] = value;
@@ -2807,7 +2820,6 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"launcher_window_width\": %d,\n", app->settings.launcher_window_width);
     fprintf(f, "  \"launcher_window_height\": %d,\n", app->settings.launcher_window_height);
     fprintf(f, "  \"network_mode\": \"offline\",\n");
-    fprintf(f, "  \"online_mode\": %s,\n", app->settings.online_mode ? "true" : "false");
     fprintf(f, "  \"online_news\": %s,\n", app->settings.online_news ? "true" : "false");
     fprintf(f, "  \"news_area_version\": %d,\n", PLAYER_NEWS_AREA_VERSION);
     fprintf(f, "  \"online_reports\": %s,\n", app->settings.online_reports ? "true" : "false");
@@ -3296,6 +3308,14 @@ static bool player_boot_event_is_first_frame(const char *line) {
     return !*p || (player_event_decimal(&p, " t_ns=") && !*p);
 }
 
+bool player_app_local_play_hosting(const PlayerApp *app) {
+    /* The launch asked to host, and the runtime said its room is open and has not said it
+       closed (#4747): turning Local play off, or the game ending its ad hoc session, closes it
+       while the game runs. */
+    return app && app->is_game_running && app->launch_session.config.local_play_host[0] != '\0' &&
+           app->local_play_room_open;
+}
+
 bool player_app_child_window_ready(PlayerApp *app) {
     if (!app || app->child_window_ready || !app->boot_event_file_path[0]) {
         return app && app->child_window_ready;
@@ -3374,6 +3394,7 @@ static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
     app->child_first_frame = false;
+    app->local_play_room_open = false;
     char kept_log[NK_MAX_PATH] = "";
     if (app->boot_event_file_path[0]) {
         /* The run's output stays in the logs folder (#1303). */
@@ -5029,14 +5050,6 @@ void player_app_cycle_build_speed(PlayerApp *app) {
     maybe_persist_settings(app);
 }
 
-void player_app_set_online_mode(PlayerApp *app, bool on) {
-    if (!app) return;
-    app->settings.online_mode = on;
-    player_dev_log_add(app, "settings", "online mode %s (this build makes no connection)",
-                       on ? "on" : "off");
-    maybe_persist_settings(app);
-}
-
 void player_app_toggle_online_feature(PlayerApp *app, int feature) {
     bool *field;
     if (!app) return;
@@ -6452,6 +6465,8 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
     snprintf(app->last_error.title, sizeof(app->last_error.title), "%s", title ? title : "Operation failed");
     snprintf(app->last_error.message, sizeof(app->last_error.message), "%s", msg ? msg : "An unexpected error occurred.");
     app->last_error.details[0] = '\0';
+    app->last_error.report_steps[0] = '\0';
+    app->last_error.card_without_details = false;
     snprintf(app->last_error.recovery_action_label, sizeof(app->last_error.recovery_action_label), "%s", recovery_label ? recovery_label : "Back to library");
     app->last_error.return_view = return_view;
     app->last_error.pick_again = false;
@@ -6779,6 +6794,12 @@ const char *player_error_badge(const ErrorState *error) {
 bool player_error_leads_with_message(const ErrorState *error) {
     if (!error) return false;
     return strcmp(player_error_badge(error), "Problem") != 0;
+}
+
+const char *player_error_card_details(const ErrorState *error) {
+    if (!error || error->card_without_details) return "";
+    if (error->details[0] != '\0') return error->details;
+    return player_error_leads_with_message(error) ? error->boundary_text : "";
 }
 
 const char *player_error_retry_label(const ErrorState *error) {
@@ -7217,6 +7238,7 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     }
     player_report_append(raw, sizeof(raw), &used, "Stage: ", error->failed_stage);
     player_report_append(raw, sizeof(raw), &used, "Reason: ", error->boundary_text);
+    player_report_append(raw, sizeof(raw), &used, "Steps: ", error->report_steps);
     player_report_append(raw, sizeof(raw), &used, "Details: ", error->details);
     /* The launch card summarizes long lists. Copy the same stock IDs the retry would use. */
     player_report_append(raw, sizeof(raw), &used, "Save folders: ", error->leave_out_saves);
@@ -8138,6 +8160,7 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
        thread that owns the app; the work only reads the resulting paths. */
     app->child_window_ready = false;
     app->child_first_frame = false;
+    app->local_play_room_open = false;
     app->launch_running_check_logged = false;
     app->child_boot_event_seen = false;
     app->child_boot_wait_noted = false;
@@ -8679,6 +8702,14 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     }
     player_app_set_error(app, "SAVES_NOT_MOVED", title, message, "Back to library", VIEW_LIBRARY);
     player_set_boundary_text(app, reason);
+    /* The card stays short (owner's decision on #5135): Copy details carries the code (its
+       Reason line) and where the steps are (its Steps line); the card's Details box shows
+       neither. */
+    if (strcmp(message, NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE)) == 0) {
+        snprintf(app->last_error.report_steps, sizeof(app->last_error.report_steps), "%s",
+                 NK_UI_STR(ERROR_SAVES_CONFLICT_STEPS));
+        app->last_error.card_without_details = true;
+    }
     app->last_error.about_launch = true;
     char key[PLAYER_DISC_ID_KEY_LEN];
     if (folders[0] && player_disc_id_key(work->game.disc_id, key)) {
@@ -9063,6 +9094,7 @@ void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size) {
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
     app->child_first_frame = false;
+    app->local_play_room_open = false;
     player_clear_stalled_game_notice(app, true);
     if (app->boot_event_file_path[0]) {
         /* The run's output stays in the logs folder (#1303). */
@@ -9118,6 +9150,7 @@ void player_app_stop_stalled_game(PlayerApp *app) {
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
     app->child_first_frame = false;
+    app->local_play_room_open = false;
 
     char kept_log[NK_MAX_PATH] = "";
     if (app->boot_event_file_path[0]) {
@@ -9901,6 +9934,8 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
                 if (live && !app->startup_stop[0]) player_consume_stall_event_line(app, line);
                 player_app_consume_render_path_line(app, line);
                 player_consume_savedata_event_line(app, line);
+                const int room = nk_local_play_room_event_parse(line);
+                if (room >= 0) app->local_play_room_open = room == 1;
                 if (live && player_app_boot_event_is_window_ready(line)) {
                     app->child_window_ready = true;
                 }
@@ -9935,6 +9970,48 @@ void (*g_player_state_test_after_live_read)(PlayerApp *app) = NULL;
 bool (*g_player_state_test_stick_move_step)(void *context, size_t done, size_t total) = NULL;
 #endif
 
+/* The launcher stays navigable during play. Remember the running disc even
+   if another page is open, and keep its offer pending across restarts. A clean
+   play in Ace retires the offer, one still pending from an earlier play too: the
+   game has been played in Ace and needs no introduction to it. */
+static void player_offer_ace_after_play(PlayerApp *app) {
+    int index = player_app_find_built_game(app, app->launch_session.disc_id,
+                                           app->running_iso_path);
+    PlayerTitlePlay entry;
+    if (index < 0 || !title_play_entry(app, index, &entry)) return;
+    bool played_ace = app->running_play_mode == PLAYER_PLAY_ACE ||
+                      entry.mode == PLAYER_PLAY_ACE;
+    PlayerAceOffer offer = entry.ace_offer;
+    if (offer == PLAYER_ACE_OFFER_NONE) {
+        /* A declaration is needed to create an offer, not to retire a pending one. */
+        if (!app->title_enhancements[index].available) return;
+        offer = played_ace ? PLAYER_ACE_OFFER_SHOWN : PLAYER_ACE_OFFER_PENDING;
+    } else if (offer == PLAYER_ACE_OFFER_PENDING && played_ace) {
+        offer = PLAYER_ACE_OFFER_SHOWN;
+    }
+    if (offer == entry.ace_offer) return;
+    entry.ace_offer = offer;
+    if (player_app_title_play_store(app, &entry)) maybe_persist_settings(app);
+}
+
+bool player_app_ace_offer_pending(const PlayerApp *app, int game_index) {
+    PlayerTitlePlay entry;
+    return app && game_index >= 0 && game_index < app->game_count &&
+           app->title_enhancements[game_index].available &&
+           title_play_entry(app, game_index, &entry) &&
+           entry.ace_offer == PLAYER_ACE_OFFER_PENDING;
+}
+
+bool player_app_take_ace_offer(PlayerApp *app, int game_index) {
+    PlayerTitlePlay entry;
+    if (!player_app_ace_offer_pending(app, game_index) ||
+        !title_play_entry(app, game_index, &entry)) return false;
+    entry.ace_offer = PLAYER_ACE_OFFER_SHOWN;
+    if (!player_app_title_play_store(app, &entry)) return false;
+    maybe_persist_settings(app);
+    return entry.mode != PLAYER_PLAY_ACE;
+}
+
 bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     if (!app || !app->is_game_running) return false;
     if (app->launch_time_ms == 0) {
@@ -9963,6 +10040,8 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
        exit 0 after the first frame is a short but successful run (#306).
        window_ready alone is not that: it is written before guest code runs. */
     bool premature_exit = elapsed_ms < 500 && (code != 0 || !app->child_first_frame);
+    bool runtime_failed = premature_exit || code != 0 || has_semantic_stop;
+    if (!runtime_failed && app->child_first_frame) player_offer_ace_after_play(app);
     /* Restart game on the card relaunches this one. */
     char stopped_disc_id[sizeof(app->last_error.subject_disc_id)];
     snprintf(stopped_disc_id, sizeof(stopped_disc_id), "%s",
@@ -9978,6 +10057,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     nk_launch_stop(&app->launch_session);
     app->child_window_ready = false;
     app->child_first_frame = false;
+    app->local_play_room_open = false;
     player_dev_log_add(app, "runtime", "game exited with code %d after %llu ms", code,
                        (unsigned long long)elapsed_ms);
     if (app->boot_event_file_path[0]) {
@@ -10754,6 +10834,31 @@ void player_app_prereq_start_failed(PlayerApp *app, const PackageBuildSession *s
        technical boundary text stays in the session log. */
     if (strcmp(code, "SPAWN_FAILED") == 0) message = NK_UI_STR(PREREQ_FETCH_START_FAILED);
     player_app_prereq_fail(app, code, message);
+}
+
+bool player_app_prereq_start_fetch(PlayerApp *app, const char *python_path,
+                                   const char *cli_path, const char *data_root,
+                                   const char *log_dir) {
+    if (!app) return false;
+    /* Another build holds the session, a Build for Android say. The fetcher would be refused,
+       and taking the session's generation first would make that build read as this download,
+       so its outcome would be lost (#4655). The card asks for Retry download once it ends. */
+    if (app->build_session.is_building || app->build_session.stop_pending) {
+        player_app_prereq_fail(app, "PACKAGE_BUILD_IN_PROGRESS",
+            "A build is already running. Wait for it to finish before starting another.");
+        return false;
+    }
+    app->prerequisite_session_generation = app->build_session.session_generation;
+    NkResult result = package_builder_start_prerequisite_fetch(
+        &app->build_session, python_path, cli_path, data_root, log_dir,
+        app->prerequisite_bootstrap_ready);
+    if (result != NK_OK) {
+        player_app_prereq_start_failed(app, &app->build_session);
+        return false;
+    }
+    app->prerequisite_fetcher_started = true;
+    app->prerequisites.current_item[0] = '\0';
+    return true;
 }
 
 static void player_rebuild_queue_retry_tools(PlayerApp *app);
@@ -14742,7 +14847,6 @@ void player_app_wizard_back(PlayerApp *app) {
 
 void player_app_wizard_skip_options(PlayerApp *app) {
     if (!app || app->wizard.step != WIZARD_STEP_ONLINE_OPTIONS) return;
-    if (app->settings.online_mode) player_app_set_online_mode(app, false);
     if (app->settings.developer_mode) player_app_set_developer_mode(app, false);
     app->wizard.step = WIZARD_STEP_SELECT_GAME;
 }
@@ -19564,7 +19668,11 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
     int active = player_rebuild_active_index(queue);
     if (active >= 0) {
         PlayerRebuildEntry *entry = &queue->entries[active];
-        if (app->build_session.is_building) {
+        /* A Build for Android holds the session while this entry has no build of its
+           own: it makes no package for this PC and is never the queue's (#4507). */
+        bool android_instead = queue->build_generation == 0 && app->build_session.is_building &&
+                               player_app_build_session_is_android_export(app);
+        if (app->build_session.is_building && !android_instead) {
             /* Only start and prerequisite resume can assign ownership. A
                different build of this same disc may be running instead. */
             return;
@@ -19575,9 +19683,11 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                check after it (player_app_rebuild_queue_build_checked). */
             return;
         }
-        if (queue->build_generation == 0 && player_prerequisite_flow_active(app)) return;
-        /* Its build never ran: the tool download was cancelled, or a card
-           says why it could not start. Wait for Rebuild all again. */
+        if (!android_instead && queue->build_generation == 0 &&
+            player_prerequisite_flow_active(app)) return;
+        /* Its build never ran: the tool download was cancelled, a card says
+           why it could not start, or a Build for Android runs in its place.
+           Wait for Rebuild all again. */
         entry->state = PLAYER_REBUILD_PENDING;
         queue->paused = true;
         queue->build_generation = 0;
