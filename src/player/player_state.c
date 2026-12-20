@@ -10767,6 +10767,31 @@ void player_app_prereq_start_failed(PlayerApp *app, const PackageBuildSession *s
     player_app_prereq_fail(app, code, message);
 }
 
+bool player_app_prereq_start_fetch(PlayerApp *app, const char *python_path,
+                                   const char *cli_path, const char *data_root,
+                                   const char *log_dir) {
+    if (!app) return false;
+    /* Another build holds the session, a Build for Android say. The fetcher would be refused,
+       and taking the session's generation first would make that build read as this download,
+       so its outcome would be lost (#4655). The card asks for Retry download once it ends. */
+    if (app->build_session.is_building || app->build_session.stop_pending) {
+        player_app_prereq_fail(app, "PACKAGE_BUILD_IN_PROGRESS",
+            "A build is already running. Wait for it to finish before starting another.");
+        return false;
+    }
+    app->prerequisite_session_generation = app->build_session.session_generation;
+    NkResult result = package_builder_start_prerequisite_fetch(
+        &app->build_session, python_path, cli_path, data_root, log_dir,
+        app->prerequisite_bootstrap_ready);
+    if (result != NK_OK) {
+        player_app_prereq_start_failed(app, &app->build_session);
+        return false;
+    }
+    app->prerequisite_fetcher_started = true;
+    app->prerequisites.current_item[0] = '\0';
+    return true;
+}
+
 static void player_rebuild_queue_retry_tools(PlayerApp *app);
 
 void player_app_prereq_retry(PlayerApp *app) {
