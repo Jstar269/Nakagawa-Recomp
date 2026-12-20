@@ -2036,11 +2036,14 @@ void player_launcher_unavailable_message_for_host(NkHostKind host, const char *r
    card adds its own closing words. */
 const char *player_data_dir_unavailable_text(NkHostKind host);
 /* The FOLDER_OPEN_FAILED card's sentence on how the host was asked to show a
-   folder: Windows' own shell, or xdg-open (through SDL) elsewhere. */
+   folder: Windows' own shell, Android's (through SDL), or xdg-open (through SDL)
+   elsewhere. */
 const char *player_folder_open_failure_hint(NkHostKind host);
 /* FOLDER_OPEN_FAILED: the file manager could not be asked to show path (reason
    is the host's error, or empty). The card names the folder so the user can
-   open it themselves, and returns to the view it was raised from. */
+   open it themselves, and returns to the view it was raised from. The path is the
+   card's details and the reason its boundary text, so Copy details masks the one
+   and keeps the other (#4647). */
 void player_app_set_folder_open_error(PlayerApp *app, const char *path, const char *reason);
 /* Dropped files (#2007). player_app_drop_begin starts a batch, player_app_drop_add adds each
    file, and player_app_drop_finish closes it. A lone file is returned as it is, whatever it
@@ -2100,8 +2103,10 @@ bool player_app_retry_from_error(PlayerApp *app);
    disc ID and version, stage, details, log file, the system, the renderer,
    the package check and the last runtime boot events. The user's profile
    folder is shown as "~", outside paths as "<path>", the user name as
-   "<user>", and the machine name as "<host>". Only the clipboard sees it;
-   nothing is sent anywhere. Returns its length. */
+   "<user>", and the machine name as "<host>", in each value on its own, so the
+   report's labels stay whatever the names are (#4648). Only the clipboard sees it;
+   nothing is sent anywhere. Returns its length, 0 when a value could not be
+   redacted. */
 size_t player_app_format_error_report(const PlayerApp *app, const char *version,
                                       char *out, size_t out_size);
 /* The same report with the profile folder, user name and machine name given
