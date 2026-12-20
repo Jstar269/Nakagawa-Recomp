@@ -41,8 +41,11 @@ bool nk_overlay_host_is_open(const NkOverlayHost *host);
 /* One input or window event (the presenter's input claim). Returns true when the
    image must be drawn again. The pad's Guide button is the presenter's, never the
    pages': it is not passed here. SDL_EVENT_RENDER_DEVICE_RESET is taken while the
-   pages are closed too: it drops the backend's textures (nk_ui_sdlr_reset). */
-bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event);
+   pages are closed too: it drops the backend's textures (nk_ui_sdlr_reset). pad_in_use
+   is the game's pad in use once the presenter has seen the event (sdl3vk_pad_in_use), 0
+   for none: a pad that arrives open beside it does not take the prompts (#4981). */
+bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event,
+                           uint32_t pad_in_use);
 /* True when time alone needs a new frame: a held direction repeating, the frame
    after a page change, which navigates by the page's own layout, or a transition
    still easing. */

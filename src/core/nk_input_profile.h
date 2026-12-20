@@ -38,6 +38,15 @@ static inline bool nk_pad_should_keep_open(NkPadCandidate current, NkPadCandidat
     return nk_pad_is_controller(candidate) || nk_pad_should_select(current, candidate);
 }
 
+/* A pad is in use from its press, or from a stick or trigger it pushes halfway (#4982): the
+ * point at which the menus take a stick or a trigger as a move (NK_UI_STICK_ENGAGE, half of
+ * full travel), so the pad that moves the menus is the pad in use, and a resting stick's drift
+ * claims nothing. */
+#define NK_PAD_IN_USE_AXIS 16384
+static inline bool nk_pad_axis_claims_use(int value) {
+    return value >= NK_PAD_IN_USE_AXIS || value <= -NK_PAD_IN_USE_AXIS;
+}
+
 /* A button event queued by a device that is not open now (a remote a controller replaced, or a
  * pad that has gone) is stale: the game and the launcher ignore it (#4517). Every controller is
  * open, so a press from one that is not selected is heard (#4982). Id 0 is SDL's "no device",

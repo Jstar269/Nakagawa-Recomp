@@ -3932,6 +3932,16 @@ static void test_pad_selection(void) {
     assert(!nk_pad_event_from_closed_pad(true, hat.id));
     assert(!nk_pad_event_from_closed_pad(false, 0));
     assert(!nk_pad_event_from_closed_pad(true, 0));
+
+    /* A stick or trigger pushed halfway, either way, uses its pad as a press does (#4982);
+     * short of halfway, as a resting stick's drift, it does not. */
+    assert(nk_pad_axis_claims_use(16384));
+    assert(nk_pad_axis_claims_use(-16384));
+    assert(nk_pad_axis_claims_use(32767));
+    assert(nk_pad_axis_claims_use(-32768));
+    assert(!nk_pad_axis_claims_use(16383));
+    assert(!nk_pad_axis_claims_use(-16383));
+    assert(!nk_pad_axis_claims_use(0));
 }
 
 int main(void) {

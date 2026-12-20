@@ -3511,7 +3511,7 @@ static void gui_pause_input(const void *event, void *user) {
         break;
     }
     if (nk_overlay_host_is_open(s_pause_host)) {
-        if (nk_overlay_host_event(s_pause_host, ev)) {
+        if (nk_overlay_host_event(s_pause_host, ev, sdl3vk_pad_in_use())) {
             s_pause_dirty = 1;
             s_pause_next_ns = 0;
         }

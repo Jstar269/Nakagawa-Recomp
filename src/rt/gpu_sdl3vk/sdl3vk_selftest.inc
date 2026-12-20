@@ -1226,6 +1226,35 @@ int sdl3vk_pause_input_selftest(void) {
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
                 "unplugging a controller not in use asked for the pause");
 
+    /* A stick pushed halfway makes its pad the pad in use, as a press does, so a controller
+     * steered with and never pressed is the one whose loss pauses the game (#4982). A stick
+     * short of halfway, as a resting pad's drift, does not. */
+    SDL_JoystickID id4 = SDL_AttachVirtualJoystick(&desc);
+    SDL_Joystick *joy4 = id4 ? SDL_OpenJoystick(id4) : NULL;
+    if (id4) pause_test_allow_pad(id4);
+    (void)pause_test_sample();
+    PAUSE_CHECK(joy4 != NULL && SDL_GetGamepadFromID(id4) != NULL,
+                "a fourth controller was not opened as it arrived");
+    if (joy4) {
+        SDL_SetJoystickVirtualAxis(joy4, SDL_GAMEPAD_AXIS_LEFTY, NK_PAD_IN_USE_AXIS - 1);
+        (void)pause_test_sample();
+        PAUSE_CHECK(sdl3vk_pad_in_use() == id, "a stick short of halfway made its pad the pad in use");
+        SDL_SetJoystickVirtualAxis(joy4, SDL_GAMEPAD_AXIS_LEFTY, -NK_PAD_IN_USE_AXIS);
+        (void)pause_test_sample();
+        PAUSE_CHECK(sdl3vk_pad_in_use() == id4, "the controller steered with is not the pad in use");
+        SDL_CloseJoystick(joy4);
+        SDL_DetachVirtualJoystick(id4);
+        (void)pause_test_sample();
+        PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_PAD_LOST,
+                    "losing the controller steered with did not ask for the pause");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        PAUSE_CHECK((pause_test_sample() & cross) && sdl3vk_pad_in_use() == id,
+                    "the first controller's press after the loss did not make it the pad in use");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        (void)pause_test_sample();
+        (void)sdl3vk_take_pad_pulses();
+    }
+
     /* Losing the pad in use asks for the pause, and a pad still connected takes over. */
     SDL_CloseJoystick(joy);
     SDL_DetachVirtualJoystick(id);

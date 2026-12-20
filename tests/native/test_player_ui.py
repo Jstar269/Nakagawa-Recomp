@@ -8130,6 +8130,89 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual((pads[-1]["open"], pads[-1]["controller"], pads[-1]["connected"]),
                          ("-", "none", "0"))
 
+    def test_next_ui_steering_with_a_controller_makes_it_the_one_in_use(self) -> None:
+        """#4982: a stick pushed halfway uses its pad as a press does. With the DualSense in
+        use, the Xbox pad's left stick moves the focus, and Settings, the log and the prompts
+        all name the Xbox pad. A stick short of halfway, as a resting pad's drift, changes
+        nothing.
+
+        Failing before: only a press made a pad the one in use, so once the Xbox pad's stick
+        had moved the focus the prompts were its letters while Settings named the DualSense."""
+        focus = self.CONTROLLER_FOCUS
+        run = self.next_ui_run(
+            "controller",
+            ("WAIT_MS=100", "VPAD_AXIS=2:lefty:16383", "WAIT_MS=50", "VPAD_AXIS=2:lefty:16384",
+             "WAIT_MS=50", "VPAD_AXIS=2:lefty:0", "WAIT_MS=50"),
+            env_extra=self.vpads("dualsense,xbox"),
+        )
+        self.assertEqual(self.focus_trail(run), [focus["select"], focus["start"]],
+                         "the stick moves the focus once, from halfway")
+        pads = self.pad_lines(run)
+        self.assert_pads(pads[0], "12", "Nakagawa_test_DualSense", "shapes", run)
+        self.assert_pads(pads[-1], "12", "Nakagawa_test_Xbox_pad", "letters_a_south", run)
+        self.assertEqual(len(pads), 2, pads)
+        self.assertEqual(self.pad_log(run)[-1], "[PLAYER] Gamepad in use: Nakagawa test Xbox pad")
+
+    def test_next_ui_a_calibration_reads_only_the_controller_it_started_on(self) -> None:
+        """#4980 with #4982: a guided calibration reads the pad it started on all through.
+        The other controller's press during it makes that controller the one in use, but its
+        stick, held off centre, never joins the samples. Unplugging the pad being calibrated
+        cancels the calibration, and the log says so.
+
+        Failing before: the calibration read the pad in use, so after the DualSense's press
+        its stick's -16000 became the calibrated minimum; and after the Xbox pad was
+        unplugged, the calibration went on with the DualSense's stick."""
+        press = self.vpad_press
+        to_calibrate = (press(1, "dpright") + press(1, "dpright") + press(1, "dpdown") +
+                        press(1, "dpdown") + press(1, "dpdown"))
+        start = (("WAIT_MS=100", "VPAD_AXIS=2:leftx:-16000") + to_calibrate +
+                 ("VPAD_AXIS=1:leftx:1200+AXIS=1:lefty:-800",) + press(1, "a") +
+                 ("WAIT_MS=1300",))
+
+        def extreme(axis: str, rest: int, level: int) -> tuple[str, ...]:
+            # Short of halfway, so the stick does not move the page's focus.
+            return (f"VPAD_AXIS=1:{axis}:{level}", "WAIT_MS=50", f"VPAD_AXIS=1:{axis}:{rest}",
+                    "WAIT_MS=50")
+
+        mixed = self.next_ui_run(
+            "controller",
+            start + extreme("leftx", 1200, 12000) + extreme("leftx", 1200, -12000) +
+            press(2, "leftstick") + ("WAIT_MS=50",) + extreme("lefty", -800, -12000) +
+            extreme("lefty", -800, 12000) + press(1, "a") + ("WAIT_MS=50",) + press(1, "a") +
+            ("WAIT_MS=100",),
+            env_extra=self.vpads("xbox,dualsense"),
+        )
+        frames = mixed["frames"]
+        assert isinstance(frames, list)
+        stages = [frame["calib_stage"] for frame in frames]
+        self.assertEqual([stage for index, stage in enumerate(stages)
+                          if index == 0 or stage != stages[index - 1]], ["0", "1", "2", "3", "0"],
+                         "rest, extremes and the result, then accepted")
+        self.assertIn("[PLAYER] Gamepad in use: Nakagawa test DualSense", self.pad_log(mixed),
+                      "the DualSense's press made it the one in use")
+        calibration = self.saved_profile(mixed)["calibration"]
+        assert isinstance(calibration, dict)
+        self.assertEqual([(calibration[axis]["host_axis"], calibration[axis]["rest"],
+                           calibration[axis]["min_val"], calibration[axis]["max_val"])
+                          for axis in ("analog_x", "analog_y")],
+                         [("leftx", 1200, -12000, 12000), ("lefty", -800, -12000, 12000)])
+
+        gone = self.next_ui_run(
+            "controller",
+            start + extreme("leftx", 1200, 12000) + ("VPAD_DETACH=1", "WAIT_MS=100"),
+            env_extra=self.vpads("xbox,dualsense"),
+        )
+        frames = gone["frames"]
+        assert isinstance(frames, list)
+        stages = [frame["calib_stage"] for frame in frames]
+        self.assertEqual([stage for index, stage in enumerate(stages)
+                          if index == 0 or stage != stages[index - 1]], ["0", "1", "2", "0"],
+                         "the calibration ends with its controller, with no result")
+        stdout = gone["stdout"]
+        assert isinstance(stdout, str)
+        self.assertIn("[PLAYER] Calibration cancelled: its controller was disconnected",
+                      stdout.splitlines())
+
     def test_next_ui_controller_setup_on_a_virtual_pad_is_saved_and_applied(self) -> None:
         """#4980: an SDL virtual Xbox pad drives the controller page: one of its presses
         rebinds Start, its left stick calibrates the PSP stick, and the profile the page saves

@@ -96,7 +96,7 @@ static SDL_Gamepad     *s_pad;
  * selftest turns it on and allows only the virtual pads it attaches itself, so a real controller
  * plugged into the PC is never read during its check. */
 static int              s_pad_filter_on;
-static SDL_JoystickID   s_pad_filter_ids[4];
+static SDL_JoystickID   s_pad_filter_ids[8];
 static int              s_pad_filter_count;
 
 /* Whether the input layer may open this pad: always, unless the pad filter is on and the pad is
@@ -3224,6 +3224,13 @@ static void poll_input_on_this_stack(void *arg) {
              * the one whose loss pauses the game. */
             SDL_Gamepad *pressed = SDL_GetGamepadFromID(ev.gbutton.which);
             if (pressed) s_pad = pressed;
+            break;
+        }
+        case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+            /* So is a pad steered with: a stick or trigger pushed halfway uses it as a press does. */
+            SDL_Gamepad *moved = nk_pad_axis_claims_use(ev.gaxis.value)
+                                     ? SDL_GetGamepadFromID(ev.gaxis.which) : NULL;
+            if (moved) s_pad = moved;
             break;
         }
         case SDL_EVENT_GAMEPAD_REMOVED: {
