@@ -76,7 +76,7 @@ values as a guide for the launcher only.
   the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs.
 - **Touch and focus.** After a tap, the launcher hides the focus ring and shows buttons you can tap in the prompt
   bar. The next key or controller press, or a click, shows the ring again. Letters typed into the find box or the
-  nickname editor don't.
+  nickname editor keep the touch prompts, as does the system Back action, such as Android's Back button.
 - **Controller remapping for games.** *Settings > Controls* lets you rebind each PSP button to a gamepad input or a
   key, choose which stick is the PSP's analog stick, change the dead zones and trigger threshold, and calibrate the
   stick. A PSP button can have a main input and a second one. The input you press becomes the main input of the

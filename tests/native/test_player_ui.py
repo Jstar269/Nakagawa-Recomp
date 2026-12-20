@@ -5125,27 +5125,40 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(run["frames"][-1][name], "1")  # type: ignore[index]
 
     def test_mouse_on_refuses_a_control_outside_the_window(self) -> None:
-        """#4832: MOUSE_ON aims only at a control whose centre is inside the window. At 1280 x 720
-        the Online play card's TURN ON and NOT NOW sit below it, so a script that aims at
-        either stops there; at 1920 x 1080 the same step is taken. A pad button has no repeat
-        of its own: PAD_<name>_REPEAT is refused as well."""
+        """#4832: MOUSE_ON refuses a laid-out control below the window until it is scrolled in."""
+        settings = {"text_size": 150, "reduce_motion": True}
+        compact = {"width": 800, "height": 480}
+        laid_out = ("WAIT_LAID_OUT=5000",)
+        cheat_db = 0x45B6  # The last row in Settings > Online and developer.
+        aim = (f"MOUSE_ON={cheat_db}", "WAIT_MS=60")
+        run = self.next_ui_run("online-settings", laid_out + aim,
+                               settings=settings, expect_failure=True, timeout=60, **compact)
+        self.assertIn("view=online_settings", str(run["stdout"]), run["stderr"])
+        self.assertIn(f"MOUSE_ON control={cheat_db} outside window", str(run["stderr"]))
+        self.assertIn("Invalid synthetic event script", str(run["stderr"]), run["stdout"])
+
+        rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
+        scroll = ("KEY_DOWN", "WAIT_MS=40") * rows_below + laid_out
+        visible = self.next_ui_run("online-settings", laid_out + scroll + aim,
+                                    settings=settings, **compact)
+        self.assertEqual(self.screens(visible)[-1][0], "online_settings")
+
+    def test_mouse_on_reaches_both_online_play_consent_buttons(self) -> None:
+        """The consent card keeps both buttons in view, including at 1280 x 720."""
         focus = self.SETTINGS_FOCUS
         to_card = ("WAIT_LAID_OUT=5000", f"MOUSE_ON={focus['online_play_toggle']}", "WAIT_MS=60",
                    "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=400",
                    "WAIT_VIEW=online_play_card,5000", "WAIT_LAID_OUT=5000")
-        for name, control in (("TURN ON", self.ONLINE_PLAY_TURN_ON),
-                              ("NOT NOW", self.ONLINE_PLAY_NOT_NOW)):
-            with self.subTest(name):
-                run = self.next_ui_run("online-play-settings",
-                                       to_card + (f"MOUSE_ON={control}", "WAIT_MS=60"),
-                                       expect_failure=True, timeout=60)
-                self.assertIn("view=online_play_card", str(run["stdout"]), str(run["stderr"]))
-                self.assertIn("Invalid synthetic event script", str(run["stderr"]),
-                              str(run["stdout"]))
-                tall = self.next_ui_run("online-play-settings",
-                                        to_card + (f"MOUSE_ON={control}", "WAIT_MS=60"),
-                                        **self.TALL)
-                self.assertEqual(self.screens(tall)[-1][0], "online_play_card")
+        for width, height in ((1280, 720), (1920, 1080)):
+            for name, control in (("TURN ON", self.ONLINE_PLAY_TURN_ON),
+                                  ("NOT NOW", self.ONLINE_PLAY_NOT_NOW)):
+                with self.subTest(name=name, width=width, height=height):
+                    run = self.next_ui_run("online-play-settings",
+                                           to_card + (f"MOUSE_ON={control}", "WAIT_MS=60"),
+                                           width=width, height=height)
+                    self.assertEqual(self.screens(run)[-1][0], "online_play_card")
+
+    def test_script_rejects_a_pad_button_repeat(self) -> None:
         run = self.next_ui_run("library", ("PAD_SOUTH_REPEAT",), expect_failure=True, timeout=60)
         self.assertIn("Invalid synthetic event script", str(run["stderr"]), str(run["stdout"]))
 

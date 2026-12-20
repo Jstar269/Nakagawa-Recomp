@@ -2933,6 +2933,7 @@ bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, floa
     scale = nk_ui_scale_for_viewport(&player->viewport);
     if (rect.x + rect.w * 0.5f < 0.0f || rect.x + rect.w * 0.5f >= scale.logical_w ||
         rect.y + rect.h * 0.5f < 0.0f || rect.y + rect.h * 0.5f >= scale.logical_h) {
+        fprintf(stderr, "[PLAYER_UI_TEST] MOUSE_ON control=%u outside window\n", id);
         return false;
     }
     /* The inverse of nk_ui_sdl_x: logical = (window - origin) * scale. */
