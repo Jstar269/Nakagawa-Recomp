@@ -311,7 +311,20 @@ Keep text written by launcher screens and shared widgets in the English catalog 
 For example, the Library's move prompt is `NK_UI_EN_LIBRARY_MOVE`; the screen uses
 `NK_UI_STR(LIBRARY_MOVE)`. The macro expands to a string literal, including in static menu descriptors.
 Keep a whole formatted sentence together and preserve the type and order of its format arguments.
+Give a singular and a plural form separate IDs. A value the user, the game or another library supplies (a
+title, a path, a count, a library's own error text) goes in as a format argument, never into the message
+itself.
 Use model values and control IDs for decisions. Labels can change with the language.
+
+Where each kind of text belongs:
+
+| Text | Where it goes | What checks it |
+| --- | --- | --- |
+| Launcher screens and shared widgets (`src/player/ui`, `src/ui`) | The catalog, through `NK_UI_STR(<ID>)` | `PlayerUiStringSourceTests` in `tests/native/test_player_ui.py` |
+| The in-game overlay's pages (`src/rt/overlay`) | The catalog, as `NK_UI_EN_OVERLAY_*` IDs. The runtime reads them through `src/ui`, not the launcher | The same test |
+| Errors and notices the player builds outside a screen for a card or notice to show: the update check and installer (`src/player/update_check.c`), status, retry and preflight text in `src/player/player_state.c`, launch refusals in `src/core/nk_launch.c` | The catalog. Core code includes `src/ui/nk_ui_text.h` itself, as `src/core/nk_title_manifest.c` does, so it needs nothing from the launcher | The test covers `update_check.c`. The others are moving into the catalog under [#2953](https://github.com/Jstar269/nakagawa-recomp/issues/2953) |
+| Data shown or read as it is: error codes, file and folder names, JSON and settings keys, input-profile key names, format mnemonics | A literal beside the code that uses it, never translated | The test's per-file rules name each kind it allows |
+| Diagnostics for stderr or the session log, never drawn | A literal | Files the test lists as sink-only get only its call-site check |
 
 A translation header defines `NK_UI_LOCAL_<ID>` for every English ID. A build selects that header with
 `NK_UI_TRANSLATION_HEADER`. English is the only catalog shipped to players. Run
