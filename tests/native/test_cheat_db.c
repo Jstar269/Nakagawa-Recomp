@@ -865,7 +865,7 @@ static void test_panel(const char *root) {
     put_text(panel.choices, "nakagawa-cheat-choices 9\non 0000000000000000\n");
     nk_cheat_panel_close(&panel);
     assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
-    assert(strstr(panel.problem, "cannot be used") && strstr(panel.problem, "applies no cheats"));
+    assert(strstr(panel.problem, "saved choices") && strstr(panel.problem, "applies no cheats"));
     assert(!panel.chosen && panel.count == 3u && panel.on[1] == 1u);
     assert(nk_cheat_panel_set(&panel, 1u, false, error, sizeof(error)));
     assert(panel.problem[0] == '\0' && panel.chosen && panel.on[0] == 0u && panel.on[1] == 0u);
