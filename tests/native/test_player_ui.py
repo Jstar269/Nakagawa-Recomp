@@ -10095,11 +10095,14 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(error_frames[1]["error"], "ISO_CORRUPT")
         self.assertEqual(error_frames[2]["picker"], "1")
 
-        missing_source = self.run_player("error", ("KEY_RETURN",))
-        missing_source_frames = missing_source["frames"]
-        assert isinstance(missing_source_frames, list)
-        self.assertEqual(missing_source_frames[0]["error"], "SOURCE_NOT_FOUND")
-        self.assertEqual(missing_source_frames[1]["picker"], "1")
+        # The card below is the --ui-test-view error fixture's (main.c sets SOURCE_NOT_FOUND
+        # and its pick-again itself): no production route raises it (#4731). This checks only
+        # that a pick-again card's recovery opens the picker, not how a missing image is found.
+        fixture_card = self.run_player("error", ("KEY_RETURN",))
+        fixture_card_frames = fixture_card["frames"]
+        assert isinstance(fixture_card_frames, list)
+        self.assertEqual(fixture_card_frames[0]["error"], "SOURCE_NOT_FOUND")
+        self.assertEqual(fixture_card_frames[1]["picker"], "1")
 
     def test_invalid_disc_in_wizard_is_visible_without_a_selected_iso(self) -> None:
         rejected = self.run_player("wizard2", drop_invalid_iso=True)
@@ -10608,8 +10611,10 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[1]["package_cancelled"], "0")
 
     def test_next_ui_error_card_recovers_like_the_existing_card(self) -> None:
-        missing_source = self.run_player("error", ("KEY_RETURN",))
-        frames = missing_source["frames"]
+        # SOURCE_NOT_FOUND here is the --ui-test-view error fixture's pick-again card, which no
+        # production route raises (#4731): its recovery opens the picker; the codes below don't.
+        fixture_card = self.run_player("error", ("KEY_RETURN",))
+        frames = fixture_card["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[0]["error"], "SOURCE_NOT_FOUND")
         self.assertEqual(frames[1]["picker"], "1")
@@ -11264,6 +11269,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("held_action_dropped", str(runs["unchanged"]["stdout"]))
         self.assertIn("held_action_dropped disc=TEST00005", str(runs["remove"]["stdout"]),
                       "a held action whose game is gone says it was dropped")
+        self.assert_held_drop_logged(runs["remove"], "TEST00005")
 
     def test_a_held_remove_with_saves_takes_only_that_games_saves(self) -> None:
         """#4555: with the saves box ticked, the held removal deletes the saves of the game the
@@ -11307,6 +11313,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 if change == "remove":
                     self.assertEqual(reported, [], stdout)
                     self.assertIn("held_action_dropped disc=TEST00005", stdout)
+                    self.assert_held_drop_logged(run, "TEST00005")
                 else:
                     self.assertEqual(len(reported), 1, stdout)
                     title = parse_qs(urlsplit(reported[0]).query)["title"][0]
@@ -11479,6 +11486,28 @@ class NativePlayerUiTests(unittest.TestCase):
                           r" badge=(\S+) chosen=(.+)", str(run["stdout"]))
 
     @staticmethod
+    def held_drops(run: dict[str, object]) -> list[tuple[str, str]]:
+        """Each held action the frame loop dropped: the disc it named and the developer log's
+        newest line when it was dropped (#4782)."""
+        return re.findall(r"^\[PLAYER_UI_TEST\] held_action_dropped disc=(\S+) log=(.*)$",
+                          str(run["stdout"]), re.MULTILINE)
+
+    def assert_held_drop_logged(self, run: dict[str, object], disc: str | None) -> None:
+        """#4782: a dropped held action writes its developer log line. With a disc, the game
+        left the library and the line names it; without one, the Enhanced options page that
+        held the choice is gone. Failing-before: the line was not checked, so removing
+        player_dev_log_add in player_apply_expose_action passed every test."""
+        drops = self.held_drops(run)
+        self.assertTrue(drops, run["stdout"])
+        for _, line in drops:
+            self.assertTrue(line.startswith("[ui] dropped a held "), line)
+            if disc is None:
+                self.assertIn("Enhanced options", line)
+            else:
+                self.assertIn(disc, line)
+                self.assertIn("left the library", line)
+
+    @staticmethod
     def enhanced_pages(run: dict[str, object]) -> list[dict[str, str]]:
         """Each Settings > Enhanced the run drew: whose page, its play mode and each row."""
         pages = []
@@ -11622,10 +11651,13 @@ class NativePlayerUiTests(unittest.TestCase):
         # main-loop pass (player_ui_test_step_script) and draws every pass, so a key and the
         # next one meet in one frame only when nk_ui holds input for a new layout (the
         # held-release case, test_next_ui_play_mode_step_in_a_frame_with_a_later_move).
+        # Every other key waits for a frame laid out after the one before (WAIT_LAID_OUT), not
+        # a fixed time: on a busy PC a key could land before the title page was ready (#4995).
         settings = {"text_size": 125,
                     "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
-        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
-                  "KEY_RETURN", "KEY_RIGHT", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=500")
+        events = ("WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_DOWN",
+                  "WAIT_LAID_OUT=5000", "KEY_RETURN", "KEY_RIGHT", "WAIT_LAID_OUT=5000",
+                  "KEY_RETURN", "WAIT_VIEW=ace_settings,10000", "WAIT_MS=150")
         run = self.next_ui_run(
             "ready", events, width=1280, height=720, post_build_ready=True,
             wait_background=True, settings=settings,
@@ -11882,6 +11914,7 @@ class NativePlayerUiTests(unittest.TestCase):
                         self.assertEqual(run["settings_json"], before["settings_json"],
                                          "a stale cycle must leave the entire file untouched")
                         self.assertIn("held_action_dropped", stdout)
+                        self.assert_held_drop_logged(run, None)
                     else:
                         self.assertNotEqual(run["settings_json"], before["settings_json"],
                                             "a cycle from the page that is still open is applied")

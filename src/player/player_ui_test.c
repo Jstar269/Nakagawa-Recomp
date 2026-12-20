@@ -2703,9 +2703,11 @@ void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
     if (launch->slow_start_ms > 0u) SDL_Delay(launch->slow_start_ms);
 }
 
-void player_ui_test_report_held_action_dropped(const char *disc_id) {
-    printf("[PLAYER_UI_TEST] held_action_dropped disc=%s\n",
-           disc_id && disc_id[0] ? disc_id : "none");
+void player_ui_test_report_held_action_dropped(const PlayerApp *app, const char *disc_id) {
+    const size_t lines = player_dev_log_count(app);
+    printf("[PLAYER_UI_TEST] held_action_dropped disc=%s log=%s\n",
+           disc_id && disc_id[0] ? disc_id : "none",
+           lines ? player_dev_log_line(app, lines - 1u) : "none");
 }
 
 void player_ui_test_report_launch_worker(bool launcher_audio_closed) {

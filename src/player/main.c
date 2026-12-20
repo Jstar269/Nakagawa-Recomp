@@ -3677,16 +3677,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_RECOVER) {
-        player_app_discard_launch_request(app);
-        if (app->last_error.return_view == VIEW_PREREQ_CONSENT &&
-            app->prerequisites.phase == PLAYER_PREREQ_FAILED) {
-            player_app_prereq_retry(app);
-        } else {
-            player_app_set_view(app, app->last_error.return_view);
-            if (app->last_error.pick_again) {
-                app->request_file_picker = true;
-            }
-        }
+        player_app_error_recover(app);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_CANCEL_SAVES_MOVE) {
@@ -3981,30 +3972,8 @@ static void player_package_status_queue_game(PlayerApp *app, int game_index,
                                              bool force,
                                              bool requested[MAX_LIBRARY_GAMES],
                                              bool force_requested[MAX_LIBRARY_GAMES]) {
-    if (!app || game_index < 0 || game_index >= app->game_count) return;
-    const PlayerRuntimePackageCacheEntry *cached =
-        &app->runtime_package_cache[game_index];
-    const GameRecord *game = &app->games[game_index];
-    bool same_game = player_runtime_package_cache_entry_is_for(cached, game);
-    /* Worker creation failures recover on a bounded title-keyed backoff.
-       Explicit retries bypass the deadline; ordinary selection and periodic
-       scans can re-arm only after it expires. */
-    bool worker_start_failed =
-        player_app_runtime_package_worker_start_failed(app, game);
-    bool retry_due = player_app_runtime_package_worker_start_failed_retry_due(
-        app, game, SDL_GetTicks());
-    if (!force && worker_start_failed && !retry_due) return;
-    if (!force && same_game && cached->validation_failed &&
-        !worker_start_failed) return;
-    requested[game_index] = true;
-    if (force) force_requested[game_index] = true;
-    /* A queued-but-not-yet-started title has no status of its own. Claiming it
-       as checking keeps the card from offering a build for a package that may
-       already be prepared; a title that already has a status keeps it, so the
-       BUILD/REBUILD actions do not blink away on every rescan. */
-    if (!same_game || !cached->status_valid) {
-        player_app_runtime_package_cache_mark_pending(app, game_index);
-    }
+    player_app_package_status_queue_game(app, game_index, force, SDL_GetTicks(), requested,
+                                         force_requested);
 }
 
 static void player_package_status_queue_all(PlayerApp *app,
@@ -4017,34 +3986,18 @@ static void player_package_status_queue_all(PlayerApp *app,
     }
 }
 
-/* Picks the next queued title to check: the selected one, then the titles the
-   launcher shows, then one a build or staging asked for. A title off screen
-   waits until it is shown: a full check hashes the disc's executable and
-   modules, and checking every title of a large library at every start read
-   every disc. While no launcher view is drawn, any queued title goes, in
-   library order. */
+/* Picks the next queued title to check (player_app_package_status_pick) from the titles the
+   launcher shows; while no launcher view is drawn, any queued title goes. */
 static int player_package_status_pick(const PlayerApp *app, const PlayerUiNk *next_ui,
                                       const bool requested[MAX_LIBRARY_GAMES],
                                       const bool force_requested[MAX_LIBRARY_GAMES]) {
-    int selected = app->selected_game_index;
+    int shown[PLAYER_UI_SHOWN_TITLES_MAX] = {0};
     bool shown_only = player_ui_nk_view_active(next_ui, app);
-    if (selected >= 0 && selected < app->game_count && requested[selected]) {
-        return selected;
-    }
-    if (shown_only) {
-        int shown[PLAYER_UI_SHOWN_TITLES_MAX];
-        size_t shown_count = player_ui_nk_shown_titles(next_ui, shown,
-                                                       PLAYER_UI_SHOWN_TITLES_MAX);
-        for (size_t i = 0; i < shown_count; i++) {
-            if (shown[i] >= 0 && shown[i] < app->game_count && requested[shown[i]]) {
-                return shown[i];
-            }
-        }
-    }
-    for (int i = 0; i < app->game_count; i++) {
-        if (requested[i] && (!shown_only || force_requested[i])) return i;
-    }
-    return -1;
+    size_t shown_count = shown_only ? player_ui_nk_shown_titles(next_ui, shown,
+                                                                PLAYER_UI_SHOWN_TITLES_MAX)
+                                    : 0u;
+    return player_app_package_status_pick(app, shown_only, shown, shown_count, requested,
+                                          force_requested);
 }
 
 static bool player_package_status_start_next(
@@ -9559,11 +9512,11 @@ static void player_apply_expose_action(PlayerRun *run) {
     if (!player_expose_action_current(run)) {
         player_dev_log_add(&run->app, "ui",
                            "dropped a held Enhanced options choice: its page is gone");
-        player_ui_test_report_held_action_dropped(run->expose_enhanced_disc);
+        player_ui_test_report_held_action_dropped(&run->app, run->expose_enhanced_disc);
     } else if (!player_expose_action_find_game(run)) {
         player_dev_log_add(&run->app, "ui", "dropped a held action: its game %s left the library",
                            run->expose_action_disc[0] ? run->expose_action_disc : "(unknown)");
-        player_ui_test_report_held_action_dropped(run->expose_action_disc);
+        player_ui_test_report_held_action_dropped(&run->app, run->expose_action_disc);
     } else {
         player_ui_nk_apply_action(run, &run->app, &run->expose_action);
     }
@@ -9868,25 +9821,11 @@ static void player_frame_requests(PlayerRun *run) {
     }
     if (app->runtime_package_cache_generation !=
         run->last_package_cache_generation) {
-        memset(run->package_status_requested, 0,
-               sizeof(run->package_status_requested));
-        memset(run->package_status_force_requested, 0,
-               sizeof(run->package_status_force_requested));
-        if (!player_ui_test_take_cache_rescan_deferral())
-            player_package_status_queue_all(
-                app, run->package_status_requested,
-                run->package_status_force_requested);
-        /* The rebuilt requests lost the post-build check's forced priority, and an
-           off-screen card is not checked without it: the queue waits for this check
-           (#4558). A worker already running for the build still reports it. */
-        int build_check_card = player_app_build_check_card(app);
-        if (build_check_card >= 0 &&
-            !(run->package_status_job && run->package_status_job->build_session_generation ==
-                                             app->build_check_outstanding_generation)) {
-            player_package_status_queue_game(
-                app, build_check_card, true, run->package_status_requested,
-                run->package_status_force_requested);
-        }
+        player_app_package_status_requests_rebuild(
+            app, !player_ui_test_take_cache_rescan_deferral(),
+            run->package_status_job ? run->package_status_job->build_session_generation : 0,
+            SDL_GetTicks(), run->package_status_requested,
+            run->package_status_force_requested);
         run->last_package_cache_generation =
             app->runtime_package_cache_generation;
     }
