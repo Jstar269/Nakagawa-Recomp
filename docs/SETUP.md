@@ -1039,6 +1039,42 @@ See [failure codes](FAILURE_CODES.md#decrypt) for refusals. Under [the firmware 
 the importer downloads and uploads nothing, uses no console-specific values, runs no firmware and writes nothing
 to a PSP.
 
+### Console-bound content (your PSP's Fuse ID)
+
+Some protected game data is tied to the PSP that bought or installed it
+([#5126](https://github.com/Jstar269/nakagawa-recomp/issues/5126)). Its DRM, the DRM BB MAC and cipher of type 2,
+uses a key the PSP derives from its own Fuse ID, a value each console carries. Nakagawa never uses a default Fuse ID
+and never guesses one. It decrypts such data only with the Fuse ID of your own PSP, which only you can supply.
+
+**Not used in play yet.** In this version the decryption engine can use your Fuse ID, and its tests run with made-up
+values only. The readers that open console-bound files while a game runs, PGD and PSP-EDAT, don't read it yet, so
+console-bound PGD is still unsupported in play. A later change connects them.
+
+Your Fuse ID goes in one file, `<user data>/keys/console_fuse_id.json`, which you write yourself:
+
+```json
+{"format": "nakagawa-psp-keystore-1", "entries": {"console.fuse_id": "<your Fuse ID>"}}
+```
+
+Write the Fuse ID as 16 hexadecimal digits, without `0x`, the way a system-information program on your PSP shows
+it. The file holds this one entry. If it holds any other entry, a value of another length, or anything that is not a
+hexadecimal digit, the whole file is refused and nothing in it is used. The refusal never repeats what the file
+holds. Without the file, console-bound data stops as `CONTEXT_REQUIRED`, and the message says that this file is what
+it needs.
+
+What happens to the value:
+
+- It stays on your device, in that file. Nakagawa never writes it anywhere else and never commits, packages,
+  exports, uploads or sends it.
+- Logs, messages and **Copy details** text never show it. They say only whether one is there.
+- Problem reports skip the `keys` folder and every file whose name mentions a Fuse ID.
+- Delete the file to remove it. Keep it private to your user account, like the rest of the data folder.
+
+The built-in tables in `src/core/nk_psp_builtin_keys.c` carry the two values this needs besides your Fuse ID, both
+also carried by PPSSPP 2.0: KIRK's per-console seed key (`kirk.cmd16.key`) and keyvault row `0x3A`. They hold no
+console's value. The type-3 DRM BB patch tag, the SPRX decrypt-mode pad and the KIRK command-2 results stay left out
+([`src/core/PROVENANCE.md`](../src/core/PROVENANCE.md)).
+
 ### Compressed disc images
 
 The player also takes a compressed disc image: a `.cso` (versions 1 and 2), a `.zso` or a `.chd` made with
