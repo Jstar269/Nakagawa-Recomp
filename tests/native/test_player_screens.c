@@ -1929,12 +1929,17 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         which == FLOW_NICKNAME_REFUSED) {
         /* #2197: the nickname editor and its on-screen keyboard: the first-launch
            prompt with nothing typed, Settings' editor with all 32 bytes used (the
-           widest text), and an empty Done refused (the note makes it the tallest). */
+           widest text), and a refused Done (the note makes it the tallest). The nickname
+           editor refuses spaces alone, since Done with nothing typed keeps the name (#4873,
+           #4911); the server editor still refuses an empty Done. */
         static char typed[NK_NICKNAME_MAX_BYTES + 1u];
         static UiKeyboard keyboard;
         PlayerUiNicknameModel nickname;
         (void)snprintf(typed, sizeof(typed), "%s",
-                       which == FLOW_NICKNAME_FULL ? "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW" : "");
+                       which == FLOW_NICKNAME_FULL ? "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"
+                       : which == FLOW_NICKNAME_REFUSED && g_server_refused_reason == NULL
+                           ? "   "
+                           : "");
         ui_keyboard_init(&keyboard, typed, NK_NICKNAME_MAX_BYTES, player_ui_nickname_accepts,
                          NULL);
         memset(&nickname, 0, sizeof(nickname));
@@ -10160,6 +10165,152 @@ static void test_online_page_on_state_and_lead(void) {
     }
 }
 
+/* One frame of a Settings page drawn from `model` at its logical size, the UI kept in `*out_ui`
+   for the caller to read and destroy. */
+static const NkUiDrawList *settings_model_layout(const PlayerUiSettingsModel *model,
+                                                 NkUi **out_ui) {
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    const NkUiDrawList *draw = NULL;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    *out_ui = ui;
+    if (ui == NULL) return NULL;
+    set_test_viewport(ui, (int)model->logical_width, (int)model->logical_height);
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, model);
+        draw = end_frame(ui);
+    }
+    return draw;
+}
+
+/* The text runs in `draw` that hold `needle`, shown or not. */
+static size_t draw_runs_holding(const NkUiDrawList *draw, const char *needle) {
+    const size_t needle_length = strlen(needle);
+    size_t count = 0u;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiTextRun *run = (const NkUiTextRun *)draw->cmd[i].custom;
+        if (draw->cmd[i].kind != NK_UI_DRAW_TEXT || run == NULL) continue;
+        for (size_t at = 0u; at + needle_length <= run->length; ++at) {
+            if (memcmp(run->text + at, needle, needle_length) == 0) {
+                ++count;
+                break;
+            }
+        }
+    }
+    return count;
+}
+
+/* #4797: a warning about the settings file (here the one a corrupt file leaves) tells the
+   player that changes are not saved, so every Settings page shows it once, not only the pages
+   with a notice line of their own. LICENSE_DOC is the last page. */
+static void test_settings_notice_on_every_page(void) {
+    static const char k_notice[] = "Settings file is corrupt; defaults restored.";
+    for (int page = PLAYER_UI_SETTINGS_PAGE_MAIN; page <= PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+         ++page) {
+        PlayerUiSettingsModel model;
+        NkUi *ui = NULL;
+        char message[96];
+        memset(&model, 0, sizeof(model));
+        model.page = (PlayerUiSettingsPage)page;
+        model.notice = k_notice;
+        model.logical_width = 1280.0f;
+        model.logical_height = 800.0f;
+        (void)snprintf(message, sizeof(message),
+                       "Settings page %d shows the settings-file warning once", page);
+        {
+            const NkUiDrawList *draw = settings_model_layout(&model, &ui);
+            CHECK(draw_shows(draw, "Settings file is corrupt") &&
+                      draw_runs_holding(draw, "Settings file is corrupt") == 1u,
+                  message);
+        }
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+}
+
+/* #4829: the Cheat database page draws what is installed, then what the last try did, then its
+   code as a detail: read from the drawn text, so the check fails if the page stops drawing a
+   line the app state still holds. The words are player_state.c's. */
+static void test_cheat_db_page_draws_its_status(void) {
+    const NkUiId installed = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u + 0x7D0u);
+    const NkUiId status = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u + 0x7D1u);
+    const NkUiId detail = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u + 0x7D8u);
+    PlayerUiSettingsModel model;
+    const NkUiDrawList *draw;
+    NkUi *ui = NULL;
+    memset(&model, 0, sizeof(model));
+    model.page = PLAYER_UI_SETTINGS_PAGE_CHEAT_DB;
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    draw = settings_model_layout(&model, &ui);
+    CHECK(draw_text_is(draw, installed, "Not installed yet.") && !draw_shows(draw, "Detail:"),
+          "with nothing installed or tried, the page says so and shows no result or detail");
+    if (ui != NULL) nk_ui_destroy(ui);
+
+    model.cheat_db_installed = "2026-12-18";
+    model.cheat_db_status = "Cheats added for 1 game. All start off.";
+    model.cheat_db_status_ok = true;
+    draw = settings_model_layout(&model, &ui);
+    CHECK(draw_text_is(draw, installed, "Installed on 2026-12-18.") &&
+              draw_text_is(draw, status, "Cheats added for 1 game. All start off.") &&
+              !draw_shows(draw, "Detail:"),
+          "after a download the page draws the installed day and the success line");
+    if (ui != NULL) nk_ui_destroy(ui);
+
+    model.cheat_db_status = "That file isn't a cheat database. Nothing was changed.";
+    model.cheat_db_status_ok = false;
+    model.cheat_db_detail = "CHEAT_DB_NOT_A_DATABASE: no _S line";
+    draw = settings_model_layout(&model, &ui);
+    CHECK(draw_text_is(draw, installed, "Installed on 2026-12-18.") &&
+              draw_text_is(draw, status, "That file isn't a cheat database. Nothing was changed.") &&
+              draw_text_is(draw, detail, "Detail: CHEAT_DB_NOT_A_DATABASE: no _S line"),
+          "after a refusal the page draws the installed day, the refusal and its code as a detail");
+    if (ui != NULL) nk_ui_destroy(ui);
+}
+
+/* #5068: on a device Online play's row is named "Online play (Experimental)", so a host that fits
+   on the button beside "Online play" may not fit beside that name. The button reads "On" and the
+   host moves to the row's sentence where it does not fit beside the name the row shows. */
+static bool online_page_host_on_button(NkHostKind host, const char *server, const char *button) {
+    PlayerUiSettingsModel model;
+    char value[128];
+    static char dump[262144];
+    NkUi *ui = NULL;
+    bool on_button = false;
+    memset(&model, 0, sizeof(model));
+    model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
+    model.host = host;
+    model.nickname = "Player";
+    model.online_play = true;
+    model.online_play_server = server;
+    (void)snprintf(value, sizeof value, "On (%s)", server);
+    model.online_play_row_value = value;
+    model.logical_width = 1280.0f;
+    model.logical_height = 720.0f;
+    if (settings_model_layout(&model, &ui) != NULL && nk_ui_dump(ui, dump, sizeof(dump)) > 0u) {
+        on_button = strstr(dump, button) != NULL;
+    }
+    if (ui != NULL) nk_ui_destroy(ui);
+    return on_button;
+}
+
+static void test_online_play_device_row_measures_its_own_name(void) {
+    /* Wide enough to leave "Online play (Experimental)" and narrow enough to fit beside
+       "Online play", at 1280 x 720 with the test font. */
+    static const char k_host[] = "league-relay.test";
+    CHECK(online_page_host_on_button(NK_HOST_WINDOWS, k_host,
+                                     "\"ONLINE PLAY: ON (LEAGUE-RELAY.TEST)\""),
+          "on a PC the host fits on the button beside Online play");
+    CHECK(online_page_host_on_button(NK_HOST_ANDROID, k_host,
+                                     "\"ONLINE PLAY (EXPERIMENTAL): ON\"") &&
+              !online_page_host_on_button(NK_HOST_ANDROID, k_host, "(LEAGUE-RELAY"),
+          "on a device the same host leaves the button, which reads On beside its longer name");
+}
+
 static void test_online_play_list_heading_gaps(void) {
     static const struct { int w; int h; } sizes[] = {{960, 540}, {1280, 720}};
     static const int text_sizes[] = {100, 125, 150};
@@ -17876,8 +18027,9 @@ static void test_nickname_keyboard(void) {
                   dump_flow_case(FLOW_NICKNAME_REFUSED, dump, sizeof(dump)) &&
                   strstr(dump, "Use 1 to 32 letters.") != NULL &&
                   strstr(dump, "count more.") != NULL &&
-                  strstr(dump, "A nickname is 1 to 32 bytes") == NULL,
-              "a refused nickname shows the short refusal sentence");
+                  strstr(dump, "A nickname is 1 to 32 bytes") == NULL &&
+                  strstr(dump, "3 / 32 bytes") != NULL,
+              "a nickname of spaces alone is refused with the short refusal sentence");
         CHECK(dump_flow_case(FLOW_NICKNAME_FIRST, dump, sizeof(dump)) &&
                   strstr(dump, "Use 1 to 32 letters") == NULL,
               "the first-launch nickname prompt shows no refusal before one happens");
@@ -18840,6 +18992,9 @@ int main(int argc, char **argv) {
     test_disc_cards();
     test_input_guides();
     test_settings_pages();
+    test_settings_notice_on_every_page();
+    test_cheat_db_page_draws_its_status();
+    test_online_play_device_row_measures_its_own_name();
     test_display_settings_reach_the_design_system();
     test_accessibility_settings_reach_the_design_system();
     test_controller_and_developer_log_pages();

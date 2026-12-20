@@ -5564,7 +5564,9 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn(self.NICKNAME_KEY_Q, self.focus_trail(again),
                          "the prompt does not come back after Done with nothing typed")
 
-        old = {"nickname": "Old name", "nickname_asked": True}
+        # fps_cap marks the file as the settings the run reads back, so the saved nickname is
+        # read even when nothing is written (#4911).
+        old = {"nickname": "Old name", "nickname_asked": True, "fps_cap": 0}
         settings_run = self.next_ui_run(
             "online-settings",
             ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS + ("PAD_DPAD_DOWN", "PAD_SOUTH", "WAIT_MS=100",
@@ -5575,8 +5577,10 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.focus_trail(settings_run)[-1], self.SETTINGS_NICKNAME,
                          "Settings Done with nothing typed closes the editor")
         saved_settings = settings_run["settings"]
-        kept = saved_settings.get("nickname") if isinstance(saved_settings, dict) else old["nickname"]
-        self.assertEqual(kept, "Old name", "Settings Done with nothing typed keeps the nickname")
+        self.assertIsInstance(saved_settings, dict, "the settings file is read back")
+        assert isinstance(saved_settings, dict)
+        self.assertEqual(saved_settings.get("nickname"), "Old name",
+                         "Settings Done with nothing typed keeps the nickname")
 
         spaces_first = self.next_ui_run(
             "nickname-prompt", ("WAIT_MS=300", "TEXT=   ", "KEY_RETURN", "WAIT_MS=200"))

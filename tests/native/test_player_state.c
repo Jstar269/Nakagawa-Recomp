@@ -25887,6 +25887,37 @@ static void test_achievement_badge_cache(void) {
  * runtime (repeat_launch_child_mode). The old per-game folders are made here; every step goes
  * through nk_launch_start or player_app_launch_game, the production path. */
 
+/* #4844: whether every boolean that is true in a parsed settings file, at any depth, has its
+   key in `listed`; names each one that is not. Read from the parsed file, so how the writer
+   spaces "key": true does not matter. An array's items take the array's key. */
+static bool settings_true_booleans_listed(const NkJsonNode *node, const char *key,
+                                          const char *const *listed, size_t listed_count) {
+    bool ok = true;
+    if (node == NULL) return true;
+    if (nk_json_is_bool(node)) {
+        bool on = false;
+        if (!nk_json_get_bool(node, &on) || !on) return true;
+        for (size_t k = 0; key != NULL && k < listed_count; ++k) {
+            if (strcmp(listed[k], key) == 0) return true;
+        }
+        fprintf(stderr, "a fresh settings file turns %s on\n", key != NULL ? key : "(no key)");
+        return false;
+    }
+    if (nk_json_is_object(node)) {
+        for (size_t i = 0; i < node->u.obj.count; ++i) {
+            ok = settings_true_booleans_listed(node->u.obj.members[i].val,
+                                               node->u.obj.members[i].key, listed,
+                                               listed_count) && ok;
+        }
+    } else if (nk_json_is_array(node)) {
+        for (size_t i = 0; i < nk_json_array_count(node); ++i) {
+            ok = settings_true_booleans_listed(nk_json_array_get(node, i), key, listed,
+                                               listed_count) && ok;
+        }
+    }
+    return ok;
+}
+
 static void memstick_stock_game(const char *root, NkGameEntry *game) {
     const char sep = nk_platform_path_separator();
     NkTitleEntrySnapshot title = {0};
@@ -33118,32 +33149,29 @@ int main(int argc, char **argv) {
             assert(s_app2->settings.online_play_consent[0] == '\0');
             assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
             char *fresh_file = read_text_file(test_settings_path);
-            assert(strstr(fresh_file, "\"news_area_version\": 1,") != NULL);
+            /* Read with the project's JSON reader (#4844): the checks hold however the writer
+               spaces its output. */
+            NkJsonNode *fresh = fresh_file != NULL
+                ? nk_json_parse(fresh_file, strlen(fresh_file), NULL, 0) : NULL;
+            int64_t news_area_version = 0;
+            assert(fresh != NULL && nk_json_is_object(fresh));
+            assert(nk_json_get_int64(nk_json_obj_get(fresh, "news_area_version"),
+                                     &news_area_version) && news_area_version == 1);
             for (size_t k = 0; k < sizeof(network_options) / sizeof(network_options[0]); ++k) {
-                char want[96];
-                int wrote = snprintf(want, sizeof(want), "\"%s\": false", network_options[k].key);
-                assert(wrote > 0 && (size_t)wrote < sizeof(want));
-                if (network_options[k].on || strstr(fresh_file, want) == NULL) {
+                bool saved_on = true;
+                if (network_options[k].on ||
+                    !nk_json_get_bool(nk_json_obj_get(fresh, network_options[k].key), &saved_on) ||
+                    saved_on) {
                     fprintf(stderr, "network option %s is not off in a fresh settings file\n",
                             network_options[k].key);
                     assert(!"a network option is not off by default");
                 }
             }
-            for (const char *hit = fresh_file; (hit = strstr(hit, "\": true")) != NULL; hit += 7) {
-                const char *key = hit;
-                size_t key_length;
-                bool listed = false;
-                while (key > fresh_file && key[-1] != '"') --key;
-                key_length = (size_t)(hit - key);
-                for (size_t k = 0; k < sizeof(on_by_default) / sizeof(on_by_default[0]); ++k) {
-                    if (strlen(on_by_default[k]) == key_length &&
-                        strncmp(on_by_default[k], key, key_length) == 0) listed = true;
-                }
-                if (!listed) {
-                    fprintf(stderr, "a fresh settings file turns %.*s on\n", (int)key_length, key);
-                    assert(!"a boolean is on by default and not listed in on_by_default");
-                }
+            if (!settings_true_booleans_listed(fresh, NULL, on_by_default,
+                                               sizeof(on_by_default) / sizeof(on_by_default[0]))) {
+                assert(!"a boolean is on by default and not listed in on_by_default");
             }
+            nk_json_free(fresh);
             free(fresh_file);
         }
         write_text_file(test_settings_path,
