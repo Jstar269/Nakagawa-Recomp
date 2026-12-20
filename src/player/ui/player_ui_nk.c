@@ -2641,8 +2641,7 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
            as details. */
         model.message = launch_readiness ? error->message
             : (error->boundary_text[0] != '\0' ? error->boundary_text : error->message);
-        model.details = error->details[0] != '\0' ? error->details
-            : (launch_readiness ? error->boundary_text : "");
+        model.details = player_error_card_details(error);
         model.log_path = error->log_file_path;
         model.recovery_label = error->recovery_action_label;
         model.logical_width = scale.logical_w;
