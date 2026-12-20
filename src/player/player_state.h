@@ -412,13 +412,20 @@ typedef struct {
     int part[PLAYER_PART_COUNT];
 } PlayerEnhancedSettings;
 
-/* One title's choice, saved only while it differs from the library somewhere. */
+typedef enum {
+    PLAYER_ACE_OFFER_NONE,
+    PLAYER_ACE_OFFER_PENDING,
+    PLAYER_ACE_OFFER_SHOWN
+} PlayerAceOffer;
+
+/* A title's own choices and whether it has had its introduction to Ace. */
 typedef struct {
     char key[PLAYER_DISC_ID_KEY_LEN];
     PlayerPlayMode mode;
     int part[PLAYER_PART_COUNT];   /* -1 follows the library, else one of the part's values */
     /* Ace's own parts, each -1 (on, the default) or 0 (off for this title). */
     int logic_60;                  /* the title's 60 FPS game logic package */
+    PlayerAceOffer ace_offer;
 } PlayerTitlePlay;
 
 /* A title's texture pack (docs/ENHANCEMENT_CONTRACT.md 10.12): the folder the player chose for it,
@@ -515,7 +522,6 @@ typedef struct {
     NkNetworkMode network_mode; /* reserved master switch; offline is the only mode today */
     /* Online and developer options (docs/ONLINE_FEATURES.md). Each shipped online feature
        has its own opt-in. The reserved network_mode remains offline. */
-    bool online_mode;      /* legacy setting, off by default */
     bool online_news;      /* About news card, off by default */
     bool online_reports;   /* reserved for in-player reports, off by default */
     bool developer_mode;   /* shows the developer log panel (F12, Select + R) */
@@ -801,6 +807,11 @@ typedef struct {
     char title[128];
     char message[512];
     char details[PLAYER_ERROR_DETAILS_MAX];
+    /* Copy details only, never drawn on the card: where the by-hand steps for this card are
+       ("" for none). The report prints it as its "Steps:" line. */
+    char report_steps[96];
+    /* The card's Details box stays empty: the code and the steps are in Copy details only. */
+    bool card_without_details;
     char recovery_action_label[64];
     PlayerView return_view;
     bool pick_again; /* Open the disc picker after returning to return_view. */
@@ -840,7 +851,7 @@ typedef struct {
 
 typedef enum {
     WIZARD_STEP_WELCOME = 0,
-    WIZARD_STEP_ONLINE_OPTIONS, /* online mode and developer mode, both off unless chosen;
+    WIZARD_STEP_ONLINE_OPTIONS, /* developer mode, off unless chosen;
                                    right after Welcome so every first run sees it */
     WIZARD_STEP_SELECT_GAME,
     WIZARD_STEP_INSPECT_VERIFY,
@@ -1358,6 +1369,11 @@ struct PlayerApp {
     /* Local play's last notice (what changed and when it applies), shown as the Local play
        row's sentence on Online and developer; empty when none. */
     char local_play_notice[256];
+    /* Local play and the host (#5103): TURN ON asks the host for what Local play's sockets
+       need (main.c takes the ask, player_host_ask_local_network), and main.c keeps
+       local_network_refused as the host says, while Local play is on. */
+    bool local_network_ask;
+    bool local_network_refused;
     uint64_t launch_time_ms;
     uint64_t boot_event_read_offset;
     /* A named boundary before first_frame, while the title process can still be alive. */
@@ -1602,6 +1618,9 @@ struct PlayerApp {
        running launch. Decides whether a short clean exit ran the game (#306);
        child_window_ready, set earlier by window_ready, drives the start watch. */
     bool child_first_frame;
+    /* The running launch's Local play room is open: the runtime wrote
+       NK_LOCAL_PLAY_ROOM_OPEN_EVENT and not yet the closed line (#4747). */
+    bool local_play_room_open;
     /* Start watch for the running launch (#1290): the first running check was
        logged, the child wrote its first boot event, and the "still no boot
        event" developer-log note was written. Cleared by each launch. */
@@ -2093,6 +2112,10 @@ const char *player_disc_refusal_title(const char *boundary_code);
 /* True when the card leads with its plain message and shows boundary_text as
    details; otherwise boundary_text is the message. */
 bool player_error_leads_with_message(const ErrorState *error);
+/* What the error card's Details box shows: the card's details, else its technical boundary
+   when the card leads with its sentence, else nothing. A card that keeps its code and steps
+   in Copy details only (card_without_details) shows nothing there. */
+const char *player_error_card_details(const ErrorState *error);
 /* "Restart game", "Try again", or NULL when the card has no retry action. */
 const char *player_error_retry_label(const ErrorState *error);
 /* Run the card's retry action. False when it has none or its game is gone.
@@ -2435,6 +2458,9 @@ bool player_app_take_close_confirmation_fallback(PlayerApp *app);
 bool player_app_quit_confirmation_message(const PlayerApp *app, char *out,
                                           size_t out_size);
 bool player_app_boot_event_is_window_ready(const char *line);
+/* True while the running game hosts an open Local play room: its launch asked to host and the
+   runtime has reported the room open and not closed (#4747). */
+bool player_app_local_play_hosting(const PlayerApp *app);
 bool player_app_child_window_ready(PlayerApp *app);
 /* Fit a requested client rectangle into a display. `usable` is the display's
  * usable bounds and `frame` the window decoration, so the client area is
@@ -2542,6 +2568,9 @@ bool player_game_has_timing_package(const GameRecord *game);
 
 /* Enhanced's part `part` (PLAYER_PART_*), or NULL past the last. */
 const PlayerEnhancedPartInfo *player_enhanced_part(int part);
+/* Whether part `part` is Experimental: its row carries the "Experimental" tag beside its name,
+   as an Ace-only part's carries "Ace only" (#5067). */
+bool player_enhanced_part_experimental(int part);
 /* The row's word for a part's value ("16x", "On", "Off"); "Off" for a value the part does not
  * have. */
 const char *player_enhanced_part_label(int part, int value);
@@ -2580,10 +2609,9 @@ const char *player_ssaa_sentence(int value, int render_scale);
 /* A title that launches its enhanced 60 FPS build (GameRecord.enhancement_package_id set) calls
  * this with logic_60 true. An Enhanced or Ace launch then runs as Ace with its 60 FPS game logic
  * (the session flag on a title on Enhanced included), and smooth motion is off for it whatever
- * the settings say. The two may be stacked by contract (docs/ENHANCEMENT_CONTRACT.md section
- * 10.5), but this build's smooth motion interpolates only a 30 Hz source (section 10.6); the item
- * that adds interpolation above 30 Hz removes this limit. The other parts are untouched, and an
- * Authentic resolution stays off. */
+ * the settings say (docs/ENHANCEMENT_CONTRACT.md section 10.5): this build's smooth motion
+ * interpolates only a 30 Hz source (section 10.6), and the item that interpolates a 60 Hz one is
+ * #5196. The other parts are untouched, and an Authentic resolution stays off. */
 void player_play_apply_logic_60(PlayerPlayResolved *play, bool logic_60);
 /* The resolved Ace line for a session: "off", or "v1;tier=enhanced;af=16;text=on;readout=off;
  * notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off" (tier=ace for Ace; smooth=match is never written).
@@ -2664,6 +2692,11 @@ void player_app_cycle_enhanced_part(PlayerApp *app, int part);
  * off for as long as it is chosen. */
 void player_app_cycle_title_play_mode(PlayerApp *app, int game_index);
 PlayerPlayMode player_app_title_play_mode(const PlayerApp *app, int game_index);
+/* Whether the title's Ace offer waits to be seen (a clean play recorded it, #4263). */
+bool player_app_ace_offer_pending(const PlayerApp *app, int game_index);
+/* Records the pending offer as shown, once the player has seen it
+   (player_ui_title_offer_seen); true when it was pending and the title is not in Ace. */
+bool player_app_take_ace_offer(PlayerApp *app, int game_index);
 /* A title's part: Library default, then each of the part's values, then Library default. */
 void player_app_cycle_title_part(PlayerApp *app, int game_index, int part);
 /* Sets the library part to `value_index`, or a title part to its index; -1 clears a title's
@@ -3550,6 +3583,11 @@ void player_app_prereq_fail(PlayerApp *app, const char *code,
 /* The build tools download's fetcher did not start (package_builder_start_prerequisite_fetch
  * failed on the session): the card's sentence and code come from the session. */
 void player_app_prereq_start_failed(PlayerApp *app, const PackageBuildSession *session);
+/* Starts the build tools download's fetcher on the build session, as main.c does once the
+ * tools are known to be missing. False when it did not start; a card then says why. */
+bool player_app_prereq_start_fetch(PlayerApp *app, const char *python_path,
+                                   const char *cli_path, const char *data_root,
+                                   const char *log_dir);
 void player_app_prereq_retry(PlayerApp *app);
 void player_app_prereq_cancel(PlayerApp *app);
 void player_app_prereq_finish_cancel(PlayerApp *app);
@@ -3682,7 +3720,6 @@ void player_app_set_build_error(
 
 /* Online and developer options. None of these opens a connection: they record
    the user's choice for the online features docs/ONLINE_FEATURES.md plans. */
-void player_app_set_online_mode(PlayerApp *app, bool on);
 void player_app_toggle_online_feature(PlayerApp *app, int feature); /* 0 news, 1 reports */
 void player_app_toggle_update_check_at_start(PlayerApp *app);
 /* Discord status (#2259). The switch stays off while nk_discord_available() is false. */
@@ -3765,6 +3802,11 @@ bool player_app_local_play_card_host(PlayerApp *app);
 bool player_app_local_play_turn_on(PlayerApp *app);
 /* Whether a game launched now uses Local play: on, with consent for the address. */
 bool player_app_local_play_consented(const PlayerSettings *settings);
+/* Whether TURN ON asked the host for Local play's network since the last call; clears the ask. */
+bool player_app_take_local_network_ask(PlayerApp *app);
+/* The sentence Local play's row shows while it is on and the host refuses its network
+   (local_network_refused), else NULL. */
+const char *player_app_local_play_blocked_text(const PlayerApp *app);
 /* The wizard's options step: skipping keeps both switches off. */
 void player_app_wizard_skip_options(PlayerApp *app);
 

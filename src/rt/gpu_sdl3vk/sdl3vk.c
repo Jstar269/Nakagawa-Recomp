@@ -4514,7 +4514,7 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
  * detector's class (59.94 Hz when there is none, which is every title with Ace off). It is sent
  * again when the rate changes and when the window changes (the surface replacement of #360 gives
  * SDL a new ANativeWindow). SDL 3.4.22 has no call for it, so it is the NDK's, found at run time
- * because the project's minSdk is 29. A zero return means the system took the request, not that
+ * because a title library links for API 29. A zero return means the system took the request, not that
  * the display switched: dumpsys shows the mode.
  *
  * Performance hint. An APerformanceHint session (Android 13, API 33; no permission) for this
