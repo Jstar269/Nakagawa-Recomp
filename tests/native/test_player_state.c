@@ -949,6 +949,14 @@ static void test_placeholder_spawn_guard_tells_a_program_apart(void) {
                                                NK_PROCESS_PRIORITY_LOW, &process));
     assert(g_tool_spawn_probes == 2u && !process.is_active);
     g_tool_spawn_probe = NULL;
+#if defined(__ANDROID__)
+    /* With the guard allowing it, Android must still reject an executable outside its tool directory. */
+    assert(!nk_platform_spawn_tool(missing, argv, NULL, NULL, NULL, &process));
+    assert(process.spawn_error == EACCES && !process.is_active);
+    assert(!nk_platform_spawn_tool_at_priority(missing, argv, NULL, NULL, NULL,
+                                               NK_PROCESS_PRIORITY_LOW, &process));
+    assert(process.spawn_error == EACCES && !process.is_active);
+#endif
     puts("[PLAYER_STATE_TEST] Both tool spawn entry points consult the fixture guard PASS");
     printf("[PLAYER_STATE_TEST] placeholder programs are told apart from this host's programs PASS\n");
 }

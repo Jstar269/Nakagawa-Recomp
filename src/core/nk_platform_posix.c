@@ -1856,6 +1856,12 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
                                         NkProcessHandle *out_process) {
     if (!executable_path || !out_process) return false;
     memset(out_process, 0, sizeof(*out_process));
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (!nk_launch_test_spawn_allowed(executable_path)) {
+        out_process->spawn_error = EACCES;
+        return false;
+    }
+#endif
     char tool_dir[NK_MAX_PATH];
     if (!nk_platform_get_tool_dir(tool_dir, sizeof(tool_dir)) ||
         !nk_platform_path_is_tool_in_dir(tool_dir, executable_path)) {
