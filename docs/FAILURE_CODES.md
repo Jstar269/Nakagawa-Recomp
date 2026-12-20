@@ -106,7 +106,7 @@ outcomes exit zero. A refusal reports zero committed fonts and exits nonzero fro
 
 | Code | Where | Meaning |
 | --- | --- | --- |
-| `CONTEXT_REQUIRED` | decrypt, player | The file is bound to the console that installed it (its fuse ID), which Nakagawa cannot take, so it is refused. |
+| `CONTEXT_REQUIRED` | decrypt, player | The file is bound to the console that installed it (its fuse ID). It is refused unless your own PSP's Fuse ID is in `<user data>/keys/console_fuse_id.json` ([Console-bound content](SETUP.md#console-bound-content-your-psps-fuse-id)); the PGD and PSP-EDAT readers don't use that file yet. |
 | `DECOMPRESS_FAILURE` | decrypt, player | The decrypted payload does not decompress; the file looks damaged or changed. |
 | `DISC_DECRYPT_MEMBER_MISSING` | decrypt | An encrypted file found on the disc image was gone when the tools came to decrypt it: the image changed or was cut short during the run. The disc's other files are still decrypted. |
 | `FIRMWARE_OUT_OF_SCOPE` | decrypt, player | The file is PSP system software, is read from the `PSP_GAME/SYSDIR/UPDATE` folder of a disc image, is a loose file or package whose module header declares the VSH (system menu) attribute, or carries a tag firmware uses and is not one of the game's own library modules read from `PSP_GAME/USRDIR` of its disc image ([Encrypted executables](SETUP.md#encrypted-executables)). Nakagawa refuses such a file before any key is read. The Experimental updater font importer runs separately ([Your own firmware](SETUP.md#your-own-firmware)). |

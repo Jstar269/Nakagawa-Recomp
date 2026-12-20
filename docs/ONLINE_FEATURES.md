@@ -22,6 +22,8 @@ for the hosts and data each feature uses.
   string `NakagawaRecomp/UpdateCheck`, with no version or system details.
 - **Game data never leaves the PC.** No game code, game data, decrypted module, package, save, guest memory or
   capture is ever uploaded (`AGENTS.md`, section 5). A report sends only the fields the user sees in its preview.
+  The same holds for your PSP's Fuse ID, if you add it for console-bound content: it stays in its private file and
+  no log, report or request carries it ([Console-bound content](SETUP.md#console-bound-content-your-psps-fuse-id)).
 - **Offline stays complete.** The library, local problem reports and games work with the opt-in features off.
   Network failures never block the library or a game.
 - **Games stay offline.** The PSP network services a game calls stay fail-closed. Only the separate opt-in
