@@ -2069,7 +2069,8 @@ void player_app_set_folder_open_error(PlayerApp *app, const char *path, const ch
    is: the caller runs the single-file path it always has. Of several, the disc images (.iso,
    .cso, .zso, .chd, .pbp) are queued and the rest are skipped; drop_notice says which, once.
    player_app_drop_take then hands the queued images out one at a time, oldest first, and
-   returns false when none is left. A queue is cleared with its summary when the library is
+   returns false when none is left, and while a drop is still arriving: a batch is taken only
+   whole, after player_app_drop_finish has filtered it (#4989). A queue is cleared with its summary when the library is
    left with nothing queued. A path too long for a queue slot (the player reads no path of
    NK_MAX_PATH bytes or more, the file picker's limit too) is never queued and never
    truncated: a lone one is refused by player_app_drop_show_refusal (the picker's
