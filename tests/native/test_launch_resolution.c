@@ -3312,7 +3312,8 @@ static bool run_log_file_is(const char *path, const char *bytes) {
 /* --keep-run-log-child <mode> <events> <log_dir> <marker>: one keep in a process of its own,
    exit 0 when it kept the log and 1 when it did not. "run" just keeps; "pause" writes the
    marker at the publish point and waits there to be killed; "hold" opens its staging file at
-   the publish point, without delete sharing, until the keep returns. */
+   the publish point, without delete sharing, until the keep returns; "identity-first",
+   "identity-second" and "identity-both" fail that read of the staging file's identity. */
 static const char *s_run_log_child_marker;
 static FILE *s_run_log_child_stage;
 
@@ -8599,9 +8600,6 @@ int main(int argc, char **argv) {
     assert(session.memstick_root[0] != 0);
     assert(strcmp(session.memstick_root, "saves") != 0);
     assert(nk_platform_dir_exists(session.memstick_root));
-#if defined(NK_LAUNCH_TEST_SEAMS)
-    expect_derived_memstick_refused("per-disc fallback", &session, &game, root1);
-#endif
 
     /* 2b. An inherited SR_MEMSTICK is honoured, so a wrapper can redirect a launched title. */
     {
@@ -8945,6 +8943,8 @@ int main(int argc, char **argv) {
     assert(strstr(session.memstick_root, "memstick") != NULL);
 #if defined(NK_LAUNCH_TEST_SEAMS)
     expect_derived_memstick_refused("staged copy", &session, &game, base);
+#else
+    printf("[LAUNCH_TEST] staged copy refusal: NOT_RUN (built without NK_LAUNCH_TEST_SEAMS)\n");
 #endif
 
     write_valid_elf(staged_eboot, 0x08811000u, 0x08811000u);
@@ -9473,6 +9473,8 @@ int main(int argc, char **argv) {
 #if defined(NK_LAUNCH_TEST_SEAMS)
     assert(ends_with(session.memstick_root, "legacy-ms"));
     expect_derived_memstick_refused("catalog folder", &session, &game, root17);
+#else
+    printf("[LAUNCH_TEST] catalog folder refusal: NOT_RUN (built without NK_LAUNCH_TEST_SEAMS)\n");
 #endif
     nk_title_catalog_clear_overlay();
     remove(legacy_exe);

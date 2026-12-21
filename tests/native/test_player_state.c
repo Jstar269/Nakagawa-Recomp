@@ -26615,39 +26615,52 @@ static void test_memstick_stock_entry(const char *self) {
 
     assert(nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)));
     assert(native_test_path_within(saves, root));
-    assert(nk_platform_mkdir_p(saves));
+    char own[NK_MAX_PATH + 32];
+    snprintf(own, sizeof(own), "%s%c%s", saves, sep, game.disc_id);
+    native_test_set_env("SR_MEMSTICK", "");
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) && defined(NK_SAVES_TEST_SEAMS)
+    {
+        /* #4732: a package launch's two derived roots, the shared stick and, where the game
+           cannot hold the stick's lock, the game's own folder. Each is refused before that
+           folder is made. */
+        NkMemstickPaths initial_paths;
+        static NkLaunchSession refused;
+        assert(nk_memstick_layout_paths(saves, &initial_paths));
+        const struct { const char *name; const char *folder; int holds_lock; } derived[] = {
+            { "package shared", initial_paths.stick, 1 },
+            { "per-disc fallback", own, 0 },
+        };
+        for (size_t i = 0; i < sizeof(derived) / sizeof(derived[0]); i++) {
+            char selected[NK_MAX_PATH * 2];
+            assert(nk_platform_path_is_absolute(derived[i].folder));
+            assert(nk_platform_path_missing(derived[i].folder));
+            /* POSIX realpath needs the folder to exist. The launch check uses its spelling
+               before creation on that host. */
+            const char *candidate = nk_platform_absolute_path(derived[i].folder, selected,
+                                                               sizeof(selected))
+                ? selected : derived[i].folder;
+            nk_launch_test_set_title_holds_lock(derived[i].holds_lock);
+            nk_launch_test_set_memstick_volume_root(candidate);
+            NkResult result = nk_launch_prepare_session(&refused, &game, root);
+            nk_launch_test_set_memstick_volume_root(NULL);
+            nk_launch_test_set_title_holds_lock(-1);
+            assert(result == NK_ERROR_MEMSTICK_ROOT_REFUSED);
+            assert(refused.package_launch && refused.memstick_root[0] == '\0');
+            assert(refused.shared_stick_deferred == (derived[i].holds_lock == 0));
+            assert(strstr(refused.last_error, "top folder of a whole drive") != NULL);
+            assert(nk_platform_path_missing(derived[i].folder));
+            printf("[PLAYER_STATE_TEST] %s Memory Stick root refused\n", derived[i].name);
+        }
+    }
+#else
+    printf("[PLAYER_STATE_TEST] derived Memory Stick refusals: NOT_RUN (built without "
+           "NK_PLAYER_STATE_TEST_SEAMS and NK_SAVES_TEST_SEAMS)\n");
+#endif
     /* The shared stick uses the real saves path. The per-game folder may use a TEMP alias. */
     char real_saves[NK_MAX_PATH];
     assert(nk_platform_real_path(saves, real_saves, sizeof(real_saves)));
     NkMemstickPaths paths;
     assert(nk_memstick_layout_paths(real_saves, &paths));
-
-    char own[NK_MAX_PATH + 32];
-    snprintf(own, sizeof(own), "%s%c%s", saves, sep, game.disc_id);
-    native_test_set_env("SR_MEMSTICK", "");
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
-    {
-        NkMemstickPaths initial_paths;
-        char selected[NK_MAX_PATH * 2];
-        static NkLaunchSession refused;
-        assert(nk_memstick_layout_paths(saves, &initial_paths));
-        assert(nk_platform_path_is_absolute(initial_paths.stick));
-        assert(!nk_platform_dir_exists(initial_paths.stick));
-        /* POSIX realpath needs the folder to exist. The launch check uses its spelling
-           before creation on that host. */
-        const char *candidate = nk_platform_absolute_path(initial_paths.stick, selected,
-                                                           sizeof(selected))
-            ? selected : initial_paths.stick;
-        nk_launch_test_set_memstick_volume_root(candidate);
-        NkResult result = nk_launch_prepare_session(&refused, &game, root);
-        nk_launch_test_set_memstick_volume_root(NULL);
-        assert(result == NK_ERROR_MEMSTICK_ROOT_REFUSED);
-        assert(refused.package_launch && refused.memstick_root[0] == '\0');
-        assert(strstr(refused.last_error, "top folder of a whole drive") != NULL);
-        assert(!nk_platform_dir_exists(initial_paths.stick));
-        printf("[PLAYER_STATE_TEST] package shared Memory Stick root refused\n");
-    }
-#endif
     native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", report);
     native_test_set_env("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
     native_test_set_env("NK_REPEAT_LAUNCH_ABORT", "");
