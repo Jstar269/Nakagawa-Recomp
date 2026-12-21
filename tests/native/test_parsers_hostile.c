@@ -26,6 +26,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <pthread.h>
 #include <unistd.h>
 #endif
 #include "nk_types.h"
@@ -2625,6 +2626,110 @@ static void stage_one(const char *test_dir, const char *tag, const char *member,
     remove(iso_path);
 }
 
+#ifndef _WIN32
+/* #3427: staging recurses once per directory level. With the 64 KiB copy buffer and the host
+ * path arrays in the recursive frame (about 78 KiB per level under gcc -O2), a content root
+ * nested to the depth limit needs more than a macOS secondary thread's 512 KiB stack. The disc
+ * below nests 14 directories under PSP_GAME/USRDIR/DATA, each at its own LBA, with one file at
+ * the bottom, and stages it on a thread with a 512 KiB stack. */
+typedef struct {
+    const char *iso_path;
+    const char *host_root;
+    NkResult result;
+} DeepStageJob;
+
+static void *deep_stage_thread(void *arg) {
+    DeepStageJob *job = (DeepStageJob *)arg;
+    const char *roots[] = { "DATA" };
+    job->result = nk_iso_extract_game(job->iso_path, job->host_root, roots, 1, NULL, NULL);
+    return NULL;
+}
+
+static void test_iso_stage_deep_tree_fits_small_stack(const char *test_dir) {
+    enum { NESTED = 14 };
+    const size_t sector_size = 2048;
+    const uint32_t first_nested = 24;
+    const size_t image_size = (size_t)(first_nested + NESTED) * sector_size;
+    uint8_t *image = (uint8_t *)calloc(image_size, 1);
+    assert(image != NULL);
+    uint8_t *pvd = image + 16u * sector_size;
+    pvd[0] = 1;
+    memcpy(pvd + 1, "CD001", 5);
+    pvd[6] = 1;
+    write_both_endian_test(pvd + 158, 17);
+    pvd[181] = 0x02;
+    write_both_endian_test(pvd + 166, (uint32_t)sector_size);
+    const uint8_t dot[] = { 0 }, dotdot[] = { 1 };
+    const uint32_t dir = (uint32_t)sector_size;
+    size_t used = 0;
+    uint8_t *sec = image + 17u * sector_size;
+    used = append_iso_record_test(sec, 0, dot, 1, 17, dir, true);
+    used = append_iso_record_test(sec, used, dotdot, 1, 17, dir, true);
+    append_iso_record_test(sec, used, (const uint8_t *)"PSP_GAME", 8, 18, dir, true);
+    sec = image + 18u * sector_size;
+    used = append_iso_record_test(sec, 0, dot, 1, 18, dir, true);
+    used = append_iso_record_test(sec, used, dotdot, 1, 17, dir, true);
+    used = append_iso_record_test(sec, used, (const uint8_t *)"SYSDIR", 6, 19, dir, true);
+    append_iso_record_test(sec, used, (const uint8_t *)"USRDIR", 6, 21, dir, true);
+    sec = image + 19u * sector_size;
+    used = append_iso_record_test(sec, 0, dot, 1, 19, dir, true);
+    used = append_iso_record_test(sec, used, dotdot, 1, 18, dir, true);
+    append_iso_record_test(sec, used, (const uint8_t *)"EBOOT.BIN;1", 11, 20, 5, false);
+    memcpy(image + 20u * sector_size, "EBOOT", 5);
+    sec = image + 21u * sector_size;
+    used = append_iso_record_test(sec, 0, dot, 1, 21, dir, true);
+    used = append_iso_record_test(sec, used, dotdot, 1, 18, dir, true);
+    append_iso_record_test(sec, used, (const uint8_t *)"DATA", 4, 22, dir, true);
+    memcpy(image + 23u * sector_size, "payload", 7);
+    /* DATA (22) holds D1 (24), D1 holds D2 (25), ... D14 (37) holds X.BIN (23). */
+    uint32_t parent = 21, self = 22;
+    for (int level = 0; level <= NESTED; level++) {
+        sec = image + (size_t)self * sector_size;
+        used = append_iso_record_test(sec, 0, dot, 1, self, dir, true);
+        used = append_iso_record_test(sec, used, dotdot, 1, parent, dir, true);
+        if (level < NESTED) {
+            char name[8];
+            int n = snprintf(name, sizeof(name), "D%d", level + 1);
+            uint32_t child = first_nested + (uint32_t)level;
+            append_iso_record_test(sec, used, (const uint8_t *)name, (uint8_t)n, child, dir, true);
+            parent = self;
+            self = child;
+        } else {
+            append_iso_record_test(sec, used, (const uint8_t *)"X.BIN;1", 7, 23, 7, false);
+        }
+    }
+    const char sep = nk_platform_path_separator();
+    char iso_path[700], host_root[700];
+    snprintf(iso_path, sizeof(iso_path), "%s%cstage_deep.iso", test_dir, sep);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_deep", test_dir, sep);
+    write_test_file(iso_path, image, image_size);
+    free(image);
+
+    DeepStageJob job = { iso_path, host_root, NK_ERROR_IO };
+    pthread_attr_t attr;
+    assert(pthread_attr_init(&attr) == 0);
+    assert(pthread_attr_setstacksize(&attr, 512u * 1024u) == 0);
+    pthread_t thread;
+    assert(pthread_create(&thread, &attr, deep_stage_thread, &job) == 0);
+    assert(pthread_join(thread, NULL) == 0);
+    pthread_attr_destroy(&attr);
+    if (job.result != NK_OK)
+        fprintf(stderr, "[HOSTILE_TEST] deep staging gave %d, expected NK_OK\n", (int)job.result);
+    assert(job.result == NK_OK);
+    char staged[1400];
+    snprintf(staged, sizeof(staged), "%s/DATA/D1/D2/D3/D4/D5/D6/D7/D8/D9/D10/D11/D12/D13/D14/X.BIN",
+             host_root);
+    FILE *f = fopen(staged, "rb");
+    assert(f != NULL);
+    char bytes[8] = { 0 };
+    assert(fread(bytes, 1, sizeof(bytes), f) == 7);
+    fclose(f);
+    assert(memcmp(bytes, "payload", 7) == 0);
+    remove(iso_path);
+    printf("[HOSTILE_TEST] A content root nested 14 deep stages on a 512 KiB stack.\n");
+}
+#endif
+
 static void test_iso_stage_refuses_device_names(const char *test_dir) {
     static const struct {
         const char *member;
@@ -4536,6 +4641,9 @@ int main(void) {
     test_iso_inspect_root_extent_matches_reader(hostile_dir);
     test_iso_inspect_uses_reader_name_rules(hostile_dir);
     test_iso_stage_refuses_device_names(hostile_dir);
+#ifndef _WIN32
+    test_iso_stage_deep_tree_fits_small_stack(hostile_dir);
+#endif
 #if defined(_WIN32) || defined(_WIN64)
     test_iso_readers_refuse_device_paths(hostile_dir);
 #else

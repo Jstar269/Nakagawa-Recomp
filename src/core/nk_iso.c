@@ -3143,56 +3143,21 @@ static void nk_iso_stage_report_alias(const char *child_path, const char *host_p
             "staging stopped.\n", label, kept ? kept_label : "an earlier member of its directory");
 }
 
-static bool nk_iso_stage_walk_callback(const NkIsoDirectoryEntry *entry,
-                                       void *userdata) {
-    NkIsoWalkContext *walk = (NkIsoWalkContext *)userdata;
-    if (!walk || !walk->stage || !entry) return false;
-    size_t ordinal = walk->ordinal++;
-    /* Every staged member becomes a host file or directory under its disc name. The counting
-     * pass walks the same records first, so a device-named member refuses the disc before
-     * anything is written. */
-    if (nk_iso_stage_device_name((const uint8_t *)entry->name, strlen(entry->name))) return false;
-    char child_path[NK_ISO_STAGE_MAX_PATH];
-    int written = walk->relative_prefix[0]
-        ? snprintf(child_path, sizeof(child_path), "%s/%s",
-                   walk->relative_prefix, entry->name)
-        : snprintf(child_path, sizeof(child_path), "%s", entry->name);
-    if (written < 0 || (size_t)written >= sizeof(child_path)) return false;
-    /* Under the "." root a top-level member lands beside the staged EBOOT.BIN and setup's own
-     * EXTRACTED folder. Win32 drops trailing dots and spaces, so "EBOOT.BIN." and "extracted "
-     * name them too; refuse them in the counting pass, before anything is written (#3621). */
-    if (!walk->relative_prefix[0]) {
-        const char *reserved = nk_iso_stage_reserved_name(entry->name, strlen(entry->name));
-        if (reserved) {
-            if (walk->count_only)
-                fprintf(stderr, "[STAGE_RESERVED_NAME] A disc member would be staged as %s, "
-                        "which setup keeps for its own files. Nothing was written.\n", reserved);
-            return false;
-        }
-    }
-    /* A byte-identical duplicate of an earlier member is staged once, through that member, so it
-     * is neither counted nor written here. The directory check already compared its bytes. */
-    if (walk->drop && ordinal < walk->drop_count && walk->drop[ordinal]) return true;
+#if defined(__GNUC__) || defined(__clang__)
+#define NK_ISO_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NK_ISO_NOINLINE __declspec(noinline)
+#else
+#define NK_ISO_NOINLINE
+#endif
 
-    if (entry->is_directory) {
-        NkIsoWalkContext child = *walk;
-        snprintf(child.relative_prefix, sizeof(child.relative_prefix), "%s", child_path);
-        child.depth = walk->depth + 1u;
-        return nk_iso_stage_walk_directory(&child, entry->lba, entry->size,
-                                            child.depth) == NK_OK;
-    }
-
-    NkIsoStageContext *stage = walk->stage;
-    if (walk->count_only) {
-        if (stage->total_files >= NK_ISO_STAGE_MAX_FILES ||
-            stage->total_files == SIZE_MAX ||
-            stage->bytes_total > NK_ISO_STAGE_MAX_BYTES ||
-            entry->size > NK_ISO_STAGE_MAX_BYTES - stage->bytes_total) return false;
-        stage->total_files++;
-        stage->bytes_total += entry->size;
-        return true;
-    }
-
+/* Writes one staged file member. Kept out of nk_iso_stage_walk_callback, and never inlined into
+ * it, so its 64 KiB copy buffer and host path arrays are not in the frame of every directory
+ * level: the walk recurses once per level (up to NK_ISO_MAX_DEPTH) and ran out of a 512 KiB
+ * thread stack with them there (#3427). */
+NK_ISO_NOINLINE static bool nk_iso_stage_copy_member(NkIsoStageContext *stage,
+                                                    const NkIsoDirectoryEntry *entry,
+                                                    const char *child_path) {
     char host_path[NK_ISO_STAGE_MAX_PATH];
     int host_written = snprintf(host_path, sizeof(host_path), "%s%c%s",
                                 stage->host_root, nk_platform_path_separator(),
@@ -3277,6 +3242,60 @@ static bool nk_iso_stage_walk_callback(const NkIsoDirectoryEntry *entry,
         return false;
     }
     return true;
+}
+
+
+static bool nk_iso_stage_walk_callback(const NkIsoDirectoryEntry *entry,
+                                       void *userdata) {
+    NkIsoWalkContext *walk = (NkIsoWalkContext *)userdata;
+    if (!walk || !walk->stage || !entry) return false;
+    size_t ordinal = walk->ordinal++;
+    /* Every staged member becomes a host file or directory under its disc name. The counting
+     * pass walks the same records first, so a device-named member refuses the disc before
+     * anything is written. */
+    if (nk_iso_stage_device_name((const uint8_t *)entry->name, strlen(entry->name))) return false;
+    char child_path[NK_ISO_STAGE_MAX_PATH];
+    int written = walk->relative_prefix[0]
+        ? snprintf(child_path, sizeof(child_path), "%s/%s",
+                   walk->relative_prefix, entry->name)
+        : snprintf(child_path, sizeof(child_path), "%s", entry->name);
+    if (written < 0 || (size_t)written >= sizeof(child_path)) return false;
+    /* Under the "." root a top-level member lands beside the staged EBOOT.BIN and setup's own
+     * EXTRACTED folder. Win32 drops trailing dots and spaces, so "EBOOT.BIN." and "extracted "
+     * name them too; refuse them in the counting pass, before anything is written (#3621). */
+    if (!walk->relative_prefix[0]) {
+        const char *reserved = nk_iso_stage_reserved_name(entry->name, strlen(entry->name));
+        if (reserved) {
+            if (walk->count_only)
+                fprintf(stderr, "[STAGE_RESERVED_NAME] A disc member would be staged as %s, "
+                        "which setup keeps for its own files. Nothing was written.\n", reserved);
+            return false;
+        }
+    }
+    /* A byte-identical duplicate of an earlier member is staged once, through that member, so it
+     * is neither counted nor written here. The directory check already compared its bytes. */
+    if (walk->drop && ordinal < walk->drop_count && walk->drop[ordinal]) return true;
+
+    if (entry->is_directory) {
+        NkIsoWalkContext child = *walk;
+        snprintf(child.relative_prefix, sizeof(child.relative_prefix), "%s", child_path);
+        child.depth = walk->depth + 1u;
+        return nk_iso_stage_walk_directory(&child, entry->lba, entry->size,
+                                            child.depth) == NK_OK;
+    }
+
+    NkIsoStageContext *stage = walk->stage;
+    if (walk->count_only) {
+        if (stage->total_files >= NK_ISO_STAGE_MAX_FILES ||
+            stage->total_files == SIZE_MAX ||
+            stage->bytes_total > NK_ISO_STAGE_MAX_BYTES ||
+            entry->size > NK_ISO_STAGE_MAX_BYTES - stage->bytes_total) return false;
+        stage->total_files++;
+        stage->bytes_total += entry->size;
+        return true;
+    }
+
+    return nk_iso_stage_copy_member(stage, entry, child_path);
 }
 
 static NkResult nk_iso_stage_walk_directory(NkIsoWalkContext *walk,
