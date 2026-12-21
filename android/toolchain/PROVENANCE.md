@@ -46,9 +46,9 @@ What the archive holds:
   `LICENSE.md` and `LICENSES/`, and the GPL-2.0-only and Linux-syscall-note texts for the kernel headers.
 
 The project's package build targets API 29. The standalone sysroot builder requires API 23 or newer because the
-pinned Bionic drops availability annotations and CRT guards for APIs 21 and 22. The previous sysroot at
-`android-16.0.0_r4` matched the NDK r30
-arm64 stubs in every exported name, type and binding from API 21 (libvulkan from 24) through API 36.
+pinned Bionic drops availability annotations and CRT guards for APIs 21 and 22. The six generated API 29 arm64 stubs
+match NDK r30 in every exported symbol name, version, type and binding. The previous sysroot at `android-16.0.0_r4`
+matched the NDK r30 arm64 stubs in every exported name, type and binding from API 21 (libvulkan from 24) through API 36.
 
 ## Compiler, linker and runtimes
 
