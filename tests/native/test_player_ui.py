@@ -1869,7 +1869,7 @@ class LaunchMusicTimingTests(unittest.TestCase):
             assert_launch_waits_for_the_music(self, stdout)
 
 
-UPDATE_RELEASES_URL = "https://api.github.com/repos/Jstar269/nakagawa-recomp/releases?per_page=10"
+UPDATE_RELEASES_URL = "https://api.github.com/repos/Jstar269/nakagawa-recomp/releases/latest"
 UPDATE_DOWNLOAD_PREFIX = "https://github.com/Jstar269/nakagawa-recomp/releases/download/"
 # The most one update step (check, download, install) may take in a WAIT_UPDATE step. A
 # ceiling, not a sleep: the script moves on as soon as the phase is reached.
@@ -1891,6 +1891,9 @@ def _release_newer_than_player() -> str:
 
 # The release the update fixture serves as the newest one.
 UPDATE_NEWER_VERSION = _release_newer_than_player()
+# The release file a player on this host takes (update_check.h, nk_update_asset_name).
+UPDATE_PLATFORM_FILE = (f"nakagawa-recomp-{UPDATE_NEWER_VERSION}-"
+                        + ("windows-x64.zip" if sys.platform == "win32" else "linux-x64.tar.gz"))
 
 # A TEST-ONLY minisign signer for the synthetic releases: Ed25519 (RFC 8032) in plain
 # Python, so no package is needed. Its key pair is derived from a fixed label at run
@@ -2174,7 +2177,7 @@ def write_update_fixture(
 ) -> None:
     """Synthetic GitHub answers for Check for updates, as the regression build's
     transport reads them from NK_UI_TEST_UPDATE_DIR: releases.json for
-    the Releases API, then each asset by its file name. The ZIP has the release
+    the Releases API's latest release, then each asset by its file name. The ZIP has the release
     ZIP's layout (bin/nakagawa_player.exe and SHA256SUMS.txt), with fixed dates so
     one release's files are the same bytes in every run. The checksum file is signed
     both ways with the TEST-ONLY signers: a .minisig (unless signed is False;
@@ -2187,8 +2190,8 @@ def write_update_fixture(
     import zipfile
 
     # The release file a player on this host takes (update_check.h, nk_update_asset_name):
-    # the Windows ZIP on Windows, the Linux archive on Linux. Only Windows downloads it, so
-    # its bytes are the ZIP's on every host.
+    # the Windows ZIP on Windows, the Linux archive on Linux. Only Windows unpacks it (Linux
+    # downloads and checks it, #5102), so its bytes are the ZIP's on every host.
     platform_file = "windows-x64.zip" if sys.platform == "win32" else "linux-x64.tar.gz"
     name = f"nakagawa-recomp-{version}-{platform_file}"
     files = {"bin/nakagawa_player.exe": b"synthetic player\n", "START HERE.txt": b"synthetic\n"}
@@ -2245,7 +2248,8 @@ def write_update_fixture(
         release["assets"].append(  # type: ignore[union-attr]
             {"name": f"{name}.sha256.minisig2", "size": len(signature_pq), "state": "uploaded",
              "browser_download_url": f"{UPDATE_DOWNLOAD_PREFIX}{tag}/{name}.sha256.minisig2"})
-    (folder / "releases.json").write_text(json.dumps([release]), encoding="utf-8")
+    # One release, not a list: what "releases/latest" answers with.
+    (folder / "releases.json").write_text(json.dumps(release), encoding="utf-8")
 
 
 def update_report(stdout: str) -> tuple[list[dict[str, str]], list[str]]:
@@ -8775,33 +8779,45 @@ class NativePlayerUiTests(unittest.TestCase):
         fixed wait once ended before the install did on a busy runner (CI run
         42312214991). The slow link (600 ms per download request, so the download
         outlasts the 1.5 s the old script gave it) keeps the script honest."""
-        events = self.UPDATE_TO_DOWNLOAD
+        events = self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}",)
         if sys.platform == "win32":
-            events += (f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "KEY_RETURN",
-                       f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}")
+            events += ("KEY_RETURN", f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}")
         else:
-            events += ("WAIT_MS=500",)
+            events += ("WAIT_MS=300",)
         run, steps, requests = self.update_run(
             "updates", events, {}, env_extra={"NK_UI_TEST_UPDATE_REQUEST_DELAY_MS": "600"})
         names = [step["update"] for step in steps]
         self.assertEqual(steps[0]["newest"], f"v{UPDATE_NEWER_VERSION}")
         self.assertIn("available", names)
         self.assertEqual(requests[0], UPDATE_RELEASES_URL)
-        if sys.platform != "win32":
-            # No install off Windows yet (#5102): the release page only.
-            self.assertEqual(names, ["available"], steps)
-            self.assertEqual(len(requests), 1)
-            self.assertIn(f"open_url=https://github.com/Jstar269/nakagawa-recomp/releases/tag/v{UPDATE_NEWER_VERSION}",
-                          run["stdout"])
-            return
-        self.assertEqual(names, ["available", "downloaded", "installed"], steps)
+        release_file = f"v{UPDATE_NEWER_VERSION}/{UPDATE_PLATFORM_FILE}"
         self.assertEqual(
             requests[1:],
-            [UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256",
-             UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig",
-             UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig2",
-             UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip"],
-            "the checksum file and its two signatures first, then the ZIP, each once")
+            [UPDATE_DOWNLOAD_PREFIX + release_file + ".sha256",
+             UPDATE_DOWNLOAD_PREFIX + release_file + ".sha256.minisig",
+             UPDATE_DOWNLOAD_PREFIX + release_file + ".sha256.minisig2",
+             UPDATE_DOWNLOAD_PREFIX + release_file],
+            "the checksum file and its two signatures first, then the release file, each once")
+        if sys.platform != "win32":
+            # Linux (#5102): Download works and Install is not built yet. The checked file is
+            # kept, and the page's next step is its folder: no Install button, and no text
+            # written for the Windows ZIP.
+            self.assertEqual(names, ["available", "downloaded"], steps)
+            downloaded = steps[-1]
+            self.assertEqual(re.split(r"[\\/]", downloaded["zip"])[-2:],
+                             ["downloads", UPDATE_PLATFORM_FILE], downloaded)
+            self.assertEqual(downloaded["install"], "none")
+            text = self.update_texts(run["stdout"])["downloaded"]
+            self.assertIn("OPEN FOLDER", text)
+            self.assertIn("Unpack it", text)
+            for word in ("INSTALL", "Install", "Windows", "ZIP", ".exe"):
+                self.assertNotIn(word, text)
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual(frames[-1]["view"], "updates")
+            self.assertEqual(frames[-1]["next_focus"], str(0x4526), "Open folder has the focus")
+            return
+        self.assertEqual(names, ["available", "downloaded", "installed"], steps)
         installed = steps[-1]
         # The player writes its own separator, not the one of the Python running this test
         # (MSYS2's python has os.sep "/" on Windows), so compare the path's last components.
@@ -8843,8 +8859,8 @@ class NativePlayerUiTests(unittest.TestCase):
         as shown reads back, through the parser the player starts with (CommandLineToArgvW),
         as that folder. Failing-before: each of the three said otherwise."""
         if sys.platform != "win32":
-            self.skipTest("Download and Install run on Windows only; elsewhere the page "
-                          "offers the release page (test_update_check_finds_downloads_and_"
+            self.skipTest("Install runs on Windows only; elsewhere the page offers the "
+                          "downloaded file's folder (test_update_check_finds_downloads_and_"
                           "installs_a_newer_release checks that)")
         events = self.UPDATE_TO_DOWNLOAD + (
             f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=300", "KEY_RETURN",
@@ -9142,8 +9158,6 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["view"], "updates")
 
     def test_update_download_that_does_not_match_its_checksum_is_refused(self) -> None:
-        if sys.platform != "win32":
-            self.skipTest("the update download runs on Windows only")
         _, steps, _ = self.update_run(
             "updates", self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}",),
             {"wrong_checksum": True})
@@ -9155,8 +9169,6 @@ class NativePlayerUiTests(unittest.TestCase):
         """Owner request (v0.0.2): the checksum is trusted only under valid signatures
         from the player's keys; a bad one, classic or post-quantum (#3949), stops before
         the ZIP is asked for."""
-        if sys.platform != "win32":
-            self.skipTest("the update download runs on Windows only")
         for fixture in ({"bad_signature": True}, {"bad_signature_pq": True}):
             with self.subTest(fixture=fixture):
                 _, steps, requests = self.update_run(
@@ -9167,10 +9179,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(steps[-1]["zip"], "none", "nothing is kept or offered to install")
                 self.assertEqual(
                     requests[1:],
-                    [UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256",
-                     UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig",
-                     UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig2"],
-                    "the ZIP is never requested")
+                    [UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/{UPDATE_PLATFORM_FILE}.sha256",
+                     UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/{UPDATE_PLATFORM_FILE}.sha256.minisig",
+                     UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/{UPDATE_PLATFORM_FILE}.sha256.minisig2"],
+                    "the release file is never requested")
 
     def test_update_without_a_signing_key_or_signature_offers_only_the_release_page(self) -> None:
         """A build without both update-signing keys, or a release without both

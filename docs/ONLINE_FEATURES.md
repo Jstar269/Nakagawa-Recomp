@@ -60,21 +60,26 @@ turns every online feature off is proposed in #4959.
 ## Update check
 
 Built for v0.0.2: a way for users to check for updates and, when they choose, download and unpack the newer
-version. It works on Windows only for now; elsewhere the player says so and points to the release page. It
+version. Check and Download work on Windows and, through the system's libcurl, on Linux (Experimental until run
+on a real Linux desktop). Install works on Windows only for now: on Linux the page opens the folder with the
+checked archive. Elsewhere the player says so and points to the release page. It
 replaces the signed `updates.json` design this section held before: the update check is its own opt-in feature, and it uses GitHub, where the releases
 already are.
 
-- **Settings > Updates.** CHECK FOR UPDATES asks GitHub's public Releases API for this repository once
-  (`src/player/update_check.c`), anonymously. The page shows this version, the newest full release (from
-  v0.1.0 on, pre-releases such as Nightlies are skipped, and so is a version named with a date, such as
-  `0.1.1-20261225`), its date, the release page link and the first lines of its notes.
+- **Settings > Updates.** CHECK FOR UPDATES anonymously asks GitHub's public Releases API once for the
+  full release GitHub has selected as **Latest** (`releases/latest`, `src/player/update_check.c`).
+  Nightlies are published as pre-releases and stay out of that selection. The page shows this version,
+  that release (the player itself also skips a pre-release
+  and a version named with a date, such as `0.1.1-20261225`), its date, the release page link and the first
+  lines of its notes.
 - **Check at start** is a switch on that page, off by default (`check_updates_at_start` in `settings.json`).
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
 - **DOWNLOAD** and **INSTALL** are separate clicks. DOWNLOAD first checks the release's `.sha256` file
   against its two minisign signatures, `.sha256.minisig` (Ed25519) and the post-quantum `.sha256.minisig2`
   (SLH-DSA-SHA2-128s), made offline by the owner with the two update-signing keys
-  ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); both must hold. The Windows ZIP is
+  ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); both must hold. The release file for this system (the
+  Windows ZIP, or the Linux archive) is
   fetched only after that, and kept only if its SHA-256 matches the signed checksum file and GitHub's own
   digest of the asset; Install unpacks it into a new folder and tells the user how to start it. Nothing is
   replaced and nothing runs on its own.
@@ -299,7 +304,7 @@ Built for v0.1.0 (#4897). **Show news** is off by default and has its own switch
 - The first visit to **About** after turning Show news on or starting with it on starts one request.
   **Refresh** asks again. Turning the switch off clears the card and cancels any active fetch.
   The player keeps the feed in memory for the session.
-- The Windows HTTPS transport sends one GET to
+- The player's HTTPS transport (WinHTTP on Windows, the system's libcurl on Linux) sends one GET to
   `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json` with the fixed user agent
   `NakagawaRecomp/News`. The request has no body, cookie or identifier. GitHub sees your IP address as any
   web host does. The player refuses redirects.
@@ -564,7 +569,11 @@ client already speaks, so the same client serves Local play and Online play.
 2. A small HTTPS client behind a host allowlist. **Built** on Windows: the WinHTTP transport the build-tool download
    uses (`src/player/package_builder.c`) takes each caller's own allowed hosts and serves the update check, cover
    art, RetroAchievements, the Online play server list, the cheat database and news. Their tests use fake transports or a fake server.
-   Not built: a backend for other systems, where the player has no HTTPS transport.
+   **Built** on Linux (Experimental, #5102): the same file reaches the system's libcurl, loaded at run time, through
+   the same redirect rule and host lists; it sends GET only, so it serves the update check and download, cover art,
+   the Online play server list, the cheat database and news, and RetroAchievements stays on Windows. Its tests give
+   it a libcurl of their own and send nothing. Not built: Android's client, which plugs into the same rule
+   (`package_http_open_following`).
 3. Update check. **Built** as its own opt-in feature on GitHub's Releases API, with a SHA-256 check of the
    download ([Update check](#update-check)); tests: `tests/native/test_update_check.c` and
    `tests/native/test_player_ui.py`, on recorded and synthetic answers, never the internet.
