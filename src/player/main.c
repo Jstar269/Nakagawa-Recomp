@@ -4143,17 +4143,18 @@ static void player_package_status_finish(PlayerApp *app,
         player_app_runtime_package_worker_start_failed_clear(app, &job->game);
     }
     /* The build may be for a different package than PLAY. Settle that
-       exact session without publishing its result to the selected card. */
-    if (current_index < 0 && build_check_pending && *build_check_pending &&
+       exact session without publishing its result to the selected card. A build whose
+       game has gone is the queue step's to retire (#4485). */
+    int build_card = player_app_build_check_card(app);
+    if (current_index < 0 && build_card >= 0 && build_check_pending && *build_check_pending &&
         build_check_cache_generation && job->build_session_generation &&
         job->build_session_generation == app->rebuild_queue.build_generation &&
         player_app_rebuild_queue_owns_build(app)) {
-        int index = player_app_find_built_game(app, job->game.disc_id, job->game.iso_path);
         *build_check_pending = false;
         *build_check_cache_generation = 0;
-        player_app_rebuild_queue_build_checked(app, index >= 0 &&
-            job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available);
-        if (index >= 0) player_package_status_queue_game(app, index, true, requested, force_requested);
+        player_app_rebuild_queue_build_checked(app, job->status == NK_RUNTIME_PACKAGE_OK &&
+                                                    job->runtime_available);
+        player_package_status_queue_game(app, build_card, true, requested, force_requested);
     }
     if (current_index >= 0 && cache_generation_matches) {
         if (job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available) {
