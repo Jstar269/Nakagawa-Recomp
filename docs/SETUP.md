@@ -2001,12 +2001,12 @@ The pinned candidate download set is recorded in
 and 34 MSYS2 UCRT64 packages (GCC/binutils, make, SDL3 and `SDL3_ttf` with the
 readable-font runtime closure — FreeType, HarfBuzz, Graphite2, libpng, bzip2,
 Brotli, GLib, and PCRE2 — Vulkan headers/loader, and their runtime dependencies),
-totaling 101,892,265 bytes. Package hashes and
+totaling 117,574,141 bytes. Package hashes and
 sizes come from the signed MSYS2 repository database; the Python hash is from
-python.org's release page. The manifest's `source_snapshot_date` dates the MSYS2
-package pins only, and a package re-pinned after that snapshot (Brotli 1.2.1 for
-CVE-2026-111497; SDL3, the mingw-w64 CRT, headers and winpthreads, libiconv, libpng, tzdata and
-zlib on 2026-11-05) records its own `sha256_source.retrieved_utc`; the locked developer-tool pins carry their own retrieval
+python.org's release page. The manifest's `source_snapshot_date` identifies the signed UCRT64
+database snapshot used for the MSYS2 packages. It includes the required package dependencies,
+including libffi for GLib and wineditline for PCRE2. A later individual re-pin records its own
+`sha256_source.retrieved_utc`. The locked developer-tool pins carry their own retrieval
 date in `assets/pypi_tool_metadata_*.json`. `tools/requirements-lock.txt` contains developer and
 build-generation tools; the consumer `build-package` path needs no third-party
 Python packages, and `glslc` is only used by opt-in shader regeneration.

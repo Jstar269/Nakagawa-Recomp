@@ -2,10 +2,10 @@
   "SPDX-License-Identifier: GPL-3.0-or-later": true,
   "Copyright (C) 2026 the Nakagawa Recomp authors": true,
   "schema_version": 1,
-  "source_snapshot_date": "2026-10-23",
+  "source_snapshot_date": "2026-12-20",
   "platform": "Windows x64, UCRT64",
-  "total_download_bytes": 101892265,
-  "total_source_bytes": 531107272,
+  "total_download_bytes": 117574141,
+  "total_source_bytes": 548003017,
   "artifacts": [
     {
       "id": "cpython-embed-amd64",
@@ -112,14 +112,14 @@
     {
       "id": "mingw-w64-ucrt-x86_64-binutils",
       "name": "mingw-w64-ucrt-x86_64-binutils",
-      "version": "2.47-4",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-binutils-2.47-4-any.pkg.tar.zst",
+      "version": "2.47-5",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-binutils-2.47-5-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-binutils-2.47-4-any.pkg.tar.zst",
-      "size_bytes": 6625838,
-      "sha256": "c18a40b871bfddb5da030f015003479ca85625afde1cb89f7313945e6151397d",
+      "filename": "mingw-w64-ucrt-x86_64-binutils-2.47-5-any.pkg.tar.zst",
+      "size_bytes": 6625711,
+      "sha256": "5a7d1127df76c2a06e37659cee57b18a3e4a59b2714e71469aa90049831a667d",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
@@ -137,20 +137,19 @@
     {
       "id": "mingw-w64-ucrt-x86_64-brotli",
       "name": "mingw-w64-ucrt-x86_64-brotli",
-      "version": "1.2.1-1",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-brotli-1.2.1-1-any.pkg.tar.zst",
+      "version": "1.2.1-2",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-brotli-1.2.1-2-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-brotli-1.2.1-1-any.pkg.tar.zst",
-      "size_bytes": 448753,
-      "sha256": "e3257d4303fc0aca4c64f702d4c8cd766a321351c5e61927631c30bfdf2e7536",
+      "filename": "mingw-w64-ucrt-x86_64-brotli-1.2.1-2-any.pkg.tar.zst",
+      "size_bytes": 522187,
+      "sha256": "bbb3902c8d814bb32e8dee71859ec8742f74ed94ef3e8d2da23518caf329e168",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
         "method": "official repository database %SHA256SUM%, database signature verified against the official MSYS2 keyring",
-        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
       },
       "license": "MIT",
       "license_metadata": "spdx:MIT",
@@ -188,14 +187,14 @@
     {
       "id": "mingw-w64-ucrt-x86_64-cc-libs",
       "name": "mingw-w64-ucrt-x86_64-cc-libs",
-      "version": "16.2.0-6",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-cc-libs-16.2.0-6-any.pkg.tar.zst",
+      "version": "16.2.0-7",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-cc-libs-16.2.0-7-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-cc-libs-16.2.0-6-any.pkg.tar.zst",
-      "size_bytes": 2343,
-      "sha256": "d8fff9e62443168bcda8ce746697243519c4f090ea607357ce94feac0bd10a50",
+      "filename": "mingw-w64-ucrt-x86_64-cc-libs-16.2.0-7-any.pkg.tar.zst",
+      "size_bytes": 2359,
+      "sha256": "bf7dea230d49527d4634cb959a9e500b0f15f44e8ccfc690b99cba2299f17797",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
@@ -229,20 +228,19 @@
     {
       "id": "mingw-w64-ucrt-x86_64-crt",
       "name": "mingw-w64-ucrt-x86_64-crt",
-      "version": "14.0.0.r598.ge3d18511f-1",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-crt-14.0.0.r598.ge3d18511f-1-any.pkg.tar.zst",
+      "version": "14.0.0.r777.g38da246f8-2",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-crt-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-crt-14.0.0.r598.ge3d18511f-1-any.pkg.tar.zst",
-      "size_bytes": 4097457,
-      "sha256": "e863d0d1c5cef1269738f23dcc155b9b0d161d198b93d9d5aa481cb3a2f2cf53",
+      "filename": "mingw-w64-ucrt-x86_64-crt-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
+      "size_bytes": 7502882,
+      "sha256": "70e07cad0db01e5f2d8a84a8c30df1704a7e9e470af3eb887d08cdb6648ef8a5",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
         "method": "official repository database %SHA256SUM%, database signature verified against the official MSYS2 keyring",
-        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
       },
       "license": "ZPL-2.1",
       "license_metadata": "spdx:ZPL-2.1",
@@ -280,14 +278,14 @@
     {
       "id": "mingw-w64-ucrt-x86_64-gcc",
       "name": "mingw-w64-ucrt-x86_64-gcc",
-      "version": "16.2.0-6",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-gcc-16.2.0-6-any.pkg.tar.zst",
+      "version": "16.2.0-7",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-gcc-16.2.0-7-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-gcc-16.2.0-6-any.pkg.tar.zst",
-      "size_bytes": 48529712,
-      "sha256": "0290e91f5a9a8a3699bcea6221a899403bb9bd5d6f7dbd98c883d74e2ef36338",
+      "filename": "mingw-w64-ucrt-x86_64-gcc-16.2.0-7-any.pkg.tar.zst",
+      "size_bytes": 48090750,
+      "sha256": "c7c5ac5a7413e9a3b5afa367288568058dcecce8fdd690059c5bbfa07def01b9",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
@@ -330,14 +328,14 @@
     {
       "id": "mingw-w64-ucrt-x86_64-glib2",
       "name": "mingw-w64-ucrt-x86_64-glib2",
-      "version": "2.90.1-1",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-glib2-2.90.1-1-any.pkg.tar.zst",
+      "version": "2.90.3-1",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-glib2-2.90.3-1-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-glib2-2.90.1-1-any.pkg.tar.zst",
-      "size_bytes": 5467018,
-      "sha256": "9a7826349279bcca0c935b01880d812be9de9609aef2205be68fd7a6128c1695",
+      "filename": "mingw-w64-ucrt-x86_64-glib2-2.90.3-1-any.pkg.tar.zst",
+      "size_bytes": 8293506,
+      "sha256": "4ac92b7196ad96467ce4606133bcc116dc22de52035bba3f1979ed9780105701",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
@@ -355,22 +353,22 @@
     {
       "id": "mingw-w64-ucrt-x86_64-gmp",
       "name": "mingw-w64-ucrt-x86_64-gmp",
-      "version": "6.3.0-2",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-gmp-6.3.0-2-any.pkg.tar.zst",
+      "version": "6.3.0-3",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-gmp-6.3.0-3-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-gmp-6.3.0-2-any.pkg.tar.zst",
-      "size_bytes": 592359,
-      "sha256": "e82a75968a556484a50084578238a84eb60fb93e34986fd6695c537975bd39ea",
+      "filename": "mingw-w64-ucrt-x86_64-gmp-6.3.0-3-any.pkg.tar.zst",
+      "size_bytes": 702295,
+      "sha256": "c9b9a57e997e450ce420adc8878aac8a5625b918f40eba399a38b0d2cbc5aa91",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
         "method": "official repository database %SHA256SUM%, database signature verified against the official MSYS2 keyring",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
       },
-      "license": "(LGPL-3.0-or-later OR GPL-2.0-or-later) AND GFDL-1.3-or-later",
-      "license_metadata": "LGPL3\nGPL",
+      "license": "LGPL-3.0-or-later AND GPL-2.0-or-later",
+      "license_metadata": "spdx:LGPL-3.0-or-later AND GPL-2.0-or-later",
       "archive_format": "tar.zst",
       "install_subdir": "msys64",
       "notice_location": "none in archive besides the ucrt64/include/gmp.h licence header; COPYING.LESSERv3, COPYINGv3 and COPYINGv2 copied from the pinned mingw-w64-gmp source package (source_notices)",
@@ -417,7 +415,7 @@
         "method": "official repository database %SHA256SUM%, database signature verified against the official MSYS2 keyring",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
       },
-      "license": "LGPL-2.1-or-later OR MPL-2.0 OR GPL-2.0-or-later OR MIT",
+      "license": "LGPL-2.1-or-later",
       "license_metadata": "spdx:LGPL-2.1-or-later",
       "archive_format": "tar.zst",
       "install_subdir": "msys64",
@@ -428,14 +426,14 @@
     {
       "id": "mingw-w64-ucrt-x86_64-harfbuzz",
       "name": "mingw-w64-ucrt-x86_64-harfbuzz",
-      "version": "14.6.0-1",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-harfbuzz-14.6.0-1-any.pkg.tar.zst",
+      "version": "15.2.0-2",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-harfbuzz-15.2.0-2-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-harfbuzz-14.6.0-1-any.pkg.tar.zst",
-      "size_bytes": 2434657,
-      "sha256": "8781d486c864bf91f482768cc5bd7267e49331636583d9f855af3974e6378e69",
+      "filename": "mingw-w64-ucrt-x86_64-harfbuzz-15.2.0-2-any.pkg.tar.zst",
+      "size_bytes": 5884850,
+      "sha256": "70fc614d535313c5b5476b79f3febf8486172b8e3cb99ef42f0f8cb9aa4642a1",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
@@ -453,20 +451,19 @@
     {
       "id": "mingw-w64-ucrt-x86_64-headers",
       "name": "mingw-w64-ucrt-x86_64-headers",
-      "version": "14.0.0.r598.ge3d18511f-1",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-headers-14.0.0.r598.ge3d18511f-1-any.pkg.tar.zst",
+      "version": "14.0.0.r777.g38da246f8-2",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-headers-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-headers-14.0.0.r598.ge3d18511f-1-any.pkg.tar.zst",
-      "size_bytes": 6896905,
-      "sha256": "b3cec87298555a7c6694bd4d421d586d08a1cb47bc5bc76e79602cbf4421d3c9",
+      "filename": "mingw-w64-ucrt-x86_64-headers-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
+      "size_bytes": 10027754,
+      "sha256": "b4e4ac07e2985c7e9e8c2a2f012ab01bc868f2e7bf8e981d9fe24fffd2283468",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
         "method": "official repository database %SHA256SUM%, database signature verified against the official MSYS2 keyring",
-        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
       },
       "license": "ZPL-2.1 AND LGPL-2.1-or-later",
       "license_metadata": "spdx:ZPL-2.1 AND LGPL-2.1-or-later",
@@ -511,41 +508,41 @@
       "status": "ready"
     },
     {
-      "id": "mingw-w64-ucrt-x86_64-libatomic",
-      "name": "mingw-w64-ucrt-x86_64-libatomic",
-      "version": "16.2.0-6",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libatomic-16.2.0-6-any.pkg.tar.zst",
+      "id": "mingw-w64-ucrt-x86_64-libffi",
+      "name": "mingw-w64-ucrt-x86_64-libffi",
+      "version": "3.8.3-1",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libffi-3.8.3-1-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-libatomic-16.2.0-6-any.pkg.tar.zst",
-      "size_bytes": 25423,
-      "sha256": "792f6e8b08a83b17be44c9b881a753f1bb0ecd82480f16bbd49ec4786a659cf9",
+      "filename": "mingw-w64-ucrt-x86_64-libffi-3.8.3-1-any.pkg.tar.zst",
+      "size_bytes": 55126,
+      "sha256": "b34142533d04a900377450afd19f634a520cb2bd22d44ab42bdd6de4c35191f5",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
         "method": "official repository database %SHA256SUM%, database signature verified against the official MSYS2 keyring",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
       },
-      "license": "GPL-3.0-or-later WITH GCC-exception-3.1 AND GFDL-1.3-or-later",
-      "license_metadata": "spdx:GPL-3.0-or-later WITH GCC-exception-3.1 AND GFDL-1.3-or-later",
+      "license": "MIT",
+      "license_metadata": "spdx:MIT",
       "archive_format": "tar.zst",
       "install_subdir": "msys64",
       "notice_location": "archive ucrt64/share/licenses/",
-      "source": "mingw-w64-gcc",
+      "source": "mingw-w64-libffi",
       "status": "ready"
     },
     {
       "id": "mingw-w64-ucrt-x86_64-libgcc",
       "name": "mingw-w64-ucrt-x86_64-libgcc",
-      "version": "16.2.0-6",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libgcc-16.2.0-6-any.pkg.tar.zst",
+      "version": "16.2.0-7",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libgcc-16.2.0-7-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-libgcc-16.2.0-6-any.pkg.tar.zst",
-      "size_bytes": 77191,
-      "sha256": "80b2497f019977dd9528b1abc8621b1328a0115ab1f724047ccbb56bf323f11d",
+      "filename": "mingw-w64-ucrt-x86_64-libgcc-16.2.0-7-any.pkg.tar.zst",
+      "size_bytes": 77135,
+      "sha256": "bc0ae31c582e0847964b4c8c4b55bb2404a9b7ddce7ebf0b176b6693b76e0c62",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
@@ -575,8 +572,7 @@
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
         "method": "official repository database %SHA256SUM%, database signature verified against the official MSYS2 keyring",
-        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
       },
       "license": "LGPL-2.1-or-later AND GPL-3.0-or-later",
       "license_metadata": "spdx:LGPL-2.1-or-later\ndocumentation:spdx:GPL-3.0-or-later",
@@ -601,8 +597,7 @@
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
         "method": "official repository database %SHA256SUM%, database signature verified against the official MSYS2 keyring",
-        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
       },
       "license": "libpng-2.0",
       "license_metadata": "custom",
@@ -613,41 +608,16 @@
       "status": "ready"
     },
     {
-      "id": "mingw-w64-ucrt-x86_64-libquadmath",
-      "name": "mingw-w64-ucrt-x86_64-libquadmath",
-      "version": "16.2.0-6",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libquadmath-16.2.0-6-any.pkg.tar.zst",
-      "allowed_hosts": [
-        "repo.msys2.org"
-      ],
-      "filename": "mingw-w64-ucrt-x86_64-libquadmath-16.2.0-6-any.pkg.tar.zst",
-      "size_bytes": 179374,
-      "sha256": "7b553c0b6dd9cf2f676c0c6812aa359495940dbdd7347f47be1dbd75d29cd611",
-      "sha256_source": {
-        "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
-        "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
-        "method": "official repository database %SHA256SUM%, database signature verified against the official MSYS2 keyring",
-        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
-      },
-      "license": "LGPL-2.1-or-later AND GFDL-1.2-or-later",
-      "license_metadata": "spdx:LGPL-2.1-or-later AND GFDL-1.2-or-later",
-      "archive_format": "tar.zst",
-      "install_subdir": "msys64",
-      "notice_location": "archive ucrt64/share/licenses/",
-      "source": "mingw-w64-gcc",
-      "status": "ready"
-    },
-    {
       "id": "mingw-w64-ucrt-x86_64-libstdc++",
       "name": "mingw-w64-ucrt-x86_64-libstdc++",
-      "version": "16.2.0-6",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libstdc++-16.2.0-6-any.pkg.tar.zst",
+      "version": "16.2.0-7",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libstdc++-16.2.0-7-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-libstdc++-16.2.0-6-any.pkg.tar.zst",
-      "size_bytes": 795910,
-      "sha256": "33c5e58a85a538cf843a8672991cce591f0231d66da3b66a57629712d64be17f",
+      "filename": "mingw-w64-ucrt-x86_64-libstdc++-16.2.0-7-any.pkg.tar.zst",
+      "size_bytes": 795665,
+      "sha256": "4dd4b216b0e92ffa160127dd50620372609e98cb219ff1c5dcb9b3fbfe153253",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
@@ -665,23 +635,22 @@
     {
       "id": "mingw-w64-ucrt-x86_64-libwinpthread",
       "name": "mingw-w64-ucrt-x86_64-libwinpthread",
-      "version": "14.0.0.r598.ge3d18511f-1",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libwinpthread-14.0.0.r598.ge3d18511f-1-any.pkg.tar.zst",
+      "version": "14.0.0.r777.g38da246f8-2",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libwinpthread-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-libwinpthread-14.0.0.r598.ge3d18511f-1-any.pkg.tar.zst",
-      "size_bytes": 34470,
-      "sha256": "c35d6be83d141c8cfbb61f1637dd4b53aac8f5562d766aa26d0741c40bad4e4d",
+      "filename": "mingw-w64-ucrt-x86_64-libwinpthread-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
+      "size_bytes": 39344,
+      "sha256": "521ff237e112e56378d0a29457e88dabdccc1d8d1718d26cd813ab22e25ea875",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
         "method": "official repository database %SHA256SUM%, database signature verified against the official MSYS2 keyring",
-        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
       },
-      "license": "MIT AND BSD-3-Clause-Clear",
-      "license_metadata": "spdx:MIT AND BSD-3-Clause-Clear",
+      "license": "MIT AND BSD-3-Clause",
+      "license_metadata": "spdx:MIT AND BSD-3-Clause",
       "archive_format": "tar.zst",
       "install_subdir": "msys64",
       "notice_location": "archive ucrt64/share/licenses/",
@@ -691,14 +660,14 @@
     {
       "id": "mingw-w64-ucrt-x86_64-make",
       "name": "mingw-w64-ucrt-x86_64-make",
-      "version": "4.4.1-5",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-make-4.4.1-5-any.pkg.tar.zst",
+      "version": "4.4.1-7",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-make-4.4.1-7-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-make-4.4.1-5-any.pkg.tar.zst",
-      "size_bytes": 129076,
-      "sha256": "871f760657a360279f29b945a7fd7d9655fe46a3e1e06dd783c9e74514aa0b27",
+      "filename": "mingw-w64-ucrt-x86_64-make-4.4.1-7-any.pkg.tar.zst",
+      "size_bytes": 127743,
+      "sha256": "a8ffdb9a26f00276c809bf3e987068e3eb9fba588548e41fd9113b97ca6748a0",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
@@ -750,14 +719,14 @@
     {
       "id": "mingw-w64-ucrt-x86_64-mpfr",
       "name": "mingw-w64-ucrt-x86_64-mpfr",
-      "version": "4.2.2-3",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-mpfr-4.2.2-3-any.pkg.tar.zst",
+      "version": "4.2.2-4",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-mpfr-4.2.2-4-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-mpfr-4.2.2-3-any.pkg.tar.zst",
-      "size_bytes": 553765,
-      "sha256": "6b70a275d2ec75c70aa50a236c218e6b7ee9a5ab4c6d52cb0b580267b7d200fe",
+      "filename": "mingw-w64-ucrt-x86_64-mpfr-4.2.2-4-any.pkg.tar.zst",
+      "size_bytes": 655747,
+      "sha256": "0c7e72f1250733d66cdd6227d53a22ecd549c06b6803370d3fc7b22e3732463c",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
@@ -775,14 +744,14 @@
     {
       "id": "mingw-w64-ucrt-x86_64-pcre2",
       "name": "mingw-w64-ucrt-x86_64-pcre2",
-      "version": "10.49-1",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-pcre2-10.49-1-any.pkg.tar.zst",
+      "version": "10.50-2",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-pcre2-10.50-2-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-pcre2-10.49-1-any.pkg.tar.zst",
-      "size_bytes": 1445467,
-      "sha256": "63172179db724ac71e2439a7981134c1bcab8049bdddfd349b32b8f76ed52d1e",
+      "filename": "mingw-w64-ucrt-x86_64-pcre2-10.50-2-any.pkg.tar.zst",
+      "size_bytes": 2503111,
+      "sha256": "27d024ddb232d43f899f7f0e858a27606d4948b97b206d9cd1046b0bffc3e9c2",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
@@ -800,20 +769,19 @@
     {
       "id": "mingw-w64-ucrt-x86_64-sdl3",
       "name": "mingw-w64-ucrt-x86_64-sdl3",
-      "version": "3.4.20-1",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-sdl3-3.4.20-1-any.pkg.tar.zst",
+      "version": "3.4.22-1",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-sdl3-3.4.22-1-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-sdl3-3.4.20-1-any.pkg.tar.zst",
-      "size_bytes": 2498189,
-      "sha256": "4a44381560c433ff42da3a6aff788fba2bba84a44b7f63ea396dec9c1cf79f78",
+      "filename": "mingw-w64-ucrt-x86_64-sdl3-3.4.22-1-any.pkg.tar.zst",
+      "size_bytes": 2498338,
+      "sha256": "88f52d2cee6fd5aaa91a3389ba974e0fe089005d5f8bd36867997ca59f1cfa81",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
         "method": "official repository database %SHA256SUM%, database signature verified against the official MSYS2 keyring",
-        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
       },
       "license": "Zlib",
       "license_metadata": "spdx:Zlib",
@@ -863,8 +831,7 @@
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
         "method": "official repository database %SHA256SUM%, database signature verified against the official MSYS2 keyring",
-        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
       },
       "license": "LicenseRef-tzdata-public-domain",
       "license_metadata": "custom: public domain",
@@ -877,14 +844,14 @@
     {
       "id": "mingw-w64-ucrt-x86_64-vulkan-headers",
       "name": "mingw-w64-ucrt-x86_64-vulkan-headers",
-      "version": "1~1.4.363.0-1",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-vulkan-headers-1~1.4.363.0-1-any.pkg.tar.zst",
+      "version": "1~1.4.370.0-1",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-vulkan-headers-1~1.4.370.0-1-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-vulkan-headers-1~1.4.363.0-1-any.pkg.tar.zst",
-      "size_bytes": 1799185,
-      "sha256": "be602b2657cace531316e78b1eda4087e8f7f84ebb877f08fba198a2db06406a",
+      "filename": "mingw-w64-ucrt-x86_64-vulkan-headers-1~1.4.370.0-1-any.pkg.tar.zst",
+      "size_bytes": 3094039,
+      "sha256": "898f750600b76e0315f2a99440c1e2c92fa968635031b371ce29fbe76d64a5d3",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
@@ -902,14 +869,14 @@
     {
       "id": "mingw-w64-ucrt-x86_64-vulkan-loader",
       "name": "mingw-w64-ucrt-x86_64-vulkan-loader",
-      "version": "1~1.4.363.0-1",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-vulkan-loader-1~1.4.363.0-1-any.pkg.tar.zst",
+      "version": "1~1.4.370.0-1",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-vulkan-loader-1~1.4.370.0-1-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-vulkan-loader-1~1.4.363.0-1-any.pkg.tar.zst",
-      "size_bytes": 222857,
-      "sha256": "065076fe13d39ab97eea4740596426d5ae741b5044e48e1c9495d04835c92dbe",
+      "filename": "mingw-w64-ucrt-x86_64-vulkan-loader-1~1.4.370.0-1-any.pkg.tar.zst",
+      "size_bytes": 256244,
+      "sha256": "da83d84bfc81bc2399eb5e0b7f3db3a83a713f6cd079738dd2e2c3d14a771393",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
@@ -958,25 +925,49 @@
       "status": "ready"
     },
     {
-      "id": "mingw-w64-ucrt-x86_64-winpthreads",
-      "name": "mingw-w64-ucrt-x86_64-winpthreads",
-      "version": "14.0.0.r598.ge3d18511f-1",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-winpthreads-14.0.0.r598.ge3d18511f-1-any.pkg.tar.zst",
+      "id": "mingw-w64-ucrt-x86_64-wineditline",
+      "name": "mingw-w64-ucrt-x86_64-wineditline",
+      "version": "2.208-1",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-wineditline-2.208-1-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-winpthreads-14.0.0.r598.ge3d18511f-1-any.pkg.tar.zst",
-      "size_bytes": 46453,
-      "sha256": "282485a1e453e972b86639cedcf43686e0000dfe5eff0421e47a4405ecdd85ce",
+      "filename": "mingw-w64-ucrt-x86_64-wineditline-2.208-1-any.pkg.tar.zst",
+      "size_bytes": 61123,
+      "sha256": "b07b34de1669e16cfd6743691914f5a66ad4013500bbf0e4c7a7644046ae7b1c",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
         "method": "official repository database %SHA256SUM%, database signature verified against the official MSYS2 keyring",
-        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
       },
-      "license": "MIT AND BSD-3-Clause-Clear",
-      "license_metadata": "spdx:MIT AND BSD-3-Clause-Clear",
+      "license": "BSD-3-Clause",
+      "license_metadata": "spdx:BSD-3-Clause",
+      "archive_format": "tar.zst",
+      "install_subdir": "msys64",
+      "notice_location": "archive ucrt64/share/licenses/",
+      "source": "mingw-w64-wineditline",
+      "status": "ready"
+    },
+    {
+      "id": "mingw-w64-ucrt-x86_64-winpthreads",
+      "name": "mingw-w64-ucrt-x86_64-winpthreads",
+      "version": "14.0.0.r777.g38da246f8-2",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-winpthreads-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
+      "allowed_hosts": [
+        "repo.msys2.org"
+      ],
+      "filename": "mingw-w64-ucrt-x86_64-winpthreads-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
+      "size_bytes": 56022,
+      "sha256": "69f8c86b48ef19de90537423be321ce315bb0342213532b448330a48d1408f79",
+      "sha256_source": {
+        "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
+        "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
+        "method": "official repository database %SHA256SUM%, database signature verified against the official MSYS2 keyring",
+        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
+      },
+      "license": "MIT AND BSD-3-Clause",
+      "license_metadata": "spdx:MIT AND BSD-3-Clause",
       "archive_format": "tar.zst",
       "install_subdir": "msys64",
       "notice_location": "archive ucrt64/share/licenses/",
@@ -986,20 +977,19 @@
     {
       "id": "mingw-w64-ucrt-x86_64-zlib",
       "name": "mingw-w64-ucrt-x86_64-zlib",
-      "version": "1.3.2-3",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-zlib-1.3.2-3-any.pkg.tar.zst",
+      "version": "1.4-3",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-zlib-1.4-3-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-zlib-1.3.2-3-any.pkg.tar.zst",
-      "size_bytes": 108848,
-      "sha256": "130e6ef04c654fc2150a177600aa5ed0035087665a893479d2c85ba7485d5704",
+      "filename": "mingw-w64-ucrt-x86_64-zlib-1.4-3-any.pkg.tar.zst",
+      "size_bytes": 924740,
+      "sha256": "6fdf77245cf360cb487e5494178092fc6108fdc6271f8c058af84cf679be9356",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
         "method": "official repository database %SHA256SUM%, database signature verified against the official MSYS2 keyring",
-        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57"
       },
       "license": "Zlib",
       "license_metadata": "spdx:Zlib",
@@ -1012,14 +1002,14 @@
     {
       "id": "mingw-w64-ucrt-x86_64-zstd",
       "name": "mingw-w64-ucrt-x86_64-zstd",
-      "version": "1.5.7-2",
-      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-zstd-1.5.7-2-any.pkg.tar.zst",
+      "version": "1.6.0-1",
+      "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-zstd-1.6.0-1-any.pkg.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-ucrt-x86_64-zstd-1.5.7-2-any.pkg.tar.zst",
-      "size_bytes": 668277,
-      "sha256": "dbdb8427280046a2b41697780aa4c52983b708082b0da4755951dc3bea96ca89",
+      "filename": "mingw-w64-ucrt-x86_64-zstd-1.6.0-1-any.pkg.tar.zst",
+      "size_bytes": 564732,
+      "sha256": "d3595d9ea9f2f8dc40c497c7386a4a666479833d9b46cc3a4ea8b70cf524e0e5",
       "sha256_source": {
         "url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db",
         "signature_url": "https://repo.msys2.org/mingw/ucrt64/ucrt64.db.sig",
@@ -1056,37 +1046,37 @@
     {
       "id": "mingw-w64-binutils",
       "name": "MSYS2 source package mingw-w64-binutils",
-      "version": "2.47-4",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-binutils-2.47-4.src.tar.zst",
+      "version": "2.47-5",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-binutils-2.47-5.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-binutils-2.47-4.src.tar.zst",
-      "size_bytes": 39012346,
-      "sha256": "e829fa1387f3f1ab14187c34c94e180f6d2da2b6aad8acdf6b1597abb4c0eb2f",
+      "filename": "mingw-w64-binutils-2.47-5.src.tar.zst",
+      "size_bytes": 39012676,
+      "sha256": "5f10eb00dfc826f85ccd086cc7f23400a14f69ba148d8e24b2baf81e50a0078e",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-binutils-2.47-4.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-binutils-2.47-5.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-brotli",
       "name": "MSYS2 source package mingw-w64-brotli",
-      "version": "1.2.1-1",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-brotli-1.2.1-1.src.tar.zst",
+      "version": "1.2.1-2",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-brotli-1.2.1-2.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-brotli-1.2.1-1.src.tar.zst",
-      "size_bytes": 645162,
-      "sha256": "3dfc69b88a111ef4809928e81d4cb650ea9c7ba5da4ebd1bf28d6effdeeb6bd6",
+      "filename": "mingw-w64-brotli-1.2.1-2.src.tar.zst",
+      "size_bytes": 650471,
+      "sha256": "44b8240951571f703c4429b4742374dc4eb389f94351cc223efa8edd56deb304",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-brotli-1.2.1-1.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-brotli-1.2.1-2.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
@@ -1104,25 +1094,25 @@
         "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-bzip2-1.0.8-4.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-crt",
       "name": "MSYS2 source package mingw-w64-crt",
-      "version": "14.0.0.r598.ge3d18511f-1",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-crt-14.0.0.r598.ge3d18511f-1.src.tar.zst",
+      "version": "14.0.0.r777.g38da246f8-2",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-crt-14.0.0.r777.g38da246f8-2.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-crt-14.0.0.r598.ge3d18511f-1.src.tar.zst",
-      "size_bytes": 59897640,
-      "sha256": "a6df84c851473c2b293f36a8864b52980a5d875b1c7e2fbfb01dece3f400256a",
+      "filename": "mingw-w64-crt-14.0.0.r777.g38da246f8-2.src.tar.zst",
+      "size_bytes": 64539214,
+      "sha256": "21652f591b9a7230b89ff0635c86eb0c9fabb90fef31527325ccea2f357b5566",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-crt-14.0.0.r598.ge3d18511f-1.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-crt-14.0.0.r777.g38da246f8-2.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
@@ -1140,25 +1130,25 @@
         "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-freetype-2.15.0-1.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-gcc",
       "name": "MSYS2 source package mingw-w64-gcc",
-      "version": "16.2.0-6",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-gcc-16.2.0-6.src.tar.zst",
+      "version": "16.2.0-7",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-gcc-16.2.0-7.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-gcc-16.2.0-6.src.tar.zst",
-      "size_bytes": 107229138,
-      "sha256": "a901d8afb78438abcff9ed020cd9aa9431db76de1992171c2454c3c07ad289e8",
+      "filename": "mingw-w64-gcc-16.2.0-7.src.tar.zst",
+      "size_bytes": 107231432,
+      "sha256": "bdd1b2cd820cd67d38b42a174180bdd589b80b97af1a8b042d6c4da9176bac93",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-gcc-16.2.0-6.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-gcc-16.2.0-7.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
@@ -1176,43 +1166,43 @@
         "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-gettext-1.0-1.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-glib2",
       "name": "MSYS2 source package mingw-w64-glib2",
-      "version": "2.90.1-1",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-glib2-2.90.1-1.src.tar.zst",
+      "version": "2.90.3-1",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-glib2-2.90.3-1.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-glib2-2.90.1-1.src.tar.zst",
-      "size_bytes": 5875958,
-      "sha256": "ac3bc00e4079e6b51dd0a1fb9ccc420fff033b4e9095e4487dbf6cf01312cee6",
+      "filename": "mingw-w64-glib2-2.90.3-1.src.tar.zst",
+      "size_bytes": 5883056,
+      "sha256": "36e77695c1eae8ea6c507b4121004e040c1adc754f5965e3a051b6da84dd86b4",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-glib2-2.90.1-1.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-glib2-2.90.3-1.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-gmp",
       "name": "MSYS2 source package mingw-w64-gmp",
-      "version": "6.3.0-2",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-gmp-6.3.0-2.src.tar.zst",
+      "version": "6.3.0-3",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-gmp-6.3.0-3.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-gmp-6.3.0-2.src.tar.zst",
-      "size_bytes": 2097066,
-      "sha256": "f288f944fd9609db220bcf6a8dd0703a5674eeb906ef35eb8485bb8192135994",
+      "filename": "mingw-w64-gmp-6.3.0-3.src.tar.zst",
+      "size_bytes": 2097857,
+      "sha256": "b6c3b65a1d7139fd143b1bc5dd210e59cf5ec8b846692a044732bddfcfe24770",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-gmp-6.3.0-2.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-gmp-6.3.0-3.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
@@ -1230,43 +1220,43 @@
         "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-graphite2-1.3.15-1.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-harfbuzz",
       "name": "MSYS2 source package mingw-w64-harfbuzz",
-      "version": "14.6.0-1",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-harfbuzz-14.6.0-1.src.tar.zst",
+      "version": "15.2.0-2",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-harfbuzz-15.2.0-2.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-harfbuzz-14.6.0-1.src.tar.zst",
-      "size_bytes": 20299472,
-      "sha256": "6c02c446b27412717a760eca77ac6ed997b294fdc390a5e5f46760ebda8a7c64",
+      "filename": "mingw-w64-harfbuzz-15.2.0-2.src.tar.zst",
+      "size_bytes": 20769260,
+      "sha256": "a5ff55d653dd78984b9db8d9bbd970909588d349985b0f18a34d2bcff1331640",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-harfbuzz-14.6.0-1.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-harfbuzz-15.2.0-2.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-headers",
       "name": "MSYS2 source package mingw-w64-headers",
-      "version": "14.0.0.r598.ge3d18511f-1",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-headers-14.0.0.r598.ge3d18511f-1.src.tar.zst",
+      "version": "14.0.0.r777.g38da246f8-2",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-headers-14.0.0.r777.g38da246f8-2.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-headers-14.0.0.r598.ge3d18511f-1.src.tar.zst",
-      "size_bytes": 59899183,
-      "sha256": "b0c5391bca62b78df4fef32bc87eb94c5c29a867bfd6d3e64e0ddfb9e078b31e",
+      "filename": "mingw-w64-headers-14.0.0.r777.g38da246f8-2.src.tar.zst",
+      "size_bytes": 64563374,
+      "sha256": "3808ed566c0e73b7958ceab07e540d28395c512bbf8d295ea1b25b7ce93e2331",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-headers-14.0.0.r598.ge3d18511f-1.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-headers-14.0.0.r777.g38da246f8-2.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
@@ -1284,7 +1274,7 @@
         "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-isl-0.28-1.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
@@ -1302,7 +1292,7 @@
         "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-libiconv-1.19.1-1.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
@@ -1320,25 +1310,25 @@
         "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-libpng-1.6.59-2.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-make",
       "name": "MSYS2 source package mingw-w64-make",
-      "version": "4.4.1-5",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-make-4.4.1-5.src.tar.zst",
+      "version": "4.4.1-7",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-make-4.4.1-7.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-make-4.4.1-5.src.tar.zst",
-      "size_bytes": 2351870,
-      "sha256": "d1f3f824b2e642f02d81067a09c7a8fbdbe73967ce3827d4975d63b6fee6bed6",
+      "filename": "mingw-w64-make-4.4.1-7.src.tar.zst",
+      "size_bytes": 2352508,
+      "sha256": "838aa6198f54740376ca247e13aabf7d57ea3b9b20be0a27749270d9046efcce",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-make-4.4.1-5.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-make-4.4.1-7.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
@@ -1356,61 +1346,61 @@
         "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-mpc-1.4.1-1.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-mpfr",
       "name": "MSYS2 source package mingw-w64-mpfr",
-      "version": "4.2.2-3",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-mpfr-4.2.2-3.src.tar.zst",
+      "version": "4.2.2-4",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-mpfr-4.2.2-4.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-mpfr-4.2.2-3.src.tar.zst",
-      "size_bytes": 1507413,
-      "sha256": "c8c9b1e091b744165b150d59b7599bcf014fe9c3ae21df98fd3807f05f702c60",
+      "filename": "mingw-w64-mpfr-4.2.2-4.src.tar.zst",
+      "size_bytes": 1509619,
+      "sha256": "9df2d1fc4a7b413f4242bdc0fd7b82e6d785227d67aa8507edf6e25b6a60d2ad",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-mpfr-4.2.2-3.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-mpfr-4.2.2-4.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-pcre2",
       "name": "MSYS2 source package mingw-w64-pcre2",
-      "version": "10.49-1",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-pcre2-10.49-1.src.tar.zst",
+      "version": "10.50-2",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-pcre2-10.50-2.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-pcre2-10.49-1.src.tar.zst",
-      "size_bytes": 2183818,
-      "sha256": "b02f0d5070b7d7f6db5c8ba9b009f28c1a07b9b52aaf7964dc0c8b098e4088d1",
+      "filename": "mingw-w64-pcre2-10.50-2.src.tar.zst",
+      "size_bytes": 2580247,
+      "sha256": "b0f7d8e35e348dae41eca74ac31b98cf68eac55393c594ed1cd812710d57d9cc",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-pcre2-10.49-1.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-pcre2-10.50-2.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-sdl3",
       "name": "MSYS2 source package mingw-w64-sdl3",
-      "version": "3.4.20-1",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-sdl3-3.4.20-1.src.tar.zst",
+      "version": "3.4.22-1",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-sdl3-3.4.22-1.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-sdl3-3.4.20-1.src.tar.zst",
-      "size_bytes": 15580676,
-      "sha256": "949c5621e3a2f9765e2492dc7d6060f683298da849db85011f251a1a05025b88",
+      "filename": "mingw-w64-sdl3-3.4.22-1.src.tar.zst",
+      "size_bytes": 15591150,
+      "sha256": "90936f2f04e3050402783d3eea81d120dde1370df2784ae0cc0e2f210403c8ba",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-sdl3-3.4.20-1.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-sdl3-3.4.22-1.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
@@ -1428,7 +1418,7 @@
         "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-sdl3-ttf-3.2.2-3.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
@@ -1446,43 +1436,43 @@
         "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-tzdata-2026f-1.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-vulkan-headers",
       "name": "MSYS2 source package mingw-w64-vulkan-headers",
-      "version": "1~1.4.363.0-1",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-vulkan-headers-1~1.4.363.0-1.src.tar.zst",
+      "version": "1~1.4.370.0-1",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-vulkan-headers-1~1.4.370.0-1.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-vulkan-headers-1~1.4.363.0-1.src.tar.zst",
-      "size_bytes": 3358958,
-      "sha256": "8becfcd6d5ec4a744adfcac7c12f6363e45a48abe3af75003baacf344e8caaa6",
+      "filename": "mingw-w64-vulkan-headers-1~1.4.370.0-1.src.tar.zst",
+      "size_bytes": 3447919,
+      "sha256": "9007d4bda525e7516f3b5206807e78bfdac0dd00c98b5b1cd16fb9eae6d18c87",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-vulkan-headers-1~1.4.363.0-1.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-vulkan-headers-1~1.4.370.0-1.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-vulkan-loader",
       "name": "MSYS2 source package mingw-w64-vulkan-loader",
-      "version": "1~1.4.363.0-1",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-vulkan-loader-1~1.4.363.0-1.src.tar.zst",
+      "version": "1~1.4.370.0-1",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-vulkan-loader-1~1.4.370.0-1.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-vulkan-loader-1~1.4.363.0-1.src.tar.zst",
-      "size_bytes": 1850297,
-      "sha256": "61ed2ebe6007c464af1687e4ecad93199e9faeb3d8dd4d3c24e5b2576f730c9b",
+      "filename": "mingw-w64-vulkan-loader-1~1.4.370.0-1.src.tar.zst",
+      "size_bytes": 1859620,
+      "sha256": "2fa4bca860e9bad9dfa243f07ccdfb7936eee370f9543be5e83af48e2914fa5b",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-vulkan-loader-1~1.4.363.0-1.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-vulkan-loader-1~1.4.370.0-1.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
@@ -1500,61 +1490,97 @@
         "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-windows-default-manifest-20260815-1.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-winpthreads",
       "name": "MSYS2 source package mingw-w64-winpthreads",
-      "version": "14.0.0.r598.ge3d18511f-1",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-winpthreads-14.0.0.r598.ge3d18511f-1.src.tar.zst",
+      "version": "14.0.0.r777.g38da246f8-2",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-winpthreads-14.0.0.r777.g38da246f8-2.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-winpthreads-14.0.0.r598.ge3d18511f-1.src.tar.zst",
-      "size_bytes": 59897216,
-      "sha256": "1da3dad4f6916d0c23e8fe76c38ed79946fb32078f94047c0475229b8112a1db",
+      "filename": "mingw-w64-winpthreads-14.0.0.r777.g38da246f8-2.src.tar.zst",
+      "size_bytes": 64561635,
+      "sha256": "7d9ae822487749732b49471da08490e239f3d690ff23faf6e18fe4faa5913c7a",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-winpthreads-14.0.0.r598.ge3d18511f-1.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-winpthreads-14.0.0.r777.g38da246f8-2.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-zlib",
       "name": "MSYS2 source package mingw-w64-zlib",
-      "version": "1.3.2-3",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-zlib-1.3.2-3.src.tar.zst",
+      "version": "1.4-3",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-zlib-1.4-3.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-zlib-1.3.2-3.src.tar.zst",
-      "size_bytes": 1326411,
-      "sha256": "4b7839ab2826d3e3d27fe46150d2180a1f561f4d03c9e82aeb4b056180561f00",
+      "filename": "mingw-w64-zlib-1.4-3.src.tar.zst",
+      "size_bytes": 1325610,
+      "sha256": "eb1622b2b3d51f1f9e9ad763a681338730a2a2b8c1adafdd4f3a5bd5388dca65",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-zlib-1.3.2-3.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-zlib-1.4-3.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-11-05"
+        "retrieved_utc": "2026-12-21"
       }
     },
     {
       "id": "mingw-w64-zstd",
       "name": "MSYS2 source package mingw-w64-zstd",
-      "version": "1.5.7-2",
-      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-zstd-1.5.7-2.src.tar.zst",
+      "version": "1.6.0-1",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-zstd-1.6.0-1.src.tar.zst",
       "allowed_hosts": [
         "repo.msys2.org"
       ],
-      "filename": "mingw-w64-zstd-1.5.7-2.src.tar.zst",
-      "size_bytes": 2402010,
-      "sha256": "306797282df799e95d550e6d0bb4b0a7b848027b8e13893a24236e060837c217",
+      "filename": "mingw-w64-zstd-1.6.0-1.src.tar.zst",
+      "size_bytes": 2530643,
+      "sha256": "cbb7c46ed61864321b58e272f7330d8c9926d19697d79398d24c91c05e8d459d",
       "sha256_source": {
-        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-zstd-1.5.7-2.src.tar.zst.sig",
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-zstd-1.6.0-1.src.tar.zst.sig",
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
-        "retrieved_utc": "2026-10-26"
+        "retrieved_utc": "2026-12-21"
+      }
+    },
+    {
+      "id": "mingw-w64-libffi",
+      "name": "MSYS2 source package mingw-w64-libffi",
+      "version": "3.8.3-1",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-libffi-3.8.3-1.src.tar.zst",
+      "allowed_hosts": [
+        "repo.msys2.org"
+      ],
+      "filename": "mingw-w64-libffi-3.8.3-1.src.tar.zst",
+      "size_bytes": 1776975,
+      "sha256": "3739a70984138b1c3e87672d43320de2d7363f89f6d857c1fdf51786f7f64e42",
+      "sha256_source": {
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-libffi-3.8.3-1.src.tar.zst.sig",
+        "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
+        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
+        "retrieved_utc": "2026-12-21"
+      }
+    },
+    {
+      "id": "mingw-w64-wineditline",
+      "name": "MSYS2 source package mingw-w64-wineditline",
+      "version": "2.208-1",
+      "url": "https://repo.msys2.org/mingw/sources/mingw-w64-wineditline-2.208-1.src.tar.zst",
+      "allowed_hosts": [
+        "repo.msys2.org"
+      ],
+      "filename": "mingw-w64-wineditline-2.208-1.src.tar.zst",
+      "size_bytes": 27113,
+      "sha256": "6ca247e876f0206538ce6c9baea59c78a7377f4369f6f734f6a78343b5580773",
+      "sha256_source": {
+        "signature_url": "https://repo.msys2.org/mingw/sources/mingw-w64-wineditline-2.208-1.src.tar.zst.sig",
+        "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
+        "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
+        "retrieved_utc": "2026-12-21"
       }
     },
     {

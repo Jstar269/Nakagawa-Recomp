@@ -319,7 +319,7 @@ License choices and combination notes:
   three into `libfreetype-6.dll` but installs only `FTL.TXT`, so the package
   ships `src/bdf/README` and `src/pcf/README` from upstream at the packaged tag,
   and its notices repeat `fthash.c`'s copyright lines.
-- **SDL3** is zlib, but `SDL3.dll` also compiles `src/video/yuv2rgb`
+- **SDL3 3.4.22** uses the zlib licence. Its Windows DLL also compiles `src/video/yuv2rgb`
   (BSD-3-Clause, Adrien Descamps) and, on Windows, HIDAPI, which may be used
   under GPL-3.0, a BSD-style licence or its original licence; this distribution
   uses the **BSD-style** option. Both binary clauses ask for the text in the
@@ -328,7 +328,7 @@ License choices and combination notes:
   from upstream at the packaged tag.
 - **Graphite2** is granted under four licenses (LGPL-2.1+, MPL-2.0, GPL-2.0+,
   or MIT) by its upstream `LICENSE`; this distribution uses the **MIT** option.
-- **HarfBuzz**'s `COPYING` refers readers to `COPYING` files in subdirectories.
+- **HarfBuzz 15.2.0**'s `COPYING` refers readers to `COPYING` files in subdirectories.
   At the packaged tag, `src/ms-use/COPYING` (MIT, Microsoft Corporation) is the
   licence of the data from which the Universal Shaping Engine and vowel-constraint
   tables compiled into `libharfbuzz-0.dll` are generated, so the package ships it

@@ -1649,6 +1649,13 @@ class TestPrerequisiteFetcher(unittest.TestCase):
             "total_download_bytes must match the pinned artifact sizes",
         )
 
+    def test_glib_and_pcre2_package_dependencies_are_pinned(self) -> None:
+        """The signed UCRT64 snapshot lists libffi for GLib and wineditline for PCRE2."""
+        manifest_path = Path(__file__).resolve().parents[1] / "assets" / "prereq_manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        artifacts = {item["id"] for item in manifest["artifacts"]}
+        self.assertLessEqual({"mingw-w64-ucrt-x86_64-libffi", "mingw-w64-ucrt-x86_64-wineditline"}, artifacts)
+
     def test_every_pinned_license_is_a_resolved_spdx_expression(self) -> None:
         """No pinned prerequisite carries an unresolved licence (#1285).
 
