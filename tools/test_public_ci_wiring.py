@@ -7346,8 +7346,8 @@ class CodeqlJavaLegTests(unittest.TestCase):
 
         The working directory is a checkout that tracks ``checkout``, holding ``copy``
         under codeql-source/ and ``untracked`` beside it, neither known to git. Each of
-        ``links`` is a symbolic link in the copy, (where, what it points to) relative to
-        the link's own folder.
+        ``links`` is a symbolic link in the copy: its path there, and what it points to,
+        relative to the link's own folder.
         """
         bash, reason = _step_bash()
         if bash is None:
@@ -7467,13 +7467,14 @@ class CodeqlJavaLegTests(unittest.TestCase):
         self.assertIn("kept 3 Java sources and Android manifests, removed 16 other files of the copy", done.stdout)
 
     def test_symbolic_links_in_the_copy_are_never_kept(self) -> None:
-        """#5170: a symlinked Java source and a symlinked directory are taken out of the copy,
-        though each leads to a Java source the step keeps. Failing-before (mutants): keeping a
-        symlinked file that ends in .java, or never unlinking a symlinked directory."""
+        """#5170: a symlinked Java source, Android manifest and directory are taken out of the
+        copy, though each leads to a file the step keeps. Failing-before (mutants): keeping a
+        symlinked file of either name, or never unlinking a symlinked directory."""
         example = "android/app/src/main/java/io/example"
         done, left = self._run(
             [f"{example}/Main.java"],
             links=[(f"{example}/Linked.java", "Main.java"),
+                   (f"{example}/AndroidManifest.xml", "Main.java"),
                    ("android/app/src/main/java/io/linked", "example")])
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(
@@ -7490,7 +7491,7 @@ class CodeqlJavaLegTests(unittest.TestCase):
                 f"codeql-source/{example}/Main.java",
             ],
         )
-        self.assertIn("kept 1 Java sources and Android manifests, removed 1 other files of the copy", done.stdout)
+        self.assertIn("kept 1 Java sources and Android manifests, removed 2 other files of the copy", done.stdout)
 
     def test_a_copy_with_nothing_to_analyse_fails_the_leg(self) -> None:
         # The checkout's own Java sources do not count: they are not the candidate's.
