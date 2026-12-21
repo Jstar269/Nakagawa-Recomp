@@ -2026,8 +2026,9 @@ def network_egress_offenders(root: Path) -> list[str]:
     return offenders
 
 
-# The transport's two declarations, in package_builder.h: the download transport and the one
-# request RetroAchievements makes through it (#1316). Any other mention of the names is a use.
+# The transport's three declarations, in package_builder.h: the download transport, the one
+# request RetroAchievements makes through it (#1316) and the cheat database's GET that follows a
+# redirect within its host (#5244). Any other mention of the names is a use.
 NATIVE_TRANSPORT_PROTOTYPE = re.compile(
     r"\bPackageHttpOpen\s+package_builder_native_transport\s*\(\s*void\s*\)\s*;"
     r"|\bbool\s+package_builder_native_transport_(?:request|get_following)\s*\([^;{]*\)\s*;")
@@ -2384,7 +2385,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertIn("package_builder_native_transport_request", source)
         self.assertIn("NK_ACH_HOST", source)
         # The achievements request has an exact API or badge host. The cheat database
-        # and news each have their own tested single-request GET and consent action.
+        # and news each have their own tested GET and consent action.
         uses = re.findall(r"package_builder_native_transport\w*", source)
         # The leg sends through it, or in a UI regression build through the seam that answers
         # from files (#4760); the shipped player's seam is NULL.
@@ -2929,7 +2930,10 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                 "PackageHttpOpen package_builder_native_transport(void);\n"
                 "bool package_builder_native_transport_request(\n"
                 "    void *options, const char *url, const char *allowed_hosts,\n"
-                "    const void *body, size_t body_size, PackageHttpResponse *response);\n",
+                "    const void *body, size_t body_size, PackageHttpResponse *response);\n"
+                "bool package_builder_native_transport_get_following(\n"
+                "    void *options, const char *url, const char *allowed_hosts,\n"
+                "    PackageHttpResponse *response);\n",
                 encoding="utf-8")
             (player / "wrapper.h").write_text(
                 "static inline PackageHttpOpen open(void) { return package_builder_native_transport(); }\n",
@@ -2940,8 +2944,13 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                 "static inline bool post(void) {\n"
                 "    return package_builder_native_transport_request(0, 0, 0, 0, 0, 0);\n}\n",
                 encoding="utf-8")
+            (player / "follow.h").write_text(
+                "static inline bool follow(void) {\n"
+                "    return package_builder_native_transport_get_following(0, 0, 0, 0);\n}\n",
+                encoding="utf-8")
             self.assertEqual(native_transport_callers(Path(scratch)),
-                             {"src/player/wrapper.h", "src/player/fetch.cpp", "src/player/post.h"})
+                             {"src/player/wrapper.h", "src/player/fetch.cpp", "src/player/post.h",
+                              "src/player/follow.h"})
 
     def test_allowlisted_downloaders_still_exist(self) -> None:
         for rel in sorted(NETWORK_EGRESS_ALLOWLIST):
@@ -3039,6 +3048,12 @@ class TestCheatDatabaseEgress(unittest.TestCase):
         following = following.split("\n}\n", 1)[0]
         self.assertRegex(following, r'k_native_request\(options,\s*url,\s*allowed_hosts,\s*response,'
                                     r'\s*"GET",\s*NULL,\s*NULL,\s*0u,\s*true,\s*false\)')
+        # The single request, which News and achievements use, still follows none.
+        single = builder.split("bool package_builder_native_transport_request(", 1)[1]
+        single = single.split("\n}\n", 1)[0]
+        self.assertRegex(single, r'k_native_request\(options,\s*url,\s*allowed_hosts,\s*response,'
+                                 r'\s*method,\s*content_type,\s*body,\s*body_size,\s*false,'
+                                 r'\s*false\)')
         self.assertIn("PackageHttpOptions options = {NK_CHEAT_DB_USER_AGENT, job->http_cancel};",
                       main)
 

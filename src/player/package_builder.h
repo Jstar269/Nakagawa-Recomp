@@ -580,10 +580,12 @@ bool package_builder_native_transport_request(
     void *options, const char *url, const char *allowed_hosts,
     const char *method, const char *content_type,
     const void *body, size_t body_size, PackageHttpResponse *response);
-/* The same single GET, except that a redirect within allowed_hosts is followed, at most five
- * times, each hop checked against allowed_hosts. A redirect to another host is not followed:
- * it comes back as response->final_url for the caller's check to refuse by name. Non-200
- * answers come back for the caller to read, as with the request above (#5244). */
+/* The same GET, except that a redirect to a full https:// URL in allowed_hosts is followed, at
+ * most five times, each hop checked against allowed_hosts. Any other redirect is not followed: its
+ * Location comes back as response->final_url for the caller's check to refuse. That includes a
+ * relative Location, which is used as it is written. A sixth redirect, or one without a Location,
+ * returns false. Other non-200 answers come back for the caller to read, as with the request
+ * above (#5244). */
 bool package_builder_native_transport_get_following(
     void *options, const char *url, const char *allowed_hosts, PackageHttpResponse *response);
 /* Whether `url` is an https:// URL whose host (no user info, no port) is one of the

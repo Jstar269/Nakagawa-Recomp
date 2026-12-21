@@ -2210,8 +2210,8 @@ static void player_news_release(PlayerNewsJob *job) {
     }
 }
 
-/* Like the cheat list, make exactly one anonymous GET. Do not follow a
- * redirect, even within the allowed host. */
+/* Make exactly one anonymous GET. Do not follow a redirect, even within the
+ * allowed host. */
 static bool player_news_native_get(void *options, const char *url, const char *allowed_host,
                                    PackageHttpResponse *response) {
     return allowed_host && strcmp(allowed_host, NK_NEWS_HOST) == 0 &&
@@ -2322,9 +2322,9 @@ static SDL_AtomicInt s_cheat_db_pick_result;
 
 static bool player_cheat_db_native_get(void *options, const char *url, const char *allowed_host,
                                       PackageHttpResponse *response) {
-    /* One anonymous GET per click. A redirect within raw.githubusercontent.com is followed, so a
-       moved list or database still arrives; one to another host comes back unfollowed, and
-       cheat_db.c refuses it by name (#5244). */
+    /* One anonymous download per click. A redirect to a full https:// address on
+       raw.githubusercontent.com is followed, so a moved list or database still arrives; any
+       other comes back unfollowed, and cheat_db.c refuses it by name (#5244). */
     return allowed_host && strcmp(allowed_host, NK_CHEAT_DB_HOST) == 0 &&
            package_builder_native_transport_get_following(options, url, NK_CHEAT_DB_HOST,
                                                           response);
