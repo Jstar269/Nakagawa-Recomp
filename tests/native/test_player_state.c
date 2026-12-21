@@ -38135,11 +38135,24 @@ int main(int argc, char **argv) {
         NkJsonNode *manifest = nk_json_parse(manifest_text, manifest_size, NULL, 0);
         free(manifest_text);
         assert(manifest);
-        int64_t download_bytes;
-        assert(nk_json_get_int64(nk_json_obj_get(manifest, "total_download_bytes"), &download_bytes));
-        assert(download_bytes > 0);
+        /* The expected total is the sum of the ready artifacts' sizes, not the declared
+           field, so a loader that trusted the declaration would fail here; the
+           declaration must agree with that sum too. */
+        NkJsonNode *artifacts = nk_json_obj_get(manifest, "artifacts");
+        uint64_t manifest_total = 0;
+        for (size_t i = 0; i < nk_json_array_count(artifacts); i++) {
+            NkJsonNode *artifact = nk_json_array_get(artifacts, i);
+            const char *status = nk_json_get_string(nk_json_obj_get(artifact, "status"));
+            int64_t size_bytes;
+            if (!status || strcmp(status, "ready") != 0) continue;
+            assert(nk_json_get_int64(nk_json_obj_get(artifact, "size_bytes"), &size_bytes));
+            assert(size_bytes > 0);
+            manifest_total += (uint64_t)size_bytes;
+        }
+        int64_t declared_bytes;
+        assert(nk_json_get_int64(nk_json_obj_get(manifest, "total_download_bytes"), &declared_bytes));
+        assert(manifest_total > 0 && (uint64_t)declared_bytes == manifest_total);
         nk_json_free(manifest);
-        uint64_t manifest_total = (uint64_t)download_bytes;
         snprintf(capp->install_root, sizeof(capp->install_root), "%s", saved_cwd);
         char prior_path[32768];
         char prior_python[1024];

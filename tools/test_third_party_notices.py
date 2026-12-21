@@ -325,18 +325,18 @@ class TestThirdPartyComponentInventory(unittest.TestCase):
                        if package and re.fullmatch(rf"mingw-w64-[a-z0-9_]+-x86_64-{re.escape(package)}", name)]
             if not matches:
                 continue
-            version, files = matches[0]
-            with self.subTest(dll=dll_name, package=package, version=version):
+            installed_version, installed_files = matches[0]
+            with self.subTest(dll=dll_name, package=package, version=installed_version):
                 checked += 1
-                self.assertIn((prefix + "bin/" + dll_name).lower(), files)
+                self.assertIn((prefix + "bin/" + dll_name).lower(), installed_files)
                 for entry in record.get("license_texts", []):
                     rel = entry.get("toolchain_license_rel")
                     if not rel:
                         continue
                     # PCRE2 10.49-1 shipped the same notice under its old spelling.
-                    if package == "pcre2" and version == "10.49-1":
+                    if package == "pcre2" and installed_version == "10.49-1":
                         rel = Path(rel).with_name("LICENCE.md").as_posix()
-                    self.assertIn((prefix + rel).lower(), files)
+                    self.assertIn((prefix + rel).lower(), installed_files)
                     if package == "pcre2":
                         self.assertEqual(
                             hashlib.sha256((toolchain_root / rel).read_bytes()).hexdigest(),
