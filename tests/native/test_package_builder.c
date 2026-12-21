@@ -68,6 +68,26 @@ static void nk_tb_set_env(const char *key, const char *value) {
 #endif
 }
 
+/* With NK_TEST_WRAP_KILL the link wraps kill (-Wl,--wrap=kill: PACKAGE_BUILDER_WRAP_KILL in
+ * the Makefile, and CMake where the linker has --wrap), so a test can have the host refuse
+ * the terminate's SIGTERM to one process group with EPERM, as a sandbox or a host policy
+ * does (#4613). Every other signal, the child's own included, goes to the real kill. */
+#if defined(NK_TEST_WRAP_KILL) && !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
+int __real_kill(pid_t pid, int sig);
+int __wrap_kill(pid_t pid, int sig);
+static pid_t s_kill_refuse_term_group = 0;
+static int s_kill_refused = 0;
+int __wrap_kill(pid_t pid, int sig) {
+    if (s_kill_refuse_term_group > 0 && pid == -s_kill_refuse_term_group && sig == SIGTERM) {
+        s_kill_refused++;
+        errno = EPERM;
+        return -1;
+    }
+    return __real_kill(pid, sig);
+}
+#define NK_TB_HAS_KILL_WRAP 1
+#endif
+
 static void test_progress_line_parsing(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest 1: progress JSON parsing\n");
     PackageProgressEvent ev;
@@ -3707,6 +3727,102 @@ static void test_cancel_keeps_a_build_that_has_not_ended(void) {
 }
 #endif
 
+#if defined(NK_TB_HAS_KILL_WRAP)
+/* Child of test_cancel_keeps_a_build_whose_stop_was_refused: stays in the process group the
+ * spawn gave it and waits for the release. */
+static int run_child_wait_for_release(const char *ready, const char *release) {
+    return child_wait_for_release(ready, release);
+}
+
+/* #4613: when the host refused the terminate's SIGTERM with any error but ESRCH, the POSIX
+ * terminate cleared is_active without seeing the build end, so the cancel closed the handle
+ * and stop_pending stayed false: a new start (and Remove build tools, which reads the same
+ * flag) was no longer refused while the build ran on. Failing before: stop_pending is false
+ * after the cancel. The refusal is now reported by name and the handle is kept until the
+ * poll reaps the child. */
+static void test_cancel_keeps_a_build_whose_stop_was_refused(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a cancelled build whose stop was refused is kept\n");
+    char ready[NK_MAX_PATH];
+    char release[NK_MAX_PATH];
+    char log_path[NK_MAX_PATH];
+    const char *root = native_test_get_root();
+    char sep = nk_platform_path_separator();
+    int n;
+    assert(s_self_executable && s_self_executable[0] && root && root[0]);
+    n = snprintf(ready, sizeof(ready), "%s%crefused-stop.ready", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(ready));
+    n = snprintf(release, sizeof(release), "%s%crefused-stop.release", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(release));
+    n = snprintf(log_path, sizeof(log_path), "%s%crefused-stop.stderr", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(log_path));
+    (void)remove(ready);
+    (void)remove(release);
+    (void)remove(log_path);
+    const char *child_argv[] = { s_self_executable, "--child-wait-for-release", ready, release,
+                                 NULL };
+
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80013", "Refused Stop Fixture");
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
+                                  &session.process));
+    session.is_building = true;
+    const int pid = session.process.process_id;
+    assert(pid > 0);
+    assert(wait_for_path(ready, 10000));
+
+    /* The cancel's report goes to stderr; keep it in a file to read the name back. */
+    fflush(stderr);
+    int saved_stderr = dup(STDERR_FILENO);
+    assert(saved_stderr >= 0);
+    int log_fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(log_fd >= 0);
+    assert(dup2(log_fd, STDERR_FILENO) == STDERR_FILENO);
+    close(log_fd);
+    s_kill_refuse_term_group = (pid_t)pid;
+    s_kill_refused = 0;
+    package_builder_cancel(&session);
+    s_kill_refuse_term_group = 0;
+    fflush(stderr);
+    assert(dup2(saved_stderr, STDERR_FILENO) == STDERR_FILENO);
+    close(saved_stderr);
+
+    assert(s_kill_refused == 1);
+    assert(session.is_cancelled);
+    assert(!session.is_building);
+    assert(session.current_stage == PACKAGE_BUILD_STAGE_CANCELLED);
+    assert(session.stop_pending);
+    assert(session.process.is_active);
+    assert(session.process.process_id == pid);
+    assert(kill((pid_t)pid, 0) == 0);
+    char log_text[1024];
+    FILE *log_file = fopen(log_path, "rb");
+    assert(log_file != NULL);
+    size_t log_len = fread(log_text, 1, sizeof(log_text) - 1u, log_file);
+    fclose(log_file);
+    log_text[log_len] = '\0';
+    assert(strstr(log_text, "PROCESS_STOP_REFUSED") != NULL);
+    /* A new start would reset the session over the live handle. */
+    assert(package_builder_start(&session, "nk-no-such-python", "nk-no-such-cli", root, root) ==
+           NK_ERROR_ALREADY_EXISTS);
+    assert(session.stop_pending && session.process.process_id == pid);
+
+    assert(touch_path(release));
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session.stop_pending && route_now_ms() < deadline) {
+        route_pause_ms(20);
+        package_builder_poll(&session, route_now_ms());
+    }
+    assert(!session.stop_pending);
+    assert(session.process.native_handle == NULL && !session.process.is_active);
+    assert(session.is_cancelled && !session.is_failed && !session.is_building);
+    errno = 0;
+    assert(kill((pid_t)pid, 0) != 0 && errno == ESRCH);
+    (void)remove(ready);
+    (void)remove(release);
+    (void)remove(log_path);
+}
+#endif
+
 /* Makes an existing file refuse a write open (read-only on Windows, mode 0 elsewhere) and
  * undoes it through the handle it opened, never by name again, so the file put back is
  * the one changed. */
@@ -4540,6 +4656,52 @@ static void test_native_transport_cancel_ordering(void) {
  * into its process slot, orphaning the live child, where package_builder_start refuses.
  * Failing before: the start cleared is_building and returned a manifest error. It now
  * refuses a running session and leaves it untouched. */
+/* #5103: the host keeps a running build going (Android: a foreground service whose notification
+ * shows the title and percent) and stops when it ends. It is told the build's state only when
+ * something it shows changes, and a session that is not building reads as no build at all. */
+static void test_host_state_follows_the_build(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: the host is told when a build starts, moves and ends\n");
+    PackageBuildSession session;
+    PackageBuildHostState idle, state, again;
+    package_builder_init_session(&session, "TEST80012", "Host State Fixture");
+    package_builder_host_state(&session, &idle);
+    assert(!idle.running && idle.percent == 0 && idle.process_id == 0 && idle.title[0] == '\0');
+    package_builder_host_state(NULL, &state);
+    assert(!package_builder_host_state_changed(&idle, &state));
+
+    /* Running, before the compile stage counts its parts: no percent yet. */
+    session.is_building = true;
+    session.process.process_id = 4242;
+    package_builder_host_state(&session, &state);
+    assert(state.running && state.percent == -1 && state.process_id == 4242);
+    assert(strcmp(state.title, "Host State Fixture") == 0);
+    assert(package_builder_host_state_changed(&idle, &state));
+
+    /* Parts done move the percent; the same state is no change. */
+    session.parts_total = 8u;
+    session.parts_completed = 6u;
+    package_builder_host_state(&session, &again);
+    assert(again.percent == 75);
+    assert(package_builder_host_state_changed(&state, &again));
+    package_builder_host_state(&session, &state);
+    assert(!package_builder_host_state_changed(&again, &state));
+    /* A count past the total reads as done, never more. */
+    session.parts_completed = 9u;
+    package_builder_host_state(&session, &state);
+    assert(state.percent == 100);
+
+    /* Any end (done, failed, cancelled, or a cancelled child still ending) is one change to
+       idle. */
+    session.is_building = false;
+    session.stop_pending = true;
+    session.is_cancelled = true;
+    package_builder_host_state(&session, &again);
+    assert(!again.running && again.process_id == 0 && again.title[0] == '\0');
+    assert(package_builder_host_state_changed(&state, &again));
+    assert(!package_builder_host_state_changed(&idle, &again));
+    printf("[PACKAGE_BUILDER_TEST] the host is told when a build starts, moves and ends PASS\n");
+}
+
 static void test_prerequisite_fetch_refuses_a_running_session(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: build tools fetch refuses a running session\n");
     PackageBuildSession session;
@@ -4564,6 +4726,11 @@ int main(int argc, char *argv[]) {
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
     if (argc == 4 && strcmp(argv[1], "--child-leave-group") == 0) {
         return run_child_leave_group(argv[2], argv[3]);
+    }
+#endif
+#if defined(NK_TB_HAS_KILL_WRAP)
+    if (argc == 4 && strcmp(argv[1], "--child-wait-for-release") == 0) {
+        return run_child_wait_for_release(argv[2], argv[3]);
     }
 #endif
     static const char *const failed_build_modes[] = {
@@ -4643,6 +4810,12 @@ int main(int argc, char *argv[]) {
          "its POSIX process group to outlive the terminate wait, which Windows has no "
          "equivalent of");
 #endif
+#if defined(NK_TB_HAS_KILL_WRAP)
+    test_cancel_keeps_a_build_whose_stop_was_refused();
+#else
+    puts("[PACKAGE_BUILDER_TEST] SKIP a cancelled build whose stop was refused: the case "
+         "wraps kill at link time (-Wl,--wrap=kill), which this build or host does not do");
+#endif
     test_failed_build_reason();
     test_reused_session_forgets_the_last_failure();
     test_failure_code_is_typed();
@@ -4692,6 +4865,7 @@ int main(int argc, char *argv[]) {
     test_prereq_package_record_required();
     test_prereq_lookup_refused_is_not_missing();
     test_gcc_folder_reads_the_pinned_version();
+    test_host_state_follows_the_build();
 #if defined(_WIN32) || defined(_WIN64)
     test_native_download_verification();
     test_native_transport_user_agent_limit();
