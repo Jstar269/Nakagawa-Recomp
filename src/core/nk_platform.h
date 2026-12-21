@@ -203,7 +203,7 @@ bool nk_platform_tree_size(const char *path, const char *skip_child, uint64_t *o
 typedef struct {
     uint64_t volume, id_high, id_low; /* as NkDirSizedEntry; all zero: no identity */
     uint64_t bytes;
-    uint32_t links; /* the file's names on its volume; 0 when not asked for */
+    uint32_t links; /* the file's names on its volume; 0 when not asked for or not known */
     uint32_t walk;
 } NkTreeName;
 /* The files under one or more trees, each walk tagged by the caller. Start it
@@ -211,7 +211,9 @@ typedef struct {
 typedef struct {
     /* Set before the first walk to learn each file's number of names too, so that
        nk_platform_tree_tally_files can tell a file that also has a name outside
-       the walks. The POSIX listing carries it; Win32 opens each file for it. */
+       the walks. The POSIX listing carries it; Win32 opens each file for it, and a
+       file it cannot open keeps 0 (not known) and still counts, instead of failing
+       the walk. */
     bool want_links;
     /* Every name met: what a copy of the trees writes, links not kept. */
     uint64_t name_bytes;

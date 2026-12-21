@@ -643,7 +643,8 @@ static bool tree_tally_skipped(const char *name, void *ctx) {
     return true;
 }
 
-/* The listing carries no number of names, so the file at w->path is asked for it. */
+/* The listing carries no number of names, so the file at w->path is asked for it.
+   False, with *links unchanged, when the file cannot be opened for that. */
 static bool tree_tally_links(TreeTallyWalk *w, uint32_t *links) {
     BY_HANDLE_FILE_INFORMATION info;
     HANDLE handle;
@@ -675,8 +676,12 @@ static bool tree_tally_entry(const NkDirSizedEntry *entry, void *ctx) {
                 w->ok;
     } else {
         NkTreeName name = {entry->volume, entry->id_high, entry->id_low, entry->bytes, 0u, w->walk};
-        w->ok = (!w->tally->want_links || tree_tally_links(w, &name.links)) &&
-                tree_tally_add(w->tally, &name);
+        /* A file that cannot be opened for its number of names (one another program is
+           deleting, or one gone since the listing) keeps 0, not known, and counts as the
+           listing sized it, as if every name it has were in the walks. Failing the walk
+           instead would count nothing of the whole folder for that one file. */
+        if (w->tally->want_links) (void)tree_tally_links(w, &name.links);
+        w->ok = tree_tally_add(w->tally, &name);
     }
     w->path[length] = '\0';
     return w->ok;
