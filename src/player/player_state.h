@@ -626,6 +626,7 @@ typedef struct {
     NkUpdateCheckResult check;
     uint64_t received_bytes;
     char zip_path[NK_MAX_PATH];
+    char verified_sha256[65];
     char install_dir[NK_MAX_PATH];
     NkUpdateError error;
 } PlayerUpdateState;

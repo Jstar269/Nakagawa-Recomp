@@ -495,11 +495,15 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_INSTALL_MOVE_FAILED` | player | The new version could not be moved into place. |
 | `UPDATE_INSTALL_NOT_WRITABLE` | player | The install folder is not writable. |
 | `UPDATE_INSTALL_PATH` | player | The folder for the new version has too long a path. |
+| `UPDATE_INSTALL_PERMISSION` | player | Android: the player was sent to the setting that lets Nakagawa install its update; Install works once it is on. |
+| `UPDATE_INSTALL_CANCELLED` | player | Android: the player declined the update on Android's prompt. Nothing was changed. |
+| `UPDATE_INSTALL_NOT_THIS_APP` | player | Android: the downloaded APK is not this app, or another certificate signed it (a debug or self-built copy is), so Android would not install it over this copy. |
+| `UPDATE_INSTALL_REFUSED` | player | Android did not install the update, or Nakagawa's window was not open to ask from. Nothing was changed. |
 | `UPDATE_NO_RELEASES` | player | GitHub lists no release. |
 | `UPDATE_NO_SIGNING_KEY` | player | This build does not carry both update signing keys, so it fetches no update. |
 | `UPDATE_NO_WINDOWS_ZIP` | player | The release has no Windows ZIP. |
 | `UPDATE_OFFLINE` | player | GitHub could not be reached. |
-| `UPDATE_PLATFORM_UNSUPPORTED` | player | Checking for updates works on Windows only. |
+| `UPDATE_PLATFORM_UNSUPPORTED` | player | Checking for updates works on Windows and Android only. |
 | `UPDATE_REDIRECT_REJECTED` | player | GitHub redirected to a host the updater does not use. |
 | `UPDATE_SAVE_FAILED` | player | The download could not be saved. |
 | `UPDATE_SIGNATURE_INVALID` | player | The release's signature does not match its checksum file. |

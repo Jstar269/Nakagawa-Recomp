@@ -614,6 +614,10 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
     const NkUiTheme *theme = nk_ui_theme(ui);
     PlayerUiUpdateStep step = model->update_step;
     const char *version = safe_text(model->update_version, "");
+    /* Android installs through its own installer: no folder to open, nothing unpacked. */
+    const bool device = !player_ui_host_is_pc(model->host);
+    const bool retry_install = device && step == PLAYER_UI_UPDATE_DOWNLOADED &&
+                               model->update_error_title && model->update_error_title[0];
     bool busy = step == PLAYER_UI_UPDATE_CHECKING || step == PLAYER_UI_UPDATE_DOWNLOADING ||
                 step == PLAYER_UI_UPDATE_INSTALLING;
     char lead[192];
@@ -639,11 +643,19 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
             (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_UPDATE_DOWNLOADING_FORMAT), version);
             break;
         case PLAYER_UI_UPDATE_DOWNLOADED:
-            (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_UPDATE_VERIFIED_FORMAT), version);
-            lead_rgba = theme->ready;
+            if (retry_install) {
+                (void)snprintf(lead, sizeof(lead), "%s", model->update_error_title);
+                lead_rgba = theme->warning;
+            } else {
+                (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_UPDATE_VERIFIED_FORMAT), version);
+                lead_rgba = theme->ready;
+            }
             break;
         case PLAYER_UI_UPDATE_INSTALLING:
-            (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_UPDATE_INSTALLING_FORMAT), version);
+            (void)snprintf(lead, sizeof(lead),
+                           device ? NK_UI_STR(SETTINGS_UPDATE_INSTALLING_DEVICE_FORMAT)
+                                  : NK_UI_STR(SETTINGS_UPDATE_INSTALLING_FORMAT),
+                           version);
             break;
         case PLAYER_UI_UPDATE_INSTALLED:
             (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_UPDATE_INSTALLED_FORMAT), version);
@@ -694,8 +706,9 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                                     NK_UI_TYPE_CAPTION, theme->dim);
                 }
                 if (!model->update_has_zip) {
-                    (void)snprintf(line, sizeof(line),
-                                   NK_UI_STR(SETTINGS_UPDATE_NO_WINDOWS_DOWNLOAD));
+                    (void)snprintf(line, sizeof(line), "%s",
+                                   device ? NK_UI_STR(SETTINGS_UPDATE_NO_DOWNLOAD_DEVICE)
+                                          : NK_UI_STR(SETTINGS_UPDATE_NO_WINDOWS_DOWNLOAD));
                 } else if (model->update_installed_by_setup) {
                     (void)snprintf(line, sizeof(line),
                                    NK_UI_STR(SETTINGS_UPDATE_INSTALLER_INSTRUCTIONS));
@@ -735,8 +748,14 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                 char summary[sizeof(folder) + sizeof(NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT))];
                 settings_shorten_words(ui, safe_text(model->update_folder, NK_UI_STR(SETTINGS_THE_DOWNLOADS_FOLDER)),
                                        folder, sizeof(folder), 72u);
-                (void)snprintf(summary, sizeof(summary),
-                               NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT), folder);
+                if (device) {
+                    (void)snprintf(summary, sizeof(summary), "%s", retry_install
+                                   ? safe_text(model->update_error_message, "")
+                                   : NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_DEVICE));
+                } else {
+                    (void)snprintf(summary, sizeof(summary),
+                                   NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT), folder);
+                }
                 nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
                            nk_ui_text_clamp(ui, summary, &text, inner - 32.0f, 4), &text);
                 if (settings_update_data_stays(model)) {
@@ -765,7 +784,12 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                 break;
             }
             case PLAYER_UI_UPDATE_INSTALLED: {
-                if (settings_update_data_stays(model)) {
+                if (device) {
+                    nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
+                               nk_ui_text_clamp(ui, NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DEVICE), &text,
+                                                inner - 32.0f, 5),
+                               &text);
+                } else if (settings_update_data_stays(model)) {
                     /* After Install: the step that brings the data along, in place of the
                        per-user copy's "carry over". Both folders whole, never shortened:
                        a path wider than the card breaks across lines (#4583). */
@@ -842,12 +866,14 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                                      NK_UI_BUTTON_PRIMARY)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_INSTALL_UPDATE);
                     }
-                    if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER), 0u)) {
+                    if (!device &&
+                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER), 0u)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_UPDATE_FOLDER);
                     }
                     break;
                 case PLAYER_UI_UPDATE_INSTALLED:
-                    if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER),
+                    if (!device &&
+                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER),
                                      NK_UI_BUTTON_PRIMARY)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_UPDATE_FOLDER);
                     }
@@ -870,7 +896,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE);
                     }
                     /* A failed install leaves the checked ZIP to unpack by hand. */
-                    if (step == PLAYER_UI_UPDATE_FAILED &&
+                    if (step == PLAYER_UI_UPDATE_FAILED && !device &&
                         model->update_failed_step == PLAYER_UI_UPDATE_INSTALLING &&
                         model->update_folder && model->update_folder[0] &&
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER), 0u)) {

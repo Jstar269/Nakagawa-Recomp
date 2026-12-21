@@ -60,7 +60,8 @@ turns every online feature off is proposed in #4959.
 ## Update check
 
 Built for v0.0.2: a way for users to check for updates and, when they choose, download and unpack the newer
-version. It works on Windows only for now; elsewhere the player says so and points to the release page. It
+version. It works on Windows and, as an Experimental feature that has not yet run on a device, on Android; elsewhere
+the player says so and points to the release page. It
 replaces the signed `updates.json` design this section held before: the update check is its own opt-in feature, and it uses GitHub, where the releases
 already are.
 
@@ -78,6 +79,13 @@ already are.
   fetched only after that, and kept only if its SHA-256 matches the signed checksum file and GitHub's own
   digest of the asset; Install unpacks it into a new folder and tells the user how to start it. Nothing is
   replaced and nothing runs on its own.
+- **Android (Experimental, #5102 parts 4 and 5).** The same check and download run over `HttpsURLConnection`
+  (`HttpsGet.java`, reached from `package_builder.c` through JNI): one anonymous request per hop, no redirects
+  followed by Java, the same host rule as Windows. The verified asset is the release's
+  `nakagawa-recomp-<version>-android-arm64.apk`. INSTALL hands it to the system installer through a
+  `PackageInstaller` session (`AppUpdate.java`), after checking it is signed with this app's certificate;
+  Android shows its own prompt and the player confirms there. The first time, Android asks the player to allow
+  Nakagawa to install apps; refusing leaves the app as it is. A file that fails a check is refused and removed.
 - **The keys.** The player embeds the two public keys from `assets/update_signing_key.pub` and
   `assets/update_signing_key_pq.pub` when those files are present at build time (`mk/pipeline.mk`). A build
   without them can't verify, and so can't install, an update. Committing them is an owner step, tracked in
@@ -564,7 +572,8 @@ client already speaks, so the same client serves Local play and Online play.
 2. A small HTTPS client behind a host allowlist. **Built** on Windows: the WinHTTP transport the build-tool download
    uses (`src/player/package_builder.c`) takes each caller's own allowed hosts and serves the update check, cover
    art, RetroAchievements, the Online play server list, the cheat database and news. Their tests use fake transports or a fake server.
-   Not built: a backend for other systems, where the player has no HTTPS transport.
+   Built on Android for the update check only (Experimental): `HttpsURLConnection` behind JNI. Not built: a backend
+   for Linux and macOS, where the player has no HTTPS transport.
 3. Update check. **Built** as its own opt-in feature on GitHub's Releases API, with a SHA-256 check of the
    download ([Update check](#update-check)); tests: `tests/native/test_update_check.c` and
    `tests/native/test_player_ui.py`, on recorded and synthetic answers, never the internet.

@@ -1988,6 +1988,7 @@ typedef struct {
     bool has_signing_keys;       /* false: the download fails closed, asking nothing */
     char downloads_dir[NK_MAX_PATH];
     char zip_path[NK_MAX_PATH];
+    char verified_sha256[65];
     char install_dir[NK_MAX_PATH];
     char log_path[NK_MAX_PATH];
     bool ok;
@@ -2029,11 +2030,13 @@ static int SDLCALL player_update_thread_main(void *userdata) {
             job->ok = nk_update_download(job->transport, job->transport_context, &job->release,
                                          job->has_signing_keys ? &job->signing_keys : NULL,
                                          job->downloads_dir, player_update_progress, job,
-                                         job->zip_path, sizeof(job->zip_path), &job->error);
+                                         job->zip_path, sizeof(job->zip_path),
+                                         job->verified_sha256, &job->error);
             break;
         case PLAYER_UPDATE_JOB_INSTALL:
             job->ok = nk_update_install(job->zip_path, job->install_dir,
-                                        job->log_path[0] ? job->log_path : NULL, &job->error);
+                                        job->log_path[0] ? job->log_path : NULL,
+                                        job->verified_sha256, &job->error);
             break;
     }
     SDL_SetAtomicInt(&job->done, 1);
@@ -2077,7 +2080,10 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     job->transport = player_ui_test_update_transport();
     job->release = app->update.check.newest;
     job->has_signing_keys = player_update_signing_keys(&job->signing_keys);
-    snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
+    if (kind == PLAYER_UPDATE_JOB_INSTALL) {
+        memcpy(job->zip_path, app->update.zip_path, sizeof(job->zip_path));
+        memcpy(job->verified_sha256, app->update.verified_sha256, sizeof(job->verified_sha256));
+    }
     if (!nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
         snprintf(job->downloads_dir, sizeof(job->downloads_dir), "%s%cdownloads", data_dir,
                  nk_platform_path_separator()) >= (int)sizeof(job->downloads_dir)) {
@@ -2091,9 +2097,11 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                  nk_platform_path_separator()) >= (int)sizeof(job->log_path)) {
         job->log_path[0] = '\0';   /* the unpacker's output then goes nowhere */
     }
+    /* Android installs through the system installer, which needs no folder of its own. */
+    const bool unpacks = nk_platform_host_kind() != NK_HOST_ANDROID;
     /* A portable copy's downloads folder is inside the data the player copies into the
        new version, so that version goes beside this copy instead (#4583). */
-    if (kind == PLAYER_UPDATE_JOB_INSTALL && player_app_uses_portable_data(app) &&
+    if (unpacks && kind == PLAYER_UPDATE_JOB_INSTALL && player_app_uses_portable_data(app) &&
         !nk_update_portable_install_folder(app->install_root, job->release.zip_name,
                                            job->install_dir, sizeof(job->install_dir))) {
         free(job);
@@ -2103,7 +2111,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                            "folder.");
         return;
     }
-    if (kind == PLAYER_UPDATE_JOB_INSTALL && !player_app_uses_portable_data(app) &&
+    if (unpacks && kind == PLAYER_UPDATE_JOB_INSTALL && !player_app_uses_portable_data(app) &&
         !nk_update_install_folder(app->install_root, job->downloads_dir,
                                   job->release.zip_name, job->install_dir,
                                   sizeof(job->install_dir))) {
@@ -2122,12 +2130,14 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     }
     s_update_job = job;
     app->update.phase = step;
+    memset(&app->update.error, 0, sizeof(app->update.error));
     app->update.received_bytes = 0;
     app->update.notice = false;
     if (kind == PLAYER_UPDATE_JOB_CHECK) {
         memset(&app->update.check, 0, sizeof(app->update.check));
         app->update.can_verify = job->has_signing_keys;
         app->update.zip_path[0] = '\0';
+        app->update.verified_sha256[0] = '\0';
         app->update.install_dir[0] = '\0';
     }
     player_dev_log_add(app, "update", "%s started",
@@ -2156,7 +2166,8 @@ static void player_update_poll(PlayerApp *app) {
                 ? PLAYER_UPDATE_CHECKING
                 : job->kind == PLAYER_UPDATE_JOB_DOWNLOAD ? PLAYER_UPDATE_DOWNLOADING
                                                           : PLAYER_UPDATE_INSTALLING;
-            app->update.phase = PLAYER_UPDATE_FAILED;
+            app->update.phase = job->kind == PLAYER_UPDATE_JOB_INSTALL && job->error.retry_install
+                ? PLAYER_UPDATE_DOWNLOADED : PLAYER_UPDATE_FAILED;
         }
     } else if (job->kind == PLAYER_UPDATE_JOB_CHECK) {
         app->update.check = job->check;
@@ -2165,7 +2176,8 @@ static void player_update_poll(PlayerApp *app) {
         player_dev_log_add(app, "update", "newest release %s; this is %s",
                            job->check.newest.tag, NK_PLAYER_VERSION);
     } else if (job->kind == PLAYER_UPDATE_JOB_DOWNLOAD) {
-        snprintf(app->update.zip_path, sizeof(app->update.zip_path), "%s", job->zip_path);
+        memcpy(app->update.zip_path, job->zip_path, sizeof(app->update.zip_path));
+        memcpy(app->update.verified_sha256, job->verified_sha256, sizeof(app->update.verified_sha256));
         app->update.received_bytes = job->release.zip_size;
         app->update.phase = PLAYER_UPDATE_DOWNLOADED;
     } else {

@@ -1395,6 +1395,133 @@ typedef bool (*PackageNativeRequest)(void *context, const char *url, const char 
 #if defined(_WIN32) || defined(_WIN64)
 static const PackageHttpOpen k_native_open = winhttp_open;
 static const PackageNativeRequest k_native_request = winhttp_open_request;
+#elif defined(__ANDROID__)
+/* The system's own HTTPS client (HttpsGet.java through nk_platform_android_https_get), one GET
+   at a time, under the redirect rule every host keeps (package_http_open_following). It serves
+   the GET-only features (#5102): the update check and download, cover art, the server list, news
+   and the cheat database, each behind its own switch. A request with a body is refused. */
+/* The request thread owns the Java answer. Cancellation is checked between
+   bounded JNI calls, so only the request thread closes its answer. */
+struct PackageHttpCancel {
+    int cancelled;
+};
+
+PackageHttpCancel *package_http_cancel_create(void) {
+    return (PackageHttpCancel *)calloc(1u, sizeof(PackageHttpCancel));
+}
+
+void package_http_cancel(PackageHttpCancel *cancel) {
+    if (cancel) __atomic_store_n(&cancel->cancelled, 1, __ATOMIC_SEQ_CST);
+}
+
+void package_http_cancel_destroy(PackageHttpCancel *cancel) {
+    free(cancel);
+}
+
+static bool android_http_cancelled(const PackageHttpCancel *cancel) {
+    return cancel && __atomic_load_n(&cancel->cancelled, __ATOMIC_SEQ_CST) != 0;
+}
+
+typedef struct {
+    NkAndroidHttps *answer;
+    const PackageHttpCancel *cancel;
+    char location[2048];   /* the size package_http_open_following keeps */
+    char url[2048];        /* final_url of a single-hop request */
+} AndroidHop;
+
+static bool android_hop_read(void *context, unsigned char *buffer, size_t capacity,
+                             size_t *bytes_read) {
+    AndroidHop *hop = (AndroidHop *)context;
+    if (!android_http_cancelled(hop->cancel) &&
+        nk_platform_android_https_read(hop->answer, buffer, capacity, bytes_read) &&
+        !android_http_cancelled(hop->cancel)) {
+        return true;
+    }
+    if (bytes_read) *bytes_read = 0;
+    return false;
+}
+
+static void android_hop_close(void *context) {
+    AndroidHop *hop = (AndroidHop *)context;
+    nk_platform_android_https_close(hop->answer);
+    free(hop);
+}
+
+static bool android_get_once(void *context, const char *url, const char *user_agent,
+                             PackageHttpHop *hop) {
+    const PackageHttpCancel *cancel = (const PackageHttpCancel *)context;
+    if (android_http_cancelled(cancel)) return false;
+    AndroidHop *state = (AndroidHop *)calloc(1u, sizeof(*state));
+    if (!state) return false;
+    state->cancel = cancel;
+    if (!nk_platform_android_https_get(url, user_agent, &hop->status, state->location,
+                                       sizeof(state->location), &hop->has_content_length,
+                                       &hop->content_length, &state->answer)) {
+        free(state);
+        return false;
+    }
+    if (android_http_cancelled(cancel)) {
+        android_hop_close(state);
+        return false;
+    }
+    hop->location = state->location[0] ? state->location : NULL;
+    hop->context = state;
+    hop->read = android_hop_read;
+    hop->close = android_hop_close;
+    return true;
+}
+
+static bool android_open(void *context, const char *url, const char *allowed_hosts,
+                         PackageHttpResponse *response) {
+    const PackageHttpOptions *options = (const PackageHttpOptions *)context;
+    return package_http_open_following(android_get_once, options ? options->cancel : NULL,
+                                       options, url, allowed_hosts, response);
+}
+
+/* The request form the news and cheat database use: GET only, since this transport sends no
+   body. Without follow_redirects it is one hop, whose 3xx answer comes back as it is, as WinHTTP's
+   does. */
+static bool android_request(void *context, const char *url, const char *allowed_hosts,
+                            PackageHttpResponse *response, const char *method,
+                            const char *content_type, const void *body, size_t body_size,
+                            bool follow_redirects, bool require_success) {
+    const PackageHttpOptions *options = (const PackageHttpOptions *)context;
+    char agent[NK_ACH_USER_AGENT_MAX];
+    PackageHttpHop hop;
+    (void)content_type;
+    if (!response) return false;
+    memset(response, 0, sizeof(*response));
+    response->refused = package_builder_native_session_user_agent(options, agent, sizeof(agent));
+    if (response->refused) return false;
+    if (!method || strcmp(method, "GET") != 0 || body || body_size != 0u ||
+        !allowed_url(url, allowed_hosts)) {
+        return false;
+    }
+    if (follow_redirects) {
+        if (!android_open(context, url, allowed_hosts, response)) return false;
+    } else {
+        memset(&hop, 0, sizeof(hop));
+        if (!android_get_once(options ? options->cancel : NULL, url, agent, &hop)) return false;
+        AndroidHop *state = (AndroidHop *)hop.context;
+        snprintf(state->url, sizeof(state->url), "%s", url);
+        response->final_url = state->url;
+        response->http_status = hop.status;
+        response->has_content_length = hop.has_content_length;
+        response->content_length = hop.content_length;
+        response->context = hop.context;
+        response->read = hop.read;
+        response->close = hop.close;
+    }
+    if (require_success && response->http_status != 200) {
+        if (response->close) response->close(response->context);
+        memset(response, 0, sizeof(*response));
+        return false;
+    }
+    return true;
+}
+
+static const PackageHttpOpen k_native_open = android_open;
+static const PackageNativeRequest k_native_request = android_request;
 #else
 static const PackageHttpOpen k_native_open = NULL;
 static const PackageNativeRequest k_native_request = NULL;
@@ -1411,8 +1538,11 @@ void package_http_cancel(PackageHttpCancel *cancel) {
 void package_http_cancel_destroy(PackageHttpCancel *cancel) {
     (void)cancel;
 }
+#endif
 
-/* The cancel is always NULL here, so a slot's handle is only ever its own to close. */
+#if !defined(_WIN32) && !defined(_WIN64)
+
+/* A slot's handle is only ever its own to close on these hosts. */
 bool package_http_call_begin(PackageHttpCancel *cancel, PackageHttpCallSlot *slot) {
     (void)cancel;
     return slot && slot->handle && !slot->closed_by_cancel;
@@ -1433,9 +1563,21 @@ void package_http_call_release(PackageHttpCancel *cancel, PackageHttpCallSlot *s
 
 const char *package_builder_native_session_user_agent(const PackageHttpOptions *options,
                                                       char *agent, size_t agent_size) {
-    (void)options;
     if (agent && agent_size) agent[0] = '\0';
+#if defined(__ANDROID__)
+    /* The agent each request of package_http_open_following sends, refused the same way. */
+    const char *user_agent = options && options->user_agent ? options->user_agent
+                                                            : "NakagawaRecomp/PrerequisiteBootstrap";
+    if (strlen(user_agent) >= NK_ACH_USER_AGENT_MAX) {
+        return "refused: the user agent is longer than the transport carries";
+    }
+    if (!agent || agent_size <= strlen(user_agent)) return "refused: no room for the user agent";
+    snprintf(agent, agent_size, "%s", user_agent);
+    return NULL;
+#else
+    (void)options;
     return "refused: this build has no native HTTPS transport";
+#endif
 }
 #endif
 

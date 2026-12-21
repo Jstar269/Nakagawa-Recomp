@@ -11,7 +11,8 @@ it shares with the desktop build are checked here, without an SDK:
   import and bridge, the FFmpeg H.264 subset), so a source added to one is not missing from the
   other;
 - SDL3 and SDL3_ttf are pinned to the commits hosted CI builds;
-- only opt-in Online play needs a permission (INTERNET, AGENTS.md section 5);
+- only opt-in Online play and the update check need INTERNET (AGENTS.md section 5), and only
+  the player's INSTALL button uses REQUEST_INSTALL_PACKAGES;
 - the names the native and Java halves use to find each other agree;
 - machine-local Android state stays out of the repository.
 
@@ -1290,7 +1291,10 @@ class AndroidAppContractTests(unittest.TestCase):
             permissions = [(node.tag, node.attrib) for node in root if node.tag.startswith("uses-permission")
                            and node.get(ANDROID_NS + "name") not in _PERMISSIONS_5103]
             internet = ("uses-permission", {ANDROID_NS + "name": "android.permission.INTERNET"})
-            self.assertEqual(permissions, [internet] if manifest == main else [], manifest)
+            # The update installer (#5102 part 5) hands a verified APK to the system installer,
+            # which shows its own prompt; no other install permission is declared.
+            install = ("uses-permission", {ANDROID_NS + "name": "android.permission.REQUEST_INSTALL_PACKAGES"})
+            self.assertEqual(permissions, [internet, install] if manifest == main else [], manifest)
             app = root.find("application")
             if manifest == main:
                 self.assertIsNotNone(app)
@@ -3547,6 +3551,522 @@ public final class TitleLibraryProbe {
     }
 }
 """
+
+
+_HTTPS_GET_PROBE = """package io.github.jstar269.nakagawa;
+
+import java.io.*;
+import java.net.*;
+import java.util.*;
+
+public final class HttpsGetProbe {
+    /** A connection that answers from the test's script and records what it was asked. */
+    static final class Fake extends HttpURLConnection {
+        final List<String> log;
+        final int status;
+        final String location;
+        final long length;
+        final byte[] body;
+        final boolean failConnect;
+        final boolean failRead;
+        Fake(URL url, List<String> log, int status, String location, long length, byte[] body,
+             boolean failConnect, boolean failRead) {
+            super(url);
+            this.log = log; this.status = status; this.location = location; this.length = length;
+            this.body = body; this.failConnect = failConnect; this.failRead = failRead;
+        }
+        @Override public void connect() {}
+        @Override public void disconnect() { log.add("disconnect"); }
+        @Override public boolean usingProxy() { return false; }
+        @Override public void setRequestProperty(String key, String value) { log.add("header " + key + "=" + value); }
+        @Override public int getResponseCode() throws IOException {
+            log.add("follow=" + getInstanceFollowRedirects() + " cache=" + getUseCaches()
+                    + " connect=" + getConnectTimeout() + " read=" + getReadTimeout()
+                    + " method=" + getRequestMethod());
+            if (failConnect) throw new IOException("no route");
+            return status;
+        }
+        @Override public String getHeaderField(String name) { return name.equals("Location") ? location : null; }
+        @Override public long getContentLengthLong() { return length; }
+        private InputStream stream() {
+            return new ByteArrayInputStream(body) {
+                @Override public synchronized int read(byte[] b, int off, int len) {
+                    if (failRead) throw new UncheckedIOException(new IOException("reset"));
+                    return super.read(b, off, len);
+                }
+            };
+        }
+        @Override public InputStream getInputStream() { log.add("body"); return stream(); }
+        @Override public InputStream getErrorStream() { log.add("error-body"); return stream(); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        // args: url status location length body failConnect failRead readSize
+        List<String> log = new ArrayList<>();
+        int[] opened = {0};
+        HttpsGet get = HttpsGet.open(args[0], "NakagawaRecomp/Test", url -> {
+            opened[0]++;
+            return new Fake(url, log, Integer.parseInt(args[1]), args[2].isEmpty() ? null : args[2],
+                            Long.parseLong(args[3]), args[4].getBytes("UTF-8"),
+                            args[5].equals("1"), args[6].equals("1"));
+        });
+        System.out.println("opened=" + opened[0]);
+        if (get == null) {
+            System.out.println("answer=none");
+        } else {
+            System.out.println("status=" + get.status + " location=" + get.location + " length=" + get.contentLength);
+            byte[] buffer = new byte[8];
+            StringBuilder text = new StringBuilder();
+            int size = Integer.parseInt(args[7]);
+            for (int n; (n = get.read(buffer, size)) > 0; ) text.append(new String(buffer, 0, n, "UTF-8")).append('|');
+            System.out.println("read=" + text + " last=" + get.read(buffer, size));
+            get.close();
+        }
+        for (String line : log) System.out.println(line);
+    }
+}
+"""
+
+
+class AndroidNativeHttpsTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_worker_token_serves_news_and_cheat_db(self) -> None:
+        """Exercise the Android native request with the same token both player jobs require."""
+        with tempfile.TemporaryDirectory(prefix="nk-android-native-https-") as tmp:
+            work = Path(tmp)
+            harness = work / "probe.c"
+            harness.write_text(r'''
+#include "cheat_db.h"
+#include "news.h"
+#include "nk_platform.h"
+#include <assert.h>
+#include <string.h>
+
+struct NkAndroidHttps { bool read; };
+static NkAndroidHttps answer;
+static int opened, closed;
+static const char payload[] = "synthetic response";
+
+bool nk_platform_android_https_get(const char *url, const char *agent, int *status,
+                                   char *location, size_t location_size, bool *has_length,
+                                   uint64_t *length, NkAndroidHttps **out) {
+    (void)location_size;
+    assert((strcmp(url, NK_NEWS_URL) == 0 && strcmp(agent, NK_NEWS_USER_AGENT) == 0) ||
+           (strcmp(url, NK_CHEAT_DB_SOURCES_URL) == 0 && strcmp(agent, NK_CHEAT_DB_USER_AGENT) == 0));
+    ++opened;
+    answer.read = false;
+    *status = 200;
+    location[0] = '\0';
+    *has_length = true;
+    *length = sizeof(payload) - 1;
+    *out = &answer;
+    return true;
+}
+
+bool nk_platform_android_https_read(NkAndroidHttps *hop, unsigned char *buf, size_t capacity,
+                                    size_t *size) {
+    assert(hop == &answer && capacity >= sizeof(payload));
+    *size = hop->read ? 0 : sizeof(payload) - 1;
+    memcpy(buf, payload, *size);
+    hop->read = true;
+    return true;
+}
+
+void nk_platform_android_https_close(NkAndroidHttps *hop) {
+    assert(hop == &answer);
+    ++closed;
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    bool news = strcmp(argv[1], "news") == 0;
+    const char *url = news ? NK_NEWS_URL : NK_CHEAT_DB_SOURCES_URL;
+    const char *host = news ? NK_NEWS_HOST : NK_CHEAT_DB_HOST;
+    PackageHttpOptions options = {news ? NK_NEWS_USER_AGENT : NK_CHEAT_DB_USER_AGENT,
+                                  package_http_cancel_create()};
+    assert(options.cancel && "Android native worker requires a cancellation token");
+    PackageHttpResponse response;
+    assert(package_builder_native_transport_request(&options, url, host, "GET", NULL, NULL, 0,
+                                                     &response));
+    assert(opened == 1 && response.http_status == 200 && strcmp(response.final_url, url) == 0);
+    unsigned char bytes[sizeof(payload)];
+    size_t size;
+    assert(response.read(response.context, bytes, sizeof(bytes), &size));
+    assert(size == sizeof(payload) - 1 && memcmp(bytes, payload, size) == 0);
+    assert(response.read(response.context, bytes, sizeof(bytes), &size) && size == 0);
+    package_http_cancel(options.cancel);
+    assert(!response.read(response.context, bytes, sizeof(bytes), &size) && size == 0);
+    response.close(response.context);
+    assert(!package_builder_native_transport_request(&options, url, host, "GET", NULL, NULL, 0,
+                                                      &response));
+    assert(opened == 1 && closed == 1);
+    package_http_cancel_destroy(options.cancel);
+    return 0;
+}
+''', encoding="utf-8")
+            player = ROOT / "src" / "player"
+            program = work / "probe"
+            subprocess.run(["cc", "-std=gnu11", "-D__ANDROID__", "-ffunction-sections",
+                            "-fdata-sections", "-I", str(ROOT / "src" / "core"),
+                            "-I", str(player), str(player / "package_builder.c"), str(harness),
+                            "-Wl,--gc-sections", "-o", str(program)], check=True, timeout=60)
+            for feature in ("news", "cheat-db"):
+                with self.subTest(feature=feature):
+                    ran = subprocess.run([str(program), feature], cwd=work, check=False,
+                                         capture_output=True, text=True, timeout=10)
+                    self.assertEqual(ran.returncode, 0, ran.stderr)
+
+
+class AndroidHttpsGetTests(unittest.TestCase):
+    """HttpsGet, the Android player's one-request HTTPS client (#5102), run with the host JDK
+    against a scripted connection: nothing touches the network."""
+
+    java: list[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            raise unittest.SkipTest("a JDK (javac) is required")
+        java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
+        scratch = tempfile.TemporaryDirectory(prefix="nk-https-get-")
+        cls.addClassCleanup(scratch.cleanup)
+        work = Path(scratch.name)
+        package = work / "src" / "io" / "github" / "jstar269" / "nakagawa"
+        package.mkdir(parents=True)
+        (package / "HttpsGetProbe.java").write_text(_HTTPS_GET_PROBE, encoding="utf-8")
+        source = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/HttpsGet.java"
+        classes = work / "classes"
+        subprocess.run([javac, "-d", str(classes), "-encoding", "UTF-8", str(source),
+                        str(package / "HttpsGetProbe.java")],
+                       check=True, capture_output=True, text=True, timeout=300)
+        cls.java = [cast_str(java), "-cp", str(classes), "io.github.jstar269.nakagawa.HttpsGetProbe"]
+
+    def _get(self, url: str, status: int = 200, location: str = "", length: int = -1,
+             body: str = "", fail_connect: bool = False, fail_read: bool = False,
+             read_size: int = 8) -> list[str]:
+        run = subprocess.run([*self.java, url, str(status), location, str(length), body,
+                              "1" if fail_connect else "0", "1" if fail_read else "0", str(read_size)],
+                             check=True, capture_output=True, text=True, timeout=120)
+        return run.stdout.splitlines()
+
+    def test_a_get_sends_only_the_agent_and_follows_no_redirect(self) -> None:
+        out = self._get("https://api.github.com/repos/x/y/releases", length=11, body="hello world")
+        self.assertEqual(out[0], "opened=1")
+        self.assertEqual(out[1], "status=200 location=null length=11")
+        self.assertEqual(out[2], "read=hello wo|rld| last=0")
+        self.assertIn("header User-Agent=NakagawaRecomp/Test", out)
+        self.assertIn("header Accept-Encoding=identity", out)
+        self.assertIn("follow=false cache=false connect=15000 read=30000 method=GET", out)
+        self.assertEqual([line for line in out if line.startswith("header ")],
+                         ["header User-Agent=NakagawaRecomp/Test", "header Accept-Encoding=identity"])
+        self.assertEqual(out[-1], "disconnect")
+
+    def test_a_redirect_comes_back_with_its_location(self) -> None:
+        out = self._get("https://github.com/x/y/releases/download/v1/a.apk", status=302,
+                        location="https://objects.githubusercontent.com/a")
+        self.assertEqual(out[1], "status=302 location=https://objects.githubusercontent.com/a length=-1")
+
+    def test_a_read_takes_no_more_than_the_caller_asks_for(self) -> None:
+        out = self._get("https://api.github.com/r", body="abcdef", read_size=1)
+        self.assertEqual(out[2], "read=a|b|c|d|e|f| last=0")
+        self.assertEqual(self._get("https://api.github.com/r", body="abc", read_size=9)[2],
+                         "read= last=-1")   # more than the buffer holds is refused
+
+    def test_an_error_status_reads_the_error_body(self) -> None:
+        out = self._get("https://api.github.com/r", status=404, body="missing")
+        self.assertEqual(out[1], "status=404 location=null length=-1")
+        self.assertIn("error-body", out)
+        self.assertNotIn("body", out)
+
+    def test_no_answer_and_a_failed_read(self) -> None:
+        self.assertEqual(self._get("https://api.github.com/r", fail_connect=True)[:2],
+                         ["opened=1", "answer=none"])
+        self.assertIn("disconnect", self._get("https://api.github.com/r", fail_connect=True))
+        self.assertEqual(self._get("https://api.github.com/r", body="x", fail_read=True)[2],
+                         "read= last=-1")
+
+    def test_only_https_is_asked_for(self) -> None:
+        for url in ("http://api.github.com/r", "ftp://api.github.com/r", "not a url"):
+            with self.subTest(url=url):
+                self.assertEqual(self._get(url)[:2], ["opened=0", "answer=none"])
+
+    def test_the_native_side_calls_what_https_get_declares(self) -> None:
+        """nk_platform_posix.c looks HttpsGet's members up by name and signature in JNI_OnLoad."""
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        source = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/HttpsGet.java").read_text(
+            encoding="utf-8")
+        self.assertIn('FindClass(env, "io/github/jstar269/nakagawa/HttpsGet")', posix)
+        self.assertIn('"open", "(Ljava/lang/String;Ljava/lang/String;)Lio/github/jstar269/nakagawa/HttpsGet;"', posix)
+        self.assertIn("static HttpsGet open(String url, String userAgent) {", source)
+        self.assertIn('"read", "([BI)I"', posix)
+        self.assertIn("int read(byte[] buffer, int length) {", source)
+        self.assertIn('"close", "()V"', posix)
+        self.assertIn("void close() {", source)
+        self.assertIn('"status", "I"', posix)
+        self.assertIn("final int status;", source)
+        self.assertIn('"location", "Ljava/lang/String;"', posix)
+        self.assertIn("final String location;", source)
+        self.assertIn('"contentLength", "J"', posix)
+        self.assertIn("final long contentLength;", source)
+        builder = (ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
+        android = builder[builder.index("#elif defined(__ANDROID__)"):]
+        android = android[:android.index("#else")]
+        self.assertIn("static const PackageHttpOpen k_native_open = android_open;", android)
+        self.assertIn("package_http_open_following(android_get_once,", android)
+        # The news and cheat database ask through the request form: GET only, no body.
+        self.assertIn("static const PackageNativeRequest k_native_request = android_request;", android)
+        self.assertIn('strcmp(method, "GET") != 0 || body || body_size != 0u', android)
+
+    def test_the_installer_checks_the_signer_and_leaves_the_choice_to_the_player(self) -> None:
+        """AppUpdate (#5102 part 5) refuses an APK not signed like this app before it opens a
+        session, asks for install permission instead of assuming it, and always lets Android's own
+        prompt ask the player."""
+        source = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/AppUpdate.java").read_text(
+            encoding="utf-8")
+        install = source[source.index("static int install("):source.index("private static Intent confirmation(")]
+        self.assertLess(install.index("sameApp(packages, self, path)"), install.index("stageAndInstall(launcher"))
+        self.assertLess(install.index("canRequestPackageInstalls()"), install.index("stageAndInstall(launcher"))
+        self.assertIn("STATUS_PENDING_USER_ACTION", source)
+        self.assertIn("setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)", source)
+        self.assertNotIn("INSTALL_PACKAGES\"", source)
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        self.assertIn('FindClass(env, "io/github/jstar269/nakagawa/AppUpdate")', posix)
+        self.assertIn('"install", "(Ljava/lang/String;Ljava/lang/String;)I"', posix)
+        self.assertIn("static int install(String path, String expectedSha256) {", source)
+
+
+
+# Minimal platform doubles for the production AppUpdate worker. The installer owns the staging
+# stream and sends its scripted callbacks through the PendingIntent supplied at commit.
+_APP_UPDATE_STUBS = {
+    "android/app/PendingIntent": """
+        import android.content.*;
+        public class PendingIntent {
+            public static final int FLAG_UPDATE_CURRENT = 1, FLAG_MUTABLE = 2, FLAG_CANCEL_CURRENT = 4;
+            private final IntentSender sender;
+            private PendingIntent(Context c, Intent i) { sender = new IntentSender(c, i); }
+            public static PendingIntent getBroadcast(Context c, int id, Intent i, int flags) {
+                return new PendingIntent(c, i);
+            }
+            public IntentSender getIntentSender() { return sender; }
+            public void cancel() {}
+        }""",
+    "android/content/Context": """
+        public class Context {
+            public static final int RECEIVER_NOT_EXPORTED = 4;
+            private BroadcastReceiver receiver;
+            public void registerReceiver(BroadcastReceiver r, IntentFilter f) { receiver = r; }
+            public void registerReceiver(BroadcastReceiver r, IntentFilter f, int flags) { receiver = r; }
+            public void unregisterReceiver(BroadcastReceiver r) {}
+            public void startActivity(Intent i) {}
+            public void deliver(Intent i) {
+                try {
+                    BroadcastReceiver r = i.component == null ? receiver :
+                        (BroadcastReceiver) i.component.getConstructor().newInstance();
+                    r.onReceive(this, i);
+                } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+            }
+        }""",
+    "android/content/BroadcastReceiver": """
+        public abstract class BroadcastReceiver {
+            public abstract void onReceive(Context c, Intent i);
+        }""",
+    "android/content/IntentFilter": "public class IntentFilter { public IntentFilter(String s) {} }",
+    "android/content/Intent": """
+        import android.net.Uri;
+        import java.util.HashMap;
+        public class Intent {
+            public static final String EXTRA_INTENT = "intent";
+            public static final int FLAG_ACTIVITY_NEW_TASK = 1;
+            private String action;
+            Class<?> component;
+            private final HashMap<String, Object> extras = new HashMap<>();
+            public Intent(String action) { this.action = action; }
+            public Intent(String action, Uri uri) { this(action); }
+            public Intent(Context c, Class<?> component) { this.component = component; }
+            public Intent setAction(String action) { this.action = action; return this; }
+            public String getAction() { return action; }
+            public Intent setPackage(String p) { return this; }
+            public Intent addFlags(int flags) { return this; }
+            public Intent putExtra(String key, int v) { extras.put(key, v); return this; }
+            public int getIntExtra(String key, int fallback) {
+                return extras.containsKey(key) ? (int) extras.get(key) : fallback;
+            }
+            public String getStringExtra(String key) { return (String) extras.get(key); }
+            public <T> T getParcelableExtra(String key, Class<T> type) { return type.cast(extras.get(key)); }
+            @SuppressWarnings("unchecked")
+            public <T> T getParcelableExtra(String key) { return (T) extras.get(key); }
+        }""",
+    "android/content/IntentSender": """
+        public class IntentSender {
+            public final Context context;
+            public final Intent target;
+            public IntentSender(Context c, Intent i) { context = c; target = i; }
+            public boolean isExplicit() { return target.component != null; }
+        }""",
+    "android/net/Uri": "public class Uri { public static Uri parse(String s) { return new Uri(); } }",
+    "android/os/Build": """
+        public class Build {
+            public static class VERSION { public static int SDK_INT; }
+            public static class VERSION_CODES { public static final int S = 31, TIRAMISU = 33; }
+        }""",
+    "android/provider/Settings": """
+        public class Settings {
+            public static final String ACTION_MANAGE_UNKNOWN_APP_SOURCES = "unknown_sources";
+        }""",
+    "android/util/Log": """
+        public class Log {
+            public static void i(String tag, String text) {}
+            public static void e(String tag, String text, Throwable error) {}
+        }""",
+    "android/content/pm/Signature": "public class Signature {}",
+    "android/content/pm/PackageInfo": """
+        public class PackageInfo {
+            public String packageName = "nakagawa";
+            public SigningInfo signingInfo = new SigningInfo();
+            public static class SigningInfo {
+                private static final Signature CERT = new Signature();
+                public Signature[] getApkContentsSigners() { return new Signature[]{CERT}; }
+            }
+        }""",
+    "android/content/pm/PackageManager": """
+        public class PackageManager {
+            public static final int GET_SIGNING_CERTIFICATES = 1;
+            public static class NameNotFoundException extends Exception {}
+            public PackageInfo getPackageArchiveInfo(String path, int flags) { return new PackageInfo(); }
+            public PackageInfo getPackageInfo(String name, int flags) throws NameNotFoundException {
+                return new PackageInfo();
+            }
+            public boolean canRequestPackageInstalls() { return true; }
+            public PackageInstaller getPackageInstaller() { return new PackageInstaller(); }
+        }""",
+    "android/content/pm/PackageInstaller": """
+        import android.content.*;
+        import java.io.*;
+        public class PackageInstaller {
+            public static final String EXTRA_STATUS = "status", EXTRA_STATUS_MESSAGE = "message",
+                EXTRA_SESSION_ID = "session";
+            public static final int STATUS_PENDING_USER_ACTION = -1, STATUS_SUCCESS = 0,
+                STATUS_FAILURE = 1, STATUS_FAILURE_ABORTED = 3;
+            public static boolean stale, explicit, abandoned;
+            public static int commits;
+            public int createSession(SessionParams params) throws IOException { return 21; }
+            public Session openSession(int id) throws IOException { return new Session(); }
+            public void abandonSession(int id) { abandoned = true; }
+            public static class SessionParams {
+                public static final int MODE_FULL_INSTALL = 1, USER_ACTION_REQUIRED = 1;
+                public SessionParams(int mode) {}
+                public void setAppPackageName(String name) {}
+                public void setRequireUserAction(int action) {}
+            }
+            public static class Session implements AutoCloseable {
+                public OutputStream openWrite(String name, long offset, long size) throws IOException {
+                    return new ByteArrayOutputStream();
+                }
+                public void fsync(OutputStream out) throws IOException {}
+                public void commit(IntentSender sender) {
+                    commits++;
+                    explicit = sender.isExplicit();
+                    if (stale) deliver(sender, 20, STATUS_SUCCESS);
+                    deliver(sender, 21, stale ? STATUS_FAILURE_ABORTED : STATUS_SUCCESS);
+                }
+                private void deliver(IntentSender sender, int id, int status) {
+                    sender.context.deliver(sender.target.putExtra(EXTRA_SESSION_ID, id)
+                        .putExtra(EXTRA_STATUS, status));
+                }
+                public void close() {}
+            }
+        }""",
+    "io/github/jstar269/nakagawa/LauncherActivity": """
+        import android.content.*;
+        import android.content.pm.PackageManager;
+        public class LauncherActivity extends Context {
+            public static LauncherActivity current() { return new LauncherActivity(); }
+            public PackageManager getPackageManager() { return new PackageManager(); }
+            public String getPackageName() { return "nakagawa"; }
+            public void runOnUiThread(Runnable r) { r.run(); }
+        }""",
+    "io/github/jstar269/nakagawa/NakagawaHost": """
+        class NakagawaHost { static final String TAG = "Nakagawa"; }""",
+    "io/github/jstar269/nakagawa/AppUpdateProbe": """
+        import android.content.pm.PackageInstaller;
+        import android.os.Build;
+        import java.lang.reflect.Method;
+        public class AppUpdateProbe {
+            public static void main(String[] args) throws Exception {
+                Build.VERSION.SDK_INT = Integer.parseInt(args[0]);
+                PackageInstaller.stale = args[3].equals("stale");
+                Method install = AppUpdate.class.getDeclaredMethods()[0];
+                for (Method method : AppUpdate.class.getDeclaredMethods()) {
+                    if (method.getName().equals("install")) install = method;
+                }
+                Object result = install.getParameterCount() == 1 ? install.invoke(null, args[1])
+                    : install.invoke(null, args[1], args[2]);
+                System.out.printf("result=%d commits=%d explicit=%s abandoned=%s%n", result,
+                    PackageInstaller.commits, PackageInstaller.explicit, PackageInstaller.abandoned);
+            }
+        }""",
+}
+
+
+class AndroidAppUpdateTests(unittest.TestCase):
+    """Run the real installer worker with scripted bytes and platform callbacks on a host JVM."""
+
+    work: Path
+    java: list[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        javac = shutil.which("javac") or shutil.which(
+            "javac", path=str(Path(os.environ.get("JAVA_HOME", "")) / "bin"))
+        if not javac:
+            raise unittest.SkipTest("a JDK (javac) is required")
+        java = shutil.which("java", path=str(Path(javac).parent))
+        scratch = tempfile.TemporaryDirectory(prefix="nk-app-update-")
+        cls.addClassCleanup(scratch.cleanup)
+        cls.work = Path(scratch.name)
+        classes = cls.work / "classes"
+        sources = [ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/AppUpdate.java"]
+        for name, body in _APP_UPDATE_STUBS.items():
+            path = cls.work / (name + ".java")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"package {name.rsplit('/', 1)[0].replace('/', '.')};\n{body}",
+                            encoding="utf-8")
+            sources.append(path)
+        compiled = subprocess.run([javac, "-d", str(classes), "-encoding", "UTF-8", *map(str, sources)],
+                                  capture_output=True, text=True, timeout=90)
+        if compiled.returncode:
+            raise AssertionError(compiled.stderr)
+        cls.java = [cast_str(java), "-cp", str(classes), "io.github.jstar269.nakagawa.AppUpdateProbe"]
+
+    def _install(self, sdk: int, request: str, replace: bool = False) -> str:
+        apk = self.work / "update.apk"
+        apk.write_bytes(b"authenticated APK" * 8192)
+        digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+        if replace:
+            apk.write_bytes(b"substituted APK!!" * 8192)
+        return subprocess.run([*self.java, str(sdk), str(apk), digest, request],
+                              check=True, capture_output=True, text=True, timeout=15).stdout.strip()
+
+    def test_status_is_private_and_belongs_to_the_active_session(self) -> None:
+        for sdk in (29, 32, 33, 36):
+            with self.subTest(sdk=sdk):
+                self.assertEqual(self._install(sdk, "stale"),
+                                 "result=3 commits=1 explicit=true abandoned=false")
+        manifest = ET.parse(ANDROID / "app/src/main/AndroidManifest.xml")
+        receivers = manifest.findall("./application/receiver")
+        fields = "{http://schemas.android.com/apk/res/android}"
+        private_receiver = [r for r in receivers if r.get(fields + "name") == ".AppUpdate$StatusReceiver"]
+        self.assertEqual(len(private_receiver), 1)
+        self.assertEqual(private_receiver[0].get(fields + "exported"), "false")
+        self.assertIsNone(private_receiver[0].find("intent-filter"))
+
+    def test_changed_download_is_abandoned_before_commit(self) -> None:
+        self.assertEqual(self._install(29, "normal", replace=True),
+                         "result=4 commits=0 explicit=false abandoned=true")
+        self.assertIn("result=0 commits=1", self._install(29, "normal"))
 
 
 class AndroidTitleLibraryTests(unittest.TestCase):
