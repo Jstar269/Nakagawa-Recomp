@@ -165,6 +165,12 @@ We aim to respond promptly and will remove material where appropriate.
   links `src/rt/audio_sdl3.c` instead.
 - **Vulkan** — Apache-2.0 loader/header ecosystem; this repository does not
   redistribute a Vulkan SDK or loader binary.
+- **Windows embedded CPython prerequisites (#1285)** — the optional Windows build-tool
+  bundle stages the official CPython 3.15.3 AMD64 embeddable package (PSF-2.0). It keeps
+  the package's `LICENSE.txt`, including the Microsoft runtime redistribution terms, and
+  copies pinned library notices from the corresponding source archives. The
+  [bundled prerequisite licensing policy](docs/PREVIEW_RELEASE.md#bundled-prerequisite-licensing-policy)
+  lists the CPython build inputs and the files they provide.
 - **Android on-device C toolchain (#360)** — nothing vendored; the repository holds the
   pins, the build tools and their tests ([`android/toolchain/PROVENANCE.md`](android/toolchain/PROVENANCE.md)).
   `tools/android_toolchain.py` builds clang, lld, compiler-rt builtins, libunwind,
