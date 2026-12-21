@@ -3834,6 +3834,27 @@ class AndroidTitleLibraryTests(unittest.TestCase):
             refused.append(f"--image,{link.as_posix()},{tail}")              # a link that resolves out
         self.assertEqual(self._probe("--arguments", f, *refused), ["REFUSED"] * len(refused))
 
+    def test_a_status_is_recorded_only_when_written_in_full(self) -> None:
+        """As nk_android_title.c's write_number_file: the temporary file is renamed over the
+        status file only after the whole number is written, so a failed write publishes
+        nothing the launcher could read as a status. A file an earlier write left at the
+        temporary name is replaced. No symbolic link is needed, so a host without them still
+        checks writeStatus."""
+        folder = self.work / "status"
+        folder.mkdir(exist_ok=True)
+        good = folder / "title-launch-1-1.exit"
+        self.assertEqual(self._probe("--write-status", str(good), "126"), ["RECORDED"])
+        self.assertEqual(good.read_text(encoding="ascii"), "126\n")
+        self.assertFalse((folder / "title-launch-1-1.exit.tmp").exists())
+        left = folder / "title-launch-1-4.exit"
+        (folder / "title-launch-1-4.exit.tmp").write_text("99999", encoding="ascii")
+        self.assertEqual(self._probe("--write-status", str(left), "7"), ["RECORDED"])
+        self.assertEqual(left.read_text(encoding="ascii"), "7\n")
+        bad = folder / "title-launch-1-2.exit"
+        (folder / "title-launch-1-2.exit.tmp").mkdir()   # the temporary file cannot be written
+        self.assertEqual(self._probe("--write-status", str(bad), "126"), ["FAILED"])
+        self.assertFalse(os.path.lexists(bad), "a failed write must not be renamed into place")
+
     def test_a_status_is_never_written_through_a_link(self) -> None:
         """A link left at the temporary name is replaced, not written through: the file it
         points to keeps its bytes, and the status file gets the number (#5129)."""
