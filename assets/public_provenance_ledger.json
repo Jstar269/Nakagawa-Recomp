@@ -568,11 +568,33 @@
       }
     },
     {
+      "path": "android/app/src/main/java/io/github/jstar269/nakagawa/AppUpdate.java",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "android_app_update_5102_20261219",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "android/app/src/main/java/io/github/jstar269/nakagawa/BuildService.java",
       "classification": "project_authored_attested",
       "evidence": {
         "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
         "record_id": "android_build_service_5103_20261220",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "android/app/src/main/java/io/github/jstar269/nakagawa/HttpsGet.java",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "android_app_update_5102_20261219",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null

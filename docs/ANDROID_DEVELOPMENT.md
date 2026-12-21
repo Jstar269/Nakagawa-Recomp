@@ -152,7 +152,11 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
 
 ## Online play (Experimental)
 
-The app declares one permission, `android.permission.INTERNET`, so the game in `:title` can connect to the relay you choose.
+The app declares `android.permission.INTERNET`, so the game in `:title` can connect to the relay you choose and the
+opt-in update check can reach GitHub, and `android.permission.REQUEST_INSTALL_PACKAGES`, used only when the player
+presses Install in Settings > Updates ([Update check](ONLINE_FEATURES.md#update-check), Experimental: it has not run on
+a device). Android then asks the player to allow installs from Nakagawa, and the system installer asks again before
+it replaces the app.
 
 [Online play](ONLINE_FEATURES.md#online-play) is off by default. Android grants the permission to the whole app
 at install time. The player still asks you to approve each server. The relay uses unencrypted TCP through

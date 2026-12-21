@@ -5,6 +5,10 @@
 
     <!-- Online play is off by default. The :title process connects to the selected relay. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Settings > Updates' Install hands a downloaded and verified APK to the system installer,
+         which asks the player to confirm (AppUpdate.java, #5102). Android asks for this
+         permission only when the player presses Install. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <uses-feature android:glEsVersion="0x00020000" />
     <!-- Vulkan 1.1 is required: the game presenter creates a Vulkan 1.1 instance and its shaders are
@@ -74,6 +78,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- PackageInstaller holds the explicit PendingIntent to this app-private receiver. -->
+        <receiver
+            android:name=".AppUpdate$StatusReceiver"
+            android:exported="false" />
 
         <!-- One title's runtime, in its own process, as the desktop runs one child process per
              title (src/core/nk_platform_posix.c, Android section). singleTask: a second start

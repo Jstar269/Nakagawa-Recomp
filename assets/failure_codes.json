@@ -2142,6 +2142,30 @@
         "player"
       ]
     },
+    "UPDATE_INSTALL_PERMISSION": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "UPDATE_INSTALL_CANCELLED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "UPDATE_INSTALL_NOT_THIS_APP": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "UPDATE_INSTALL_REFUSED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "UPDATE_NO_RELEASES": {
       "stage": "host",
       "in": [

@@ -962,7 +962,7 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,
                         void *progress_context, char *out_zip_path, size_t out_zip_path_size,
-                        NkUpdateError *error) {
+                        char out_sha256[65], NkUpdateError *error) {
     PackagePrerequisite item;
     char *checksum = NULL;
     size_t checksum_length = 0;
@@ -977,6 +977,7 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     int n;
     clear_error(error);
     if (out_zip_path && out_zip_path_size) out_zip_path[0] = '\0';
+    if (out_sha256) out_sha256[0] = '\0';
     if (!release || !downloads_dir || !out_zip_path || !release->has_zip) {
         set_error(error, "UPDATE_NO_WINDOWS_ZIP", NK_UI_STR(UPDATE_NO_WINDOWS_ZIP_TITLE),
                   NK_UI_STR(UPDATE_NO_WINDOWS_ZIP_BODY));
@@ -1049,6 +1050,7 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
         return false;
     }
     snprintf(out_zip_path, out_zip_path_size, "%s", destination);
+    if (out_sha256) memcpy(out_sha256, item.sha256, sizeof(item.sha256));
     return true;
 }
 
@@ -1317,15 +1319,48 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error) {
 }
 
 bool nk_update_install_supported(void) {
-#if defined(_WIN32) || defined(_WIN64)
+#if defined(_WIN32) || defined(_WIN64) || defined(__ANDROID__)
     return true;
 #else
     return false;
 #endif
 }
 
+bool nk_update_android_install_outcome(int outcome, NkUpdateError *error) {
+    clear_error(error);
+    if (error) {
+        error->retry_install = outcome == NK_ANDROID_UPDATE_NEEDS_PERMISSION ||
+                               outcome == NK_ANDROID_UPDATE_CANCELLED;
+    }
+    switch (outcome) {
+        case NK_ANDROID_UPDATE_INSTALLED:
+            return true;
+        case NK_ANDROID_UPDATE_NEEDS_PERMISSION:
+            set_error(error, "UPDATE_INSTALL_PERMISSION", NK_UI_STR(UPDATE_INSTALL_PERMISSION_TITLE),
+                      NK_UI_STR(UPDATE_INSTALL_PERMISSION_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_CANCELLED:
+            set_error(error, "UPDATE_INSTALL_CANCELLED", NK_UI_STR(UPDATE_INSTALL_CANCELLED_TITLE),
+                      NK_UI_STR(UPDATE_INSTALL_CANCELLED_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_NOT_THIS_APP:
+            set_error(error, "UPDATE_INSTALL_NOT_THIS_APP", NK_UI_STR(UPDATE_INSTALL_NOT_THIS_APP_TITLE),
+                      NK_UI_STR(UPDATE_INSTALL_NOT_THIS_APP_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_NO_WINDOW:
+            set_error(error, "UPDATE_INSTALL_REFUSED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                      NK_UI_STR(UPDATE_INSTALL_NO_WINDOW_BODY));
+            return false;
+        case NK_ANDROID_UPDATE_FAILED:
+        default:
+            set_error(error, "UPDATE_INSTALL_REFUSED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                      NK_UI_STR(UPDATE_INSTALL_REFUSED_BODY));
+            return false;
+    }
+}
+
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
-                       NkUpdateError *error) {
+                       const char *expected_sha256, NkUpdateError *error) {
     clear_error(error);
 #if defined(_WIN32) || defined(_WIN64)
     char staging[NK_MAX_PATH];
@@ -1342,6 +1377,7 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     bool listed;
     int exit_code;
     DWORD length;
+    (void)expected_sha256;
     if (!zip_path || !target_dir || !target_dir[0] ||
         snprintf(staging, sizeof(staging), "%s.partial", target_dir) >= (int)sizeof(staging) ||
         !staging_mark_path(staging, staging_mark, sizeof(staging_mark))) {
@@ -1437,10 +1473,21 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
         return false;
     }
     return true;
+#elif defined(__ANDROID__)
+    (void)target_dir;
+    (void)log_path;
+    if (!zip_path || !zip_path[0] || !nk_platform_file_exists(zip_path)) {
+        set_error(error, "UPDATE_DOWNLOAD_REMOVED", NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_TITLE),
+                  NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_DEVICE_BODY));
+        return false;
+    }
+    return nk_update_android_install_outcome(
+        nk_platform_android_install_update(zip_path, expected_sha256), error);
 #else
     (void)zip_path;
     (void)target_dir;
     (void)log_path;
+    (void)expected_sha256;
     set_error(error, "UPDATE_PLATFORM_UNSUPPORTED", NK_UI_STR(UPDATE_TITLE_NOT_AVAILABLE),
               NK_UI_STR(UPDATE_INSTALL_UNSUPPORTED_BODY));
     return false;
