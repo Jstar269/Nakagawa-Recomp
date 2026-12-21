@@ -381,10 +381,6 @@ jobs:
         shell: bash
         run: python tools/betterleaks_canary.py --betterleaks "$BETTERLEAKS_BIN"
 
-      # Quick Python tests skip these: no Python test job builds the pinned hook.
-      - name: Run the scanner-backed Betterleaks tests
-        run: python -m unittest -v tools.test_public_ci_wiring.BetterleaksAllowlistTests tools.test_public_ci_wiring.BetterleaksCanaryExitCodeTests
-
       # The former main_smoke job: pushes to main and the full-matrix events
       # (tools/ci_paths.py run_main_smoke), never pull requests. It waited for hygiene
       # to pass; as later steps of the same job it still runs only after every hygiene

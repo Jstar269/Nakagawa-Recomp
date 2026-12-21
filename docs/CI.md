@@ -877,10 +877,10 @@ and that file's filters decide what both scans report, so `.betterleaks.toml` is
 CI-protected path (`CI_CHANGE_UNAPPROVED` below). The history scan raises the blob
 limit to GitHub's 100 MiB file limit (`--git-max-blob-mib=100`) and fails when
 Betterleaks logs that it skipped content over a limit, which it otherwise does with
-exit 0. After the canary, Hygiene runs the unit tests that need the pinned binary
-(`BetterleaksAllowlistTests` and `BetterleaksCanaryExitCodeTests` in
-`tools/test_public_ci_wiring.py`); the Python test jobs skip them, because no
-Python test job builds the hook. Hygiene also runs the core purity gate,
+exit 0. The canary makes the pinned binary print that warning, so an upgrade that rewords
+it fails Hygiene. Every check that needs the binary is in the canary, a CI-protected file:
+no Python test job builds the hook, and Hygiene runs no test module, which a pull request
+could change without a CI-change approval. Hygiene also runs the core purity gate,
 [`tools/purity_gate.py`](../tools/purity_gate.py): a hexadecimal literal in PSP user RAM
 (`0x08800000`-`0x09ffffff`, or in C code its uncached and kernel segment mirrors) in
 `src/rt/` code fails it, outside title-config files, native

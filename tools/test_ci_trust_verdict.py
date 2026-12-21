@@ -27,6 +27,10 @@ import urllib.error
 from typing import Any
 
 try:
+    import betterleaks_canary
+except ModuleNotFoundError:  # Running as ``python -m unittest tools.test_ci_trust_verdict``.
+    from tools import betterleaks_canary
+try:
     import ci_trust_verdict as ctv
 except ModuleNotFoundError:  # Running as ``python -m unittest tools.test_ci_trust_verdict``.
     from tools import ci_trust_verdict as ctv
@@ -791,6 +795,21 @@ class LightTierVerdictTests(VerdictAssertions):
         self.assertIn(f"`{ctv.LIGHT_PENDING}`", report)
 
 
+def _betterleaks_configs(text: str) -> set[str]:
+    """The configuration files a workflow or pre-commit configuration gives Betterleaks: --config, -c or
+    BETTERLEAKS_CONFIG. -c is read only in a step or hook that names Betterleaks, because other tools use it too."""
+    text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    if "BETTERLEAKS_CONFIG_TOML" in text:
+        raise AssertionError("BETTERLEAKS_CONFIG_TOML passes a configuration that no protected path holds")
+    separator, path = r"[=\s,\"']", r"([^\s,\"'\]]+)"
+    found = {match[1] for match in re.finditer(rf"--config{separator}+{path}", text)}
+    found |= {match[1] for match in re.finditer(rf"\bBETTERLEAKS_CONFIG[\"']?\s*[:=]\s*[\"']?{path}", text)}
+    for item in re.split(r"(?m)^(?= *- )", text):
+        if "betterleaks" in item.lower():
+            found |= {match[1] for match in re.finditer(rf"(?<![^\s\"'\[,])-[A-Za-z]*?c{separator}*{path}", item)}
+    return found
+
+
 class ProtectedPathTests(unittest.TestCase):
     def test_tool_references_skip_comments_and_longer_paths(self) -> None:
         text = (
@@ -898,14 +917,12 @@ class ProtectedPathTests(unittest.TestCase):
                 self.assertNotIn(path, ctv.protected_paths({}, {path: "x"}, []))
 
     def test_every_betterleaks_configuration_a_scan_loads_is_protected(self) -> None:
-        """Betterleaks applies the file --config names and leaves that file itself unscanned, so the file each
-        workflow step, pre-commit hook and the canary loads must be protected. Failing-before: .betterleaks.toml,
-        which the hook and the Hygiene history scan load, was not."""
-        import betterleaks_canary
-
+        """Betterleaks applies the configuration file a scan names and leaves that file itself unscanned, so the
+        file each workflow step, pre-commit hook and the canary loads must be protected. Failing-before:
+        .betterleaks.toml, which the hook and the Hygiene history scan load, was not."""
         texts = [path.read_text(encoding="utf-8") for path in sorted(WORKFLOWS.glob("*.y*ml"))]
         sources = [*texts, (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")]
-        configs = {match[1] for text in sources for match in re.finditer(r"--config[= ]+\"?([^\s\"']+)", text)}
+        configs = {path for text in sources for path in _betterleaks_configs(text)}
         configs.add(betterleaks_canary.CONFIG.relative_to(ROOT).as_posix())
         self.assertIn(".betterleaks.toml", configs)
         self.assertTrue(all((ROOT / path).is_file() for path in configs), configs)
@@ -913,6 +930,40 @@ class ProtectedPathTests(unittest.TestCase):
         for path in sorted(configs):
             with self.subTest(path=path):
                 self.assertIn(path, paths)
+
+    def test_each_way_to_name_a_betterleaks_configuration_is_read(self) -> None:
+        """Betterleaks v2.0.3 takes a configuration from --config, -c or BETTERLEAKS_CONFIG. Failing-before: the
+        check above read --config alone, so a scan with -c and an unprotected file passed it."""
+        extra = "docs/extra-betterleaks.toml"
+        step = "    steps:\n      - name: Scan\n"
+        for label, text in {
+            "--config": f"{step}        run: betterleaks git . --config {extra}\n",
+            "--config=": f"{step}        run: betterleaks git . --config={extra}\n",
+            "-c": f"{step}        run: '\"$BETTERLEAKS_BIN\" git . -c {extra} --redact'\n",
+            "-c=, quoted": f"{step}        run: |\n          betterleaks git . -c=\"{extra}\"\n",
+            "attached -c": f"{step}        run: betterleaks git . -c{extra}\n",
+            "-c in a flag group": f"{step}        run: betterleaks git . -vc {extra}\n",
+            "-c on a continuation line": f"{step}        run: |\n          betterleaks git . \\\n"
+                                         f"            -c {extra}\n",
+            "step environment": f"{step}        env:\n          BETTERLEAKS_CONFIG: {extra}\n"
+                                "        run: betterleaks git .\n",
+            "job environment": f"    env:\n      BETTERLEAKS_CONFIG: '{extra}'\n{step}        run: betterleaks git .\n",
+            "shell environment": f"{step}        run: BETTERLEAKS_CONFIG={extra} betterleaks git .\n",
+            "hook args": f"  - repo: https://example.invalid/betterleaks\n    hooks:\n      - id: betterleaks\n"
+                         f"        args: [\"-c\", \"{extra}\"]\n",
+        }.items():
+            with self.subTest(form=label):
+                self.assertEqual(_betterleaks_configs(text), {extra})
+        for label, text in {
+            "another tool's -c": f"{step}        run: bash -c 'true'\n      - name: Scan\n"
+                                 "        run: betterleaks git .\n",
+            "a comment": f"{step}        # betterleaks -c {extra}\n        run: betterleaks git .\n",
+            "a longer option": f"{step}        run: betterleaks git . --no-color --configure\n",
+        }.items():
+            with self.subTest(form=label):
+                self.assertEqual(_betterleaks_configs(text), set())
+        with self.assertRaisesRegex(AssertionError, "BETTERLEAKS_CONFIG_TOML"):
+            _betterleaks_configs(f"{step}        env:\n          BETTERLEAKS_CONFIG_TOML: x\n")
 
     def test_git_facts_on_a_real_repository(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

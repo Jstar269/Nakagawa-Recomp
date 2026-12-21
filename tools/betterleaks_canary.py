@@ -48,6 +48,10 @@ HISTORY_OPTIONS = (HISTORY_MERGES, HISTORY_MAX_BLOB)
 # Betterleaks logs this for content over any of its size limits, and the scan
 # still exits as if complete; the canary and the hosted history scan fail on it.
 LIMIT_SKIP = "skipped Git content over a limit"
+# The player-state test's allowed module name (.betterleaks.toml), split so that this
+# file holds no scanner-shaped literal.
+PLAYER_STATE_TEST = "tests/native/test_player_state.c"
+PLAYER_STATE_ALLOWED = "libadler." + "1951" + "c218" + ".prx"
 # The scanner's default allow markers, built here so that no tracked line carries one.
 ALLOW_MARKERS = ("betterleaks" + ":allow", "gitleaks" + ":allow")
 
@@ -68,6 +72,7 @@ def _scan(
     *,
     config: Path = CONFIG,
     extra: tuple[str, ...] = (),
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = [
         binary,
@@ -82,7 +87,7 @@ def _scan(
     ]
     return subprocess.run(
         command,
-        cwd=ROOT,
+        cwd=cwd or ROOT,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
@@ -92,10 +97,14 @@ def _scan(
     )
 
 
+def _limit_skips(result: subprocess.CompletedProcess[str]) -> list[str]:
+    return [line for line in (result.stderr or "").splitlines() if LIMIT_SKIP in line]
+
+
 def _require(label: str, result: subprocess.CompletedProcess[str], *, leaks: bool) -> None:
     expected = LEAKS_FOUND_EXIT if leaks else 0
     actual = result.returncode
-    skipped = [line for line in (result.stderr or "").splitlines() if LIMIT_SKIP in line]
+    skipped = _limit_skips(result)
     if skipped:
         raise RuntimeError(f"{label}: the scanner skipped content over a size limit, so the scan is incomplete\n"
                            + "\n".join(skipped[:5]))
@@ -104,6 +113,22 @@ def _require(label: str, result: subprocess.CompletedProcess[str], *, leaks: boo
         stderr = "\n".join((result.stderr or "").strip().splitlines()[-5:])
         detail = f"\n{stderr}" if stderr else ""
         raise RuntimeError(f"{label}: expected exit {expected}, got {actual}{kind}{detail}")
+    print(f"{label}: PASS")
+
+
+def _require_limit_warning(label: str, result: subprocess.CompletedProcess[str]) -> None:
+    """Require the warning that this script and the hosted history scan search for."""
+    if not _limit_skips(result):
+        raise RuntimeError(f"{label}: the scanner did not log {LIMIT_SKIP!r} for a blob over its size limit "
+                           f"(exit {result.returncode}), so the checks for a skipped blob no longer work")
+    if result.returncode != 0:
+        raise RuntimeError(f"{label}: expected exit 0 for a skipped blob, got {result.returncode}")
+    print(f"{label}: PASS")
+
+
+def _require_scanner_error(label: str, result: subprocess.CompletedProcess[str]) -> None:
+    if result.returncode in (0, LEAKS_FOUND_EXIT):
+        raise RuntimeError(f"{label}: expected a scanner error, got the scan verdict {result.returncode}")
     print(f"{label}: PASS")
 
 
@@ -242,6 +267,25 @@ def run(binary: str) -> int:
         )
         _require("moved-outside-fixture-path", _scan(binary, "fs", str(moved_fixture)), leaks=True)
 
+        # The player-state exception covers one value at one path, not the path.
+        player_state = temp_root / "player-state"
+        player_state_test = player_state / PLAYER_STATE_TEST
+        player_state_test.parent.mkdir(parents=True)
+        for label, value, leaks in (
+            ("player-state-allowed-value", PLAYER_STATE_ALLOWED, False),
+            ("player-state-path-new-value", "libadler." + "7e3a" + "90d4" + ".prx", True),
+        ):
+            _write_synthetic_fixture(player_state_test, f'    assert(strcmp(key, "{value}") == 0);\n')
+            _require(label, _scan(binary, "fs", PLAYER_STATE_TEST, cwd=player_state), leaks=leaks)
+
+        # A config that does not load must not read as a verdict, or a scan that never
+        # ran could pass a canary.
+        broken_config = temp_root / "broken.betterleaks.toml"
+        broken_config.write_text("[[rules]\nid =\n", encoding="utf-8")
+        _require_scanner_error(
+            "config-that-does-not-load", _scan(binary, "fs", str(markdown), config=broken_config)
+        )
+
         # The same fixture path must not suppress a different value.
         value_repo = temp_root / "value-scope-repo"
         value_fixture = value_repo / "tools" / "test_history_audit.py"
@@ -352,6 +396,27 @@ keywords = ["ghp_"]
                 extra=(*HISTORY_OPTIONS, f"--revision={ancestor_base}..HEAD"),
             ),
             leaks=True,
+        )
+
+        # A blob over the limit is skipped with only a warning, even with a secret in it.
+        # Make the pinned scanner print that warning, so a reworded one fails here and
+        # does not silently disable the checks that search for it.
+        over_limit = temp_root / "over-limit-repo"
+        over_limit.mkdir()
+        run_git(["init", "-q"], cwd=over_limit, check=True, capture_output=True)
+        (over_limit / "over-limit.txt").write_text(
+            "filler\n" * 200_000 + f'api_key = "{_material("over-limit", 48)}"\n', encoding="utf-8"
+        )
+        run_git(["add", "over-limit.txt"], cwd=over_limit, check=True, capture_output=True)
+        run_git(["commit", "-qm", "blob over 1 MiB"], cwd=over_limit, check=True)
+        _require_limit_warning(
+            "over-limit-blob-warning",
+            _scan(
+                binary,
+                "git",
+                str(over_limit),
+                extra=(HISTORY_MERGES, "--git-max-blob-mib=1", "--revision=HEAD"),
+            ),
         )
 
         # A value typed only while resolving a merge conflict, and removed in the
