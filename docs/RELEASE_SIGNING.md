@@ -284,7 +284,7 @@ keytool -list -v -keystore nakagawa-android.keystore -alias nakagawa
    [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#the-release-apk), and copy it, and nothing
    else, to the offline machine.
 2. Sign it there with `apksigner` from the Android SDK's build-tools, which asks for the passwords
-   and picks the signature schemes from the APK's minimum API level. For API 29, build-tools
+   and picks the signature schemes from the APK's minimum API level. For API 30, build-tools
    37.0.0's `apksigner` writes a v3 signature alone, which every device the app installs on reads:
 
    ```powershell

@@ -774,6 +774,30 @@ static void test_nightly_versions(void) {
     assert(!parse("[{\"tag_name\":\"v0.1.1-20261225\",\"html_url\":\"https://example.com/\"},"
                   "{\"tag_name\":\"v0.1.0\",\"html_url\":\"" PAGE "v0.1.0\"}]", &release, &error));
     assert(strcmp(error.code, "UPDATE_ANSWER_UNEXPECTED") == 0);
+    /* #5119: the page check runs before the pre-release skip too, so a pre-release whose page is
+       outside this repository fails the whole answer closed, like a date-named one. */
+    assert(!parse("[{\"tag_name\":\"v0.1.2-rc.1\",\"prerelease\":true,"
+                  "\"html_url\":\"https://example.com/\"},"
+                  "{\"tag_name\":\"v0.1.0\",\"html_url\":\"" PAGE "v0.1.0\"}]", &release, &error));
+    assert(strcmp(error.code, "UPDATE_ANSWER_UNEXPECTED") == 0);
+    /* #5119: only false makes a full release. null, the string "true", 1 and even the string
+       "false" are read as a pre-release and skipped; an entry without the field is a full one. */
+    {
+        static const char *const odd[] = { "null", "\"true\"", "1", "\"false\"", "0", "{}" };
+        char list[512];
+        for (size_t i = 0; i < sizeof(odd) / sizeof(odd[0]); i++) {
+            snprintf(list, sizeof(list),
+                     "[{\"tag_name\":\"v0.1.2\",\"prerelease\":%s,\"html_url\":\"" PAGE
+                     "v0.1.2\"},{\"tag_name\":\"v0.1.0\",\"prerelease\":false,\"html_url\":\""
+                     PAGE "v0.1.0\"}]", odd[i]);
+            assert(parse(list, &release, &error));
+            assert(strcmp(release.tag, "v0.1.0") == 0);
+        }
+        assert(parse("[{\"tag_name\":\"v0.1.2\",\"html_url\":\"" PAGE "v0.1.2\"},"
+                     "{\"tag_name\":\"v0.1.0\",\"prerelease\":false,\"html_url\":\"" PAGE
+                     "v0.1.0\"}]", &release, &error));
+        assert(strcmp(release.tag, "v0.1.2") == 0);
+    }
     /* The check: a v0.1.0 player sees no newer release while a Nightly is the newest. */
     {
         static const char list[] =

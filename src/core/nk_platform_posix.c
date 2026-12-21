@@ -18,6 +18,9 @@
 #define _FILE_OFFSET_BITS 64
 
 #include "nk_platform.h"
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#include "nk_launch.h"
+#endif
 #include "nk_data_migrate.h"
 #include "nk_types.h"
 #include <errno.h>
@@ -1702,8 +1705,13 @@ static void posix_child_terminate(NkProcessHandle *process) {
     if (!process->is_active && kill(-pid, 0) != 0) return;
 
     if (kill(-pid, SIGTERM) != 0 && errno != ESRCH) {
-        /* Not ours to signal; there is nothing useful left to do. */
-        process->is_active = false;
+        /* The host refused the signal (EPERM from a sandbox or a policy), so the child was
+           not seen to end. is_active stays as it was, as a timeout leaves it: clearing it
+           here reported a build that may still be running as ended, and its caller dropped
+           the handle and the guard on the build tools with it (#4613). */
+        int saved = errno;
+        fprintf(stderr, "[PLATFORM] PROCESS_STOP_REFUSED: process %ld was not stopped: %s\n",
+                (long)pid, strerror(saved));
         return;
     }
 
@@ -1794,14 +1802,22 @@ bool nk_platform_spawn_process_at_priority(const char *executable_path, const ch
 bool nk_platform_spawn_tool(const char *executable_path, const char * const *argv,
                             const char * const *envp, const char *working_directory,
                             const char *output_log_path, NkProcessHandle *out_process) {
-    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, -1, -1, out_process);
+    return nk_platform_spawn_tool_at_priority(executable_path, argv, envp, working_directory,
+                                              output_log_path, NK_PROCESS_PRIORITY_NORMAL,
+                                              out_process);
 }
 
 bool nk_platform_spawn_tool_with_input(const char *executable_path, const char *const *argv,
                                        const char *const *environment, int input_fd,
                                        const char *output_log_path, NkProcessHandle *out_process) {
     if (!environment || input_fd < 0) return false;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
+        memset(out_process, 0, sizeof(*out_process));
+        out_process->spawn_error = EACCES;
+        return false;
+    }
+#endif
     return posix_child_spawn(executable_path, argv, environment, NULL, output_log_path,
                              NK_PROCESS_PRIORITY_NORMAL, -1, input_fd, out_process);
 }
@@ -1810,6 +1826,13 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
                                         const char * const *envp, const char *working_directory,
                                         const char *output_log_path, NkProcessPriority priority,
                                         NkProcessHandle *out_process) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
+        memset(out_process, 0, sizeof(*out_process));
+        out_process->spawn_error = EACCES;
+        return false;
+    }
+#endif
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
                              priority, -1, -1, out_process);
 }
@@ -1905,6 +1928,12 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
                                         NkProcessHandle *out_process) {
     if (!executable_path || !out_process) return false;
     memset(out_process, 0, sizeof(*out_process));
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (!nk_launch_test_spawn_allowed(executable_path)) {
+        out_process->spawn_error = EACCES;
+        return false;
+    }
+#endif
     char tool_dir[NK_MAX_PATH];
     if (!nk_platform_get_tool_dir(tool_dir, sizeof(tool_dir)) ||
         !nk_platform_path_is_tool_in_dir(tool_dir, executable_path)) {
