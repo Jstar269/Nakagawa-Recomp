@@ -2736,6 +2736,60 @@ static void test_prereq_package_record_required(void) {
     assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_UNCHECKED);
     assert(tools_problem_says("GCC version 16.2.0rc1-6"));
 
+    /* #5224: a record with sizes finds a file cut short, which the presence check passes,
+       and offers the download; the size of a program a build runs can come from another
+       tool's record, as binutils and make keep theirs. A record without sizes checks as
+       before. On disk: helper.dll "helper", COPYING "notice", each program "program". */
+    const char *sized =
+        "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[],"
+        "\"file_sizes\":{\"msys64/ucrt64/bin/mingw32-make.exe\":%d}},"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"version\":\"16.2.0-6\","
+        "\"notices\":[\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\"],"
+        "\"package\":{\"dlls\":{\"ucrt64/bin/helper.dll\":\"digest\"}},"
+        "\"file_sizes\":{\"msys64/ucrt64/bin/helper.dll\":%d,"
+        "\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\":%d}}}}";
+    char sized_record[1024];
+    snprintf(sized_record, sizeof(sized_record), sized, 7, 6, 6);
+    bundle_test_write(prereqs_root, "installed.json", sized_record);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "help");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    assert(tools_problem_says("msys64/ucrt64/bin/helper.dll has the wrong size"));
+    assert(package_builder_load_prerequisites(fx.cli_path, &list, error, sizeof(error)));
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    assert(list.items[0].installed && !list.items[1].installed);
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "helper");
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/mingw32-make.exe", "prog");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    assert(tools_problem_says("msys64/ucrt64/bin/mingw32-make.exe has the wrong size"));
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/mingw32-make.exe", "program");
+    snprintf(sized_record, sizeof(sized_record), sized, 7, 6, 60);
+    bundle_test_write(prereqs_root, "installed.json", sized_record);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    assert(tools_problem_says("notices/mingw-w64-ucrt-x86_64-gcc/COPYING has the wrong size"));
+    /* The same short file under a record written before sizes passes, as before. */
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "help");
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"version\":\"16.2.0-6\","
+        "\"notices\":[\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\"],"
+        "\"package\":{\"dlls\":{\"ucrt64/bin/helper.dll\":\"digest\"}}}}}");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "helper");
+    /* A size the download could not have written is a damaged record, which it rewrites. */
+    static const char *const bad_sizes[] = { "[]", "{\"msys64/ucrt64/bin/helper.dll\":-1}",
+                                             "{\"msys64/ucrt64/bin/helper.dll\":\"6\"}",
+                                             "{\"msys64/ucrt64/bin/helper.dll\":6.5}" };
+    for (size_t i = 0; i < sizeof(bad_sizes) / sizeof(bad_sizes[0]); ++i) {
+        snprintf(sized_record, sizeof(sized_record),
+                 "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
+                 "\"mingw-w64-ucrt-x86_64-gcc\":{\"version\":\"16.2.0-6\",\"notices\":[],"
+                 "\"package\":{\"dlls\":{}},\"file_sizes\":%s}}}", bad_sizes[i]);
+        bundle_test_write(prereqs_root, "installed.json", sized_record);
+        assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+        assert(tools_problem_says("installed.json is damaged: mingw-w64-ucrt-x86_64-gcc"));
+    }
+
     /* The target really exists. Neither a sibling's notice nor a redirected
        directory under our own ID can supply this artifact's notice. */
     const char *prefix = "{\"installed\":{\"cpython-embed-amd64\":{},"
