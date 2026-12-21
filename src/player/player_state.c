@@ -8266,14 +8266,18 @@ bool player_app_android_package_available(const PlayerApp *app, const GameRecord
            player_android_package_inbox(root, game) != NULL;
 }
 
+bool player_app_can_replace_and_play(const PlayerApp *app, int index) {
+    return app && index >= 0 && index < app->game_count && player_android_inbox_folder() &&
+           !app->is_game_running && !app->launch_pending &&
+           !player_app_game_build_running(app, &app->games[index]);
+}
+
 bool player_app_request_replace_and_play(PlayerApp *app, int index) {
     char key[PLAYER_DISC_ID_KEY_LEN];
-    if (!app || index < 0 || index >= app->game_count || !player_android_inbox_folder() ||
+    if (!player_app_can_replace_and_play(app, index) ||
         !player_disc_id_key(app->games[index].disc_id, key)) return false;
-    /* Armed only once the launch is asked for, as "Play without the pack" is, so a request
-       refused here leaves nothing behind for a later launch. */
+    /* Armed after the request, which clears what an earlier one armed. */
     player_app_request_launch(app, index);
-    if (!app->request_launch || app->request_launch_index != index) return false;
     memcpy(app->launch_replace_package, key, sizeof(app->launch_replace_package));
     return true;
 }
@@ -8421,11 +8425,13 @@ void player_launch_work_run(PlayerLaunchWork *work) {
         if (!inbox || !package_root) {
             snprintf(work->package_error, sizeof(work->package_error), "%s",
                      NK_UI_STR(TITLE_INBOX_UNAVAILABLE));
+            work->replace_refused = true;
             work->failed_step = PLAYER_LAUNCH_STEP_PACKAGE;
             return;
         }
         if (!nk_launch_replace_android_package(
                 inbox, package_root, game, work->package_error, sizeof(work->package_error))) {
+            work->replace_refused = true;
             work->failed_step = PLAYER_LAUNCH_STEP_PACKAGE;
             return;
         }
@@ -8772,7 +8778,9 @@ const char *player_package_not_ready_text(NkHostKind host) {
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (!app || !work) return false;
     player_launch_work_release(work);
-    if (work->installed_android_package) player_app_runtime_package_cache_invalidate(app);
+    /* A refused replace can still have changed the installed package (its reason says how). */
+    if (work->installed_android_package || work->replace_refused)
+        player_app_runtime_package_cache_invalidate(app);
     int game_index = work->game_index;
     app->save_backup_failed = work->save_backup_error[0] != '\0';
     if (app->save_backup_failed) {
@@ -8784,7 +8792,9 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE) {
         player_app_set_error(app, "RUNTIME_PACKAGE_NOT_READY", "Game not ready",
-                             player_package_not_ready_text(nk_platform_host_kind()),
+                             work->replace_refused
+                                 ? NK_UI_STR(ADAPTER_REPLACE_REFUSED)
+                                 : player_package_not_ready_text(nk_platform_host_kind()),
                              "Back to library", VIEW_LIBRARY);
         player_set_boundary_text(app, work->package_error[0] ? work->package_error :
                                      "The game build is missing or incompatible.");

@@ -2926,6 +2926,7 @@ typedef struct {
     bool installed_android_package;
     /* This launch replaces the installed package with the inbox's first (#4498). */
     bool replace_android_package;
+    bool replace_refused; /* that replace failed: package_error is its reason */
     PlayerLaunchStep failed_step;
     NkResult result;
     NkLaunchDataRootStatus data_root_status;
@@ -2949,9 +2950,12 @@ typedef struct {
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
 const char *player_package_not_ready_text(NkHostKind host);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
+/* Whether Replace and play can start for the game at `index` now: this host has an inbox, no
+   game runs or is starting, and no build of this game runs. The page offers it only then. */
+bool player_app_can_replace_and_play(const PlayerApp *app, int index);
 /* The title page's Replace and play (#4498): asks for a launch of the game at `index` that
    first replaces its installed package with the inbox's, once that passes Import's check.
-   False, with nothing armed, where there is no inbox or the launch is not taken. */
+   False, with nothing armed, where player_app_can_replace_and_play is false. */
 bool player_app_request_replace_and_play(PlayerApp *app, int index);
 /* `library` is the library file (player_android_inbox_library_path); Replace and play is
    offered only where it can be read. The rule the result follows is at

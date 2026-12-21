@@ -7870,6 +7870,19 @@ static void android_inbox_rebuild_image(const char *package, size_t byte) {
 extern const char *g_player_state_test_android_inbox;
 #endif
 
+static bool android_staging_count_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    if (strncmp(name, ".android-import-", 16) == 0) *(int *)ctx += 1;
+    return true;
+}
+
+/* The import staging folders left in the library's root: each can hold a whole package. */
+static int android_staging_left(const char *destination) {
+    int count = 0;
+    assert(nk_platform_list_dir(destination, android_staging_count_entry, &count));
+    return count;
+}
+
 /* #4498: with a build installed, a newer one copied to the inbox is offered as Replace and
    play. Its launch checks the new build first and swaps it in only once that passes; a
    refused build, or a swap that fails, leaves the installed build as it was, and saves are
@@ -7966,7 +7979,8 @@ static void test_android_inbox_replace_and_play(void) {
         assert(image_bytes);
         write_text_file(image, "damaged in the copy");
         assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
-        assert(reason[0]);
+        assert(strstr(reason, "The new build didn't pass the check, so your installed build was kept. ") ==
+                   reason && strlen(reason) > strlen(NK_UI_EN_ADAPTER_REPLACE_CHECK_FAILED));
         bundle_test_tree_digest(installed, now);
         assert(strcmp(now, old_build) == 0);
         write_text_file(image, image_bytes);
@@ -7990,6 +8004,7 @@ static void test_android_inbox_replace_and_play(void) {
         assert(strcmp(reason, NK_UI_EN_ADAPTER_REPLACE_KEPT) == 0);
         bundle_test_tree_digest(installed, now);
         assert(strcmp(now, old_build) == 0);
+        assert(android_staging_left(destination) == 0);
     }
     /* The new build's move fails and so does the old one's move back: the old build is never
        deleted. It stays in the staging folder, without the staged copy of the new build, and
@@ -8040,7 +8055,12 @@ static void test_android_inbox_replace_and_play(void) {
     assert(app);
     nk_library_init(&app->library);
     assert(nk_library_add_or_update(&app->library, &game) == NK_OK);
+    GameRecord other_game = game;
+    snprintf(other_game.disc_id, sizeof(other_game.disc_id), "%s", "ULUS99997");
+    snprintf(other_game.iso_path, sizeof(other_game.iso_path), "%s", "another-game.iso");
+    assert(nk_library_add_or_update(&app->library, &other_game) == NK_OK);
     player_app_sync_library(app);
+    assert(app->game_count == 2 && strcmp(app->games[0].disc_id, disc) == 0);
     player_app_set_runtime_root(app, destination);
     snprintf(app->player_version, sizeof(app->player_version), "test-player");
     assert(!player_app_request_replace_and_play(app, 0)); /* no inbox on this host */
@@ -8055,6 +8075,50 @@ static void test_android_inbox_replace_and_play(void) {
     player_launch_work_release(work);
     bundle_test_tree_digest(installed, now);
     assert(strcmp(now, old_build) == 0);
+    /* Not offered, and nothing armed or asked for, while its launch would be dropped: a game
+       runs or is starting, or a build of this game runs. */
+    player_app_discard_launch_request(app);
+    for (int busy = 0; busy < 3; ++busy) {
+        app->is_game_running = busy == 0;
+        app->launch_pending = busy == 1;
+        app->build_session.is_building = busy == 2;
+        snprintf(app->build_session.disc_id, sizeof(app->build_session.disc_id), "%s", disc);
+        assert(!player_app_can_replace_and_play(app, 0));
+        assert(!player_app_request_replace_and_play(app, 0));
+        assert(!app->request_launch && !app->launch_replace_package[0]);
+    }
+    app->build_session.is_building = false;
+    assert(player_app_can_replace_and_play(app, 0));
+    /* Armed for this game: a launch of another one replaces nothing. */
+    memset(work, 0, sizeof(*work));
+    assert(player_app_request_replace_and_play(app, 0));
+    assert(player_app_launch_begin(app, 1, work) && !work->replace_android_package);
+    player_launch_work_release(work);
+    /* A refused replace starts nothing, and its card never says to import again. */
+    {
+        char image[NK_MAX_PATH + 128];
+        snprintf(image, sizeof(image), "%s/%s", package, ANDROID_DEMO_IMAGE);
+        image_bytes = read_text_file(image);
+        write_text_file(image, "damaged in the copy");
+        memset(work, 0, sizeof(*work));
+        assert(player_app_request_replace_and_play(app, 0));
+        assert(player_app_launch_begin(app, 0, work));
+        player_launch_work_run(work);
+        assert(work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE && work->replace_refused &&
+               !work->installed_android_package);
+        uint64_t cache_generation = app->runtime_package_cache_generation;
+        assert(!player_app_launch_finish(app, work));
+        assert(app->active_view == VIEW_ERROR &&
+               strcmp(app->last_error.message, NK_UI_EN_ADAPTER_REPLACE_REFUSED) == 0);
+        assert(strstr(player_error_card_details(&app->last_error), "your installed build was kept"));
+        assert(app->runtime_package_cache_generation != cache_generation);
+        write_text_file(image, image_bytes);
+        free(image_bytes);
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, old_build) == 0);
+        bundle_test_tree_digest(package, now);
+        assert(strcmp(now, new_build) == 0);
+    }
     memset(work, 0, sizeof(*work));
     assert(player_app_request_replace_and_play(app, 0) && app->launch_replace_package[0]);
     assert(player_app_launch_begin(app, 0, work) && work->replace_android_package);
@@ -8062,7 +8126,8 @@ static void test_android_inbox_replace_and_play(void) {
     player_launch_work_run(work);
     if (work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE)
         fprintf(stderr, "Replace and play: %s\n", work->package_error);
-    assert(work->failed_step != PLAYER_LAUNCH_STEP_PACKAGE && work->installed_android_package);
+    assert(work->failed_step != PLAYER_LAUNCH_STEP_PACKAGE && work->installed_android_package &&
+           !work->replace_refused);
     player_launch_work_release(work);
     free(work);
     g_player_state_test_android_inbox = NULL;
@@ -8074,6 +8139,7 @@ static void test_android_inbox_replace_and_play(void) {
     assert(strcmp(now, new_build) == 0);
     bundle_test_tree_digest(package, now);
     assert(strcmp(now, new_build) == 0);
+    assert(android_staging_left(destination) == 0); /* the old build went with it */
     fixture_sha_file(save, after);
     assert(strcmp(after, save_before) == 0);
     fixture_sha_file(identity, after);

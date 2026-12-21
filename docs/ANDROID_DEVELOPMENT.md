@@ -63,18 +63,13 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    **Game data missing** means the title still needs its own data files. Don't remove the app or its saves to
    make a different package install.
 
-   **If a package is already installed:** copy the newer package to the inbox the same way and open the
-   game's page. Once the new build passes the checks, the page offers **Replace and play**, which checks it
-   again, swaps it in and starts the game. If that check fails, the installed build stays as it was. Saves
-   are never touched. If the library has two entries for the same disc ID, they share the package and the
-   page offers no replacement ([below](#import-a-pc-package-for-a-disc-in-the-library)).
-
-   1. If the game is running, save in the game, wait for the save to finish, then quit to the library. On the
-      game's **Saves** page, choose **Back up saves** and check that a new backup appears. If this is your only
-      copy and the backup does not succeed, stop here.
-   2. Choose **Remove from library**. Leave both boxes unticked if shown: **Also delete this game's saves**
-      must stay unticked, and leave **Also delete the decrypted files and disc copy** unticked too. Choose **Remove**.
-   3. Add the same disc image again. Open its game page and choose **IMPORT AND PLAY** when offered.
+   **If a package is already installed:** copy the newer `packages` and `title-input-identities` folders to
+   the inbox as in step 4 (**Choose exported file** shows only while no package is installed). If the game is
+   running, save in the game, wait for the save to finish, then quit to the library. Open the game's page.
+   Once the new build passes the checks, the page offers **Replace and play**, which checks it again, swaps
+   it in and starts the game. If that check fails, the installed build stays as it was. Saves are never
+   touched. If the library has two entries for the same disc ID, they share the package and the page offers
+   no replacement ([below](#import-a-pc-package-for-a-disc-in-the-library)).
 
 6. **Play and pause.** In the game, use the on-screen pad: L and R at the top, D-pad and stick on the left,
    face buttons on the right, and Select and Start below. A gamepad recognized by the runtime takes over.
@@ -720,7 +715,9 @@ installed package aside, move the new one into its place and remove the old one.
 old build goes back where it was and the game is not started. If the old build cannot be put back either,
 it is never deleted: it stays in the private staging folder, the message gives its path, and **Import and
 play** installs the new build. If the device does not confirm the finished swap, the message says the new
-build is in place, and the game is not started. Saves, the library entry, an experimental game's profile
+build is in place, and the game is not started. The button is not shown while a game runs or starts. If the
+app is killed between the two moves, the game has no installed build, the old one stays in the private staging
+folder, and the page offers **Import and play** again. Saves, the library entry, an experimental game's profile
 and the disc's identity record are untouched, and the inbox keeps its copy.
 
 A build on the device also needs a C compiler, GNU Make and CPython in the APK. Android lets an

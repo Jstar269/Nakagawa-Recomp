@@ -383,6 +383,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_IMPORT_IDENTITY "The inbox identity could not be installed or conflicts with the library identity. Check the free space on your device."
 #define NK_UI_EN_ADAPTER_IMPORT_INSTALL "The verified Android package could not be installed without replacing a library package. Check the free space on your device."
 #define NK_UI_EN_ADAPTER_REPLACE_NOTHING_INSTALLED "This game has no installed build to replace. Choose Import and play instead."
+#define NK_UI_EN_ADAPTER_REPLACE_REFUSED "Replace and play didn't finish, so the game wasn't started. The details say why."
+#define NK_UI_EN_ADAPTER_REPLACE_CHECK_FAILED "The new build didn't pass the check, so your installed build was kept. %s"
 #define NK_UI_EN_ADAPTER_REPLACE_KEPT "The new build couldn't be put in place, so your installed build was kept. Check the free space on your device."
 #define NK_UI_EN_ADAPTER_REPLACE_LOST "The new build couldn't be put in place, and the old one couldn't be put back. The old build is kept in %s. Choose Import and play to install the new build from the inbox."
 #define NK_UI_EN_ADAPTER_REPLACE_UNCONFIRMED "The new build was put in place, but your device didn't confirm the change was saved. Choose Play to start it."

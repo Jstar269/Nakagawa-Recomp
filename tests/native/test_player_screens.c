@@ -10717,6 +10717,14 @@ static void test_title_android_inbox_notice(void) {
         (void)end_frame(ui);
         CHECK(result.kind == PLAYER_UI_ACTION_PRIMARY && result.primary == PLAYER_UI_PRIMARY_PLAY,
               "controller activation still plays the installed game");
+        /* The button, once focused, asks for the replace of this page's game. */
+        nk_ui_focus(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE);
+        nk_ui_push_event(ui, &accept);
+        nk_ui_begin(ui, 0.0);
+        result = draw_flow_case(ui, FLOW_PAGE_TITLE_INBOX);
+        (void)end_frame(ui);
+        CHECK(result.kind == PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE && result.title_index == 6u,
+              "Replace and play asks for the replace of its own game");
         g_flow_width = 1280.0f;
         g_flow_height = 800.0f;
         nk_ui_destroy(ui);

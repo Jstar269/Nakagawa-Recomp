@@ -7527,7 +7527,10 @@ static bool android_package_install(
             NK_SOURCE_MEDIA_FULL, &info, NULL, check_reason, sizeof(check_reason))
         != PACKAGE_IMPORT_OK) {
         failure = NULL; /* The shared check supplied the exact reason. */
-        if (reason && reason_size) snprintf(reason, reason_size, "%s", check_reason);
+        if (reason && reason_size && replace)
+            snprintf(reason, reason_size, NK_UI_STR(ADAPTER_REPLACE_CHECK_FAILED), check_reason);
+        else if (reason && reason_size)
+            snprintf(reason, reason_size, "%s", check_reason);
         goto done;
     }
     failure = NK_UI_STR(ADAPTER_IMPORT_IDENTITY);
@@ -7535,13 +7538,12 @@ static bool android_package_install(
         !package_join_path(identity_parent, sizeof(identity_parent), user_data_root, identity_parent_relative) ||
         !package_import_install_identity(user_data_root, disc, staged_identity,
                                          target_identity, identity_parent)) goto done;
-    failure = NK_UI_STR(ADAPTER_IMPORT_INSTALL);
+    failure = replace ? NK_UI_STR(ADAPTER_REPLACE_KEPT) : NK_UI_STR(ADAPTER_IMPORT_INSTALL);
     if (!package_join_path(packages, sizeof(packages), user_data_root, "packages") ||
         !nk_platform_mkdir_p_private(packages) || !package_path_is_within(user_data_root, packages) ||
         !nk_platform_sync_dir(user_data_root)) goto done;
     if (replace) {
         char replaced[NK_MAX_PATH * 2];
-        failure = NK_UI_STR(ADAPTER_REPLACE_KEPT);
         if (!package_join_path(replaced, sizeof(replaced), staging, "replaced") ||
             android_replace_step_fails(ANDROID_REPLACE_ASIDE) ||
             nk_rename_noreplace_utf8(target, replaced) != 0)
