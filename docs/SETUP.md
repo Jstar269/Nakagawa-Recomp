@@ -2386,8 +2386,9 @@ The module form works regardless of `PATH`.
 
 These hooks install their own pinned Ruff and Betterleaks environments. Betterleaks
 uses Go 1.26 or newer to build. At the commit stage, the hook scans the staged
-files in filesystem mode with the repository config, redaction enabled, and
-provider validation and analysis disabled. Hosted CI also scans reachable history. C formatting is defined by
+files in filesystem mode with the repository config, redaction enabled,
+provider validation and analysis disabled, and inline allow markers ignored.
+Hosted CI also scans reachable history. C formatting is defined by
 `.clang-format` but is not currently an automatic pre-commit hook. Mypy 2.4.1 is a shared check for
 the issue #1391 import/VFPU scope. Before this work, the full `tools/` scan used
 `python -m mypy --no-incremental --no-error-summary --no-pretty --python-version 3.15 --platform linux --explicit-package-bases tools`

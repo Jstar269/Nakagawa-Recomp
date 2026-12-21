@@ -880,6 +880,40 @@ class ProtectedPathTests(unittest.TestCase):
                                  [{"path": path, "kind": "added"}])
         self.assertNotIn("tools/osv-scanner.toml.md", ctv.protected_paths({}, {"tools/osv-scanner.toml.md": "x"}, []))
 
+    def test_a_betterleaks_configuration_or_ignore_file_is_a_protected_change(self) -> None:
+        """The Betterleaks hook and Hygiene's history scan load .betterleaks.toml with --config, so a filter,
+        prefilter or disabled rule added there hides a pull request's own secret from both. Failing-before: no
+        rule named the file, so a candidate could loosen the scan of its own commits with no CI_CHANGE_UNAPPROVED."""
+        trusted = {".betterleaks.toml": "1", "tools/requirements-lock.txt": "2"}
+        for path in (".betterleaks.toml", "src/deep/.betterleaks.toml", ".betterleaksignore", ".gitleaksignore",
+                     "tools/.gitleaksignore"):
+            with self.subTest(path=path):
+                candidate = trusted | {path: "3"}
+                paths = ctv.protected_paths(trusted, candidate, [])
+                self.assertIn(path, paths)
+                self.assertEqual(ctv.protected_changes(trusted, candidate, trusted, paths),
+                                 [{"path": path, "kind": "modified" if path in trusted else "added"}])
+        for path in (".betterleaks.toml.md", "docs/betterleaks.toml", ".gitleaksignore.bak"):
+            with self.subTest(path=path):
+                self.assertNotIn(path, ctv.protected_paths({}, {path: "x"}, []))
+
+    def test_every_betterleaks_configuration_a_scan_loads_is_protected(self) -> None:
+        """Betterleaks applies the file --config names and leaves that file itself unscanned, so the file each
+        workflow step, pre-commit hook and the canary loads must be protected. Failing-before: .betterleaks.toml,
+        which the hook and the Hygiene history scan load, was not."""
+        import betterleaks_canary
+
+        texts = [path.read_text(encoding="utf-8") for path in sorted(WORKFLOWS.glob("*.y*ml"))]
+        sources = [*texts, (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")]
+        configs = {match[1] for text in sources for match in re.finditer(r"--config[= ]+\"?([^\s\"']+)", text)}
+        configs.add(betterleaks_canary.CONFIG.relative_to(ROOT).as_posix())
+        self.assertIn(".betterleaks.toml", configs)
+        self.assertTrue(all((ROOT / path).is_file() for path in configs), configs)
+        paths = ctv.protected_paths(dict.fromkeys(configs, "x"), {}, texts)
+        for path in sorted(configs):
+            with self.subTest(path=path):
+                self.assertIn(path, paths)
+
     def test_git_facts_on_a_real_repository(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

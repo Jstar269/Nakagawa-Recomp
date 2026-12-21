@@ -62,7 +62,8 @@ repos:
         # unstaged edits. CI also supplies every tracked file with --all-files.
         # Keep this hook at the commit stage so a push cannot scan the working tree.
         # In v2, -v enables provider validation. Force both provider stages off.
-        entry: betterleaks fs --config .betterleaks.toml --redact --validate=false --analyze=false
+        # Report a finding even when its line carries an inline allow marker.
+        entry: betterleaks fs --config .betterleaks.toml --redact --validate=false --analyze=false --no-allow-signatures
         pass_filenames: true
         stages: [pre-commit]
 

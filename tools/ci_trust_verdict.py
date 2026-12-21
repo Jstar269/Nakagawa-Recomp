@@ -361,8 +361,10 @@ PROTECTED_EXTRA = frozenset({
 # ``osv-scanner --recursive ./`` on the pull request's tree, and OSV-Scanner applies the ``[[IgnoredVulns]]`` of
 # an ``osv-scanner.toml`` beside a scanned lockfile or in a parent directory, so an added one could silence the
 # required ``OSV Vulnerability Scan``. (Dependency Review reads a configuration only through its ``config-file``
-# input, which the workflow does not set.)
-GATE_CONFIG_NAMES = frozenset({"osv-scanner.toml"})
+# input, which the workflow does not set.) The Betterleaks hook and Hygiene's history scan load ``.betterleaks.toml``
+# with ``--config``, and Betterleaks does not scan the file it loads, so a filter, prefilter or disabled rule added
+# there could hide a secret, in that file too; an ignore file would do the same once a scan names it.
+GATE_CONFIG_NAMES = frozenset({"osv-scanner.toml", ".betterleaks.toml", ".betterleaksignore", ".gitleaksignore"})
 
 # A tools/ path standing on its own, not the tail of a longer path such as an
 # installed copy (``$dir/source/tools/nk_cli.py``) or a module name.

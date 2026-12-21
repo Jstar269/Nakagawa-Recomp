@@ -36,9 +36,20 @@ CONFIG = ROOT / ".betterleaks.toml"
 # detection and any other code is reported as a scanner failure.
 LEAKS_FOUND_EXIT = 99
 
-# Keep these aligned with the hook and hosted history scan.
-DETECTION_ONLY = ("--redact", "--validate=false", "--analyze=false")
+# Keep these aligned with the hook and hosted history scan. Betterleaks drops a
+# finding whose line carries an inline allow marker unless --no-allow-signatures
+# is given, so without it a commit could wave its own secret through.
+DETECTION_ONLY = ("--redact", "--validate=false", "--analyze=false", "--no-allow-signatures")
 HISTORY_MERGES = "--include=merges"
+# History scans skip a blob over 64 MiB by default. GitHub refuses a file over
+# 100 MiB, so at this limit no pushed blob is skipped.
+HISTORY_MAX_BLOB = "--git-max-blob-mib=100"
+HISTORY_OPTIONS = (HISTORY_MERGES, HISTORY_MAX_BLOB)
+# Betterleaks logs this for content over any of its size limits, and the scan
+# still exits as if complete; the canary and the hosted history scan fail on it.
+LIMIT_SKIP = "skipped Git content over a limit"
+# The scanner's default allow markers, built here so that no tracked line carries one.
+ALLOW_MARKERS = ("betterleaks" + ":allow", "gitleaks" + ":allow")
 
 
 def _material(seed: str, length: int) -> str:
@@ -84,6 +95,10 @@ def _scan(
 def _require(label: str, result: subprocess.CompletedProcess[str], *, leaks: bool) -> None:
     expected = LEAKS_FOUND_EXIT if leaks else 0
     actual = result.returncode
+    skipped = [line for line in (result.stderr or "").splitlines() if LIMIT_SKIP in line]
+    if skipped:
+        raise RuntimeError(f"{label}: the scanner skipped content over a size limit, so the scan is incomplete\n"
+                           + "\n".join(skipped[:5]))
     if actual != expected:
         kind = "" if actual in (0, LEAKS_FOUND_EXIT) else " (a scanner error, not a scan verdict)"
         stderr = "\n".join((result.stderr or "").strip().splitlines()[-5:])
@@ -151,6 +166,13 @@ def run(binary: str) -> int:
             case = temp_root / f"{label}.txt"
             _write_synthetic_fixture(case, content)
             _require(label, _scan(binary, "fs", str(case)), leaks=True)
+
+        # An inline allow marker on the secret's own line must not hide it.
+        for marker in ALLOW_MARKERS:
+            tool = marker.split(":")[0]
+            marked = temp_root / f"allow-marker-{tool}.txt"
+            _write_synthetic_fixture(marked, f'api_key = "{_material(marker, 48)}"  # {marker}\n')
+            _require(f"inline-allow-marker-{tool}", _scan(binary, "fs", str(marked)), leaks=True)
 
         # The scanner must inspect encoded and archive-contained content when
         # the caller explicitly enables the documented traversal depths.
@@ -306,6 +328,12 @@ keywords = ["ghp_"]
         ancestor.mkdir()
         for args in (("init", "-q"),):
             run_git(args, cwd=ancestor, check=True, capture_output=True)
+        (ancestor / "base.txt").write_text("base\n", encoding="utf-8")
+        run_git(["add", "base.txt"], cwd=ancestor, check=True, capture_output=True)
+        run_git(["commit", "-qm", "base"], cwd=ancestor, check=True)
+        ancestor_base = run_git(
+            ["rev-parse", "HEAD"], cwd=ancestor, check=True, capture_output=True, text=True
+        ).stdout.strip()
         historical = ancestor / "historical.txt"
         historical.write_text(f'api_key = "{_material("ancestor", 48)}"\n', encoding="utf-8")
         run_git(["add", "historical.txt"], cwd=ancestor, check=True, capture_output=True)
@@ -313,6 +341,18 @@ keywords = ["ghp_"]
         historical.unlink()
         run_git(["commit", "-qam", "remove synthetic canary"], cwd=ancestor, check=True)
         _require("ancestor-only-secret", _scan(binary, "git", str(ancestor)), leaks=True)
+        # The hosted options on a pull request's ordinary commits: --include adds merge
+        # patches to the commits scanned, and must not replace them.
+        _require(
+            "ancestor-only-secret-pull-request-range",
+            _scan(
+                binary,
+                "git",
+                str(ancestor),
+                extra=(*HISTORY_OPTIONS, f"--revision={ancestor_base}..HEAD"),
+            ),
+            leaks=True,
+        )
 
         # A value typed only while resolving a merge conflict, and removed in the
         # next commit, lives only in the merge patch. Use the same merge and
@@ -358,14 +398,14 @@ keywords = ["ghp_"]
                     binary,
                     "git",
                     str(merged),
-                    extra=(HISTORY_MERGES, f"--revision={revisions}"),
+                    extra=(*HISTORY_OPTIONS, f"--revision={revisions}"),
                 ),
                 leaks=True,
             )
 
         # Scan only what HEAD reaches, even when the checkout has other refs.
         # A linked developer worktree keeps objects in the shared Git directory.
-        history_args: tuple[str, ...] = (HISTORY_MERGES, "--revision=HEAD")
+        history_args: tuple[str, ...] = (*HISTORY_OPTIONS, "--revision=HEAD")
         if (ROOT / ".git").is_file():
             history_args += ("--allow-external-objects",)
         _require(
