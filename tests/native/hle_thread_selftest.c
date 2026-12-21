@@ -52576,6 +52576,19 @@ static void test_at3_track_end_3776(void) {
         if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
     }
 
+    /* A loop chunk after the data: one rewind at its end sample, then a whole last pass. */
+    static const uint32_t looped[] = {182u, 1024u, 1024u};
+    size = td3776_build(TRACK, 4u, 2048u, 1797u, 60u);
+    td24c_wr32(TRACK + size - 68u, 0x6c706d73u);   /* smpl */
+    td24c_wr32(TRACK + size - 32u, 1u);            /* one loop record */
+    td24c_wr32(TRACK + size - 16u, 0u);            /* its start and end samples */
+    td24c_wr32(TRACK + size - 12u, 1023u);
+    id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
+    expect(id < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, size, 0u) == 0u &&
+               td24b_dispatch4(0x868120b5u, id, 1u, 0u, 0u) == 0u && td3776_plays(id, looped, 3u),
+           "#3776: a rewind at a loop chunk's end does not count the first call's drop again");
+    if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+
     /* A replay through sceAtracResetPlayPosition, and a reset to the end sample. */
     static const uint32_t first[] = {182u, 1024u, 842u}, replay[] = {1024u};
     size = td3776_build(TRACK, 4u, 2048u, 1797u, 0u);

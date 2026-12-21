@@ -367,8 +367,8 @@ contract:
   a play-once track outputs exactly its fact samples, so where the data
   holds more than samples + `d` + 69 the last call returns the rest with the
   end flag (#3776). A streamed track follows the same count, and a loop rewind
-  or `sceAtracResetPlayPosition` counts from its target sample with nothing
-  dropped, both `UNMEASURED`.
+  or `sceAtracResetPlayPosition` counts from its target sample, both
+  `UNMEASURED`.
   Which decoded samples the calls carry is not measured (the frames are
   silent). Delays `1798 .. 1854` (the length
   rule is applied) and a 12-byte `fact` chunk (the full decoder frame is

@@ -1276,10 +1276,10 @@ static uint32_t atrac3_first_frame_rule(const Atrac *a, int *skip) {
  * https://github.com/Jstar269/Nakagawa-Recomp/issues/3703#issuecomment-7420436404): a track
  * outputs exactly its fact sample count, the call that reaches it returns the rest with the end
  * flag, and sceAtracGetNextDecodePosition counts the samples returned so far.  A streamed track
- * follows the same count, UNMEASURED.  A loop rewind or sceAtracResetPlayPosition starts from
- * its target sample with nothing dropped, so there this is the decoder position again and the
- * track ends on the frame it ended on before #3776, UNMEASURED.  A track that still loops
- * (loopNum != 0) and ATRAC3+ keep the decoder position, as before (#3776). */
+ * follows the same count, UNMEASURED.  A loop rewind or sceAtracResetPlayPosition after the
+ * first decode counts from its target sample, and the samples dropped earlier no longer count,
+ * UNMEASURED; after a reset before the first decode that decode still drops its lead-in.  A track
+ * that still loops (loopNum != 0) and ATRAC3+ keep the decoder position, as before (#3776). */
 static int atrac_output_position(const Atrac *a) {
     if (a->codecType == ATRAC_CODEC_AT3 && a->loopNum == 0)
         return a->posSample - a->at3SkipApplied;
@@ -1287,10 +1287,11 @@ static int atrac_output_position(const Atrac *a) {
 }
 /* Whether the track has nothing more to return: its output reached the fact sample count, or
  * the decoder position did (the rule before #3776) and the data holds no further frame.  A
- * streamed track's next frame is the ring's, which runs one file frame ahead of the decoder
- * position (atrac_set_track), so it is found from the bytes fed and not yet decoded.  The second case is a track whose data is shorter than its fact samples + delay + 69, which
- * sceAtracSetData refuses from delay 1387 (#3703); below that its end is not measured, and it
- * keeps the end it had before #3776 instead of asking for a frame the data does not have. */
+ * streamed track's next frame is the ring's, which the decoder position does not name (the ring
+ * starts at file frame 1, atrac_set_track), so it is found from the bytes fed and not yet
+ * decoded.  The second case is a track whose data is shorter than its fact samples + delay + 69,
+ * which sceAtracSetData refuses from delay 1387 (#3703); below that its end is not measured, and
+ * it keeps the end it had before #3776 instead of asking for a frame the data does not have. */
 static int atrac_at_end(const Atrac *a) {
     if (atrac_output_position(a) >= a->endSample) return 1;
     if (a->posSample < a->endSample || a->bytesPerFrame == 0u) return 0;
