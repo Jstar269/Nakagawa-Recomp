@@ -13022,7 +13022,7 @@ static int adh_owned_port_close(void);
 static void test_adhoc_online_play_init_contract(void) {
     extern void hle_net_reset(void);
     const uint32_t loaded_end = adh_fixture_begin();
-    char server[64];
+    char server[64] = "";
     expect(adh_owned_port_open(server, sizeof(server)), "adhoc online: the cell's own lobby port listens");
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
     hle_test_setenv("SR_ADHOC_SERVER", server);
@@ -13139,7 +13139,7 @@ static void test_adhoc_offline_refusal_stays_closed(void) {
         hle_net_reset();
     }
     /* Enabling opt-in online play after offline refusals works (no permanent HLE lockout). */
-    char server[64];
+    char server[64] = "";
     expect(adh_owned_port_open(server, sizeof(server)),
            "adhoc offline->online: the cell's own lobby port listens");
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
@@ -14222,7 +14222,12 @@ static int adh_owned_port_open(char *spec, size_t spec_size) {
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 0;
 #endif
     s_adh_owned_lsn = socket(AF_INET, SOCK_STREAM, 0);
-    if (s_adh_owned_lsn == ADH_P2_BAD_SOCK) return 0;
+    if (s_adh_owned_lsn == ADH_P2_BAD_SOCK) {
+#ifdef _WIN32
+        (void)WSACleanup();
+#endif
+        return 0;
+    }
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
@@ -14232,6 +14237,9 @@ static int adh_owned_port_open(char *spec, size_t spec_size) {
         getsockname(s_adh_owned_lsn, (struct sockaddr *)&sa, &sl) != 0) {
         adh_p2_close_sock(s_adh_owned_lsn);
         s_adh_owned_lsn = ADH_P2_BAD_SOCK;
+#ifdef _WIN32
+        (void)WSACleanup();
+#endif
         return 0;
     }
 #ifdef _WIN32
@@ -17417,8 +17425,8 @@ static void test_adhoc_online_all_39_handlers_real_tcp(void) {
 #endif
 }
 
-/* #4956: four consoles in one group through the loopback relay. The guest is the fourth to arrive
- * in a group two relay-client peers made, and a third peer joins after it, so the cell covers what
+/* #4956: four consoles in one group through the loopback relay. The guest is the third to join
+ * a group two relay-client peers made, and a third peer joins it as the fourth, so the cell covers what
  * a two-console run cannot: the members a newcomer hears of when the group holds three, the
  * guest's peer list in the order the members arrived, a broadcast and unicast PDP fan-out to and
  * from three peers, and a matching host that takes three clients. The peers are the real relay
@@ -17740,6 +17748,19 @@ static void f4_main_fn(CpuState *cpu) {
     snprintf(msg, sizeof(msg), "four players: MatchingGetMembers counts four members (rc=0x%08x bytes=%u)",
              members_rc, MEM_R32(ADH_P2_LEN));
     expect(members_rc == 0u && MEM_R32(ADH_P2_LEN) == 48u, msg);
+    /* Which four, not only how many: a list that repeats one client has the same length. */
+    for (int who = 0; who <= F4_PEERS; who++) {
+        const uint8_t *mac = who < F4_PEERS ? s_f4_mac[who] : self_mac;
+        int listed = 0;
+        for (uint32_t e = 0u; e < 4u; e++) {
+            int same = 1;
+            for (uint32_t i = 0u; i < 6u; i++) same &= MEM_R8(ADH_P2_BUF + e * 12u + 4u + i) == mac[i];
+            listed += same;
+        }
+        snprintf(msg, sizeof(msg), "four players: MatchingGetMembers lists %s once (%d times)",
+                 who < F4_PEERS ? s_f4_nick[who] : "the guest", listed);
+        expect(listed == 1, msg);
+    }
     for (int p = 0; p < F4_PEERS; p++) {
         char data[8];
         snprintf(data, sizeof(data), "MD_F%d", p + 1);
@@ -19216,7 +19237,7 @@ static void test_netconf_adhoc_dialog(void) {
     /* Online play off, even with a stale server. A numeric address would open the lobby
      * socket during AdhocctlInit without waiting for a DNS worker. */
     uint32_t loaded_end = adh_fixture_begin();
-    char server[64];
+    char server[64] = "";
     expect(adh_owned_port_open(server, sizeof(server)), "netconf ad hoc offline: the cell's own lobby port listens");
     hle_test_setenv("SR_ADHOC_ENABLED", "0");
     hle_test_setenv("SR_ADHOC_SERVER", server);
@@ -79122,7 +79143,7 @@ enum {
     ADH2P_ROLE_JOIN = 2,
     ADH2P_ROLE_OFFLINE = 3,
     ADH2P_WAIT_MS = 20000,    /* host time either child waits for the other at each meeting point */
-    ADH2P_CHILD_MS = 90000,   /* host time the parent gives each child before stopping it */
+    ADH2P_CHILD_MS = 90000,   /* host time the parent gives the whole run of children */
     ADH2P_PDP_PORT = 0x3100u,
     ADH2P_MATCH_PORT = 0x5101u,
     /* Two different priorities, so the cell shows which one the matching thread takes (#4779). */
@@ -79420,14 +79441,14 @@ static void adh2p_spawn(Adh2pChild *c, const char *self, const char *mode) {
 #endif
 }
 
-/* Waits for every child under one shared deadline of `ms` host milliseconds and stores each one's
+/* Waits for every child until the host time `deadline` (sr_host_monotonic_ms) and stores each one's
  * exit status in rcs[i], or -1 for a child that did not start or had to be stopped (#4780). The
- * children are polled together, so a failing run ends after one time limit, not one per child.
- * A child still running at the deadline is stopped, and its end is waited for (bounded on Windows,
- * where TerminateProcess only starts it) before its handle is closed. */
+ * children are polled together, and a caller that reaps twice passes the same deadline, so a failing
+ * run ends after one time limit. A child still running at the deadline is stopped, and its end is
+ * waited for (bounded on Windows, where TerminateProcess only starts it) before its handle is
+ * closed. */
 enum { ADH2P_STOP_WAIT_MS = 5000 };
-static void adh2p_reap_all(Adh2pChild *cs, int *rcs, int count, unsigned ms) {
-    const uint64_t deadline = sr_host_monotonic_ms() + ms;
+static void adh2p_reap_all(Adh2pChild *cs, int *rcs, int count, uint64_t deadline) {
     int pending = 0;
     for (int i = 0; i < count; i++) {
         rcs[i] = -1;
@@ -79496,11 +79517,13 @@ static void test_adhoc_two_process_loopback(const char *self) {
     /* The launcher's shutdown marker is the caller's, not this cell's: the children start with none. */
     char *saved_off_file = hle_test_env_save("SR_ADHOC_OFF_FILE");
     hle_test_setenv("SR_ADHOC_OFF_FILE", NULL);
+    /* One deadline for all three children (#4780). */
+    const uint64_t deadline = sr_host_monotonic_ms() + ADH2P_CHILD_MS;
     Adh2pChild pair[2];
     int pair_rc[2];
     adh2p_spawn(&pair[0], self, "--adhoc-two-process-host");
     adh2p_spawn(&pair[1], self, "--adhoc-two-process-join");
-    adh2p_reap_all(pair, pair_rc, 2, ADH2P_CHILD_MS);
+    adh2p_reap_all(pair, pair_rc, 2, deadline);
     const int host_rc = pair_rc[0];
     const int join_rc = pair_rc[1];
     /* The relay's thread reads the last DISCONNECT frames on its own time. */
@@ -79532,7 +79555,7 @@ static void test_adhoc_two_process_loopback(const char *self) {
     Adh2pChild alone;
     int alone_rc;
     adh2p_spawn(&alone, self, "--adhoc-two-process-offline");
-    adh2p_reap_all(&alone, &alone_rc, 1, ADH2P_CHILD_MS);
+    adh2p_reap_all(&alone, &alone_rc, 1, deadline);
     snprintf(msg, sizeof(msg), "two-process: with Online play off the child refuses the online calls "
              "(exit %d) and the relay sees no login and no join (joins %d before, %d after)", alone_rc,
              joins_before, atomic_load(&relay.joins_answered));
