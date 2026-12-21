@@ -1293,6 +1293,10 @@ struct PlayerApp {
         size_t line_count;
     } license_doc;
     PlayerUpdateState update;
+    /* This build has a transport that can fetch the news (#5061): the Windows HTTPS sender, or the
+       UI regression run's file-backed one. Elsewhere Show news is offered only while stored On, so
+       it can be turned off. */
+    bool news_available;
     NkNewsState news_state;
     NkNewsFeed news_feed;
     char news_error[128];

@@ -3149,18 +3149,27 @@ PackageHttpOpen player_ui_test_cheat_db_transport(void) {
     return player_cheat_db_test_open;
 }
 
-/* Every news request in a regression build stays in this file-backed transport. */
+/* Every news request in a regression build stays in this file-backed transport.
+   NK_UI_TEST_NEWS_ANSWERS=n answers only the first n requests, so a later Refresh fails as an
+   unreachable host does (#5061). */
+static SDL_AtomicInt s_ui_test_news_requests;
+
 static bool player_news_test_open(void *context, const char *url, const char *allowed_host,
                                   PackageHttpResponse *out) {
     const PackageHttpOptions *options = (const PackageHttpOptions *)context;
     const char *user_agent = options && options->user_agent ? options->user_agent : "(none)";
     const char *path = getenv("NK_UI_TEST_NEWS_FILE");
+    const char *answers = getenv("NK_UI_TEST_NEWS_ANSWERS");
+    const int request = SDL_AtomicIncRef(&s_ui_test_news_requests);
+    uint64_t limit = 0;
     printf("[PLAYER_UI_TEST] news_get url=%s allow=%s user_agent=%s\n",
            url ? url : "(none)", allowed_host ? allowed_host : "(none)", user_agent);
     fflush(stdout);
     if (!url || strcmp(url, NK_NEWS_URL) != 0 || !allowed_host ||
         strcmp(allowed_host, NK_NEWS_HOST) != 0 ||
         strcmp(user_agent, NK_NEWS_USER_AGENT) != 0 ||
+        (answers && answers[0] &&
+         (!player_ui_test_parse_positive_u64(answers, &limit) || (uint64_t)request >= limit)) ||
         !path || !path[0] || !player_ui_test_file_response(path, url, out)) {
         return false;
     }

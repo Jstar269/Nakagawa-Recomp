@@ -37,7 +37,7 @@ Developer mode switch starts off. Skipping the step keeps developer mode off.
 ## Settings > Online and developer
 
 The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**, **Online play**,
-**Download cover art**, **Show news**, **Cheats**, **Achievements** where it can run, and **Cheat database**. The
+**Download cover art**, **Show news** in a build that can load the news, **Cheats**, **Achievements** where it can run, and **Cheat database**. The
 page says "Turn on online features in Settings." Where RetroAchievements can run, it instead says
 "RetroAchievements stays off until you turn it on and agree to what is sent." When **Achievements** is on,
 the page shows the account row and skips the hint.
@@ -45,7 +45,7 @@ the page shows the account row and skips the hint.
 | Switch or setting | Default | What it does |
 | --- | --- | --- |
 | Developer mode (`developer_mode`) | Off | Shows a local developer log. |
-| Show news (`online_news`) | Off | "Reads news from raw.githubusercontent.com when you open About. Nothing about you is sent." |
+| Show news (`online_news`) | Off | "Get the latest information on Nakagawa Recomp!", with the details line "Reads the news from raw.githubusercontent.com when you open About. GitHub receives your IP address." |
 | `online_reports` | Off | Reserved for in-player reports. |
 | `news_area_version` | Written as `1` | Records the version of the news consent in this file. |
 
@@ -295,6 +295,9 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
 ## News
 
 Built for v0.1.0 (#4897). **Show news** is off by default and has its own switch in Settings > Online and developer.
+Only a build with an HTTPS transport for it, Windows today, offers the switch (#5061). Elsewhere the row shows only
+while Show news is stored On, says that this version can't load the news, and turns it off; About shows no News card
+and the player makes no request.
 
 - The first visit to **About** after turning Show news on or starting with it on starts one request.
   **Refresh** asks again. Turning the switch off clears the card and cancels any active fetch.
@@ -306,7 +309,10 @@ Built for v0.1.0 (#4897). **Show news** is off by default and has its own switch
 - The file uses format `nakagawa-news` and schema version 1. The player reads up to 16 KiB, skips items of
   unknown kinds, and retains the first five news items in file order. About shows up to three, with a date,
   title and plain text. **Read more** opens an optional link to this repository in your browser.
-- An unreachable host or invalid feed shows one line in the card. The developer log records the status name.
+- An unreachable host or invalid feed shows one line in the card, without the items of an earlier fetch. The
+  developer log records the status name. A `schema_version` too large for a 64-bit integer is an invalid feed, and
+  so is a string with a bidirectional or invisible format character (U+200B, U+202A to U+202E, U+2066 to U+2069,
+  U+FEFF).
 
 ## Reports
 

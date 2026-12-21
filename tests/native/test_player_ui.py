@@ -4270,7 +4270,7 @@ class NativePlayerUiTests(unittest.TestCase):
     NEWS_GET = ("url=https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json "
                 "allow=raw.githubusercontent.com user_agent=NakagawaRecomp/News")
     NEWS_LINK = "https://github.com/Jstar269/nakagawa-recomp/releases"
-    NEWS_FAILURE = "Couldn't load the news. Try Refresh later."
+    NEWS_FAILURE = "Couldn't load the news."
 
     @staticmethod
     def news_click(control: str | int) -> tuple[str, ...]:
@@ -4387,6 +4387,32 @@ class NativePlayerUiTests(unittest.TestCase):
         shown = self.about_text(run)
         self.assertIn(self.NEWS_FAILURE, shown[-1])
         self.assertIn("Refresh", shown[-1])
+
+    def test_next_ui_news_failed_refresh_drops_old_headlines(self) -> None:
+        """#5061: a Refresh that fails shows its line with no headlines from the earlier fetch.
+        Failing-before: the failure line was drawn under the stale items."""
+        feed = {"format": "nakagawa-news", "schema_version": 1,
+                "items": [{"date": "2026-12-18", "title": "Earlier offline headline",
+                           "text": "Shown before the Refresh."}]}
+        with tempfile.TemporaryDirectory(prefix=".news-", dir=ROOT) as tmp:
+            fixture = Path(tmp) / "news.json"
+            fixture.write_text(json.dumps(feed), encoding="utf-8")
+            run = self.next_ui_run(
+                "library", self.news_click(0x0F02) + ("WAIT_NEWS=ready,5000",)
+                + self.news_click(0x3004) + ("WAIT_NEWS=failed,5000", "WAIT_LAID_OUT=5000",
+                                             "WAIT_MS=150"),
+                settings={"online_news": True, "news_area_version": 1},
+                env_extra={"NK_UI_TEST_NEWS_FILE": str(fixture), "NK_UI_TEST_NEWS_ANSWERS": "1"},
+            )
+        self.assertEqual(self.news_requests(run), [self.NEWS_GET, self.NEWS_GET])
+        shown = self.about_text(run)
+        self.assertTrue(any("Earlier offline headline" in page for page in shown), shown)
+        self.assertIn(self.NEWS_FAILURE, shown[-1])
+        self.assertNotIn("Earlier offline headline", shown[-1], shown[-1])
+        self.assertIn("Refresh", shown[-1])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["news_count"], "0")
 
     def test_next_ui_saves_back_answers_the_question_first(self) -> None:
         """Audit 2026-11-17: B or Esc while the Saves card asks Restore answers it with Cancel

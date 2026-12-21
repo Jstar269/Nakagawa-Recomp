@@ -2206,7 +2206,8 @@ another host are refused. Nothing is uploaded, and nothing repeats on its own.
 `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json`. The request is a GET
 with the fixed user agent `NakagawaRecomp/News` and no cookie, ID or information about your device or games.
 GitHub sees your IP address as any web host does. The player refuses redirects. On Windows,
-About shows the latest items as plain text. **Read more** opens the item's link in your browser.
+About shows the latest items as plain text. A build with no HTTPS transport for the news, such as Linux and Android
+today, does not offer the switch. **Read more** opens the item's link in your browser.
 
 **Discord status** (Settings > Online and developer, off by default) makes no network
 connection either. While a game runs, the player passes three things to the Discord app on this
