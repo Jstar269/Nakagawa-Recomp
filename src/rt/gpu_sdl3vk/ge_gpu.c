@@ -8646,12 +8646,13 @@ static int rtt_newer(const Target *src, const Target *other, const TexPrim *prim
 }
 
 /* Must a cached state be built again before `prim` draws with it, because a sibling of the target
- * it samples owns newer pixels there, or has had them written back since and the sampled image still
- * holds that write? The state was made current for the texels of its first primitive alone. */
+ * it samples owns newer pixels there, or has had them written back since: the sampled image then
+ * still holds that write (cpu_n), or was patched after its snapshot was taken? The state was made
+ * current for the texels of its first primitive alone. */
 static int rtt_stale(const Batch *b, const TexPrim *prim) {
     const Target *src = b->tsnap ? s_cur : b->tsrc;
     if (!src) return 0;
-    if (src->cpu_n) return 1;
+    if (src->cpu_n || (b->tsnap && s_snap_srcgen != src->render_gen)) return 1;
     for (int i = 0; i < MAX_TGT; i++)
         if (rtt_newer(src, &s_tgts[i], prim)) return 1;
     return 0;

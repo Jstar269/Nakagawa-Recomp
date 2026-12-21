@@ -20751,17 +20751,21 @@ static int coherence_run_tile_texture_read_box(void) {
             }
         }
 
-        ok = ok && tch_fill(sibling, 30, 60, 8, 8, tch_colour(3, 2)) && submit_pending();
-        tch_sample_shared_rows(other, a);
-        ok = ok && tch_quad(tri, 80, 140, 8, 8, 10, 10);
-        want = tch_colour(3, 2) & 0xffffffu;
-        const uint32_t read = ok ? MEM_R32(0x04000000u + sibling + (64u * 512u + 34u) * 4u) & 0xffffffu : 0u;
-        ok = ok && tch_quad(tri, 100, 140, 8, 8, 158, 60) && submit_pending();
-        got = ok ? MEM_R32(0x04000000u + other + (144u * 512u + 104u) * 4u) & 0xffffffu : 0u;
-        if (read != want || got != want) {
-            fprintf(stderr, "gpu coherence selftest [%s]: FAIL later, %s, after a guest read: drawn=%d, read %06x, pixel "
-                    "%06x (want %06x)\n", name, how, ok, read, got, want);
-            bad = 1;
+        for (uint32_t own = 0; own < 2u; own++) {   /* the same with a guest read between the two */
+            const uint32_t dst = own ? a : other, sx = 30u + 20u * own;
+            ok = ok && tch_fill(sibling, (int)sx, 60, 8, 8, tch_colour(3, 2 + own)) && submit_pending();
+            tch_sample_shared_rows(dst, a);
+            ok = ok && tch_quad(tri, 80, 140, 8, 8, 10, 10);
+            want = tch_colour(3, 2 + own) & 0xffffffu;
+            const uint32_t read = ok ? MEM_R32(0x04000000u + sibling + (64u * 512u + sx + 4u) * 4u) & 0xffffffu : 0u;
+            ok = ok && tch_quad(tri, 100, 140, 8, 8, 128.0f + (float)sx, 60) && submit_pending();
+            got = ok ? MEM_R32(0x04000000u + dst + (144u * 512u + 104u) * 4u) & 0xffffffu : 0u;
+            if (read != want || got != want) {
+                fprintf(stderr, "gpu coherence selftest [%s]: FAIL later, %s, after a guest read, into %s: drawn=%d, "
+                        "read %06x, pixel %06x (want %06x)\n", name, how,
+                        own ? "the texture's target" : "another target", ok, read, got, want);
+                bad = 1;
+            }
         }
 
         for (uint32_t e = 0; ok && e < sizeof edge / sizeof *edge; e++) {
