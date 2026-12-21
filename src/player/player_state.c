@@ -16238,8 +16238,8 @@ bool player_psn_package_inspect(const char *pbp_path, PlayerPsnPackage *package,
         }
         player_psn_result(code, code_size, "PBP_PACKAGE_UNSUPPORTED", message, message_size,
                           "%s is a PSP package Nakagawa can't open yet. Only PSN releases "
-                          "of UMD games are converted; add a disc image (.iso) of the game "
-                          "instead.", label);
+                          "of UMD games are converted; add a disc image of the game instead.",
+                          label);
         return false;
     case NK_PSP_ERR_INPUT:
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
@@ -16556,7 +16556,7 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
                           : rc == NK_PSP_ERR_UNSUPPORTED &&
                                     info.payload == NK_PBP_PAYLOAD_NPUMDIMG
                           ? "a packaging tool made it, not the PlayStation Store, and Nakagawa "
-                            "converts only PlayStation Store releases. Add the disc image (.iso) "
+                            "converts only PlayStation Store releases. Add the disc image "
                             "it was made from instead"
                           : player_decrypt_plain_reason(status));
     return false;
@@ -18109,7 +18109,7 @@ static void player_build_compatibility_preflight_for_game(
                              NULL, 0);
         player_preflight_set_plain(preflight,
             "This game's disc image path names a Windows device, not a file. Add the "
-            "disc again from its .iso file.");
+            "disc again from its disc image.");
     } else if (!disc_readable) {
         player_preflight_add(preflight, "DISC_SFO", PREFLIGHT_UNSUPPORTED,
                              "Disc metadata could not be read safely; PARAM.SFO and executables were not trusted.",
