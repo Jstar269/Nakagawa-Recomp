@@ -3358,7 +3358,11 @@ static void test_report_this_game(void) {
                         memchr(machine, '\0', sizeof(machine)) != NULL &&
                         strlen(machine) >= 2u) {
                         for (size_t i = 0; i < sizeof(no_host) / sizeof(no_host[0]); ++i) {
-                            native_test_set_env("HOSTNAME", no_host[i]);
+                            /* native_test_set_env clears a variable given "". */
+                            if (no_host[i] != NULL)
+                                assert(setenv("HOSTNAME", no_host[i], 1) == 0);
+                            else
+                                native_test_set_env("HOSTNAME", NULL);
                             snprintf(app->last_error.details, sizeof(app->last_error.details),
                                      "Machine %s here", machine);
                             assert(player_app_format_error_report(app, "v0.0.2-dev", report,
