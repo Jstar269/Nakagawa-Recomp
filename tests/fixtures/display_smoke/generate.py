@@ -1840,11 +1840,11 @@ def vramdump_capture_failure(output: str, window: range) -> str | None:
 
     Which vblank a run presents first is not something this check pins: on the host clock it
     moved with how busy the machine was (#2200, #3650), so the capture run is not required to
-    present the vblank the baseline run presented first, nor by a fixed latest vblank. What stays strict is what the
-    capture proves, judged on the capture run's own trace (``SR_PRESENT_TRACE``): the window holds
-    the vblank it presented first (the frame ``frame_first.ppm`` is of), every
-    ``VRAMDUMP vblank=N PASS`` is a vblank it presented and one that was requested, that first
-    frame was captured, and none reported FAIL.
+    present the vblank the baseline run presented first, nor by a fixed latest vblank. What stays
+    strict is what the capture proves, judged on the capture run's own trace
+    (``SR_PRESENT_TRACE``): the window holds the vblank it presented first (the frame
+    ``frame_first.ppm`` is of), every ``VRAMDUMP vblank=N PASS`` is a vblank it presented and one
+    that was requested, that first frame was captured, and none reported FAIL.
     """
     presented = {int(value) for value in re.findall(r"HOST_PRESENT_SUBMITTED f=(\d+)", output)}
     passed = [int(value) for value in re.findall(r"VRAMDUMP vblank=(\d+) PASS", output)]
@@ -1984,9 +1984,8 @@ def run_vramdump(build_dir: Path) -> int:
         if not presents:
             raise RuntimeError("display-smoke baseline did not report its first presented vblank")
         # The baseline run proves a frame is presented and gives the reference PPM. The capture
-        # run is another process and presents its first frame at whatever vblank the machine's
-        # load lets it, so the window starts at the first vblank and the run is judged on its
-        # own trace (#2200).
+        # run is another process, so the window starts at the first vblank and the run is judged
+        # on its own trace (#2200), not on the vblank the baseline run presented first.
         window = range(VRAMDUMP_FIRST_VBLANK, VRAMDUMP_FIRST_VBLANK + VRAMDUMP_WINDOW)
         selection = list(window)
         selected_vblanks = ",".join(str(vblank) for vblank in selection)

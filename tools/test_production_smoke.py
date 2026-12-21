@@ -6657,9 +6657,9 @@ class TestProductStatusCopy(unittest.TestCase):
 
 # The display-smoke VRAM capture check judges the capture run on its own trace (#2200).
 # generate.py vramdump runs the fixture twice: once for a reference first frame and once with
-# SR_VRAMDUMP asking for the first eight vblanks. Which vblank a run presents first moves with
-# machine load, so the second run cannot be required to present the vblank the first one did;
-# it must still prove that what it dumped was a presented frame.
+# SR_VRAMDUMP asking for the first eight vblanks. Which vblank a run presents first is not pinned
+# (on the host clock it moved with machine load), so the second run is not required to present the
+# vblank the first one did; it must still prove that what it dumped was a presented frame.
 
 
 def _vramdump_output(presented, passed=(), failed=(), extra=""):
@@ -7023,7 +7023,7 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
 
     def test_both_runs_use_the_deterministic_clock_whatever_the_caller_set(self):
         # #3650: the baseline and the capture run both run on the deterministic clock, unpaced,
-        # even when the caller's environment paces the clock or turns the deterministic one off.
+        # even when the caller's environment asks for turbo or turns the deterministic one off.
         launches: list[dict[str, str]] = []
         caller = {"SR_NOVBPACE": "1", "SR_DETERMINISTIC_CLOCK": "0"}
         with mock.patch.dict(os.environ, caller):

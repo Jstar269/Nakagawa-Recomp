@@ -679,8 +679,10 @@ invalid:
  * after every check made here (an output slot already used in this scanout, a busy display),
  * which happens to most guest flips on the deterministic clock (#3650). So the capture is
  * written only for a present the presenter accepted, from the framebuffer it was handed; no
- * guest code has run since. A selected vblank with no accepted present stays selected, and
- * vramdump_note_vblank() reports it NOT_CAPTURED once it has passed. */
+ * guest code has run since. Every present counts, a repeat of a changed static scanout too: it
+ * can take the vblank's slot, and the guest's own flip is then declined. A selected vblank with
+ * no accepted present stays selected, and vramdump_note_vblank() reports it NOT_CAPTURED once
+ * it has passed. */
 static void vramdump_after_present(uint32_t vcount, const DisplayFrameState *fb, int presented) {
     vramdump_init_once();
     if (!s_vramdump_count || !fb || !presented) return;
@@ -818,9 +820,8 @@ static const char *fbcap_arm_for_present(uint32_t vcount, const DisplayFrameStat
         fprintf(stderr, "SCREENSHOT: not saved (SR_FBDUMP or SR_FBSNAP owns the capture slot)\n");
     }
     /* Arm only a frame display_present_active() will hand to a presenter. With no presenter
-     * (no --gui, or none initialised)
-     * there is nothing to capture, so neither the capture nor its legacy VRAM-side
-     * snapshot is taken. */
+     * (no --gui, or none initialised) there is nothing to capture, so neither the capture nor
+     * its legacy VRAM-side snapshot is taken. */
     if (!gui_on() || !framebuf_set || !display_host_span_valid(fb)) return NULL;
     if (owner == SR_FBCAP_FBDUMP) {
         const char *fd = getenv("SR_FBDUMP");
@@ -1363,7 +1364,7 @@ void sr_vblank_tick(void) {
             scanout_snapshots = getenv("SR_FBSNAP") != NULL || getenv("SR_FBSNAP_WINDOWS") != NULL;
         if (scanout_snapshots)
             fbcap_arm_for_present(s_vcount, &s_display_active, 0, s_framebuf != 0);
-        display_present_active(0);
+        vramdump_after_present(s_vcount, &s_display_active, display_present_active(0));
         if (scanout_snapshots)
             display_after_present(s_vcount);
     }

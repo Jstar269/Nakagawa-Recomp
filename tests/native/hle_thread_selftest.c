@@ -51149,8 +51149,10 @@ static void test_display_gpu_scanout_cpu_writes(void) {
  * declined frame was labelled as presented. The selection is read once per process from the
  * environment, so this runs in a child that the parent starts with SR_VRAMDUMP set. Vblanks
  * 1..4: an immediate flip the presenter declines (1), one it accepts (2), a latched flip it
- * declines at the vblank (3) and one it accepts (4). */
-#define VRAMDUMP_PRESENT_SELECTION "1,2,3,4"
+ * declines at the vblank (3) and one it accepts (4). Vblanks 6 and 7 present no flip: the guest
+ * wrote to the picture on show, and the vblank presents it again. The presenter accepts it and
+ * then declines the guest's flip in the same vblank (6), and declines it (7). */
+#define VRAMDUMP_PRESENT_SELECTION "1,2,3,4,6,7"
 
 static int vramdump_present_paths(char *dir, char *log, size_t capacity) {
     char root[MAX_PATH];
@@ -51204,6 +51206,26 @@ static int run_vramdump_present_child(void) {
            "vramdump present: the presenter takes the latched flip at vblank 4");
     sr_display_advance_vcount(1u);
     sr_vblank_tick();
+
+    MEM_W32(back, 0xff112233u);
+    sr_display_advance_vcount(1u);
+    presents = s_test_gui_present_calls;
+    sr_vblank_tick();
+    expect(s_test_gui_present_calls == presents + 1u,
+           "vramdump present: the presenter takes the changed picture again at vblank 6");
+    s_test_gui_refuse_once = 1;
+    expect(display_set(back, 512, 3, 0) == 0u && s_test_gui_present_calls == presents + 2u &&
+               !s_test_gui_refuse_once,
+           "vramdump present: the presenter declines the immediate flip in the same vblank");
+    MEM_W32(back, 0xff445566u);
+    sr_display_advance_vcount(1u);
+    presents = s_test_gui_present_calls;
+    s_test_gui_refuse_once = 1;
+    sr_vblank_tick();
+    expect(s_test_gui_present_calls == presents + 1u && !s_test_gui_refuse_once,
+           "vramdump present: the presenter is handed the changed picture at vblank 7 and declines it");
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();
     s_test_gui_on = 0;
     fprintf(stderr, "vramdump-present-child: %d checks, %d failures\n", s_checks, s_failures);
     fflush(stderr);
@@ -51232,8 +51254,8 @@ static void test_vramdump_only_captures_presented_frames(const char *self) {
     (void)adh_read_file(log, text, sizeof(text));
     snprintf(msg, sizeof(msg), "vramdump present: the child's own checks pass (status %d)", status);
     expect(status == 0, msg);
-    expect(strstr(text, "VRAMDUMP enabled selections=4\n") != NULL,
-           "vramdump present: the child read the four selected vblanks");
+    expect(strstr(text, "VRAMDUMP enabled selections=6\n") != NULL,
+           "vramdump present: the child read the six selected vblanks");
     expect(strstr(text, "VRAMDUMP vblank=2 PASS\n") != NULL &&
                strstr(text, "VRAMDUMP vblank=4 PASS\n") != NULL &&
                vramdump_present_sidecar_exists(dir, 2u) && vramdump_present_sidecar_exists(dir, 4u),
@@ -51245,6 +51267,14 @@ static void test_vramdump_only_captures_presented_frames(const char *self) {
     expect(strstr(text, "VRAMDUMP vblank=1 NOT_CAPTURED") != NULL &&
                strstr(text, "VRAMDUMP vblank=3 NOT_CAPTURED") != NULL,
            "vramdump present: each declined vblank is reported NOT_CAPTURED once it has passed");
+    expect(strstr(text, "VRAMDUMP vblank=6 PASS\n") != NULL &&
+               strstr(text, "VRAMDUMP vblank=6 NOT_CAPTURED") == NULL &&
+               vramdump_present_sidecar_exists(dir, 6u),
+           "vramdump present: a changed picture presented again is captured, though the flip after it "
+           "was declined");
+    expect(strstr(text, "VRAMDUMP vblank=7 PASS") == NULL && !vramdump_present_sidecar_exists(dir, 7u) &&
+               strstr(text, "VRAMDUMP vblank=7 NOT_CAPTURED") != NULL,
+           "vramdump present: a changed picture the presenter declined is reported NOT_CAPTURED");
     expect(strstr(text, " FAIL") == NULL, "vramdump present: no capture reported FAIL");
     if (s_failures) fputs(text, stderr);
     (void)nk_platform_remove_tree(dir, NULL);
