@@ -10749,22 +10749,19 @@ bool player_app_build_ready_for_check(const PlayerApp *app) {
 
 /* The library entry a finished build's package check belongs to, or -1: the game the build
    started from. Taking the check, the queue and a returning worker must agree on it. The
-   lookup allows a move, but an image that was a second one with this disc ID, or that names
-   another package, does not inherit the check because it now has the only card for the disc. */
+   lookup allows a move, but an image that was a second one with this disc ID, or that runs
+   another executable, does not inherit the check because it now has the only card for the
+   disc. PLAY's choice of package does not matter: it is the same game. */
 static int player_build_check_recipient(const PlayerApp *app) {
     const PackageBuildSession *build = &app->build_session;
     int index = player_app_find_built_game(app, build->disc_id, build->iso_path);
     if (index < 0 || app->build_check_source_generation != build->session_generation) return index;
     const GameRecord *original = &app->build_check_game;
     const GameRecord *card = &app->games[index];
-    /* The build may have bound the executable the entry was saved without (#1276). The
-       queue's check names the session's package, whichever one the card selects
-       (player_app_rebuild_check_target). */
+    /* The build may have bound the executable the entry was saved without (#1276). */
     if (strcmp(original->title_id, card->title_id) != 0 ||
         (original->selected_executable[0] &&
-         strcmp(original->selected_executable, card->selected_executable) != 0) ||
-        (!player_app_rebuild_queue_owns_build(app) &&
-         strcmp(original->enhancement_package_id, card->enhancement_package_id) != 0)) return -1;
+         strcmp(original->selected_executable, card->selected_executable) != 0)) return -1;
     if (original->content_sha1[0] && card->content_sha1[0]) {
         return strcmp(original->content_sha1, card->content_sha1) == 0 ? index : -1;
     }
@@ -19901,15 +19898,11 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
        this session in place indefinitely, so its check is retired here, before the queue
        gives up the build. The row is dropped so that another card with this disc ID cannot
        inherit a failure. */
-    const PackageBuildSession *build = &app->build_session;
-    if (active >= 0 && queue->build_generation != 0 &&
-        queue->build_generation == build->session_generation &&
-        player_app_rebuild_queue_owns_build(app) && player_app_build_ready_for_check(app) &&
+    if (player_app_rebuild_queue_owns_build(app) && player_app_build_ready_for_check(app) &&
         player_build_check_recipient(app) < 0) {
-        if (app->build_check_outstanding_generation == build->session_generation)
-            player_app_build_check_reported(app);
+        player_app_build_check_reported(app);
         player_dev_log_add(app, "rebuild", "%s: no matching card for the package check; "
-                           "left the queue", build->disc_id);
+                           "left the queue", app->build_session.disc_id);
         player_rebuild_queue_drop(queue, active);
         queue->build_generation = 0;
         player_rebuild_queue_settle(app);

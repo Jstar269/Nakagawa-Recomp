@@ -10716,7 +10716,8 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
 
 #if !defined(__ANDROID__)
 typedef enum {
-    CHECK_MOVED, CHECK_SIBLING, CHECK_VARIANT, CHECK_REPLACED, CHECK_HELD, CHECK_LAST, CHECK_REMOVED
+    CHECK_MOVED, CHECK_SIBLING, CHECK_OLD_SIBLING, CHECK_VARIANT, CHECK_IDENTITY, CHECK_REPLACED,
+    CHECK_HELD, CHECK_LAST, CHECK_HELD_LAST, CHECK_REMOVED
 } QueueCheckCase;
 
 /* The build queue's game leaves the library, moves or gets a second image while its finished
@@ -10754,20 +10755,29 @@ static void test_queue_check_case(const char *root, QueueCheckCase scenario) {
     assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
     player_app_sync_library(app);
     player_app_set_view(app, VIEW_LIBRARY);
-    int queued = scenario == CHECK_LAST ? 1 : 2;
+    GameRecord other = app->games[player_app_find_game_by_disc_id(app, ids[0])];
+    assert(nk_shared_path_join(other.iso_path, sizeof(other.iso_path), root, "other.iso", sep,
+                               NK_SHARED_PATH_JOIN_ALWAYS, NK_SHARED_PATH_REQUIRE_FIT));
+    bool last = scenario == CHECK_LAST || scenario == CHECK_HELD_LAST;
+    int queued = last ? 1 : 2;
     for (int i = 0; i < queued; ++i)
         assert(player_app_build_queue_add(app, player_app_find_game_by_disc_id(app, ids[i])));
+    if (scenario == CHECK_OLD_SIBLING) {
+        /* The second image is there before the build starts. */
+        write_player_package_preflight_iso(other.iso_path, ids[0], other.title_name, false);
+        assert(nk_library_add_or_update(&app->library, &other) == NK_OK);
+        assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
+        player_app_sync_library(app);
+        assert(player_app_count_games_with_disc_id(app, ids[0]) == 2);
+    }
     player_app_rebuild_queue_step(app);
     assert(player_app_rebuild_queue_owns_build(app) && app->build_session.is_building);
     poll_player_package_build_to_terminal(app);
     assert(app->build_session.is_complete && !app->build_session.is_failed);
     uint64_t first = app->build_session.session_generation;
-    int index = player_app_find_game_by_disc_id(app, ids[0]);
+    int index = player_app_find_game_by_image(app, ids[0], app->build_session.iso_path);
     assert(index >= 0);
     GameRecord checked = app->games[index];
-    GameRecord other = checked;
-    assert(nk_shared_path_join(other.iso_path, sizeof(other.iso_path), root, "other.iso", sep,
-                               NK_SHARED_PATH_JOIN_ALWAYS, NK_SHARED_PATH_REQUIRE_FIT));
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     /* The launcher's one-shot record of the session whose check it took (main.c). */
     char taken_disc[MAX_DISC_ID_LEN] = "";
@@ -10786,8 +10796,8 @@ static void test_queue_check_case(const char *root, QueueCheckCase scenario) {
                target.enhancement_package_id[0] == '\0');
         player_app_rebuild_queue_step(app);
         assert(dev_log_count(app, removed) == 0 && queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
-        /* A build from the game's own page checks the card's package: once PLAY selects
-           another one, the finished build has no card. */
+        /* So does a build from the game's own page: the game is still in the library, so its
+           finished build must not end in the card for one that is not. */
         app->games[index].enhancement_package_id[0] = '\0';
         app->rebuild_queue.active = false;
         assert(player_app_start_package_build(app, index) && app->build_session.is_building);
@@ -10795,13 +10805,46 @@ static void test_queue_check_case(const char *root, QueueCheckCase scenario) {
         assert(player_app_build_ready_for_check(app) && !player_app_rebuild_queue_owns_build(app));
         snprintf(app->games[index].enhancement_package_id,
                  sizeof(app->games[index].enhancement_package_id), "other");
-        assert(player_app_take_build_check(app, taken_disc, &taken, &card) && card < 0);
-        assert(player_app_build_check_generation(app, index) == 0);
-        assert(!player_app_build_check_outstanding(app));
+        assert(player_app_take_build_check(app, taken_disc, &taken, &card) && card == index);
+        assert(player_app_build_check_generation(app, index) ==
+               app->build_session.session_generation);
+        app->games[index].enhancement_package_id[0] = '\0';
+        assert(player_app_build_check_card(app) == index);
         free(app);
         return;
     } else {
+        GameRecord *game = &app->games[index];
+        if (scenario == CHECK_IDENTITY) {
+            /* The entry was saved without its executable, which the build bound (#1276). */
+            app->build_check_game.selected_executable[0] = '\0';
+            game->selected_executable[0] = '\0';
+        }
         assert(player_app_take_build_check(app, taken_disc, &taken, &card) && card == index);
+        if (scenario == CHECK_IDENTITY) {
+            assert(strcmp(game->selected_executable, "EBOOT.BIN") == 0);
+            /* The launcher can also have adopted it before the check is taken. */
+            app->build_check_game.selected_executable[0] = '\0';
+            assert(player_app_build_check_card(app) == index);
+            app->build_check_game = *game;
+            snprintf(game->title_id, sizeof(game->title_id), "experimental-other");
+            assert(player_app_build_check_card(app) < 0);
+            *game = app->build_check_game;
+            /* A content hash decides over the path: another disc in the same place is not the
+               build's game, and the same disc elsewhere is, even beside a second image. */
+            snprintf(app->build_check_game.content_sha1, sizeof(app->build_check_game.content_sha1),
+                     "0123456789012345678901234567890123456789");
+            snprintf(game->content_sha1, sizeof(game->content_sha1),
+                     "9876543210987654321098765432109876543210");
+            assert(player_app_build_check_card(app) < 0);
+            memcpy(game->content_sha1, app->build_check_game.content_sha1,
+                   sizeof(game->content_sha1));
+            memcpy(game->iso_path, other.iso_path, sizeof(game->iso_path));
+            app->build_check_had_siblings = true;
+            assert(player_app_build_check_card(app) == index);
+            *game = checked;
+            app->build_check_game = checked;
+            app->build_check_had_siblings = false;
+        }
         assert(taken == first && player_app_build_check_generation(app, index) == first);
         player_app_rebuild_queue_step(app);
         assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
@@ -10822,7 +10865,7 @@ static void test_queue_check_case(const char *root, QueueCheckCase scenario) {
             assert(queue->entries[0].state == PLAYER_REBUILD_DONE);
             assert(!player_app_build_check_outstanding(app));
         } else {
-            if (scenario == CHECK_HELD) assert(player_app_build_queue_pause(app));
+            if (scenario == CHECK_HELD || scenario == CHECK_HELD_LAST) assert(player_app_build_queue_pause(app));
             if (scenario == CHECK_SIBLING) {
                 /* Both files exist. The sibling shares the package, but never owned the build. */
                 write_player_package_preflight_iso(other.iso_path, ids[0], other.title_name, false);
@@ -10843,7 +10886,7 @@ static void test_queue_check_case(const char *root, QueueCheckCase scenario) {
                 assert(replacement >= 0 && !player_game_same_package(&checked, &app->games[replacement]));
                 assert(player_app_build_check_generation(app, replacement) == 0);
             }
-            if (scenario == CHECK_SIBLING) {
+            if (scenario == CHECK_SIBLING || scenario == CHECK_OLD_SIBLING) {
                 /* The worker's result would find the sibling's card: it is not the build's. */
                 int sibling = player_app_find_package_card(app, &checked);
                 assert(sibling >= 0 && player_app_build_check_generation(app, sibling) == 0);
@@ -10856,7 +10899,8 @@ static void test_queue_check_case(const char *root, QueueCheckCase scenario) {
         assert(dev_log_count(app, removed) == 1);
         assert(!player_app_rebuild_entry(app, &checked));
     }
-    if (scenario == CHECK_HELD || scenario == CHECK_LAST) {
+    if (last) assert(!queue->active && !queue->held && queue->count == 0);
+    if (scenario == CHECK_HELD || last) {
         /* No new session has replaced A. Re-add its disc before the old worker
            returns, then run an ordinary scan of the new card. */
         assert(nk_library_add_or_update(&app->library, &other) == NK_OK);
@@ -10874,8 +10918,8 @@ static void test_queue_check_case(const char *root, QueueCheckCase scenario) {
         assert(app->active_view == VIEW_SETTINGS && !app->last_error.error_code[0]);
         assert(dev_log_count(app, removed) == 1 && !player_app_rebuild_entry(app, &other));
         assert(app->build_session.session_generation == first && !app->build_session.is_building);
-        if (scenario == CHECK_LAST) {
-            assert(!queue->active && queue->count == 0);
+        if (last) {
+            assert(!queue->active);
             free(app);
             return;
         }

@@ -3539,7 +3539,7 @@ bool player_app_build_ready_for_check(const PlayerApp *app);
    library entry exists now has its package check outstanding until
    player_app_build_check_reported. The entry is the game the build started from: it may have
    moved (its own file, or the only image left with its disc ID), but an image that was a
-   second one with that disc ID, or that names another package, is not it (#4485). An entry
+   second one with that disc ID, or that runs another executable, is not it (#4485). An entry
    saved without its executable takes the one the build bound before the check (#1276). */
 bool player_app_take_build_check(PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
                                  uint64_t *generation, int *game_index);
@@ -3552,7 +3552,7 @@ bool player_app_build_check_outstanding(const PlayerApp *app);
 int player_app_build_check_card(const PlayerApp *app);
 /* The build session a check of games[game_index] reports for: the outstanding one when that
    entry is its card, else 0, as for an ordinary scan. A worker carries this from its start;
-   when it no longer matches at the end, the check was retired and the result is dropped. */
+   when it no longer matches at the end, the result does not settle the build. */
 uint64_t player_app_build_check_generation(const PlayerApp *app, int game_index);
 /* The launcher's package checks (main.c): requested[] holds the titles queued for a check and
    force_requested[] those that go even while off screen (after a build or a staging).

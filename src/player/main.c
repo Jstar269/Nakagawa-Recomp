@@ -4128,12 +4128,6 @@ static void player_package_status_finish(PlayerApp *app,
        result's title: the other variant has its own package. Of two images of
        a disc ID, the one checked. */
     int current_index = player_app_find_package_card(app, &job->game);
-    /* A build's worker whose check was retired meanwhile must not update a card that
-       replaced the removed one (#4485). */
-    if (job->build_session_generation &&
-        job->build_session_generation != player_app_build_check_generation(app, current_index)) {
-        current_index = -1;
-    }
     bool cache_generation_matches =
         job->cache_generation == app->runtime_package_cache_generation;
     /* Any completed worker result resolves a prior worker-start failure for
@@ -4146,7 +4140,8 @@ static void player_package_status_finish(PlayerApp *app,
        exact session without publishing its result to the selected card. A build whose
        game has gone is the queue step's to retire (#4485). */
     int build_card = player_app_build_check_card(app);
-    if (current_index < 0 && build_card >= 0 && build_check_pending && *build_check_pending &&
+    if (build_card >= 0 && build_card != current_index &&
+        build_check_pending && *build_check_pending &&
         build_check_cache_generation && job->build_session_generation &&
         job->build_session_generation == app->rebuild_queue.build_generation &&
         player_app_rebuild_queue_owns_build(app)) {
@@ -4192,7 +4187,8 @@ static void player_package_status_finish(PlayerApp *app,
 
     /* The finished job owns the build's outcome only when it is still the same
        disc: a library edit between the build and its check can move the entry,
-       and the index it had then is not an identity. */
+       and the index it had then is not an identity. Nor is the package: another
+       image of the disc can name the same one (#4485). */
     bool handles_build = build_check_pending && *build_check_pending &&
                          current_index >= 0 && build_check_disc_id &&
                          strcmp(build_check_disc_id, job->game.disc_id) == 0 &&
@@ -4200,7 +4196,7 @@ static void player_package_status_finish(PlayerApp *app,
                          *build_check_session_generation != 0 &&
                          job->build_session_generation ==
                              *build_check_session_generation &&
-                         app->build_session.session_generation ==
+                         player_app_build_check_generation(app, current_index) ==
                              *build_check_session_generation;
     /* The ordinary cache update above still describes the package on disk.
        Only a successful build may take the result as its own. */
