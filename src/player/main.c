@@ -3684,6 +3684,11 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         player_app_set_view(app, VIEW_LIBRARY);
         return;
     }
+    if (action->kind == PLAYER_UI_ACTION_BUILD_DETAILS) {
+        uint64_t build = app->build_session.session_generation;
+        app->build_details_generation = app->build_details_generation == build ? 0u : build;
+        return;
+    }
     if (action->kind == PLAYER_UI_ACTION_PREREQ_ACCEPT) {
         player_app_prereq_accept(app, app->prerequisites.bootstrap_python);
         return;

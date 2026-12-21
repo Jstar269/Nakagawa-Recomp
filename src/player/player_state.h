@@ -1517,6 +1517,9 @@ struct PlayerApp {
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
     bool fonts_page_details;
+    /* The build whose written card shows its output lines (its session_generation; 0 for
+       none), so the next build's card starts with them hidden (#5357). */
+    uint64_t build_details_generation;
     /* A warning about the settings file or the launcher window (load, fullscreen): every
        Settings page shows it, and it stays while the cause does. */
     char settings_notice[NK_MAX_PATH + 128];

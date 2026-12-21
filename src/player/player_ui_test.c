@@ -1066,7 +1066,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "developer_mode=%d online_play=%d online_play_server=%s "
            "dev_log_lines=%zu next_primary=%d next_primary_label=%s next_detail=%s "
            "next_preflight=%s next_preflight_code=%s next_preflight_detail=%s "
-           "next_preflight_action=%s next_build_built=%d "
+           "next_preflight_action=%s next_build_built=%d build_details=%d "
            "next_at_root=%d next_route=%d "
            "error_title=%s error_badge=%s error_retry=%s error_copied=%d "
            "next_package=%d next_expect=%s launch_pending=%d next_focus=%u "
@@ -1143,6 +1143,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            next_preflight_action,
            app->active_view == VIEW_BUILDING_PACKAGE && g_ui_test_next_ui != NULL
                ? player_ui_nk_test_build_built(g_ui_test_next_ui) : -1,
+           app->build_details_generation == app->build_session.session_generation ? 1 : 0,
            g_ui_test_next_ui != NULL ? (player_ui_nk_at_library_root(g_ui_test_next_ui) ? 1 : 0) : -1,
            g_ui_test_next_ui != NULL ? player_ui_nk_test_route(g_ui_test_next_ui) : -1,
            error_title, error_badge, error_retry,

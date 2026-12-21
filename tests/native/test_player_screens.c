@@ -13587,6 +13587,96 @@ static const NkUiDrawList *build_frames(NkUi *ui, const PlayerUiBuildModel *mode
     return draw;
 }
 
+/* #5357: a written build is still being checked, so its card says that, not that the build
+   finished, and no compile progress line stands beside it: one line says compiling ended.
+   The lines are one press away, whole, and one press hides them again. */
+static void test_written_build_card_reads_as_checking(void) {
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {640, 480, 100}, {960, 540, 150}, {640, 480, 150}};
+    static char dump[CASE_DUMP_CAP];
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        NkUiViewport vp = launcher_viewport(sizes[i].w, sizes[i].h, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUiConfig config = {0};
+        PlayerUiBuildModel model = {0};
+        PlayerUiBuildScroll keep = {0.0f, false, false};
+        PlayerUiAction pressed = {0};
+        NkUiEvent right = {.type = NK_UI_EV_NAV, .down = true};
+        NkUiEvent accept = {.type = NK_UI_EV_ACTIVATE, .down = true};
+        char shown[128];
+        double clock_s = 0.0;
+        right.dir = NK_UI_DIR_RIGHT;
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create a written build's UI");
+        if (!ui) continue;
+        vp.text_size_pct = sizes[i].pct;
+        nk_ui_set_viewport(ui, &vp);
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        model.title_line = "Synthetic Showcase Scene (TEST00007)";
+        model.stage = 2;
+        model.fraction = 0.4f;
+        model.message = "Compiling part 13 of 31";
+        model.lines[0] = "[compile] 1204 of 3311 functions";
+        model.lines[1] = "[compile] chunk 13 of 31";
+        model.line_count = 2u;
+        model.scroll = &keep;
+        /* While it builds: the lines show, with no control that would hide them. */
+        const NkUiDrawList *draw = build_frames(ui, &model, &clock_s);
+        CHECK(draw_text_of(draw, FLOW_ID_EYEBROW, shown, sizeof(shown)) && strstr(shown, "BUILDING") &&
+                  draw_text_of(draw, FLOW_ID_LOG + 2u, shown, sizeof(shown)) &&
+                  !draw_text_of(draw, PLAYER_UI_ID_BUILD_DETAILS, shown, sizeof(shown)) &&
+                  !draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)),
+              "a running build shows its lines and no details control");
+        model.stage = 4;
+        model.built = true;
+        draw = build_frames(ui, &model, &clock_s);
+        CHECK(draw_text_of(draw, FLOW_ID_EYEBROW, shown, sizeof(shown)) &&
+                  strstr(shown, "CHECKING THE BUILD") != NULL,
+              "a written build's badge says it is being checked");
+        CHECK(draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)) &&
+                  strcmp(shown, "Compiling finished.") == 0 && build_text_whole(draw, FLOW_ID_COMPILED),
+              "one line says compiling finished, whole");
+        CHECK(dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) && strstr(dump, "[compile]") == NULL &&
+                  strstr(dump, "FINISHED\"") == NULL,
+              "no compile progress line and no finished badge stand beside the check");
+        CHECK(build_text_whole(draw, PLAYER_UI_ID_BUILD_ACTION) &&
+                  build_text_whole(draw, PLAYER_UI_ID_BUILD_DETAILS),
+              "Back to library and Show details are both whole");
+        CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_BUILD_ACTION, "Back to library keeps the default focus");
+        for (int details = 0; details < 2; ++details) {
+            model.details = details != 0;
+            draw = build_frames(ui, &model, &clock_s);
+            CHECK(draw_text_of(draw, PLAYER_UI_ID_BUILD_DETAILS, shown, sizeof(shown)) &&
+                      strcmp(shown, details ? "HIDE DETAILS" : "SHOW DETAILS") == 0,
+                  "the details control names what a press does");
+            if (!details) nk_ui_push_event(ui, &right);
+            (void)build_frames(ui, &model, &clock_s);
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_BUILD_DETAILS, "Right reaches the details control, "
+                                                                   "which keeps the focus when it is used");
+            nk_ui_push_event(ui, &accept);
+            nk_ui_begin(ui, clock_s += 1.0 / 60.0);
+            pressed = player_ui_screen_build(ui, &model);
+            (void)end_frame(ui);
+            CHECK(pressed.kind == PLAYER_UI_ACTION_BUILD_DETAILS, "a press asks for the other state");
+        }
+        CHECK(draw_text_of(draw, FLOW_ID_LOG + 1u, shown, sizeof(shown)) &&
+                  strcmp(shown, model.lines[0]) == 0 && build_text_whole(draw, FLOW_ID_LOG + 2u) &&
+                  !draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)),
+              "Show details brings the build's own lines back, the newest whole");
+        /* A build that wrote no line has nothing to show. */
+        model.line_count = 0u;
+        draw = build_frames(ui, &model, &clock_s);
+        CHECK(!draw_text_of(draw, PLAYER_UI_ID_BUILD_DETAILS, shown, sizeof(shown)) &&
+                  draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)),
+              "with no output there is no details control and no wait for output");
+        nk_ui_destroy(ui);
+    }
+}
+
 /* The review of #4530's build lines: at 960x540 and 640x480 with 150 % text the card scrolls,
    and the newest line, a failure among them, fell below it as the log grew. The newest line
    stays whole in view as each of four long lines arrives; Page Up and Page Down (the pad's
@@ -19924,6 +20014,7 @@ int main(int argc, char **argv) {
     test_safe_area_pixel_rect();
     test_library_touch_prompts();
     test_build_output_lines();
+    test_written_build_card_reads_as_checking();
     test_build_log_follows_newest_line();
     for (int pad = 0; pad < 2; ++pad) {
         test_build_cancel_visible(pad != 0, true);

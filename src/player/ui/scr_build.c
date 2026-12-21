@@ -185,7 +185,10 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
     if (!model->built && model->asking_cancel)
         return scr_cancel_job(ui, model->logical_width, model->logical_height, false);
     theme = nk_ui_theme(ui);
-    build_card_scroll(ui, model->scroll, model->line_count);
+    /* Once the package is written the compiler's lines say nothing about the check that
+       runs, so one line stands for them until the player asks for them (#5357). */
+    bool compiled = model->built && !(model->details && model->line_count > 0u);
+    build_card_scroll(ui, model->scroll, compiled ? 0u : model->line_count);
     float height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                            height, 720.0f);
@@ -206,9 +209,9 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
         scr_flow_end(ui, NK_UI_STR(BUILD_BUILD_HELP), model->built ? prompts_done : prompts_running, 2u);
         return result;
     }
-    scr_flow_eyebrow(ui, model->built ? FLOW_MARK_DOT : FLOW_MARK_DIAMOND,
-                 model->built ? NK_UI_STR(BUILD_PACKAGE_BUILT) : NK_UI_STR(BUILD_BUILDING_PACKAGE),
-                 model->built ? theme->ready : theme->accent_dark);
+    scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
+                     model->built ? NK_UI_STR(BUILD_CHECKING) : NK_UI_STR(BUILD_BUILDING_PACKAGE),
+                     theme->accent_dark);
     nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title_line, NK_UI_STR(BUILD_PACKAGE_BUILD)),
                     NK_UI_TYPE_TITLE, theme->paper);
     {
@@ -284,7 +287,14 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
         nk_ui_text(ui, FLOW_ID_QUEUE_LINE,
                    nk_ui_text_clamp(ui, model->queue_line, &text, inner, 1), &text);
     }
-    {
+    if (compiled) {
+        NkUiLayout line = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 0.0f);
+        if (nk_ui_begin_container(ui, FLOW_ID_LOG, &line, NULL)) {
+            nk_ui_text_role(ui, FLOW_ID_COMPILED, NK_UI_STR(BUILD_COMPILING_FINISHED),
+                            NK_UI_TYPE_BODY_S, theme->muted);
+            nk_ui_end_container(ui);
+        }
+    } else {
         NkUiLayout log = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
                                      2.0f);
         NkUiStyle style = scr_flow_box_style(theme, 0x080B0FFFu);
@@ -326,6 +336,13 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
                 result = action(model->built ? PLAYER_UI_ACTION_LEAVE_BUILD
                                              : PLAYER_UI_ACTION_CANCEL_BUILD,
                                 0u, PLAYER_UI_PRIMARY_NONE);
+            }
+            if (model->built && model->line_count > 0u &&
+                nk_ui_button(ui, PLAYER_UI_ID_BUILD_DETAILS,
+                             model->details ? NK_UI_STR(BUILD_HIDE_DETAILS)
+                                            : NK_UI_STR(BUILD_SHOW_DETAILS),
+                             NK_UI_BUTTON_NOT_DEFAULT)) {
+                result = action(PLAYER_UI_ACTION_BUILD_DETAILS, 0u, PLAYER_UI_PRIMARY_NONE);
             }
             nk_ui_end_container(ui);
         }
