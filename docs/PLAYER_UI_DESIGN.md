@@ -191,7 +191,9 @@ three of its 16 px lines; a drag with the mouse held, or a finger, moves it with
 moment; a drag that scrolls more than 8 px is no click on the control it started on. A control inside it that takes
 focus, by key, pad or pointer, is scrolled fully into view, by the least it takes. Where scroll containers nest (a
 list inside a page that scrolls, up to `NK_UI_FOCUS_SCROLL_DEPTH` deep) every container around the control scrolls,
-the innermost first, each to show what the one inside it shows of the control. A move is judged on the layout
+the innermost first, each to show what the one inside it shows of the control. What lies above a page's first
+control takes no focus, so a move or Tab to that control shows the page's top with it when both fit, and Up from there,
+whether it leaves the page or finds nothing, scrolls the page to its top (#5337). A press only shows what it is on. A move is judged on the layout
 before it, and a page that describes its focused control changes height with the focus, so the two layouts after a
 focus change bring the focused control into view again where they put it (`NK_UI_FOCUS_REVEAL_FRAMES`). Later, a
 page can still change shape under the focused control on its own (a card appears above it, or a library refresh
@@ -200,6 +202,10 @@ view is scrolled back into view, focus unchanged, while one the user scrolled aw
 When the focused control itself goes (a card replaced or removed under it) or turns off, focus falls back to the
 page's default control, else its first one that is not destructive, and that control is scrolled into view as a
 move would scroll it.
+The pad's right stick scrolls without moving focus, up to 1200 px a second in proportion to the push
+(`NK_UI_EV_SCROLL`): the innermost container around the focused control that has room that way, or the largest one on
+the screen when the focus is in none that scrolls, and never a page behind a card. The next move brings the focus back
+into view.
 The launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
 again once it settles. A wheel over anything else is
 the screen's own: the library turns its page with it. Only the lines a long list shows are laid out, with spacers

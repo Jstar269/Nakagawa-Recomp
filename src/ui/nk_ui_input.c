@@ -337,6 +337,31 @@ size_t nk_ui_input_stick(NkUiInput *input, float x, float y, int device,
     return used;
 }
 
+size_t nk_ui_input_scroll(NkUiInput *input, float y, int device, NkUiPadFamily family,
+                          NkUiEvent *out, size_t cap) {
+    size_t used = 0u;
+    float push;
+    NkUiEvent event;
+    if (input == NULL || !isfinite(y) ||
+        (input->scroll_push != 0.0f && input->scroll_device != device)) {
+        return 0u;
+    }
+    push = fabsf(y) <= NK_UI_STICK_SCROLL_DEAD ? 0.0f
+         : (fminf(fabsf(y), 1.0f) - NK_UI_STICK_SCROLL_DEAD) / (1.0f - NK_UI_STICK_SCROLL_DEAD);
+    push = copysignf(push, y);
+    if (push == input->scroll_push) {
+        return 0u;
+    }
+    if (input->scroll_push == 0.0f) {
+        used = nk_ui_input_note_device(input, device, family, out, cap, used);
+    }
+    input->scroll_push = push;
+    input->scroll_device = device;
+    event = nk_ui_input_make_event(NK_UI_EV_SCROLL, device, family);
+    event.y = push;
+    return nk_ui_input_emit(out, cap, used, event);
+}
+
 static size_t nk_ui_input_pointer_from(NkUiInput *input, float x, float y, bool down,
                                        bool touch, NkUiEvent *out, size_t cap) {
     size_t used = 0u;

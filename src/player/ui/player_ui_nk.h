@@ -1820,6 +1820,9 @@ bool player_ui_title_offer_seen(const NkUi *ui, const NkUiDrawList *list, bool w
    state, whether it has its icon slot, and whether a part was clipped (scr_title.c). */
 void player_ui_title_report_achievement_rows(const NkUiDrawList *list, size_t count,
                                              const PlayerUiAchievementRow *rows);
+/* The same, each time it changes: how far the page is scrolled, whether the game's title was
+   drawn whole, and the focused control (#5337). */
+void player_ui_title_report_scroll(const NkUi *ui, const NkUiDrawList *list);
 #endif
 PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model);
 

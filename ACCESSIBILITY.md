@@ -71,7 +71,8 @@ values as a guide for the launcher only.
   the character is not allowed) is dimmed and loses its outline, so the cue is not colour alone. A hardware keyboard
   types directly. Esc or the pad's right face button closes it without changing the nickname.
 - **Controllers** the operating system exposes through SDL3 (Xbox, PlayStation and Switch-style pads): D-pad to move,
-  the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs.
+  the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs, and the right
+  stick to scroll a page without moving the focus.
 - **Touch and focus.** After a tap, the launcher hides the focus ring and shows buttons you can tap in the prompt
   bar. Some shortcuts change screens without changing the prompts. For example, if you tap Settings in the library
   and press Esc, you can return to the library with the ring still hidden.

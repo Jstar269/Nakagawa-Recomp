@@ -3992,7 +3992,9 @@ static bool player_ui_love_all_take(PlayerUiNk *player, const NkUiEvent *transla
                     (translated->dir == NK_UI_DIR_UP || translated->dir == NK_UI_DIR_DOWN);
     bool forward;
     float step;
-    if (translated->type == NK_UI_EV_WHEEL) player->love_all_rolling = false;
+    if (translated->type == NK_UI_EV_WHEEL || translated->type == NK_UI_EV_SCROLL) {
+        player->love_all_rolling = false;
+    }
     if (!translated->down || !(vertical || translated->type == NK_UI_EV_PAGE)) return false;
     player->love_all_rolling = false;
     if (nk_ui_scroll_state(player->ui, player_ui_love_all_list_id(), &state)) {
@@ -6819,6 +6821,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player_ui_title_report_achievement_rows(draw_list, g_title_achievement_count,
                                                 g_title_achievement_rows);
         g_title_achievement_count = 0u;
+    }
+    if (player_ui_nk_test_route(player) == PLAYER_UI_ROUTE_TITLE) {
+        player_ui_title_report_scroll(player->ui, draw_list);
     }
 #endif
     /* The inspector's own close button turns it off in Clay; the setting follows, so the

@@ -81,6 +81,8 @@ typedef enum {
 /* Stick thresholds: a direction engages at 0.5 and releases below 0.35. */
 #define NK_UI_STICK_ENGAGE 0.5f
 #define NK_UI_STICK_RELEASE 0.35f
+/* The right stick scrolls past this much push: past the drift of a stick at rest. */
+#define NK_UI_STICK_SCROLL_DEAD 0.2f
 
 typedef struct {
     NkUiRepeatConfig config;
@@ -95,6 +97,8 @@ typedef struct {
     uint32_t dir_seq[4];       /* press order of the held directions */
     uint32_t seq;
     NkUiNavDir stick_dir;
+    float scroll_push;         /* the right stick past its dead zone, and the pad holding it */
+    int scroll_device;
     bool repeating;
     NkUiNavDir repeat_dir;
     double next_repeat_s;
@@ -135,6 +139,12 @@ size_t nk_ui_input_button(NkUiInput *input, NkUiInputButton button, bool down,
 size_t nk_ui_input_stick(NkUiInput *input, float x, float y, int device,
                          NkUiPadFamily family, double now_s,
                          NkUiEvent *out, size_t cap);
+/* The right stick's vertical axis, down positive, in [-1, 1]: emits NK_UI_EV_SCROLL when the
+   push past NK_UI_STICK_SCROLL_DEAD changes, scaled so it starts from 0 there. The stick
+   leaving its rest makes its pad the active input. While one pad holds it, another pad's
+   stick is ignored. */
+size_t nk_ui_input_scroll(NkUiInput *input, float y, int device, NkUiPadFamily family,
+                          NkUiEvent *out, size_t cap);
 /* Pointer position in LOGICAL UI pixels. A position change emits NK_UI_EV_POINTER; so
    does a button change. down is the current primary-button state, so a press is the
    event whose down is true while the previous event's was false. Hover never focuses. */
