@@ -1168,8 +1168,9 @@ an entry under Apps & features. It makes no network call.
   each file the previous release installed there (as listed in that install's own `SHA256SUMS.txt`) that the new
   release no longer ships, but only if the file is unchanged since Setup installed it, and removes the folders that
   leaves empty. Setup skips that cleanup, and deletes nothing, when the folder is not the one Setup last installed
-  to or has no `unins000.dat`, or when the old or new `SHA256SUMS.txt` is missing or not valid. Files you added,
-  files you edited that the new release no longer ships, a portable `bin\data` and `bin\portable.txt` stay,
+  to or has no `unins000.dat`, or when the old or new `SHA256SUMS.txt` is missing or not valid. A file you added
+  stays unless the new release ships a file with the same name in the same folder, which replaces it. Files you
+  edited that the new release no longer ships, a portable `bin\data` and `bin\portable.txt` stay,
   nothing is deleted through a junction or symbolic link, and `%LOCALAPPDATA%\Nakagawa` (your games, saves and
   settings) is not touched. The player's Settings page offers the release page for a copy Setup installed, not a
   ZIP download.
