@@ -493,9 +493,11 @@ android {
 
     defaultConfig {
         applicationId = "io.github.jstar269.nakagawa"
-        // API 29: ELF TLS for the runtime's _Thread_local state, Vulkan 1.1 on 64-bit devices,
-        // scoped storage. 32-bit ABIs are out of scope (#360).
-        minSdk = 29
+        // API 30 (Android 11) is the supported minimum (#5129). API 29 already gave ELF TLS for
+        // the runtime's _Thread_local state and Vulkan 1.1 on 64-bit devices. A title library still links for API 29
+        // (tools/nk_cli.py ANDROID_TITLE_API), which every such device provides. 32-bit ABIs
+        // are out of scope (#360).
+        minSdk = 30
         targetSdk = 37
         versionCode = androidVersionCode(playerVersion)
         versionName = playerVersion

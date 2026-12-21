@@ -19,6 +19,7 @@ import re
 import signal
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from typing import Any
@@ -632,18 +633,34 @@ class PosixProcessGroupTests(unittest.TestCase):
         fake.wait.assert_called_once_with()
 
 
-def _process_running(pid: int) -> bool:
-    """True while the process exists and is not a zombie or dead (Linux /proc).
+def _process_state(pid: int) -> str:
+    """The process's /proc state letter (Linux), or "gone" once its entry has disappeared.
 
     The entry can disappear between opening and reading the stat file: the open succeeds and
     the read raises ProcessLookupError (ESRCH). Both spellings of "gone" mean not running.
     """
     try:
         with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
-            state = handle.read().rsplit(")", 1)[1].split()[0]
+            return handle.read().rsplit(")", 1)[1].split()[0]
     except (FileNotFoundError, ProcessLookupError):
-        return False
-    return state not in {"Z", "X"}
+        return "gone"
+
+
+def _wait_until_stopped(pid: int, deadline_seconds: float) -> str:
+    """Wait until the process stops running, at most deadline_seconds; returns its last state.
+
+    The output pipe reaches end of file when a killed process closes its files, which the
+    kernel does a moment before the process becomes a zombie (#5165), so a check made the
+    instant the pipe closes can still see it running. This waits for the exit itself. A
+    process that never stops comes back with its running state once the deadline passes,
+    so a real hang still fails, by name.
+    """
+    deadline = time.monotonic() + deadline_seconds
+    while True:
+        state = _process_state(pid)
+        if state in {"gone", "Z", "X"} or time.monotonic() >= deadline:
+            return state
+        time.sleep(0.01)
 
 
 @unittest.skipUnless(
@@ -663,7 +680,10 @@ class PosixGroupStopTests(unittest.TestCase):
         grandchild = int(next(line for line in output.splitlines() if line.startswith("GRANDCHILD=")).split("=", 1)[1])
         self.assertTrue(timed_out)
         self.assertLess(duration_ms, 10000)
-        self.assertFalse(_process_running(grandchild))
+        state = _wait_until_stopped(grandchild, 5.0)
+        self.assertIn(state, {"gone", "Z", "X"},
+                      f"the grandchild (pid {grandchild}) was still running, state {state}, "
+                      "5 s after run_player stopped its process group")
 
 
 class PublicNkCliSurfaceTests(unittest.TestCase):

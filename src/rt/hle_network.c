@@ -22,6 +22,7 @@
 #include "nk_adhoc_relay_client.h"
 #ifndef __3DS__
 #include "nk_adhoc_lan_host.h"
+#include "nk_shared_helpers.h"
 #endif
 
 /* sceWlanGetEtherAddr(u8 *addr): the 6-byte MAC address of the console profile. The whole
@@ -679,11 +680,20 @@ static void adhoc_lan_host_log(void *ctx, const char *line) {
     fprintf(stderr, "HLE: %s\n", line);
 }
 
+/* The player shows "this device hosts the room" between these two lines (#4747). */
+static void adhoc_lan_host_event(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, 0u, format, args);
+    va_end(args);
+}
+
 static void adhoc_lan_host_stop(const char *why) {
     if (!s_lan_host) return;
     nk_lan_host_stop(s_lan_host);
     s_lan_host = NULL;
     fprintf(stderr, "HLE: Local play stopped hosting (%s)\n", why);
+    adhoc_lan_host_event("%s", NK_LOCAL_PLAY_ROOM_CLOSED_EVENT);
 }
 
 /* 1 when this run does not host, or hosts already, or the host has just started on `address`
@@ -713,6 +723,7 @@ static int adhoc_lan_host_ensure(const char *address, uint16_t lobby_port, uint1
         fprintf(stderr, "HLE: Local play could not host: %s\n", err);
         return 0;
     }
+    adhoc_lan_host_event("%s", NK_LOCAL_PLAY_ROOM_OPEN_EVENT);
     return 1;
 }
 

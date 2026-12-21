@@ -89,9 +89,10 @@ def load_lock(path: Path = LOCK_PATH) -> dict[str, Any]:
         bad("has no installer record")
     url = installer.get("url")
     prefix = "https://github.com/jrsoftware/issrc/releases/download/"
-    if not (isinstance(url, str) and url.startswith(prefix) and url.endswith(f"innosetup-{version}.exe")):
+    installer_file = f"innosetup-{version}-x64.exe"
+    if not (isinstance(url, str) and url.startswith(prefix) and url.endswith(f"/{installer_file}")):
         bad(f"installer url is not the {version} release of github.com/jrsoftware/issrc")
-    if installer.get("file") != f"innosetup-{version}.exe" or not _SHA256.fullmatch(str(installer.get("sha256"))):
+    if installer.get("file") != installer_file or not _SHA256.fullmatch(str(installer.get("sha256"))):
         bad("installer file name or sha256 is malformed")
     files = lock.get("files")
     if not isinstance(files, dict) or "ISCC.exe" not in files or not all(
@@ -115,7 +116,7 @@ def find_iscc(explicit: Path | None = None, environ: Mapping[str, str] | None = 
     if env.get(INNO_ENV_DIR):
         candidates.append(Path(env[INNO_ENV_DIR]) / "ISCC.exe")
     if env.get("LOCALAPPDATA"):
-        candidates.append(Path(env["LOCALAPPDATA"]) / "Programs" / "Inno Setup 6" / "ISCC.exe")
+        candidates.append(Path(env["LOCALAPPDATA"]) / "Programs" / "Inno Setup 7.1.1" / "ISCC.exe")
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()

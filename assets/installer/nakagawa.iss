@@ -530,20 +530,36 @@ end;
 
 { Deletes exactly the five data folders under %LOCALAPPDATA%\Nakagawa, and that folder if it is then empty.
   Nothing is deleted through a junction or symbolic link, at the top or anywhere inside. }
-procedure RemoveUserDataIn(const Root: String);
+function RemoveUserDataIn(const Root: String): String;
 var
   Index: Integer;
-  Folder: String;
+  Name, Folder: String;
 begin
+  Result := '';
   if (not DirExists(Root)) or IsReparsePoint(Root) then
     Exit;
   for Index := 0 to USER_DATA_FOLDER_COUNT - 1 do
   begin
-    Folder := Root + '\' + UserDataFolder(Index);
+    Name := UserDataFolder(Index);
+    Folder := Root + '\' + Name;
     if DirExists(Folder) and (not IsReparsePoint(Folder)) then
-      DeleteTreeNoLinks(Folder, 0);
+    begin
+      if not DeleteTreeNoLinks(Folder, 0) then
+      begin
+        if Result <> '' then
+          Result := Result + ', ';
+        Result := Result + Name;
+      end;
+    end;
   end;
+  { An unrelated backup can keep the root nonempty even after all attempted deletions succeed. }
   RemoveDir(Root);
+  if Result <> '' then
+  begin
+    Result := 'Some of your data couldn''t be deleted: ' + Result + '. You can delete it yourself.';
+    if DirExists(Root) then
+      Result := Result + #13#10 + 'Still there: ' + Root;
+  end;
 end;
 
 { Read Inno's saved error immediately after the external call fails. }
@@ -679,36 +695,50 @@ begin
   end;
 end;
 
-procedure FinishUninstall(Step: TUninstallStep; Confirmed, Silent: Boolean; const Root: String);
+function FinishUninstall(Step: TUninstallStep; Confirmed, Silent: Boolean; const Root: String): String;
 begin
+  Result := '';
   if (Step = usPostUninstall) and Confirmed and (not Silent) then
   begin
-    RemoveUserDataIn(Root);
+    Result := RemoveUserDataIn(Root);
     RemoveAchievementsCredential;
   end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Message: String;
 begin
-  FinishUninstall(CurUninstallStep, DeleteUserData, UninstallSilent, UserDataRoot);
+  Message := FinishUninstall(CurUninstallStep, DeleteUserData, UninstallSilent, UserDataRoot);
+  if Message <> '' then
+  begin
+    Log(Message);
+    MsgBox(Message, mbInformation, MB_OK);
+  end;
 end;
 
 #ifdef TestProbe
-{ Tests only (tools/test_installer.py, RealCompilerTests); a release build never defines TestProbe. /PROBE=userdata
-  runs RemoveUserDataIn on /ROOT=; /PROBE=upgrade runs RemoveDroppedFiles on /ROOT= with /OLDSUMS= as the previous
+{ Tests only (tools/test_installer.py, RealProbeTests); a release build never defines TestProbe. /PROBE=userdata
+  runs RemoveUserDataIn on /ROOT= and writes its warning (if any) to /OUT= when supplied.
+  /PROBE=upgrade runs RemoveDroppedFiles on /ROOT= with /OLDSUMS= as the previous
   install's manifest; /PROBE=samepath writes same or different to /OUT= for SamePath(/A=, /B=). It then writes the
   probe's name to /DONE= and exits before the wizard, so nothing is installed, and nothing at all happens without a
   known /PROBE=. /PROBE=credential drives FinishUninstall with synthetic inputs and a fake credential store. }
 function InitializeSetup(): Boolean;
 var
-  Probe: String;
+  Probe, Message, OutFile: String;
   Paths, Digests: TArrayOfString;
   Step: TUninstallStep;
 begin
   Result := False;
   Probe := ExpandConstant('{param:PROBE|}');
   if Probe = 'userdata' then
-    RemoveUserDataIn(ExpandConstant('{param:ROOT|}'))
+  begin
+    Message := RemoveUserDataIn(ExpandConstant('{param:ROOT|}'));
+    OutFile := ExpandConstant('{param:OUT|}');
+    if OutFile <> '' then
+      SaveStringToFile(OutFile, Message, False);
+  end
   else if Probe = 'upgrade' then
   begin
     if ReadManifest(ExpandConstant('{param:OLDSUMS|}'), Paths, Digests) then
@@ -722,7 +752,7 @@ begin
       Step := usPostUninstall
     else
       Step := usUninstall;
-    FinishUninstall(Step, ExpandConstant('{param:CONFIRMED|1}') = '1',
+    Message := FinishUninstall(Step, ExpandConstant('{param:CONFIRMED|1}') = '1',
       ExpandConstant('{param:SILENTCASE|0}') = '1', ExpandConstant('{param:ROOT|}'));
   end
   else if Probe = 'samepath' then

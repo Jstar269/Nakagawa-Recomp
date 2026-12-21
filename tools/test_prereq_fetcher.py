@@ -2352,8 +2352,12 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertLess(submit.index("player_ui_nk_take_sign_in("),
                         submit.index("nk_ach_begin_login_with_password("))
         self.assertIn("nk_secure_zero(password, sizeof password);", submit)
-        # Only the token the server answers with is stored, never the form's password.
-        for call in re.findall(r"nk_platform_credential_write\([^;]*\);", main):
+        # Only the token the server answers with is stored, never the form's password. It goes
+        # through player_ach_credential_write, to the platform's store (in a UI regression build,
+        # the run's memory, #4760).
+        writes = re.findall(r"\b(?:nk_platform|player_ach)_credential_write\([^;]*\);", main)
+        self.assertTrue(writes)
+        for call in writes:
             self.assertIn("token", call)
             self.assertNotIn("password", call)
         # Cancel or Back on the form while SIGN IN is on its way ends that sign-in, and its
@@ -2361,7 +2365,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         login_ok = main[main.index("case NK_ACH_EVENT_LOGIN_OK:"):
                         main.index("case NK_ACH_EVENT_LOGIN_FAILED:")]
         self.assertLess(login_ok.index("if (run->achievements_login_abandoned)"),
-                        login_ok.index("nk_platform_credential_write("))
+                        login_ok.index("player_ach_credential_write("))
         abandon = main[main.index("if (app->achievements_sign_in_abandoned)"):
                        main.index("NkAchEvent events[NK_ACH_EVENT_QUEUE];")]
         self.assertIn("nk_ach_logout(run->achievements);", abandon)
@@ -2382,9 +2386,17 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # The achievements request has an exact API or badge host. The cheat database
         # and news each have their own tested single-request GET and consent action.
         uses = re.findall(r"package_builder_native_transport\w*", source)
+        # The leg sends through it, or in a UI regression build through the seam that answers
+        # from files (#4760); the shipped player's seam is NULL.
+        self.assertIn("PlayerUiTestHttpRequest send = player_ui_test_achievements_transport();\n"
+                      "    if (!send) send = package_builder_native_transport_request;", source)
         calls = re.findall(
-            r"package_builder_native_transport_request\(\s*&options,\s*job->url,\s*"
+            r"\bsend\(\s*&options,\s*job->url,\s*"
             r"job->badge \? NK_ACH_BADGE_HOST : NK_ACH_HOST,", source)
+        seam = (REPO_ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
+        shipped = seam[seam.index("#else /* shipped player: the hooks do nothing */"):]
+        self.assertIn("static inline PlayerUiTestHttpRequest player_ui_test_achievements_transport"
+                      "(void) {\n    return NULL;\n}", shipped)
         self.assertCountEqual(uses, ["package_builder_native_transport_request",
                                      "package_builder_native_transport_request",
                                      "package_builder_native_transport_request",
@@ -2496,6 +2508,12 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertIn("nk_platform_credential_read(k_ach_credential_target", main)
         self.assertIn("nk_platform_credential_delete(k_ach_credential_target", main)
         self.assertNotIn("achievements_token", main)
+        # A UI regression build keeps the token in the run's memory (#4760), never in a file.
+        harness = (REPO_ROOT / "src" / "player" / "player_ui_test.c").read_text(encoding="utf-8")
+        store = harness[harness.index("static char s_ui_test_ach_username["):
+                        harness.index("/* One key file of NK_UI_TEST_UPDATE_DIR")]
+        self.assertIn("nk_secure_zero(s_ui_test_ach_token, sizeof(s_ui_test_ach_token));", store)
+        self.assertNotRegex(store, r"\b(?:fopen|nk_fopen\w*|_wfopen|open|write|fwrite)\s*\(")
 
     def test_offline_achievement_queue_is_private_and_token_free(self) -> None:
         main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
@@ -2553,6 +2571,24 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                           "player_app_open_achievements_card",
                           "player_app_open_achievements_sign_in"])
         self.assertNotRegex(before, r"\bnk_(?:ach|platform)_")
+        # Its one exception is a run that names NK_UI_TEST_ACH_DIR (#4760), and that run neither
+        # connects nor reads the PC's credentials: a UI regression build's leg sends through the
+        # seam that answers from files (test_achievements_use_the_player_native_transport), and
+        # its token store is the run's memory. Only these wrappers reach the platform's store.
+        self.assertIn("if (player_ui_test_active(&run->ui_test) && "
+                      "!player_ui_test_achievements_from_files()) {", action)
+        seam = (REPO_ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
+        shipped = seam[seam.index("#else /* shipped player: the hooks do nothing */"):]
+        self.assertIn("static inline bool player_ui_test_achievements_from_files(void) "
+                      "{ return false; }", shipped)
+        for op in ("read", "write", "delete"):
+            wrapper = main[main.index(f"static bool player_ach_credential_{op}("):]
+            wrapper = wrapper[:wrapper.index("\n}\n")]
+            self.assertIn("return PLAYER_UI_TEST_BUILD", wrapper)
+            self.assertIn(f"player_ui_test_credential_{op}(", wrapper)
+            self.assertIn(f"nk_platform_credential_{op}(k_ach_credential_target", wrapper)
+        self.assertEqual(len(re.findall(r"\bnk_platform_credential_(?:read|write|delete)\(", main)),
+                         3)
         # The queue is one account's, so the user's Sign out discards what is still waiting
         # (nk_ach_sign_out) and rewrites the file; only the switch turned off keeps the records.
         sign_out = main[main.index("static void player_achievements_end_account"):
@@ -2612,10 +2648,13 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # A Sign out that waited for a sign-in's answer ends the account by the credential
         # delete's own result: a token still stored keeps its account's records.
         self.assertNotIn("(void)nk_platform_credential_delete(k_ach_credential_target)", main)
+        self.assertNotIn("(void)player_ach_credential_delete()", main)
         self.assertNotIn("player_achievements_end_account(run, true)", main)
         sign_out = main[main.index("static void player_achievements_sign_out(PlayerRun *run) {"):]
         sign_out = sign_out[:sign_out.index("static void player_achievements_settings_action(")]
-        self.assertEqual(sign_out.count("nk_platform_credential_delete(k_ach_credential_target)"), 1)
+        self.assertEqual(sign_out.count("player_ach_credential_delete()"), 1)
+        self.assertEqual(
+            main.count("player_achievements_end_account(run, player_ach_credential_delete());"), 2)
         # Turning the switch off completes a pending Sign out instead of cancelling it.
         action = main[main.index("static void player_achievements_settings_action(PlayerRun *run, "
                                  "PlayerUiSettingsOp op) {"):]
@@ -2627,7 +2666,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                                         r"signout_pending = false")
         self.assertLess(toggle_off.index("if (run->achievements_signout_pending) {"),
                         toggle_off.index("player_achievements_end_account(run, removed);"))
-        deletion = "nk_platform_credential_delete(k_ach_credential_target);"
+        deletion = "player_ach_credential_delete();"
         self.assertEqual(action.count(deletion), 1)
         self.assertEqual(toggle_off.count(deletion), 1)
         self.assertLess(toggle_off.index(deletion),
