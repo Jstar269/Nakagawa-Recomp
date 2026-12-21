@@ -243,7 +243,10 @@ reserve room for text from its own measurements (`nk_ui_text_width`, `nk_ui_butt
 not from constants. At a larger text size:
 
 - a column sized for its words grows to the widest of them (check rows, the setting rows' button column, the licence
-  card, the Controls page's CONTROLLER and KEYBOARD pair and stick button);
+  card, the Controls page's CONTROLLER and KEYBOARD pair and stick button, and its two columns of bindings, for
+  which the page's 1120 px column grows into the room beside it);
+- a PSP control's name on the Controls page that still does not fit beside its binding wraps onto a second line, so no
+  row is cut and no two rows read the same (#5354);
 - a row of buttons wraps onto a second row when it would run past its column (`nk_ui_flow_begin`: the Settings
   actions, the title page's actions);
 - the setting rows on Accessibility, the online options, Updates and build tools put each sentence under its
@@ -1073,6 +1076,15 @@ Under the cards RESET TO DEFAULTS (the device shown only) and, with a game selec
 USE THE GLOBAL MAPPING; BACK sits at the right end, under the stick card. There is no save step: every change is
 written to the input profile as it is made, and a write that fails says so in the status line. The page opens on the
 first binding.
+
+Every row shows its whole name and its whole binding in every launcher window at every text size
+(`test_controller_rows_read_whole`, #5354). The names have 104 px, or what the bindings leave them where the text is
+larger; a name wider than that takes two lines of 17 px, scaled with the text, as tall together at 100% as the binding's
+button. The button keeps its 34 px, and the row beside it takes the same height, so the two columns stay level and an
+arrow key goes to the row it goes to at 100%. A page with a wrapped name takes the compact layout of a short window (no
+heading, narrower gaps and top margin) unless the window has the height for both. Above 100% text the buttons held in
+LIVE INPUT have two lines, the second kept free while it is not needed.
+
 Calibration replaces the cards with a 720 px dialog card per step: rest (a progress bar, CANCEL only), range
 (FINISH) and result (ACCEPT), each with its live numbers. Esc or East cancels a step and returns to CALIBRATE STICK.
 Every page, the mouse aiming settings included, fits 960 x 540.

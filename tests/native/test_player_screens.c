@@ -7287,6 +7287,206 @@ static void test_controller_touch_pad(void) {
     g_flow_touch_pad = -1;
 }
 
+/* The parts of a row of the Controls page as scr_controller.c numbers them: a row's name, and
+   the last line of the live input (the buttons held). */
+#define CONTROLS_TEST_NAME_ID(control) \
+    NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x000100u + (uint32_t)(control) * 4u + 2u)
+#define CONTROLS_TEST_LIVE_ID(line) \
+    NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x001040u + (uint32_t)(line))
+
+/* A keyboard page's rows: the PSP buttons, then the stick's four keys. */
+#define CONTROLS_ROWS (PLAYER_UI_CONTROLLER_BUTTONS + PLAYER_UI_CONTROLLER_STICK_KEYS)
+static size_t controls_row_control(size_t row) {
+    return row < PLAYER_UI_CONTROLLER_BUTTONS
+               ? row : PLAYER_UI_CONTROLLER_STICK_KEY + row - PLAYER_UI_CONTROLLER_BUTTONS;
+}
+
+/* What element `id` drew, its lines joined by a space each. */
+static void controls_text(const NkUiDrawList *draw, NkUiId id, char *out, size_t cap) {
+    EnhancedLines lines;
+    memset(&lines, 0, sizeof(lines));
+    enhanced_lines_add(&lines, draw, id, 0);
+    enhanced_lines_join(&lines, out, cap);
+}
+
+/* The box of the button that rebinds `control`, in window pixels: the pieces of its border
+   and fill together. False when it draws none. */
+static bool controls_button_box(const NkUiDrawList *draw, size_t control, int box[4]) {
+    bool found = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const int *piece = draw->cmd[i].bounds;
+        if (draw->cmd[i].element_id != PLAYER_UI_ID_CONTROLLER_BUTTON(control) ||
+            draw->cmd[i].kind == NK_UI_DRAW_TEXT) {
+            continue;
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (!found || (k < 2 ? piece[k] < box[k] : piece[k] > box[k])) box[k] = piece[k];
+        }
+        found = true;
+    }
+    return found;
+}
+
+/* Where one move in each direction goes from each of the 14 PSP buttons' bindings, in a
+   window of width x height at the current text size; 0 for a move that leaves them, since
+   what lies nearest beyond them depends on the heights of the other card. */
+static bool controls_focus_map(FlowCase which, int width, int height,
+                               NkUiId to[PLAYER_UI_CONTROLLER_BUTTONS][4]) {
+    static const NkUiNavDir dirs[4] = {NK_UI_DIR_UP, NK_UI_DIR_DOWN, NK_UI_DIR_LEFT,
+                                       NK_UI_DIR_RIGHT};
+    NkUi *ui = NULL;
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+    bool drawn = flow_case_layout(which, width, height, &ui) != NULL;
+    memset(to, 0, PLAYER_UI_CONTROLLER_BUTTONS * sizeof(to[0]));
+    g_flow_width = scale.logical_w;
+    g_flow_height = scale.logical_h;
+    for (size_t control = 0u; drawn && control < PLAYER_UI_CONTROLLER_BUTTONS; ++control) {
+        for (size_t d = 0u; d < 4u; ++d) {
+            nk_ui_focus(ui, PLAYER_UI_ID_CONTROLLER_BUTTON(control));
+            for (int frame = 0; frame < 3; ++frame) {
+                if (frame == 2) push_nav(ui, dirs[d]);
+                nk_ui_begin(ui, 0.0);
+                (void)draw_flow_case(ui, which);
+                (void)end_frame(ui);
+            }
+            for (size_t other = 0u; other < PLAYER_UI_CONTROLLER_BUTTONS; ++other) {
+                NkUiId id = PLAYER_UI_ID_CONTROLLER_BUTTON(other);
+                if (nk_ui_focused(ui) == id) to[control][d] = id;
+            }
+        }
+    }
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    nk_ui_destroy(ui);
+    return drawn;
+}
+
+/* #5354: at 150 % text the Controls page cut three names to one "D-Pad…", the trigger rows to
+   half their mapping, and the live input. At every text size, in every launcher window, each
+   row shows its whole name, wrapped where it has to be, and its whole binding, so no two rows
+   read the same; the held buttons show whole too. The binding buttons keep their height, the
+   two columns' rows stay level, and an arrow key between them goes where it goes at 100 %. */
+static void test_controller_rows_read_whole(void) {
+    static const struct { int w; int h; } windows[] = {
+        {1280, 720}, {960, 540}, {1366, 705}, {853, 480}, {1280, 800}, {1920, 1080}
+    };
+    static const int text_sizes[] = {90, 100, 125, 150};
+    static const FlowCase pages[] = {FLOW_CONTROLLER, FLOW_CONTROLLER_GAME, FLOW_CONTROLLER_KEYS,
+                                     FLOW_CONTROLLER_KEYS_AIM_ON};
+    static const char *const stick_names[PLAYER_UI_CONTROLLER_STICK_KEYS] = {
+        NK_UI_EN_CONTROLLER_UP, NK_UI_EN_CONTROLLER_DOWN, NK_UI_EN_CONTROLLER_LEFT,
+        NK_UI_EN_CONTROLLER_RIGHT
+    };
+    static char dump[CASE_DUMP_CAP];
+    static NkUiId focus_at_100[PLAYER_UI_CONTROLLER_BUTTONS][4];
+    static NkUiId focus[PLAYER_UI_CONTROLLER_BUTTONS][4];
+    int saved_text_size_pct = g_flow_text_size_pct;
+    int saved_touch_pad = g_flow_touch_pad;
+    char message[320];
+    for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+        const FlowCase which = pages[p];
+        const bool keys = which == FLOW_CONTROLLER_KEYS || which == FLOW_CONTROLLER_KEYS_AIM_ON;
+        const size_t rows = keys ? CONTROLS_ROWS : PLAYER_UI_CONTROLLER_BUTTONS;
+        for (int touch_pad = -1; touch_pad <= 1; ++touch_pad) {
+            for (size_t s = 0u; s < sizeof(windows) / sizeof(windows[0]); ++s) {
+                for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+                    const int w = windows[s].w, h = windows[s].h;
+                    char seen[CONTROLS_ROWS][200];
+                    int box[CONTROLS_ROWS][4];
+                    NkUi *ui = NULL;
+                    const NkUiDrawList *draw;
+                    NkUiViewport viewport = launcher_viewport(w, h, 1.0f);
+                    const float density = nk_ui_scale_for_viewport(&viewport).density;
+                    g_flow_touch_pad = touch_pad;
+                    g_flow_text_size_pct = text_sizes[t];
+                    (void)snprintf(message, sizeof(message),
+                                   "Controls case %d, touch pad %d, does not fit %d x %d at %d%% "
+                                   "text", (int)which, touch_pad, w, h, text_sizes[t]);
+                    CHECK(flow_case_fits(which, w, h, dump, sizeof(dump)), message);
+                    draw = flow_case_layout(which, w, h, &ui);
+                    for (size_t control = 0u; control < rows; ++control) {
+                        const size_t id = controls_row_control(control);
+                        const bool stick = control >= PLAYER_UI_CONTROLLER_BUTTONS;
+                        const size_t key = control - PLAYER_UI_CONTROLLER_BUTTONS;
+                        const char *name = stick ? stick_names[key] : k_pad_names[control];
+                        const char *binding = stick ? k_stick_key_bindings[key]
+                                              : keys ? k_key_bindings[control]
+                                                     : k_pad_bindings[control];
+                        char expect[64];
+                        char words[200];
+                        size_t n = 0u;
+                        if (which == FLOW_CONTROLLER_GAME && control == 10u) {
+                            binding = NK_UI_EN_CONTROLLER_PRESS_A_BUTTON;
+                        }
+                        if (which == FLOW_CONTROLLER_KEYS && control == 1u) {
+                            binding = NK_UI_EN_CONTROLLER_PRESS_A_KEY;
+                        }
+                        for (; binding[n] != '\0' && n + 1u < sizeof(expect); ++n) {
+                            expect[n] = binding[n] >= 'a' && binding[n] <= 'z'
+                                            ? (char)(binding[n] - 'a' + 'A') : binding[n];
+                        }
+                        expect[n] = '\0';
+                        controls_text(draw, CONTROLS_TEST_NAME_ID(id), seen[control],
+                                      sizeof(seen[control]));
+                        controls_text(draw, PLAYER_UI_ID_CONTROLLER_BUTTON(id), words,
+                                      sizeof(words));
+                        (void)snprintf(message, sizeof(message),
+                                       "Controls case %d, touch pad %d: \"%s\" bound to \"%s\" "
+                                       "reads \"%.60s\", \"%.60s\" at %d x %d with %d%% text",
+                                       (int)which, touch_pad, name, expect, seen[control], words,
+                                       w, h, text_sizes[t]);
+                        CHECK(strcmp(seen[control], name) == 0 && strcmp(words, expect) == 0,
+                              message);
+                        for (size_t other = 0u; other < control; ++other) {
+                            CHECK(strcmp(seen[other], seen[control]) != 0,
+                                  "two rows of the Controls page show the same name");
+                        }
+                        (void)snprintf(message, sizeof(message),
+                                       "Controls case %d: \"%s\" has no button as tall as at "
+                                       "100%% text, level with its neighbour, at %d x %d with "
+                                       "%d%% text", (int)which, name, w, h, text_sizes[t]);
+                        CHECK(controls_button_box(draw, id, box[control]) &&
+                                  abs(box[control][3] - box[control][1] -
+                                      (int)(34.0f * density + 0.5f)) <= 1 &&
+                                  (stick || control < PLAYER_UI_CONTROLLER_BUTTONS / 2u ||
+                                   box[control][1] ==
+                                       box[control - PLAYER_UI_CONTROLLER_BUTTONS / 2u][1]),
+                              message);
+                    }
+                    if (!keys) {
+                        char held[200];
+                        controls_text(draw, CONTROLS_TEST_LIVE_ID(3), held, sizeof(held));
+                        (void)snprintf(message, sizeof(message),
+                                       "the held buttons read \"%.80s\" at %d x %d with %d%% text",
+                                       held, w, h, text_sizes[t]);
+                        CHECK(strcmp(held, "Pressed south, east, left_shoulder") == 0, message);
+                    }
+                    if (ui != NULL) nk_ui_destroy(ui);
+                }
+            }
+        }
+        g_flow_touch_pad = -1;
+        for (size_t s = 0u; s < 2u; ++s) {
+            g_flow_text_size_pct = 100;
+            CHECK(controls_focus_map(which, windows[s].w, windows[s].h, focus_at_100),
+                  "the Controls page draws at 100% text");
+            for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+                g_flow_text_size_pct = text_sizes[t];
+                (void)snprintf(message, sizeof(message),
+                               "Controls case %d: an arrow key goes elsewhere than at 100%% text, "
+                               "at %d x %d with %d%% text", (int)which, windows[s].w,
+                               windows[s].h, text_sizes[t]);
+                CHECK(controls_focus_map(which, windows[s].w, windows[s].h, focus) &&
+                          memcmp(focus, focus_at_100, sizeof(focus)) == 0,
+                      message);
+            }
+        }
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+    g_flow_touch_pad = saved_touch_pad;
+}
+
 /* #1791: mouse aiming on the Controls page. With the keyboard keys shown, a button under
    the stick card says whether it is on and opens its settings, which replace the cards: the
    switch, the speed and the smoothing in steps, each direction's inversion, and Done.
@@ -19881,6 +20081,7 @@ int main(int argc, char **argv) {
     test_controller_keyboard_page();
     test_controller_mouse_aim();
     test_controller_touch_pad();
+    test_controller_rows_read_whole();
     test_controller_binding_glyphs();
     test_version_line();
     test_library_status();
