@@ -328,8 +328,9 @@ static void sched_away_clear(void) {
     s_pump_away = NULL;
     s_pump_away_n = s_pump_away_cap = 0u;
 }
-/* Host time before this has already been excluded or reported: the end of the last held pump
- * and of the last away period taken. A period never counts anything before it again. */
+/* Host time before this has already been excluded, reported or seen by the guest: the end of the
+ * last held pump and of the last away period taken, and the last guest clock read
+ * (vtime_take_host_sample). A period never counts anything before it again. */
 static uint64_t s_away_floor_ns;
 /* A host event pump the window system held (#4335, sched_host_pump_leave): how deep the pump
  * calls are nested, and the holds counted so far. */
@@ -2133,7 +2134,7 @@ static uint64_t host_us(void) {
  * did (s_away_floor_ns). The presenter starts a period at the background event, and the game ran on
  * from there until the poll that reports it; without the cut, the next reading would come back
  * earlier by as long as the game ran, and guest time and alarms would wait for the host clock to
- * catch up. A reading inside a host pump or the pause is not the guest's and moves nothing. */
+ * catch up. A reading inside a host pump or the pause is not the guest's and leaves the floor. */
 static void vtime_take_host_sample(void) {
     const uint64_t raw = host_raw_ns();
     sched_away_take();
@@ -5306,7 +5307,8 @@ int sched_reset_for_loadexec(void) {
     s_pause_count = 0u;
     s_away_pending_ns = 0u;
     sched_away_clear();
-    s_away_floor_ns = 0u;
+    /* The guest clock (s_vtime_us, s_clock_epoch_ns) goes on in the next program, so s_away_floor_ns
+     * does too: a period reported after the reset takes back no clock read before it (#4719). */
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     memset(s_pause_refusal_reported, 0, sizeof(s_pause_refusal_reported));
     s_pause_clock_regression_reported = 0;

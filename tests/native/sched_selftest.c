@@ -7623,8 +7623,8 @@ static void test_pause_s17_both_edges_in_one_poll(void) {
  * MUTANT: a held pump adds none of it (the hold alone) -- the straddling case excludes 10 ms
  *   instead of 12.
  * MUTANT: measure the prefix from the poll's start instead of the pump's entry (the duration
- *   before the inner poll began is added on top of the whole hold) -- the cases whose period
- *   begins inside the pump exclude 14 ms instead of 12.
+ *   before the inner poll began is added on top of the whole hold) -- s18_inner_poll_case and
+ *   s18_boundary_samples exclude more than their 12 ms.
  * Where the poll that reads the edges begins inside the pump is varied on its own, with the
  * period's timestamps fixed, by s18_inner_poll_case (#5007). */
 typedef struct { unsigned from_ms, to_ms; } S18Span;
@@ -7942,6 +7942,93 @@ static void test_pause_s20_away_never_takes_back_a_read_clock(void) {
     scheduler_service_pending();
     expect(g_pause_test_alarm_calls == 1, "S20 the alarm fires 8 ms after the return, its remainder at the read");
     sr_sched_pause_host = NULL;
+}
+
+/* S20 (#4719): which clock reads cut a later period, and where. Times are ms after a guest read.
+ * MUTANT: drop !s_host_pump_depth in vtime_take_host_sample -- the sample inside the pump cuts the
+ *   period there, and 10 ms are taken out instead of 13.
+ * MUTANT: raise the floor to the adjusted host time, or only while nothing is owed -- the second
+ *   period is cut at 6 ms, not at the read at 10, and the clock comes back a millisecond early.
+ * MUTANT: clear s_away_floor_ns in sched_reset_for_loadexec -- the read after the report is 5 ms
+ *   earlier than the last one of the program before. */
+static uint64_t s20_begin(SrPauseHost *host) {
+    hold_test_reset();
+    *host = s_pause_test_host;
+    host->take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = host;
+    g_test_away_n = 0u;
+    disable_vblank_sources();
+    g_test_host_ns += 3000000000ull;
+    vtime_refresh();
+    return g_test_host_ns;
+}
+
+/* Takes out what the case still owes, so the next one starts with nothing owed. */
+static void s20_end(void) {
+    if (sched_pause_pending()) expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S20 the hold ends");
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
+static void test_pause_s20_reads_that_move_the_floor(void) {
+    const uint64_t MS = 1000000ull;
+    SrPauseHost host;
+
+    /* Away [2,12), and a pump held [5,15) in which something samples the clock at 9. */
+    uint64_t t0 = s20_begin(&host);
+    const uint64_t epoch = s_clock_epoch_ns;
+    g_test_host_ns = t0 + 5u * MS;
+    sched_host_pump_enter();
+    g_test_host_ns = t0 + 9u * MS;
+    vtime_take_host_sample();
+    expect(s_away_floor_ns == t0, "S20 a sample inside a pump leaves the floor at the guest's last read");
+    sched_host_pump_held();
+    test_report_away(t0 + 2u * MS, t0 + 12u * MS);
+    g_test_host_ns = t0 + 15u * MS;
+    sched_host_pump_leave();
+    expect(s_clock_epoch_ns - epoch + s_away_pending_ns == 13u * MS,
+           "S20 a sample inside a pump cuts no period: [2,12) and the pump [5,15) exclude 13 ms");
+    s20_end();
+
+    t0 = s20_begin(&host);
+    g_test_host_ns = t0 + 4u * MS;
+    s_pause_active = 1;
+    vtime_take_host_sample();
+    s_pause_active = 0;
+    expect(s_away_floor_ns == t0, "S20 a sample inside the pause leaves the floor at the guest's last read");
+    s20_end();
+
+    /* Away [2,6), a read at 10 while its 4 ms are still owed, then away [8,14). */
+    t0 = s20_begin(&host);
+    uint64_t start_us = s_vtime_us;
+    g_test_host_ns = t0 + 10u * MS;
+    test_report_away(t0 + 2u * MS, t0 + 6u * MS);
+    vtime_refresh();
+    expect(host_us() == start_us + 6000u && s_vtime_us == start_us + 6000u && s_away_pending_ns == 4u * MS,
+           "S20 the read at 10 leaves out the 4 ms owed");
+    g_test_host_ns = t0 + 15u * MS;
+    test_report_away(t0 + 8u * MS, t0 + 14u * MS);
+    vtime_refresh();
+    expect(host_us() == start_us + 7000u && s_vtime_us == start_us + 7000u && s_away_pending_ns == 8u * MS,
+           "S20 a second period is cut at the host time of that read: [10,14) of [8,14)");
+    s20_end();
+
+    /* The background event, a read 5 ms later, LoadExec, and the next program's first poll. */
+    t0 = s20_begin(&host);
+    g_test_host_ns = t0 + 5u * MS;
+    vtime_refresh();
+    const uint64_t seen_us = s_vtime_us;
+    expect(sched_reset_for_loadexec(), "S20 LoadExec resets the scheduler");
+    g_test_host_ns = t0 + 2005u * MS;
+    test_report_away(t0, g_test_host_ns);
+    vtime_refresh();
+    expect(host_us() == seen_us && s_vtime_us == seen_us,
+           "S20 after LoadExec the read after the report is the last program's last read, not earlier");
+    g_test_host_ns += 4u * MS;
+    vtime_refresh();
+    expect(host_us() == seen_us + 4000u && s_vtime_us == seen_us + 4000u,
+           "S20 after LoadExec the next 4 ms advance exactly 4 ms");
+    s20_end();
 }
 
 /* #5007: a presenter that reports fewer periods than the scheduler's buffer holds. The scheduler
@@ -9058,6 +9145,7 @@ int main(int argc, char **argv) {
     test_pause_s17_both_edges_in_one_poll();
     test_pause_s18_away_and_held_pump_overlap();
     test_pause_s20_away_never_takes_back_a_read_clock();
+    test_pause_s20_reads_that_move_the_floor();
     test_pause_away_reads_only_the_reported_periods();
     test_loadexec_retires_scheduler_world();
     test_paced_host_threads_ask_for_high_priority();   /* last: leaves a parked timer thread */
