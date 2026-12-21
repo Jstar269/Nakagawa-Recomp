@@ -1077,13 +1077,15 @@ USE THE GLOBAL MAPPING; BACK sits at the right end, under the stick card. There 
 written to the input profile as it is made, and a write that fails says so in the status line. The page opens on the
 first binding.
 
-Every row shows its whole name and its whole binding in every launcher window at every text size
-(`test_controller_rows_read_whole`, #5354). The names have 104 px, or what the bindings leave them where the text is
-larger; a name wider than that takes two lines of 17 px, scaled with the text, as tall together at 100% as the binding's
-button. The button keeps its 34 px, and the row beside it takes the same height, so the two columns stay level and an
+Every row shows its whole name, and its whole binding when that has at most 20 characters, in every launcher window at
+every text size (`test_controller_rows_read_whole`, #5354). Each default binding and each single input is within that; two
+inputs a player binds to one control may be longer, and the button then ends them with "…" where they do not fit. The
+names have 104 px, or what the bindings leave them where the text is larger; a name wider than that takes two lines of
+16 px, scaled with the text. The button keeps its 34 px, and the row beside it takes the same height, so the two columns stay level and an
 arrow key goes to the row it goes to at 100%. A page with a wrapped name takes the compact layout of a short window (no
-heading, narrower gaps and top margin) unless the window has the height for both. Above 100% text the buttons held in
-LIVE INPUT have two lines, the second kept free while it is not needed.
+heading, narrower gaps and top margin) unless the window has the height for both. Above 100% text a line of LIVE
+INPUT may take a second line; room for two of those is kept free while it is not needed, so that moving the stick or
+pressing a button does not move the page. More held buttons than two lines hold end in "…".
 
 Calibration replaces the cards with a 720 px dialog card per step: rest (a progress bar, CANCEL only), range
 (FINISH) and result (ACCEPT), each with its live numbers. Esc or East cancels a step and returns to CALIBRATE STICK.

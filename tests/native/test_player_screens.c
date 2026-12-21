@@ -974,6 +974,11 @@ static const char *const k_pad_bindings[PLAYER_UI_CONTROLLER_BUTTONS] = {
 };
 /* When set, Select's controller binding in the controller cases. */
 static const char *k_pad_bindings_override;
+/* L Trigger's binding, the live input's four lines and the trigger's value, where a test sets
+   its own. */
+static const char *k_pad_trigger_binding_override;
+static const char *const *k_pad_live_override;
+static const char *k_pad_trigger_value_override;
 /* input_settings.c's words for the profile's default keyboard keys (#1299), with Cross and
    Square on the mouse's left and back buttons (#1791). */
 static const char *const k_key_bindings[PLAYER_UI_CONTROLLER_BUTTONS] = {
@@ -1041,6 +1046,7 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     if (k_pad_bindings_override != NULL && !keys) {
         pad.bindings[0] = k_pad_bindings_override;
     }
+    if (k_pad_trigger_binding_override != NULL) pad.bindings[6] = k_pad_trigger_binding_override;
     pad.capturing = -1;
     pad.scope = "global mapping";
     pad.deadzone = "Dead zone 24%";
@@ -1053,6 +1059,10 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     pad.live[1] = "PSP      0, 255  moving";
     pad.live[2] = "Triggers L 32767  R 0";
     pad.live[3] = "Pressed south, east, left_shoulder";
+    for (size_t i = 0u; k_pad_live_override != NULL && i < 4u; ++i) {
+        pad.live[i] = k_pad_live_override[i];
+    }
+    if (k_pad_trigger_value_override != NULL) pad.trigger = k_pad_trigger_value_override;
     pad.live_count = 4u;
     if (which == FLOW_CONTROLLER_GAME) {
         /* One game's own mapping, a control waiting for a press, and a conflict. */
@@ -3339,6 +3349,10 @@ static NkUiTextSize screen_test_wide_measure(void *user, int font, int px, const
     return measured;
 }
 
+/* The measure flow_case_layout lays its page out with. */
+static NkUiTextSize (*g_flow_measure)(void *user, int font, int px, const char *text,
+                                      size_t length) = screen_test_wide_measure;
+
 /* The error card keeps a CLI_NOT_FOUND-sized details text whole in the
    960 x 540 minimum window: the fix it ends with must not be cut off. It was,
    at six lines of a 700 px card. */
@@ -3474,7 +3488,7 @@ static const NkUiDrawList *flow_case_layout(FlowCase which, int width, int heigh
     const NkUiDrawList *draw = NULL;
     NkUi *ui;
     viewport.text_size_pct = g_flow_text_size_pct;
-    text.measure = screen_test_wide_measure;
+    text.measure = g_flow_measure;
     memset(&config, 0, sizeof(config));
     config.host = NK_UI_HOST_LAUNCHER;
     config.text = &text;
@@ -7483,6 +7497,166 @@ static void test_controller_rows_read_whole(void) {
             }
         }
     }
+    g_flow_text_size_pct = saved_text_size_pct;
+    g_flow_touch_pad = saved_touch_pad;
+}
+
+/* As screen_test_wide_measure, with the body face's narrow letters half as wide: there, as in
+   the shipped font, "D-Pad Up" is wider than "R Trigger" and "Triangle". */
+static NkUiTextSize controls_narrow_letters_measure(void *user, int font, int px,
+                                                    const char *text, size_t length) {
+    NkUiTextSize measured = screen_test_wide_measure(user, font, px, text, length);
+    for (size_t i = 0u; font == NK_UI_FONT_BODY && text != NULL && px > 0 && i < length; ++i) {
+        if (text[i] != '\0' && strchr("fijlrt(). ", text[i]) != NULL) {
+            measured.width -= (float)px * 0.31f;
+        }
+    }
+    return measured;
+}
+
+/* The lines a Controls element's text takes. */
+static int controls_line_count(const NkUiDrawList *draw, NkUiId id) {
+    EnhancedLines lines;
+    memset(&lines, 0, sizeof(lines));
+    enhanced_lines_add(&lines, draw, id, 0);
+    return lines.count;
+}
+
+/* #5354: a binding of two inputs that a player chose is longer than the 20 characters the page
+   keeps whole. It takes the most room from the names, so every name of two words wraps, and
+   the page still fits its window with each name whole. */
+static void test_controller_long_binding_fits(void) {
+    static const struct { int w; int h; } windows[] = {
+        {1280, 720}, {960, 540}, {1366, 705}, {853, 480}, {1280, 800}, {1280, 960}
+    };
+    static const struct { FlowCase which; const char *binding; } pages[] = {
+        {FLOW_CONTROLLER, "Y (Triangle) / LT (L2)"},
+        {FLOW_CONTROLLER_GAME, "Right Stick Click / LT (L2)"},
+        {FLOW_CONTROLLER_KEYS, "Backspace / Right Shift"},
+        {FLOW_CONTROLLER_KEYS_AIM_ON, "Middle Click / Right Shift"}
+    };
+    static char dump[CASE_DUMP_CAP];
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    const int saved_touch_pad = g_flow_touch_pad;
+    char message[320];
+    g_flow_measure = controls_narrow_letters_measure;
+    for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+        k_pad_trigger_binding_override = pages[p].binding;
+        for (int touch_pad = -1; touch_pad <= 1; ++touch_pad) {
+            for (size_t s = 0u; s < sizeof(windows) / sizeof(windows[0]); ++s) {
+                for (int pct = 100; pct <= 150; pct += 25) {
+                    const int w = windows[s].w, h = windows[s].h;
+                    const NkUiDrawList *draw;
+                    NkUi *ui = NULL;
+                    int wrapped = 0;
+                    g_flow_touch_pad = touch_pad;
+                    g_flow_text_size_pct = pct;
+                    (void)snprintf(message, sizeof(message),
+                                   "Controls case %d, touch pad %d, with \"%s\" does not fit "
+                                   "%d x %d at %d%% text", (int)pages[p].which, touch_pad,
+                                   pages[p].binding, w, h, pct);
+                    CHECK(flow_case_fits(pages[p].which, w, h, dump, sizeof(dump)), message);
+                    draw = flow_case_layout(pages[p].which, w, h, &ui);
+                    for (size_t control = 0u; control < PLAYER_UI_CONTROLLER_BUTTONS; ++control) {
+                        char seen[200];
+                        controls_text(draw, CONTROLS_TEST_NAME_ID(control), seen, sizeof(seen));
+                        (void)snprintf(message, sizeof(message),
+                                       "Controls case %d with \"%s\": \"%s\" reads \"%.60s\" at "
+                                       "%d x %d with %d%% text", (int)pages[p].which,
+                                       pages[p].binding, k_pad_names[control], seen, w, h, pct);
+                        CHECK(strcmp(seen, k_pad_names[control]) == 0, message);
+                        if (controls_line_count(draw, CONTROLS_TEST_NAME_ID(control)) == 2) {
+                            ++wrapped;
+                        }
+                    }
+                    /* The four D-pad names and the two triggers', or this test proves little. */
+                    if (pct == 150 && w == 1280) {
+                        char heading[64];
+                        CHECK(wrapped == 6, "a long binding wraps all six names of two words");
+                        /* A tall window has room for the heading as well as the wrapped names. */
+                        controls_text(draw, NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x001000u), heading,
+                                      sizeof(heading));
+                        CHECK((h == 960) == (heading[0] != '\0'),
+                              "a page with wrapped names has its heading only in a tall window");
+                    }
+                    if (ui != NULL) nk_ui_destroy(ui);
+                }
+            }
+        }
+    }
+    k_pad_trigger_binding_override = NULL;
+    g_flow_measure = screen_test_wide_measure;
+    g_flow_text_size_pct = saved_text_size_pct;
+    g_flow_touch_pad = saved_touch_pad;
+}
+
+/* #5354: at every text size the stick card shows its values and the live input whole, at rest
+   as with buttons held, and going from one to the other moves nothing else on the page. */
+static void test_controller_live_input_reads_whole(void) {
+    static const struct { int w; int h; } windows[] = {
+        {1280, 720}, {960, 540}, {1366, 705}, {853, 480}, {1280, 800}, {1920, 1080}
+    };
+    static const char *const states[][4] = {
+        {"Stick       0,      0", "PSP    128, 128  in dead zone", "Triggers L 0  R 0",
+         "Pressed nothing"},
+        {"Stick  -32768,  32767", "PSP      0, 255  moving", "Triggers L 32767  R 0",
+         "Pressed south, east, left_shoulder"},
+        {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 0",
+         "Pressed south, east, left_shoulder"}
+    };
+    static char dump[CASE_DUMP_CAP];
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    const int saved_touch_pad = g_flow_touch_pad;
+    char message[320];
+    k_pad_trigger_value_override = "Triggers at 100%";
+    for (int touch_pad = -1; touch_pad <= 1; ++touch_pad) {
+        for (size_t s = 0u; s < sizeof(windows) / sizeof(windows[0]); ++s) {
+            for (int pct = 100; pct <= 150; pct += 25) {
+                const int w = windows[s].w, h = windows[s].h;
+                int below[2] = {0, 0};
+                g_flow_touch_pad = touch_pad;
+                g_flow_text_size_pct = pct;
+                for (size_t n = 0u; n < sizeof(states) / sizeof(states[0]); ++n) {
+                    const NkUiDrawList *draw;
+                    NkUi *ui = NULL;
+                    char seen[200];
+                    int at[2] = {-1, -1};
+                    k_pad_live_override = states[n];
+                    (void)snprintf(message, sizeof(message),
+                                   "Controls with live input %d, touch pad %d, does not fit "
+                                   "%d x %d at %d%% text", (int)n, touch_pad, w, h, pct);
+                    CHECK(flow_case_fits(FLOW_CONTROLLER, w, h, dump, sizeof(dump)), message);
+                    CHECK(strstr(dump, "Triggers at 100%") != NULL,
+                          "the stick card shows its longest value whole");
+                    draw = flow_case_layout(FLOW_CONTROLLER, w, h, &ui);
+                    for (size_t line = 0u; line < 4u; ++line) {
+                        controls_text(draw, CONTROLS_TEST_LIVE_ID(line), seen, sizeof(seen));
+                        (void)snprintf(message, sizeof(message),
+                                       "the live input reads \"%.80s\", not \"%s\", at %d x %d "
+                                       "with %d%% text", seen, states[n][line], w, h, pct);
+                        CHECK(strcmp(seen, states[n][line]) == 0, message);
+                    }
+                    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                        if (draw->cmd[i].element_id == PLAYER_UI_ID_CONTROLLER_RESET) {
+                            at[0] = draw->cmd[i].bounds[1];
+                        }
+                        if (draw->cmd[i].element_id == PLAYER_UI_ID_CONTROLLER_BUTTON(0u)) {
+                            at[1] = draw->cmd[i].bounds[1];
+                        }
+                    }
+                    (void)snprintf(message, sizeof(message),
+                                   "touching the controller moves the page at %d x %d with %d%% "
+                                   "text (touch pad %d)", w, h, pct, touch_pad);
+                    CHECK(at[0] >= 0 && at[1] >= 0 &&
+                              (n == 0u || (at[0] == below[0] && at[1] == below[1])), message);
+                    if (n == 0u) memcpy(below, at, sizeof(below));
+                    if (ui != NULL) nk_ui_destroy(ui);
+                }
+            }
+        }
+    }
+    k_pad_live_override = NULL;
+    k_pad_trigger_value_override = NULL;
     g_flow_text_size_pct = saved_text_size_pct;
     g_flow_touch_pad = saved_touch_pad;
 }
@@ -20082,6 +20256,8 @@ int main(int argc, char **argv) {
     test_controller_mouse_aim();
     test_controller_touch_pad();
     test_controller_rows_read_whole();
+    test_controller_long_binding_fits();
+    test_controller_live_input_reads_whole();
     test_controller_binding_glyphs();
     test_version_line();
     test_library_status();

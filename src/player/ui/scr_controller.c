@@ -90,9 +90,10 @@ static void controller_glyph(NkUi *ui, const PlayerUiControllerModel *model, siz
 
 /* A control's name and its end: the longest, "L Trigger (L1)", has 14 characters. */
 #define PAD_NAME_CAP 64u
-/* A name on two lines is a label, not a paragraph: set at 17 px a line, the two are as tall
-   as the 34 px button beside them. */
-#define PAD_NAME_LINE_HEIGHT 17.0f
+/* A name on two lines is a label, not a paragraph: set at 16 px a line, the two are no taller
+   than the 34 px button beside them, and at 150 % text a page whose six rows with a name of
+   two words all wrap still fits the launcher's 720 px design height. */
+#define PAD_NAME_LINE_HEIGHT 16.0f
 
 /* Breaks a control's name into two lines at the space that leaves the longer of them the
    shortest, and returns the width that one needs; a name with no space needs its own width.
@@ -289,25 +290,26 @@ static void controller_stick_choice(NkUi *ui, const PlayerUiControllerModel *mod
     nk_ui_end_container(ui);
 }
 
-/* The live input's lines. The last one names the buttons held: with `wrap` it may take a
-   second line, which is kept free while it is not used, so that pressing a button does not
-   move the page. */
+/* The live input's lines. With `wrap`, for larger text, a line may take a second one: that of
+   the PSP stick and that of the buttons held need it. The room for both is kept free while
+   they do not, so that moving the stick or pressing a button does not move the page. */
+#define PAD_LIVE_WRAPPED_LINES 2u
 static void controller_live(NkUi *ui, const PlayerUiControllerModel *model, float width,
                             bool wrap) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout lines = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 2.0f);
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
     if (wrap) {
-        lines.height.min = (float)(PLAYER_UI_CONTROLLER_LIVE_LINES + 1u) *
-                               nk_ui_line_height(ui, &text) +
-                           (float)(PLAYER_UI_CONTROLLER_LIVE_LINES - 1u) * 2.0f;
+        lines.gap = 0.0f;
+        lines.height.min = (float)(PLAYER_UI_CONTROLLER_LIVE_LINES + PAD_LIVE_WRAPPED_LINES) *
+                           nk_ui_line_height(ui, &text);
     }
+    text.wrap = wrap;
     if (!nk_ui_begin_container(ui, PAD_ID_LIVE, &lines, NULL)) return;
     for (size_t i = 0u; i < model->live_count && i < PLAYER_UI_CONTROLLER_LIVE_LINES; ++i) {
-        text.wrap = wrap && i + 1u == PLAYER_UI_CONTROLLER_LIVE_LINES;
         nk_ui_text(ui, (NkUiId)(PAD_ID_TEXT + 0x40u + (NkUiId)i),
                    nk_ui_text_clamp(ui, safe_text(model->live[i], " "), &text, width,
-                                    text.wrap ? 2 : 1),
+                                    wrap ? 2 : 1),
                    &text);
     }
     nk_ui_end_container(ui);
@@ -400,7 +402,8 @@ typedef struct {
 
 /* Sizes the columns for their words. `room` is the width between the page's gutters. Where
    the names and the bindings do not fit side by side, the page's column first grows into the
-   room beside it, then a name wraps onto a second line: nothing is cut (#5354). */
+   room beside it, then a name wraps onto a second line, so no name is cut and no binding of up
+   to PLAYER_UI_CONTROLLER_BINDING_CHARS (#5354). */
 static ControllerColumns controller_columns(NkUi *ui, const PlayerUiControllerModel *model,
                                             float room) {
     ControllerColumns c;
