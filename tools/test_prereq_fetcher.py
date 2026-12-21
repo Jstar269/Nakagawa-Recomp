@@ -2574,7 +2574,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # Its one exception is a run that names NK_UI_TEST_ACH_DIR (#4760), and that run neither
         # connects nor reads the PC's credentials: a UI regression build's leg sends through the
         # seam that answers from files (test_achievements_use_the_player_native_transport), and
-        # its token store is the run's memory. Only these wrappers reach the platform's store.
+        # its token store is the run's memory. The wrappers reach the platform store in
+        # shipped builds. A confirmed factory reset also deletes from the platform store.
         self.assertIn("if (player_ui_test_active(&run->ui_test) && "
                       "!player_ui_test_achievements_from_files()) {", action)
         seam = (REPO_ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
@@ -2587,8 +2588,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             self.assertIn("return PLAYER_UI_TEST_BUILD", wrapper)
             self.assertIn(f"player_ui_test_credential_{op}(", wrapper)
             self.assertIn(f"nk_platform_credential_{op}(k_ach_credential_target", wrapper)
-        self.assertEqual(len(re.findall(r"\bnk_platform_credential_(?:read|write|delete)\(", main)),
-                         3)
+        self.assertCountEqual(re.findall(r"\bnk_platform_credential_(read|write|delete)\(", main),
+                              ["read", "write", "delete", "delete"])
         # The queue is one account's, so the user's Sign out discards what is still waiting
         # (nk_ach_sign_out) and rewrites the file; only the switch turned off keeps the records.
         sign_out = main[main.index("static void player_achievements_end_account"):
