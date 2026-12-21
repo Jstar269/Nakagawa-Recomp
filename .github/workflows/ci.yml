@@ -399,11 +399,11 @@ jobs:
         if: ${{ !cancelled() && needs.classify.outputs.run_markdown == 'true' }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "26.13.1"
+          node-version: "26.15.1"
 
       - name: Lint repository Markdown
         if: ${{ !cancelled() && needs.classify.outputs.run_markdown == 'true' }}
-        run: npx --yes markdownlint-cli2@0.24.1
+        run: npx --yes markdownlint-cli2@0.25.0
 
   # Public-export candidate audit (#293/#294), in its own job so it overlaps the all-files
   # hygiene checks instead of running after them (#735 item 5). It is a separate required
