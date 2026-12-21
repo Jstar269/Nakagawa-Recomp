@@ -4676,6 +4676,7 @@ static int sdl3vk_surface_selftest(void) {
         const int verrors = sdl3vk_validation_error_count() - verr0;
         if (inited) sdl3vk_shutdown();
         void *const after_shutdown = frame_rate_window();
+        const char *const recorded = surface_test_window_name(s_surf_window);
         s_surface_window_fn = NULL;
         const int live = lifecycle_live_objects();
         if (!inited || !warm || at_init != a || sdl_changed != a || got[0] != b || got[1] != NULL ||
@@ -4687,12 +4688,12 @@ static int sdl3vk_surface_selftest(void) {
                             "replacement %s (want b), after one made while the window changed %s "
                             "(want none), after the next %s (want d); surfaces made %llu %llu %llu "
                             "(want 1 each), next presents %d %d %d (want 1 each); after shutdown "
-                            "%s (want none); %d validation error(s), %d object(s) alive\n",
+                            "%s, recorded %s (want none for both); %d validation error(s), %d object(s) alive\n",
                     inited, warm, surface_test_window_name(at_init), surface_test_window_name(sdl_changed),
                     surface_test_window_name(got[0]), surface_test_window_name(got[1]),
                     surface_test_window_name(got[2]), (unsigned long long)made[0],
                     (unsigned long long)made[1], (unsigned long long)made[2], shown[0], shown[1],
-                    shown[2], surface_test_window_name(after_shutdown), verrors, live);
+                    shown[2], surface_test_window_name(after_shutdown), recorded, verrors, live);
             ok = 0;
         }
         cases++;
