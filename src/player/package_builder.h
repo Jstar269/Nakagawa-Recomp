@@ -520,10 +520,10 @@ typedef bool (*PackageDownloadContinue)(void *context, uint64_t received,
 
 /* A way to end the native transport's requests from another thread (audit F-32444050: the
  * player's shutdown waited for a RetroAchievements request still on its way, up to WinHTTP's
- * timeouts). package_http_cancel ends the request using it now: a WinHTTP call in progress on it
- * fails (its handle is closed), and no later call on it, a read of its response included, starts. A
- * request started after it is refused before anything is opened or sent
- * (PackageHttpResponse.refused). Destroy it only once no request uses it. NULL from create when
+ * timeouts). WinHTTP closes an in-progress handle and refuses later calls. Android checks the
+ * token before and after each platform open or read, with the request thread closing the answer.
+ * A request started after cancellation is refused before anything is opened or sent.
+ * Destroy the token only once no request uses it. NULL from create when
  * there is no memory, or where there is no native transport. */
 typedef struct PackageHttpCancel PackageHttpCancel;
 PackageHttpCancel *package_http_cancel_create(void);

@@ -1326,9 +1326,11 @@ static void test_download(void) {
     net.answers[3].final_url = "https://release-assets.githubusercontent.com/asset";
     {
         char authenticated[65];
+        memset(authenticated, 'x', sizeof(authenticated));
         bool ok = nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
                                      NULL, zip, sizeof(zip), authenticated, &error);
-        assert(strcmp(authenticated, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824") == 0);
+        assert(authenticated[64] == '\0');
+        assert(memcmp(authenticated, k_good_checksum, 64) == 0);
         assert(net.request_count == 4);
         assert(strcmp(net.requested[0], release.checksum_url) == 0);
         assert(strcmp(net.requested[1], release.signature_url) == 0);

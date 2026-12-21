@@ -1400,16 +1400,45 @@ static const PackageNativeRequest k_native_request = winhttp_open_request;
    at a time, under the redirect rule every host keeps (package_http_open_following). It serves
    the GET-only features (#5102): the update check and download, cover art, the server list, news
    and the cheat database, each behind its own switch. A request with a body is refused. */
+/* The request thread owns the Java answer. Cancellation is checked between
+   bounded JNI calls, so only the request thread closes its answer. */
+struct PackageHttpCancel {
+    int cancelled;
+};
+
+PackageHttpCancel *package_http_cancel_create(void) {
+    return (PackageHttpCancel *)calloc(1u, sizeof(PackageHttpCancel));
+}
+
+void package_http_cancel(PackageHttpCancel *cancel) {
+    if (cancel) __atomic_store_n(&cancel->cancelled, 1, __ATOMIC_SEQ_CST);
+}
+
+void package_http_cancel_destroy(PackageHttpCancel *cancel) {
+    free(cancel);
+}
+
+static bool android_http_cancelled(const PackageHttpCancel *cancel) {
+    return cancel && __atomic_load_n(&cancel->cancelled, __ATOMIC_SEQ_CST) != 0;
+}
+
 typedef struct {
     NkAndroidHttps *answer;
+    const PackageHttpCancel *cancel;
     char location[2048];   /* the size package_http_open_following keeps */
     char url[2048];        /* final_url of a single-hop request */
 } AndroidHop;
 
 static bool android_hop_read(void *context, unsigned char *buffer, size_t capacity,
                              size_t *bytes_read) {
-    return nk_platform_android_https_read(((AndroidHop *)context)->answer, buffer, capacity,
-                                          bytes_read);
+    AndroidHop *hop = (AndroidHop *)context;
+    if (!android_http_cancelled(hop->cancel) &&
+        nk_platform_android_https_read(hop->answer, buffer, capacity, bytes_read) &&
+        !android_http_cancelled(hop->cancel)) {
+        return true;
+    }
+    if (bytes_read) *bytes_read = 0;
+    return false;
 }
 
 static void android_hop_close(void *context) {
@@ -1420,13 +1449,19 @@ static void android_hop_close(void *context) {
 
 static bool android_get_once(void *context, const char *url, const char *user_agent,
                              PackageHttpHop *hop) {
-    (void)context;
+    const PackageHttpCancel *cancel = (const PackageHttpCancel *)context;
+    if (android_http_cancelled(cancel)) return false;
     AndroidHop *state = (AndroidHop *)calloc(1u, sizeof(*state));
     if (!state) return false;
+    state->cancel = cancel;
     if (!nk_platform_android_https_get(url, user_agent, &hop->status, state->location,
                                        sizeof(state->location), &hop->has_content_length,
                                        &hop->content_length, &state->answer)) {
         free(state);
+        return false;
+    }
+    if (android_http_cancelled(cancel)) {
+        android_hop_close(state);
         return false;
     }
     hop->location = state->location[0] ? state->location : NULL;
@@ -1438,8 +1473,9 @@ static bool android_get_once(void *context, const char *url, const char *user_ag
 
 static bool android_open(void *context, const char *url, const char *allowed_hosts,
                          PackageHttpResponse *response) {
-    return package_http_open_following(android_get_once, NULL, (const PackageHttpOptions *)context,
-                                       url, allowed_hosts, response);
+    const PackageHttpOptions *options = (const PackageHttpOptions *)context;
+    return package_http_open_following(android_get_once, options ? options->cancel : NULL,
+                                       options, url, allowed_hosts, response);
 }
 
 /* The request form the news and cheat database use: GET only, since this transport sends no
@@ -1465,7 +1501,7 @@ static bool android_request(void *context, const char *url, const char *allowed_
         if (!android_open(context, url, allowed_hosts, response)) return false;
     } else {
         memset(&hop, 0, sizeof(hop));
-        if (!android_get_once(NULL, url, agent, &hop)) return false;
+        if (!android_get_once(options ? options->cancel : NULL, url, agent, &hop)) return false;
         AndroidHop *state = (AndroidHop *)hop.context;
         snprintf(state->url, sizeof(state->url), "%s", url);
         response->final_url = state->url;
@@ -1493,6 +1529,7 @@ static const PackageNativeRequest k_native_request = NULL;
 
 #if !defined(_WIN32) && !defined(_WIN64)
 
+#if !defined(__ANDROID__)
 /* No native transport, so no request to end. */
 PackageHttpCancel *package_http_cancel_create(void) {
     return NULL;
@@ -1506,7 +1543,9 @@ void package_http_cancel_destroy(PackageHttpCancel *cancel) {
     (void)cancel;
 }
 
-/* The cancel is always NULL here, so a slot's handle is only ever its own to close. */
+#endif
+
+/* A slot's handle is only ever its own to close on these hosts. */
 bool package_http_call_begin(PackageHttpCancel *cancel, PackageHttpCallSlot *slot) {
     (void)cancel;
     return slot && slot->handle && !slot->closed_by_cancel;

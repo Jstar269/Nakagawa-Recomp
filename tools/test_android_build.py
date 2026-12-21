@@ -3539,6 +3539,95 @@ public final class HttpsGetProbe {
 """
 
 
+class AndroidNativeHttpsTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_worker_token_serves_news_and_cheat_db(self) -> None:
+        """Exercise the Android native request with the same token both player jobs require."""
+        with tempfile.TemporaryDirectory(prefix="nk-android-native-https-") as tmp:
+            work = Path(tmp)
+            harness = work / "probe.c"
+            harness.write_text(r'''
+#include "cheat_db.h"
+#include "news.h"
+#include "nk_platform.h"
+#include <assert.h>
+#include <string.h>
+
+struct NkAndroidHttps { bool read; };
+static NkAndroidHttps answer;
+static int opened, closed;
+static const char payload[] = "synthetic response";
+
+bool nk_platform_android_https_get(const char *url, const char *agent, int *status,
+                                   char *location, size_t location_size, bool *has_length,
+                                   uint64_t *length, NkAndroidHttps **out) {
+    (void)location_size;
+    assert((strcmp(url, NK_NEWS_URL) == 0 && strcmp(agent, NK_NEWS_USER_AGENT) == 0) ||
+           (strcmp(url, NK_CHEAT_DB_SOURCES_URL) == 0 && strcmp(agent, NK_CHEAT_DB_USER_AGENT) == 0));
+    ++opened;
+    answer.read = false;
+    *status = 200;
+    location[0] = '\0';
+    *has_length = true;
+    *length = sizeof(payload) - 1;
+    *out = &answer;
+    return true;
+}
+
+bool nk_platform_android_https_read(NkAndroidHttps *hop, unsigned char *buf, size_t capacity,
+                                    size_t *size) {
+    assert(hop == &answer && capacity >= sizeof(payload));
+    *size = hop->read ? 0 : sizeof(payload) - 1;
+    memcpy(buf, payload, *size);
+    hop->read = true;
+    return true;
+}
+
+void nk_platform_android_https_close(NkAndroidHttps *hop) {
+    assert(hop == &answer);
+    ++closed;
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    bool news = strcmp(argv[1], "news") == 0;
+    const char *url = news ? NK_NEWS_URL : NK_CHEAT_DB_SOURCES_URL;
+    const char *host = news ? NK_NEWS_HOST : NK_CHEAT_DB_HOST;
+    PackageHttpOptions options = {news ? NK_NEWS_USER_AGENT : NK_CHEAT_DB_USER_AGENT,
+                                  package_http_cancel_create()};
+    assert(options.cancel && "Android native worker requires a cancellation token");
+    PackageHttpResponse response;
+    assert(package_builder_native_transport_request(&options, url, host, "GET", NULL, NULL, 0,
+                                                     &response));
+    assert(opened == 1 && response.http_status == 200 && strcmp(response.final_url, url) == 0);
+    unsigned char bytes[sizeof(payload)];
+    size_t size;
+    assert(response.read(response.context, bytes, sizeof(bytes), &size));
+    assert(size == sizeof(payload) - 1 && memcmp(bytes, payload, size) == 0);
+    assert(response.read(response.context, bytes, sizeof(bytes), &size) && size == 0);
+    package_http_cancel(options.cancel);
+    assert(!response.read(response.context, bytes, sizeof(bytes), &size) && size == 0);
+    response.close(response.context);
+    assert(!package_builder_native_transport_request(&options, url, host, "GET", NULL, NULL, 0,
+                                                      &response));
+    assert(opened == 1 && closed == 1);
+    package_http_cancel_destroy(options.cancel);
+    return 0;
+}
+''', encoding="utf-8")
+            player = ROOT / "src" / "player"
+            program = work / "probe"
+            subprocess.run(["cc", "-std=gnu11", "-D__ANDROID__", "-ffunction-sections",
+                            "-fdata-sections", "-I", str(ROOT / "src" / "core"),
+                            "-I", str(player), str(player / "package_builder.c"), str(harness),
+                            "-Wl,--gc-sections", "-o", str(program)], check=True, timeout=60)
+            for feature in ("news", "cheat-db"):
+                with self.subTest(feature=feature):
+                    ran = subprocess.run([str(program), feature], cwd=work, check=False,
+                                         capture_output=True, text=True, timeout=10)
+                    self.assertEqual(ran.returncode, 0, ran.stderr)
+
+
 class AndroidHttpsGetTests(unittest.TestCase):
     """HttpsGet, the Android player's one-request HTTPS client (#5102), run with the host JDK
     against a scripted connection: nothing touches the network."""
@@ -3835,6 +3924,9 @@ _APP_UPDATE_STUBS = {
 
 class AndroidAppUpdateTests(unittest.TestCase):
     """Run the real installer worker with scripted bytes and platform callbacks on a host JVM."""
+
+    work: Path
+    java: list[str]
 
     @classmethod
     def setUpClass(cls) -> None:
