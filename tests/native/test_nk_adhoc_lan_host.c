@@ -1245,7 +1245,7 @@ static void test_slow_pdp_reader(void) {
 }
 
 /* Takes every datagram waiting on a real client's PDP socket: each must come from MAC_A's port
- * 0x5000, carry the next round in its first four bytes and `peer` in its fifth. */
+ * 0x5000, carry the next round in its first three bytes and `peer` in its fifth. */
 static void take_rounds(NkAdhocTransport *t, int h, uint8_t peer, unsigned *got, unsigned *wrong) {
     static uint8_t buf[NK_RELAY_PDP_MAX];
     for (;;) {
@@ -1270,7 +1270,7 @@ static void take_rounds(NkAdhocTransport *t, int h, uint8_t peer, unsigned *got,
 static void test_one_slow_peer_of_three(void) {
     NkLanHostLimits lim;
     memset(&lim, 0, sizeof lim);
-    lim.slow_ms = 300u;
+    lim.slow_ms = 1000u; /* many rounds, so a host that holds the sender meanwhile shows */
     lim.data_frames_per_s = 1000000u;
     lim.data_bytes_per_s = 0x7fffffffu;
     Rig r;
@@ -1302,7 +1302,8 @@ static void test_one_slow_peer_of_three(void) {
     const uint8_t *to[3] = {MAC_B, MAC_C, MAC_D};
     unsigned rounds = 0u, send_failed = 0u, after_close = 0u;
     unsigned got[2] = {0u, 0u}, wrong[2] = {0u, 0u};
-    const uint64_t end = test_now_ms() + 3000u;
+    unsigned had[2] = {0u, 0u}, idle[2] = {0u, 0u}, most_idle = 0u; /* rounds without a datagram */
+    const uint64_t end = test_now_ms() + 10000u;
     /* Rounds until the sleeper is disconnected, and twenty more after it. */
     while (test_now_ms() < end && after_close < 20u) {
         msg[0] = (uint8_t)rounds;
@@ -1316,16 +1317,24 @@ static void test_one_slow_peer_of_three(void) {
         rig_pump(&r);
         take_rounds(t[1], ph[1], 0u, &got[0], &wrong[0]);
         take_rounds(t[2], ph[2], 1u, &got[1], &wrong[1]);
+        for (unsigned k = 0u; k < 2u; k++) {
+            idle[k] = got[k] == had[k] ? idle[k] + 1u : 0u;
+            had[k] = got[k];
+            if (idle[k] > most_idle) most_idle = idle[k];
+        }
         if (stats(&r).closed_slow > 0u) after_close++;
         test_sleep_ms(1u);
     }
     SPIN_UNTIL(&r,
                (take_rounds(t[1], ph[1], 0u, &got[0], &wrong[0]), take_rounds(t[2], ph[2], 1u, &got[1], &wrong[1]),
-                got[0] == rounds && got[1] == rounds),
+                got[0] == rounds && got[1] == rounds &&
+                    stats(&r).pdp_delivered + stats(&r).pdp_dropped_full + stats(&r).pdp_no_receiver == 3u * rounds),
                2000u);
     const NkLanHostStats s = stats(&r);
     CHECK(send_failed == 0u, "the sender's %u sends all succeed (%u failed)", 3u * rounds, send_failed);
     CHECK(s.pdp_dropped_full > 0u, "datagrams to the receiver that never reads are dropped (%u)", s.pdp_dropped_full);
+    CHECK(most_idle <= 8u, "Two and Three keep receiving while the third is full (%u rounds without a datagram)",
+          most_idle);
     CHECK(s.closed_slow == 1u, "the receiver that never reads is disconnected (%u)", s.closed_slow);
     CHECK(got[0] == rounds && wrong[0] == 0u, "Two gets all %u datagrams in order (%u, %u wrong)", rounds, got[0],
           wrong[0]);
