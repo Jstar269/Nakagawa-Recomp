@@ -3411,7 +3411,8 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
 static uint32_t pgd_setup_error(SrPgdError cause, int asynchronous) {
     static const char *const names[SR_PGD_ERROR_COUNT] = {
         "PGD_HEADER_INVALID", "PGD_MAC_MISMATCH", "PGD_KEY_WRONG", "PGD_TRUNCATED",
-        "PGD_CONTEXT_REQUIRED", "PGD_SETUP_UNAVAILABLE", "PGD_DISC_REQUIRED", "PGD_KEY_INVALID"
+        "PGD_CONTEXT_REQUIRED", "PGD_SETUP_UNAVAILABLE", "PGD_DISC_REQUIRED", "PGD_KEY_INVALID",
+        "EDATA_NOT_DATA", "EDATA_SOURCE_UNSUPPORTED"
     };
     static atomic_uint reported;
     const uint32_t error = 0x80510204u;
@@ -3583,6 +3584,84 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
         return 0x80010086;  /* SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED */
     }
     }
+}
+
+/* sceNpDrmEdataSetupKey's failures (#5124). Like a PGD setup failure, each reaches the guest as
+ * the invalid-header error, which PPSSPP's sceNpDrmEdataSetupKey passes on from the PGD ioctl
+ * (PPSSPP-derived, not PSP-measured), and is named once per cause. */
+static uint32_t edata_setup_error(SrPgdError cause) {
+    static const char *const names[SR_PGD_ERROR_COUNT] = {
+        "EDATA_HEADER_INVALID", "EDATA_MAC_MISMATCH", "EDATA_KEY_WRONG", "EDATA_TRUNCATED",
+        "EDATA_CONTEXT_REQUIRED", "EDATA_SETUP_UNAVAILABLE", "EDATA_DISC_REQUIRED",
+        "EDATA_KEY_INVALID", "EDATA_NOT_DATA", "EDATA_SOURCE_UNSUPPORTED"
+    };
+    static atomic_uint reported;
+    const uint32_t error = 0x80510204u;
+    unsigned bit = 1u << cause;
+    if (!(atomic_fetch_or_explicit(&reported, bit, memory_order_relaxed) & bit))
+        fprintf(stderr, "SEMANTIC_BOUNDARY: %s: sceNpDrmEdataSetupKey (0x%08x)\n",
+                names[cause], error);
+    return error;
+}
+
+/* sceNpDrmEdataSetupKey(fd) (#5124): a PSP-EDAT file the game opened is decrypted in memory, the
+ * way a disc PGD file is, and nothing decrypted is written. The file is a 0x90-byte "\0PSPEDAT"
+ * header and then a PGD whose version key comes from its own MAC_70, as PPSSPP's
+ * sceNpDrmEdataSetupKey opens it (the 0x04100002/0x04100001 ioctl pair with no key):
+ * PPSSPP-derived, not PSP-measured. From PPSSPP too: a file without the magic is left as it is
+ * and the call returns 0, and an EDAT needs the game to have set its licensee key first
+ * (0x80550901). Unlike PPSSPP, an EDAT that wraps no PGD stops by name instead of being read
+ * as plain bytes. The ciphertext comes only from the game's own disc member or a Memory Stick
+ * file opened read-only; console-bound PGD stops as EDATA_CONTEXT_REQUIRED. */
+uint32_t hle_io_edata_setup(uint32_t fd, int licensee_key_set) {
+    uint32_t raw_error = hle_io_raw_fd_boundary(fd, IO_RAW_BOUNDARY_IOCTL, "sceNpDrmEdataSetupKey");
+    if (raw_error != 0u) return raw_error;
+    if (!hle_fd_is_file(fd)) return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
+    Fd *f = &s_fds[fd];
+    if (f->kind != FD_KIND_FILE) return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
+    if (f->async.state == IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_ASYNC_BUSY;
+    const int stored_bytes = !f->archive_vfs && !f->enhancement_data && !f->flash0 && !f->raw_umd;
+    const int disc_member = stored_bytes && f->on_umd && !f->host;
+    const int host_file = stored_bytes && f->host;
+    const int memory_stick = host_file && !f->on_umd && strchr(f->guest_path, ':') &&
+                             sr_ms0_classify(f->guest_path, NULL) == SR_MS0_OWNED;
+    /* Only a file stored as it is, on the disc or on the host, can be looked at; anything else
+     * (an archive member, rewritten enhancement data, the font device) is named rather than
+     * guessed to be plain. A host file served in place of a disc member is read for its magic,
+     * but it is not decrypted below. */
+    if (!disc_member && !host_file) return edata_setup_error(SR_PGD_EDATA_SOURCE);
+    /* The stored size, also when an earlier setup left the decrypted view on the descriptor. */
+    const uint32_t stored = f->pgd ? sr_pgd_member_size(f->pgd) : f->size;
+    uint8_t head[SR_EDATA_PROBE_BYTES];
+    if (stored < 8u) return 0u;
+    if (hle_io_pgd_read_at(f, 0u, head, 8u) != 8) return edata_setup_error(SR_PGD_TRUNCATED);
+    if (!sr_pgd_is_edata(head, 8u)) return 0u;
+    if (!licensee_key_set) {
+        static atomic_flag noted = ATOMIC_FLAG_INIT;
+        if (!atomic_flag_test_and_set_explicit(&noted, memory_order_relaxed))
+            fprintf(stderr, "SEMANTIC_BOUNDARY: EDATA_LICENSEE_KEY_UNSET: sceNpDrmEdataSetupKey "
+                            "before sceNpDrmSetLicenseeKey (0x80550901)\n");
+        return 0x80550901u;
+    }
+    if (!disc_member && (!memory_stick || f->writable))
+        return edata_setup_error(SR_PGD_EDATA_SOURCE);
+    if (!sr_pgd_keys_available()) return edata_setup_error(SR_PGD_SETUP_UNAVAILABLE);
+    if (stored < sizeof(head) ||
+        hle_io_pgd_read_at(f, 0u, head, (uint32_t)sizeof(head)) != (int)sizeof(head))
+        return edata_setup_error(SR_PGD_TRUNCATED);
+    SrPgdError error;
+    SrPgd *p = sr_pgd_open_edata(head, stored, NULL, &error);
+    nk_secure_zero(head, sizeof(head));
+    if (!p) return edata_setup_error(error);
+    sr_pgd_free(f->pgd);
+    f->pgd = p;
+    f->size = sr_pgd_data_size(p);
+    f->off = 0;
+    static atomic_flag announced = ATOMIC_FLAG_INIT;
+    if (!atomic_flag_test_and_set_explicit(&announced, memory_order_relaxed))
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: PSP-EDAT setup "
+                        "(sceNpDrmEdataSetupKey)\n");
+    return 0u;
 }
 
 #ifdef SR_HLE_THREAD_SELFTEST

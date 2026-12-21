@@ -4553,7 +4553,7 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
  * only to the window the live surface was made from, which that surface keeps alive
  * (frame_rate_window, #5089), and is sent again when the rate changes and when a new surface
  * replaces the old one (#360). SDL 3.4.22 has no call for it, so it is the NDK's, found at run time
- * because the project's minSdk is 29. A zero return means the system took the request, not that
+ * because a title library links for API 29. A zero return means the system took the request, not that
  * the display switched: dumpsys shows the mode.
  *
  * Performance hint. An APerformanceHint session (Android 13, API 33; no permission) for this
