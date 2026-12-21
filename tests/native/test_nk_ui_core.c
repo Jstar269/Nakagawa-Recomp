@@ -1405,65 +1405,101 @@ static int test_pointer_hover_and_press(void) {
     return 1;
 }
 
-/* One switch, its state `on`, drawn at `now`: the left edge of its knob in the frame, or -1. */
-static float draw_switch_knob(NkUi *ui, double now, bool on) {
-    const NkUiDrawList *draw;
-    const NkUiId knob = nk_ui_child_id(nk_ui_child_id(40u, 4u), 1u);
-    nk_ui_begin(ui, now);
-    (void)nk_ui_toggle(ui, 40u, NULL, on, 0u);
-    draw = nk_ui_end(ui);
+/* What a frame draws of switch 40: its knob's left edge (-1 for none), and the knob's, the
+   track's and the track edge's colours (0 for no edge). */
+typedef struct {
+    float knob;
+    uint32_t dot;
+    uint32_t track;
+    uint32_t edge;
+} SwitchLook;
+
+static SwitchLook switch_look(const NkUiDrawList *draw, NkUiId id) {
+    const NkUiId track = nk_ui_child_id(id, 4u);
+    SwitchLook look = {-1.0f, 0u, 0u, 0u};
     for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
-        if (draw->cmd[i].element_id == knob && draw->cmd[i].kind == NK_UI_DRAW_RECTANGLE) {
-            return draw->cmd[i].bounds[0];
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->element_id == nk_ui_child_id(track, 1u) && cmd->kind == NK_UI_DRAW_RECTANGLE) {
+            look.knob = cmd->bounds[0];
+            look.dot = cmd->rgba_pm;
+        } else if (cmd->element_id == track) {
+            if (cmd->kind == NK_UI_DRAW_RECTANGLE) look.track = cmd->rgba_pm;
+            if (cmd->kind == NK_UI_DRAW_BORDER) look.edge = cmd->rgba_pm;
         }
     }
-    return -1.0f;
+    return look;
 }
 
-/* #5338: a switch's knob slides to its new end over NK_UI_MOTION_FAST instead of jumping; a
-   switch that first appears, and any under Reduce motion, is at its end at once. */
+/* Switch 40, its state `on`, drawn at `now`; shown false draws a frame without it. */
+static SwitchLook draw_switch(NkUi *ui, double now, bool on, bool shown) {
+    nk_ui_begin(ui, now);
+    if (shown) (void)nk_ui_toggle(ui, 40u, NULL, on, 0u);
+    return switch_look(nk_ui_end(ui), 40u);
+}
+
+static float draw_switch_knob(NkUi *ui, double now, bool on) {
+    return draw_switch(ui, now, on, true).knob;
+}
+
+/* #5338: a switch's knob slides to its new end over NK_UI_MOTION_FAST instead of jumping, and
+   the colours follow it; a switch that first appears, one that stands for something else, and
+   any under Reduce motion, is at its end at once. */
 static int test_switch_slides(void) {
     NkUiTextBackend fixed = nk_ui_text_fixed();
     NkUiConfig config;
     NkUiPrefs prefs;
     NkUi *ui;
-    float off;
-    float on;
-    float half;
+    SwitchLook off;
+    SwitchLook on;
+    SwitchLook half;
+    float before;
     memset(&config, 0, sizeof(config));
     config.host = NK_UI_HOST_LAUNCHER;
     config.text = &fixed;
     ui = nk_ui_create(&config);
     CHECK(ui != NULL, "create switch context");
     set_test_window(ui);
-    off = draw_switch_knob(ui, 10.0, false);
-    (void)draw_switch_knob(ui, 10.01, false);
-    CHECK(off >= 0.0f && !nk_ui_in_motion(ui), "an Off switch rests at its start");
-    CHECK(draw_switch_knob(ui, 10.02, true) == off && nk_ui_in_motion(ui),
+    (void)draw_switch(ui, 10.0, false, true);
+    off = draw_switch(ui, 10.01, false, true);
+    CHECK(off.knob >= 0.0f && off.edge != 0u && !nk_ui_in_motion(ui), "an Off switch rests at its start");
+    CHECK(draw_switch_knob(ui, 10.02, true) == off.knob && nk_ui_in_motion(ui),
           "turned On, the knob starts from where it was");
-    half = draw_switch_knob(ui, 10.02 + NK_UI_MOTION_FAST / 2.0, true);
-    CHECK(half > off && nk_ui_in_motion(ui), "half way, the knob is on its way");
-    on = draw_switch_knob(ui, 10.02 + NK_UI_MOTION_FAST * 2.0, true);
-    CHECK(on > half && !nk_ui_in_motion(ui), "then it rests at the On end");
+    half = draw_switch(ui, 10.02 + NK_UI_MOTION_FAST / 2.0, true, true);
+    CHECK(half.knob > off.knob && nk_ui_in_motion(ui), "half way, the knob is on its way");
+    on = draw_switch(ui, 10.02 + NK_UI_MOTION_FAST * 2.0, true, true);
+    CHECK(on.knob > half.knob && on.edge == 0u && !nk_ui_in_motion(ui), "then it rests at the On end");
+    CHECK(fabsf(half.knob - (off.knob + (on.knob - off.knob) * 0.875f)) <= 0.5f,
+          "half the time takes it seven eighths of the way: Clay's ease-out");
+    CHECK(half.dot != off.dot && half.dot != on.dot, "half way, the knob's colour is between its ends'");
+    CHECK(half.track != off.track && half.track != on.track,
+          "half way, the track's colour is between its ends'");
+    CHECK(half.edge != 0u && half.edge != off.edge && half.edge != half.track,
+          "half way, the track's edge is between its own colour and the track's");
     /* Turned back in mid-slide, the knob turns from where it is. */
-    (void)draw_switch_knob(ui, 11.0, false);
-    half = draw_switch_knob(ui, 11.0 + NK_UI_MOTION_FAST / 2.0, false);
-    CHECK(half > off && half < on, "turned Off, it slides back");
-    CHECK(draw_switch_knob(ui, 11.0 + NK_UI_MOTION_FAST * 0.75, true) < on &&
-              nk_ui_in_motion(ui),
-          "turned On again in mid-slide, it does not jump to its end");
-    CHECK(draw_switch_knob(ui, 12.0, true) == on && !nk_ui_in_motion(ui), "and rests at On");
+    (void)draw_switch(ui, 11.0, false, true);
+    before = draw_switch_knob(ui, 11.0 + NK_UI_MOTION_FAST * 0.2, false);
+    CHECK(before > off.knob && before < on.knob, "turned Off, it slides back");
+    CHECK(draw_switch_knob(ui, 11.0 + NK_UI_MOTION_FAST * 0.2, true) == before && nk_ui_in_motion(ui),
+          "turned On again in mid-slide, it starts from where it was");
+    CHECK(draw_switch_knob(ui, 12.0, true) == on.knob && !nk_ui_in_motion(ui), "and rests at On");
+    CHECK(draw_switch_knob(ui, 12.5, false) == on.knob && draw_switch_knob(ui, 12.5, true) == on.knob,
+          "changed and changed back at one time, it stays where it was");
+    CHECK(draw_switch_knob(ui, 13.0, true) == on.knob && !nk_ui_in_motion(ui), "and rests there");
+    /* Off the page for a frame, then back in the other state. */
+    (void)draw_switch(ui, 13.1, false, false);
+    CHECK(draw_switch_knob(ui, 13.2, false) == off.knob && !nk_ui_in_motion(ui),
+          "a switch that comes back is at its end at once");
     memset(&prefs, 0, sizeof(prefs));
     prefs.reduce_motion = true;
     nk_ui_set_prefs(ui, &prefs);
-    CHECK(draw_switch_knob(ui, 13.0, false) == off && !nk_ui_in_motion(ui),
+    CHECK(draw_switch_knob(ui, 14.0, true) == on.knob && !nk_ui_in_motion(ui),
           "Reduce motion: the knob is at its new end in the first frame");
     nk_ui_destroy(ui);
     /* A switch that first appears On is drawn at its end. */
     ui = nk_ui_create(&config);
     CHECK(ui != NULL, "create a second switch context");
     set_test_window(ui);
-    CHECK(draw_switch_knob(ui, 20.0, true) == on && !nk_ui_in_motion(ui),
+    CHECK(draw_switch_knob(ui, 20.0, true) == on.knob && !nk_ui_in_motion(ui),
           "a switch that first appears On is at its end at once");
     nk_ui_destroy(ui);
     return 1;

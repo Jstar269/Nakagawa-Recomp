@@ -55,6 +55,7 @@ typedef struct {
 #define NK_UI_TOGGLE_SLIDES 64u
 typedef struct {
     NkUiId id;
+    uint32_t subject;       /* what the switch stood for (nk_ui_toggle_subject), 0 by default */
     bool on;                /* the state the knob is moving to, or rests at */
     float from;             /* where the knob was when the slide began */
     double start_s;         /* when the slide began */
@@ -181,6 +182,8 @@ struct NkUi {
     NkUiToggleSlide toggle_slides[NK_UI_TOGGLE_SLIDES];
     size_t toggle_slide_count;
     bool toggle_sliding;    /* a switch is still sliding in this frame */
+    NkUiId toggle_subject_id;   /* the switch nk_ui_toggle_subject last named, and its subject */
+    uint32_t toggle_subject;
     /* The launcher's backdrop (nk_ui_backdrop): its picture, how far it has faded
        in (0-1, before easing), whether it is shown, and whether this frame drew it. */
     struct {
@@ -1878,14 +1881,29 @@ bool nk_ui_prompt_glyph_in(NkUi *ui, NkUiId id, NkUiPromptStyle style, NkUiPromp
 #define NK_UI_TOGGLE_HEIGHT 26.0f
 #define NK_UI_TOGGLE_KNOB 20.0f
 
-/* Where switch `id`'s knob is drawn this frame, from 0 (Off) to 1 (On). A switch that changes
-   state while on screen slides to its new end over NK_UI_MOTION_FAST with Clay's ease-out; one
-   that first appears, and any under Reduce motion, is drawn at its end at once. */
+void nk_ui_toggle_subject(NkUi *ui, NkUiId id, uint32_t subject) {
+    if (ui == NULL) return;
+    ui->toggle_subject_id = id;
+    ui->toggle_subject = subject;
+}
+
+/* Where a switch's knob is at now_s, from 0 (Off) to 1 (On), with Clay's ease-out. */
+static float nk_ui_toggle_slide_at(const NkUiToggleSlide *slide, double now_s) {
+    const float end = slide->on ? 1.0f : 0.0f;
+    const double t = (now_s - slide->start_s) / NK_UI_MOTION_FAST;
+    double rest;
+    if (!slide->sliding || !(t < 1.0)) return end;
+    rest = t > 0.0 ? 1.0 - t : 1.0;
+    return slide->from + (end - slide->from) * (float)(1.0 - rest * rest * rest);
+}
+
+/* Where switch `id`'s knob is drawn this frame. A switch that changes state while on screen
+   slides to its new end over NK_UI_MOTION_FAST, from where its knob is (it may be in mid-slide);
+   one that first appears, one that stands for something else than in the last frame
+   (nk_ui_toggle_subject), and any under Reduce motion, is drawn at its end at once. */
 static float nk_ui_toggle_position(NkUi *ui, NkUiId id, bool on) {
+    const uint32_t subject = ui->toggle_subject_id == id ? ui->toggle_subject : 0u;
     NkUiToggleSlide *slide = NULL;
-    float target = on ? 1.0f : 0.0f;
-    float from;
-    double t;
     size_t i;
     for (i = 0u; i < ui->toggle_slide_count; ++i) {
         if (ui->toggle_slides[i].id == id) {
@@ -1895,44 +1913,29 @@ static float nk_ui_toggle_position(NkUi *ui, NkUiId id, bool on) {
     }
     if (slide == NULL) {
         if (ui->toggle_slide_count == NK_UI_TOGGLE_SLIDES) {
-            return target;
+            return on ? 1.0f : 0.0f;
         }
         slide = &ui->toggle_slides[ui->toggle_slide_count++];
-        memset(slide, 0, sizeof(*slide));
         slide->id = id;
+        slide->subject = subject;
         slide->on = on;
-        slide->from = target;
+        slide->sliding = false;
+    } else if (slide->subject != subject) {
+        slide->subject = subject;
+        slide->on = on;
+        slide->sliding = false;
     } else if (slide->on != on) {
-        /* A change in mid-slide starts from where the knob is now. */
-        float now = target == 1.0f ? 0.0f : 1.0f;
-        if (slide->sliding && !ui->prefs.reduce_motion) {
-            t = (ui->now_s - slide->start_s) / NK_UI_MOTION_FAST;
-            if (t > 0.0 && t < 1.0) {
-                double rest = 1.0 - t;
-                float eased = (float)(1.0 - rest * rest * rest);
-                float was = slide->on ? 1.0f : 0.0f;
-                now = slide->from + (was - slide->from) * eased;
-            }
-        }
+        slide->from = nk_ui_toggle_slide_at(slide, ui->now_s);
         slide->on = on;
-        slide->from = now;
         slide->start_s = ui->now_s;
         slide->sliding = true;
     }
     slide->seen = true;
-    if (!slide->sliding || ui->prefs.reduce_motion) {
+    if (ui->prefs.reduce_motion || !((ui->now_s - slide->start_s) / NK_UI_MOTION_FAST < 1.0)) {
         slide->sliding = false;
-        return target;
     }
-    t = (ui->now_s - slide->start_s) / NK_UI_MOTION_FAST;
-    if (!(t < 1.0)) {
-        slide->sliding = false;
-        return target;
-    }
-    ui->toggle_sliding = true;
-    from = slide->from;
-    t = t > 0.0 ? 1.0 - t : 1.0;
-    return from + (target - from) * (float)(1.0 - t * t * t);
+    if (slide->sliding) ui->toggle_sliding = true;
+    return nk_ui_toggle_slide_at(slide, ui->now_s);
 }
 
 void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool disabled) {

@@ -16854,6 +16854,55 @@ static PlayerUiAction activate_cheats_button(NkUiId id, const PlayerUiCheatsMode
     return result;
 }
 
+/* #5338: the next page of cheats reuses the rows' ids. Each switch there is at its own cheat's
+   end in the first frame, and a cheat switched on that page still slides. */
+static void test_cheats_page_turn_slides_nothing(void) {
+    PlayerUiCheatsRow rows[2][PLAYER_UI_CHEATS_ROW_CAP];
+    NkUiConfig config = {0};
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiCheatsModel cheats = {0};
+    const NkUiDrawList *draw;
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the Cheats pages");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (size_t i = 0u; i < PLAYER_UI_CHEATS_ROW_CAP; ++i) {
+        const bool on = i % 2u == 0u;
+        rows[0][i] = (PlayerUiCheatsRow){"Synthetic cheat", on ? "On" : "Off", NULL, on, true};
+        rows[1][i] = (PlayerUiCheatsRow){"Synthetic cheat", on ? "Off" : "On", NULL, !on, true};
+    }
+    cheats.title = "Synthetic Untested Fixture";
+    cheats.switch_on = true;
+    cheats.row_count = PLAYER_UI_CHEATS_ROW_CAP;
+    cheats.total = 2u * PLAYER_UI_CHEATS_ROW_CAP;
+    cheats.logical_width = 1280.0f;
+    cheats.logical_height = 800.0f;
+    for (size_t page = 0u; page < 3u; ++page) {   /* the first page, Next, Previous */
+        cheats.rows = rows[page % 2u];
+        cheats.first_row = page % 2u * PLAYER_UI_CHEATS_ROW_CAP;
+        nk_ui_begin(ui, 1.0 + (double)page);
+        (void)player_ui_screen_cheats(ui, &cheats);
+        draw = end_frame(ui);
+        for (size_t i = 0u; i < PLAYER_UI_CHEATS_ROW_CAP; ++i) {
+            check_switch(draw, (NkUiId)(PLAYER_UI_ID_CHEATS_ROW_BASE + (NkUiId)i), cheats.rows[i].on, false,
+                         nk_ui_density(ui));
+        }
+        /* The first frame of the page can move the focus ring, so motion is asked a frame later. */
+        nk_ui_begin(ui, 1.5 + (double)page);
+        (void)player_ui_screen_cheats(ui, &cheats);
+        (void)end_frame(ui);
+        CHECK(!nk_ui_in_motion(ui), "a turned page rests");
+    }
+    rows[0][0].on = false;
+    nk_ui_begin(ui, 4.0);
+    (void)player_ui_screen_cheats(ui, &cheats);
+    (void)end_frame(ui);
+    CHECK(nk_ui_in_motion(ui), "a cheat switched on its page slides");
+    nk_ui_destroy(ui);
+}
+
 static unsigned cheats_op(PlayerUiAction action) {
     return action.kind == PLAYER_UI_ACTION_CHEATS ? (unsigned)action.primary : 0u;
 }
@@ -19961,6 +20010,7 @@ int main(int argc, char **argv) {
     test_remove_from_library();
     test_saves_dialog();
     test_cheats_panel();
+    test_cheats_page_turn_slides_nothing();
     test_cheats_lead_bounds_the_file_name();
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();
