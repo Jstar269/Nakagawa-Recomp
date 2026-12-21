@@ -272,38 +272,76 @@ class TestThirdPartyComponentInventory(unittest.TestCase):
             with self.subTest(holder=holder):
                 self.assertIn(holder, notices)
 
+    def test_pcre2_pacman_ownership_uses_the_installed_version(self) -> None:
+        package = "mingw-w64-ucrt-x86_64-pcre2"
+        notice = ROOT / "third_party/licenses/PCRE2.txt"
+        for version, filename in (("10.49-1", "LICENCE.md"), ("10.50-2", "LICENSE.md")):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                toolchain = root / "ucrt64"
+                installed = root / "var/lib/pacman/local" / f"{package}-{version}"
+                installed.mkdir(parents=True)
+                (installed / "desc").write_text(
+                    f"%NAME%\n{package}\n\n%VERSION%\n{version}\n", encoding="utf-8",
+                )
+                rel = f"share/licenses/pcre2/{filename}"
+                (installed / "files").write_text(
+                    f"%FILES%\nucrt64/bin/libpcre2-8-0.dll\nucrt64/{rel}\n", encoding="utf-8",
+                )
+                license_path = toolchain / rel
+                license_path.parent.mkdir(parents=True)
+                license_path.write_bytes(notice.read_bytes())
+                self._check_pacman_ownership(toolchain)
+
     def test_recorded_pacman_package_owns_the_dll_and_its_license_text(self) -> None:
         """The named MSYS2 package, where installed, really carries the DLL and toolchain_license_rel."""
         toolchain_root = package_notices.resolve_toolchain_root()
         if toolchain_root is None:
             self.skipTest("no MSYS2 toolchain on this host")
+        self._check_pacman_ownership(toolchain_root)
+
+    def _check_pacman_ownership(self, toolchain_root: Path) -> None:
         local_db = toolchain_root.parent / "var" / "lib" / "pacman" / "local"
         if not local_db.is_dir():
             self.skipTest("the toolchain has no pacman database")
-        owned: dict[str, set[str]] = {}
+        owned: dict[str, tuple[str, set[str]]] = {}
         for entry in local_db.iterdir():
             desc, files = entry / "desc", entry / "files"
             if not desc.is_file() or not files.is_file():
                 continue
-            name = re.search(r"%NAME%\n([^\n]+)", desc.read_text(encoding="utf-8", errors="replace"))
-            if name:
-                owned[name.group(1).strip()] = set(files.read_text(encoding="utf-8", errors="replace").split())
+            metadata = desc.read_text(encoding="utf-8", errors="replace")
+            name = re.search(r"%NAME%\n([^\n]+)", metadata)
+            version = re.search(r"%VERSION%\n([^\n]+)", metadata)
+            if name and version:
+                owned[name.group(1).strip()] = (
+                    version.group(1).strip(),
+                    set(files.read_text(encoding="utf-8", errors="replace").lower().split()),
+                )
         prefix = toolchain_root.name + "/"
         checked = 0
         for dll_name, record in self.data["native"]["dlls"].items():
             package = record.get("pacman_package")
-            matches = [files for name, files in owned.items()
+            matches = [installed for name, installed in owned.items()
                        if package and re.fullmatch(rf"mingw-w64-[a-z0-9_]+-x86_64-{re.escape(package)}", name)]
             if not matches:
                 continue
-            files = {path.lower() for path in matches[0]}
-            with self.subTest(dll=dll_name, package=package):
+            version, files = matches[0]
+            with self.subTest(dll=dll_name, package=package, version=version):
                 checked += 1
                 self.assertIn((prefix + "bin/" + dll_name).lower(), files)
                 for entry in record.get("license_texts", []):
                     rel = entry.get("toolchain_license_rel")
-                    if rel:
-                        self.assertIn((prefix + rel).lower(), files)
+                    if not rel:
+                        continue
+                    # PCRE2 10.49-1 shipped the same notice under its old spelling.
+                    if package == "pcre2" and version == "10.49-1":
+                        rel = Path(rel).with_name("LICENCE.md").as_posix()
+                    self.assertIn((prefix + rel).lower(), files)
+                    if package == "pcre2":
+                        self.assertEqual(
+                            hashlib.sha256((toolchain_root / rel).read_bytes()).hexdigest(),
+                            entry["sha256"],
+                        )
         if not checked:
             self.skipTest("none of the recorded MSYS2 packages is installed on this host")
 
