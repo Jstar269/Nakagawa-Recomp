@@ -20663,7 +20663,8 @@ static int coherence_run_tile_texture_shared_rows(void) {
  *     them, so no frame after the first writes anything back. With the declared size tested, every
  *     strip was submitted and read back.
  *   later: the second primitive of a state reads a sibling's newer pixels, the first does not; into
- *     another target, then into the texture's own.
+ *     another target, then into the texture's own. Then the guest reads the sibling between the two,
+ *     which writes it back to VRAM but not yet into the texture's image.
  *   edges: a sibling owns one pixel. In the first or last column or row of the texels read, it is
  *     written back and the draw shows it; one pixel further out, nothing is written back. Linear
  *     filtering reads a texel more only off the texel centres; a repeated or clamped coordinate
@@ -20748,6 +20749,19 @@ static int coherence_run_tile_texture_read_box(void) {
                         "%06x)\n", name, how, own ? "the texture's target" : "another target", ok, got, want);
                 bad = 1;
             }
+        }
+
+        ok = ok && tch_fill(sibling, 30, 60, 8, 8, tch_colour(3, 2)) && submit_pending();
+        tch_sample_shared_rows(other, a);
+        ok = ok && tch_quad(tri, 80, 140, 8, 8, 10, 10);
+        want = tch_colour(3, 2) & 0xffffffu;
+        const uint32_t read = ok ? MEM_R32(0x04000000u + sibling + (64u * 512u + 34u) * 4u) & 0xffffffu : 0u;
+        ok = ok && tch_quad(tri, 100, 140, 8, 8, 158, 60) && submit_pending();
+        got = ok ? MEM_R32(0x04000000u + other + (144u * 512u + 104u) * 4u) & 0xffffffu : 0u;
+        if (read != want || got != want) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL later, %s, after a guest read: drawn=%d, read %06x, pixel "
+                    "%06x (want %06x)\n", name, how, ok, read, got, want);
+            bad = 1;
         }
 
         for (uint32_t e = 0; ok && e < sizeof edge / sizeof *edge; e++) {
