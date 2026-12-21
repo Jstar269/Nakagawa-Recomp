@@ -11380,7 +11380,7 @@ static void test_online_play_text_is_never_cut(void) {
     {
         /* #4954: a build that cannot download the list says so on the card, whole, in place
            of the sentence that names the list's host (the case above). */
-        static const char *const shipped[] = {"This version can't", "the one that came"};
+        static const char *const shipped[] = {"This version can't", "the list that came"};
         g_online_play_list_downloadable = false;
         g_flow_text_size_pct = 150;
         CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540,
