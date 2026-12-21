@@ -2211,8 +2211,8 @@ errors. Failures returned by the startup check worker go to the developer log.
 
 On Linux (Experimental until it has run on a real Linux desktop) the check and the download make the same
 requests to the same hosts through the system's libcurl, which the player loads when the first request is made
-(`libcurl.so.4`, or Debian's `libcurl-gnutls.so.4`). The player looks in the standard system library
-directories, including the loader's architecture-specific library directory on glibc. If either file is
+(`libcurl.so.4`, or Debian's `libcurl-gnutls.so.4`). The player follows system library symlinks and
+loads the file only if it resolves to a standard system library directory. If either file is
 beside the executable, the player refuses the request before loading libcurl and asks you to remove the copy
 and restart. If the system library is missing, the player starts as usual and the Updates page offers the
 release page. libcurl checks the server's certificate and host name against the system's trust store. The

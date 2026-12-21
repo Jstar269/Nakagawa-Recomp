@@ -3569,7 +3569,80 @@ static void test_install_listed_names(void) {
 }
 #endif
 
+#ifdef NK_TEST_CURL_ORIGIN
+static const char k_curl_candidate[] = "/lib/libcurl.so.4";
+static const char k_curl_system_target[] = "/usr/lib/libcurl.so.4.8.0";
+static bool g_check_curl_origin;
+static char g_curl_symlink[NATIVE_TEST_PATH_MAX + 32];
+static unsigned g_curl_candidate_resolutions;
+static unsigned g_curl_open_attempts;
+static char g_curl_open_path[NATIVE_TEST_PATH_MAX];
+
+bool __real_nk_platform_real_path(const char *path, char *out, size_t cap);
+void *__real_dlopen(const char *path, int flags);
+
+bool __wrap_nk_platform_real_path(const char *path, char *out, size_t cap) {
+    if (!g_check_curl_origin) return __real_nk_platform_real_path(path, out, cap);
+    if (strcmp(path, k_curl_candidate) != 0) return false;
+    ++g_curl_candidate_resolutions;
+    if (g_curl_symlink[0]) {
+        assert(__real_nk_platform_real_path(g_curl_symlink, out, cap));
+        return true;
+    }
+    assert(sizeof(k_curl_system_target) <= cap);
+    memcpy(out, k_curl_system_target, sizeof(k_curl_system_target));
+    return true;
+}
+
+void *__wrap_dlopen(const char *path, int flags) {
+    if (!g_check_curl_origin) return __real_dlopen(path, flags);
+    ++g_curl_open_attempts;
+    assert(path && strlen(path) < sizeof(g_curl_open_path));
+    strcpy(g_curl_open_path, path);
+    return NULL;
+}
+
+static void test_curl_resolved_origin(const char *origin) {
+    bool outside = strcmp(origin, "outside") == 0;
+    assert(outside || strcmp(origin, "system") == 0);
+    if (outside) {
+        char target[NATIVE_TEST_PATH_MAX + 32];
+        FILE *file;
+        native_test_create_root("update-curl-origin");
+        snprintf(target, sizeof(target), "%s/plain-file", native_test_get_root());
+        snprintf(g_curl_symlink, sizeof(g_curl_symlink), "%s/soname-link", native_test_get_root());
+        file = fopen(target, "wb");
+        assert(file && fclose(file) == 0);
+        assert(symlink("plain-file", g_curl_symlink) == 0);
+    }
+    /* Substitute only the candidate's resolution. Capture all load attempts before
+       the system loader runs, so the same check is safe on the uncorrected code. */
+    g_check_curl_origin = true;
+    assert(package_http_curl_system() == NULL);
+    if (outside) {
+        assert(g_curl_open_attempts == 0 && "non-system libcurl reached dlopen");
+    } else {
+        assert(g_curl_open_attempts == 1 && strcmp(g_curl_open_path, k_curl_system_target) == 0 &&
+               "only the canonical system filename may reach dlopen");
+    }
+    assert(g_curl_candidate_resolutions == 1);
+    if (outside) {
+        NkUpdateCheckResult result;
+        NkUpdateError error;
+        assert(!nk_update_check(NULL, NULL, NULL, "0.1.0", &result, &error));
+        assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
+    }
+    printf("[UPDATE_CHECK_TEST] resolved libcurl origin (%s): PASS\n", origin);
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef NK_TEST_CURL_ORIGIN
+    if (argc == 3 && strcmp(argv[1], "--curl-origin") == 0) {
+        test_curl_resolved_origin(argv[2]);
+        return 0;
+    }
+#endif
     if (argc == 2 && strcmp(argv[1], "--refuse-local-curl") == 0) {
         NkUpdateCheckResult result;
         NkUpdateError error;

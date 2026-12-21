@@ -833,6 +833,13 @@ endif()
 add_test(NAME update_check_test COMMAND test_update_check)
 set_tests_properties(update_check_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(test_update_check PRIVATE NK_TEST_CURL_ORIGIN)
+    target_link_options(test_update_check PRIVATE
+        -Wl,--wrap=nk_platform_real_path -Wl,--wrap=dlopen)
+    foreach(origin IN ITEMS outside system)
+        add_test(NAME update_check_test_curl_origin_${origin}
+            COMMAND test_update_check --curl-origin ${origin})
+    endforeach()
     # Match the release player's RUNPATH. A constructor makes any load of the
     # synthetic sidecar fail immediately, before a request can leave the process.
     set_target_properties(test_update_check PROPERTIES BUILD_RPATH "$ORIGIN")

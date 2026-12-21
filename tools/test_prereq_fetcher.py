@@ -2196,15 +2196,20 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         assert names is not None
         self.assertEqual(re.findall(r'"([^"]*)"', names.group(1)),
                          ["libcurl.so.4", "libcurl-gnutls.so.4"])
-        # The fixed absolute path bypasses the player's RUNPATH and the environment's library path.
+        # Literal system paths let the transport resolve and check the origin before
+        # loading libcurl, outside the player's RUNPATH and the environment's library path.
         directories = re.search(r"k_system_dirs\[\]\s*=\s*\{([^}]*)\}", impl)
         self.assertIsNotNone(directories)
         assert directories is not None
         self.assertEqual(re.findall(r'"([^"]*)"', directories.group(1)),
-                         ["/usr/$LIB", "/$LIB", "/usr/lib", "/lib"])
+                         ["/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu",
+                          "/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu",
+                          "/usr/lib64", "/lib64", "/usr/lib", "/lib"])
         self.assertRegex(impl, r'snprintf\(path,\s*sizeof\(path\),\s*"%s/%s",\s*'
                                r"k_system_dirs\[j\],\s*k_curl_names\[i\]\)")
-        self.assertRegex(impl, r"dlopen\(path,\s*RTLD_NOW\s*\|\s*RTLD_LOCAL\)")
+        self.assertRegex(impl, r"if \(!nk_platform_real_path\(path, resolved, sizeof\(resolved\)\) \|\|\s*"
+                               r"!curl_system_path_allowed\(resolved\)\) continue;\s*"
+                               r"library = dlopen\(resolved, RTLD_NOW \| RTLD_LOCAL\);")
         for path in sorted((REPO_ROOT / "src").rglob("*")):
             if path.is_file() and path.suffix in NETWORK_EGRESS_SCOPES[0][1]:
                 self.assertNotRegex(path.read_text(encoding="utf-8", errors="replace"),

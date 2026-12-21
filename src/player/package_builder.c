@@ -1577,6 +1577,27 @@ bool package_http_curl_bind(PackageCurlApi *api,
 
 #if PACKAGE_HTTP_SYSTEM_CURL
 static const char *const k_curl_names[] = {"libcurl.so.4", "libcurl-gnutls.so.4"};
+/* Use literal directories so the candidate can be resolved before dlopen. The
+   same list constrains the resolved parent; a link cannot make another directory trusted. */
+static const char *const k_system_dirs[] = {
+#if defined(__x86_64__) && !defined(__ILP32__)
+    "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu",
+#elif defined(__aarch64__)
+    "/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu",
+#endif
+    "/usr/lib64", "/lib64", "/usr/lib", "/lib"
+};
+
+static bool curl_system_path_allowed(const char *resolved) {
+    const char *basename = strrchr(resolved, '/');
+    if (!basename) return false;
+    size_t parent_len = (size_t)(basename - resolved);
+    for (size_t i = 0; i < sizeof(k_system_dirs) / sizeof(k_system_dirs[0]); i++) {
+        if (strlen(k_system_dirs[i]) == parent_len &&
+            memcmp(resolved, k_system_dirs[i], parent_len) == 0) return true;
+    }
+    return false;
+}
 
 static void *curl_system_symbol(void *library, const char *symbol) {
     return dlsym(library, symbol);
@@ -1588,7 +1609,6 @@ typedef enum {
 } CurlSystemState;
 
 static CurlSystemState curl_system_load(PackageCurlApi *api) {
-    static const char *const k_system_dirs[] = {"/usr/$LIB", "/$LIB", "/usr/lib", "/lib"};
     char executable[PATH_MAX];
     char *basename;
 
@@ -1606,15 +1626,17 @@ static CurlSystemState curl_system_load(PackageCurlApi *api) {
         if (errno != ENOENT) return CURL_SYSTEM_MISSING;
     }
 
-    /* A pathname bypasses both the executable's RUNPATH and LD_LIBRARY_PATH for
-       libcurl itself. glibc expands $LIB to its ABI directory (including Debian
-       multiarch); the plain lib directories also cover loaders without that token. */
+    /* Resolve distro soname links first. Open only the approved absolute filename,
+       outside the loader's RUNPATH and LD_LIBRARY_PATH search for libcurl itself. */
     for (size_t i = 0; i < sizeof(k_curl_names) / sizeof(k_curl_names[0]); i++) {
         for (size_t j = 0; j < sizeof(k_system_dirs) / sizeof(k_system_dirs[0]); j++) {
             char path[64];
+            char resolved[PATH_MAX];
             void *library;
             snprintf(path, sizeof(path), "%s/%s", k_system_dirs[j], k_curl_names[i]);
-            library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+            if (!nk_platform_real_path(path, resolved, sizeof(resolved)) ||
+                !curl_system_path_allowed(resolved)) continue;
+            library = dlopen(resolved, RTLD_NOW | RTLD_LOCAL);
             if (!library) continue;
             if (package_http_curl_bind(api, curl_system_symbol, library) &&
                 api->global_init((long)NK_CURL_GLOBAL_DEFAULT) == 0) return CURL_SYSTEM_BOUND;
