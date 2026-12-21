@@ -1408,6 +1408,70 @@ static int test_pointer_hover_and_press(void) {
 /* A button's hover fill eases in over NK_UI_MOTION_FAST: half way through it
    is neither the resting fill nor the hover fill, and nk_ui says it is still
    moving; then it is the hover fill and still. Reduce motion cuts it. */
+/* One switch, its state `on`, drawn at `now`: the left edge of its knob in the frame, or -1. */
+static float draw_switch_knob(NkUi *ui, double now, bool on) {
+    const NkUiDrawList *draw;
+    const NkUiId knob = nk_ui_child_id(nk_ui_child_id(40u, 4u), 1u);
+    nk_ui_begin(ui, now);
+    (void)nk_ui_toggle(ui, 40u, NULL, on, 0u);
+    draw = nk_ui_end(ui);
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        if (draw->cmd[i].element_id == knob && draw->cmd[i].kind == NK_UI_DRAW_RECTANGLE) {
+            return draw->cmd[i].bounds[0];
+        }
+    }
+    return -1.0f;
+}
+
+/* #5338: a switch's knob slides to its new end over NK_UI_MOTION_FAST instead of jumping; a
+   switch that first appears, and any under Reduce motion, is at its end at once. */
+static int test_switch_slides(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUiPrefs prefs;
+    NkUi *ui;
+    float off;
+    float on;
+    float half;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create switch context");
+    set_test_window(ui);
+    off = draw_switch_knob(ui, 10.0, false);
+    (void)draw_switch_knob(ui, 10.01, false);
+    CHECK(off >= 0.0f && !nk_ui_in_motion(ui), "an Off switch rests at its start");
+    CHECK(draw_switch_knob(ui, 10.02, true) == off && nk_ui_in_motion(ui),
+          "turned On, the knob starts from where it was");
+    half = draw_switch_knob(ui, 10.02 + NK_UI_MOTION_FAST / 2.0, true);
+    CHECK(half > off && nk_ui_in_motion(ui), "half way, the knob is on its way");
+    on = draw_switch_knob(ui, 10.02 + NK_UI_MOTION_FAST * 2.0, true);
+    CHECK(on > half && !nk_ui_in_motion(ui), "then it rests at the On end");
+    /* Turned back in mid-slide, the knob turns from where it is. */
+    (void)draw_switch_knob(ui, 11.0, false);
+    half = draw_switch_knob(ui, 11.0 + NK_UI_MOTION_FAST / 2.0, false);
+    CHECK(half > off && half < on, "turned Off, it slides back");
+    CHECK(draw_switch_knob(ui, 11.0 + NK_UI_MOTION_FAST * 0.75, true) < on &&
+              nk_ui_in_motion(ui),
+          "turned On again in mid-slide, it does not jump to its end");
+    CHECK(draw_switch_knob(ui, 12.0, true) == on && !nk_ui_in_motion(ui), "and rests at On");
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.reduce_motion = true;
+    nk_ui_set_prefs(ui, &prefs);
+    CHECK(draw_switch_knob(ui, 13.0, false) == off && !nk_ui_in_motion(ui),
+          "Reduce motion: the knob is at its new end in the first frame");
+    nk_ui_destroy(ui);
+    /* A switch that first appears On is drawn at its end. */
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create a second switch context");
+    set_test_window(ui);
+    CHECK(draw_switch_knob(ui, 20.0, true) == on && !nk_ui_in_motion(ui),
+          "a switch that first appears On is at its end at once");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
 static int test_hover_fill_eases(void) {
     NkUiTextBackend fixed = nk_ui_text_fixed();
     const NkUiTheme *theme = nk_ui_theme_n1();
@@ -3738,7 +3802,7 @@ int main(int argc, char **argv) {
         !test_draw_clips_nest() || !test_draw_text_runs_reused() ||
         !test_modal_card_floats() || !test_focus_ring_floats() ||
         !test_focus_ring_moves() || !test_focus_ring_waits_for_keys_after_touch() ||
-        !test_prompt_bar_is_tappable_in_touch_mode() || !test_hover_fill_eases() || !test_tab_rule_slides() ||
+        !test_prompt_bar_is_tappable_in_touch_mode() || !test_hover_fill_eases() || !test_switch_slides() || !test_tab_rule_slides() ||
         !test_wait_follows_motion() || !test_art_fades_in() ||
         !test_backdrop_rests_and_fades() ||
         !test_layout_debug() || !test_pointer_state_once_a_frame() ||
