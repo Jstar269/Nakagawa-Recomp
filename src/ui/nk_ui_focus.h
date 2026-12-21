@@ -103,6 +103,11 @@ bool nk_ui_focus_register(NkUiFocusGraph *graph, const NkUiFocusEntry *entry);
 /* Names where a left and a right move from `id`, registered this frame, land (0: by
    position). Returns false when `id` is not registered. */
 bool nk_ui_focus_link_beside(NkUiFocusGraph *graph, NkUiId id, NkUiId left, NkUiId right);
+/* Names an element, such as the card `id` sits in, that a scroll bringing `id` into view shows
+   with it: the whole context where it fits `id`'s container, else `id` and as much of the
+   context above it as fits. The context's rect is read at nk_ui_focus_place. Returns false
+   when `id` is not registered this frame, or the frame already names 16 contexts. */
+bool nk_ui_focus_reveal_with(NkUiFocusGraph *graph, NkUiId id, NkUiId context);
 bool nk_ui_focus_register_scroller(NkUiFocusGraph *graph, const NkUiFocusScroller *scroller);
 /* After a layout: each entry and scroller takes the rect the layout gave it,
    and each scroller its scroll offset and content height, so moves made before

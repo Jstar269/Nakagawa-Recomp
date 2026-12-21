@@ -810,6 +810,79 @@ static int test_place_follows_a_moved_focus(void) {
     return 1;
 }
 
+/* #4521: a card's buttons bring the card into view with them. The page (300) is 200 px tall
+   and scrolled to 400 of its 1000; the card (500) starts 100 px above the page's edge and its
+   two buttons (501, 502) are on screen at its foot. card_top sets the card's top in the page's
+   content: 300 for a card that fits, 0 for one taller than the page. */
+static float g_context_card_top;
+
+static bool context_rect(void *user, NkUiId id, NkUiRect *rect) {
+    (void)user;
+    switch (id) {
+        case 300u: *rect = (NkUiRect){0.0f, 0.0f, 600.0f, 200.0f}; return true;
+        case 500u: *rect = (NkUiRect){0.0f, g_context_card_top - 400.0f, 600.0f,
+                                      460.0f - g_context_card_top}; return true;
+        case 501u: *rect = (NkUiRect){10.0f, 20.0f, 150.0f, 40.0f}; return true;
+        case 502u: *rect = (NkUiRect){170.0f, 20.0f, 150.0f, 40.0f}; return true;
+        case 503u: *rect = (NkUiRect){10.0f, 150.0f, 150.0f, 40.0f}; return true;
+        default: return false;
+    }
+}
+
+static bool context_scroll(void *user, NkUiId id, float *scroll_y, float *content_h) {
+    (void)user;
+    if (id != 300u) return false;
+    *scroll_y = 400.0f;
+    *content_h = 1000.0f;
+    return true;
+}
+
+static void context_frame(NkUiFocusGraph *g, bool named) {
+    NkUiFocusScroller page = {300u, {0.0f, 0.0f, 600.0f, 200.0f}, 0.0f, 400.0f, 600.0f, 1000.0f, 0u};
+    nk_ui_focus_begin_frame(g);
+    (void)nk_ui_focus_register_scroller(g, &page);
+    reg(g, 501u, 10.0f, 20.0f, 150.0f, 40.0f, NK_UI_FOCUS_DEFAULT, NK_UI_SCOPE_ROOT, 300u);
+    reg(g, 502u, 170.0f, 20.0f, 150.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 300u);
+    reg(g, 503u, 10.0f, 150.0f, 150.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 300u);
+    if (named) {
+        (void)nk_ui_focus_reveal_with(g, 501u, 500u);
+        (void)nk_ui_focus_reveal_with(g, 502u, 500u);
+    }
+    nk_ui_focus_place(g, context_rect, context_scroll, NULL);
+    nk_ui_focus_end_frame(g);
+}
+
+static int test_focus_shows_its_context(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    CHECK(g != NULL, "create graph");
+    g_context_card_top = 300.0f;
+    context_frame(g, false);
+    CHECK(nk_ui_focus_set(g, 503u) && nk_ui_focus_move(g, NK_UI_DIR_UP) == 501u,
+          "up from the control under the card reaches its first button");
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "without a context, a button on screen needs no scroll");
+    context_frame(g, true);
+    CHECK(nk_ui_focus_set(g, 503u) && nk_ui_focus_move(g, NK_UI_DIR_UP) == 501u,
+          "the same move with the card named");
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroller == 300u && r.scroll_y == 300.0f,
+          "the page scrolls up to the card's top");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 502u &&
+              nk_ui_focus_take_scroll(g, &r) && r.scroll_y == 300.0f,
+          "the second button shows the card too");
+    /* A card taller than the page: the button stays whole with as much of the card above it
+       as fits, its foot at the page's edge. */
+    g_context_card_top = 0.0f;
+    context_frame(g, true);
+    CHECK(nk_ui_focus_set(g, 503u) && nk_ui_focus_move(g, NK_UI_DIR_UP) == 501u,
+          "up again with a tall card");
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroll_y == 260.0f,
+          "a tall card shows its last 200 px, the button among them");
+    CHECK(!nk_ui_focus_reveal_with(g, 999u, 500u) && !nk_ui_focus_reveal_with(g, 501u, 501u),
+          "a context needs a registered entry other than itself");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
 static int test_scroll_into_view(void) {
     NkUiFocusGraph *g = nk_ui_focus_graph_create();
     NkUiFocusScrollRequest r;
@@ -2491,7 +2564,7 @@ int main(int argc, char **argv) {
     }
     if (!test_grid() || !test_no_default_entry() || !test_owns_horizontal() ||
         !test_pointer_only_and_named_neighbours() || !test_named_beside() ||
-        !test_ragged_row() || !test_scroll_into_view() || !test_scroll_into_view_shows_the_ring() ||
+        !test_ragged_row() || !test_scroll_into_view() || !test_focus_shows_its_context() || !test_scroll_into_view_shows_the_ring() ||
         !test_place_follows_the_layout() || !test_place_follows_a_moved_focus() ||
         !test_nested_scrollers() || !test_scroller_showing_no_control() ||
         !test_nested_scroller_hides_its_list() || !test_dialog_trap_and_scope_memory() || !test_tab_cycle_and_repair() ||

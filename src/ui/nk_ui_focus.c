@@ -22,6 +22,17 @@
 /* Layouts after a focus change that bring the focused entry into view again: the one the
    change itself shapes, and the one after the scroll that answers it. */
 #define NK_UI_FOCUS_REVEAL_FRAMES 2
+/* Entries a frame may name a context for (nk_ui_focus_reveal_with). */
+#define NK_UI_FOCUS_MAX_CONTEXTS 16
+
+/* An entry whose scroll into view shows a larger element around it too: a card's heading and
+   text with its buttons (#4521). rect is where the last layout put the context. */
+typedef struct {
+    NkUiId id;
+    NkUiId context;
+    NkUiRect rect;
+    bool placed;
+} NkUiFocusContext;
 
 struct NkUiFocusGraph {
     NkUiFocusEntry *entries;
@@ -46,6 +57,8 @@ struct NkUiFocusGraph {
     NkUiId placed;
     NkUiRect placed_rect;
     bool placed_shown;
+    NkUiFocusContext contexts[NK_UI_FOCUS_MAX_CONTEXTS];
+    size_t context_count;
 };
 
 static size_t nk_ui_focus_reveal(const NkUiFocusGraph *graph, NkUiId id,
@@ -298,10 +311,40 @@ void nk_ui_focus_set_reveal_margin(NkUiFocusGraph *graph, float margin) {
     graph->reveal_margin = isfinite(margin) && margin > 0.0f ? margin : 0.0f;
 }
 
-/* Entry idx's rect with the reveal margin around it: what a scroll into view shows. */
+/* Entry idx's rect with the reveal margin around it: what a scroll into view shows. An entry
+   with a context (nk_ui_focus_reveal_with) shows the context with it, or, where both do not
+   fit its container, the entry and as much of the context above it as fits. */
 static NkUiRect nk_ui_focus_reveal_rect(const NkUiFocusGraph *graph, long idx) {
     NkUiRect rect = graph->entries[idx].rect;
     float m = graph->reveal_margin;
+    size_t i;
+    for (i = 0; i < graph->context_count; ++i) {
+        const NkUiFocusContext *c = &graph->contexts[i];
+        const NkUiFocusScroller *s;
+        float x0, y0, x1, y1;
+        if (c->id != graph->entries[idx].id || !c->placed) {
+            continue;
+        }
+        x0 = fminf(rect.x, c->rect.x);
+        y0 = fminf(rect.y, c->rect.y);
+        x1 = fmaxf(rect.x + rect.w, c->rect.x + c->rect.w);
+        y1 = fmaxf(rect.y + rect.h, c->rect.y + c->rect.h);
+        s = nk_ui_focus_scroller(graph->scrollers, graph->scroller_count,
+                                 graph->entries[idx].scroller);
+        if (s != NULL) {
+            /* The entry stays whole: the context below it gives way first, then from its top. */
+            float room = s->viewport.h - 2.0f * m;
+            if (y1 - y0 > room) {
+                y1 = rect.y + rect.h;
+                if (y1 - y0 > room) y0 = fminf(rect.y, y1 - room);
+            }
+        }
+        rect.x = x0;
+        rect.y = y0;
+        rect.w = x1 - x0;
+        rect.h = y1 - y0;
+        break;
+    }
     rect.x -= m;
     rect.y -= m;
     rect.w += m * 2.0f;
@@ -324,6 +367,7 @@ void nk_ui_focus_begin_frame(NkUiFocusGraph *graph) {
     }
     graph->count = 0;
     graph->scroller_count = 0;
+    graph->context_count = 0;
 }
 
 bool nk_ui_focus_register(NkUiFocusGraph *graph, const NkUiFocusEntry *entry) {
@@ -356,6 +400,29 @@ bool nk_ui_focus_link_beside(NkUiFocusGraph *graph, NkUiId id, NkUiId left, NkUi
     }
     graph->entries[at].left = left;
     graph->entries[at].right = right;
+    return true;
+}
+
+bool nk_ui_focus_reveal_with(NkUiFocusGraph *graph, NkUiId id, NkUiId context) {
+    size_t i;
+    if (graph == NULL || id == 0u || context == 0u || context == id ||
+        nk_ui_focus_find(graph->entries, graph->count, id) < 0) {
+        return false;
+    }
+    for (i = 0; i < graph->context_count; ++i) {
+        if (graph->contexts[i].id == id) {
+            graph->contexts[i].context = context;
+            graph->contexts[i].placed = false;
+            return true;
+        }
+    }
+    if (graph->context_count == NK_UI_FOCUS_MAX_CONTEXTS) {
+        return false;
+    }
+    graph->contexts[graph->context_count].id = id;
+    graph->contexts[graph->context_count].context = context;
+    graph->contexts[graph->context_count].placed = false;
+    ++graph->context_count;
     return true;
 }
 
@@ -486,6 +553,14 @@ void nk_ui_focus_place(NkUiFocusGraph *graph,
         NkUiRect rect;
         if (rect_of(user, graph->entries[i].id, &rect) && nk_ui_focus_rect_valid(rect)) {
             graph->entries[i].rect = rect;
+        }
+    }
+    for (i = 0; i < graph->context_count; ++i) {
+        NkUiRect rect;
+        graph->contexts[i].placed = rect_of(user, graph->contexts[i].context, &rect) &&
+                                    nk_ui_focus_rect_valid(rect);
+        if (graph->contexts[i].placed) {
+            graph->contexts[i].rect = rect;
         }
     }
     /* Where this layout put the focused entry in its content, before the scrollers take

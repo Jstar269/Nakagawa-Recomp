@@ -9442,6 +9442,65 @@ static const NkUiDrawList *offer_frames(NkUi *ui, FlowCase which, int width, int
     return draw;
 }
 
+/* #4521: with the page scrolled so the Try Ace card's heading and text are above the view and
+   only its buttons show, focus on either button scrolls the page back until the whole card is
+   in view, as far as the window allows. Failing-before: focus on a button that was already on
+   screen moved nothing, so the card's words stayed out of view. */
+static void test_ace_offer_buttons_bring_their_card_into_view(void) {
+    static const struct { int w; int h; int text; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const NkUiId buttons[] = {PLAYER_UI_ID_TITLE_TURN_ON_ACE, PLAYER_UI_ID_TITLE_ACE_NOT_NOW};
+    const NkUiId body_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u);
+    const NkUiId card_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00007Cu);
+    const int text_size = g_flow_text_size_pct;
+    bool exercised = false;
+    for (size_t k = 0u; k < sizeof(sizes) / sizeof(sizes[0]); ++k) {
+        for (size_t b = 0u; b < sizeof(buttons) / sizeof(buttons[0]); ++b) {
+            NkUi *ui = NULL;
+            NkUiRect card;
+            NkUiRect body;
+            NkUiRect button;
+            NkUiScrollState state;
+            const NkUiDrawList *draw;
+            float top;
+            g_flow_text_size_pct = sizes[k].text;
+            (void)flow_case_layout(FLOW_PAGE_ACE_OFFER, sizes[k].w, sizes[k].h, &ui);
+            if (ui == NULL || !nk_ui_element_rect(ui, card_id, &card) ||
+                !nk_ui_element_rect(ui, body_id, &body) ||
+                !nk_ui_scroll_state(ui, body_id, &state)) {
+                CHECK(false, "the Try Ace card and the page body are laid out");
+                if (ui != NULL) nk_ui_destroy(ui);
+                continue;
+            }
+            top = card.y - body.y;
+            if (state.max_offset <= top) {
+                /* This page cannot scroll the card's top out of view at this size. */
+                nk_ui_destroy(ui);
+                continue;
+            }
+            /* The page at its end: the card's top above the view, its buttons on screen. */
+            draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, sizes[k].w, sizes[k].h,
+                                state.max_offset, false);
+            CHECK(draw != NULL && !offer_card_whole(draw) &&
+                      nk_ui_element_rect(ui, buttons[b], &button) && button.y >= body.y,
+                  "scrolled to its end, the page shows the offer's buttons but not its heading");
+            nk_ui_focus(ui, buttons[b]);
+            draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, sizes[k].w, sizes[k].h, -1.0f, false);
+            draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, sizes[k].w, sizes[k].h, -1.0f, false);
+            CHECK(draw != NULL && nk_ui_focused(ui) == buttons[b] && offer_card_whole(draw) &&
+                      nk_ui_element_rect(ui, card_id, &card) &&
+                      nk_ui_element_rect(ui, body_id, &body) && card.y >= body.y - 0.5f &&
+                      card.y + card.h <= body.y + body.h + 0.5f &&
+                      player_ui_title_offer_seen(ui, draw, true),
+                  "focus on a button of the offer brings the whole card into view");
+            exercised = true;
+            nk_ui_destroy(ui);
+        }
+    }
+    CHECK(exercised, "at least one size scrolls the card's heading out of view");
+    g_flow_text_size_pct = text_size;
+}
+
 /* #4505 review: the one-time Try Ace card counts as seen (player_ui_title_offer_seen) only
    when a frame drew all of it inside the page's visible body, with no dialog over it, in a
    window the player can see: never for a frame of another page, a card scrolled partly or
@@ -19854,6 +19913,7 @@ int main(int argc, char **argv) {
     test_enhanced_row_with_nine_values();
     test_prompt_bar_stays_whole();
     test_ace_offer_counts_only_when_seen();
+    test_ace_offer_buttons_bring_their_card_into_view();
     test_game_page_text_is_never_cut();
     test_online_play_text_is_never_cut();
     test_news_card();

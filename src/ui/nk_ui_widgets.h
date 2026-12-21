@@ -30,6 +30,10 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
    nearest control that way, as usual), on the same terms as up and down above: two columns
    of rows pair a row with the one beside it even where a wrapped name sets them unevenly. */
 void nk_ui_focus_beside(NkUi *ui, NkUiId id, NkUiId left, NkUiId right);
+/* After `id` registers this frame, names an element around it, such as its card, that focus
+   on `id` brings into view with it: the whole element where the window allows, else `id` and
+   as much of the element above it as fits (#4521). */
+void nk_ui_focus_shows(NkUi *ui, NkUiId id, NkUiId context);
 bool nk_ui_button_focused(const NkUi *ui, NkUiId id);
 /* The pointer is over control `id` and was the last input (a key or a pad button
    hides hover until the pointer moves). A control under a dialog, or a disabled

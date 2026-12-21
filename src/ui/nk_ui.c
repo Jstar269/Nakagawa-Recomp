@@ -2534,6 +2534,12 @@ void nk_ui_focus_beside(NkUi *ui, NkUiId id, NkUiId left, NkUiId right) {
     }
 }
 
+void nk_ui_focus_shows(NkUi *ui, NkUiId id, NkUiId context) {
+    if (ui != NULL && ui->focus_graph != NULL) {
+        (void)nk_ui_focus_reveal_with(ui->focus_graph, id, context);
+    }
+}
+
 bool nk_ui_button_focused(const NkUi *ui, NkUiId id) {
     return ui != NULL && ui->focused == id;
 }
