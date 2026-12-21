@@ -337,8 +337,13 @@ static void test_ace(void) {
     model.texdump_note = NULL;
     model.texdump = 2;
     model.texdump_saved = 540u;
-    CHECK(frame_has_text(ui, &state, &model, "On: 540 files saved to your user data folder."),
-          "the row counts the files saved while the dump is on");
+    {
+        char saving[160];
+        (void)snprintf(saving, sizeof(saving), NK_UI_EN_OVERLAY_SETTINGS_TEXDUMP_SAVING, 540ull,
+                       NK_UI_EN_OVERLAY_SETTINGS_TEXDUMP_FILES);
+        CHECK(frame_has_text(ui, &state, &model, saving),
+              "the row counts the files saved while the dump is on");
+    }
     model.texdump_saved = 1u;
     CHECK(frame_has_text(ui, &state, &model, "On: 1 file saved"), "one file is a file");
     model.texdump_saved = 540u;
@@ -1321,7 +1326,7 @@ static void test_developer_gate(void) {
     }
     model.profile = NULL;
     nk_overlay_go(&state, NK_OVERLAY_SCREEN_PROFILE, 0u);
-    CHECK(frame_has_text(ui, &state, &model, "No interval has closed yet."),
+    CHECK(frame_has_text(ui, &state, &model, NK_UI_EN_OVERLAY_PROFILE_EMPTY),
           "profile: no counters yet says so");
     nk_ui_destroy(ui);
 }
@@ -1467,7 +1472,7 @@ static void test_vram_captures(void) {
     CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_VRAM_CAPTURE,
           "capture: the Capture row comes first when captures exist");
     CHECK(frame_has_text(ui, &state, &model, "Live") &&
-              frame_has_text(ui, &state, &model, "as the guest would read it"),
+              frame_has_text(ui, &state, &model, "as the game would read it"),
           "capture: VRAM now reads Live, with the live footnote");
     action = frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
     CHECK(action.kind == NK_OVERLAY_ACT_VRAM_VIEW && state.vram.capture == 1 &&
@@ -1475,7 +1480,7 @@ static void test_vram_captures(void) {
               state.vram.view.addr == 0x04000000u,
           "capture: right on CAPTURE moves to the first capture, on the same source");
     CHECK(frame_has_text(ui, &state, &model, "VBLANK 120") &&
-              frame_has_text(ui, &state, &model, "captured at that VBLANK"),
+              frame_has_text(ui, &state, &model, "captured at that frame"),
           "capture: the row names the capture's VBLANK, and the footnote says it is captured");
     action = frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
     CHECK(action.kind == NK_OVERLAY_ACT_VRAM_VIEW && state.vram.capture == 2 &&

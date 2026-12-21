@@ -36,7 +36,9 @@
  * control character are refused. Traffic is plain TCP: anyone on the same network can read it.
  *
  * The host is single-threaded: one thread calls every function of one host. nk_lan_host_pump does
- * a bounded amount of non-blocking work and returns; call it often (every few milliseconds). */
+ * a bounded amount of non-blocking work and returns (NK_LAN_HOST_FRAMES_PER_PUMP below, and a
+ * receive buffer is read through an offset rather than shifted per packet, #5062); call it often
+ * (every few milliseconds). */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -57,6 +59,11 @@ extern "C" {
 #define NK_LAN_HOST_MAX_PTP_PENDING 16u    /* PTP connects waiting on one listener */
 #define NK_LAN_HOST_LOBBY_TX_CAP (16u * 1024u)  /* bytes queued to one lobby connection */
 #define NK_LAN_HOST_DATA_TX_CAP (128u * 1024u)  /* bytes queued to one data connection */
+/* What one nk_lan_host_pump relays, across every data connection: PDP datagrams and PTP blocks,
+ * and their bytes (a frame is taken while any of the bytes are left, so the largest always
+ * passes). What is over waits, in order, for the next pump. */
+#define NK_LAN_HOST_FRAMES_PER_PUMP 1024u
+#define NK_LAN_HOST_BYTES_PER_PUMP (1024u * 1024u)
 
 /* Timeouts and rates; a zero field takes the default in brackets. */
 typedef struct NkLanHostLimits {
@@ -149,6 +156,15 @@ size_t nk_lan_host_local_addresses(NkLanHostAddress *out, size_t cap);
  * for a peer elsewhere. NULL restores the real address. */
 typedef uint32_t (*NkLanHostPeerAddrHook)(uint32_t real_addr, uint16_t real_port, void *ctx);
 void nk_lan_host_set_peer_addr_hook_for_test(NkLanHostPeerAddrHook fn, void *ctx);
+
+/* Tests only: the host's own work. rx_bytes_moved counts the bytes moved inside receive buffers
+ * since start; frames_last_pump counts the PDP datagrams and PTP blocks the last pump took from
+ * its budget. */
+typedef struct NkLanHostWorkForTest {
+    uint64_t rx_bytes_moved;
+    uint32_t frames_last_pump;
+} NkLanHostWorkForTest;
+void nk_lan_host_work_for_test(const NkLanHost *host, NkLanHostWorkForTest *out);
 #endif
 
 #ifdef __cplusplus

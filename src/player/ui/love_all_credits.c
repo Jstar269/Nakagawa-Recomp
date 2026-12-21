@@ -105,7 +105,7 @@ const LoveAllCredit g_love_all_credits[] = {
      "the Linux Foundation and its contributors (the SPDX project)"},
     {LOVE_ALL_ENTRY, "NIST ACVP SLH-DSA test vectors",
      "the National Institute of Standards and Technology"},
-    {LOVE_ALL_ENTRY, "Inno Setup 6.7.3",
+    {LOVE_ALL_ENTRY, "Inno Setup 7.1.1",
      "Jordan Russell and Martijn Laan"},
     {LOVE_ALL_ENTRY, "LLVM 21.1.8",
      "the LLVM Project"},

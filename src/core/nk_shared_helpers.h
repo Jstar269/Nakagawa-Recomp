@@ -277,6 +277,14 @@ NkSavedataEvent nk_savedata_event_parse(const char *line, char *name, size_t nam
                                         unsigned long *refused);
 
 
+/* Local play's room (#4747): the runtime writes the first line when the room it hosts opens and
+ * the second when it closes, so the player says "this device hosts the room" only while it does.
+ * A line may carry the " t_ns=<digits>" suffix nk_shared_boot_event_vwrite adds. */
+#define NK_LOCAL_PLAY_ROOM_OPEN_EVENT "BOOT_EVENT phase=local_play_room state=open"
+#define NK_LOCAL_PLAY_ROOM_CLOSED_EVENT "BOOT_EVENT phase=local_play_room state=closed"
+/* 1 for the open line, 0 for the closed line, -1 for any other line. */
+int nk_local_play_room_event_parse(const char *line);
+
 /* What the GPU GE renderer, while it runs, hands to the software renderer instead of drawing it
  * (#2151), in the order of ge_gpu.h's GEGPU_FALLBACK_* reasons (ge_gpu.h checks that they
  * agree). When one of them costs enough for long enough (the rule below), the runtime reports
