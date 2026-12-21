@@ -1471,6 +1471,13 @@ static bool ui_test_sample_badge(NkUiImage *out, unsigned index, bool locked, bo
     return nk_ui_image_decode_png(png, at, &limits, out) == NK_UI_IMAGE_OK;
 }
 
+static void ui_test_tools_progress(PlayerApp *app) {
+    /* Hold the download between bootstrap and fetch. No network or child. */
+    player_app_prereq_accept(app, false);
+    app->prerequisite_job_started = true;
+    player_app_prereq_update_progress(app, "Synthetic tool", 30, 100, 30, 100);
+}
+
 void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
     if (t->iso_path && app->selected_game_index >= 0 &&
         app->selected_game_index < app->game_count) {
@@ -1598,12 +1605,10 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
         }
     }
     const char *tools = getenv("NK_UI_TEST_TOOLS");
-    if (t->mode && tools && player_app_prereq_begin(app, 0, false, true) &&
+    if (t->mode && tools && strcmp(tools, "progress-after-library") != 0 &&
+        player_app_prereq_begin(app, 0, false, true) &&
         strcmp(tools, "progress") == 0) {
-        /* Hold the download between bootstrap and fetch. No network or child. */
-        player_app_prereq_accept(app, false);
-        app->prerequisite_job_started = true;
-        player_app_prereq_update_progress(app, "Synthetic tool", 30, 100, 30, 100);
+        ui_test_tools_progress(app);
     }
     if (t->error_code) {
         if (strcmp(t->error_code, "CLI_NOT_FOUND") == 0) {
@@ -2353,6 +2358,14 @@ static void player_ui_test_report_list_order(const PlayerApp *app) {
 }
 
 void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app) {
+    /* The initial draw has already populated the library grid before the scripted frames. */
+    if (t->mode && t->frame == 0 && app->active_view == VIEW_LIBRARY) {
+        const char *tools = getenv("NK_UI_TEST_TOOLS");
+        if (tools && strcmp(tools, "progress-after-library") == 0 &&
+            player_app_prereq_begin(app, 0, false, true)) {
+            ui_test_tools_progress(app);
+        }
+    }
     if (t->modal_expose_before_render) {
         /* The event pump delivered the key, but the regular draw has yet to consume it. */
         t->modal_expose_before_render = false;

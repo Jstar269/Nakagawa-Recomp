@@ -3562,11 +3562,18 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual([view for view, _ in self.screens(run)][-1], "settings")
                 self.assertEqual(self.find_states(run), [])
             with self.subTest(view="prereq_progress", key=key):
-                run = self.run_player("ready", ("WAIT_MS=100", key, "WAIT_MS=100"),
-                                      env_extra={"NK_UI_TEST_TOOLS": "progress"})
+                run = self.run_player(
+                    "library", ("WAIT_VIEW=prereq_progress,5000", "WAIT_LAID_OUT=5000",
+                                key, "WAIT_MS=100"), library_titles=4, timeout=120.0,
+                    env_extra={"NK_UI_TEST_TOOLS": "progress-after-library"})
+                self.assert_next_ui_active(run["stdout"])
                 frames = run["frames"]
                 assert isinstance(frames, list)
-                self.assertTrue(all(frame["view"] == "prereq_progress" for frame in frames))
+                self.assertEqual(frames[0]["view"], "library")
+                self.assertRegex(
+                    run["stdout"], r"(?m)^\[PLAYER_UI_TEST\] library_grid frame=0 "
+                    r"matches=[1-9]\d* total=[1-9]\d* shown=\S+")
+                self.assertEqual({frame["view"] for frame in frames[1:]}, {"prereq_progress"})
                 self.assertEqual(self.find_states(run), [])
         with self.subTest(view="title", key="KEY_O"):
             run = self.run_player("library", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", "KEY_O",
@@ -10517,7 +10524,7 @@ class NativePlayerUiTests(unittest.TestCase):
                            "NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON": "1"},
             )
 
-        for event in ("KEY_O", drop, long_drop, "KEY_SLASH"):
+        for event in ("KEY_O", drop, long_drop, "KEY_SLASH", "KEY_CTRL_F"):
             with self.subTest(event=event):
                 run = question(event, "WAIT_MS=100")
                 frames = run["frames"]
