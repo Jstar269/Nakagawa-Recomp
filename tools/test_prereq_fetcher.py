@@ -2815,7 +2815,11 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                      "gui_host_toast_badge_", "fopen(", "nk_ui_image_decode_png("):
             with self.subTest(pass_calls=name):
                 self.assertNotIn(name, ui_pass)
-        self.assertEqual(gui.count("gui_host_toast_poll();"), 2,
+        # The runtime toast selftest also polls directly to drive its fixture.
+        production_gui = re.sub(
+            r"(?ms)^static void selftest_runtime_toast\(void\) \{\n.*?^\}\n", "", gui,
+        )
+        self.assertEqual(production_gui.count("gui_host_toast_poll();"), 2,
                          "before the frame's present and before the held frame's")
         # Review 2026-11-20 (#2847, item 4): the badge was read and decoded on the presenting
         # thread. Its file is opened and decoded only in the host worker's job
