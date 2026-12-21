@@ -1898,8 +1898,8 @@ uint32_t sr_display_vcount(void) { return s_vcount; }
  * `<label> <type> <address> [<offset>...]`: start at <address>, and for each <offset> read the
  * guest word there as a pointer and add <offset>. <type> is u8, s8, u16, s16, u32, s32 or f32.
  * At the end of every serviced vblank one CSV row `vblank,<value>...` is appended to
- * SR_SAMPLE_OUT (default samples.csv); a value whose pointer chain leaves readable guest
- * memory is left empty. A spec the reader cannot use stops the run before it starts. Unset,
+ * SR_SAMPLE_OUT (default samples.csv); a value is left empty when any of its reads leaves
+ * readable guest memory or touches VRAM, which could make the renderer read the GPU back. A spec the reader cannot use stops the run before it starts. Unset,
  * nothing is read or written. */
 enum { HLE_SAMPLE_MAX = 32, HLE_SAMPLE_MAX_OFFSETS = 6 };
 typedef struct {

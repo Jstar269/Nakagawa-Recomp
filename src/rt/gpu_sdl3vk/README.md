@@ -752,7 +752,8 @@ its causes in a token of their own, `color_test_cause=<cause>:<software primitiv
 (`GEGPU_CTEST_*` in `ge_gpu.h`, `gegpu_color_test_counts`, #3283: `gouraud`, `fog`, `mip_levels`,
 `filter`, `line_func`, `run`; a primitive with more than one counts under the first). A present that
 did not hand anything over prints nothing. Count the presents (the perf CSV or the run's frame count), sum the lines over windows of
-presents and compare with the rule.
+presents and compare with the rule. At shutdown the `GEGPU_FALLBACK_SUMMARY` lines give the whole run's
+totals by reason and cause.
 
 ## Environment variables
 

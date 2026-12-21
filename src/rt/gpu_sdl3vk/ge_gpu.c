@@ -3883,6 +3883,8 @@ static void fallback_summary_rows(const char *kind, int count, const uint64_t *s
     }
 }
 
+/* A restart in the same process keeps the counts behind the rows; gegpu_release clears only the
+ * last line's. */
 static void fallback_summary(void) {
     GeGpuFallbackCounts reasons;
     GeGpuColorTestCounts causes;

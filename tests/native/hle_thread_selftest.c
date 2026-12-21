@@ -4754,7 +4754,7 @@ static void test_io_enhancement_data_file(void) {
 }
 
 /* SR_SAMPLE_SPEC writes one CSV row per vblank: globals, pointer chains, and an empty value
- * where a chain leaves guest memory (docs/DEBUGGING.md, "Sampling guest state per vblank"). */
+ * where a read leaves guest memory or touches VRAM (docs/DEBUGGING.md, "Sampling guest state per vblank"). */
 static unsigned s_sampler_vram_reads;
 
 static int sampler_vram_read(uint32_t addr, uint32_t bytes) {
@@ -4781,6 +4781,7 @@ static void test_state_sampler_rows(void) {
     fputs("speed f32 0x09018504 0x8\n", spec);
     fputs("lost u32 0x7ff00000 0x0\n", spec);
     fputs("vram u32 0x04018500\n", spec);
+    fputs("vram_mirror u32 0x04618500\n", spec);
     fputs("final_vram u16 0x09018508 0x0\n", spec);
     fputs("chain_vram u8 0x09018508 0x0 0x0\n", spec);
     fclose(spec);
@@ -4817,7 +4818,8 @@ static void test_state_sampler_rows(void) {
     if (out) fclose(out);
     text[got] = '\0';
     static const char expected[] =
-        "vblank,count,field,speed,lost,vram,final_vram,chain_vram\n41,7,-2,1.5,,,,\n42,8,-2,1.5,,,,\n";
+        "vblank,count,field,speed,lost,vram,vram_mirror,final_vram,chain_vram\n"
+        "41,7,-2,1.5,,,,,\n42,8,-2,1.5,,,,,\n";
     if (strcmp(text, expected) != 0) fprintf(stderr, "state sampler wrote:\n%s", text);
     expect(strcmp(text, expected) == 0,
            "state sampler: one row per vblank with globals, pointer chains and empty misses");

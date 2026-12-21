@@ -2128,10 +2128,10 @@ clock     f32 0x08a00020 0x1e0    # field 0x1e0 of the object the global at 0x08
 At the end of every serviced vblank, at the same point `SR_EXIT_AT_VBLANK` is checked, one CSV
 row `vblank,<value>...` is appended to `SR_SAMPLE_OUT` (default `samples.csv` in the runtime's
 working directory). The cell stays empty if any read in the sample touches VRAM or leaves
-readable guest memory. A spec line the reader cannot use (unknown type, bad number, more than 32 samples or six offsets)
-stops the run before it starts. Sampling reads guest memory and never writes it, so two runs of
-the same route are comparable. Addresses are guest addresses, so a spec belongs with the private
-route it measures and is never committed.
+readable guest memory. A spec line the reader cannot use (unknown type, bad number, more than 32
+samples or six offsets) stops the run before it starts. Sampling reads guest memory and never
+writes it, so two runs of the same route are comparable. Addresses are guest addresses, so a spec
+belongs with the private route it measures and is never committed.
 
 ### Adding Watches in Code
 

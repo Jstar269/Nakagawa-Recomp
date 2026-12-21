@@ -3156,7 +3156,9 @@ static void test_png_work(void) {
         free(z.d);
     }
     {   /* The largest image's data, 9/8 of what it unpacks to, all empty dynamic blocks.
-         * Only the free blocks can build tables because they produce no output. */
+         * They write nothing, so only the 64 free blocks build tables, three each. The count is
+         * written out: taken from NK_INFLATE_DYNAMIC_FREE, it would rise with a larger allowance
+         * and pass however long the refusal takes. */
         const size_t raw_n = (1u + 2048u * 8u) * 2048u;
         Bw z = empty_blocks(raw_n + raw_n / 8u + 64u - 32u, 1, raw1, 0);
         size_t n = 0;
@@ -3169,7 +3171,7 @@ static void test_png_work(void) {
         const int ok = nk_texrepl_decode_png(png, n, 0, &px, &w, &h, why, sizeof(why));
         const double t = wall_s() - t0;
         CHECK(!ok && strstr(why, "does not unpack (more dynamic blocks than its output needs)") &&
-                  nk_inflate_table_builds == 3u * NK_INFLATE_DYNAMIC_FREE,
+                  nk_inflate_table_builds == 192u,
               "%.1f MiB of empty dynamic blocks in a 2048x2048 RGBA16 PNG: %d, %llu tables, '%s'",
               n / 1048576.0, ok, nk_inflate_table_builds, why);
         printf("png work: the largest image's data, %.1f MiB of empty dynamic blocks, refused in %.0f ms\n", n / 1048576.0,
@@ -3179,7 +3181,7 @@ static void test_png_work(void) {
     }
     {   /* the most dynamic blocks the budget lets the largest image have: the 64 free ones first,
          * then after every 64 bytes it writes (a fixed block of matches) one more, 524,384 in all;
-         * then the image decodes. Measured, and bounded like the cell above. */
+         * then the image decodes. Measured, and bounded by NK_PNG_ALLOWED_SECONDS. */
         const size_t raw_n = (1u + 2048u * 8u) * 2048u;
         Bw z = { 0 };
         bw_byte(&z, 0x78);

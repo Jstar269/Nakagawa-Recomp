@@ -20916,6 +20916,9 @@ static int coherence_run_shutdown_diagnostics(void) {
     s_ctest_sw_prims[GEGPU_CTEST_GOURAUD] = 1;
     s_ctest_sw_prims[GEGPU_CTEST_FOG] = 1;
     s_replay_stats.color_test_readbacks[GEGPU_CTEST_FOG] = 1;
+    s_cnt_fallback_refused = 5;
+    s_cnt_target_failed = 6;
+    s_cnt_past_vram_end = 7;
     gegpu_shutdown();
     tif_capture_end(&capture, log, sizeof log);
     if (!enabled) {
@@ -20932,7 +20935,7 @@ static int coherence_run_shutdown_diagnostics(void) {
     const char *gouraud = strstr(log, "color_test_cause=gouraud sw_prims=1 readbacks=0 estimated_us=24");
     if (tif_count(log, "GEGPU_FALLBACK_SUMMARY ") != 5u || !color || !stencil || color >= stencil ||
         !fog || !gouraud || fog >= gouraud ||
-        !strstr(log, "refused=0 target_failed=0 past_vram_end=0")) {
+        !strstr(log, "GEGPU_FALLBACK_SUMMARY refused=5 target_failed=6 past_vram_end=7\n")) {
         fprintf(stderr, "gpu coherence selftest: FAIL shutdown fallback summary or cost order\n");
         return 0;
     }
@@ -20956,12 +20959,15 @@ static int coherence_run_image_failure_restart(void) {
                 vkFreeMemory(s_dev, mem, NULL);
                 failed = 0;
             }
+            const ImageFail fail = { "vkAllocateMemory", VK_ERROR_OUT_OF_DEVICE_MEMORY };
+            target_image_failed(0, AUD_X, &fail);
         }
         s_selftest_alloc_fail = 0;
         gegpu_shutdown();
         tif_capture_end(&capture, log, sizeof log);
         if (!failed || tif_count(log, "an image could not be made") != 1u ||
-            !strstr(log, "past-vram-end=0 image-failed=2\n")) {
+            tif_count(log, "gegpu: the render target at VRAM offset") != 1u ||
+            !strstr(log, "past-vram-end=0 image-failed=4\n")) {
             fprintf(stderr, "gpu coherence selftest: FAIL image-only warning/count on run %d\n", run + 1);
             return 0;
         }
