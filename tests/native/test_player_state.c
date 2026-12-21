@@ -8825,7 +8825,9 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
         char logs[NK_MAX_PATH];
         char blocked[NK_MAX_PATH + 64];
         assert(player_app_logs_dir(logs, sizeof(logs)));
-        snprintf(blocked, sizeof(blocked), "%s%cbuild_%s.log", logs, sep, app->games[3].disc_id);
+        /* The length is given, so an optimizing build does not report a possible cut. */
+        snprintf(blocked, sizeof(blocked), "%s%cbuild_%.*s.log", logs, sep,
+                 (int)sizeof(second->disc_id) - 1, second->disc_id);
         assert(native_test_path_within(blocked, native_test_get_root()));
         if (nk_platform_file_exists(blocked)) assert(nk_remove_utf8(blocked) == 0);
         assert(nk_platform_mkdir_p(blocked));
@@ -27532,6 +27534,12 @@ static void test_memstick_refusal_cards(const char *self) {
                       NK_UI_STR(ERROR_HOMEBREW_FOLDER_TAKEN_STEP_MESSAGE)) == 0);
         assert(strstr(app->last_error.message, "move that folder") != NULL);
         assert(strstr(app->last_error.message, "Nothing was changed") == NULL);
+        /* The launch names this reason for a folder it could not read too
+           (NK_PBP_HB_STICK_UNREADABLE in nk_launch.c), whose owner it does not know; moving
+           that folder out clears it as well. Failing before (#5258 review): the card said
+           the folder was another program's. */
+        assert(strstr(app->last_error.message, "belongs to another program or that Nakagawa "
+                                               "can't read") != NULL);
         assert(strstr(app->last_error.boundary_text, "PSP/GAME/MYHB") != NULL);
     }
 
@@ -37729,6 +37737,44 @@ int main(int argc, char **argv) {
         assert(test_remove_tree(root));
         printf("[PLAYER_STATE_TEST] factory reset refuses an unverified rooted layout PASSED\n");
     }
+#if defined(__linux__) && !defined(__ANDROID__)
+    {
+        /* #5258 review: with no folder to name, the details are empty, so the card does not
+           send the player to them. Here neither the data nor the settings folder resolves:
+           HOME and the XDG homes both layouts read are unset. Failing before: the card said
+           "move the folders named in the details" over empty details. */
+        static const char *const homes[] = {"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"};
+        char *kept_home[3];
+        bool had_home[3];
+        for (size_t i = 0; i < 3u; ++i) {
+            kept_home[i] = capture_environment_value(homes[i], &had_home[i]);
+            nk_ps_set_env(homes[i], NULL);
+        }
+        char unresolved[NK_MAX_PATH];
+        bool data_unresolved = !nk_platform_resolve_path(NK_PATH_DATA, unresolved,
+                                                         sizeof(unresolved));
+        bool config_unresolved = !nk_platform_resolve_path(NK_PATH_CONFIG, unresolved,
+                                                           sizeof(unresolved));
+        PlayerApp *unnamed = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(unnamed != NULL);
+        player_app_open_factory_reset(unnamed);
+        for (size_t i = 0; i < 3u; ++i) {
+            restore_environment_value(homes[i], kept_home[i], had_home[i]);
+            free(kept_home[i]);
+        }
+        assert(data_unresolved && config_unresolved);
+        assert(unnamed->active_view == VIEW_ERROR);
+        assert(strcmp(unnamed->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        assert(unnamed->last_error.details[0] == '\0');
+        assert(strcmp(unnamed->last_error.message,
+                      NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_NO_FOLDER_MESSAGE)) == 0);
+        assert(strstr(unnamed->last_error.message, "nothing was moved") != NULL);
+        assert(strstr(unnamed->last_error.message, "details") == NULL);
+        free(unnamed);
+        printf("[PLAYER_STATE_TEST] factory reset with no folder to name points at no details "
+               "PASSED\n");
+    }
+#endif
 #if defined(__linux__) && !defined(__ANDROID__)
     {
         /* #3761 review: the move plan nests folders by their names. A cache base that is a

@@ -1921,12 +1921,23 @@ static void package_build_lock_problem(PackageBuildLockScan *scan,
 static void package_build_lock_card(const PackageBuildLockScan *scan, char *out, size_t size) {
     const char *file_text;
     const char *folder_text;
-    /* One step each (#5056). Deleting the lock clears one that is a link too, so the card
-       does not ask the player to tell the two apart. */
+    /* One step each (#5056), one that works for every cause of its case. */
     if (scan->problem == PACKAGE_LOCK_SCAN_LIST_FAILED) {
         file_text = folder_text =
             "Nakagawa couldn't read the list of build locks, so no files were removed. Check "
             "that you can open this folder, then try again: ";
+    } else if (scan->problem == PACKAGE_LOCK_SCAN_NOT_EXAMINED) {
+        /* A link, or a locks folder that can be listed but not searched: the scan cannot
+           tell which. Deleting the lock clears a link, but no file can be deleted from a
+           folder the account cannot search, so the folder check comes first. */
+        file_text =
+            "Nakagawa couldn't check a build lock, so no files were removed. Check that you "
+            "can open its folder. Then, if no build is running, delete this lock file and try "
+            "again: ";
+        folder_text =
+            "Nakagawa couldn't check a build lock in this folder, so no files were removed. "
+            "Check that you can open this folder. Then, if no build is running, delete the "
+            "build-package lock files in it and try again: ";
     } else {
         file_text =
             "Nakagawa couldn't check a build lock, so no files were removed. If no build is "

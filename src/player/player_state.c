@@ -11418,10 +11418,14 @@ static bool player_factory_reset_check_root(PlayerApp *app) {
     else if (have_data || have_config)
         snprintf(details, sizeof(details), NK_UI_STR(ERROR_FACTORY_RESET_FOLDER_FORMAT),
                  have_data ? data : config);
+    /* No folder to name (neither resolves, or each is a root): the step would point at empty
+       details, so the card says only what happened. */
     player_app_set_error_with_details(app, "FACTORY_RESET_UNVERIFIED_ROOT",
                                       "Factory reset can't verify this data folder",
-                                      NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_MESSAGE), details,
-                                      "Back to settings", VIEW_SETTINGS);
+                                      details[0]
+                                          ? NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_MESSAGE)
+                                          : NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_NO_FOLDER_MESSAGE),
+                                      details, "Back to settings", VIEW_SETTINGS);
     return false;
 }
 

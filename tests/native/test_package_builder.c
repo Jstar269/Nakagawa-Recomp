@@ -4006,9 +4006,11 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
         assert(strstr(message, entry) != NULL);
         assert(strstr(message, "no files were removed") != NULL);
-        /* One step (#5056): delete the lock. Failing before: the card asked the player to
-           work out whether it was a link or a permission problem. */
-        assert(strstr(message, "delete this lock file, then try again") != NULL);
+        /* One step (#5056) that works for a link and for a folder that can't be searched
+           alike, since the scan can't tell them apart: check the folder, then delete the
+           lock. The card does not ask the player to work out which it was. */
+        assert(strstr(message, "Check that you can open its folder.") != NULL);
+        assert(strstr(message, "delete this lock file and try again") != NULL);
         assert(strstr(message, "link") == NULL && strstr(message, "permission") == NULL);
     } else {
         printf("[PACKAGE_BUILDER_TEST] a build lock that is a link refuses the removal SKIP "
@@ -4055,7 +4057,12 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
         assert(!removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
         assert(strstr(message, "couldn't check a build lock") != NULL);
-        assert(strstr(message, "permission") == NULL);
+        /* No file can be deleted from a folder the account can't search, so the step that
+           works, opening the folder, comes before the delete. Failing before (#5258 review):
+           the card's only step was to delete a lock file the player could not reach. */
+        const char *folder_step = strstr(message, "Check that you can open its folder.");
+        const char *delete_step = strstr(message, "delete this lock file");
+        assert(folder_step != NULL && delete_step != NULL && folder_step < delete_step);
         assert(strstr(message, entry) != NULL);
     } else {
         printf("[PACKAGE_BUILDER_TEST] an unsearchable locks folder refuses the removal SKIP "
@@ -4091,6 +4098,9 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
     assert(strstr(message, "Nakagawa couldn't check a build lock") == message);
     assert(strstr(message, entry) != NULL);
+    /* The scan reached this lock's folder, so the step is the delete alone. */
+    assert(strstr(message, "delete this lock file, then try again") != NULL);
+    assert(strstr(message, "open its folder") == NULL);
 
     /* Every leg undone: nothing holds a lock, and the tools go. */
     assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
