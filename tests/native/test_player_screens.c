@@ -460,8 +460,8 @@ static int g_inbox_case = 0;
 /* FLOW_PAGE_TITLE_ANDROID_FILE: the page while an exported file is being added. */
 static bool g_android_file_working = false;
 #define INBOX_CASES 9
-/* The older copy this app already imported (TITLE_INBOX_IMPORTED), the last case. */
-#define INBOX_CASE_IMPORTED 8
+/* The older copy this app already imported (TITLE_INBOX_IMPORTED): the last case. */
+#define INBOX_CASE_IMPORTED (INBOX_CASES - 1)
 
 static NkHostKind g_notices_host = NK_HOST_WINDOWS;
 /* The window size the game-found and Settings cases lay out for. */
