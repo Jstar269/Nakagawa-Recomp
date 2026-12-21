@@ -2754,6 +2754,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             encoding="utf-8")
         self.assertNotIn('"test_nk_achievements: SKIP', test)
         self.assertEqual(test.count("note_no_channel(\""), 3)
+        note = test[test.index("static void note_no_channel("):]
+        self.assertIn("g_not_run++;", note[:note.index("\n}")])
         tail = test[test.index("if (g_failures) {"):]
         self.assertLess(tail.index("return 1;"), tail.index("if (g_not_run) {"))
         self.assertLess(tail.index("return 77;"), tail.index('"test_nk_achievements: PASS'))
