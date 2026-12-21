@@ -191,15 +191,17 @@ three of its 16 px lines; a drag with the mouse held, or a finger, moves it with
 moment; a drag that scrolls more than 8 px is no click on the control it started on. A control inside it that takes
 focus, by key, pad or pointer, is scrolled fully into view, by the least it takes. Where scroll containers nest (a
 list inside a page that scrolls, up to `NK_UI_FOCUS_SCROLL_DEPTH` deep) every container around the control scrolls,
-the innermost first, each to show what the one inside it shows of the control. A move is judged on the layout
-before it, and a page that describes its focused control changes height with the focus, so the two layouts after a
-focus change bring the focused control into view again where they put it (`NK_UI_FOCUS_REVEAL_FRAMES`). Later, a
-page can still change shape under the focused control on its own (a card appears above it, or a library refresh
-moves the title page's Play mode beside PLAY): a focused control the screen showed whole that a layout moves out of
-view is scrolled back into view, focus unchanged, while one the user scrolled away from stays where they scrolled.
-When the focused control itself goes (a card replaced or removed under it) or turns off, focus falls back to the
-page's default control, else its first one that is not destructive, and that control is scrolled into view as a
-move would scroll it.
+the innermost first, each to show what the one inside it shows of the control. A control can name an element around
+it, such as its card (`nk_ui_focus_shows`): focus moved to it then shows the whole element where it fits, else the
+control and as much of the element above it as fits. A click shows the control alone, so it stays under the pointer.
+A move is judged on the layout before it, and a page that describes its focused control changes height with the
+focus, so the two layouts after a focus change bring the focused control into view again where they put it
+(`NK_UI_FOCUS_REVEAL_FRAMES`). Later, a page can still change shape under the focused control on its own (a card
+appears above it, or a library refresh moves the title page's Play mode beside PLAY): a focused control the screen
+showed whole that a layout moves out of view is scrolled back into view, focus unchanged, while one the user
+scrolled away from stays where they scrolled. When the focused control itself goes (a card replaced or removed under
+it) or turns off, focus falls back to the page's default control, else its first one that is not destructive, and
+that control is scrolled into view as a move would scroll it.
 The launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
 again once it settles. A wheel over anything else is
 the screen's own: the library turns its page with it. Only the lines a long list shows are laid out, with spacers

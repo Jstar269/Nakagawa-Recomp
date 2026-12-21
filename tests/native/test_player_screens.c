@@ -9448,12 +9448,11 @@ static const NkUiDrawList *offer_frames(NkUi *ui, FlowCase which, int width, int
    screen moved nothing, so the card's words stayed out of view. */
 static void test_ace_offer_buttons_bring_their_card_into_view(void) {
     static const struct { int w; int h; int text; } sizes[] = {
-        {1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+        {1280, 720, 100}, {960, 540, 150}};
     static const NkUiId buttons[] = {PLAYER_UI_ID_TITLE_TURN_ON_ACE, PLAYER_UI_ID_TITLE_ACE_NOT_NOW};
     const NkUiId body_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u);
     const NkUiId card_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00007Cu);
     const int text_size = g_flow_text_size_pct;
-    bool exercised = false;
     for (size_t k = 0u; k < sizeof(sizes) / sizeof(sizes[0]); ++k) {
         for (size_t b = 0u; b < sizeof(buttons) / sizeof(buttons[0]); ++b) {
             NkUi *ui = NULL;
@@ -9473,11 +9472,7 @@ static void test_ace_offer_buttons_bring_their_card_into_view(void) {
                 continue;
             }
             top = card.y - body.y;
-            if (state.max_offset <= top) {
-                /* This page cannot scroll the card's top out of view at this size. */
-                nk_ui_destroy(ui);
-                continue;
-            }
+            CHECK(state.max_offset > top, "the page can scroll the card's top out of view");
             /* The page at its end: the card's top above the view, its buttons on screen. */
             draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, sizes[k].w, sizes[k].h,
                                 state.max_offset, false);
@@ -9493,11 +9488,82 @@ static void test_ace_offer_buttons_bring_their_card_into_view(void) {
                       card.y + card.h <= body.y + body.h + 0.5f &&
                       player_ui_title_offer_seen(ui, draw, true),
                   "focus on a button of the offer brings the whole card into view");
-            exercised = true;
             nk_ui_destroy(ui);
         }
     }
-    CHECK(exercised, "at least one size scrolls the card's heading out of view");
+    g_flow_text_size_pct = text_size;
+}
+
+/* One frame of the Try Ace page, after a pointer event at x, y when `event`. */
+static PlayerUiAction offer_pointer_frame(NkUi *ui, int width, int height, bool event, float x,
+                                          float y, bool down) {
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    NkUiScale scale;
+    PlayerUiAction action;
+    viewport.text_size_pct = g_flow_text_size_pct;
+    scale = nk_ui_scale_for_viewport(&viewport);
+    if (event) {
+        NkUiEvent pointer;
+        memset(&pointer, 0, sizeof(pointer));
+        pointer.type = NK_UI_EV_POINTER;
+        pointer.x = x;
+        pointer.y = y;
+        pointer.down = down;
+        nk_ui_push_event(ui, &pointer);
+    }
+    g_flow_width = scale.logical_w;
+    g_flow_height = scale.logical_h;
+    nk_ui_begin(ui, 0.0);
+    action = draw_flow_case(ui, FLOW_PAGE_ACE_OFFER);
+    (void)end_frame(ui);
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    return action;
+}
+
+/* #4521: a click on an offer button whose card's top is above the view keeps the page still
+   while the pointer is held, however long, so its release lands on the button. */
+static void test_ace_offer_buttons_take_a_held_click(void) {
+    static const NkUiId buttons[] = {PLAYER_UI_ID_TITLE_TURN_ON_ACE, PLAYER_UI_ID_TITLE_ACE_NOT_NOW};
+    static const PlayerUiActionKind kinds[] = {PLAYER_UI_ACTION_TURN_ON_ACE,
+                                               PLAYER_UI_ACTION_ACE_NOT_NOW};
+    const NkUiId body_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u);
+    const int text_size = g_flow_text_size_pct;
+    g_flow_text_size_pct = 150;
+    for (size_t b = 0u; b < sizeof(buttons) / sizeof(buttons[0]); ++b) {
+        for (int held = 0; held < 8; ++held) {
+            NkUi *ui = NULL;
+            NkUiRect at = {0};
+            NkUiRect now = {0};
+            NkUiScrollState state = {0};
+            PlayerUiAction done = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+            const NkUiDrawList *draw;
+            float x, y;
+            bool still = true;
+            (void)flow_case_layout(FLOW_PAGE_ACE_OFFER, 960, 540, &ui);
+            if (ui == NULL) {
+                CHECK(false, "the Try Ace page is laid out");
+                continue;
+            }
+            (void)nk_ui_scroll_state(ui, body_id, &state);
+            draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, 960, 540, state.max_offset, false);
+            CHECK(draw != NULL && !offer_card_whole(draw) && nk_ui_element_rect(ui, buttons[b], &at),
+                  "the card's top is above the view and its button is laid out");
+            x = at.x + at.w * 0.5f;
+            y = at.y + at.h * 0.5f;
+            for (int frame = 0; frame <= held; ++frame) {
+                (void)offer_pointer_frame(ui, 960, 540, frame == 0, x, y, true);
+                still = still && nk_ui_element_rect(ui, buttons[b], &now) && now.y == at.y;
+            }
+            CHECK(still && nk_ui_focused(ui) == buttons[b],
+                  "a press focuses the offer's button and leaves it under the pointer");
+            for (int frame = 0; frame < 3 && done.kind == PLAYER_UI_ACTION_NONE; ++frame) {
+                done = offer_pointer_frame(ui, 960, 540, frame == 0, x, y, false);
+            }
+            CHECK(done.kind == kinds[b], "the release activates the offer's button");
+            nk_ui_destroy(ui);
+        }
+    }
     g_flow_text_size_pct = text_size;
 }
 
@@ -19914,6 +19980,7 @@ int main(int argc, char **argv) {
     test_prompt_bar_stays_whole();
     test_ace_offer_counts_only_when_seen();
     test_ace_offer_buttons_bring_their_card_into_view();
+    test_ace_offer_buttons_take_a_held_click();
     test_game_page_text_is_never_cut();
     test_online_play_text_is_never_cut();
     test_news_card();

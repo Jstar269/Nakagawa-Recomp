@@ -104,8 +104,9 @@ bool nk_ui_focus_register(NkUiFocusGraph *graph, const NkUiFocusEntry *entry);
    position). Returns false when `id` is not registered. */
 bool nk_ui_focus_link_beside(NkUiFocusGraph *graph, NkUiId id, NkUiId left, NkUiId right);
 /* Names an element, such as the card `id` sits in, that a scroll bringing `id` into view shows
-   with it: the whole context where it fits `id`'s container, else `id` and as much of the
-   context above it as fits. The context's rect is read at nk_ui_focus_place. Returns false
+   with it: the whole context where it fits the containers around `id`, else `id` and as much
+   of the context above it as fits. A pointer press (nk_ui_focus_press) shows `id` alone. The
+   context's rect is read at nk_ui_focus_place. Returns false
    when `id` is not registered this frame, or the frame already names 16 contexts. */
 bool nk_ui_focus_reveal_with(NkUiFocusGraph *graph, NkUiId id, NkUiId context);
 bool nk_ui_focus_register_scroller(NkUiFocusGraph *graph, const NkUiFocusScroller *scroller);
@@ -141,6 +142,9 @@ NkUiId nk_ui_focus_remembered(const NkUiFocusGraph *graph, uint32_t scope);
 
 /* Focuses id when it is registered, enabled and in the active scope. Does not scroll. */
 bool nk_ui_focus_set(NkUiFocusGraph *graph, NkUiId id);
+/* nk_ui_focus_set for a pointer press or release on id: only id is scrolled into view, not the
+   context it names, which would move id from under the pointer and lose the click. */
+bool nk_ui_focus_press(NkUiFocusGraph *graph, NkUiId id);
 /* Directional move within the active scope. Returns the newly focused id, or 0 when
    no move happened (nothing in that direction, or nothing focused). An entry its scroll
    container clips away whole is reached only from inside that container, which a control

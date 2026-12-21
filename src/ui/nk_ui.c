@@ -372,13 +372,13 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
                 ui->pointer_press_id = focused;
                 ui->press_x = event->x;
                 ui->press_y = event->y;
-                if (focused != 0u && nk_ui_focus_set(ui->focus_graph, focused)) {
+                if (focused != 0u && nk_ui_focus_press(ui->focus_graph, focused)) {
                     nk_ui_bind_activations(ui, i, focused);
                     ui->focused = focused;
                 }
                 nk_ui_consume_event(ui, i);
             } else if (release && focused != 0u && focused == ui->pointer_press_id &&
-                       nk_ui_focus_set(ui->focus_graph, focused)) {
+                       nk_ui_focus_press(ui->focus_graph, focused)) {
                 nk_ui_bind_activations(ui, i, focused);
                 ui->pointer_press_id = 0u;
                 ui->focused = focused;
