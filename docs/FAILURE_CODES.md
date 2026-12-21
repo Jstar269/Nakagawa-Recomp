@@ -489,6 +489,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_HASH_MISMATCH` | player | The download did not match the release's SHA-256. |
 | `UPDATE_INCOMPLETE_DOWNLOAD` | player | The download is not the size the release lists. |
 | `UPDATE_INSTALLED_BY_SETUP` | player | This copy was installed with Setup, so it updates by running the new release's Setup. |
+| `UPDATE_INSTALL_ARCHIVE_UNVERIFIED` | player | Linux could not verify a sealed copy of the downloaded archive against the signed checksum. Download the new version again. |
 | `UPDATE_INSTALL_EXISTS` | player | The new version is already unpacked. |
 | `UPDATE_INSTALL_INCOMPLETE` | player | Unpacking the new version did not finish, or what it unpacked is not a whole release (a listed file missing, a link, or on Linux an entry outside the archive's one folder) and was removed. |
 | `UPDATE_INSTALL_LEFTOVER` | player | A folder Nakagawa did not make is where the new version unpacks. (Nakagawa's own unpack left by an interrupted install is removed on the next try.) |
@@ -508,7 +509,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_SIGNATURE_UNKNOWN_KEY` | player | The release is signed with a key this build does not know. |
 | `UPDATE_SIGNATURE_UNREADABLE` | player | The release's signature file is not in the expected form. |
 | `UPDATE_START_FAILED` | player | An update step could not start. |
-| `UPDATE_UNPACK_FAILED` | player | Windows' archive tool did not start. |
+| `UPDATE_UNPACK_FAILED` | player | The system archive tool did not start or stopped with an error while unpacking. The message names the output file only when the player kept a log. |
 | `UPDATE_UNPACK_UNAVAILABLE` | player | The archive tool was not found: Windows' `tar.exe`, or on Linux the system's tar in `/usr/bin` or `/bin`. |
 | `UPDATE_VERSION_UNKNOWN` | player | This build carries no version to compare. |
 | `ARCHIVE_INVALID` | player | A verified build-tool archive has a file entry with no readable payload. Keep the archive unchanged and report the tool name and reviewed error; retrying the same pinned archive may repeat the failure. |

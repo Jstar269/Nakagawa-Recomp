@@ -3,8 +3,13 @@
 
 /* Check for updates: see update_check.h for what it does and does not do. */
 
-#if !defined(_WIN32) && !defined(_WIN64) && !defined(_POSIX_C_SOURCE)
+#if !defined(_WIN32) && !defined(_WIN64)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #endif
 
 #include "update_check.h"
@@ -12,6 +17,7 @@
 #include "nk_json.h"
 #include "nk_launch.h"
 #include "nk_platform.h"
+#include "nk_shared_helpers.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +28,9 @@
 /* Install unpacks the Windows ZIP with Windows' own tar.exe. */
 #define UPDATE_INSTALL_WINDOWS 1
 #elif defined(__linux__) && !defined(__ANDROID__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>   /* access: the system's tar and the new player are programs */
 /* Install unpacks the Linux archive with the system's tar (#5102). */
 #define UPDATE_INSTALL_LINUX 1
@@ -968,7 +977,7 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,
                         void *progress_context, char *out_zip_path, size_t out_zip_path_size,
-                        NkUpdateError *error) {
+                        NkUpdateArchiveIdentity *out_identity, NkUpdateError *error) {
     PackagePrerequisite item;
     char *checksum = NULL;
     size_t checksum_length = 0;
@@ -982,6 +991,7 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     bool trusted;
     int n;
     clear_error(error);
+    if (out_identity) memset(out_identity, 0, sizeof(*out_identity));
     if (out_zip_path && out_zip_path_size) out_zip_path[0] = '\0';
     if (!release || !downloads_dir || !out_zip_path || !release->has_zip) {
         set_error(error, "UPDATE_NO_WINDOWS_ZIP", NK_UI_STR(UPDATE_NO_WINDOWS_ZIP_TITLE),
@@ -1055,6 +1065,10 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
         return false;
     }
     snprintf(out_zip_path, out_zip_path_size, "%s", destination);
+    if (out_identity) {
+        memcpy(out_identity->sha256, item.sha256, sizeof(out_identity->sha256));
+        out_identity->size_bytes = item.size_bytes;
+    }
     return true;
 }
 
@@ -1555,9 +1569,75 @@ bool nk_update_unpack_argv(const char *tar_path, const char *archive, const char
     return written >= 0 && written < (int)archive_arg_size;
 }
 
+#if defined(UPDATE_INSTALL_LINUX)
+/* Check the immutable snapshot, then pass that same file to tar. Keeping the original
+   download open alone would still allow writes to its inode after verification. */
+static FILE *verified_archive_snapshot(const char *path, const NkUpdateArchiveIdentity *identity) {
+    FILE *source = NULL;
+    FILE *snapshot = NULL;
+    unsigned char buffer[65536];
+    unsigned char digest[32];
+    char hex[65];
+    struct stat st;
+    NkSha256 hash;
+    uint64_t remaining;
+    size_t count;
+    int fd;
+    bool verified = false;
+
+    if (!identity || !identity->size_bytes || identity->sha256[64] != '\0' ||
+        !hex_span(identity->sha256, 64)) return NULL;
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return NULL;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+        (uint64_t)st.st_size == identity->size_bytes) {
+        source = fdopen(fd, "rb");
+    }
+    if (!source) {
+        close(fd);
+        return NULL;
+    }
+    fd = memfd_create("nakagawa-update", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd >= 0) {
+        snapshot = fdopen(fd, "w+b");
+        if (!snapshot) close(fd);
+    }
+    if (!snapshot) goto done;
+
+    /* The checked transfer size bounds the copy, even if the source grows while open. */
+    for (remaining = identity->size_bytes; remaining > 0; remaining -= count) {
+        count = remaining < sizeof(buffer) ? (size_t)remaining : sizeof(buffer);
+        if (fread(buffer, 1, count, source) != count ||
+            fwrite(buffer, 1, count, snapshot) != count) goto done;
+    }
+    if (fgetc(source) != EOF || ferror(source) || fflush(snapshot) != 0 ||
+        fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) != 0 ||
+        fseek(snapshot, 0, SEEK_SET) != 0) goto done;
+
+    nk_sha256_init(&hash);
+    while ((count = fread(buffer, 1, sizeof(buffer), snapshot)) != 0) {
+        nk_sha256_update(&hash, buffer, count);
+    }
+    if (ferror(snapshot) || fseek(snapshot, 0, SEEK_SET) != 0) goto done;
+    nk_sha256_finish(&hash, digest);
+    for (size_t i = 0; i < sizeof(digest); i++) {
+        snprintf(hex + i * 2, 3, "%02x", (unsigned)digest[i]);
+    }
+    verified = strcmp(hex, identity->sha256) == 0;
+
+done:
+    fclose(source);
+    if (!verified && snapshot) fclose(snapshot);
+    return verified ? snapshot : NULL;
+}
+#endif
+
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
-                       NkUpdateError *error) {
+                       const NkUpdateArchiveIdentity *identity, NkUpdateError *error) {
     clear_error(error);
+#if !defined(UPDATE_INSTALL_LINUX)
+    (void)identity;
+#endif
 #if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX)
     char staging[NK_MAX_PATH];
     char staging_mark[NK_MAX_PATH];
@@ -1570,22 +1650,27 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     char missing[256];
     char text[512];
     const char *unpack_argv[NK_UPDATE_UNPACK_ARGV_MAX];
+    const char *unpack_archive = zip_path;
     NkProcessHandle process;
+    bool spawned;
     bool sums_found = false;
     bool too_long = false;
     bool listed;
     int exit_code;
 #if defined(UPDATE_INSTALL_LINUX)
+    static const char *const unpack_environment[] = { "PATH=/usr/bin:/bin", NULL };
+    FILE *snapshot;
     char top[NK_MAX_PATH];
     size_t target_end = target_dir ? trimmed_length(target_dir) : 0u;
     size_t top_start = target_dir ? last_component(target_dir, target_end) : 0u;
     int top_length = (int)(target_end - top_start);
+    unpack_archive = "/proc/self/fd/0";   /* tar opens its own stdin as a seekable file */
 #endif
     if (!zip_path || !target_dir || !target_dir[0] ||
         snprintf(staging, sizeof(staging), "%s.partial", target_dir) >= (int)sizeof(staging) ||
         !staging_mark_path(staging, staging_mark, sizeof(staging_mark)) ||
         /* tar_exe is filled in once the unpacker is found; argv keeps its address. */
-        !nk_update_unpack_argv(tar_exe, zip_path, staging, archive, sizeof(archive), unpack_argv) ||
+        !nk_update_unpack_argv(tar_exe, unpack_archive, staging, archive, sizeof(archive), unpack_argv) ||
 #if defined(UPDATE_INSTALL_LINUX)
         top_length <= 0 ||
         snprintf(top, sizeof(top), "%.*s", top_length, target_dir + top_start) >= (int)sizeof(top) ||
@@ -1614,32 +1699,51 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
                                       UPDATE_UNPACK_UNAVAILABLE_BODY_LINUX));
         return false;
     }
-    {
-        memset(&process, 0, sizeof(process));
-        if (!nk_platform_spawn_tool(tar_exe, unpack_argv, NULL, NULL, log_path, &process)) {
-            (void)remove_staging(staging);
-#if defined(UPDATE_INSTALL_WINDOWS)
-            NkSpawnBlockReport block;
-            if (nk_launch_describe_spawn_block(process.spawn_error,
-                                               NK_UI_STR(UPDATE_ARCHIVE_TOOL_NAME),
-                                               NK_UI_STR(UPDATE_ARCHIVE_TOOL_SHORT_NAME), tar_exe, &block)) {
-                set_error(error, block.code, block.title, block.message);
-                return false;
-            }
+    memset(&process, 0, sizeof(process));
+#if defined(UPDATE_INSTALL_LINUX)
+    snapshot = verified_archive_snapshot(zip_path, identity);
+    if (!snapshot) {
+        (void)remove_staging(staging);
+        set_error(error, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                  NK_UI_STR(UPDATE_INSTALL_ARCHIVE_UNVERIFIED_BODY));
+        return false;
+    }
+    spawned = nk_platform_spawn_tool_with_input(tar_exe, unpack_argv, unpack_environment,
+                                               fileno(snapshot), log_path, &process);
+    fclose(snapshot);
+#else
+    spawned = nk_platform_spawn_tool(tar_exe, unpack_argv, NULL, NULL, log_path, &process);
 #endif
-            set_error(error, "UPDATE_UNPACK_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
-                      UPDATE_INSTALL_TEXT(UPDATE_UNPACK_NOT_STARTED_BODY,
-                                          UPDATE_UNPACK_NOT_STARTED_BODY_LINUX));
+    if (!spawned) {
+        (void)remove_staging(staging);
+#if defined(UPDATE_INSTALL_WINDOWS)
+        NkSpawnBlockReport block;
+        if (nk_launch_describe_spawn_block(process.spawn_error,
+                                           NK_UI_STR(UPDATE_ARCHIVE_TOOL_NAME),
+                                           NK_UI_STR(UPDATE_ARCHIVE_TOOL_SHORT_NAME), tar_exe, &block)) {
+            set_error(error, block.code, block.title, block.message);
             return false;
         }
+#endif
+        set_error(error, "UPDATE_UNPACK_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                  UPDATE_INSTALL_TEXT(UPDATE_UNPACK_NOT_STARTED_BODY,
+                                      UPDATE_UNPACK_NOT_STARTED_BODY_LINUX));
+        return false;
     }
     exit_code = nk_platform_wait_process(&process, -1);
     nk_platform_close_process(&process);
     if (exit_code != 0) {
         (void)remove_staging(staging);
-        snprintf(text, sizeof(text),
-                 UPDATE_INSTALL_TEXT(UPDATE_UNPACK_FAILED_BODY, UPDATE_UNPACK_FAILED_BODY_LINUX),
-                 exit_code, log_path ? log_path : NK_UI_STR(UPDATE_LOGS_FOLDER));
+        if (log_path && log_path[0]) {
+            snprintf(text, sizeof(text),
+                     UPDATE_INSTALL_TEXT(UPDATE_UNPACK_FAILED_BODY, UPDATE_UNPACK_FAILED_BODY_LINUX),
+                     exit_code, log_path);
+        } else {
+            snprintf(text, sizeof(text),
+                     UPDATE_INSTALL_TEXT(UPDATE_UNPACK_FAILED_NO_LOG_BODY,
+                                         UPDATE_UNPACK_FAILED_NO_LOG_BODY_LINUX),
+                     exit_code);
+        }
         set_error(error, "UPDATE_UNPACK_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
         return false;
     }

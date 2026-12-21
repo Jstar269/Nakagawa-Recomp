@@ -863,6 +863,12 @@ bool nk_platform_spawn_tool(
     NkProcessHandle *out_process
 );
 
+/* POSIX desktop only. Runs a tool with input_fd as standard input and the supplied
+ * complete environment. The caller owns input_fd and keeps it open through spawn. */
+bool nk_platform_spawn_tool_with_input(const char *executable_path, const char *const *argv,
+                                       const char *const *environment, int input_fd,
+                                       const char *output_log_path, NkProcessHandle *out_process);
+
 /* nk_platform_spawn_tool, with the child started at `priority` as
  * nk_platform_spawn_process_at_priority starts it. On Android the tool-folder rule applies
  * first, at every priority, and a low tool child is niced before exec as on the desktop. */

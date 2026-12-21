@@ -1355,6 +1355,7 @@ static bool posix_child_spawn(
     const char *output_log_path,
     NkProcessPriority priority,
     int inherited_lock_fd,
+    int input_fd,
     NkProcessHandle *out_process
 ) {
     if (!executable_path || !out_process) return false;
@@ -1434,6 +1435,16 @@ static bool posix_child_spawn(
             }
         }
 
+        char * const default_argv[] = { (char *)executable_path, NULL };
+        char * const *exec_argv = argv ? (char * const *)argv : default_argv;
+        if (input_fd >= 0) {
+            if (dup2(input_fd, STDIN_FILENO) < 0 || fcntl(STDIN_FILENO, F_SETFD, 0) < 0) {
+                posix_child_fail(status_pipe[1]);
+            }
+            execve(executable_path, exec_argv, (char *const *)envp);
+            posix_child_fail(status_pipe[1]);
+        }
+
         /* If custom envp provided, apply it. The entries are const (callers pass
          * string literals), so the name is copied out rather than split in place. */
         if (envp) {
@@ -1454,9 +1465,6 @@ static bool posix_child_spawn(
                 }
             }
         }
-
-        char * const default_argv[] = { (char *)executable_path, NULL };
-        char * const *exec_argv = argv ? (char * const *)argv : default_argv;
 
         execv(executable_path, exec_argv);
         posix_child_fail(status_pipe[1]);
@@ -1711,7 +1719,7 @@ bool nk_platform_spawn_process(const char *executable_path, const char * const *
                                const char * const *envp, const char *working_directory,
                                const char *output_log_path, NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, -1, out_process);
+                             NK_PROCESS_PRIORITY_NORMAL, -1, -1, out_process);
 }
 
 bool nk_platform_spawn_locked_process(const char *executable_path,
@@ -1720,7 +1728,7 @@ bool nk_platform_spawn_locked_process(const char *executable_path,
                                       const NkFileLock *lock, NkProcessHandle *out_process) {
     if (!lock || !lock->held || lock->fd < 0) return false;
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, lock->fd, out_process);
+                             NK_PROCESS_PRIORITY_NORMAL, lock->fd, -1, out_process);
 }
 
 /* The child keeps a duplicate of the locked descriptor across exec (nk_platform.h). */
@@ -1735,7 +1743,7 @@ bool nk_platform_spawn_process_at_priority(const char *executable_path, const ch
                                            NkProcessPriority priority,
                                            NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             priority, -1, out_process);
+                             priority, -1, -1, out_process);
 }
 
 /* Every desktop program is an ordinary child, a tool included (nk_platform.h). */
@@ -1743,7 +1751,15 @@ bool nk_platform_spawn_tool(const char *executable_path, const char * const *arg
                             const char * const *envp, const char *working_directory,
                             const char *output_log_path, NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, -1, out_process);
+                             NK_PROCESS_PRIORITY_NORMAL, -1, -1, out_process);
+}
+
+bool nk_platform_spawn_tool_with_input(const char *executable_path, const char *const *argv,
+                                       const char *const *environment, int input_fd,
+                                       const char *output_log_path, NkProcessHandle *out_process) {
+    if (!environment || input_fd < 0) return false;
+    return posix_child_spawn(executable_path, argv, environment, NULL, output_log_path,
+                             NK_PROCESS_PRIORITY_NORMAL, -1, input_fd, out_process);
 }
 
 bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char * const *argv,
@@ -1751,7 +1767,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
                                         const char *output_log_path, NkProcessPriority priority,
                                         NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             priority, -1, out_process);
+                             priority, -1, -1, out_process);
 }
 
 bool nk_platform_process_priority(const NkProcessHandle *process, NkProcessPriority *out) {
@@ -1852,7 +1868,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
         return false;
     }
     if (!posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                           priority, -1, out_process)) {
+                           priority, -1, -1, out_process)) {
         return false;
     }
     out_process->tool_child = true;

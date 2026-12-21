@@ -222,16 +222,22 @@ bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error);
 
+typedef struct {
+    char sha256[65];
+    uint64_t size_bytes;
+} NkUpdateArchiveIdentity;
+
 /* Downloads the release's file for its target (release->zip_name) into downloads_dir and
    verifies it: the checksum file and its two signatures first (nk_update_expected_sha256,
    with keys; NULL asks for nothing and fails with UPDATE_NO_SIGNING_KEY), then the file.
-   On success out_zip_path names the verified file; on any failure nothing is left behind.
+   On success out_zip_path names the verified file and out_identity, if supplied, receives
+   the authenticated digest and checked size. On any failure nothing is left behind.
    progress may cancel by returning false. */
 bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,
                         void *progress_context, char *out_zip_path, size_t out_zip_path_size,
-                        NkUpdateError *error);
+                        NkUpdateArchiveIdentity *out_identity, NkUpdateError *error);
 
 /* The folder Install unpacks zip_name into: beside the running version's folder
    when the player runs from a release folder's bin folder (exe_dir: <install>/bin, with
@@ -267,11 +273,12 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
    "<target_dir>.partial" (nk_update_claim_staging), then checks that every file the
    release's SHA256SUMS.txt lists arrived, then renames it into place. Until that rename
    the running version's folder is untouched, so an interrupted install leaves it working.
-   log_path takes the unpacker's output.
+   A nonempty log_path takes the unpacker's output.
    Windows: Windows' own tar.exe (System32) unpacks the ZIP; the staging folder, its mark
    removed, becomes target_dir.
    Linux (#5102): the system's tar (/usr/bin/tar, then /bin/tar; never a PATH lookup)
-   unpacks the archive, whose files sit under one folder named like target_dir's last
+   unpacks a sealed snapshot that matches the download's identity, using a fixed environment.
+   The archive's files sit under one folder named like target_dir's last
    component. Before anything in it is read, staging must hold only its mark and that
    folder, and nothing under it may be a link (symbolic or hard), a device, a pipe or a
    socket, else UPDATE_INSTALL_INCOMPLETE; bin/nakagawa_player must be a program.
@@ -279,7 +286,7 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
    removed. The unpacker's arguments are nk_update_unpack_argv's. Elsewhere
    UPDATE_PLATFORM_UNSUPPORTED. */
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
-                       NkUpdateError *error);
+                       const NkUpdateArchiveIdentity *identity, NkUpdateError *error);
 /* The unpacker's command line for nk_update_install, NULL-terminated in argv: tar_path, the
    options, then -xf archive_arg -C staging. archive_arg receives the archive's path as tar
    must read it. On Linux (#5102) the options are --no-same-owner and --no-same-permissions,
