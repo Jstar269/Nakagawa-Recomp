@@ -1356,9 +1356,6 @@ bool nk_update_android_install_outcome(int outcome, NkUpdateError *error) {
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
                        const char *expected_sha256, NkUpdateError *error) {
     clear_error(error);
-#ifndef __ANDROID__
-    (void)expected_sha256;
-#endif
 #if defined(_WIN32) || defined(_WIN64)
     char staging[NK_MAX_PATH];
     char staging_mark[NK_MAX_PATH];
@@ -1374,6 +1371,7 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     bool listed;
     int exit_code;
     DWORD length;
+    (void)expected_sha256;
     if (!zip_path || !target_dir || !target_dir[0] ||
         snprintf(staging, sizeof(staging), "%s.partial", target_dir) >= (int)sizeof(staging) ||
         !staging_mark_path(staging, staging_mark, sizeof(staging_mark))) {
@@ -1483,6 +1481,7 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     (void)zip_path;
     (void)target_dir;
     (void)log_path;
+    (void)expected_sha256;
     set_error(error, "UPDATE_PLATFORM_UNSUPPORTED", NK_UI_STR(UPDATE_TITLE_NOT_AVAILABLE),
               NK_UI_STR(UPDATE_INSTALL_UNSUPPORTED_BODY));
     return false;

@@ -1525,11 +1525,7 @@ static const PackageNativeRequest k_native_request = android_request;
 #else
 static const PackageHttpOpen k_native_open = NULL;
 static const PackageNativeRequest k_native_request = NULL;
-#endif
 
-#if !defined(_WIN32) && !defined(_WIN64)
-
-#if !defined(__ANDROID__)
 /* No native transport, so no request to end. */
 PackageHttpCancel *package_http_cancel_create(void) {
     return NULL;
@@ -1542,8 +1538,9 @@ void package_http_cancel(PackageHttpCancel *cancel) {
 void package_http_cancel_destroy(PackageHttpCancel *cancel) {
     (void)cancel;
 }
-
 #endif
+
+#if !defined(_WIN32) && !defined(_WIN64)
 
 /* A slot's handle is only ever its own to close on these hosts. */
 bool package_http_call_begin(PackageHttpCancel *cancel, PackageHttpCallSlot *slot) {
