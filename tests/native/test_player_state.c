@@ -2972,9 +2972,6 @@ static bool report_utf8_valid(const char *text) {
     return true;
 }
 
-/* Report this game: the discussion link, the search link, the known causes
-   and the Copy details redaction. Synthetic profile folders and user names
-   only; nothing here opens a browser or the network. */
 /* #5038, #4648: account and machine names in the report's text, one vector per line:
    {account, machine, text, what the redaction makes of it}. tools/test_report_bundle.py
    (test_shared_name_vectors) reads this table and runs every line through
@@ -2997,8 +2994,14 @@ static const struct {
     {"alice", "user", "alice on user", "<user> on <host>"},
     {"alice", "path", "D:\\x; on path", "<path>; on <host>"},
     {"game", "box", "game.iso on box-2", "<user>.iso on <host>-2"},
+    {"alice", "", "<alice> and <ALICE>", "<<user>> and <<user>>"},
+    {"path", "", "path> and <path and <PATH>", "<user>> and <<user> and <<user>>"},
+    {"host", "user", "<host> <user> host user", "<host> <user> <user> <host>"},
 };
 
+/* Report this game: the discussion link, the search link, the known causes
+   and the Copy details redaction. Synthetic profile folders and user names
+   only; nothing here opens a browser or the network. */
 static void test_report_this_game(void) {
 #if defined(_WIN32) || defined(_WIN64)
 #define RP_HOME "C:\\path\\Synthetic Example"
@@ -3341,27 +3344,32 @@ static void test_report_this_game(void) {
                 assert(strstr(report, "Details: Env host <host> and ZEBRA-QUILL-420\n") != NULL);
 
                 /* #5038: on Linux and macOS HOSTNAME is often a shell variable that a desktop
-                   session never exports. With it unset, the system's own machine name is
-                   still masked. */
+                   session never exports. With it unset or empty, the system's own machine name
+                   is still masked. USER is unset too: a machine named after its account
+                   ("alice-laptop") would show "<user>-laptop". */
 #if !defined(_WIN32) && !defined(_WIN64)
                 {
                     char machine[256];
-                    char env_user[256];
-                    if (nk_platform_env_utf8("USER", env_user, sizeof(env_user)) != 1)
-                        env_user[0] = '\0';
-                    native_test_set_env("HOSTNAME", NULL);
+                    char saved_user[256];
+                    int had_user = nk_platform_env_utf8("USER", saved_user, sizeof(saved_user));
+                    static const char *const no_host[] = {NULL, ""};
+                    native_test_set_env("USER", NULL);
                     if (gethostname(machine, sizeof(machine)) == 0 &&
                         memchr(machine, '\0', sizeof(machine)) != NULL &&
-                        strlen(machine) >= 2u && strcmp(machine, env_user) != 0) {
-                        snprintf(app->last_error.details, sizeof(app->last_error.details),
-                                 "Machine %s here", machine);
-                        assert(player_app_format_error_report(app, "v0.0.2-dev", report,
-                                                              sizeof(report)) > 0);
-                        assert(strstr(report, "Details: Machine <host> here\n") != NULL);
+                        strlen(machine) >= 2u) {
+                        for (size_t i = 0; i < sizeof(no_host) / sizeof(no_host[0]); ++i) {
+                            native_test_set_env("HOSTNAME", no_host[i]);
+                            snprintf(app->last_error.details, sizeof(app->last_error.details),
+                                     "Machine %s here", machine);
+                            assert(player_app_format_error_report(app, "v0.0.2-dev", report,
+                                                                  sizeof(report)) > 0);
+                            assert(strstr(report, "Details: Machine <host> here\n") != NULL);
+                        }
                     } else {
                         printf("[PLAYER_STATE_TEST] machine-name check NOT_RUN: no usable "
                                "name from gethostname\n");
                     }
+                    native_test_set_env("USER", had_user == 1 ? saved_user : NULL);
                     native_test_set_env("HOSTNAME", had_host == 1 ? saved_host : NULL);
                 }
 #endif
@@ -3406,6 +3414,39 @@ static void test_report_this_game(void) {
                 assert(strstr(value, "- Game: Report Fixture\n") != NULL);
                 assert(strstr(value, "- System: ") != NULL);
                 assert(strstr(value, "- Problem: the <user> stopped\n") != NULL);
+            }
+
+            /* Each value is redacted on its own, so each one is pinned: a name in any of them
+               is masked in Copy details and in the link. */
+            {
+                char saved_title[sizeof(app->games[0].title_name)];
+                ErrorState *card = &app->last_error;
+                memcpy(saved_title, app->games[0].title_name, sizeof(saved_title));
+                snprintf(app->games[0].title_name, sizeof(app->games[0].title_name), "alice 1");
+                snprintf(card->title, sizeof(card->title), "alice 2");
+                snprintf(card->failed_stage, sizeof(card->failed_stage), "alice 3");
+                snprintf(card->stop_boundary, sizeof(card->stop_boundary), "alice 4");
+                snprintf(card->report_steps, sizeof(card->report_steps), "alice 5");
+                snprintf(card->launch_package, sizeof(card->launch_package), "alice 6");
+                snprintf(card->launch_runtime_source, sizeof(card->launch_runtime_source),
+                         "alice 7");
+                card->about_launch = true;
+                assert(player_app_format_error_report_for(app, "alice 8", NULL, "alice", NULL,
+                                                          report, sizeof(report)) > 0);
+                memcpy(app->games[0].title_name, saved_title, sizeof(saved_title));
+                static const char *const lines[] = {
+                    "\nGame: <user> 1\n", "\nProblem: <user> 2\n", "\nStage: <user> 3\n",
+                    "\nBoundary: <user> 4\n", "\nSteps: <user> 5\n", "\nPackage: <user> 6\n",
+                    "\nRuntime source: <user> 7\n", "\nNakagawa Recomp <user> 8\n"};
+                for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i)
+                    assert(strstr(report, lines[i]) != NULL);
+                assert(strstr(report, "alice") == NULL);
+
+                PlayerReportFacts named = {"alice 1", "alice 2", "alice 3",
+                                           "alice 4", "alice 5", "alice 6"};
+                assert(player_report_discussion_url(&named, NULL, "alice", NULL, url,
+                                                    sizeof(url)));
+                assert(strstr(url, "alice") == NULL);
             }
 
             app->last_error = saved_error;

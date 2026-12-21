@@ -478,6 +478,23 @@ class BundleTests(unittest.TestCase):
         self.assertIn("Title name: ", about)
         self.assertIn("GPU and driver: <user> GPU\n", about)
 
+    def test_about_redacts_each_value_it_quotes(self) -> None:
+        """#4648: about.txt redacts value by value, so a name in any of them is masked."""
+        identity = rb.Identity(user_names=("alice",), host_names=())
+        given = self.fx.inputs()
+        inputs = rb.ReportInputs(given.user_data_root, given.logs_dir, given.config_dir,
+                                 title_id="alice", title_name="alice", region="alice")
+        entries = [rb.BundleEntry("logs/alice.txt", b"", note="kept by alice")]
+        with mock.patch.object(rb.platform, "platform", return_value="OS alice"), \
+                mock.patch.object(rb.platform, "processor", return_value="CPU alice"):
+            about = rb.build_about(inputs, entries, ROOT, NOW, lambda: ["GPU alice"], lambda: None,
+                                   lambda text: rb.redact_text(text, identity))
+        for line in ("OS: OS <user>\n", "CPU: CPU <user>\n", "GPU and driver: GPU <user>\n",
+                     "Title id: <user>\n", "Title name: <user>\n", "Region: <user>\n",
+                     "  logs/<user>.txt  (0 bytes)  kept by <user>\n"):
+            self.assertIn(line, about)
+        self.assertNotIn("alice", about)
+
     def test_preview_lists_exactly_what_is_written(self) -> None:
         plan = build(self.fx.inputs())
         preview = {item["name"]: item["bytes"] for item in plan.preview()}

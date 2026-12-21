@@ -7224,7 +7224,8 @@ typedef struct {
 static void player_report_add(PlayerReportText *report, const char *label, const char *value) {
     if (!report->ok || !value || !value[0]) return;
     size_t n = strlen(value);
-    /* A replacement is at most five times what it replaces ("<user>" for a two-letter name). */
+    /* As player_report_redacted_text sizes it; the longest replacement ("<user>" for a
+       two-letter name) needs three times what it replaces. */
     if (n > (SIZE_MAX - 64u) / 5u) {
         report->ok = false;
         return;
