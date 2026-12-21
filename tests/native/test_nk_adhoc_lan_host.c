@@ -1234,7 +1234,14 @@ static void test_slow_pdp_reader(void) {
         nk_lan_host_pump(r.h);
     }
     CHECK(stats(&r).pdp_dropped_full > 0u, "datagrams to a full receiver are dropped (after %u)", sent);
-    SPIN_UNTIL(&r, stats(&r).closed_slow == 1u, 3000u);
+    /* Keep sending: a system that grows the socket's send buffer after the first drop can take the
+     * whole queue, and a receiver with nothing queued is not slow (#5270). */
+    const uint64_t end = test_now_ms() + 3000u;
+    while (stats(&r).closed_slow == 0u && test_now_ms() < end) {
+        if (!raw_send(&r, &pa, frame, sizeof frame)) break;
+        nk_lan_host_pump(r.h);
+        test_sleep_ms(1u);
+    }
     CHECK(stats(&r).closed_slow == 1u, "the receiver that never reads is disconnected");
     CHECK(!raw_closed(&pa) && stats(&r).closed_flood == 0u, "the sender is not");
     raw_close(&pa);
