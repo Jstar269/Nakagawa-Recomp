@@ -527,8 +527,8 @@ typedef bool (*PackageDownloadContinue)(void *context, uint64_t received,
  * timeouts). package_http_cancel ends the request using it now: a WinHTTP call in progress on it
  * fails (its handle is closed), and no later call on it, a read of its response included, starts. A
  * request started after it is refused before anything is opened or sent
- * (PackageHttpResponse.refused). Off Windows it is a flag: the libcurl transport looks at it
- * between its short waits, so a request ends within a moment of the cancel. Destroy it only
+ * (PackageHttpResponse.refused). The libcurl transport checks a flag between library calls.
+ * A synchronous DNS lookup can delay that check until it returns. Destroy it only
  * once no request uses it. NULL from create when there is no memory. */
 typedef struct PackageHttpCancel PackageHttpCancel;
 PackageHttpCancel *package_http_cancel_create(void);
@@ -625,6 +625,7 @@ typedef bool (*PackageHttpGetOnce)(void *context, const char *url, const char *u
 /* PackageHttpResponse.refused when a host's HTTPS client is not there to send anything
    (Linux: the system's libcurl is missing, or lacks a function the transport needs). */
 #define PACKAGE_HTTP_REFUSED_NO_CLIENT "refused: this device has no HTTPS client to use"
+#define PACKAGE_HTTP_REFUSED_LOCAL_CURL "refused: libcurl beside the Nakagawa executable"
 
 /* The redirect rule the WinHTTP transport keeps, for any host's one-request client: url
    must be allowed (package_builder_url_allowed); a 301, 302, 303, 307 or 308 is followed to
@@ -652,8 +653,8 @@ bool package_http_open_once(PackageHttpGetOnce get_once, void *get_context,
 /* The functions of libcurl the Linux transport calls, typed as libcurl's C interface
    declares them with its handles written as void * and its enumerations as int. The
    transport takes them from the system's libcurl at run time (package_http_curl_system), so
-   the player builds and starts without libcurl; tests give a table of their own, so no test
-   loads libcurl or sends anything. */
+   the player builds and starts without libcurl. Transfer tests give a table of their own
+   and send nothing. */
 typedef struct {
     int (*global_init)(long flags);
     void *(*easy_init)(void);
@@ -679,8 +680,9 @@ bool package_http_curl_bind(PackageCurlApi *api,
                             void *(*lookup)(void *context, const char *symbol), void *context);
 
 /* The system's libcurl ("libcurl.so.4", else "libcurl-gnutls.so.4"), loaded and bound on the
-   first call from any thread and kept for the life of the process. NULL when it is missing
-   or incomplete, and on every host but Linux. Loading it connects to nothing. */
+   first call from any thread and kept for the life of the process. NULL when it is missing,
+   incomplete, refused because a copy is beside the executable, or on a host other than Linux.
+   Loading it connects to nothing. */
 const PackageCurlApi *package_http_curl_system(void);
 
 /* What package_http_curl_get_once takes as its context. */
@@ -692,8 +694,9 @@ typedef struct {
 /* A PackageHttpGetOnce over libcurl: one anonymous GET with the user agent and nothing else
    of the caller's. libcurl follows no redirect (the caller's rule decides), speaks HTTPS
    only, and checks the certificate and the host name: its defaults, asked for by name and
-   never turned off. 15 seconds to connect, and 30 seconds without a byte ends it, as the
-   WinHTTP transport's timeouts. The body is pulled by the hop's read, a chunk at a time. A
+   never turned off. The connect timeout is 15 seconds except during synchronous DNS, and
+   libcurl stops a transfer below 1 byte per second for 30 seconds. The body is pulled by the
+   hop's read, a chunk at a time. A
    url that holds a space or a control character is refused unsent. */
 bool package_http_curl_get_once(void *context, const char *url, const char *user_agent,
                                 PackageHttpHop *hop);

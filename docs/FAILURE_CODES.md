@@ -508,7 +508,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_SIGNATURE_UNKNOWN_KEY` | player | The release is signed with a key this build does not know. |
 | `UPDATE_SIGNATURE_UNREADABLE` | player | The release's signature file is not in the expected form. |
 | `UPDATE_START_FAILED` | player | An update step could not start. |
-| `UPDATE_TRANSPORT_MISSING` | player | The system's libcurl, which the Linux player reaches GitHub through, is missing or lacks a function the player needs. |
+| `UPDATE_TRANSPORT_MISSING` | player | The Linux player cannot use libcurl. The system library is missing or incomplete, or a libcurl file was found beside the executable. |
 | `UPDATE_UNPACK_FAILED` | player | Windows' archive tool did not start. |
 | `UPDATE_UNPACK_UNAVAILABLE` | player | Windows' archive tool was not found. |
 | `UPDATE_VERSION_UNKNOWN` | player | This build carries no version to compare. |

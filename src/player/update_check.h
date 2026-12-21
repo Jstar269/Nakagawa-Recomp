@@ -49,9 +49,9 @@ extern "C" {
    use" table in docs/SETUP.md; tools/test_prereq_fetcher.py holds the list). */
 #define NK_UPDATE_REPOSITORY "Jstar269/nakagawa-recomp"
 #define NK_UPDATE_API_HOSTS "api.github.com"
-/* GitHub's "latest release": the newest release that is neither a draft nor a pre-release,
-   so no number of Nightlies (pre-releases) can push the newest Early Release out of the
-   answer, as they could out of a list of the ten newest (#5102). It answers 404 while the
+/* GitHub's "latest release": the single full release selected as Latest on GitHub.
+   Nightlies (pre-releases) cannot push it out of the answer, as they could out of a list
+   of the ten newest (#5102). It answers 404 while the
    repository has no full release. */
 #define NK_UPDATE_RELEASES_URL \
     "https://api.github.com/repos/" NK_UPDATE_REPOSITORY "/releases/latest"

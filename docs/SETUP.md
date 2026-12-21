@@ -2186,10 +2186,10 @@ following any link does, and nothing opens on its own. A report link holds only 
 version, the Nakagawa version, the system and the stop reason, never a path, user name, log or
 setting ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#reports)).
 
-The update check asks GitHub's public Releases API for the latest full release of
-`Jstar269/nakagawa-recomp` (`releases/latest`), and nothing else. The request is anonymous: it names itself
+The update check asks GitHub's public Releases API for the full release selected as **Latest** for
+`Jstar269/nakagawa-recomp` (`releases/latest`), and nothing else. The request is anonymous. It names itself
 `NakagawaRecomp/UpdateCheck` and carries no ID and no information about your PC or your games. The
-Updates page then shows this version, the newest full release (pre-releases such as Nightlies are skipped), the release page link and the
+Updates page then shows this version, the selected release, the release page link and the
 first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its two signatures,
 `.sha256.minisig` and the post-quantum `.sha256.minisig2` (three small files from the same hosts), and checks
 both signatures with the project's two update-signing public keys ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)),
@@ -2211,13 +2211,20 @@ errors. Failures returned by the startup check worker go to the developer log.
 
 On Linux (Experimental until it has run on a real Linux desktop) the check and the download make the same
 requests to the same hosts through the system's libcurl, which the player loads when the first request is made
-(`libcurl.so.4`, or Debian's `libcurl-gnutls.so.4`). The player does not ship libcurl and builds without it. libcurl
-checks the server's certificate and host name against the system's trust store, and nothing turns that off;
-only HTTPS is allowed; redirects are followed by the player's own rule, to the listed hosts only; the limits
-are those of Windows (15 seconds to connect, 30 seconds without a byte, the same size caps); and a proxy is used
-only when libcurl's usual environment variables name one, as WinHTTP uses the proxy Windows is set to. When
-libcurl is missing the player starts as usual, and the Updates page says so and offers the release page. There is no **INSTALL** on Linux yet: after a
-download the page opens the folder that holds the checked archive, and you unpack it yourself. The same
+(`libcurl.so.4`, or Debian's `libcurl-gnutls.so.4`). The player looks in the standard system library
+directories, including the loader's architecture-specific library directory on glibc. If either file is
+beside the executable, the player refuses the request before loading libcurl and asks you to remove the copy
+and restart. If the system library is missing, the player starts as usual and the Updates page offers the
+release page. libcurl checks the server's certificate and host name against the system's trust store. The
+player allows HTTPS and follows redirects only to the listed hosts. It uses the same size caps as on
+Windows, and honors libcurl's usual proxy environment variables.
+
+Linux sets a 15-second connection timeout and asks libcurl to stop a transfer whose average speed stays
+below 1 byte per second for 30 seconds. The speed limit can also apply while waiting for the server's answer.
+With a synchronous DNS resolver, the lookup can exceed the connection timeout. The player checks for
+cancellation between libcurl calls, so a synchronous lookup can also delay cancellation until it returns.
+There is no **INSTALL** on Linux yet. After a download the page opens the folder that holds the checked
+archive, and you unpack it yourself. The same
 transport carries **Download cover art**, the Online play server list, **Download cheat database** and
 **Show news** on Linux, each under the control the table names; it sends no POST, so RetroAchievements stays on Windows.
 

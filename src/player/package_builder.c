@@ -50,6 +50,7 @@
 #include <dlfcn.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <time.h>
 #define PACKAGE_HTTP_SYSTEM_CURL 1
 #else
@@ -1575,38 +1576,77 @@ bool package_http_curl_bind(PackageCurlApi *api,
 }
 
 #if PACKAGE_HTTP_SYSTEM_CURL
+static const char *const k_curl_names[] = {"libcurl.so.4", "libcurl-gnutls.so.4"};
+
 static void *curl_system_symbol(void *library, const char *symbol) {
     return dlsym(library, symbol);
+}
+
+typedef enum {
+    CURL_SYSTEM_UNTRIED, CURL_SYSTEM_LOADING, CURL_SYSTEM_BOUND, CURL_SYSTEM_MISSING,
+    CURL_SYSTEM_SIDECAR
+} CurlSystemState;
+
+static CurlSystemState curl_system_load(PackageCurlApi *api) {
+    static const char *const k_system_dirs[] = {"/usr/$LIB", "/$LIB", "/usr/lib", "/lib"};
+    char executable[PATH_MAX];
+    char *basename;
+
+    if (!nk_platform_get_executable_path(executable, sizeof(executable)) ||
+        !(basename = strrchr(executable, '/'))) return CURL_SYSTEM_MISSING;
+    basename++;
+    for (size_t i = 0; i < sizeof(k_curl_names) / sizeof(k_curl_names[0]); i++) {
+        struct stat entry;
+        size_t remaining = sizeof(executable) - (size_t)(basename - executable);
+        size_t length = strlen(k_curl_names[i]);
+        if (length >= remaining) return CURL_SYSTEM_MISSING;
+        memcpy(basename, k_curl_names[i], length + 1u);
+        /* Check even broken symlinks. Looking after dlopen would let initializers run. */
+        if (lstat(executable, &entry) == 0) return CURL_SYSTEM_SIDECAR;
+        if (errno != ENOENT) return CURL_SYSTEM_MISSING;
+    }
+
+    /* A pathname bypasses both the executable's RUNPATH and LD_LIBRARY_PATH for
+       libcurl itself. glibc expands $LIB to its ABI directory (including Debian
+       multiarch); the plain lib directories also cover loaders without that token. */
+    for (size_t i = 0; i < sizeof(k_curl_names) / sizeof(k_curl_names[0]); i++) {
+        for (size_t j = 0; j < sizeof(k_system_dirs) / sizeof(k_system_dirs[0]); j++) {
+            char path[64];
+            void *library;
+            snprintf(path, sizeof(path), "%s/%s", k_system_dirs[j], k_curl_names[i]);
+            library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+            if (!library) continue;
+            if (package_http_curl_bind(api, curl_system_symbol, library) &&
+                api->global_init((long)NK_CURL_GLOBAL_DEFAULT) == 0) return CURL_SYSTEM_BOUND;
+            memset(api, 0, sizeof(*api));
+            dlclose(library);
+        }
+    }
+    return CURL_SYSTEM_MISSING;
+}
+
+static const PackageCurlApi *curl_system_api(bool *sidecar) {
+    static int state = CURL_SYSTEM_UNTRIED;
+    static PackageCurlApi api;
+    int untried = CURL_SYSTEM_UNTRIED;
+    int result;
+    if (__atomic_compare_exchange_n(&state, &untried, CURL_SYSTEM_LOADING, false, __ATOMIC_SEQ_CST,
+                                    __ATOMIC_SEQ_CST)) {
+        result = curl_system_load(&api);
+        __atomic_store_n(&state, result, __ATOMIC_SEQ_CST);
+    } else {
+        while ((result = __atomic_load_n(&state, __ATOMIC_SEQ_CST)) == CURL_SYSTEM_LOADING) {
+            sched_yield();
+        }
+    }
+    if (sidecar) *sidecar = result == CURL_SYSTEM_SIDECAR;
+    return result == CURL_SYSTEM_BOUND ? &api : NULL;
 }
 #endif
 
 const PackageCurlApi *package_http_curl_system(void) {
 #if PACKAGE_HTTP_SYSTEM_CURL
-    /* 0: not looked for yet; 1: one thread is loading it; 2: bound; 3: missing. */
-    static int state;
-    static PackageCurlApi api;
-    int untried = 0;
-    if (__atomic_compare_exchange_n(&state, &untried, 1, false, __ATOMIC_SEQ_CST,
-                                    __ATOMIC_SEQ_CST)) {
-        /* The name every distribution's libcurl 4 answers to, then Debian's GnuTLS build.
-           A bare name is searched in the system's library folders, never the current one. */
-        static const char *const k_names[] = {"libcurl.so.4", "libcurl-gnutls.so.4"};
-        bool bound = false;
-        for (size_t i = 0; i < sizeof(k_names) / sizeof(k_names[0]) && !bound; i++) {
-            void *library = dlopen(k_names[i], RTLD_NOW | RTLD_LOCAL);
-            if (!library) continue;
-            bound = package_http_curl_bind(&api, curl_system_symbol, library) &&
-                    api.global_init((long)NK_CURL_GLOBAL_DEFAULT) == 0;
-            if (!bound) {
-                memset(&api, 0, sizeof(api));
-                dlclose(library);
-            }
-        }
-        __atomic_store_n(&state, bound ? 2 : 3, __ATOMIC_SEQ_CST);
-    } else {
-        while (__atomic_load_n(&state, __ATOMIC_SEQ_CST) == 1) sched_yield();
-    }
-    return __atomic_load_n(&state, __ATOMIC_SEQ_CST) == 2 ? &api : NULL;
+    return curl_system_api(NULL);
 #else
     return NULL;
 #endif
@@ -1774,7 +1814,8 @@ static bool curl_request_configure(PackageCurlRequest *request, const char *url,
         /* No signal handler in a threaded program: libcurl leaves signals alone, and the
            calling thread holds SIGPIPE back itself (curl_sigpipe_hold). */
         api->easy_setopt(easy, NK_CURLOPT_NOSIGNAL, 1L) != 0 ||
-        /* WinHTTP's limits: 15 s to connect, 30 s without a byte. */
+        /* With NOSIGNAL, a synchronous DNS lookup can outlast CONNECTTIMEOUT.
+           LOW_SPEED measures transfer speed over time, as opposed to receive idle time. */
         api->easy_setopt(easy, NK_CURLOPT_CONNECTTIMEOUT_MS, 15000L) != 0 ||
         api->easy_setopt(easy, NK_CURLOPT_LOW_SPEED_LIMIT, 1L) != 0 ||
         api->easy_setopt(easy, NK_CURLOPT_LOW_SPEED_TIME, 30L) != 0 ||
@@ -1972,8 +2013,15 @@ static bool curl_native(void *context, const char *url, const char *allowed_host
                         PackageHttpResponse *response, bool follow) {
     const PackageHttpOptions *options = (const PackageHttpOptions *)context;
     PackageCurlClient client;
-    client.api = package_http_curl_system();
+    bool sidecar;
+    if (!response) return false;
+    client.api = curl_system_api(&sidecar);
     client.cancel = options ? options->cancel : NULL;
+    if (sidecar && !http_cancel_requested(client.cancel)) {
+        memset(response, 0, sizeof(*response));
+        response->refused = PACKAGE_HTTP_REFUSED_LOCAL_CURL;
+        return false;
+    }
     return follow ? package_http_open_following(package_http_curl_get_once, &client, options,
                                                 url, allowed_hosts, response)
                   : package_http_open_once(package_http_curl_get_once, &client, options, url,

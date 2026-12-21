@@ -813,6 +813,11 @@ static void offline_error(NkUpdateError *error) {
    (PACKAGE_HTTP_REFUSED_NO_CLIENT), or GitHub was not reached. The transport's own words, a
    TLS failure's among them, go to detail for the developer log. */
 static void unopened_error(const PackageHttpResponse *response, NkUpdateError *error) {
+    if (response->refused && strcmp(response->refused, PACKAGE_HTTP_REFUSED_LOCAL_CURL) == 0) {
+        set_error(error, "UPDATE_TRANSPORT_MISSING", NK_UI_STR(UPDATE_TRANSPORT_LOCAL_CURL_TITLE),
+                  NK_UI_STR(UPDATE_TRANSPORT_LOCAL_CURL_BODY));
+        return;
+    }
     if (response->refused && strcmp(response->refused, PACKAGE_HTTP_REFUSED_NO_CLIENT) == 0) {
         set_error(error, "UPDATE_TRANSPORT_MISSING", NK_UI_STR(UPDATE_TRANSPORT_MISSING_TITLE),
                   NK_UI_STR(UPDATE_TRANSPORT_MISSING_BODY));

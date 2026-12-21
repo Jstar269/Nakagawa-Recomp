@@ -64,10 +64,10 @@ checked archive. Elsewhere the player says so and points to the release page. It
 replaces the signed `updates.json` design this section held before: the update check is its own opt-in feature, and it uses GitHub, where the releases
 already are.
 
-- **Settings > Updates.** CHECK FOR UPDATES asks GitHub's public Releases API for this repository's latest
-  full release once (`releases/latest`, `src/player/update_check.c`), anonymously. GitHub's "latest" is the
-  newest release that is neither a draft nor a pre-release, so no number of Nightlies published after an Early
-  Release can hide it. The page shows this version, that release (the player itself also skips a pre-release
+- **Settings > Updates.** CHECK FOR UPDATES anonymously asks GitHub's public Releases API once for the
+  full release GitHub has selected as **Latest** (`releases/latest`, `src/player/update_check.c`).
+  Nightlies are published as pre-releases and stay out of that selection. The page shows this version,
+  that release (the player itself also skips a pre-release
   and a version named with a date, such as `0.1.1-20261225`), its date, the release page link and the first
   lines of its notes.
 - **Check at start** is a switch on that page, off by default (`check_updates_at_start` in `settings.json`).

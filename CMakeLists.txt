@@ -832,6 +832,31 @@ else()
 endif()
 add_test(NAME update_check_test COMMAND test_update_check)
 set_tests_properties(update_check_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Match the release player's RUNPATH. A constructor makes any load of the
+    # synthetic sidecar fail immediately, before a request can leave the process.
+    set_target_properties(test_update_check PROPERTIES BUILD_RPATH "$ORIGIN")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/update_check_curl_sidecar.c" [=[
+#include <stdio.h>
+#include <stdlib.h>
+__attribute__((constructor)) static void unexpected_curl_load(void) {
+    fputs("UPDATE_CHECK_TEST: executable-adjacent libcurl was loaded\n", stderr);
+    _Exit(86);
+}
+]=])
+    add_library(update_check_curl_sidecar MODULE "${CMAKE_CURRENT_BINARY_DIR}/update_check_curl_sidecar.c")
+    add_dependencies(test_update_check update_check_curl_sidecar)
+    foreach(curl_name IN ITEMS libcurl.so.4 libcurl-gnutls.so.4)
+        set(sidecar_dir "${CMAKE_CURRENT_BINARY_DIR}/update-check-sidecar/${curl_name}")
+        add_custom_command(TARGET test_update_check POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${sidecar_dir}"
+            COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:test_update_check>" "${sidecar_dir}/"
+            COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:update_check_curl_sidecar>" "${sidecar_dir}/${curl_name}"
+            VERBATIM)
+        add_test(NAME update_check_test_sidecar_${curl_name}
+            COMMAND "${sidecar_dir}/$<TARGET_FILE_NAME:test_update_check>" --refuse-local-curl)
+    endforeach()
+endif()
 
 # Opt-in cover art (#2632) on a fake transport and synthetic DAT/PNG inputs;
 # it never touches the internet. Its route test decodes the installed cover with

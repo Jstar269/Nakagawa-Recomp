@@ -3569,7 +3569,23 @@ static void test_install_listed_names(void) {
 }
 #endif
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--refuse-local-curl") == 0) {
+        NkUpdateCheckResult result;
+        NkUpdateError error;
+        /* Assert first so a regression that selects the real library cannot send a request. */
+        assert(package_http_curl_system() == NULL);
+        assert(!nk_update_check(NULL, NULL, NULL, "0.1.0", &result, &error));
+        assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
+        assert(strstr(error.title, "libcurl beside Nakagawa") != NULL);
+        printf("[UPDATE_CHECK_TEST] local libcurl refused before loading: PASS\n");
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--require-system-curl") == 0) {
+        assert(package_http_curl_system() != NULL);
+        printf("[UPDATE_CHECK_TEST] system libcurl loaded: PASS\n");
+        return 0;
+    }
     native_test_create_root("update-check");
     native_test_isolate_user_data_roots();
     test_versions();
