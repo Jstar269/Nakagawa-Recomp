@@ -18822,6 +18822,32 @@ static void test_page_scroll_bar(void) {
             nk_ui_destroy(ui);
         }
         g_flow_text_size_pct = 100;
+        {
+            /* Love All opts in too; its credits are longer than any window. */
+            const NkUiId credits_list = player_ui_love_all_list_id();
+            PlayerUiLoveAllModel credits = {1280.0f, 720.0f, false, 0.0f};
+            NkUiConfig config;
+            NkUiScrollState state;
+            const NkUiDrawList *draw = NULL;
+            NkUi *ui;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "Love All ui created");
+            if (ui != NULL) {
+                set_test_viewport(ui, 1280, 720);
+                for (int frame = 0; frame < 3; ++frame) {
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_love_all(ui, &credits);
+                    draw = end_frame(ui);
+                }
+                CHECK(nk_ui_scroll_state(ui, credits_list, &state) && state.max_offset > 0.5f &&
+                          draw_list_rect_for_id(draw, nk_ui_child_id(credits_list, k_thumb_part),
+                                                box),
+                      "Love All draws its scroll bar while its credits scroll");
+                nk_ui_destroy(ui);
+            }
+        }
         for (size_t l = 0u; l < sizeof(lists) / sizeof(lists[0]); ++l) {
             NkUi *ui = NULL;
             NkUiScrollState state;

@@ -1964,6 +1964,12 @@ static int test_sdl_translation(void) {
                                          NK_UI_INPUT_MAX_EVENTS) == 0u &&
                   nk_ui_input_touch_active(&s.input),
               "the system's Back the host answers keeps touch");
+        e = key_event(SDLK_AC_BACK, true, false, 0);
+        e.key.scancode = SDL_SCANCODE_UNKNOWN;
+        CHECK(nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
+                                         NK_UI_INPUT_MAX_EVENTS) == 0u &&
+                  nk_ui_input_touch_active(&s.input),
+              "the system's Back known by its key alone keeps touch");
         e = key_event(SDLK_ESCAPE, true, true, 0);
         CHECK(nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
                                          NK_UI_INPUT_MAX_EVENTS) == 0u &&
@@ -1986,6 +1992,11 @@ static int test_sdl_translation(void) {
         tap.type = SDL_EVENT_MOUSE_BUTTON_UP;
         tap.button.down = false;
         (void)tr(&s, &tap, 3.94);
+        e = pad_button(SDL_GAMEPAD_BUTTON_START, false);
+        CHECK(nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
+                                         NK_UI_INPUT_MAX_EVENTS) == 0u &&
+                  nk_ui_input_touch_active(&s.input),
+              "a pad button's release is no press");
         e = pad_button(SDL_GAMEPAD_BUTTON_START, true);
         n = nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
                                        NK_UI_INPUT_MAX_EVENTS);
