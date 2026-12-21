@@ -38130,6 +38130,16 @@ int main(int argc, char **argv) {
         /* 21c: back in the checkout, an empty PATH requests consent before
            any prerequisite download or child process starts. */
         assert(nk_ps_chdir(saved_cwd) == 0);
+        size_t manifest_size;
+        char *manifest_text = read_file_contents("assets/prereq_manifest.json", &manifest_size);
+        NkJsonNode *manifest = nk_json_parse(manifest_text, manifest_size, NULL, 0);
+        free(manifest_text);
+        assert(manifest);
+        int64_t download_bytes;
+        assert(nk_json_get_int64(nk_json_obj_get(manifest, "total_download_bytes"), &download_bytes));
+        assert(download_bytes > 0);
+        nk_json_free(manifest);
+        uint64_t manifest_total = (uint64_t)download_bytes;
         snprintf(capp->install_root, sizeof(capp->install_root), "%s", saved_cwd);
         char prior_path[32768];
         char prior_python[1024];
@@ -38151,7 +38161,7 @@ int main(int argc, char **argv) {
         assert(capp->active_view == VIEW_PREREQ_CONSENT);
         assert(capp->prerequisites.phase == PLAYER_PREREQ_CONSENT);
         assert(capp->prerequisites.item_count == 35);
-        assert(capp->prerequisites.total_bytes == UINT64_C(101892265));
+        assert(capp->prerequisites.total_bytes == manifest_total);
         assert(capp->build_session.is_building == false);
         /* Consent cancellation has no side effects. */
         player_app_prereq_cancel(capp);
@@ -38210,10 +38220,11 @@ int main(int argc, char **argv) {
         assert(capp->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP);
         assert(capp->active_view == VIEW_PREREQ_PROGRESS);
         player_app_prereq_update_progress(capp, "cpython-embed-amd64", 64, 128,
-                                          64, UINT64_C(101892265));
+                                          64, manifest_total);
         assert(strcmp(capp->prerequisites.current_item, "cpython-embed-amd64") == 0);
         assert(capp->prerequisites.item_received_bytes == 64);
         assert(capp->prerequisites.total_received_bytes == 64);
+        assert(capp->prerequisites.total_bytes == manifest_total);
         player_app_prereq_cancel(capp);
         assert(capp->prerequisites.cancel_requested);
         assert(capp->active_view == VIEW_PREREQ_PROGRESS);
