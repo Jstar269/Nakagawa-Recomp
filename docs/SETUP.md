@@ -1197,9 +1197,13 @@ for supported contracts and how changes are announced.
   `<program folder>\data`, and `--user-data-root=<folder>` wins over both. A launcher that backs up saves reads
   them from `%LOCALAPPDATA%\Nakagawa\saves` by default, or from `saves` inside the portable or explicit data root.
 - **One launcher per data folder.** If Nakagawa Recomp is already open on the same data folder, a second start
-  brings that window forward, starts nothing, says so on standard error and exits with code 0. Runs with
-  `--screenshot`, `--view`, `--stage-only`, `--headless-launch` and the test harness
-  (`--ui-test-*`) are not affected: they run beside an open launcher.
+  brings that window forward, starts nothing, says so on standard error and exits with code 0. It also says so in
+  a box when it was asked to start a game (`--launch-title`, `--launch-now`, `--launch-index`) or to add a disc
+  image (`--iso`, or a file dragged onto `nakagawa_player.exe` or opened with it), when it was given arguments it
+  did not use, or when it could not bring the open window forward. It then exits only once the box is closed. With
+  `SR_WINDOW_HIDDEN=1` (a test or scripted run) no box opens: its text goes to standard error on a
+  `[PLAYER] DIALOG_HIDDEN` line and the start exits at once. Runs with `--screenshot`, `--view`, `--stage-only`,
+  `--headless-launch` and the test harness (`--ui-test-*`) are not affected: they run beside an open launcher.
 
 Exit codes of a start from the command line (`--help` prints the same list; a code can have several causes):
 
