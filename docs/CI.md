@@ -625,7 +625,14 @@ gate runs in exactly one part with the command it had in the serial job:
   runs `gpu-coherence-twin-mutants` on lavapipe: its fourteen mutants each build their own
   coherence selftest, which is too long for every run.
 - `player`: present pacing, the player UI tests and regressions, the CMake player and its
-  Release build, the showcase and the two player smokes that stage its ISO.
+  Release build, the showcase and the two player smokes that stage its ISO. A third CMake tree
+  configures with `NK_BOOTSTRAP_SDL3=ON`, with the SDL3 and SDL3_ttf package lookups off so that
+  the pinned installs are not found, and builds `SDL3-shared` and `nakagawa_player` against the
+  SDL3 release the bootstrap downloads and checks by its SHA-256: no other job builds that SDL3, so
+  a change that let the project's `-Werror` reach its sources again (#3614) would otherwise be
+  found by a user ([#4118](https://github.com/Jstar269/nakagawa-recomp/issues/4118)). The step
+  fails unless the configure reports the bootstrap; it downloads from `github.com`, as the other
+  pinned downloads of this job do.
 
 The `routes` part builds the pinned PSPSDK `gu-cube` sample offline and runs it through a fresh
 native player profile under Xvfb and lavapipe. It checks the refused filename, package validation,
@@ -723,7 +730,10 @@ skip counted at coefficient 0) and requires each to fail with its own message.
 
 Every `ci.yml` step that installs Ubuntu packages (the native parts' and `c_coverage`'s
 dependencies, and `libc6-dev-i386` for the quick checks' 32-bit format check) runs one helper, the
-workflow-level `NK_APT_INSTALL`. It installs only the packages that are missing, so an
+workflow-level `NK_APT_INSTALL`. So does the candidate Linux build of `provenance-attestation.yml`, the
+release's Linux bundle, from a byte-for-byte copy of the helper and its mirror list in that workflow
+([#4590](https://github.com/Jstar269/nakagawa-recomp/issues/4590)); no other workflow installs Ubuntu
+packages. It installs only the packages that are missing, so an
 image that carries them needs no mirror. Otherwise it probes each mirror in
 `NK_APT_MIRRORS` once for the release's `InRelease`, points the Ubuntu sources at the
 mirrors that answered, in list order, and makes up to three attempts, moving the head mirror to
@@ -757,8 +767,9 @@ never reach the pool's image or the next job, and every job repeats the fetch un
 image carries the package.
 
 `tools/test_public_ci_wiring.py` (`AptInstallHelperTests`) runs the helper against stubs. It
-fails if a `ci.yml` step calls `apt-get` itself, if a failing source outside Ubuntu fails the
-install, if the helper drops a source's `Signed-By`, or if
+fails if a step of any workflow or action runs `apt-get` (or `apt install` or `apt update`) itself, if
+a workflow's copy of the helper or the mirror list is not `ci.yml`'s byte for byte, if a failing source
+outside Ubuntu fails the install, if the helper drops a source's `Signed-By`, or if
 any workflow switches apt's signature check off: `--allow-unauthenticated`,
 `--allow-insecure-repositories`, `--allow-downgrade-to-insecure-repositories`, `force-yes`
 as a flag or setting, a `trusted` source option with any value, or an `AllowInsecure*`,
@@ -838,6 +849,19 @@ unresolved: the loader binds it to zero, and the NDK's own `libclang_rt.builtins
 address, to tell an API 29 device from API 30. Any other unresolved weak symbol fails the check. The step sets `NK_ANDROID_SHOWCASE_REQUIRED=1`, so a missing build fails instead of
 skipping. The packages are not kept and nothing runs them: this is compile and link evidence for
 two synthetic fixtures, not a device result.
+
+Two more checks then run on the APK the job built, each with `NK_ANDROID_EXPORT_REQUIRED=1`, which
+turns a missing input into a failure instead of a `NOT_RUN` skip, and each step passes only on
+unittest's bare `OK`. `AndroidApkLicenceTextTests` compares every licence text in the APK, byte for
+byte, with the project's root documents and with the SDL3_ttf texts of the pinned checkout Gradle
+fetched (`NK_ANDROID_DEPS_DIR`, [#4644](https://github.com/Jstar269/nakagawa-recomp/issues/4644)).
+`AndroidPackageExportRouteTests` runs Build for Android's export route end to end
+(`tools/nk_cli.py build-package --target android`,
+[#4977](https://github.com/Jstar269/nakagawa-recomp/issues/4977)): a source-owned title built with
+the pinned NDK against the APK's `libSDL3.so` and written to the folder the phone imports, then
+exported again for a copy of the APK whose `libSDL3.so` differs, which must relink. The step names
+the pinned NDK in `ANDROID_NDK_HOME`, because the runner image's own value names another version
+and the build looks there first. Neither check runs anything on a device.
 
 The full-tree pre-commit run retains the publication audit and the Betterleaks
 current-tree scan; the hook runs Betterleaks in directory mode over the files it
@@ -965,6 +989,9 @@ cells on the snapshot path with the native twin, and target-image-fail for #3783
 validation layer with synchronization validation, and an error the layer reports fails the leg (#3479). They would print a SKIP line without the layer, but the capture selftest's step before
 this one fails without it. The submit-batch leg with the native twin fails unless the case records twin ops, and on a
 device that refuses the twin it prints a SKIP line and checks nothing, so it never passes as an authentic-only run.
+That SKIP line fails the hosted step, as a dst-read mutant's does, and so does a log without the leg's own
+`PASS submit-batch twin=on twin_ops=<n> scale=4` line, which the selftest prints only after the twin recorded ops:
+lavapipe provides the twin ([#3993](https://github.com/Jstar269/nakagawa-recomp/issues/3993)).
 The interlock dst-read, stencil-once and stencil-order cells would SKIP on a device that refuses the interlock, but the
 hosted lavapipe check before this step requires `VK_EXT_fragment_shader_interlock` and fails without it. Its scaled-upload case then runs alone at render scales 2 and 4, where
 every device pixel of an uploaded target must hold its guest pixel, and so does its mip-lod case,
@@ -1037,13 +1064,13 @@ operation (#3285) seven ways (`SR_GPU_LOGIC_MUTANT`: no split where a logic-op b
 fixed-function blend kept for a blended logic-op state, the wrong operation handed to the shader, the operation run
 in clear mode, a logic-op state left out of the destination reads, no logic-op state in a stencil-pass draw
 sent to ge.c, and the logic op left out of the built-state template's key), and `gpu-line-mutants` breaks the
-textured line path fourteen ways (`SR_GPU_LINE_MUTANT`, the lines and fallback-reasons cases: the endpoint rule, the texel coordinate's place along the
+line path fifteen ways (`SR_GPU_LINE_MUTANT`, the lines and fallback-reasons cases: the endpoint rule, the texel coordinate's place along the
 line, depth along the line, the major-axis choice, the footprint's filter pick, the texel-centre placement, the
 batch placement of lines that read the destination on the snapshot route, the rule that keeps a line whose
 texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and its overlap test, the filter
 gate's last pixel in transform mode, its threshold at exactly one texel per pixel, an antialiased line
-drawn on the GPU, and `hook_line` asking the textured rule alone, so an antialiased list drawn through the
-hook reaches the GPU).
+drawn on the GPU, `hook_line` asking the textured rule alone, so an antialiased list drawn through the
+hook reaches the GPU, and a clear-mode line drawn on the GPU with a sprite's clear state).
 A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fails with status 77, so a
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.

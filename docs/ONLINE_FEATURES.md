@@ -22,6 +22,8 @@ for the hosts and data each feature uses.
   string `NakagawaRecomp/UpdateCheck`, with no version or system details.
 - **Game data never leaves the PC.** No game code, game data, decrypted module, package, save, guest memory or
   capture is ever uploaded (`AGENTS.md`, section 5). A report sends only the fields the user sees in its preview.
+  The same holds for your PSP's Fuse ID, if you add it for console-bound content: it stays in its private file and
+  no log, report or request carries it ([Console-bound content](SETUP.md#console-bound-content-your-psps-fuse-id)).
 - **Offline stays complete.** The library, local problem reports and games work with the opt-in features off.
   Network failures never block the library or a game.
 - **Games stay offline.** The PSP network services a game calls stay fail-closed. Only the separate opt-in
@@ -506,6 +508,10 @@ client already speaks, so the same client serves Local play and Online play.
 - **Launch.** The launcher exports `SR_LOCAL_PLAY_HOST` (`a.b.c.d/nn`) beside `SR_ADHOC_ENABLED=1` and
   `SR_ADHOC_SERVER` (that address), empty unless this launch hosts; the runtime hosts only when the two name the
   same address. `network_mode` stays `"offline"`.
+- **Android 17.** For an app that targets Android 17, as the Android app does, Android blocks connections to the
+  home network until the player allows Nearby devices. **TURN ON** asks for it, with one sentence why; refused,
+  Local play stays on and its row says it can't connect until Nearby devices is allowed
+  ([Permissions](ANDROID_DEVELOPMENT.md#permissions-5103), [#5103](https://github.com/Jstar269/nakagawa-recomp/issues/5103)).
 
 ## Testing online features
 

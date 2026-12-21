@@ -465,8 +465,8 @@ The installer is a per-user `Setup.exe` that carries the ZIP's exact files ([#22
 It needs no administrator, installs to `%LOCALAPPDATA%\Programs\Nakagawa Recomp`, adds a Start-menu entry, and lists
 itself under Apps & features. It is built from the unpacked, verified package, not from the repository, so it holds
 what the attested ZIP holds. Build it after the ZIP above, with the Inno Setup version that
-[`assets/upstream/innosetup.lock.json`](../assets/upstream/innosetup.lock.json) pins (6.7.3). Install that version for
-your user only and the build finds it in `%LOCALAPPDATA%\Programs\Inno Setup 6` (or set `NK_INNO_SETUP_DIR`); the
+[`assets/upstream/innosetup.lock.json`](../assets/upstream/innosetup.lock.json) pins (7.1.1 x64). Install that version for
+your user only and the build finds it in `%LOCALAPPDATA%\Programs\Inno Setup 7.1.1` (or set `NK_INNO_SETUP_DIR`); the
 build refuses a compiler whose files do not match the lock's SHA-256 values.
 
 ```powershell
