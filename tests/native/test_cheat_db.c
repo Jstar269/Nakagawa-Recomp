@@ -397,6 +397,14 @@ static void test_fetch_sources(void) {
     assert(nk_cheat_db_fetch_sources(fake_open, &net, &sources, error, sizeof(error)) ==
            NK_CHEAT_DB_REDIRECT_REFUSED);
     assert(net.closes == 1);
+    /* #5244: an answer a transport followed to another address on the same host is taken,
+       and one still naming a redirect status is refused by its status. */
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, NK_CHEAT_DB_SOURCES_URL, list, n)->final_url =
+        "https://" NK_CHEAT_DB_HOST "/Jstar269/nakagawa-recomp/main/assets/moved_sources.json";
+    assert(nk_cheat_db_fetch_sources(fake_open, &net, &sources, error, sizeof(error)) ==
+           NK_CHEAT_DB_OK);
+    assert(sources.count == 1u && net.closes == 1);
     /* No answer, and an answer that is not 200. */
     memset(&net, 0, sizeof(net));
     assert(nk_cheat_db_fetch_sources(fake_open, &net, &sources, error, sizeof(error)) ==

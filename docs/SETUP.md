@@ -2203,8 +2203,9 @@ either: the runtime reads only files in the user data folder ([Cheats](#cheats-c
 `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/cheat_db_sources.json`,
 then the pinned file the list names (today
 `https://raw.githubusercontent.com/Saramagrean/CWCheat-Database-Plus-/<commit>/cheat.db`, about
-9 MB). GitHub, which runs that host, sees your IP address as any web host does. Redirects to
-another host are refused. Nothing is uploaded, and nothing repeats on its own.
+9 MB). GitHub, which runs that host, sees your IP address as any web host does. A redirect to
+another address on that host is followed, at most five times; a redirect to another host is
+refused. Nothing is uploaded, and nothing repeats on its own.
 
 **Show news** fetches a short list of project news from
 `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json`. The request is a GET

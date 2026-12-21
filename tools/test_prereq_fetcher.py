@@ -2030,7 +2030,7 @@ def network_egress_offenders(root: Path) -> list[str]:
 # request RetroAchievements makes through it (#1316). Any other mention of the names is a use.
 NATIVE_TRANSPORT_PROTOTYPE = re.compile(
     r"\bPackageHttpOpen\s+package_builder_native_transport\s*\(\s*void\s*\)\s*;"
-    r"|\bbool\s+package_builder_native_transport_request\s*\([^;{]*\)\s*;")
+    r"|\bbool\s+package_builder_native_transport_(?:request|get_following)\s*\([^;{]*\)\s*;")
 
 
 def native_transport_callers(root: Path) -> set[str]:
@@ -2399,7 +2399,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                       "(void) {\n    return NULL;\n}", shipped)
         self.assertCountEqual(uses, ["package_builder_native_transport_request",
                                      "package_builder_native_transport_request",
-                                     "package_builder_native_transport_request",
+                                     "package_builder_native_transport_get_following",
                                      "package_builder_native_transport"])
         self.assertEqual(len(calls), 1)
         # Every request names this player in the form RetroAchievements documents, made once by
@@ -3030,8 +3030,15 @@ class TestCheatDatabaseEgress(unittest.TestCase):
         main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
         header = (REPO_ROOT / "src" / "player" / "cheat_db.h").read_text(encoding="utf-8")
         self.assertIn('#define NK_CHEAT_DB_USER_AGENT "NakagawaRecomp/CheatDatabase"', header)
-        self.assertRegex(main, r'package_builder_native_transport_request\(\s*options,\s*url,\s*'
-                               r'NK_CHEAT_DB_HOST,\s*"GET",\s*NULL,\s*NULL,\s*0u,\s*response\)')
+        # A redirect within the host is followed (#5244); the sender checks every hop against
+        # the one allowed host, and fetch_body refuses an answer from any other.
+        self.assertRegex(main, r'package_builder_native_transport_get_following\(\s*options,\s*url,'
+                               r'\s*NK_CHEAT_DB_HOST,\s*response\)')
+        builder = (REPO_ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
+        following = builder.split("bool package_builder_native_transport_get_following(", 1)[1]
+        following = following.split("\n}\n", 1)[0]
+        self.assertRegex(following, r'k_native_request\(options,\s*url,\s*allowed_hosts,\s*response,'
+                                    r'\s*"GET",\s*NULL,\s*NULL,\s*0u,\s*true,\s*false\)')
         self.assertIn("PackageHttpOptions options = {NK_CHEAT_DB_USER_AGENT, job->http_cancel};",
                       main)
 

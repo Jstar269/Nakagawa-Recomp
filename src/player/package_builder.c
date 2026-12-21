@@ -1455,6 +1455,16 @@ bool package_builder_native_transport_request(
                             body, body_size, false, false);
 }
 
+bool package_builder_native_transport_get_following(
+    void *options, const char *url, const char *allowed_hosts, PackageHttpResponse *response) {
+    if (!k_native_request) {
+        if (response) memset(response, 0, sizeof(*response));
+        return false;
+    }
+    return k_native_request(options, url, allowed_hosts, response, "GET", NULL, NULL, 0u,
+                            true, false);
+}
+
 bool package_builder_download_verified(
     const PackagePrerequisite *item, const char *destination,
     PackageHttpOpen transport, void *transport_context,
