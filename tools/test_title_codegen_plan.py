@@ -2138,7 +2138,7 @@ class CompileObjectReuseTests(unittest.TestCase):
         build.mkdir()
 
         def write(text: str) -> Path:
-            path = build / "probe_opt.mk"
+            path: Path = build / "probe_opt.mk"
             path.write_text(text, encoding="ascii")
             return path
         for name in ("g_recomp_0.c", "g_recomp_1.c", f"{stem}.c", "g_recomp_funcs.h"):
