@@ -1686,7 +1686,8 @@ static void test_stream_end_behind_full_queue(void) {
     if (!opened) goto cleanup;
 
     /* One whole block at a time, the next once the host has queued the last to B. B's queue is
-     * full once a block stays unqueued through 50 pumps and 50 ms. */
+     * full once a block stays unqueued through 50 pumps and 500 ms: a system may grow the socket's
+     * send buffer after it first fills and take the whole queue, which makes room again (#5270). */
     size_t sent = 0u;
     uint64_t queued = 0u;
     uint64_t still_since = test_now_ms();
@@ -1709,7 +1710,7 @@ static void test_stream_end_behind_full_queue(void) {
             still_pumps++;
         }
         full = sent == queued + DRAIN_FRAME && queued > NK_LAN_HOST_DATA_TX_CAP - DRAIN_FRAME &&
-               still_pumps >= 50u && test_now_ms() - still_since >= 50u;
+               still_pumps >= 50u && test_now_ms() - still_since >= 500u;
     }
     CHECK(full, "%s: B's queue fills and one whole block waits behind it (%llu of %u bytes queued)", what,
           (unsigned long long)queued, (unsigned)sent);
