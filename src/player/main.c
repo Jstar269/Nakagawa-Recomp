@@ -4666,10 +4666,7 @@ static void finish_psn_job(PlayerApp *app, PlayerPsnJob *job) {
             player_app_content_import_matches(app, source) ||
             player_stage_path_is_imported_disc(source) ? source : NULL);
     } else if (strcmp(job->code, "CANCELLED") == 0) {
-        if (app->active_view == VIEW_SETUP_WIZARD) {
-            snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "%.200s",
-                     job->message);
-        }
+        player_app_psn_conversion_canceled(app, job->message);
     } else if (strcmp(job->code, "HOMEBREW_ALREADY_ADDED") == 0) {
         player_app_refuse_homebrew_elsewhere(app, &job->package, NULL, 0u);
     } else if (job->package.disc_format != NK_DISC_FORMAT_NONE) {
