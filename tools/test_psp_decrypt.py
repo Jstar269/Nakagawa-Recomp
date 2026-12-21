@@ -1354,8 +1354,9 @@ class TestBuiltinTables(unittest.TestCase):
         rows = {int(name.rsplit(".", 1)[1]) for name in self.values
                 if name.startswith("kirk.keyvault.")}
         # The recipes' rows, plus the three the DRM BB MAC and cipher use for PSN
-        # UMD images (amctrl: 0x38, 0x39, 0x63).
-        self.assertEqual(rows, used | {NP_MAC_ROW, NP_CIPHER_ROW, NP_WRAP_ROW})
+        # UMD images (amctrl: 0x38, 0x39, 0x63) and the type-2 MAC's row (#5126).
+        self.assertEqual(rows, used | {NP_MAC_ROW, NP_CIPHER_ROW, NP_WRAP_ROW,
+                                       CONSOLE_MAC_ROW})
         self.assertEqual({name for name in self.values if name.startswith("amctrl.")},
                          set(NP_VALUES))
         self.assertTrue(all(len(self.values[name]) == 16 for name in NP_VALUES))
@@ -4327,6 +4328,301 @@ int main(void) {
         self.assertEqual(got["exact"], "100")
         self.assertEqual(got["short_input"], "-1")
         self.assertEqual(got["short_output"], "-1")
+
+
+
+# ---------------------------------------------------------------------------
+# Console-bound DRM BB (#5126): MAC and cipher type 2 with the player's own Fuse ID.
+# ---------------------------------------------------------------------------
+
+CONSOLE_MAC_ROW = 0x3A  # DRM BB MAC type 2
+NK_CONSOLE_NAME = "console_fuse_id.json"  # NK_CONSOLE_FILE_NAME in nk_psp_keystore.h
+
+
+def _synthetic(label: str, n: int) -> bytes:
+    """A made-up value for one test entry, the same on every run (no real key or console)."""
+    return hashlib.sha256(b"nk5126 synthetic " + label.encode("ascii")).digest()[:n]
+
+
+
+def per_console_key(seed_key: bytes, fuse_id: bytes) -> bytes:
+    """KIRK's seed-1 key (commands 5 and 8) from a Fuse ID, written from psdevwiki's
+    key-mesh description: the Fuse ID twice, encrypted and decrypted three times under
+    the seed key; three rounds of three encryptions under the first make the mesh; the
+    key is the mesh's second block encrypted under its third."""
+    sub1 = sub2 = fuse_id * 2
+    for _ in range(3):
+        sub1 = aes_ecb_encrypt(seed_key, sub1)
+        sub2 = _decrypt_block(seed_key, sub2)
+    mesh = []
+    for _ in range(3):
+        for _ in range(3):
+            sub2 = aes_ecb_encrypt(sub1, sub2)
+        mesh.append(sub2)
+    return aes_ecb_encrypt(mesh[2], mesh[1])
+
+
+def console_bb_mac(values: dict, fuse_id: bytes, message: bytes, vkey: bytes) -> bytes:
+    """The type-2 DRM BB MAC: AES-CMAC under row 0x3A, the amctrl constant, a pass
+    under the console's own key and one under the row, then the version key."""
+    row = values[f"kirk.keyvault.{CONSOLE_MAC_ROW}"]
+    mac = _xor(aes_cmac(row, message), values["amctrl.loc_1CD4"])
+    mac = aes_ecb_encrypt(row, aes_ecb_encrypt(per_console_key(values["kirk.cmd16.key"],
+                                                               fuse_id), mac))
+    return aes_ecb_encrypt(row, _xor(mac, vkey))
+
+
+def console_bb_crypt(values: dict, fuse_id: bytes, header_key: bytes, vkey: bytes,
+                     seed: int, data: bytes) -> bytes:
+    """The type-2 DRM BB cipher (its own inverse): counter blocks from a base the
+    console's own key unwraps, each decrypted under row 0x63 and XORed with the
+    counter block before it (zero before counter 1)."""
+    pc = per_console_key(values["kirk.cmd16.key"], fuse_id)
+    base = _xor(_decrypt_block(pc, _xor(_xor(header_key, vkey), values["amctrl.loc_1CF4"])),
+                values["amctrl.loc_1CE4"])
+    wrap = values[f"kirk.keyvault.{NP_WRAP_ROW}"]
+    out = bytearray()
+    counter = seed + 1
+    while len(out) < len(data):
+        block = base[:12] + struct.pack("<I", counter)
+        previous = base[:12] + struct.pack("<I", counter - 1) if counter > 1 else bytes(16)
+        out += _xor(_decrypt_block(wrap, block), previous)
+        counter += 1
+    return _xor(data, bytes(out[:len(data)]))
+
+
+_CONSOLE_HARNESS_C = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nk_psp_amctrl.h"
+#include "nk_psp_keystore.h"
+
+static const unsigned char message[] = {@MESSAGE@};
+static const unsigned char tag[] = {@TAG@};
+static const unsigned char vkey[16] = {@VKEY@};
+static const unsigned char header_key[16] = {@HKEY@};
+static const unsigned char cipher[] = {@CIPHER@};
+static const unsigned char clear[] = {@CLEAR@};
+static const unsigned int seed = @SEED@;
+
+/* One line per step: a name, the named result and the boundary's message. */
+static void line(const char *name, int rc, const NkPspCtx *ctx) {
+    printf("%s %s %s\n", name, nk_psp_status_name(rc), ctx->message);
+}
+
+int main(int argc, char **argv) {
+    NkKeystore *ks = nk_keystore_create();
+    NkPspCtx ctx;
+    MAC_KEY mac;
+    CIPHER_KEY ck;
+    char err[256];
+    unsigned char got[16], data[sizeof(cipher)];
+    int rc;
+    if (argc != 3 || ks == NULL) return 2;
+    rc = nk_keystore_load_file(ks, argv[1], err, sizeof(err));
+    printf("keys %s\n", nk_psp_status_name(rc));
+    rc = nk_keystore_load_console_file(ks, argv[2], err, sizeof(err));
+    printf("console %d %s\n", rc, err);
+
+    nk_psp_ctx_init(&ctx, ks);
+    rc = sceDrmBBMacInit(&ctx, &mac, 2);
+    if (!rc) rc = sceDrmBBMacUpdate(&ctx, &mac, message, (int)sizeof(message));
+    if (!rc) rc = sceDrmBBMacFinal2(&ctx, &mac, tag, vkey);
+    line("mac2", rc, &ctx);
+
+    nk_psp_ctx_init(&ctx, ks);
+    memset(got, 0, sizeof(got));
+    rc = sceDrmBBMacInit(&ctx, &mac, 2);
+    if (!rc) rc = sceDrmBBMacUpdate(&ctx, &mac, message, (int)sizeof(message));
+    if (!rc) rc = bbmac_getkey(&ctx, &mac, tag, got);
+    printf("getkey %s %s\n", nk_psp_status_name(rc),
+           !rc && !memcmp(got, vkey, 16) ? "same" : "different");
+
+    nk_psp_ctx_init(&ctx, ks);
+    memcpy(data, cipher, sizeof(data));
+    rc = sceDrmBBCipherInit(&ctx, &ck, 2, 2, header_key, vkey, seed);
+    if (!rc) rc = sceDrmBBCipherUpdate(&ctx, &ck, data, (int)sizeof(data));
+    sceDrmBBCipherFinal(&ck);
+    printf("cipher2 %s %s %s\n", nk_psp_status_name(rc),
+           !rc && !memcmp(data, clear, sizeof(clear)) ? "clear" : "not-clear", ctx.message);
+    nk_keystore_free(ks);
+    return 0;
+}
+"""
+
+
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
+class TestConsoleBoundDrm(unittest.TestCase):
+    """#5126: console-bound DRM BB (MAC and cipher type 2) decrypts with the player's
+    own Fuse ID from the private console file, and only with it.
+
+    Every value is made up in this test: the keyvault rows, the amctrl constants,
+    KIRK's per-console seed key and the Fuse ID. The data is built by the
+    independent Python reference above, so the C side is checked against it: the
+    right Fuse ID decrypts, a wrong one fails the MAC, a missing one is refused by
+    name, a malformed console file adds nothing, and no output carries the value."""
+
+    tmp: Path
+    values: dict[str, bytes]
+    exe: Path
+
+    FUSE = _synthetic("fuse id", 8)
+    OTHER_FUSE = _synthetic("another console", 8)
+
+    @classmethod
+    def setUpClass(cls):
+        from tools.nk_core import decrypt_tool
+
+        cls.tmp = Path(tempfile.mkdtemp(prefix="nk_psp_console_"))
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, ignore_errors=True)
+        cls.values = {name: _synthetic(name, 16) for name in (
+            "kirk.cmd16.key", f"kirk.keyvault.{CONSOLE_MAC_ROW}",
+            f"kirk.keyvault.{NP_WRAP_ROW}", *NP_VALUES)}
+        cls.message = _synthetic("header", 16) * 6 + b"\x80\x01\x02"
+        cls.vkey = _synthetic("version key", 16)
+        cls.header_key = _synthetic("header key", 16)
+        cls.seed = 3
+        # Two KIRK chunks and a tail: the counter carries across 2 KiB chunks.
+        cls.clear = (b"console-bound " * 200)[:0x900 + 7]
+        cls.cipher = console_bb_crypt(cls.values, cls.FUSE, cls.header_key, cls.vkey,
+                                      cls.seed, cls.clear)
+        cls.tag = console_bb_mac(cls.values, cls.FUSE, cls.message, cls.vkey)
+        source = cls.tmp / "console_harness.c"
+        code = _CONSOLE_HARNESS_C
+        for name, data in (("MESSAGE", cls.message), ("TAG", cls.tag), ("VKEY", cls.vkey),
+                           ("HKEY", cls.header_key), ("CIPHER", cls.cipher),
+                           ("CLEAR", cls.clear)):
+            code = code.replace(f"@{name}@", _c_bytes(data))
+        source.write_text(code.replace("@SEED@", str(cls.seed)), encoding="utf-8")
+        cls.exe = cls.tmp / "console_harness.exe"
+        cmd = [CC, "-std=c99", "-O2", "-Wall", "-Wextra", "-I", str(ROOT / "src" / "core"),
+               str(source)]
+        cmd.extend(str(ROOT / rel) for rel in decrypt_tool.SOURCES
+                   if not rel.endswith("nk_decrypt_main.c"))
+        cmd.extend(["-o", str(cls.exe)])
+        proc = run_bounded(cmd, timeout=COMPILE_TIMEOUT_S, capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    def _keys(self, name: str, *, drop: str = "") -> Path:
+        path = self.tmp / f"{name}.keys.json"
+        write_keyfile(path, {key: value.hex() for key, value in self.values.items()
+                             if key != drop})
+        return path
+
+    def _console(self, name: str, text: "str | None") -> Path:
+        path = require_scratch_path(self.tmp / f"{name}.{NK_CONSOLE_NAME}")
+        if text is not None:
+            path.write_text(text, encoding="utf-8")
+        return path
+
+    def _console_entries(self, name: str, entries: dict) -> Path:
+        return self._console(name, json.dumps(
+            {"format": "nakagawa-psp-keystore-1", "entries": entries}))
+
+    def _run(self, keys: Path, console: Path) -> dict[str, str]:
+        out = run_bounded([str(self.exe), str(keys), str(console)],
+                          capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        # The value never leaves the private file: not in any message, in either case,
+        # whatever happened.
+        for fuse in (self.FUSE, self.OTHER_FUSE):
+            for text in (fuse.hex(), fuse.hex().upper()):
+                self.assertNotIn(text, out.stdout + out.stderr)
+        self.assertEqual(out.stderr, "")
+        return dict(line.split(" ", 1) for line in out.stdout.splitlines())
+
+    def test_the_right_fuse_id_decrypts(self):
+        got = self._run(self._keys("right"),
+                        self._console_entries("right", {"console.fuse_id": self.FUSE.hex()}))
+        self.assertEqual(got["keys"], "VALIDATED_DECRYPTED")
+        self.assertEqual(got["console"].strip(), "0")
+        self.assertEqual(got["mac2"].strip(), "VALIDATED_DECRYPTED")
+        self.assertEqual(got["getkey"], "VALIDATED_DECRYPTED same")
+        self.assertTrue(got["cipher2"].startswith("VALIDATED_DECRYPTED clear"), got["cipher2"])
+
+    def test_upper_case_hex_is_the_same_value(self):
+        got = self._run(self._keys("upper"), self._console_entries(
+            "upper", {"console.fuse_id": self.FUSE.hex().upper()}))
+        self.assertEqual(got["mac2"].strip(), "VALIDATED_DECRYPTED")
+
+    def test_a_wrong_fuse_id_fails_the_mac_and_does_not_decrypt(self):
+        got = self._run(self._keys("wrong"), self._console_entries(
+            "wrong", {"console.fuse_id": self.OTHER_FUSE.hex()}))
+        self.assertEqual(got["console"].strip(), "0")
+        self.assertTrue(got["mac2"].startswith("INTEGRITY_FAILURE "), got["mac2"])
+        self.assertTrue(got["cipher2"].startswith("VALIDATED_DECRYPTED not-clear"),
+                        got["cipher2"])
+
+    def test_no_console_file_is_refused_by_name_and_says_where_it_goes(self):
+        got = self._run(self._keys("absent"), self._console("absent", None))
+        self.assertEqual(got["console"].strip(), "1")
+        for name in ("mac2", "cipher2"):
+            self.assertTrue(got[name].startswith("CONTEXT_REQUIRED "), got[name])
+            self.assertIn("fuse ID", got[name])
+            self.assertIn("never uses a default", got[name])
+            self.assertIn(f"keys/{NK_CONSOLE_NAME}", got[name])
+        self.assertTrue(got["getkey"].startswith("CONTEXT_REQUIRED "), got["getkey"])
+
+    def test_the_seed_key_and_the_mac_row_are_named_when_missing(self):
+        console = self._console_entries("named", {"console.fuse_id": self.FUSE.hex()})
+        got = self._run(self._keys("no_seed", drop="kirk.cmd16.key"), console)
+        self.assertTrue(got["mac2"].startswith("KEY_REQUIRED "), got["mac2"])
+        self.assertIn("kirk.cmd16.key", got["mac2"])
+        row = f"kirk.keyvault.{CONSOLE_MAC_ROW}"
+        got = self._run(self._keys("no_row", drop=row), console)
+        self.assertTrue(got["mac2"].startswith("KEY_REQUIRED "), got["mac2"])
+        self.assertIn(row, got["mac2"])
+
+    def test_a_malformed_console_file_adds_nothing(self):
+        fuse = self.FUSE.hex()
+        cases = {
+            "short": {"console.fuse_id": fuse[:14]},
+            "long": {"console.fuse_id": fuse + "00"},
+            "not_hex": {"console.fuse_id": "zz" + fuse[2:]},
+            "number": {"console.fuse_id": int(fuse, 16)},
+            # A key file cannot ride in as a console file: any other entry is refused.
+            "key_entry": {"console.fuse_id": fuse,
+                          f"kirk.keyvault.{CONSOLE_MAC_ROW}": self.values[
+                              f"kirk.keyvault.{CONSOLE_MAC_ROW}"].hex()},
+            # The value typed where a name goes is not quoted back.
+            "value_as_name": {fuse: fuse},
+        }
+        paths = {name: self._console_entries(name, entries) for name, entries in cases.items()}
+        paths["wrong_format"] = self._console("wrong_format", json.dumps(
+            {"format": "nakagawa-console-0", "entries": {"console.fuse_id": fuse}}))
+        paths["not_json"] = self._console("not_json", "console.fuse_id = " + fuse)
+        paths["empty"] = self._console("empty", "")
+        keys = self._keys("malformed")
+        for name, path in paths.items():
+            with self.subTest(name=name):
+                got = self._run(keys, path)
+                code, _, message = got["console"].partition(" ")
+                self.assertEqual(code, "-4", got["console"])
+                self.assertIn("console file is not valid", message)
+                self.assertNotIn(str(path), message)
+                self.assertTrue(got["mac2"].startswith("CONTEXT_REQUIRED "), got["mac2"])
+                self.assertTrue(got["cipher2"].startswith("CONTEXT_REQUIRED "), got["cipher2"])
+
+    def test_the_built_in_tables_carry_no_console_value(self):
+        _, _, extra = builtin_table()
+        self.assertFalse([name for name in extra["values"] if name.startswith("console.")])
+        # The two values the per-console route needs are carried: KIRK's seed key and
+        # the type-2 MAC row (PPSSPP v2.0's kirk_engine.c).
+        self.assertEqual(len(extra["values"]["kirk.cmd16.key"]), 16)
+        self.assertEqual(len(extra["values"][f"kirk.keyvault.{CONSOLE_MAC_ROW}"]), 16)
+
+    def test_a_second_console_value_is_refused_not_merged(self):
+        # One console value per store: a second console file is refused, not merged.
+        console = self._console_entries("twice", {"console.fuse_id": self.FUSE.hex()})
+        keys = self.tmp / "twice.keys.json"
+        write_keyfile(keys, {**{key: value.hex() for key, value in self.values.items()},
+                             "console.fuse_id": self.OTHER_FUSE.hex()})
+        got = self._run(keys, console)
+        code, _, message = got["console"].partition(" ")
+        self.assertEqual(code, "-4", got["console"])
+        self.assertIn("already loaded", message)
 
 
 if __name__ == "__main__":

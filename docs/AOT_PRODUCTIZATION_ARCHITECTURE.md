@@ -1,6 +1,6 @@
 # AOT Productization Architecture: End-User Recompilation Without Developer Toolchains
 
-> **Status: CURRENT — maintained architecture decision record.** This document evaluates productization routes and records target choices. Building a package still needs Python, GNU Make and a C compiler, and the game is compiled on the user's PC: the release ZIP carries the pinned tools in `prereqs/`, a source build downloads them after one consent, and the library's `BUILD PACKAGE` route connects a staged disc to a validated package and launch ([#487](https://github.com/Jstar269/nakagawa-recomp/pull/487)). A precompiled, compiler-free end-user route is not built.
+> **Status: CURRENT — maintained architecture decision record.** This document evaluates productization routes and records target choices. Building a package still needs Python, GNU Make and a C compiler, and the game is compiled on the user's PC: the release ZIP carries the pinned tools in `prereqs/`, a source build downloads them after one consent, and the library's `BUILD GAME` route connects a staged disc to a validated package and launch ([#487](https://github.com/Jstar269/nakagawa-recomp/pull/487)). A precompiled, compiler-free end-user route is not built.
 
 ## 1. The Core Problem
 

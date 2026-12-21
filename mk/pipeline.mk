@@ -220,9 +220,16 @@ format-portability-check:
 # Only the flight recorder embeds the reproducible build identity. A stamp named
 # after the identity makes flight_recorder.o rebuild when the commit or
 # SOURCE_DATE_EPOCH changes, without touching the other runtime objects.
-FLIGHT_IDENTITY_STAMP := $(BUILD_DIR)/.flight-identity-$(or $(SR_SOURCE_COMMIT),none)-$(or $(SR_SOURCE_DATE_EPOCH),none)
-$(FLIGHT_IDENTITY_STAMP):
-	@"$(PYTHON)" -c "from pathlib import Path; p = Path(r'$@'); p.parent.mkdir(parents=True, exist_ok=True); [s.unlink() for s in p.parent.glob('.flight-identity-*') if s != p]; p.touch()"
+# The stamp is one of the profile stamps that mk/housekeeping.mk includes as a
+# generated makefile, and a new identity's stamp deletes both recorder objects
+# (#4889). As a plain prerequisite it did nothing: `.SECONDARY:` with no names
+# (mk/public_targets.mk) makes a missing prerequisite with no prerequisites of
+# its own count as made, so an incremental build kept the recorder of the last
+# identity.
+FLIGHT_IDENTITY := $(or $(SR_SOURCE_COMMIT),none)-$(or $(SR_SOURCE_DATE_EPOCH),none)
+FLIGHT_IDENTITY_STAMP := $(BUILD_DIR)/.flight-identity-$(FLIGHT_IDENTITY)
+$(FLIGHT_IDENTITY_STAMP): $(BUILD_PROFILE_TOOL)
+	"$(PYTHON)" $(BUILD_PROFILE_TOOL) stamp --output "$@" --stale-glob ".flight-identity-*" --value "$(FLIGHT_IDENTITY)" --invalidate "$(BUILD_DIR)/flight_recorder.o" --invalidate "$(PORTABLE_CORE_DIR)/flight_recorder.o"
 
 # Explicit rules (not target-specific variables, which would also leak into the
 # runtime-profile stamp prerequisite and record a different CFLAGS than it hashes).
