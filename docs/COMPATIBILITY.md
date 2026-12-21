@@ -97,7 +97,8 @@ status word maps to it and no recorded run gives it, so no game shows it yet. A 
 route, so on its own it gives a game only the rating in the table below. A game whose own run in the player has been
 recorded gets the rating from that run instead. Hot Shots Tennis and the two showcase demos are **Playable**.
 For Experimental games such as Elite Squadron and LittleBigPlanet, the player shows the recorded result without
-a rating. The developer view still shows the status word. `src/player/ui/scr_title.c` holds the same mapping, and
+a rating. The developer view still shows the status word, except for a game nothing is known about, whose page has no
+**What to expect** card to hold it. `src/player/ui/scr_title.c` holds the same mapping, and
 `mingw32-make nk-ui-player-screens-selftest` checks that the two agree.
 
 | Status | Player tier | Meaning |

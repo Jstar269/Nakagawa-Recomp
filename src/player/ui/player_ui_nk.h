@@ -84,7 +84,7 @@ typedef enum {
 
 /* The player tier on the title page's compatibility chip (#1297): the words
    players know from other compatibility lists. NONE draws no chip, for a
-   title no one has tried. */
+   result without a tier. */
 typedef enum {
     PLAYER_UI_TIER_NONE = 0,
     PLAYER_UI_TIER_WONT_BOOT,

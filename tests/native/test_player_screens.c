@@ -362,7 +362,7 @@ static const PlayerUiTitle k_demo_only_titles[] = {
 };
 
 /* What-to-expect cards: a player tier with plain words, with known issues, the
-   developer view's category, and the screen's own fallback with no tier. */
+   developer view's category, and no card when nothing is known (#4320). */
 static const struct {
     PlayerUiTier tier;
     const char *expect;
@@ -15275,72 +15275,92 @@ static void test_title_enhancement_card(void) {
 
 /* #4320 (the owner, 2026-12-11): a game nothing is known about has no What to expect card;
    one plain line right under the action row says there are no test results and the game may
-   not start. A game with real words keeps its card and has no such line, and a running game
-   is not told that it may not start. */
+   not start, whatever its package state and host. Words, known issues or a tier alone each
+   keep the card and drop the line, and a running game is not told that it may not start. */
 static void test_title_unknown_game_has_no_expect_card(void) {
+    static const struct {
+        const char *name;
+        PlayerUiTier tier;
+        const char *expect;
+        const char *known_issues;
+        bool known;
+    } cases[] = {
+        {"nothing", PLAYER_UI_TIER_NONE, NULL, NULL, false},
+        {"empty words", PLAYER_UI_TIER_NONE, "", "", false},
+        {"words only", PLAYER_UI_TIER_NONE, "Starts a synthetic stage.", "", true},
+        {"issues only", PLAYER_UI_TIER_NONE, NULL, "Known issues: no synthetic sound.", true},
+        {"tier only", PLAYER_UI_TIER_IN_GAME, NULL, NULL, true},
+    };
     const NkUiId card_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000005u);
+    const NkUiId line_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00002Bu);
+    const NkUiId folder_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x0000D6u);
     const char *line = NK_UI_EN_TITLE_COMPATIBILITY_NO_RESULTS;
     NkUiConfig config;
     memset(&config, 0, sizeof(config));
     config.host = NK_UI_HOST_LAUNCHER;
-    for (int known = 0; known < 2; ++known) {
-        for (int running = 0; running < 2; ++running) {
-            PlayerUiTitle title = k_titles[0];
-            PlayerUiTitleModel model;
-            const NkUiDrawList *draw;
-            bool card = false;
-            int primary_bottom = -1;
-            int line_top = -1;
-            NkUi *ui = screen_ui_create(&config);
-            CHECK(ui != NULL, "unknown-game title ui created");
-            if (ui == NULL) continue;
-            set_test_viewport(ui, 1280, 800);
-            title.compatibility_tier = known ? PLAYER_UI_TIER_IN_GAME : PLAYER_UI_TIER_NONE;
-            title.compatibility_expect = known ? "Plays a synthetic stage." : NULL;
-            title.compatibility_known_issues = known ? "" : NULL;
-            title.compatibility_category = NULL;
-            if (running) {
-                title.package_state = PLAYER_UI_PACKAGE_RUNNING;
-                title.primary_action_label = "STOP GAME";
-                title.primary_action = PLAYER_UI_PRIMARY_STOP_GAME;
-            }
-            memset(&model, 0, sizeof(model));
-            model.title = &title;
-            model.logical_width = 1280.0f;
-            model.logical_height = 800.0f;
-            nk_ui_begin(ui, 0.0);
-            (void)player_ui_screen_title(ui, &model);
-            draw = end_frame(ui);
-            CHECK(draw != NULL, "draw the unknown-game title");
-            for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
-                const NkUiDrawCmd *cmd = &draw->cmd[i];
-                const NkUiTextRun *run = cmd->kind == NK_UI_DRAW_TEXT
-                                             ? (const NkUiTextRun *)cmd->custom : NULL;
-                if (!command_shows(cmd)) continue;
-                if (cmd->element_id == card_id) card = true;
-                if (cmd->element_id == PLAYER_UI_ID_TITLE_PRIMARY && cmd->bounds[3] > primary_bottom) {
-                    primary_bottom = cmd->bounds[3];
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        for (int state = PLAYER_UI_PACKAGE_MISSING; state <= PLAYER_UI_PACKAGE_RUNNING; ++state) {
+            for (int android = 0; android < 2; ++android) {
+                const bool wanted = !cases[i].known && state != PLAYER_UI_PACKAGE_RUNNING;
+                PlayerUiTitle title = k_titles[0];
+                PlayerUiTitleModel model;
+                const NkUiDrawList *draw;
+                char what[256];
+                bool card = false;
+                int back_bottom = -1;
+                int line_top = -1;
+                int folder_top = -1;
+                NkUi *ui = screen_ui_create(&config);
+                CHECK(ui != NULL, "unknown-game title ui created");
+                if (ui == NULL) continue;
+                set_test_viewport(ui, 1280, 800);
+                title.compatibility_tier = cases[i].tier;
+                title.compatibility_expect = cases[i].expect;
+                title.compatibility_known_issues = cases[i].known_issues;
+                title.compatibility_category = NULL;
+                title.package_state = (PlayerUiPackageState)state;
+                if (state == PLAYER_UI_PACKAGE_RUNNING) {
+                    title.primary_action_label = "STOP GAME";
+                    title.primary_action = PLAYER_UI_PRIMARY_STOP_GAME;
                 }
-                if (run != NULL && run->text != NULL && run->length == strlen(line) &&
-                    memcmp(run->text, line, run->length) == 0) {
-                    line_top = cmd->bounds[1];
+                memset(&model, 0, sizeof(model));
+                model.title = &title;
+                model.logical_width = 1280.0f;
+                model.logical_height = 800.0f;
+                if (android) {
+                    model.host = NK_HOST_ANDROID;
+                    model.inbox_folder = "Android/data/synthetic/package-import/";
                 }
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_title(ui, &model);
+                draw = end_frame(ui);
+                for (uint32_t c = 0u; draw != NULL && c < draw->ncmd; ++c) {
+                    const NkUiDrawCmd *cmd = &draw->cmd[c];
+                    if (!command_shows(cmd)) continue;
+                    if (cmd->element_id == card_id) card = true;
+                    if (cmd->element_id == PLAYER_UI_ID_TITLE_BACK && cmd->bounds[3] > back_bottom) {
+                        back_bottom = cmd->bounds[3];
+                    }
+                    if (cmd->element_id == line_id) line_top = cmd->bounds[1];
+                    if (cmd->element_id == folder_id && folder_top < 0) {
+                        folder_top = cmd->bounds[1];
+                    }
+                }
+                (void)snprintf(what, sizeof(what),
+                               "%s, package state %d, %s: the What to expect card shows only when "
+                               "something is known, and the no-results line right under the action "
+                               "row only when nothing is and the game is not running",
+                               cases[i].name, state, android ? "Android" : "PC");
+                CHECK(draw != NULL, "draw the unknown-game title");
+                CHECK(card == cases[i].known, what);
+                CHECK(draw != NULL && draw_shows_whole(draw, line, 1280, 800) == wanted, what);
+                if (wanted) {
+                    CHECK(back_bottom > 0 && line_top >= back_bottom && line_top - back_bottom <= 48 &&
+                              (android ? folder_top > line_top : folder_top < 0),
+                          what);
+                }
+                nk_ui_destroy(ui);
             }
-            CHECK(card == (known != 0),
-                  known ? "a game with real words keeps its What to expect card"
-                        : "a game nothing is known about has no What to expect card");
-            CHECK(draw_shows_whole(draw, line, 1280, 800) == (!known && !running),
-                  !known && !running ? "a game nothing is known about says so in one line"
-                  : known ? "a game with real words has no no-results line"
-                          : "a running game is not told that it may not start");
-            if (!known && !running) {
-                CHECK(primary_bottom > 0 && line_top >= primary_bottom &&
-                          line_top - primary_bottom <= 48,
-                      "the no-results line sits right under PLAY");
-            }
-            CHECK(draw_shows(draw, "No one has tried") == false,
-                  "the old untried sentence is gone");
-            nk_ui_destroy(ui);
         }
     }
 }

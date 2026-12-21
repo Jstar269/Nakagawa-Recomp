@@ -4320,14 +4320,14 @@ static const PlayerUiCompatibilityRecord *player_ui_compatibility_record(const G
 /* The title's compatibility record: its player tier, what to expect and its
    known issues, in plain words. Returns the docs/COMPATIBILITY.md category for
    the developer view. A title with no record gets a sentence for its general
-   state and the tier its category maps to. */
+   state and the tier its category maps to, or NULL words when nothing is known
+   about it: its page then shows no What to expect card, only one plain line by
+   PLAY (#4320). */
 static const char *player_ui_compatibility_words(const GameRecord *game,
                                                  const PlayerUiCompatibilityRecord *record,
                                                  const char **expect,
                                                  const char **known_issues,
                                                  PlayerUiTier *record_tier) {
-    /* NULL words: nothing is known about this game, and its page shows no What to expect card,
-       only one plain line by PLAY (#4320). */
     *expect = NULL;
     *known_issues = "";
     *record_tier = PLAYER_UI_TIER_NONE;
