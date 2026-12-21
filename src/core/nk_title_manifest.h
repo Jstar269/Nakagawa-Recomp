@@ -341,8 +341,10 @@ bool nk_title_manifest_import_android_package(
 
 /* Replace the installed package with the inbox's (#4498): the same staging copy and check as
  * Import, and the installed package is swapped out only after that check passes. On false the
- * installed package is as it was, except where `reason` says it could not be put back
- * (ADAPTER_REPLACE_LOST). Saves, the identity record and the library are untouched. */
+ * installed package is as it was, except where `reason` says otherwise: it could not be put back
+ * and is kept in the folder the reason names (ADAPTER_REPLACE_LOST), or the new one is in place
+ * but the device did not confirm the change (ADAPTER_REPLACE_UNCONFIRMED). Saves, the identity
+ * record and the library are untouched. */
 bool nk_title_manifest_replace_android_package(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -539,9 +541,10 @@ void nk_title_manifest_test_set_validation_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
 /* Fail the nth write or move of nk_title_manifest_unpack_android_file (0 turns it off). */
 void nk_title_manifest_test_fail_android_file_step(unsigned step);
-/* Fail the nth move of nk_title_manifest_replace_android_package's swap: 1 the installed
-   package's move aside, 2 the new one's move into place (0 turns it off). */
-void nk_title_manifest_test_fail_android_replace_step(unsigned step);
+/* Fail the steps of nk_title_manifest_replace_android_package's swap whose bits are set: 1 the
+   installed package's move aside, 2 the new one's move into place, 4 the old one's move back
+   after that fails, 8 the packages folder's sync after both moves (0 turns it off). */
+void nk_title_manifest_test_fail_android_replace_steps(unsigned steps);
 /* Runs where the inbox comparison has its result and is about to read every input's
    stamp again before giving it. */
 void nk_title_manifest_test_set_android_inbox_checkpoint(

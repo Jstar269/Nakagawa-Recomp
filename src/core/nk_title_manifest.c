@@ -7150,18 +7150,26 @@ static bool bundle_step_fails(void) { return s_bundle_fail_step != 0u && ++s_bun
 static bool bundle_step_fails(void) { return false; }
 #endif
 
+/* The steps of android_package_install's swap a test can fail, as bits
+   (nk_title_manifest_test_fail_android_replace_steps). */
+#define ANDROID_REPLACE_ASIDE 1u /* the installed package's move aside */
+#define ANDROID_REPLACE_IN 2u    /* the new one's move into place */
+#define ANDROID_REPLACE_BACK 4u  /* the old one's move back, after that fails */
+#define ANDROID_REPLACE_SYNC 8u  /* the packages folder's sync after both moves */
+
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
-static unsigned s_replace_fail_step;
-static unsigned s_replace_step;
-void nk_title_manifest_test_fail_android_replace_step(unsigned step) {
-    s_replace_fail_step = step;
-    s_replace_step = 0u;
+static unsigned s_replace_fail_steps;
+void nk_title_manifest_test_fail_android_replace_steps(unsigned steps) {
+    s_replace_fail_steps = steps;
 }
-static bool android_replace_step_fails(void) {
-    return s_replace_fail_step != 0u && ++s_replace_step == s_replace_fail_step;
+static bool android_replace_step_fails(unsigned step) {
+    return (s_replace_fail_steps & step) != 0u;
 }
 #else
-static bool android_replace_step_fails(void) { return false; }
+static bool android_replace_step_fails(unsigned step) {
+    (void)step;
+    return false;
+}
 #endif
 
 static uint32_t bundle_le32(const uint8_t *p) {
@@ -7458,7 +7466,8 @@ done:
  * it, and the library changes only after that check passes. Replace swaps it for the installed
  * package: the old folder is moved into the staging folder, the new one into its place, and the
  * old one back if that second move fails; the staging folder, with the old build, goes last.
- * Saves and everything else in the library stay as they are. */
+ * When the old build cannot be put back, staging is its only copy: it is kept, and the reason
+ * names the folder. Saves and everything else in the library stay as they are. */
 static bool android_package_install(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -7474,6 +7483,7 @@ static bool android_package_install(
     uint8_t nonce[8];
     char leaf[40];
     bool created = false;
+    bool keep_staging = false; /* it holds the only copy of the old build */
     if (!inbox || !*inbox || !iso_path || !*iso_path ||
         !nk_manifest_normalize_disc_id(disc_id, disc)) goto done;
     snprintf(package_relative, sizeof(package_relative), "packages/%s", disc);
@@ -7533,27 +7543,48 @@ static bool android_package_install(
         char replaced[NK_MAX_PATH * 2];
         failure = NK_UI_STR(ADAPTER_REPLACE_KEPT);
         if (!package_join_path(replaced, sizeof(replaced), staging, "replaced") ||
-            android_replace_step_fails() || nk_rename_noreplace_utf8(target, replaced) != 0)
+            android_replace_step_fails(ANDROID_REPLACE_ASIDE) ||
+            nk_rename_noreplace_utf8(target, replaced) != 0)
             goto done;
-        if (android_replace_step_fails() || nk_rename_noreplace_utf8(staged_package, target) != 0) {
-            /* The old build goes back where it was; only if that fails too is the game left
-               without one, with the checked new build still in the inbox for Import. */
-            if (nk_rename_noreplace_utf8(replaced, target) != 0)
-                failure = NK_UI_STR(ADAPTER_REPLACE_LOST);
+        if (android_replace_step_fails(ANDROID_REPLACE_IN) ||
+            nk_rename_noreplace_utf8(staged_package, target) != 0) {
+            /* The old build goes back where it was. */
+            if (!android_replace_step_fails(ANDROID_REPLACE_BACK) &&
+                nk_rename_noreplace_utf8(replaced, target) == 0) {
+                (void)nk_platform_sync_dir(packages);
+                goto done;
+            }
+            /* That failed too: the game is left without a build, the checked new one is still
+               in the inbox for Import, and staging holds the only copy of the old one. Staging
+               is kept, without its copy of the new build, and the reason names the folder. */
+            keep_staging = true;
             (void)nk_platform_sync_dir(packages);
+            (void)nk_platform_sync_dir(staging);
+            if (!nk_platform_remove_tree(staged_package, NULL))
+                fprintf(stderr, "[PLAYER] Android package replace: the staged new build could "
+                                "not be removed.\n");
+            fprintf(stderr, "[PLAYER] Android package replace: the old build is kept in %s\n",
+                    replaced);
+            failure = NULL;
+            if (reason && reason_size)
+                snprintf(reason, reason_size, NK_UI_STR(ADAPTER_REPLACE_LOST), replaced);
             goto done;
         }
-    } else if (nk_rename_noreplace_utf8(staged_package, target) != 0) {
+        /* Both moves are done: from here the new build is in place, and a failure says so. */
+        failure = NK_UI_STR(ADAPTER_REPLACE_UNCONFIRMED);
+        if (android_replace_step_fails(ANDROID_REPLACE_SYNC) || !nk_platform_sync_dir(packages))
+            goto done;
+    } else if (nk_rename_noreplace_utf8(staged_package, target) != 0 ||
+               !nk_platform_sync_dir(packages)) {
         goto done;
     }
-    if (!nk_platform_sync_dir(packages)) goto done;
     if (reason && reason_size) reason[0] = '\0';
     if (!nk_platform_remove_tree(staging, NULL))
         fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
     return true;
 
 done:
-    if (created && !nk_platform_remove_tree(staging, NULL))
+    if (created && !keep_staging && !nk_platform_remove_tree(staging, NULL))
         fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
     if (failure && reason && reason_size) snprintf(reason, reason_size, "%s", failure);
     return false;

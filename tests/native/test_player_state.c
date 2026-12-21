@@ -7679,10 +7679,46 @@ static void test_android_inbox_replace_and_play(void) {
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
     /* The swap's own moves fail: the old build stays, or goes back, where it was. */
     for (unsigned step = 1u; step <= 2u; ++step) {
-        nk_title_manifest_test_fail_android_replace_step(step);
+        nk_title_manifest_test_fail_android_replace_steps(step);
         assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
-        nk_title_manifest_test_fail_android_replace_step(0u);
+        nk_title_manifest_test_fail_android_replace_steps(0u);
         assert(strcmp(reason, NK_UI_EN_ADAPTER_REPLACE_KEPT) == 0);
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, old_build) == 0);
+    }
+    /* The new build's move fails and so does the old one's move back: the old build is never
+       deleted. It stays in the staging folder, without the staged copy of the new build, and
+       the reason names where; the inbox keeps the new build for Import. */
+    {
+        char leftover[NK_MAX_PATH * 2], kept_folder[NK_MAX_PATH * 2];
+        char expected[NK_MAX_PATH * 2 + 512], staged_copy[NK_MAX_PATH * 2 + 64];
+        nk_title_manifest_test_fail_android_replace_steps(2u | 4u);
+        assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+        nk_title_manifest_test_fail_android_replace_steps(0u);
+        assert(nk_platform_path_missing(installed));
+        const char *at = strstr(reason, destination);
+        const char *end = at ? strstr(at, "replaced") : NULL;
+        assert(end);
+        size_t length = (size_t)(end - at) + strlen("replaced");
+        assert(length > 9u && length < sizeof(leftover));
+        memcpy(leftover, at, length);
+        leftover[length] = '\0';
+        int written = snprintf(expected, sizeof(expected), NK_UI_EN_ADAPTER_REPLACE_LOST, leftover);
+        assert(written > 0 && (size_t)written < sizeof(expected) && strcmp(reason, expected) == 0);
+        bundle_test_tree_digest(leftover, now);
+        assert(strcmp(now, old_build) == 0);
+        bundle_test_tree_digest(package, now);
+        assert(strcmp(now, new_build) == 0);
+        /* The folder that holds it: the leftover without its separator and "replaced". */
+        assert(leftover[length - 9u] == '/' || leftover[length - 9u] == '\\');
+        memcpy(kept_folder, leftover, length - 9u);
+        kept_folder[length - 9u] = '\0';
+        written = snprintf(staged_copy, sizeof(staged_copy), "%s/packages/%s", kept_folder, disc);
+        assert(written > 0 && (size_t)written < sizeof(staged_copy));
+        assert(nk_platform_dir_exists(kept_folder) && nk_platform_path_missing(staged_copy));
+        /* The old build is put back by hand for the rest of the test. */
+        assert(nk_rename_utf8(leftover, installed) == 0);
+        assert(nk_platform_remove_tree(kept_folder, NULL));
         bundle_test_tree_digest(installed, now);
         assert(strcmp(now, old_build) == 0);
     }
@@ -7738,6 +7774,24 @@ static void test_android_inbox_replace_and_play(void) {
     fixture_sha_file(identity, after);
     assert(strcmp(after, identity_before) == 0);
     (void)assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* Both moves succeed but the packages folder's sync fails: the reason says the new build is
+       in place, not that the installed one was kept. */
+    char newest[65];
+    android_inbox_rebuild_image(package, 2u);
+    bundle_test_tree_digest(package, newest);
+    assert(strcmp(newest, new_build) != 0);
+    nk_title_manifest_test_fail_android_replace_steps(8u);
+    assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+    nk_title_manifest_test_fail_android_replace_steps(0u);
+    assert(strcmp(reason, NK_UI_EN_ADAPTER_REPLACE_UNCONFIRMED) == 0);
+    bundle_test_tree_digest(installed, now);
+    assert(strcmp(now, newest) == 0);
+    fixture_sha_file(save, after);
+    assert(strcmp(after, save_before) == 0);
+    fixture_sha_file(identity, after);
+    assert(strcmp(after, identity_before) == 0);
+#endif
     puts("[PLAYER_STATE_TEST] Android inbox Replace and play checks first and keeps the old build on refusal PASS");
     assert(nk_platform_remove_tree(inbox, NULL));
     assert(nk_platform_remove_tree(destination, NULL));
