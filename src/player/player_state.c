@@ -6468,7 +6468,9 @@ void player_app_drop_show_refusal(PlayerApp *app) {
 }
 
 bool player_app_drop_take(PlayerApp *app, char *out, size_t out_size) {
-    if (!app || !out || out_size == 0 || app->drop_next >= app->drop_count) return false;
+    /* A drop still arriving hands out nothing: its files are not filtered or summarised until
+       player_app_drop_finish, so taking one now would add half a batch (#4989). */
+    if (!app || !out || out_size == 0 || app->drop_active || app->drop_next >= app->drop_count) return false;
     snprintf(out, out_size, "%s", app->drop_paths[app->drop_next]);
     app->drop_next++;
     return true;
