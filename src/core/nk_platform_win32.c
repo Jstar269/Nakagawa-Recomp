@@ -2684,6 +2684,27 @@ int nk_platform_last_os_error(void) {
     return (int)GetLastError();
 }
 
+void nk_platform_clear_stream_error(void) {
+    errno = 0;
+    (void)_set_doserrno(0);
+}
+
+int nk_platform_last_stream_error(void) {
+    /* The CRT sets only errno for a write that stored nothing. */
+    if (errno == ENOSPC) return ERROR_DISK_FULL;
+    unsigned long os_error = 0;
+    (void)_get_doserrno(&os_error);
+    return (int)os_error;
+}
+
+bool nk_platform_os_error_is_disk_full(int os_error) {
+    return os_error == ERROR_DISK_FULL || os_error == ERROR_HANDLE_DISK_FULL;
+}
+
+bool nk_platform_os_error_is_path_too_long(int os_error) {
+    return os_error == ERROR_FILENAME_EXCED_RANGE;
+}
+
 static bool system_font_file_exists(const char *path) {
     FILE *f = nk_fopen_utf8(path, "rb");
     if (!f) return false;

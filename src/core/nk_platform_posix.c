@@ -2677,6 +2677,22 @@ int nk_platform_last_os_error(void) {
     return errno;
 }
 
+void nk_platform_clear_stream_error(void) {
+    errno = 0;
+}
+
+int nk_platform_last_stream_error(void) {
+    return errno;
+}
+
+bool nk_platform_os_error_is_disk_full(int os_error) {
+    return os_error == ENOSPC;
+}
+
+bool nk_platform_os_error_is_path_too_long(int os_error) {
+    return os_error == ENAMETOOLONG;
+}
+
 bool nk_platform_find_system_ui_font(char *out_path, size_t out_len) {
     if (!out_path || out_len == 0) return false;
 #if defined(__APPLE__)

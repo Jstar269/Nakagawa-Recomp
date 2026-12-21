@@ -4708,6 +4708,19 @@ static void test_platform_seam_answers_for_this_host(void) {
                  nk_platform_process_id());
         assert(nk_rename_utf8(missing, SR_SELFTEST_BUILD_ROOT "/platform-seam-target") != 0);
         assert(nk_platform_last_os_error() != 0);
+
+        /* So does a failed C stream call, and neither is a full disk or a long path. */
+        char reason[160];
+        nk_platform_clear_stream_error();
+        assert(nk_platform_last_stream_error() == 0);
+        assert(nk_fopen_utf8(missing, "rb") == NULL);
+        int stream_error = nk_platform_last_stream_error();
+        assert(stream_error != 0);
+        assert(nk_platform_describe_os_error(stream_error, reason, sizeof(reason)));
+        assert(!nk_platform_os_error_is_disk_full(stream_error));
+        assert(!nk_platform_os_error_is_path_too_long(stream_error));
+        assert(!nk_platform_os_error_is_disk_full(0));
+        assert(!nk_platform_os_error_is_path_too_long(0));
     }
 
     /* A system font, when the backend finds one, is a file that opens. */

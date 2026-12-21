@@ -1014,6 +1014,14 @@ void nk_platform_local_pipe_close(NkLocalPipe *pipe);
 /* The OS error code of the last failed nk_platform or nk_*_utf8 file call on this thread:
    GetLastError() on Win32, errno on POSIX. Read it straight after the failing call. */
 int nk_platform_last_os_error(void);
+/* The same for a C stream call (fopen, fwrite, fflush, fclose), which Win32 reports apart from
+   GetLastError(); 0 when the call named none. Clear it just before the call: a call that works
+   leaves an older error in place. */
+void nk_platform_clear_stream_error(void);
+int nk_platform_last_stream_error(void);
+/* Whether an OS error code says that the disk is full, or that a path is too long. */
+bool nk_platform_os_error_is_disk_full(int os_error);
+bool nk_platform_os_error_is_path_too_long(int os_error);
 
 /* The first system UI font file found (Win32: the open-source fonts in the per-user fonts
    folder, then %WINDIR%\Fonts; macOS and Linux: a short table of system font paths).

@@ -1003,7 +1003,7 @@ class BuildToolsStorageTests(unittest.TestCase):
     def test_disk_full_is_raised_only_from_the_systems_own_error(self) -> None:
         text = (ROOT / self.SOURCE).read_text(encoding="utf-8")
         helper = _c_function(self.SOURCE, "prereq_storage_failure")
-        self.assertRegex(helper, r'if \(os_error_is_disk_full\(os_error\)\) \{\s*'
+        self.assertRegex(helper, r'if \(nk_platform_os_error_is_disk_full\(os_error\)\) \{\s*'
                                  r'if \(code && code_size\) snprintf\(code, code_size, "DISK_FULL"\);')
         self.assertEqual(helper.count('"DISK_FULL"'), 1)
         self.assertEqual(text.count('"DISK_FULL"'), 1,
@@ -1015,9 +1015,9 @@ class BuildToolsStorageTests(unittest.TestCase):
         for call in ('nk_fopen_utf8(partial_path, "wb");', "if (fwrite(",
                      "if (fflush(partial_file) != 0)", "if (fclose(partial_file) != 0)"):
             with self.subTest(call=call):
-                self.assertRegex(download, r"stream_error_clear\(\);\s*(?:partial_file = )?"
+                self.assertRegex(download, r"nk_platform_clear_stream_error\(\);\s*(?:partial_file = )?"
                                            + re.escape(call))
-        self.assertEqual(download.count("stream_error()"), 4)
+        self.assertEqual(download.count("nk_platform_last_stream_error()"), 4)
         text = (ROOT / self.SOURCE).read_text(encoding="utf-8")
         start = text.index("static DWORD WINAPI bootstrap_python_thread(")
         self.assertEqual(_c_block(text, start).count("prereq_make_folder("), 3)

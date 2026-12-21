@@ -1455,43 +1455,6 @@ bool package_builder_native_transport_request(
                             body, body_size, false, false);
 }
 
-/* The OS error of the C stream call that just failed, in the terms nk_platform_describe_os_error
-   reads; 0 when the call named none. Clear it first: a stream call that works leaves it alone. */
-static void stream_error_clear(void) {
-    errno = 0;
-#if defined(_WIN32) || defined(_WIN64)
-    (void)_set_doserrno(0);
-#endif
-}
-
-static int stream_error(void) {
-#if defined(_WIN32) || defined(_WIN64)
-    /* The CRT sets only errno for a write that stored nothing. */
-    if (errno == ENOSPC) return ERROR_DISK_FULL;
-    unsigned long os_error = 0;
-    (void)_get_doserrno(&os_error);
-    return (int)os_error;
-#else
-    return errno;
-#endif
-}
-
-static bool os_error_is_disk_full(int os_error) {
-#if defined(_WIN32) || defined(_WIN64)
-    return os_error == ERROR_DISK_FULL || os_error == ERROR_HANDLE_DISK_FULL;
-#else
-    return os_error == ENOSPC;
-#endif
-}
-
-static bool os_error_is_path_too_long(int os_error) {
-#if defined(_WIN32) || defined(_WIN64)
-    return os_error == ERROR_FILENAME_EXCED_RANGE;
-#else
-    return os_error == ENAMETOOLONG;
-#endif
-}
-
 static void prereq_path_too_long(char *code, size_t code_size, char *message,
                                  size_t message_size) {
     if (code && code_size) snprintf(code, code_size, "PATH_TOO_LONG");
@@ -1505,11 +1468,11 @@ static void prereq_path_too_long(char *code, size_t code_size, char *message,
 static void prereq_storage_failure(int os_error, const char *action, const char *other_code,
                                    char *code, size_t code_size, char *message,
                                    size_t message_size) {
-    if (os_error_is_path_too_long(os_error)) {
+    if (nk_platform_os_error_is_path_too_long(os_error)) {
         prereq_path_too_long(code, code_size, message, message_size);
         return;
     }
-    if (os_error_is_disk_full(os_error)) {
+    if (nk_platform_os_error_is_disk_full(os_error)) {
         if (code && code_size) snprintf(code, code_size, "DISK_FULL");
         if (message && message_size) snprintf(message, message_size,
             "The disk is full, so Nakagawa couldn't %s. Free some disk space, then try again.",
@@ -1612,10 +1575,10 @@ bool package_builder_download_verified(
             "The server reported the wrong size for %s. Retry the download.", item->name);
         goto done;
     }
-    stream_error_clear();
+    nk_platform_clear_stream_error();
     partial_file = nk_fopen_utf8(partial_path, "wb");
     if (!partial_file) {
-        int os_error = stream_error();
+        int os_error = nk_platform_last_stream_error();
         if (nk_platform_path_exceeds_limit(partial_path, false)) {
             prereq_path_too_long(error_code, error_code_size, error_message, error_message_size);
         } else {
@@ -1640,10 +1603,11 @@ bool package_builder_download_verified(
                 "The download for %s is larger than expected, so it was discarded.", item->name);
             goto done;
         }
-        stream_error_clear();
+        nk_platform_clear_stream_error();
         if (fwrite(buffer, 1, count, partial_file) != count) {
-            prereq_storage_failure(stream_error(), k_save_tools_action, "DISK_WRITE_FAILED",
-                                   error_code, error_code_size, error_message, error_message_size);
+            prereq_storage_failure(nk_platform_last_stream_error(), k_save_tools_action,
+                                   "DISK_WRITE_FAILED", error_code, error_code_size, error_message,
+                                   error_message_size);
             goto done;
         }
         nk_sha256_update(&hash, buffer, count);
@@ -1679,17 +1643,19 @@ bool package_builder_download_verified(
             goto done;
         }
     }
-    stream_error_clear();
+    nk_platform_clear_stream_error();
     if (fflush(partial_file) != 0) {
-        prereq_storage_failure(stream_error(), k_save_tools_action, "DISK_WRITE_FAILED",
-                               error_code, error_code_size, error_message, error_message_size);
+        prereq_storage_failure(nk_platform_last_stream_error(), k_save_tools_action,
+                               "DISK_WRITE_FAILED", error_code, error_code_size, error_message,
+                               error_message_size);
         goto done;
     }
-    stream_error_clear();
+    nk_platform_clear_stream_error();
     if (fclose(partial_file) != 0) {
         partial_file = NULL;
-        prereq_storage_failure(stream_error(), k_save_tools_action, "DISK_WRITE_FAILED",
-                               error_code, error_code_size, error_message, error_message_size);
+        prereq_storage_failure(nk_platform_last_stream_error(), k_save_tools_action,
+                               "DISK_WRITE_FAILED", error_code, error_code_size, error_message,
+                               error_message_size);
         goto done;
     }
     partial_file = NULL;
