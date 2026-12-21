@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import PurePosixPath
+from typing import ClassVar
 from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -2058,6 +2059,10 @@ class TestPlayerExitCodeGuide(unittest.TestCase):
 
 
 class TestAccessibilityInputGuide(unittest.TestCase):
+    guide_input: ClassVar[str]
+    launcher: ClassVar[str]
+    sdl_input: ClassVar[str]
+
     @classmethod
     def setUpClass(cls) -> None:
         guide = (ROOT / "ACCESSIBILITY.md").read_text(encoding="utf-8")
