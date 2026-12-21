@@ -12751,6 +12751,25 @@ static void test_small_text_colours(void) {
             CHECK(enhanced_contrast(credits_rgba, theme.surface_raised) >= 4.5,
                   "About credits note reaches 4.5:1 on its card");
         }
+
+        /* #5358: the empty library's drop hint, a note inside the card, reaches 4.5:1 in
+           every launcher theme. */
+        {
+            PlayerUiLibraryModel library = {0};
+            library.logical_width = 1280.0f;
+            library.logical_height = 800.0f;
+            library.page_size = player_ui_library_page_size(1280.0f, 800.0f, &library.columns);
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_library(ui, &library);
+            draw = end_frame(ui);
+            const NkUiDrawCmd *hint =
+                find_command(draw, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000063u), NK_UI_DRAW_TEXT, 0u);
+            uint32_t hint_rgba = hint != NULL ? hint->rgba_pm : 0u;
+            CHECK(hint != NULL, "a PC's empty library draws its drop hint");
+            CHECK(hint_rgba == theme.muted, "empty library drop hint uses muted text");
+            CHECK(enhanced_contrast(hint_rgba, theme.surface_raised) >= 4.5,
+                  "empty library drop hint reaches 4.5:1 on its card");
+        }
         nk_ui_destroy(ui);
     }
 }

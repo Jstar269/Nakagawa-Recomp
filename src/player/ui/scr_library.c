@@ -488,7 +488,7 @@ static PlayerUiAction library_empty(NkUi *ui, bool with_icon, NkHostKind host) {
         if (pc) {
             nk_ui_text_role(ui, LIBRARY_ID_EMPTY_NOTE,
                             NK_UI_STR(LIBRARY_DROP_DISC_HINT),
-                            NK_UI_TYPE_CAPTION, theme->dim);
+                            NK_UI_TYPE_CAPTION, theme->muted);
         }
         nk_ui_end_container(ui);
     }

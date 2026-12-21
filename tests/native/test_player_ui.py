@@ -1796,6 +1796,33 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
             short.append(f"0x500003F0u (theme->{credits_colour}) on surface_raised: {card_ratio:.2f}:1")
         self.assertEqual(short, [], "About footnotes below 4.5:1")
 
+    def test_empty_library_hint_meets_the_text_target(self) -> None:
+        """#5358: the empty library's drop hint is a note a player needs, so it meets 4.5:1 on
+        the card it is drawn in, with the colour the source names. test_player_screens.c draws
+        the empty library in every launcher theme."""
+        theme = self.theme_values()
+
+        def luminance(rgba: str) -> float:
+            return wcag_luminance(self.rgba(rgba)[:3])
+
+        empty = _c_function_body(_c_code("src/player/ui/scr_library.c"), "library_empty")
+        hint = re.search(
+            r"nk_ui_text_role\(\s*ui,\s*LIBRARY_ID_EMPTY_NOTE,[^;]*?NK_UI_TYPE_CAPTION,\s*theme->(\w+)\)",
+            empty,
+            re.S,
+        )
+        card = re.search(r"nk_ui_fill\(theme->(\w+),",
+                         _c_function_body(_c_code("src/ui/nk_ui_widgets.c"), "nk_ui_card_begin"))
+        self.assertIsNotNone(hint, "library_empty's drop hint")
+        self.assertIsNotNone(card, "nk_ui_card_begin's card fill")
+        assert hint and card
+        self.assertIn("nk_ui_card_begin(ui, LIBRARY_ID_EMPTY,", empty,
+                      "the empty library's hint sits in its card")
+        ratio = wcag_contrast(luminance(theme[hint.group(1)]), luminance(theme[card.group(1)]))
+        self.assertGreaterEqual(
+            ratio, self.TARGETS["text"],
+            f"the empty library's drop hint (theme->{hint.group(1)}) on {card.group(1)}: {ratio:.2f}:1")
+
     def test_known_shortfalls_table_matches(self) -> None:
         measured = self.measured_pairs()
         rows = {}
