@@ -423,7 +423,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `CHEAT_DB_TOO_LARGE` | player | The cheat database or its list of sources is larger than allowed. |
 | `CHEAT_DB_TRUNCATED` | player | The cheat database download broke off before its end. |
 | `CLI_NOT_FOUND` | player | The player couldn't find the project's build script. For the Windows release, check that the complete ZIP was extracted and that `source` is beside `bin`. Installing a compiler alone does not replace the script. |
-| `DATA_DIR_UNAVAILABLE` | route, player | Nakagawa's data folder is not available, or the logs folder in it could not be made; the code does not say why. |
+| `DATA_DIR_UNAVAILABLE` | route, player | Nakagawa's data folder is not available, or its logs folder could not be made; the code does not say why. |
 | `DESTINATION_WRITE_FAILED` | player | A verified download could not be moved into place, or its downloads folder could not be prepared. |
 | `DISC_IMPORT_FAILED` | player | The launcher could not copy the picked Android document into its library. The message names the cause. |
 | `DISC_PATH_TOO_LONG` | player | The disc image picked in the file picker, or dropped alone on the window, is in a folder too deep to read, so it was not added. |

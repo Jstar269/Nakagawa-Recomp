@@ -4649,6 +4649,7 @@ static void test_every_error_code_has_a_friendly_card(void) {
             {"PREREQUISITE_FETCH_START_FAILED", "Install failed"},
             {"DISK_WRITE_FAILED", "Install failed"},
             {"DISK_FULL", "Disk full"},
+            {"DATA_DIR_UNAVAILABLE", "Data folder needed"},
             {"PREREQUISITE_MANIFEST_INVALID", "Build tools damaged"},
             {"PREREQUISITE_BUNDLE_INVALID", "Build tools damaged"},
             {"OFFLINE_OR_NETWORK_ERROR", "Download failed"},
@@ -18805,6 +18806,10 @@ static void test_title_cards_name_only_what_was_established(void) {
 
     player_app_set_added_title_missing_error(app);
     assert(strcmp(app->last_error.error_code, "LIBRARY_TITLE_NOT_FOUND") == 0);
+    assert(strcmp(app->last_error.title, "Game not found in library") == 0);
+    assert(strcmp(app->last_error.message,
+                  "The title could not be found in the library after adding it. Add the "
+                  "disc again from the library.") == 0);
     assert(strcmp(player_error_badge(&app->last_error), "Game not found") == 0);
     assert(app->last_error.return_view == VIEW_LIBRARY);
     free(app);
