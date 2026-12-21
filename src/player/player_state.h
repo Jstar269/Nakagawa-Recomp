@@ -1146,6 +1146,11 @@ typedef struct {
     PlayerQueueKind kind;
     bool pinned;  /* false follows PLAY at start, true with "" means Authentic */
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    /* The image whose page queued it (#4923), as a hash of its iso_path: two images can
+       share a disc ID and its package folder, and the build reads this one. A whole path
+       would add 2 MB to a queue of NK_MAX_GAMES entries. 0, for Rebuild all and old
+       entries without an image, is the first card with the disc ID. */
+    uint64_t image;
 } PlayerRebuildEntry;
 
 /* The build queue: one queue for Add to queue and Rebuild all, one build at a
@@ -1157,6 +1162,7 @@ typedef struct {
  * running when the player closed is saved as "pending" and starts again.
  * Schema 1 had no kind: every title in it is a rebuild, and the next save
  * writes schema 3. Schema 3 adds an optional "variant" for pinned rebuilds.
+ * A queue with an image selection uses schema 4 and a hexadecimal "image" key.
  * Without it (including schemas 1 and 2), follow PLAY. A file with another
  * format or an unknown member is not resumed. A file with a newer schema_version is not resumed and never
  * replaced or removed: this player's queue then lasts until it closes. The
@@ -1168,7 +1174,8 @@ typedef struct {
  * The marker exists only while a queue is paused; a marker with no queue file
  * beside it is stale (an older player finished the queue) and goes at start. */
 #define PLAYER_REBUILD_QUEUE_FORMAT "nakagawa-rebuild-queue"
-#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 3
+#define PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION 3
+#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 4
 #define PLAYER_REBUILD_QUEUE_FILE "rebuild-queue.json"
 #define PLAYER_REBUILD_QUEUE_PAUSED_FILE "rebuild-queue-paused"
 
@@ -2768,6 +2775,15 @@ int player_app_error_subject_index(const PlayerApp *app, const ErrorState *error
 int player_app_find_package_card(const PlayerApp *app, const GameRecord *game);
 /* How many cards carry disc_id (two images can share one). */
 int player_app_count_games_with_disc_id(const PlayerApp *app, const char *disc_id);
+/* What tells a card's image apart when another card has its disc ID (#4415): the shortest
+   end of the file's path, in whole names, that no other image of that disc ID ends with,
+   such as "retail/Game.iso" beside "fan/Game.iso", or "Game (fan).iso" beside
+   "Game.iso". It points into the card's own path (the compressed file the person added,
+   else the ISO). NULL when no other card has the disc ID. */
+const char *player_app_image_label(const PlayerApp *app, int index);
+/* player_app_image_label for each of the first count cards, among those cards, into
+   labels[0..count), with one sort instead of a scan of the library per card. */
+void player_app_image_labels(const PlayerApp *app, const char **labels, int count);
 /* The card of one image, by its disc ID and file, or -1. */
 int player_app_find_game_by_image(const PlayerApp *app, const char *disc_id,
                                   const char *iso_path);
