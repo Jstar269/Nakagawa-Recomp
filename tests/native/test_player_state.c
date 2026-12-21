@@ -4943,6 +4943,23 @@ static void test_every_error_code_has_a_friendly_card(void) {
 /* A launch that stopped before the game ran leads with a plain sentence and a next step under
    the game's own badge. The launcher's reason (a path, an OS error) is in the details and in
    Copy details, never the card's sentence. */
+/* A launch of `game` that finds no data folder shows `message`. */
+static void data_missing_card_says(const GameRecord *game, const char *message) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(PlayerLaunchWork));
+    assert(app != NULL && work != NULL);
+    nk_library_init(&app->library);
+    work->game_index = -1;
+    work->game = *game;
+    work->failed_step = PLAYER_LAUNCH_STEP_DATA_ROOT;
+    work->data_root_status = NK_LAUNCH_DATA_ROOT_MISSING;
+    assert(!player_app_launch_finish(app, work));
+    assert(strcmp(app->last_error.error_code, "TITLE_DATA_MISSING") == 0);
+    assert(strcmp(app->last_error.message, message) == 0);
+    free(work);
+    free(app);
+}
+
 static void test_launch_failure_cards_lead_with_a_sentence(void) {
     static const struct {
         NkResult result;
@@ -4979,17 +4996,15 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
     assert(!player_app_launch_finish(app, work));
     assert(strcmp(app->last_error.message, player_package_not_ready_text(nk_platform_host_kind())) == 0);
     assert(strcmp(app->last_error.boundary_text, work->package_error) == 0);
-    /* #4895: the data-missing card names the one way the player can put the files back,
-       adding the disc again (player_app_inspected_game_needs_staging stages them). Failing
-       before: "Add the missing files", with no page that adds them. */
+    /* #4895: this launch names no title that takes its data from the disc, so the card does
+       not say to add the disc again. The staging decision test has the title that does. */
     memset(work, 0, sizeof(*work));
     work->game_index = -1;
     work->failed_step = PLAYER_LAUNCH_STEP_DATA_ROOT;
     work->data_root_status = NK_LAUNCH_DATA_ROOT_MISSING;
     assert(!player_app_launch_finish(app, work));
     assert(strcmp(app->last_error.error_code, "TITLE_DATA_MISSING") == 0);
-    assert(strcmp(app->last_error.message, NK_UI_STR(ERROR_TITLE_DATA_MISSING_MESSAGE)) == 0);
-    assert(strstr(app->last_error.message, "disc again") != NULL);
+    assert(strcmp(app->last_error.message, NK_UI_STR(ERROR_TITLE_DATA_NOT_ON_DISC_MESSAGE)) == 0);
     for (size_t i = 0; i < sizeof(prepare) / sizeof(prepare[0]); i++) {
         memset(work, 0, sizeof(*work));
         work->game_index = -1;
@@ -9316,6 +9331,24 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
         assert(app->last_error.retry == PLAYER_ERROR_RETRY_BUILD);
         assert(strcmp(app->last_error.subject_disc_id, app->games[3].disc_id) == 0);
         assert(strcmp(app->last_error.subject_iso_path, app->games[3].iso_path) == 0);
+        /* A build for Android stopped the same way (its log has its own name) offers none:
+           Try again would start the build for this PC. */
+        assert(test_remove_tree(blocked));
+        snprintf(blocked, sizeof(blocked), "%s%cbuild_%.*s_android.log", logs, sep,
+                 (int)sizeof(second->disc_id) - 1, second->disc_id);
+        if (nk_platform_file_exists(blocked)) assert(nk_remove_utf8(blocked) == 0);
+        assert(nk_platform_mkdir_p(blocked));
+        write_tree_file(blocked, "blocker", "fixture");
+        memset(&app->android_export, 0, sizeof(app->android_export));
+        snprintf(app->android_export.apk_path, sizeof(app->android_export.apk_path),
+                 "%s%cretry-fixture.apk", user_root, sep);
+        write_text_file(app->android_export.apk_path, "fixture\n");
+        memset(&app->last_error, 0, sizeof(app->last_error));
+        assert(!player_app_start_android_export(app, 3));
+        assert(strcmp(app->last_error.error_code, "SPAWN_FAILED") == 0);
+        assert(player_error_retry_label(&app->last_error) == NULL);
+        assert(nk_remove_utf8(app->android_export.apk_path) == 0);
+        memset(&app->android_export, 0, sizeof(app->android_export));
         assert(test_remove_tree(blocked));
         player_app_set_view(app, VIEW_LIBRARY);
     }
@@ -13881,6 +13914,25 @@ static void test_remove_stick_notice(const char *disc, bool shared, bool unclaim
 /* #2744: while the saves are being moved (MOVING), Back up and Open save folder still use the
    old folder, and Restore, Add a save and Remove with saves refuse by name; a damaged record
    refuses every action by its code. */
+/* #4886: the shared stick's save folder can't be made, because a file stands where it goes:
+   the reason names what to check. */
+static void test_saves_shared_folder_not_made_names_a_step(void) {
+    StickFixture s;
+    char savedata[NK_MAX_PATH * 2];
+    char opened[NK_MAX_PATH * 2];
+    char error[NK_MAX_PATH * 2 + 512];
+    stick_fixture_make(&s, "SVF04886");
+    stick_test_path(savedata, sizeof(savedata), s.paths.stick, "PSP/SAVEDATA");
+    assert(nk_platform_remove_tree(savedata, NULL));
+    write_text_file(savedata, "in the way");
+    assert(!player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
+                                             sizeof(error)));
+    assert(strstr(error, "PSP/SAVEDATA folder could not be made. ") != NULL &&
+           strstr(error, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
+    assert(nk_remove_utf8(savedata) == 0);
+    stick_fixture_free(&s);
+}
+
 static void test_saves_refuse_while_the_stick_is_moving(void) {
     RemovalFixture f;
     PlayerApp *app;
@@ -29712,6 +29764,7 @@ int main(int argc, char **argv) {
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);
     test_saves_refuse_while_the_stick_is_moving();
+    test_saves_shared_folder_not_made_names_a_step();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_interrupted_swaps();
     test_saves_ready_stick_restore_stops_part_way();
@@ -38653,6 +38706,9 @@ int main(int argc, char **argv) {
         assert(player_stage_title_takes_data_from_disc(&plan->request));
         free(plan);
         assert(player_app_inspected_game_needs_staging(probe));
+        /* #4895: its data-missing card says to add the disc again, which stages the data.
+           Failing before: "Add the missing files", with no page that adds them. */
+        data_missing_card_says(inspected, NK_UI_STR(ERROR_TITLE_DATA_MISSING_MESSAGE));
 
         /* ADD TO LIBRARY hands the disc to the wizard's staging worker; the
            game is saved only when its files are in place. */
@@ -38679,6 +38735,9 @@ int main(int argc, char **argv) {
         snprintf(inspected->disc_id, sizeof(inspected->disc_id), "TEST90022");
         snprintf(inspected->title_id, sizeof(inspected->title_id), "plain-data-test90022-v1");
         assert(!player_app_inspected_game_needs_staging(probe));
+        /* Adding this disc again stages nothing, so its card does not name that step (#5258
+           review). Failing before: every title's card said to add the disc again. */
+        data_missing_card_says(inspected, NK_UI_STR(ERROR_TITLE_DATA_NOT_ON_DISC_MESSAGE));
         probe->active_view = VIEW_SUPPORTED_TITLE;
         assert(player_app_add_inspected_game(probe));
         assert(probe->active_view == VIEW_LIBRARY);
@@ -38901,6 +38960,14 @@ int main(int argc, char **argv) {
         assert(strstr(rooted->last_error.message, "move the folders named in the details") !=
                NULL);
         assert(strstr(rooted->last_error.details, root) != NULL);
+        /* Android always has this layout, in storage the player can't open, so its card names
+           no step (#5258 review). Failing before: it said to move the folders too. */
+        assert(strcmp(rooted->last_error.message,
+                      player_factory_reset_unverified_text(nk_platform_host_kind(), true)) == 0);
+        assert(strcmp(player_factory_reset_unverified_text(NK_HOST_WINDOWS, true),
+                      NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_MESSAGE)) == 0);
+        assert(strcmp(player_factory_reset_unverified_text(NK_HOST_ANDROID, true),
+                      NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_NO_FOLDER_MESSAGE)) == 0);
 
         const char *const foreign[] = {prefixed_file, personal_file, NULL};
         const char notes[] = "personal notes\n";
@@ -38963,6 +39030,20 @@ int main(int argc, char **argv) {
         free(unnamed);
         printf("[PLAYER_STATE_TEST] factory reset with no folder to name points at no details "
                "PASSED\n");
+        /* A data folder that is the filesystem root is never one to move: only the settings
+           folder in it is named. */
+        assert(nk_platform_set_app_data_dir_override("/"));
+        PlayerApp *at_root = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(at_root != NULL);
+        player_app_open_factory_reset(at_root);
+        char root_config[NK_MAX_PATH];
+        char only_config[NK_MAX_PATH + 32];
+        assert(nk_platform_resolve_path(NK_PATH_CONFIG, root_config, sizeof(root_config)));
+        snprintf(only_config, sizeof(only_config), "Folder in use: %s", root_config);
+        assert(nk_platform_set_app_data_dir_override(NULL));
+        assert(strcmp(at_root->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        assert(strcmp(at_root->last_error.details, only_config) == 0);
+        free(at_root);
     }
 #endif
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -39110,6 +39191,10 @@ int main(int argc, char **argv) {
         player_app_open_factory_reset(legacy_app);
         assert(legacy_app->active_view == VIEW_ERROR);
         assert(strcmp(legacy_app->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        /* The data and settings folder is one folder, named once. */
+        assert(strstr(legacy_app->last_error.details, "Folder in use: ") ==
+               legacy_app->last_error.details);
+        assert(strchr(legacy_app->last_error.details, '\n') == NULL);
         assert(!player_app_factory_reset(legacy_app, "20261207-010204"));
         assert(!legacy_app->factory_reset_done && nk_platform_file_exists(legacy_mark));
 

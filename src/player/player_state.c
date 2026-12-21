@@ -8775,6 +8775,17 @@ const char *player_package_not_ready_text(NkHostKind host) {
                                    : NK_UI_STR(ADAPTER_PACKAGE_NOT_READY);
 }
 
+/* Whether adding the disc again puts the game's data folder back: only a title whose data
+   comes from the disc has it staged. An Experimental title's own card adds it with none. */
+static bool player_game_data_comes_from_disc(const PlayerApp *app, const GameRecord *game) {
+    if (game->is_experimental) return false;
+    PlayerStagePlan *plan = (PlayerStagePlan *)calloc(1, sizeof(*plan));
+    bool from_disc = plan && player_app_build_stage_plan(app, game, plan) &&
+                     player_stage_title_takes_data_from_disc(&plan->request);
+    free(plan);
+    return from_disc;
+}
+
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (!app || !work) return false;
     player_launch_work_release(work);
@@ -8803,9 +8814,11 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
                                  ? "TITLE_DATA_MISSING" : "TITLE_PROFILE_INVALID",
                              data_root_status == NK_LAUNCH_DATA_ROOT_MISSING
                                  ? "Game data missing" : "Game settings unavailable",
-                             data_root_status == NK_LAUNCH_DATA_ROOT_MISSING
-                                 ? NK_UI_STR(ERROR_TITLE_DATA_MISSING_MESSAGE)
-                                 : "This game's title settings could not be checked. Review the details and try again.",
+                             data_root_status != NK_LAUNCH_DATA_ROOT_MISSING
+                                 ? "This game's title settings could not be checked. Review the details and try again."
+                                 : player_game_data_comes_from_disc(app, &work->game)
+                                       ? NK_UI_STR(ERROR_TITLE_DATA_MISSING_MESSAGE)
+                                       : NK_UI_STR(ERROR_TITLE_DATA_NOT_ON_DISC_MESSAGE),
                              "Back to library", VIEW_LIBRARY);
         player_set_boundary_text(app, work->data_root_reason[0] ? work->data_root_reason :
                                      "The title data folder could not be resolved.");
@@ -11608,6 +11621,14 @@ static bool player_factory_reset_folder_movable(const char *path) {
     return false;
 }
 
+/* Moving the folders by hand is a step only with a folder to name (each may be a root, or not
+   resolve), and never on Android, where they are in the app's private storage. */
+const char *player_factory_reset_unverified_text(NkHostKind host, bool folders_named) {
+    return folders_named && host != NK_HOST_ANDROID
+               ? NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_MESSAGE)
+               : NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_NO_FOLDER_MESSAGE);
+}
+
 static bool player_factory_reset_check_root(PlayerApp *app) {
     if (player_factory_reset_known_layout()) return true;
     /* The card's step names folders: the details list the data and settings folders in use,
@@ -11627,13 +11648,10 @@ static bool player_factory_reset_check_root(PlayerApp *app) {
     else if (have_data || have_config)
         snprintf(details, sizeof(details), NK_UI_STR(ERROR_FACTORY_RESET_FOLDER_FORMAT),
                  have_data ? data : config);
-    /* No folder to name (neither resolves, or each is a root): the step would point at empty
-       details, so the card says only what happened. */
     player_app_set_error_with_details(app, "FACTORY_RESET_UNVERIFIED_ROOT",
                                       "Factory reset can't verify this data folder",
-                                      details[0]
-                                          ? NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_MESSAGE)
-                                          : NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_NO_FOLDER_MESSAGE),
+                                      player_factory_reset_unverified_text(
+                                          nk_platform_host_kind(), details[0] != '\0'),
                                       details, "Back to settings", VIEW_SETTINGS);
     return false;
 }

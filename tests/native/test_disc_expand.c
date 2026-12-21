@@ -1630,6 +1630,11 @@ static void test_refusals_name_a_step(void) {
     put_be32(image.data + 16, CHD_TAG('n', 'k', 'x', 'x'));
     expect_refused_step("chd-codec", image.data, image.len, NK_DISC_CHD_UNSUPPORTED,
                         "Add the game's .iso instead.");
+    /* A header version after the ones libchdr knows. */
+    build_chd(&image, g_iso, ISO_BYTES, CHD_MAP_UNCOMPRESSED, CHD_TAG('D', 'V', 'D', ' '));
+    put_be32(image.data + 12, 6u);
+    expect_refused_step("chd-version", image.data, image.len, NK_DISC_CHD_UNSUPPORTED,
+                        "format version Nakagawa can't read. Add the game's .iso instead.");
     /* The expanded image can't be made: a folder stands where its partial file goes. */
     build_chd(&image, g_iso, ISO_BYTES, CHD_MAP_UNCOMPRESSED, CHD_TAG('D', 'V', 'D', ' '));
     path_in(src, sizeof(src), "step-create.chd");
