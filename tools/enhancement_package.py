@@ -36,7 +36,6 @@ import argparse
 import bisect
 from collections.abc import Callable, Iterator, Mapping, Sequence
 import copy
-from decimal import Decimal
 import functools
 import hashlib
 import hmac
@@ -403,6 +402,24 @@ def quoted(value: str) -> str:
     return f"{value[:QUOTED_VALUE_MAX]!r}... ({len(value) - QUOTED_VALUE_MAX} more characters omitted)"
 
 
+# Keep each decimal conversion below Python's minimum int-string limit.
+_DECIMAL_CHUNK_DIGITS = 9
+_DECIMAL_CHUNK_BASE = 10 ** _DECIMAL_CHUNK_DIGITS
+
+
+def _decimal_integer_text(value: int) -> str:
+    try:
+        return str(value)
+    except ValueError:
+        magnitude = abs(value)
+        chunks: list[str] = []
+        while magnitude >= _DECIMAL_CHUNK_BASE:
+            magnitude, chunk = divmod(magnitude, _DECIMAL_CHUNK_BASE)
+            chunks.append(f"{chunk:0{_DECIMAL_CHUNK_DIGITS}d}")
+        sign = "-" if value < 0 else ""
+        return sign + str(magnitude) + "".join(reversed(chunks))
+
+
 def shown(value: Any) -> str:
     """A package value of any JSON type for a refusal: a string quoted(), a number, true, false or null as
     Python writes it (in part past QUOTED_VALUE_MAX characters), and an array or object by its type name
@@ -410,7 +427,7 @@ def shown(value: Any) -> str:
     if isinstance(value, str):
         return quoted(value)
     if value is None or isinstance(value, (bool, int, float)):
-        text = str(Decimal(value)) if type(value) is int else repr(value)
+        text = _decimal_integer_text(value) if type(value) is int else repr(value)
         if len(text) <= QUOTED_VALUE_MAX:
             return text
         return f"{text[:QUOTED_VALUE_MAX]}... ({len(text) - QUOTED_VALUE_MAX} more characters omitted)"
@@ -479,13 +496,19 @@ MAX_JSON_INTEGER_DIGITS = 4300
 
 
 def _parse_json_integer(literal: str) -> int:
-    digits = len(literal) - literal.startswith("-")
+    magnitude = literal.removeprefix("-")
+    digits = len(magnitude)
     if digits > MAX_JSON_INTEGER_DIGITS:
         raise ValueError(f"JSON integer exceeds {MAX_JSON_INTEGER_DIGITS} decimal digits")
-    # Decimal converts the already bounded literal exactly even under a lower Python limit.
-    if digits > sys.int_info.str_digits_check_threshold:
-        return int(Decimal(literal))
-    return int(literal)
+    if digits <= sys.int_info.str_digits_check_threshold:
+        return int(literal)
+
+    # Only the bounded chunks go through decimal int conversion.
+    first = digits % _DECIMAL_CHUNK_DIGITS or _DECIMAL_CHUNK_DIGITS
+    value = int(magnitude[:first])
+    for start in range(first, digits, _DECIMAL_CHUNK_DIGITS):
+        value = value * _DECIMAL_CHUNK_BASE + int(magnitude[start:start + _DECIMAL_CHUNK_DIGITS])
+    return -value if literal.startswith("-") else value
 
 
 def _check_json_nesting(text: str, label: str) -> None:

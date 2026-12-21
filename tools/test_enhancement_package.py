@@ -3581,13 +3581,13 @@ class TestRefusalsDoNotEchoUncheckedValues(unittest.TestCase):
 
     def test_json_integer_boundary_does_not_depend_on_the_interpreter_limit(self) -> None:
         # 4300 decimal digits is the package's limit, regardless of the Python setting.
-        boundary = b"1" + b"0" * 4299
+        boundary = b"1" + b"0" * 4298 + b"7"
         previous_limit = sys.get_int_max_str_digits()
         self.addCleanup(sys.set_int_max_str_digits, previous_limit)
         for limit in (0, sys.int_info.str_digits_check_threshold):
             sys.set_int_max_str_digits(limit)
             for sign in (b"", b"-"):
-                expected = 10 ** 4299 * (-1 if sign else 1)
+                expected = (10 ** 4299 + 7) * (-1 if sign else 1)
                 valid = self._write(b'{"f": ' + sign + boundary + b"}")
                 invalid = self._write(b'{"f": ' + sign + boundary + b"0}")
                 for load, value in ((load_package, expected),
@@ -3598,6 +3598,25 @@ class TestRefusalsDoNotEchoUncheckedValues(unittest.TestCase):
                         self.assertTrue(load(valid)["f"] == value)
                         with self.assertRaisesRegex(EnhancementPackageError, r"4300"):
                             load(invalid)
+
+    def test_a_boundary_integer_gets_a_bounded_schema_refusal(self) -> None:
+        previous_limit = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, previous_limit)
+        sys.set_int_max_str_digits(sys.int_info.str_digits_check_threshold)
+        digits = b"9" * 4300
+        width = enhancement_package.QUOTED_VALUE_MAX
+        for sign in (b"", b"-"):
+            with self.subTest(sign=sign):
+                literal = sign + digits
+                path = self._write(b'{"schema_version": ' + literal + b"}")
+                display = literal[:width].decode("ascii")
+                omitted = len(literal) - width
+                expected = f"schema_version {display}... ({omitted} more characters omitted) is not known"
+                with self.assertRaises(EnhancementPackageError) as ctx:
+                    enhancement_package.load_and_validate_package(path)
+                self.assertIn(expected, str(ctx.exception))
+                self.assertLess(len(str(ctx.exception)), 2 * _SHORT_REFUSAL)
+                self.assertEqual(sys.get_int_max_str_digits(), sys.int_info.str_digits_check_threshold)
 
     def test_a_long_invalid_hook_symbol_has_a_bounded_refusal(self) -> None:
         package = self._version_1_package()
