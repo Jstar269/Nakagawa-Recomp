@@ -141,8 +141,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 /* Cards that name a next step (#4886, #4895, #5056, #5054). */
 #define NK_UI_EN_ERROR_NOT_A_PSP_DISC "That file isn't a PSP disc image. Choose another one."
 #define NK_UI_EN_ERROR_PSONE_CLASSIC_FORMAT "%s is a PSOne Classic: a PlayStation game for the PSP's PS1 emulator. Nakagawa recompiles PSP games only, so it can't add this package. Choose a PSP game instead."
-#define NK_UI_EN_ERROR_PBP_UNREADABLE_FORMAT "The file is not a PSP package Nakagawa can read (%.200s). Add the game's disc image (.iso) instead."
-#define NK_UI_EN_ERROR_PBP_NO_DISC_ID_FORMAT "%s does not name a valid disc ID, so Nakagawa can't keep its disc image apart from other games. Add the game's disc image (.iso) instead."
+#define NK_UI_EN_ERROR_PBP_UNREADABLE_FORMAT "The file is not a PSP package Nakagawa can read (%.200s). Add the game's disc image instead."
+#define NK_UI_EN_ERROR_PBP_NO_DISC_ID_FORMAT "%s does not name a valid disc ID, so Nakagawa can't keep its disc image apart from other games. Add the game's disc image instead."
 #define NK_UI_EN_ERROR_TITLE_DATA_MISSING_MESSAGE "This game's files are missing. Add the disc again to put them back."
 #define NK_UI_EN_ERROR_LAUNCH_DETAILS_MESSAGE "Nakagawa couldn't save the game's launch details, so the game was not started. Check that the cache folder in the details has free space and can be written to, then try again."
 #define NK_UI_EN_ERROR_CACHE_FOLDER_FORMAT "Cache folder: %s"

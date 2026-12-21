@@ -18240,11 +18240,11 @@ static void test_psn_package_imports_as_its_iso(void) {
         write_binary_file(other_path, pbp, pbp_len);
         free(pbp);
         psn_test_refused_with_step(other_path, "PBP_PACKAGE_UNSUPPORTED",
-                                   "Add the game's disc image (.iso) instead.");
+                                   "Add the game's disc image instead.");
     }
     psn_test_refused(source_iso, "PBP_PACKAGE_UNSUPPORTED", "not a PSP package");
     psn_test_refused_with_step(source_iso, "PBP_PACKAGE_UNSUPPORTED",
-                               "Add the game's disc image (.iso) instead.");
+                               "Add the game's disc image instead.");
 
     assert(nk_platform_set_app_data_dir_override(NULL));
     free(iso);
