@@ -8354,6 +8354,37 @@ static void test_build_queue_waits_for_own_build_check(PlayerApp *app, const cha
         assert(player_app_build_check_card(app) == 0);
         player_app_runtime_package_cache_invalidate(app);
         assert(player_app_build_check_card(app) == 0);
+        /* #4806: the requests main.c rebuilds then. Every other game is shown and queued, the
+           selection stays on one of them and the card is off screen: its check still starts
+           once theirs have, and the queue below goes on. Mutants killed: the rebuild without
+           the card's forced request, and a pick that passes over a forced off-screen card. */
+        {
+            static bool requested[MAX_LIBRARY_GAMES];
+            static bool forced[MAX_LIBRARY_GAMES];
+            int shown[MAX_LIBRARY_GAMES];
+            size_t shown_count = 0;
+            const int selected = app->selected_game_index;
+            assert(app->game_count > 2);
+            for (int i = 1; i < app->game_count; i++) shown[shown_count++] = i;
+            app->selected_game_index = 1;
+            player_app_package_status_requests_rebuild(app, true, 0, 0, requested, forced);
+            assert(requested[0] && forced[0]);
+            int started = -1;
+            for (int n = 0; n < app->game_count && started != 0; n++) {
+                started = player_app_package_status_pick(app, true, shown, shown_count,
+                                                         requested, forced);
+                assert(started >= 0);
+                requested[started] = forced[started] = false;  /* its worker starts */
+            }
+            assert(started == 0);
+            assert(player_app_package_status_pick(app, true, shown, shown_count, requested,
+                                                  forced) == -1);
+            /* A check already running for this build reports it: no second forced request. */
+            player_app_package_status_requests_rebuild(app, true, own_generation, 0, requested,
+                                                       forced);
+            assert(!forced[0]);
+            app->selected_game_index = selected;
+        }
         for (int frame = 0; frame < 3; frame++) {
             player_app_rebuild_queue_step(app);
             assert(!app->build_session.is_building);
@@ -26157,6 +26188,49 @@ static void test_picker_reply_must_match_its_request(void) {
     free(app);
 }
 
+/* #4730: a card that offers to pick again (Choose another disc) and is then replaced by another
+ * card, through the details setter or a failed build tools download, keeps nothing of the first:
+ * its recovery button (player_app_error_recover, the action main.c runs) opens no disc picker.
+ * Mutant killed: player_app_set_error leaving pick_again as it was. */
+static void test_replaced_pick_again_card_opens_no_picker(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: a replaced pick-again card opens no picker\n");
+    fflush(stdout);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    /* The card itself reopens the picker, so the cases below can see it. */
+    app->active_view = VIEW_LIBRARY;
+    player_app_set_pick_again_error(app, "ISO_CORRUPT", "Title", "x", VIEW_LIBRARY);
+    player_app_error_recover(app);
+    assert(app->active_view == VIEW_LIBRARY && app->request_file_picker);
+    app->request_file_picker = false;
+
+    /* Replaced through the details setter. */
+    player_app_set_pick_again_error(app, "ISO_CORRUPT", "Title", "x", VIEW_LIBRARY);
+    player_app_set_error_with_details(app, "SAVES_PICKER_FAILED", "Title", "x", "tool text",
+                                      "Back", VIEW_LIBRARY);
+    assert(!app->last_error.pick_again);
+    player_app_error_recover(app);
+    assert(app->active_view == VIEW_LIBRARY && !app->request_file_picker);
+
+    /* Replaced by a failed build tools download: recovery retries the download instead. */
+    player_app_set_pick_again_error(app, "ISO_CORRUPT", "Title", "x", VIEW_LIBRARY);
+    app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
+    player_app_prereq_fail(app, "PREREQUISITE_INSTALL_FAILED", "A plain sentence.");
+    assert(app->active_view == VIEW_ERROR && !app->last_error.pick_again);
+    player_app_error_recover(app);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+    assert(app->active_view == VIEW_PREREQ_CONSENT && !app->request_file_picker);
+
+    /* The same with the tools missing from the app's folder (its own setter). */
+    player_app_set_pick_again_error(app, "ISO_CORRUPT", "Title", "x", VIEW_LIBRARY);
+    app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
+    player_app_prereq_fail(app, "CLI_NOT_FOUND", NULL);
+    assert(app->active_view == VIEW_ERROR && !app->last_error.pick_again);
+    player_app_error_recover(app);
+    assert(app->active_view == VIEW_PREREQ_CONSENT && !app->request_file_picker);
+    free(app);
+}
+
 /* The single exported file (#4212): the job that copies a picked file and unpacks it for the
  * game the page was opened for. The copy and the unpacker are the two function pointers
  * production fills with the host's reader and nk_title_manifest_unpack_android_file; here the
@@ -38833,6 +38907,7 @@ int main(int argc, char **argv) {
     test_wizard_ready_step_reports_a_title_not_saved();
     test_prerequisite_resume_follows_the_title();
     test_picker_reply_must_match_its_request();
+    test_replaced_pick_again_card_opens_no_picker();
     test_android_file_job();
     assert(test_content_uri_import_verified(NULL));
 
