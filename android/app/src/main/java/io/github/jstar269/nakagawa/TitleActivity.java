@@ -33,7 +33,8 @@ import org.libsdl.app.SDLSurface;
  * A library that does not start records {@link #EXIT_NOT_STARTED}, so the launcher never waits
  * for a run that did not begin. Only the variables the launcher sets are taken from env, its
  * status and boot-event files only in the app's cache folder (TitleLibrary.launchVariable), and
- * log only when it is that boot-event file.
+ * log only when it is that boot-event file. args other than the launcher's argument list
+ * (TitleLibrary.launchArguments) refuse the launch as a library does.
  */
 public class TitleActivity extends SDLActivity {
     static final String EXTRA_LIBRARY = "library";
@@ -100,6 +101,13 @@ public class TitleActivity extends SDLActivity {
             }
             mLibraryName = choice.bundledName;
             mLibraryPath = choice.path;
+        }
+        // The runtime reads its image and writes a trace by the names in args (src/rt/driver.c).
+        if (!TitleLibrary.launchArguments(mArgs, getFilesDir().getPath())) {
+            Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY refused args: not the launcher's argument list,"
+                    + " --image <image in the app's files folder> <base> <entry> none none --gui|--sched");
+            endProcess(EXIT_REFUSED);   // does not return
+            return;
         }
         // The working directory stays the app's files folder, where SDL also resolves relative
         // paths (NakagawaHost). A desktop child starts in its package folder; the runtime

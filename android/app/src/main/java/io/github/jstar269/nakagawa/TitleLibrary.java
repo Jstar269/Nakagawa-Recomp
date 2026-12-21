@@ -25,8 +25,8 @@ import java.util.regex.Pattern;
  * player built on this device, named by its absolute path in the app's files folder, where
  * package builds write. Any other name is refused, so a launch never loads a library from
  * anywhere else. Paths are compared after symbolic links and ".." are resolved. It also names
- * the variables and files a launch may set (#5129), and writes a status file as the title shim
- * does.
+ * the variables, files and arguments a launch may pass (#5129), and writes a status file as the
+ * title shim does.
  *
  * <p>Plain Java with no Android classes, so tools/test_android_build.py runs it on the host.
  */
@@ -95,11 +95,7 @@ final class TitleLibrary {
             File file = new File(library).getCanonicalFile();
             if (!file.isFile() || !file.getName().endsWith(".so")) return null;
             if (libDir.equals(file.getParentFile())) return bundled(file, libDir);
-            File files = new File(filesDir).getCanonicalFile();
-            for (File parent = file.getParentFile(); parent != null; parent = parent.getParentFile()) {
-                if (parent.equals(files)) return new Choice(file.getPath(), "");
-            }
-            return null;
+            return inFolder(file.getPath(), ANY_NAME, filesDir, true) ? new Choice(file.getPath(), "") : null;
         } catch (IOException | SecurityException e) {
             return null;
         }
@@ -139,6 +135,9 @@ final class TitleLibrary {
 
     private static final Pattern NUMBER = Pattern.compile("[0-9]{1,9}");
     private static final Pattern BOOT_EVENTS = Pattern.compile("player-boot-[0-9]+-[0-9]+\\.events");
+    private static final Pattern ANY_NAME = Pattern.compile(".+");
+    /** A guest address as the launcher writes one: 0x%x for the base, 0x%08x for the entry. */
+    private static final Pattern ADDRESS = Pattern.compile("0x[0-9A-Fa-f]{1,8}");
 
     /** The launcher's variables, for tools/test_android_build.py. */
     static Set<String> launchVariables() {
@@ -167,6 +166,26 @@ final class TitleLibrary {
     }
 
     /**
+     * Whether a launch may pass {@code args} to the runtime: an argument list the launcher builds
+     * for a title (launch_start_child in src/core/nk_launch.c, less the program path, as SDL
+     * supplies argv[0]). That is {@code --image <image> <base> <entry> none none} and then
+     * {@code --gui} or {@code --sched}, with the image a file in {@code filesDir}; or, for a
+     * title with no image, nothing or {@code --gui} alone. The runtime reads the image and the
+     * file the first trace slot names, and writes a trace over the file the second names
+     * (src/rt/driver.c), so a launch never names any other file (#5129).
+     */
+    static boolean launchArguments(String[] args, String filesDir) {
+        if (args == null || args.length == 0) return true;
+        if (Arrays.asList(args).contains(null)) return false;
+        if (args.length == 1) return args[0].equals("--gui");
+        return args.length == 7 && args[0].equals("--image")
+                && inFolder(args[1], ANY_NAME, filesDir, true) && new File(args[1]).isFile()
+                && ADDRESS.matcher(args[2]).matches() && ADDRESS.matcher(args[3]).matches()
+                && args[4].equals("none") && args[5].equals("none")
+                && (args[6].equals("--gui") || args[6].equals("--sched"));
+    }
+
+    /**
      * {@code path} when it names one of the launcher's status files for a title launch,
      * title-launch-[pid]-[serial].[suffix] directly in {@code cacheDir} (android_launch_file in
      * src/core/nk_platform_posix.c), else null. The title process records these files by
@@ -174,7 +193,7 @@ final class TitleLibrary {
      */
     static String launchFile(String path, String suffix, String cacheDir) {
         Pattern name = Pattern.compile("title-launch-[0-9]+-[0-9]+\\." + Pattern.quote(suffix));
-        return inCache(path, name, cacheDir) ? path : null;
+        return inFolder(path, name, cacheDir, false) ? path : null;
     }
 
     /**
@@ -184,19 +203,29 @@ final class TitleLibrary {
      * (NK_ANDROID_LOG_FILE) and its boot events (SR_BOOT_EVENT_FILE).
      */
     static String bootEventsFile(String path, String cacheDir) {
-        return inCache(path, BOOT_EVENTS, cacheDir) ? path : null;
+        return inFolder(path, BOOT_EVENTS, cacheDir, false) ? path : null;
     }
 
-    /** Whether {@code path} is absolute, named by {@code name}, and directly in {@code cacheDir}. */
-    private static boolean inCache(String path, Pattern name, String cacheDir) {
-        if (path == null || path.isEmpty() || path.indexOf('\0') >= 0 || cacheDir == null) return false;
+    /**
+     * Whether {@code path} is absolute, named by {@code name}, and in {@code folder} once symbolic
+     * links and ".." are resolved. Without {@code nested} it lies directly in the folder and only
+     * its folder is resolved: the status and boot-event files, named by the launcher there. With
+     * {@code nested} it may lie at any depth and the file itself is resolved too, so a link that
+     * leads out of the folder is refused: a library or image, read wherever a link leads.
+     */
+    private static boolean inFolder(String path, Pattern name, String folder, boolean nested) {
+        if (path == null || path.isEmpty() || path.indexOf('\0') >= 0 || folder == null) return false;
         File file = new File(path);
-        File parent = file.getParentFile();
-        if (!file.isAbsolute() || parent == null || !name.matcher(file.getName()).matches()) {
-            return false;
-        }
+        if (!file.isAbsolute() || !name.matcher(file.getName()).matches()) return false;
         try {
-            return parent.getCanonicalFile().equals(new File(cacheDir).getCanonicalFile());
+            File root = new File(folder).getCanonicalFile();
+            File parent = (nested ? file.getCanonicalFile() : file).getParentFile();
+            if (parent == null) return false;
+            if (!nested) return parent.getCanonicalFile().equals(root);
+            for (; parent != null; parent = parent.getParentFile()) {
+                if (parent.equals(root)) return true;
+            }
+            return false;
         } catch (IOException | SecurityException e) {
             return false;
         }

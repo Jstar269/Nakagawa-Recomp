@@ -189,7 +189,9 @@ The Gradle project is `android/settings.gradle.kts` and `android/build.gradle.kt
 `android/app/build.gradle.kts`. Its native build, `android/app/CMakeLists.txt`, builds the launcher from the
 repository's top-level CMake project and links each bundled title with `nk_add_title_runtime()`. A debug build
 merges `android/app/src/debug/AndroidManifest.xml`, which lets `adb shell am start` open `TitleActivity` for
-device tests; a release build keeps that activity private.
+device tests; a release build keeps that activity private. Only a caller that holds `android.permission.DUMP`
+may start it that way: adb's shell holds it, an ordinary app does not. It still takes only what the launcher
+sends ([Run in the emulator](#run-in-the-emulator)).
 
 The APK's version is the player's: Gradle reads `NK_PLAYER_VERSION` from `src/player/ui/player_ui_nk.h`, the
 number the About page shows, as `versionName`, which Settings > Apps shows. Android compares `versionCode` and
@@ -755,7 +757,20 @@ adb logcat -s nakagawa nakagawa-title SDL
 
 `<app files>` is `/data/user/0/io.github.jstar269.nakagawa/files`. Add
 `--esa env "SR_GESTAT=1,SR_EXIT_AT_VBLANK=600"` for the runtime's frame counters and a bounded
-run. The runtime's and the player's standard output and error go to the system log under the
+run.
+
+`TitleActivity` takes only what the launcher sends:
+
+- **`env`:** the launcher's own variables, plus `SR_GESTAT`, `SR_EXIT_AT_VBLANK` and `SR_PERF` with
+  digits only. Any other variable is dropped, and the log says `TITLE_ACTIVITY ignored <name>`. The
+  launcher's status files and boot-event file (also the `log` extra) count only under their own names
+  in `<app files>/Nakagawa/cache`.
+- **`args`:** the list the launcher builds. That is `--image`, an image file in `<app files>`, the base
+  and entry addresses in hex, `none`, `none`, then `--gui` or `--sched`. Both trace slots stay `none`:
+  the runtime reads the file the first names and writes a trace over the file the second names. Any
+  other list ends the start with `TITLE_ACTIVITY refused args` in the log and exit status 126.
+
+The runtime's and the player's standard output and error go to the system log under the
 tags `nakagawa-title` and `nakagawa`, at the info level. The launcher also writes its own to
 `<app files>/Nakagawa/logs/player-output.txt`, in the app's own folder: each start sets the
 earlier file aside as `player-output.1.txt` (up to `player-output.4.txt`), and a file that reaches

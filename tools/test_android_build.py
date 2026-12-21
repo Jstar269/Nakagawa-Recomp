@@ -3523,6 +3523,14 @@ public final class TitleLibraryProbe {
             for (String name : new java.util.TreeSet<>(TitleLibrary.launchVariables())) System.out.println(name);
             return;
         }
+        if (args[0].equals("--arguments")) {
+            // Each list as am start's --esa gives it: its arguments joined by commas.
+            for (int i = 2; i < args.length; i++) {
+                String[] list = args[i].isEmpty() ? new String[0] : args[i].split(",", -1);
+                System.out.println(TitleLibrary.launchArguments(list, args[1]) ? "OK" : "REFUSED");
+            }
+            return;
+        }
         if (args[0].equals("--write-status")) {
             boolean recorded = TitleLibrary.writeStatus(args[1], Integer.parseInt(args[2]));
             System.out.println(recorded ? "RECORDED" : "FAILED");
@@ -3758,6 +3766,74 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         self.assertIn("SR_MEMSTICK", sent)   # the pattern still reads the launch code
         self.assertEqual(set(self._probe("--launch-variables")), sent)
 
+    def _image(self) -> Path:
+        """A bundled title's image where nk.titles puts it, titles/<id>/<id>_image.bin in the
+        app's files folder (docs/ANDROID_DEVELOPMENT.md, "Run in the emulator")."""
+        image = self.files / "titles" / "showcase-scene-v1" / "showcase-scene-v1_image.bin"
+        image.parent.mkdir(parents=True, exist_ok=True)
+        image.write_bytes(b"\0" * 16)
+        return image
+
+    def test_only_the_launchers_argument_lists_are_taken(self) -> None:
+        """Every argument list the launcher builds for a title is taken (launch_start_child in
+        src/core/nk_launch.c, less the program path, as SDL supplies argv[0]): the image in the
+        app's files folder, the base as 0x%x and the entry as 0x%08x, both trace slots none, then
+        --gui or --sched; with no image, nothing or --gui alone (#5129)."""
+        image = self._image().as_posix()
+        package = self.files / "Nakagawa" / "packages" / "ULUS00000" / "ULUS00000_image.bin"
+        package.write_bytes(b"\0" * 16)
+        taken = [f"--image,{image},0x8804000,0x088040ec,none,none,--gui",
+                 f"--image,{package.as_posix()},0x8804000,0x08804000,none,none,--sched",
+                 "--gui", ""]
+        # The adb route docs/ANDROID_DEVELOPMENT.md documents still starts the title.
+        docs = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+        documented = re.findall(r'--esa args "([^"]+)"', docs)
+        self.assertTrue(documented, "the documentation shows the debug am start command")
+        taken += [value.replace("<app files>", self.files.as_posix()) for value in documented]
+        self.assertEqual(self._probe("--arguments", self.files.as_posix(), *taken), ["OK"] * len(taken))
+
+    def test_a_trace_slot_that_names_a_file_is_refused(self) -> None:
+        """The runtime reads the first trace slot and opens the second for writing, which empties
+        the file it names (sr_trace_open in src/rt/recomp.c), such as the player's settings. The
+        launcher sends none for both, so any other value refuses the launch (#5129)."""
+        head = f"--image,{self._image().as_posix()},0x8804000,0x088040ec"
+        settings = (self.files / "Nakagawa" / "settings.json").as_posix()
+        refused = [f"{head},none,{settings},--gui", f"{head},{settings},none,--gui",
+                   f"{head},none,trace.txt,--sched", f"{head},none,,--gui", f"{head},None,none,--gui"]
+        self.assertEqual(self._probe("--arguments", self.files.as_posix(), *refused),
+                         ["REFUSED"] * len(refused))
+
+    def test_an_argument_list_the_launcher_never_builds_is_refused(self) -> None:
+        """A count, flag, address or image the launcher never sends is refused: the driver's ELF
+        form, whose last slot is the trace it writes; a missing or extra flag or option; an image
+        outside the app's files folder, missing, or a folder (#5129)."""
+        image = self._image().as_posix()
+        outside = self.outside / "image.bin"
+        outside.write_bytes(b"\0" * 16)
+        f = self.files.as_posix()
+        tail = "0x8804000,0x088040ec,none,none,--gui"
+        refused = [
+            f"{f}/Nakagawa/packages/ULUS00000/libULUS00000.so,none,none",      # the driver's ELF form
+            f"--image,{image},0x8804000,0x088040ec,none,none",                 # no --gui or --sched
+            f"--image,{image},0x8804000,0x088040ec,none,none,--sched,--gui",   # one too many
+            f"--image,{image},{tail},--expect-u32=0x08800000:0x1",
+            f"--image,{image},0x8804000,0x088040ec,none,none,--headless",
+            "--sched", "--gui,--gui", "--image", "none",
+            f"--image,{outside.as_posix()},{tail}",                            # outside the files folder
+            f"--image,{f}/../../outside/image.bin,{tail}",                     # a .. escape
+            f"--image,titles/showcase-scene-v1/showcase-scene-v1_image.bin,{tail}",   # relative
+            f"--image,{f}/titles/missing_image.bin,{tail}",
+            f"--image,{f}/titles,{tail}",                                      # a folder
+            f"--image,{image},zzzz,0x088040ec,none,none,--gui",
+            f"--image,{image},0x8804000,0x1088040ec,none,none,--gui",          # nine digits
+        ]
+        if self.links:
+            link = self.files / "escape_image.bin"
+            if not os.path.lexists(link):
+                link.symlink_to(outside)
+            refused.append(f"--image,{link.as_posix()},{tail}")              # a link that resolves out
+        self.assertEqual(self._probe("--arguments", f, *refused), ["REFUSED"] * len(refused))
+
     def test_a_status_is_never_written_through_a_link(self) -> None:
         """A link left at the temporary name is replaced, not written through: the file it
         points to keeps its bytes, and the status file gets the number (#5129)."""
@@ -3785,6 +3861,25 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         # The env is applied before the library is chosen, so a refusal can record its status.
         self.assertLess(source.index("NakagawaHost.setenv(name, value);"),
                         source.index("TitleLibrary.resolve("))
+
+    def test_title_activity_takes_only_the_launchers_arguments(self) -> None:
+        """args reach the runtime (getArguments) only when TitleLibrary.launchArguments takes
+        them; any other list ends the launch as a refused library does, with status 126 in the
+        exit file the env loop took first, before SDL starts (#5129)."""
+        source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
+                  "nakagawa" / "TitleActivity.java").read_text(encoding="utf-8")
+        checked = "if (!TitleLibrary.launchArguments(mArgs, getFilesDir().getPath())) {"
+        self.assertIn(checked, source)
+        check = source.index(checked)
+        started = source.index("super.onCreate(savedInstanceState);")
+        self.assertLess(check, started)
+        self.assertRegex(source[check:started], r"^if \(!TitleLibrary\.launchArguments\(mArgs, getFilesDir\(\)"
+                                                r"\.getPath\(\)\)\) \{[^}]*endProcess\(EXIT_REFUSED\);[^\n]*\n"
+                                                r"\s+return;")
+        self.assertLess(source.index("if (args != null) mArgs = args;"), check)
+        self.assertEqual(source.count("mArgs ="), 2)   # the field's empty list, then the extra
+        self.assertLess(source.index("NakagawaHost.setenv(name, value);"), check)
+        self.assertRegex(source, r"protected String\[\] getArguments\(\) \{\s+return mArgs;\s+\}")
 
     def test_title_activity_takes_only_the_launchers_variables(self) -> None:
         source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
