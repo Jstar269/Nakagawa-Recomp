@@ -1204,7 +1204,7 @@ the names are the ones in the ruleset snapshot `tools/test_public_ci_wiring.py` 
 The `linux_arm64` job ("Linux arm64 canary") runs the native core suite (`native-core-tests`),
 the FPU conversion selftest (`fp-convert-selftest`), the vendored FFmpeg H.264 media selftest
 (`psmf-media-selftest` with `H264_FFMPEG=1`, plain C on every host as the Android app carries it)
-and the headless display smoke (`display-smoke-run`) on a hosted `ubuntu-24.04-arm` runner,
+and the headless display smoke (`display-smoke-run`) on a hosted `ubuntu-26.04-arm` runner,
 under the same condition as
 `native_tools` (`run_native`). It is stage 2 of
 [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444): the AArch64 host paths, the
@@ -1218,7 +1218,7 @@ CI.
   image, and the same pinned packages, which Fedora 45's GA repository carries for aarch64 at
   the same versions. Its `--init`, `SR_SOURCE_COMMIT` and `safe.directory` steps are there for
   the reasons [GCC 16 canary](#gcc-16-canary) gives.
-- **The machine is checked.** The `runs-on: ubuntu-24.04-arm` label is what selects a native
+- **The machine is checked.** The `runs-on: ubuntu-26.04-arm` label is what selects a native
   arm64 runner. The install step first requires `uname -m` inside the container to be
   `aarch64`, so a run whose container sees x86-64 fails instead of passing for the wrong
   architecture. The check does not prove the run is native: an AArch64 process under QEMU's

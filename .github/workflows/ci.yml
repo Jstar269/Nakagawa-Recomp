@@ -2582,7 +2582,7 @@ jobs:
     # repository carries every pinned version for aarch64. It is not required: ci_required does
     # not need it, so a failure shows red on this job and on the run without blocking a merge
     # (docs/CI.md, "Linux arm64 canary"). A hosted runner: a container job needs Docker.
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     container:
       # The same mirror and digest as linux_gcc16's.
       image: public.ecr.aws/docker/library/fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c # fedora:45, 2026-11-02

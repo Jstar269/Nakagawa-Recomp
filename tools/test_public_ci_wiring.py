@@ -6243,7 +6243,7 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
 
     def test_runs_on_a_hosted_arm64_runner_in_the_gcc16_container(self) -> None:
         self.assertIn("    name: Linux arm64 canary", self.text)
-        self.assertIn("    runs-on: ubuntu-24.04-arm", self.text)
+        self.assertIn("    runs-on: ubuntu-26.04-arm", self.text)
         image = re.compile(r"(?m)^      image: (public\.ecr\.aws/docker/library/fedora@sha256:[0-9a-f]{64}) # fedora:45, ")
         mine, theirs = image.search(self.text), image.search(self.gcc16)
         assert mine is not None and theirs is not None
@@ -6312,7 +6312,7 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
     def test_docs_describe_the_canary(self) -> None:
         section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
                                     "### Linux arm64 canary")
-        for fact in ("`linux_arm64`", "`ubuntu-24.04-arm`", "multi-architecture index", "`aarch64`",
+        for fact in ("`linux_arm64`", "`ubuntu-26.04-arm`", "multi-architecture index", "`aarch64`",
                      "`coro-selftest-asm`", "`fp-convert-selftest`", "`profile-zero-e2e`", "Not required",
                      "no `continue-on-error`", "#3444", "does not prove the run is native"):
             with self.subTest(fact=fact):
