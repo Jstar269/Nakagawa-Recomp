@@ -1424,6 +1424,8 @@ class TestPackageDiskSpace(unittest.TestCase):
                 "PACKAGE_DISK_FULL: The package needs at least 8 bytes for its files; "
                 "7 bytes are free.",
             )
+            # The typed error carries the code that shows the disk-full card (#4674).
+            self.assertIsInstance(raised.exception, nk_cli.PackageDiskFullError)
 
     def test_package_copy_race_reports_remaining_file_bytes_and_free_space(self):
         with tempfile.TemporaryDirectory(prefix="nk-package-copy-space-") as temporary:

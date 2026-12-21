@@ -1599,6 +1599,10 @@ struct PlayerApp {
      * once. */
     char save_refused_notice[768];
     bool save_refused_notice_visible; /* the library has shown it; leaving it clears it */
+    /* A cancel that returns to the library (#4884): the build tools download, a build, or a
+     * conversion started from the library, as the library shows it once. */
+    char cancel_notice[192];
+    bool cancel_notice_visible; /* the library has shown it; leaving it clears it */
     /* The save folders the running launch's boot events name as refused and not recovered
      * since, by their own names, in a list that grows with the run (save_refused_cap rows);
      * save_refused_total is how many the runtime holds refused after its last event, which also
@@ -3110,6 +3114,9 @@ bool player_app_psn_conversion_take_request(PlayerApp *app);
 void player_app_psn_conversion_progress(PlayerApp *app, uint64_t done_bytes,
                                         uint64_t total_bytes);
 void player_app_psn_conversion_finish(PlayerApp *app);
+/* A conversion that was canceled, after player_app_psn_conversion_finish: its message goes on
+   the wizard's status line when the wizard is open, else on the library once (#4884). */
+void player_app_psn_conversion_canceled(PlayerApp *app, const char *message);
 
 /* HOMEBREW_ALREADY_ADDED (review of #2426, S1): the program in package (its pbp_path,
  * iso_path, disc_id and title, which the inspection or the conversion filled in) was added
