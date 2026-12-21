@@ -475,7 +475,7 @@ struct PlayerUiNk {
     char enhanced_reported[PLAYER_PART_COUNT * 64 + 256];
     char enhanced_layout_reported[1024];
     char enhanced_panel_reported[1024]; /* the detail panel's text as last printed */
-    char ace_line_reported[PLAYER_PART_COUNT * 64 + 192]; /* the play line last printed */
+    char ace_line_reported[PLAYER_PART_COUNT * 64 + 192 + 256]; /* ace_line as last printed */
     char enhancement_tag_reported[PLAYER_UI_TITLE_CAP][16]; /* the ENHANCEMENTS tag printed */
     /* the global preset's page note: "value=<label>|note=" and the whole note */
     char preset_note_reported[PLAYER_UI_PRESET_NOTE_CAP + 64];
@@ -483,6 +483,14 @@ struct PlayerUiNk {
 #endif
     bool ready;
 };
+
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* Compile-time check in the C99 form: the reported play line holds the whole ace_line, so the
+   copy that reports it cannot cut it short (#4783). */
+typedef char player_ui_ace_line_reported_fits_check[
+    (sizeof(((struct PlayerUiNk *)0)->ace_line_reported) >=
+     sizeof(((struct PlayerUiNk *)0)->ace_line)) ? 1 : -1];
+#endif
 
 /* The clip reader: PSP_GAME/SND0.AT3 from the user's disc image, read into memory
    only (player_ui_snd0.h); a disc without one is silent, and so is a library path that
@@ -1584,6 +1592,11 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
     if (app->local_play_notice[0]) {
         snprintf(player->settings_local_play_sentence, sizeof(player->settings_local_play_sentence),
                  "%s", app->local_play_notice);
+    }
+    /* The host refuses Local play's network (#5103): that is what the player must act on. */
+    if (player_app_local_play_blocked_text(app) != NULL) {
+        snprintf(player->settings_local_play_sentence, sizeof(player->settings_local_play_sentence),
+                 "%s", player_app_local_play_blocked_text(app));
     }
     model->local_play_sentence = player->settings_local_play_sentence;
     model->local_play_card = app->local_play_card;

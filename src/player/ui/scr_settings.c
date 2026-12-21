@@ -3011,6 +3011,16 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                      ? 840.0f
                                      : 760.0f);
     if (inner <= 0.0f) return;
+    /* A warning about the settings file or the launcher window heads every page while it
+       stands, as it heads the main page (#4797). Build tools and cache and Enhanced draw it
+       themselves, among their rows. */
+    if (model->notice != NULL && model->notice[0] != '\0' &&
+        model->page != PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE &&
+        model->page != PLAYER_UI_SETTINGS_PAGE_ACE) {
+        NkUiTextStyle notice = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
+        nk_ui_text(ui, SET_ID_TEXT + 0x9F0u,
+                   nk_ui_text_break(ui, model->notice, &notice, inner), &notice);
+    }
     switch (model->page) {
     case PLAYER_UI_SETTINGS_PAGE_ONLINE:
         scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
