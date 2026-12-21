@@ -316,6 +316,9 @@ static void test_prompts_follow_the_pad_in_use(void) {
         CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
               "pads: a pad that arrives closed does not take the prompts");
         SDL_DetachVirtualJoystick(remote);
+    } else {
+        printf("overlay host: SKIP a pad that arrives closed: no third virtual pad: %s\n",
+               SDL_GetError());
     }
     nk_overlay_host_close(g_host);
 
