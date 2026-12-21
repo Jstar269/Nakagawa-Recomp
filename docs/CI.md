@@ -864,13 +864,14 @@ the pinned NDK in `ANDROID_NDK_HOME`, because the runner image's own value names
 and the build looks there first. Neither check runs anything on a device.
 
 The full-tree pre-commit run retains the publication audit and the Betterleaks
-current-tree scan; the hook runs Betterleaks in directory mode over the files it
-is given (every tracked file under `--all-files`, the staged files at the commit
-stage). The hook is commit-stage only: at pre-push pre-commit supplies no file
-names, which would turn directory mode into a whole-working-tree scan. Hygiene then runs an explicit Betterleaks reachable-history
-scan in git mode and the synthetic canary gate. The history scan passes `--diff-merges=first-parent`
-to `git log`, which otherwise prints no patch for a merge commit, so a value added while resolving
-a merge and removed later is still found; a canary pins that case. It also runs the core purity gate,
+current-tree scan. The commit-stage hook runs Betterleaks v2 in filesystem mode
+over the files pre-commit supplies, either all tracked files in CI or the staged
+files during a commit. Hygiene then runs a Git history scan scoped by
+`--revision` to the PR range or to history reachable from HEAD. Its
+`--include=merges` flag covers secrets added during conflict resolution and removed
+later. A synthetic canary tests both revision scopes. Both scans explicitly load
+`.betterleaks.toml`, redact findings, and disable provider validation and analysis.
+In v2, `-v` enables provider validation. Hygiene also runs the core purity gate,
 [`tools/purity_gate.py`](../tools/purity_gate.py): a hexadecimal literal in PSP user RAM
 (`0x08800000`-`0x09ffffff`, or in C code its uncached and kernel segment mirrors) in
 `src/rt/` code fails it, outside title-config files, native

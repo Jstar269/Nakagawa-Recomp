@@ -36,11 +36,9 @@ CONFIG = ROOT / ".betterleaks.toml"
 # detection and any other code is reported as a scanner failure.
 LEAKS_FOUND_EXIT = 99
 
-#: The `git log` options of the hosted reachable-history scan (.github/workflows/ci.yml,
-#: "Scan reachable sanitized Git history with Betterleaks"), before its revision range.
-#: `--diff-merges=first-parent` gives each merge commit a patch, so a value added while
-#: resolving a merge is scanned; tools/test_public_ci_wiring.py keeps the workflow equal.
-HISTORY_LOG_OPTIONS = "--full-history --diff-merges=first-parent"
+# Keep these aligned with the hook and hosted history scan.
+DETECTION_ONLY = ("--redact", "--validate=false", "--analyze=false")
+HISTORY_MERGES = "--include=merges"
 
 
 def _material(seed: str, length: int) -> str:
@@ -66,7 +64,7 @@ def _scan(
         target,
         "--config",
         str(config),
-        "--redact",
+        *DETECTION_ONLY,
         "--exit-code",
         str(LEAKS_FOUND_EXIT),
         *extra,
@@ -152,7 +150,7 @@ def run(binary: str) -> int:
         for label, content in _build_canaries(temp_root):
             case = temp_root / f"{label}.txt"
             _write_synthetic_fixture(case, content)
-            _require(label, _scan(binary, "dir", str(case)), leaks=True)
+            _require(label, _scan(binary, "fs", str(case)), leaks=True)
 
         # The scanner must inspect encoded and archive-contained content when
         # the caller explicitly enables the documented traversal depths.
@@ -163,7 +161,7 @@ def run(binary: str) -> int:
         )
         _require(
             "base64-decoded-secret",
-            _scan(binary, "dir", str(encoded), extra=("--max-decode-depth", "5")),
+            _scan(binary, "fs", str(encoded), extra=("--max-decode-depth", "5")),
             leaks=True,
         )
 
@@ -172,7 +170,7 @@ def run(binary: str) -> int:
             bundle.writestr("nested/secret.txt", f'api_key = "{_material("archive", 48)}"\n')
         _require(
             "archive-contained-secret",
-            _scan(binary, "dir", str(archive), extra=("--max-archive-depth", "2")),
+            _scan(binary, "fs", str(archive), extra=("--max-archive-depth", "2")),
             leaks=True,
         )
 
@@ -180,7 +178,7 @@ def run(binary: str) -> int:
         # filtered; the filter is value- and path-specific, not tools/*.
         _require(
             "deliberate-history-audit-fixture",
-            _scan(binary, "dir", "tools/test_history_audit.py"),
+            _scan(binary, "fs", "tools/test_history_audit.py"),
             leaks=False,
         )
 
@@ -189,21 +187,21 @@ def run(binary: str) -> int:
             f"# Synthetic canary\n\napi_key = {_material('markdown', 48)}\n",
             encoding="utf-8",
         )
-        _require("markdown-secret", _scan(binary, "dir", str(markdown)), leaks=True)
+        _require("markdown-secret", _scan(binary, "fs", str(markdown)), leaks=True)
 
         unusual_path = temp_root / "path-without-a-source-extension"
         unusual_path.write_text(
             f"credential = {_material('unusual-path', 64)}\n",
             encoding="utf-8",
         )
-        _require("unusual-filename", _scan(binary, "dir", str(unusual_path)), leaks=True)
+        _require("unusual-filename", _scan(binary, "fs", str(unusual_path)), leaks=True)
 
         unsafe_tools = temp_root / "tools"
         unsafe_tools.mkdir()
         (unsafe_tools / "unsafe.py").write_text(
             f'api_key = "{_material("tools-unsafe", 48)}"\n', encoding="utf-8"
         )
-        _require("tools-path-variation", _scan(binary, "dir", str(unsafe_tools)), leaks=True)
+        _require("tools-path-variation", _scan(binary, "fs", str(unsafe_tools)), leaks=True)
 
         mixed_case_dir = temp_root / "mixed-case"
         mixed_case_dir.mkdir()
@@ -211,7 +209,7 @@ def run(binary: str) -> int:
         mixed_case_path.write_text(
             f'api_key = "{_material("mixed-case-path", 48)}"\n', encoding="utf-8"
         )
-        _require("mixed-case-path-variation", _scan(binary, "dir", str(mixed_case_path)), leaks=True)
+        _require("mixed-case-path-variation", _scan(binary, "fs", str(mixed_case_path)), leaks=True)
 
         moved_fixture = temp_root / "fixtures" / "history-audit-copy.py"
         moved_fixture.parent.mkdir()
@@ -220,7 +218,7 @@ def run(binary: str) -> int:
             moved_fixture,
             f'token = "{deliberate_value}"\n',
         )
-        _require("moved-outside-fixture-path", _scan(binary, "dir", str(moved_fixture)), leaks=True)
+        _require("moved-outside-fixture-path", _scan(binary, "fs", str(moved_fixture)), leaks=True)
 
         # The same fixture path must not suppress a different value.
         value_repo = temp_root / "value-scope-repo"
@@ -283,18 +281,6 @@ keywords = ["ghp_"]
             leaks=True,
         )
 
-        # A full reachable-history run protects the primary scanner from a
-        # configuration change that only covers the current filesystem tree. It
-        # scans what HEAD reaches, as the primary scan does without a pull-request
-        # base: the CI checkout fetches every branch, and Betterleaks' default
-        # `git log --all` failed every pull request on one unrelated branch's
-        # finding (a test's key names on #5182's branch, 2026-12-19).
-        _require(
-            "sanitized-history",
-            _scan(binary, "git", ".", extra=(f"--log-opts={HISTORY_LOG_OPTIONS} HEAD",)),
-            leaks=False,
-        )
-
         # Git mode intentionally covers committed history, not ignored or
         # untracked working-tree bytes.  The directory mode remains the
         # publication-critical check for that local state; record both halves
@@ -310,7 +296,7 @@ keywords = ["ghp_"]
         ignored.write_text(
             f'api_key = "{_material("ignored-untracked", 48)}"\n', encoding="utf-8"
         )
-        _require("ignored-untracked-directory", _scan(binary, "dir", str(ignored)), leaks=True)
+        _require("ignored-untracked-directory", _scan(binary, "fs", str(ignored)), leaks=True)
         _require("ignored-untracked-history", _scan(binary, "git", str(ignored_repo)), leaks=False)
 
         # Prove the history path is not merely a current-tree check: put a
@@ -329,10 +315,8 @@ keywords = ["ghp_"]
         _require("ancestor-only-secret", _scan(binary, "git", str(ancestor)), leaks=True)
 
         # A value typed only while resolving a merge conflict, and removed in the
-        # next commit, lives in no ordinary commit's patch: `git log -p` prints none
-        # for a merge unless told to. The hosted history scan passes the log options
-        # below; scan the same shape of history with them, both as a pull request's
-        # range from its base and as all history reachable from HEAD.
+        # next commit, lives only in the merge patch. Use the same merge and
+        # revision options as hosted CI, for a pull request and for all of HEAD.
         merged = temp_root / "merge-only-repo"
         merged.mkdir()
         run_git(["init", "-q", "-b", "trunk"], cwd=merged, check=True, capture_output=True)
@@ -359,6 +343,11 @@ keywords = ["ghp_"]
         run_git(["commit", "-qm", "merge upstream"], cwd=merged, check=True)
         conflicted.write_text("resolved\n", encoding="utf-8")
         run_git(["commit", "-qam", "remove synthetic canary"], cwd=merged, check=True)
+        _require(
+            "merge-only-secret-without-merge-patches",
+            _scan(binary, "git", str(merged), extra=("--revision=HEAD",)),
+            leaks=False,
+        )
         for label, revisions in (
             ("merge-only-secret-pull-request-range", f"{upstream}..HEAD"),
             ("merge-only-secret-reachable-history", "HEAD"),
@@ -369,10 +358,21 @@ keywords = ["ghp_"]
                     binary,
                     "git",
                     str(merged),
-                    extra=(f"--log-opts={HISTORY_LOG_OPTIONS} {revisions}",),
+                    extra=(HISTORY_MERGES, f"--revision={revisions}"),
                 ),
                 leaks=True,
             )
+
+        # Scan only what HEAD reaches, even when the checkout has other refs.
+        # A linked developer worktree keeps objects in the shared Git directory.
+        history_args = (HISTORY_MERGES, "--revision=HEAD")
+        if (ROOT / ".git").is_file():
+            history_args += ("--allow-external-objects",)
+        _require(
+            "sanitized-history",
+            _scan(binary, "git", ".", extra=history_args),
+            leaks=False,
+        )
     return 0
 
 

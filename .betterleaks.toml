@@ -1,5 +1,5 @@
 title = "Nakagawa public-source Betterleaks configuration"
-betterleaksMinVersion = "1.9.0"
+minVersion = "2.0.0"
 
 # The history-audit unit test deliberately embeds synthetic values in a
 # redaction fixture. Keep the exception tied to those exact values and file;
@@ -14,6 +14,10 @@ betterleaksMinVersion = "1.9.0"
 # The player-state test checks a path-keyed module name (the module's file name with an
 # 8-hex-digit hash of its disc path), which generic-api-key matches next to a variable
 # named "key". It is a synthetic test string; allow that exact value in that file only.
+#
+# v2's generic rule can span lines. In the historical test table it matches
+# a diagnostic symbol after a keyvault label, and in the vendored zstd source
+# it matches a C function-pointer type after the XXH3 secret parameter.
 filter = '''
 (attributes["path"] == "tools/test_history_audit.py" &&
  finding["rule_id"] == "github-pat" &&
@@ -23,7 +27,13 @@ filter = '''
  finding["secret"] == "3690C240CE51B4670D30AD1C38EE757D69184620") ||
 (attributes["path"] == "tests/native/test_player_state.c" &&
  finding["rule_id"] == "generic-api-key" &&
- finding["secret"] == "libadler.1951c218.prx")
+ finding["secret"] == "libadler.1951c218.prx") ||
+(attributes["path"] == "tests/native/hle_thread_selftest.c" &&
+ finding["rule_id"] == "generic-api-key" &&
+ finding["secret"] == "amctrl.loc_1CD4") ||
+(attributes["path"] == "third_party/libchdr/deps/zstd-1.5.7/zstddeclib.c" &&
+ finding["rule_id"] == "generic-api-key" &&
+ finding["secret"] == "XXH3_hashLong64_f")
 '''
 
 [extend]
