@@ -6512,6 +6512,18 @@ void player_app_set_pick_again_error(PlayerApp *app, const char *code, const cha
     app->last_error.pick_again = true;
 }
 
+void player_app_error_recover(PlayerApp *app) {
+    if (!app) return;
+    player_app_discard_launch_request(app);
+    if (app->last_error.return_view == VIEW_PREREQ_CONSENT &&
+        app->prerequisites.phase == PLAYER_PREREQ_FAILED) {
+        player_app_prereq_retry(app);
+    } else {
+        player_app_set_view(app, app->last_error.return_view);
+        if (app->last_error.pick_again) app->request_file_picker = true;
+    }
+}
+
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
                                        const char *msg, const char *details,
                                        const char *recovery_label, PlayerView return_view) {
@@ -10757,6 +10769,82 @@ bool player_app_build_check_outstanding(const PlayerApp *app) {
 
 void player_app_build_check_reported(PlayerApp *app) {
     if (app) app->build_check_outstanding_generation = 0;
+}
+
+void player_app_package_status_queue_game(PlayerApp *app, int game_index, bool force,
+                                          uint64_t now_ms, bool requested[MAX_LIBRARY_GAMES],
+                                          bool force_requested[MAX_LIBRARY_GAMES]) {
+    if (!app || game_index < 0 || game_index >= app->game_count) return;
+    const PlayerRuntimePackageCacheEntry *cached =
+        &app->runtime_package_cache[game_index];
+    const GameRecord *game = &app->games[game_index];
+    bool same_game = player_runtime_package_cache_entry_is_for(cached, game);
+    /* Worker creation failures recover on a bounded title-keyed backoff.
+       Explicit retries bypass the deadline; ordinary selection and periodic
+       scans can re-arm only after it expires. */
+    bool worker_start_failed =
+        player_app_runtime_package_worker_start_failed(app, game);
+    bool retry_due = player_app_runtime_package_worker_start_failed_retry_due(
+        app, game, now_ms);
+    if (!force && worker_start_failed && !retry_due) return;
+    if (!force && same_game && cached->validation_failed &&
+        !worker_start_failed) return;
+    requested[game_index] = true;
+    if (force) force_requested[game_index] = true;
+    /* A queued-but-not-yet-started title has no status of its own. Claiming it
+       as checking keeps the card from offering a build for a package that may
+       already be prepared; a title that already has a status keeps it, so the
+       BUILD/REBUILD actions do not blink away on every rescan. */
+    if (!same_game || !cached->status_valid) {
+        player_app_runtime_package_cache_mark_pending(app, game_index);
+    }
+}
+
+int player_app_package_status_pick(const PlayerApp *app, bool shown_only, const int *shown,
+                                   size_t shown_count,
+                                   const bool requested[MAX_LIBRARY_GAMES],
+                                   const bool force_requested[MAX_LIBRARY_GAMES]) {
+    if (!app) return -1;
+    int selected = app->selected_game_index;
+    if (selected >= 0 && selected < app->game_count && requested[selected]) {
+        return selected;
+    }
+    if (shown_only) {
+        for (size_t i = 0; shown && i < shown_count; i++) {
+            if (shown[i] >= 0 && shown[i] < app->game_count && requested[shown[i]]) {
+                return shown[i];
+            }
+        }
+    }
+    for (int i = 0; i < app->game_count; i++) {
+        if (requested[i] && (!shown_only || force_requested[i])) return i;
+    }
+    return -1;
+}
+
+void player_app_package_status_requests_rebuild(PlayerApp *app, bool queue_all,
+                                                uint64_t running_check_generation,
+                                                uint64_t now_ms,
+                                                bool requested[MAX_LIBRARY_GAMES],
+                                                bool force_requested[MAX_LIBRARY_GAMES]) {
+    if (!app) return;
+    memset(requested, 0, sizeof(bool) * MAX_LIBRARY_GAMES);
+    memset(force_requested, 0, sizeof(bool) * MAX_LIBRARY_GAMES);
+    if (queue_all) {
+        for (int i = 0; i < app->game_count; i++) {
+            player_app_package_status_queue_game(app, i, false, now_ms, requested,
+                                                 force_requested);
+        }
+    }
+    /* The rebuilt requests lost the post-build check's forced priority, and an
+       off-screen card is not checked without it: the queue waits for this check
+       (#4558). A worker already running for the build still reports it. */
+    int build_check_card = player_app_build_check_card(app);
+    if (build_check_card >= 0 &&
+        running_check_generation != app->build_check_outstanding_generation) {
+        player_app_package_status_queue_game(app, build_check_card, true, now_ms, requested,
+                                             force_requested);
+    }
 }
 
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
