@@ -1686,8 +1686,8 @@ void sr_ctrl_sample(void) {
      * START or CIRCLE. Masking the pad while the keyboard is open is a project choice, not yet
      * measured on hardware. A button still held when the dialog closes stays the dialog's until
      * it is released (#5246): the title read nothing while the dialog was open, so the held
-     * button would reach it as a new press. On a PSP the title keeps reading the pad under a
-     * utility dialog, so a button held across the close is never a new press there. */
+     * button would reach it as a new press. Assumed, not measured: on a PSP the title keeps
+     * reading the pad under a utility dialog, so a button held across the close is no new press. */
     keyboard_took_sample = keyboard_took_sample || dialog_took_sample || sr_osk_overlay_active() ||
                            sr_dialog_ui_active();
     if (keyboard_took_sample) {

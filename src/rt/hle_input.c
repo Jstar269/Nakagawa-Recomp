@@ -239,7 +239,7 @@ int ctrl_refresh_allowed(void) {
  * sample was refreshed. */
 int ctrl_refresh_newest(uint32_t buttons, uint8_t lx, uint8_t ly, uint64_t poll_ns, uint32_t taps) {
     if (!ctrl_refresh_allowed()) return 0;
-    s_ctrl_dialog_held &= buttons;     /* a button still held from a system dialog stays its own */
+    s_ctrl_dialog_held &= buttons;     /* still held: the dialog's until released */
     buttons &= ~s_ctrl_dialog_held;
     taps &= ~s_ctrl_dialog_held;
     const int newest = (s_ctrl_w - 1 + CTRL_RING) % CTRL_RING;
