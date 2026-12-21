@@ -731,17 +731,21 @@ bool nk_platform_mkdir_p(const char *dir_path) {
     WCHAR wpath[32768];
     if (!utf8_to_wide(dir_path, wpath, sizeof(wpath) / sizeof(WCHAR))) return false;
 
-    /* The first folder that could not be made is why the rest could not. */
+    /* The first missing folder that could not be made is why the rest could not. A prefix
+       that is no folder, such as the server of a network path, fails too: a folder found or
+       made below it shows that it was not the cause. */
     DWORD cause = ERROR_SUCCESS;
     for (WCHAR *p = wpath + 1; *p; p++) {
         if (*p == L'/' || *p == L'\\') {
             WCHAR orig = *p;
             *p = L'\0';
             size_t sublen = wcslen(wpath);
-            if (sublen > 2 && wpath[sublen - 1] != L':' && !CreateDirectoryW(wpath, NULL)) {
-                DWORD failed = GetLastError();
-                if (cause == ERROR_SUCCESS && failed != ERROR_ALREADY_EXISTS &&
-                    GetFileAttributesW(wpath) == INVALID_FILE_ATTRIBUTES) {
+            if (sublen > 2 && wpath[sublen - 1] != L':') {
+                DWORD failed = CreateDirectoryW(wpath, NULL) ? ERROR_SUCCESS : GetLastError();
+                if (failed == ERROR_SUCCESS || failed == ERROR_ALREADY_EXISTS ||
+                    GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES) {
+                    cause = ERROR_SUCCESS;
+                } else if (cause == ERROR_SUCCESS) {
                     cause = failed;
                 }
             }

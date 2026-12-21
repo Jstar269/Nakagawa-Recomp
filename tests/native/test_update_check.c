@@ -1485,6 +1485,25 @@ static void test_download(void) {
         assert(!nk_platform_file_exists(partial));
     }
 
+    /* #5411: a folder stands where the ZIP's .part file belongs, so the download cannot be
+       saved. The shared download's DISK_WRITE_FAILED shows the updater's own save card, not
+       the build tools sentence that comes with it. */
+    {
+        char partial[NATIVE_TEST_PATH_MAX + 200];
+        snprintf(partial, sizeof(partial), "%s.part", expected_zip);
+        assert(nk_platform_mkdir_p(partial));
+        memset(&net, 0, sizeof(net));
+        add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
+        add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+        add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
+        add_answer(&net, release.zip_url, "hello", 5);
+        assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
+                                   zip, sizeof(zip), &error));
+        assert(strcmp(error.code, "UPDATE_SAVE_FAILED") == 0 && net.request_count == 4);
+        assert(strstr(error.message, "build tools") == NULL);
+        assert(nk_platform_remove_empty_dir(partial));
+    }
+
     /* The checksum file redirected off GitHub: stop before the signature. */
     memset(&net, 0, sizeof(net));
     add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));

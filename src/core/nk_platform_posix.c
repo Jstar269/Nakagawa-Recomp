@@ -468,7 +468,7 @@ bool nk_platform_mkdir_p(const char *dir_path) {
     }
     memcpy(tmp, dir_path, len + 1);
 
-    /* The first folder that could not be made is why the rest could not. */
+    /* The first missing folder that could not be made is why the rest could not. */
     int cause = 0;
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {

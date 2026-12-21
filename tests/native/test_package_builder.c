@@ -1868,11 +1868,12 @@ static bool fake_download_transport(void *context, const char *url,
 }
 
 #if defined(__linux__) && defined(__GLIBC__)
-/* This program's own mkdir, in place of the C library's: a test can have the next folder fail
-   the way a full disk does. */
+/* This program's own mkdir, in place of the C library's: a test can have a folder (every
+   folder when s_mkdir_refused is NULL) fail the way a full disk does. */
 static int s_mkdir_errno = 0;
+static const char *s_mkdir_refused = NULL;
 int mkdir(const char *path, mode_t mode) {
-    if (s_mkdir_errno != 0) {
+    if (s_mkdir_errno != 0 && (!s_mkdir_refused || strcmp(path, s_mkdir_refused) == 0)) {
         errno = s_mkdir_errno;
         return -1;
     }
@@ -2079,6 +2080,20 @@ static void test_build_tools_folder_failure_names_its_cause(void) {
     assert_says_not_written(session.failure_code, "DISK_WRITE_FAILED", session.failure_boundary,
                             action, strerror(ENOTDIR));
 #endif
+#if defined(_WIN32) || defined(_WIN64)
+    {
+        /* The extended form of the same path starts with a prefix that is no folder, as a
+           network path does. The reason is still the file in the way. */
+        char absolute[NK_MAX_PATH], below[NK_MAX_PATH + 32], extended[NK_MAX_PATH + 40];
+        assert(nk_platform_absolute_path(blocker, absolute, sizeof(absolute)));
+        snprintf(below, sizeof(below), "%s\\below", absolute);
+        snprintf(extended, sizeof(extended), "\\\\?\\%s", below);
+        assert(!nk_platform_mkdir_p(below));
+        int plain_error = nk_platform_last_os_error();
+        assert(!nk_platform_mkdir_p(extended));
+        assert(plain_error != 0 && nk_platform_last_os_error() == plain_error);
+    }
+#endif
     assert(nk_remove_utf8(blocker) == 0);
 
     /* The folder's path does not fit its buffer. */
@@ -2110,8 +2125,20 @@ static void test_build_tools_folder_failure_names_its_cause(void) {
     PackageBuildSession refused = session;
     NkResult denied = package_builder_start_prerequisite_fetch(&refused, "missing-python", cli,
                                                                root, "", false);
+    /* Only the highest of three missing folders is refused; the two below it then fail because
+       it is missing. The card gives the refusal, not that. */
+    char refused_parent[NK_MAX_PATH + 16], deep_root[NK_MAX_PATH + 32];
+    snprintf(refused_parent, sizeof(refused_parent), "%s%crefused", root, sep);
+    snprintf(deep_root, sizeof(deep_root), "%s%cbelow", refused_parent, sep);
+    s_mkdir_refused = refused_parent;
+    PackageBuildSession deep = session;
+    NkResult deep_denied = package_builder_start_prerequisite_fetch(&deep, "missing-python", cli,
+                                                                    deep_root, "", false);
+    s_mkdir_refused = NULL;
     s_mkdir_errno = 0;
-    assert(full == NK_ERROR_IO && denied == NK_ERROR_IO);
+    assert(full == NK_ERROR_IO && denied == NK_ERROR_IO && deep_denied == NK_ERROR_IO);
+    assert_says_not_written(deep.failure_code, "DISK_WRITE_FAILED", deep.failure_boundary,
+                            action, strerror(EACCES));
     assert_says_disk_full(session.failure_code, session.failure_boundary, action);
     assert_says_not_written(refused.failure_code, "DISK_WRITE_FAILED", refused.failure_boundary,
                             action, strerror(EACCES));
