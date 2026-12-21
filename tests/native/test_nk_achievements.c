@@ -4439,7 +4439,7 @@ typedef struct {
     const char *content_type;        /* Content-Type header, or NULL */
     const unsigned char *body;
     size_t body_size;                /* bytes sent after the headers, then the connection ends */
-    long declared_length;            /* Content-Length sent: -1 is body_size, -2 sends none */
+    long declared_length;            /* Content-Length sent: -1 is body_size */
 } LbReply;
 
 /* A request whose text holds match is answered reply; the first rule that matches wins, and a
@@ -4632,12 +4632,10 @@ static void lb_serve_one(LbServer *srv) {
         head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
                               "Location: %s\r\n", reply->location);
     }
-    if (reply->declared_length != -2) {
-        head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
-                              "Content-Length: %ld\r\n",
-                              reply->declared_length == -1 ? (long)reply->body_size
-                                                           : reply->declared_length);
-    }
+    head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
+                          "Content-Length: %ld\r\n",
+                          reply->declared_length == -1 ? (long)reply->body_size
+                                                       : reply->declared_length);
     head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
                           "Connection: close\r\n\r\n");
     LB_REQUIRE(head_size > 0 && (size_t)head_size < sizeof(head));
@@ -4815,9 +4813,10 @@ static size_t lb_requests_holding(const LbServer *srv, size_t first, const char 
  * should be, an answer that declares more than the limit, and a redirect to another host, which
  * is never asked. Each failure runs at the sign-in the player makes when it starts, with an
  * unlock saved by an earlier session in the queue file: the sign-in fails with a reason, and the
- * queue and its file stay byte for byte as they were. An answer's Content-Type label changes
- * nothing either way: a good answer labelled text/html signs in. With the switch off, nothing is
- * handed to the transport and no connection is made.
+ * queue and its file stay byte for byte as they were. The redirect's own body is the short page a
+ * server sends with one; that page, not the 302, is what fails the sign-in. An answer's
+ * Content-Type label changes nothing either way: a good answer labelled text/html signs in. With
+ * the switch off, nothing is handed to the transport and no connection is made.
  *
  * Not here: the consent card, the sign-in page and the sentences the player shows
  * (test_next_ui_achievements_sign_in_runs_the_players_request_leg in test_player_ui.py, on file
@@ -4852,7 +4851,7 @@ static void test_route_over_loopback(uint8_t *ram) {
     remove_queue_files(path);
     memset(ram, 0, USER_RAM_SIZE);
 
-    /* The switch off: every way in is tried, and nothing is sent. */
+    /* The switch off from the start: every way in is tried, and nothing is sent. */
     lb_start(&srv, route, route_count);
     NkAch *ach = nk_ach_create(&mem, lb_ach_transport, &srv);
     CHECK(ach != NULL, "create");
@@ -4870,6 +4869,28 @@ static void test_route_over_loopback(uint8_t *ram) {
           (unsigned)srv.asked, (unsigned)srv.served);
     CHECK(!nk_ach_logged_in(ach) && nk_ach_pending_unlock_count(ach) == 1u,
           "off: nobody is signed in and the unlock still waits");
+    nk_ach_destroy(ach);
+    lb_finish(&srv);
+
+    /* Switched off with an account signed in and a set loaded, when a badge or a saved unlock
+     * would otherwise go out: nothing more is sent. */
+    lb_start(&srv, route, route_count);
+    ach = nk_ach_create(&mem, lb_ach_transport, &srv);
+    CHECK(ach != NULL, "create");
+    if (!ach) return;
+    CHECK(nk_ach_begin_login(ach, "Player", "TOKEN") && nk_ach_logged_in(ach) &&
+              nk_ach_begin_load_game(ach, HASH) && nk_ach_game_loaded(ach) && srv.served == 3u,
+          "signed in with the set loaded, by three requests (%u)", (unsigned)srv.served);
+    nk_ach_set_online(ach, false);
+    CHECK(nk_ach_restore_pending_unlock(ach, &saved, player_tag()), "an unlock waits");
+    CHECK(!nk_ach_request_badge(ach, "00001", false) && !nk_ach_badge_pending(ach),
+          "switched off: a badge is refused");
+    nk_ach_replay_pending_unlocks(ach, 1000000u);
+    for (int i = 0; i < 4; i++) nk_ach_frame(ach);
+    (void)nk_ach_begin_load_game(ach, HASH);
+    CHECK(srv.asked == 3u && srv.served == 3u && nk_ach_pending_unlock_count(ach) == 1u,
+          "switched off: nothing more is sent (%u asked, %u served) and the unlock still waits",
+          (unsigned)srv.asked, (unsigned)srv.served);
     nk_ach_destroy(ach);
     lb_finish(&srv);
 
@@ -5042,6 +5063,8 @@ static void test_route_over_loopback(uint8_t *ram) {
           (unsigned)srv.served);
     lb_check_request(&srv, 1u, "the saved unlock", k_api, NK_ACH_HOST, k_form,
                      "r,u,t,a,h,m,o,v");
+    CHECK(strstr(srv.requests[1], "&a=5501&h=0&m=" HASH "&o=") != NULL,
+          "the saved unlock names the achievement, Casual Mode and the game hash");
     CHECK(nk_ach_save_queue_file(ach, path) && read_bytes(path, after, sizeof after) == 48u,
           "and the queue file is empty again");
     nk_ach_destroy(ach);
