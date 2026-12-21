@@ -1116,8 +1116,12 @@ static int test_prompt_style_follows_device(void) {
     CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_SHAPES &&
               nk_ui_input_pad_prompt_style(&in) == NK_UI_PROMPT_SHAPES,
           "two pads, the keyboard last: the pad connected last is the one named");
-    (void)nk_ui_input_button(&in, NK_UI_BTN_BACK, true, 9, NK_UI_PAD_SHAPES, 4.0, ev, 4);
-    (void)nk_ui_input_button(&in, NK_UI_BTN_BACK, false, 9, NK_UI_PAD_SHAPES, 4.1, ev, 4);
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, true, 7, NK_UI_PAD_LETTERS_A_SOUTH, 3.2, ev, 4);
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, false, 7, NK_UI_PAD_LETTERS_A_SOUTH, 3.3, ev, 4);
+    CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "two pads, the older one used last: it is the one named");
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, true, 9, NK_UI_PAD_SHAPES, 4.0, ev, 4);
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, false, 9, NK_UI_PAD_SHAPES, 4.1, ev, 4);
     (void)nk_ui_input_device_change(&in, 9, NK_UI_PAD_SHAPES, false, ev, 4);
     CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_LETTERS_A_SOUTH,
           "the pad used last gone, the newest pad still there is the one named");

@@ -37,7 +37,8 @@ bool nk_overlay_host_is_open(const NkOverlayHost *host);
 
 /* One input or window event (the presenter's input claim). Returns true when the
    image must be drawn again. The pad's Guide button is the presenter's, never the
-   pages': it is not passed here. SDL_EVENT_RENDER_DEVICE_RESET is taken while the
+   pages': it is not passed here. A pad event comes after the game has opened or closed
+   its pad for it; a pad the game has not opened is ignored. SDL_EVENT_RENDER_DEVICE_RESET is taken while the
    pages are closed too: it drops the backend's textures (nk_ui_sdlr_reset). */
 bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event);
 /* True when time alone needs a new frame: a held direction repeating, the frame
@@ -108,8 +109,8 @@ void nk_overlay_fonts_destroy(NkOverlayFonts *fonts);
    and the memory count. */
 unsigned nk_overlay_font_sets_open(void);
 
-/* The controller family the controls page names buttons for: the launcher's Controls page
-   names the same pad (nk_ui_input_pad_family, #5091). */
+/* The family of the pad the controls page names buttons for: the one the game has open,
+   which it selects by the launcher's rule, so both Controls pages name one pad (#5091). */
 NkUiPadFamily nk_overlay_host_pad_family(const NkOverlayHost *host);
 
 /* The page that is up (NK_OVERLAY_SCREEN_MENU while closed) and the VRAM viewer's window,

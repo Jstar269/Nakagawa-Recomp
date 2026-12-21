@@ -219,47 +219,53 @@ static void test_binding_words_fit(void) {
 static void test_binding_words_follow_the_pad(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 1c: Binding words follow the pad's family...\n");
     static const struct {
-        int control;
         NkBindingSource source;
         const char *words[INPUT_PAD_NAMES_COUNT]; /* neutral, A south, A east, shapes */
     } cases[] = {
-        {INPUT_CONTROL_BTN_CROSS, {NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_SOUTH, 0},
-         {"A (Cross)", "A", "B", "Cross"}},
-        {INPUT_CONTROL_BTN_CIRCLE, {NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_EAST, 0},
-         {"B (Circle)", "B", "A", "Circle"}},
-        {INPUT_CONTROL_BTN_SQUARE, {NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_WEST, 0},
-         {"X (Square)", "X", "Y", "Square"}},
-        {INPUT_CONTROL_BTN_TRIANGLE, {NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_NORTH, 0},
-         {"Y (Triangle)", "Y", "X", "Triangle"}},
-        {INPUT_CONTROL_BTN_SELECT, {NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_BACK, 0},
-         {"Back (Select)", "View", "Minus", "Create"}},
-        {INPUT_CONTROL_BTN_START, {NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_START, 0},
-         {"Start", "Menu", "Plus", "Options"}},
-        {INPUT_CONTROL_BTN_HOME, {NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_GUIDE, 0},
-         {"Guide (Home)", "Guide", "Home", "PS button"}},
-        {INPUT_CONTROL_BTN_HOLD, {NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_MISC1, 0},
-         {"Misc Button", "Share", "Capture", "Mic"}},
-        {INPUT_CONTROL_BTN_LTRIGGER, {NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_LEFT_SHOULDER, 0},
-         {"LB (L1)", "LB", "L", "L1"}},
-        {INPUT_CONTROL_BTN_RTRIGGER, {NK_BINDING_HOST_TRIGGER, NK_HOST_AXIS_RIGHT_TRIGGER, 0},
-         {"RT (R2)", "RT", "ZR", "R2"}},
-        {INPUT_CONTROL_BTN_UP, {NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_LEFT_STICK, 0},
-         {"Left Stick Click", "LS", "Left Stick Click", "L3"}},
-        {INPUT_CONTROL_BTN_DOWN, {NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_DPAD_DOWN, 0},
-         {"D-Pad Down", "D-Pad Down", "D-Pad Down", "D-Pad Down"}}
+#define PAD_BUTTON(id) {NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_##id, 0}
+#define PAD_TRIGGER(id) {NK_BINDING_HOST_TRIGGER, NK_HOST_AXIS_##id##_TRIGGER, 0}
+#define EVERY_PAD(name) {name, name, name, name}
+        {PAD_BUTTON(SOUTH), {"A (Cross)", "A", "B", "Cross"}},
+        {PAD_BUTTON(EAST), {"B (Circle)", "B", "A", "Circle"}},
+        {PAD_BUTTON(WEST), {"X (Square)", "X", "Y", "Square"}},
+        {PAD_BUTTON(NORTH), {"Y (Triangle)", "Y", "X", "Triangle"}},
+        {PAD_BUTTON(BACK), {"Back (Select)", "View", "Minus", "Create"}},
+        {PAD_BUTTON(GUIDE), {"Guide (Home)", "Guide", "Home", "PS button"}},
+        {PAD_BUTTON(START), {"Start", "Menu", "Plus", "Options"}},
+        {PAD_BUTTON(LEFT_STICK), {"Left Stick Click", "LS", "Left Stick Click", "L3"}},
+        {PAD_BUTTON(RIGHT_STICK), {"Right Stick Click", "RS", "Right Stick Click", "R3"}},
+        {PAD_BUTTON(LEFT_SHOULDER), {"LB (L1)", "LB", "L", "L1"}},
+        {PAD_BUTTON(RIGHT_SHOULDER), {"RB (R1)", "RB", "R", "R1"}},
+        {PAD_BUTTON(DPAD_UP), EVERY_PAD("D-Pad Up")},
+        {PAD_BUTTON(DPAD_DOWN), EVERY_PAD("D-Pad Down")},
+        {PAD_BUTTON(DPAD_LEFT), EVERY_PAD("D-Pad Left")},
+        {PAD_BUTTON(DPAD_RIGHT), EVERY_PAD("D-Pad Right")},
+        {PAD_BUTTON(MISC1), {"Misc Button", "Share", "Capture", "Mic"}},
+        {PAD_BUTTON(RIGHT_PADDLE1), EVERY_PAD("Right Paddle 1")},
+        {PAD_BUTTON(LEFT_PADDLE1), EVERY_PAD("Left Paddle 1")},
+        {PAD_BUTTON(RIGHT_PADDLE2), EVERY_PAD("Right Paddle 2")},
+        {PAD_BUTTON(LEFT_PADDLE2), EVERY_PAD("Left Paddle 2")},
+        {PAD_BUTTON(TOUCHPAD), EVERY_PAD("Touchpad")},
+        {PAD_TRIGGER(LEFT), {"LT (L2)", "LT", "ZL", "L2"}},
+        {PAD_TRIGGER(RIGHT), {"RT (R2)", "RT", "ZR", "R2"}}
+#undef PAD_BUTTON
+#undef PAD_TRIGGER
+#undef EVERY_PAD
     };
+    _Static_assert(sizeof(cases) / sizeof(cases[0]) == NK_HOST_BUTTON_COUNT + 2,
+                   "every pad button and both triggers have a row");
     InputSettingsState state;
     char words[128];
     input_settings_init(&state);
     assert(state.pad_names == INPUT_PAD_NAMES_NEUTRAL);
+    NkDigitalBinding *bind = &state.profile.psp_buttons[INPUT_CONTROL_BTN_SELECT];
+    bind->secondary.type = NK_BINDING_NONE;
+    bind->secondary.index = 0;
     for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
-        NkDigitalBinding *bind = &state.profile.psp_buttons[cases[c].control];
         bind->primary = cases[c].source;
-        bind->secondary.type = NK_BINDING_NONE;
-        bind->secondary.index = 0;
         for (int names = 0; names < INPUT_PAD_NAMES_COUNT; names++) {
             input_settings_set_pad_names(&state, (InputPadNames)names);
-            input_settings_format_binding(&state, cases[c].control, words, sizeof(words));
+            input_settings_format_binding(&state, INPUT_CONTROL_BTN_SELECT, words, sizeof(words));
             if (strcmp(words, cases[c].words[names]) != 0) {
                 printf("[INPUT_SETTINGS_TEST] pad names %d: \"%s\", expected \"%s\"\n", names,
                        words, cases[c].words[names]);
@@ -283,6 +289,13 @@ static void test_binding_words_follow_the_pad(void) {
     NkBindingSource east = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_EAST, 0 };
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_TRIANGLE, east));
     assert(strcmp(state.note, "Circle was Circle's. Circle now uses Triangle.") == 0);
+    /* So does the note for a control left with its other input. */
+    input_settings_init(&state);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
+    state.profile.psp_buttons[INPUT_CONTROL_BTN_SELECT].primary.type = NK_BINDING_NONE;
+    NkBindingSource l1 = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_LEFT_SHOULDER, 0 };
+    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_SELECT, l1));
+    assert(strcmp(state.note, "L1 was L Trigger (L1)'s. L Trigger (L1) keeps L2.") == 0);
     /* A conflict found before the page named the pad, as a saved mapping's is when it is
      * loaded, is described in the pad's words too, and again when the pad changes. */
     input_settings_init(&state);

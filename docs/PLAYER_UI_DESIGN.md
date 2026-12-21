@@ -1039,11 +1039,12 @@ on MOUSE AIM. The settings are the keyboard and mouse's: RESET TO DEFAULTS with 
 100%, and with CONTROLLER shown leaves it as set. Every row shows whole in every launcher window at every text size
 (`test_controller_mouse_aim`).
 
-A host input is named by the label the pad shown prints on it, as the pause menu's Controls table names it (#4987):
+A host input is named by the label the pad shown prints on it, the pause menu's word for that button (#4987):
 `Cross`, `L1` and `L2` on a PlayStation-type pad, `A`, `LB` and `LT` on an Xbox-type one, `B`, `L` and `ZL` on a
 Switch-type one. A pad of no known family gets the label with its other common name in brackets (`A (Cross)`,
-`LB (L1)`, `RT (R2)`). The pad shown is the one used last or, with the keyboard used last, the one connected last,
-and the pause menu's Controls table names the same pad (`nk_ui_input_pad_family`, #5091). A key pair of one modifier
+`LB (L1)`, `RT (R2)`). The D-pad's directions, the paddles and a stick press on a Switch-type pad keep this page's own
+words. The pad shown is the one the launcher plays with, also while the keyboard is used. The game picks its pad by the
+same rule (`nk_pad_should_select`), and the pause menu's Controls table names that one (#5091). A key pair of one modifier
 reads as the modifier alone (`Shift` for Left and Right Shift), so every default binding, two inputs included, and any
 one input fit their button whole: at most 20 characters (`INPUT_SETTINGS_BINDING_TEXT_MAX`), the width
 `test_binding_labels_fit` checks at every launcher size. The margin leaves room for the prompt glyph beside the binding

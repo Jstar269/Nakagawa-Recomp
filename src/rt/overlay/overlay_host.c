@@ -308,19 +308,27 @@ void nk_overlay_host_destroy(NkOverlayHost *host) {
     free(host);
 }
 
-void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason) {
+static bool pad_known(const NkUiInput *input, SDL_JoystickID id) {
+    for (size_t i = 0u; i < input->pad_count; ++i) {
+        if (input->pad_ids[i] == (int)id) return true;
+    }
+    return false;
+}
+
+/* Tells the input model of the pads the game has open, but for `removed`, as SDL would
+   have announced them. The game opens one, the pad it plays with, by the launcher's rule
+   (nk_pad_should_select). Another connected pad gives no input and must not be the one
+   the pages name (#5091). */
+static void note_open_pads(NkOverlayHost *host, SDL_JoystickID removed) {
     int count = 0;
-    SDL_JoystickID *pads;
-    if (host == NULL) return;
-    nk_overlay_open(&host->state, reason);
-    host->page_frames = 0;
-    /* The pads connected now, each told to the input model the way it would have
-       heard of them: their connections went to the game's input while it ran. */
-    nk_ui_sdl_input_init(&host->input);
-    pads = SDL_GetGamepads(&count);
+    SDL_JoystickID *pads = SDL_GetGamepads(&count);
     for (int i = 0; pads != NULL && i < count; ++i) {
         SDL_Event added;
         NkUiEvent ignored[4];
+        if (pads[i] == removed || SDL_GetGamepadFromID(pads[i]) == NULL ||
+            pad_known(&host->input.input, pads[i])) {
+            continue;
+        }
         memset(&added, 0, sizeof(added));
         added.type = SDL_EVENT_GAMEPAD_ADDED;
         added.gdevice.which = pads[i];
@@ -328,6 +336,15 @@ void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason) {
                                         ignored, sizeof(ignored) / sizeof(ignored[0]));
     }
     SDL_free(pads);
+}
+
+void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason) {
+    if (host == NULL) return;
+    nk_overlay_open(&host->state, reason);
+    host->page_frames = 0;
+    /* A pad's connection went to the game's input while the game ran. */
+    nk_ui_sdl_input_init(&host->input);
+    note_open_pads(host, 0);
 }
 
 void nk_overlay_host_close(NkOverlayHost *host) {
@@ -357,9 +374,16 @@ bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event) {
         return host->state.open;
     }
     if (!host->state.open) return false;
+    /* The game opens or closes its pad before its events come here. */
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED &&
+        SDL_GetGamepadFromID(event->gdevice.which) == NULL) {
+        return true;
+    }
     count = nk_ui_sdl_input_translate(&host->input, event, (double)SDL_GetTicksNS() / 1e9,
                                       translated, sizeof(translated) / sizeof(translated[0]));
     for (size_t i = 0u; i < count; ++i) nk_ui_push_event(host->ui, &translated[i]);
+    /* The game may have taken another pad in its place: SDL announced that one earlier. */
+    if (event->type == SDL_EVENT_GAMEPAD_REMOVED) note_open_pads(host, event->gdevice.which);
     /* A pad coming or going changes the controller dialog and the prompt set even
        when it brings no UI event. */
     return count > 0u || event->type == SDL_EVENT_GAMEPAD_ADDED ||
@@ -511,7 +535,7 @@ size_t nk_overlay_host_font_bytes(const NkOverlayHost *host) {
 }
 
 NkUiPadFamily nk_overlay_host_pad_family(const NkOverlayHost *host) {
-    /* The pad the launcher's Controls page names too (#5091). */
+    /* The launcher's Controls page asks the same of its own pad (#5091). */
     return host != NULL ? nk_ui_input_pad_family(&host->input.input) : NK_UI_PAD_NEUTRAL;
 }
 
