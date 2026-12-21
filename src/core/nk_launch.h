@@ -582,6 +582,18 @@ bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out
 void nk_launch_test_set_title_holds_lock(int holds);
 #endif
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test seam (the player-state test build only): fn sees the program's path just before
+ * nk_launch_start creates the game's process. False refuses it: no process is created, and the
+ * start fails with NK_ERROR_PROCESS_SPAWN. That test's fixture packages hold placeholder bytes,
+ * not a program, and Windows answers each one it is asked to start with a dialog that blocks the
+ * run (#4854). NULL turns it off. */
+typedef bool (*NkLaunchSpawnGuardFn)(const char *executable_path, void *ctx);
+void nk_launch_test_set_spawn_guard(NkLaunchSpawnGuardFn fn, void *ctx);
+/* The platform tool spawners also consult the same player-state test guard. */
+bool nk_launch_test_spawn_allowed(const char *executable_path);
+#endif
+
 #ifdef __cplusplus
 }
 #endif
