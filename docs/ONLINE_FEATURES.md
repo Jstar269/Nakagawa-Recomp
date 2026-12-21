@@ -26,8 +26,9 @@ for the hosts and data each feature uses.
   no log, report or request carries it ([Console-bound content](SETUP.md#console-bound-content-your-psps-fuse-id)).
 - **Offline stays complete.** The library, local problem reports and games work with the opt-in features off.
   Network failures never block the library or a game.
-- **Games stay offline.** The PSP network services a game calls stay fail-closed. Only the separate opt-in
-  [Online play](#online-play) feature connects a game's ad hoc networking, and only to the server its card names.
+- **Games stay offline.** The PSP network services a game calls stay fail-closed. Only two separate opt-ins
+  connect a game's ad hoc networking: [Online play](#online-play), only to the server its card names, and the
+  Experimental [Local play](#local-play), only to the home-network address its card names.
 
 ## Setup wizard step: "Online and developer options"
 
@@ -37,9 +38,9 @@ Developer mode switch starts off. Skipping the step keeps developer mode off.
 ## Settings > Online and developer
 
 The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**, **Online play**,
-**Download cover art**, **Show news**, **Cheats**, **Achievements** where it can run, and **Cheat database**. The
-page says "Turn on online features in Settings." Where RetroAchievements can run, it instead says
-"RetroAchievements stays off until you turn it on and agree to what is sent." When **Achievements** is on,
+**Local play**, **Download cover art**, **Show news**, **Cheats**, **Achievements** where it can run, and
+**Cheat database**. The page says "Turn on online features in Settings." Where RetroAchievements can run, it
+instead says "RetroAchievements stays off until you turn it on and agree to what is sent." When **Achievements** is on,
 the page shows the account row and skips the hint.
 
 | Switch or setting | Default | What it does |
@@ -420,10 +421,10 @@ default 10000).
     PSP-measured** (classified `derived-translated` from PPSSPP rev `3bc60270`) and logs once when first activated.
     The network dialog's ad hoc actions (`sceUtilityNetconf` connect, create and join, in `src/rt/hle_utility.c`)
     run that library on the online tier as PPSSPP's dialog does (`Core/Dialog/PSPNetconfDialog.cpp`, PPSSPP-derived,
-    not PSP-measured) and finish with result 0 once the console is in the group; with Online play off, or for an
-    access point action, the dialog is refused by name and finishes cancelled. Game Sharing is refused by name
-    whatever this switch says: its dialog finishes cancelled and `sceNetAdhocctlInit` with its system id (type 2)
-    stops the run, since it would send a program from the game disc to another console
+    not PSP-measured) and finish with result 0 once the console is in the group; with Online play and Local play
+    both off, or for an access point action, the dialog is refused by name and finishes cancelled. Game Sharing is
+    refused by name whatever this switch says: its dialog finishes cancelled and `sceNetAdhocctlInit` with its
+    system id (type 2) stops the run, since it would send a program from the game disc to another console
     ([#3365](https://github.com/Jstar269/nakagawa-recomp/issues/3365)).
     The ad hoc game-mode and discovery calls (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`) and a few HTTP and
     SSL calls (`sceHttpInit`, `sceHttpEnd`, `sceSslEnd` and others) are registered refusals: they return
@@ -436,9 +437,12 @@ default 10000).
     for deterministic two-console selftests, and `src/core/nk_adhoc_relay_client.c/.h` implements the non-blocking
     plain-TCP `aemu_postoffice` / PPSSPP relay client (`relay-client-selftest`).
   - **Config seam & tests:** the launcher always exports `SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`,
-    `SR_ADHOC_PORT_OFFSET` and `SR_ADHOC_OFF_FILE` (`src/core/nk_launch.c`), so an inherited value never turns
-    Online play on: with **Online play** on, `1`, the server, the user's **Port offset** and the turn-off marker
-    file; otherwise `0` and empty values. Offline selftests (`make hle-thread-selftest`, which
+    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE` and `SR_LOCAL_PLAY_HOST` (`src/core/nk_launch.c`), so an inherited
+    value never turns Online play or Local play on: with **Online play** on, `1`, the server, the user's
+    **Port offset** and the turn-off marker file; with **Local play** on, `1`, the room's address as the server,
+    the default port offset `10000` and the same marker file, and on the hosting device `SR_LOCAL_PLAY_HOST` with
+    that address and its subnet (`a.b.c.d/nn`); otherwise `0` and empty values.
+    Offline selftests (`make hle-thread-selftest`, which
     builds and runs the whole HLE suite; the built `hle_thread_selftest.exe --adhocctl` runs only its ad hoc cases)
     and local `127.0.0.1` loopback tests (`relay-client-selftest`, `test_adhoc_online_real_tcp_loopback_e2e`,
     `test_adhoc_online_all_39_handlers_real_tcp`) cover the full stack without touching the internet.
