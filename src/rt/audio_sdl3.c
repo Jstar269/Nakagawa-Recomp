@@ -151,6 +151,7 @@ static AudioPullMeter s_pull_meter;           /* written on the device thread on
 static SDL_AtomicInt s_pull_measured_frames;  /* its result, read on the scheduler thread */
 static SDL_AtomicInt s_pull_chunk_stale;      /* time to ask SDL for its chunk size again */
 static SDL_AtomicInt s_pull_meter_restart;    /* the device changed: the meter starts over */
+static SDL_AtomicInt s_device_name_stale;     /* time to read the device's name again (#4983) */
 static int s_pull_chunk_frames;               /* SDL's chunk size in mixer frames (scheduler thread) */
 static int s_pull_chunk_device_frames, s_pull_chunk_device_freq;   /* and as SDL gave it */
 static int s_pull_unmeasured;                 /* no stream reports its pulls: SDL's figure stands in */
@@ -231,7 +232,10 @@ static void audio_pull_report(int ch, int available, int queued_bytes, int total
     int second_ended;
     audio_pull_note(m, m->widest, now_ns, &second_ended);
     SDL_SetAtomicInt(&s_pull_measured_frames, (int)audio_pull_size(m));
-    if (second_ended) SDL_SetAtomicInt(&s_pull_chunk_stale, 1);
+    if (second_ended) {
+        SDL_SetAtomicInt(&s_pull_chunk_stale, 1);
+        SDL_SetAtomicInt(&s_device_name_stale, 1);
+    }
 }
 
 /* SDL's get-callback for a channel's stream (userdata: the channel), on the device thread with the
@@ -255,9 +259,66 @@ static void sr_audio_pull_reset(void) {
     SDL_SetAtomicInt(&s_pull_meter_restart, 0);
     for (int i = 0; i < SR_AUDIO_CHANNELS; i++) SDL_SetAtomicInt(&s_played_dry[i], 1);
     SDL_SetAtomicInt(&s_pull_chunk_stale, 1);
+    SDL_SetAtomicInt(&s_device_name_stale, 0);
     s_pull_chunk_frames = 0;
     s_pull_chunk_device_frames = s_pull_chunk_device_freq = 0;
     s_pull_unmeasured = 0;
+}
+
+/* ---- the device the output plays on (#4983) ----------------------------------------------------
+ *
+ * The output opens the system's default playback device, and SDL moves it to the new default when
+ * the system picks another one. A controller with a speaker can become the default when it is
+ * plugged in, mid-game too, and the game's sound then comes from the controller. So the log names
+ * the device when the output opens and again whenever the name changes. SDL 3.4 posts an event for
+ * that move only when the two devices differ in format, so the name is read again once a second
+ * of audio has been pulled (audio_pull_report), at the next push, on the thread that pushes. */
+#define SR_AUDIO_DEVICE_NAME_MAX 256
+static char s_device_name[SR_AUDIO_DEVICE_NAME_MAX];   /* the name the log last gave */
+static int s_device_named;                              /* the log has named a device */
+
+/* The log line for the device now named `name` ("" when SDL gives no name), after `was`, the name
+ * the log last gave (NULL before the first). Pure, so the selftest checks the wording. 1 with the
+ * line in `out`; 0 when the name has not changed, and nothing is to be logged. */
+static int audio_device_line(char *out, size_t cap, const char *name, const char *was) {
+    if (was && strcmp(name, was) == 0) return 0;
+    if (!was && name[0])
+        snprintf(out, cap, "audio: playing on \"%s\" (the system's default output)\n", name);
+    else if (!was)
+        snprintf(out, cap, "audio: playing on the system's default output, which SDL does not name\n");
+    else if (name[0] && was[0])
+        snprintf(out, cap, "audio: the system's default output changed: now playing on \"%s\" (was \"%s\")\n",
+                 name, was);
+    else if (name[0])
+        snprintf(out, cap, "audio: the system's default output changed: now playing on \"%s\"\n", name);
+    else
+        snprintf(out, cap, "audio: the system's default output changed to a device SDL does not name "
+                           "(was \"%s\")\n", was);
+    return 1;
+}
+
+#ifdef SR_AUDIO_SELFTEST
+static const char *s_test_device_name;   /* stands in for SDL's name of the device when set */
+static int s_test_device_lines;          /* device lines logged */
+#endif
+
+/* Reads the open device's name and logs it when it is not the one the log last gave. */
+static void audio_device_note(SDL_AudioDeviceID device) {
+    const char *sdl_name = SDL_GetAudioDeviceName(device);
+#ifdef SR_AUDIO_SELFTEST
+    if (s_test_device_name) sdl_name = s_test_device_name;
+#endif
+    /* Compared as stored, so a name longer than the copy is not taken for a new one each time. */
+    char name[SR_AUDIO_DEVICE_NAME_MAX];
+    snprintf(name, sizeof(name), "%s", sdl_name ? sdl_name : "");
+    char line[3 * SR_AUDIO_DEVICE_NAME_MAX];
+    if (!audio_device_line(line, sizeof(line), name, s_device_named ? s_device_name : NULL)) return;
+    fputs(line, stderr);
+    memcpy(s_device_name, name, sizeof(s_device_name));
+    s_device_named = 1;
+#ifdef SR_AUDIO_SELFTEST
+    s_test_device_lines++;
+#endif
 }
 
 
@@ -970,6 +1031,7 @@ int sr_audio_init(void) {
             fprintf(stderr, "audio: the host device does not report how many frames it takes per pull\n");
         s_reported_init = 1;
     }
+    audio_device_note(s_device_id);
 
     if (!s_cleanup_registered) {
         atexit(sr_audio_cleanup);
@@ -1106,6 +1168,7 @@ static void sr_audio_push_frames(int ch, const int16_t *lr, const int32_t *wide,
     if (s_audio_state != AUDIO_STATE_ACTIVE) {
         return;
     }
+    if (SDL_CompareAndSwapAtomicInt(&s_device_name_stale, 1, 0)) audio_device_note(s_device_id);
 
     volL = sr_audio_apply_master_volume(volL);
     volR = sr_audio_apply_master_volume(volR);
@@ -1200,6 +1263,48 @@ static void sr_audio_push_frames(int ch, const int16_t *lr, const int32_t *wide,
     }
 }
 
+/* A host pump the window system holds (#4335, SrPauseHost.audio_hold). The guest is not running,
+ * so nothing refills the queues: the device stops where it is, and the queued audio plays on
+ * from the same frame once the pump returns, with the same depth it had, so nothing drains into
+ * silence and nothing bursts. Called on the pumping thread from inside SDL's event watch: it takes
+ * only the device's own lock, which the device thread holds while it pulls, and the pull callback
+ * (sr_audio_pull_callback) takes no lock of the runtime's. A device already paused (the pause's
+ * fallback, a test) is left as it is and not resumed here. */
+static int s_host_hold_paused;
+
+/* 1: the device is stopped by the hold (now, or still from a hold whose restart failed); 0: it
+ * was not stopped (no active output, a device someone else paused, or SDL refused). */
+int sr_audio_host_hold(void) {
+    if (s_host_hold_paused) return 1;
+    if (s_audio_state != AUDIO_STATE_ACTIVE || SDL_AudioDevicePaused(s_device_id)) return 0;
+    if (SDL_PauseAudioDevice(s_device_id)) {
+        s_host_hold_paused = 1;
+        return 1;
+    }
+    static int reported;
+    if (!reported) {
+        reported = 1;
+        fprintf(stderr, "audio: the output could not stop while the window was held; queued audio "
+                        "plays on and may run dry: %s\n", SDL_GetError());
+    }
+    return 0;
+}
+
+/* 1: the device runs again (or was never stopped by a hold); 0: SDL refused the restart, and the
+ * hold's stop stands until the next try (the scheduler tries once more, sched_host_audio_restart). */
+int sr_audio_host_release(void) {
+    if (!s_host_hold_paused) return 1;
+    if (s_audio_state != AUDIO_STATE_ACTIVE) {
+        s_host_hold_paused = 0;
+        return 1;
+    }
+    if (!SDL_ResumeAudioDevice(s_device_id)) {
+        fprintf(stderr, "audio: the output could not restart after the window was held: %s\n", SDL_GetError());
+        return 0;
+    }
+    s_host_hold_paused = 0;
+    return 1;
+}
 static void sr_audio_pause_unlock(const int locked[SR_AUDIO_CHANNELS]) {
     for (int i = SR_AUDIO_CHANNELS - 1; i >= 0; i--)
         if (locked[i]) SDL_UnlockAudioStream(s_streams[i]);
@@ -1683,6 +1788,10 @@ static void test_reset(void) {
     s_test_device_open_attempts = 0;
     s_test_fail_stream_create = 0;
     s_test_fail_pause_leave_put = 0;
+    s_test_device_name = NULL;
+    s_test_device_lines = 0;
+    s_device_named = 0;
+    s_device_name[0] = '\0';
     s_audio_opened = 0;
     memset(&s_stats, 0, sizeof(s_stats));
     memset(s_push_marks, 0, sizeof(s_push_marks));
@@ -3132,11 +3241,71 @@ static void test_dump_stats_opens_nothing(void) {
     printf("test_dump_stats_opens_nothing: PASS\n");
 }
 
+/* #4983: the log line that names the output device, with fake names. A line at the first open
+ * names the device, a changed name gives the new one and the old one, the same name gives no line,
+ * and a device SDL does not name is said to be one.
+ * MUTANT: audio_device_line ignores `was` -- the same name logs again. */
+static void test_device_line_wording(void) {
+    char line[3 * SR_AUDIO_DEVICE_NAME_MAX];
+    assert(audio_device_line(line, sizeof(line), "Speakers (Fake Controller)", NULL) == 1);
+    assert(strcmp(line, "audio: playing on \"Speakers (Fake Controller)\" (the system's default output)\n") == 0);
+    assert(audio_device_line(line, sizeof(line), "Speakers (Fake Controller)", "Speakers (Fake Controller)") == 0);
+    assert(audio_device_line(line, sizeof(line), "Headphones (Fake USB)", "Speakers (Fake Controller)") == 1);
+    assert(strcmp(line, "audio: the system's default output changed: now playing on \"Headphones (Fake USB)\" "
+                        "(was \"Speakers (Fake Controller)\")\n") == 0);
+    assert(audio_device_line(line, sizeof(line), "", NULL) == 1);
+    assert(strcmp(line, "audio: playing on the system's default output, which SDL does not name\n") == 0);
+    assert(audio_device_line(line, sizeof(line), "", "") == 0);
+    assert(audio_device_line(line, sizeof(line), "Speakers (Fake Controller)", "") == 1);
+    assert(strcmp(line, "audio: the system's default output changed: now playing on \"Speakers (Fake Controller)\"\n") == 0);
+    assert(audio_device_line(line, sizeof(line), "", "Speakers (Fake Controller)") == 1);
+    assert(strcmp(line, "audio: the system's default output changed to a device SDL does not name "
+                        "(was \"Speakers (Fake Controller)\")\n") == 0);
+    printf("test_device_line_wording: PASS\n");
+}
+
+/* #4983, on the dummy device: the open names the device SDL gives, a second of pulled audio has
+ * the name read again at the next push, and a new name (a fake one standing in for SDL's) is
+ * logged once.
+ * MUTANT: sr_audio_init does not call audio_device_note -- no line at the open.
+ * MUTANT: audio_pull_report does not set s_device_name_stale -- the device thread never asks.
+ * MUTANT: sr_audio_push_frames does not read the name again -- the new name is not logged. */
+static void test_device_named_at_open_and_on_change(void) {
+    static const int16_t block[64 * 2];
+    test_reset();
+    SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
+    assert(sr_audio_init() == 0);
+    const char *sdl_name = SDL_GetAudioDeviceName(s_device_id);
+    assert(s_test_device_lines == 1 && s_device_named);
+    assert(strcmp(s_device_name, sdl_name ? sdl_name : "") == 0);
+    /* The device thread asks again once it has pulled a second of audio. */
+    const Uint64 deadline = SDL_GetTicks() + 5000;
+    while (!SDL_GetAtomicInt(&s_device_name_stale) && SDL_GetTicks() < deadline) SDL_Delay(10);
+    assert(SDL_GetAtomicInt(&s_device_name_stale));
+    assert(SDL_PauseAudioDevice(s_device_id));   /* no pull sets it again from here on */
+    sr_audio_push(0, block, 64, 0x8000, 0x8000);
+    assert(!SDL_GetAtomicInt(&s_device_name_stale) && s_test_device_lines == 1);
+    /* The system moved the output to another device. */
+    s_test_device_name = "Speakers (Fake Controller)";
+    sr_audio_push(0, block, 64, 0x8000, 0x8000);
+    assert(s_test_device_lines == 1);   /* not asked yet */
+    SDL_SetAtomicInt(&s_device_name_stale, 1);
+    sr_audio_push(0, block, 64, 0x8000, 0x8000);
+    assert(s_test_device_lines == 2 && strcmp(s_device_name, "Speakers (Fake Controller)") == 0);
+    SDL_SetAtomicInt(&s_device_name_stale, 1);
+    sr_audio_push(0, block, 64, 0x8000, 0x8000);
+    assert(s_test_device_lines == 2);
+    test_reset();
+    printf("test_device_named_at_open_and_on_change: PASS\n");
+}
+
 int main(int argc, char **argv) {
     sr_perf_init();
     (void)argc;
     (void)argv;
     printf("--- Running audio selftest ---\n");
+    test_device_line_wording();
+    test_device_named_at_open_and_on_change();
     test_master_volume_gain();
     test_underrun_classification();
     test_dummy_mixer_handoff();

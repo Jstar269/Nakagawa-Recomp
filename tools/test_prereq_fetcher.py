@@ -1872,7 +1872,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # maintainer decision, a "Network use" entry in docs/SETUP.md, and a line here.
 # nk_adhoc_relay_client.c (#1139) implements opt-in plain-TCP ad hoc relay play,
 # active only when the user enables Online play in Settings (off by default).
+# nk_adhoc_lan_host.c (#4085) is Local play's LAN host: it listens, on the one home-network
+# address the user chose, only while Local play hosts a game (off by default), and never
+# connects out (NETWORK_LISTEN_ALLOWLIST below).
 NETWORK_EGRESS_ALLOWLIST = frozenset({
+    "src/core/nk_adhoc_lan_host.c",
     "src/core/nk_adhoc_relay_client.c",
     "src/player/package_builder.c",
     "tools/nk_core/prereq_fetcher.py",
@@ -1952,8 +1956,8 @@ DISCORD_PRESENCE_PATHS = ("src/player/discord_presence.c", "src/player/discord_p
 DISCORD_PIPE_PREFIX = "discord-ipc-"
 # The native transport callers: the prerequisite bootstrap (in package_builder.c), the
 # update check, opt-in RetroAchievements requests from main.c, opt-in cover art (#2632), and
-# the Online play server list (#1139). Another caller is a new egress and must name its
-# documented host and opt-in.
+# the Online play server list (#1139) and About news (#4897). Another caller is a new egress
+# and must name its documented host and opt-in.
 COVER_ART_HOSTS = frozenset({"thumbnails.libretro.com"})
 NATIVE_TRANSPORT_CALLERS = frozenset({
     "src/player/package_builder.c",
@@ -1961,6 +1965,7 @@ NATIVE_TRANSPORT_CALLERS = frozenset({
     "src/player/main.c",
     "src/player/cover_art.c",
     "src/player/adhoc_servers.c",
+    "src/player/news.c",
 })
 
 # Shipped code: everything under src/ and the Python the player runs. The player runs
@@ -2039,6 +2044,65 @@ def native_transport_callers(root: Path) -> set[str]:
         if "package_builder_native_transport" in text:
             callers.add(path.relative_to(root).as_posix())
     return callers
+
+
+# Listening for inbound connections (#4085; maintainer decisions of 2026-12-09 on that issue): only
+# Local play's LAN host listens, after its own consent card, on the one home-network address the
+# user chose. Another listener is a new inbound path: it needs its own maintainer decision, a
+# "Network use" row in docs/SETUP.md and a line here.
+NETWORK_LISTEN_ALLOWLIST = frozenset({"src/core/nk_adhoc_lan_host.c"})
+NETWORK_LISTEN_PATTERN = re.compile(
+    r"\blisten\s*\(\s*[A-Za-z_][\w.>-]*\s*,"
+    r"|\baccept4?\s*\(\s*[A-Za-z_][\w.>-]*\s*,\s*\(\s*struct\s+sockaddr"
+    r"|\bbind\s*\(\s*[A-Za-z_][\w.>-]*\s*,\s*\(\s*(?:const\s+)?struct\s+sockaddr"
+    r"|\bWSAAccept\b|\bAcceptEx\b|\bINADDR_ANY\b|\bin6addr_any\b|\bSO_BROADCAST\b|\bSOCK_DGRAM\b"
+)
+# What the LAN host must never do: connect out, look a name up, bind every interface, or send
+# datagrams (no broadcast discovery; maintainer decision 4 of 2026-12-09).
+LAN_HOST_FORBIDDEN = re.compile(
+    r"\bconnect\s*\(|\bgetaddrinfo\b|\bgethostbyname\w*|\bINADDR_ANY\b|\bin6addr_any\b"
+    r"|\bSO_BROADCAST\b|\bSOCK_DGRAM\b|\bsendto\s*\(|\bIP_ADD_MEMBERSHIP\b|\bfopen\b|\bnk_fopen\w*"
+)
+
+
+def network_listeners(root: Path) -> set[str]:
+    """Every C or C++ source or header under root/src that listens, binds or accepts."""
+    found = set()
+    suffixes = NETWORK_EGRESS_SCOPES[0][1]
+    for path in sorted((root / "src").rglob("*")):
+        if not path.is_file() or path.suffix not in suffixes:
+            continue
+        if NETWORK_LISTEN_PATTERN.search(path.read_text(encoding="utf-8", errors="replace")):
+            found.add(path.relative_to(root).as_posix())
+    return found
+
+
+class TestNetworkListenAllowlist(unittest.TestCase):
+    def test_only_local_play_listens(self) -> None:
+        self.assertEqual(network_listeners(REPO_ROOT), set(NETWORK_LISTEN_ALLOWLIST),
+                         "a new listener is a new inbound path (AGENTS.md section 5)")
+        for rel in NETWORK_LISTEN_ALLOWLIST:
+            self.assertIn(rel, NETWORK_EGRESS_ALLOWLIST)
+
+    def test_listen_pattern_catches_each_form(self) -> None:
+        for sample in ("listen(fd, 16)", "listen (s->fd, SOMAXCONN)",
+                       "accept(lfd, (struct sockaddr *)&sa, &len)",
+                       "bind(fd, (struct sockaddr *)&sa, sizeof sa)",
+                       "bind(fd, (const struct sockaddr *)&sa, len)", "AcceptEx(", "WSAAccept(",
+                       "sa.sin_addr.s_addr = htonl(INADDR_ANY);", "socket(AF_INET, SOCK_DGRAM, 0)",
+                       "setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof on)"):
+            self.assertIsNotNone(NETWORK_LISTEN_PATTERN.search(sample), sample)
+        for sample in ("keyboard->accept(cp, keyboard->user)", "a direct bind (below, the same",
+                       "if (accept(candidate, context))", "ops->ptp_listen(t, port, 2)"):
+            self.assertIsNone(NETWORK_LISTEN_PATTERN.search(sample), sample)
+
+    def test_lan_host_never_connects_out_or_binds_every_interface(self) -> None:
+        text = (REPO_ROOT / "src" / "core" / "nk_adhoc_lan_host.c").read_text(encoding="utf-8")
+        match = LAN_HOST_FORBIDDEN.search(text)
+        self.assertIsNone(match, match.group(0) if match else "")
+        for sample in ("connect(fd, addr, len)", "getaddrinfo(host", "htonl(INADDR_ANY)",
+                       "socket(AF_INET, SOCK_DGRAM, 0)", "sendto(fd, buf", "fopen(path"):
+            self.assertIsNotNone(LAN_HOST_FORBIDDEN.search(sample), sample)
 
 
 class TestNetworkEgressAllowlist(unittest.TestCase):
@@ -2288,8 +2352,12 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertLess(submit.index("player_ui_nk_take_sign_in("),
                         submit.index("nk_ach_begin_login_with_password("))
         self.assertIn("nk_secure_zero(password, sizeof password);", submit)
-        # Only the token the server answers with is stored, never the form's password.
-        for call in re.findall(r"nk_platform_credential_write\([^;]*\);", main):
+        # Only the token the server answers with is stored, never the form's password. It goes
+        # through player_ach_credential_write, to the platform's store (in a UI regression build,
+        # the run's memory, #4760).
+        writes = re.findall(r"\b(?:nk_platform|player_ach)_credential_write\([^;]*\);", main)
+        self.assertTrue(writes)
+        for call in writes:
             self.assertIn("token", call)
             self.assertNotIn("password", call)
         # Cancel or Back on the form while SIGN IN is on its way ends that sign-in, and its
@@ -2297,7 +2365,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         login_ok = main[main.index("case NK_ACH_EVENT_LOGIN_OK:"):
                         main.index("case NK_ACH_EVENT_LOGIN_FAILED:")]
         self.assertLess(login_ok.index("if (run->achievements_login_abandoned)"),
-                        login_ok.index("nk_platform_credential_write("))
+                        login_ok.index("player_ach_credential_write("))
         abandon = main[main.index("if (app->achievements_sign_in_abandoned)"):
                        main.index("NkAchEvent events[NK_ACH_EVENT_QUEUE];")]
         self.assertIn("nk_ach_logout(run->achievements);", abandon)
@@ -2315,13 +2383,22 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         source = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
         self.assertIn("package_builder_native_transport_request", source)
         self.assertIn("NK_ACH_HOST", source)
-        # The achievements request has an exact API or badge host. The cheat database's
-        # single-request transport has its own tested host and consent actions.
+        # The achievements request has an exact API or badge host. The cheat database
+        # and news each have their own tested single-request GET and consent action.
         uses = re.findall(r"package_builder_native_transport\w*", source)
+        # The leg sends through it, or in a UI regression build through the seam that answers
+        # from files (#4760); the shipped player's seam is NULL.
+        self.assertIn("PlayerUiTestHttpRequest send = player_ui_test_achievements_transport();\n"
+                      "    if (!send) send = package_builder_native_transport_request;", source)
         calls = re.findall(
-            r"package_builder_native_transport_request\(\s*&options,\s*job->url,\s*"
+            r"\bsend\(\s*&options,\s*job->url,\s*"
             r"job->badge \? NK_ACH_BADGE_HOST : NK_ACH_HOST,", source)
+        seam = (REPO_ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
+        shipped = seam[seam.index("#else /* shipped player: the hooks do nothing */"):]
+        self.assertIn("static inline PlayerUiTestHttpRequest player_ui_test_achievements_transport"
+                      "(void) {\n    return NULL;\n}", shipped)
         self.assertCountEqual(uses, ["package_builder_native_transport_request",
+                                     "package_builder_native_transport_request",
                                      "package_builder_native_transport_request",
                                      "package_builder_native_transport"])
         self.assertEqual(len(calls), 1)
@@ -2344,7 +2421,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # (test_package_builder runs that protocol with a fake handle).
         transport = (REPO_ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
         windows = transport[transport.index("typedef struct WinHttpDownload {"):
-                            transport.index("static bool sha256_begin(")]
+                            transport.index("/* The native senders behind the two entry points")]
         request_uses: int = sum(line.count("WINHTTP_REQUEST(state)")
                                 for line in windows.splitlines() if not line.startswith("#define"))
         self.assertGreater(request_uses, 0)
@@ -2431,6 +2508,12 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertIn("nk_platform_credential_read(k_ach_credential_target", main)
         self.assertIn("nk_platform_credential_delete(k_ach_credential_target", main)
         self.assertNotIn("achievements_token", main)
+        # A UI regression build keeps the token in the run's memory (#4760), never in a file.
+        harness = (REPO_ROOT / "src" / "player" / "player_ui_test.c").read_text(encoding="utf-8")
+        store = harness[harness.index("static char s_ui_test_ach_username["):
+                        harness.index("/* One key file of NK_UI_TEST_UPDATE_DIR")]
+        self.assertIn("nk_secure_zero(s_ui_test_ach_token, sizeof(s_ui_test_ach_token));", store)
+        self.assertNotRegex(store, r"\b(?:fopen|nk_fopen\w*|_wfopen|open|write|fwrite)\s*\(")
 
     def test_offline_achievement_queue_is_private_and_token_free(self) -> None:
         main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
@@ -2488,6 +2571,24 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                           "player_app_open_achievements_card",
                           "player_app_open_achievements_sign_in"])
         self.assertNotRegex(before, r"\bnk_(?:ach|platform)_")
+        # Its one exception is a run that names NK_UI_TEST_ACH_DIR (#4760), and that run neither
+        # connects nor reads the PC's credentials: a UI regression build's leg sends through the
+        # seam that answers from files (test_achievements_use_the_player_native_transport), and
+        # its token store is the run's memory. Only these wrappers reach the platform's store.
+        self.assertIn("if (player_ui_test_active(&run->ui_test) && "
+                      "!player_ui_test_achievements_from_files()) {", action)
+        seam = (REPO_ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
+        shipped = seam[seam.index("#else /* shipped player: the hooks do nothing */"):]
+        self.assertIn("static inline bool player_ui_test_achievements_from_files(void) "
+                      "{ return false; }", shipped)
+        for op in ("read", "write", "delete"):
+            wrapper = main[main.index(f"static bool player_ach_credential_{op}("):]
+            wrapper = wrapper[:wrapper.index("\n}\n")]
+            self.assertIn("return PLAYER_UI_TEST_BUILD", wrapper)
+            self.assertIn(f"player_ui_test_credential_{op}(", wrapper)
+            self.assertIn(f"nk_platform_credential_{op}(k_ach_credential_target", wrapper)
+        self.assertEqual(len(re.findall(r"\bnk_platform_credential_(?:read|write|delete)\(", main)),
+                         3)
         # The queue is one account's, so the user's Sign out discards what is still waiting
         # (nk_ach_sign_out) and rewrites the file; only the switch turned off keeps the records.
         sign_out = main[main.index("static void player_achievements_end_account"):
@@ -2537,8 +2638,10 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # A Sign out that waited for a sign-in's answer ends the account by the credential
         # delete's own result: a token still stored keeps its account's records.
         self.assertNotIn("(void)nk_platform_credential_delete(k_ach_credential_target)", main)
+        self.assertNotIn("(void)player_ach_credential_delete()", main)
         self.assertNotIn("player_achievements_end_account(run, true)", main)
-        self.assertEqual(main.count("nk_platform_credential_delete(k_ach_credential_target))"), 2)
+        self.assertEqual(
+            main.count("player_achievements_end_account(run, player_ach_credential_delete());"), 2)
         # Turning the switch off completes a pending Sign out instead of cancelling it.
         action = main[main.index("static void player_achievements_settings_action(PlayerRun *run, "
                                  "PlayerUiSettingsOp op) {"):]
@@ -2870,6 +2973,39 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
 # passes the native one from the click.
 CHEAT_DB_HOST = "raw.githubusercontent.com"
 CHEAT_DB_SOURCES_PATH = "Jstar269/nakagawa-recomp/main/assets/cheat_db_sources.json"
+
+
+class TestNewsEgress(unittest.TestCase):
+    def test_player_news_get_has_no_body_or_identifier(self) -> None:
+        main = (REPO_ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        self.assertRegex(main, r'package_builder_native_transport_request\(\s*options,\s*url,\s*'
+                               r'NK_NEWS_HOST,\s*"GET",\s*NULL,\s*NULL,\s*0u,\s*response\)')
+        self.assertIn("PackageHttpOptions options = {NK_NEWS_USER_AGENT, job->cancel};", main)
+        self.assertIn("job->transport = player_news_native_get;", main)
+        strings = (REPO_ROOT / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+        self.assertIn('NK_UI_EN_SETTINGS_SHOW_NEWS "Show news"', strings)
+        self.assertIn("Reads news from raw.githubusercontent.com "
+                      "when you open About. Nothing about you is sent.", strings)
+
+    def test_news_uses_only_the_documented_get(self) -> None:
+        header = (REPO_ROOT / "src/player/news.h").read_text(encoding="utf-8")
+        impl = (REPO_ROOT / "src/player/news.c").read_text(encoding="utf-8")
+        host = re.findall(r'^#define NK_NEWS_HOST\s+"([^"]+)"$', header, re.M)
+        self.assertEqual(host, ["raw.githubusercontent.com"])
+        self.assertEqual(re.findall(r'^#define NK_NEWS_USER_AGENT\s+"([^"]+)"$', header, re.M),
+                         ["NakagawaRecomp/News"])
+        path = "/Jstar269/nakagawa-recomp/main/assets/news.json"
+        self.assertEqual(re.findall(r'^#define NK_NEWS_URL\s+"https://"\s+NK_NEWS_HOST\s+"([^"]+)"$',
+                                    header, re.M), [path])
+        self.assertEqual(re.findall(r'\b(?:[\w-]+\.)+[a-zA-Z]{2,}\b', header),
+                         [host[0], "news.json"])
+        self.assertIsNone(NETWORK_EGRESS_PATTERN.search(impl))
+        self.assertIn("transport(ctx, NK_NEWS_URL, NK_NEWS_HOST, &response)", impl)
+        self.assertIn("PackageHttpOptions options = {NK_NEWS_USER_AGENT, NULL}", impl)
+        setup = (REPO_ROOT / "docs/SETUP.md").read_text(encoding="utf-8")
+        network = setup.split("### Network use", 1)[1].split("\n### ", 1)[0]
+        for value in ("Show news", "https://" + host[0] + path, "NakagawaRecomp/News"):
+            self.assertIn(value, network)
 
 
 class TestCheatDatabaseEgress(unittest.TestCase):

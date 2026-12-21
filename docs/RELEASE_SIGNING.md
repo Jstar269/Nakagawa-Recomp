@@ -68,8 +68,8 @@ ID, then one base64 line.
 The Makefile and `CMakeLists.txt` read them at build time and compile their key lines into the player as
 `NK_UPDATE_SIGNING_KEY` and `NK_UPDATE_SIGNING_KEY_PQ`. The files are the only input, so two builds of one
 commit carry the same keys. A file that is there but is not a minisign public key of its kind stops the build
-("is not a minisign public key"), and so does one file without the other ("committed together or not at
-all").
+("is not a minisign public key"; for the SLH-DSA file the Makefile says "is not a minisign 2 SLH-DSA public
+key"), and so does one file without the other ("committed together or not at all").
 
 Until the owner commits both files, the build carries no key. Such a player still checks for updates and shows
 the newer version, but says "This build can't check update signatures" and offers only the release page; a
@@ -148,11 +148,11 @@ old one.
 
 - **Planned change.** Make the new key pair as above and commit the new `.pub`. The first release built with
   the new key is signed with the **old** key, so installed players can download it; every release after it is
-  signed with the new key. Players older than that release see "Signed With Another Key" for later releases
+  signed with the new key. Players older than that release see "Signed with another key" for later releases
   and are sent to the release page, so keep the changeover release as the newest one for a while before
   publishing the next.
 - **Lost key or password.** Make a new key pair, commit it and sign the next release with it. Installed players
-  refuse that release ("Signed With Another Key") and offer its release page, so users download it by hand once.
+  refuse that release ("Signed with another key") and offer its release page, so users download it by hand once.
   Say so in the release notes.
 - **Leaked key.** Do the same as for a lost key, and also publish a security advisory naming the leaked key ID.
   A leaked key alone does not let anyone sign an update the player accepts, because the other key's signature
@@ -277,7 +277,7 @@ keytool -list -v -keystore nakagawa-android.keystore -alias nakagawa
    [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#the-release-apk), and copy it, and nothing
    else, to the offline machine.
 2. Sign it there with `apksigner` from the Android SDK's build-tools, which asks for the passwords
-   and picks the signature schemes from the APK's minimum API level. For API 29, build-tools
+   and picks the signature schemes from the APK's minimum API level. For API 30, build-tools
    37.0.0's `apksigner` writes a v3 signature alone, which every device the app installs on reads:
 
    ```powershell

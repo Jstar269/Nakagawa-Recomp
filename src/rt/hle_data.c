@@ -11,6 +11,7 @@
  * the /DATA/FONT list. Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "nk_psp_keystore.h"
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "ge_scene.h"
 #include "nk_memstick_layout.h"   /* the saves claims record (#2744) */
@@ -268,6 +269,20 @@ static void (*s_data_test_archive_walk_hook)(const wchar_t *dir);
  * root from one whose final path could not be read; and a switch that makes that query fail. */
 static int s_data_test_loose_refusal;
 static int s_data_test_fail_final_path;
+/* Windows archive discovery's opens (#4813): a pause inside each open, so a test can see
+ * opens overlap, and the most opens seen in flight at once. */
+#ifdef _WIN32
+static int s_data_test_open_pace_ms;
+static volatile LONG s_data_test_opens_active;
+static volatile LONG s_data_test_opens_peak;
+static int s_data_test_open_threads;        /* 0: chosen from the processor count */
+static int s_data_test_fail_parallel_open;  /* 1-based slot a parallel open reports as out of memory */
+static int s_data_test_fail_helper_start;   /* 1: no helper thread starts */
+static long s_data_test_helpers_started;    /* helpers the last parallel open started */
+static long s_data_test_retry_held;         /* archives still held when one-at-a-time took over; -1 none */
+static long s_data_test_retry_mounts;       /* mounts in the index when it took over */
+static long s_data_test_retry_capacity;     /* mount and index slots allocated when it took over */
+#endif
 #endif
 /* Per-phase wall time of the one-time index preparation, reported on one stderr line in
  * every build. The developer route has measured 77-270 s here on a real ~59k-file tree
@@ -1039,6 +1054,161 @@ static int archive_unpack_folder_skipped(const wchar_t *child) {
     return skipped;
 }
 
+/* Discovery opens every archive before the guest starts. Microsoft Defender scans a file
+ * it holds no current verdict for when it is opened, which after a definition update or a
+ * restart cost about 10 ms per archive on the reference PC (an NVMe SSD, the bytes already
+ * in the system cache) against 0.2-0.5 ms with a verdict: 13-25 s for the 2354 archives
+ * of a staged Hot Shots Tennis, opened one at a time. Those scans run side by side, so
+ * discovery opens the archives on several threads (8 threads: 2.4 ms each, 16: 1.5 ms)
+ * and then mounts them on this thread in the sorted order, one by one, exactly as the
+ * single-threaded loop did: the index, its precedence and the refusal on a bad archive
+ * are the same (#4813). Below ARCHIVE_OPEN_PARALLEL_MIN archives a thread costs more than
+ * it saves. From the first archive in sorted order whose parallel open failed, every
+ * archive opened ahead of it is closed and the rest are mounted one at a time as the loop
+ * before #4813 did, holding only the earlier mounts. If instead adding an opened archive
+ * to the index failed, the index may have grown before the failure, so it is emptied and
+ * every archive is mounted again by that loop from the first. Either way a failure that
+ * came only from several parses holding memory at once does not refuse an archive set
+ * that loop accepted, and a bad archive fails again and is refused with the same message. */
+#define ARCHIVE_OPEN_PARALLEL_MIN 32u
+#define ARCHIVE_OPEN_THREADS_MAX 16u
+
+typedef struct {
+    const ArchiveCandidate *candidates;
+    size_t count;
+    NkXbArchive *archives;
+    NkResult *results;
+    volatile LONG next;
+} ArchiveOpenJob;
+
+static NkResult archive_open_one(const char *path, NkXbArchive *archive) {
+#ifdef SR_HLE_THREAD_SELFTEST
+    LONG active = InterlockedIncrement(&s_data_test_opens_active);
+    for (LONG peak = InterlockedCompareExchange(&s_data_test_opens_peak, 0, 0); active > peak;
+         peak = InterlockedCompareExchange(&s_data_test_opens_peak, 0, 0)) {
+        if (InterlockedCompareExchange(&s_data_test_opens_peak, active, peak) == peak) break;
+    }
+    if (s_data_test_open_pace_ms > 0) sr_host_sleep_ms(s_data_test_open_pace_ms);
+#endif
+    NkResult result = nk_xb_open_file_lazy(path, false, NULL, archive, NULL, 0);
+#ifdef SR_HLE_THREAD_SELFTEST
+    InterlockedDecrement(&s_data_test_opens_active);
+#endif
+    return result;
+}
+
+static void archive_open_drain(ArchiveOpenJob *job) {
+    for (;;) {
+        LONG claimed = InterlockedIncrement(&job->next) - 1;
+        if (claimed < 0 || (size_t)claimed >= job->count) return;
+#ifdef SR_HLE_THREAD_SELFTEST
+        if (s_data_test_fail_parallel_open == claimed + 1) {
+            job->results[claimed] = NK_ERROR_OUT_OF_MEMORY;
+            continue;
+        }
+#endif
+        job->results[claimed] =
+            archive_open_one(job->candidates[claimed].path, &job->archives[claimed]);
+    }
+}
+
+/* _beginthreadex, not CreateThread: the opens run C runtime file and allocation code. */
+static unsigned __stdcall archive_open_worker(void *arg) {
+    archive_open_drain((ArchiveOpenJob *)arg);
+    return 0u;
+}
+
+#ifdef SR_HLE_THREAD_SELFTEST
+static void archive_test_note_takeover(const SrArchiveVfs *vfs, const NkXbArchive *archives,
+                                       size_t count) {
+    long held = 0;
+    for (size_t i = 0; i < count; i++) held += archives[i].entries != NULL;
+    s_data_test_retry_held = held;
+    s_data_test_retry_mounts = (long)vfs->mount_count;
+    s_data_test_retry_capacity = (long)(vfs->mount_capacity + vfs->index_capacity);
+}
+#endif
+
+/* Mount the sorted candidates into an empty index: 1 when all mounted, 0 after the first
+ * that failed (in sorted order, as before), -1 when the caller is to mount them all one at
+ * a time (the parallel open could not be set up, or the index was emptied after a failed
+ * mount). Every archive opened and not mounted is closed. */
+static int archive_mount_parallel(SrArchiveVfs *vfs, const ArchiveCandidate *candidates,
+                                  size_t count) {
+    if (count < ARCHIVE_OPEN_PARALLEL_MIN || count > (size_t)LONG_MAX) return -1;
+    if (vfs->mount_count != 0u || vfs->index_count != 0u) return -1;
+    DWORD processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    size_t threads = processors > 1u ? (size_t)processors : 1u;
+    if (threads > ARCHIVE_OPEN_THREADS_MAX) threads = ARCHIVE_OPEN_THREADS_MAX;
+    if (threads > count / 4u) threads = count / 4u;
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_data_test_open_threads > 0) threads = (size_t)s_data_test_open_threads;
+    if (threads > ARCHIVE_OPEN_THREADS_MAX) threads = ARCHIVE_OPEN_THREADS_MAX;
+#endif
+    if (threads < 2u) return -1;
+    NkXbArchive *archives = (NkXbArchive *)calloc(count, sizeof(*archives));
+    NkResult *results = (NkResult *)calloc(count, sizeof(*results));
+    HANDLE handles[ARCHIVE_OPEN_THREADS_MAX];
+    if (!archives || !results) {
+        free(archives);
+        free(results);
+        return -1;
+    }
+    ArchiveOpenJob job = { candidates, count, archives, results, 0 };
+    size_t started = 0;
+    for (size_t i = 0; i + 1u < threads; i++) {
+        uintptr_t handle = 0;
+#ifdef SR_HLE_THREAD_SELFTEST
+        if (!s_data_test_fail_helper_start)
+#endif
+            handle = _beginthreadex(NULL, 0u, archive_open_worker, &job, 0u, NULL);
+        if (!handle) break;   /* fewer helpers: this thread drains the rest */
+        handles[started++] = (HANDLE)handle;
+    }
+    archive_open_drain(&job);
+    if (started) WaitForMultipleObjects((DWORD)started, handles, TRUE, INFINITE);
+    for (size_t i = 0; i < started; i++) CloseHandle(handles[i]);
+#ifdef SR_HLE_THREAD_SELFTEST
+    s_data_test_helpers_started = (long)started;
+#endif
+    size_t first_failed = 0;
+    int mount_failed = 0;
+    for (; first_failed < count; first_failed++) {
+        size_t i = first_failed;
+        if (results[i] != NK_OK) break;
+        /* On failure this closes the archive and leaves the entries as they were. */
+        if (sr_archive_vfs_mount_opened(vfs, &archives[i], candidates[i].variant) != NK_OK) {
+            mount_failed = 1;
+            break;
+        }
+    }
+    for (size_t i = first_failed; i < count; i++) {
+        if (results[i] == NK_OK) nk_xb_close(&archives[i]);
+    }
+    if (mount_failed) {
+        size_t max_cache_bytes = vfs->max_cache_bytes;
+        size_t max_cache_entries = vfs->max_cache_entries;
+        sr_archive_vfs_destroy(vfs);
+        (void)sr_archive_vfs_configure(vfs, max_cache_bytes, max_cache_entries);
+    }
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (first_failed < count) archive_test_note_takeover(vfs, archives, count);
+#endif
+    free(archives);
+    free(results);
+    if (mount_failed) return -1;
+    for (size_t i = first_failed; i < count; i++) {
+        NkResult result = sr_archive_vfs_mount_file(vfs, candidates[i].path, false,
+                                                    candidates[i].variant, NULL);
+        if (result != NK_OK) {
+            fprintf(stderr, "host_data: archive mount failed for %s (%d); refusing archive route\n",
+                    candidates[i].path, (int)result);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int archive_data_discover(const wchar_t *root, SrArchiveVfs *vfs,
                                  size_t *archive_count_out) {
     if (!root || !vfs || !archive_count_out) return -1;
@@ -1151,7 +1321,9 @@ static int archive_data_discover(const wchar_t *root, SrArchiveVfs *vfs,
     free(stack);
     if (ok && found && candidate_count != 0u) {
         qsort(candidates, candidate_count, sizeof(*candidates), archive_candidate_cmp);
-        for (size_t i = 0; i < candidate_count; i++) {
+        int parallel = archive_mount_parallel(vfs, candidates, candidate_count);
+        if (parallel == 0) ok = 0;
+        for (size_t i = 0; parallel < 0 && i < candidate_count; i++) {
             NkResult result = sr_archive_vfs_mount_file(
                 vfs, candidates[i].path, false, candidates[i].variant, NULL);
             if (result != NK_OK) {
@@ -2064,11 +2236,65 @@ int sr_hle_test_data_key_seen(const char *key_prefix) {
     return 0;
 }
 
+/* Windows archive discovery's opens (#4813): pace each open by `ms`, and the most opens
+ * seen in flight at once since the last reset (-1 on POSIX, which opens them in turn). */
+void sr_hle_test_data_archive_open_pace(int ms) {
+#ifdef _WIN32
+    s_data_test_open_pace_ms = ms;
+#else
+    (void)ms;
+#endif
+}
+/* Force the number of threads Windows discovery opens archives on (0: automatic, 1: one at a
+ * time), and make the parallel open of the 1-based `slot` report out of memory (0: none). */
+void sr_hle_test_data_archive_open_threads(int threads, int fail_slot) {
+#ifdef _WIN32
+    s_data_test_open_threads = threads;
+    s_data_test_fail_parallel_open = fail_slot;
+#else
+    (void)threads;
+    (void)fail_slot;
+#endif
+}
+/* Start no helper thread (`no_helpers`). */
+void sr_hle_test_data_archive_open_faults(int no_helpers) {
+#ifdef _WIN32
+    s_data_test_fail_helper_start = no_helpers;
+#else
+    (void)no_helpers;
+#endif
+}
+/* The helpers the last parallel open started, and, when the one-at-a-time mount took over,
+ * how many archives it still held and how many mounts and allocated mount and index slots
+ * the index had (each -1 when it did not take over; all -1 on POSIX). */
+void sr_hle_test_data_archive_open_stats(long *helpers_started, long *retry_held,
+                                         long *retry_mounts, long *retry_capacity) {
+#ifdef _WIN32
+    if (helpers_started) *helpers_started = s_data_test_helpers_started;
+    if (retry_held) *retry_held = s_data_test_retry_held;
+    if (retry_mounts) *retry_mounts = s_data_test_retry_mounts;
+    if (retry_capacity) *retry_capacity = s_data_test_retry_capacity;
+#else
+    if (helpers_started) *helpers_started = -1;
+    if (retry_held) *retry_held = -1;
+    if (retry_mounts) *retry_mounts = -1;
+    if (retry_capacity) *retry_capacity = -1;
+#endif
+}
+long sr_hle_test_data_archive_opens_peak(void) {
+#ifdef _WIN32
+    return (long)InterlockedCompareExchange(&s_data_test_opens_peak, 0, 0);
+#else
+    return -1;
+#endif
+}
+
 void sr_hle_test_data_reset(int pace_ms) {
     sr_asset_index_destroy(&s_data_index);
     sr_asset_index_init(&s_data_index);
     sr_archive_vfs_destroy(&s_archive_vfs);
     sr_archive_vfs_init(&s_archive_vfs);
+    sr_archive_vfs_test_fail_adopt(0);
     free(s_data_root_utf8);
     s_data_root_utf8 = NULL;
     data_loose_roots_clear();
@@ -2084,6 +2310,18 @@ void sr_hle_test_data_reset(int pace_ms) {
     s_data_test_archive_walk_hook = NULL;
     s_data_test_loose_refusal = 0;
     s_data_test_fail_final_path = 0;
+#ifdef _WIN32
+    s_data_test_open_pace_ms = 0;
+    s_data_test_opens_active = 0;
+    s_data_test_opens_peak = 0;
+    s_data_test_open_threads = 0;
+    s_data_test_fail_parallel_open = 0;
+    s_data_test_fail_helper_start = 0;
+    s_data_test_helpers_started = 0;
+    s_data_test_retry_held = -1;
+    s_data_test_retry_mounts = -1;
+    s_data_test_retry_capacity = -1;
+#endif
     memset(s_data_test_phase_ms, 0, sizeof(s_data_test_phase_ms));
 }
 
@@ -2465,7 +2703,7 @@ void sr_hle_test_saves_claims_reset(void) {
  * without PSP_O_TRUNC. PSP_O_EXCL without PSP_O_CREAT opens the existing file. */
 static uint32_t io_open_exclusive_existing(const char *path) {
     if (data_io_log_on())
-        fprintf(stderr, "sceIoOpen: %s exists; PSP_O_CREAT|PSP_O_EXCL answers EEXIST\n", path);
+        nk_guest_log("sceIoOpen: %s exists; PSP_O_CREAT|PSP_O_EXCL answers EEXIST\n", path);
     return 0x80010011u;
 }
 
@@ -2537,7 +2775,7 @@ int io_restore_truncated_gap(Fd *f) {
 static uint32_t io_open_read_only_create_boundary(const char *path) {
     static atomic_flag reported = ATOMIC_FLAG_INIT;
     if (!atomic_flag_test_and_set_explicit(&reported, memory_order_acq_rel))
-        fprintf(stderr,
+        nk_guest_log(
                 "SEMANTIC_BOUNDARY: IO_OPEN_READ_ONLY_CREATE: sceIoOpen(%s) with PSP_O_CREAT and "
                 "without write access, in a case no PSP cell measures (an existing fatms0: file, "
                 "PSP_O_APPEND, PSP_O_TRUNC on a missing file, PSP_O_EXCL on an existing file or "
@@ -2554,7 +2792,7 @@ static uint32_t io_open_read_only_create_boundary(const char *path) {
 static uint32_t io_open_trunc_boundary(const char *path) {
     static atomic_flag reported = ATOMIC_FLAG_INIT;
     if (!atomic_flag_test_and_set_explicit(&reported, memory_order_acq_rel))
-        fprintf(stderr,
+        nk_guest_log(
                 "SEMANTIC_BOUNDARY: IO_OPEN_TRUNC_UNMEASURED: sceIoOpen(%s) with PSP_O_TRUNC "
                 "without write access or with PSP_O_APPEND, in a case no PSP cell measures, is "
                 "not supported yet (0x80010086)\n", path);
@@ -2579,7 +2817,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
     /* PSP flags: WRONLY=2, RDWR=3, APPEND=0x100, CREAT=0x200, TRUNC=0x400. */
     if (!path) return 0x80010016u;
     if (data_io_log_on())
-        fprintf(stderr, "HLE_IoOpen: opening '%s' flags=0x%x\n", path, flags);
+        nk_guest_log("HLE_IoOpen: opening '%s' flags=0x%x\n", path, flags);
     IoRawDevicePath raw_device = io_raw_device_path(path);
     if (raw_device != IO_RAW_DEVICE_NONE && flags != 0x00000001u &&
         flags != 0x000f0001u)
@@ -2756,7 +2994,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
          * append and read-only streams on their existing policy. */
         const int write_counted = fp && (writing || creating) && !(flags & 0x0100u);
         if (write_counted && setvbuf(fp, NULL, _IONBF, 0u) != 0) {
-            fprintf(stderr, "sceIoOpen: cannot configure counted host writes: %s\n", path);
+            nk_guest_log("sceIoOpen: cannot configure counted host writes: %s\n", path);
             fclose(fp);
             return 0x80010005u;
         }
@@ -2777,7 +3015,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                  * other refusal keeps its code. */
                 if (open_status == SR_CD_INVALID_PATH && sr_cd_ms0_guest_has_dos_device(path))
                     return 0x80010002u;
-                fprintf(stderr, "sceIoOpen: contained Memory Stick path refused (%s): %s\n",
+                nk_guest_log("sceIoOpen: contained Memory Stick path refused (%s): %s\n",
                         path, sr_cd_status_name(open_status));
                 return ms0_posix_psp_error(open_status);
             }
@@ -2792,7 +3030,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                     uint32_t loose_size = 0;
                     int loose_result = data_loose_file_open(key, &loose, &loose_size);
                     if (loose_result < 0) {
-                        fprintf(stderr, "host_data: loose override is unsafe for %s\n", path);
+                        nk_guest_log("host_data: loose override is unsafe for %s\n", path);
                         free(key);
                         return 0x80010005;
                     }
@@ -2801,7 +3039,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                         s_fds[slot].size = loose_size; s_fds[slot].off = 0;
                         s_fds[slot].writable = writing || creating;
                         s_fds[slot].on_umd = 1;
-                        if (data_io_log_on()) fprintf(stderr, "Open(%s) -> loose archive override size=%u\n",
+                        if (data_io_log_on()) nk_guest_log("Open(%s) -> loose archive override size=%u\n",
                                                         path, (unsigned)loose_size);
                         free(key);
                         return (uint32_t)slot;
@@ -2818,12 +3056,12 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                 if (dfp) {
                     uint32_t actual_size = 0;
                     if (!sr_stream_size_u32(dfp, &actual_size)) {
-                        fprintf(stderr, "host_data: indexed asset size is unavailable or exceeds guest limit for %s\n",
+                        nk_guest_log("host_data: indexed asset size is unavailable or exceeds guest limit for %s\n",
                                 path);
                         fclose(dfp);
                         return 0x80010005;
                     }
-                    if (data_io_log_on()) fprintf(stderr, "Open(%s) -> data-root %s size=%u\n",
+                    if (data_io_log_on()) nk_guest_log("Open(%s) -> data-root %s size=%u\n",
                                                     path, entry->host, (unsigned)actual_size);
                     s_fds[slot].used = 1; s_fds[slot].host = dfp; s_fds[slot].lba = 0;
                     s_fds[slot].size = actual_size;
@@ -2835,7 +3073,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                 /* An indexed extracted asset must not silently fall through to an
                  * unrelated ISO or synthetic host path.  Enumeration was complete;
                  * an access-time open failure is a hard, attributed VFS error. */
-                fprintf(stderr, "host_data: indexed asset open failed for %s (errno=%d)\n",
+                nk_guest_log("host_data: indexed asset open failed for %s (errno=%d)\n",
                         path, errno);
                 if (in_iso) goto from_iso;
                 return 0x80010002;
@@ -2854,7 +3092,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                         s_fds[slot].archive_mount = archive_file.mount_index;
                         s_fds[slot].archive_entry = archive_file.entry_index;
                         s_fds[slot].on_umd = 1;
-                        if (data_io_log_on()) fprintf(stderr, "Open(%s) -> XB member size=%u\n",
+                        if (data_io_log_on()) nk_guest_log("Open(%s) -> XB member size=%u\n",
                                                         path, (unsigned)archive_file.size);
                         free(key);
                         return (uint32_t)slot;
@@ -2863,21 +3101,21 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                 }
             }
             if (in_iso) goto from_iso;
-            fprintf(stderr, "sceIoOpen: not found: %s\n", path);
+            nk_guest_log("sceIoOpen: not found: %s\n", path);
             return 0x80010002;
         }
         /* Count an append's progress at fwrite, before a later flush can hide
          * an accepted prefix. Ordinary files keep their existing stream policy. */
         if ((writing || creating) && (flags & 0x0100u) &&
             setvbuf(fp, NULL, _IONBF, 0u) != 0) {
-            fprintf(stderr, "sceIoOpen: cannot configure counted append: %s\n", path);
+            nk_guest_log("sceIoOpen: cannot configure counted append: %s\n", path);
             fclose(fp);
             return 0x80010005u;
         }
         uint32_t host_size = 0;
         if (!sr_stream_size_u32(fp, &host_size)) {
             fclose(fp);
-            fprintf(stderr, "sceIoOpen: host file size is unavailable or exceeds guest limit: %s\n",
+            nk_guest_log("sceIoOpen: host file size is unavailable or exceeds guest limit: %s\n",
                     path);
             return 0x80010005;
         }
@@ -2887,7 +3125,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
             truncated_bytes = io_truncate_keeping_bytes(fp, host_size);
             if (!truncated_bytes) {
                 fclose(fp);
-                fprintf(stderr, "sceIoOpen: PSP_O_TRUNC failed on the host file: %s\n", path);
+                nk_guest_log("sceIoOpen: PSP_O_TRUNC failed on the host file: %s\n", path);
                 return 0x80010005;
             }
             host_size = 0;
@@ -3021,11 +3259,11 @@ static int hle_enhancement_attach(int slot, const char *path, uint32_t flags) {
         f->off = 0;
         entry->served = 1;
         if (data_io_log_on())
-            fprintf(stderr, "Open(%s) -> enhancement data file size=%u\n", path, entry->size);
+            nk_guest_log("Open(%s) -> enhancement data file size=%u\n", path, entry->size);
         free(key);
         return 1;
     }
-    fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: %s (%s) does not hold the stock bytes the "
+    nk_guest_log("ENHANCEMENT_DATA_MISMATCH: %s (%s) does not hold the stock bytes the "
                     "enhancement package rewrites\n",
             path, read_ok ? "digest differs" : "read failed");
     free(key);
@@ -3167,38 +3405,22 @@ static uint32_t io_ms0_file_ioctl_boundary(uint32_t cmd, int asynchronous) {
 static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen,
                                    uint32_t out, uint32_t outlen, int asynchronous);
 
-/* Whether the PGD setup (ioctl 0x04100001) may go on to the descriptor: the backend reports its
- * keys available. Every public build links pgd_unavailable.c, so the checks after this one are
- * reached only through the selftest seam below, which answers "available" and nothing else: no
- * key, no backend call. */
-#ifdef SR_HLE_THREAD_SELFTEST
-static int s_test_pgd_keys_available;
-void sr_hle_test_set_pgd_keys_available(int available) { s_test_pgd_keys_available = available; }
-#endif
-static int pgd_setup_keys_available(void) {
-#ifdef SR_HLE_THREAD_SELFTEST
-    if (s_test_pgd_keys_available) return 1;
-#endif
-    return sr_pgd_keys_available();
-}
-
-#ifdef SR_HLE_THREAD_SELFTEST
-/* Test-only count of PGD header reads from a host file, so a test can tell that a setup with
- * no host file read nothing. */
-static unsigned s_test_pgd_host_header_reads;
-unsigned sr_hle_test_pgd_host_header_reads(void) { return s_test_pgd_host_header_reads; }
-#endif
-/* The PGD header from the start of a descriptor's host file, its position kept: 1 when all
- * 0x90 bytes were read. */
-static int pgd_read_host_header(FILE *host, uint8_t header[0x90]) {
-#ifdef SR_HLE_THREAD_SELFTEST
-    s_test_pgd_host_header_reads++;
-#endif
-    long save = ftell(host);
-    fseek(host, 0, SEEK_SET);
-    size_t got = fread(header, 1, 0x90, host);
-    if (save >= 0) fseek(host, save, SEEK_SET);
-    return got == 0x90;
+/* Every PGD setup failure, a failed MAC or a wrong key included, reaches the guest as the
+ * invalid-header error, as PPSSPP's sceIoIoctl does (PPSSPP-derived, not PSP-measured). The
+ * named SEMANTIC_BOUNDARY line keeps the distinct cause. */
+static uint32_t pgd_setup_error(SrPgdError cause, int asynchronous) {
+    static const char *const names[SR_PGD_ERROR_COUNT] = {
+        "PGD_HEADER_INVALID", "PGD_MAC_MISMATCH", "PGD_KEY_WRONG", "PGD_TRUNCATED",
+        "PGD_CONTEXT_REQUIRED", "PGD_SETUP_UNAVAILABLE", "PGD_DISC_REQUIRED", "PGD_KEY_INVALID",
+        "EDATA_NOT_DATA", "EDATA_SOURCE_UNSUPPORTED"
+    };
+    static atomic_uint reported;
+    const uint32_t error = 0x80510204u;
+    unsigned bit = 1u << cause;
+    if (!(atomic_fetch_or_explicit(&reported, bit, memory_order_relaxed) & bit))
+        fprintf(stderr, "SEMANTIC_BOUNDARY: %s: %s command 0x04100001 (0x%08x)\n",
+                names[cause], asynchronous ? "sceIoIoctlAsync" : "sceIoIoctl", error);
+    return error;
 }
 
 /* sceIoIoctl (NID 0x63632449): device control on an open fd. First hit live
@@ -3206,9 +3428,7 @@ static int pgd_read_host_header(FILE *host, uint8_t header[0x90]) {
  * takes the save-read path). Reference semantics: PPSSPP Core/HLE/sceIo.cpp
  * __IoIoctl (pinned sparse clone, optional local reverse-engineering notes).
  * Implements the plain-file
- * command set the flat Fd model supports 1:1; the PGD/DRM trio implements only
- * the "file is not actually encrypted" path (PPSSPP proceeds identically for
- * plaintext files, and retail HST savedata is plaintext). Unknown commands
+ * command set and PGD setup at the start of a disc member. Unknown commands
  * print one loud line per unique cmd and return FUNCTION_NOT_SUPPORTED
  * (0x80010086) exactly like the reference fallback. */
 uint32_t h_io_ioctl_args(uint32_t fd, uint32_t cmd, uint32_t in,
@@ -3288,7 +3508,7 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
     }
     case 0x01020006:  /* get start sector (ISO-backed fds; host files report 0) */
         if (!out || outlen < 4) return 0x80010016;
-        MEM_W32(out, f->host ? 0u : f->lba);
+        MEM_W32(out, f->host ? 0u : iso_physical_lba(f->lba));
         return 0;
     case 0x01020007:  /* get file size, written as 64-bit */
         if (!out || outlen < 8) return 0x80010016;
@@ -3318,35 +3538,31 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
         MEM_W32(out, f->off);
         return 0;
     case 0x04100001: { /* PGD protected-file setup */
-        if (!in || inlen < 16u) return 0x80510204u;
-        if (!pgd_setup_keys_available()) {
-            static atomic_flag announced = ATOMIC_FLAG_INIT;
-            if (!atomic_flag_test_and_set_explicit(&announced, memory_order_relaxed)) {
-                fprintf(stderr,
-                        "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: %s command "
-                        "0x04100001 requires a PGD backend and valid key context (0x80510204)\n",
-                        asynchronous ? "sceIoIoctlAsync" : "sceIoIoctl");
-            }
-            return 0x80510204u; /* SCE_ERROR_PGD_INVALID_HEADER */
-        }
-        if (!f->host) return 0x80510204u;
-        uint8_t vkey[16];
-        for (int i = 0; i < 16; i++) vkey[i] = (uint8_t)MEM_R8(in + (uint32_t)i);
-        uint8_t header[0x90];
-        if (!pgd_read_host_header(f->host, header)) return 0x80510204;
-        SrPgd *p = sr_pgd_open(header, vkey);
-        if (!p) {
-            /* Wrong key, corrupt header, or a DRM type that needs a per-console
-             * fuse key. Fail exactly like before so the game streams from UMD. */
-            fprintf(stderr, "sceIoIoctl: fd=%u PGD open failed; game will stream from UMD\n", fd);
-            return 0x80510204;  /* SCE_ERROR_PGD_INVALID_HEADER */
-        }
-        if (f->pgd) sr_pgd_free(f->pgd);
+        if (!in || inlen != 16u || !sr_guest_span_readable(in, 16u))
+            return pgd_setup_error(SR_PGD_KEY_INVALID, asynchronous);
+        if (!sr_pgd_keys_available())
+            return pgd_setup_error(SR_PGD_SETUP_UNAVAILABLE, asynchronous);
+        /* on_umd includes host replacements and archives for drive timing.
+         * Only an actual ISO member can supply PGD ciphertext. */
+        if (!f->on_umd || f->host || f->archive_vfs || f->enhancement_data ||
+            f->flash0 || f->raw_umd || f->kind != FD_KIND_FILE)
+            return pgd_setup_error(SR_PGD_DISC_REQUIRED, asynchronous);
+        uint8_t header[0x90], vkey[16];
+        uint32_t size = f->pgd ? sr_pgd_member_size(f->pgd) : f->size;
+        if (size < sizeof(header) || iso_read(f->lba, 0, header, sizeof(header)) != sizeof(header))
+            return pgd_setup_error(SR_PGD_TRUNCATED, asynchronous);
+        for (uint32_t i = 0; i < sizeof(vkey); i++) vkey[i] = (uint8_t)MEM_R8(in + i);
+        SrPgdError error;
+        SrPgd *p = sr_pgd_open(header, vkey, size, &error);
+        nk_secure_zero(vkey, sizeof(vkey));
+        if (!p) return pgd_setup_error(error, asynchronous);
+        sr_pgd_free(f->pgd);
         f->pgd = p;
-        f->size = sr_pgd_data_size(p);   /* switch fd to the logical decrypted view */
+        f->size = sr_pgd_data_size(p);
         f->off = 0;
-        fprintf(stderr, "sceIoIoctl: fd=%u PGD decryption active (logical size=%u, block=%u)\n",
-                fd, sr_pgd_data_size(p), sr_pgd_block_size(p));
+        static atomic_flag announced = ATOMIC_FLAG_INIT;
+        if (!atomic_flag_test_and_set_explicit(&announced, memory_order_relaxed))
+            fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: disc PGD setup (0x04100001)\n");
         return 0;
     }
     case 0x04100002:  /* set PGD offset: header is at file offset 0 for this title */
@@ -3368,6 +3584,84 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
         return 0x80010086;  /* SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED */
     }
     }
+}
+
+/* sceNpDrmEdataSetupKey's failures (#5124). Like a PGD setup failure, each reaches the guest as
+ * the invalid-header error, which PPSSPP's sceNpDrmEdataSetupKey passes on from the PGD ioctl
+ * (PPSSPP-derived, not PSP-measured), and is named once per cause. */
+static uint32_t edata_setup_error(SrPgdError cause) {
+    static const char *const names[SR_PGD_ERROR_COUNT] = {
+        "EDATA_HEADER_INVALID", "EDATA_MAC_MISMATCH", "EDATA_KEY_WRONG", "EDATA_TRUNCATED",
+        "EDATA_CONTEXT_REQUIRED", "EDATA_SETUP_UNAVAILABLE", "EDATA_DISC_REQUIRED",
+        "EDATA_KEY_INVALID", "EDATA_NOT_DATA", "EDATA_SOURCE_UNSUPPORTED"
+    };
+    static atomic_uint reported;
+    const uint32_t error = 0x80510204u;
+    unsigned bit = 1u << cause;
+    if (!(atomic_fetch_or_explicit(&reported, bit, memory_order_relaxed) & bit))
+        fprintf(stderr, "SEMANTIC_BOUNDARY: %s: sceNpDrmEdataSetupKey (0x%08x)\n",
+                names[cause], error);
+    return error;
+}
+
+/* sceNpDrmEdataSetupKey(fd) (#5124): a PSP-EDAT file the game opened is decrypted in memory, the
+ * way a disc PGD file is, and nothing decrypted is written. The file is a 0x90-byte "\0PSPEDAT"
+ * header and then a PGD whose version key comes from its own MAC_70, as PPSSPP's
+ * sceNpDrmEdataSetupKey opens it (the 0x04100002/0x04100001 ioctl pair with no key):
+ * PPSSPP-derived, not PSP-measured. From PPSSPP too: a file without the magic is left as it is
+ * and the call returns 0, and an EDAT needs the game to have set its licensee key first
+ * (0x80550901). Unlike PPSSPP, an EDAT that wraps no PGD stops by name instead of being read
+ * as plain bytes. The ciphertext comes only from the game's own disc member or a Memory Stick
+ * file opened read-only; console-bound PGD stops as EDATA_CONTEXT_REQUIRED. */
+uint32_t hle_io_edata_setup(uint32_t fd, int licensee_key_set) {
+    uint32_t raw_error = hle_io_raw_fd_boundary(fd, IO_RAW_BOUNDARY_IOCTL, "sceNpDrmEdataSetupKey");
+    if (raw_error != 0u) return raw_error;
+    if (!hle_fd_is_file(fd)) return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
+    Fd *f = &s_fds[fd];
+    if (f->kind != FD_KIND_FILE) return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
+    if (f->async.state == IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_ASYNC_BUSY;
+    const int stored_bytes = !f->archive_vfs && !f->enhancement_data && !f->flash0 && !f->raw_umd;
+    const int disc_member = stored_bytes && f->on_umd && !f->host;
+    const int host_file = stored_bytes && f->host;
+    const int memory_stick = host_file && !f->on_umd && strchr(f->guest_path, ':') &&
+                             sr_ms0_classify(f->guest_path, NULL) == SR_MS0_OWNED;
+    /* Only a file stored as it is, on the disc or on the host, can be looked at; anything else
+     * (an archive member, rewritten enhancement data, the font device) is named rather than
+     * guessed to be plain. A host file served in place of a disc member is read for its magic,
+     * but it is not decrypted below. */
+    if (!disc_member && !host_file) return edata_setup_error(SR_PGD_EDATA_SOURCE);
+    /* The stored size, also when an earlier setup left the decrypted view on the descriptor. */
+    const uint32_t stored = f->pgd ? sr_pgd_member_size(f->pgd) : f->size;
+    uint8_t head[SR_EDATA_PROBE_BYTES];
+    if (stored < 8u) return 0u;
+    if (hle_io_pgd_read_at(f, 0u, head, 8u) != 8) return edata_setup_error(SR_PGD_TRUNCATED);
+    if (!sr_pgd_is_edata(head, 8u)) return 0u;
+    if (!licensee_key_set) {
+        static atomic_flag noted = ATOMIC_FLAG_INIT;
+        if (!atomic_flag_test_and_set_explicit(&noted, memory_order_relaxed))
+            fprintf(stderr, "SEMANTIC_BOUNDARY: EDATA_LICENSEE_KEY_UNSET: sceNpDrmEdataSetupKey "
+                            "before sceNpDrmSetLicenseeKey (0x80550901)\n");
+        return 0x80550901u;
+    }
+    if (!disc_member && (!memory_stick || f->writable))
+        return edata_setup_error(SR_PGD_EDATA_SOURCE);
+    if (!sr_pgd_keys_available()) return edata_setup_error(SR_PGD_SETUP_UNAVAILABLE);
+    if (stored < sizeof(head) ||
+        hle_io_pgd_read_at(f, 0u, head, (uint32_t)sizeof(head)) != (int)sizeof(head))
+        return edata_setup_error(SR_PGD_TRUNCATED);
+    SrPgdError error;
+    SrPgd *p = sr_pgd_open_edata(head, stored, NULL, &error);
+    nk_secure_zero(head, sizeof(head));
+    if (!p) return edata_setup_error(error);
+    sr_pgd_free(f->pgd);
+    f->pgd = p;
+    f->size = sr_pgd_data_size(p);
+    f->off = 0;
+    static atomic_flag announced = ATOMIC_FLAG_INIT;
+    if (!atomic_flag_test_and_set_explicit(&announced, memory_order_relaxed))
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: PSP-EDAT setup "
+                        "(sceNpDrmEdataSetupKey)\n");
+    return 0u;
 }
 
 #ifdef SR_HLE_THREAD_SELFTEST

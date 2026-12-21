@@ -2,6 +2,7 @@
 // Copyright (C) 2026 the Nakagawa Recomp authors
 
 #define _POSIX_C_SOURCE 200809L
+#define SR_PERF_HUD_CLIENT 1
 
 #include "recomp.h"
 #include "debug.h"
@@ -109,8 +110,9 @@ static void test_telemetry_lines_are_emitted_whole(void) {
     sr_perf_ge_frontend_profile(SR_PERF_GE_FRONTEND_DRAW_SETUP, 100, 2, 8);
     sr_perf_test_force_report();
     sr_perf_test_set_report_sink(NULL);
-    CHECK(s_report_count == 3,
-          "one telemetry interval emitted %d line units (expected PERF, PERF_ATTRIB, and GE frontend)",
+    CHECK(s_report_count == 4,
+          "one telemetry interval emitted %d line units (expected PERF, PERF_ATTRIB, GE frontend "
+          "and PERF_PACING)",
           s_report_count);
     CHECK(whole_line(0, "PERF vblank_total="),
           "the PERF line was not delivered as one whole newline-terminated string");
@@ -143,9 +145,9 @@ static void test_audio_queue_line(void) {
     sr_perf_audio_queue(SR_PERF_AUDIO_CHANNELS, 1u, 1u, 1);
     sr_perf_test_force_report();
     sr_perf_test_set_report_sink(NULL);
-    CHECK(s_report_count == 4,
+    CHECK(s_report_count == 5,
           "one interval with two pushed channels emitted %d line units (expected PERF, "
-          "PERF_ATTRIB and two PERF_AUDIO)", s_report_count);
+          "PERF_ATTRIB, two PERF_AUDIO and PERF_PACING)", s_report_count);
     CHECK(whole_line(2, "PERF_AUDIO ch=0 ") &&
               strcmp(s_report_lines[2], "PERF_AUDIO ch=0 pushes=1 q_min_ms=50.0 q_max_ms=50.0 "
                                         "underruns=0 starved_ms=0.000\n") == 0,
@@ -160,7 +162,7 @@ static void test_audio_queue_line(void) {
     sr_perf_test_set_report_sink(capture_report_line);
     sr_perf_test_force_report();
     sr_perf_test_set_report_sink(NULL);
-    CHECK(s_report_count == 2, "an interval without pushes emitted %d line units (expected 2)",
+    CHECK(s_report_count == 3, "an interval without pushes emitted %d line units (expected 3)",
           s_report_count);
 }
 
@@ -789,10 +791,38 @@ static void test_files_only_counters(void) {
     CHECK(csv_rows() == rows + 1, "files-only counters wrote a CSV row (%d -> %d)", rows, csv_rows());
 
     set_env("SR_PERF", "0");
+    s_fake_wall_ns = 10000000000ull;
+    sr_perf_test_set_clocks(fake_wall, NULL);
     sr_perf_test_reinit();
     CHECK(!sr_perf_enabled, "SR_PERF=0 keeps the counters off with SR_PERF_CSV set");
+    char updates[64];
+    CHECK(!sr_perf_hud_updates_text(updates, sizeof updates), "no timing package at run start");
+    s_fake_wall_ns += 2000000000ull;
+    sr_perf_hud_publish_updates(1, 1234u);
+    s_fake_wall_ns += 3456000000ull;
     sr_perf_enable_counters();                   /* the HUD toggled on still collects */
     CHECK(sr_perf_enabled, "the HUD toggle turns the counters on under SR_PERF=0");
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 1234  5.456 s"), "elapsed starts before registration and F3");
+    s_fake_wall_ns += 2500000000ull;
+    sr_perf_enable_counters();                   /* F3 on again, no updates in between */
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 1234  7.956 s"), "host time advances without an update");
+    sr_perf_hud_publish_updates(1, UINT32_MAX);
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 4294967295  7.956 s"), "all counter bits, same host time");
+    sr_perf_hud_publish_updates(1, 0u);
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 0  7.956 s"), "real wrap does not restart host time");
+    sr_perf_hud_publish_updates(1, (uint64_t)UINT32_MAX + 1u);   /* the guest's wider count */
+    CHECK(sr_perf_hud_updates_text(updates, sizeof updates) &&
+          !strcmp(updates, "Updates begun 4294967296  7.956 s"), "a count past 32 bits keeps every bit");
+    s_fake_wall_ns = 9999999999ull;
+    CHECK(!sr_perf_hud_updates_text(updates, sizeof updates), "clock before run start cannot underflow");
+    s_fake_wall_ns = 19000000000ull;
+    sr_perf_hud_publish_updates(0, 0u);
+    CHECK(!sr_perf_hud_updates_text(updates, sizeof updates), "unregistration hides the last count");
+    sr_perf_test_set_clocks(NULL, NULL);
 
     /* The attribution lines' text is what tools/vblank_ledger.py parses: a late latch inside a
      * syscall carries its sampled thread, PC and NID, and a collapse drops owed episodes. */
@@ -1356,6 +1386,57 @@ static void test_route_benchmark_windows(void) {
     sr_perf_test_reinit();
 }
 
+/* PERF_PACING (#4815, #4656): the present's parts (acquire, fence waits, queue) with the longest
+ * single call of each, and the VBLANK waits that had a VBLANK owed first. Built from stamps on a
+ * fake clock so the arithmetic is exact; the next interval starts from zero. */
+static void advance_ms(uint64_t whole_ms) { s_fake_wall_ns += whole_ms * 1000000ull; }
+
+static void test_pacing_line(void) {
+    s_fake_wall_ns = 20000000000ull;
+    s_fake_cpu_ns = 1000000000ull;
+    sr_perf_test_set_clocks(fake_wall, fake_cpu);
+    sr_perf_test_reinit();
+    sr_perf_test_set_report_sink(capture_report_line);
+    uint64_t t = sr_perf_now_ns();                 /* the whole present call: 20 ms */
+    uint64_t part = sr_perf_now_ns();
+    advance_ms(3); sr_perf_present_acquire(part);
+    part = sr_perf_now_ns(); advance_ms(5); sr_perf_present_acquire(part);
+    part = sr_perf_now_ns(); advance_ms(7); sr_perf_present_wait(part);
+    part = sr_perf_now_ns(); advance_ms(2); sr_perf_present_wait(part);
+    part = sr_perf_now_ns(); advance_ms(1); sr_perf_present_queue(part);
+    part = sr_perf_now_ns(); advance_ms(4); sr_perf_present_queue(part);
+    advance_ms(1);                                 /* 22 ms in the parts, 1 ms of its own */
+    sr_perf_present_done(t, 1);
+    sr_perf_vblank_wait(0u);                       /* a wait with nothing owed */
+    sr_perf_vblank_wait(1u);                       /* one VBLANK owed first */
+    sr_perf_vblank_wait(3u);                       /* the update overran by whole periods */
+    s_report_count = 0;
+    sr_perf_test_force_report();
+    int at = -1;
+    for (int i = 0; i < s_report_count && i < REPORT_LINES; i++)
+        if (whole_line(i, "PERF_PACING ")) at = i;
+    static const char first[] =
+        "PERF_PACING presents=1 present_ms=23.000 max_present_ms=23.000 acquire_ms=8.000 "
+        "max_acquire_ms=5.000 fence_ms=9.000 max_fence_ms=7.000 queue_ms=5.000 max_queue_ms=4.000 "
+        "vblank_waits=3 owed_waits=2 owed_episodes=4 owed_multi=1 cpu=";
+    CHECK(at >= 0 && strncmp(s_report_lines[at], first, sizeof first - 1u) == 0,
+          "the PERF_PACING line was [%s]", at >= 0 ? s_report_lines[at] : "missing");
+    s_report_count = 0;
+    sr_perf_test_force_report();
+    at = -1;
+    for (int i = 0; i < s_report_count && i < REPORT_LINES; i++)
+        if (whole_line(i, "PERF_PACING ")) at = i;
+    static const char next[] =
+        "PERF_PACING presents=0 present_ms=0.000 max_present_ms=0.000 acquire_ms=0.000 "
+        "max_acquire_ms=0.000 fence_ms=0.000 max_fence_ms=0.000 queue_ms=0.000 max_queue_ms=0.000 "
+        "vblank_waits=0 owed_waits=0 owed_episodes=0 owed_multi=0 cpu=";
+    CHECK(at >= 0 && strncmp(s_report_lines[at], next, sizeof next - 1u) == 0,
+          "the next interval's PERF_PACING line started from zero: [%s]",
+          at >= 0 ? s_report_lines[at] : "missing");
+    sr_perf_test_set_report_sink(NULL);
+    sr_perf_test_set_clocks(NULL, NULL);
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR");
     if (!tmp || !tmp[0]) tmp = getenv("TEMP");
@@ -1368,6 +1449,7 @@ int main(void) {
     test_exec_share();
     test_telemetry_lines_are_emitted_whole();
     test_audio_queue_line();
+    test_pacing_line();
     test_live_history_ring();
     test_live_rows();
     test_live_history_follows_the_report();

@@ -49,6 +49,10 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
     static const SDL_DialogFileFilter apk_filters[] = {
         { "Android app (*.apk)", "apk" }
     };
+    static const SDL_DialogFileFilter android_file_filters[] = {
+        { "Android game files (*.nkandroid)", "nkandroid" },
+        { "All Files (*.*)", "*" }
+    };
     /* The fonts import shows the .pgf files themselves, which a folder picker
        hides, so the user can see they are in the right folder. */
     if (what == PLAYER_HOST_PICK_SAVE || what == PLAYER_HOST_PICK_TEXPACK) {
@@ -62,6 +66,9 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
                                start_folder, false);
     } else if (what == PLAYER_HOST_PICK_APK) {
         SDL_ShowOpenFileDialog(callback, userdata, window, apk_filters, 1,
+                               start_folder, false);
+    } else if (what == PLAYER_HOST_PICK_ANDROID_FILE) {
+        SDL_ShowOpenFileDialog(callback, userdata, window, android_file_filters, 2,
                                start_folder, false);
     } else {
         SDL_ShowOpenFileDialog(callback, userdata, window, disc_filters, 2,
@@ -351,4 +358,87 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
                                                   out_sha256, error, error_size);
     SDL_CloseIO(io);
     return ok;
+}
+
+#if defined(__ANDROID__)
+/* The launcher activity's method `name`, in a local frame of `capacity` references the caller
+ * pops; NULL (with no frame left open) when there is no activity or no such method. */
+static jmethodID player_host_launcher_method(JNIEnv *env, jint capacity, const char *name,
+                                             const char *signature, jobject *activity) {
+    if (!env || (*env)->PushLocalFrame(env, capacity) != JNI_OK) {
+        if (env) (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    *activity = (jobject)SDL_GetAndroidActivity();
+    jclass cls = *activity ? (*env)->GetObjectClass(env, *activity) : NULL;
+    jmethodID method = cls ? (*env)->GetMethodID(env, cls, name, signature) : NULL;
+    if (!method) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->PopLocalFrame(env, NULL);
+    }
+    return method;
+}
+#endif
+
+void player_host_build_state(bool running, const char *title, int percent, int process_id) {
+#if defined(__ANDROID__)
+    /* The title goes as UTF-8 bytes: a disc's title need not be valid modified UTF-8, which
+       NewStringUTF requires. */
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 4, "buildState", "(Z[BII)V", &activity);
+    if (!method) {
+        fprintf(stderr, "[PLAYER] BUILD_SERVICE_UNAVAILABLE: the launcher has no buildState\n");
+        return;
+    }
+    const size_t length = title ? strlen(title) : 0u;
+    jbyteArray bytes = (*env)->NewByteArray(env, (jsize)length);
+    if (bytes) {
+        if (length) (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)length, (const jbyte *)title);
+        (*env)->CallVoidMethod(env, activity, method, (jboolean)running, bytes, (jint)percent,
+                               (jint)process_id);
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        fprintf(stderr, "[PLAYER] BUILD_SERVICE_UNAVAILABLE: buildState failed\n");
+    }
+    (*env)->PopLocalFrame(env, NULL);
+#else
+    (void)running;
+    (void)title;
+    (void)percent;
+    (void)process_id;
+#endif
+}
+
+void player_host_ask_local_network(void) {
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 2, "askLocalNetwork", "()V", &activity);
+    if (!method) return;
+    (*env)->CallVoidMethod(env, activity, method);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+#endif
+}
+
+bool player_host_local_network_allowed(void) {
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 2, "localNetworkAllowed", "()Z", &activity);
+    /* No launcher to ask is no refusal: the sockets then say for themselves what failed. */
+    if (!method) return true;
+    jboolean allowed = (*env)->CallBooleanMethod(env, activity, method);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        fprintf(stderr, "[PLAYER] LOCAL_NETWORK_UNKNOWN: localNetworkAllowed failed\n");
+        allowed = JNI_TRUE;
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return allowed == JNI_TRUE;
+#else
+    return true;
+#endif
 }

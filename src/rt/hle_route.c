@@ -1688,7 +1688,13 @@ void sr_ctrl_sample(void) {
     /* Late pad sampling (ace.h): a button pulse a refresh consumed into the previous sample, which
      * no guest call was handed, would without the part still be pending here, so this sample
      * carries it, and keeps it as a tap if it is refreshed in turn. 0 unless a refresh ran. */
-    const uint32_t refresh_taps = keyboard_took_sample ? 0u : ctrl_unread_refresh_taps();
+    uint32_t refresh_taps = keyboard_took_sample ? 0u : ctrl_unread_refresh_taps();
+    if (refresh_taps && s_ctrl_sampling_cycle) {
+        /* A due cycle sample already takes the refreshed input. Carry only what remains
+         * pending after it latches. */
+        ctrl_cycle_catch_up();
+        refresh_taps = ctrl_unread_refresh_taps();
+    }
     buttons |= refresh_taps;
     /* The sample is final here: SR_RECORD writes it down and SR_REPLAY hands back the recorded
      * one, before anything below reads it (replay_checkpoint.h). */
@@ -2015,6 +2021,16 @@ void hle_state_sample_close(void) {
  * no update at all (a load, a pause) is not a slowdown and clears the state. */
 enum { HLE_ENH_SLOW_BELOW = 57, HLE_ENH_SLOW_SECONDS = 3 };
 static const volatile uint32_t *s_enh_updates;
+#ifdef SR_SDL3VK
+/* Guest thread only. Data-only timing packages register a counter too, but never begin
+ * an update. Only the generated boundary proves that this counter measures updates. */
+static int s_enh_boundary_seen;
+/* The HUD's count is wider than the generated 32-bit counter, so it never falls back to zero
+ * when the counter wraps within one program. s_enh_hud_last is the counter at the last
+ * observation; the generator adds exactly one right before each boundary call. */
+static uint64_t s_enh_hud_total;
+static uint32_t s_enh_hud_last;
+#endif
 static uint32_t s_enh_updates_last;
 static uint32_t s_enh_vblank_mark;
 static uint32_t s_enh_slow_seconds;
@@ -2025,7 +2041,7 @@ static atomic_uint s_enh_slow_rate;   /* updates in the last second while slowed
  * on. Without a line that asks for pad=late (Authentic, or Enhanced or Ace without the key or
  * with pad=off) it returns at once and nothing is planned, held, refreshed or measured. With
  * pad=late the plan measures every update: from the end of the boundary to its thread's first
- * VBLANK wait (sr_enhancement_update_waits, from the scheduler), and it may hold
+ * VBLANK wait (sr_enhancement_update_waits, from the scheduler or display handler), and it may hold
  * the thread in an ordinary delay, so the title's other threads run as they would while it
  * waits for the VBLANK, and when the delay ends the window is pumped and the newest pad sample,
  * which no read has been handed yet, takes the host's input of that moment.
@@ -2054,10 +2070,14 @@ static int pad_refresh_possible(void) {
 static int pad_refresh_live(void) {
     if (!pad_refresh_possible()) return 0;
     const uint64_t polled_before = gui_input_poll_ns();
+    const uint64_t pauses_before = sched_pause_count();
     gui_pump();
     /* Only a pump that polled the host input has anything to refresh with: the GDI window reads
      * its keys when it presents, not here. */
     if (gui_input_poll_ns() == polled_before) return 0;
+    /* A pause inside this very pump (a window hold, #4335, counts as one): its input is from after
+     * the pause, so the sample keeps what the VBLANK latched, as for a pause during the hold. */
+    if (sched_pause_count() != pauses_before) return 0;
     /* The pump can take a pause request (gui.c): the sample is then left as the VBLANK latched
      * it, as sr_ctrl_sample commits none at a pause request. Then every gate again on the
      * buttons the pump read. */
@@ -2080,6 +2100,19 @@ static int pad_refresh_live(void) {
 }
 
 void sr_enhancement_update_begin(void) {
+#ifdef SR_SDL3VK
+    /* Generated code just incremented the registered counter, even without late pad sampling. */
+    if (g_timing_package_on && s_enh_updates) {
+        const uint32_t now = *s_enh_updates;
+        /* One step, UINT32_MAX -> 0 included, is one more update. Any other change was written
+         * outside the boundary, a genuine reset, and is shown as it is. */
+        if (s_enh_boundary_seen && now == s_enh_hud_last + 1u) s_enh_hud_total++;
+        else if (!s_enh_boundary_seen || now != s_enh_hud_last) s_enh_hud_total = now;
+        s_enh_hud_last = now;
+        s_enh_boundary_seen = 1;
+        sr_perf_hud_publish_updates(1, s_enh_hud_total);
+    }
+#endif
     if (!ace_pad_requested()) return;
     AcePadPlan *plan = ace_pad_plan();
     const int late = ace_effective()->pad != 0;
@@ -2128,8 +2161,21 @@ void sr_enhancement_update_waits(void) {
 }
 
 void sr_enhancement_register_updates(const volatile uint32_t *counter) {
+#ifdef SR_SDL3VK
+    /* Re-registering the same observed counter can legitimately expose a reset to zero. */
+    if (counter != s_enh_updates || !g_timing_package_on) s_enh_boundary_seen = 0;
+#endif
     s_enh_updates = counter;
     s_enh_updates_last = counter ? *counter : 0u;
+#ifdef SR_SDL3VK
+    /* Registration counts no update: an unchanged counter keeps the wider total (also after a
+     * wrap), and a changed one is a genuine reset. */
+    if (s_enh_boundary_seen && s_enh_updates_last != s_enh_hud_last) {
+        s_enh_hud_total = s_enh_updates_last;
+        s_enh_hud_last = s_enh_updates_last;
+    }
+    sr_perf_hud_publish_updates(s_enh_boundary_seen, s_enh_boundary_seen ? s_enh_hud_total : 0u);
+#endif
     s_enh_vblank_mark = s_vcount;
     s_enh_slow_seconds = 0u;
     atomic_store(&s_enh_slow_rate, 0u);

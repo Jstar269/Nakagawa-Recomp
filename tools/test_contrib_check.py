@@ -325,7 +325,9 @@ class TestRouting(unittest.TestCase):
         self.assertEqual(
             # A document no tools module names; its name is split so that this module does
             # not name it either (#3361 selects the readers of a named one).
-            contrib_check.python_test_modules(["ACCESSIBILITY" + ".md", "Makefile", "mk/build_common.mk"]),
+            contrib_check.python_test_modules(
+                ["docs/NATIVE_PLAYER_IMPLEMENTATION" + "_PROGRESS.md", "Makefile", "mk/build_common.mk"]
+            ),
             [],
         )
 
@@ -486,6 +488,104 @@ def _derive_source_test_pairs(root: Path) -> dict[str, set[str]]:
                 if call_resolved and call_resolved in existing:
                     pairs.setdefault(call_resolved, set()).add(module)
     return pairs
+
+
+class TestImportedHelperSelection(unittest.TestCase):
+    """A test that reads a source through a ``tools/`` helper it imports is selected for it (#4071).
+
+    #4071 changed tools/gate_stub.c and src/rt/driver.c; ``test_native_gate_stub_link`` and
+    ``test_insn_trace`` link the gate's driver from those files through ``codegen_gate`` (the second
+    through ``psp_oracle.insn_trace``), named in neither test, so the selection missed both and the
+    landing batch failed on them."""
+
+    def _root(self, scratch: str) -> Path:
+        root = Path(scratch)
+        for folder in ("src/rt", "tools/pkg"):
+            (root / folder).mkdir(parents=True)
+        (root / "src" / "rt" / "driver.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        (root / "src" / "rt" / "other.c").write_text("int other;\n", encoding="utf-8")
+        (root / "tools" / "gate_stub.c").write_text("int stub;\n", encoding="utf-8")
+        (root / "tools" / "build_gate.py").write_text(
+            "import os\n"
+            "ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\n"
+            "def build():\n"
+            "    rt = os.path.join(ROOT, 'src', 'rt')\n"
+            "    return [os.path.join(rt, 'driver.c'), os.path.join(ROOT, 'tools', 'gate_stub.c')]\n",
+            encoding="utf-8")
+        (root / "tools" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+        (root / "tools" / "pkg" / "trace.py").write_text("import build_gate\n", encoding="utf-8")
+        (root / "tools" / "test_direct.py").write_text("import build_gate  # noqa\n", encoding="utf-8")
+        (root / "tools" / "test_through_pkg.py").write_text(
+            "from pkg import (\n    trace,\n)\n", encoding="utf-8")
+        (root / "tools" / "test_unrelated.py").write_text(
+            "import os\nNAME = 'driver.c is mentioned, not used'\n", encoding="utf-8")
+        return root
+
+    def test_a_source_a_helper_compiles_selects_the_tests_that_import_it(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            root = self._root(scratch)
+            # The tree readers TREE_READER_TESTS declares for src/ are selected too; only the
+            # synthetic modules are this test's subject.
+            synthetic = {"tools.test_direct", "tools.test_through_pkg", "tools.test_unrelated"}
+
+            def selected(path: str) -> list[str]:
+                return [module for module in contrib_check.python_test_modules([path]) if module in synthetic]
+
+            with mock.patch.object(contrib_check, "ROOT", root):
+                expected = ["tools.test_direct", "tools.test_through_pkg"]
+                self.assertEqual(selected("src/rt/driver.c"), expected)
+                self.assertEqual(selected("tools/gate_stub.c"), expected)
+                # A source no helper reads selects nothing; the helper's whole module runs.
+                self.assertEqual(selected("src/rt/other.c"), [])
+                selection = contrib_check.python_test_selection(["src/rt/driver.c"])
+                self.assertEqual({module: selection[module] for module in synthetic & set(selection)},
+                                 dict.fromkeys(expected))
+                with mock.patch.dict(contrib_check.SOURCE_TEST_EXCLUSIONS, {"tools.test_direct": "synthetic"}):
+                    self.assertEqual(selected("src/rt/driver.c"), ["tools.test_through_pkg"])
+                    self.assertEqual(selected("tools/gate_stub.c"), ["tools.test_through_pkg"])
+
+    def test_the_4071_change_selects_the_gate_driver_tests(self) -> None:
+        for path in ("tools/gate_stub.c", "src/rt/driver.c", "src/rt/recomp.c"):
+            with self.subTest(path=path):
+                modules = contrib_check.python_test_modules([path])
+                self.assertIn("tools.test_native_gate_stub_link", modules)
+                self.assertIn("tools.test_insn_trace", modules)
+
+    def test_imports_are_read_from_every_form(self) -> None:
+        names = contrib_check._imported_names(
+            "import a.b as c, d\n"
+            "    from .e import f, g as h\n"
+            "from tools import (\n    i,\n    j,\n)\n"
+            "x = 1  # import nothing\n")
+        self.assertEqual(names, [("", ["a.b", "d"]), (".e", ["f", "g"]), ("tools", ["i", "j"])])
+
+
+class TestRegistrySelection(unittest.TestCase):
+    """A change to a test module this tool's registries name selects the registry test (#4443).
+
+    #4443 added a class to tools/test_production_smoke.py, which ``NARROWABLE_MODULES`` reviews;
+    ``tools.test_contrib_check`` failed its every-class-is-reviewed check in the landing batch,
+    and nothing selected it for the change."""
+
+    def test_a_listed_module_selects_the_registry_test(self) -> None:
+        self.assertIn("tools.test_production_smoke", contrib_check.NARROWABLE_MODULES)
+        modules = contrib_check.python_test_modules(["tools/test_production_smoke.py"])
+        self.assertIn(contrib_check.REGISTRY_TEST, modules)
+        for name in sorted(contrib_check.TREE_READER_HOSTED_ONLY):
+            with self.subTest(module=name):
+                path = "tools/" + name.split(".")[1] + ".py"
+                self.assertIn(contrib_check.REGISTRY_TEST, contrib_check.python_test_modules([path]))
+
+    def test_an_unlisted_module_does_not(self) -> None:
+        registry = (ROOT / "tools" / "contrib_check.py").read_text(encoding="utf-8")
+        unlisted = sorted(path.name for path in (ROOT / "tools").glob("test_*.py")
+                          if f'"tools.{path.stem}"' not in registry and f'"tools.{path.stem}.' not in registry
+                          and path.stem != "test_contrib_check")
+        self.assertTrue(unlisted)
+        self.assertNotIn(contrib_check.REGISTRY_TEST, contrib_check.python_test_modules([f"tools/{unlisted[0]}"]))
+        # Only a test module counts: the registry's own name in another file does not.
+        self.assertNotIn(contrib_check.REGISTRY_TEST,
+                         contrib_check._registry_tests_for_paths(["docs/tools.test_production_smoke.md"]))
 
 
 class TestSourceFileTestSelection(unittest.TestCase):
@@ -1839,9 +1939,15 @@ class TestFixedGatesRunInABoundedPool(unittest.TestCase):
         self.assertEqual(gate_peak, contrib_check.DEFAULT_HEAVY_JOBS - 1, text)
         self.assertEqual(all_peak, contrib_check.DEFAULT_HEAVY_JOBS, text)
         self.assertIn("the other gates run alongside the Python step, at most 2 at once", text)
+        # Two light modules share one lane with both job settings unset.
+        _gates, text, gate_peak, _ = self.run_gates(["tools.test_ci_paths", "tools.test_ci_required"])
+        self.assertIn("at most 2 at once", text)
+        self.assertEqual(gate_peak, 2, text)
+
         # Two parallel test lanes leave room for one gate.
-        _gates, text, gate_peak, all_peak = self.run_gates(
-            ["tools.test_ci_paths", "tools.test_ci_required"], env={contrib_check.UNIT_JOBS_ENV: "2"})
+        with mock.patch.object(contrib_check, "UNIT_SECONDS_PER_PROCESS", 0.001):
+            _gates, text, gate_peak, _ = self.run_gates(
+                ["tools.test_ci_paths", "tools.test_ci_required"], env={contrib_check.UNIT_JOBS_ENV: "2"})
         self.assertIn("at most 1 at once", text)
         self.assertEqual(gate_peak, 1, text)
 
@@ -2964,10 +3070,38 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
         self.assertEqual(gate.detail.splitlines()[-1],
                          "not started after the time limit: tools.test_light_b, tools.test_light_c")
 
-    def test_default_is_one_process_for_the_shared_checkout(self) -> None:
-        with mock.patch.dict(os.environ):
+    def test_default_is_two_lanes_with_the_checkout_editors_alone(self) -> None:
+        """#3928: with ``CONTRIB_TEST_JOBS`` unset the step runs two parallel lanes, and the modules
+        that edit tracked files still run alone after them.  Failing before: the default was one."""
+        planned: list[int] = []
+        real_plan = contrib_check.plan_unit_batches
+
+        def plan(modules, data, jobs):
+            planned.append(jobs)
+            return real_plan(modules, data, jobs)
+
+        calls: list[tuple[str, ...]] = []
+
+        def fake_run(command, **_kwargs):
+            calls.append(tuple(arg for arg in command[command.index("unittest") + 1:] if arg != "-v"))
+            return _Completed(0, "", _PASSED)
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(contrib_check.ci_test_shards, "load_weight_data", return_value=self._data()),
+            mock.patch.object(contrib_check, "plan_unit_batches", side_effect=plan),
+            mock.patch.object(contrib_check, "_bounded_process", side_effect=fake_run),
+            mock.patch.dict(os.environ),
+            redirect_stdout(output),
+        ):
             os.environ.pop(contrib_check.UNIT_JOBS_ENV, None)
-            self.assertEqual(contrib_check._unit_jobs(), 1)
+            self.assertEqual(contrib_check._unit_jobs(), 2)
+            gate = contrib_check.unit_gate(self._modules())
+        self.assertEqual(gate.status, contrib_check.PASS, gate.detail)
+        self.assertEqual(planned, [2])
+        self.assertIn("unittest: 2 parallel lane(s), then 2 module(s) alone", output.getvalue())
+        self.assertEqual(calls[-2:], [("tools.test_mutates_a",), ("tools.test_mutates_b",)])
+        self.assertCountEqual(calls, [(module,) for module in self._modules()])
 
     def test_small_selection_keeps_the_minimum_limit_for_each_module(self) -> None:
         _gate, calls = self._gate(self._modules("test_unmeasured_a", "test_unmeasured_b"))
@@ -2996,6 +3130,21 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
         self.assertEqual(gate.status, contrib_check.FAIL)
         self.assertIn("tools.test_heavy_b", gate.detail)
         self.assertIn("FAILED (failures=1)", gate.detail)
+
+    def test_a_skip_in_the_first_lane_does_not_hide_a_failure_in_the_second(self) -> None:
+        skipped = _PASSED.replace("... ok", "... skipped 'unavailable'").replace("OK", "OK (skipped=1)")
+        failure = "second lane diagnostic\nFAILED (failures=1)"
+
+        def outcome(selected, _timeout):
+            if "tools.test_heavy_a" in selected:
+                return _Completed(0, "", skipped)
+            return _Completed(1, "", failure)
+
+        gate, _calls = self._gate(self._modules("test_heavy_a", "test_heavy_b"), jobs="2", outcome=outcome)
+        self.assertEqual(gate.status, contrib_check.FAIL)
+        self.assertIn("tools.test_heavy_a", gate.detail)
+        self.assertIn("tools.test_heavy_b", gate.detail)
+        self.assertIn(failure, gate.output)
 
     def test_a_bad_job_count_fails_instead_of_guessing(self) -> None:
         for value in ("0", "-2", "many"):

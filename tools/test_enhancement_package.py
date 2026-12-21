@@ -7040,6 +7040,11 @@ class TestPublishedPackages(_SynthTimingElfFixture):
             self.assertEqual(generated["out_0.c"], authentic["out_0.c"])
             main = generated["out.c"].decode("utf-8")
             self.assertIn("sites=0", main)
+            # A timing activation and a registered zero alone do not prove an update boundary
+            # exists. The F3 runtime regression exercises this exact sequence without a begin.
+            self.assertIn("if (nk_enhancement_on()) sr_timing_package_activate(", main)
+            self.assertIn("sr_enhancement_register_updates(&nk_enhancement_updates);", main)
+            self.assertNotIn(b"sr_enhancement_update_begin();", b"\n".join(generated.values()))
             lines = main.splitlines()
             start = lines.index("int nk_enhancement_on(void) {")
             enabled = "\n".join(lines[start:lines.index("uint32_t nk_enhancement_updates;", start) + 1])
@@ -7154,6 +7159,27 @@ class TestPublishedPackages(_SynthTimingElfFixture):
             ("S0386_b", "hst_fn_00110bfc", 264, "gate_30hz_store"),
         ])
 
+    def test_shipped_hot_shots_tennis_package_tests_its_flip_wait_first(self) -> None:
+        """#4274: the title's flip wait is a do-while that waits for a VBLANK before it tests the
+        title's own VBLANK count, so with 60 FPS logic on, every update that overran one VBLANK of
+        host time waited a whole extra VBLANK. Package 16.0.0-pre1 carries one vblank_wait_test_first
+        site, P001_first, on the wait's jal in hst_display_flip_wait, whose counter_site is that
+        loop's vblank_wait_2_to_1 compare (P001) four words after it, and declares the capability.
+        The validator checks the update_boundary it needs and the publication check its site map
+        (test_shipped_packages_validate_and_pass_the_publication_check); what the site does is
+        proven on a fixture by test_a_late_update_starts_at_once_and_never_more_than_one_per_vblank,
+        and that it resolves against the title's executable by the private runs section 9.10.1
+        records."""
+        package = json.loads((ROOT / "assets" / "enhancements" / "ucus98701-60hz.json").read_text("utf-8"))
+        first = [(site["id"], site["function"], site["insn_offset"], site["word_count"], site.get("counter_site"))
+                 for site in package["sites"] if site["transform"] == "vblank_wait_test_first"]
+        self.assertEqual(first, [("P001_first", "hst_display_flip_wait", 64, 1, "P001")])
+        counter = [(site["function"], site["insn_offset"], site["transform"])
+                   for site in package["sites"] if site["id"] == "P001"]
+        self.assertEqual(counter, [("hst_display_flip_wait", 80, "vblank_wait_2_to_1")])
+        self.assertIn("vblank_wait_test_first", package["capabilities"])
+        self.assertIn("update_boundary", package)
+
     def test_shipped_packages_validate_and_pass_the_publication_check(self) -> None:
         """Every package in assets/enhancements/ is a valid published package with no findings.
 
@@ -7183,8 +7209,8 @@ class TestPublishedPackages(_SynthTimingElfFixture):
     _SHIPPED_PACKAGE_PINS = {
         "ucus98701-60hz.json": (
             "hst.timing.native_60hz",
-            "d15c09d86a73e72c656ef9c5ce332df4b40b145737a200ed90bd1196614fd2c6",
-            "6dc1044fcaba219d1ecead3153a0eed4e939c429543c0834d6821b464ff5779f",
+            "815665ad03ba40875d1a231815653825853d08132b2cd7c70c02e74298a5cc82",
+            "434f184c88dae29a0de4ad82a611d62766d7d780f50f5f1250930fc691bc137c",
         ),
         "ucus98744-60hz.json": (
             "lbp.timing.native_60hz",
@@ -9944,6 +9970,13 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
         end = next(i for i in range(at + 1, len(lines)) if f"sr_begin(s, 0x{site + 8:08x}u" in lines[i])
         return "\n".join(lines[at:end])
 
+    @staticmethod
+    def _skip_helper_source() -> str:
+        """sr_enhancement_wait_skip (hle_display.c), the runtime half of the transform, after the
+        accepted-skip path it shares with the Ace load skip."""
+        return "\n".join(hle_sources.function_text(signature) for signature in (
+            "static int display_wait_skipped(CpuState *s) {", "int sr_enhancement_wait_skip("))
+
     def _pacing_exe(self, tmp: Path) -> tuple[Path, Path]:
         """Compile the site's generated statement, with the package and without it (Authentic), into
         a fake-clock pacing harness: VBLANKs every 16683 us raise the loop's counter, the wait call
@@ -9954,7 +9987,7 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
         self.assertIn(call, tested)                      # toggle off, the Authentic call runs
         callee = re.search(r"(f_[0-9a-f]{8})\(s\); SR_TAIL_DRAIN", call)
         assert callee is not None, call
-        skip_helper = hle_sources.function_text("int sr_enhancement_wait_skip(")
+        skip_helper = self._skip_helper_source()
         exes = []
         for name, statement in (("tf", tested), ("authentic", stock)):
             harness = tmp / f"pacing_{name}.c"
@@ -9982,6 +10015,8 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
                 "}\n"
                 f"static void {callee.group(1)}(CpuState *s) {{ s->r[2] = 7u; waits++; advance(next_vblank); }}\n"
                 "int sched_wait_permitted(void) { return wait_permitted; }\n"
+                "/* Late pad sampling's wait hook; this harness runs no pad plan. */\n"
+                "void sr_enhancement_update_waits(void) {}\n"
                 "void sched_delay_current_dispatching(uint64_t usec) {\n"
                 "    if (usec != 1u) abort();\n"
                 "    skips++;\n"
@@ -10044,8 +10079,8 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
     @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
     def test_a_late_update_starts_at_once_and_never_more_than_one_per_vblank(self) -> None:
         """Fake-clock pacing over 600 VBLANKs (10 s at 59.94 Hz). Before this transform, the 60 Hz
-        loop (bound 1) with the stock wait call drops to one update per two VBLANKs as soon as an
-        update overruns a period; with it, a late update starts at once."""
+        loop (bound 1) waits for the next edge even when work has crossed one or more periods.
+        Here each edge is delivered during the work, so test-first can skip that wait."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             tested, authentic = self._pacing_exe(Path(tmp_dir))
 
@@ -10062,6 +10097,9 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
             self.assertEqual(ahead, 0)                    # never more than one update per VBLANK
             self.assertGreaterEqual(updates, 588)         # 600 * 16683 / 17000 = 588.8
             self.assertEqual(skips + waits, updates)      # one wait or one skip per update
+            # 35 ms crosses two edges. The ordinary wait resumes at the third.
+            self.assertEqual(run(authentic, "1", "1", "35000"), [200, 200, 0, 0])
+            self.assertEqual(run(tested, "1", "1", "35000"), [286, 0, 286, 0])
             # 3 % of updates overrun (20 ms; the rest 10 ms). Before: each costs a whole extra period.
             mixed = ["20000"] + ["10000"] * 32
             before = run(authentic, "1", "1", *mixed)[0]
@@ -10097,6 +10135,160 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
                 tested, _ = self._pacing_exe(Path(tmp_dir))
                 out = _run([str(tested), "1", "1", "negative"], check=True, capture_output=True, text=True).stdout
                 self.assertEqual([int(v) for v in out.split()], expected)
+
+    def _late_pad_source(self, tmp: Path) -> str:
+        """Exercise the generated site, stock handler, scheduler wait entry and pad plan together.
+        Only clock, thread execution, input and logging are controlled by the harness."""
+        tested = self.site_statement(tmp, "tf", self.tf_package())
+        callee = re.search(r"(f_[0-9a-f]{8})\(s\); SR_TAIL_DRAIN", tested)
+        assert callee is not None, tested
+        sched = (ROOT / "src" / "rt" / "sched.c").read_text(encoding="utf-8")
+        wanted = {"sched_wait_permitted", "VBLANK_WAIT_OBJ", "sched_vblank_block", "sched_wait_vblank_start"}
+        wait_source = "\n".join(item.text for item in hle_sources.split_items(sched)
+                                if item.kind in ("func", "macro") and wanted.intersection(item.names))
+        return (
+            '#include "recomp.h"\n#include "ace.h"\n#include "sce_kernel_errors.h"\n'
+            f"#define COUNTER_ADDR 0x{_TF_COUNTER:08x}u\n"
+            r"""
+#undef SR_TAIL_DRAIN
+#define SR_TAIL_DRAIN(s) ((void)0)
+#define sr_aot_return_boundary_begin(s, r, c, k) 0
+#define sr_aot_return_boundary_end(s) 0
+#undef MEM_R32
+#define MEM_R32(a) guest_word(a)
+#define PERIOD_NS 16683000ull
+SrGuestLaneHold sr_guest_lane_hold;
+SrTailTransfer sr_tail_transfer;
+int nk_enhancement_on(void) { return 1; }
+uint32_t nk_enhancement_updates;
+static uint32_t s_pad_update_uid, s_pad_update_speed, counter, s_vcount;
+static uint64_t s_pad_update_pauses, now, next_vblank = PERIOD_NS, last_hold;
+static unsigned calls, blocks, skips;
+static int s_dispatch_enabled = 1, s_interrupts_enabled = 1;
+
+static uint32_t guest_word(uint32_t a) { if (a != COUNTER_ADDR) abort(); return counter; }
+static int ge_log_on(void) { return 0; }
+uint32_t sched_current_uid(void) { return 0x101u; }
+int sched_is_intr_context(void) { return 0; }
+int sched_pause_pending(void) { return 0; }
+uint64_t sched_pause_count(void) { return 0; }
+int sched_fast_forward_on(void) { return 0; }
+uint32_t sched_fast_forward_speed(void) { return 1; }
+uint64_t sched_host_now_ns(void) { return now; }
+uint64_t sched_vblank_deadline_ns(void) { return next_vblank; }
+uint64_t sched_vblank_period_ns(void) { return PERIOD_NS; }
+static int pad_refresh_possible(void) { return 1; }
+static int pad_refresh_live(void) { return 1; }
+static void vtime_refresh(void) {}
+static uint64_t s_vblank_episodes_served;
+int sr_perf_enabled;
+void sr_perf_vblank_wait(uint32_t owed_episodes) { (void)owed_episodes; }
+static void scheduler_service_pending(void) {
+    while (next_vblank <= now) { counter++; s_vblank_episodes_served++; next_vblank += PERIOD_NS; }
+}
+void sched_block_on(uint32_t obj) {
+    (void)obj;
+    blocks++;
+    now = next_vblank;
+    scheduler_service_pending();
+}
+void sched_delay_current(uint64_t us) { last_hold = us * 1000u; now += last_hold; }
+void sched_delay_current_dispatching(uint64_t us) {
+    if (us != 1u) abort();
+    skips++;
+    now += 2000000u;  /* Another thread runs for 2 ms. */
+    scheduler_service_pending();
+}
+"""
+            f"{wait_source}\n"
+            f"{hle_sources.function_text('void sr_enhancement_update_begin(void)')}\n"
+            f"{hle_sources.function_text('void sr_enhancement_update_waits(void)')}\n"
+            f"{hle_sources.function_text('static uint32_t h_DisplayWaitVblankStart(')}\n"
+            f"{self._skip_helper_source()}\n"
+            f"{hle_sources.function_text('int nk_ace_load_skip_wait(')}\n"
+            f"static void {callee.group(1)}(CpuState *s) {{ calls++; s->r[2] = h_DisplayWaitVblankStart(s); }}\n"
+            f"static void site(CpuState *s) {{\n{tested}\n}}\n"
+            r"""
+static uint64_t update(CpuState *s, uint64_t cost, const char *mode) {
+    nk_enhancement_updates++;
+    last_hold = 0;
+    sr_enhancement_update_begin();
+    now += cost;
+    if (strcmp(mode, "pending") != 0) scheduler_service_pending();
+    /* Permission changes only after the hold and the title's VBLANK handler. */
+    s_dispatch_enabled = strcmp(mode, "dispatch-off") != 0;
+    s_interrupts_enabled = strcmp(mode, "interrupts-off") != 0;
+    const uint64_t arrival = now;
+    if (strcmp(mode, "load") == 0) {
+        if (!nk_ace_load_skip_wait(s, "SYNTH_LOAD_WAIT", 0x08800000u))
+"""
+            f"            {callee.group(1)}(s);\n"
+            r"""
+    } else {
+        site(s);
+    }
+    s_dispatch_enabled = s_interrupts_enabled = 1;
+    if (!counter) abort();  /* The loop must be able to leave after this visit. */
+    counter = 0;
+    return now - arrival;
+}
+
+int main(int argc, char **argv) {
+    CpuState st = {0};
+    if (argc != 2) return 2;
+    if (!ace_init_spec("v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;"
+                       "sas=off;tess=off;twin=off;tier=ace;pad=late;load=fast", NULL)) return 3;
+    AcePadPlan *p = ace_pad_plan();
+    for (unsigned i = 0; i < 30u; i++) update(&st, 5000000u, "warm");
+    calls = blocks = skips = 0;
+    const uint64_t elapsed = update(&st, 10000000u, argv[1]);
+    if (!p->held) return 4;
+    printf("%u %u %u %u %llu %d ", (unsigned)st.r[2], calls, blocks, skips,
+           (unsigned long long)elapsed, (int)p->open);
+    printf("%llu %u %llu %llu ", (unsigned long long)p->late_held, (unsigned)p->backoff,
+           (unsigned long long)p->extra_margin_ns,
+           (unsigned long long)p->cost[(p->next + ACE_PAD_COSTS - 1u) % ACE_PAD_COSTS]);
+    const uint64_t held = p->held_updates;
+    for (unsigned i = 0; i < 300u; i++) update(&st, 5000000u, "normal");
+    const uint64_t holds_after = p->held_updates - held;
+    update(&st, 5000000u, "normal");
+    printf("%llu %llu %llu\n", (unsigned long long)p->unmeasured,
+           (unsigned long long)holds_after, (unsigned long long)last_hold);
+    return 0;
+}
+"""
+        )
+
+    @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
+    def test_a_skipped_wait_ends_the_late_pad_update_with_its_verdict(self) -> None:
+        """The first flip wait ends measurement even when the stock handler rejects the call."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            harness, exe = tmp / "pad.c", tmp / "pad.exe"
+            harness.write_text(self._late_pad_source(tmp), encoding="utf-8")
+            assert GCC is not None, "skipUnless(GCC) runs this test only with a compiler"
+            built = _run([GCC, "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
+                          "-Wno-misleading-indentation", "-Wno-unused-variable",
+                          f"-I{ROOT / 'src' / 'rt'}", "-o", str(exe), str(harness), str(ROOT / "src" / "rt" / "ace.c")],
+                         capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            # The hold leaves 5 * 1.25 + 2 = 8.25 ms. Work ends 1.75 ms late, so a pending
+            # edge leaves another 16.683 - 1.75 ms until the next one. Rejection takes no time.
+            for mode, v0, calls, blocks, skips, elapsed in (
+                ("skip", 0, 0, 0, 1, 2000000),
+                ("load", 0, 0, 0, 1, 2000000),
+                ("pending", 0, 1, 1, 0, 14933000),
+                ("dispatch-off", 0x800201A7, 1, 0, 0, 0),
+                ("interrupts-off", 0x800201A7, 1, 0, 0, 0),
+            ):
+                with self.subTest(mode=mode):
+                    out = _run([str(exe), mode], check=True, capture_output=True, text=True).stdout
+                    result = [int(v) for v in out.split()]
+                    self.assertEqual(result[:5], [v0, calls, blocks, skips, elapsed], "flip wait result")
+                    self.assertEqual(result[5], 0, "pad measurement still open")
+                    # One late hold, 300 updates of back-off, 1 ms more margin, only our own work.
+                    # No unmeasured update or early hold. The next hold is 16.683 - 9.25 ms.
+                    self.assertEqual(result[6:], [1, 300, 1000000, 10000000, 0, 0, 7433000], "pad verdict")
 
     def test_package_refusals(self) -> None:
         def refused(pkg: dict[str, Any]) -> str:

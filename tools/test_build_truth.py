@@ -645,6 +645,26 @@ class Sdl3vkLinkDependencyTests(unittest.TestCase):
             definition = re.compile(rf"^\w[\w \t*]*\b{symbol}\s*\(", re.MULTILINE)
             self.assertRegex(service, definition, msg=symbol)
 
+    def test_the_dialog_renderer_selftest_links_the_movie_upscaler(self) -> None:
+        """#5115: gui.c calls the Anime4K pass (anime4k_create, _record, _stages_for, _destroy,
+        _parse_movie_mode). Its present selftest stubs them, but its dialog renderer build defines
+        no stubs, and SDL3VK_SRCS does not carry anime4k_pass.c, so the dialog selftest linked
+        only where --gc-sections dropped every caller (Linux) and failed on Windows. Its own
+        source list carries the pass, as RT_SRCS does."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        called = sorted(set(re.findall(r"\b(anime4k_\w+)\s*\(", gui)))
+        self.assertIn("anime4k_create", called)
+        dialog = gui[gui.index("#ifdef SR_GUI_DIALOG_RENDER_SELFTEST"):]
+        dialog = dialog[:dialog.index("#elif defined(SR_GUI_PRESENT_SELFTEST)")]
+        stubbed = [name for name in called if re.search(rf"^\w[\w \t*]*\b{name}\s*\([^;]*\{{", dialog, re.M)]
+        sources = [text for _, text in self.lines if re.match(r"\s*HLE_DIALOG_RENDER_SOURCES\s*:?=", text)]
+        self.assertEqual(len(sources), 1, sources)
+        if len(stubbed) != len(called):
+            self.assertIn("src/rt/gpu_sdl3vk/anime4k_pass.c", sources[0])
+        pass_source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "anime4k_pass.c").read_text(encoding="utf-8")
+        for name in called:
+            self.assertRegex(pass_source, rf"(?m)^\w[\w \t*]*\b{name}\s*\(", name)
+
     def test_sdl3vk_srcs_bundles_the_backend_with_its_policy(self) -> None:
         definitions = [
             text for _, text in self.lines if re.match(r"\s*SDL3VK_SRCS\s*:?=", text)
@@ -1251,7 +1271,11 @@ class PortableCoreSdl3AuditTests(unittest.TestCase):
                          r"(?m)^portable-core-objects: portable-core-sdl3-audit \$\(PORTABLE_CORE_OBJS\)$")
         proc = self._audit()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        count = len(PortableCoreSourceSetTests.EXPECTED_PORTABLE_SRCS)
+        # $(ISO_BACKEND_SRC) is one entry that expands to the reader and its directory walk.
+        iso_backend = re.search(r"(?m)^ISO_BACKEND_SRC := (.+)$", read_makefile(ROOT))
+        if iso_backend is None:
+            self.fail("the Makefile defines no ISO_BACKEND_SRC")
+        count = len(PortableCoreSourceSetTests.EXPECTED_PORTABLE_SRCS) - 1 + len(iso_backend.group(1).split())
         self.assertIn(f"portable-core-sdl3-audit: PASS: {count} no-SDL3 sources reach no SDL3 header",
                       proc.stdout)
 
@@ -5141,6 +5165,8 @@ _C_KEPT_BUILD_LITERALS: dict[tuple[str, str], str] = {
         "directory, never the checkout's build/",
     ("tests/native/test_launch_resolution.c", "build"):
         "strstr() over the product's resolved executable path: a string read, nothing is written",
+    ("tests/native/test_package_builder.c", "build"):
+        "a build-log stage name the parser must not accept: a string compare, nothing is written",
 }
 
 

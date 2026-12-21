@@ -873,8 +873,9 @@ else:
             )
             self.assertIn(f"PLAY NOW available for {disc_id}", launched)
             self.assertIn(f"HEADLESS_ACCEPTANCE status=PASS presented_frames={CUBE_PRESENTS} child_exit=42", launched)
-            boot_path, = (user / "cache").glob("player-boot-*.events")
-            boot = boot_path.read_text(encoding="utf-8", errors="replace")
+            # The run's output is kept as the title's last log once the child ends (#4201).
+            self.assertEqual(list((user / "cache").glob("player-boot-*.events")), [])
+            boot = (user / "logs" / f"game-{disc_id}-last.txt").read_text(encoding="utf-8", errors="replace")
             self.assertIn("phase=render_path presenter=vulkan ge=gpu ", boot)
             self.assertIn("COMPAT_PATCH_REPORT: fired=0 none", boot)
             captures = re.findall(r"FBSNAP f=(\d+) swapchain capture -> frame_v\1\.ppm \(result=(-?\d+)\)", boot)

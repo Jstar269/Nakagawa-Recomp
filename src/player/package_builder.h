@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,6 +25,31 @@ typedef enum {
     PACKAGE_BUILD_STAGE_FAILED,
     PACKAGE_BUILD_STAGE_CANCELLED
 } PackageBuildStage;
+
+/* The stage a progress event's stage name (name[0..len), not NUL-terminated) is one of:
+ * Preflight, Extract, Compile (also "codegen") or Package (also "build_package"); IDLE for a
+ * name the builder does not know. The progress parser goes by it, and an output line gets a
+ * mark for the Build screen only from an event whose stage it names
+ * (package_builder_get_output_mark), so a line the parser does not count as a stage is never
+ * shown as one. */
+static inline PackageBuildStage package_builder_stage_named(const char *name, size_t len) {
+    static const struct {
+        const char *name;
+        PackageBuildStage stage;
+    } stages[] = {
+        {"preflight", PACKAGE_BUILD_STAGE_PREFLIGHT}, {"extract", PACKAGE_BUILD_STAGE_EXTRACT},
+        {"codegen", PACKAGE_BUILD_STAGE_COMPILE},     {"compile", PACKAGE_BUILD_STAGE_COMPILE},
+        {"package", PACKAGE_BUILD_STAGE_PACKAGE},     {"build_package", PACKAGE_BUILD_STAGE_PACKAGE},
+    };
+    size_t i;
+    if (name == NULL) return PACKAGE_BUILD_STAGE_IDLE;
+    for (i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
+        if (strlen(stages[i].name) == len && memcmp(stages[i].name, name, len) == 0) {
+            return stages[i].stage;
+        }
+    }
+    return PACKAGE_BUILD_STAGE_IDLE;
+}
 
 /* Settings > Build speed: how much of the PC a package build takes. Balanced, the
  * default, is zero so a zeroed session or settings block starts there. */
@@ -59,10 +85,50 @@ typedef enum {
     PACKAGE_PROGRESS_STATUS_FAIL
 } PackageProgressStatus;
 
+/* A progress event's message, with its NUL: room for the longest reason nk_cli.py gives for
+ * a build that stopped (tools/nk_cli.py _package_build_failure_message):
+ * "PACKAGE_BUILD_FAILED: ", the first compiler diagnostic, at most 300 characters and so at
+ * most 1200 bytes of UTF-8, " (exit code <int>; full log: ", the player's log path (under
+ * NK_MAX_PATH) and ")". The event, the session's reason, the Build screen's line and Copy
+ * details all carry it whole. A longer message is cut at a character, never inside one, and
+ * ends in "…" so the cut shows (package_builder_copy_text). */
+#define PACKAGE_BUILD_MESSAGE_LEN 2048
+#define PACKAGE_BUILD_FAILURE_LONGEST                                                   \
+    (sizeof("PACKAGE_BUILD_FAILED: ") - 1u + 300u * 4u +                                \
+     sizeof(" (exit code -2147483648; full log: ") - 1u + (NK_MAX_PATH - 1u) + 1u)
+typedef char package_build_message_holds_a_failure[
+    PACKAGE_BUILD_MESSAGE_LEN > PACKAGE_BUILD_FAILURE_LONGEST ? 1 : -1];
+
+/* Copies src into dest[0..dest_size): whole when it fits, else cut at the last character
+ * that leaves room for "…" (U+2026) and the NUL, so a cut never splits a UTF-8 character
+ * and the reader sees that the text goes on. A dest_size under 4 holds only what fits whole
+ * of src at a character boundary. Returns whether src was copied whole. */
+static inline bool package_builder_copy_text(char *dest, size_t dest_size, const char *src) {
+    static const char more[] = "\xE2\x80\xA6";
+    size_t len;
+    size_t keep;
+    if (dest == NULL || dest_size == 0u) return false;
+    if (src == NULL) src = "";
+    len = strlen(src);
+    if (len < dest_size) {
+        memcpy(dest, src, len + 1u);
+        return true;
+    }
+    keep = dest_size > sizeof(more) ? dest_size - sizeof(more) : dest_size - 1u;
+    while (keep > 0u && ((unsigned char)src[keep] & 0xC0u) == 0x80u) --keep;
+    memcpy(dest, src, keep);
+    if (dest_size > sizeof(more)) {
+        memcpy(dest + keep, more, sizeof(more));
+    } else {
+        dest[keep] = '\0';
+    }
+    return false;
+}
+
 typedef struct {
     char stage[32];
     char status[32];
-    char message[512];
+    char message[PACKAGE_BUILD_MESSAGE_LEN];
     char item_id[96];
     char error_code[48];
     uint64_t item_received_bytes;
@@ -102,14 +168,54 @@ typedef struct {
     bool installed;
 } PackagePrerequisite;
 
+/* What the check of installed build tools found, in rising order: the worst finding is
+ * the answer. INCOMPLETE is what downloading the tools again puts right (a missing or
+ * empty file, a missing folder, a damaged record). BLOCKED is something in the way that a
+ * download cannot replace, so no download is offered for it: a folder or link where a
+ * file belongs, a file or link where a folder belongs, or a link or junction below the
+ * tools folder (the tools folder itself may be one, to a folder the player moved it to).
+ * UNCHECKED is a lookup that failed or a record past the player's limits: nothing is
+ * known, so nothing is offered. */
+typedef enum {
+    PACKAGE_TOOLS_OK, PACKAGE_TOOLS_INCOMPLETE, PACKAGE_TOOLS_BLOCKED, PACKAGE_TOOLS_UNCHECKED
+} PackageToolsStatus;
+
+#define PACKAGE_TOOLS_PROBLEM_MAX (NK_MAX_PATH + 128)
+
 typedef struct {
     PackagePrerequisite items[PACKAGE_BUILDER_MAX_PREREQUISITES];
     size_t count;
     uint64_t total_bytes;
+    PackageToolsStatus status;
+    /* The first finding at that status, a path below the tools folder and what is wrong
+     * with it ("msys64/ucrt64/bin/x.dll is empty"); empty when the status is OK. */
+    char problem[PACKAGE_TOOLS_PROBLEM_MAX];
 } PackagePrerequisiteList;
 
 #define PACKAGE_BUILD_MAX_OUTPUT_LINES 8
-#define PACKAGE_BUILD_LINE_LEN 256
+/* An output line holds a whole progress event as package_builder_apply_event writes it,
+ * "[<stage>] <status>: <message>": 1 + 31 + 2 + 31 + 2 bytes, the message
+ * (PACKAGE_BUILD_MESSAGE_LEN - 1) and the NUL, so the Build screen shows a failure's reason as
+ * whole as Copy details does. */
+#define PACKAGE_BUILD_LINE_LEN (PACKAGE_BUILD_MESSAGE_LEN + 128)
+
+/* What the Build screen may show of an output line in place of its text
+ * (package_builder_get_output_mark). The builder gives a mark only to a line it wrote itself
+ * and knows: an event of a stage the parser names (package_builder_stage_named) that starts,
+ * passes or fails with a message, and the player's own line that starts a build. Every other
+ * line, an unknown stage's or a malformed one's included, is RAW and shown as it is. */
+typedef enum {
+    PACKAGE_BUILD_LINE_RAW = 0,
+    PACKAGE_BUILD_LINE_STARTED,
+    PACKAGE_BUILD_LINE_PASSED,
+    PACKAGE_BUILD_LINE_FAILED
+} PackageBuildLineMark;
+
+/* A failed build whose data drive has less free space than this when it ends gets a
+   line on its card saying how much was free (#4202). The line is an observation, not
+   the reason the build stopped: that stays the build's own. Above it nothing is said,
+   whatever the log says. */
+#define PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES (64u * 1024u * 1024u)
 
 typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];
@@ -117,10 +223,13 @@ typedef struct {
     /* Monotonic process-local identity for this build invocation. Disc IDs
        can be reused after a cache invalidation, so they are not a session key. */
     uint64_t session_generation;
+    /* The stage the build is in; once a failure is recorded, the stage it failed in, which
+       later events that are no failure and Cancel leave alone (#4202): the card and Copy
+       details read it. */
     PackageBuildStage current_stage;
     char current_stage_name[32];
-    char current_message[512];
-    char failure_boundary[512];
+    char current_message[PACKAGE_BUILD_MESSAGE_LEN];
+    char failure_boundary[PACKAGE_BUILD_MESSAGE_LEN];
     char current_item_id[96];
     char failure_code[48];
     uint64_t item_received_bytes;
@@ -179,10 +288,30 @@ typedef struct {
     bool is_complete;
     bool is_failed;
     bool is_cancelled;
+    /* A cancelled build whose process had not ended after the terminate wait: the
+       session keeps its process handle, package_builder_poll reaps it once it ends,
+       and until then no build starts in this session and the build tools stay in
+       use (#4456). is_building is false meanwhile. */
+    bool stop_pending;
     int exit_code;
+    /* The drive the build writes to (the user data root, else the logs folder), and
+       what was measured on it when the build failed: disk_nearly_full when fewer than
+       disk_full_limit_bytes were free (0 there means PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES).
+       It is taken in the call that ends a failed session (package_builder_poll, or
+       package_builder_cancel), so it exists before any card is built. The card adds it
+       as a line of its own; it never says the disk is full from it (only failure_code
+       PACKAGE_DISK_FULL, the driver's typed code, does). */
+    char data_volume_path[NK_MAX_PATH];
+    uint64_t disk_full_limit_bytes;
+    uint64_t disk_free_bytes;
+    bool disk_free_measured;
+    bool disk_nearly_full;
 
     /* Circular buffer of last output lines */
     char output_lines[PACKAGE_BUILD_MAX_OUTPUT_LINES][PACKAGE_BUILD_LINE_LEN];
+    /* Each line's mark and where its sentence starts in it, set by the code that wrote it */
+    PackageBuildLineMark output_marks[PACKAGE_BUILD_MAX_OUTPUT_LINES];
+    size_t output_sentence_at[PACKAGE_BUILD_MAX_OUTPUT_LINES];
     int output_line_count;
     int output_line_head;
 
@@ -226,7 +355,7 @@ void package_builder_apply_event(
     const PackageProgressEvent *event
 );
 
-/* Append an output line to the circular buffer. */
+/* Append an output line to the circular buffer, unmarked (PACKAGE_BUILD_LINE_RAW). */
 void package_builder_add_output_line(
     PackageBuildSession *session,
     const char *line
@@ -236,6 +365,15 @@ void package_builder_add_output_line(
 const char *package_builder_get_output_line(
     const PackageBuildSession *session,
     int index
+);
+
+/* The mark of the output line at that index (PackageBuildLineMark) and, for a marked line,
+ * its sentence: the part of the line after "[<stage>] <status>: ", in *sentence. RAW, with
+ * *sentence NULL, for an unmarked line or an index out of range. */
+PackageBuildLineMark package_builder_get_output_mark(
+    const PackageBuildSession *session,
+    int index,
+    const char **sentence
 );
 
 /* Locate runnable CPython 3.15.x, or 3.14.x when no 3.15 runs, from PYTHON, UCRT64, or
@@ -289,6 +427,10 @@ bool package_builder_find_tool(const char *name, char *out_path, size_t out_size
  * lookup is PATH only. */
 bool package_builder_find_tool_in_root(const char *name, const char *data_root,
                                        char *out_path, size_t out_size);
+/* Whether the per-user download has a gcc under data_root but its bin folder contains
+ * the PATH list separator (';'), so the resolver rejects it as not one PATH entry and
+ * the child cannot run it (#4205). Windows only; false elsewhere. */
+bool package_builder_downloaded_tools_in_separator_path(const char *data_root);
 
 /* Read the pinned prerequisites from assets/prereq_manifest.json adjacent to
  * the source tree containing cli_path. Only ready artifacts with an HTTPS URL,
@@ -302,11 +444,17 @@ void package_builder_mark_prerequisites_installed(PackagePrerequisiteList *list,
                                                    const char *data_root);
 void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *list,
                                                       const char *prerequisites_root);
-/* True when <data_root>/prerequisites/installed.json exists (a per-user build-tools
- * install is present) and at least one pinned artifact is not counted as installed
- * (for example, a pre-#3457 MSYS2 record without a "package" object, #3480). */
-bool package_builder_per_user_prerequisites_incomplete(const char *cli_path,
-                                                       const char *data_root);
+/* No per-user install means the system tools may be used. problem (may be NULL) gets
+ * the list's problem line. */
+PackageToolsStatus package_builder_per_user_tools_status(const char *cli_path, const char *data_root,
+                                                         char *problem, size_t problem_size);
+/* The folder GCC keeps cc1 and collect2 in is named for the GCC version alone: "16.2.0"
+ * for the pinned package version "16.2.0-6", or for "1~16.2.0-6" with an MSYS2 epoch
+ * (which pacman writes "1:"). False for a version it cannot read. */
+bool package_builder_gcc_version_folder(const char *package_version, char *out, size_t out_size);
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+extern NkEntryKind (*package_builder_inspect_entry)(const char *, uint64_t *);
+#endif
 
 /* Bundled build prerequisites (#1285). A release zip carries the pinned tree in
  * prereqs/ beside bin/ and source/: the python/, msys64/ and notices/ layout of
@@ -436,6 +584,40 @@ bool package_builder_native_transport_request(
  * ';'-separated `allowed_hosts`, compared without case: the check every caller makes
  * on PackageHttpResponse.final_url after a transport followed redirects. */
 bool package_builder_url_allowed(const char *url, const char *allowed_hosts);
+
+/* One HTTPS GET that follows no redirect, as a host's HTTPS client makes it (#5102): the
+   answer's status, its Location header when it is a redirect, its Content-Length when it
+   has one, and a reader for its body. location and the reader stay valid until close. */
+typedef struct {
+    int status;               /* the HTTP status */
+    const char *location;     /* the Location header, or NULL */
+    bool has_content_length;
+    uint64_t content_length;
+    void *context;
+    bool (*read)(void *context, unsigned char *buffer, size_t capacity,
+                 size_t *bytes_read);
+    void (*close)(void *context);
+} PackageHttpHop;
+
+/* Sends one GET for url with user_agent and fills hop. False when no answer arrived (no
+   connection, a TLS failure, a timeout), and then hop has nothing to close. */
+typedef bool (*PackageHttpGetOnce)(void *context, const char *url, const char *user_agent,
+                                   PackageHttpHop *hop);
+
+/* The redirect rule the WinHTTP transport keeps, for any host's one-request client: url
+   must be allowed (package_builder_url_allowed); a 301, 302, 303, 307 or 308 is followed to
+   its Location, at most five times, each Location checked the same way; a Location outside
+   allowed_hosts is not asked for and comes back as response->final_url, with true, for the
+   caller to refuse (as every caller checks final_url); a redirect without a Location, a
+   sixth redirect and any status but 200 fail. A Location is used as it is written, so a
+   relative one is refused as outside the hosts. The user agent is options->user_agent
+   (NULL options or user agent: "NakagawaRecomp/PrerequisiteBootstrap", as WinHTTP's);
+   one of NK_ACH_USER_AGENT_MAX bytes or more is refused (response->refused) before anything
+   is sent. options->cancel is not used: ending a request is the client's own. Every answer
+   that is not handed back is closed. */
+bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
+                                 const PackageHttpOptions *options, const char *url,
+                                 const char *allowed_hosts, PackageHttpResponse *response);
 /* Opens the session the native transport would open for `options`, reads back the user
  * agent it carries into `agent`, and closes it: nothing is sent. NULL when it opened, else the
  * refusal PackageHttpResponse.refused would name (or that this build has no native transport),
@@ -499,10 +681,18 @@ void package_builder_request_prerequisite_cancel(
     PackageBuildSession *session, const char *cancel_file_path);
 /* Deletes the per-user download folder, <data_root>/prerequisites. Returns false, with
  * error_code and error_message set, when data_root is missing, the path is too long, or
- * some files could not be removed. */
+ * some files could not be removed. On success error_message is empty unless only
+ * a link was removed, in which case it tells the player where the tools remain. */
 bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
                                             char *error_message, size_t error_message_size);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* Test only: package_builder_remove_downloaded_tools calls hook with each build lock's path
+   after the listing and before the probe, so a test can change the file in between. NULL
+   clears it. */
+void package_builder_test_set_lock_probe_hook(void (*hook)(const char *lock_path, void *ctx),
+                                              void *ctx);
+#endif
 /* Delete the shared library cache, <data_root>/cache/shared-libraries: the compiled
  * system libraries builds share (#1306), which live only there. A missing cache
  * counts as cleared. */
@@ -559,11 +749,10 @@ bool package_builder_compose_build_path(const char *toolchain_bin, const char *p
                                         char *out, size_t out_size);
 
 /* Start the package build as a child process with nk_platform_spawn_tool (on
- * Android only a tool in the app's native library folder can start). With
- * session->prerequisites_root set (a verified release bundle), the child's
- * VULKAN_SDK is the bundle's msys64/ucrt64 prefix and VK_SDK_PATH is removed, so
- * the build never uses an installed Vulkan SDK (#4199); otherwise both are
- * inherited unchanged. */
+ * Android only a tool in the app's native library folder can start). A verified
+ * release bundle (#4199) or a per-user download selected to lead PATH on Windows
+ * (#4205) sets the child's VULKAN_SDK to its own msys64/ucrt64 prefix and removes
+ * VK_SDK_PATH. Other builds inherit both unchanged. */
 NkResult package_builder_start(
     PackageBuildSession *session,
     const char *python_path,
@@ -574,9 +763,28 @@ NkResult package_builder_start(
 
 /* Poll for newly streamed lines and child process completion. */
 void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms);
+/* Check for a result before acting on input, without advancing the elapsed clock. */
+void package_builder_refresh(PackageBuildSession *session);
 
 /* Terminate child process cleanly and transition to CANCELLED. */
 void package_builder_cancel(PackageBuildSession *session);
+
+/* What the host is told about a running build (#5103). Android keeps the build going in a
+   foreground service while the screen is off or another app is in front, with this progress in
+   its notification; other hosts are told nothing. */
+typedef struct {
+    bool running;      /* a build's child process runs (is_building) */
+    int percent;       /* compile parts done, 0 to 100; -1 until the compile stage counts them */
+    int process_id;    /* the child's process ID while running, else 0 */
+    char title[NK_MAX_TITLE_LEN];  /* the game's title while running, else empty */
+} PackageBuildHostState;
+
+/* The state `session` is in for the host. A session that is not building reads as all zero, so
+   a build's end is one change however it ended. */
+void package_builder_host_state(const PackageBuildSession *session, PackageBuildHostState *out);
+/* Whether the host must be told again: anything in the two states differs. */
+bool package_builder_host_state_changed(const PackageBuildHostState *before,
+                                        const PackageBuildHostState *now);
 
 #ifdef __cplusplus
 }

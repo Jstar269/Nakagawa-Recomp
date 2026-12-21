@@ -1232,8 +1232,54 @@ class TestBundleRuntimeDlls(unittest.TestCase):
 
 
 class TestReleaseDocumentation(unittest.TestCase):
+    def test_player_words_name_every_kind_of_disc_the_picker_takes(self):
+        """#5075: the player's words never limit a game to .iso.
+
+        The kinds are read from the code: the file picker's disc filter and the compressed
+        kinds nk_disc_format_extension names, so a kind added there must reach the words too.
+        """
+        host = launcher_c_source(ROOT / "src/player/player_host.c")
+        picker = re.search(r"\bdisc_filters\[\]\s*=\s*\{\s*\{\s*\"[^\"]*\"\s*,\s*\"([^\"]+)\"",
+                           host)
+        self.assertIsNotNone(picker, "player_host.c has no disc filter to read")
+        kinds = picker[1].split(";")
+        expand = launcher_c_source(ROOT / "src/core/nk_disc_expand.c")
+        body = re.search(r"\bnk_disc_format_extension\(NkDiscFormat \w+\)\s*\{(.*?)\n\}", expand,
+                         re.S)
+        self.assertIsNotNone(body, "nk_disc_expand.c has no nk_disc_format_extension to read")
+        compressed = [kind for kind in re.findall(r'return "(\w*)";', body[1]) if kind]
+        self.assertTrue(compressed, "nk_disc_format_extension names no compressed kind")
+        self.assertIn("iso", kinds)
+        for kind in compressed:
+            self.assertIn(kind, kinds, f"the file picker does not offer .{kind}")
+
+        def names_every_kind(text: str) -> bool:
+            return all(re.search(rf"\.{kind}\b", text, re.I) for kind in kinds)
+
+        english = launcher_english_catalog(ROOT)
+        requirement = english["WIZARD_DISC_REQUIREMENT"]
+        for kind in kinds:
+            self.assertRegex(requirement, rf"(?i)\.{kind}\b",
+                             f"the wizard's requirement line does not name .{kind}")
+        # Any other sentence that says .iso either names every kind too, or speaks of the
+        # expanded copy the player makes on the device, which is always an .iso.
+        expanded_copy = {"WIZARD_EXPAND_FORMAT", "WIZARD_EXPAND_DEVICE_FORMAT"}
+        iso_only = sorted(key for key, value in english.items()
+                          if re.search(r"\.iso\b", value, re.I) and not names_every_kind(value)
+                          and key not in expanded_copy)
+        self.assertEqual(iso_only, [], "player sentences that offer only .iso")
+
     def test_release_docs_match_current_player_boundaries(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        # The README is a short page that links to the guides (#4701). The rating table it used to
+        # carry is "At a glance" in docs/COMPATIBILITY.md, and its build steps are the quick start
+        # of docs/SETUP.md, section 3; the assertions on those passages read them there.
+        compatibility = (ROOT / "docs" / "COMPATIBILITY.md").read_text(encoding="utf-8")
+        self.assertEqual(compatibility.count("\n### At a glance\n"), 1)
+        glance = compatibility.split("\n### At a glance\n", 1)[1].split("\n## ", 1)[0]
+        setup = (ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
+        self.assertEqual(setup.count("**Quick start.**"), 1)
+        quick_start = setup.split("**Quick start.**", 1)[1].split("**The display smoke build.**", 1)[0]
         preview = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
         workflow = (
             ROOT / ".github" / "workflows" / "provenance-attestation.yml"
@@ -1241,22 +1287,26 @@ class TestReleaseDocumentation(unittest.TestCase):
         smoke = (ROOT / "docs" / "SMOKE_TEST.md").read_text(encoding="utf-8")
         release_notes = (ROOT / "docs" / "RELEASE_NOTES_v0.0.1.md").read_text(encoding="utf-8")
 
-        self.assertIn("PAC-MAN Championship Edition", readme)
-        self.assertIn("#556", readme)
-        self.assertIn("#308", readme)
-        self.assertNotIn("#285", readme)
-        # #308 is stated as the current limit, not as coming work (no teasers in the README): the
-        # row for any other game says where those games stand today and cites #308 itself.
-        other_games = [line for line in readme.splitlines() if line.startswith("| Any other PSP game |")]
-        self.assertEqual(len(other_games), 1, "README.md needs exactly one 'Any other PSP game' row")
+        self.assertIn("PAC-MAN Championship Edition", glance)
+        self.assertIn("#556", glance)
+        self.assertIn("#308", glance)
+        for text in (readme, glance):
+            self.assertNotIn("#285", text)
+        # #308 is stated as the current limit, not as coming work (no teasers in the README or in
+        # the table it links to): the row for any other game says where those games stand today
+        # and cites #308 itself.
+        other_games = [line for line in glance.splitlines() if line.startswith("| Any other PSP game |")]
+        self.assertEqual(len(other_games), 1,
+                         "docs/COMPATIBILITY.md, At a glance, needs exactly one 'Any other PSP game' row")
         self.assertIn("usually names what stops it", other_games[0])
         self.assertIn("Most are untested or have had only a first launch with no input", other_games[0])
         self.assertIn("/issues/308)", other_games[0])
-        self.assertNotIn("in the works", readme.lower())
-        self.assertIn("START SETUP WIZARD", readme)
+        for text in (readme, glance, quick_start):
+            self.assertNotIn("in the works", text.lower())
+        self.assertIn("START SETUP WIZARD", quick_start)
         # The default launcher adds later games through the library's add tile,
         # not the legacy renderer's ADD ANOTHER ISO button.
-        self.assertIn("Add a disc image you own", readme)
+        self.assertIn("Add a disc image you own", quick_start)
         english = launcher_english_catalog(ROOT)
         library = launcher_c_source(ROOT / "src/player/ui/scr_library.c")
         self.assertRegex(library,
@@ -1268,18 +1318,19 @@ class TestReleaseDocumentation(unittest.TestCase):
         wizard = launcher_c_source(ROOT / "src/player/ui/scr_wizard.c")
         self.assertRegex(wizard, r"\bwizard_text\(ui,\s*3u,\s*"
                                   r"NK_UI_STR\(WIZARD_DISC_REQUIREMENT\)\s*,")
-        self.assertEqual(english["WIZARD_DISC_REQUIREMENT"],
-                         '"A disc image (.iso) of a PSP game you own"')
+        self.assertIn("A disc image of a PSP game you own", english["WIZARD_DISC_REQUIREMENT"])
         wizard_copy = re.sub(r"\bNK_UI_STR\((\w+)\)", lambda match: english[match[1]], wizard)
         self.assertNotIn("A decrypted .iso", wizard_copy)
-        self.assertNotIn("click **Add Game**", readme)
-        self.assertNotIn("No second verified title.", readme)
-        self.assertIn("consent once", readme.lower())
+        for text in (readme, glance, quick_start):
+            self.assertNotIn("click **Add Game**", text)
+            self.assertNotIn("No second verified title.", text)
+        self.assertIn("consent once", quick_start.lower())
         self.assertNotIn("automatic decryption is in the works", readme.lower())
-        # Built-in decryption (#295): the README says Nakagawa decrypts the
-        # user's own disc locally and never asks for a key file.
-        self.assertIn("decrypts your own disc", readme)
-        self.assertNotIn("key file", readme.lower())
+        # Built-in decryption (#295): the README and the quick start say Nakagawa decrypts the
+        # user's own disc locally and never ask for a key file.
+        for text in (readme, quick_start):
+            self.assertIn("decrypts your own disc", text)
+            self.assertNotIn("key file", text.lower())
         self.assertIn("#308", release_notes)
         self.assertNotIn("#285", release_notes)
         self.assertIn("PGD-protected content is unsupported", release_notes)
@@ -1403,6 +1454,43 @@ class TestPackageDiskSpace(unittest.TestCase):
                 "PACKAGE_DISK_FULL: At least 3 more bytes of package files remain to copy; "
                 "3 bytes are free.",
             )
+            self.assertIsInstance(raised.exception, nk_cli.PackageDiskFullError)
+
+    def _failure_event(self, error: Exception) -> dict:
+        """The FAIL event _build_package writes when its stages raise ``error``."""
+        with tempfile.TemporaryDirectory(prefix="nk-package-fail-event-") as temporary:
+            progress = Path(temporary) / "progress.jsonl"
+            reporter = nk_cli._BuildProgressReporter(str(progress))
+            args = SimpleNamespace(disc_id="TEST00001", aot_stage_dir=None)
+            with patch.object(nk_cli, "_android_export_build", return_value=False):
+                with patch.object(nk_cli, "_run_package_stages", side_effect=error):
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        status = nk_cli._build_package(args, None, reporter)
+            self.assertEqual(status, 1)
+            events: list[dict] = [
+                json.loads(line) for line in progress.read_text("utf-8").splitlines()]
+        self.assertEqual([event["status"] for event in events], ["FAIL"])
+        return events[0]
+
+    def test_disk_full_failure_event_carries_its_code(self):
+        """#4202: the player says the disk is full only from the event's typed code."""
+        message = ("PACKAGE_DISK_FULL: The package needs at least 8 bytes for its files; "
+                   "7 bytes are free.")
+        event = self._failure_event(nk_cli.PackageDiskFullError(message))
+        self.assertEqual(event["code"], "PACKAGE_DISK_FULL")
+        self.assertEqual(event["message"], message)
+
+    def test_a_quoted_disk_full_code_is_no_code(self):
+        """#4202: a compiler diagnostic that quotes the code carries none."""
+        quoted = ("PACKAGE_BUILD_FAILED: ../tag.c:1:2: error: #error PACKAGE_DISK_FULL: "
+                  "deliberate test (exit code 2)")
+        for error in (nk_cli.PackageBuildError(quoted),
+                      nk_cli.PackageBuildError("PACKAGE_DISK_FULL: quoted by a planner"),
+                      OSError(28, "No space left on device")):
+            with self.subTest(error=str(error)):
+                event = self._failure_event(error)
+                self.assertNotIn("code", event)
+                self.assertEqual(event["message"], str(error))
 
     def test_package_tree_copy_uses_same_volume_hardlinks(self):
         with tempfile.TemporaryDirectory(prefix="nk-package-hardlink-") as temporary:
@@ -1602,6 +1690,198 @@ class TestObjectCacheSeed(unittest.TestCase):
         with patch(planner, return_value=(2, "")):
             self.assertEqual(route_make_jobs({ROUTE_MAKE_JOBS_SHARE_ENV: "3"}), 2,
                              "the planner's memory bound still holds under a larger share")
+
+
+def run_on_a_desktop_of_its_own(
+    arguments: list[str], *, cwd: Path, env: Mapping[str, str], timeout: float,
+) -> tuple[subprocess.CompletedProcess, int, list[tuple[int, str]]]:
+    """Windows: run *arguments* on a desktop this call creates, and list the windows shown there.
+
+    The desktop is a virtual display only this test sees (#4976). A window the process and its
+    children create there is a real Win32 window on the real video driver: it is shown, sized
+    and presented to as on the person's desktop, but it never appears on that desktop and
+    cannot take its focus. Its processes inherit the desktop from the first one
+    (``STARTUPINFO.lpDesktop``). While the process runs, the desktop's top-level windows are
+    read every 50 ms; the result gives the first process's ID and lists each window that was
+    visible, as (process ID, title).
+    Standard output and error go to files, as ``capture_output`` would collect them.
+    """
+    if sys.platform != "win32":
+        raise OSError("a desktop of its own is a Windows desktop object")
+    import ctypes
+    import msvcrt
+    import uuid
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class StartupInfo(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR),
+            ("lpDesktop", wintypes.LPWSTR), ("lpTitle", wintypes.LPWSTR),
+            ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD),
+            ("dwXCountChars", wintypes.DWORD), ("dwYCountChars", wintypes.DWORD),
+            ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD),
+            ("lpReserved2", ctypes.c_void_p), ("hStdInput", wintypes.HANDLE),
+            ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE),
+        ]
+
+    class ProcessInformation(ctypes.Structure):
+        _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+                    ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
+
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.CreateDesktopW.restype = wintypes.HANDLE
+    user32.CreateDesktopW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p,
+                                      wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+    user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+    user32.GetProcessWindowStation.restype = wintypes.HANDLE
+    user32.GetUserObjectInformationW.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                 wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    user32.EnumDesktopWindows.argtypes = [wintypes.HANDLE, enum_proc, wintypes.LPARAM]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CreateProcessW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL,
+        wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(StartupInfo),
+        ctypes.POINTER(ProcessInformation)]
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    generic_all = 0x10000000
+    uoi_name = 2
+    startf_usestdhandles = 0x00000100
+    create_unicode_environment = 0x00000400
+    create_no_window = 0x08000000
+    wait_timeout = 0x00000102
+
+    station = ctypes.create_unicode_buffer(256)
+    needed = wintypes.DWORD()
+    if not user32.GetUserObjectInformationW(user32.GetProcessWindowStation(), uoi_name, station,
+                                            ctypes.sizeof(station), ctypes.byref(needed)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    name = f"nk-test-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    desktop = user32.CreateDesktopW(name, None, None, 0, generic_all, None)
+    if not desktop:
+        raise ctypes.WinError(ctypes.get_last_error())
+    shown: list[tuple[int, str]] = []
+
+    @enum_proc
+    def note_window(hwnd, _lparam):
+        if user32.IsWindowVisible(hwnd):
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            title = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, title, len(title))
+            if (pid.value, title.value) not in shown:
+                shown.append((pid.value, title.value))
+        return True
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="nk-desktop-run-") as scratch, \
+                open(os.devnull, "rb") as stdin, \
+                open(Path(scratch) / "stdout", "w+b") as stdout, \
+                open(Path(scratch) / "stderr", "w+b") as stderr:
+            handles = [msvcrt.get_osfhandle(stream.fileno()) for stream in (stdin, stdout, stderr)]
+            for handle in handles:
+                os.set_handle_inheritable(handle, True)
+            startup = StartupInfo()
+            startup.cb = ctypes.sizeof(startup)
+            startup.lpDesktop = f"{station.value}\\{name}"
+            startup.dwFlags = startf_usestdhandles
+            startup.hStdInput, startup.hStdOutput, startup.hStdError = handles
+            block = "".join(f"{key}={value}\0" for key, value in
+                            sorted(env.items(), key=lambda item: item[0].upper())) + "\0"
+            command = ctypes.create_unicode_buffer(subprocess.list2cmdline(arguments))
+            info = ProcessInformation()
+            if not kernel32.CreateProcessW(
+                    None, command, None, None, True,
+                    create_unicode_environment | create_no_window,
+                    ctypes.create_unicode_buffer(block), str(cwd),
+                    ctypes.byref(startup), ctypes.byref(info)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                deadline = time.monotonic() + timeout
+                while kernel32.WaitForSingleObject(info.hProcess, 50) == wait_timeout:
+                    user32.EnumDesktopWindows(desktop, note_window, 0)
+                    if time.monotonic() > deadline:
+                        kernel32.TerminateProcess(info.hProcess, 1)
+                        raise subprocess.TimeoutExpired(arguments, timeout)
+                code = wintypes.DWORD()
+                kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code))
+            finally:
+                kernel32.CloseHandle(info.hThread)
+                kernel32.CloseHandle(info.hProcess)
+            outputs = []
+            for stream in (stdout, stderr):
+                stream.seek(0)
+                outputs.append(stream.read().decode("utf-8", errors="replace").replace("\r\n", "\n"))
+    finally:
+        user32.CloseDesktop(desktop)
+    return (subprocess.CompletedProcess(arguments, code.value, outputs[0], outputs[1]),
+            info.dwProcessId, shown)
+
+
+def shown_window_frames(events: str, package_dir: Path, frame_count: int) -> list[int]:
+    """Read only the presenter captures identified by accepted presents in the trace."""
+    # Windowed FBSNAP keeps each presenter capture by vblank instead of rotating eight files.
+    presents = re.findall(r"\bHOST_PRESENT_SUBMITTED f=(\d+) buf=", events)
+    if len(presents) != frame_count or len(set(presents)) != frame_count:
+        raise RuntimeError(f"missing or ambiguous accepted presents: {presents}")
+    captures = re.findall(r"\bFBSNAP f=(\d+) swapchain capture -> frame_v\1\.ppm \(result=1\)", events)
+    if captures != presents:
+        raise RuntimeError(f"each accepted present needs its own presenter capture: {presents} vs {captures}")
+    frames = [
+        display_smoke_generator._require_exact_present_pixels(
+            package_dir / f"frame_v{vblank}.ppm", frame_count, f"shown-window present at vblank {vblank}"
+        )
+        for vblank in presents
+    ]
+    if frames[0] != 0:
+        raise RuntimeError(f"the first accepted present must show guest frame 0, saw {frames[0]}")
+    return frames
+
+
+class TestShownWindowEvidence(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.package = Path(temp.name)
+        self.events = (
+            "HOST_PRESENT_SUBMITTED f=10 buf=0x04000000 fmt=3 stride=512\n"
+            "FBSNAP f=10 swapchain capture -> frame_v10.ppm (result=1)\n"
+            "HOST_PRESENT_SUBMITTED f=11 buf=0x04080000 fmt=3 stride=512\n"
+            "FBSNAP f=11 swapchain capture -> frame_v11.ppm (result=1)\n"
+        )
+
+    def frame(self, name: str, index: int) -> None:
+        width, height = display_smoke_generator.DISPLAY_WIDTH, display_smoke_generator.DISPLAY_HEIGHT
+        (self.package / name).write_bytes(
+            f"P6\n{width} {height}\n255\n".encode("ascii")
+            + display_smoke_generator._expected_present_pixels(index)
+        )
+
+    def test_missing_first_presenter_capture_cannot_use_guest_dump(self) -> None:
+        self.frame("snap_v10.ppm", 0)
+        self.frame("frame_v11.ppm", 1)
+        events = self.events.replace("frame_v10.ppm (result=1)", "SKIPPED (no present serviced this frame)")
+        with self.assertRaisesRegex(RuntimeError, "each accepted present needs its own presenter capture"):
+            shown_window_frames(events, self.package, 2)
+
+    def test_first_presenter_capture_must_be_guest_frame_zero(self) -> None:
+        self.frame("frame_v10.ppm", 1)
+        self.frame("frame_v11.ppm", 1)
+        with self.assertRaisesRegex(RuntimeError, "first accepted present must show guest frame 0"):
+            shown_window_frames(self.events, self.package, 2)
+        self.frame("frame_v10.ppm", 0)
+        self.assertEqual(shown_window_frames(self.events, self.package, 2), [0, 1])
 
 
 class TestPlayerPackageRoute(unittest.TestCase):
@@ -1926,8 +2206,12 @@ class TestPlayerPackageRoute(unittest.TestCase):
     def run_launch(
         self, perf_csv: Path, *, accept_presented_frames: int | None = None,
         headless_timeout_ms: int | None = None, user_data_root: Path | None = None,
-        extra_environment: dict[str, str] | None = None,
+        extra_environment: dict[str, str] | None = None, own_desktop: bool = False,
     ) -> subprocess.CompletedProcess:
+        """Launch index 0 through the player, headless. With *own_desktop* (Windows), the player
+        runs on a desktop of its own (run_on_a_desktop_of_its_own) with the game's window shown,
+        and the player's process ID and the visible windows seen there are kept in
+        ``self.desktop_windows``."""
         environment = os.environ.copy()
         environment["LOCALAPPDATA"] = str(self.local_appdata)
         environment.update(extra_environment or {})
@@ -1940,8 +2224,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # The same presenter with its window hidden (SR_WINDOW_HIDDEN, sdl3vk.c):
         # nobody watches this run. Shown, the child's window joined the taskbar
         # group of any Nakagawa player open on the PC as a blank "Nakagawa
-        # Recomp" window for the length of the launch.
-        environment["SR_WINDOW_HIDDEN"] = "1"
+        # Recomp" window for the length of the launch. On a desktop of its own nobody else
+        # sees, the window is shown.
+        environment["SR_WINDOW_HIDDEN"] = "0" if own_desktop else "1"
         # The opt-in child evidence channels. SR_PERF_CSV is how a launcher
         # proves the guest consumed vblanks without reading the child's stderr,
         # which is not a stable API of either process backend.
@@ -1962,6 +2247,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
             )
         if headless_timeout_ms is not None:
             arguments.append(f"--headless-timeout-ms={headless_timeout_ms}")
+        if own_desktop:
+            launched, player_pid, windows = run_on_a_desktop_of_its_own(
+                arguments, cwd=ROOT, env=environment, timeout=LAUNCH_TIMEOUT_MS / 1000)
+            self.desktop_windows = (player_pid, windows)
+            return launched
         return subprocess.run(
             arguments,
             cwd=ROOT, env=environment, capture_output=True, text=True,
@@ -1971,6 +2261,21 @@ class TestPlayerPackageRoute(unittest.TestCase):
     def player_boot_event_files(self) -> set[Path]:
         cache = self.local_appdata / "Nakagawa" / "cache"
         return set(cache.glob("player-boot-*.events"))
+
+    def player_run_evidence(self) -> tuple[set[Path], bytes | None]:
+        """A launch's traces: the cache files a run left, and the title's last log, which a
+        run that ended keeps (#4201). A launch stopped before the guest ran changes neither."""
+        last_log = self.local_appdata / "Nakagawa" / "logs" / f"game-{DISC_ID}-last.txt"
+        return (self.player_boot_event_files(),
+                last_log.read_bytes() if last_log.is_file() else None)
+
+    def kept_run_log(self, player_data: Path) -> str:
+        """The last run's output: kept as the title's last log, its cache file gone (#4201)."""
+        self.assertEqual(sorted((player_data / "cache").glob("player-boot-*.events")), [],
+                         "the player left the run's cache file behind")
+        last_log = player_data / "logs" / f"game-{DISC_ID}-last.txt"
+        self.assertTrue(last_log.is_file(), "the player did not keep the child's boot evidence")
+        return last_log.read_text(encoding="utf-8", errors="replace")
 
     def test_release_package_layout_finds_public_cli(self):
         self.skip_if_toolchain_unavailable()
@@ -2676,8 +2981,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
           2. decrypt: the same disc check opens the container with the built-in
              tables and writes EBOOT.elf, byte-identical to the guest that was sealed
              (the disc itself holds none of those bytes in the clear);
-          3. the build half refuses the disc while that decrypted EBOOT.elf is absent,
-             so the package cannot come from anywhere else;
+          3. the build half runs the same disc check (#5127): with that decrypted
+             EBOOT.elf moved aside, BUILD PACKAGE's preflight writes it again,
+             byte-identical, from the sealed disc and goes on;
           4. analyze, generate and build: the player's BUILD PACKAGE action runs
              title_codegen_plan.py and gcc, binds the package to the decrypted
              program's digest, and the player's validator accepts the package;
@@ -2775,20 +3081,20 @@ class TestPlayerPackageRoute(unittest.TestCase):
         build_environment["SDL_AUDIODRIVER"] = "dummy"
         build_environment["NK_BUILD_ROOT"] = str(self.root / "b")
 
-        # 3. Without the decrypt stage's output the build has nothing to analyze.
+        # 3. The build half runs the disc check itself (#5127; before it, the build
+        # refused here with ENCRYPTED_EXECUTABLE): with the decrypt stage's output moved
+        # aside, the preflight writes EBOOT.elf again from the sealed disc and goes on.
         held = self.root / "held-EBOOT.elf"
         decrypted_eboot.replace(held)
-        refused = self.run_build_action(user_root, env=build_environment)
-        self.assertNotEqual(refused.returncode, 0, refused.stdout[-4000:])
-        self.assertIn("PACKAGE_BUILD_ROUTE status=FAIL", refused.stdout)
-        self.assertIn("[preflight] FAIL: ENCRYPTED_EXECUTABLE: EBOOT.BIN is encrypted",
-                      refused.stdout)
-        self.assertFalse((user_root / "packages" / DISC_ID).exists())
-        held.replace(decrypted_eboot)
+        self.assertFalse(decrypted_eboot.exists())
 
-        # 4. BUILD PACKAGE: real analysis, AOT generation and a gcc link.
+        # 4. BUILD PACKAGE: the disc check, real analysis, AOT generation and a gcc link.
         built = self.run_build_action(user_root, env=build_environment)
         self.assertEqual(built.returncode, 0, self.build_failure_message(built, user_root))
+        self.assertTrue(decrypted_eboot.is_file(),
+                        "build-package's preflight did not decrypt EBOOT.BIN again")
+        self.assertEqual(decrypted_eboot.read_bytes(), held.read_bytes(),
+                         "the EBOOT.elf the build wrote differs from the one moved aside")
         self.assertIn("PACKAGE_BUILD_ROUTE status=PASS", built.stdout)
         self.assertIn("complete=1", built.stdout)
         build_log = (user_root / "logs" / f"build_{DISC_ID}.log").read_text(
@@ -2875,11 +3181,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
                 self.fail(str(exc))
         self.assertGreater(len(frames_seen), 1, f"the guest's frames never advanced: {frames_seen}")
         self.assertIn(FRAMES - 1, frames_seen, f"the guest's last frame was not presented: {frames_seen}")
-        # With --user-data-root, the player's cache folder is that root's cache
+        # With --user-data-root, the player's cache and logs folders are that root's
         # (nk_platform_win32.c resolve_override_path).
-        boot_logs = list((user_root / "cache").glob("player-boot-*.events"))
-        self.assertEqual(len(boot_logs), 1, "the player did not retain the child's boot evidence")
-        events = boot_logs[0].read_text(encoding="utf-8", errors="replace")
+        events = self.kept_run_log(user_root)
         self.assertIn(
             f"BOOT_EVENT phase=guest_start mode=scheduler entry=0x{LOW_FIXED_ADDRESS_BASE:08x}",
             events)
@@ -3148,6 +3452,74 @@ class TestPlayerPackageRoute(unittest.TestCase):
         profile_writer.assert_not_called()
         self.assertEqual(profile_path.read_bytes(), original_profile)
 
+    @unittest.skipUnless(os.name == "nt", "WINDOWS_ONLY: the window opens on a Windows desktop "
+                                          "object of its own (CreateDesktopW)")
+    def test_built_package_presents_in_a_shown_window_on_a_desktop_of_its_own(self):
+        """#4976: a built package shows its window on the real video driver and presents frames.
+
+        Every other launch here hides the window (SR_WINDOW_HIDDEN=1), so no test showed one. This
+        launch shows it on a desktop the test creates, a virtual display only the test sees
+        (run_on_a_desktop_of_its_own): the runtime creates its window on the real driver (no
+        dummy or offscreen SDL driver), shows it, and presents to it, while nothing opens on
+        the person's desktop. The test sees the game's window visible there, and checks the
+        frames it presented pixel for pixel through the runtime's own frame capture (SR_FBSNAP).
+
+        The guest is the recipe's double-buffered layout, as in the sealed-disc launch: a shown
+        window presents at its own VBLANK, and with the single-buffered layout a VBLANK that
+        comes while the guest draws presents that picture part drawn (#2997). The first local
+        run with the single-buffered guest failed that way: one pixel of frame 2 still held
+        frame 1.
+        """
+        self.skip_if_toolchain_unavailable()
+        (self.fixture_dir / "guest.prx").write_bytes(
+            display_smoke_generator.build_prx(FRAMES, double_buffer=True))
+        self._bind_fixed_address_main(DISPLAY_SMOKE_BASE)
+        # Its subject is the launch, not what compiles.
+        self.seed_object_cache(self.user_root)
+        built = self.run_build_action(self.user_root)
+        self.assertEqual(built.returncode, 0, self.build_failure_message(built))
+        self.assertIn("PACKAGE_BUILD_ROUTE status=PASS", built.stdout)
+        validated = self.run_validator()
+        self.assertEqual(validated.returncode, 0, validated.stdout + validated.stderr)
+        self.assertIn("PACKAGE_STATUS=OK", validated.stdout)
+        self.write_player_library()
+
+        package_dir = self.user_root / "packages" / DISC_ID
+        self.assertEqual(sorted(package_dir.glob("frame_v*.ppm")), [])
+        launched = self.run_launch(
+            self.sandbox / "shown-perf.csv", accept_presented_frames=FRAMES,
+            extra_environment={
+                "SR_FBSNAP": "1", "SR_FBSNAP_AFTER": "0", "SR_FBSNAP_WINDOWS": "1-4294967295",
+                "SR_PRESENT_TRACE": "1",
+            }, own_desktop=True,
+        )
+        output = launched.stdout + launched.stderr
+        self.assertEqual(launched.returncode, 0, output[-4000:])
+        self.assertIn("[PLAYER] Launch index 0: PLAY NOW available", launched.stdout)
+        self.assertIn("HEADLESS_ACCEPTANCE status=PASS", launched.stdout)
+        self.assertIn(f"presented_frames={FRAMES}", launched.stdout)
+        self.assertIn("child_exit=42", launched.stdout)
+
+        # The game's window was shown: a visible top-level window of a process the player
+        # started, titled as the runtime titles its window (SR_WINDOW_TITLE_APP).
+        events = self.kept_run_log(self.local_appdata / "Nakagawa")
+        player_pid, windows = self.desktop_windows
+        game_windows = [(pid, title) for pid, title in windows
+                        if pid != player_pid and title.startswith("Nakagawa")]
+        self.assertTrue(game_windows, f"no game window was shown on the test's desktop: "
+                                      f"{windows}\n{events[-4000:]}")
+        # On the real driver: the runtime opened a window backend, not the offscreen one.
+        self.assertIn("BOOT_EVENT phase=window_ready backend=", events)
+        self.assertNotIn("backend=offscreen", events)
+        self.assertIn(f"BOOT_EVENT phase=headless_acceptance status=PASS presented_frames={FRAMES}",
+                      events)
+        try:
+            frames_seen = shown_window_frames(events, package_dir, FRAMES)
+        except RuntimeError as exc:
+            self.fail(str(exc))
+        self.assertGreater(len(set(frames_seen)), 1, f"the guest's frames never advanced: {frames_seen}")
+        self.assertIn(FRAMES - 1, frames_seen, f"the guest's last frame was not presented: {frames_seen}")
+
     def test_catalogued_display_smoke_plan_matches_main_bytes(self):
         """Keep the catalogued package plan byte-identical to the current-main baseline.
 
@@ -3254,10 +3626,10 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn("main executable changed", same_disc_stale.stdout)
         self.assertIn("rebuild the package from the current inputs", same_disc_stale.stdout)
         self.assertNotIn("#315", same_disc_stale.stdout)
-        second_boot_events = self.player_boot_event_files()
+        second_boot_events = self.player_run_evidence()
         second_launch = self.run_launch(self.sandbox / "second-input-perf.csv")
         self.assertNotEqual(second_launch.returncode, 0)
-        self.assertEqual(self.player_boot_event_files(), second_boot_events,
+        self.assertEqual(self.player_run_evidence(), second_boot_events,
                          "a same-DISC_ID executable mismatch must stop before guest execution")
         package_cache.write_local_title_input_identity(self.user_root, original_identity)
 
@@ -3273,12 +3645,12 @@ class TestPlayerPackageRoute(unittest.TestCase):
             usrdir_modules={"fixture.prx": self.module_bytes},
             disc_id=DISC_ID,
         )
-        boot_events_before_changed_iso = self.player_boot_event_files()
+        boot_events_before_changed_iso = self.player_run_evidence()
         changed_iso_launch = self.run_launch(self.sandbox / "changed-iso-perf.csv")
         self.assertNotEqual(changed_iso_launch.returncode, 0,
                             changed_iso_launch.stdout + changed_iso_launch.stderr)
         self.assertEqual(
-            self.player_boot_event_files(), boot_events_before_changed_iso,
+            self.player_run_evidence(), boot_events_before_changed_iso,
             "a same-ID, same-version source ISO with changed executable bytes must stop before guest execution",
         )
         create_test_iso_with_modules(
@@ -3298,14 +3670,14 @@ class TestPlayerPackageRoute(unittest.TestCase):
             usrdir_modules={"fixture.prx": bytes(changed_iso_module)},
             disc_id=DISC_ID,
         )
-        boot_events_before_changed_module = self.player_boot_event_files()
+        boot_events_before_changed_module = self.player_run_evidence()
         changed_iso_module_launch = self.run_launch(
             self.sandbox / "changed-iso-module-perf.csv"
         )
         self.assertNotEqual(changed_iso_module_launch.returncode, 0,
                             changed_iso_module_launch.stdout + changed_iso_module_launch.stderr)
         self.assertEqual(
-            self.player_boot_event_files(), boot_events_before_changed_module,
+            self.player_run_evidence(), boot_events_before_changed_module,
             "a same-ID, same-version source ISO with changed required module bytes must stop before guest execution",
         )
         create_test_iso_with_modules(
@@ -3333,11 +3705,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn("child_exit=42", launched.stdout)
         self.assertIn("[PLAYER] Launch argv contains --gui: yes", launched.stdout)
 
-        # 4. Guest-visible startup state, from the player-owned child event file.
-        boot_logs = self.player_boot_event_files()
-        self.assertEqual(len(boot_logs), 1,
-                         "the player did not retain the child's boot evidence")
-        events = next(iter(boot_logs)).read_text(encoding="utf-8", errors="replace")
+        # 4. Guest-visible startup state, from the player-owned child event file the
+        #    player keeps as the title's last log.
+        events = self.kept_run_log(self.local_appdata / "Nakagawa")
         for milestone in (
             "BOOT_EVENT phase=init public_safe=1",
             "BOOT_EVENT phase=image_loaded",
@@ -3384,7 +3754,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
             "[PLAYER] HEADLESS_ACCEPTANCE status=FAIL reason=checkpoint_not_reached "
             f"child_exit=44 requested_presented_frames={requested_frames}\n",
             short.stderr)
-        events = "\n".join(path.read_text(encoding="utf-8") for path in self.player_boot_event_files())
+        events = self.kept_run_log(self.local_appdata / "Nakagawa")
         actual = re.search(r"^BOOT_EVENT phase=headless_acceptance status=FAIL "
                            r"reason=checkpoint_not_reached presented_frames=(\d+)\b", events, re.MULTILINE)
         self.assertIsNotNone(actual, "expected the short run's actual present count")
@@ -3416,11 +3786,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
         stale = self.run_validator()
         self.assertEqual(stale.returncode, 0, stale.stdout + stale.stderr)
         self.assertIn("PACKAGE_STATUS=STALE", stale.stdout)
-        boot_logs_before_refusal = self.player_boot_event_files()
+        boot_logs_before_refusal = self.player_run_evidence()
         refused = self.run_launch(self.sandbox / "refused-perf.csv")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("PLAY NOW is unavailable", refused.stdout + refused.stderr)
-        self.assertEqual(self.player_boot_event_files(), boot_logs_before_refusal,
+        self.assertEqual(self.player_run_evidence(), boot_logs_before_refusal,
                          "a stale package must not create guest boot evidence")
         self.assertEqual(tracked_status(), before)
 

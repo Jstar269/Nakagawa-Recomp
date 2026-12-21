@@ -2057,6 +2057,50 @@ class TestPlayerExitCodeGuide(unittest.TestCase):
         self.assertEqual(listed, [str(code) for code, _ in table])
 
 
+class TestReleaseCutPageChecklist(unittest.TestCase):
+    def test_the_release_checklist_names_every_page_that_names_the_latest_release(self) -> None:
+        recipe = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
+        heading = "### Release-cut page checklist"
+        self.assertIn(heading, recipe)
+        section = recipe.split(heading, 1)[1].split("\n### ", 1)[0]
+        pages = (
+            "docs/FIRST_GAME.md",
+            "README.md",
+            "ACCESSIBILITY.md",
+            "docs/README.md",
+            "docs/SETUP.md",
+            "docs/YOUR_OWN_GAMES.md",
+            "docs/index.html",
+            "SECURITY.md",
+            ".github/ISSUE_TEMPLATE/bug_report.yml",
+            ".github/ISSUE_TEMPLATE/smoke_test_report.yml",
+            "docs/STATUS.md",
+            "docs/RELEASE_NOTES_v0.0.4.md",
+            "docs/RELEASE_NOTES_v0.0.1.md",
+            "docs/RELEASE_NOTES_v0.0.2.md",
+            "docs/RELEASE_NOTES_v0.0.3.md",
+        )
+        for page in pages:
+            with self.subTest(page=page):
+                self.assertIn(f"`{page}`", section)
+                # A renamed or removed page would still pass on its name alone (#5066).
+                self.assertTrue((ROOT / page).is_file(), f"{page} is not a file")
+
+    def test_every_which_version_banner_page_is_on_the_checklist(self) -> None:
+        """The "Which version is this?" banner names an example release tag, so every page that
+        carries it changes in the release commit (#5066)."""
+        recipe = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
+        section = recipe.split("### Release-cut page checklist", 1)[1].split("\n### ", 1)[0]
+        banner = "> **Which version is this?**"
+        pages = sorted(path.relative_to(ROOT).as_posix()
+                       for path in [ROOT / "README.md", *(ROOT / "docs").glob("*.md")]
+                       if banner in path.read_text(encoding="utf-8"))
+        self.assertIn("docs/README.md", pages)
+        for page in pages:
+            with self.subTest(page=page):
+                self.assertIn(f"`{page}`", section)
+
+
 class TestMainGuard(unittest.TestCase):
     def test_the_main_guard_is_the_last_statement(self) -> None:
         """`python tools/test_lint_docs.py` runs unittest.main(), which runs the classes defined so

@@ -662,13 +662,15 @@ class TestPlayerPackageDeterminism(unittest.TestCase):
         self.assertIn("[PLAYER] Launch index 0: PLAY NOW available", launched.stdout)
         self.assertIn("[PLAYER] Headless launch child exited with code 0", launched.stdout)
         # The player owns the child's boot evidence: it writes one file under the per-user
-        # cache, and an inherited SR_BOOT_EVENT_FILE does not redirect it (the route test
-        # reads the same file the same way).
-        boot_logs = sorted((self.roots[name].parent / "localappdata" / "Nakagawa" / "cache")
-                           .glob("player-boot-*.events"))
-        self.assertEqual(len(boot_logs), 1,
-                         "the player did not retain the child's boot evidence")
-        events = boot_logs[0].read_text(encoding="utf-8", errors="replace")
+        # cache, and an inherited SR_BOOT_EVENT_FILE does not redirect it. Once the child
+        # ends, the run's output is kept as the title's last log and the cache file goes
+        # (#4201; the route test reads the same file the same way).
+        player_data = self.roots[name].parent / "localappdata" / "Nakagawa"
+        self.assertEqual(sorted((player_data / "cache").glob("player-boot-*.events")), [],
+                         "the player left the run's cache file behind")
+        last_log = player_data / "logs" / f"game-{DISC_ID}-last.txt"
+        self.assertTrue(last_log.is_file(), "the player did not keep the child's boot evidence")
+        events = last_log.read_text(encoding="utf-8", errors="replace")
         for milestone in ("BOOT_EVENT phase=image_loaded",
                           "BOOT_EVENT phase=runtime_registered",
                           "BOOT_EVENT phase=guest_start mode=scheduler"):
