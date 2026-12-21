@@ -808,9 +808,12 @@ only the next computed transfer back to the enclosing drain. One computed transf
 not a dispatch: a jump onto the resume PC of a live linked call, with `$sp` exactly that call's
 entry `$sp`, as a swapcontext-style switch ends with `jr $a1`. It ends the drain as that call's
 return (`sr_aot_return_boundary_capture_tail_return`), and the call site's end check unwinds the
-frames in between. The interpreter checks the resume PC and entry `$sp` before fetching the next
-instruction. Only the innermost live call with that resume PC counts, and never past a
-dispatch-owned call or a callback or interrupt floor. A linked call the interpreter makes from a
+frames in between. Only the innermost live call with that resume PC counts, and never past a
+dispatch-owned call or a callback or interrupt floor. A `jr $ra` onto a linked call's own resume PC
+is that call's return at any `$sp`, because a callee may switch stacks. The interpreter applies both
+rules to its own call before it fetches the next instruction. It compares the target with the resume
+PC the call site named, never with the live `$ra`. When it reached that same call site and made the
+call inline, a `jr $ra` on another `$sp` ends the inner call first (#3730). A linked call the interpreter makes from a
 TAIL step, or from a run a checked generated site began, is a checked call too, so such a return
 can unwind through it. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
 of `$sp`, in generated code and in the interpreter alike. A link write replaces any loaded word
@@ -842,9 +845,11 @@ first; a subu that is a delay slot and a branch target is decided by both ways i
 of #3873). The walk forgets a value at a call and does not follow one through memory, so a subu of
 a value it cannot see stays an alloca. The interpreter uses the live operands for a register
 adjustment by `add`, `addu`, `sub`, or `subu`. When the adjustment reaches the entry `$sp` or
-higher, it bounds the release by the resulting `$sp`. Once a restore is void, the first restore
-recorded after the release is the chain's. A body that leaves that way by returning tells the drain that ran it
-(`sr_tail_note_exit`), and so does a computed step's chain, for the enclosing drain and for an
+higher, it bounds the release by the resulting `$sp`; a `sub` or `subu` counts only when it moved
+`$sp` up. So for a `subu` of a negative value the frame walk cannot see, the tiers differ: the
+interpreter follows the stack the guest moved to, and generated code restores the entry `$sp`. Once
+a restore is void, the first restore recorded after the release is the chain's. A body that leaves
+that way by returning tells the drain that ran it (`sr_tail_note_exit`), and so does a computed step's chain, for the enclosing drain and for an
 interpreted caller's continuation.
 
 The slot is never live across a yield, syscall, dispatch entry or unwind; each of those refuses a

@@ -1297,6 +1297,92 @@ def _a_jump_onto_a_resume_pc_inside_the_callee() -> tuple[int, ...]:
     assert len(words) == (g + 0x18 - _PROBE_BASE) // 4, "the fixture's labels moved"
     return words
 
+
+def _a_jump_onto_a_resume_pc_above_the_entry_sp() -> tuple[int, ...]:
+    """As _a_jump_onto_a_resume_pc_inside_the_callee, with G's $sp above F's: G frees 0x10 of
+    F's frame before its jump, and the word it reaches takes it back before G returns. The
+    word runs once inside G and once in F: v0 = 2, v1 = _PROBE_SP."""
+    resume, inner, g = 0x1020, 0x1038 + 0x18, 0x1038
+    words = _probe_program([
+        _addiu(_SP, _SP, -0x20), _sw(_RA, 0x1C, _SP),        # 0x1010 F
+        _jal(g), _addu(_A0, 0, 0),                           # 0x1018
+        _addiu(_V0, _V0, 1),                                 # 0x1020 F's resume PC
+        _i(0x05, _A0, 0, (inner - (resume + 8)) >> 2), _NOP,  # bne a0, zero, inner
+        _lw(_RA, 0x1C, _SP), _jr(_RA), _addiu(_SP, _SP, 0x20),
+        _addiu(_A0, 0, 1), _addu(_T9, _RA, 0),               # 0x1038 G
+        _addiu(_SP, _SP, 0x10), _jr(_T9), _NOP, _NOP,        # onto F's resume PC
+        _addu(_A0, 0, 0), _jr(_RA), _addiu(_SP, _SP, -0x10),  # 0x1050 G's epilogue
+    ])
+    assert len(words) == (inner + 0xC - _PROBE_BASE) // 4, "the fixture's labels moved"
+    return words
+
+
+def _a_call_site_reached_again_inside_the_callee(*, lower_return: bool = False) -> tuple[int, ...]:
+    """G, called by F at 0x1020, jumps back to that `jal G` with its own frame still
+    allocated, and the inner G returns at once by `jr $ra`.
+
+    The inner call has the outer one's resume PC (0x1028), 0x10 lower in the stack. Its return
+    runs that word inside the outer G (t8 = 1), which goes to G's epilogue, whose `jr $ra` is
+    the outer return: v0 = 2, v1 = _PROBE_SP. With ``lower_return`` the outer G keeps its frame
+    allocated as it returns, so only the count of outstanding inner calls tells its `jr $ra`
+    from theirs; F finds its own frame through $fp.
+    """
+    site, resume, inner, g, leaf = 0x1020, 0x1028, 0x1044, 0x1054, 0x1078
+    words = _probe_program([
+        _addiu(_SP, _SP, -0x20), _sw(_RA, 0x1C, _SP),        # 0x1010 F
+        _addu(_FP, _SP, 0), _addu(_T8, 0, 0),
+        _jal(g), _NOP,                                       # 0x1020
+        _addiu(_V0, _V0, 1),                                 # 0x1028 the resume PC
+        _i(0x05, _T8, 0, (inner - (resume + 8)) >> 2), _NOP,  # bne t8, zero, inner
+        _addu(_SP, _FP, 0), _lw(_RA, 0x1C, _SP), _jr(_RA), _addiu(_SP, _SP, 0x20),
+        _addu(_T8, 0, 0), _lw(_RA, 0x0C, _SP),               # 0x1044 G's epilogue
+        _jr(_RA), _NOP if lower_return else _addiu(_SP, _SP, 0x10),
+        _i(0x05, _T8, 0, (leaf - (g + 4)) >> 2), _NOP,       # 0x1054 G: bne t8, zero, leaf
+        _addiu(_SP, _SP, -0x10), _sw(_RA, 0x0C, _SP),
+        _addiu(_T8, 0, 1), _lui(_T9, 0), _ori(_T9, _T9, site),
+        _jr(_T9), _NOP,                                      # back onto F's call
+        _jr(_RA), _NOP,                                      # 0x1078 leaf
+    ])
+    assert len(words) == (leaf + 8 - _PROBE_BASE) // 4, "the fixture's labels moved"
+    return words
+
+
+def _a_body_that_writes_sp_and_hands_on(*writes: int, lead: tuple[int, ...] = ()) -> tuple[int, ...]:
+    """F runs ``writes``, allocates 0x20 and hands its live frame to G by `j G`; G returns
+    without freeing it: v0 = 0x5B, and v1 is the $sp the chain gives F's caller.
+
+    With no $sp write that leaves F's frame F owes its entry $sp, so v1 = _PROBE_SP. A write
+    that leaves it voids the restores its bound covers, and v1 is the guest's own $sp.
+    ``lead`` is code in front that hands on to F at 0x1010 + its size.
+    """
+    f = 0x1010 + 4 * len(lead)
+    g = f + 4 * (len(writes) + 4)
+    return _probe_program([
+        *lead, *writes, _addiu(_SP, _SP, -0x20), _j(g), _NOP, _NOP,
+        _addiu(_V0, 0, 0x5B), _jr(_RA), _NOP,                # G
+        _jal(g), _NOP, _jal(f), _NOP,                        # both are entries
+    ])
+
+
+def _an_interpreted_body_hands_on_to_a_break() -> tuple[tuple[int, ...], int]:
+    """F calls H, which allocates 0x10 and hands its live frame to N by `j N`. N's `break`
+    enters the exception vector, which resumes after it by `eret`: with H interpreted, N's
+    rest runs as H's continuation and frees the frame. It returns by `jr $t8`, which is H's
+    return only at H's entry $sp: v0 = 0x55, v1 = _PROBE_SP. Returns the words and the vector's
+    address."""
+    h, n = 0x102C, 0x1038
+    vector = [_mfc0(_K0, _CP0_EPC), _addiu(_K0, _K0, 4), _mtc0(_K0, _CP0_EPC), _ERET]
+    words = _probe_program([
+        _addiu(_SP, _SP, -0x20), _sw(_RA, 0x1C, _SP), _jal(h), _NOP,       # 0x1010 F
+        _lw(_RA, 0x1C, _SP), _jr(_RA), _addiu(_SP, _SP, 0x20),
+        _addiu(_SP, _SP, -0x10), _j(n), _NOP,                              # 0x102C H
+        _BREAK, _addiu(_V0, 0, 0x55), _addu(_T8, _RA, 0),                  # 0x1038 N
+        _jr(_T8), _addiu(_SP, _SP, 0x10),
+        _jal(n), _NOP, *vector,
+    ])
+    return words, _PROBE_BASE + 4 * (len(words) - len(vector))
+
+
 #: The coroutine scheduler's labels: _a_scheduler_resuming_a_coroutine.
 _CORO_SCHED, _CORO_LOOP, _CORO_SWAP, _CORO_BODY = 0x1010, 0x103C, 0x1060, 0x1098
 #: Its two globals, in RAM below the probe's stack: the saved other $sp, and the
@@ -2433,8 +2519,8 @@ class DispatchCallBoundaryMutationTests(unittest.TestCase):
     def test_M2_resume_boundary_one_instruction_early_skips_return(self):
         self.assert_killed(
             "M2-early-resume",
-            interp_old="pc == boundary->resume_pc &&",
-            interp_new="pc == boundary->resume_pc - 4u &&",
+            interp_old="pc == boundary->resume_pc;",
+            interp_new="pc == boundary->resume_pc - 4u;",
             # The callee's TAIL handoff restores the $sp it was called with (#1935), so the
             # frame comes out right; the early resume shows as the native outer return run.
             diagnostic="CALL boundary handed the interpreted callee through the native outer return",
@@ -2443,16 +2529,16 @@ class DispatchCallBoundaryMutationTests(unittest.TestCase):
     def test_M3_resume_boundary_one_instruction_late_executes_continuation(self):
         self.assert_killed(
             "M3-late-resume",
-            interp_old="pc == boundary->resume_pc &&",
-            interp_new="pc == boundary->resume_pc + 4u &&",
+            interp_old="pc == boundary->resume_pc;",
+            interp_new="pc == boundary->resume_pc + 4u;",
             diagnostic="AOT continuation observed wrong caller-saved/store state",
         )
 
     def test_M4_live_ra_instead_of_explicit_boundary_is_wrong(self):
         self.assert_killed(
             "M4-live-ra-boundary",
-            interp_old="pc == boundary->resume_pc &&",
-            interp_new="pc == s->r[31] &&",
+            interp_old="pc == boundary->resume_pc;",
+            interp_new="pc == s->r[31];",
             diagnostic="AOT continuation observed wrong caller-saved/store state",
         )
 
@@ -2646,14 +2732,14 @@ class StackCensusPipelineTests(unittest.TestCase):
 class GeneratedCallDepthTests(unittest.TestCase):
     """Generated code on a production-size guest fiber, measured at each guest entry."""
 
-    def _probe(self, words, iterations, *, codegen_args=(), vector=None, timeout=120):
+    def _probe(self, words, iterations, *, codegen_args=(), vector=None, timeout=120, mode=()):
         with scratch_dir.TemporaryDirectory(prefix="depth_probe_") as tmp:
             work = Path(tmp)
             exe, output = _build_depth_probe(words, work, codegen_args=codegen_args,
                                              vector=vector)
             self.assertIsNotNone(exe, output)
             generated = (work / "probe_0.c").read_text(encoding="utf-8")
-            results = [_run_depth_probe(exe, n, timeout=timeout) for n in iterations]
+            results = [_run_depth_probe(exe, n, *mode, timeout=timeout) for n in iterations]
         return generated, results
 
     def test_linked_recursion_native_depth_tracks_guest_depth(self):
@@ -2826,21 +2912,182 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 self.assertEqual(fields.get("v1"), _PROBE_SP, output)
                 self.assertEqual(fields.get("unwinds"), 0, output)
         # Dropping either tier's check makes F go on in G's place (v0 = 1).
-        self._assert_mutant_fails(
-            "S14-a-jump-onto-a-resume-pc-at-any-sp-is-a-return",
-            _a_jump_onto_a_resume_pc_inside_the_callee(), (0,),
-            {"recomp.c": ("            if (enclosing->call_sp != s->r[29]) return 0;",
-                          "            (void)0;")},
-            lambda r: r[0][2].get("v0") == 1,
-        )
+        for codegen_args in ((), ("--omit-aot=0x00001010",)):
+            self._assert_mutant_fails(
+                "S14-a-jump-onto-a-resume-pc-at-any-sp-is-a-return",
+                _a_jump_onto_a_resume_pc_inside_the_callee(), (0,),
+                {"recomp.c": ("            if (enclosing->call_sp != s->r[29]) return 0;",
+                              "            (void)0;")},
+                lambda r: r[0][0] != 0 or r[0][2].get("v0") != 2,
+                codegen_args=codegen_args,
+            )
         self._assert_mutant_fails(
             "S15-the-interpreter-returns-to-its-resume-pc-at-any-sp",
             _a_jump_onto_a_resume_pc_inside_the_callee(), (0,),
-            {"guest_interp.c": ("pc == boundary->resume_pc &&\n            s->r[29] == boundary->entry_sp)",
-                                "pc == boundary->resume_pc)")},
+            {"guest_interp.c": ("at_resume_pc && s->r[29] == boundary->entry_sp;", "at_resume_pc;")},
             lambda r: r[0][2].get("v0") == 1,
             codegen_args=("--omit-aot=0x0000104c",),
         )
+        # The same jump with $sp above the call's entry is no return either.
+        above = _a_jump_onto_a_resume_pc_above_the_entry_sp()
+        for codegen_args in ((), ("--omit-aot=0x00001038",)):
+            with self.subTest(above_the_entry=True, omitted=codegen_args):
+                _generated, results = self._probe(above, (0,), codegen_args=codegen_args)
+                rc, output, fields = results[0]
+                self.assertEqual(rc, 0, output)
+                self.assertEqual(fields.get("v0"), 2, output)
+                self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+        self._assert_mutant_fails(
+            "S16-the-interpreter-returns-to-its-resume-pc-above-its-entry-sp", above, (0,),
+            {"guest_interp.c": ("at_resume_pc && s->r[29] == boundary->entry_sp;",
+                                "at_resume_pc && s->r[29] >= boundary->entry_sp;")},
+            lambda r: r[0][0] != 0 or r[0][2].get("v0") != 2,
+            codegen_args=("--omit-aot=0x00001038",),
+        )
+
+    def test_an_interpreted_jr_ra_returns_at_any_sp(self):
+        # `jr $ra` onto the resume PC of the interpreter's own call ends the call whatever $sp
+        # is, as sr_aot_return_boundary_end ends a native one: a callee may switch stacks. With
+        # the exact $sp asked of every arrival (first form of #3730's fix) a host-entered body
+        # stopped with target-not-executable at SR_HOST_RETURN_PC, and the others ran their
+        # native caller's continuation inside the callee.
+        any_sp = {"guest_interp.c": ("(at_resume_pc && reached_by_return && !inner_return)", "0")}
+        host_entered = _probe_program([_addiu(_V0, 0, 0x42), _jr(_RA), _addiu(_SP, _SP, -0x10)])
+        for codegen_args in ((), ("--omit-aot=0x00001010",)):
+            with self.subTest(shape="host entry", omitted=codegen_args):
+                _generated, results = self._probe(host_entered, (0,), codegen_args=codegen_args,
+                                                  mode=("host-entry", "0x1010"))
+                rc, output, fields = results[0]
+                self.assertEqual(rc, 0, output)
+                self.assertEqual(fields.get("v0"), 0x42, output)
+        for shape, words, omitted, v0, v1 in (
+            ("coroutine", _a_coroutine_switch_from_a_yield(), (0x1010, 0x1030), 0x5C, -0x120),
+            ("lower stack", _switch_to_a_lower_stack(), (0x1010, 0x1024), 0x5A, -0x60),
+            ("load above", _a_load_above_the_entry_then_a_live_frame_tail(head="none"),
+             (0x1010, 0x1024, 0x1040), 0x5B, 0x40),
+            ("eh_return", _a_register_sp_write_above_the_entry_then_a_live_frame_tail(head="none"),
+             (0x1010, 0x1024, 0x1040), 0x5B, 0x40),
+        ):
+            for bodies in ((), omitted):
+                with self.subTest(shape=shape, omitted=bodies):
+                    _generated, results = self._probe(
+                        words, (0,), timeout=20,
+                        codegen_args=tuple(f"--omit-aot=0x{pc:08x}" for pc in bodies))
+                    rc, output, fields = results[0]
+                    self.assertEqual(rc, 0, output)
+                    self.assertEqual(fields.get("v0"), v0, output)
+                    self.assertEqual(fields.get("v1"), _PROBE_SP + v1, output)
+        # S17: without that rule the callee runs on past its return. The probe's entry returns
+        # through the $ra its own `jal` left, so inside the callee it never ends.
+        self._assert_mutant_fails(
+            "S17-an-interpreted-jr-ra-needs-the-entry-sp", _switch_to_a_lower_stack(), (0,),
+            any_sp, lambda r: r[0][0] == -1, timeout=5, may_end={"hang"},
+            codegen_args=("--omit-aot=0x00001010", "--omit-aot=0x00001024"))
+
+        # G interpreted reaches its own call site again and makes the call inline: the inner
+        # `jr $ra`, lower in the stack, returns the inner call.
+        again = {lower: _a_call_site_reached_again_inside_the_callee(lower_return=lower)
+                 for lower in (False, True)}
+        for lower, words in again.items():
+            for bodies in ((0x1054,), (0x1010, 0x1054)):
+                with self.subTest(shape="call site reached again", lower=lower, omitted=bodies):
+                    _generated, results = self._probe(
+                        words, (0,), timeout=20,
+                        codegen_args=tuple(f"--omit-aot=0x{pc:08x}" for pc in bodies))
+                    rc, output, fields = results[0]
+                    self.assertEqual(rc, 0, output)
+                    self.assertEqual(fields.get("v0"), 2, output)
+                    self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+                    self.assertEqual(fields.get("unwinds"), 0, output)
+        # Without the count F's rest runs inside G; with S19's stuck count it does too, and
+        # only the unwind to F's own caller puts the result right.
+        for name, lower, mutation in (
+            ("S18-an-inline-call-of-the-same-site-is-not-counted", False,
+             ("pc + 8u == boundary->resume_pc) inline_site_calls++;", "0) inline_site_calls++;")),
+            ("S19-the-inner-return-is-not-taken-off", True,
+             ("if (inner_return) inline_site_calls--;", "(void)0;")),
+        ):
+            self._assert_mutant_fails(
+                name, again[lower], (0,), {"guest_interp.c": mutation},
+                lambda r: (r[0][0] != 0 or r[0][2].get("v0") != 2 or r[0][2].get("v1") != _PROBE_SP
+                           or r[0][2].get("unwinds") != 0),
+                codegen_args=("--omit-aot=0x00001054",), timeout=5, may_end={"hang"})
+
+    def test_an_interpreted_continuation_keeps_its_calls_entry_sp(self):
+        # The rest of a native body an interpreted call handed its frame to runs under the
+        # call's own boundary (dispatch_call_continue), so a `jr $t8` at the entry $sp is the
+        # call's return there too.
+        words, vector = _an_interpreted_body_hands_on_to_a_break()
+        args = ("--lle-cpu", "--omit-aot=0x0000102c")
+        _generated, results = self._probe(words, (0,), codegen_args=args, vector=vector)
+        rc, output, fields = results[0]
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(fields.get("v0"), 0x55, output)
+        self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+        self.assertEqual(fields.get("unwinds"), 0, output)
+        # C1: F's rest runs inside the continuation, and F's return unwinds out of it.
+        self._assert_mutant_fails(
+            "C1-a-continuation-forgets-its-calls-entry-sp", words, (0,),
+            {"recomp.c": (".resume_pc = call->resume_pc, .entry_sp = call->entry_sp,",
+                          ".resume_pc = call->resume_pc,")},
+            lambda r: r[0][0] == 0 and r[0][2].get("unwinds") == 1,
+            codegen_args=args, vector=vector)
+
+    def test_register_sp_writes_get_one_verdict_in_both_tiers(self):
+        # The edges of #3595's rule: which register writes of $sp leave F's frame, and how far
+        # the release reaches. v1 is checked natively and with F interpreted, and each mutant
+        # of the interpreter's rule changes it in one row.
+        def sub(word):   # the trapping form: ADDU/SUBU to ADD/SUB
+            return word & ~1
+
+        owing = (_j(0x1018), _NOP)                                  # H sibcalls F at 0x1018
+        live = (_addiu(_SP, _SP, -0x100), _j(0x101C), _NOP)         # H hands F a live frame
+        other = [_lui(_T8, 0x09E0), _addiu(_T9, 0, 0x40), _addu(_SP, _T8, _T9)]
+        operands = "if (rs == 29u || (fn <= 0x21u && rt == 29u)) return SR_SP_WRITE_ADJUST;"
+        verdict = "if (adjusts) return frame_sp == NULL || (after >= *frame_sp && (adds || after > before));"
+        kept = -0x60                                                # the alloca's $sp, handed out
+        rows = (
+            ("alloca subu", (), [_addiu(_T8, 0, 0x40), _subu(_SP, _SP, _T8)], 0, (
+                ("W1", (operands, operands.replace("rs == 29u || ", "")), kept),
+                ("W8", (operands, operands.replace("ADJUST", "REPLACE")), kept),
+                ("B2", (verdict, "if (adjusts) return 1;"), kept))),
+            ("alloca addu, $sp first", (), [_addiu(_T8, 0, -0x40), _addu(_SP, _SP, _T8)], 0, ()),
+            ("alloca addu, $sp second", (), [_addiu(_T8, 0, -0x40), _addu(_SP, _T8, _SP)], 0, (
+                ("W2", (operands, "if (rs == 29u) return SR_SP_WRITE_ADJUST;"), kept),)),
+            ("subu from another register", (), [_lui(_T8, 0x1300), _subu(_SP, _T8, _SP)],
+             0x13000000 - 2 * _PROBE_SP - 0x20, (
+                ("W3", (operands, operands.replace("fn <= 0x21u && ", "")), 0),)),
+            ("two other registers", (), other, 0x09E00020 - _PROBE_SP, (
+                ("W4", ("return SR_SP_WRITE_REPLACE;", "return SR_SP_WRITE_NONE;"), 0),)),
+            ("two other registers, owing head", owing, other, 0x09E00020 - _PROBE_SP, (
+                ("B4", ("(replaces && after < before)", "(loads && after < before)"), 0),)),
+            ("trapping add up", (), [_addiu(_T8, 0, 0x40), sub(_addu(_SP, _SP, _T8))], 0x20, (
+                ("W7", ("fn < 0x20u || fn > 0x23u", "fn < 0x21u || fn > 0x23u"), 0),)),
+            ("free to the entry", (),
+             [_addiu(_SP, _SP, -0x80), _addiu(_T8, 0, 0x80), _addu(_SP, _SP, _T8)], -0x20, (
+                ("B1", (verdict, verdict.replace(">= *frame_sp", "> *frame_sp")), 0),)),
+            ("alloca of no bytes at the entry", (), [_lw(_T8, -8, _SP), _subu(_SP, _SP, _T8)], 0, (
+                ("B7", (verdict, verdict.replace("(adds || after > before)", "1")), -0x20),)),
+            ("up, then down in a live outer frame", live,
+             [_addiu(_T8, 0, 0x80), _addu(_SP, _SP, _T8),
+              _addiu(_T8, 0, -0x40), _addu(_SP, _SP, _T8)], 0, (
+                ("B6", ("(replaces && after < before)", "(after < before)"), -0xE0),)),
+        )
+        for shape, lead, writes, moved, mutants in rows:
+            words = _a_body_that_writes_sp_and_hands_on(*writes, lead=lead)
+            interpreted = (f"--omit-aot=0x{0x1010 + 4 * len(lead):08x}",)
+            for codegen_args in ((), interpreted):
+                with self.subTest(shape=shape, omitted=codegen_args):
+                    _generated, results = self._probe(words, (0,), codegen_args=codegen_args)
+                    rc, output, fields = results[0]
+                    self.assertEqual(rc, 0, output)
+                    self.assertEqual(fields.get("v0"), 0x5B, output)
+                    self.assertEqual(fields.get("v1"), _PROBE_SP + moved, output)
+            for name, mutation, wrong in mutants:
+                self._assert_mutant_fails(
+                    f"{name}-{shape}", words, (0,), {"guest_interp.c": mutation},
+                    lambda r, wrong=wrong: r[0][0] == 0 and r[0][2].get("v1") == _PROBE_SP + wrong,
+                    codegen_args=interpreted)
 
     def test_a_piece_that_releases_its_frame_keeps_the_released_sp(self):
         # P records its lowered entry $sp, and the chain ends above it at F's entry $sp.
