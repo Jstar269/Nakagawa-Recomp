@@ -1439,9 +1439,11 @@ void ace_ui_keyboard_hits(OskHitMap *hits, const NkUiDrawList *list, int width, 
     }
 }
 
-int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f, int *dialog_drawn) {
+int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f,
+                  int *dialog_drawn, int *notice_drawn) {
     if (f && f->keyboard_hits) memset(f->keyboard_hits, 0, sizeof(*f->keyboard_hits));
     if (dialog_drawn) *dialog_drawn = 0;
+    if (notice_drawn) *notice_drawn = 0;
     if (!ui || !t || !t->cmd || !f || !ace_ui_frame_wants(f)) return 0;
     if (t->image_index >= t->image_count || t->frame_slot >= ui->init.frames_in_flight) return 0;
     if (!ensure_pass(ui, t->format) || !ensure_targets(ui, t)) return 0;
@@ -1465,6 +1467,16 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f, int *dia
     struct VkCommandBuffer_T *cmd = (struct VkCommandBuffer_T *)t->cmd;
     NkUiVkTrack track;
     dialog_track(f, &track);
+    const int track_notice = notice_drawn && !track.required_count && f->host_notice && f->host_notice[0];
+    if (track_notice) {
+        track.required[track.required_count++] = ACE_UI_ID_HOST_NOTICE_TEXT;
+        if (f->host_notice_head && f->host_notice_head[0])
+            track.required[track.required_count++] = ACE_UI_ID_HOST_NOTICE_HEAD;
+        if (f->host_notice_hint && f->host_notice_hint[0])
+            track.required[track.required_count++] = ACE_UI_ID_HOST_NOTICE_HINT;
+        for (NkUiId line = 1; line < ACE_UI_HOST_NOTICE_LINES; ++line)
+            track.optional[track.optional_count++] = ACE_UI_ID_HOST_NOTICE_TEXT + line;
+    }
     if (!nk_ui_vk_prepare_tracked(ui->vk, list, cmd, t->frame_slot, &track)) return 0;
     VkRenderPassBeginInfo rbi;
     memset(&rbi, 0, sizeof(rbi));
@@ -1483,7 +1495,9 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f, int *dia
         f->keyboard_hits->field = f->keyboard->field;
     }
     if (dialog_drawn) {
-        *dialog_drawn = result.tracked && (message_complete || !dialog_open(f) || !f->dialog->yesno);
+        *dialog_drawn = !track_notice && result.tracked &&
+                       (message_complete || !dialog_open(f) || !f->dialog->yesno);
     }
+    if (notice_drawn) *notice_drawn = track_notice && result.tracked;
     return result.any;
 }
