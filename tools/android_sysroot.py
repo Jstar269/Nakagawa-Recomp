@@ -364,7 +364,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", required=True, type=Path, help="the sysroot tar to write")
     args = parser.parse_args(argv)
     if args.api < BIONIC_MIN_API:
-        parser.error(f"bionic {BIONIC_TAG} requires API {BIONIC_MIN_API} or newer")
+        parser.error(
+            f"bionic {BIONIC_TAG} requires API {BIONIC_MIN_API} or newer because it removed the "
+            f"pre-{BIONIC_MIN_API} availability annotations and CRT guards"
+        )
     try:
         files = read_bionic(args.bionic)
         extra = read_extra(args.extra, load_pins())
