@@ -54,7 +54,7 @@ matched the NDK r30 arm64 stubs in every exported name, type and binding from AP
 
 | Source | Revision | Built | Licence |
 | --- | --- | --- | --- |
-| [LLVM](https://github.com/llvm/llvm-project) | `llvmorg-21.1.8`, release tarball `llvm-project-21.1.8.src.tar.xz`, SHA-256 `4633a23617fa31a3ea51242586ea7fb1da7140e426bd62fc164261fe036aa142` | clang and lld (AArch64 target only); compiler-rt builtins, libunwind, libc++abi and libc++, all static | Apache-2.0 WITH LLVM-exception |
+| [LLVM](https://github.com/llvm/llvm-project) | `llvmorg-23.1.8`, release tarball `llvm-project-23.1.8.src.tar.xz`, SHA-256 `3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433` | clang and lld (AArch64 target only); compiler-rt builtins, libunwind, libc++abi and libc++, all static | Apache-2.0 WITH LLVM-exception |
 
 `tools/android_toolchain.py` checks the tarball's SHA-256 and builds the same source three times. First it builds a
 host clang and lld with the build machine's C++ compiler (MSYS2 GCC on Windows). That host clang then builds the

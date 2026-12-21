@@ -143,6 +143,7 @@ class PinTests(unittest.TestCase):
             self.assertFalse(cfg.src.exists())
 
     def test_the_pin_names_one_release(self) -> None:
+        self.assertEqual(toolchain.LLVM_TARBALL, "llvm-project-23.1.8.src.tar.xz")
         self.assertRegex(toolchain.LLVM_SHA256, r"^[0-9a-f]{64}$")
         self.assertIn(f"llvmorg-{toolchain.LLVM_VERSION}/", toolchain.LLVM_URL)
         self.assertTrue(toolchain.LLVM_URL.endswith(toolchain.LLVM_TARBALL))

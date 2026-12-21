@@ -55,10 +55,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import android_sysroot  # noqa: E402
 
-LLVM_VERSION = "21.1.8"
+LLVM_VERSION = "23.1.8"
 LLVM_TARBALL = f"llvm-project-{LLVM_VERSION}.src.tar.xz"
 LLVM_URL = f"https://github.com/llvm/llvm-project/releases/download/llvmorg-{LLVM_VERSION}/{LLVM_TARBALL}"
-LLVM_SHA256 = "4633a23617fa31a3ea51242586ea7fb1da7140e426bd62fc164261fe036aa142"
+LLVM_SHA256 = "3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433"
 CLANG_MAJOR = LLVM_VERSION.split(".")[0]
 
 MAKE_VERSION = "4.4.1"
@@ -150,7 +150,7 @@ LLVM_THIRD_PARTY_FILES = (
 #: ... and notices that live only in a compiled source file's header: (path, first line,
 #: last line, text the excerpt must hold). They are joined into THIRD-PARTY-NOTICES.txt.
 LLVM_THIRD_PARTY_EXCERPTS = (
-    ("libcxx/src/charconv.cpp", 29, 33, "Copyright (c) Microsoft Corporation."),
+    ("libcxx/src/charconv.cpp", 33, 37, "Copyright (c) Microsoft Corporation."),
     ("libcxx/src/ryu/d2fixed.cpp", 9, 37, "Copyright 2018 Ulf Adams"),
     ("libcxx/src/ryu/d2s.cpp", 9, 37, "Copyright 2018 Ulf Adams"),
     ("libcxx/src/ryu/f2s.cpp", 9, 37, "Copyright 2018 Ulf Adams"),

@@ -168,7 +168,7 @@ We aim to respond promptly and will remove material where appropriate.
 - **Android on-device C toolchain (#360)** — nothing vendored; the repository holds the
   pins, the build tools and their tests ([`android/toolchain/PROVENANCE.md`](android/toolchain/PROVENANCE.md)).
   `tools/android_toolchain.py` builds clang, lld, compiler-rt builtins, libunwind,
-  libc++abi and libc++ from the LLVM 21.1.8 release tarball (Apache-2.0 WITH
+  libc++abi and libc++ from the LLVM 23.1.8 release tarball (Apache-2.0 WITH
   LLVM-exception), and `tools/android_sysroot.py` builds the sysroot from AOSP
   `android-17.0.0_r2` (bionic: BSD-style and Apache-2.0, its kernel uapi headers
   GPL-2.0-only WITH Linux-syscall-note; liblog, libandroid and libvulkan symbol files
