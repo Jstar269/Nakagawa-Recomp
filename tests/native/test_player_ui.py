@@ -14104,6 +14104,14 @@ class PlayerUiStringSourceTests(unittest.TestCase):
                 return token in cls.UPDATE_CHECK_FILE_NAMES
             if call == "fputs":
                 return token == '"Nakagawa is unpacking an update here.\\n"'
+            if call == "fdopen":
+                return token in {'"rb"', '"w+b"'}
+            if call == "memfd_create":
+                return token == '"nakagawa-update"'
+            if call == "" and token == '"PATH=/usr/bin:/bin"':
+                return re.search(r"\bunpack_environment\[\]\s*=\s*\{\s*$", before) is not None
+            if call == "" and token == '"/proc/self/fd/0"':
+                return re.search(r"\bunpack_archive\s*=\s*$", before) is not None
             # The system's tar by its fixed paths on Linux and its options (#5102) are data as well.
             return token in {'"https://"', '"-xf"', '"-C"', '"/usr/bin/tar"', '"/bin/tar"',
                              '"--no-same-owner"', '"--no-same-permissions"'} and call == ""
@@ -14208,6 +14216,19 @@ class PlayerUiStringSourceTests(unittest.TestCase):
         self.assertEqual([p.split(":")[1] for p in problems], ["1", "4", "5", "6", "7", "9"])
         # Another file gets no update-check exemptions.
         self.assertEqual(len(self.problems("src/player/ui/scr_future.c", source)), 12)
+
+    def test_guard_checks_unpack_configuration_in_its_source_context(self) -> None:
+        source = (
+            'FILE *archive = fdopen(fd, "rb");\n'
+            'FILE *snapshot = fdopen(fd, "w+b");\n'
+            'fd = memfd_create("nakagawa-update", flags);\n'
+            'const char *const unpack_environment[] = { "PATH=/usr/bin:/bin", NULL };\n'
+            'unpack_archive = "/proc/self/fd/0";\n'
+            'set_error(error, "UPDATE_UNPACK_FAILED", title, "PATH=/usr/bin:/bin");\n'
+            'set_error(error, "UPDATE_UNPACK_FAILED", title, "/proc/self/fd/0");\n'
+        )
+        problems = self.problems(self.UPDATE_CHECK_SOURCE, source)
+        self.assertEqual([p.split(":")[1] for p in problems], ["6", "7"])
 
     def test_guard_finds_overlay_copy_and_keeps_its_data(self) -> None:
         source = (
