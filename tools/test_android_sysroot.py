@@ -278,6 +278,8 @@ class ExtraInputTests(unittest.TestCase):
         for tree, _ in sysroot.EXTRA_HEADER_TREES:
             self.assertTrue(any(name.startswith(tree + "/") for name in names), tree)
         sources = document["sources"]
+        for name in ("system/logging", "frameworks/native", "frameworks/base"):
+            self.assertEqual(sources[name]["tag"], sysroot.BIONIC_TAG, name)
         for source in sources.values():
             self.assertRegex(source["commit"], r"^[0-9a-f]{40}$")
         for name, entry in document["files"].items():

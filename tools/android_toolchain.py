@@ -13,7 +13,7 @@ checked against its pinned SHA-256, is built three times:
    build refuses a binary that holds the NDK's libc++ (its inline namespace is `__ndk1`).
 5. make: GNU make 4.4.1 from its pinned release tarball, configured for the device and
    compiled by the host clang with make's own build.sh;
-6. python: the official CPython 3.15.2 Android release, checked by SHA-256 and shipped
+6. python: the official CPython 3.15.3 Android release, checked by SHA-256 and shipped
    unchanged, and libnk_python.so (android/toolchain/nk_python_launcher.c) built against it.
 
 `stage` then writes what the APK carries (Android runs only lib*.so files from an app's native
@@ -72,26 +72,26 @@ MAKE_CONFIGURE = (
     "--disable-dependency-tracking", "--disable-posix-spawn",
 )
 
-PYTHON_VERSION = "3.15.2"
+PYTHON_VERSION = "3.15.3"
 PYTHON_MINOR = ".".join(PYTHON_VERSION.split(".")[:2])
 PYTHON_TARBALL = f"python-{PYTHON_VERSION}-aarch64-linux-android.tar.gz"
 PYTHON_URL = f"https://www.python.org/ftp/python/{PYTHON_VERSION}/{PYTHON_TARBALL}"
-PYTHON_SHA256 = "cfd4f0fdaff465ba62ebf3c3df2c8c410d0802fef3f98897082460df704cfef6"
+PYTHON_SHA256 = "d15c5fd798d5e159754a75ac7a20af3915a6204f2afa49fbc82b49eb367dbdeb"
 #: The licences of the libraries the CPython release bundles, which its LICENSE.txt does not
 #: hold: (file under --extra, SHA-256, upstream URL at the pinned tag). Doc/license.rst lists
 #: the software incorporated into CPython itself (expat, libffi, libmpdec, mimalloc, zlib and
 #: the rest); SQLite 3.53.4 is in the public domain.
 PYTHON_NOTICES = (
     ("pylic/cpython-license.rst", "0d4c04850f7320219853c3c9d20cf9d2c6916524030e147f220f2b96b5ae8aeb",
-     "https://raw.githubusercontent.com/python/cpython/v3.15.2/Doc/license.rst"),
+     "https://raw.githubusercontent.com/python/cpython/v3.15.3/Doc/license.rst"),
     ("pylic/openssl-LICENSE.txt", "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a",
-     "https://raw.githubusercontent.com/openssl/openssl/openssl-3.5.9/LICENSE.txt"),
+     "https://raw.githubusercontent.com/openssl/openssl/openssl-3.5.10/LICENSE.txt"),
     ("pylic/bzip2-LICENSE", "c6dbbf828498be844a89eaa3b84adbab3199e342eb5cb2ed2f0d4ba7ec0f38a3",
      "https://sourceware.org/git/?p=bzip2.git;a=blob_plain;f=LICENSE;hb=bzip2-1.0.8"),
     ("pylic/xz-COPYING", "29a1e305b2e34eefe5d4602d00cde1d528b71c5d9f2eec5106972cf6ddb6f73f",
      "https://raw.githubusercontent.com/tukaani-project/xz/v5.4.6/COPYING"),
     ("pylic/zstd-LICENSE", "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8",
-     "https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE"),
+     "https://raw.githubusercontent.com/facebook/zstd/v1.6.0/LICENSE"),
 )
 PYTHON_LAUNCHER = Path(__file__).resolve().parent.parent / "android" / "toolchain" / "nk_python_launcher.c"
 

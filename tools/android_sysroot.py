@@ -50,8 +50,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_stubgen  # noqa: E402
 
 BIONIC_URL = "https://android.googlesource.com/platform/bionic"
-BIONIC_TAG = "android-16.0.0_r4"
-BIONIC_COMMIT = "f22516cbc67e81c13cf943ce02f01b8929a98726"
+BIONIC_TAG = "android-17.0.0_r2"
+BIONIC_COMMIT = "1e1721d77f0129d8c097bc7a745c65cece499ae1"
 
 ARCH = "arm64"
 TRIPLE_ARCH = "aarch64"
