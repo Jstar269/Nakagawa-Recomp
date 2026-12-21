@@ -2439,6 +2439,9 @@ class AndroidBuildWiringTests(unittest.TestCase):
             "gradle": _matched(gradle).group(1),
         }
 
+    def test_android_build_runs_on_hosted_ubuntu_2604(self) -> None:
+        self.assertIn("    runs-on: ubuntu-26.04", self.job.splitlines())
+
     def test_job_installs_exactly_the_pinned_toolchain(self) -> None:
         pinned = self._pinned()
         self.assertIn(f'"platforms;{pinned["platform"]}"', self.job)
@@ -4255,7 +4258,7 @@ class CoverageWiringTests(unittest.TestCase):
             sorted({re.sub(r"@.*", "", line[len("uses: "):]) for line in uses}),
             ["actions/checkout", "actions/download-artifact", "codecov/codecov-action"],
         )
-        self.assertIn("    runs-on: ubuntu-24.04", block)
+        self.assertIn("    runs-on: ubuntu-26.04", block)
         self.assertNotIn("defaults:", "\n".join(block))
         self.assertNotIn("working-directory:", "\n".join(block))
         # No candidate byte on the execution path (review of #2891). The pinned wrapper
@@ -4390,8 +4393,8 @@ SELF_HOSTED_RUNS_ON = """${{ fromJSON(needs.classify.outputs.linux_runner || '"u
 SELF_HOSTED_RUNS_ON_2604 = """${{ fromJSON(needs.classify.outputs.linux_runner_2604 || '"ubuntu-26.04"') }}"""
 #: The jobs that read each: every Linux job of CI except classify, which decides, and
 #: linux_gcc16, a container job that needs Docker on a hosted runner.
-SELF_HOSTED_JOBS = frozenset({"native_tools", "python_tools"})
-SELF_HOSTED_JOBS_2604 = frozenset({"hygiene", "public_export", "guest_fixtures", "ci_required"})
+SELF_HOSTED_JOBS = frozenset({"native_tools"})
+SELF_HOSTED_JOBS_2604 = frozenset({"hygiene", "public_export", "guest_fixtures", "python_tools", "ci_required"})
 #: Trusted CodeQL's analyses read the runner its prepare job chose (tools/ci_paths.py
 #: codeql_runner).
 CODEQL_RUNS_ON = """${{ fromJSON(needs.prepare.outputs.analyze_runner || '"ubuntu-26.04"') }}"""
@@ -7128,7 +7131,8 @@ class QuickTierJobTests(CiRunHarness):
                 text = "\n".join(block)
                 self.assertEqual(_job_if(block), "always() && needs.classify.result == 'success' && "
                                  f"needs.classify.outputs.tier == 'light' && needs.classify.outputs.{flag} == 'true'")
-                self.assertIn("    runs-on: ubuntu-24.04", block)
+                runner = "ubuntu-26.04" if job == "quick_python" else "ubuntu-24.04"
+                self.assertIn(f"    runs-on: {runner}", block)
                 self.assertIn("    permissions:\n      contents: read\n    needs: [classify]", text)
                 self.assertIn(f"    timeout-minutes: {self.LIMITS[job]}", block)
                 for word in ("secrets.", "id-token", "continue-on-error", "linux_runner", "pull_request_target"):

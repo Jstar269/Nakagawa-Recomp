@@ -778,7 +778,7 @@ as a flag or setting, a `trusted` source option with any value, or an `AllowInse
 ### Android launcher build
 
 The `android_build` job (#360) runs whenever the native gates do (`run_native`), beside
-them, and `CI required` reads its result (`ANDROID_RESULT`). On `ubuntu-24.04` it installs
+them, and `CI required` reads its result (`ANDROID_RESULT`). On `ubuntu-26.04` it installs
 the SDK platform, build-tools, NDK and CMake versions that `android/app/build.gradle.kts`
 names, downloads the Gradle distribution named in
 `android/gradle/wrapper/gradle-wrapper.properties` and checks it against that file's
@@ -958,12 +958,14 @@ plants a symbolic link in its place).
 The Linux job also runs `hle-title-selftest`, the same harness built under the generic and both
 fixture title configurations.
 
-By their hosted image, seven Linux jobs run on Ubuntu 26.04 (`classify`, `hygiene`, `public_export`,
-`guest_fixtures`, `linux_gcc16`, `ci_quick` and `ci_required`) and seven on Ubuntu 24.04 (`quick_checks`,
-`python_tools`, `native_tools`, `c_coverage`, `coverage_upload` and `android_build`, and `linux_arm64` on
-`ubuntu-24.04-arm`). The `native_tools` job stays on Ubuntu 24.04 because its
-translation gate installs `gcc-mipsel-linux-gnu`, which is absent from the Ubuntu 26.04 package
-archive ([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)). It builds
+Hosted Linux jobs use Ubuntu 26.04, with an Ubuntu 24.04 cohort for the translation gate and
+its companion checks. The `native_tools` translation gate installs `gcc-mipsel-linux-gnu`, which is
+absent from the Ubuntu 26.04 package archive
+([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)).
+`quick_c_compile`, `quick_player_ui` and `c_coverage` share its setup, apt archives and SDL caches.
+`quick_checks` uses the same compiler for its 32-bit format check as the full gate. The Linux
+release bundle build and startup check in the provenance workflow use Ubuntu 24.04 for the glibc
+2.39 baseline. The `native_tools` job builds
 SDL3 from its pinned 3.4.22 release commit with X11, Vulkan, offscreen, desktop OpenGL and OpenGL ES enabled,
 and SDL3_ttf 3.2.2 from upstream commit
 `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b`, with vendored FreeType and HarfBuzz enabled.
@@ -1774,7 +1776,7 @@ Both reports are uploaded by `coverage_upload`, a short job of its own, with
 authenticated with that job's OIDC identity (`use_oidc: true`). `coverage_upload` is the only job
 that declares `id-token: write` beside `contents: read`, and no byte of the candidate may run in
 it. Its steps are the pinned checkout, artifact download and Codecov actions, with no `run` step,
-on a hosted `ubuntu-24.04` runner:
+on a hosted `ubuntu-26.04` runner:
 
 - The checkout goes into `commit-files/` only so the uploader can list the commit's files for
   Codecov's path fixing (`root_dir`). The Codecov steps run in the workspace root, which holds
@@ -2746,10 +2748,10 @@ hosted images, exactly as before.
 
 **What runs there.** The classifier's `linux_runner` and `linux_runner_2604` outputs
 (`tools/ci_paths.py`) name the runner for these Linux jobs of CI: the native and translation gates and
-the Python shards (hosted fallback `ubuntu-24.04`), and hygiene with its Markdown and main smoke steps,
-the export audit, the guest fixture builds, and `CI required` (hosted fallback
-`ubuntu-26.04`; the
-pool's image is Ubuntu 24.04 for all of them). The other Linux jobs never read them and stay on
+the Python shards, hygiene with its Markdown and main smoke steps, the export audit, the guest
+fixture builds, and `CI required`. The native and translation gates use the `ubuntu-24.04` hosted
+fallback. The other pool-routed jobs use `ubuntu-26.04` when hosted. The pool's image is Ubuntu
+24.04 for all of them. The other Linux jobs never read them and stay on
 their fixed hosted images: `classify`, which decides, the quick checks (`quick_checks`, `ci_quick`),
 the GCC 16 and arm64 canaries, `c_coverage`, `coverage_upload` and `android_build`. The Windows gates
 stay on GitHub's Windows runners. The outputs name the pool only for a trusted run, whose code is
