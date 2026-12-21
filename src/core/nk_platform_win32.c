@@ -6,6 +6,9 @@
 #define _CRT_RAND_S /* rand_s, for nk_platform_random_bytes */
 
 #include "nk_platform.h"
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#include "nk_launch.h"
+#endif
 #include "nk_data_migrate.h"
 #include "nk_shared_helpers.h"
 #include "nk_types.h"
@@ -2142,14 +2145,22 @@ bool nk_platform_describe_os_error(int os_error, char *out, size_t out_size) {
 bool nk_platform_spawn_tool(const char *executable_path, const char * const *argv,
                             const char * const *envp, const char *working_directory,
                             const char *output_log_path, NkProcessHandle *out_process) {
-    return nk_platform_spawn_process(executable_path, argv, envp, working_directory,
-                                     output_log_path, out_process);
+    return nk_platform_spawn_tool_at_priority(executable_path, argv, envp, working_directory,
+                                              output_log_path, NK_PROCESS_PRIORITY_NORMAL,
+                                              out_process);
 }
 
 bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char * const *argv,
                                         const char * const *envp, const char *working_directory,
                                         const char *output_log_path, NkProcessPriority priority,
                                         NkProcessHandle *out_process) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
+        memset(out_process, 0, sizeof(*out_process));
+        out_process->spawn_error = ERROR_ACCESS_DENIED;
+        return false;
+    }
+#endif
     return nk_platform_spawn_process_at_priority(executable_path, argv, envp, working_directory,
                                                  output_log_path, priority, out_process);
 }
