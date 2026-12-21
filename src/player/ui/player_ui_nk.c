@@ -301,6 +301,14 @@ struct PlayerUiNk {
        focus went meanwhile. */
     bool title_primary_refocus;
     NkUiId title_primary_fallback;
+    /* The requested Ace variant while its own package check runs. */
+    GameRecord ace_build;
+    char ace_offer_disc[MAX_DISC_ID_LEN]; /* visible on this visit to the title */
+    /* The title whose pending offer this frame draws (-1: none), counted as seen at the
+       frame's end when player_ui_title_offer_seen says so; and whether the window is seen
+       (player_ui_nk_set_window_seen). */
+    int ace_offer_unseen;
+    bool window_seen;
     NkUiPromptImages prompt_images;  /* Kenney glyphs; empty ones keep the geometry */
     PlayerUiArt *art;                /* disc ICON0 / PIC1, decoded at run time */
     PlayerUiSounds *sounds;          /* optional launcher sounds (ui_sounds) */
@@ -319,6 +327,7 @@ struct PlayerUiNk {
     bool last_presented;
     bool about_drawn;                 /* About was visible in this frame */
     uint32_t presented_count;        /* frames presented since the window opened */
+    uint32_t present_failures;       /* frames SDL refused to present since the last shown */
     /* The title page and every dialog it opens share the same image (#4811). */
     PlayerGameIdentity title_game;
     /* Remove from library (#1304): the title the dialog is for, what it lists,
@@ -466,7 +475,7 @@ struct PlayerUiNk {
     char enhanced_reported[PLAYER_PART_COUNT * 64 + 256];
     char enhanced_layout_reported[1024];
     char enhanced_panel_reported[1024]; /* the detail panel's text as last printed */
-    char ace_line_reported[PLAYER_PART_COUNT * 64 + 192]; /* the play line last printed */
+    char ace_line_reported[PLAYER_PART_COUNT * 64 + 192 + 256]; /* ace_line as last printed */
     char enhancement_tag_reported[PLAYER_UI_TITLE_CAP][16]; /* the ENHANCEMENTS tag printed */
     /* the global preset's page note: "value=<label>|note=" and the whole note */
     char preset_note_reported[PLAYER_UI_PRESET_NOTE_CAP + 64];
@@ -474,6 +483,14 @@ struct PlayerUiNk {
 #endif
     bool ready;
 };
+
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* Compile-time check in the C99 form: the reported play line holds the whole ace_line, so the
+   copy that reports it cannot cut it short (#4783). */
+typedef char player_ui_ace_line_reported_fits_check[
+    (sizeof(((struct PlayerUiNk *)0)->ace_line_reported) >=
+     sizeof(((struct PlayerUiNk *)0)->ace_line)) ? 1 : -1];
+#endif
 
 /* The clip reader: PSP_GAME/SND0.AT3 from the user's disc image, read into memory
    only (player_ui_snd0.h); a disc without one is silent, and so is a library path that
@@ -705,6 +722,8 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
         window != NULL && (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) == 0;
     player->rest_index = SIZE_MAX;
     player->backdrop_index = SIZE_MAX;
+    player->ace_offer_unseen = -1;
+    player->window_seen = true;
     player->router =nk_ui_router_create();
     if (player->router == NULL) {
         player_ui_set_error(error, error_size,
@@ -1040,7 +1059,6 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     model.logical_height = scale.logical_h;
     model.disc_id = game->disc_id;
     model.title_name = game->title_name;
-    model.online_mode = app->settings.online_mode;
     model.developer_mode = app->settings.developer_mode;
     switch (app->wizard.step) {
         case WIZARD_STEP_SELECT_GAME:
@@ -1393,6 +1411,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         row->disabled = false;
         row->disabled_reason = NULL;
         row->tag = player_ui_enhanced_tag(p);
+        row->experimental = player_enhanced_part_experimental(p);
         row->value = player_enhanced_part_label(p, library);
         row->on = library != 0;
         row->stored_on = row->on;
@@ -1573,6 +1592,11 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
     if (app->local_play_notice[0]) {
         snprintf(player->settings_local_play_sentence, sizeof(player->settings_local_play_sentence),
                  "%s", app->local_play_notice);
+    }
+    /* The host refuses Local play's network (#5103): that is what the player must act on. */
+    if (player_app_local_play_blocked_text(app) != NULL) {
+        snprintf(player->settings_local_play_sentence, sizeof(player->settings_local_play_sentence),
+                 "%s", player_app_local_play_blocked_text(app));
     }
     model->local_play_sentence = player->settings_local_play_sentence;
     model->local_play_card = app->local_play_card;
@@ -1755,7 +1779,6 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         player->settings_saves[0] = '\0';
     }
     model.saves_folder = player->settings_saves;
-    model.online_mode = app->settings.online_mode;
     model.online_news = app->settings.online_news;
     model.online_reports = app->settings.online_reports;
     model.developer_mode = app->settings.developer_mode;
@@ -2642,8 +2665,7 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
            as details. */
         model.message = launch_readiness ? error->message
             : (error->boundary_text[0] != '\0' ? error->boundary_text : error->message);
-        model.details = error->details[0] != '\0' ? error->details
-            : (launch_readiness ? error->boundary_text : "");
+        model.details = player_error_card_details(error);
         model.log_path = error->log_file_path;
         model.recovery_label = error->recovery_action_label;
         model.logical_width = scale.logical_w;
@@ -2799,17 +2821,15 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     ? PLAYER_UI_ID_REPORT_CREATE : PLAYER_UI_ID_SETTINGS_BACK;
                 break;
             case VIEW_ONLINE_SETTINGS:
-                /* The Online mode switch is drawn only while online mode is stored
-                   On (scr_settings.c); otherwise Developer mode is the first row.
-                   Coming back from the Online play page returns to its row. */
+                /* Developer mode is the first row. Coming back from the Online play
+                   page returns to its row. */
                 if (player->last_view == VIEW_ONLINE_PLAY_SETTINGS) {
                     focus = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
                 } else if (player->last_view == VIEW_CHEAT_DB ||
                            player->last_view == VIEW_CHEAT_DB_BUSY) {
                     focus = PLAYER_UI_ID_SETTINGS_CHEAT_DB;
                 } else {
-                    focus = app->settings.online_mode ? PLAYER_UI_ID_SETTINGS_ONLINE_MODE
-                                                      : PLAYER_UI_ID_SETTINGS_DEVELOPER;
+                    focus = PLAYER_UI_ID_SETTINGS_DEVELOPER;
                 }
                 break;
             case VIEW_CHEAT_DB:
@@ -2852,17 +2872,13 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
     if (app->active_view != VIEW_PREREQ_ABOUT) {
         player->bundled_license_docs_ready = false;
         player->last_license_doc_open = false;
-        if (nk_ui_screen_cache(player->ui) != NULL) {
-            nk_ui_set_screen_cache(player->ui, NULL, NULL);
-        }
+        player_ui_settings_license_doc_cache_free(player->ui);
     } else if (app->license_doc.open != player->last_license_doc_open) {
         player->last_license_doc_open = app->license_doc.open;
         if (app->license_doc.open) {
             nk_ui_focus(player->ui, PLAYER_UI_ID_SETTINGS_BACK);
         } else {
-            if (nk_ui_screen_cache(player->ui) != NULL) {
-                nk_ui_set_screen_cache(player->ui, NULL, NULL);
-            }
+            player_ui_settings_license_doc_cache_free(player->ui);
             NkUiId doc_btn = app->license_doc.kind == PLAYER_LICENSE_DOC_NOTICE
                 ? PLAYER_UI_ID_SETTINGS_DOC_NOTICE
                 : app->license_doc.kind == PLAYER_LICENSE_DOC_CREDITS
@@ -5427,6 +5443,45 @@ static uint64_t player_ui_frame_key(uint64_t list_digest, int pixel_w, int pixel
     return key;
 }
 
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* PRESENT_FAILS=<n> (player_ui_test.c): how many of the next frames SDL refuses to present. */
+static unsigned s_ui_test_present_failures;
+
+void player_ui_nk_test_fail_presents(unsigned count) {
+    s_ui_test_present_failures = count;
+}
+#endif
+
+/* Puts the drawn frame on the window; false when SDL could not (its error says why). A frame
+   drawn into a texture target (a --screenshot capture, a UI regression run) is complete
+   there and is read back by the caller: SDL refuses to present one, as its documentation
+   says, so it is not handed to SDL_RenderPresent. */
+static bool player_ui_nk_present(SDL_Renderer *renderer) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    /* The run's capture target is set, so SDL itself refuses each of these frames: a real
+       failed presentation, as a window's frame meets one. */
+    if (s_ui_test_present_failures > 0u) {
+        s_ui_test_present_failures--;
+        return SDL_RenderPresent(renderer);
+    }
+#endif
+    if (SDL_GetRenderTarget(renderer) != NULL) return true;
+    return SDL_RenderPresent(renderer);
+}
+
+/* The pending Ace offer the frame now on the window showed whole (player_ui_title_offer_seen)
+   has been seen: it is recorded, and it stays up for the rest of this visit. */
+static void player_ui_nk_note_offer_seen(PlayerUiNk *player, PlayerApp *app) {
+    int index = player->ace_offer_unseen;
+    player->ace_offer_unseen = -1;
+    if (index < 0 || index >= app->game_count || !player_app_take_ace_offer(app, index)) return;
+    snprintf(player->ace_offer_disc, sizeof(player->ace_offer_disc), "%s",
+             app->games[index].disc_id);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    printf("[PLAYER_UI_TEST] next_ui_ace_offer disc=%s\n", app->games[index].disc_id);
+#endif
+}
+
 bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                          SDL_Renderer *renderer, SDL_Window *window,
                          PlayerUiAction *out_action) {
@@ -5458,6 +5513,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     player->last_presented = false;
     player->about_drawn = false;
     player->build_built = -1;
+    player->ace_offer_unseen = -1;
     if (!SDL_GetRenderOutputSize(renderer, &pixel_w, &pixel_h) ||
         pixel_w <= 0 || pixel_h <= 0) {
         return false;
@@ -5601,6 +5657,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->rebuild_pushed = false;
             route = nk_ui_router_current(player->router);
         }
+    }
+    if (route != PLAYER_UI_ROUTE_TITLE || player_ui_nk_flow_view(app->active_view)) {
+        player->ace_offer_disc[0] = '\0';
+        player->ace_build.disc_id[0] = '\0';
     }
     /* RetroAchievements' sign-in form (#1316) keeps what was typed only while its page or one of
        its fields is open: any other page wipes it. */
@@ -6156,9 +6216,21 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             (void)player_app_render_notice(app, app->games[index].disc_id,
                                            &model.render_notice_heading,
                                            &model.render_notice_text);
-            /* Local play (#4085): the game this page runs was launched to host the room. */
+            model.mode_by_play = app->title_enhancements[index].available;
+            if (model.mode_by_play && model.title->ace_enabled && !app->build_session.is_building &&
+                player_app_title_play_mode(app, index) != PLAYER_PLAY_ACE) {
+                /* A pending offer is drawn until the player has seen it (the frame's end,
+                   player_ui_title_offer_seen); one seen stays for the rest of this visit. */
+                bool kept = player->ace_offer_disc[0] &&
+                    strcmp(player->ace_offer_disc, game->disc_id) == 0;
+                model.offer_ace = kept || player_app_ace_offer_pending(app, index);
+                if (model.offer_ace && !kept) player->ace_offer_unseen = index;
+            }
+            if (!model.offer_ace) player->ace_offer_disc[0] = '\0';
+            /* Local play (#4085): the game this page runs hosts the room, only while the
+               runtime says the room is open (#4747). */
             if (player->titles[index].package_state == PLAYER_UI_PACKAGE_RUNNING &&
-                app->launch_session.config.local_play_host[0] != '\0') {
+                player_app_local_play_hosting(app)) {
                 const char *host = app->launch_session.config.local_play_host;
                 char shown[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
                 snprintf(shown, sizeof(shown), "%.*s", (int)strcspn(host, "/"), host);
@@ -6217,7 +6289,44 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 }
             }
             action = player_ui_screen_title(player->ui, &model);
-            if (action.kind == PLAYER_UI_ACTION_BACK) {
+            /* The package worker checks the newly selected variant. Never build
+               on an empty cache, a failed check, a different card or a later visit. */
+            if (player->ace_build.disc_id[0]) {
+                const PlayerRuntimePackageCacheEntry *entry = &app->runtime_package_cache[index];
+                if (action.kind != PLAYER_UI_ACTION_NONE ||
+                    app->launch_pending || app->is_game_running || app->build_session.is_building ||
+                    !player_game_same_package(&player->ace_build, game) ||
+                    strcmp(player->ace_build.iso_path, game->iso_path) != 0 ||
+                    player_app_runtime_package_check_failed(app, game)) {
+                    player->ace_build.disc_id[0] = '\0';
+                } else if (player_runtime_package_cache_entry_is_for(entry, game) &&
+                           entry->status_valid && !entry->validation_pending) {
+                    player->ace_build.disc_id[0] = '\0';
+                    if (entry->status == NK_RUNTIME_PACKAGE_MISSING ||
+                        entry->status == NK_RUNTIME_PACKAGE_STALE ||
+                        entry->status == NK_RUNTIME_PACKAGE_INCOMPATIBLE) {
+                        action.kind = PLAYER_UI_ACTION_PRIMARY;
+                        action.primary = entry->status == NK_RUNTIME_PACKAGE_INCOMPATIBLE
+                            ? PLAYER_UI_PRIMARY_REBUILD : PLAYER_UI_PRIMARY_BUILD;
+                        action.title_index = (size_t)index;
+                    }
+                }
+            }
+            if (action.kind == PLAYER_UI_ACTION_TURN_ON_ACE ||
+                action.kind == PLAYER_UI_ACTION_ACE_NOT_NOW) {
+                if (model.offer_ace) {
+                    /* An answer is the player's own: the offer was seen. */
+                    (void)player_app_take_ace_offer(app, index);
+                    player->ace_offer_unseen = -1;
+                    player->ace_offer_disc[0] = '\0';
+                    nk_ui_focus(player->ui, PLAYER_UI_ID_TITLE_PRIMARY);
+                    if (action.kind == PLAYER_UI_ACTION_TURN_ON_ACE) {
+                        player_app_set_title_60hz(app, index, true);
+                        if (player_game_has_timing_package(game)) player->ace_build = *game;
+                    }
+                }
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_BACK) {
                 nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
                 (void)nk_ui_router_pop(player->router);
                 action.kind = PLAYER_UI_ACTION_NONE;
@@ -6730,7 +6839,41 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     }
 #endif
     if (draw_list == NULL) return false;
+    /* Counted once the frame is on the window, below. */
+    if (player->ace_offer_unseen >= 0 &&
+        !player_ui_title_offer_seen(player->ui, draw_list, player->window_seen)) {
+        player->ace_offer_unseen = -1;
+    }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
+    {
+        /* The focused control, and whether this frame drew it and drew it whole (no scroll or
+           bar cut any of its parts), each time one of them changes. */
+        static NkUiId reported_focus;
+        static int reported_whole = -1;
+        NkUiId focus = nk_ui_focused(player->ui);
+        int drawn = 0;
+        int whole = 1;
+        for (uint32_t i = 0; focus != 0u && i < draw_list->ncmd; ++i) {
+            const NkUiDrawCmd *c = &draw_list->cmd[i];
+            if (c->element_id != focus || c->kind == NK_UI_DRAW_SCISSOR_START ||
+                c->kind == NK_UI_DRAW_SCISSOR_END) {
+                continue;
+            }
+            drawn = 1;
+            if (c->clip[0] > c->bounds[0] || c->clip[1] > c->bounds[1] ||
+                c->clip[2] < c->bounds[2] || c->clip[3] < c->bounds[3] ||
+                c->clip[2] <= c->clip[0] || c->clip[3] <= c->clip[1]) {
+                whole = 0;
+            }
+        }
+        whole = drawn && whole;
+        if (focus != reported_focus || whole != reported_whole) {
+            reported_focus = focus;
+            reported_whole = whole;
+            printf("[PLAYER_UI_TEST] next_ui_focus_drawn focus=%u route=%d drawn=%d whole=%d\n",
+                   (unsigned)focus, (int)route, drawn, whole);
+        }
+    }
     player_ui_report_enhanced_panel(player, draw_list);
     if (getenv("NK_UI_TEST_GAME_EVENTS") && route == PLAYER_UI_ROUTE_TITLE) {
         printf("[PLAYER_UI_TEST] title_draw running=%d ", app->is_game_running);
@@ -6812,6 +6955,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     uint64_t now_ms = SDL_GetTicks();
     if (!player_launcher_present_due(&player->shown, player->present_requested, frame_key,
                                      now_ms)) {
+        /* The window already shows this very frame. */
+        player_ui_nk_note_offer_seen(player, app);
         return true;
     }
     (void)SDL_SetRenderDrawColor(renderer, (Uint8)(page >> 24), (Uint8)(page >> 16),
@@ -6828,12 +6973,32 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         if (inset) (void)SDL_SetRenderViewport(renderer, NULL);
         if (!drawn) return false;
     }
-    SDL_RenderPresent(renderer);
+    if (!player_ui_nk_present(renderer)) {
+        /* The window does not show this frame: nothing it drew counts as shown (the Ace
+           offer stays pending), and the next pass presents again whatever it shows. Said
+           once for each run of refusals. */
+        if (player->present_failures++ == 0u) {
+            fprintf(stderr, "[PLAYER] The launcher's frame could not be shown: %s\n",
+                    SDL_GetError());
+        }
+        player->present_requested = true;
+        return false;
+    }
+    if (player->present_failures != 0u) {
+        fprintf(stderr, "[PLAYER] The launcher's frames are shown again, after %u refused\n",
+                (unsigned)player->present_failures);
+        player->present_failures = 0u;
+    }
     player_launcher_note_presented(&player->shown, frame_key, now_ms);
     player->present_requested = false;
     player->last_presented = true;
     player->presented_count++;
+    player_ui_nk_note_offer_seen(player, app);
     return true;
+}
+
+void player_ui_nk_set_window_seen(PlayerUiNk *player, bool seen) {
+    if (player != NULL) player->window_seen = seen;
 }
 
 void player_ui_nk_request_present(PlayerUiNk *player) {

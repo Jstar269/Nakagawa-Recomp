@@ -17,7 +17,7 @@
 > images receive program-header, entry, load-range, and BSS geometry checks;
 > retail `~PSP` containers are recognized but their encrypted inner ELF remains
 > a separate decryption capability. The library card drives the same route
-> without scripts: **BUILD PACKAGE** runs `tools/nk_cli.py build-package` with
+> without scripts: **BUILD GAME** runs `tools/nk_cli.py build-package` with
 > live stage progress, and **PLAY** starts a validated package (or a
 > non-experimental catalog title's developer runtime,
 > [#483](https://github.com/Jstar269/nakagawa-recomp/pull/483)).
@@ -157,7 +157,7 @@ is not built
 
 1. **Immediate Window Appearance**: The SDL3 window presents the UI before any disc read, indexing or extraction. Its latency is not measured.
 2. **Game Library View**: Displays supported games. If the library has no game, a card says *"Add your first game"* and offers START SETUP WIZARD and CHOOSE A DISC IMAGE; once it has games, the grid ends with an *"Add a disc image you own"* tile.
-3. **Native File Selection**: CHOOSE A DISC IMAGE, or that tile (*"Choose an .iso file"*), invokes SDL3's native file-dialog API; the platform backend supplies the operating-system picker behavior.
+3. **Native File Selection**: CHOOSE A DISC IMAGE, or that tile (*"Choose a disc image"*), invokes SDL3's native file-dialog API; the platform backend supplies the operating-system picker behavior.
 4. **Instant ISO Qualification**: The inspector reads the ISO9660 PVD and `PARAM.SFO` in memory, extracting `DISC_ID` (e.g. `UCUS98701`) and Title. The region is not read from `PARAM.SFO`: a catalog title's manifest names it, and an experimental profile takes it from the disc ID's prefix.
 5. **Transactional Preparation**: one staging transaction (`player_stage_title`
    in `src/player/setup_staging.c`) serves every route that sets up a disc's files:
@@ -205,12 +205,12 @@ is not built
 6. **One-Click Play**: The hero card exposes *"PLAY"* when a validating
    package is present or, for a non-experimental catalog title, when the
    launcher resolves that title's developer runtime ([#483](https://github.com/Jstar269/nakagawa-recomp/pull/483)).
-   Otherwise it shows *"REBUILD PACKAGE"* for a stale or an incompatible
+   Otherwise it shows *"REBUILD GAME"* for a stale or an incompatible
    package (the incompatible one with a line saying why it no longer fits),
-   *"BUILD PACKAGE"* for a missing one, `RUNTIME REQUIRED` for a staged entry with no runnable
+   *"BUILD GAME"* for a missing one, `RUNTIME REQUIRED` for a staged entry with no runnable
    runtime, and `PREPARATION UNAVAILABLE` when nothing is staged. When a package
-   status worker cannot start, the package card says *"The package could not be
-   checked."* and the button offers `RETRY PACKAGE CHECK`; ordinary background
+   status worker cannot start, the package card says *"The build couldn't be
+   checked."* and the button offers `CHECK BUILD AGAIN`; ordinary background
    rescans retry that failure only after a bounded backoff.
 
 ---
