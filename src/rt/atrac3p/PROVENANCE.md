@@ -362,10 +362,13 @@ contract:
   bytes rounded up to frames) stays `INFERRED`, because every measured track
   held whole frames; and bounding the data chunk by the RIFF size is
   project-authored. The HLE matches every call of the sweep's fitting tracks
-  from 1387 to 3072, with the end flag and `sceAtracGetNextDecodePosition`:
+  from 1387 to 3072, with the end flag and `sceAtracGetNextDecodePosition`
+  (0x80630024 after the end):
   a play-once track outputs exactly its fact samples, so where the data
   holds more than samples + `d` + 69 the last call returns the rest with the
-  end flag (#3776). A streamed track follows the same count, `UNMEASURED`.
+  end flag (#3776). A streamed track follows the same count, and a loop rewind
+  or `sceAtracResetPlayPosition` counts from its target sample with nothing
+  dropped, both `UNMEASURED`.
   Which decoded samples the calls carry is not measured (the frames are
   silent). Delays `1798 .. 1854` (the length
   rule is applied) and a 12-byte `fact` chunk (the full decoder frame is

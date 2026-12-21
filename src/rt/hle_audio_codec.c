@@ -40,7 +40,6 @@
 #define ATRAC_ERROR_NO_DATA 0x80630010u
 #define ATRAC_ERROR_SIZE_TOO_SMALL 0x80630011u
 #define ATRAC_ERROR_ADD_DATA_IS_TOO_BIG 0x80630018u
-#define ATRAC_ERROR_ALLDATA_DECODED 0x80630022u
 /* Measured on a PSP-3000 (#1096): sceAtracDecodeData of a streamed AT3 track
  * after its last buffered frame, with file data still to stream. */
 #define ATRAC_ERROR_BUFFER_IS_EMPTY 0x80630023u
@@ -292,6 +291,9 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
     }
     a->fileSize = fileSize;
     a->dataByteOffset = dataByteOffset;
+    a->dataEnd = fileSize;
+    if (dataChunkSize != 0u && dataByteOffset <= fileSize && dataChunkSize < fileSize - dataByteOffset)
+        a->dataEnd = dataByteOffset + dataChunkSize;
     a->bytesPerFrame = bytesPerFrame;
     a->avgBytesPerSec = avgBytesPerSec;
     a->channels = channels;
@@ -1274,23 +1276,34 @@ static uint32_t atrac3_first_frame_rule(const Atrac *a, int *skip) {
  * https://github.com/Jstar269/Nakagawa-Recomp/issues/3703#issuecomment-7420436404): a track
  * outputs exactly its fact sample count, the call that reaches it returns the rest with the end
  * flag, and sceAtracGetNextDecodePosition counts the samples returned so far.  A streamed track
- * follows the same count, UNMEASURED.  A track that still loops (loopNum != 0) and ATRAC3+ keep
- * the decoder position, as before (#3776). */
+ * follows the same count, UNMEASURED.  A loop rewind or sceAtracResetPlayPosition starts from
+ * its target sample with nothing dropped, so there this is the decoder position again and the
+ * track ends on the frame it ended on before #3776, UNMEASURED.  A track that still loops
+ * (loopNum != 0) and ATRAC3+ keep the decoder position, as before (#3776). */
 static int atrac_output_position(const Atrac *a) {
     if (a->codecType == ATRAC_CODEC_AT3 && a->loopNum == 0)
         return a->posSample - a->at3SkipApplied;
     return a->posSample;
 }
 /* Whether the track has nothing more to return: its output reached the fact sample count, or
- * the decoder position did (the rule before #3776) and the file holds no further frame.  The
- * second case is a track whose data is shorter than its fact samples + delay + 69, which
+ * the decoder position did (the rule before #3776) and the data holds no further frame.  A
+ * streamed track's next frame is the ring's, which runs one file frame ahead of the decoder
+ * position (atrac_set_track), so it is found from the bytes fed and not yet decoded.  The second case is a track whose data is shorter than its fact samples + delay + 69, which
  * sceAtracSetData refuses from delay 1387 (#3703); below that its end is not measured, and it
- * keeps the end it had before #3776 instead of asking for a frame the file does not have. */
+ * keeps the end it had before #3776 instead of asking for a frame the data does not have. */
 static int atrac_at_end(const Atrac *a) {
     if (atrac_output_position(a) >= a->endSample) return 1;
     if (a->posSample < a->endSample || a->bytesPerFrame == 0u) return 0;
-    uint64_t next_end = (uint64_t)atrac_file_offset_by_sample(a, a->posSample) + a->bytesPerFrame;
-    return next_end > a->fileSize;
+    const uint32_t next = atrac_streamed_state(a)
+        ? a->size - a->bufferValidBytes : atrac_file_offset_by_sample(a, a->posSample);
+    return (uint64_t)next + a->bytesPerFrame > a->dataEnd;
+}
+
+/* Continue from `sample` after a loop rewind or a reset: the samples the first call dropped lie
+ * before it, so they no longer count against the output (atrac_output_position). */
+static void atrac_restart_at(Atrac *a, int sample) {
+    a->posSample = sample;
+    a->at3SkipApplied = 0;
 }
 
 /* The short read must be recoverable through AddStreamData. A ring uses the
@@ -1440,13 +1453,13 @@ static uint32_t atrac_decode_data(CpuState *s) {
                                 "rewinds ID %u at its loop end while loopNum != 0\n",
                         (unsigned)(a - s_atrac));
             }
-            a->posSample = a->loopStartSample >= 0 ? a->loopStartSample : 0;
+            atrac_restart_at(a, a->loopStartSample >= 0 ? a->loopStartSample : 0);
             if (a->loopNum > 0) a->loopNum--;
             (void)atrac_reset_decoder(a);   /* loop rewind: no cross-frame leak */
         } else if (atrac_at_end(a)) {
             if (a->loopNum == 0) finished = 1;
             else {
-                a->posSample = a->loopStartSample >= 0 ? a->loopStartSample : 0;
+                atrac_restart_at(a, a->loopStartSample >= 0 ? a->loopStartSample : 0);
                 if (a->loopNum > 0) a->loopNum--;
                 (void)atrac_reset_decoder(a);
             }
@@ -1484,7 +1497,7 @@ static uint32_t h_AtracDecodeData(CpuState *s) {
  *
  * No new state is needed: h_AtracDecodeData advances posSample by the
  * codec-specific samples-per-frame value only when a frame is consumed and stops at
- * endSample, so the honest answer is exactly what that path will do next.
+ * atrac_at_end, so the honest answer is exactly what that path will do next.
  * Reporting anything else here would contradict the decoder's own bookkeeping. */
 /* sceAtracGetMaxSample(id, *outMax): codec-specific samples per decode frame.
  * Plain AT3 is 1024 samples/channel; ATRAC3+ is 2048. */
@@ -1669,10 +1682,11 @@ static uint32_t h_AtracAddStreamData(CpuState *s) {
 }
 /* MEASURED (#1096, PSP-AT3-002): after a shortened first AT3 call the position is the samples
  * the guest has received (955 after a 955-sample call, then 1979, 3003, ...), so the dropped
- * leading samples are taken off the decoder position. */
+ * leading samples are taken off the decoder position. After the call that sets the end flag it
+ * returns 0x80630024 (MEASURED, #3703, plain AT3; ATRAC3+ follows, UNMEASURED). */
 static uint32_t h_AtracGetNextDecodePosition(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
-    if (atrac_at_end(a)) return ATRAC_ERROR_ALLDATA_DECODED;
+    if (atrac_at_end(a)) return ATRAC_ERROR_DECODE_DATA_AFTER_END;
     int pos = a->posSample - a->at3SkipApplied;
     if (A1) MEM_W32(A1, (uint32_t)(pos > 0 ? pos : 0));
     return 0;
@@ -1797,7 +1811,7 @@ static uint32_t atrac_reset_play_position(CpuState *s) {
         a->size += wroteFirst;   /* first.writable is the rest of the file */
         atrac_update_buffer_state(a);
     }
-    a->posSample = (int)sample;
+    atrac_restart_at(a, (int)sample);
     (void)atrac_reset_decoder(a);
     if (atrac_log_on())
         fprintf(stderr, "ATRAC_RESET: id=%u sample=%u wrote=%u size=%u pos=%u avail=%u state=%d\n",

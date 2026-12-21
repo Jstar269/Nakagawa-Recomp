@@ -536,6 +536,7 @@ typedef struct {
     uint32_t bufferMaxSize;       /* ring capacity (SetData bufferSize) */
     uint32_t fileSize;            /* total track size in bytes (RIFF extent) */
     uint32_t dataByteOffset;      /* file offset where audio frames start */
+    uint32_t dataEnd;             /* file offset where they end: the data chunk's, at most fileSize */
     uint32_t bytesPerFrame;       /* frame size (RIFF fmt blockAlign) */
     uint32_t avgBytesPerSec;      /* RIFF fmt nAvgBytesPerSec (bitrate source) */
     uint16_t formatTag;           /* RIFF fmt wFormatTag */
