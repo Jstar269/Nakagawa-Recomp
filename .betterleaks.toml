@@ -14,6 +14,10 @@ betterleaksMinVersion = "1.9.0"
 # The player-state test checks a path-keyed module name (the module's file name with an
 # 8-hex-digit hash of its disc path), which generic-api-key matches next to a variable
 # named "key". It is a synthetic test string; allow that exact value in that file only.
+#
+# An earlier commit of the update-check test compared a download digest with the SHA-256 of
+# "hello", a well-known public value, which generic-api-key matches next to a variable named
+# "authenticated". That commit stays in history; allow that exact value in that file only.
 filter = '''
 (attributes["path"] == "tools/test_history_audit.py" &&
  finding["rule_id"] == "github-pat" &&
@@ -23,7 +27,10 @@ filter = '''
  finding["secret"] == "3690C240CE51B4670D30AD1C38EE757D69184620") ||
 (attributes["path"] == "tests/native/test_player_state.c" &&
  finding["rule_id"] == "generic-api-key" &&
- finding["secret"] == "libadler.1951c218.prx")
+ finding["secret"] == "libadler.1951c218.prx") ||
+(attributes["path"] == "tests/native/test_update_check.c" &&
+ finding["rule_id"] == "generic-api-key" &&
+ finding["secret"] == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
 '''
 
 [extend]
