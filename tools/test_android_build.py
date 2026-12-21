@@ -1998,11 +1998,10 @@ class AndroidDeviceMetadataTests(unittest.TestCase):
                 self.assertIsNone(below.search(source.read_text(encoding="utf-8")))
 
     def test_every_minimum_a_reader_sees_is_android_11(self) -> None:
-        """The store text, README and docs name the Gradle build's minimum. The v0.1.0 release
-        notes belong to another change and are left out here."""
+        """The store text, README and docs, the release notes included, name the Gradle build's minimum."""
         fastlane = ROOT / "fastlane" / "metadata" / "android"
         texts = sorted(fastlane.rglob("*.txt")) + [ROOT / "README.md"]
-        texts += [path for path in sorted((ROOT / "docs").glob("*.md")) if path.name != "RELEASE_NOTES_v0.1.0.md"]
+        texts += sorted((ROOT / "docs").glob("*.md"))
         old = re.compile(r"Android (?:10|Q)(?: or later| or newer| and later|\+)", re.IGNORECASE)
         for path in texts:
             with self.subTest(path=path.relative_to(ROOT).as_posix()):
@@ -2309,6 +2308,60 @@ class AndroidReleaseSigningTests(unittest.TestCase):
             text = workflow.read_text(encoding="utf-8")
             with self.subTest(workflow=workflow.name):
                 self.assertNotRegex(text, r"nk\.signing\.|NK_ANDROID_SIGNING_|(?i:keystore)|apksigner\s+sign")
+
+    @staticmethod
+    def _section(text: str, heading: str) -> str:
+        """The body of the Markdown section under `heading` (a whole heading line), up to the next
+        heading of the same or a higher level."""
+        level = len(heading) - len(heading.lstrip("#"))
+        match = re.search(rf"(?ms)^{re.escape(heading)}\n(.*?)(?=^#{{1,{level}}} |\Z)", text)
+        if match is None:
+            raise AssertionError(f"no section {heading!r}")
+        return match.group(1)
+
+    def test_the_owners_apk_steps_check_the_build_and_write_the_checksum_as_the_zips(self) -> None:
+        """#4004: the owner's APK steps run the release build's own checks, write the APK's checksum
+        file with the ZIP recipe's two lines (one lower-case SHA-256, two spaces, the file name alone),
+        under the asset name the release contract and the player's updater use, and check the names
+        before anything is attached."""
+        steps = self._section((ROOT / "docs" / "RELEASE_SIGNING.md").read_text(encoding="utf-8"), "### Sign the APK")
+        self.assertIn("(ANDROID_DEVELOPMENT.md#the-release-apk), run its 16 KB check", steps)
+        self.assertIn("(ANDROID_DEVELOPMENT.md#check-that-the-release-apk-is-reproducible)", steps)
+        preview = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
+        recipe = re.search(r"(?m)^    \$AssetHash = (.+)\n    (\"\$AssetHash  .+)$", preview)
+        self.assertIsNotNone(recipe, "PREVIEW_RELEASE.md no longer writes the ZIP's checksum file as this test reads it")
+        assert recipe is not None
+        block = re.search(r"(?m)^   ```powershell\n   \$Apk = '([^']+)'\n   \$ApkHash = (.+)\n   (.+)\n   ```$", steps)
+        self.assertIsNotNone(block, "Sign the APK gives no command that writes the APK's checksum file")
+        assert block is not None
+        # "$Asset" -> "$Apk" also turns the recipe's "$AssetHash" into "$ApkHash".
+        self.assertEqual(block.group(2), recipe.group(1).replace("$Asset", "$Apk"))
+        self.assertEqual(block.group(3), recipe.group(2).replace("$Asset", "$Apk"))
+        self.assertIn("-Encoding utf8NoBOM", block.group(3))
+        apk = block.group(1)
+        self.assertIn(f"`{apk}`", self._section(preview, "## Release asset names"))
+        updater = (ROOT / "src" / "player" / "update_check.c").read_text(encoding="utf-8")
+        self.assertIn(f'"{apk.replace("<version>", "%s")}"', updater)
+        self.assertIn(f"Sign `{apk}.sha256` twice", " ".join(steps.split()))
+        self.assertIn("`nakagawa-recomp <version> android-arm64 apk checksum`", steps)
+        self.assertIn("python tools/stage_install.py --check-assets", steps)
+        self.assertIn("(PREVIEW_RELEASE.md#release-asset-names)", steps)
+
+    def test_the_release_notes_name_the_apk_its_update_route_and_the_certificate_step(self) -> None:
+        """#4004: the v0.1.0 notes name the APK and its checksum file by their asset names, say how a
+        later release is installed (by hand or through Obtainium), and keep a release-day step for
+        the owner to publish the signing certificate's fingerprint."""
+        notes = (ROOT / "docs" / "RELEASE_NOTES_v0.1.0.md").read_text(encoding="utf-8")
+        section = self._section(notes, "## Android ARM64 (Experimental)")
+        flat = " ".join(section.split())
+        self.assertIn("Install `nakagawa-recomp-0.1.0-android-arm64.apk` from this release's assets", flat)
+        self.assertIn("against `nakagawa-recomp-0.1.0-android-arm64.apk.sha256`", flat)
+        self.assertIn("[Obtainium](PUBLISHING.md#obtainium)", flat)
+        comments = re.findall(r"(?s)<!-- Release day \(owner\):(.*?)-->", section)
+        self.assertEqual(len(comments), 1, "the Android section has no release-day step for the certificate")
+        step = " ".join(comments[0].split())
+        for words in ("SHA-256 fingerprint", "apksigner verify --print-certs", "README.md", "Delete this comment"):
+            self.assertIn(words, step)
 
 
 # The device scratch folder, kept out of literals: the publication audit reads a literal

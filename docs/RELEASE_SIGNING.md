@@ -274,8 +274,10 @@ keytool -list -v -keystore nakagawa-android.keystore -alias nakagawa
 ### Sign the APK
 
 1. Build `app-release-unsigned.apk` from the release's commit by
-   [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#the-release-apk), and copy it, and nothing
-   else, to the offline machine.
+   [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#the-release-apk), run its 16 KB check, and
+   check that a second build of the commit gives the same bytes
+   ([how](ANDROID_DEVELOPMENT.md#check-that-the-release-apk-is-reproducible)). Copy that APK, and
+   nothing else, to the offline machine.
 2. Sign it there with `apksigner` from the Android SDK's build-tools, which asks for the passwords
    and picks the signature schemes from the APK's minimum API level. For API 30, build-tools
    37.0.0's `apksigner` writes a v3 signature alone, which every device the app installs on reads:
@@ -287,12 +289,24 @@ keytool -list -v -keystore nakagawa-android.keystore -alias nakagawa
    ```
 
    Expected: `Verifies`, and the published SHA-256 fingerprint as the signer's certificate digest.
-3. Write `nakagawa-recomp-<version>-android-arm64.apk.sha256` and sign it twice, as the ZIP's checksum
-   file is signed in [Sign a release](#sign-a-release), with the trusted comment
-   `nakagawa-recomp <version> android-arm64 apk checksum`. Nothing in the app reads these signatures;
-   they let a person check the download by hand.
-4. Attach the APK, its `.sha256`, `.sha256.minisig` and `.sha256.minisig2` to the release. Attach no
-   other `.apk` (a debug or showcase APK would match Obtainium's pattern too).
+3. Write the signed APK's checksum file there, in PowerShell 7, the way the ZIP's is written in
+   [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md#recreate-the-package): one line with the SHA-256 in lower
+   case, two spaces and the file name alone, in UTF-8 without a byte-order mark:
+
+   ```powershell
+   $Apk = 'nakagawa-recomp-<version>-android-arm64.apk'
+   $ApkHash = (Get-FileHash -LiteralPath $Apk -Algorithm SHA256).Hash.ToLowerInvariant()
+   "$ApkHash  $(Split-Path -Leaf $Apk)" | Set-Content -LiteralPath "$Apk.sha256" -Encoding utf8NoBOM
+   ```
+
+   Sign `nakagawa-recomp-<version>-android-arm64.apk.sha256` twice, as the ZIP's checksum file is
+   signed in [Sign a release](#sign-a-release), with the trusted comment
+   `nakagawa-recomp <version> android-arm64 apk checksum`. The signatures let a person check the
+   download by hand.
+4. Check the names with `python tools/stage_install.py --check-assets`, as
+   [Release asset names](PREVIEW_RELEASE.md#release-asset-names) says, then attach the APK, its
+   `.sha256`, `.sha256.minisig` and `.sha256.minisig2` to the release. Attach no other `.apk` (a
+   debug or showcase APK would match Obtainium's pattern too).
 
 Instead of step 2, the owner's own signing machine can let Gradle sign the release build: the four
 settings in [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#the-release-apk) name the keystore

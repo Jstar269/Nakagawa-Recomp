@@ -149,14 +149,20 @@ don't run the file.
 
 ## Android ARM64 (Experimental)
 
-The APK includes only the launcher, with no games or demos. You need an ARM64 device with Android 10 or later
+The APK includes only the launcher, with no games or demos. You need an ARM64 device with Android 11 or later
 and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Native Development Kit (NDK).
 
-1. Install the signed ARM64 APK from this release's assets if it is available. Check its SHA-256 against
-   the adjacent checksum first. Do not uninstall an existing copy to get around an update error.
+<!-- Release day (owner): when this release carries the APK, add its signing certificate's SHA-256 fingerprint to
+step 1, as `apksigner verify --print-certs` prints it (RELEASE_SIGNING.md, "Make the APK key"), and publish the
+same fingerprint in README.md. Delete this comment before the notes are packaged or published. -->
+
+1. Install `nakagawa-recomp-0.1.0-android-arm64.apk` from this release's assets if it is available. Check its
+   SHA-256 against `nakagawa-recomp-0.1.0-android-arm64.apk.sha256` first. Do not uninstall an existing copy to
+   get around an update error.
    A newer APK with the same app ID and signing certificate keeps your saves and local backups when installed as
    an update. An APK signed with a different key cannot update that installation. Keep the old app and its data
-   if Android refuses the update.
+   if Android refuses the update. To update later, install the next release's APK the same way, or let
+   [Obtainium](PUBLISHING.md#obtainium) follow this project's releases and offer it.
 2. On your PC, add your disc image to Nakagawa. On the game's page in the desktop version for this release, choose
    **Build for Android (Experimental)** if it is offered. Choose **Choose APK**, pick the same APK you installed on
    your phone, then select **Build** or **Build again**, whichever is shown.
