@@ -201,8 +201,11 @@ void input_settings_format_binding(const InputSettingsState *state, int control_
 
 void input_settings_set_pad_names(InputSettingsState *state, InputPadNames names) {
     if (!state) return;
-    state->pad_names = (unsigned)names < (unsigned)INPUT_PAD_NAMES_COUNT ? names
-                                                                       : INPUT_PAD_NAMES_NEUTRAL;
+    if ((unsigned)names >= (unsigned)INPUT_PAD_NAMES_COUNT) names = INPUT_PAD_NAMES_NEUTRAL;
+    if (state->pad_names == names) return;
+    state->pad_names = names;
+    /* A conflict's description holds the input's words from when it was found. */
+    input_settings_refresh_conflicts(state);
 }
 
 const char *input_settings_pad_button_name(const InputSettingsState *state, int button) {

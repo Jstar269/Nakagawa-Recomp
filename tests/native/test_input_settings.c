@@ -283,6 +283,21 @@ static void test_binding_words_follow_the_pad(void) {
     NkBindingSource east = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_EAST, 0 };
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_TRIANGLE, east));
     assert(strcmp(state.note, "Circle was Circle's. Circle now uses Triangle.") == 0);
+    /* A conflict found before the page named the pad, as a saved mapping's is when it is
+     * loaded, is described in the pad's words too, and again when the pad changes. */
+    input_settings_init(&state);
+    state.profile.psp_buttons[INPUT_CONTROL_BTN_SQUARE].primary =
+        state.profile.psp_buttons[INPUT_CONTROL_BTN_CROSS].primary;
+    input_settings_refresh_conflicts(&state);
+    assert(strcmp(input_settings_get_conflict_summary(&state),
+                  "Conflict: A (Cross) bound to both Cross and Square") == 0);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
+    assert(input_settings_get_conflict_count(&state) == 1);
+    assert(strcmp(input_settings_get_conflict_summary(&state),
+                  "Conflict: Cross bound to both Cross and Square") == 0);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_A_EAST);
+    assert(strcmp(input_settings_get_conflict_summary(&state),
+                  "Conflict: B bound to both Cross and Square") == 0);
     printf("[INPUT_SETTINGS_TEST] Subtest 1c PASSED!\n");
 }
 

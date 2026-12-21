@@ -318,7 +318,8 @@ void input_settings_format_binding(const InputSettingsState *state, int control_
 /**
  * @brief Name pad inputs, in the binding words and the notes, the way pads of `names`
  * print them (#4987): Cross on a PlayStation-type pad, A on an Xbox-type one. A value
- * past the families is an unknown pad.
+ * past the families is an unknown pad. A conflict already found is described again in
+ * the new words.
  */
 void input_settings_set_pad_names(InputSettingsState *state, InputPadNames names);
 
