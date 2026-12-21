@@ -2902,7 +2902,7 @@ class AndroidGradleDependencyStoreTests(unittest.TestCase):
         self.assertIn(_GRADLE_STORE_PATH, self.restore)
         restore = self._joined(self.restore)
         self.assertIn(
-            "key: >- android-gradle-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ "
+            "key: >- android-gradle-deps-v1-ubuntu-26.04-${{ runner.os }}-${{ runner.arch }}-${{ "
             "hashFiles('android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', "
             "'android/gradle.properties', 'android/settings.gradle.kts', 'android/build.gradle.kts', "
             "'android/app/build.gradle.kts') }}",
@@ -2919,7 +2919,7 @@ class AndroidGradleDependencyStoreTests(unittest.TestCase):
         # exact key or from nothing, so it saves exactly what its own build used.
         self.assertIn(
             "restore-keys: >- ${{ needs.classify.outputs.save_compiler_cache != 'true' && "
-            "format('android-gradle-deps-v1-{0}-{1}-', runner.os, runner.arch) || '' }}",
+            "format('android-gradle-deps-v1-ubuntu-26.04-{0}-{1}-', runner.os, runner.arch) || '' }}",
             restore,
         )
 

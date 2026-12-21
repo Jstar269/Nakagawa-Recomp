@@ -3320,13 +3320,13 @@ jobs:
         with:
           path: ${{ runner.temp }}/gradle-home/caches/modules-2
           key: >-
-            android-gradle-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{
+            android-gradle-deps-v1-ubuntu-26.04-${{ runner.os }}-${{ runner.arch }}-${{
             hashFiles('android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties',
             'android/gradle.properties', 'android/settings.gradle.kts', 'android/build.gradle.kts',
             'android/app/build.gradle.kts') }}
           restore-keys: >-
             ${{ needs.classify.outputs.save_compiler_cache != 'true' &&
-            format('android-gradle-deps-v1-{0}-{1}-', runner.os, runner.arch) || '' }}
+            format('android-gradle-deps-v1-ubuntu-26.04-{0}-{1}-', runner.os, runner.arch) || '' }}
 
       - name: Build the Android launcher APK for arm64-v8a
         id: android-build
