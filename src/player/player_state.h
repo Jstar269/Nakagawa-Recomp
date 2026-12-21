@@ -2923,8 +2923,9 @@ NkAndroidInboxComparison player_android_package_recheck(
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
 bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size);
 /* What the page shows while a check that found a change runs: a result that gave
-   steps or a refusal no longer holds, so it reads as being checked again, without
-   steps. True when it changed the report. */
+   steps or a refusal, or that called the inbox copy an older one (`inbox_imported`,
+   whatever the result: an experimental game's reads UNKNOWN), no longer holds, so it
+   reads as being checked again, without steps. True when it changed the report. */
 bool player_android_inbox_pending(NkAndroidInboxReport *report);
 bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown);
 /* What the title page says, in the order it is drawn; NULL lines are not drawn. The

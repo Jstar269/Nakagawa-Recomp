@@ -7698,10 +7698,27 @@ static void test_android_inbox_imported_copy_is_older(void) {
     assert(player_android_inbox_pending(&pending) && !pending.inbox_imported);
     assert(player_android_inbox_notice(&game, &game, &pending, false, &notice) &&
            strcmp(notice.state, NK_UI_EN_TITLE_INBOX_IMPORTED) != 0);
+    pending = experimental;
+    assert(player_android_inbox_pending(&pending) && !pending.inbox_imported);
+    assert(player_android_inbox_notice(&game, &game, &pending, false, &notice) &&
+           strcmp(notice.state, NK_UI_EN_TITLE_INBOX_IMPORTED) != 0);
     NkAndroidInboxReport broken = report;
     broken.installed_plays = false;
     assert(player_android_inbox_notice(&game, &game, &broken, false, &notice) &&
            strcmp(notice.state, NK_UI_EN_TITLE_INBOX_IMPORTED) != 0);
+
+    /* A record of a later format is read as absent, even when it names this build. */
+    char record[NK_MAX_PATH + 96], record_text[160];
+    snprintf(record, sizeof(record), "%s/imported-packages/%s.json", destination, disc);
+    for (int version = 2; version >= 1; --version) {
+        snprintf(record_text, sizeof(record_text),
+                 "{\"schema_version\":%d,\"completion_sha256\":\"%s\"}\n", version,
+                 imported_build[0]);
+        write_text_file(record, record_text);
+        NkAndroidInboxReport read_again = assert_android_inbox_probe(
+            inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
+        assert(read_again.inbox_imported == (version == 1));
+    }
 
     /* The older copy stays as Import found it. */
     assert_android_inbox_build(package, imported_build);

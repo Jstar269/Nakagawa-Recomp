@@ -8295,7 +8295,8 @@ bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t o
 }
 
 bool player_android_inbox_pending(NkAndroidInboxReport *report) {
-    if (report->result != NK_ANDROID_INBOX_DIFFERENT && report->result != NK_ANDROID_INBOX_BLOCKED &&
+    if (!report->inbox_imported && report->result != NK_ANDROID_INBOX_DIFFERENT &&
+        report->result != NK_ANDROID_INBOX_BLOCKED &&
         report->result != NK_ANDROID_INBOX_UNUSABLE) return false;
     report->result = NK_ANDROID_INBOX_UNKNOWN;
     report->doubt = NK_ANDROID_INBOX_DOUBT_READ;
