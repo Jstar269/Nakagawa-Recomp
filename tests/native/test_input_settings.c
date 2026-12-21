@@ -348,6 +348,22 @@ static void test_capture_refuses_guide(void) {
     assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME].primary.index ==
            NK_HOST_BUTTON_TOUCHPAD);
     assert(!state.note_error && state.note[0] == '\0');
+
+    /* Guide's number is also the right trigger's: only the button is refused. */
+    const NkBindingSource same_number[] = {
+        { NK_BINDING_HOST_TRIGGER, NK_HOST_AXIS_RIGHT_TRIGGER, 0 },
+        { NK_BINDING_HOST_AXIS_POS, NK_HOST_AXIS_RIGHT_TRIGGER, 0 },
+    };
+    assert((int)NK_HOST_AXIS_RIGHT_TRIGGER == (int)NK_HOST_BUTTON_GUIDE);
+    for (size_t i = 0; i < sizeof(same_number) / sizeof(same_number[0]); ++i) {
+        input_settings_init(&state);
+        assert(input_settings_start_capture(&state, INPUT_CONTROL_BTN_HOME));
+        assert(input_settings_feed_capture_source(&state, same_number[i]));
+        assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME].primary.type == same_number[i].type);
+        assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME].primary.index ==
+               NK_HOST_AXIS_RIGHT_TRIGGER);
+        assert(!state.note_error);
+    }
 }
 
 /* -----------------------------------------------------------------------------
