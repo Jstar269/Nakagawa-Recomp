@@ -2048,29 +2048,33 @@ def native_transport_callers(root: Path) -> set[str]:
 
 # The platform's credential store (Windows Credential Manager): its read, write and delete. Only the
 # three player_ach_credential_* wrappers in src/player/main.c call them, because a UI regression
-# build's wrappers keep the token in the run's memory instead (#4760).
-CREDENTIAL_STORE_CALL = re.compile(r"\bnk_platform_credential_(read|write|delete)\s*\(")
+# build's wrappers keep the token in the run's memory instead (#4760). The bare name counts, so a
+# function pointer or a macro alias is found like a call, and so does Windows' own API.
+CREDENTIAL_STORE_USE = re.compile(
+    r"\b(?:nk_platform_credential_(?:read|write|delete)|Cred(?:Read|Write|Delete)[AW]?)\b")
+CREDENTIAL_STORE_LAYER = frozenset({"src/core/nk_platform.h", "src/core/nk_platform_posix.c",
+                                    "src/core/nk_platform_win32.c"})
 CREDENTIAL_STORE_WRAPPER = re.compile(
     r"^static bool player_ach_credential_(?:read|write|delete)\([^;{}]*\)\s*\{.*?^}\n",
     re.MULTILINE | re.DOTALL)
 
 
 def credential_store_callers(root: Path) -> dict[str, list[str]]:
-    """Each source under root/src or root/tests that calls the platform's credential store
-    outside main.c's wrappers, with the operations it calls. The platform layer's own files
-    (src/core/nk_platform*) declare and define the calls and are not read."""
+    """Each source under root/src or root/tests that names a credential store function outside
+    main.c's wrappers, with the names it uses. CREDENTIAL_STORE_LAYER, which declares and
+    defines the platform's, is not read."""
     callers = {}
     suffixes = (*NETWORK_EGRESS_SCOPES[0][1], ".inc")
     for scope in ("src", "tests"):
         for path in sorted((root / scope).rglob("*")):
             rel = path.relative_to(root).as_posix()
             if (not path.is_file() or path.suffix not in suffixes
-                    or rel.startswith("src/core/nk_platform")):
+                    or rel in CREDENTIAL_STORE_LAYER):
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
             if rel == "src/player/main.c":
                 text = CREDENTIAL_STORE_WRAPPER.sub("", text)
-            calls = CREDENTIAL_STORE_CALL.findall(text)
+            calls = CREDENTIAL_STORE_USE.findall(text)
             if calls:
                 callers[rel] = calls
     return callers
@@ -2685,7 +2689,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         for op in ("read", "write", "delete"):
             wrapper = main[main.index(f"static bool player_ach_credential_{op}("):]
             wrapper = wrapper[:wrapper.index("\n}\n")]
-            self.assertEqual(CREDENTIAL_STORE_CALL.findall(wrapper), [op])
+            self.assertEqual(CREDENTIAL_STORE_USE.findall(wrapper),
+                             [f"nk_platform_credential_{op}"])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for rel, text in (
@@ -2695,18 +2700,27 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                      "static bool player_ach_credential_delete(void) {\n"
                      "    return nk_platform_credential_delete(k_ach_credential_target);\n}\n"
                      "static void reset(void) {\n"
-                     "    nk_platform_credential_delete (k_ach_credential_target);\n}\n"),
+                     "    (nk_platform_credential_delete)(k_ach_credential_target);\n}\n"),
+                    ("src/player/alias.h",
+                     "#define STORE_DELETE nk_platform_credential_delete\n"),
+                    ("src/core/nk_platform_other.c",
+                     "bool (*store_delete)(const char *) = nk_platform_credential_delete;\n"),
                     ("src/player/player_state.c",
                      "bool ok = nk_platform_credential_store_available();\n"
                      "bool stored = nk_platform_credential_write(target, name, token);\n"),
                     ("tests/native/store_selftest.inc",
-                     "int main(void) { return nk_platform_credential_read(t, u, 1, s, 1); }\n")):
+                     "int main(void) { return nk_platform_credential_read(t, u, 1, s, 1); }\n"),
+                    ("tests/native/store_selftest.c",
+                     "int main(void) { return !CredDeleteW(target, CRED_TYPE_GENERIC, 0); }\n")):
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
                 (root / rel).write_text(text, encoding="utf-8")
             self.assertEqual(credential_store_callers(root),
-                             {"src/player/main.c": ["delete"],
-                              "src/player/player_state.c": ["write"],
-                              "tests/native/store_selftest.inc": ["read"]})
+                             {"src/core/nk_platform_other.c": ["nk_platform_credential_delete"],
+                              "src/player/alias.h": ["nk_platform_credential_delete"],
+                              "src/player/main.c": ["nk_platform_credential_delete"],
+                              "src/player/player_state.c": ["nk_platform_credential_write"],
+                              "tests/native/store_selftest.c": ["CredDeleteW"],
+                              "tests/native/store_selftest.inc": ["nk_platform_credential_read"]})
 
     def test_achievement_account_and_channel_rules_in_the_player(self) -> None:
         # src/player/main.c has no native harness; these read its source for the rules the
