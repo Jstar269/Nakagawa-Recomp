@@ -6538,10 +6538,11 @@ static void test_psp_fonts_page(void) {
     /* #5215: a failed disc import's next step and, on the line after it, the importer's reason
        and code are drawn whole at the smallest window and the largest text. */
     {
-        static const char *const ends[] = {"Couldn't", "again.", "(PSAR_FONT_WRITE_FAILED)"};
+        static const char *const ends[] = {"Nothing", "below.", "(PSAR_FONT_FIRMWARE_CONFLICT)"};
         int saved = g_flow_text_size_pct;
-        g_fonts_failure = NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_WRITE) "\n"
-                          "Could not prepare the font cache (PSAR_FONT_WRITE_FAILED)";
+        g_fonts_failure = NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_FIRMWARE) "\n"
+                          "The firmware font folder already contains a different set "
+                          "(PSAR_FONT_FIRMWARE_CONFLICT)";
         for (int pct = 100; pct <= 150; pct += 50) {
             g_flow_text_size_pct = pct;
             CHECK(flow_case_text_whole(FLOW_SETTINGS_FONTS, 640, 480, FLOW_ID_CARD, ends,
