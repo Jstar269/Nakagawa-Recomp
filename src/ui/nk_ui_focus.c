@@ -40,10 +40,17 @@ struct NkUiFocusGraph {
     int reveal_frames;
     /* What a scroll into view shows around the entry (nk_ui_focus_set_reveal_margin). */
     float reveal_margin;
+    /* The focused entry at the last layout: where it sat in its containers' content (its
+       rect with their scrolls added, so a scroll alone does not move it), and whether that
+       layout showed it whole or brought it into view (nk_ui_focus_place). */
+    NkUiId placed;
+    NkUiRect placed_rect;
+    bool placed_shown;
 };
 
 static size_t nk_ui_focus_reveal(const NkUiFocusGraph *graph, NkUiId id,
                                  NkUiFocusScrollRequest *out, size_t cap);
+static void nk_ui_focus_commit(NkUiFocusGraph *graph, NkUiId id, int scope);
 
 static bool nk_ui_focus_rect_valid(NkUiRect r) {
     return isfinite(r.x) && isfinite(r.y) && isfinite(r.w) && isfinite(r.h) &&
@@ -424,12 +431,54 @@ static NkUiId nk_ui_focus_first_enabled(const NkUiFocusGraph *graph, int scope) 
     return 0u;
 }
 
+/* Entry idx's rect in its containers' content: each container's scroll added back, so the
+   rect changes when the layout moves the entry and not when a container scrolls. Called
+   with the scrolls as registered, which are the ones the containers were laid out with: a
+   scroll asked for while the frame is built reaches the layout only on the next frame, while
+   nk_ui_focus_place already reads it. */
+static NkUiRect nk_ui_focus_content_rect(const NkUiFocusGraph *graph, long idx) {
+    NkUiRect rect = graph->entries[idx].rect;
+    const NkUiFocusScroller *s = nk_ui_focus_scroller(graph->scrollers, graph->scroller_count,
+                                                      graph->entries[idx].scroller);
+    int depth;
+    for (depth = 0; s != NULL && depth < NK_UI_FOCUS_SCROLL_DEPTH; ++depth) {
+        rect.x += s->scroll_x;
+        rect.y += s->scroll_y;
+        s = nk_ui_focus_scroller(graph->scrollers, graph->scroller_count, s->parent);
+    }
+    return rect;
+}
+
+static bool nk_ui_focus_rect_differs(NkUiRect a, NkUiRect b) {
+    return fabsf(a.x - b.x) > NK_UI_FOCUS_EPS || fabsf(a.y - b.y) > NK_UI_FOCUS_EPS ||
+           fabsf(a.w - b.w) > NK_UI_FOCUS_EPS || fabsf(a.h - b.h) > NK_UI_FOCUS_EPS;
+}
+
+/* Remembers where this layout put the focused entry in its content (laid, or none when it
+   is not registered), and whether it is in view: brought into view by this layout, or
+   needing no scroll to be shown whole. */
+static void nk_ui_focus_note_placed(NkUiFocusGraph *graph, const NkUiRect *laid,
+                                    bool revealed) {
+    NkUiFocusScrollRequest unused[NK_UI_FOCUS_SCROLL_DEPTH];
+    if (graph->focused == 0u || laid == NULL) {
+        graph->placed = 0u;
+        graph->placed_shown = false;
+        return;
+    }
+    graph->placed = graph->focused;
+    graph->placed_rect = *laid;
+    graph->placed_shown = revealed ||
+        nk_ui_focus_reveal(graph, graph->focused, unused, NK_UI_FOCUS_SCROLL_DEPTH) == 0u;
+}
+
 void nk_ui_focus_place(NkUiFocusGraph *graph,
                        bool (*rect_of)(void *user, NkUiId id, NkUiRect *rect),
                        bool (*scroll_of)(void *user, NkUiId id, float *scroll_y,
                                          float *content_h),
                        void *user) {
     size_t i;
+    long focused;
+    NkUiRect laid = {0.0f, 0.0f, 0.0f, 0.0f};
     if (graph == NULL || rect_of == NULL || scroll_of == NULL) {
         return;
     }
@@ -438,6 +487,14 @@ void nk_ui_focus_place(NkUiFocusGraph *graph,
         if (rect_of(user, graph->entries[i].id, &rect) && nk_ui_focus_rect_valid(rect)) {
             graph->entries[i].rect = rect;
         }
+    }
+    /* Where this layout put the focused entry in its content, before the scrollers take
+       the offsets the next layout will use. */
+    focused = graph->focused != 0u ? nk_ui_focus_find(graph->entries, graph->count,
+                                                      graph->focused)
+                                   : -1;
+    if (focused >= 0) {
+        laid = nk_ui_focus_content_rect(graph, focused);
     }
     for (i = 0; i < graph->scroller_count; ++i) {
         NkUiFocusScroller *s = &graph->scrollers[i];
@@ -461,7 +518,22 @@ void nk_ui_focus_place(NkUiFocusGraph *graph,
         --graph->reveal_frames;
         graph->scroll_count = nk_ui_focus_reveal(graph, graph->focused, graph->scroll,
                                                  NK_UI_FOCUS_SCROLL_DEPTH);
+        nk_ui_focus_note_placed(graph, focused >= 0 ? &laid : NULL, true);
+        return;
     }
+    /* Long after the focus change, the page can still change shape under the focused entry
+       on its own: a card that appears above it, or the entry moving to another row when
+       what the page knows changes. An entry the last layout showed whole, which this layout
+       moved in its content out of view, is brought into view again; one the user scrolled
+       away from, or that did not move, stays where the user scrolled. */
+    if (focused >= 0 && graph->focused == graph->placed && graph->placed_shown &&
+        nk_ui_focus_rect_differs(laid, graph->placed_rect)) {
+        graph->scroll_count = nk_ui_focus_reveal(graph, graph->focused, graph->scroll,
+                                                 NK_UI_FOCUS_SCROLL_DEPTH);
+        nk_ui_focus_note_placed(graph, &laid, true);
+        return;
+    }
+    nk_ui_focus_note_placed(graph, focused >= 0 ? &laid : NULL, false);
 }
 
 void nk_ui_focus_end_frame(NkUiFocusGraph *graph) {
@@ -483,7 +555,17 @@ void nk_ui_focus_end_frame(NkUiFocusGraph *graph) {
     cur = nk_ui_focus_find(graph->entries, graph->count, graph->focused);
     if (cur < 0 || !nk_ui_focus_enabled(&graph->entries[cur]) ||
         (int)graph->entries[cur].scope != top) {
-        graph->focused = nk_ui_focus_enter_scope(graph, top);
+        NkUiId lost = graph->focused;
+        NkUiId next = nk_ui_focus_enter_scope(graph, top);
+        /* The focused control left this scope's page, or turned off, with no input: a card
+           replaced or removed under it. Its stand-in is brought into view as a move would
+           bring it, or focus would sit on a control the page has scrolled out of view. A
+           scope entered afresh, or one a closed dialog hands back to, keeps its scroll. */
+        if (lost != 0u && lost == graph->memory[top] && next != 0u && next != lost) {
+            nk_ui_focus_commit(graph, next, top);
+        } else {
+            graph->focused = next;
+        }
     }
     graph->memory[top] = graph->focused;
 }
@@ -731,6 +813,10 @@ bool nk_ui_focus_take_scroll(NkUiFocusGraph *graph, NkUiFocusScrollRequest *requ
         graph->scroll[i] = graph->scroll[i + 1u];
     }
     return true;
+}
+
+bool nk_ui_focus_scroll_pending(const NkUiFocusGraph *graph) {
+    return graph != NULL && graph->scroll_count > 0u;
 }
 
 bool nk_ui_focus_accepts_pointer(const NkUiFocusGraph *graph, NkUiId id) {

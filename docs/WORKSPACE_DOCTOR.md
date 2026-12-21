@@ -160,7 +160,7 @@ Those operations require separate, transactional workflows with their own proven
 
 ## Commands the doctor sits beneath
 
-Importing a disc, building a package and starting a game are done in the player (**BUILD PACKAGE**,
+Importing a disc, building a package and starting a game are done in the player (**BUILD GAME**,
 **PLAY**) and with `tools/nk_cli.py` (`prepare`, `build-package`, `launch`); the doctor is their
 preflight. These questions about the workspace stay open:
 

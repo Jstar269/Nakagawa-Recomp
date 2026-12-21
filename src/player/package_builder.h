@@ -769,6 +769,23 @@ void package_builder_refresh(PackageBuildSession *session);
 /* Terminate child process cleanly and transition to CANCELLED. */
 void package_builder_cancel(PackageBuildSession *session);
 
+/* What the host is told about a running build (#5103). Android keeps the build going in a
+   foreground service while the screen is off or another app is in front, with this progress in
+   its notification; other hosts are told nothing. */
+typedef struct {
+    bool running;      /* a build's child process runs (is_building) */
+    int percent;       /* compile parts done, 0 to 100; -1 until the compile stage counts them */
+    int process_id;    /* the child's process ID while running, else 0 */
+    char title[NK_MAX_TITLE_LEN];  /* the game's title while running, else empty */
+} PackageBuildHostState;
+
+/* The state `session` is in for the host. A session that is not building reads as all zero, so
+   a build's end is one change however it ended. */
+void package_builder_host_state(const PackageBuildSession *session, PackageBuildHostState *out);
+/* Whether the host must be told again: anything in the two states differs. */
+bool package_builder_host_state_changed(const PackageBuildHostState *before,
+                                        const PackageBuildHostState *now);
+
 #ifdef __cplusplus
 }
 #endif

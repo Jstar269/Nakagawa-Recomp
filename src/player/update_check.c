@@ -558,7 +558,13 @@ bool nk_update_parse_releases(const NkUpdateTarget *target, const char *json, si
         /* The Early Release channel, the only one so far, whatever target->channel holds
            (update_check.h): a GitHub pre-release is a Nightly's, and by SemVer
            "0.1.1-20261225" is newer than "0.1.0", so a date-stamped name is skipped too. */
-        (void)nk_json_get_bool(nk_json_obj_get(release, "prerelease"), &prerelease);
+        /* GitHub always sends a boolean. Only false is a full release; any other value that is
+           present (null, a string, a number) is read as a pre-release, so an odd answer never
+           offers a Nightly (#5119). An entry without the field is a full release, as before. */
+        {
+            const NkJsonNode *flag = nk_json_obj_get(release, "prerelease");
+            if (flag && !nk_json_get_bool(flag, &prerelease)) prerelease = true;
+        }
         if (prerelease || nk_semver_is_date_stamped(&version)) continue;
         if (!best || nk_semver_compare(&version, &best_version) > 0) {
             best = release;
