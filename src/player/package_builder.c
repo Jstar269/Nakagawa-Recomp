@@ -3057,25 +3057,23 @@ static void copy_event_name(char *dest, size_t dest_size, const char *src) {
 }
 
 /* nk_json ends a string value at a decoded U+0000 (nk_json.h), so a stage written
-   "compile\u0000future" reads as "compile", a name the parser knows, and a status
-   "PASS\u0000x" as "PASS". Whether the stage or the status of the progress object
-   text[0..len) held one: the text is read again with each \u0000 escape made \u0001, and a
-   value that held a NUL then reads longer than `stage` or `status`. A line with no such
-   escape, as every line nk_cli.py writes, is not read again. A copy that cannot be made
-   counts both as cut, so neither is taken for a name the parser knows. */
-static void progress_names_held_nul(const char *text, size_t len, const char *stage,
-                                    const char *status, bool *stage_cut, bool *status_cut) {
+   "compile\u0000future" reads as "compile", a name the parser knows, a status "PASS\u0000x"
+   as "PASS", and a message "START\u0000TAIL" as "START" with nothing to show it was cut
+   (#4876). The progress object text[0..len) is read again with each \u0000 escape made
+   \u0001, so a value that held a NUL reads longer there. A line with no such escape, as
+   every line nk_cli.py writes, is not read again (NULL). *unread is set when the copy
+   could not be made or read: then every value counts as cut, so none is taken for whole. */
+static NkJsonNode *progress_read_past_nul(const char *text, size_t len, bool *unread) {
     char *again = NULL;
-    *stage_cut = false;
-    *status_cut = false;
+    *unread = false;
     for (size_t i = 0; i < len; ++i) {
         if (text[i] != '\\') continue;
         if (i + 5u < len && memcmp(text + i + 1u, "u0000", 5u) == 0) {
             if (again == NULL) {
                 again = (char *)malloc(len);
                 if (again == NULL) {
-                    *stage_cut = *status_cut = true;
-                    return;
+                    *unread = true;
+                    return NULL;
                 }
                 memcpy(again, text, len);
             }
@@ -3083,15 +3081,39 @@ static void progress_names_held_nul(const char *text, size_t len, const char *st
         }
         ++i; /* the escaped character: "\\u0000" is a backslash, then text */
     }
-    if (again == NULL) return;
+    if (again == NULL) return NULL;
     char err_buf[128];
     NkJsonNode *root = nk_json_parse(again, len, err_buf, sizeof(err_buf));
-    const char *whole_stage = nk_json_get_string(nk_json_obj_get(root, "stage"));
-    const char *whole_status = nk_json_get_string(nk_json_obj_get(root, "status"));
-    *stage_cut = whole_stage == NULL || stage == NULL || strcmp(whole_stage, stage) != 0;
-    *status_cut = whole_status == NULL || status == NULL || strcmp(whole_status, status) != 0;
-    if (root) nk_json_free(root);
     free(again);
+    if (root == NULL) *unread = true;
+    return root;
+}
+
+/* Whether the string at key held a NUL: value is what the parser read there, again the
+   object read past its NULs (progress_read_past_nul). */
+static bool progress_value_held_nul(const NkJsonNode *again, bool unread, const char *key,
+                                    const char *value) {
+    if (unread) return true;
+    if (again == NULL) return false;
+    const char *whole = nk_json_get_string(nk_json_obj_get(again, key));
+    return whole == NULL || value == NULL || strcmp(whole, value) != 0;
+}
+
+/* Copies an event's message, ending it with the "…" of a cut text when the message
+   held a NUL (#4876): the reason, the output line and the Build screen then show that
+   the rest is missing, as they do for a message too long for its field. */
+static void copy_event_message(char *dest, size_t dest_size, const char *src, bool held_nul) {
+    static const char more[] = "\xE2\x80\xA6";
+    if (!package_builder_copy_text(dest, dest_size, src) || !held_nul ||
+        dest_size < sizeof(more)) {
+        return;
+    }
+    size_t len = strlen(dest);
+    if (len > dest_size - sizeof(more)) {
+        len = dest_size - sizeof(more);
+        while (len > 0u && ((unsigned char)dest[len] & 0xC0u) == 0x80u) --len;
+    }
+    memcpy(dest + len, more, sizeof(more));
 }
 
 bool package_builder_parse_progress_line(
@@ -3173,8 +3195,13 @@ bool package_builder_parse_progress_line(
             nk_json_free(root);
             return false;
         }
+        bool unread = false;
+        NkJsonNode *again = progress_read_past_nul(start, trimmed_len, &unread);
+        const bool message_held_nul = progress_value_held_nul(again, unread, "message", message);
+        if (again) nk_json_free(again);
         safe_str_copy(out_event->error_code, sizeof(out_event->error_code), code);
-        package_builder_copy_text(out_event->message, sizeof(out_event->message), message);
+        copy_event_message(out_event->message, sizeof(out_event->message), message,
+                           message_held_nul);
         snprintf(out_event->stage, sizeof(out_event->stage), "preflight");
         snprintf(out_event->status, sizeof(out_event->status), "FAIL");
         out_event->stage_enum = PACKAGE_BUILD_STAGE_PREFLIGHT;
@@ -3194,14 +3221,19 @@ bool package_builder_parse_progress_line(
         return false;
     }
 
-    bool stage_held_nul = false;
-    bool status_held_nul = false;
-    progress_names_held_nul(start, trimmed_len, nk_json_get_string(n_stage),
-                            nk_json_get_string(n_status), &stage_held_nul, &status_held_nul);
+    bool unread = false;
+    NkJsonNode *again = progress_read_past_nul(start, trimmed_len, &unread);
+    const bool stage_held_nul =
+        progress_value_held_nul(again, unread, "stage", nk_json_get_string(n_stage));
+    const bool status_held_nul =
+        progress_value_held_nul(again, unread, "status", nk_json_get_string(n_status));
+    const bool message_held_nul =
+        progress_value_held_nul(again, unread, "message", nk_json_get_string(n_message));
+    if (again) nk_json_free(again);
     copy_event_name(out_event->stage, sizeof(out_event->stage), nk_json_get_string(n_stage));
     copy_event_name(out_event->status, sizeof(out_event->status), nk_json_get_string(n_status));
-    package_builder_copy_text(out_event->message, sizeof(out_event->message),
-                              nk_json_get_string(n_message));
+    copy_event_message(out_event->message, sizeof(out_event->message),
+                       nk_json_get_string(n_message), message_held_nul);
     {
         /* Optional compile part count; a malformed or inconsistent pair is ignored,
            leaving the event without a count rather than refusing the line. */
@@ -3407,7 +3439,9 @@ void package_builder_apply_event(
         safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), event->stage);
         session->current_stage = event->stage_enum;
     }
-    if (event->message[0]) {
+    /* The live message keeps the failure's words too (#4674): a later "Package ready."
+       would contradict the failed stage until the card replaces the Build screen. */
+    if (event->message[0] && !keeps_failed_stage) {
         package_builder_copy_text(session->current_message, sizeof(session->current_message),
                                   event->message);
     }
@@ -3433,11 +3467,12 @@ void package_builder_apply_event(
         session->compile_notice[0] = '\0';
     }
 
-    /* A part count arrives once per finished object, on a RUNNING line (nk_cli.py's compile
-       progress); the card's bar and message show it, so it would only push the meaningful
-       lines out of the log. Any other line that carries a count, a warning or a failure,
-       is still a line of the log. */
-    if (event->parts_total == 0 || event->status_enum != PACKAGE_PROGRESS_STATUS_RUNNING) {
+    /* A part count arrives once per finished object, on a RUNNING compile line (nk_cli.py's
+       compile progress); the card's bar and message show it, so it would only push the
+       meaningful lines out of the log. Any other line that carries a count, a warning, a
+       failure or a stage the parser does not name (#4876), is still a line of the log. */
+    if (event->parts_total == 0 || event->status_enum != PACKAGE_PROGRESS_STATUS_RUNNING ||
+        event->stage_enum != PACKAGE_BUILD_STAGE_COMPILE) {
         /* The whole event: PACKAGE_BUILD_LINE_LEN holds the longest message an event
            carries, so no reason is cut here (nor split inside a character). The line is
            marked from the event itself, never read back from its text: only a stage the
@@ -4520,7 +4555,7 @@ NkResult package_builder_start(
     return NK_OK;
 }
 
-/* The longest progress JSON line the reader parses; a longer one is skipped by name. */
+/* The longest progress JSON line the reader parses. */
 #define PACKAGE_PROGRESS_LINE_MAX ((size_t)256u * 1024u)
 
 static void read_new_progress_lines(PackageBuildSession *session) {
@@ -4538,8 +4573,8 @@ static void read_new_progress_lines(PackageBuildSession *session) {
     /* A line is read whole, in chunks, into a buffer that grows up to
      * PACKAGE_PROGRESS_LINE_MAX. A fixed 1 KiB buffer took a longer line (a FAIL with a
      * long detail) for an incomplete one and stopped on it at every poll, so that event
-     * and every later one were lost. A line over the cap is skipped with a visible note;
-     * only a line not yet ended by '\n' (still being written) is read again later. */
+     * and every later one were lost. Over the cap, plain text keeps its head and a JSON
+     * record is skipped. Only a line not yet ended by '\n' is read again later. */
     size_t cap = 1024u;
     char *line = (char *)malloc(cap);
     if (!line) {
@@ -4588,10 +4623,15 @@ static void read_new_progress_lines(PackageBuildSession *session) {
         }
         session->progress_file_offset = ftell(f);
         if (too_long) {
+            /* Never parse part of a structured event as if it were complete. Plain text
+               uses the same UTF-8-aware shortening as other raw output. */
+            const char *first = skip_whitespace(line);
+            const bool show_head = *first != '\0' && *first != '{';
+            if (show_head) package_builder_add_output_line(session, line);
             char note[PACKAGE_BUILD_LINE_LEN];
-            snprintf(note, sizeof(note),
-                     "[build] NOTE: PROGRESS_LINE_TOO_LONG: a progress line over %u bytes "
-                     "was skipped.",
+            snprintf(note, sizeof(note), show_head
+                     ? "[build] NOTE: PROGRESS_LINE_TOO_LONG: the rest of a progress line over %u bytes was skipped."
+                     : "[build] NOTE: PROGRESS_LINE_TOO_LONG: a progress line over %u bytes was skipped.",
                      (unsigned)PACKAGE_PROGRESS_LINE_MAX);
             package_builder_add_output_line(session, note);
             continue;
