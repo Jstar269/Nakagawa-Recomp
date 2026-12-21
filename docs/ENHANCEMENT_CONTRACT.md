@@ -2904,6 +2904,16 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
   `render_fallback` event) is named on the game's page in the player, not over the picture: the in-game UI is made
   at start so that no present pays for it, an authentic run with nothing to say at start makes none, and the notice
   could name no action for the person to take.
+- **Out of graphics memory.** One fact met while the game runs is said over the picture (the owner's decisions of
+  2026-12-07 and 2026-12-20, [#3783](https://github.com/Jstar269/Nakagawa-Recomp/issues/3783)): a render target's or
+  depth surface's image the GPU renderer could not make for want of memory (`gegpu_target_memory_failed`), whose
+  primitives then go to the software rasterizer. From the next accepted present, once per run, the same chip says
+  "Out of graphics memory", what it costs and what may help (a lower render scale), until any pause hides it; the
+  start-up notice keeps the chip while it shows. The in-game UI is made then if it was not made at start. The
+  renderer's own log line and the exit line's counts stay as they were. Such a run prints
+  `RENDER_NOTICE: gpu_memory is shown over the picture until hidden`, or that it is not shown because the in-game UI
+  is unavailable, and `RENDER_NOTICE: gpu_memory hidden for the rest of this run` when the person hides it. The GDI
+  window has no GPU renderer, so it never shows it.
 - **Where it is drawn.** On the Vulkan presenter, a chip at the bottom left of the window, drawn by the presenter's
   UI pass on the swapchain image after the frame blit, through the in-game UI
   ([`src/rt/gpu_sdl3vk/ace_ui.h`](../src/rt/gpu_sdl3vk/ace_ui.h)). The UI is made at start when the notice is due,
@@ -2928,7 +2938,9 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
 - **Tests.** `gui-present-selftest` checks the words, when the notice shows, that the person's pause request hides
   it through the input path every present runs and that the pad going away does not, that a present whose UI pass
   drew nothing says so once by name while one that drew it says nothing (the rule the UI pass calls, not a failing
-  Vulkan pass), and, on Windows, the GDI frame:
+  Vulkan pass), that the memory notice becomes due after the GPU renderer's latch and is drawn, yields to the
+  keyboard and the start-up notice, and hides at a pause (`gpu-coherence-selftest`'s `target-image-fail` checks that
+  a render target's failure sets the latch and a texture's does not), and, on Windows, the GDI frame:
   byte for byte the earlier `StretchDIBits` call with nothing to say or after hiding, and only the band differing
   while it shows, at six window sizes. `ace-ui-selftest` lays the chip out at thirteen window sizes and display
   scales, alone and beside Ace Mode's chips, and draws it on a Vulkan device, where every pixel outside the chip
