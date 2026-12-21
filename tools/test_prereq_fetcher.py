@@ -2046,6 +2046,36 @@ def native_transport_callers(root: Path) -> set[str]:
     return callers
 
 
+# The platform's credential store (Windows Credential Manager): its read, write and delete. Only the
+# three player_ach_credential_* wrappers in src/player/main.c call them, because a UI regression
+# build's wrappers keep the token in the run's memory instead (#4760).
+CREDENTIAL_STORE_CALL = re.compile(r"\bnk_platform_credential_(read|write|delete)\s*\(")
+CREDENTIAL_STORE_WRAPPER = re.compile(
+    r"^static bool player_ach_credential_(?:read|write|delete)\([^;{}]*\)\s*\{.*?^}\n",
+    re.MULTILINE | re.DOTALL)
+
+
+def credential_store_callers(root: Path) -> dict[str, list[str]]:
+    """Each source under root/src or root/tests that calls the platform's credential store
+    outside main.c's wrappers, with the operations it calls. The platform layer's own files
+    (src/core/nk_platform*) declare and define the calls and are not read."""
+    callers = {}
+    suffixes = (*NETWORK_EGRESS_SCOPES[0][1], ".inc")
+    for scope in ("src", "tests"):
+        for path in sorted((root / scope).rglob("*")):
+            rel = path.relative_to(root).as_posix()
+            if (not path.is_file() or path.suffix not in suffixes
+                    or rel.startswith("src/core/nk_platform")):
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if rel == "src/player/main.c":
+                text = CREDENTIAL_STORE_WRAPPER.sub("", text)
+            calls = CREDENTIAL_STORE_CALL.findall(text)
+            if calls:
+                callers[rel] = calls
+    return callers
+
+
 # Listening for inbound connections (#4085; maintainer decisions of 2026-12-09 on that issue): only
 # Local play's LAN host listens, after its own consent card, on the one home-network address the
 # user chose. Another listener is a new inbound path: it needs its own maintainer decision, a
@@ -2574,8 +2604,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # Its one exception is a run that names NK_UI_TEST_ACH_DIR (#4760), and that run neither
         # connects nor reads the PC's credentials: a UI regression build's leg sends through the
         # seam that answers from files (test_achievements_use_the_player_native_transport), and
-        # its token store is the run's memory. The wrappers reach the platform store in
-        # shipped builds. A confirmed factory reset also deletes from the platform store.
+        # its token store is the run's memory. Only these wrappers reach the platform's store.
         self.assertIn("if (player_ui_test_active(&run->ui_test) && "
                       "!player_ui_test_achievements_from_files()) {", action)
         seam = (REPO_ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
@@ -2588,8 +2617,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             self.assertIn("return PLAYER_UI_TEST_BUILD", wrapper)
             self.assertIn(f"player_ui_test_credential_{op}(", wrapper)
             self.assertIn(f"nk_platform_credential_{op}(k_ach_credential_target", wrapper)
-        self.assertCountEqual(re.findall(r"\bnk_platform_credential_(read|write|delete)\(", main),
-                              ["read", "write", "delete", "delete"])
+        self.assertEqual(len(re.findall(r"\bnk_platform_credential_(?:read|write|delete)\(", main)),
+                         3)
         # The queue is one account's, so the user's Sign out discards what is still waiting
         # (nk_ach_sign_out) and rewrites the file; only the switch turned off keeps the records.
         sign_out = main[main.index("static void player_achievements_end_account"):
@@ -2636,11 +2665,48 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
         reset = main[main.index("if (app->request_factory_reset) {"):
                      main.index("if (app->request_package_status_retry) {")]
+        # The delete goes through the wrapper: a UI regression build confirms a factory reset
+        # (test_settings_factory_reset_asks_then_moves_the_data_aside), and a direct platform
+        # call there deleted the token of the PC that ran the tests (#5100).
         self.assertRegex(reset, r"if \(player_app_factory_reset\(app, stamp\) &&\s+"
                                 r"nk_platform_credential_store_available\(\) &&\s+"
-                                r"!nk_platform_credential_delete\(k_ach_credential_target\)\)")
+                                r"!player_ach_credential_delete\(\)\)")
+        self.assertNotIn("nk_platform_credential_delete", reset)
         self.assertIn("player_host_show_simple_message_box(SDL_MESSAGEBOX_WARNING", reset)
         self.assertIn("Your RetroAchievements sign-in token could not be removed.", reset)
+
+    def test_only_the_credential_wrappers_call_the_platform_store(self) -> None:
+        # The UI regression build's player keeps the token in the run's memory (#4760), and that
+        # holds only while every read, write and delete goes through main.c's three wrappers.
+        # A call anywhere else, in the player or in a native test, reaches the store of the PC
+        # that runs it (#5100).
+        self.assertEqual(credential_store_callers(REPO_ROOT), {})
+        main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        for op in ("read", "write", "delete"):
+            wrapper = main[main.index(f"static bool player_ach_credential_{op}("):]
+            wrapper = wrapper[:wrapper.index("\n}\n")]
+            self.assertEqual(CREDENTIAL_STORE_CALL.findall(wrapper), [op])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, text in (
+                    ("src/core/nk_platform_posix.c",
+                     "bool nk_platform_credential_delete(const char *target) {\n}\n"),
+                    ("src/player/main.c",
+                     "static bool player_ach_credential_delete(void) {\n"
+                     "    return nk_platform_credential_delete(k_ach_credential_target);\n}\n"
+                     "static void reset(void) {\n"
+                     "    nk_platform_credential_delete (k_ach_credential_target);\n}\n"),
+                    ("src/player/player_state.c",
+                     "bool ok = nk_platform_credential_store_available();\n"
+                     "bool stored = nk_platform_credential_write(target, name, token);\n"),
+                    ("tests/native/store_selftest.inc",
+                     "int main(void) { return nk_platform_credential_read(t, u, 1, s, 1); }\n")):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text, encoding="utf-8")
+            self.assertEqual(credential_store_callers(root),
+                             {"src/player/main.c": ["delete"],
+                              "src/player/player_state.c": ["write"],
+                              "tests/native/store_selftest.inc": ["read"]})
 
     def test_achievement_account_and_channel_rules_in_the_player(self) -> None:
         # src/player/main.c has no native harness; these read its source for the rules the

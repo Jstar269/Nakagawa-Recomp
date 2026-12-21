@@ -4187,7 +4187,14 @@ class NativePlayerUiTests(unittest.TestCase):
 
         Keep everything and Esc go back to Settings with nothing moved. Reset
         renames this run's scratch user data folders to "-backup-<stamp>" and
-        quits; the test build skips starting the fresh copy and says so."""
+        quits; the test build skips starting the fresh copy and says so.
+
+        #5100: Reset also deletes the RetroAchievements sign-in token, where the PC has a
+        credential store (Windows). In this build the delete goes to the run's own store
+        (player_ui_test_credential_delete), never the PC's.
+
+        Failing before: the reset called nk_platform_credential_delete itself, so on Windows
+        this test deleted the token of the PC that ran it and the run's store saw no delete."""
         keep = self.run_player("factory-reset", ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100"))
         self.assert_next_ui_active(keep["stdout"])
         frames = keep["frames"]
@@ -4196,9 +4203,11 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.focus_trail(keep)[0], str(0x4517), "Keep everything has focus")
         self.assertEqual(self.screens(keep)[-1][0], "settings")
         self.assertNotIn("Factory reset: moved", keep["stdout"])
+        self.assertNotIn("ach_credential delete", keep["stdout"])
         escape = self.run_player("factory-reset", ("WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"))
         self.assertEqual(self.screens(escape)[-1][0], "settings", "Esc goes back to Settings")
         self.assertNotIn("Factory reset: moved", escape["stdout"])
+        self.assertNotIn("ach_credential delete", escape["stdout"])
 
         reset = self.run_player("factory-reset",
                                 ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN",
@@ -4211,6 +4220,10 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertRegex(after, r"-backup-\d{8}-\d{6}(-\d+)?$")
             self.assertTrue(after.startswith(before), (before, after))
         self.assertIn("[PLAYER_UI_TEST] factory_reset restart=skipped", stdout)
+        self.assertEqual(stdout.count("[PLAYER_UI_TEST] ach_credential delete=1"),
+                         1 if sys.platform == "win32" else 0,
+                         "the token is deleted once, from the run's own store, where the PC "
+                         "has a credential store")
 
     def test_factory_reset_view_refuses_an_explicit_data_root(self) -> None:
         refused = self.run_player("factory-reset", dedicated_data_root=True)

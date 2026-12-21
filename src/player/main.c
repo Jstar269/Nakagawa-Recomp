@@ -10146,8 +10146,7 @@ static void player_frame_render(PlayerRun *run) {
                 snprintf(stamp, sizeof(stamp), "%lld", (long long)now);
             }
             if (player_app_factory_reset(app, stamp) &&
-                nk_platform_credential_store_available() &&
-                !nk_platform_credential_delete(k_ach_credential_target)) {
+                nk_platform_credential_store_available() && !player_ach_credential_delete()) {
                 const char *message = "Your RetroAchievements sign-in token could not be removed.";
                 fprintf(stderr, "[PLAYER] Factory reset: %s\n", message);
                 if (run->interactive_window && !app->launch_headless &&
