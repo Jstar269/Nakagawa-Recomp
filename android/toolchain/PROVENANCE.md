@@ -45,7 +45,9 @@ What the archive holds:
 - `NOTICES/`: bionic's `libc/NOTICE`, `libm/NOTICE` and `libdl/NOTICE`, each AOSP project's `NOTICE`, Vulkan-Headers'
   `LICENSE.md` and `LICENSES/`, and the GPL-2.0-only and Linux-syscall-note texts for the kernel headers.
 
-The project's package build targets API 29. The previous sysroot at `android-16.0.0_r4` matched the NDK r30
+The project's package build targets API 29. The standalone sysroot builder requires API 23 or newer because the
+pinned Bionic drops availability annotations and CRT guards for APIs 21 and 22. The previous sysroot at
+`android-16.0.0_r4` matched the NDK r30
 arm64 stubs in every exported name, type and binding from API 21 (libvulkan from 24) through API 36.
 
 ## Compiler, linker and runtimes

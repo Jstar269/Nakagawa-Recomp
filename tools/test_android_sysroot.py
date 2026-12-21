@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import io
 import json
 import os
 import re
@@ -223,6 +224,22 @@ class SysrootTests(_SyntheticBionic):
             finally:
                 if "_tmp" in _IsolatedFixture.__dict__:
                     _IsolatedFixture.tearDownClass()
+
+
+class CommandLineTests(unittest.TestCase):
+    def test_cli_rejects_pre_marshmallow_api_before_reading_inputs(self) -> None:
+        for api in ("21", "22"):
+            with (
+                self.subTest(api=api),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                patch.object(sysroot, "read_bionic") as read_bionic,
+            ):
+                with self.assertRaises(SystemExit) as raised:
+                    sysroot.main(["--api", api, "--bionic", "bionic", "--extra", "extra",
+                                  "--clang", "clang", "--out", "sysroot.tar"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("requires API 23 or newer", stderr.getvalue())
+                read_bionic.assert_not_called()
 
 
 class ExtraInputTests(unittest.TestCase):

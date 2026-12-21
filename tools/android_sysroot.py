@@ -53,6 +53,9 @@ BIONIC_URL = "https://android.googlesource.com/platform/bionic"
 BIONIC_TAG = "android-17.0.0_r2"
 BIONIC_COMMIT = "1e1721d77f0129d8c097bc7a745c65cece499ae1"
 
+# The pinned bionic drops API 21/22 availability annotations and CRT guards.
+BIONIC_MIN_API = 23
+
 ARCH = "arm64"
 TRIPLE_ARCH = "aarch64"
 ASM_DIR = "aarch64-linux-android"
@@ -356,9 +359,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--extra", required=True, type=Path,
                         help=f"the inputs {INPUTS_FILE.name} pins, under their listed paths")
     parser.add_argument("--clang", required=True, type=Path, help="the clang that builds the objects")
-    parser.add_argument("--api", type=int, default=29)
+    parser.add_argument("--api", type=int, default=29,
+                        help=f"Android API level (at least {BIONIC_MIN_API}, default 29)")
     parser.add_argument("--out", required=True, type=Path, help="the sysroot tar to write")
     args = parser.parse_args(argv)
+    if args.api < BIONIC_MIN_API:
+        parser.error(f"bionic {BIONIC_TAG} requires API {BIONIC_MIN_API} or newer")
     try:
         files = read_bionic(args.bionic)
         extra = read_extra(args.extra, load_pins())
