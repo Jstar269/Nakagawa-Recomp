@@ -3638,6 +3638,15 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         demo = self.files / "demos" / "packages" / "TEST00007" / "libshowcase-scene.so"
         self.assertEqual(self._resolve(demo.as_posix()), [f"{self._abs(demo)}|"])
 
+    def test_containment_compares_real_paths(self) -> None:
+        """A Windows JVM's getCanonicalFile() does not follow symbolic links, so the link cases
+        above passed only where links resolve that way (#5306). Path.toRealPath() follows them
+        on every JVM, Android's included, so the host run checks what Android does."""
+        source = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/TitleLibrary.java").read_text(
+            encoding="utf-8")
+        self.assertNotIn("getCanonicalFile", source)
+        self.assertIn(".toRealPath()", source)
+
     def test_every_other_name_is_refused(self) -> None:
         refused = [
             (self.outside / "libother.so").as_posix(),               # outside both folders
