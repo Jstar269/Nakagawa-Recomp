@@ -2358,6 +2358,31 @@ class AndroidReleaseSigningTests(unittest.TestCase):
         self.assertEqual(block.group(3), recipe.group(2).replace("$Asset", "$Apk"))
         self.assertIn("-Encoding utf8NoBOM", block.group(3))
         apk = block.group(1)
+
+        # A guard runs after the recipe and before anything is checked or signed: when step 2's
+        # --out name differs from $Apk, Get-FileHash fails and the recipe still writes a checksum
+        # file with no hash, which both name checks pass. The guard stops on a missing APK and on
+        # a file that is not one line of a lower-case SHA-256, two spaces and the name; its
+        # pattern is applied here, as PowerShell's case-sensitive -cnotmatch applies it.
+        guard = re.search(r"(?m)^   ```powershell\n"
+                          r"   if \(-not \(Test-Path -LiteralPath \$Apk -PathType Leaf\)\) \{ throw .+ \}\n"
+                          r"   \$Line = Get-Content -LiteralPath \"\$Apk\.sha256\" -Raw\n"
+                          r"   if \(\$Line -cnotmatch \('([^']+)' \+ \[regex\]::Escape\(\(Split-Path -Leaf \$Apk\)\) \+ '([^']+)'\)\) \{\n"
+                          r"       throw .+\n   \}\n   ```$", steps)
+        self.assertIsNotNone(guard, "Sign the APK has no guard after the checksum recipe")
+        assert guard is not None
+        self.assertLess(block.end(), guard.start())
+        self.assertLess(guard.end(), steps.index("python tools/stage_install.py --check-assets"))
+        self.assertLess(guard.end(), steps.index("Then sign"))
+        self.assertIn("sign nothing", " ".join(steps[block.end():guard.start()].split()))
+        name = apk.replace("<version>", "0.1.0")
+        pattern = guard.group(1) + re.escape(name) + guard.group(2)
+        digest = hashlib.sha256(b"apk").hexdigest()
+        for written in (f"{digest}  {name}\r\n", f"{digest}  {name}\n"):
+            self.assertIsNotNone(re.search(pattern, written), repr(written))
+        for wrong in (f"  {name}\r\n", f"{digest.upper()}  {name}\r\n", f"{digest} {name}\r\n",
+                      f"{digest}  dist/{name}\r\n", f"{digest}  {name}\r\n{digest}  {name}\r\n", ""):
+            self.assertIsNone(re.search(pattern, wrong), repr(wrong))
         self.assertIn(f"`{apk}`", self._section(preview, "## Release asset names"))
         updater = (ROOT / "src" / "player" / "update_check.c").read_text(encoding="utf-8")
         self.assertIn(f'"{apk.replace("<version>", "%s")}"', updater)

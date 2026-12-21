@@ -301,6 +301,19 @@ keytool -list -v -keystore nakagawa-android.keystore -alias nakagawa
    "$ApkHash  $(Split-Path -Leaf $Apk)" | Set-Content -LiteralPath "$Apk.sha256" -Encoding utf8NoBOM
    ```
 
+   Then check that `$Apk` names the APK you copied back and that the file holds its hash. If the name
+   in step 2's `--out` differs from `$Apk`, `Get-FileHash` fails but the last line still writes a
+   checksum file with no hash. If this check stops with an error, sign nothing: fix the name in
+   step 2, or `$Apk`, and write the file again.
+
+   ```powershell
+   if (-not (Test-Path -LiteralPath $Apk -PathType Leaf)) { throw "There is no file named $Apk here." }
+   $Line = Get-Content -LiteralPath "$Apk.sha256" -Raw
+   if ($Line -cnotmatch ('^[0-9a-f]{64}  ' + [regex]::Escape((Split-Path -Leaf $Apk)) + '\r?\n?$')) {
+       throw "$Apk.sha256 is not one line of a lower-case SHA-256, two spaces and the APK's name."
+   }
+   ```
+
    Before anything is signed, check the names of the release's whole list, as
    [Release asset names](PREVIEW_RELEASE.md#release-asset-names) gives it, with the APK and its
    `.sha256` added (and the Linux archive and the installer with their `.sha256`, if the release
