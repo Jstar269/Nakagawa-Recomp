@@ -1871,7 +1871,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # that carries prereqs/ makes no download at all. A new egress needs a
 # maintainer decision, a "Network use" entry in docs/SETUP.md, and a line here.
 # nk_adhoc_relay_client.c (#1139) implements opt-in plain-TCP ad hoc relay play,
-# active only when the user enables Online play in Settings (off by default).
+# active only when the user enables Online play or Local play in Settings (both off by default).
 # nk_adhoc_lan_host.c (#4085) is Local play's LAN host: it listens, on the one home-network
 # address the user chose, only while Local play hosts a game (off by default), and never
 # connects out (NETWORK_LISTEN_ALLOWLIST below).
