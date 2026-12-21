@@ -46,6 +46,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_test_runner as runner  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
+import stage_install  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ANDROID = ROOT / "android"
@@ -2321,11 +2322,27 @@ class AndroidReleaseSigningTests(unittest.TestCase):
             raise AssertionError(f"no section {heading!r}")
         return match.group(1)
 
+    @staticmethod
+    def _asset_check_names(step: str, variables: Mapping[str, str]) -> list[str]:
+        """The file names the one `--check-assets` command of a step passes, its PowerShell variables
+        read from `variables` and its continuation lines joined."""
+        commands = re.findall(r"(?m)^ *python tools/stage_install\.py --check-assets ((?:.*`\n)*.*)$", step)
+        if len(commands) != 1:
+            raise AssertionError(f"{len(commands)} --check-assets commands in the step, not 1")
+        names = []
+        for argument in commands[0].replace("`\n", " ").split():
+            match = re.fullmatch(r'"?(\$[A-Za-z]+)([^"$]*)"?', argument)
+            if match is None or match.group(1) not in variables:
+                raise AssertionError(f"{argument!r} is not one of the release's files")
+            names.append(variables[match.group(1)] + match.group(2))
+        return names
+
     def test_the_owners_apk_steps_check_the_build_and_write_the_checksum_as_the_zips(self) -> None:
         """#4004: the owner's APK steps run the release build's own checks, write the APK's checksum
         file with the ZIP recipe's two lines (one lower-case SHA-256, two spaces, the file name alone),
         under the asset name the release contract and the player's updater use, and check the names
-        before anything is attached."""
+        of the release's whole list twice: before the checksum file is signed, and with the
+        signatures before anything is attached."""
         steps = self._section((ROOT / "docs" / "RELEASE_SIGNING.md").read_text(encoding="utf-8"), "### Sign the APK")
         self.assertIn("(ANDROID_DEVELOPMENT.md#the-release-apk), run its 16 KB check", steps)
         self.assertIn("(ANDROID_DEVELOPMENT.md#check-that-the-release-apk-is-reproducible)", steps)
@@ -2344,10 +2361,53 @@ class AndroidReleaseSigningTests(unittest.TestCase):
         self.assertIn(f"`{apk}`", self._section(preview, "## Release asset names"))
         updater = (ROOT / "src" / "player" / "update_check.c").read_text(encoding="utf-8")
         self.assertIn(f'"{apk.replace("<version>", "%s")}"', updater)
-        self.assertIn(f"Sign `{apk}.sha256` twice", " ".join(steps.split()))
         self.assertIn("`nakagawa-recomp <version> android-arm64 apk checksum`", steps)
-        self.assertIn("python tools/stage_install.py --check-assets", steps)
         self.assertIn("(PREVIEW_RELEASE.md#release-asset-names)", steps)
+
+        # The release's other files, as the package step in PREVIEW_RELEASE.md names them.
+        version = "0.1.0"
+        defined = dict(re.findall(r'(?m)^\$(Zip|SourceZip) = Join-Path \$ArtifactRoot "([^"]+)"$', preview))
+        self.assertEqual(sorted(defined), ["SourceZip", "Zip"])
+        variables = {f"${name}": path.replace("$Version", version) for name, path in defined.items()}
+        variables["$Apk"] = apk.replace("<version>", version)
+        step3, step4 = (re.search(rf"(?ms)^{n}\. (.*?)(?=^{n + 1}\. |\Z)", steps) for n in (3, 4))
+        self.assertIsNotNone(step3)
+        self.assertIsNotNone(step4)
+        assert step3 is not None and step4 is not None
+        step3_text, step4_text = step3.group(1), step4.group(1)
+
+        def codes(names: list[str]) -> set[str]:
+            return {problem.split(":", 1)[0] for problem in stage_install.check_release_assets(names)}
+
+        # Step 3 checks the whole list before the checksum file is signed: the list without any
+        # signature passes, so a mistyped APK name is caught before an offline session, and the
+        # step names the codes such a name gets.
+        unsigned = self._asset_check_names(step3_text, variables)
+        flat3 = " ".join(step3_text.split())
+        self.assertLess(flat3.index("--check-assets"), flat3.index(f"Then sign `{apk}.sha256` twice"))
+        self.assertEqual(stage_install.check_release_assets(unsigned), [])
+        self.assertIn(f"{variables['$Apk']}.sha256", unsigned)
+        self.assertEqual([name for name in unsigned if ".minisig" in name], [])
+        for typo, code in ((apk.replace("<version>", "0.1.O"), "ASSET_NAME_UNKNOWN"),
+                           (apk.replace("<version>", "0.1.1"), "ASSET_VERSION_MIXED")):
+            mistyped = [name.replace(variables["$Apk"], typo) for name in unsigned]
+            self.assertIn(code, codes(mistyped), typo)
+            self.assertIn(f"`{code}`", step3_text)
+
+        # Step 4 checks the same whole list with the signatures, and says what a run on the APK's
+        # files alone reports: exactly the codes the asset check gives for them.
+        signed = self._asset_check_names(step4_text, variables)
+        self.assertEqual(stage_install.check_release_assets(signed), [])
+        self.assertLessEqual(set(unsigned), set(signed))
+        added = set(signed) - set(unsigned)
+        self.assertTrue(all(name.endswith((".minisig", ".minisig2")) for name in added), added)
+        apk_files = [f"{variables['$Apk']}{suffix}" for suffix in ("", ".sha256", ".sha256.minisig", ".sha256.minisig2")]
+        self.assertLessEqual(set(apk_files), set(signed))
+        alone = codes(apk_files)
+        self.assertEqual(alone, {"ASSET_PLAYER_MISSING", "ASSET_SOURCE_MISSING"})
+        for code in alone:
+            self.assertIn(f"`{code}`", step4_text)
+        self.assertIn("Then attach the APK", " ".join(step4_text.split()))
 
 
 # The device scratch folder, kept out of literals: the publication audit reads a literal
