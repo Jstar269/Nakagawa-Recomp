@@ -60,7 +60,8 @@ values as a guide for the launcher only.
 - **Keyboard and mouse** in the launcher: arrow keys move, Enter selects, Esc is Back, Space opens a
   screen's extra options, `Q` and `E` switch tabs, Tab and Shift+Tab move focus in order, Home and End go to the
   first and last game in the library, `/` or Ctrl+F finds a game, `O` adds a disc image, `S` opens Settings, `F11` or
-  Alt+Enter toggles full screen. The mouse works everywhere but is never required, and its back button goes back too.
+  Alt+Enter toggles full screen. Backspace also goes back, except while typing text or choosing a new key in
+  *Settings > Controls*. The mouse works everywhere but is never required, and its back button goes back too.
 - **Finding a game.** The library's FIND button, Space or the pad's west button opens a find box that narrows the
   library to the games whose name or disc ID holds what you type. A controller types with an on-screen keyboard; a
   hardware keyboard, and the system's input methods, type directly. Esc or the pad's right face button clears it.
@@ -72,6 +73,7 @@ values as a guide for the launcher only.
   types directly. Esc or the pad's right face button closes it without changing the nickname.
 - **Controllers** the operating system exposes through SDL3 (Xbox, PlayStation and Switch-style pads): D-pad to move,
   the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs.
+  With Developer mode on, hold Select and press the right shoulder button to open or close the developer log.
 - **Touch and focus.** After a tap, the launcher hides the focus ring and shows buttons you can tap in the prompt
   bar. Some shortcuts change screens without changing the prompts. For example, if you tap Settings in the library
   and press Esc, you can return to the library with the ring still hidden.
