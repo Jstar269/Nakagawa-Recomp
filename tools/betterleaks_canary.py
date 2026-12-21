@@ -365,7 +365,7 @@ keywords = ["ghp_"]
 
         # Scan only what HEAD reaches, even when the checkout has other refs.
         # A linked developer worktree keeps objects in the shared Git directory.
-        history_args = (HISTORY_MERGES, "--revision=HEAD")
+        history_args: tuple[str, ...] = (HISTORY_MERGES, "--revision=HEAD")
         if (ROOT / ".git").is_file():
             history_args += ("--allow-external-objects",)
         _require(

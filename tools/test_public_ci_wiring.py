@@ -8338,10 +8338,18 @@ class BetterleaksAllowlistTests(unittest.TestCase):
         configured = os.environ.get("BETTERLEAKS_BIN")
         if configured:
             return configured
+        # Only the pinned revision's hook: the pre-commit cache can also hold older
+        # Betterleaks hooks, and a v1 binary rejects the v2 options these tests pass.
+        pinned = re.search(r"(?m)^  - repo: https://github\.com/betterleaks/betterleaks\n    rev: ([0-9a-f]{40})\b",
+                           (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
+        if pinned is None:
+            raise AssertionError(".pre-commit-config.yaml pins no Betterleaks revision")
         home = Path(os.environ.get("PRE_COMMIT_HOME", Path.home() / ".cache" / "pre-commit"))
         for name in ("betterleaks", "betterleaks.exe"):
-            for path in home.glob(f"*/golangenv-*/bin/{name}"):
-                return str(path)
+            for path in sorted(home.glob(f"*/golangenv-*/bin/{name}")):
+                head = path.parents[2] / ".git" / "HEAD"
+                if head.is_file() and head.read_text(encoding="utf-8").strip() == pinned[1]:
+                    return str(path)
         return None
 
     def test_scanner_allows_the_value_and_still_catches_another(self) -> None:
@@ -8432,6 +8440,28 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
         self.assertEqual(options, [betterleaks_canary.HISTORY_MERGES, "--revision=HEAD"])
         for command in commands:
             self.assertTrue(set(betterleaks_canary.DETECTION_ONLY).issubset(command))
+
+    def test_only_linked_checkout_allows_external_git_objects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for linked in (False, True):
+                with self.subTest(linked=linked):
+                    checkout = Path(tmp) / ("linked" if linked else "standalone")
+                    checkout.mkdir()
+                    git_metadata = checkout / ".git"
+                    if linked:
+                        git_metadata.write_text("gitdir: linked-worktree\n", encoding="utf-8")
+                    else:
+                        git_metadata.mkdir()
+                    with (
+                        mock.patch.object(betterleaks_canary, "ROOT", checkout),
+                        self._fake_scanner(broken_rule_config=False) as scanner,
+                        contextlib.redirect_stdout(io.StringIO()),
+                    ):
+                        self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
+                    history = [call.args[0] for call in scanner.call_args_list
+                               if call.args[0][:3] == [self.FAKE, "git", "."]]
+                    self.assertEqual(len(history), 1)
+                    self.assertEqual("--allow-external-objects" in history[0], linked)
 
     def test_config_that_does_not_load_fails_the_positive_canary(self) -> None:
         import betterleaks_canary
