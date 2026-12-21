@@ -177,7 +177,7 @@ NK_HOMEBREW_RUNTIME_REQUIRED=1 SDL_VIDEODRIVER=x11 PYTHON="$(command -v python)"
 
 Use a supported Python and select the intended Vulkan ICD when several devices are installed. The test imports
 the sample, validates the built package, and requires 120 accepted presents with a moving textured cube on the
-expected background. A fresh profile must refuse the same PBP bytes under the wrong filename.
+expected background. It pauses the running sample once and requires a drawn pause menu and frames after it. A fresh profile must refuse the same PBP bytes under the wrong filename.
 
 The table shows the results recorded in the corpus manifest.
 

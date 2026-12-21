@@ -891,8 +891,16 @@ else:
             self.assertGreaterEqual(int(resumed[4]), 1500)
             self.assertNotIn("the overlay pages are unavailable", boot)
             self.assertNotIn("the overlay image", boot)
-            self.assertRegex(boot[entered.end():resumed.start()],
-                             r"SR_PAUSE: stats canvas=[1-9]\d*x[1-9]\d* [^\n]* presents=[1-9]\d* ")
+            stats = re.search(r"^SR_PAUSE: stats canvas=(\d+)x(\d+) [^\n]* presents=(\d+) [^\n]* "
+                              r"menu_pixels=(\d+)$", boot[entered.end():resumed.start()], re.M)
+            self.assertIsNotNone(stats, "the pause logged no stats line")
+            assert stats is not None
+            width, height, presents, menu_pixels = map(int, stats.groups())
+            self.assertGreater(presents, 0, "the pause presented no frame")
+            # The frozen frame under the menu is presented even when the pages draw nothing, so
+            # presents alone prove no page. The menu's panel covers far more than a twentieth.
+            self.assertGreater(menu_pixels, width * height // 20,
+                               "the pause menu drew no page over the frozen frame")
             captures = re.findall(r"FBSNAP f=(\d+) swapchain capture -> frame_v\1\.ppm \(result=(-?\d+)\)", boot)
             self.assertTrue(captures and all(result == "1" for _, result in captures), captures)
             self.assertTrue(any(int(vcount) < int(entered[1]) for vcount, _ in captures), captures)

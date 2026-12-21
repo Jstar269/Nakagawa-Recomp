@@ -3010,6 +3010,21 @@ typedef struct PauseStats {
 } PauseStats;
 static PauseStats s_pause_stats;
 
+/* Pixels of the last composed menu layer the pages (or the notice) drew on: the layer is
+ * cleared to transparent before each frame, so 0 means the pause showed only the frozen frame
+ * (#4974). Read once, on leave, while the canvas exists. */
+static uint64_t gui_pause_menu_pixels(void) {
+    uint64_t drawn = 0;
+    if (!s_pause_surface) return 0;
+    for (int y = 0; y < s_pause_surface->h; y++) {
+        const uint8_t *row = (const uint8_t *)s_pause_surface->pixels +
+                             (size_t)y * (size_t)s_pause_surface->pitch;
+        /* RGBA32 and BGRA32 both name the bytes in memory order, alpha last. */
+        for (int x = 0; x < s_pause_surface->w; x++) drawn += row[(size_t)x * 4u + 3u] != 0;
+    }
+    return drawn;
+}
+
 static void gui_pause_stats_log(void) {
     const PauseStats *st = &s_pause_stats;
     const double avg_ms = st->interval_count ? (double)st->interval_ns / (double)st->interval_count / 1e6 : 0.0;
@@ -3031,12 +3046,13 @@ static void gui_pause_stats_log(void) {
     fprintf(stderr,
             "SR_PAUSE: stats canvas=%dx%d display=%dx%d period_us=%llu loops=%llu presents=%llu "
             "changed=%llu retries=%llu late=%llu avg_ms=%.2f p95_ms=%.2f max_ms=%.2f "
-            "compose_avg_ms=%.2f present_avg_ms=%.2f\n",
+            "compose_avg_ms=%.2f present_avg_ms=%.2f menu_pixels=%llu\n",
             st->canvas_w, st->canvas_h, st->display_w, st->display_h,
             (unsigned long long)st->period_us, (unsigned long long)st->loops,
             (unsigned long long)st->presents, (unsigned long long)st->changed,
             (unsigned long long)st->retries, (unsigned long long)st->late,
-            avg_ms, p95_ms, max_ms, compose_avg_ms, present_avg_ms);
+            avg_ms, p95_ms, max_ms, compose_avg_ms, present_avg_ms,
+            (unsigned long long)gui_pause_menu_pixels());
 }
 static NkOverlayHost *s_pause_host;      /* the pages; NULL shows the base and the notice (no SDL3_ttf or fonts) */
 static int          s_pause_host_tried;
@@ -3678,8 +3694,8 @@ void gui_pause_leave(void) {
     sdl3vk_set_input_claim(NULL, NULL);
     sdl3vk_overlay_release();
     nk_overlay_host_close(s_pause_host);
+    gui_pause_stats_log();   /* reads the canvas */
     gui_pause_free_canvas();
-    gui_pause_stats_log();
     memset(&s_pause_stats, 0, sizeof(s_pause_stats));
     s_pause_base_upload = 0;
     s_pause_open = 0;

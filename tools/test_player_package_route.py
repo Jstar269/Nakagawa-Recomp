@@ -2791,8 +2791,10 @@ class TestPlayerPackageRoute(unittest.TestCase):
              a launch or a translation that runs but draws the wrong thing fails.
 
         One step is the test's, not the player's: the library record that ADD TO LIBRARY
-        writes on the Experimental card, because the player has no command-line route
-        for that click (tests/native/test_player_ui.py covers the click).
+        writes on the Experimental card, because the release player has no command-line route
+        for that click. The UI-test player makes it in
+        test_build_validates_and_launches_through_the_player on Linux, and
+        tests/native/test_player_ui.py checks the stored record, a CSO's among them.
 
         No game data and no key outside the built-in table: the guest is generated from
         the committed tests/fixtures/display_smoke recipe, and the seal reads the table at run
@@ -3310,7 +3312,10 @@ class TestPlayerPackageRoute(unittest.TestCase):
             self.skipTest("NOT_RUN: the Linux player route requires " + ", ".join(missing) + " on PATH")
         before = tracked_status()
         player = self.binary_dir / "nakagawa_player_ui_test"
-        environment = {name: value for name, value in os.environ.items() if not name.startswith("SR_")}
+        # As in the gu-cube smoke: no runtime, player or Make setting of the caller's reaches the route.
+        environment = {name: value for name, value in os.environ.items()
+                       if not name.startswith(("NK_", "NAKAGAWA_", "SR_"))
+                       and name not in ("MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKEFILES")}
         environment.update(
             PYTHON=python,
             NK_INSTALL_ROOT=str(ROOT),
@@ -3350,8 +3355,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
              f"--ui-test-screenshot={self.root / 'screen.bmp'}"],
             cwd=ROOT, env=environment, text=True, capture_output=True, timeout=540,
         )
-        output = (played.stdout + played.stderr)[-6000:]
-        self.assertEqual(played.returncode, 0, output)
+        self.assertEqual(played.returncode, 0, self.build_failure_message(played, user))
         self.assertIn("wait_view actual=building_package result=PASS", played.stdout)
         self.assertIn("wait_package_status result=PASS", played.stdout)
         self.assertIn("Game process exited with code 0", played.stdout)
