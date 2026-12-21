@@ -1207,7 +1207,8 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
    and listed in [`FAILURE_CODES.md`](FAILURE_CODES.md).
 2. Title (`TITLE`, `paper`): what happened, in plain words; "Something went wrong" only when the caller gave none.
 3. The failed stage, when there is one, as a `warning` status pill ("Failed stage: …").
-4. Message (`BODY`, `muted`): what to do next.
+4. Message (`BODY`, `muted`): what to do next. A path in it that is wider than the card is broken across lines
+   (`nk_ui_text_break`), as in Details.
 5. Details (`DATA`, `muted`, wrapped in a ground-filled box): paths, the boundary, the log file.
 6. Buttons: the recovery action first and primary (default "Back to library"), then a retry when the failure can
    be retried, then COPY DETAILS.
