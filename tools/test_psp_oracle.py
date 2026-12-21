@@ -15209,8 +15209,9 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         kinds = {"GRB_K_COLOUR": "colour", "GRB_K_ZBW": "zbw", "GRB_K_ZCLEAR": "zclear"}
         cells: list[tuple[str, str, int, int, int, int, int, int]] = []
         for name, kind, a, b, c, d, e, f in re.findall(
-                r'\{"([\w-]+)", (GRB_K_\w+), (\d+)u, (\d+)u, (\d+)u, (\d+)u, (\d+)u, (\d+)u\}',
-                table.group(1)):
+            r'\{"([\w-]+)", (GRB_K_\w+), (\d+)u, (\d+)u, (\d+)u, (\d+)u, (\d+)u, (\d+)u\}',
+            table.group(1),
+        ):
             cells.append((name, kinds[kind], int(a), int(b), int(c), int(d), int(e), int(f)))
         return cells
 

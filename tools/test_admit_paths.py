@@ -1520,8 +1520,9 @@ class ClaimBindingAdmissionTest(unittest.TestCase):
               "upstream_revision": "commit 0123456789abcdef0123456789abcdef01234567", "upstream_license": "MIT"}
 
     def _entry(self, fixture: _Fixture, result: AdmissionResult, path: str) -> dict:
-        entry: dict = next(item for item in fixture.record(result["policy_delta_record"])["include_added"]
-                           if item["path"] == path)
+        entry: dict = next(
+            item for item in fixture.record(result["policy_delta_record"])["include_added"] if item["path"] == path
+        )
         return entry
 
     def _forget_v4(self, fixture: _Fixture, result: AdmissionResult) -> None:
