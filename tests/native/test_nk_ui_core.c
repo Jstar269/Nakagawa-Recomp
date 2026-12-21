@@ -1748,6 +1748,99 @@ static int test_right_stick_scrolls(void) {
     return 1;
 }
 
+/* A tab (20), a short scrolling box (32) and a scrolling page (31) that holds a scrolling list
+   (30) and more buttons. */
+static void stick_page_frame(NkUi *ui) {
+    static const struct { NkUiId id; float height; NkUiId first; NkUiId count; } box[3] = {
+        {32u, 50.0f, 80u, 4u}, {31u, 200.0f, 60u, 6u}, {30u, 100.0f, 40u, 5u}};
+    NkUiLayout layout;
+    NkUiId id;
+    int i;
+    memset(&layout, 0, sizeof(layout));
+    layout.width = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
+    layout.height = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
+    layout.direction = NK_UI_LAYOUT_COLUMN;
+    g_scroll_now += 0.01;
+    nk_ui_begin(ui, g_scroll_now);
+    if (nk_ui_begin_container(ui, 1u, &layout, NULL)) {
+        (void)nk_ui_button(ui, 20u, "Tab", 0u);
+        layout.scroll = true;
+        for (i = 0; i < 3; ++i) {
+            layout.height = (NkUiSizing){NK_UI_SIZE_FIXED, box[i].height, 0.0f, 0.0f};
+            if (!nk_ui_begin_container(ui, box[i].id, &layout, NULL)) break;
+            if (box[i].id == 31u) continue; /* the list is inside the page */
+            for (id = 0u; id < box[i].count; ++id) {
+                (void)nk_ui_button(ui, box[i].first + id, "Row", NK_UI_BUTTON_GROW);
+            }
+            nk_ui_end_container(ui);
+        }
+        for (id = 0u; id < box[1].count; ++id) {
+            (void)nk_ui_button(ui, box[1].first + id, "Row", NK_UI_BUTTON_GROW);
+        }
+        nk_ui_end_container(ui);
+        nk_ui_end_container(ui);
+    }
+    (void)nk_ui_end(ui);
+}
+
+static float offset_of(const NkUi *ui, NkUiId id, float *max) {
+    NkUiScrollState state = {0.0f, 0.0f, 0.0f};
+    (void)nk_ui_scroll_state(ui, id, &state);
+    if (max != NULL) *max = state.max_offset;
+    return state.offset;
+}
+
+/* #5337: what the right stick scrolls: the list around the focus, then the page around that
+   list; with the focus in neither, the largest container. Dropped input lets it go. */
+static int test_right_stick_picks_its_container(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    float list_max;
+    float page_max;
+    float page;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create stick page context");
+    set_test_window(ui);
+    g_scroll_now = 200.0;
+    for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+    nk_ui_focus(ui, 40u);
+    for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+    (void)offset_of(ui, 30u, &list_max);
+    (void)offset_of(ui, 31u, &page_max);
+    CHECK(nk_ui_focused(ui) == 40u && list_max > 50.0f && page_max > 50.0f,
+          "focus in a list inside a page, both longer than their room");
+    push_stick(ui, 1.0f);
+    stick_page_frame(ui);
+    stick_page_frame(ui);
+    CHECK(offset_of(ui, 30u, NULL) > 0.0f && offset_of(ui, 31u, NULL) == 0.0f,
+          "the list around the focus scrolls first");
+    for (frame = 0; frame < 100; ++frame) stick_page_frame(ui);
+    CHECK(offset_of(ui, 30u, NULL) == list_max && offset_of(ui, 31u, NULL) == page_max,
+          "at its end it hands on to the page");
+    push_stick(ui, 0.0f);
+    nk_ui_focus(ui, 20u);
+    for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+    push_stick(ui, -1.0f);
+    stick_page_frame(ui);
+    stick_page_frame(ui);
+    page = offset_of(ui, 31u, NULL);
+    CHECK(nk_ui_focused(ui) == 20u && page < page_max && page > 0.0f &&
+              offset_of(ui, 32u, NULL) == 0.0f && offset_of(ui, 30u, NULL) == list_max,
+          "with the focus on the tab, the largest container scrolls");
+    push_stick(ui, 1.0f);
+    nk_ui_drop_input(ui);
+    stick_page_frame(ui);
+    CHECK(offset_of(ui, 31u, NULL) == page, "dropped input lets the stick go");
+    g_scroll_now = 37.0;
+    nk_ui_destroy(ui);
+    return 1;
+}
+
 /* The owner's Online and developer page: a click on BACK, held for a normal 200 ms or more,
    did nothing, because the press focused BACK and its focus ring (a few px past the card's
    edge) scrolled the page, and that scrolling counted as a drag that cancels the click. Only
@@ -3816,6 +3909,7 @@ int main(int argc, char **argv) {
         !test_display_text_rules() || !test_list_lines() || !test_layout_error_kinds() ||
         !test_layout_errors_reported() || !test_pointer_hover_and_press() ||
         !test_pointer_respects_clip() || !test_scroll_container() || !test_right_stick_scrolls() ||
+        !test_right_stick_picks_its_container() ||
         !test_held_click_is_not_a_drag() ||
         !test_draw_clips_nest() || !test_draw_text_runs_reused() ||
         !test_modal_card_floats() || !test_focus_ring_floats() ||

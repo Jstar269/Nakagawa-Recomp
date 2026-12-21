@@ -524,6 +524,79 @@ static int test_move_to_the_first_control_shows_the_top(void) {
     return 1;
 }
 
+/* The next layout of headed_page's body, not scrolled yet, for nk_ui_focus_place. */
+static bool headed_rect(void *user, NkUiId id, NkUiRect *rect) {
+    const float *at = (const float *)user; /* the scroll and the title's height */
+    if (id == 400u) {
+        *rect = (NkUiRect){0.0f, 100.0f, 400.0f, 200.0f};
+    } else if (id >= 51u && id <= 53u) {
+        *rect = (NkUiRect){0.0f, 100.0f + at[1] + 100.0f * (float)(id - 51u) - at[0], 200.0f,
+                           40.0f};
+    } else {
+        *rect = (NkUiRect){0.0f, 0.0f, 100.0f, 10.0f};
+    }
+    return true;
+}
+
+static bool headed_scroll(void *user, NkUiId id, float *scroll_y, float *content_h) {
+    const float *at = (const float *)user;
+    (void)id;
+    *scroll_y = at[0];
+    *content_h = 900.0f;
+    return true;
+}
+
+/* #5337: the layouts after a move keep to what the move asked for: the page's top. */
+static int test_the_layouts_after_a_move_keep_the_top(void) {
+    float at[2] = {210.0f, 120.0f};
+    NkUiFocusScrollRequest r;
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    CHECK(g != NULL, "create graph");
+    headed_page(g, at[0], at[1]);
+    CHECK(nk_ui_focus_set(g, 52u) && nk_ui_focus_move(g, NK_UI_DIR_UP) == 51u,
+          "move to the first control");
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    nk_ui_focus_place(g, headed_rect, headed_scroll, at);
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroll_y == 0.0f,
+          "the layout after the move still asks for the top");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* #5337: the stick scrolled the focused control away: a move or Tab with nowhere to go brings
+   it back, and moves nothing when it is in view. */
+static int test_a_move_with_nowhere_to_go_shows_the_focus(void) {
+    static const NkUiNavDir dirs[3] = {NK_UI_DIR_DOWN, NK_UI_DIR_LEFT, NK_UI_DIR_RIGHT};
+    NkUiFocusScroller page = {400u, {0.0f, 40.0f, 400.0f, 200.0f}, 0.0f, 0.0f, 400.0f, 900.0f,
+                              0u};
+    NkUiFocusScrollRequest r;
+    size_t i;
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    CHECK(g != NULL, "create graph");
+    headed_page(g, 0.0f, 120.0f);
+    CHECK(nk_ui_focus_set(g, 53u), "focus the last button");
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    for (i = 0u; i < 3u; ++i) {
+        CHECK(nk_ui_focus_move(g, dirs[i]) == 0u && nk_ui_focus_current(g) == 53u &&
+                  nk_ui_focus_take_scroll(g, &r) && r.scroller == 400u && r.scroll_y >= 160.0f,
+              "a move with nothing there brings the focused control back into view");
+    }
+    headed_page(g, 200.0f, 120.0f);
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_DOWN) == 0u && !nk_ui_focus_take_scroll(g, &r),
+          "and scrolls nothing when it is in view");
+    nk_ui_focus_begin_frame(g);
+    CHECK(nk_ui_focus_register_scroller(g, &page), "register the page");
+    reg(g, 53u, 0.0f, 640.0f, 200.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 400u);
+    nk_ui_focus_end_frame(g);
+    CHECK(nk_ui_focus_cycle(g, false) == 0u && nk_ui_focus_take_scroll(g, &r) &&
+              r.scroll_y >= 440.0f,
+          "Tab on the only control brings it back into view");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
 /* #5337: Up on a page's first control with nothing above it: focus stays, the top shows. */
 static int test_up_with_nothing_above_shows_the_top(void) {
     NkUiFocusScroller page = {400u, {0.0f, 40.0f, 400.0f, 200.0f}, 0.0f, 300.0f, 400.0f, 900.0f,
@@ -544,6 +617,23 @@ static int test_up_with_nothing_above_shows_the_top(void) {
           "Up with nothing above scrolls the page to its top and keeps the focus");
     CHECK(nk_ui_focus_move(g, NK_UI_DIR_LEFT) == 0u && !nk_ui_focus_take_scroll(g, &r),
           "a left move with nothing there scrolls nothing");
+    /* Up pressed again before the layouts after the last move are done: they do not pull the
+       page back down to a control that does not fit with its top. */
+    {
+        float at[2] = {300.0f, 300.0f};
+        nk_ui_focus_begin_frame(g);
+        CHECK(nk_ui_focus_register_scroller(g, &page), "register the page again");
+        reg(g, 51u, 0.0f, 40.0f, 200.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 400u);
+        reg(g, 52u, 0.0f, 140.0f, 200.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 400u);
+        nk_ui_focus_end_frame(g);
+        CHECK(nk_ui_focus_set(g, 52u) && nk_ui_focus_move(g, NK_UI_DIR_UP) == 51u &&
+                  nk_ui_focus_move(g, NK_UI_DIR_UP) == 0u && nk_ui_focus_take_scroll(g, &r) &&
+                  r.scroll_y == 0.0f,
+              "two quick Up presses show the top");
+        at[0] = 0.0f;
+        nk_ui_focus_place(g, headed_rect, headed_scroll, at);
+        CHECK(!nk_ui_focus_take_scroll(g, &r), "and the next layout leaves it there");
+    }
     nk_ui_focus_graph_destroy(g);
     return 1;
 }
@@ -2617,6 +2707,8 @@ int main(int argc, char **argv) {
         !test_nested_scrollers() || !test_scroller_showing_no_control() ||
         !test_move_to_the_first_control_shows_the_top() ||
         !test_up_with_nothing_above_shows_the_top() ||
+        !test_the_layouts_after_a_move_keep_the_top() ||
+        !test_a_move_with_nowhere_to_go_shows_the_focus() ||
         !test_nested_scroller_hides_its_list() || !test_dialog_trap_and_scope_memory() || !test_tab_cycle_and_repair() ||
         !test_repair_brings_the_stand_in_into_view() ||
         !test_repeat_timing() || !test_direction_holders() || !test_stick_hysteresis() ||

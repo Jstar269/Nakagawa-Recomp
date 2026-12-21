@@ -142,7 +142,8 @@ bool nk_ui_focus_set(NkUiFocusGraph *graph, NkUiId id);
    in a container nested in it is too, or as a named neighbour. A move, or Tab, to the first
    control of a container shows the container's top with it when both fit, and an up move that
    leaves a container, or finds nothing above, scrolls it to its top (#5337): what lies above
-   the first control takes no focus. */
+   the first control takes no focus. Any other move that finds nothing brings the focused
+   control back into view. */
 NkUiId nk_ui_focus_move(NkUiFocusGraph *graph, NkUiNavDir direction);
 /* Tab / Shift+Tab: next or previous enabled entry of the active scope in
    declaration order, wrapping, passing over NK_UI_FOCUS_POINTER_ONLY entries. With

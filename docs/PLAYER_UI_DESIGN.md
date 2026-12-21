@@ -205,7 +205,7 @@ move would scroll it.
 The pad's right stick scrolls without moving focus, up to 1200 px a second in proportion to the push
 (`NK_UI_EV_SCROLL`): the innermost container around the focused control that has room that way, or the largest one on
 the screen when the focus is in none that scrolls, and never a page behind a card. The next move brings the focus back
-into view.
+into view, one with nowhere to go too.
 The launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
 again once it settles. A wheel over anything else is
 the screen's own: the library turns its page with it. Only the lines a long list shows are laid out, with spacers

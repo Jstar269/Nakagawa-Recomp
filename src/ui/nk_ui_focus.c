@@ -725,6 +725,13 @@ static size_t nk_ui_focus_reveal(const NkUiFocusGraph *graph, NkUiId id, bool to
     return count;
 }
 
+/* A move found nowhere to go: the focused entry, which the right stick, the wheel or a drag
+   may have scrolled away, comes back into view, and stays where it is when it is in view. */
+static void nk_ui_focus_stay(NkUiFocusGraph *graph) {
+    graph->scroll_count = nk_ui_focus_reveal(graph, graph->focused, false, graph->scroll,
+                                             NK_UI_FOCUS_SCROLL_DEPTH);
+}
+
 /* An up move from entry idx left its containers, or found nothing above: each container
    that does not hold `next` (0: none does) goes to its top, or a title taller than the room
    above the first control would stay out of reach. */
@@ -816,6 +823,8 @@ NkUiId nk_ui_focus_move(NkUiFocusGraph *graph, NkUiNavDir direction) {
             graph->scroll_count = 0u;
             graph->reveal_frames = 0; /* the last move's would bring the control back */
             nk_ui_focus_leave_up(graph, cur, 0u);
+        } else {
+            nk_ui_focus_stay(graph);
         }
         return 0u;
     }
@@ -854,6 +863,7 @@ NkUiId nk_ui_focus_cycle(NkUiFocusGraph *graph, bool reverse) {
         if (nk_ui_focus_enabled(e) && (int)e->scope == top &&
             ((e->flags & NK_UI_FOCUS_POINTER_ONLY) == 0u || (cur >= 0 && idx == (size_t)cur))) {
             if (cur >= 0 && idx == (size_t)cur) {
+                nk_ui_focus_stay(graph);
                 return 0u; /* the only focusable entry: nothing moves */
             }
             nk_ui_focus_commit(graph, e->id, top, true);

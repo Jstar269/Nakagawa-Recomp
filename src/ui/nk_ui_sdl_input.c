@@ -323,7 +323,7 @@ size_t nk_ui_sdl_input_translate(NkUiSdlInput *state, const union SDL_Event *eve
             }
         }
         return used + nk_ui_input_device_change(&state->input, device, family, false,
-                                                out != NULL ? out + used : NULL, cap - used);
+                                                out + used, cap - used);
     }
     case SDL_EVENT_MOUSE_MOTION:
         return nk_ui_input_pointer(&state->input, nk_ui_sdl_x(state, event->motion.x),

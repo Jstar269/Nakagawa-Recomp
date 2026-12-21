@@ -3552,8 +3552,8 @@ static bool flow_case_has_scroll(FlowCase which, int width, int height) {
 
 /* #5337: in a window too short for the page, a controller goes down to where the page is
    scrolled and back up until Up moves no more: the page's own start (its title, its heading)
-   shows again on every page that scrolls, though none of it takes focus. */
-static void test_up_shows_the_top_of_every_page(void) {
+   shows again, though none of it takes focus. */
+static void test_up_shows_the_top_of_the_page(void) {
     static const struct {
         const char *name;
         FlowCase which;
@@ -3575,7 +3575,11 @@ static void test_up_shows_the_top_of_every_page(void) {
         float furthest = 0.0f;
         const NkUiDrawList *draw = flow_case_layout(pages[p].which, pages[p].width,
                                                     pages[p].height, &ui);
+        const NkUiViewport viewport = launcher_viewport(pages[p].width, pages[p].height, 1.0f);
+        const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
         CHECK(draw != NULL && ui != NULL, "lay the page out");
+        g_flow_width = scale.logical_w;
+        g_flow_height = scale.logical_h;
         for (int press = 0; ui != NULL && press < 80; ++press) {
             push_nav(ui, press < 40 ? NK_UI_DIR_DOWN : NK_UI_DIR_UP);
             for (int frame = 0; frame < 4; ++frame) {
@@ -3594,6 +3598,8 @@ static void test_up_shows_the_top_of_every_page(void) {
         }
         CHECK(furthest > 0.0f, "moving down scrolls the page");
         CHECK(body.offset == 0.0f, "moving back up shows the page's top");
+        g_flow_width = 1280.0f;
+        g_flow_height = 800.0f;
         if (ui != NULL) nk_ui_destroy(ui);
     }
     g_flow_text_size_pct = saved_text_size_pct;
@@ -19981,7 +19987,7 @@ int main(int argc, char **argv) {
     test_build_log_following_is_the_players();
     test_build_log_follows_again_at_the_end();
     test_build_bar_shows_compiled_parts();
-    test_up_shows_the_top_of_every_page();
+    test_up_shows_the_top_of_the_page();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();

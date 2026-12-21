@@ -4674,6 +4674,19 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertGreater(states[-1][0], 0, f"the move left the focus out of view: {states}")
         self.assertNotEqual(states[-1][2], focus)
 
+    def test_next_ui_move_with_nowhere_to_go_brings_the_focus_back(self) -> None:
+        """#5337: after the right stick scrolled a game's page to its top, Down on the page's
+        last control has nowhere to go: the page scrolls back to that control."""
+        run = self.next_ui_run(
+            "library", self.OPEN_GAME_AND_GO_DOWN + ("PAD_DPAD_DOWN",) * 5 +
+            ("WAIT_MS=200", "PAD_RIGHT_Y=-100", "WAIT_MS=1500", "PAD_RIGHT_Y=0", "WAIT_MS=200",
+             "PAD_DPAD_DOWN", "WAIT_MS=200"), library_titles=3)
+        states = self.title_scroll_states(run)
+        top = max(i for i, (offset, title, _) in enumerate(states) if title and offset == 0)
+        self.assertNotEqual(states[top][2], states[0][2], states)
+        self.assertEqual(states[-1][2], states[top][2], "Down had somewhere to go")
+        self.assertGreater(states[-1][0], 0, f"the focus stayed out of view: {states}")
+
     def test_next_ui_right_stick_let_go_while_controls_waits_stops_scrolling(self) -> None:
         """#5337: the right stick let go while Settings > Controls waits for a binding stops
         scrolling, so no page opened later scrolls on its own."""

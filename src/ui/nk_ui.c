@@ -152,7 +152,7 @@ struct NkUi {
        one moved. */
     NkUiId scroll_ids[NK_UI_SCROLL_MAX];
     bool scroll_bars[NK_UI_SCROLL_MAX];
-    bool scroll_modal[NK_UI_SCROLL_MAX]; /* opened in the frame's modal card */
+    bool scroll_modal[NK_UI_SCROLL_MAX]; /* the frame's modal card, or in it */
     size_t scroll_count;
     NkUiId laid_ids[NK_UI_SCROLL_MAX];
     bool laid_modal[NK_UI_SCROLL_MAX];
@@ -634,6 +634,7 @@ void nk_ui_drop_input(NkUi *ui) {
     ui->event_count = 0u;
     ui->held_count = 0u;
     ui->input_held = false;
+    ui->stick_push = 0.0f;
 }
 
 void nk_ui_push_event(NkUi *ui, const NkUiEvent *event) {
@@ -910,7 +911,8 @@ static bool nk_ui_open(NkUi *ui, NkUiId id, const NkUiLayout *layout, const NkUi
                        "The frame opened more scroll containers than NK_UI_SCROLL_MAX.");
         } else {
             ui->scroll_bars[ui->scroll_count] = layout->scroll_bar;
-            ui->scroll_modal[ui->scroll_count] = ui->modal_declared;
+            ui->scroll_modal[ui->scroll_count] =
+                ui->modal_declared || (floating != NULL && floating->z == NK_UI_Z_MODAL);
             ui->scroll_ids[ui->scroll_count++] = id;
         }
         nk_ui_register_scroller(ui, id);
