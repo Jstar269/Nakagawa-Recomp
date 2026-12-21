@@ -13684,8 +13684,9 @@ static void test_written_build_card_reads_as_checking(void) {
                   "a written build with no check running reads as finished, once");
             CHECK(dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) &&
                       strstr(dump, "Checking it") == NULL && strstr(dump, "CHECKING") == NULL &&
+                      strstr(dump, "2DD4BFFF \"" FLOW_MARK_DOT " BUILD FINISHED\"") != NULL &&
                       build_text_whole(draw, PLAYER_UI_ID_BUILD_DETAILS),
-                  "nothing on it speaks of a check, and its lines stay one press away");
+                  "its badge has the ready colour, nothing speaks of a check, and its lines are one press away");
         }
         model.checking = true;
         /* A build that wrote no line has nothing to show. */
