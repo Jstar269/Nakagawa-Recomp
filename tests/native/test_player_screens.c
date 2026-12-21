@@ -460,6 +460,8 @@ static int g_inbox_case = 0;
 /* FLOW_PAGE_TITLE_ANDROID_FILE: the page while an exported file is being added. */
 static bool g_android_file_working = false;
 #define INBOX_CASES 9
+/* The older copy this app already imported (TITLE_INBOX_IMPORTED), the last case. */
+#define INBOX_CASE_IMPORTED 8
 
 static NkHostKind g_notices_host = NK_HOST_WINDOWS;
 /* The window size the game-found and Settings cases lay out for. */
@@ -1395,7 +1397,9 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
                 {NK_UI_STR(TITLE_INBOX_IMPORTED), NULL, false},
             };
             title.android_inbox_state = cases[g_inbox_case].state;
-            title.android_inbox_plays = NK_UI_STR(TITLE_INBOX_PLAYS);
+            /* The older-copy line stands alone: it says itself what Play starts (#4942). */
+            title.android_inbox_plays =
+                g_inbox_case == INBOX_CASE_IMPORTED ? NULL : NK_UI_STR(TITLE_INBOX_PLAYS);
             title.android_inbox_reason = cases[g_inbox_case].reason;
             title.android_inbox_before = cases[g_inbox_case].steps ? NK_UI_STR(TITLE_INBOX_BEFORE) : NULL;
             title.android_inbox_steps = cases[g_inbox_case].steps ? NK_UI_STR(TITLE_INBOX_STEPS) : NULL;
@@ -10000,9 +10004,11 @@ static bool title_play_whole(const NkUiDrawList *draw, int width, int height) {
 
 static void test_title_android_inbox_notice(void) {
     /* Last words of each line: a wrapped line is drawn as several runs. The notice's first
-       line ends "has not changed."; the steps state adds the warning and the steps. */
+       line ends "has not changed."; the steps state adds the warning and the steps. The
+       older-copy notice is one line, which ends "your installed build." */
     static const char *const steps_ends[] = {"changed.", "build.", "kept.", "play."};
     static const char *const state_ends[] = {"changed.", "build."};
+    static const char *const imported_ends[] = {"build."};
     static const struct { int w, h, pct; } sizes[] = {
         {1280, 720, 100}, {640, 480, 100}, {640, 480, 150}, {960, 540, 150}};
     const NkUiId body = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u);
@@ -10025,8 +10031,10 @@ static void test_title_android_inbox_notice(void) {
             nk_ui_destroy(ui);
             ui = NULL;
             /* The notice, its warning and its steps are reached by scrolling, uncut. */
-            CHECK(flow_case_text_whole(FLOW_PAGE_TITLE_INBOX, sizes[s].w, sizes[s].h, body,
-                                       c == 0 ? steps_ends : state_ends, c == 0 ? 4u : 2u),
+            const char *const *ends = c == 0 ? steps_ends
+                                      : c == INBOX_CASE_IMPORTED ? imported_ends : state_ends;
+            CHECK(flow_case_text_whole(FLOW_PAGE_TITLE_INBOX, sizes[s].w, sizes[s].h, body, ends,
+                                       c == 0 ? 4u : c == INBOX_CASE_IMPORTED ? 1u : 2u),
                   "the whole inbox notice can be read without truncation");
         }
     }
