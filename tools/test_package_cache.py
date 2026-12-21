@@ -3729,7 +3729,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
     def test_both_cache_keys_use_the_capture_content_across_folders(self) -> None:
         manifest_path = self.root / "synthetic.json"
         manifest_path.write_text(json.dumps(self.MANIFEST), encoding="utf-8")
-        inputs = {
+        inputs: dict[str, object] = {
             "manifest": {"sha256": package_cache.sha256_file(manifest_path)},
             "executable": {"sha256": "1" * 64},
             "modules": [], "psp_header": None,
