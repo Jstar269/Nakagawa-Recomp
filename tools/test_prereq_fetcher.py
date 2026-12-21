@@ -2179,7 +2179,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         setup = (REPO_ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
         for host in sorted(UPDATE_CHECK_HOSTS):
             self.assertIn(f"`{host}`", setup)
-        # GitHub's "latest release" is its newest full release, so no number of Nightlies
+        # GitHub selects one full release as Latest, so no number of Nightlies
         # (pre-releases) hides an Early Release, as they could in a list of the ten newest (#5102).
         self.assertTrue(macro("NK_UPDATE_RELEASES_URL").endswith(
             f"/repos/{UPDATE_CHECK_REPOSITORY}/releases/latest"))
@@ -2191,13 +2191,20 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         of its own: the host list stays the player's rule."""
         impl = (REPO_ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
         self.assertEqual(len(re.findall(r"\bdlopen\s*\(", impl)), 1)
-        names = re.search(r"k_names\[\]\s*=\s*\{([^}]*)\}", impl)
+        names = re.search(r"k_curl_names\[\]\s*=\s*\{([^}]*)\}", impl)
         self.assertIsNotNone(names)
         assert names is not None
         self.assertEqual(re.findall(r'"([^"]*)"', names.group(1)),
                          ["libcurl.so.4", "libcurl-gnutls.so.4"])
-        # A bare name: the system's library folders, never a path a file or a setting could name.
-        self.assertRegex(impl, r"dlopen\(k_names\[i\],\s*RTLD_NOW\s*\|\s*RTLD_LOCAL\)")
+        # The fixed absolute path bypasses the player's RUNPATH and the environment's library path.
+        directories = re.search(r"k_system_dirs\[\]\s*=\s*\{([^}]*)\}", impl)
+        self.assertIsNotNone(directories)
+        assert directories is not None
+        self.assertEqual(re.findall(r'"([^"]*)"', directories.group(1)),
+                         ["/usr/$LIB", "/$LIB", "/usr/lib", "/lib"])
+        self.assertRegex(impl, r'snprintf\(path,\s*sizeof\(path\),\s*"%s/%s",\s*'
+                               r"k_system_dirs\[j\],\s*k_curl_names\[i\]\)")
+        self.assertRegex(impl, r"dlopen\(path,\s*RTLD_NOW\s*\|\s*RTLD_LOCAL\)")
         for path in sorted((REPO_ROOT / "src").rglob("*")):
             if path.is_file() and path.suffix in NETWORK_EGRESS_SCOPES[0][1]:
                 self.assertNotRegex(path.read_text(encoding="utf-8", errors="replace"),
@@ -2232,7 +2239,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertRegex(request, r'strcmp\(method,\s*"GET"\)\s*!=\s*0\s*\|\|\s*body_size\s*!=\s*0u')
         setup = (REPO_ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
         network_use = setup.split("### Network use", 1)[1].split("\n#### ", 1)[0]
-        for words in ("libcurl", "`libcurl.so.4`", "nothing turns that off"):
+        for words in ("`libcurl.so.4`", "certificate and host name", "beside the executable"):
             self.assertIn(words, network_use)
 
     def test_linux_transport_serves_each_feature_only_behind_its_own_control(self) -> None:
