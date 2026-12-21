@@ -16,10 +16,12 @@ for the hosts and data each feature uses.
   **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc
   not yet cached; the news request on the first visit to About after enabling **Show news** or starting with it on;
   RetroAchievements' requests while **Achievements** is on (the sign-in at start and its retries,
-  a running game's requests, Rich Presence every two minutes and the badge pictures); and, while Online play is on,
-  its server list when the picker opens and the relay connections of a game that uses ad hoc play. Requests carry
-  no cookie and no ID beyond what a feature's consent card names; the update check's user agent is the fixed
-  string `NakagawaRecomp/UpdateCheck`, with no version or system details.
+  a running game's requests, Rich Presence every two minutes and the badge pictures); while Online play is on,
+  its server list when the picker opens and the relay connections of a game that uses ad hoc play; and, while
+  Local play is on, the connections of a game that uses ad hoc play to the room at the home-network address the
+  Local play card names, where a hosting game also listens. Requests carry no cookie and no ID beyond what a
+  feature's consent card names; the update check's user agent is the fixed string `NakagawaRecomp/UpdateCheck`,
+  with no version or system details.
 - **Game data never leaves the PC.** No game code, game data, decrypted module, package, save, guest memory or
   capture is ever uploaded (`AGENTS.md`, section 5). A report sends only the fields the user sees in its preview.
   The same holds for your PSP's Fuse ID, if you add it for console-bound content: it stays in its private file and
@@ -359,9 +361,10 @@ The plan below is the later in-player report.
 Status: opt-in implementation ([#1139](https://github.com/Jstar269/nakagawa-recomp/issues/1139)),
 off by default (`online_play: false` in `settings.json`, `SR_ADHOC_ENABLED=0` in runtime). It is on only while
 `online_play_consent` names the server in `online_play_server`, which only the card's **TURN ON** writes; a file
-that says on without it is read as off. When off,
+that says on without it is read as off. With Online play and [Local play](#local-play) both off,
 zero host sockets open; lone-console `sceNetAdhocctl` follows PSP measurements and strictly online
-ad hoc imports stay named refusals (`0x80010086`).
+ad hoc imports stay named refusals (`0x80010086`). With Online play off and Local play on, those imports run,
+but only to the home-network room Local play's card names.
 
 A separate switch, **Online play** (**Settings > Online and developer > Online play**), lets games use
 the PSP's ad hoc multiplayer over the internet. It lets games reach other
@@ -423,7 +426,7 @@ default 10000).
     run that library on the online tier as PPSSPP's dialog does (`Core/Dialog/PSPNetconfDialog.cpp`, PPSSPP-derived,
     not PSP-measured) and finish with result 0 once the console is in the group; with Online play and Local play
     both off, or for an access point action, the dialog is refused by name and finishes cancelled. Game Sharing is
-    refused by name whatever this switch says: its dialog finishes cancelled and `sceNetAdhocctlInit` with its
+    refused by name whatever either switch says: its dialog finishes cancelled and `sceNetAdhocctlInit` with its
     system id (type 2) stops the run, since it would send a program from the game disc to another console
     ([#3365](https://github.com/Jstar269/nakagawa-recomp/issues/3365)).
     The ad hoc game-mode and discovery calls (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`) and a few HTTP and
