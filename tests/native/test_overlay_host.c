@@ -329,6 +329,67 @@ static void test_prompts_follow_the_pad_in_use(void) {
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
 
+/* #4981: the controller dialog hears each pad the game's input opens while it is up. That
+   input takes a pad's arrival or loss before the overlay sees the event
+   (poll_input_on_this_stack in src/rt/gpu_sdl3vk/sdl3vk.c): a pad plugged in is open when its
+   added event comes, and when the pad in use goes, another one connected is opened in its place
+   with no added event of its own. Failing before: after that loss the dialog said no controller
+   was connected and the prompts named no pad's buttons, though the player held the pad the game
+   took over. */
+static void test_pad_lost_hears_the_pads_the_game_opens(void) {
+    SDL_JoystickID dualsense, xbox;
+    SDL_Gamepad *dualsense_pad, *xbox_pad;
+    SDL_Event event;
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        printf("overlay host: SKIP the controller dialog's pads: no SDL gamepad subsystem: %s\n",
+               SDL_GetError());
+        return;
+    }
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_PAD_LOST, 0u);
+    CHECK(settle(), "dialog pads: draws");
+    CHECK(!g_model.pad_connected, "dialog pads: no pad is connected");
+
+    /* A pad plugged in while the dialog is up: the game's input opens it, then the dialog
+       hears of it. */
+    dualsense = attach_pad("Overlay test DualSense", 0x054c, 0x0ce6);
+    dualsense_pad = dualsense ? SDL_OpenGamepad(dualsense) : NULL;
+    CHECK(dualsense_pad != NULL, "dialog pads: a virtual pad is plugged in");
+    memset(&event, 0, sizeof(event));
+    event.type = SDL_EVENT_GAMEPAD_ADDED;
+    event.gdevice.which = dualsense;
+    CHECK(nk_overlay_host_event(g_host, &event),
+          "dialog pads: the pad plugged in redraws the dialog");
+    CHECK(settle(), "dialog pads: draws with the pad plugged in");
+    CHECK(g_model.pad_connected, "dialog pads: the pad plugged in leaves the lost state");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_SHAPES,
+          "dialog pads: the prompts follow the pad plugged in");
+
+    /* A second pad arrives, and the game's input leaves it closed: a controller is in use. */
+    xbox = attach_pad("Overlay test Xbox pad", 0x045e, 0x0b12);
+    CHECK(xbox != 0, "dialog pads: a second virtual pad");
+    event.gdevice.which = xbox;
+    CHECK(!nk_overlay_host_event(g_host, &event), "dialog pads: a pad left closed changes nothing");
+
+    /* The pad in use goes. The game's input opens the Xbox pad in its place (pad_rescan)
+       before the dialog hears of the loss. */
+    if (dualsense_pad != NULL) SDL_CloseGamepad(dualsense_pad);
+    if (dualsense != 0) SDL_DetachVirtualJoystick(dualsense);
+    xbox_pad = xbox ? SDL_OpenGamepad(xbox) : NULL;
+    CHECK(xbox_pad != NULL, "dialog pads: the game's input opens the Xbox pad");
+    event.type = SDL_EVENT_GAMEPAD_REMOVED;
+    event.gdevice.which = dualsense;
+    CHECK(nk_overlay_host_event(g_host, &event), "dialog pads: the loss redraws the dialog");
+    CHECK(settle(), "dialog pads: draws after the pad in use goes");
+    CHECK(g_model.pad_connected, "dialog pads: the pad the game took over counts as connected");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "dialog pads: the prompts follow the pad the game took over");
+    nk_overlay_host_close(g_host);
+
+    if (xbox_pad != NULL) SDL_CloseGamepad(xbox_pad);
+    if (xbox != 0) SDL_DetachVirtualJoystick(xbox);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
 /* #4621: the pause pages on a handheld (a 1920x1080 window at display scale 2.625, as on a
    1080p Android handheld at 420 dpi, or at 2) and a 4K window at display scale 2 are composed
    on a canvas the GPU scales up, not at the window's size: fewer pixels composed per changed
@@ -845,6 +906,7 @@ int main(int argc, char **argv) {
     test_high_contrast_focus();
     test_pad_lost_and_resize();
     test_prompts_follow_the_pad_in_use();
+    test_pad_lost_hears_the_pads_the_game_opens();
     test_reduce_motion_follows_the_player();
     test_canvas_composes_fewer_pixels();
     {
