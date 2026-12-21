@@ -407,8 +407,8 @@
         "license_texts": [
           {
             "file": "third_party/licenses/PCRE2.txt",
-            "copied_from": "MSYS2 UCRT64 package mingw-w64-ucrt-x86_64-pcre2: ucrt64/share/licenses/pcre2/LICENCE.md",
-            "toolchain_license_rel": "share/licenses/pcre2/LICENCE.md",
+            "copied_from": "MSYS2 UCRT64 package mingw-w64-ucrt-x86_64-pcre2: ucrt64/share/licenses/pcre2/LICENSE.md",
+            "toolchain_license_rel": "share/licenses/pcre2/LICENSE.md",
             "sha256": "197d8a73ffee0d6b09adba2f9c677b5f5aede24edf89258a68e48248d010d811"
           }
         ]
