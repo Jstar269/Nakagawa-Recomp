@@ -4072,3 +4072,25 @@ void package_builder_cancel(PackageBuildSession *session) {
         if (session->is_failed) package_builder_measure_disk_at_failure(session);
     }
 }
+
+void package_builder_host_state(const PackageBuildSession *session, PackageBuildHostState *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!session || !session->is_building) return;
+    out->running = true;
+    out->process_id = session->process.process_id;
+    out->percent = -1;
+    if (session->parts_total > 0u) {
+        uint32_t done = session->parts_completed < session->parts_total
+                            ? session->parts_completed : session->parts_total;
+        out->percent = (int)(((uint64_t)done * 100u) / session->parts_total);
+    }
+    safe_str_copy(out->title, sizeof(out->title), session->title_name);
+}
+
+bool package_builder_host_state_changed(const PackageBuildHostState *before,
+                                        const PackageBuildHostState *now) {
+    if (!before || !now) return before != now;
+    return before->running != now->running || before->percent != now->percent ||
+           before->process_id != now->process_id || strcmp(before->title, now->title) != 0;
+}

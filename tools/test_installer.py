@@ -229,6 +229,18 @@ class UninstallRuleTests(unittest.TestCase):
         self.assertLess(init.index("if UninstallSilent then"), init.index("CreateCustomForm"))
         self.assertLess(init.index("DeleteUserData := False;"), init.index("if UninstallSilent then"))
 
+    def test_the_incomplete_delete_message_is_logged_and_shown_once_after_confirmation(self):
+        release = _release(self.text)
+        callback = release[release.index("procedure CurUninstallStepChanged"):]
+        self.assertRegex(
+            callback,
+            r"(?s)if \(CurUninstallStep = usPostUninstall\) and DeleteUserData and \(not UninstallSilent\) then\s+"
+            r"begin\s+Message := RemoveUserData;\s+if Message <> '' then\s+begin\s+"
+            r"Log\(Message\);\s+MsgBox\(Message, mbInformation, MB_OK\);",
+        )
+        self.assertEqual(callback.count("MsgBox("), 1)
+        self.assertEqual(release.count("Log(Message)"), 1)
+
     def test_the_delete_follows_no_link_and_names_only_the_per_user_root(self):
         body = self.text[self.text.index("function DeleteTreeNoLinks"):self.text.index("{ True while the player")]
         # Every entry is classified before it is entered or deleted; a link is removed as a link.
@@ -368,7 +380,7 @@ class SetupLogReasonTests(unittest.TestCase):
         self.log = Path(temp.name) / "setup.log"
 
     def test_the_prepare_to_install_message_is_named(self):
-        self.log.write_text("﻿2026-11-08 09:00:00.000   Setup version: Inno Setup version 6.7.3\n"
+        self.log.write_text("﻿2026-11-08 09:00:00.000   Setup version: Inno Setup version 7.1.1\n"
                             "2026-11-08 09:00:01.000   PrepareToInstall failed: A shortcut named X already starts "
                             "another copy\n2026-11-08 09:00:01.100   Need to restart Windows? No\n", encoding="utf-8")
         reason = verify_installer.setup_log_reason(self.log)
@@ -466,7 +478,7 @@ def _lock() -> dict[str, Any]:
 class LockTests(unittest.TestCase):
     def test_the_checked_in_lock_is_valid_and_names_the_version_it_documents(self):
         lock = _lock()
-        self.assertEqual(lock["version"], "6.7.3")
+        self.assertEqual(lock["version"], "7.1.1")
         self.assertEqual(lock["license"]["name"], "Inno Setup License")
         self.assertIn("ISCC.exe", lock["files"])
 
@@ -484,7 +496,8 @@ class LockTests(unittest.TestCase):
             "schema": lambda lock: lock.update(schema_version=2),
             "version": lambda lock: lock.update(version="six"),
             "url host": lambda lock: lock["installer"].update(
-                url="https://example.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe"),
+                url="https://example.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe"),
+            "x86 asset": lambda lock: lock["installer"].update(file="innosetup-7.1.1-x86.exe"),
             "installer hash": lambda lock: lock["installer"].update(sha256="ABC"),
             "no compiler": lambda lock: lock["files"].pop("ISCC.exe"),
             "path in files": lambda lock: lock["files"].update({"sub/x.dll": "0" * 64}),
@@ -559,7 +572,7 @@ class BuildToolTests(unittest.TestCase):
                          "/DTouchDate=2026-11-05", "/DTouchTime=17:33:20", "/Onakagawa"[:2]):
             self.assertTrue(any(part.startswith(expected) for part in command), expected)
         self.assertEqual(command[-1], str(build_installer.SCRIPT_PATH))
-        self.assertEqual(summary["inno_setup"], "6.7.3")
+        self.assertEqual(summary["inno_setup"], "7.1.1")
 
     def test_the_time_inside_the_installer_follows_the_epoch_not_the_clock(self):
         self.assertEqual(build_installer.touch_for_epoch(1793900000), ("2026-11-05", "17:33:20"))
@@ -1025,6 +1038,31 @@ class RealProbeTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(base / "config"))
         self.assertEqual(file_target.read_text(encoding="utf-8"), "keep me")
         self.assertEqual((folder_target / "inside.txt").read_text(encoding="utf-8"), "keep me")
+
+    def test_the_data_delete_reports_a_locked_folder_and_the_remaining_root(self):
+        base = self._data_root()
+        locked = base / "saves" / "slot.bin"
+        locked.write_bytes(b"slot")
+        outcome = self.root / "delete-outcome.txt"
+        # On Windows a regular open file handle does not share delete access.
+        with locked.open("rb"):
+            self.run_probe("userdata", ROOT=base, OUT=outcome)
+            self.assertEqual(locked.read_bytes(), b"slot")
+        self.assertTrue(outcome.is_file(), "the deletion outcome was not reported")
+        self.assertEqual(
+            outcome.read_text(encoding="utf-8"),
+            "Some of your data couldn't be deleted: saves. You can delete it yourself.\n"
+            f"Still there: {base}",
+        )
+        for name in ("config", "data", "cache", "logs"):
+            self.assertFalse((base / name).exists(), name)
+
+        # After the lock is released, the backup outside the five folders is kept by design.
+        backup = base / "other" / "untouched.txt"
+        self.run_probe("userdata", ROOT=base, OUT=outcome)
+        self.assertFalse((base / "saves").exists())
+        self.assertEqual(backup.read_text(encoding="utf-8"), "not a data folder")
+        self.assertEqual(outcome.read_text(encoding="utf-8"), "")
 
     def test_the_data_delete_does_nothing_through_a_linked_root(self):
         real = self.outside / "real-root"

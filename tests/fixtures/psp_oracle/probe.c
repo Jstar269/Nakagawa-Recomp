@@ -1540,12 +1540,23 @@ static uint32_t dmac_elapsed_us(uint64_t start, uint64_t end) {
 #define DMAC_SIZE_DST_GUARD_BEFORE 0x5au
 #define DMAC_SIZE_DST_GUARD_AFTER 0xc3u
 #define DMAC_SIZE_TRIALS 3u
+/* sysmem block type 4 (HighAligned), its address argument the alignment: (top - size)
+   rounded down to it (PSP-KERNEL-PARTITION-001). Plain PSP_SMEM_High places a block at the
+   free top minus its size, which under the XMB is not page aligned: the 2026-12-20 8 MiB
+   launch (boot 333) got a block whose head failed the alignment check, and both cells were
+   setup SKIPs with no DMA issued. PSPSDK's enum stops at PSP_SMEM_Addr. */
+#define DMAC_SIZE_SMEM_HIGH_ALIGNED 4
 
 #if defined(DMAC_SIZE_REQUEST)
+/* A single-size launch also takes 2, 4 or 8 MiB (#303's large transfers): the
+   maintainer's 2026-12-01 safety plan allows copies of 1 to 8 MiB with both
+   spans in partition-2 blocks this probe owns. The full matrix stays as it is. */
 #if DMAC_SIZE_REQUEST != 0x0000bfffu && DMAC_SIZE_REQUEST != 0x0000c000u && \
     DMAC_SIZE_REQUEST != 0x0000c001u && DMAC_SIZE_REQUEST != 0x0000d000u && \
     DMAC_SIZE_REQUEST != 0x0000f000u && DMAC_SIZE_REQUEST != 0x0000ffffu && \
-    DMAC_SIZE_REQUEST != 0x00010000u && DMAC_SIZE_REQUEST != 0x00100000u
+    DMAC_SIZE_REQUEST != 0x00010000u && DMAC_SIZE_REQUEST != 0x00100000u && \
+    DMAC_SIZE_REQUEST != 0x00200000u && DMAC_SIZE_REQUEST != 0x00400000u && \
+    DMAC_SIZE_REQUEST != 0x00800000u
 #error DMAC_SIZE_REQUEST must be one of the supported matrix sizes
 #endif
 static const uint32_t dmac_size_requests[] = { DMAC_SIZE_REQUEST };
@@ -1562,6 +1573,14 @@ struct dmac_size_buffer {
     uint8_t *data;
     uint32_t allocation_bytes;
 };
+
+/* The copied pattern: bytes 0x10..0x4f (never a sentinel or guard byte). Byte
+   k of each 4-byte word holds 6-bit field k of the word's index, so every word
+   of a span up to 64 MiB is unique and a word copied to any other place reads
+   as wrong (a 64-byte cycle could not tell at #303's sizes). */
+static uint8_t dmac_size_pattern(uint32_t offset) {
+    return dmac_pattern((offset >> 2) >> (6u * (offset & 3u)));
+}
 
 static void dmac_size_cache_sync(void *address, uint32_t size) {
     sceKernelDcacheWritebackRange(address, size);
@@ -1591,7 +1610,8 @@ static int dmac_size_allocate_buffer(struct dmac_size_buffer *buffer,
     }
 
     const SceUID block_uid = sceKernelAllocPartitionMemory(
-        DMAC_SIZE_PARTITION, name, PSP_SMEM_High, allocation_bytes, NULL);
+        DMAC_SIZE_PARTITION, name, DMAC_SIZE_SMEM_HIGH_ALIGNED, allocation_bytes,
+        (void *)(uintptr_t)DMAC_SIZE_ALIGNMENT);
     if (block_uid < 0) {
         *failure = (uint32_t)block_uid;
         return 0;
@@ -1644,7 +1664,7 @@ static void dmac_size_reset_source(struct dmac_size_buffer *source,
                                    uint32_t requested) {
     memset(source->head, DMAC_SIZE_SRC_GUARD_BEFORE, DMAC_SIZE_REDZONE_BYTES);
     for (uint32_t offset = 0; offset < requested; ++offset) {
-        source->data[offset] = dmac_pattern(offset);
+        source->data[offset] = dmac_size_pattern(offset);
     }
     memset(source->data + requested, DMAC_SIZE_SRC_GUARD_AFTER,
            source->allocation_bytes - DMAC_SIZE_REDZONE_BYTES - requested);
@@ -1661,7 +1681,7 @@ static void dmac_size_reset_destination(struct dmac_size_buffer *destination,
 
 static uint32_t dmac_size_prefix(const uint8_t *destination, uint32_t requested) {
     uint32_t offset = 0;
-    while (offset < requested && destination[offset] == dmac_pattern(offset)) ++offset;
+    while (offset < requested && destination[offset] == dmac_size_pattern(offset)) ++offset;
     return offset;
 }
 
@@ -1679,7 +1699,7 @@ static uint32_t dmac_size_source_mutations(const struct dmac_size_buffer *source
                                            uint32_t requested) {
     uint32_t count = 0;
     for (uint32_t offset = 0; offset < requested; ++offset) {
-        if (source->data[offset] != dmac_pattern(offset)) ++count;
+        if (source->data[offset] != dmac_size_pattern(offset)) ++count;
     }
     return count;
 }

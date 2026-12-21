@@ -50,8 +50,13 @@ PlayerUiAction player_ui_screen_rebuild(NkUi *ui, const PlayerUiRebuildModel *mo
                                      NK_UI_SPACE_3);
         row.padding_top = NK_UI_SPACE_1;
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+            /* With another old version offered below, "Rebuild all" would promise more than
+               this button queues: each game's current version only (#5053). */
             if (nk_ui_button(ui, PLAYER_UI_ID_REBUILD_PRIMARY,
-                             launch ? NK_UI_STR(REBUILD_REBUILD_NOW) : NK_UI_STR(REBUILD_REBUILD_ALL), NK_UI_BUTTON_PRIMARY)) {
+                             launch ? NK_UI_STR(REBUILD_REBUILD_NOW)
+                             : model->offer_others ? NK_UI_STR(REBUILD_REBUILD_CURRENT)
+                                                   : NK_UI_STR(REBUILD_REBUILD_ALL),
+                             NK_UI_BUTTON_PRIMARY)) {
                 result = action(PLAYER_UI_ACTION_REBUILD, 0u,
                                 (PlayerUiPrimaryAction)primary);
             }

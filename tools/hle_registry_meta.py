@@ -682,11 +682,26 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "host HLE player; the pts is the displaypts of the last picture the video getter delivered, written as one 32-bit word; a NULL or unwritable output once a picture exists (the hardware run crashes) and a player that scePsmfPlayerStop returned to standby after playing are not measured and stop the run by name",
     },
-    # The licensee key is recorded for sceNpDrmEdataSetupKey, which stays refused: no key
-    # material ships with the project and nothing decrypts.
+    # The licensee key is recorded for sceNpDrmEdataSetupKey, which needs it set before it opens
+    # a PSP-EDAT file (#5124); the data's own version key comes from the file.
     "h_NpDrmSetLicenseeKey": {
         "status": "partial",
-        "limitation": "records the 16-byte key and returns 0; the 0x80550902 refusal of a null or unreadable key follows PPSSPP and is not hardware measured; the key is never used because sceNpDrmEdataSetupKey is refused",
+        "limitation": "records the 16-byte key and returns 0; the 0x80550902 refusal of a null or unreadable key follows PPSSPP and is not hardware measured; sceNpDrmEdataSetupKey only checks that a key was set, as PPSSPP does, and does not decrypt with its bytes",
+    },
+    "h_NpDrmEdataSetupKey": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_npdrm_edata_setup",
+            "tests/native/test_fuzz_parsers.c:test_fuzz_edata",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured (#5124): decrypts a PSP-EDAT data file in memory from the game's own disc member or a read-only Memory Stick file, with the version key taken from the PGD's MAC_70; a file without the PSP-EDAT magic returns 0 unchanged; an EDAT before sceNpDrmSetLicenseeKey returns 0x80550901; console-bound PGD, an EDAT that wraps no PGD, another source and every damaged header stop by name with 0x80510204",
+    },
+    "h_NpDrmEdataGetDataSize": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_npdrm_edata_setup",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured (#5124): sceIoIoctl 0x04100010, the decrypted size after sceNpDrmEdataSetupKey and the stored size of a plain file",
     },
     "h_NpDrmClearLicenseeKey": {
         "status": "partial",
