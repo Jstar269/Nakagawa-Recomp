@@ -1296,23 +1296,23 @@ static void test_download(void) {
     memset(&net, 0, sizeof(net));
     release.has_checksum = false;
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_CHECKSUM_MISSING") == 0 && net.request_count == 0);
     assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
     release.has_checksum = true;
     release.has_signature = false;
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_SIGNATURE_MISSING") == 0 && net.request_count == 0);
     release.has_signature = true;
     release.has_signature_pq = false;   /* signed the classic way only */
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_SIGNATURE_MISSING") == 0 && net.request_count == 0);
     assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
     release.has_signature_pq = true;
     assert(!nk_update_download(fake_open, &net, &release, NULL, downloads, NULL, NULL, zip,
-                               sizeof(zip), &error));
+                               sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_NO_SIGNING_KEY") == 0 && net.request_count == 0);
     assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
 
@@ -1325,8 +1325,10 @@ static void test_download(void) {
     add_answer(&net, release.zip_url, "hello", 5);
     net.answers[3].final_url = "https://release-assets.githubusercontent.com/asset";
     {
+        char authenticated[65];
         bool ok = nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
-                                     NULL, zip, sizeof(zip), &error);
+                                     NULL, zip, sizeof(zip), authenticated, &error);
+        assert(strcmp(authenticated, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824") == 0);
         assert(net.request_count == 4);
         assert(strcmp(net.requested[0], release.checksum_url) == 0);
         assert(strcmp(net.requested[1], release.signature_url) == 0);
@@ -1354,7 +1356,7 @@ static void test_download(void) {
     add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
     add_answer(&net, release.zip_url, "hello", 5);
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0 && net.request_count == 3);
     assert(zip[0] == '\0');
     /* A good .minisig beside a .minisig2 over another checksum file: stop before the
@@ -1365,7 +1367,7 @@ static void test_download(void) {
     add_answer(&net, release.signature_pq_url, wrong_sig2, strlen(wrong_sig2));
     add_answer(&net, release.zip_url, "hello", 5);
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0 && net.request_count == 3);
     assert(zip[0] == '\0');
 
@@ -1383,7 +1385,7 @@ static void test_download(void) {
         add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
         add_answer(&net, release.zip_url, "hello", 5);
         assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                                   zip, sizeof(zip), &error));
+                                   zip, sizeof(zip), NULL, &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_UNKNOWN_KEY") == 0 && net.request_count == 3);
         memset(&net, 0, sizeof(net));
         add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
@@ -1391,7 +1393,7 @@ static void test_download(void) {
         add_answer(&net, release.signature_pq_url, stranger_sig2, strlen(stranger_sig2));
         add_answer(&net, release.zip_url, "hello", 5);
         assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                                   zip, sizeof(zip), &error));
+                                   zip, sizeof(zip), NULL, &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_UNKNOWN_KEY") == 0 && net.request_count == 3);
         assert(zip[0] == '\0');
     }
@@ -1401,7 +1403,7 @@ static void test_download(void) {
     add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
     add_answer(&net, release.zip_url, "hello", 5);
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && net.request_count == 2);
 
     /* A .minisig larger than any signature: refused unread. */
@@ -1413,7 +1415,7 @@ static void test_download(void) {
         add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
         add_answer(&net, release.signature_url, huge, size);
         assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                                   zip, sizeof(zip), &error));
+                                   zip, sizeof(zip), NULL, &error));
         assert(strcmp(error.code, "UPDATE_ANSWER_TOO_LARGE") == 0 && net.request_count == 2);
         free(huge);
     }
@@ -1424,7 +1426,7 @@ static void test_download(void) {
     add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
     add_answer(&net, release.zip_url, "hello", 5);
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && net.request_count == 3);
     assert(strcmp(net.requested[2], release.signature_pq_url) == 0 && zip[0] == '\0');
 
@@ -1439,7 +1441,7 @@ static void test_download(void) {
         add_answer(&net, release.signature_pq_url, huge, size);
         add_answer(&net, release.zip_url, "hello", 5);
         assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                                   zip, sizeof(zip), &error));
+                                   zip, sizeof(zip), NULL, &error));
         assert(strcmp(error.code, "UPDATE_ANSWER_TOO_LARGE") == 0 && net.request_count == 3);
         free(huge);
     }
@@ -1452,7 +1454,7 @@ static void test_download(void) {
     add_answer(&net, release.signature_pq_url, wrong_sig2, strlen(wrong_sig2));
     add_answer(&net, release.zip_url, "hello", 5);
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0);
     assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
     {
@@ -1466,7 +1468,7 @@ static void test_download(void) {
     add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
     net.answers[0].final_url = "https://example.com/sums";
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 1);
     /* The signature redirected off GitHub: stop before the ZIP. */
     memset(&net, 0, sizeof(net));
@@ -1474,7 +1476,7 @@ static void test_download(void) {
     add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
     net.answers[1].final_url = "https://example.com/sig";
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 2);
     /* The .minisig2 redirected off GitHub: stop before the ZIP. */
     memset(&net, 0, sizeof(net));
@@ -1484,7 +1486,7 @@ static void test_download(void) {
     add_answer(&net, release.zip_url, "hello", 5);
     net.answers[2].final_url = "https://example.com/sig2";
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 3);
     assert(zip[0] == '\0');
 
@@ -1500,7 +1502,7 @@ static void test_download(void) {
             add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
             net.answers[0].final_url = disguised[i];
             assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
-                                       NULL, zip, sizeof(zip), &error));
+                                       NULL, zip, sizeof(zip), NULL, &error));
             assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 1);
             memset(&net, 0, sizeof(net));
             add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
@@ -1509,7 +1511,7 @@ static void test_download(void) {
             add_answer(&net, release.zip_url, "hello", 5);
             net.answers[3].final_url = disguised[i];
             assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
-                                       NULL, zip, sizeof(zip), &error));
+                                       NULL, zip, sizeof(zip), NULL, &error));
             assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 4);
             assert(zip[0] == '\0');
             assert_nothing_left(expected_zip);
@@ -1539,7 +1541,7 @@ static void test_download(void) {
             net.answers[3].misdeclared = wrong_size[i].misdeclared;
             net.answers[3].declared_length = wrong_size[i].declared_length;
             assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
-                                       NULL, zip, sizeof(zip), &error));
+                                       NULL, zip, sizeof(zip), NULL, &error));
             assert(strcmp(error.code, "UPDATE_INCOMPLETE_DOWNLOAD") == 0);
             assert(strcmp(error.title, "Download incomplete") == 0);
             assert(zip[0] == '\0');
@@ -1556,7 +1558,7 @@ static void test_download(void) {
         add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
         add_answer(&net, release.zip_url, "hello", 5);
         assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads,
-                                   stop_download, &calls, zip, sizeof(zip), &error));
+                                   stop_download, &calls, zip, sizeof(zip), NULL, &error));
         assert(calls == 1);
         assert(strcmp(error.code, "UPDATE_DOWNLOAD_CANCELLED") == 0);
         assert(zip[0] == '\0');
@@ -1566,7 +1568,7 @@ static void test_download(void) {
     /* Offline at the checksum: the clear offline card. */
     memset(&net, 0, sizeof(net));
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
     printf("[UPDATE_CHECK_TEST] download verification: PASS\n");
 }
@@ -2018,14 +2020,14 @@ static void test_redirect_rule(void) {
         script_hop(&script, 302, ASSET_HOST "zip", NULL);
         script_hop(&script, 200, NULL, "hello");
         assert(nk_update_download(following_open, &script, &release, &signer.keys, downloads,
-                                  NULL, NULL, zip, sizeof(zip), &error));
+                                  NULL, NULL, zip, sizeof(zip), NULL, &error));
         assert(strcmp(zip, expected_zip) == 0 && script.requests == 6);
         assert(script.closed == script.opened);
         (void)nk_remove_utf8(expected_zip);
         memset(&script, 0, sizeof(script));
         script_hop(&script, 302, "https://example.com/checksum", NULL);
         assert(!nk_update_download(following_open, &script, &release, &signer.keys, downloads,
-                                   NULL, NULL, zip, sizeof(zip), &error));
+                                   NULL, NULL, zip, sizeof(zip), NULL, &error));
         assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0);
         assert(script.requests == 1 && script.closed == 1);
         assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
@@ -2171,13 +2173,13 @@ static void test_install_folder(void) {
         snprintf(log_path, sizeof(log_path), "%s%cinstall.log", native_test_get_root(), sep);
 #if defined(_WIN32) || defined(_WIN64)
         /* An existing folder is never written into. */
-        assert(!nk_update_install("missing.zip", install, log_path, &error));
+        assert(!nk_update_install("missing.zip", install, log_path, NULL, &error));
         assert(strcmp(error.code, "UPDATE_INSTALL_EXISTS") == 0);
         assert(nk_platform_file_exists(marker));
         /* The launcher offers the download exactly where install works. */
         assert(nk_update_install_supported());
 #else
-        assert(!nk_update_install("missing.zip", install, log_path, &error));
+        assert(!nk_update_install("missing.zip", install, log_path, NULL, &error));
         assert(strcmp(error.code, "UPDATE_PLATFORM_UNSUPPORTED") == 0);
         assert(!nk_update_install_supported());
 #endif
@@ -2209,6 +2211,8 @@ static void test_android_install_outcomes(void) {
         snprintf(error.code, sizeof(error.code), "STALE");
         assert(nk_update_android_install_outcome(cases[i].outcome, &error) == cases[i].ok);
         assert(strcmp(error.code, cases[i].code) == 0);
+        assert(error.retry_install == (cases[i].outcome == NK_ANDROID_UPDATE_NEEDS_PERMISSION ||
+                                       cases[i].outcome == NK_ANDROID_UPDATE_CANCELLED));
         assert(cases[i].ok ? error.message[0] == '\0' : error.message[0] != '\0');
         assert(cases[i].ok ? error.title[0] == '\0' : error.title[0] != '\0');
     }
@@ -2358,14 +2362,14 @@ static void test_interrupted_install_staging(void) {
                  native_test_get_root(), sep);
         snprintf(log_path, sizeof(log_path), "%s%cinstall-retry.log", native_test_get_root(), sep);
         assert(nk_update_claim_staging(staging, &error));
-        assert(!nk_update_install("missing.zip", target, log_path, &error));
+        assert(!nk_update_install("missing.zip", target, log_path, NULL, &error));
         assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
         assert(nk_platform_path_missing(staging));
         assert(nk_platform_path_missing(target));
         /* An unmarked folder still stops it, untouched. */
         assert(nk_platform_mkdir_p(staging));
         write_file(theirs);
-        assert(!nk_update_install("missing.zip", target, log_path, &error));
+        assert(!nk_update_install("missing.zip", target, log_path, NULL, &error));
         assert(strcmp(error.code, "UPDATE_INSTALL_LEFTOVER") == 0);
         assert(nk_platform_file_exists(theirs));
         assert(nk_platform_remove_tree(staging, NULL));
@@ -2440,7 +2444,7 @@ static void test_install_listed_names(void) {
     snprintf(log_path, sizeof(log_path), "%s%cinstall-names.log", native_test_get_root(), sep);
 
     write_release_archive(archive, NULL);
-    assert(nk_update_install(archive, target, log_path, &error));
+    assert(nk_update_install(archive, target, log_path, NULL, &error));
     assert(error.code[0] == '\0');
     assert(nk_platform_file_exists(notes));
     assert(nk_platform_remove_tree(target, NULL));
@@ -2448,7 +2452,7 @@ static void test_install_listed_names(void) {
     write_release_archive(archive,
                           "0000000000000000000000000000000000000000000000000000000000000000"
                           "  licenses/../SHA256SUMS.txt\r\n");
-    assert(!nk_update_install(archive, target, log_path, &error));
+    assert(!nk_update_install(archive, target, log_path, NULL, &error));
     assert(strcmp(error.code, "UPDATE_INSTALL_INCOMPLETE") == 0);
     assert(strstr(error.message, "licenses/../SHA256SUMS.txt") != NULL);
     assert(nk_platform_path_missing(target));
@@ -2457,7 +2461,7 @@ static void test_install_listed_names(void) {
     memcpy(long_line, "0000000000000000000000000000000000000000000000000000000000000000  ", 66);
     memcpy(long_line + sizeof(long_line) - 3, "\r\n", 3);
     write_release_archive(archive, long_line);
-    assert(!nk_update_install(archive, target, log_path, &error));
+    assert(!nk_update_install(archive, target, log_path, NULL, &error));
     assert(strcmp(error.code, "UPDATE_INSTALL_PATH") == 0);
     assert(strstr(error.message, "too long") != NULL);
     assert(strstr(error.message, "SHA256SUMS.txt") == NULL);

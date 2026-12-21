@@ -18104,6 +18104,53 @@ static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const 
    after Install the page names the data folder and the step to take, and never says the
    data carries over. The per-user copy's text is unchanged. The checks look for single
    words: the text wraps, and each line is a run of its own. */
+static void test_android_update_retry_card(void) {
+    static const struct { const char *title; const char *body; } cases[] = {
+        {NK_UI_STR(UPDATE_INSTALL_PERMISSION_TITLE), NK_UI_STR(UPDATE_INSTALL_PERMISSION_BODY)},
+        {NK_UI_STR(UPDATE_INSTALL_CANCELLED_TITLE), NK_UI_STR(UPDATE_INSTALL_CANCELLED_BODY)},
+    };
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "Android update retry creates its screen");
+        if (!ui) return;
+        set_test_viewport(ui, 1280, 800);
+        PlayerUiSettingsModel model = {0};
+        model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES;
+        model.host = NK_HOST_ANDROID;
+        model.current_version = "0.0.5";
+        model.update_version = "0.0.6";
+        model.update_step = PLAYER_UI_UPDATE_DOWNLOADED;
+        model.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
+        model.update_error_title = cases[i].title;
+        model.update_error_message = cases[i].body;
+        model.logical_width = 1280.0f;
+        model.logical_height = 800.0f;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_settings(ui, &model);
+            (void)nk_ui_end(ui);
+        }
+        char dump[24000];
+        CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u && strstr(dump, cases[i].title) &&
+              strstr(dump, i == 0 ? "choose Install again." : "Choose Install to try again."),
+              "Android update retry shows its distinct outcome and Install instructions");
+        NkUiEvent activate = {0};
+        activate.type = NK_UI_EV_ACTIVATE;
+        activate.down = true;
+        nk_ui_focus(ui, PLAYER_UI_ID_UPDATE_INSTALL);
+        nk_ui_push_event(ui, &activate);
+        nk_ui_begin(ui, 0.0);
+        CHECK(settings_op_is(player_ui_screen_settings(ui, &model), PLAYER_UI_SETTINGS_INSTALL_UPDATE),
+              "Android update retry activates Install on the retained download");
+        (void)nk_ui_end(ui);
+        nk_ui_destroy(ui);
+    }
+}
+
 static void test_update_page_names_the_data_that_stays(void) {
     static char dump[CASE_DUMP_CAP];
     static const char folder[] = "E:/Games/nakagawa_recomp-0.0.6-windows-x64";
@@ -18859,6 +18906,7 @@ int main(int argc, char **argv) {
     test_cheats_lead_bounds_the_file_name();
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();
+    test_android_update_retry_card();
     test_update_page_names_the_data_that_stays();
     test_update_page_shows_a_long_data_folder_whole();
     test_wizard_refused_pick_is_not_chosen();

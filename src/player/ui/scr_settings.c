@@ -616,6 +616,8 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
     const char *version = safe_text(model->update_version, "");
     /* Android installs through its own installer: no folder to open, nothing unpacked. */
     const bool device = !player_ui_host_is_pc(model->host);
+    const bool retry_install = device && step == PLAYER_UI_UPDATE_DOWNLOADED &&
+                               model->update_error_title && model->update_error_title[0];
     bool busy = step == PLAYER_UI_UPDATE_CHECKING || step == PLAYER_UI_UPDATE_DOWNLOADING ||
                 step == PLAYER_UI_UPDATE_INSTALLING;
     char lead[192];
@@ -641,8 +643,13 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
             (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_UPDATE_DOWNLOADING_FORMAT), version);
             break;
         case PLAYER_UI_UPDATE_DOWNLOADED:
-            (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_UPDATE_VERIFIED_FORMAT), version);
-            lead_rgba = theme->ready;
+            if (retry_install) {
+                (void)snprintf(lead, sizeof(lead), "%s", model->update_error_title);
+                lead_rgba = theme->warning;
+            } else {
+                (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_UPDATE_VERIFIED_FORMAT), version);
+                lead_rgba = theme->ready;
+            }
             break;
         case PLAYER_UI_UPDATE_INSTALLING:
             (void)snprintf(lead, sizeof(lead),
@@ -742,8 +749,9 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                 settings_shorten_words(ui, safe_text(model->update_folder, NK_UI_STR(SETTINGS_THE_DOWNLOADS_FOLDER)),
                                        folder, sizeof(folder), 72u);
                 if (device) {
-                    (void)snprintf(summary, sizeof(summary), "%s",
-                                   NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_DEVICE));
+                    (void)snprintf(summary, sizeof(summary), "%s", retry_install
+                                   ? safe_text(model->update_error_message, "")
+                                   : NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_DEVICE));
                 } else {
                     (void)snprintf(summary, sizeof(summary),
                                    NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT), folder);

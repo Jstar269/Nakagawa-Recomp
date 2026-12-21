@@ -126,6 +126,7 @@ typedef struct {
     char code[48];
     char title[96];
     char message[512];
+    bool retry_install;  /* Android kept the verified download available for Install. */
 } NkUpdateError;
 
 typedef struct {
@@ -225,13 +226,14 @@ bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
 /* Downloads the release's file for its target (release->zip_name) into downloads_dir and
    verifies it: the checksum file and its two signatures first (nk_update_expected_sha256,
    with keys; NULL asks for nothing and fails with UPDATE_NO_SIGNING_KEY), then the file.
-   On success out_zip_path names the verified file; on any failure nothing is left behind.
+   On success out_zip_path names the verified file and out_sha256, if supplied, gets the
+   authenticated digest. The digest output stays empty on failure.
    progress may cancel by returning false. */
 bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,
                         void *progress_context, char *out_zip_path, size_t out_zip_path_size,
-                        NkUpdateError *error);
+                        char out_sha256[65], NkUpdateError *error);
 
 /* The folder Install unpacks zip_name into: beside the running version's folder
    when the player runs from a release ZIP's bin folder (exe_dir), otherwise in
@@ -267,10 +269,11 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
    place. Until that rename the running version's folder is untouched, so an interrupted
    install leaves it working. log_path takes the unpacker's output. Windows only
    (Windows' own tar.exe unpacks). On Android zip_path is the verified APK, which goes to the
-   system installer (nk_platform_android_install_update): Android asks the player to confirm,
+   system installer (nk_platform_android_install_update) after matching the staged APK to
+   expected_sha256. Android asks the player to confirm,
    and target_dir and log_path are not used. */
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
-                       NkUpdateError *error);
+                       const char *expected_sha256, NkUpdateError *error);
 /* Whether the running player was put in place by the Windows installer (Setup.exe):
    exe_dir is <install>/bin and Inno's uninstaller "unins000.exe" sits in <install>.
    Such a copy updates by running the new release's Setup.exe, which upgrades it in

@@ -7,7 +7,6 @@ import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
@@ -21,8 +20,11 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Settings > Updates' Install on Android (part 5 of #5102): hands an APK the player downloaded
@@ -52,13 +54,58 @@ final class AppUpdate {
     private static final String ACTION_STATUS =
             "io.github.jstar269.nakagawa.action.UPDATE_INSTALL_STATUS";
 
+    private static final class Attempt {
+        final int sessionId;
+        final ArrayBlockingQueue<Integer> answer = new ArrayBlockingQueue<>(1);
+
+        Attempt(int sessionId) {
+            this.sessionId = sessionId;
+        }
+    }
+
+    private static final AtomicReference<Attempt> activeAttempt = new AtomicReference<>();
+
     private AppUpdate() {
     }
 
-    /** Installs the APK at {@code path}; one of the constants above. Blocks until Android answers. */
-    static int install(String path) {
+    /** Receives only the explicit PackageInstaller callback for the active session. */
+    public static final class StatusReceiver extends BroadcastReceiver {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            Attempt attempt = activeAttempt.get();
+            if (!ACTION_STATUS.equals(intent.getAction()) || attempt == null
+                    || intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1) != attempt.sessionId) {
+                return;
+            }
+            int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+            if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                try {
+                    Intent confirm = confirmation(intent);
+                    if (confirm != null) {
+                        confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        context.startActivity(confirm);
+                        return;
+                    }
+                } catch (RuntimeException e) {
+                    Log.e(NakagawaHost.TAG, "UPDATE_INSTALL_CONFIRMATION_FAILED", e);
+                }
+            }
+            Log.i(NakagawaHost.TAG, "UPDATE_INSTALL_STATUS " + status + " "
+                    + intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+            // Stop accepting callbacks before waking the worker on a terminal answer.
+            if (activeAttempt.compareAndSet(attempt, null)) {
+                attempt.answer.offer(status == PackageInstaller.STATUS_SUCCESS ? INSTALLED
+                        : status == PackageInstaller.STATUS_FAILURE_ABORTED ? CANCELLED : FAILED);
+            }
+        }
+    }
+
+    /** Installs the APK matching the authenticated release digest. Blocks until Android answers. */
+    static int install(String path, String expectedSha256) {
         LauncherActivity launcher = LauncherActivity.current();
         if (launcher == null || path == null) return NO_WINDOW;
+        byte[] expected = parseSha256(expectedSha256);
+        if (expected == null) return FAILED;
         PackageManager packages = launcher.getPackageManager();
         String self = launcher.getPackageName();
         if (!sameApp(packages, self, path)) return NOT_THIS_APP;
@@ -68,43 +115,7 @@ final class AppUpdate {
             launcher.runOnUiThread(() -> launcher.startActivity(ask));
             return NEEDS_PERMISSION;
         }
-        LinkedBlockingQueue<Integer> answer = new LinkedBlockingQueue<>();
-        BroadcastReceiver receiver = new BroadcastReceiver() {
-            @Override
-            public void onReceive(Context context, Intent intent) {
-                int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS,
-                        PackageInstaller.STATUS_FAILURE);
-                if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-                    Intent confirm = confirmation(intent);
-                    if (confirm == null) {
-                        answer.offer(FAILED);
-                        return;
-                    }
-                    confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    context.startActivity(confirm);
-                    return;
-                }
-                Log.i(NakagawaHost.TAG, "UPDATE_INSTALL_STATUS " + status + " "
-                        + intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
-                answer.offer(status == PackageInstaller.STATUS_SUCCESS ? INSTALLED
-                        : status == PackageInstaller.STATUS_FAILURE_ABORTED ? CANCELLED : FAILED);
-            }
-        };
-        IntentFilter filter = new IntentFilter(ACTION_STATUS);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            launcher.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
-        } else {
-            launcher.registerReceiver(receiver, filter);
-        }
-        try {
-            if (!commit(launcher, packages, self, path)) return FAILED;
-            return answer.take();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return FAILED;
-        } finally {
-            launcher.unregisterReceiver(receiver);
-        }
+        return stageAndInstall(launcher, packages, self, path, expected);
     }
 
     /** Android's prompt, which the status carries while it waits for the player. */
@@ -115,9 +126,9 @@ final class AppUpdate {
                 : status.getParcelableExtra(Intent.EXTRA_INTENT);
     }
 
-    /** Writes the APK into a new install session and commits it; false when that failed. */
-    private static boolean commit(Context context, PackageManager packages, String self,
-                                  String path) {
+    /** Commits a fresh session only after its APK matches the authenticated digest. */
+    private static int stageAndInstall(Context context, PackageManager packages, String self,
+                                       String path, byte[] expected) {
         PackageInstaller installer = packages.getPackageInstaller();
         PackageInstaller.SessionParams params =
                 new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
@@ -131,26 +142,67 @@ final class AppUpdate {
             id = installer.createSession(params);
         } catch (IOException | RuntimeException e) {
             Log.e(NakagawaHost.TAG, "UPDATE_INSTALL_SESSION_FAILED", e);
-            return false;
+            return FAILED;
         }
-        try (PackageInstaller.Session session = installer.openSession(id)) {
-            try (InputStream in = new FileInputStream(path);
-                 OutputStream out = session.openWrite("nakagawa.apk", 0, -1)) {
-                byte[] buffer = new byte[65536];
-                for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
-                session.fsync(out);
+        Attempt attempt = new Attempt(id);
+        PendingIntent sender = null;
+        int result = FAILED;
+        try {
+            try (PackageInstaller.Session session = installer.openSession(id)) {
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                try (InputStream in = new FileInputStream(path);
+                     OutputStream out = session.openWrite("nakagawa.apk", 0, -1)) {
+                    byte[] buffer = new byte[65536];
+                    for (int n; (n = in.read(buffer)) > 0; ) {
+                        out.write(buffer, 0, n);
+                        digest.update(buffer, 0, n);
+                    }
+                    session.fsync(out);
+                }
+                if (!MessageDigest.isEqual(expected, digest.digest())) {
+                    Log.i(NakagawaHost.TAG, "UPDATE_INSTALL_HASH_MISMATCH");
+                    return FAILED;
+                }
+                if (!activeAttempt.compareAndSet(null, attempt)) return FAILED;
+                Intent status = new Intent(context, StatusReceiver.class).setAction(ACTION_STATUS)
+                        .setPackage(self);
+                // Only PackageInstaller gets the token. Its fill-in supplies the status extras.
+                int flags = PendingIntent.FLAG_CANCEL_CURRENT
+                        | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? PendingIntent.FLAG_MUTABLE : 0);
+                sender = PendingIntent.getBroadcast(context, id, status, flags);
+                session.commit(sender.getIntentSender());
             }
-            Intent status = new Intent(ACTION_STATUS).setPackage(self);
-            int flags = PendingIntent.FLAG_UPDATE_CURRENT
-                    | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? PendingIntent.FLAG_MUTABLE : 0);
-            PendingIntent sender = PendingIntent.getBroadcast(context, id, status, flags);
-            session.commit(sender.getIntentSender());
-            return true;
-        } catch (IOException | RuntimeException e) {
+            result = attempt.answer.take();
+            return result;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return FAILED;
+        } catch (IOException | NoSuchAlgorithmException | RuntimeException e) {
             Log.e(NakagawaHost.TAG, "UPDATE_INSTALL_SESSION_FAILED", e);
-            installer.abandonSession(id);
-            return false;
+            return FAILED;
+        } finally {
+            activeAttempt.compareAndSet(attempt, null);
+            if (sender != null) sender.cancel();
+            if (result == FAILED) {
+                try {
+                    installer.abandonSession(id);
+                } catch (RuntimeException e) {
+                    Log.e(NakagawaHost.TAG, "UPDATE_INSTALL_ABANDON_FAILED", e);
+                }
+            }
         }
+    }
+
+    private static byte[] parseSha256(String text) {
+        if (text == null || text.length() != 64) return null;
+        byte[] bytes = new byte[32];
+        for (int i = 0; i < bytes.length; i++) {
+            int high = Character.digit(text.charAt(2 * i), 16);
+            int low = Character.digit(text.charAt(2 * i + 1), 16);
+            if (high < 0 || low < 0) return null;
+            bytes[i] = (byte) ((high << 4) | low);
+        }
+        return bytes;
     }
 
     /** Whether the APK at {@code path} is this app, signed with the installed copy's certificate. */

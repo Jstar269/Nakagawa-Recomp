@@ -3644,19 +3644,248 @@ class AndroidHttpsGetTests(unittest.TestCase):
     def test_the_installer_checks_the_signer_and_leaves_the_choice_to_the_player(self) -> None:
         """AppUpdate (#5102 part 5) refuses an APK not signed like this app before it opens a
         session, asks for install permission instead of assuming it, and always lets Android's own
-        prompt ask the player; its status receiver is not reachable from other apps."""
+        prompt ask the player."""
         source = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/AppUpdate.java").read_text(
             encoding="utf-8")
-        install = source[source.index("static int install("):source.index("private static boolean commit(")]
-        self.assertLess(install.index("sameApp(packages, self, path)"), install.index("commit(launcher"))
-        self.assertLess(install.index("canRequestPackageInstalls()"), install.index("commit(launcher"))
-        self.assertIn("STATUS_PENDING_USER_ACTION", install)
-        self.assertIn("Context.RECEIVER_NOT_EXPORTED", install)
+        install = source[source.index("static int install("):source.index("private static Intent confirmation(")]
+        self.assertLess(install.index("sameApp(packages, self, path)"), install.index("stageAndInstall(launcher"))
+        self.assertLess(install.index("canRequestPackageInstalls()"), install.index("stageAndInstall(launcher"))
+        self.assertIn("STATUS_PENDING_USER_ACTION", source)
         self.assertIn("setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)", source)
         self.assertNotIn("INSTALL_PACKAGES\"", source)
         posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
         self.assertIn('FindClass(env, "io/github/jstar269/nakagawa/AppUpdate")', posix)
-        self.assertIn("static int install(String path) {", source)
+        self.assertIn('"install", "(Ljava/lang/String;Ljava/lang/String;)I"', posix)
+        self.assertIn("static int install(String path, String expectedSha256) {", source)
+
+
+
+# Minimal platform doubles for the production AppUpdate worker. The installer owns the staging
+# stream and sends its scripted callbacks through the PendingIntent supplied at commit.
+_APP_UPDATE_STUBS = {
+    "android/app/PendingIntent": """
+        import android.content.*;
+        public class PendingIntent {
+            public static final int FLAG_UPDATE_CURRENT = 1, FLAG_MUTABLE = 2, FLAG_CANCEL_CURRENT = 4;
+            private final IntentSender sender;
+            private PendingIntent(Context c, Intent i) { sender = new IntentSender(c, i); }
+            public static PendingIntent getBroadcast(Context c, int id, Intent i, int flags) {
+                return new PendingIntent(c, i);
+            }
+            public IntentSender getIntentSender() { return sender; }
+            public void cancel() {}
+        }""",
+    "android/content/Context": """
+        public class Context {
+            public static final int RECEIVER_NOT_EXPORTED = 4;
+            private BroadcastReceiver receiver;
+            public void registerReceiver(BroadcastReceiver r, IntentFilter f) { receiver = r; }
+            public void registerReceiver(BroadcastReceiver r, IntentFilter f, int flags) { receiver = r; }
+            public void unregisterReceiver(BroadcastReceiver r) {}
+            public void startActivity(Intent i) {}
+            public void deliver(Intent i) {
+                try {
+                    BroadcastReceiver r = i.component == null ? receiver :
+                        (BroadcastReceiver) i.component.getConstructor().newInstance();
+                    r.onReceive(this, i);
+                } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+            }
+        }""",
+    "android/content/BroadcastReceiver": """
+        public abstract class BroadcastReceiver {
+            public abstract void onReceive(Context c, Intent i);
+        }""",
+    "android/content/IntentFilter": "public class IntentFilter { public IntentFilter(String s) {} }",
+    "android/content/Intent": """
+        import android.net.Uri;
+        import java.util.HashMap;
+        public class Intent {
+            public static final String EXTRA_INTENT = "intent";
+            public static final int FLAG_ACTIVITY_NEW_TASK = 1;
+            private String action;
+            Class<?> component;
+            private final HashMap<String, Object> extras = new HashMap<>();
+            public Intent(String action) { this.action = action; }
+            public Intent(String action, Uri uri) { this(action); }
+            public Intent(Context c, Class<?> component) { this.component = component; }
+            public Intent setAction(String action) { this.action = action; return this; }
+            public String getAction() { return action; }
+            public Intent setPackage(String p) { return this; }
+            public Intent addFlags(int flags) { return this; }
+            public Intent putExtra(String key, int v) { extras.put(key, v); return this; }
+            public int getIntExtra(String key, int fallback) {
+                return extras.containsKey(key) ? (int) extras.get(key) : fallback;
+            }
+            public String getStringExtra(String key) { return (String) extras.get(key); }
+            public <T> T getParcelableExtra(String key, Class<T> type) { return type.cast(extras.get(key)); }
+            @SuppressWarnings("unchecked")
+            public <T> T getParcelableExtra(String key) { return (T) extras.get(key); }
+        }""",
+    "android/content/IntentSender": """
+        public class IntentSender {
+            public final Context context;
+            public final Intent target;
+            public IntentSender(Context c, Intent i) { context = c; target = i; }
+            public boolean isExplicit() { return target.component != null; }
+        }""",
+    "android/net/Uri": "public class Uri { public static Uri parse(String s) { return new Uri(); } }",
+    "android/os/Build": """
+        public class Build {
+            public static class VERSION { public static int SDK_INT; }
+            public static class VERSION_CODES { public static final int S = 31, TIRAMISU = 33; }
+        }""",
+    "android/provider/Settings": """
+        public class Settings {
+            public static final String ACTION_MANAGE_UNKNOWN_APP_SOURCES = "unknown_sources";
+        }""",
+    "android/util/Log": """
+        public class Log {
+            public static void i(String tag, String text) {}
+            public static void e(String tag, String text, Throwable error) {}
+        }""",
+    "android/content/pm/Signature": "public class Signature {}",
+    "android/content/pm/PackageInfo": """
+        public class PackageInfo {
+            public String packageName = "nakagawa";
+            public SigningInfo signingInfo = new SigningInfo();
+            public static class SigningInfo {
+                private static final Signature CERT = new Signature();
+                public Signature[] getApkContentsSigners() { return new Signature[]{CERT}; }
+            }
+        }""",
+    "android/content/pm/PackageManager": """
+        public class PackageManager {
+            public static final int GET_SIGNING_CERTIFICATES = 1;
+            public static class NameNotFoundException extends Exception {}
+            public PackageInfo getPackageArchiveInfo(String path, int flags) { return new PackageInfo(); }
+            public PackageInfo getPackageInfo(String name, int flags) throws NameNotFoundException {
+                return new PackageInfo();
+            }
+            public boolean canRequestPackageInstalls() { return true; }
+            public PackageInstaller getPackageInstaller() { return new PackageInstaller(); }
+        }""",
+    "android/content/pm/PackageInstaller": """
+        import android.content.*;
+        import java.io.*;
+        public class PackageInstaller {
+            public static final String EXTRA_STATUS = "status", EXTRA_STATUS_MESSAGE = "message",
+                EXTRA_SESSION_ID = "session";
+            public static final int STATUS_PENDING_USER_ACTION = -1, STATUS_SUCCESS = 0,
+                STATUS_FAILURE = 1, STATUS_FAILURE_ABORTED = 3;
+            public static boolean stale, explicit, abandoned;
+            public static int commits;
+            public int createSession(SessionParams params) throws IOException { return 21; }
+            public Session openSession(int id) throws IOException { return new Session(); }
+            public void abandonSession(int id) { abandoned = true; }
+            public static class SessionParams {
+                public static final int MODE_FULL_INSTALL = 1, USER_ACTION_REQUIRED = 1;
+                public SessionParams(int mode) {}
+                public void setAppPackageName(String name) {}
+                public void setRequireUserAction(int action) {}
+            }
+            public static class Session implements AutoCloseable {
+                public OutputStream openWrite(String name, long offset, long size) throws IOException {
+                    return new ByteArrayOutputStream();
+                }
+                public void fsync(OutputStream out) throws IOException {}
+                public void commit(IntentSender sender) {
+                    commits++;
+                    explicit = sender.isExplicit();
+                    if (stale) deliver(sender, 20, STATUS_SUCCESS);
+                    deliver(sender, 21, stale ? STATUS_FAILURE_ABORTED : STATUS_SUCCESS);
+                }
+                private void deliver(IntentSender sender, int id, int status) {
+                    sender.context.deliver(sender.target.putExtra(EXTRA_SESSION_ID, id)
+                        .putExtra(EXTRA_STATUS, status));
+                }
+                public void close() {}
+            }
+        }""",
+    "io/github/jstar269/nakagawa/LauncherActivity": """
+        import android.content.*;
+        import android.content.pm.PackageManager;
+        public class LauncherActivity extends Context {
+            public static LauncherActivity current() { return new LauncherActivity(); }
+            public PackageManager getPackageManager() { return new PackageManager(); }
+            public String getPackageName() { return "nakagawa"; }
+            public void runOnUiThread(Runnable r) { r.run(); }
+        }""",
+    "io/github/jstar269/nakagawa/NakagawaHost": """
+        class NakagawaHost { static final String TAG = "Nakagawa"; }""",
+    "io/github/jstar269/nakagawa/AppUpdateProbe": """
+        import android.content.pm.PackageInstaller;
+        import android.os.Build;
+        import java.lang.reflect.Method;
+        public class AppUpdateProbe {
+            public static void main(String[] args) throws Exception {
+                Build.VERSION.SDK_INT = Integer.parseInt(args[0]);
+                PackageInstaller.stale = args[3].equals("stale");
+                Method install = AppUpdate.class.getDeclaredMethods()[0];
+                for (Method method : AppUpdate.class.getDeclaredMethods()) {
+                    if (method.getName().equals("install")) install = method;
+                }
+                Object result = install.getParameterCount() == 1 ? install.invoke(null, args[1])
+                    : install.invoke(null, args[1], args[2]);
+                System.out.printf("result=%d commits=%d explicit=%s abandoned=%s%n", result,
+                    PackageInstaller.commits, PackageInstaller.explicit, PackageInstaller.abandoned);
+            }
+        }""",
+}
+
+
+class AndroidAppUpdateTests(unittest.TestCase):
+    """Run the real installer worker with scripted bytes and platform callbacks on a host JVM."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        javac = shutil.which("javac") or shutil.which(
+            "javac", path=str(Path(os.environ.get("JAVA_HOME", "")) / "bin"))
+        if not javac:
+            raise unittest.SkipTest("a JDK (javac) is required")
+        java = shutil.which("java", path=str(Path(javac).parent))
+        scratch = tempfile.TemporaryDirectory(prefix="nk-app-update-")
+        cls.addClassCleanup(scratch.cleanup)
+        cls.work = Path(scratch.name)
+        classes = cls.work / "classes"
+        sources = [ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/AppUpdate.java"]
+        for name, body in _APP_UPDATE_STUBS.items():
+            path = cls.work / (name + ".java")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"package {name.rsplit('/', 1)[0].replace('/', '.')};\n{body}",
+                            encoding="utf-8")
+            sources.append(path)
+        compiled = subprocess.run([javac, "-d", str(classes), "-encoding", "UTF-8", *map(str, sources)],
+                                  capture_output=True, text=True, timeout=90)
+        if compiled.returncode:
+            raise AssertionError(compiled.stderr)
+        cls.java = [cast_str(java), "-cp", str(classes), "io.github.jstar269.nakagawa.AppUpdateProbe"]
+
+    def _install(self, sdk: int, request: str, replace: bool = False) -> str:
+        apk = self.work / "update.apk"
+        apk.write_bytes(b"authenticated APK" * 8192)
+        digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+        if replace:
+            apk.write_bytes(b"substituted APK!!" * 8192)
+        return subprocess.run([*self.java, str(sdk), str(apk), digest, request],
+                              check=True, capture_output=True, text=True, timeout=15).stdout.strip()
+
+    def test_status_is_private_and_belongs_to_the_active_session(self) -> None:
+        for sdk in (29, 32, 33, 36):
+            with self.subTest(sdk=sdk):
+                self.assertEqual(self._install(sdk, "stale"),
+                                 "result=3 commits=1 explicit=true abandoned=false")
+        manifest = ET.parse(ANDROID / "app/src/main/AndroidManifest.xml")
+        receivers = manifest.findall("./application/receiver")
+        fields = "{http://schemas.android.com/apk/res/android}"
+        private_receiver = [r for r in receivers if r.get(fields + "name") == ".AppUpdate$StatusReceiver"]
+        self.assertEqual(len(private_receiver), 1)
+        self.assertEqual(private_receiver[0].get(fields + "exported"), "false")
+        self.assertIsNone(private_receiver[0].find("intent-filter"))
+
+    def test_changed_download_is_abandoned_before_commit(self) -> None:
+        self.assertEqual(self._install(29, "normal", replace=True),
+                         "result=4 commits=0 explicit=false abandoned=true")
+        self.assertIn("result=0 commits=1", self._install(29, "normal"))
 
 
 class AndroidTitleLibraryTests(unittest.TestCase):

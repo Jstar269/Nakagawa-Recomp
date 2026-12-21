@@ -1990,7 +1990,7 @@ static void android_https_load(JNIEnv *env) {
     if (https) (*env)->DeleteLocalRef(env, https);
     jclass update = (*env)->FindClass(env, "io/github/jstar269/nakagawa/AppUpdate");
     jmethodID install = update
-        ? (*env)->GetStaticMethodID(env, update, "install", "(Ljava/lang/String;)I") : NULL;
+        ? (*env)->GetStaticMethodID(env, update, "install", "(Ljava/lang/String;Ljava/lang/String;)I") : NULL;
     if (install) {
         s_android_update_class = (jclass)(*env)->NewGlobalRef(env, update);
         s_android_update_install = install;
@@ -2655,7 +2655,7 @@ bool nk_platform_android_https_read(NkAndroidHttps *answer, unsigned char *buffe
     return true;
 }
 
-int nk_platform_android_install_update(const char *apk_path) {
+int nk_platform_android_install_update(const char *apk_path, const char *expected_sha256) {
     bool attached = false;
     JNIEnv *env = s_android_update_class ? android_thread_env(&attached) : NULL;
     if (!env || !apk_path) {
@@ -2664,11 +2664,13 @@ int nk_platform_android_install_update(const char *apk_path) {
     }
     int result = NK_ANDROID_UPDATE_FAILED;
     jstring path = (*env)->NewStringUTF(env, apk_path);
-    if (path) {
+    jstring digest = path && expected_sha256 ? (*env)->NewStringUTF(env, expected_sha256) : NULL;
+    if (path && digest) {
         result = (int)(*env)->CallStaticIntMethod(env, s_android_update_class,
-                                                  s_android_update_install, path);
-        (*env)->DeleteLocalRef(env, path);
+                                                  s_android_update_install, path, digest);
     }
+    if (digest) (*env)->DeleteLocalRef(env, digest);
+    if (path) (*env)->DeleteLocalRef(env, path);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
         result = NK_ANDROID_UPDATE_FAILED;

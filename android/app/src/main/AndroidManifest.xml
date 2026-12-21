@@ -65,6 +65,11 @@
             </intent-filter>
         </activity>
 
+        <!-- PackageInstaller holds the explicit PendingIntent to this app-private receiver. -->
+        <receiver
+            android:name=".AppUpdate$StatusReceiver"
+            android:exported="false" />
+
         <!-- One title's runtime, in its own process, as the desktop runs one child process per
              title (src/core/nk_platform_posix.c, Android section). singleTask: a second start
              while a title runs brings that run to the front instead of starting another

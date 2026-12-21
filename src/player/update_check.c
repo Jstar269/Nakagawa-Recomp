@@ -956,7 +956,7 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,
                         void *progress_context, char *out_zip_path, size_t out_zip_path_size,
-                        NkUpdateError *error) {
+                        char out_sha256[65], NkUpdateError *error) {
     PackagePrerequisite item;
     char *checksum = NULL;
     size_t checksum_length = 0;
@@ -971,6 +971,7 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     int n;
     clear_error(error);
     if (out_zip_path && out_zip_path_size) out_zip_path[0] = '\0';
+    if (out_sha256) out_sha256[0] = '\0';
     if (!release || !downloads_dir || !out_zip_path || !release->has_zip) {
         set_error(error, "UPDATE_NO_WINDOWS_ZIP", NK_UI_STR(UPDATE_NO_WINDOWS_ZIP_TITLE),
                   NK_UI_STR(UPDATE_NO_WINDOWS_ZIP_BODY));
@@ -1043,6 +1044,7 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
         return false;
     }
     snprintf(out_zip_path, out_zip_path_size, "%s", destination);
+    if (out_sha256) memcpy(out_sha256, item.sha256, sizeof(item.sha256));
     return true;
 }
 
@@ -1320,6 +1322,10 @@ bool nk_update_install_supported(void) {
 
 bool nk_update_android_install_outcome(int outcome, NkUpdateError *error) {
     clear_error(error);
+    if (error) {
+        error->retry_install = outcome == NK_ANDROID_UPDATE_NEEDS_PERMISSION ||
+                               outcome == NK_ANDROID_UPDATE_CANCELLED;
+    }
     switch (outcome) {
         case NK_ANDROID_UPDATE_INSTALLED:
             return true;
@@ -1348,8 +1354,11 @@ bool nk_update_android_install_outcome(int outcome, NkUpdateError *error) {
 }
 
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
-                       NkUpdateError *error) {
+                       const char *expected_sha256, NkUpdateError *error) {
     clear_error(error);
+#ifndef __ANDROID__
+    (void)expected_sha256;
+#endif
 #if defined(_WIN32) || defined(_WIN64)
     char staging[NK_MAX_PATH];
     char staging_mark[NK_MAX_PATH];
@@ -1468,7 +1477,8 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
                   NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_DEVICE_BODY));
         return false;
     }
-    return nk_update_android_install_outcome(nk_platform_android_install_update(zip_path), error);
+    return nk_update_android_install_outcome(
+        nk_platform_android_install_update(zip_path, expected_sha256), error);
 #else
     (void)zip_path;
     (void)target_dir;

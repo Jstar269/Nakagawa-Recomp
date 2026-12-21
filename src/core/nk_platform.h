@@ -925,7 +925,7 @@ enum {
 };
 /* Android only, as above: hands the APK at apk_path to the system installer and waits for its
  * answer, one of the values above. On the update's own thread, never the UI's. */
-int nk_platform_android_install_update(const char *apk_path);
+int nk_platform_android_install_update(const char *apk_path, const char *expected_sha256);
 
 /* True when path resolves, symbolic links followed, to a regular file directly inside dir (not
  * in a folder below it): the rule nk_platform_spawn_tool applies on Android. Windows has no
