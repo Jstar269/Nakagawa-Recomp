@@ -14052,6 +14052,102 @@ static void test_remove_tools_waits_for_package_build(void) {
    Share libraries change report belongs to Build tools and cache and is shown once. A warning
    about the settings file is another notice: neither erases the other, and leaving the page
    clears only the first. */
+/* #4562, on every host: Settings > Notices leads with the likely cause for a record past the
+   player's limits and for a tools folder that links to a folder that cannot be found, and
+   Remove build tools takes such a link away instead of saying there was nothing to remove
+   (#4798, #4653). The build's own cards need the download, so the Windows test has those. */
+static void test_tools_cards_lead_with_cause_from_settings(void) {
+    const char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH];
+    char user[NK_MAX_PATH + 32];
+    char install[NK_MAX_PATH + 32];
+    char tools[NK_MAX_PATH + 64];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, NK_MAX_PATH - 64));
+    snprintf(root + strlen(root), 32, "%ctools-cards", sep);
+    if (nk_platform_dir_exists(root)) assert(test_remove_tree(root));
+    snprintf(user, sizeof(user), "%s%cuser", root, sep);
+    snprintf(install, sizeof(install), "%s%crelease%cbin", root, sep, sep);
+    snprintf(tools, sizeof(tools), "%s%cprerequisites", user, sep);
+    assert(nk_platform_mkdir_p(user));
+    write_bundle_state_file(root, "release/bin/tools/nk_cli.py", "# synthetic CLI\n");
+    write_bundle_state_file(root, "release/bin/assets/prereq_manifest.json",
+        "{\"schema_version\":1,\"total_download_bytes\":100,\"artifacts\":["
+        "{\"id\":\"gcc\",\"name\":\"Synthetic gcc\",\"version\":\"1\","
+        "\"url\":\"https://example.com/gcc.pkg.tar.zst\",\"allowed_hosts\":[\"example.com\"],"
+        "\"filename\":\"gcc.pkg.tar.zst\",\"size_bytes\":100,"
+        "\"sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\","
+        "\"license\":\"GPL-3.0-or-later\",\"status\":\"ready\"}]}");
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    nk_library_init(&app->library);
+    assert(strlen(user) < sizeof(app->runtime_root) && strlen(install) < sizeof(app->install_root));
+    memcpy(app->runtime_root, user, strlen(user) + 1u);
+    memcpy(app->install_root, install, strlen(install) + 1u);
+    nk_ps_set_env("NK_INSTALL_ROOT", NULL);
+
+    /* A record past what the player checks: every check finds it again, so the card points
+       to Remove build tools and says nothing about a drive. */
+    {
+        char many[8192];
+        size_t used = (size_t)snprintf(many, sizeof(many),
+            "{\"schema_version\":1,\"installed\":{\"gcc\":{\"version\":\"1\",\"notices\":[");
+        for (int i = 0; i < 65; ++i) {
+            used += (size_t)snprintf(many + used, sizeof(many) - used,
+                                     "%s\"notices/gcc/file%d\"", i ? "," : "", i);
+            assert(used < sizeof(many));
+        }
+        used += (size_t)snprintf(many + used, sizeof(many) - used, "]}}}");
+        assert(used < sizeof(many));
+        write_bundle_state_file(user, "prerequisites/installed.json", many);
+    }
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(!player_app_open_prerequisite_about(app));
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_UNCHECKED") == 0);
+    assert(strcmp(app->last_error.message,
+                  "Nakagawa can't check the list of installed build tools in the folder below, "
+                  "so it downloaded and changed nothing. Choose Remove build tools in Settings, "
+                  "then build a game.") == 0);
+    assert(strstr(app->last_error.details, "more files than the player checks"));
+    assert(player_error_retry_label(&app->last_error) == NULL);
+    /* Remove build tools is the way out the card names: it clears the record. */
+    player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
+    player_app_remove_prerequisites(app);
+    assert(strncmp(app->settings_result, "Build tools removed.", 20) == 0);
+    assert(!nk_platform_dir_exists(tools));
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* A link to a folder that is not there, as when its drive is not connected. The Windows
+       test makes the same card with a junction. */
+    {
+        char gone[NK_MAX_PATH + 64];
+        uint64_t size = 0;
+        snprintf(gone, sizeof(gone), "%s%cgone", root, sep);
+        assert(symlink(gone, tools) == 0);
+        player_app_set_view(app, VIEW_SETTINGS);
+        assert(!player_app_open_prerequisite_about(app));
+        assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+        assert(strcmp(app->last_error.message,
+                      "The build tools folder below links to a folder Nakagawa can't find. "
+                      "Connect the drive it is on, then open these notices again. If that "
+                      "folder is gone, choose Remove build tools in Settings.") == 0);
+        assert(strstr(app->last_error.details, "cannot be found; is its drive connected?"));
+        assert(player_error_retry_label(&app->last_error) == NULL);
+        /* The link is something to remove: it goes, and the notice says only the link went. */
+        player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
+        player_app_remove_prerequisites(app);
+        assert(strstr(app->settings_result, "Only the link was removed.") != NULL);
+        assert(nk_platform_inspect_entry(tools, &size) == NK_ENTRY_MISSING);
+        /* With the link gone there is nothing left, and the notice says that. */
+        player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
+        player_app_remove_prerequisites(app);
+        assert(strcmp(app->settings_result, "There are no downloaded build tools to remove.") == 0);
+    }
+#endif
+    free(app);
+    assert(test_remove_tree(root));
+    puts("[PLAYER_STATE_TEST] tools cards lead with the cause from Settings PASS");
+}
+
 static void test_build_cache_notices_have_one_owner(void) {
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
     assert(app != NULL);
@@ -14382,6 +14478,11 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
         assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_UNCHECKED") == 0);
         assert(strstr(app->last_error.details, expected_root));
         assert(strstr(app->last_error.details, "more files than the player checks"));
+        /* #4562: Remove build tools removes only the download, so a bundle's card keeps the
+           general advice and never names it. */
+        assert(strncmp(app->last_error.message, "Nakagawa couldn't finish checking the build tools",
+                       strlen("Nakagawa couldn't finish checking the build tools")) == 0);
+        assert(!strstr(app->last_error.message, "Remove build tools"));
         snprintf(path, sizeof(path), "%s%cnotices%ccpython-embed-amd64%cLICENSE.txt", prereqs,
                  sep, sep, sep);
         assert(nk_remove_utf8(path) == 0);
@@ -28373,6 +28474,7 @@ int main(int argc, char **argv) {
         assert(nk_platform_get_executable_path(self, sizeof(self)));
         test_tree_helpers_walk_a_deep_tree();
         test_build_cache_notices_have_one_owner();
+        test_tools_cards_lead_with_cause_from_settings();
         test_bundled_prerequisite_build(self);
         test_release_install_build_starts_no_outside_python(self);
         test_semicolon_data_folder_downloaded_tools_refused(self);
@@ -28622,6 +28724,7 @@ int main(int argc, char **argv) {
     test_package_build_lifecycle(self_executable);
     test_remove_tools_waits_for_package_build();
     test_build_cache_notices_have_one_owner();
+    test_tools_cards_lead_with_cause_from_settings();
     test_bundled_prerequisite_build(self_executable);
     test_release_install_build_starts_no_outside_python(self_executable);
     test_semicolon_data_folder_downloaded_tools_refused(self_executable);

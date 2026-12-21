@@ -10062,9 +10062,14 @@ static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status,
             ? "The build tools folder below links to a folder Nakagawa can't find. Connect the "
               "drive it is on, then open these notices again. If that folder is gone, choose "
               "Remove build tools in Settings."
-            : "The build tools folder below links to a folder Nakagawa can't find. Connect the "
+            : retry_build
+            ? "The build tools folder below links to a folder Nakagawa can't find. Connect the "
               "drive it is on, then choose Try again. If that folder is gone, choose Remove "
-              "build tools in Settings.";
+              "build tools in Settings."
+            /* A build for Android offers no Try again, so the card names none. */
+            : "The build tools folder below links to a folder Nakagawa can't find. Connect the "
+              "drive it is on, then build the game again. If that folder is gone, choose "
+              "Remove build tools in Settings.";
     } else if (unchecked) {
         message = settings
             ? "Nakagawa couldn't finish checking the build tools in the folder below, so it "
