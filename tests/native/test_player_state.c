@@ -17299,7 +17299,8 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
         write_binary_file(other_path, pbp, pbp_len);
         free(pbp);
         psn_test_refused(other_path, "MALFORMED_INPUT", "holds an encrypted program");
-        /* The way out names a disc image in any accepted format, not only .iso (#5281). */
+        /* The refusal names no .iso (#5281), and this homebrew refusal gives no advice
+           meant for UMD games. */
         {
             PlayerPsnPackage refused_package;
             char refused_code[64];
@@ -17307,8 +17308,8 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
             assert(!player_psn_package_inspect(other_path, &refused_package, refused_code,
                                                sizeof(refused_code), refused_message,
                                                sizeof(refused_message)));
-            assert(strstr(refused_message, "add a disc image of the game instead.") != NULL);
             assert(strstr(refused_message, ".iso") == NULL);
+            assert(strstr(refused_message, "UMD") == NULL);
         }
 
         memset(encrypted, 0x5A, sizeof(encrypted));

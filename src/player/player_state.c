@@ -15969,8 +15969,7 @@ static void player_homebrew_decrypt_refused(const char *label, const NkPbpHomebr
             ctx->message);
     player_psn_result(code, code_size, status, message, message_size,
                       "%s holds an encrypted program, and Nakagawa couldn't decrypt it: %s. "
-                      "Nothing was kept. If this is a UMD game, add a disc image of the game instead.",
-                      label, reason);
+                      "Nothing was kept.", label, reason);
 }
 
 static bool player_homebrew_package_inspect(const char *pbp_path, const NkPbpInfo *info,
@@ -16444,7 +16443,7 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
                           : rc == NK_PSP_ERR_UNSUPPORTED &&
                                     info.payload == NK_PBP_PAYLOAD_NPUMDIMG
                           ? "a packaging tool made it, not the PlayStation Store, and Nakagawa "
-                            "converts only PlayStation Store releases. Add the disc image (.iso) "
+                            "converts only PlayStation Store releases. Add the disc image "
                             "it was made from instead"
                           : player_decrypt_plain_reason(status));
     return false;
