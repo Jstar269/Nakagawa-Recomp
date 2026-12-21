@@ -8496,7 +8496,9 @@ static double tex_coord_snap(double c, int linear) {
 /* The texels a primitive can read from a target bound directly, as a box inside the texture. A
  * coordinate linear in x and y is taken at the pixel centres inside the primitive's bounding box,
  * and never beyond its vertices' own coordinates; one with perspective is bounded by those alone.
- * 1x counts at every scale (sprite_nearest_axis), and the twin draws at its own. */
+ * 1x counts at every scale (sprite_nearest_axis, and uv_edge_axis on each axis of its own), and the
+ * twin draws at its own. The color test reads whole guest texels at a coordinate that keeps the
+ * interpolation's rounding (psp.frag ct_bilinear, ct_snap). */
 static SnapRect tex_prim_box(const TexPrim *p) {
     const int size[2] = { s_ge->tex_w, s_ge->tex_h };
     const SnapRect whole = { 0, 0, size[0], size[1] };
@@ -8535,6 +8537,8 @@ static SnapRect tex_prim_box(const TexPrim *p) {
     }
     const int scales[3] = { 1, s_scale, s_tscale };
     const int filters = (int)((s_ge->tex_filter & 1u) | ((s_ge->tex_filter >> 7) & 2u));   /* bit 0 min, 1 mag */
+    const int ctest = color_test_active(s_ge);
+    const double slack = ctest ? 1.0 / 1024.0 : 0.0;
     double t0[2] = { 1e9, 1e9 }, t1[2] = { -1e9, -1e9 };
     for (int k = 0; k < 3; k++) {
         const double sc = scales[k];
@@ -8544,6 +8548,7 @@ static SnapRect tex_prim_box(const TexPrim *p) {
             const double e0 = fmin(pos[0][a], fmin(e, f)), e1 = fmax(pos[0][a], fmax(e, f));
             first[a] = (ceil(e0 * sc - 0.5) + 0.5) / sc;
             span[a] = (ceil(e1 * sc - 0.5) - 0.5) / sc - first[a];
+            if (span[a] < 0.0 && k == 0) { first[a] = e0; span[a] = e1 - e0; }   /* 1x holds the other axis alone */
         }
         if (span[0] < 0.0 || span[1] < 0.0) continue;   /* no pixel centre at this scale */
         for (int a = 0; a < 2; a++) {
@@ -8554,13 +8559,18 @@ static SnapRect tex_prim_box(const TexPrim *p) {
                 l = fmax(l, at + fmin(gx, 0.0) + fmin(gy, 0.0));
                 h = fmin(h, at + fmax(gx, 0.0) + fmax(gy, 0.0));
             }
+            l -= slack;
+            h += slack;
             if (filters != 3) {
                 t0[a] = fmin(t0[a], floor(tex_coord_snap(l, 0)));
                 t1[a] = fmax(t1[a], floor(tex_coord_snap(h, 0)) + 1.0);
             }
-            if (filters) {   /* half a device texel to each side */
-                t0[a] = fmin(t0[a], floor(tex_coord_snap(l, 1) - 0.5 / sc + 1.0 / 8192.0));
-                t1[a] = fmax(t1[a], ceil(tex_coord_snap(h, 1) + 0.5 / sc - 1.0 / 8192.0));
+            if (filters) {   /* half a texel of the image to each side: a guest texel under the color test */
+                const double half = ctest ? 0.5 : 0.5 / sc;
+                /* sprite_nearest_axis moves a sprite with a nearest magnifying filter by up to half a texel */
+                const double moved = p->n == 2 && filters == 1 && sc > 1.0 ? 0.5 : 0.0;
+                t0[a] = fmin(t0[a], floor(tex_coord_snap(l - moved, 1) - half + 1.0 / 8192.0));
+                t1[a] = fmax(t1[a], ceil(tex_coord_snap(h + moved, 1) + half - 1.0 / 8192.0));
             }
         }
     }

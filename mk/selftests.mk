@@ -1665,6 +1665,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-scale-offset
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale-offset
+	$(GPU_COHERENCE_RUN) --scale 2 --case tile-texture-read-box
+	$(GPU_COHERENCE_RUN) --scale 4 --case tile-texture-read-box
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-palette

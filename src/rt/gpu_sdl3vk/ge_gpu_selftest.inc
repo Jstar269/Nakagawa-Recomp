@@ -20668,6 +20668,8 @@ static int coherence_run_tile_texture_shared_rows(void) {
  *     written back and the draw shows it; one pixel further out, nothing is written back. Linear
  *     filtering reads a texel more only off the texel centres; a repeated or clamped coordinate
  *     reads the texels it lands on.
+ *   sprites: a sibling owns texels only a sprite's odd mapping reads: under the color test, off the
+ *     1x pixel centres, at the device pixels' own, across the repeat seam, from floored corners.
  *   perspective: a triangle whose far side is ten times as far away reads its near side's columns
  *     more densely than a linear coordinate would. */
 static int coherence_run_tile_texture_read_box(void) {
@@ -20685,6 +20687,24 @@ static int coherence_run_tile_texture_read_box(void) {
         { 20, 15, 144.0f, 15.5f, 0x101, 0, 1 },   { 20, 32, 144.0f, 16.5f, 0x101, 0, 1 },
         { 31, 20, -368.0f, 16.0f, 0, 0, 1 },      { 32, 20, -368.0f, 16.0f, 0, 0, 0 },
         { 20, 1, 144.0f, -14.0f, 0, 0x101, 1 },   { 20, 2, 144.0f, -14.0f, 0, 0x101, 0 },
+        { 16, 16, 144.0f, 16.0f, 0, 0, 1 },       { 16, 31, 144.0f, 16.0f, 0, 0, 1 },
+        { 16, 15, 144.0f, 16.0f, 0, 0, 0 },       { 16, 32, 144.0f, 16.0f, 0, 0, 0 },
+    };
+    /* the sibling's rectangle, the sprite's corners and texels, and the pixel read. The color test's
+     * taps weigh the sibling's red by the sixteenths left of the first device sample's texel centre. */
+    const int sc = s_scale;
+    const uint32_t tap[5] = { 0u, 0u, 2u, 4u, 4u };
+    const struct { const char *how; int x, y, w, h; float x0, y0, x1, y1, u0, v0, u1, v1; int persp;
+                   uint32_t filter, wrap; int ctest, px, py; uint32_t want; } sprite[] = {
+        { "color test", 1, 1, 31, 100, 40, 40, 56, 56, 160.125f, 10, 176.125f, 26, 1, 0x101, 0x101, 1, 40, 48,
+          255u * tap[sc < 4 ? sc : 4] >> 4 },
+        { "no 1x pixel centre", 1, 105, 31, 1, 40.5625f, 42.8125f, 41.375f, 43.625f, 150, 99, 151, 107, 0, 0, 0,
+          0, 41, 43, sc > 1 ? 0xffu : 0u },
+        { "device pixel centres", 16, 16, 1, 32, 80, 40, 96, 56, 144, 16, 176, 48, 1, 0, 0, 0, 80, 48,
+          sc > 1 ? 0xffu : 0u },
+        { "repeat seam", 380, 20, 1, 1, 120, 40, 136, 56, -8, 16, 8, 32, 0, 0, 0, 0, 124, 44, 0xffu },
+        { "floored corners", sc == 1 ? 24 : sc == 2 ? 20 : 18, 20, 1, 1, 160.9f, 40, 161.9f, 56, 144, 16, 160, 32, 1,
+          0, 0, 0, 160, 44, 0xffu },
     };
     GeState saved = *s_ge;
     int bad = 0;
@@ -20732,6 +20752,8 @@ static int coherence_run_tile_texture_read_box(void) {
 
         for (uint32_t e = 0; ok && e < sizeof edge / sizeof *edge; e++) {
             const int x = edge[e].x, y = edge[e].y;
+            /* A third of a texel is no whole number of sixteenths, so at 3x linear reads a texel more. */
+            if (sc == 3 && edge[e].filter && !edge[e].read) continue;
             want = tch_colour(4, e) & 0xffffffu;
             ok = tch_fill(sibling, x, y, 1, 1, tch_colour(4, e)) && submit_pending();
             rb = s_cnt_readback;
@@ -20756,8 +20778,43 @@ static int coherence_run_tile_texture_read_box(void) {
         if (!ok) bad = 1;
     }
 
-    int ok = tch_fill(a, 1, 1, 100, 100, tch_colour(2, 1)) && tch_fill(sibling, 2, 17, 1, 8, tch_colour(5, 0)) &&
+    int ok = tch_fill(other, 1, 1, 300, 100, 0u);
+    for (uint32_t e = 0; ok && e < sizeof sprite / sizeof *sprite; e++) {
+        const uint32_t from = 0x04000000u + sibling + ((uint32_t)sprite[e].y * 512u + (uint32_t)sprite[e].x) * 4u;
+        ok = tch_fill(a, 1, 1, 100, 100, 0u) && tch_fill(sibling, sprite[e].x, sprite[e].y, sprite[e].w, sprite[e].h, 0xffu) &&
              submit_pending();
+        tch_sample_shared_rows(other, a);
+        s_ge->tex_filter = sprite[e].filter;
+        s_ge->tex_wrap = sprite[e].wrap;
+        s_ge->color_test_enable = sprite[e].ctest;
+        s_ge->color_test = 3u;
+        s_ge->color_ref = 0x123456u;
+        s_ge->color_test_mask = 0xffffffu;
+        ge_state_note_external_write();
+        const GeVtx p0 = { sprite[e].x0, sprite[e].y0, 1.0f, 1.0f, sprite[e].u0, sprite[e].v0, 1.0f, 255, 255, 255, 255 };
+        GeVtx p1 = p0;
+        p1.x = sprite[e].x1;
+        p1.y = sprite[e].y1;
+        p1.u = sprite[e].u1;
+        p1.v = sprite[e].v1;
+        ok = ok && hook_sprite(&p0, &p1, sprite[e].persp) == 1 && submit_pending();
+        s_ge->color_test_enable = 0;
+        ge_state_note_external_write();
+        const uint32_t got = ok ? MEM_R32(0x04000000u + other + ((uint32_t)sprite[e].py * 512u + (uint32_t)sprite[e].px) * 4u) &
+                                  0xffffffu : 0u;
+        if (!ok || got != sprite[e].want) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL sprites, %s: drawn=%d, pixel (%d, %d) %06x (want %06x)\n",
+                    name, sprite[e].how, ok, sprite[e].px, sprite[e].py, got, sprite[e].want);
+            bad = 1;
+        }
+        /* take the sibling's red back, so that each sprite is judged alone */
+        (void)MEM_R32(from);
+        ok = ok && tch_fill(sibling, sprite[e].x, sprite[e].y, sprite[e].w, sprite[e].h, 0u) && submit_pending();
+        (void)MEM_R32(from);
+    }
+
+    ok = ok && tch_fill(a, 1, 1, 100, 100, tch_colour(2, 1)) && tch_fill(sibling, 2, 17, 1, 8, tch_colour(5, 0)) &&
+         submit_pending();
     tch_sample_shared_rows(other, a);
     const GeVtx near_top = { 200.0f, 200.0f, 1.0f, 1.0f, 128.0f, 16.0f, 1.0f, 255, 255, 255, 255 };
     GeVtx near_bottom = near_top, far_top = near_top;
