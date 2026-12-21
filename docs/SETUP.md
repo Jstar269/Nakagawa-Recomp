@@ -707,7 +707,7 @@ The supported and tested core development environment is:
 - Windows 11 x64. Older or unsupported Windows versions may work, but receive no compatibility guarantee.
 - PowerShell 7.6+ (`pwsh`) as the shell you type into. Windows PowerShell 5.1 is not supported for that,
   although the build tools fall back to it where PowerShell 7 is missing ([Which PowerShell](#prerequisites)).
-- CPython 3.15.x (3.14.x is also accepted, `>=3.14,<3.16`), with `python` resolving to that feature line. 3.15 is the default: the pinned prerequisite and hosted CI both use 3.15.2.
+- CPython 3.15.x (3.14.x is also accepted, `>=3.14,<3.16`), with `python` resolving to that feature line. 3.15 is the default: hosted CI uses 3.15.3 and the pinned prerequisite 3.15.2.
 - Current MSYS2 UCRT64 GCC/G++, GNU Make, SDL3, and Vulkan loader packages. The release
   manifest's `toolchain_policy` records only the floors the code actually needs: a C11 compiler
   (GCC 4.9+), GNU Make 4.0+ (the title link uses `$(file ...)`), SDL3 3.x, a Vulkan SDK for API 1.1+, and Python 3.15 (the manifest says `>=3.15,<3.16`; the tooling itself also accepts 3.14, see the first bullet). The rolling
@@ -782,7 +782,7 @@ line to `PATH`; see [PATH order](#path-order).
 
 Some folders hold a second copy of a tool that the build also calls, so the order of `PATH` matters.
 
-- **MSYS2's Python.** `C:\msys64\ucrt64\bin` may contain Python 3.14.8, which the tooling accepts but
+- **MSYS2's Python.** `C:\msys64\ucrt64\bin` may contain Python 3.14.11, which the tooling accepts but
   CI does not use; the default is CPython 3.15.x. Run Python tooling with the Windows CPython installed
   from python.org. Before building from a UCRT64 shell, set `PYTHON` to that interpreter's full path
   (for example, `C:/path/to/Python315/python.exe`); Make recipes and the player package builder use
