@@ -1732,8 +1732,9 @@ bool player_app_remove_game(PlayerApp *app, int game_index);
 
 /* Remove from library (#1304). What Nakagawa built for one game, found from
  * its disc ID under the player's own roots (never from a stored path): the
- * built package, the build cache, and the disc files it extracted. The disc
- * image on the user's PC is never part of it. Two groups are listed apart and
+ * built package (with Android's import record of it, #4942), the build cache,
+ * and the disc files it extracted. The disc image on the user's PC is never
+ * part of it. Two groups are listed apart and
  * go only when asked: the saves, and the disc copy (#2003): the decrypted
  * files (titles/<ID>/decrypted, which may also hold files the user put there)
  * and the disc image Nakagawa expanded or converted (<data>/discs/<ID>). */
@@ -1744,8 +1745,8 @@ typedef enum {
     PLAYER_REMOVAL_KIND_COUNT
 } PlayerRemovalKind;
 
-/* The fixed folders (eleven at most) and the title's enhanced builds, one folder
-   per variant left in packages/. */
+/* The fixed paths (eleven folders and the import record, twelve at most) and the
+   title's enhanced builds, one folder per variant left in packages/. */
 #define PLAYER_REMOVAL_PATH_CAP 32
 
 typedef struct {

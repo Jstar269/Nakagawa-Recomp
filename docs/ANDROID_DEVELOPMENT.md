@@ -695,10 +695,11 @@ Any doubt gives the "could not confirm" notice, which never asks you to delete a
 - **An older build this app already imported.** The inbox copy is the build **Import and play** installed
   before, and the installed build, which passes its own checks, has replaced it since, for example by a
   build made on the device ([#4900](https://github.com/Jstar269/nakagawa-recomp/issues/4900)). The copy
-  isn't needed, and the page says only that. Import writes this record when it installs a package:
-  `imported-packages/<DISC>.json` in the player's data folder holds the SHA-256 of the package's completion
-  record. Nothing else reads it, and a package imported before the record existed gets the other notices
-  instead ([#4942](https://github.com/Jstar269/nakagawa-recomp/issues/4942)).
+  isn't needed, and the page says so in one line: Import won't use it, and **Play** starts the installed build.
+  Import writes this record when it installs a package: `imported-packages/<DISC>.json` in the player's data
+  folder holds the SHA-256 of the package's completion record, and **Remove from library** deletes it with
+  the installed build. Nothing else reads it, and a package imported before the record existed gets the
+  other notices instead ([#4942](https://github.com/Jstar269/nakagawa-recomp/issues/4942)).
 - **A build is waiting, but it cannot replace the installed one from here.** Either its record of your disc
   does not match the one the app keeps, even only in formatting (Import keeps the record already in the app),
   or another library entry uses the same disc ID, in this app's library or in the library file Remove reads
@@ -722,9 +723,10 @@ Any doubt gives the "could not confirm" notice, which never asks you to delete a
 The steps, and what each one removes:
 
 1. **Stop the game.** Removes nothing.
-2. **Remove from library**, with every delete option left unticked. Removes the installed build, its enhanced
-   variants and build caches, the game's extracted files except its Memory Stick folder, the game's
-   `experimental/<DISC>` folder (its profile, written again when you add the disc), and the library entry.
+2. **Remove from library**, with every delete option left unticked. Removes the installed build and its
+   import record, its enhanced variants and build caches, the game's extracted files except its Memory Stick
+   folder, the game's `experimental/<DISC>` folder (its profile, written again when you add the disc), and the
+   library entry.
    It also removes the app's own copy of the disc image, if it made one when you added the disc, so keep the
    original disc image file. It keeps your saves, the expanded disc copy, the decrypted files and the disc's
    identity record.

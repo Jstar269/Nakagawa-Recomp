@@ -5855,6 +5855,15 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
     if (have_build) {
         ok = player_removal_add(plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS, NULL,
                                 build_root, "packages", disc, NULL) && ok;
+        /* Android's import record (#4942), imported-packages/<DISC>.json, names the package
+           Import installed: it goes with the package. Import names it by the normalized
+           disc ID, so a disc ID that is not a PSP one has none. */
+        char key[PLAYER_DISC_ID_KEY_LEN], record[PLAYER_DISC_ID_KEY_LEN + 8];
+        if (player_disc_id_key(disc, key)) {
+            snprintf(record, sizeof(record), "%s.json", key);
+            ok = player_removal_add(plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS, NULL,
+                                    build_root, "imported-packages", record, NULL) && ok;
+        }
         /* Every enhanced build of the title: the timing, culling and timing+culling
            variants, and one left from a package since removed or replaced. Each is a
            packages/<DISC>-enhanced-<variant> folder (nk_title_manifest_package_dir_name),

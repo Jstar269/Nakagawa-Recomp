@@ -6919,7 +6919,8 @@ static bool android_inbox_result_final(const NkAndroidInboxReport *report) {
  * another version names none). The title page
  * reads it to tell an inbox copy this app already imported, and has since replaced, from a
  * build it has not seen. It only names a build: no check or launch reads it, and a record
- * that is missing or cannot be read names none. */
+ * that is missing or cannot be read names none. Remove from library deletes it with the
+ * package (player_app_plan_game_removal). */
 static bool android_import_record_path(const char *root, const char *disc, const char *suffix,
                                        char *out, size_t size) {
     char relative[64];
