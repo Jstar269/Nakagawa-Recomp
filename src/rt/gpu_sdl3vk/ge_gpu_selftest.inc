@@ -20571,6 +20571,33 @@ static void tch_sample_shared_rows(uint32_t dst, uint32_t src) {
     ge_state_note_external_write();
 }
 
+/* A `w` x `h` rectangle at (x, y) in the state set, its texels one to one from (u, v): a sprite, or
+ * the two triangles of the same rectangle. */
+static int tch_quad(int tri, int x, int y, int w, int h, float u, float v) {
+    const GeVtx p0 = { (float)x, (float)y, 1.0f, 1.0f, u, v, 1.0f, 255, 255, 255, 255 };
+    GeVtx p1 = p0, right = p0, below = p0;
+    p1.x = right.x = (float)(x + w);
+    p1.y = below.y = (float)(y + h);
+    p1.u = right.u = u + (float)w;
+    p1.v = below.v = v + (float)h;
+    if (!tri) return hook_sprite(&p0, &p1, 0) == 1;
+    return hook_tri(&p0, &right, &below, 0) == 1 && hook_tri(&right, &p1, &below, 0) == 1;
+}
+
+/* A clear-mode rectangle of colour `raw` in the 512-stride target at `fba`, scissored to itself. */
+static int tch_fill(uint32_t fba, int x, int y, int w, int h, uint32_t raw) {
+    tch_set_target(fba, x + w - 1, y + h - 1);
+    s_ge->clear = 1;
+    s_ge->clear_mode = 0x301;
+    ge_state_note_external_write();
+    const GeVtx p0 = { (float)x, (float)y, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, (int)(raw & 0xffu),
+                       (int)((raw >> 8) & 0xffu), (int)((raw >> 16) & 0xffu), (int)(raw >> 24) };
+    GeVtx p1 = p0;
+    p1.x = (float)(x + w);
+    p1.y = (float)(y + h);
+    return hook_sprite(&p0, &p1, 0) == 1;
+}
+
 /* Read the same texel row across four live tiles. Narrow tile reads in
  * tile-chain-cached must continue to bind with no readbacks. */
 static int coherence_run_tile_texture_shared_rows(void) {
@@ -20602,27 +20629,156 @@ static int coherence_run_tile_texture_shared_rows(void) {
         }
     }
     /* The same texture state is reused while drawing into a sibling. Its second
-     * sprite must read the pixels the first left queued in that sibling. */
+     * primitive must read the pixels the first left queued in that sibling. */
     const uint32_t b = a + 0x200u;
-    tch_sample_shared_rows(b, a);
-    const GeVtx d0 = { 10.0f, 10.0f, 1.0f, 1.0f, 394.0f, 10.0f, 1.0f, 255, 255, 255, 255 };
-    const GeVtx d1 = { 18.0f, 18.0f, 1.0f, 1.0f, 402.0f, 18.0f, 1.0f, 255, 255, 255, 255 };
-    const GeVtx b0 = { 40.0f, 40.0f, 1.0f, 1.0f, 138.0f, 10.0f, 1.0f, 255, 255, 255, 255 };
-    const GeVtx b1 = { 48.0f, 48.0f, 1.0f, 1.0f, 146.0f, 18.0f, 1.0f, 255, 255, 255, 255 };
-    ok = ok && hook_sprite(&d0, &d1, 0) == 1 && hook_sprite(&b0, &b1, 0) == 1 && submit_pending();
-    const uint32_t sibling = ok ? MEM_R32(0x04000000u + b + (44u * 512u + 44u) * 4u) & 0xffffffu : 0u;
     const uint32_t want_sibling = tch_colour(3, 5) & 0xffffffu;
-    if (sibling != want_sibling)
-        fprintf(stderr, "gpu coherence selftest [%s]: FAIL queued sibling got %06x want %06x\n",
-                name, sibling, want_sibling);
+    int sibling_ok = 1;
+    for (int tri = 0; tri < 2 && ok; tri++) {
+        const uint32_t y = 10u + 30u * (uint32_t)tri;
+        tch_sample_shared_rows(b, a);
+        ok = tch_quad(tri, 10, (int)y, 8, 8, 394, 10) && tch_quad(tri, 60, (int)y, 8, 8, 138, (float)y) && submit_pending();
+        const uint32_t got = ok ? MEM_R32(0x04000000u + b + ((y + 4u) * 512u + 64u) * 4u) & 0xffffffu : 0u;
+        if (got != want_sibling) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL queued sibling, %s: got %06x want %06x\n",
+                    name, tri ? "triangles" : "sprites", got, want_sibling);
+            sibling_ok = 0;
+        }
+    }
     *s_ge = saved;
     coherence_reset_targets();
     coherence_reset_depths();
-    if (!ok || !pixels_ok || sibling != want_sibling || direct != 1u) {
+    if (!ok || !pixels_ok || !sibling_ok || direct != 1u) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL draw=%d direct=%lu (want 1 each)\n", name, ok, direct);
         return 0;
     }
     printf("gpu coherence selftest: PASS %s a direct bind sampled all four tiles\n", name);
+    return 1;
+}
+
+/* tile-texture-read-box: a direct bind is brought up to date for the texels each primitive reads, not
+ * for the texture's declared size, whose height is a power of two. Each part runs with sprites and
+ * with triangles:
+ *   strips: a target of 136 rows is copied, in eight strips, into the target that starts right
+ *     after it. The texture's declared rows 136 to 255 are the destination's own. No strip reads
+ *     them, so no frame after the first writes anything back. With the declared size tested, every
+ *     strip was submitted and read back.
+ *   later: the second primitive of a state reads a sibling's newer pixels, the first does not; into
+ *     another target, then into the texture's own.
+ *   edges: a sibling owns one pixel. In the first or last column or row of the texels read, it is
+ *     written back and the draw shows it; one pixel further out, nothing is written back. Linear
+ *     filtering reads a texel more only off the texel centres; a repeated or clamped coordinate
+ *     reads the texels it lands on.
+ *   perspective: a triangle whose far side is ten times as far away reads its near side's columns
+ *     more densely than a linear coordinate would. */
+static int coherence_run_tile_texture_read_box(void) {
+    const char *name = "tile-texture-read-box";
+    const uint32_t a = 0x158000u, sibling = a + 0x200u, other = 0x000000u;
+    const uint32_t above = 0x000000u, below = above + 136u * 2048u;
+    /* the sibling's pixel (column 128 + x of the texture), and the 16x16 quad's (u, v) in it */
+    static const struct { int x, y; float u, v; uint32_t filter, wrap; int read; } edge[] = {
+        { 16, 20, 144.0f, 16.0f, 0, 0, 1 },       { 31, 20, 144.0f, 16.0f, 0, 0, 1 },
+        { 20, 16, 144.0f, 16.0f, 0, 0, 1 },       { 20, 31, 144.0f, 16.0f, 0, 0, 1 },
+        { 15, 20, 144.0f, 16.0f, 0, 0, 0 },       { 32, 20, 144.0f, 16.0f, 0, 0, 0 },
+        { 20, 15, 144.0f, 16.0f, 0, 0, 0 },       { 20, 32, 144.0f, 16.0f, 0, 0, 0 },
+        { 15, 20, 144.0f, 16.0f, 0x101, 0, 0 },   { 32, 20, 144.0f, 16.0f, 0x101, 0, 0 },
+        { 15, 20, 143.5f, 16.0f, 0x101, 0, 1 },   { 32, 20, 144.5f, 16.0f, 0x101, 0, 1 },
+        { 20, 15, 144.0f, 15.5f, 0x101, 0, 1 },   { 20, 32, 144.0f, 16.5f, 0x101, 0, 1 },
+        { 31, 20, -368.0f, 16.0f, 0, 0, 1 },      { 32, 20, -368.0f, 16.0f, 0, 0, 0 },
+        { 20, 1, 144.0f, -14.0f, 0, 0x101, 1 },   { 20, 2, 144.0f, -14.0f, 0, 0x101, 0 },
+    };
+    GeState saved = *s_ge;
+    int bad = 0;
+    for (int tri = 0; tri < 2; tri++) {
+        const char *how = tri ? "triangles" : "sprites";
+        coherence_reset_targets();
+        coherence_reset_depths();
+        memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+        int ok = 1;
+        unsigned long rb = 0;
+        for (uint32_t f = 0; ok && f < 4u; f++) {
+            if (f == 1u) rb = s_cnt_readback;
+            ok = tch_fill(above, 1, 1, 511, 135, tch_colour(1, f));
+            tch_sample_shared_rows(below, above);
+            for (int k = 0; ok && k < 8; k++) ok = tch_quad(tri, 64 * k, 0, 64, 136, 64.0f * (float)k, 0);
+            ok = ok && submit_pending();
+        }
+        rb = s_cnt_readback - rb;
+        uint32_t got = ok ? MEM_R32(0x04000000u + below + (135u * 512u + 300u) * 4u) & 0xffffffu : 0u;
+        uint32_t want = tch_colour(1, 3) & 0xffffffu;
+        if (!ok || rb || got != want) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL strips, %s: drawn=%d, write-backs after the first "
+                    "frame %lu (want 0), pixel %06x (want %06x)\n", name, how, ok, rb, got, want);
+            bad = 1;
+        }
+
+        coherence_reset_targets();
+        coherence_reset_depths();
+        memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+        ok = tch_fill(a, 1, 1, 100, 100, tch_colour(2, 0)) && submit_pending();
+        for (uint32_t own = 0; own < 2u; own++) {
+            const uint32_t dst = own ? a : other;
+            ok = ok && tch_fill(sibling, 10, 10, 8, 8, tch_colour(3, own)) && submit_pending();
+            tch_sample_shared_rows(dst, a);
+            ok = ok && tch_quad(tri, 40, 140, 8, 8, 10, 10) && tch_quad(tri, 60, 140, 8, 8, 138, 10) &&
+                 submit_pending();
+            got = ok ? MEM_R32(0x04000000u + dst + (144u * 512u + 64u) * 4u) & 0xffffffu : 0u;
+            want = tch_colour(3, own) & 0xffffffu;
+            if (got != want) {
+                fprintf(stderr, "gpu coherence selftest [%s]: FAIL later, %s, into %s: drawn=%d, pixel %06x (want "
+                        "%06x)\n", name, how, own ? "the texture's target" : "another target", ok, got, want);
+                bad = 1;
+            }
+        }
+
+        for (uint32_t e = 0; ok && e < sizeof edge / sizeof *edge; e++) {
+            const int x = edge[e].x, y = edge[e].y;
+            want = tch_colour(4, e) & 0xffffffu;
+            ok = tch_fill(sibling, x, y, 1, 1, tch_colour(4, e)) && submit_pending();
+            rb = s_cnt_readback;
+            tch_sample_shared_rows(other, a);
+            s_ge->tex_filter = edge[e].filter;
+            s_ge->tex_wrap = edge[e].wrap;
+            ge_state_note_external_write();
+            ok = ok && tch_quad(tri, 200, 200, 16, 16, edge[e].u, edge[e].v) && submit_pending();
+            rb = s_cnt_readback - rb;
+            /* the four whole-texel reads show the pixel itself */
+            got = ok && e < 4u ? MEM_R32(0x04000000u + other + ((uint32_t)(184 + y) * 512u + (uint32_t)(184 + x)) * 4u) &
+                                 0xffffffu : want;
+            /* leave the sibling clean, so that each pixel is judged alone */
+            (void)MEM_R32(0x04000000u + sibling + ((uint32_t)y * 512u + (uint32_t)x) * 4u);
+            if (!ok || got != want || rb != (unsigned long)edge[e].read) {
+                fprintf(stderr, "gpu coherence selftest [%s]: FAIL edges, %s, sibling pixel (%d, %d), texture (%g, %g) "
+                        "filter %03x wrap %03x: drawn=%d, pixel %06x (want %06x), write-backs %lu (want %d)\n", name,
+                        how, x, y, edge[e].u, edge[e].v, edge[e].filter, edge[e].wrap, ok, got, want, rb, edge[e].read);
+                bad = 1;
+            }
+        }
+        if (!ok) bad = 1;
+    }
+
+    int ok = tch_fill(a, 1, 1, 100, 100, tch_colour(2, 1)) && tch_fill(sibling, 2, 17, 1, 8, tch_colour(5, 0)) &&
+             submit_pending();
+    tch_sample_shared_rows(other, a);
+    const GeVtx near_top = { 200.0f, 200.0f, 1.0f, 1.0f, 128.0f, 16.0f, 1.0f, 255, 255, 255, 255 };
+    GeVtx near_bottom = near_top, far_top = near_top;
+    near_bottom.y = 216.0f;
+    near_bottom.v = 32.0f;
+    far_top.x = 216.0f;
+    far_top.rw = 0.1f;
+    far_top.u = 384.0f * 0.1f;
+    far_top.v = 16.0f * 0.1f;
+    const unsigned long rb0 = s_cnt_readback;
+    ok = ok && hook_tri(&near_top, &far_top, &near_bottom, 1) == 1 && submit_pending();
+    if (!ok || s_cnt_readback - rb0 != 1u) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL perspective: drawn=%d, write-backs %lu (want 1)\n", name,
+                ok, s_cnt_readback - rb0);
+        bad = 1;
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (bad) return 0;
+    printf("gpu coherence selftest: PASS %s each primitive's own texels decide what is written back\n", name);
     return 1;
 }
 
@@ -20821,23 +20977,17 @@ static int coherence_check_tnl_writeback_box(void) {
     const SnapRect hazard = batch_rect(&batch);
     s_tnl_box = saved_boxes;
     s_ntnlp = saved_count;
-    if (writeback.x0 > 120 || writeback.x1 != 128 || hazard.x1 != 130) {
-        fprintf(stderr, "gpu coherence selftest [tile-tnl-box-margin]: FAIL write-back x=%d..%d, hazard end=%d "
-                "(want write-back through x=127 and hazard end=130)\n", writeback.x0, writeback.x1, hazard.x1);
+    if (writeback.x0 != 119 || writeback.y0 != 9 || writeback.x1 != 128 || writeback.y1 != 19 || hazard.x1 != 130) {
+        fprintf(stderr, "gpu coherence selftest [tile-tnl-box-margin]: FAIL write-back (%d, %d)-(%d, %d), hazard end=%d "
+                "(want (119, 9)-(128, 19) and hazard end=130)\n", writeback.x0, writeback.y0, writeback.x1,
+                writeback.y1, hazard.x1);
         return 0;
     }
     printf("gpu coherence selftest: PASS tile-tnl-box-margin staged write-back end=128 hazard end=130\n");
     return 1;
 }
 
-/* tile-box-margin (#3969): a write-back covers the target's drawn box, and that box holds the
- * draw's pixels and no more. Tile B starts 128 pixels into tile A's 512-pixel rows. A draws at x
- * 10..17 and the guest reads it (A is written back and clean); B draws at its x 1..8 and the
- * guest reads it (B is written back: A's columns 129..136 now hold B's colour in guest VRAM, not
- * in A's image); then A draws at x 120..127, with a scissor past 130, and the guest reads it.
- * The guest then reads A's x 120 and 127 (the draw's edge pixels reach guest VRAM) and B's
- * column 1 (A's x 129) again. Failing before: verts_rect widened A's box to x 130, and A's
- * write-back put its seeded copy over B's columns 0 and 1. */
+/* The T&L quad of tile-tnl-box-margin: x 120..126 of the target at `fba`. */
 static int tch_tnl_edge(uint32_t fba, uint32_t colour) {
     tch_set_target(fba, 200, 126);
     ge_state_note_external_write();
@@ -20859,6 +21009,14 @@ static int tch_tnl_edge(uint32_t fba, uint32_t colour) {
     return hook_tnl_prim(&prim) == 1;
 }
 
+/* tile-box-margin (#3969): a write-back covers the target's drawn box, and that box holds the
+ * draw's pixels and no more. Tile B starts 128 pixels into tile A's 512-pixel rows. A draws at x
+ * 10..17 and the guest reads it (A is written back and clean); B draws at its x 1..8 and the
+ * guest reads it (B is written back: A's columns 129..136 now hold B's colour in guest VRAM, not
+ * in A's image); then A draws at x 120..127, with a scissor past 130, and the guest reads it.
+ * The guest then reads A's x 120 and 127 (the draw's edge pixels reach guest VRAM) and B's
+ * column 1 (A's x 129) again. Failing before: verts_rect widened A's box to x 130, and A's
+ * write-back put its seeded copy over B's columns 0 and 1. */
 static int coherence_run_tile_box_margin(int tnl) {
     const char *name = tnl ? "tile-tnl-box-margin" : "tile-box-margin";
     if (tnl && !coherence_check_tnl_writeback_box()) return 0;
@@ -21268,6 +21426,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "tile-box-margin") == 0) return coherence_run_tile_box_margin(0);
         if (strcmp(only, "tile-tnl-box-margin") == 0) return coherence_run_tile_box_margin(1);
         if (strcmp(only, "tile-texture-shared-rows") == 0) return coherence_run_tile_texture_shared_rows();
+        if (strcmp(only, "tile-texture-read-box") == 0) return coherence_run_tile_texture_read_box();
         if (strcmp(only, "tile-present-commit") == 0) return coherence_run_tile_present_commit();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
         if (strcmp(only, "write-back-order") == 0) return coherence_run_write_back_order();
@@ -21356,6 +21515,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_tile_box_margin(0)) ok = 0;
     if (!coherence_run_tile_box_margin(1)) ok = 0;
     if (!coherence_run_tile_texture_shared_rows()) ok = 0;
+    if (!coherence_run_tile_texture_read_box()) ok = 0;
     if (!coherence_run_tile_present_commit()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;
     if (!coherence_run_write_back_order()) ok = 0;

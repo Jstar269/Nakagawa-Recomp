@@ -501,9 +501,11 @@ readback takes the top-left device pixel of each guest pixel (`readback-rows`). 
 into one target and read it back as a texture keep the scale in these cases:
 
 - **A target sampled as a texture** is bound directly: the draw samples the target's own image at
-  render scale, with no readback and no decode. A draw that samples the target it renders into
-  reads a snapshot copy of it. Sample positions keep the PSP's lattice in guest texels
-  (`psp.frag`):
+  render scale, with no readback and no decode. When another target that shares the texture's rows
+  owns newer pixels among the texels a primitive reads, those pixels are written back and patched
+  into the sampled image first, at 1x detail (`tile-texture-shared-rows`, `tile-texture-read-box`).
+  A draw that samples the target it renders into reads a snapshot copy of it. Sample positions
+  keep the PSP's lattice in guest texels (`psp.frag`):
   - Linear filtering steps in sixteenths of a guest texel and blends the device texels around
     each position. A bloom-like pass into a quarter-size buffer, sampled back with linear
     filtering, keeps its render-scale detail (`rtt-scale` in `gpu-coherence-selftest`, at 1x, 2x

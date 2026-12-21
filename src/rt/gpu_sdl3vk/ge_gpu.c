@@ -8411,7 +8411,6 @@ static DepthEnt *depth_containing(uint32_t a) {
 
 static int hook_vram_read(uint32_t addr, uint32_t bytes);
 
-/* Build pipeline key + push constants for the current GE state. Always succeeds. */
 /* ---- palettes of render targets read as CLUT32 (#3216) -----------------------------------
  * A title may draw into an 8888 target and then sample it as a CLUT32 texture: each texel's four
  * bytes are one index, and CLUTFORMAT's shift and mask pick the byte that reads the palette (a
@@ -8481,50 +8480,189 @@ static VkDescriptorSet pal_get(const GeState *g) {
     return e->set;
 }
 
-/* Test the bytes the direct sampler can reach. A texture narrower than its stride
- * skips the columns between its rows, which are often other render targets. */
-static int rtt_box_overlaps(const Target *src, const Target *other, SnapRect box) {
-    if (s_ge->tex_w <= 0 || s_ge->tex_h <= 0) return 0;
+/* The vertices of the primitive a state is asked for: its corners for a sprite. A hook that has no
+ * such vertices at hand (T&L, lines, points) passes NULL, which stands for the whole texture. */
+typedef struct {
+    const GeVtx *v[3];
+    int n, persp;
+} TexPrim;
+
+/* psp.frag's rounding of a texel coordinate: to 1/4096 and, for linear, down to a 1/16 step. */
+static double tex_coord_snap(double c, int linear) {
+    c = floor(c * 4096.0 + 0.5) / 4096.0;
+    return linear ? floor((c - 0.5) * 16.0) / 16.0 + 0.5 : c;
+}
+
+/* The texels a primitive can read from a target bound directly, as a box inside the texture. A
+ * coordinate linear in x and y is taken at the pixel centres inside the primitive's bounding box,
+ * and never beyond its vertices' own coordinates; one with perspective is bounded by those alone.
+ * 1x counts at every scale (sprite_nearest_axis), and the twin draws at its own. */
+static SnapRect tex_prim_box(const TexPrim *p) {
+    const int size[2] = { s_ge->tex_w, s_ge->tex_h };
+    const SnapRect whole = { 0, 0, size[0], size[1] };
+    if (!p) return whole;
+    double pos[3][2], c[3][2], lo[2], hi[2], grad[2][2] = { { 0.0, 0.0 }, { 0.0, 0.0 } };
+    int linear_xy = 1;
+    for (int i = 0; i < p->n; i++) {
+        const GeVtx *v = p->v[i];
+        const double q = p->persp ? v->rw : 1.0;
+        if (!(q > 0.0)) return whole;
+        const int whole_px = p->n == 2 && p->persp;   /* hook_sprite floors these corners */
+        pos[i][0] = whole_px ? floorf(v->x) : snap16(v->x);
+        pos[i][1] = whole_px ? floorf(v->y) : snap16(v->y);
+        c[i][0] = v->u / q;
+        c[i][1] = v->v / q;
+        if (!(fabs(c[i][0]) < 1e6 && fabs(c[i][1]) < 1e6)) return whole;
+        if (p->n == 3 && p->persp && v->rw != p->v[0]->rw) linear_xy = 0;
+        for (int a = 0; a < 2; a++) {
+            lo[a] = i && lo[a] < c[i][a] ? lo[a] : c[i][a];
+            hi[a] = i && hi[a] > c[i][a] ? hi[a] : c[i][a];
+        }
+    }
+    const double x1 = pos[1][0] - pos[0][0], y1 = pos[1][1] - pos[0][1];
+    if (p->n == 2) {
+        if (x1 == 0.0 || y1 == 0.0) return whole;
+        grad[0][0] = (c[1][0] - c[0][0]) / x1;
+        grad[1][1] = (c[1][1] - c[0][1]) / y1;
+    } else {
+        const double x2 = pos[2][0] - pos[0][0], y2 = pos[2][1] - pos[0][1], det = x1 * y2 - x2 * y1;
+        if (det == 0.0) return whole;
+        for (int a = 0; a < 2; a++) {
+            const double c1 = c[1][a] - c[0][a], c2 = c[2][a] - c[0][a];
+            grad[a][0] = (c1 * y2 - c2 * y1) / det;
+            grad[a][1] = (c2 * x1 - c1 * x2) / det;
+        }
+    }
+    const int scales[3] = { 1, s_scale, s_tscale };
+    const int filters = (int)((s_ge->tex_filter & 1u) | ((s_ge->tex_filter >> 7) & 2u));   /* bit 0 min, 1 mag */
+    double t0[2] = { 1e9, 1e9 }, t1[2] = { -1e9, -1e9 };
+    for (int k = 0; k < 3; k++) {
+        const double sc = scales[k];
+        double first[2], span[2];
+        for (int a = 0; a < 2; a++) {
+            const double e = pos[1][a], f = p->n == 3 ? pos[2][a] : e;
+            const double e0 = fmin(pos[0][a], fmin(e, f)), e1 = fmax(pos[0][a], fmax(e, f));
+            first[a] = (ceil(e0 * sc - 0.5) + 0.5) / sc;
+            span[a] = (ceil(e1 * sc - 0.5) - 0.5) / sc - first[a];
+        }
+        if (span[0] < 0.0 || span[1] < 0.0) continue;   /* no pixel centre at this scale */
+        for (int a = 0; a < 2; a++) {
+            double l = lo[a], h = hi[a];
+            if (linear_xy) {
+                const double gx = grad[a][0] * span[0], gy = grad[a][1] * span[1];
+                const double at = c[0][a] + grad[a][0] * (first[0] - pos[0][0]) + grad[a][1] * (first[1] - pos[0][1]);
+                l = fmax(l, at + fmin(gx, 0.0) + fmin(gy, 0.0));
+                h = fmin(h, at + fmax(gx, 0.0) + fmax(gy, 0.0));
+            }
+            if (filters != 3) {
+                t0[a] = fmin(t0[a], floor(tex_coord_snap(l, 0)));
+                t1[a] = fmax(t1[a], floor(tex_coord_snap(h, 0)) + 1.0);
+            }
+            if (filters) {   /* half a device texel to each side */
+                t0[a] = fmin(t0[a], floor(tex_coord_snap(l, 1) - 0.5 / sc + 1.0 / 8192.0));
+                t1[a] = fmax(t1[a], ceil(tex_coord_snap(h, 1) + 0.5 / sc - 1.0 / 8192.0));
+            }
+        }
+    }
+    int r[2][2];
+    for (int a = 0; a < 2; a++) {
+        const int n = size[a], b0 = (int)t0[a], b1 = (int)t1[a] - 1;
+        if (b1 < b0) return whole;
+        if ((s_ge->tex_wrap >> (8 * a)) & 1u) {
+            r[a][0] = b0 < 0 ? 0 : b0 >= n ? n - 1 : b0;
+            r[a][1] = b1 < 0 ? 0 : b1 >= n ? n - 1 : b1;
+        } else {
+            r[a][0] = (b0 % n + n) % n;
+            r[a][1] = (b1 % n + n) % n;
+            if (b1 - b0 >= n || r[a][0] > r[a][1]) { r[a][0] = 0; r[a][1] = n - 1; }   /* across the seam */
+        }
+    }
+    return (SnapRect){ r[0][0], r[1][0], r[0][1] + 1, r[1][1] + 1 };
+}
+
+/* Does `box` of target `other` share a byte with the texels `tex` of the texture bound directly
+ * inside `src`? Only the rows' own bytes count: the columns between them are often other targets. */
+static int rtt_box_overlaps(const Target *src, const Target *other, SnapRect box, const SnapRect *tex) {
     const uint32_t bpp = src->fmt == 3u ? 4u : 2u;
-    const uint32_t first = vram_off(s_ge->tex_addr);
-    const uint32_t pixel = (first - src->fba) / bpp;
-    const uint32_t y = pixel / src->stride;
+    const uint32_t pixel = (vram_off(s_ge->tex_addr) - src->fba) / bpp;
     const uint32_t rows = tgt_rows(src);
-    if (y >= rows) return 0;
-    const uint32_t width = src->stride - pixel % src->stride;
-    const uint32_t tex_w = (uint32_t)s_ge->tex_w, tex_h = (uint32_t)s_ge->tex_h;
-    const uint32_t bytes = (tex_w < width ? tex_w : width) * bpp;
-    const uint32_t height = tex_h < rows - y ? tex_h : rows - y;
-    const uint32_t pitch = src->stride * bpp;
-    const uint64_t last = first + (uint64_t)(height - 1u) * pitch + bytes;
+    if (pixel / src->stride >= rows) return 0;
+    /* psp.frag stops at the image's last column and row. */
+    uint32_t x0 = pixel % src->stride + (uint32_t)tex->x0, x1 = pixel % src->stride + (uint32_t)tex->x1;
+    uint32_t y0 = pixel / src->stride + (uint32_t)tex->y0, y1 = pixel / src->stride + (uint32_t)tex->y1;
+    if (x0 >= src->stride) x0 = src->stride - 1u;
+    if (x1 > src->stride) x1 = src->stride;
+    if (y0 >= rows) y0 = rows - 1u;
+    if (y1 > rows) y1 = rows;
+    const uint64_t pitch = (uint64_t)src->stride * bpp, bytes = (uint64_t)(x1 - x0) * bpp;
+    const uint64_t first = src->fba + y0 * pitch + (uint64_t)x0 * bpp, last = first + (y1 - y0 - 1u) * pitch + bytes;
+    const uint32_t obpp = other->fmt == 3u ? 4u : 2u;
+    if ((uint64_t)other->stride * obpp == pitch) {
+        /* With one pitch the two rectangles' rows meet the same way everywhere, so no loop: a row of
+         * the texture starts `at` bytes into some row of the box's, or `pitch - at` before it, and
+         * `k` rows further down than in its own rectangle. */
+        const int width = other->stride < FB_W ? (int)other->stride : FB_W;
+        const int bx0 = box.x0 < 0 ? 0 : box.x0, bx1 = box.x1 < width ? box.x1 : width;
+        const int64_t p = (int64_t)pitch, rows_box = box.y1 - box.y0, rows_tex = (int64_t)y1 - y0;
+        if (bx0 >= bx1 || rows_box <= 0) return 0;
+        const int64_t d = (int64_t)first - ((int64_t)other->fba + box.y0 * p + (int64_t)bx0 * obpp);
+        const int64_t at = (d % p + p) % p, k = (d - at) / p;
+        return (at < (int64_t)(bx1 - bx0) * obpp && k < rows_box && k + rows_tex > 0) ||
+               (p - at < (int64_t)bytes && k + 1 < rows_box && k + 1 + rows_tex > 0);
+    }
     if (!target_box_hit(other, box.x0, box.y0, box.x1, box.y1, first, last)) return 0;
-    if (bytes == pitch) return 1;
     for (uint64_t off = first; off < last; off += pitch)
         if (target_box_hit(other, box.x0, box.y0, box.x1, box.y1, off, off + bytes)) return 1;
     return 0;
 }
 
-static int rtt_pending_overlap(const Target *src) {
-    if (!src || !s_cur || src == s_cur || !s_nbatch) return 0;
-    if (src->fba >= s_cur->fba + tgt_span_bytes(s_cur) ||
-        s_cur->fba >= src->fba + tgt_span_bytes(src)) return 0;
-    return rtt_box_overlaps(src, s_cur, pending_box());
+/* Does `other` own newer pixels than `src`'s image in the texels the primitive reads: 2 when a
+ * queued batch draws them, 1 when they are drawn but not written back, else 0. */
+static int rtt_newer(const Target *src, const Target *other, const TexPrim *prim) {
+    if (other == src || !other->used || s_ge->tex_w <= 0 || s_ge->tex_h <= 0) return 0;
+    const int queued = other == s_cur && s_nbatch;
+    const int drawn = other->gpu_valid && other->clean_gen != other->render_gen;
+    if (!queued && !drawn) return 0;
+    if (src->fba >= other->fba + tgt_span_bytes(other) || other->fba >= src->fba + tgt_span_bytes(src)) return 0;
+    const SnapRect whole = { 0, 0, s_ge->tex_w, s_ge->tex_h };
+    const SnapRect queue = queued ? pending_box() : k_snap_rect_empty;
+    const SnapRect box = { other->draw_x0, other->draw_y0, other->draw_x1, other->draw_y1 };
+    const int hit_queue = queued && rtt_box_overlaps(src, other, queue, &whole);
+    const int hit_drawn = drawn && rtt_box_overlaps(src, other, box, &whole);
+    if (!hit_queue && !hit_drawn) return 0;   /* most siblings: nothing of the primitive is looked at */
+    const SnapRect tex = tex_prim_box(prim);
+    if (hit_queue && rtt_box_overlaps(src, other, queue, &tex)) return 2;
+    return hit_drawn && rtt_box_overlaps(src, other, box, &tex);
 }
 
-/* A sibling can own newer pixels in the sampled rows. Its write-back carries
- * those pixels into the source image through the regular VRAM coherence path. */
-static int rtt_sync_shared_rows(Target *src) {
-    if (rtt_pending_overlap(src) && !submit_pending()) return 0;
+/* Must a cached state be built again before `prim` draws with it, because a sibling of the target
+ * it samples owns newer pixels there? The state was made current for the texels of its first
+ * primitive alone. */
+static int rtt_stale(const Batch *b, const TexPrim *prim) {
+    const Target *src = b->tsnap ? s_cur : b->tsrc;
+    if (!src) return 0;
+    for (int i = 0; i < MAX_TGT; i++)
+        if (rtt_newer(src, &s_tgts[i], prim)) return 1;
+    return 0;
+}
+
+/* A sibling's newer pixels reach the source image through the regular VRAM coherence path: its
+ * write-back, then the patch of the source. */
+static int rtt_sync_shared_rows(Target *src, const TexPrim *prim) {
     for (int i = 0; i < MAX_TGT; i++) {
-        Target *other = &s_tgts[i];
-        if (other == src || !other->used || !other->gpu_valid || other->clean_gen == other->render_gen) continue;
-        const SnapRect drawn = { other->draw_x0, other->draw_y0, other->draw_x1, other->draw_y1 };
-        if (rtt_box_overlaps(src, other, drawn) && !target_readback(other)) return 0;
+        int newer = rtt_newer(src, &s_tgts[i], prim);
+        if (newer == 2) {
+            if (!submit_pending()) return 0;
+            newer = rtt_newer(src, &s_tgts[i], prim);
+        }
+        if (newer && !target_readback(&s_tgts[i])) return 0;
     }
     return target_sync_cpu_writes(src) && src->gpu_valid;
 }
 
-static int build_state(int persp, int sprite, Batch *b) {
+/* Build pipeline key + push constants for the current GE state. 0: the target the texture lies in
+ * could not be brought up to date for `prim` (rtt_sync_shared_rows). */
+static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
     uint64_t key_started = cpu_profile_now();
     if (s_cpu_profile) s_cpu_profile_stats.state_key_builds++;
     GeState *g = s_ge;
@@ -8819,7 +8957,7 @@ static int build_state(int persp, int sprite, Batch *b) {
             VkDescriptorSet pset = (plain_read && g->tex_fmt == 7u && src->fmt == 3u && filter_variant == 0u &&
                                     (g->tex_filter & 0x101u) == 0u) ? pal_get(g) : VK_NULL_HANDLE;
             if (plain_read && (g->tex_fmt == src->fmt || pset)) {
-                if (!rtt_sync_shared_rows(src)) {
+                if (!rtt_sync_shared_rows(src, prim)) {
                     fprintf(stderr, "gegpu: could not synchronize shared texture rows at 0x%06x\n", src->fba);
                     return 0;
                 }
@@ -9008,18 +9146,18 @@ static void snap_fill(StateSnap *o, int persp, int sprite) {
  * and the template still applies: the primitives of one draw skip the fill and compare. */
 static uint32_t s_snapst_serial;
 
-static int state_get(int persp, int sprite, Batch *out) {
+static int state_get(int persp, int sprite, const TexPrim *prim, Batch *out) {
     uint64_t prep_started = cpu_profile_now();
     uint32_t serial = ge_state_serial();
     if (s_tmpl_ok && serial == s_snapst_serial && s_snapst.persp == persp &&
-        s_snapst.sprite == sprite && s_snapst.flushgen == s_flushgen && !rtt_pending_overlap(s_tmpl.tsrc)) {
+        s_snapst.sprite == sprite && s_snapst.flushgen == s_flushgen && !rtt_stale(&s_tmpl, prim)) {
         *out = s_tmpl;
         if (s_cpu_profile) s_cpu_profile_stats.state_cache_hits++;
         cpu_profile_add(GEGPU_CPU_STATE_PREP, prep_started);
         return 1;
     }
     StateSnap sn; snap_fill(&sn, persp, sprite);
-    if (s_tmpl_ok && !memcmp(&sn, &s_snapst, sizeof(sn)) && !rtt_pending_overlap(s_tmpl.tsrc)) {
+    if (s_tmpl_ok && !memcmp(&sn, &s_snapst, sizeof(sn)) && !rtt_stale(&s_tmpl, prim)) {
         s_snapst_serial = serial;
         *out = s_tmpl;
         if (s_cpu_profile) s_cpu_profile_stats.state_cache_hits++;
@@ -9031,7 +9169,7 @@ static int state_get(int persp, int sprite, Batch *out) {
         cpu_profile_add(GEGPU_CPU_STATE_PREP, prep_started);
     }
     begin_target();                       /* build_state may bind sibling targets */
-    if (!build_state(persp, sprite, &s_tmpl)) {
+    if (!build_state(persp, sprite, prim, &s_tmpl)) {
         s_tmpl_ok = 0;
         return 0;
     }
@@ -9798,10 +9936,10 @@ static void wing_drop(int cause) {
 /* The state of a wing primitive: the one its own draw used, with the canvas columns for the
  * scissor's and the scissor's rows. A state this backend would hand to the software
  * rasterizer is dropped here instead, with no flush or readback: the wings lack that draw. */
-static int wing_state(int persp, int sprite, int soft_ctest, Batch *b) {
+static int wing_state(int persp, int sprite, int soft_ctest, const TexPrim *prim, Batch *b) {
     const int reason = soft_ctest ? GEGPU_FALLBACK_COLOR_TEST : gpu_state_unsupported_reason();
     if (reason >= 0) { wing_drop(reason); return 0; }
-    if (!state_get(persp, sprite, b)) { wing_drop(-1); return 0; }
+    if (!state_get(persp, sprite, prim, b)) { wing_drop(-1); return 0; }
     if (!begin_target()) { wing_drop(-1); return 0; }
     if (!sprite) {
         static int nocull = -1;
@@ -9828,6 +9966,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     { const GeVtx *vv[3] = { A, B, C };
       if (!hook_finite(vv, 3)) return cpu_profile_hook_leave(1); }
     Batch b;
+    const TexPrim prim = { { A, B, C }, 3, persp };
     /* Under the color test the verdict depends on this triangle's vertex colours (and on where the
      * last primitive went: color_test_soft), so the cached state serves only a triangle the test
      * can take on the GPU. A wing primitive is dropped rather than handed to ge.c (wing_state), so
@@ -9838,10 +9977,10 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
                                                         : color_test_soft(vary, persp);
     const int soft_ctest = ctest_cause >= 0;
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
-        if (!wing_state(persp, 0, soft_ctest, &b)) return cpu_profile_hook_leave(1);
+        if (!wing_state(persp, 0, soft_ctest, &prim, &b)) return cpu_profile_hook_leave(1);
     } else if (!soft_ctest && s_tri_state.valid && s_tri_state.persp == persp && s_cur &&
         s_tri_state.target == s_cur && s_tri_state.serial == ge_state_serial() &&
-        s_tri_state.flushgen == s_flushgen && !rtt_pending_overlap(s_tri_state.batch.tsrc)) {
+        s_tri_state.flushgen == s_flushgen && !rtt_stale(&s_tri_state.batch, &prim)) {
         b = s_tri_state.batch;
     } else {
         s_tri_state.valid = 0;
@@ -9849,7 +9988,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
         if (fb >= 0) return cpu_profile_hook_leave(fb);
         static int nocull = -1;
         if (nocull < 0) nocull = getenv("SR_NOCULL") ? 1 : 0;
-        if (!state_get(persp, 0, &b)) return cpu_profile_hook_leave(target_failed_fallback());
+        if (!state_get(persp, 0, &prim, &b)) return cpu_profile_hook_leave(target_failed_fallback());
         if (nocull) b.key.cull = VK_CULL_MODE_NONE;
         if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
         s_tri_state.valid = 1;
@@ -9974,7 +10113,7 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     static int nocull = -1;
     if (nocull < 0) nocull = getenv("SR_NOCULL") ? 1 : 0;
     Batch b;
-    if (!state_get(1, 0, &b)) return cpu_profile_hook_leave(0);
+    if (!state_get(1, 0, NULL, &b)) return cpu_profile_hook_leave(0);
     if (nocull) b.key.cull = VK_CULL_MODE_NONE;
     b.key.tnl = 1;
     if (tnl_prim_declined(&b, p->ntri)) return cpu_profile_hook_leave(0);
@@ -10021,12 +10160,13 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     { const GeVtx *vv[2] = { p0, p1 };
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     Batch b;
+    const TexPrim prim = { { p0, p1, NULL }, 2, persp };
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
-        if (!wing_state(persp, 1, color_test_colour_inexact(0, persp) >= 0, &b)) return cpu_profile_hook_leave(1);
+        if (!wing_state(persp, 1, color_test_colour_inexact(0, persp) >= 0, &prim, &b)) return cpu_profile_hook_leave(1);
     } else {
         const int fb = fallback_hook_result(software_fallback_begin_ctest(color_test_soft(0, persp)));
         if (fb >= 0) return cpu_profile_hook_leave(fb);
-        if (!state_get(persp, 1, &b)) return cpu_profile_hook_leave(target_failed_fallback());
+        if (!state_get(persp, 1, &prim, &b)) return cpu_profile_hook_leave(target_failed_fallback());
         if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
     }
     float xa = floorf(fminf(p0->x, p1->x)), xb = floorf(fmaxf(p0->x, p1->x));
@@ -10371,7 +10511,7 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
         forced, forced == GEGPU_FALLBACK_COLOR_TEST ? line_ctest_cause(persp) : -1, 1));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
-    if (!state_get(persp, 1, &b)) return cpu_profile_hook_leave(target_failed_fallback());
+    if (!state_get(persp, 1, NULL, &b)) return cpu_profile_hook_leave(target_failed_fallback());
     if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
 
     /* ge.c draw_line_vtx, expression for expression. */
@@ -10558,7 +10698,7 @@ static int hook_point(const GeVtx *A, int persp) {
     const int fb = fallback_hook_result(software_fallback_begin_counted(forced, ctest_cause, 1));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
-    if (!state_get(persp, 1, &b)) return cpu_profile_hook_leave(target_failed_fallback());
+    if (!state_get(persp, 1, NULL, &b)) return cpu_profile_hook_leave(target_failed_fallback());
     if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
     const float x0 = truncf(A->x), y0 = truncf(A->y);   /* ge.c: (int)A->x, (int)A->y */
     const float z = A->z < 0.0f ? 0.0f : A->z > 65535.0f ? 65535.0f : (float)(uint16_t)A->z;
