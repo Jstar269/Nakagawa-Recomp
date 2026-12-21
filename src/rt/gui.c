@@ -6234,7 +6234,6 @@ static void selftest_window_unavailable_is_a_named_stop(const char *self) {
 }
 
 #ifdef SR_SDL3VK
-
 /* The FSR API boundary for gui_upscale_init and the two callbacks it installs in the
  * presenter. fsr1-selftest separately runs the real Vulkan allocation/size failure paths;
  * this stand-in only delivers their callback and checks which GUI instance owns it. */
