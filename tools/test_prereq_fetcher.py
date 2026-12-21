@@ -2397,10 +2397,16 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         shipped = seam[seam.index("#else /* shipped player: the hooks do nothing */"):]
         self.assertIn("static inline PlayerUiTestHttpRequest player_ui_test_achievements_transport"
                       "(void) {\n    return NULL;\n}", shipped)
+        # The second package_builder_native_transport() only asks whether this build can fetch
+        # the news at all (#5061): it sends nothing.
         self.assertCountEqual(uses, ["package_builder_native_transport_request",
                                      "package_builder_native_transport_request",
                                      "package_builder_native_transport_request",
+                                     "package_builder_native_transport",
                                      "package_builder_native_transport"])
+        self.assertIn("run->app.news_available = player_ui_test_news_transport() != NULL ||\n"
+                      "                              package_builder_native_transport() != NULL;",
+                      source)
         self.assertEqual(len(calls), 1)
         # Every request names this player in the form RetroAchievements documents, made once by
         # the bridge (achievements-selftest checks its text): product/version (system) rcheevos.
