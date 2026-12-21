@@ -6895,6 +6895,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         printf("\n");
     }
+    /* The Saves page's problem, in one line however it wraps. */
+    if (route == PLAYER_UI_ROUTE_SAVES && player->saves_units_problem[0] != '\0') {
+        printf("[PLAYER_UI_TEST] saves_problem text=");
+        for (uint32_t j = 0; j < draw_list->ncmd; ++j) {
+            const NkUiDrawCmd *cmd = &draw_list->cmd[j];
+            if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != FLOW_ID_DETAILS + 2u) continue;
+            const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+            printf("%.*s ", (int)run->length, run->text);
+        }
+        printf("\n");
+    }
     /* Report only the visible lines of the warning, including any wrapping. */
     if (app->close_confirmation_pending) {
         for (uint32_t j = 0; j < draw_list->ncmd; ++j) {

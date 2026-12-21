@@ -14005,6 +14005,13 @@ static void test_saves_interrupted_swaps(void) {
                                                    : PLAYER_SAVE_UNITS_RECOVERY_SHARED) &&
                    strstr(summary.recovery_path, stamp) != NULL &&
                    strstr(summary.recovery_path, "Nakagawa") != NULL);
+            /* The marker is one for all games: another game's page must not call the old
+               folder its own, and keeps the path. */
+            assert(player_app_list_save_units(s.app, 1, NULL, 0u, &summary) == 0u);
+            assert(summary.place == PLAYER_SAVES_REFUSED &&
+                   summary.problem_kind == (i < 2u ? PLAYER_SAVE_UNITS_RECOVERY_UNKNOWN
+                                                   : PLAYER_SAVE_UNITS_RECOVERY_SHARED) &&
+                   strstr(summary.recovery_path, stamp) != NULL);
             /* #5028: while another holder has the stick's lock, recovery has not run, so the
                lock's own reason stays the problem and no failed recovery path is shown. */
             NkFileLock other;

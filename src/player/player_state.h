@@ -1909,9 +1909,9 @@ typedef struct {
 
 typedef enum {
     PLAYER_SAVE_UNITS_PROBLEM_OTHER = 0,
-    PLAYER_SAVE_UNITS_RECOVERY_OLD,
+    PLAYER_SAVE_UNITS_RECOVERY_OLD,     /* in the listed game's own old folder */
     PLAYER_SAVE_UNITS_RECOVERY_SHARED,
-    PLAYER_SAVE_UNITS_RECOVERY_UNKNOWN
+    PLAYER_SAVE_UNITS_RECOVERY_UNKNOWN  /* an unreadable marker, or another game's old folder */
 } PlayerSaveUnitsProblemKind;
 
 typedef struct {
