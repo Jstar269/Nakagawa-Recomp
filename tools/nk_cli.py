@@ -4522,6 +4522,9 @@ _PACKAGE_PROFILE_FILES = frozenset({
     "codegen_profile.json", "runtime_profile.json", "recomp_profile.json",
 })
 _PACKAGE_COMPILER_SUFFIXES = frozenset({".c", ".o", ".d", ".map", ".rsp", ".mk", ".rc"})
+# Make's stamps that carry a value in their name (mk/pipeline.mk). They only decide whether
+# objects are rebuilt, and the cleanup removes those objects too.
+_PACKAGE_STAMP_PREFIXES = (".flight-identity-", ".recomp-trace-")
 
 
 def _package_build_output_paths(root: Path) -> frozenset[str]:
@@ -4558,6 +4561,7 @@ def _remove_package_build_outputs(
         discard = (
             path.suffix.lower() in _PACKAGE_COMPILER_SUFFIXES
             or package_cache._PROFILE_STAMP_HASH_RE.search(name) is not None
+            or name.startswith(_PACKAGE_STAMP_PREFIXES)
             or name in _PACKAGE_PROFILE_FILES
             or name in {
                 ".game-inputs", ".codegen-profile-entries",

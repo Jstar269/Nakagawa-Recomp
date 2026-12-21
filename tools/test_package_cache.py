@@ -2471,6 +2471,40 @@ class PackageCacheTests(unittest.TestCase):
         with self.assertRaisesRegex(nk_cli.PackageBuildError, "manifest differs from the build input"):
             nk_cli._package_validate(state)
 
+    def test_an_android_export_with_makes_stamps_writes_the_exported_file(self) -> None:
+        """#5428: the stamps every Make build leaves were packaged, and the exported file's name
+        rule refuses a dot file, so no build wrote <disc>.nkandroid."""
+        disc = self.identity["disc"]["id"]
+        manifest = json.loads((ROOT / "assets/titles/display-smoke.json").read_text(encoding="utf-8"))
+        manifest["id"] = self.identity["manifest"]["id"]
+        manifest["game_name"] = "synthetic"
+        package_dir, key, _cache = self._runtime_v3_package("android-stamps")
+        self._write_build_outputs(package_dir)
+        stamps = (f".flight-identity-{'0' * 40}-none", ".recomp-trace-0")
+        for name in stamps:
+            self.assertTrue((package_dir / name).is_file(), name)
+        nk_cli._package_validate(types.SimpleNamespace(
+            actual_hash=self.inputs["executable"]["sha256"], build_dir=package_dir,
+            cache_key=key, entry={"title_id": manifest["id"], "is_experimental": False},
+            manifest=manifest, manifest_cache_path=None, module_dir=None,
+            reporter=mock.Mock(), stage_observer=None, title_input_identity=self.identity,
+            args=types.SimpleNamespace(target="android"), cache_stage_dir=None,
+        ))
+        completion = package_cache.read_bounded_json(package_dir / "completion-manifest.json")
+        listed = {item["path"] for item in completion["artifacts"]}
+        for name in stamps:
+            with self.subTest(listed=name):
+                self.assertNotIn(name, listed)
+
+        export = nk_cli.android_export_root(self.root / "user", disc)
+        target_dir = export / "packages" / disc
+        shutil.copytree(package_dir, target_dir)
+        package_cache.write_local_title_input_identity(export, self.identity)
+        reporter = mock.Mock(is_json_stdout=True)
+        nk_cli._announce_android_export(target_dir, reporter)
+        logged = [call.args[0] for call in reporter.log.call_args_list]
+        self.assertTrue((export / f"{disc}.nkandroid").is_file(), logged)
+
     def _write_build_outputs(self, package_dir: Path) -> None:
         for name, text in {
             "synthetic_recomp.c": "generated C",
@@ -2486,6 +2520,8 @@ class PackageCacheTests(unittest.TestCase):
             "codegen_profile.json": "{}",
             "runtime_profile.json": "{}",
             ".codegen-profile-12345678": "stamp",
+            f".flight-identity-{'0' * 40}-none": "stamp",
+            ".recomp-trace-0": "stamp",
         }.items():
             (package_dir / name).write_text(text, encoding="utf-8")
         staged_inputs = package_dir / "staged-inputs"
