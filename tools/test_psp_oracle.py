@@ -15207,10 +15207,12 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
     def _cells(self) -> list[tuple[str, str, int, int, int, int, int, int]]:
         table = _matched(re.search(r"grb_cells\[GRB_CELL_COUNT\] = \{(.*?)\n\};", self.section, re.S))
         kinds = {"GRB_K_COLOUR": "colour", "GRB_K_ZBW": "zbw", "GRB_K_ZCLEAR": "zclear"}
-        return [(name, kinds[kind], *(int(value) for value in values))
-                for name, kind, *values in re.findall(
-                    r'\{"([\w-]+)", (GRB_K_\w+), (\d+)u, (\d+)u, (\d+)u, (\d+)u, (\d+)u, (\d+)u\}',
-                    table.group(1))]
+        cells: list[tuple[str, str, int, int, int, int, int, int]] = []
+        for name, kind, a, b, c, d, e, f in re.findall(
+                r'\{"([\w-]+)", (GRB_K_\w+), (\d+)u, (\d+)u, (\d+)u, (\d+)u, (\d+)u, (\d+)u\}',
+                table.group(1)):
+            cells.append((name, kinds[kind], int(a), int(b), int(c), int(d), int(e), int(f)))
+        return cells
 
     def _reads(self) -> list[tuple[int, int, str, str, int, int, int, int]]:
         table = _matched(re.search(r"grb_reads\[GRB_READ_COUNT\] = \{(.*?)\n\};", self.section, re.S))

@@ -232,9 +232,9 @@ class PublicCiWiringTests(unittest.TestCase):
             "tools/test_enhancement_package.py",
             "tools/mypy_baseline.py",
         )
-        self.assertEqual(mypy_baseline.MYPY_VERSION, "2.4.1")
+        self.assertEqual(mypy_baseline.MYPY_VERSION, "2.5.0")
         self.assertEqual(mypy_baseline.CLEAN_SCOPE_FILES, expected)
-        with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.4.1"), \
+        with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.5.0"), \
                 mock.patch.object(
                     mypy_baseline.subprocess,
                     "run",
@@ -252,7 +252,7 @@ class PublicCiWiringTests(unittest.TestCase):
     def test_mypy_clean_scope_rejects_any_reported_error(self) -> None:
         diagnostic = "tools/hle_manifest.py:7: error: invalid fixture [misc]\n"
         completed = subprocess.CompletedProcess([], 1, stdout=diagnostic, stderr="")
-        with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.4.1"), \
+        with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.5.0"), \
                 mock.patch.object(mypy_baseline.subprocess, "run", return_value=completed), \
                 contextlib.redirect_stderr(io.StringIO()) as captured:
             result = mypy_baseline.main(["--scope", "issue-1391"])
@@ -265,7 +265,7 @@ class PublicCiWiringTests(unittest.TestCase):
             with mock.patch.object(mypy_baseline, "BASELINE", baseline_path):
                 mypy_baseline._write_baseline({})
                 self.assertEqual(mypy_baseline._read_baseline(), ({}, 0))
-                with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.4.1"), \
+                with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.5.0"), \
                         mock.patch.object(
                             mypy_baseline.subprocess,
                             "run",
@@ -274,7 +274,7 @@ class PublicCiWiringTests(unittest.TestCase):
                     self.assertEqual(mypy_baseline.main([]), 0)
 
                 diagnostic = "tools/new_tool.py:1: error: unexpected regression [misc]\n"
-                with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.4.1"), \
+                with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.5.0"), \
                         mock.patch.object(
                             mypy_baseline.subprocess,
                             "run",
@@ -292,7 +292,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIsNotNone(step, "python_tools must enforce the tracked mypy baseline")
         assert step is not None
         text = "\n".join(step)
-        self.assertIn("mypy==2.4.1", text)
+        self.assertIn("mypy==2.5.0", text)
         self.assertIn("--require-hashes", text)
         self.assertIn("python tools/mypy_baseline.py --scope issue-1391", text)
         self.assertIn("python tools/mypy_baseline.py", text)
@@ -3577,7 +3577,10 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn('--require-hashes', text)
         self.assertIn('pre-commit-requirements.txt', text)
         locks = re.findall(r"<<'LOCK'\n(.*?)\n\s*LOCK", text, re.DOTALL)
-        self.assertEqual(len(locks), 2, "build tools and pre-commit must each have a hash lock")
+        self.assertEqual(len(locks), 1, "pre-commit must have exactly one hash lock")
+        # PyYAML 6.0.5 ships a cp315 wheel, so the step installs wheels only and builds nothing.
+        self.assertNotIn("--no-binary", text)
+        self.assertNotIn("--no-build-isolation", text)
 
         def versions(lock: str) -> dict[str, str]:
             requirements = [line.strip().rstrip("\\").strip()
@@ -3587,28 +3590,20 @@ class PublicExportJobTests(unittest.TestCase):
                 for line in requirements
             }
 
-        build_lock, lock = locks
-        build_versions = versions(build_lock)
+        (lock,) = locks
         package_versions = versions(lock)
-        self.assertEqual(build_versions, {
-            "cython": "3.3.1",
-            "setuptools": "84.2.1",
-            "packaging": "26.3",
-            "wheel": "0.48.0",
-        })
-        self.assertEqual(build_lock.count("--hash=sha256:"), len(build_versions))
         self.assertEqual(package_versions, {
             "cfgv": "3.5.0",
-            "distlib": "0.4.4",
-            "filelock": "4.2.10",
+            "distlib": "0.4.5",
+            "filelock": "4.7.0",
             "identify": "2.6.20",
             "nodeenv": "1.12.0",
-            "packaging": "26.3",
-            "platformdirs": "4.14.5",
+            "packaging": "26.4",
+            "platformdirs": "4.16.0",
             "pre-commit": "4.7.0",
-            "pyyaml": "6.0.3",
-            "python-discovery": "1.9.5",
-            "virtualenv": "21.15.6",
+            "pyyaml": "6.0.5",
+            "python-discovery": "1.9.15",
+            "virtualenv": "21.19.0",
         })
         self.assertEqual(lock.count("--hash=sha256:"), len(package_versions))
 
