@@ -2028,6 +2028,9 @@ void player_app_set_view(PlayerApp *app, PlayerView view);
 void player_app_set_error(PlayerApp *app, const char *code, const char *title, const char *msg, const char *recovery_label, PlayerView return_view);
 void player_app_set_pick_again_error(PlayerApp *app, const char *code, const char *title,
                                      const char *message, PlayerView return_view);
+/* The error card's recovery button: back to its return view, opening the disc picker only for a
+   card that still asks to pick again; a failed build tools download retries instead. */
+void player_app_error_recover(PlayerApp *app);
 /* player_app_set_error, plus the technical text a plain card keeps in its
    details box and in Copy details (a tool's own error line, a path). */
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
@@ -3538,6 +3541,31 @@ bool player_app_build_check_outstanding(const PlayerApp *app);
 /* The library entry whose outstanding check must still reach a worker, or -1. A launcher that
    rebuilds its check requests asks for this entry again, off screen or not. */
 int player_app_build_check_card(const PlayerApp *app);
+/* The launcher's package checks (main.c): requested[] holds the titles queued for a check and
+   force_requested[] those that go even while off screen (after a build or a staging).
+   Queues one title, unless its worker failed to start and the retry is not due (now_ms) or its
+   last check failed; force queues it regardless. */
+void player_app_package_status_queue_game(PlayerApp *app, int game_index, bool force,
+                                          uint64_t now_ms, bool requested[MAX_LIBRARY_GAMES],
+                                          bool force_requested[MAX_LIBRARY_GAMES]);
+/* The next queued title to check, or -1: the selected one, then those of `shown` (the titles the
+   launcher draws, when shown_only), then any forced one. A title off screen waits until it is
+   shown: a full check hashes the disc's executable and modules, and checking every title of a
+   large library at every start read every disc. With shown_only false any queued title goes, in
+   library order. */
+int player_app_package_status_pick(const PlayerApp *app, bool shown_only, const int *shown,
+                                   size_t shown_count,
+                                   const bool requested[MAX_LIBRARY_GAMES],
+                                   const bool force_requested[MAX_LIBRARY_GAMES]);
+/* The package cache changed: every request is cleared and, with queue_all, each title queued
+   again. A post-build check still outstanding (player_app_build_check_card) is queued forced
+   once more, unless the running check is already the one for that build
+   (running_check_generation, 0 with none running). */
+void player_app_package_status_requests_rebuild(PlayerApp *app, bool queue_all,
+                                                uint64_t running_check_generation,
+                                                uint64_t now_ms,
+                                                bool requested[MAX_LIBRARY_GAMES],
+                                                bool force_requested[MAX_LIBRARY_GAMES]);
 /* The package check of the finished build session has reported, whatever it found. */
 void player_app_build_check_reported(PlayerApp *app);
 /* Per-build consent and progress state. Consent is never persisted. */

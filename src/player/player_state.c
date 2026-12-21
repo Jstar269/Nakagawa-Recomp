@@ -6512,6 +6512,18 @@ void player_app_set_pick_again_error(PlayerApp *app, const char *code, const cha
     app->last_error.pick_again = true;
 }
 
+void player_app_error_recover(PlayerApp *app) {
+    if (!app) return;
+    player_app_discard_launch_request(app);
+    if (app->last_error.return_view == VIEW_PREREQ_CONSENT &&
+        app->prerequisites.phase == PLAYER_PREREQ_FAILED) {
+        player_app_prereq_retry(app);
+    } else {
+        player_app_set_view(app, app->last_error.return_view);
+        if (app->last_error.pick_again) app->request_file_picker = true;
+    }
+}
+
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
                                        const char *msg, const char *details,
                                        const char *recovery_label, PlayerView return_view) {
@@ -10757,6 +10769,82 @@ bool player_app_build_check_outstanding(const PlayerApp *app) {
 
 void player_app_build_check_reported(PlayerApp *app) {
     if (app) app->build_check_outstanding_generation = 0;
+}
+
+void player_app_package_status_queue_game(PlayerApp *app, int game_index, bool force,
+                                          uint64_t now_ms, bool requested[MAX_LIBRARY_GAMES],
+                                          bool force_requested[MAX_LIBRARY_GAMES]) {
+    if (!app || game_index < 0 || game_index >= app->game_count) return;
+    const PlayerRuntimePackageCacheEntry *cached =
+        &app->runtime_package_cache[game_index];
+    const GameRecord *game = &app->games[game_index];
+    bool same_game = player_runtime_package_cache_entry_is_for(cached, game);
+    /* Worker creation failures recover on a bounded title-keyed backoff.
+       Explicit retries bypass the deadline; ordinary selection and periodic
+       scans can re-arm only after it expires. */
+    bool worker_start_failed =
+        player_app_runtime_package_worker_start_failed(app, game);
+    bool retry_due = player_app_runtime_package_worker_start_failed_retry_due(
+        app, game, now_ms);
+    if (!force && worker_start_failed && !retry_due) return;
+    if (!force && same_game && cached->validation_failed &&
+        !worker_start_failed) return;
+    requested[game_index] = true;
+    if (force) force_requested[game_index] = true;
+    /* A queued-but-not-yet-started title has no status of its own. Claiming it
+       as checking keeps the card from offering a build for a package that may
+       already be prepared; a title that already has a status keeps it, so the
+       BUILD/REBUILD actions do not blink away on every rescan. */
+    if (!same_game || !cached->status_valid) {
+        player_app_runtime_package_cache_mark_pending(app, game_index);
+    }
+}
+
+int player_app_package_status_pick(const PlayerApp *app, bool shown_only, const int *shown,
+                                   size_t shown_count,
+                                   const bool requested[MAX_LIBRARY_GAMES],
+                                   const bool force_requested[MAX_LIBRARY_GAMES]) {
+    if (!app) return -1;
+    int selected = app->selected_game_index;
+    if (selected >= 0 && selected < app->game_count && requested[selected]) {
+        return selected;
+    }
+    if (shown_only) {
+        for (size_t i = 0; shown && i < shown_count; i++) {
+            if (shown[i] >= 0 && shown[i] < app->game_count && requested[shown[i]]) {
+                return shown[i];
+            }
+        }
+    }
+    for (int i = 0; i < app->game_count; i++) {
+        if (requested[i] && (!shown_only || force_requested[i])) return i;
+    }
+    return -1;
+}
+
+void player_app_package_status_requests_rebuild(PlayerApp *app, bool queue_all,
+                                                uint64_t running_check_generation,
+                                                uint64_t now_ms,
+                                                bool requested[MAX_LIBRARY_GAMES],
+                                                bool force_requested[MAX_LIBRARY_GAMES]) {
+    if (!app) return;
+    memset(requested, 0, sizeof(bool) * MAX_LIBRARY_GAMES);
+    memset(force_requested, 0, sizeof(bool) * MAX_LIBRARY_GAMES);
+    if (queue_all) {
+        for (int i = 0; i < app->game_count; i++) {
+            player_app_package_status_queue_game(app, i, false, now_ms, requested,
+                                                 force_requested);
+        }
+    }
+    /* The rebuilt requests lost the post-build check's forced priority, and an
+       off-screen card is not checked without it: the queue waits for this check
+       (#4558). A worker already running for the build still reports it. */
+    int build_check_card = player_app_build_check_card(app);
+    if (build_check_card >= 0 &&
+        running_check_generation != app->build_check_outstanding_generation) {
+        player_app_package_status_queue_game(app, build_check_card, true, now_ms, requested,
+                                             force_requested);
+    }
 }
 
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
@@ -15846,13 +15934,53 @@ static bool player_app_delete_kept_from_error(PlayerApp *app) {
     return true;
 }
 
+/* The KeyStore an encrypted program in a package is decrypted with (#5125): the built-in
+   game tables, as for a disc's EBOOT.BIN (player_disc_keys_load with module false), never the
+   disc-library recipes, which the boundary refuses for bytes from a package anyway. NULL,
+   with the reason in error, when it can't be made. */
+static NkKeystore *player_homebrew_keys(char *error, size_t error_size) {
+    NkKeystore *keys = nk_keystore_create();
+    if (keys == NULL) {
+        snprintf(error, error_size, "out of memory");
+        return NULL;
+    }
+    if (!player_disc_keys_load(keys, false, error, error_size)) {
+        nk_keystore_free(keys);
+        return NULL;
+    }
+    return keys;
+}
+
+/* A package's encrypted program the boundary refused, or whose result did not check out:
+   the boundary's named result, in the disc route's plain words. */
+static void player_homebrew_decrypt_refused(const char *label, const NkPbpHomebrew *program,
+                                            const NkPspCtx *ctx, char *code, size_t code_size,
+                                            char *message, size_t message_size) {
+    const char *status = program->decrypt_result[0] ? program->decrypt_result
+                                                    : "INTERNAL_ERROR";
+    const char *reason = player_decrypt_plain_reason(status);
+    if (strcmp(status, "MALFORMED_INPUT") == 0 || strcmp(status, "INTEGRITY_FAILURE") == 0 ||
+        strcmp(status, "DECOMPRESS_FAILURE") == 0) {
+        reason = "the program in the package looks damaged or changed";
+    } else if (strcmp(status, "VALIDATION_FAILURE") == 0) {
+        reason = "what came out is not a PSP program it can run";
+    }
+    fprintf(stderr, "[PLAYER] homebrew package program not decrypted: %s: %s\n", status,
+            ctx->message);
+    player_psn_result(code, code_size, status, message, message_size,
+                      "%s holds an encrypted program, and Nakagawa couldn't decrypt it: %s. "
+                      "Nothing was kept.", label, reason);
+}
+
 static bool player_homebrew_package_inspect(const char *pbp_path, const NkPbpInfo *info,
                                             PlayerPsnPackage *package,
                                             char *code, size_t code_size,
                                             char *message, size_t message_size) {
     NkPspCtx ctx;
     NkPbpHomebrew program;
+    NkKeystore *keys;
     char label[160];
+    char key_error[160];
     char data_root[NK_MAX_PATH];
     char view_root[MAX_PATH_LEN];
     char folder[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
@@ -15860,13 +15988,27 @@ static bool player_homebrew_package_inspect(const char *pbp_path, const NkPbpInf
     char other[MAX_PATH_LEN];
     int rc;
     snprintf(label, sizeof(label), "%.120s", info->title[0] ? info->title : "This package");
-    nk_psp_ctx_init(&ctx, NULL);
-    rc = nk_pbp_homebrew_inspect_file(&ctx, pbp_path, info, &program);
+    key_error[0] = '\0';
+    keys = player_homebrew_keys(key_error, sizeof(key_error));
+    if (keys == NULL) {
+        player_psn_result(code, code_size, "INTERNAL_ERROR", message, message_size,
+                          "%s", key_error);
+        return false;
+    }
+    nk_psp_ctx_init(&ctx, keys);
+    rc = nk_pbp_homebrew_inspect_file(&ctx, pbp_path, info, nk_container_decrypt, &program);
+    nk_keystore_free(keys);
     if (rc == NK_PSP_ERR_UNSUPPORTED && program.kind == NK_PBP_HB_ENCRYPTED) {
-        player_psn_result(code, code_size, "PBP_ENCRYPTED_EXECUTABLE_UNSUPPORTED", message,
-                          message_size,
-                          "%s holds an encrypted program. Only unencrypted homebrew is imported "
-                          "from a package; add a disc image (.iso) of a game instead.", label);
+        player_homebrew_decrypt_refused(label, &program, &ctx, code, code_size, message,
+                                        message_size);
+        return false;
+    }
+    if (rc == NK_PSP_ERR_UNSUPPORTED && program.kind == NK_PBP_HB_PACKAGE_DATA) {
+        player_psn_result(code, code_size, "PBP_PACKAGE_UNSUPPORTED", message, message_size,
+                          "%s has an encrypted program and keeps its data in a DATA.PSAR "
+                          "that is not a disc image, which Nakagawa can't read yet. Only "
+                          "homebrew and PSN releases of UMD games are added from a package.",
+                          label);
         return false;
     }
     if (rc == NK_PSP_ERR_UNSUPPORTED && program.kind == NK_PBP_HB_KERNEL_MODE) {
@@ -15885,8 +16027,8 @@ static bool player_homebrew_package_inspect(const char *pbp_path, const NkPbpInf
     }
     if (rc != NK_PSP_OK) {
         player_psn_result(code, code_size, "PBP_PACKAGE_UNSUPPORTED", message, message_size,
-                          "%s is a PSP package Nakagawa can't open. Only unencrypted homebrew "
-                          "and PSN releases of UMD games are added from a package.", label);
+                          "%s is a PSP package Nakagawa can't open. Only homebrew and PSN "
+                          "releases of UMD games are added from a package.", label);
         return false;
     }
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) {
@@ -16116,8 +16258,23 @@ static bool player_homebrew_package_convert(const PlayerPsnPackage *package,
             }
             return false;
         }
-        rc = nk_pbp_homebrew_convert_file(&ctx, package->pbp_path, &info, package->iso_path,
-                                          &hooks, &program);
+        {
+            char key_error[160];
+            NkKeystore *keys;
+            key_error[0] = '\0';
+            /* The package is inspected again inside the conversion, an encrypted program
+               decrypted again with the built-in tables (#5125). */
+            keys = player_homebrew_keys(key_error, sizeof(key_error));
+            if (keys == NULL) {
+                rc = nk_psp_fail(&ctx, NK_PSP_ERR_INTERNAL, NULL, "%s", key_error);
+            } else {
+                nk_psp_ctx_init(&ctx, keys);
+                rc = nk_pbp_homebrew_convert_file(&ctx, package->pbp_path, &info,
+                                                  nk_container_decrypt, package->iso_path,
+                                                  &hooks, &program);
+                nk_keystore_free(keys);
+            }
+        }
         if (rc == NK_PSP_OK && (strcmp(program.key, package->disc_id) != 0 ||
                                 strcmp(program.identity_sha256, package->identity_sha256) != 0)) {
             if (had_image) {
@@ -16275,10 +16432,19 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
     }
     fprintf(stderr, "[PLAYER] PSN package conversion stopped: %s: %s\n", status, ctx.message);
     player_psn_label(&info, label, sizeof(label));
+    /* Past the identification, the image's only form refused by name is a block a packaging
+       tool marked (nk_npumdimg_open, #5125). PPSSPP fails such a block, except a last one,
+       which it takes as read without reading it ("demos make by fake_np"); no public
+       reference says what the block holds, so it stays refused rather than guessed. */
     player_psn_result(code, code_size, status, message, message_size,
                       "%s could not be turned into a disc image: %s. Nothing was kept.",
                       label, rc == NK_PSP_ERR_CONTEXT
                           ? "it is tied to the PSP that downloaded it"
+                          : rc == NK_PSP_ERR_UNSUPPORTED &&
+                                    info.payload == NK_PBP_PAYLOAD_NPUMDIMG
+                          ? "a packaging tool made it, not the PlayStation Store, and Nakagawa "
+                            "converts only PlayStation Store releases. Add the disc image (.iso) "
+                            "it was made from instead"
                           : player_decrypt_plain_reason(status));
     return false;
 }
