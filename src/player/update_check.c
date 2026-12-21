@@ -947,7 +947,7 @@ static void download_error(const char *code, const char *message, const char *fo
     } else if (strcmp(code, "PLATFORM_UNSUPPORTED") == 0) {
         (void)unsupported(error);
     } else if (strcmp(code, "DISK_FULL") == 0 || strcmp(code, "DESTINATION_WRITE_FAILED") == 0 ||
-               strcmp(code, "PATH_TOO_LONG") == 0) {
+               strcmp(code, "DISK_WRITE_FAILED") == 0 || strcmp(code, "PATH_TOO_LONG") == 0) {
         snprintf(text, sizeof(text),
                  NK_UI_STR(UPDATE_SAVE_FAILED_BODY), folder);
         set_error(error, "UPDATE_SAVE_FAILED", NK_UI_STR(UPDATE_SAVE_FAILED_TITLE), text);

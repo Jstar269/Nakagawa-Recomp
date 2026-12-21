@@ -462,22 +462,28 @@ bool nk_platform_mkdir_p(const char *dir_path) {
     if (!dir_path || !*dir_path) return false;
     char tmp[1024];
     size_t len = strlen(dir_path);
-    if (len >= sizeof(tmp)) return false;
+    if (len >= sizeof(tmp)) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
     memcpy(tmp, dir_path, len + 1);
 
+    /* The first folder that could not be made is why the rest could not. */
+    int cause = 0;
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
-                /* Ignore error if directory already exists */
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST && cause == 0) {
+                int failed = errno;
+                if (!nk_platform_dir_exists(tmp)) cause = failed;
             }
             *p = '/';
         }
     }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
-        /* check exists */
-    }
-    return nk_platform_dir_exists(dir_path);
+    if (mkdir(tmp, 0755) != 0 && cause == 0) cause = errno;
+    if (nk_platform_dir_exists(dir_path)) return true;
+    if (cause != 0) errno = cause;
+    return false;
 }
 
 bool nk_platform_mkdir_p_private(const char *dir_path) {

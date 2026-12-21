@@ -1455,6 +1455,101 @@ bool package_builder_native_transport_request(
                             body, body_size, false, false);
 }
 
+/* The OS error of the C stream call that just failed, in the terms nk_platform_describe_os_error
+   reads; 0 when the call named none. Clear it first: a stream call that works leaves it alone. */
+static void stream_error_clear(void) {
+    errno = 0;
+#if defined(_WIN32) || defined(_WIN64)
+    (void)_set_doserrno(0);
+#endif
+}
+
+static int stream_error(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    /* The CRT sets only errno for a write that stored nothing. */
+    if (errno == ENOSPC) return ERROR_DISK_FULL;
+    unsigned long os_error = 0;
+    (void)_get_doserrno(&os_error);
+    return (int)os_error;
+#else
+    return errno;
+#endif
+}
+
+static bool os_error_is_disk_full(int os_error) {
+#if defined(_WIN32) || defined(_WIN64)
+    return os_error == ERROR_DISK_FULL || os_error == ERROR_HANDLE_DISK_FULL;
+#else
+    return os_error == ENOSPC;
+#endif
+}
+
+static bool os_error_is_path_too_long(int os_error) {
+#if defined(_WIN32) || defined(_WIN64)
+    return os_error == ERROR_FILENAME_EXCED_RANGE;
+#else
+    return os_error == ENAMETOOLONG;
+#endif
+}
+
+static void prereq_path_too_long(char *code, size_t code_size, char *message,
+                                 size_t message_size) {
+    if (code && code_size) snprintf(code, code_size, "PATH_TOO_LONG");
+    if (message && message_size) snprintf(message, message_size,
+        "The path to Nakagawa's data folder is too long for the build tools. Use a shorter data folder location, then try again.");
+}
+
+/* A folder or file the build tools install could not make or write (#5411). The card says the
+   disk is full, or the path too long, only when the OS said so; any other cause is `other_code`
+   with the OS's own reason. `action` completes "Nakagawa couldn't". */
+static void prereq_storage_failure(int os_error, const char *action, const char *other_code,
+                                   char *code, size_t code_size, char *message,
+                                   size_t message_size) {
+    if (os_error_is_path_too_long(os_error)) {
+        prereq_path_too_long(code, code_size, message, message_size);
+        return;
+    }
+    if (os_error_is_disk_full(os_error)) {
+        if (code && code_size) snprintf(code, code_size, "DISK_FULL");
+        if (message && message_size) snprintf(message, message_size,
+            "The disk is full, so Nakagawa couldn't %s. Free some disk space, then try again.",
+            action);
+        return;
+    }
+    char reason[160] = "";
+    (void)nk_platform_describe_os_error(os_error, reason, sizeof(reason));
+    /* Windows ends its reasons with a full stop; the sentence has its own. */
+    size_t len = strlen(reason);
+    if (len > 0u && reason[len - 1u] == '.') reason[len - 1u] = '\0';
+    if (code && code_size) snprintf(code, code_size, "%s", other_code);
+    if (message && message_size) snprintf(message, message_size,
+        "Nakagawa couldn't %s%s%s. Check that Nakagawa can write to its data folder, then try again.",
+        action, reason[0] ? ": " : "", reason);
+}
+
+/* Makes <parent>/<name>, or `parent` itself when name is NULL, and writes its path to `out`. */
+static bool prereq_make_folder(char *out, size_t out_size, const char *parent, const char *name,
+                               const char *action, char *code, size_t code_size, char *message,
+                               size_t message_size) {
+    int n = name ? snprintf(out, out_size, "%s%c%s", parent, nk_platform_path_separator(), name)
+                 : snprintf(out, out_size, "%s", parent);
+    if (n < 0 || (size_t)n >= out_size) {
+        prereq_path_too_long(code, code_size, message, message_size);
+        return false;
+    }
+    if (nk_platform_mkdir_p(out)) return true;
+    int os_error = nk_platform_last_os_error();
+    if (nk_platform_path_exceeds_limit(out, true)) {
+        prereq_path_too_long(code, code_size, message, message_size);
+    } else {
+        prereq_storage_failure(os_error, action, "DISK_WRITE_FAILED", code, code_size, message,
+                               message_size);
+    }
+    return false;
+}
+
+static const char k_save_tools_action[] = "save the downloaded tools";
+
 bool package_builder_download_verified(
     const PackagePrerequisite *item, const char *destination,
     PackageHttpOpen transport, void *transport_context,
@@ -1495,7 +1590,7 @@ bool package_builder_download_verified(
 #endif
     int partial_len = snprintf(partial_path, sizeof(partial_path), "%s.part", destination);
     if (partial_len < 0 || (size_t)partial_len >= sizeof(partial_path)) {
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "PATH_TOO_LONG");
+        prereq_path_too_long(error_code, error_code_size, error_message, error_message_size);
         return false;
     }
     if (!open_transport(transport_context, item->url, item->allowed_hosts, &response)) {
@@ -1517,11 +1612,16 @@ bool package_builder_download_verified(
             "The server reported the wrong size for %s. Retry the download.", item->name);
         goto done;
     }
+    stream_error_clear();
     partial_file = nk_fopen_utf8(partial_path, "wb");
     if (!partial_file) {
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "DISK_FULL");
-        if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Nakagawa couldn't save the downloaded tools. Free some disk space and try again.");
+        int os_error = stream_error();
+        if (nk_platform_path_exceeds_limit(partial_path, false)) {
+            prereq_path_too_long(error_code, error_code_size, error_message, error_message_size);
+        } else {
+            prereq_storage_failure(os_error, k_save_tools_action, "DISK_WRITE_FAILED", error_code,
+                                   error_code_size, error_message, error_message_size);
+        }
         goto done;
     }
     nk_sha256_init(&hash);
@@ -1540,10 +1640,10 @@ bool package_builder_download_verified(
                 "The download for %s is larger than expected, so it was discarded.", item->name);
             goto done;
         }
+        stream_error_clear();
         if (fwrite(buffer, 1, count, partial_file) != count) {
-            if (error_code && error_code_size) snprintf(error_code, error_code_size, "DISK_FULL");
-            if (error_message && error_message_size) snprintf(error_message, error_message_size,
-                "App data ran out of writable space while saving %s. Free disk space and retry.", item->name);
+            prereq_storage_failure(stream_error(), k_save_tools_action, "DISK_WRITE_FAILED",
+                                   error_code, error_code_size, error_message, error_message_size);
             goto done;
         }
         nk_sha256_update(&hash, buffer, count);
@@ -1579,24 +1679,24 @@ bool package_builder_download_verified(
             goto done;
         }
     }
+    stream_error_clear();
     if (fflush(partial_file) != 0) {
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "DISK_FULL");
-        if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Could not flush the verified download to disk. Free disk space and retry.");
+        prereq_storage_failure(stream_error(), k_save_tools_action, "DISK_WRITE_FAILED",
+                               error_code, error_code_size, error_message, error_message_size);
         goto done;
     }
+    stream_error_clear();
     if (fclose(partial_file) != 0) {
         partial_file = NULL;
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "DISK_FULL");
-        if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Could not close the verified download. Free disk space and retry.");
+        prereq_storage_failure(stream_error(), k_save_tools_action, "DISK_WRITE_FAILED",
+                               error_code, error_code_size, error_message, error_message_size);
         goto done;
     }
     partial_file = NULL;
     if (nk_rename_utf8(partial_path, destination) != 0) {
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "DESTINATION_WRITE_FAILED");
-        if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Nakagawa couldn't save the downloaded tools. Free some disk space and try again.");
+        prereq_storage_failure(nk_platform_last_os_error(), k_save_tools_action,
+                               "DESTINATION_WRITE_FAILED", error_code, error_code_size,
+                               error_message, error_message_size);
         goto done;
     }
     ok = true;
@@ -1725,21 +1825,16 @@ static DWORD WINAPI bootstrap_python_thread(void *context) {
         snprintf(message, sizeof(message), "The download was canceled before it started.");
         goto finished;
     }
-    if (!nk_platform_mkdir_p(session->prerequisites_root)) {
-        snprintf(code, sizeof(code), "DISK_FULL");
-        snprintf(message, sizeof(message), "Nakagawa couldn't create a folder for the build tools. Free some disk space and try again.");
-        goto finished;
-    }
-    n = snprintf(download_dir, sizeof(download_dir), "%s\\downloads", session->prerequisites_root);
-    if (n < 0 || (size_t)n >= sizeof(download_dir) || !nk_platform_mkdir_p(download_dir)) {
-        snprintf(code, sizeof(code), "DISK_FULL");
-        snprintf(message, sizeof(message), "Nakagawa couldn't create a folder for the download. Free some disk space and try again.");
-        goto finished;
-    }
-    n = snprintf(item_dir, sizeof(item_dir), "%s\\%s", download_dir, session->item.id);
-    if (n < 0 || (size_t)n >= sizeof(item_dir) || !nk_platform_mkdir_p(item_dir)) {
-        snprintf(code, sizeof(code), "DISK_FULL");
-        snprintf(message, sizeof(message), "Cannot create the CPython download folder. Free disk space and retry.");
+    /* The root first, so a failure names it and not the folder for the download inside it. */
+    if (!prereq_make_folder(download_dir, sizeof(download_dir), session->prerequisites_root, NULL,
+                            "make a folder for the build tools", code, sizeof(code), message,
+                            sizeof(message)) ||
+        !prereq_make_folder(download_dir, sizeof(download_dir), session->prerequisites_root,
+                            "downloads", "make a folder for the download", code, sizeof(code),
+                            message, sizeof(message)) ||
+        !prereq_make_folder(item_dir, sizeof(item_dir), download_dir, session->item.id,
+                            "make a folder for the download", code, sizeof(code), message,
+                            sizeof(message))) {
         goto finished;
     }
     n = snprintf(session->archive_path, sizeof(session->archive_path), "%s\\%s",
@@ -2257,12 +2352,10 @@ NkResult package_builder_start_prerequisite_fetch(
     int n = snprintf(manifest_path, sizeof(manifest_path), "%s%cassets%cprereq_manifest.json",
                      source_root, nk_platform_path_separator(), nk_platform_path_separator());
     if (n < 0 || (size_t)n >= sizeof(manifest_path)) return NK_ERROR_GENERIC;
-    n = snprintf(prereq_root, sizeof(prereq_root), "%s%cprerequisites",
-                 data_root, nk_platform_path_separator());
-    if (n < 0 || (size_t)n >= sizeof(prereq_root) || !nk_platform_mkdir_p(prereq_root)) {
-        safe_str_copy(session->failure_code, sizeof(session->failure_code), "DISK_FULL");
-        safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary),
-                      "Nakagawa couldn't create a folder for the build tools. Free some disk space and try again.");
+    if (!prereq_make_folder(prereq_root, sizeof(prereq_root), data_root, "prerequisites",
+                            "make a folder for the build tools", session->failure_code,
+                            sizeof(session->failure_code), session->failure_boundary,
+                            sizeof(session->failure_boundary))) {
         return NK_ERROR_IO;
     }
     n = snprintf(session->progress_file_path, sizeof(session->progress_file_path),

@@ -731,20 +731,28 @@ bool nk_platform_mkdir_p(const char *dir_path) {
     WCHAR wpath[32768];
     if (!utf8_to_wide(dir_path, wpath, sizeof(wpath) / sizeof(WCHAR))) return false;
 
+    /* The first folder that could not be made is why the rest could not. */
+    DWORD cause = ERROR_SUCCESS;
     for (WCHAR *p = wpath + 1; *p; p++) {
         if (*p == L'/' || *p == L'\\') {
             WCHAR orig = *p;
             *p = L'\0';
             size_t sublen = wcslen(wpath);
-            if (sublen > 2 && wpath[sublen - 1] != L':') {
-                CreateDirectoryW(wpath, NULL);
+            if (sublen > 2 && wpath[sublen - 1] != L':' && !CreateDirectoryW(wpath, NULL)) {
+                DWORD failed = GetLastError();
+                if (cause == ERROR_SUCCESS && failed != ERROR_ALREADY_EXISTS &&
+                    GetFileAttributesW(wpath) == INVALID_FILE_ATTRIBUTES) {
+                    cause = failed;
+                }
             }
             *p = orig;
         }
     }
-    CreateDirectoryW(wpath, NULL);
+    if (!CreateDirectoryW(wpath, NULL) && cause == ERROR_SUCCESS) cause = GetLastError();
     DWORD attrs = GetFileAttributesW(wpath);
-    return (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY));
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) return true;
+    if (cause != ERROR_SUCCESS) SetLastError(cause);
+    return false;
 }
 
 /* RtlAreLongPathsEnabled (Windows 10 1607 and later) is true only when both the
