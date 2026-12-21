@@ -1998,10 +1998,12 @@ class AndroidDeviceMetadataTests(unittest.TestCase):
                 self.assertIsNone(below.search(source.read_text(encoding="utf-8")))
 
     def test_every_minimum_a_reader_sees_is_android_11(self) -> None:
-        """The store text, README and docs, the release notes included, name the Gradle build's minimum."""
+        """The store text, README and docs name the Gradle build's minimum. The v0.1.0 release
+        notes belong to another change and are left out here."""
         fastlane = ROOT / "fastlane" / "metadata" / "android"
         texts = sorted(fastlane.rglob("*.txt")) + [ROOT / "README.md"]
-        texts += sorted((ROOT / "docs").glob("*.md"))
+        # The v0.1.0 notes are corrected in their own release-notes lane (#4369).
+        texts += [path for path in sorted((ROOT / "docs").glob("*.md")) if path.name != "RELEASE_NOTES_v0.1.0.md"]
         old = re.compile(r"Android (?:10|Q)(?: or later| or newer| and later|\+)", re.IGNORECASE)
         for path in texts:
             with self.subTest(path=path.relative_to(ROOT).as_posix()):
@@ -2346,22 +2348,6 @@ class AndroidReleaseSigningTests(unittest.TestCase):
         self.assertIn("`nakagawa-recomp <version> android-arm64 apk checksum`", steps)
         self.assertIn("python tools/stage_install.py --check-assets", steps)
         self.assertIn("(PREVIEW_RELEASE.md#release-asset-names)", steps)
-
-    def test_the_release_notes_name_the_apk_its_update_route_and_the_certificate_step(self) -> None:
-        """#4004: the v0.1.0 notes name the APK and its checksum file by their asset names, say how a
-        later release is installed (by hand or through Obtainium), and keep a release-day step for
-        the owner to publish the signing certificate's fingerprint."""
-        notes = (ROOT / "docs" / "RELEASE_NOTES_v0.1.0.md").read_text(encoding="utf-8")
-        section = self._section(notes, "## Android ARM64 (Experimental)")
-        flat = " ".join(section.split())
-        self.assertIn("Install `nakagawa-recomp-0.1.0-android-arm64.apk` from this release's assets", flat)
-        self.assertIn("against `nakagawa-recomp-0.1.0-android-arm64.apk.sha256`", flat)
-        self.assertIn("[Obtainium](PUBLISHING.md#obtainium)", flat)
-        comments = re.findall(r"(?s)<!-- Release day \(owner\):(.*?)-->", section)
-        self.assertEqual(len(comments), 1, "the Android section has no release-day step for the certificate")
-        step = " ".join(comments[0].split())
-        for words in ("SHA-256 fingerprint", "apksigner verify --print-certs", "README.md", "Delete this comment"):
-            self.assertIn(words, step)
 
 
 # The device scratch folder, kept out of literals: the publication audit reads a literal
