@@ -1066,17 +1066,18 @@ With `SR_PERF=1` the `PERF_PACING` line (see [`DEBUGGING.md`](DEBUGGING.md)) car
 acquire, fence and queue time, the VBLANK waits that had a VBLANK owed first, and the core the game
 thread was on. A debug build starts a title with it by `--esa env "SR_PERF=1"` as under
 [Run in the emulator](#run-in-the-emulator). A title started from the app gets the counters while a
-file named `perf-counters` is in the app's data folder (#5088). They are off by default and go to
-the title's run log only (`files/Nakagawa/logs/game-<id>-last.txt`), which says so in a line that
-begins `nk_android_title: performance counters on (SR_PERF=1)`. A debug build lets `adb` create and
-remove the file:
+file named `perf-counters` is in the app's data folder (#5088). They are off by default. They go to
+the system log under `nakagawa-title` and to the title's run log, which the launcher keeps as
+`files/Nakagawa/logs/game-<DISC_ID>-last.txt` once the run has ended. A line that begins
+`nk_android_title: performance counters on (SR_PERF=1)` says that the file turned them on. A debug
+build lets `adb` create and remove the file:
 
 ```bash
 adb shell run-as io.github.jstar269.nakagawa touch files/Nakagawa/perf-counters
 adb shell run-as io.github.jstar269.nakagawa rm files/Nakagawa/perf-counters
 ```
 
-A launch that names `SR_PERF` itself, `--esa env "SR_PERF=0"` included, keeps its own value. Both
+A launch that gives `SR_PERF` a number, `--esa env "SR_PERF=0"` included, keeps its own value. Both
 requests are measured, not yet proven to help: nothing here says a match is smoother.
 
 ## Native tests on a device

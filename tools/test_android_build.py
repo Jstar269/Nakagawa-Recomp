@@ -1824,6 +1824,7 @@ class AndroidAppContractTests(unittest.TestCase):
                 "no-file": ({}, f"NK_ANDROID_DATA_DIR={without_file}\n", "perf=(unset) ", False),
                 "no-data-dir": ({}, None, "perf=(unset) ", False),
                 "launch-zero": ({}, f"NK_ANDROID_DATA_DIR={with_file}\nSR_PERF=0\n", "perf=0 ", False),
+                "launch-empty": ({}, f"NK_ANDROID_DATA_DIR={with_file}\nSR_PERF=\n", "perf= ", False),
                 "process-zero": ({"SR_PERF": "0"}, f"NK_ANDROID_DATA_DIR={with_file}\n", "perf=0 ", False),
             }
             for name, (extra, imported, trace, says_on) in cases.items():

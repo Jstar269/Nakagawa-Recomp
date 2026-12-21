@@ -126,11 +126,11 @@ static void set_project_font_default(void) {
 /* The performance counters (SR_PERF, src/rt/perf.c) for a title started from the app (#5088). In-app
    Play names a fixed set of variables (nk_launch.c), so only a title started through adb with
    SR_PERF could print the PERF lines. A file named perf-counters in the app's data folder
-   (NK_ANDROID_DATA_DIR, files/Nakagawa, where the run logs are) turns them on for every title
-   started while it is there; a debug build lets adb create it (docs/ANDROID_DEVELOPMENT.md). The
-   counters go to the run log only, as on a PC. Off without the file, and a value the launch or the
-   process set is kept, so SR_PERF=0 turns them off for one run. Called once the log is open, so
-   the run log says why they are on. */
+   (NK_ANDROID_DATA_DIR, files/Nakagawa) turns them on for every title started while it is there;
+   a debug build lets adb create it (docs/ANDROID_DEVELOPMENT.md). The counters go where the title's
+   other output goes, the system log and the run log. Off without the file, and a value the launch
+   or the process set is kept, so SR_PERF=0 turns them off for one run. Called once the log is open,
+   so the log says why they are on. */
 static void set_perf_counters_default(void) {
     const char *data_dir = getenv("NK_ANDROID_DATA_DIR");
     char marker[1100];
