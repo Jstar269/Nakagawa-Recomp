@@ -1018,7 +1018,8 @@ never reaches the title as a new press.
 A route answers the in-window keyboard with ordinary `PRESS` steps. The keyboard reads every
 controller sample while it is open, as the system keyboard polls the pad on a PSP, so a press
 it takes counts as read by the route. What is left of that `PRESS` after the keyboard closes does not
-reach the title: give the title a `PRESS` of its own. `SR_OSK_TEXT` and `SR_OSK_SCRIPT` are not needed for it.
+reach the title: give the title a `PRESS` of its own, after a `DELAY` when it is the same button (two
+`PRESS` steps in a row are one hold). `SR_OSK_TEXT` and `SR_OSK_SCRIPT` are not needed for it.
 `SR_WINDOW_HIDDEN=1` runs the same presenter with a hidden window, so a headless route keeps the
 window's keyboard and its frame capture without a visible window. The GDI window (`SR_VIDEO=gdi`)
 is made hidden too, but it draws no keyboard. The GPU selftest make targets (`HIDDEN_WINDOW_TARGETS` in
