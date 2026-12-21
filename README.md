@@ -68,7 +68,9 @@ code-signed, so Windows may warn you the first time
 ([how to check the download](docs/RELEASE_NOTES_v0.0.4.md#checking-your-download)).
 
 On Android, when a release carries its APK, [Obtainium](https://github.com/ImranR98/Obtainium) can install it and
-keep it up to date: on the device, open `obtainium://add/https://github.com/Jstar269/Nakagawa-Recomp`
+keep it up to date. The address `obtainium://add/https://github.com/Jstar269/Nakagawa-Recomp` is text, not a button.
+Opened on a device that has Obtainium, it shows the Add App page with this project's address filled in, the same as
+typing `https://github.com/Jstar269/Nakagawa-Recomp` there yourself, and you add the app from that page
 ([where Nakagawa is published](docs/PUBLISHING.md)).
 
 No game at hand? The library's **Test this PC** row has two demos that need no game files:

@@ -18,9 +18,12 @@ that one listing. Nothing on this page is submitted by a workflow.
 ### Obtainium
 
 Obtainium installs an Android app from a project's GitHub releases and checks for newer ones. It needs nothing
-from this project but a release laid out as below, and the README's link
-(`obtainium://add/https://github.com/Jstar269/Nakagawa-Recomp`), which adds Nakagawa to Obtainium on a device
-that has it.
+from this project but a release laid out as below. The README gives the address
+`obtainium://add/https://github.com/Jstar269/Nakagawa-Recomp` as text, not as a link to tap. Opened on a device that
+has Obtainium, it shows Obtainium's Add App page with this repository's address filled in, the same as pasting the
+address there by hand, and the person adds the app from that page. If Obtainium already tracks that address, it
+opens the app's page instead
+([Obtainium's deep links](https://github.com/ImranR98/Obtainium-Wiki/blob/main/pages/deep_links.en.md)).
 
 - **One APK per release.** With several, Obtainium asks the player to pick one each time and stops updating in the
   background. [Release asset names](PREVIEW_RELEASE.md#release-asset-names) allows one,
@@ -59,6 +62,8 @@ None of these is decided. Each row says what a listing would need, so the choice
 After the GitHub release is published, in this order:
 
 1. Check the release's assets as [Release asset names](PREVIEW_RELEASE.md#release-asset-names) says.
-2. Open the release in Obtainium on an Android device that has the earlier release installed, and check that it
-   offers the new APK as an update.
+2. If the release carries an APK, check it in Obtainium on an Android device. For the first release with an APK,
+   check that Obtainium finds the release and that a fresh install works. For a later one, use a device that has an
+   earlier release's APK installed, and check that Obtainium offers the new APK as an update. If the release has no
+   APK, skip this step.
 3. Update each other listing in [Listed now](#listed-now).
