@@ -477,6 +477,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_DOWNLOAD_KEEP "Keep downloading"
 #define NK_UI_EN_DOWNLOAD_CANCEL "Cancel download"
 #define NK_UI_EN_BUILD_BACK "Back"
+#define NK_UI_EN_BUILD_PACKAGE_BUILT "Build finished"
 #define NK_UI_EN_BUILD_CHECKING "Checking the build"
 #define NK_UI_EN_BUILD_BUILDING_PACKAGE "Building"
 #define NK_UI_EN_BUILD_PACKAGE_BUILD "Game build"

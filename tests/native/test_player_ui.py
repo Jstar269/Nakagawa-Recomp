@@ -10751,16 +10751,39 @@ class NativePlayerUiTests(unittest.TestCase):
             "KEY_RETURN", "WAIT_MS=100", "KEY_LEFT", "KEY_RETURN"))
         frames = run["frames"]
         assert isinstance(frames, list)
-        self.assertEqual((frames[0]["next_build_built"], frames[0]["build_details"]), ("0", "0"))
+        self.assertEqual((frames[0]["next_build_built"], frames[0]["next_build_details"]), ("0", "0"))
         trail = self.focus_trail(run)
         start = trail.index(self.BUILD_ACTION)
         self.assertEqual(trail[start:start + 3],
                          [self.BUILD_ACTION, self.BUILD_DETAILS, self.BUILD_ACTION])
-        shown = [frame["build_details"] for frame in frames if frame["next_build_built"] == "1"]
+        shown = [frame["next_build_details"] for frame in frames if frame["next_build_built"] == "1"]
         self.assertEqual([state for i, state in enumerate(shown) if i == 0 or shown[i - 1] != state],
                          ["0", "1", "0"], "shown by one press, hidden by the next")
+        self.assertEqual({frame["next_build_checking"] for frame in frames
+                          if frame["next_build_built"] == "1"}, {"1"})
         self.assertEqual(frames[-1]["view"], "library")
         self.assertEqual(frames[-1]["package_cancelled"], "0")
+
+    def test_next_written_build_starts_with_its_lines_hidden(self) -> None:
+        # #5357: lines shown for one build stay its own. A build for Android has no package
+        # check, so its card, which Back to build opens, never says that one runs.
+        finish = ("KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100",
+                  "FINISH_JOB_WITH_RETURN", "WAIT_MS=100")
+        for kind, checking in (("pc", "1"), ("android", "0")):
+            with self.subTest(kind=kind):
+                run = self.run_player("building", (
+                    *finish, "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100",
+                    f"CARD_BUILD={kind}", "WAIT_MS=100", *finish))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                seen: list[tuple[str, str, str]] = []
+                for frame in frames:
+                    state = (frame["next_build_built"], frame["next_build_checking"],
+                             frame["next_build_details"])
+                    if not seen or seen[-1] != state:
+                        seen.append(state)
+                self.assertEqual(seen, [("0", "0", "0"), ("1", "1", "0"), ("1", "1", "1"),
+                                        ("0", "0", "0"), ("1", checking, "0")])
 
     def test_cancel_job_back_before_download_or_after_build(self) -> None:
         for view in ("ready", "build-ready"):

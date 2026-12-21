@@ -2034,6 +2034,7 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         build.title_line = "Synthetic Showcase Scene (TEST00007)";
         build.stage = which == FLOW_BUILT ? 4 : 2;
         build.built = which == FLOW_BUILT;
+        build.checking = build.built;
         build.asking_cancel = which == FLOW_CANCEL_BUILD;
         build.fraction = which == FLOW_BUILD_PARTS ? 0.25f : -1.0f;
         build.message = which == FLOW_BUILD_PARTS
@@ -13633,6 +13634,7 @@ static void test_written_build_card_reads_as_checking(void) {
               "a running build shows its lines and no details control");
         model.stage = 4;
         model.built = true;
+        model.checking = true;
         draw = build_frames(ui, &model, &clock_s);
         CHECK(draw_text_of(draw, FLOW_ID_EYEBROW, shown, sizeof(shown)) &&
                   strstr(shown, "CHECKING THE BUILD") != NULL,
@@ -13667,6 +13669,25 @@ static void test_written_build_card_reads_as_checking(void) {
                   strcmp(shown, model.lines[0]) == 0 && build_text_whole(draw, FLOW_ID_LOG + 2u) &&
                   !draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)),
               "Show details brings the build's own lines back, the newest whole");
+        /* No check runs (it ended while the card was away, or a build for Android): the card
+           says finished and names no check, with the lines hidden or shown. */
+        model.checking = false;
+        for (int details = 0; details < 2; ++details) {
+            model.details = details != 0;
+            draw = build_frames(ui, &model, &clock_s);
+            CHECK(draw_text_of(draw, FLOW_ID_EYEBROW, shown, sizeof(shown)) &&
+                      strstr(shown, "BUILD FINISHED") != NULL &&
+                      draw_text_of(draw, FLOW_ID_MESSAGE, shown, sizeof(shown)) &&
+                      strcmp(shown, "Compiling finished.") == 0 &&
+                      !draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)) &&
+                      draw_text_of(draw, FLOW_ID_LOG + 1u, shown, sizeof(shown)) == model.details,
+                  "a written build with no check running reads as finished, once");
+            CHECK(dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) &&
+                      strstr(dump, "Checking it") == NULL && strstr(dump, "CHECKING") == NULL &&
+                      build_text_whole(draw, PLAYER_UI_ID_BUILD_DETAILS),
+                  "nothing on it speaks of a check, and its lines stay one press away");
+        }
+        model.checking = true;
         /* A build that wrote no line has nothing to show. */
         model.line_count = 0u;
         draw = build_frames(ui, &model, &clock_s);

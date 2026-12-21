@@ -213,6 +213,8 @@ struct PlayerUiNk {
     /* The build screen's model on this frame: 1 the package is written, 0 it is
        building, -1 the frame drew no build screen. */
     int build_built;
+    int build_checking;
+    int build_details;
     /* The build card's scrolling, kept for the build whose session_generation is
        build_scroll_session: a new build starts it again. */
     PlayerUiBuildScroll build_scroll;
@@ -2567,7 +2569,10 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         model.asking_cancel = app->asking_cancel;
         model.built = build->is_complete && !build->is_failed;
         player->build_built = model.built ? 1 : 0;
+        model.checking = model.built && player_app_build_being_checked(app);
         model.details = app->build_details_generation == build->session_generation;
+        player->build_checking = model.checking ? 1 : 0;
+        player->build_details = model.details ? 1 : 0;
         switch (build->current_stage) {
             case PACKAGE_BUILD_STAGE_EXTRACT: model.stage = 1; break;
             case PACKAGE_BUILD_STAGE_COMPILE: model.stage = 2; break;
@@ -2927,6 +2932,14 @@ int player_ui_nk_test_route(const PlayerUiNk *player) {
 
 int player_ui_nk_test_build_built(const PlayerUiNk *player) {
     return player != NULL ? player->build_built : -1;
+}
+
+int player_ui_nk_test_build_checking(const PlayerUiNk *player) {
+    return player != NULL ? player->build_checking : -1;
+}
+
+int player_ui_nk_test_build_details(const PlayerUiNk *player) {
+    return player != NULL ? player->build_details : -1;
 }
 
 unsigned player_ui_nk_test_focus(const PlayerUiNk *player) {
@@ -5513,6 +5526,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     player->last_presented = false;
     player->about_drawn = false;
     player->build_built = -1;
+    player->build_checking = -1;
+    player->build_details = -1;
     player->ace_offer_unseen = -1;
     if (!SDL_GetRenderOutputSize(renderer, &pixel_w, &pixel_h) ||
         pixel_w <= 0 || pixel_h <= 0) {

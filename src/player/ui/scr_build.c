@@ -177,17 +177,29 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
     static const NkUiPromptItem prompts_done[] = {
         {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(BUILD_SELECT)}, {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(BUILD_BACK)}
     };
+    /* A written build with output has two buttons: Back to library and the details one. */
+    static const NkUiPromptItem prompts_details[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(BUILD_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(BUILD_SELECT)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(BUILD_BACK)}
+    };
     const NkUiTheme *theme;
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
     float inner;
     char elapsed[48];
     if (ui == NULL || model == NULL) return result;
+    bool has_details = model->built && model->line_count > 0u;
+    const NkUiPromptItem *prompts = has_details ? prompts_details
+                                  : model->built ? prompts_done : prompts_running;
+    size_t prompt_count = has_details ? 3u : 2u;
     if (!model->built && model->asking_cancel)
         return scr_cancel_job(ui, model->logical_width, model->logical_height, false);
     theme = nk_ui_theme(ui);
     /* Once the package is written the compiler's lines say nothing about the check that
        runs, so one line stands for them until the player asks for them (#5357). */
-    bool compiled = model->built && !(model->details && model->line_count > 0u);
+    bool compiled = model->built && !(model->details && has_details);
+    /* Written with no check running (it ended while the card was away, or a build for
+       Android, which has none): the card says finished, and nothing about a check. */
+    bool finished = model->built && !model->checking;
     build_card_scroll(ui, model->scroll, compiled ? 0u : model->line_count);
     float height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
@@ -206,12 +218,13 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
                          2.0f * NK_UI_SPACE_4 - NK_UI_DIALOG_PAD_TOP - NK_UI_DIALOG_PAD_BOTTOM -
                          NK_UI_DIALOG_GAP - NK_UI_SPACE_1 - button.height.value;
     if (!nk_ui_begin_container(ui, FLOW_ID_BUILD_CONTENT, &content, NULL)) {
-        scr_flow_end(ui, NK_UI_STR(BUILD_BUILD_HELP), model->built ? prompts_done : prompts_running, 2u);
+        scr_flow_end(ui, NK_UI_STR(BUILD_BUILD_HELP), prompts, prompt_count);
         return result;
     }
-    scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
-                     model->built ? NK_UI_STR(BUILD_CHECKING) : NK_UI_STR(BUILD_BUILDING_PACKAGE),
-                     theme->accent_dark);
+    scr_flow_eyebrow(ui, finished ? FLOW_MARK_DOT : FLOW_MARK_DIAMOND,
+                     finished ? NK_UI_STR(BUILD_PACKAGE_BUILT)
+                     : model->built ? NK_UI_STR(BUILD_CHECKING) : NK_UI_STR(BUILD_BUILDING_PACKAGE),
+                     finished ? theme->ready : theme->accent_dark);
     nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title_line, NK_UI_STR(BUILD_PACKAGE_BUILD)),
                     NK_UI_TYPE_TITLE, theme->paper);
     {
@@ -256,8 +269,8 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
         if (nk_ui_begin_container(ui, FLOW_ID_STATUS, &row, NULL)) {
             NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text(ui, FLOW_ID_MESSAGE,
-                       nk_ui_text_clamp(ui, model->built
-                           ? NK_UI_STR(BUILD_CHECKING_PACKAGE)
+                       nk_ui_text_clamp(ui, finished ? NK_UI_STR(BUILD_COMPILING_FINISHED)
+                           : model->built ? NK_UI_STR(BUILD_CHECKING_PACKAGE)
                            : safe_text(model->message, NK_UI_STR(BUILD_PROGRESS_FALLBACK)),
                            &text, inner - 140.0f, 2), &text);
             nk_ui_spacer(ui, FLOW_ID_STATUS_SPACER, sizing_grow(), sizing_fixed(1.0f));
@@ -287,7 +300,9 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
         nk_ui_text(ui, FLOW_ID_QUEUE_LINE,
                    nk_ui_text_clamp(ui, model->queue_line, &text, inner, 1), &text);
     }
-    if (compiled) {
+    if (compiled && finished) {
+        /* Its message already says that compiling finished. */
+    } else if (compiled) {
         NkUiLayout line = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 0.0f);
         if (nk_ui_begin_container(ui, FLOW_ID_LOG, &line, NULL)) {
             nk_ui_text_role(ui, FLOW_ID_COMPILED, NK_UI_STR(BUILD_COMPILING_FINISHED),
@@ -337,7 +352,7 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
                                              : PLAYER_UI_ACTION_CANCEL_BUILD,
                                 0u, PLAYER_UI_PRIMARY_NONE);
             }
-            if (model->built && model->line_count > 0u &&
+            if (has_details &&
                 nk_ui_button(ui, PLAYER_UI_ID_BUILD_DETAILS,
                              model->details ? NK_UI_STR(BUILD_HIDE_DETAILS)
                                             : NK_UI_STR(BUILD_SHOW_DETAILS),
@@ -347,8 +362,7 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
             nk_ui_end_container(ui);
         }
     }
-    scr_flow_end(ui, NK_UI_STR(BUILD_BUILD_HELP),
-             model->built ? prompts_done : prompts_running, 2u);
+    scr_flow_end(ui, NK_UI_STR(BUILD_BUILD_HELP), prompts, prompt_count);
     return result;
 }
 
