@@ -20,9 +20,9 @@ that one listing. Nothing on this page is submitted by a workflow.
 Obtainium installs an Android app from a project's GitHub releases and checks for newer ones. It needs nothing
 from this project but a release laid out as below. The README gives the address
 `obtainium://add/https://github.com/Jstar269/Nakagawa-Recomp` as text, not as a link to tap. Opened on a device that
-has Obtainium, it shows Obtainium's Add App page with this repository's address filled in, the same as pasting the
-address there by hand, and the person adds the app from that page. If Obtainium already tracks that address, it
-opens the app's page instead
+has Obtainium, it shows Obtainium's Add App page with `https://github.com/Jstar269/Nakagawa-Recomp` filled in, the
+same as pasting that address there by hand, and the player adds the app from that page. If Obtainium already tracks
+that address, it opens the app's page instead
 ([Obtainium's deep links](https://github.com/ImranR98/Obtainium-Wiki/blob/main/pages/deep_links.en.md)).
 
 - **One APK per release.** With several, Obtainium asks the player to pick one each time and stops updating in the
