@@ -1317,17 +1317,48 @@ bool nk_platform_get_personal_dir(NkPersonalDir which, char *out_path, size_t ma
  * (nk_platform_spawn_tool), are ordinary forked children; these posix_child_* functions are the
  * one implementation of starting, polling, waiting for, ending and closing them. */
 
+/* A descriptor the forked child keeps or moves onto standard input, output or error must not
+ * itself be one of them. A player started with any of the three closed gets 0, 1 or 2 back
+ * for the next file it opens, and the child's dup2 onto one of them would then replace a
+ * descriptor it still needs: the unpacker's verified archive on 2, say, overwritten by the
+ * log before it became standard input, or the log closed again after it was moved onto 2.
+ * The parent therefore moves each such descriptor to 3 or above before fork. The copy is
+ * close-on-exec from the same call, so no other thread's child inherits it. A descriptor
+ * this file opened (owned) is closed once copied; the caller's own stays open. Returns
+ * false with errno set. */
+static bool posix_fd_above_standard(int fd, int *out_fd, bool owned) {
+    *out_fd = fd;
+    if (fd < 0 || fd > STDERR_FILENO) return true;
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (copy < 0) return false;
+    if (owned) close(fd);
+    *out_fd = copy;
+    return true;
+}
+
 /* The pipe a forked child reports a failed set-up or exec through. Both ends close on exec,
  * so the parent's read sees end-of-file once the program has started. On Linux and Android
  * pipe2 sets that in the same call, so no other thread's child can inherit the write end
- * and hold the parent's read open; elsewhere (macOS) the flag is set right after. */
+ * and hold the parent's read open; elsewhere (macOS) the flag is set right after. Both ends
+ * sit above the standard descriptors, out of reach of the child's redirection. */
 static int posix_status_pipe(int fds[2]) {
+    bool made = false;
 #if defined(__linux__) && defined(SYS_pipe2)
-    if (syscall(SYS_pipe2, fds, O_CLOEXEC) == 0) return 0;
-    if (errno != ENOSYS) return -1;
+    if (syscall(SYS_pipe2, fds, O_CLOEXEC) == 0) made = true;
+    else if (errno != ENOSYS) return -1;
 #endif
-    if (pipe(fds) != 0) return -1;
-    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+    if (!made) {
+        if (pipe(fds) != 0) return -1;
+        if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+            int saved = errno;
+            close(fds[0]);
+            close(fds[1]);
+            errno = saved;
+            return -1;
+        }
+    }
+    if (!posix_fd_above_standard(fds[0], &fds[0], true) ||
+        !posix_fd_above_standard(fds[1], &fds[1], true)) {
         int saved = errno;
         close(fds[0]);
         close(fds[1]);
@@ -1361,19 +1392,30 @@ static bool posix_child_spawn(
     if (!executable_path || !out_process) return false;
     memset(out_process, 0, sizeof(*out_process));
 
+    /* The log, the input and the status pipe all reach the child above the standard
+       descriptors (posix_fd_above_standard), so moving one onto 0, 1 or 2 never replaces
+       another. child_input is input_fd, or this call's own copy of it. */
     int output_fd = -1;
     if (output_log_path && output_log_path[0]) {
-        output_fd = open(output_log_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
-        if (output_fd < 0) {
+        int opened = open(output_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (opened < 0 || !posix_fd_above_standard(opened, &output_fd, true)) {
             out_process->spawn_error = errno;
+            if (opened >= 0) close(opened);
             return false;
         }
+    }
+    int child_input = -1;
+    if (input_fd >= 0 && !posix_fd_above_standard(input_fd, &child_input, false)) {
+        out_process->spawn_error = errno;
+        if (output_fd >= 0) close(output_fd);
+        return false;
     }
 
     int status_pipe[2];
     if (posix_status_pipe(status_pipe) != 0) {
         out_process->spawn_error = errno;
         if (output_fd >= 0) close(output_fd);
+        if (child_input != input_fd) close(child_input);
         return false;
     }
 
@@ -1381,6 +1423,7 @@ static bool posix_child_spawn(
     if (pid < 0) {
         out_process->spawn_error = errno;
         if (output_fd >= 0) close(output_fd);
+        if (child_input != input_fd) close(child_input);
         close(status_pipe[0]);
         close(status_pipe[1]);
         return false;
@@ -1437,8 +1480,8 @@ static bool posix_child_spawn(
 
         char * const default_argv[] = { (char *)executable_path, NULL };
         char * const *exec_argv = argv ? (char * const *)argv : default_argv;
-        if (input_fd >= 0) {
-            if (dup2(input_fd, STDIN_FILENO) < 0 || fcntl(STDIN_FILENO, F_SETFD, 0) < 0) {
+        if (child_input >= 0) {
+            if (dup2(child_input, STDIN_FILENO) < 0 || fcntl(STDIN_FILENO, F_SETFD, 0) < 0) {
                 posix_child_fail(status_pipe[1]);
             }
             execve(executable_path, exec_argv, (char *const *)envp);
@@ -1472,6 +1515,7 @@ static bool posix_child_spawn(
 
     close(status_pipe[1]);
     if (output_fd >= 0) close(output_fd);
+    if (child_input != input_fd) close(child_input);
 
     /* Parent process: close race by setting child's process group */
     (void)setpgid(pid, pid);

@@ -2712,6 +2712,69 @@ static bool install_fixture(const char *archive, const char *target, const char 
     return nk_update_install(archive, target, log_path, &identity, error);
 }
 
+/* Installs in a child whose standard descriptors from first_closed through 2 are closed,
+   as a player started without them runs; the test keeps its own output. Exit status: 0
+   installed, 1 UPDATE_UNPACK_FAILED, 2 any other refusal, 3 no set-up. */
+static int install_with_closed_streams(int first_closed, const char *archive, const char *target,
+                                       const char *log) {
+    pid_t child;
+    int status = 0;
+    fflush(stdout);
+    fflush(stderr);
+    child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        NkUpdateError error;
+        /* Descriptors below first_closed stay open, so the layout is the same on every host. */
+        for (int fd = STDIN_FILENO; fd < first_closed; fd++) {
+            if (fcntl(fd, F_GETFD) < 0 && open("/dev/null", O_RDWR) != fd) _exit(3);
+        }
+        for (int fd = first_closed; fd <= STDERR_FILENO; fd++) (void)close(fd);
+        if (install_fixture(archive, target, log, &error)) _exit(0);
+        _exit(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0 ? 1 : 2);
+    }
+    assert(waitpid(child, &status, 0) == child);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+/* #5152 review: with standard output and error closed, the files the install opens take
+   descriptors 1 and 2, the verified snapshot among them. Moving the log onto standard error
+   in the child replaced the snapshot before it became tar's standard input, so a valid
+   archive failed to install. The same with all three closed. With standard error alone
+   closed, the log took 2 and was closed again after the move, so tar's message was lost. */
+static bool closed_streams_install(const char *archive, const char *target, const char *staging,
+                                   const char *log) {
+    char player[NATIVE_TEST_PATH_MAX + 96];
+    FILE *file;
+    bool ok = true;
+    bool logged;
+    int code;
+
+    snprintf(player, sizeof(player), "%s/bin/nakagawa_player", target);
+    for (int first_closed = STDIN_FILENO; first_closed <= STDOUT_FILENO; first_closed++) {
+        code = install_with_closed_streams(first_closed, archive, target, log);
+        printf("[UPDATE_CHECK_TEST] install with descriptors %d-2 closed: exit %d\n", first_closed,
+               code);
+        ok = ok && code == 0 && nk_platform_file_exists(player) && nk_platform_path_missing(staging);
+        if (!nk_platform_path_missing(target)) assert(nk_platform_remove_tree(target, NULL));
+        if (!nk_platform_path_missing(log)) assert(nk_remove_utf8(log) == 0);
+    }
+
+    file = nk_fopen_utf8(archive, "wb");
+    assert(file && fputs("synthetic non-archive\n", file) >= 0);
+    assert(fclose(file) == 0);
+    code = install_with_closed_streams(STDERR_FILENO, archive, target, log);
+    file = nk_fopen_utf8(log, "rb");
+    logged = file && fgetc(file) != EOF && !ferror(file);
+    if (file) fclose(file);
+    printf("[UPDATE_CHECK_TEST] unpack failure with descriptor 2 closed: exit %d, log %s\n", code,
+           logged ? "holds tar's message" : "empty");
+    ok = ok && code == 1 && logged && nk_platform_path_missing(staging) &&
+         nk_platform_path_missing(target);
+    if (!nk_platform_path_missing(log)) assert(nk_remove_utf8(log) == 0);
+    return ok;
+}
+
 static void test_linux_install_findings(void) {
     const char *root = native_test_get_root();
     char archive[NATIVE_TEST_PATH_MAX + 48];
@@ -2723,7 +2786,7 @@ static void test_linux_install_findings(void) {
     TarBuffer tar = { NULL, 0, 0 };
     NkUpdateError error;
     FILE *file;
-    bool identity_ok, environment_ok, no_log_ok;
+    bool identity_ok, environment_ok, closed_ok, no_log_ok;
 
     snprintf(archive, sizeof(archive), "%s/verified.tar.gz", root);
     snprintf(target, sizeof(target), "%s/" LINUX_TOP, root);
@@ -2772,6 +2835,10 @@ static void test_linux_install_findings(void) {
     if (!nk_platform_path_missing(target)) assert(nk_platform_remove_tree(target, NULL));
     if (!nk_platform_path_missing(log)) assert(nk_remove_utf8(log) == 0);
 
+    closed_ok = closed_streams_install(archive, target, staging, log);
+    printf("[UPDATE_CHECK_TEST] install with closed standard streams: %s\n",
+           closed_ok ? "PASS" : "FAIL");
+
     /* A verified file can still fail to unpack. Only a retained log may be named. */
     file = nk_fopen_utf8(archive, "wb");
     assert(file && fputs("synthetic non-archive\n", file) >= 0);
@@ -2792,7 +2859,7 @@ static void test_linux_install_findings(void) {
     assert(nk_remove_utf8(archive) == 0);
     if (!nk_platform_path_missing(log)) assert(nk_remove_utf8(log) == 0);
     fflush(stdout);
-    assert(identity_ok && environment_ok && no_log_ok);
+    assert(identity_ok && environment_ok && closed_ok && no_log_ok);
 }
 
 /* An install that must be refused: error code, a word the message names, nothing installed
