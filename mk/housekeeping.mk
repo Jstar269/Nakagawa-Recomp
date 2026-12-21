@@ -13,7 +13,7 @@
 # before target freshness is evaluated (avoiding timestamp-resolution races).
 ifeq ($(strip $(filter clean-preview,$(MAKECMDGOALS))),)
 ifeq ($(strip $(filter clean distclean,$(MAKECMDGOALS))$(NK_INFO_ONLY)),)
--include $(CODEGEN_PROFILE_STAMP) $(RUNTIME_PROFILE_STAMP) $(RECOMP_PROFILE_STAMP) $(TITLE_CONFIG_STAMP) $(PLAYER_UI_FLAGS_STAMP)
+-include $(CODEGEN_PROFILE_STAMP) $(RUNTIME_PROFILE_STAMP) $(RECOMP_PROFILE_STAMP) $(TITLE_CONFIG_STAMP) $(PLAYER_UI_FLAGS_STAMP) $(FLIGHT_IDENTITY_STAMP)
 # Make ignores a failed optional include even when another target needs that file. A successful
 # remake restarts parsing and removes this check. If the stamp is still missing, fail UI builds.
 ifdef PLAYER_UI_FLAGS_STAMP
@@ -23,6 +23,13 @@ $(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_PSEUDO_OBJS): | $(PLAYER_UI
 $(PLAYER_UI_FLAGS_STAMP).required:
 	$(error Could not install player UI compile profile $(PLAYER_UI_FLAGS_STAMP))
 endif
+endif
+# A failed optional include must also stop either recorder object from using a stale identity.
+ifeq ($(wildcard $(FLIGHT_IDENTITY_STAMP)),)
+.PHONY: $(FLIGHT_IDENTITY_STAMP).required
+$(BUILD_DIR)/flight_recorder.o $(PORTABLE_CORE_DIR)/flight_recorder.o: | $(FLIGHT_IDENTITY_STAMP).required
+$(FLIGHT_IDENTITY_STAMP).required:
+	$(error Could not record the flight recorder build identity $(FLIGHT_IDENTITY_STAMP))
 endif
 endif
 endif
