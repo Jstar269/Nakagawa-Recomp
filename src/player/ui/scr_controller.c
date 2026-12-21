@@ -290,9 +290,19 @@ static void controller_stick_choice(NkUi *ui, const PlayerUiControllerModel *mod
     nk_ui_end_container(ui);
 }
 
-/* The live input's lines. With `wrap`, for larger text, a line may take a second one: that of
-   the PSP stick and that of the buttons held need it. The room for both is kept free while
-   they do not, so that moving the stick or pressing a button does not move the page. */
+/* The width of the live input's triggers line at its longest, both pressed all the way. */
+static float controller_triggers_width(NkUi *ui) {
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_DATA, 0u);
+    char line[96];
+    (void)snprintf(line, sizeof(line), NK_UI_STR(ADAPTER_CONTROL_TRIGGERS_LIVE), 32767, 32767);
+    /* The layout's sum of its words may come out a pixel wider than the line. */
+    return ceilf(nk_ui_text_width(ui, line, &text)) + 1.0f;
+}
+
+/* The live input's lines. With `wrap`, for larger text, the PSP stick's line and that of the
+   buttons held may take a second row each; the card is wide enough for the other two
+   (controller_columns). The room for both rows is kept free while they are not used, so that
+   moving the stick or pressing a button does not move the page. */
 #define PAD_LIVE_WRAPPED_LINES 2u
 static void controller_live(NkUi *ui, const PlayerUiControllerModel *model, float width,
                             bool wrap) {
@@ -304,13 +314,19 @@ static void controller_live(NkUi *ui, const PlayerUiControllerModel *model, floa
         lines.height.min = (float)(PLAYER_UI_CONTROLLER_LIVE_LINES + PAD_LIVE_WRAPPED_LINES) *
                            nk_ui_line_height(ui, &text);
     }
-    text.wrap = wrap;
     if (!nk_ui_begin_container(ui, PAD_ID_LIVE, &lines, NULL)) return;
     for (size_t i = 0u; i < model->live_count && i < PLAYER_UI_CONTROLLER_LIVE_LINES; ++i) {
-        nk_ui_text(ui, (NkUiId)(PAD_ID_TEXT + 0x40u + (NkUiId)i),
-                   nk_ui_text_clamp(ui, safe_text(model->live[i], " "), &text, width,
-                                    wrap ? 2 : 1),
-                   &text);
+        const char *line = safe_text(model->live[i], " ");
+        text.wrap = wrap && nk_ui_text_width(ui, line, &text) + 1.0f > width;
+        if (text.wrap) {
+            /* A row the layout breaks also has to hold the space after its last word, which
+               the clamp does not count: without room for it the two rows became three. */
+            line = nk_ui_text_clamp(ui, line, &text,
+                                    width - nk_ui_text_width(ui, " ", &text) - 1.0f, 2);
+        } else {
+            line = nk_ui_text_clamp(ui, line, &text, width, 1);
+        }
+        nk_ui_text(ui, (NkUiId)(PAD_ID_TEXT + 0x40u + (NkUiId)i), line, &text);
     }
     nk_ui_end_container(ui);
 }
@@ -425,7 +441,10 @@ static ControllerColumns controller_columns(NkUi *ui, const PlayerUiControllerMo
                     controller_bindings_width(ui, model, PLAYER_UI_CONTROLLER_STICK_KEY,
                                               PLAYER_UI_CONTROLLER_STICK_KEYS);
         } else {
-            need += controller_names_width(ui, values, 2u, 1) + controller_steps_width(ui);
+            const float triggers = controller_triggers_width(ui);
+            float words = controller_names_width(ui, values, 2u, 1) + controller_steps_width(ui);
+            if (words < triggers) words = triggers;
+            need += words;
         }
         if (need > c.stick_card) c.stick_card = need;
     }
@@ -877,9 +896,13 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
                                                                     ? NK_UI_GUTTER_NARROW
                                                                     : NK_UI_GUTTER));
         tall = controller_tall(ui, model, &columns, height);
-        /* A short window's margin, and that of a page whose wrapped names need the height. */
-        layout.padding_top = height >= 680.0f && (tall || !columns.any_wraps) ? NK_UI_SPACE_7
-                                                                              : NK_UI_SPACE_4;
+        /* A short window's margin, that of a page whose wrapped names need the height, and that
+           of larger text at the design height, where the rows kept free for the live input
+           would leave the buttons at the bottom no margin. */
+        layout.padding_top = height < 680.0f || (!tall && columns.any_wraps) ||
+                                     (nk_ui_text_scale(ui) > 1.0f &&
+                                      height < PAD_DESIGN_HEIGHT + NK_UI_SPACE_4)
+                                 ? NK_UI_SPACE_4 : NK_UI_SPACE_7;
     }
     if (nk_ui_begin_container(ui, PAD_ID_BODY, &layout, NULL)) {
         if (aiming) controller_aim(ui, model, width, &result);

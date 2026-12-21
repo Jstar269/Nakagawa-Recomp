@@ -261,7 +261,7 @@ static size_t nk_ui_clay_codepoints(const char *text, size_t length) {
    spaces, so the word after them carries the fraction of each: #5354, the columns of the
    Controls page's live input.) The words of a line then add up to the line's own measure:
    exactly for a line that starts its paragraph, and within a pixel for a line that starts
-   later, whose first word also carries the fraction of the space before it. A line break
+   later, whose first word also carries the fraction of each space before it. A line break
    starts a new line, and in a long line the measuring starts at a word on a grid of half
    NK_UI_CLAY_MEASURE_CONTEXT bytes from the start of the run, so that no word is measured
    with more than that much text before it and neighbouring words share their start. The grid

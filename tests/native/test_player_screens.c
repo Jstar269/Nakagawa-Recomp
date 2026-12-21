@@ -7592,7 +7592,7 @@ static void test_controller_long_binding_fits(void) {
 
 /* #5354: at every text size the stick card shows its values and the live input whole, at rest
    as with buttons held, and going from one to the other moves nothing else on the page. */
-static void test_controller_live_input_reads_whole(void) {
+static void controller_live_input_reads_whole(const char *trigger_value) {
     static const struct { int w; int h; } windows[] = {
         {1280, 720}, {960, 540}, {1366, 705}, {853, 480}, {1280, 800}, {1920, 1080}
     };
@@ -7601,14 +7601,19 @@ static void test_controller_live_input_reads_whole(void) {
          "Pressed nothing"},
         {"Stick  -32768,  32767", "PSP      0, 255  moving", "Triggers L 32767  R 0",
          "Pressed south, east, left_shoulder"},
-        {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 0",
-         "Pressed south, east, left_shoulder"}
+        {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
+         "Pressed south, east, left_shoulder"},
+        /* Four held buttons may end in an ellipsis; they still take no more than two rows. */
+        {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
+         "Pressed left_shoulder, right_shoulder, dpad_down, dpad_right"},
+        {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
+         "Pressed east, right_shoulder, dpad_left, dpad_right"}
     };
     static char dump[CASE_DUMP_CAP];
     const int saved_text_size_pct = g_flow_text_size_pct;
     const int saved_touch_pad = g_flow_touch_pad;
     char message[320];
-    k_pad_trigger_value_override = "Triggers at 100%";
+    k_pad_trigger_value_override = trigger_value;
     for (int touch_pad = -1; touch_pad <= 1; ++touch_pad) {
         for (size_t s = 0u; s < sizeof(windows) / sizeof(windows[0]); ++s) {
             for (int pct = 100; pct <= 150; pct += 25) {
@@ -7621,24 +7626,35 @@ static void test_controller_live_input_reads_whole(void) {
                     NkUi *ui = NULL;
                     char seen[200];
                     int at[2] = {-1, -1};
+                    int bottom = 0;
+                    int prompts = 0;
                     k_pad_live_override = states[n];
                     (void)snprintf(message, sizeof(message),
                                    "Controls with live input %d, touch pad %d, does not fit "
                                    "%d x %d at %d%% text", (int)n, touch_pad, w, h, pct);
                     CHECK(flow_case_fits(FLOW_CONTROLLER, w, h, dump, sizeof(dump)), message);
-                    CHECK(strstr(dump, "Triggers at 100%") != NULL,
-                          "the stick card shows its longest value whole");
+                    CHECK(strstr(dump, trigger_value) != NULL,
+                          "the stick card shows its value whole");
                     draw = flow_case_layout(FLOW_CONTROLLER, w, h, &ui);
                     for (size_t line = 0u; line < 4u; ++line) {
                         controls_text(draw, CONTROLS_TEST_LIVE_ID(line), seen, sizeof(seen));
                         (void)snprintf(message, sizeof(message),
                                        "the live input reads \"%.80s\", not \"%s\", at %d x %d "
                                        "with %d%% text", seen, states[n][line], w, h, pct);
-                        CHECK(strcmp(seen, states[n][line]) == 0, message);
+                        CHECK(strcmp(seen, states[n][line]) == 0 || (n >= 3u && line == 3u),
+                              message);
+                        CHECK(controls_line_count(draw, CONTROLS_TEST_LIVE_ID(line)) <=
+                                  (line == 1u || line == 3u ? 2 : 1),
+                              "the live input takes more rows than are kept free for it");
                     }
                     for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
                         if (draw->cmd[i].element_id == PLAYER_UI_ID_CONTROLLER_RESET) {
                             at[0] = draw->cmd[i].bounds[1];
+                            if (draw->cmd[i].bounds[3] > bottom) bottom = draw->cmd[i].bounds[3];
+                        }
+                        if (draw->cmd[i].element_id == NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x40u) &&
+                            draw->cmd[i].kind == NK_UI_DRAW_RECTANGLE) {
+                            prompts = draw->cmd[i].bounds[1];
                         }
                         if (draw->cmd[i].element_id == PLAYER_UI_ID_CONTROLLER_BUTTON(0u)) {
                             at[1] = draw->cmd[i].bounds[1];
@@ -7649,6 +7665,15 @@ static void test_controller_live_input_reads_whole(void) {
                                    "text (touch pad %d)", w, h, pct, touch_pad);
                     CHECK(at[0] >= 0 && at[1] >= 0 &&
                               (n == 0u || (at[0] == below[0] && at[1] == below[1])), message);
+                    if (touch_pad < 0) {
+                        NkUiViewport viewport = launcher_viewport(w, h, 1.0f);
+                        const float density = nk_ui_scale_for_viewport(&viewport).density;
+                        (void)snprintf(message, sizeof(message),
+                                       "the bottom buttons end at %d, the prompt bar starts at %d: "
+                                       "no 16 px margin at %d x %d with %d%% text", bottom, prompts,
+                                       w, h, pct);
+                        CHECK((float)(prompts - bottom) >= 16.0f * density - 1.0f, message);
+                    }
                     if (n == 0u) memcpy(below, at, sizeof(below));
                     if (ui != NULL) nk_ui_destroy(ui);
                 }
@@ -7659,6 +7684,27 @@ static void test_controller_live_input_reads_whole(void) {
     k_pad_trigger_value_override = NULL;
     g_flow_text_size_pct = saved_text_size_pct;
     g_flow_touch_pad = saved_touch_pad;
+}
+
+/* A mono face as wide as the shipped one, measured in whole pixels as a font engine does. */
+static NkUiTextSize controls_whole_pixel_measure(void *user, int font, int px, const char *text,
+                                                 size_t length) {
+    NkUiTextSize measured = screen_test_wide_measure(user, font, px, text, length);
+    measured.width = floorf(measured.width * (0.6f / 0.62f) + 0.001f);
+    return measured;
+}
+
+static void test_controller_live_input_reads_whole(void) {
+    /* The longest value widens the stick card, so the live input is also drawn beside the
+       default one. */
+    static const char *const values[] = {"Triggers at 100%", "Triggers at 49%"};
+    for (size_t i = 0u; i < sizeof(values) / sizeof(values[0]); ++i) {
+        g_flow_measure = screen_test_wide_measure;
+        controller_live_input_reads_whole(values[i]);
+        g_flow_measure = controls_whole_pixel_measure;
+        controller_live_input_reads_whole(values[i]);
+    }
+    g_flow_measure = screen_test_wide_measure;
 }
 
 /* #1791: mouse aiming on the Controls page. With the keyboard keys shown, a button under
