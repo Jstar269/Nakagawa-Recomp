@@ -1405,9 +1405,6 @@ static int test_pointer_hover_and_press(void) {
     return 1;
 }
 
-/* A button's hover fill eases in over NK_UI_MOTION_FAST: half way through it
-   is neither the resting fill nor the hover fill, and nk_ui says it is still
-   moving; then it is the hover fill and still. Reduce motion cuts it. */
 /* One switch, its state `on`, drawn at `now`: the left edge of its knob in the frame, or -1. */
 static float draw_switch_knob(NkUi *ui, double now, bool on) {
     const NkUiDrawList *draw;
@@ -1472,6 +1469,9 @@ static int test_switch_slides(void) {
     return 1;
 }
 
+/* A button's hover fill eases in over NK_UI_MOTION_FAST: half way through it
+   is neither the resting fill nor the hover fill, and nk_ui says it is still
+   moving; then it is the hover fill and still. Reduce motion cuts it. */
 static int test_hover_fill_eases(void) {
     NkUiTextBackend fixed = nk_ui_text_fixed();
     const NkUiTheme *theme = nk_ui_theme_n1();

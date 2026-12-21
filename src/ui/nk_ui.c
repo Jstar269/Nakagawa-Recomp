@@ -1965,8 +1965,6 @@ void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool 
     nk_ui_end_container(ui);
 }
 
-/* A held switch answers as a held primary button does: an ON track takes the pressed accent,
-   and an OFF track's edge lights up in the knob's tone, until the release changes it. */
 /* Each channel of a and b mixed: t 0 is a, 1 is b. */
 static uint32_t nk_ui_mix_rgba(uint32_t a, uint32_t b, float t) {
     uint32_t out = 0u;
@@ -1982,8 +1980,10 @@ static uint32_t nk_ui_mix_rgba(uint32_t a, uint32_t b, float t) {
     return out;
 }
 
+/* A held switch answers as a held primary button does: an ON track takes the pressed accent,
+   and an OFF track's edge lights up in the knob's tone, until the release changes it. */
 static bool nk_ui_paint_toggle(NkUi *ui, NkUiId id, NkUiRect rect, float density,
-                               bool on, bool disabled, bool held, float pos) {
+                               bool disabled, bool held, float pos) {
     const NkUiTheme *theme = &ui->theme;
     const int w = nk_ui_round_edge(NK_UI_TOGGLE_WIDTH, density);
     const int h = nk_ui_round_edge(NK_UI_TOGGLE_HEIGHT, density);
@@ -1991,8 +1991,9 @@ static bool nk_ui_paint_toggle(NkUi *ui, NkUiId id, NkUiRect rect, float density
     const int pad = (h - d) / 2;
     NkUiRect track = {(float)nk_ui_round_edge(rect.x, density),
                       (float)nk_ui_round_edge(rect.y, density), (float)w, (float)h};
-    /* pos slides the knob between its two ends (nk_ui_toggle_position), and the track's and
-       knob's colours follow it; at either end they are that state's own. */
+    /* pos slides the knob between its two ends (nk_ui_toggle_position), and the track's, its
+       edge's and the knob's colours follow it; at either end they are that state's own, and
+       an ON track has no edge. */
     const float travel = (float)(w - 2 * pad - d);
     NkUiRect knob = {track.x + (float)pad + roundf(travel * pos), track.y + pad, (float)d, (float)d};
     uint32_t fill_on = held ? theme->accent_pressed : theme->accent_dark;
@@ -2000,10 +2001,11 @@ static bool nk_ui_paint_toggle(NkUi *ui, NkUiId id, NkUiRect rect, float density
                              : nk_ui_mix_rgba(theme->line_strong, fill_on, pos);
     uint32_t dot = disabled ? theme->dim : nk_ui_mix_rgba(theme->muted, theme->ink, pos);
     if (!nk_ui_draw_add_rect(&ui->draw, track, 1.0f, NK_UI_RADIUS_PILL, fill, id)) return false;
-    if (!on || disabled) {
+    if (pos < 1.0f || disabled) {
         float radii[4] = {NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL};
         uint32_t edge = disabled ? theme->selected_neutral_edge_dimmed
-                        : held ? theme->muted : theme->selected_neutral_edge;
+                        : nk_ui_mix_rgba(held ? theme->muted : theme->selected_neutral_edge,
+                                         fill, pos);
         if (!nk_ui_draw_add_border_corners(&ui->draw, track, 1.0f, NK_UI_BORDER_HAIRLINE,
                                             radii, edge, id)) return false;
     }
@@ -2228,7 +2230,7 @@ static bool nk_ui_paint_custom(void *user, void *data, NkUiRect rect, float dens
         return true;
     }
     if (slot->kind == NK_UI_CUSTOM_SLOT_TOGGLE) {
-        return nk_ui_paint_toggle(ui, element_id, rect, density, slot->toggle_on, slot->toggle_disabled,
+        return nk_ui_paint_toggle(ui, element_id, rect, density, slot->toggle_disabled,
                                   slot->toggle_held, slot->toggle_disabled
                                       ? (slot->toggle_on ? 1.0f : 0.0f) : slot->toggle_pos);
     }

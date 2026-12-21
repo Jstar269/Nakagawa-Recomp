@@ -13001,6 +13001,69 @@ static void test_settings_switch_held_press(int w, int h, int pct, bool touch) {
     nk_ui_destroy(ui);
 }
 
+/* The Settings page drawn at now_s: the left edge of VSync's knob, or -1. */
+static int settings_vsync_knob(NkUi *ui, const PlayerUiSettingsModel *model, double now_s,
+                               const NkUiDrawList **out) {
+    const NkUiId knob = nk_ui_child_id(nk_ui_child_id(PLAYER_UI_ID_SETTINGS_VSYNC, 4u), 1u);
+    nk_ui_begin(ui, now_s);
+    (void)player_ui_screen_settings(ui, model);
+    *out = end_frame(ui);
+    const NkUiDrawCmd *cmd = find_command(*out, knob, NK_UI_DRAW_RECTANGLE, 0u);
+    return cmd ? (int)cmd->bounds[0] : -1;
+}
+
+/* #5338: on the Settings page, VSync's word changes in the first frame and its knob then slides
+   to the new end over NK_UI_MOTION_FAST, whatever the display's rate: the same time after the
+   change it is at the same place at 60 and at 120 frames a second. Under Reduce motion the
+   first frame has it at its end. */
+static void test_settings_switch_slides(int w, int h, int pct) {
+    static const int rates[] = {60, 120};
+    const NkUiId id = PLAYER_UI_ID_SETTINGS_VSYNC;
+    int at_30_hz[2][5];
+    for (size_t r = 0; r < sizeof(rates) / sizeof(rates[0]); ++r) {
+        NkUiTextBackend text = screen_test_text_backend();
+        PlayerUiSettingsModel model;
+        const NkUiDrawList *draw = NULL;
+        NkUiPrefs prefs = {0};
+        char word[16];
+        float density = 1.0f;
+        const double start_s = 5.0;
+        NkUi *ui = settings_main_ui(w, h, pct, &model, &text, &density);
+        CHECK(ui != NULL, "create the Settings page for a sliding switch");
+        if (!ui) return;
+        nk_ui_set_prefs(ui, &prefs);
+        const int on = settings_vsync_knob(ui, &model, start_s - 1.0, &draw);
+        check_switch(draw, id, true, false, density);
+        model.vsync = false;
+        int last = settings_vsync_knob(ui, &model, start_s, &draw);
+        CHECK(on >= 0 && last == on && nk_ui_in_motion(ui) &&
+                  draw_text_of(draw, id, word, sizeof(word)) && strcmp(word, "OFF") == 0,
+              "a changed switch reads its new state at once and its knob starts where it was");
+        int between = 0;
+        const int per_step = rates[r] / 30;
+        for (int frame = 1; frame <= per_step * 5; ++frame) {
+            const int knob = settings_vsync_knob(ui, &model, start_s + (double)frame / rates[r], &draw);
+            CHECK(knob <= last, "the knob moves towards its new end only");
+            between += knob < on && nk_ui_in_motion(ui) ? 1 : 0;
+            last = knob;
+            if (frame % per_step == 0) at_30_hz[r][frame / per_step - 1] = knob;
+        }
+        /* 0.12 s holds 7 frames at 60 Hz and 14 at 120 Hz. */
+        CHECK(between == rates[r] * 12 / 100, "the knob is drawn between its ends in every frame of the slide");
+        CHECK(last < on && !nk_ui_in_motion(ui), "then it rests at the other end");
+        check_switch(draw, id, false, false, density);
+        prefs.reduce_motion = true;
+        nk_ui_set_prefs(ui, &prefs);
+        model.vsync = true;
+        CHECK(settings_vsync_knob(ui, &model, start_s + 1.0, &draw) == on && !nk_ui_in_motion(ui),
+              "Reduce motion: the knob is at its end in the first frame");
+        check_switch(draw, id, true, false, density);
+        nk_ui_destroy(ui);
+    }
+    CHECK(memcmp(at_30_hz[0], at_30_hz[1], sizeof(at_30_hz[0])) == 0,
+          "the slide takes the same path at 60 and 120 frames a second");
+}
+
 /* #4530 round 6: a switch elsewhere takes the place of a button too, and changes nothing
    else about its page. On Controls (mouse aiming), the wizard's options, Settings > Online,
    Online play, Updates and Build tools and cache, the Cheats panel, a game page's 60 FPS
@@ -13412,6 +13475,7 @@ static void test_settings_main_page_keeps_its_shape(void) {
         test_settings_main_rows_stay_level(sizes[i].w, sizes[i].h, sizes[i].pct);
         test_settings_switch_held_press(sizes[i].w, sizes[i].h, sizes[i].pct, false);
         test_settings_switch_held_press(sizes[i].w, sizes[i].h, sizes[i].pct, true);
+        test_settings_switch_slides(sizes[i].w, sizes[i].h, sizes[i].pct);
     }
     /* The smallest window at the design text size: its cards open whole and the page buttons
        scroll into view, as on main; Left and Right keep to the row beside all the same. */
