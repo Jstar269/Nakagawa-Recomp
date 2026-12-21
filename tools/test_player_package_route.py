@@ -2981,8 +2981,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
           2. decrypt: the same disc check opens the container with the built-in
              tables and writes EBOOT.elf, byte-identical to the guest that was sealed
              (the disc itself holds none of those bytes in the clear);
-          3. the build half refuses the disc while that decrypted EBOOT.elf is absent,
-             so the package cannot come from anywhere else;
+          3. the build half runs the same disc check (#5127): with that decrypted
+             EBOOT.elf moved aside, BUILD PACKAGE's preflight writes it again,
+             byte-identical, from the sealed disc and goes on;
           4. analyze, generate and build: the player's BUILD PACKAGE action runs
              title_codegen_plan.py and gcc, binds the package to the decrypted
              program's digest, and the player's validator accepts the package;
@@ -3080,20 +3081,20 @@ class TestPlayerPackageRoute(unittest.TestCase):
         build_environment["SDL_AUDIODRIVER"] = "dummy"
         build_environment["NK_BUILD_ROOT"] = str(self.root / "b")
 
-        # 3. Without the decrypt stage's output the build has nothing to analyze.
+        # 3. The build half runs the disc check itself (#5127; before it, the build
+        # refused here with ENCRYPTED_EXECUTABLE): with the decrypt stage's output moved
+        # aside, the preflight writes EBOOT.elf again from the sealed disc and goes on.
         held = self.root / "held-EBOOT.elf"
         decrypted_eboot.replace(held)
-        refused = self.run_build_action(user_root, env=build_environment)
-        self.assertNotEqual(refused.returncode, 0, refused.stdout[-4000:])
-        self.assertIn("PACKAGE_BUILD_ROUTE status=FAIL", refused.stdout)
-        self.assertIn("[preflight] FAIL: ENCRYPTED_EXECUTABLE: EBOOT.BIN is encrypted",
-                      refused.stdout)
-        self.assertFalse((user_root / "packages" / DISC_ID).exists())
-        held.replace(decrypted_eboot)
+        self.assertFalse(decrypted_eboot.exists())
 
-        # 4. BUILD PACKAGE: real analysis, AOT generation and a gcc link.
+        # 4. BUILD PACKAGE: the disc check, real analysis, AOT generation and a gcc link.
         built = self.run_build_action(user_root, env=build_environment)
         self.assertEqual(built.returncode, 0, self.build_failure_message(built, user_root))
+        self.assertTrue(decrypted_eboot.is_file(),
+                        "build-package's preflight did not decrypt EBOOT.BIN again")
+        self.assertEqual(decrypted_eboot.read_bytes(), held.read_bytes(),
+                         "the EBOOT.elf the build wrote differs from the one moved aside")
         self.assertIn("PACKAGE_BUILD_ROUTE status=PASS", built.stdout)
         self.assertIn("complete=1", built.stdout)
         build_log = (user_root / "logs" / f"build_{DISC_ID}.log").read_text(
