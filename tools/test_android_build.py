@@ -34,6 +34,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import textwrap
 import types
 from typing import IO, Any, NoReturn
 import unittest
@@ -47,6 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_test_runner as runner  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
 import stage_install  # noqa: E402
+from test_release_notes_download_checks import POWERSHELL_7, find_shell, shell_env  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ANDROID = ROOT / "android"
@@ -2337,46 +2339,99 @@ class AndroidReleaseSigningTests(unittest.TestCase):
             names.append(variables[match.group(1)] + match.group(2))
         return names
 
+    def _sign_the_apk(self) -> tuple[str, re.Match[str], re.Match[str]]:
+        """'Sign the APK', its checksum recipe block (the whole block, the APK's name and the
+        recipe's last two lines) and the guard block (whole) that checks the file the recipe wrote."""
+        steps = self._section((ROOT / "docs" / "RELEASE_SIGNING.md").read_text(encoding="utf-8"), "### Sign the APK")
+        block = re.search(r"(?m)^   ```powershell\n(   \$Apk = '([^']+)'\n   \$ApkHash = (.+)\n   (.+)\n)   ```$", steps)
+        self.assertIsNotNone(block, "Sign the APK gives no command that writes the APK's checksum file")
+        guards = [found for found in re.finditer(r"(?ms)^   ```powershell\n(.*?)^   ```$", steps)
+                  if "Test-Path" in found.group(1) and "-cnotmatch" in found.group(1)]
+        self.assertEqual(len(guards), 1, "Sign the APK has no guard after the checksum recipe")
+        assert block is not None
+        return steps, block, guards[0]
+
+    def test_the_apk_checksum_guard_stops_in_powershell_7(self) -> None:
+        """#4004: step 3's recipe and guard, run unchanged in PowerShell 7 on files made here. The
+        guard passes the recipe's own file and stops, with its own message, on each file the
+        owner must not sign: an APK missing under $Apk (step 2's --out mistyped, where the recipe
+        writes a line with no hash), a line with no hash, a missing or empty checksum file, and
+        another file's hash. Without pwsh this test is a visible skip, never a pass."""
+        shell, reason = find_shell(*POWERSHELL_7)
+        if shell is None:
+            self.skipTest(reason)
+        _, block, guard = self._sign_the_apk()
+        name = block.group(2).replace("<version>", "0.1.0")
+        recipe = textwrap.dedent(block.group(1)).replace("<version>", "0.1.0")
+        # The guard runs whole inside try, so its message comes back on one line; the recipe runs
+        # outside, as pasted, so its failures do not stop it before it writes the file.
+        checked = f"try {{\n{textwrap.dedent(guard.group(1))}'GUARD PASSED'\n}} catch {{ 'GUARD STOPPED: ' + $_.Exception.Message }}\n"
+        data = b"release apk bytes"
+        digest = hashlib.sha256(data).hexdigest()
+        missing, form = f"There is no file named {name} here.", (
+            f"{name}.sha256 is not one line of a lower-case SHA-256, two spaces and the APK's name.")
+        cases = (
+            # (case, files made first, run the recipe before the guard, the guard's last line)
+            ("the recipe's own file", {name: data}, True, "GUARD PASSED"),
+            ("step 2's --out mistyped", {name.replace("0.1.0", "0.1.O"): data}, True, f"GUARD STOPPED: {missing}"),
+            ("a line with no hash", {name: data, f"{name}.sha256": f"  {name}\r\n".encode()}, False, f"GUARD STOPPED: {form}"),
+            ("no checksum file", {name: data}, False, f"GUARD STOPPED: There is no file named {name}.sha256 here."),
+            ("an empty checksum file", {name: data, f"{name}.sha256": b""}, False, f"GUARD STOPPED: {form}"),
+            ("another file's hash", {name: data, f"{name}.sha256": f"{hashlib.sha256(b'other').hexdigest()}  {name}\r\n".encode()},
+             False, f"GUARD STOPPED: {name}.sha256 does not hold the SHA-256 of {name}."),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            for index, (case, files, run_recipe, expected) in enumerate(cases):
+                with self.subTest(case=case):
+                    folder = Path(temp) / f"case{index}"
+                    folder.mkdir()
+                    for file, content in files.items():
+                        (folder / file).write_bytes(content)
+                    script = (recipe if run_recipe else f"$Apk = '{name}'\n") + checked
+                    done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script], cwd=folder,
+                                          env=shell_env(os.environ, Path(temp) / "home"), capture_output=True,
+                                          encoding="utf-8", errors="replace", timeout=120)
+                    printed = [line for line in done.stdout.splitlines() if line.strip()]
+                    self.assertEqual(printed[-1:], [expected], done.stdout + done.stderr)
+                    if expected == "GUARD PASSED":
+                        self.assertEqual(done.stderr.strip(), "")
+                        written = (folder / f"{name}.sha256").read_text(encoding="utf-8")
+                        self.assertRegex(written, rf"\A{digest}  {re.escape(name)}\r?\n\Z")
+
     def test_the_owners_apk_steps_check_the_build_and_write_the_checksum_as_the_zips(self) -> None:
         """#4004: the owner's APK steps run the release build's own checks, write the APK's checksum
         file with the ZIP recipe's two lines (one lower-case SHA-256, two spaces, the file name alone),
         under the asset name the release contract and the player's updater use, and check the names
         of the release's whole list twice: before the checksum file is signed, and with the
         signatures before anything is attached."""
-        steps = self._section((ROOT / "docs" / "RELEASE_SIGNING.md").read_text(encoding="utf-8"), "### Sign the APK")
+        steps, block, guard = self._sign_the_apk()
         self.assertIn("(ANDROID_DEVELOPMENT.md#the-release-apk), run its 16 KB check", steps)
         self.assertIn("(ANDROID_DEVELOPMENT.md#check-that-the-release-apk-is-reproducible)", steps)
         preview = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
         recipe = re.search(r"(?m)^    \$AssetHash = (.+)\n    (\"\$AssetHash  .+)$", preview)
         self.assertIsNotNone(recipe, "PREVIEW_RELEASE.md no longer writes the ZIP's checksum file as this test reads it")
         assert recipe is not None
-        block = re.search(r"(?m)^   ```powershell\n   \$Apk = '([^']+)'\n   \$ApkHash = (.+)\n   (.+)\n   ```$", steps)
-        self.assertIsNotNone(block, "Sign the APK gives no command that writes the APK's checksum file")
-        assert block is not None
         # "$Asset" -> "$Apk" also turns the recipe's "$AssetHash" into "$ApkHash".
-        self.assertEqual(block.group(2), recipe.group(1).replace("$Asset", "$Apk"))
-        self.assertEqual(block.group(3), recipe.group(2).replace("$Asset", "$Apk"))
-        self.assertIn("-Encoding utf8NoBOM", block.group(3))
-        apk = block.group(1)
+        self.assertEqual(block.group(3), recipe.group(1).replace("$Asset", "$Apk"))
+        self.assertEqual(block.group(4), recipe.group(2).replace("$Asset", "$Apk"))
+        self.assertIn("-Encoding utf8NoBOM", block.group(4))
+        apk = block.group(2)
 
         # A guard runs after the recipe and before anything is checked or signed: when step 2's
         # --out name differs from $Apk, Get-FileHash fails and the recipe still writes a checksum
-        # file with no hash, which both name checks pass. The guard stops on a missing APK and on
-        # a file that is not one line of a lower-case SHA-256, two spaces and the name; its
-        # pattern is applied here, as PowerShell's case-sensitive -cnotmatch applies it.
-        guard = re.search(r"(?m)^   ```powershell\n"
-                          r"   if \(-not \(Test-Path -LiteralPath \$Apk -PathType Leaf\)\) \{ throw .+ \}\n"
-                          r"   \$Line = Get-Content -LiteralPath \"\$Apk\.sha256\" -Raw\n"
-                          r"   if \(\$Line -cnotmatch \('([^']+)' \+ \[regex\]::Escape\(\(Split-Path -Leaf \$Apk\)\) \+ '([^']+)'\)\) \{\n"
-                          r"       throw .+\n   \}\n   ```$", steps)
-        self.assertIsNotNone(guard, "Sign the APK has no guard after the checksum recipe")
-        assert guard is not None
+        # file with no hash, which both name checks pass. Its line pattern is applied here as
+        # PowerShell's case-sensitive -cnotmatch applies it; test_the_apk_checksum_guard_stops_in_powershell_7
+        # runs the block itself.
         self.assertLess(block.end(), guard.start())
         self.assertLess(guard.end(), steps.index("python tools/stage_install.py --check-assets"))
         self.assertLess(guard.end(), steps.index("Then sign"))
         self.assertIn("sign nothing", " ".join(steps[block.end():guard.start()].split()))
         name = apk.replace("<version>", "0.1.0")
-        pattern = guard.group(1) + re.escape(name) + guard.group(2)
+        parts = re.search(r"-cnotmatch \('([^']+)' \+ \[regex\]::Escape\(\(Split-Path -Leaf \$Apk\)\) \+ '([^']+)'\)",
+                          guard.group(1))
+        self.assertIsNotNone(parts, "the guard no longer matches the checksum line as this test reads it")
+        assert parts is not None
+        pattern = parts.group(1) + re.escape(name) + parts.group(2)
         digest = hashlib.sha256(b"apk").hexdigest()
         for written in (f"{digest}  {name}\r\n", f"{digest}  {name}\n"):
             self.assertIsNotNone(re.search(pattern, written), repr(written))
