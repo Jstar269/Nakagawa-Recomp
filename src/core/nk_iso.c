@@ -3023,6 +3023,16 @@ typedef struct {
     size_t count;   /* members in the directory, the length of drop */
 } NkIsoStageDrops;
 
+/* NK_ISO_NOINLINE keeps a helper out of the staging walk: the walk recurses once per directory
+ * level, so a large frame inlined into it is paid at every level (#3427). */
+#if defined(__GNUC__) || defined(__clang__)
+#define NK_ISO_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NK_ISO_NOINLINE __declspec(noinline)
+#else
+#define NK_ISO_NOINLINE
+#endif
+
 /* Members of one directory must map to distinct host names, or be byte-identical duplicates.
  * Win32 matches names without regard to ASCII letter case and drops trailing dots and spaces, so
  * members that normalize alike share one host file. Such a group is refused before anything is
@@ -3031,7 +3041,7 @@ typedef struct {
  * of its members is written and runs for every directory the walk enters, at every depth; how much
  * it may read, and where a cancel reaches it, is nk_iso_stage_extents_match's rule.
  * Diagnostics name the kind of collision only, never the members. */
-static NkResult nk_iso_stage_check_host_names(NkIsoStageContext *stage,
+NK_ISO_NOINLINE static NkResult nk_iso_stage_check_host_names(NkIsoStageContext *stage,
                                               const char *relative_prefix, uint32_t lba,
                                               uint32_t size, NkIsoStageDrops *out) {
     out->drop = NULL;
@@ -3142,14 +3152,6 @@ static void nk_iso_stage_report_alias(const char *child_path, const char *host_p
             "(an 8.3 short name or another host alias), so the earlier member was kept and "
             "staging stopped.\n", label, kept ? kept_label : "an earlier member of its directory");
 }
-
-#if defined(__GNUC__) || defined(__clang__)
-#define NK_ISO_NOINLINE __attribute__((noinline))
-#elif defined(_MSC_VER)
-#define NK_ISO_NOINLINE __declspec(noinline)
-#else
-#define NK_ISO_NOINLINE
-#endif
 
 /* Writes one staged file member. Kept out of nk_iso_stage_walk_callback, and never inlined into
  * it, so its 64 KiB copy buffer and host path arrays are not in the frame of every directory
