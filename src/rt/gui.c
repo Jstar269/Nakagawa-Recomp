@@ -1263,6 +1263,7 @@ static NkUiImage s_host_toast_badge;
 static int s_host_toast_has_badge;
 static int s_ui_dialog_asked; /* the in-progress present asked to draw a dialog (#3507) */
 static int s_ui_dialog_drawn; /* ... and ace_ui_record recorded at least one draw for it */
+static int s_ui_cheats_marker_drawn; /* this present's UI pass drew the cheats marker */
 #ifndef SR_GUI_PRESENT_SELFTEST
 static int s_host_toast_badge_refusal_named;
 static int s_host_toast_worker_missing_named;
@@ -1514,6 +1515,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     uint64_t now = SDL_GetTicksNS();
     s_ui_dialog_asked = 0;
     s_ui_dialog_drawn = 0;
+    s_ui_cheats_marker_drawn = 0;
     memset(&f, 0, sizeof(f));
     f.pixel_w = (int)p->width;
     f.pixel_h = (int)p->height;
@@ -1623,6 +1625,8 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         /* A present that asked for the cheats marker and did not get it drawn (the pass, its
          * targets or its vertex data could not be made): the cheats stop (cheats.h). */
         if (f.cheats_marker) sr_cheats_marker_drawn(drawn);
+        /* Reported as shown only once this frame is presented (gui_ace_ui_done). */
+        s_ui_cheats_marker_drawn = f.cheats_marker != NULL && drawn;
         /* Keep this frame's dialog result until the presenter reports its disposition. */
         s_ui_dialog_drawn = dialog_drawn;
         /* The same for the render notice: the run said at start that it is shown, so it says
@@ -1637,8 +1641,11 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
 static void gui_ace_ui_done(int presented, int terminal) {
     const int asked = s_ui_dialog_asked;
     const int drawn = s_ui_dialog_drawn;
+    const int cheats_marker_drawn = s_ui_cheats_marker_drawn;
     s_ui_dialog_asked = 0;
     s_ui_dialog_drawn = 0;
+    s_ui_cheats_marker_drawn = 0;
+    if (cheats_marker_drawn && presented) sr_cheats_marker_presented();
     if (terminal && sr_dialog_ui_active()) {
         s_dialog_ui_unavailable = 1;
         sr_dialog_ui_abandon("the renderer is terminal");
@@ -2089,6 +2096,7 @@ static void gui_ace_ui_release(void) {
     s_ace_ui_ready = 0;
     s_ui_dialog_asked = 0;
     s_ui_dialog_drawn = 0;
+    s_ui_cheats_marker_drawn = 0;
     ace_ui_destroy(s_ace_ui);
     s_ace_ui = NULL;
     nk_overlay_fonts_destroy(s_ace_fonts);
@@ -5921,8 +5929,12 @@ const MsgDialogOverlay *sr_msgdialog_overlay_view(void) { return &s_stub_msg_vie
 int sr_savelist_overlay_active(void) { return s_stub_list_active; }
 const SaveListOverlay *sr_savelist_overlay_view(void) { return &s_stub_list_view; }
 const OskOverlay *sr_osk_overlay_view(void) { return NULL; }
-const char *sr_cheats_marker(void) { return NULL; }
-void sr_cheats_marker_drawn(int drawn) { (void)drawn; }
+static const char *s_stub_cheats_marker;
+static int s_stub_cheats_marker_drawn;
+static unsigned s_stub_cheats_marker_presents;
+const char *sr_cheats_marker(void) { return s_stub_cheats_marker; }
+void sr_cheats_marker_drawn(int drawn) { s_stub_cheats_marker_drawn = drawn; }
+void sr_cheats_marker_presented(void) { s_stub_cheats_marker_presents++; }
 int sdl3vk_window_scales(float *display_scale, float *pixels_per_point) {
     if (display_scale) *display_scale = 1.0f;
     if (pixels_per_point) *pixels_per_point = 1.0f;
@@ -6138,6 +6150,25 @@ static void selftest_dialog_host_wiring(void) {
                gui_pause_busy_reason() == 0);
         s_dialog_ui_unavailable = 0;
         s_stub_ace_ui_record_result = 1;
+
+        /* The cheats marker counts as shown only for a frame that drew it and was presented:
+         * not for a failed present, a frame that missed it, or a later frame without it. */
+        s_stub_cheats_marker = "Cheats on: 1";
+        assert(gui_ace_ui_pass(&pass) == 1 && s_stub_cheats_marker_drawn == 1);
+        gui_ace_ui_done(0, 0);
+        assert(s_stub_cheats_marker_presents == 0u);
+        s_stub_ace_ui_record_result = 0;
+        assert(gui_ace_ui_pass(&pass) == 0 && s_stub_cheats_marker_drawn == 0);
+        gui_ace_ui_done(1, 0);
+        assert(s_stub_cheats_marker_presents == 0u);
+        s_stub_ace_ui_record_result = 1;
+        assert(gui_ace_ui_pass(&pass) == 1);
+        gui_ace_ui_done(1, 0);
+        assert(s_stub_cheats_marker_presents == 1u);
+        s_stub_cheats_marker = NULL;
+        (void)gui_ace_ui_pass(&pass);
+        gui_ace_ui_done(1, 0);
+        assert(s_stub_cheats_marker_presents == 1u);
     }
 #endif
     selftest_dialog_env("SR_WINDOW_HIDDEN", "1");   /* as the gate set it */

@@ -1765,7 +1765,9 @@ The launcher then starts the game with `SR_CHEATS=1`, `SR_CHEATS_FILE=<the file>
 `SR_CHEATS_CHOICES=<the game's choices file, when it has one>`. It exports all three for every
 game it starts (`SR_CHEATS=0` and empty names while cheats are off), so a value left in your
 environment never turns cheats on. With cheats off the runtime opens no
-cheat file and writes nothing.
+cheat file and writes nothing. A run in which a cheat applied is not evidence of how the game
+runs: the boot gate and the flight bundle comparison refuse it
+([Stamps and Evidence](ENHANCEMENT_CONTRACT.md#104-stamps-and-evidence)).
 
 **The file.**
 

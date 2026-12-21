@@ -192,7 +192,10 @@ class BootGateTests(unittest.TestCase):
     def test_applied_cheats_are_never_boot_evidence(self) -> None:
         boot = self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=9)]
         for prior in ([], ["CHEATS: cheats.ini: 0 on, 1 refused, 0 off, 0 for other discs\n"],
-                      ["CHEATS: cheats.ini: 1 on, 0 refused, 0 off, 0 for other discs\n"]):
+                      ["CHEATS: cheats.ini: 1 on, 0 refused, 0 off, 0 for other discs\n"],
+                      # A run whose cheats were all refused shows the marker too.
+                      ["CHEATS: cheats.ini: 0 on, 1 refused, 0 off, 0 for other discs\n",
+                       event("cheats_marker_drawn")]):
             with self.subTest(prior=prior):
                 self.assertTrue(self.parse(prior + boot)["ok"])
         result = self.parse(boot + [event("cheats_applied")])

@@ -3551,7 +3551,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("NK_DISPLAY_SMOKE_PLAYER_CHEATS") == "1",
                          "the windowed display-smoke-player-cheats gate runs this case")
     def test_player_cheats_file_choice_reaches_windowed_guest(self):
-        self.skip_if_toolchain_unavailable()
+        try:
+            self.skip_if_toolchain_unavailable()
+        except unittest.SkipTest as reason:
+            print(f"DISPLAY_SMOKE_PLAYER_CHEATS status=SKIP: {reason}")
+            raise
         # Let the guest run several seconds so the normal PLAY route keeps its run log.
         generated = subprocess.run(
             [sys.executable, str(ROOT / "tests/fixtures/display_smoke/generate.py"),

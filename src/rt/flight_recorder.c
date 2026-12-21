@@ -318,7 +318,9 @@ static char s_flight_upscale[32];
 /* The active timing package's id (sr_flight_set_timing_package): a validated package id is at most
  * 64 characters (tools/enhancement_package.py ID_RE), so 65 bytes keep it whole. */
 static char s_flight_timing[65];
-_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "flight recorder stamps must be lock-free");
+/* Set by sr_flight_note_cheats_applied for the rest of the process. A bundle can be written while the
+ * process ends abnormally, so the stamp must be lock-free: a negative size fails the build. */
+typedef char s_flight_cheats_lock_free[ATOMIC_INT_LOCK_FREE == 2 ? 1 : -1];
 static atomic_int s_flight_cheats_applied;
 /* The longest stamp gui.c writes must fit (C99 has no _Static_assert): a negative size fails the build. */
 typedef char s_flight_upscale_fits[sizeof "fsr1+movie-anime4k" <= sizeof(s_flight_upscale) ? 1 : -1];
@@ -1497,6 +1499,7 @@ void sr_flight_test_reset(uint32_t enabled_classes, uint32_t limit) {
     memset(s_refusal_nids, 0, sizeof(s_refusal_nids));
     memset(s_refusal_nid_counts, 0, sizeof(s_refusal_nid_counts));
     s_refusal_unlisted = 0u;
+    atomic_store_explicit(&s_flight_cheats_applied, 0, memory_order_relaxed);
     trigger_clear();
     memset(s_watch_shadow, 0, sizeof(s_watch_shadow));
     memset(s_watch_known, 0, sizeof(s_watch_known));

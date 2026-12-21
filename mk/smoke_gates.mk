@@ -200,7 +200,9 @@ display-smoke-timing-package:
 # names PSP addresses, and in this layout the image is not where a PSP has it: the run must move
 # the cheat that writes the image's data with the image, refuse by name the one that writes its
 # translated code and the one that names memory outside the image, and leave the guest's last
-# frame as it is; a second run with cheats off must leave the data byte unwritten. Then
+# frame as it is; a second run with cheats off, and a third whose cheats are all refused, must
+# leave the data byte unwritten. Only the first run's log is refused by tools/boot_gate.py
+# (cheats-applied-run) and only its flight bundle carries the cheats_applied stamp (#4117). Then
 # cheats-windowed runs it with cheats on in the GDI window and in a Vulkan window whose in-game
 # UI cannot be made: neither can show the cheats marker, so each must refuse the cheats by name
 # and leave the data byte unwritten (GDI: Windows only; Vulkan: NOT_RUN without a device).
@@ -262,7 +264,11 @@ display-smoke-quit:
 display-smoke-player: player display-smoke-run
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) run-player --build-dir $(DISPLAY_SMOKE_DIR)
 
-# The placed file, saved choice and drawn marker need a window with Vulkan and UI fonts.
+# A cheat file placed for the game, turned on in the player's Cheats panel and applied by the game
+# the player starts, with its marker in a presented frame (#4321). It needs a Windows PC (the package
+# route's tools), a Vulkan device and the UI fonts, so it is part of no aggregate gate and hosted CI
+# does not run it. Elsewhere it prints status=SKIP, which is not a pass. It reads the runtime's events
+# and stamp; display-smoke-cheats-base0 checks the guest's memory.
 .PHONY: display-smoke-player-cheats
 display-smoke-player-cheats: private export NK_DISPLAY_SMOKE_PLAYER_CHEATS := 1
 display-smoke-player-cheats:

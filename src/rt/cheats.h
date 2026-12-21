@@ -81,6 +81,15 @@
  * (sr_cheats_marker_drawn): from the next VBLANK on nothing is applied for the rest of the
  * run. A run without a window has stderr alone.
  *
+ * Evidence (#4117). The first VBLANK on which a cheat applies whole writes one
+ * "BOOT_EVENT phase=cheats_applied" and stamps every later flight bundle with
+ * runtime.enhancements.cheats_applied: the run is no longer the game as it is, so
+ * tools/boot_gate.py and tools/flight_diff.py refuse it. A cheat whose condition is false on
+ * that VBLANK counts as applied; one that is held or refused does not. The first frame that
+ * was presented with the marker drawn in it writes one "BOOT_EVENT phase=cheats_marker_drawn"
+ * (sr_cheats_marker_presented). A run whose cheats were all refused shows a marker too, so
+ * that event alone refuses nothing.
+ *
  * Holds. A cheat that cannot apply whole on a VBLANK is held for it (nk_cheats.h). Each cause
  * is said once per cheat, and "applies again" once; sr_cheats_run_end gives the counts.
  *
@@ -118,6 +127,9 @@ void sr_cheats_marker_unavailable(const char *why);
  * not drawn. May be called from the thread that presents. After a 0 the next VBLANK refuses
  * the cheats for the rest of the run, with one line: none is applied unmarked. */
 void sr_cheats_marker_drawn(int drawn);
+/* A frame with the marker drawn in it was presented (gui.c, after vkQueuePresentKHR succeeds).
+ * May be called from the thread that presents. */
+void sr_cheats_marker_presented(void);
 /* The end of the run: for each cheat that was held on some VBLANK, how many it was held on and
  * how many it applied on (the hold lines themselves are said once per cause). Called at main's
  * end (driver.c) and at sceKernelExitGame, which ends the process without it; said once a run. */

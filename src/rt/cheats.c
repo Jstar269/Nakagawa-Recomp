@@ -14,6 +14,7 @@
 #include "../core/nk_platform.h"
 #include "../core/nk_shared_helpers.h"
 
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -382,12 +383,13 @@ void sr_cheats_marker_unavailable(const char *why) {
 }
 
 void sr_cheats_marker_drawn(int drawn) {
-    if (!drawn) {
-        atomic_store_explicit(&s_marker_lost, 1, memory_order_release);
-    } else if (!atomic_load_explicit(&s_marker_said, memory_order_relaxed) &&
-               !atomic_exchange_explicit(&s_marker_said, 1, memory_order_relaxed)) {
+    if (!drawn) atomic_store_explicit(&s_marker_lost, 1, memory_order_release);
+}
+
+void sr_cheats_marker_presented(void) {
+    if (!atomic_load_explicit(&s_marker_said, memory_order_relaxed) &&
+        !atomic_exchange_explicit(&s_marker_said, 1, memory_order_relaxed))
         cheats_boot_event("BOOT_EVENT phase=cheats_marker_drawn");
-    }
 }
 
 void sr_cheats_set_hardcore(int on) {

@@ -81783,6 +81783,81 @@ static void test_cheats_stop_when_the_marker_stops_being_drawn(void) {
     cheats_end(path);
 }
 
+/* #4117: a run in which a cheat applied says so where the evidence readers look: one boot event, and
+ * a stamp in the flight bundle beside the others. A cheat that is on but held on every VBLANK has
+ * applied nothing and leaves the run as it is. The marker's event waits for a presented frame. */
+static void cheats_bundle_read(const char *output, char *text, size_t capacity) {
+    remove(output);
+    sr_flight_exit(0u);
+    expect(timing_selftest_read(output, text, capacity), "cheats evidence: the bundle is written");
+    remove(output);
+}
+
+static void test_cheats_applied_is_said_to_the_evidence_readers(void) {
+    static char text[16384];
+    const char *output = HLE_BUILD_ROOT "/cheats_flight_selftest.json";
+    char path[MAX_PATH];
+    reset_fixture();
+    nk_platform_mkdir_p(HLE_BUILD_ROOT);
+    hle_test_setenv("SR_FLIGHT_OUTPUT", output);
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    /* The pointer at 0x08800200 starts null: the cheat is on and held. */
+    expect(cheats_file_write(path, sizeof(path), "evidence",
+                             "_C1 Through a pointer\n_L 0x60000200 0x000000AB\n_L 0x00000001 0x00000004\n"),
+           "cheats evidence: the cheat file is written");
+    cheats_start("1", path);
+    cheats_tick(3);
+    expect(cheats_marker_is("Cheats on: 1") && cheats_log_count("CHEATS: cheat \"Through a pointer\" is held") == 1u &&
+               cheats_log_count("BOOT_EVENT") == 0u,
+           "cheats evidence: a cheat that is on and held on every VBLANK writes no boot event");
+    cheats_bundle_read(output, text, sizeof(text));
+    expect(strstr(text, "cheats_applied") == NULL && strstr(text, "\"enhancements\"") == NULL,
+           "cheats evidence: and leaves no stamp in the bundle");
+    MEM_W32(CHEAT_BASE + 0x200u, CHEAT_BASE + 0x300u);
+    cheats_tick(1);
+    expect(MEM_R8(CHEAT_BASE + 0x304u) == 0xABu && cheats_log_count("BOOT_EVENT phase=cheats_applied") == 1u,
+           "cheats evidence: the first VBLANK that applies it writes the boot event");
+    cheats_tick(3);
+    expect(cheats_log_count("BOOT_EVENT") == 0u, "cheats evidence: the event is written once a run");
+    /* sr_flight_exit writes one bundle a reset, and a reset clears the stamp: set it as the run did. */
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_cheats_init();
+    cheats_tick(1);
+    cheats_bundle_read(output, text, sizeof(text));
+    expect(strstr(text, "\"enhancements\": {\"cheats_applied\": true}, ") != NULL,
+           "cheats evidence: the bundle's runtime block says a cheat applied");
+    /* With the timing stamp alone before it: Ace or the upscaler would have set the separator. */
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_set_timing_package("synth.timing.60hz");
+    sr_cheats_init();
+    cheats_tick(1);
+    cheats_bundle_read(output, text, sizeof(text));
+    expect(strstr(text, "\"enhancements\": {\"timing\": \"synth.timing.60hz\", \"cheats_applied\": true}, ") != NULL,
+           "cheats evidence: beside a timing package alone, the bundle names both, separated");
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_set_enhancements("v1;hz=60");
+    sr_flight_set_present_upscale("fsr1");
+    sr_cheats_init();
+    cheats_tick(1);
+    cheats_bundle_read(output, text, sizeof(text));
+    expect(strstr(text, "\"enhancements\": {\"ace\": \"v1;hz=60\", \"present_upscale\": \"fsr1\", "
+                        "\"timing\": \"synth.timing.60hz\", \"cheats_applied\": true}, ") != NULL,
+           "cheats evidence: beside the other stamps, the bundle names all four, separated");
+    sr_flight_set_enhancements(NULL);
+    sr_flight_set_present_upscale(NULL);
+    sr_flight_set_timing_package(NULL);
+    /* Drawn is not shown: only a presented frame writes the marker's event, once. */
+    CHEATS_CAPTURE(sr_cheats_marker_drawn(1));
+    expect(cheats_log_count("BOOT_EVENT") == 0u, "cheats evidence: a drawn marker alone writes no event");
+    CHEATS_CAPTURE((sr_cheats_marker_presented(), sr_cheats_marker_presented()));
+    expect(cheats_log_count("BOOT_EVENT phase=cheats_marker_drawn") == 1u && cheats_log_count("BOOT_EVENT") == 1u,
+           "cheats evidence: the first presented frame with the marker writes its event, once");
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_test_disable();
+    hle_test_setenv("SR_FLIGHT_OUTPUT", NULL);
+    cheats_end(path);
+}
+
 /* The child of the ExitGame test below: its stderr goes to log_path, it starts a cheat whose
  * pointer is null, and one VBLANK holds it. */
 static int exit_game_cheats_held(const char *log_path) {
@@ -84225,6 +84300,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_cheats_need_the_program_they_were_read_for();
     test_cheats_refused_for_an_acceptance_checkpoint();
     test_cheats_stop_when_the_marker_stops_being_drawn();
+    test_cheats_applied_is_said_to_the_evidence_readers();
     test_cheats_button_condition_reads_the_vblank_latch();
     test_cheats_bounds_and_late_code();
     test_cheats_follow_the_panels_saved_choices();
