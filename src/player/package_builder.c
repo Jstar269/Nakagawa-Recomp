@@ -3984,9 +3984,15 @@ const char *package_builder_make_tool_name(void) {
 #endif
 }
 
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+bool package_builder_test_download_available;
+#endif
+
 bool package_builder_toolchain_download_available(void) {
 #if defined(_WIN32) || defined(_WIN64)
     return true;
+#elif defined(NK_PLAYER_STATE_TEST_SEAMS)
+    return package_builder_test_download_available;
 #else
     return false;
 #endif
