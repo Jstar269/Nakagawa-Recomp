@@ -695,7 +695,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                 }
                 if (!model->update_has_zip) {
                     (void)snprintf(line, sizeof(line),
-                                   NK_UI_STR(SETTINGS_UPDATE_NO_WINDOWS_DOWNLOAD));
+                                   NK_UI_STR(SETTINGS_UPDATE_NO_DOWNLOAD));
                 } else if (model->update_installed_by_setup) {
                     (void)snprintf(line, sizeof(line),
                                    NK_UI_STR(SETTINGS_UPDATE_INSTALLER_INSTRUCTIONS));
@@ -711,8 +711,10 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                 } else {
                     scr_flow_bytes(a, sizeof(a), model->update_zip_bytes);
                     (void)snprintf(line, sizeof(line),
-                                   NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_INSTRUCTIONS_FORMAT),
-                                   safe_text(model->update_zip_name, NK_UI_STR(SETTINGS_THE_WINDOWS_ZIP)), a);
+                                   model->update_download_only
+                                       ? NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_ONLY_INSTRUCTIONS_FORMAT)
+                                       : NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_INSTRUCTIONS_FORMAT),
+                                   safe_text(model->update_zip_name, NK_UI_STR(SETTINGS_THE_DOWNLOAD)), a);
                 }
                 settings_update_text(ui, SET_ID_TEXT + 0xD2u, line, text, text_width);
                 break;
@@ -732,14 +734,19 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                 /* Holds any folder whole (NK_MAX_PATH): a shorter buffer cut the
                    folder's own name off its end with no mark. */
                 char folder[600];
-                char summary[sizeof(folder) + sizeof(NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT))];
+                char summary[sizeof(folder) + sizeof(NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT)) +
+                             sizeof(NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_ONLY_COMPLETE_FORMAT))];
                 settings_shorten_words(ui, safe_text(model->update_folder, NK_UI_STR(SETTINGS_THE_DOWNLOADS_FOLDER)),
                                        folder, sizeof(folder), 72u);
                 (void)snprintf(summary, sizeof(summary),
-                               NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT), folder);
+                               model->update_download_only
+                                   ? NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_ONLY_COMPLETE_FORMAT)
+                                   : NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT),
+                               folder);
                 nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
                            nk_ui_text_clamp(ui, summary, &text, inner - 32.0f, 4), &text);
-                if (settings_update_data_stays(model)) {
+                /* The notes below are about Install: without it the player unpacks by hand. */
+                if (!model->update_download_only && settings_update_data_stays(model)) {
                     /* Before Install: where the data is and what to do after it, whole. The
                        folder is never shortened: a path wider than the card breaks across
                        lines (nk_ui_text_break), as the player needs all of it to find the
@@ -838,11 +845,14 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                     }
                     break;
                 case PLAYER_UI_UPDATE_DOWNLOADED:
-                    if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_INSTALL, NK_UI_STR(SETTINGS_INSTALL),
+                    /* Where Install is not offered, the checked file's folder is the next step. */
+                    if (!model->update_download_only &&
+                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_INSTALL, NK_UI_STR(SETTINGS_INSTALL),
                                      NK_UI_BUTTON_PRIMARY)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_INSTALL_UPDATE);
                     }
-                    if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER), 0u)) {
+                    if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER),
+                                     model->update_download_only ? NK_UI_BUTTON_PRIMARY : 0u)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_UPDATE_FOLDER);
                     }
                     break;

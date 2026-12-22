@@ -615,7 +615,7 @@ static void test_event_names_are_read_whole(void) {
          "[compile] PASS: Needs attention"},
         {"{\"stage\":\"compile\",\"status\":\"PASS\",\"message\":\"Kept\\u0000 cut\"}",
          PACKAGE_BUILD_STAGE_COMPILE, PACKAGE_PROGRESS_STATUS_PASS, PACKAGE_BUILD_LINE_PASSED,
-         "[compile] PASS: Kept"},
+         "[compile] PASS: Kept\xE2\x80\xA6"},
         {"{\"stage\":\"compile\",\"status\":\"PASS\",\"message\":\"\\\\u0000 is text\"}",
          PACKAGE_BUILD_STAGE_COMPILE, PACKAGE_PROGRESS_STATUS_PASS, PACKAGE_BUILD_LINE_PASSED,
          "[compile] PASS: \\u0000 is text"},
@@ -667,6 +667,61 @@ static void test_event_names_are_read_whole(void) {
     }
 }
 
+/* #4876: nk_json ends a string at a decoded NUL, so a FAIL message "START\u0000TAIL" gave the
+ * reason "START" and the line "[compile] FAIL: START" with nothing to show the rest was gone.
+ * A message that held a NUL now ends in the "…" of a cut text, in the reason and the line;
+ * one that fills its field keeps the mark inside it, between characters. */
+static void test_message_cut_at_a_nul_is_marked(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 3d2: a message cut at a NUL is marked as cut\n");
+    static const char fail[] =
+        "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"START\\u0000TAIL\"}";
+    PackageProgressEvent event;
+    PackageBuildSession session;
+    const char *sentence = NULL;
+    package_builder_init_session(&session, "TEST00001", "Cut Test");
+    assert(package_builder_parse_progress_line(fail, sizeof(fail) - 1u, &event));
+    assert(event.stage_enum == PACKAGE_BUILD_STAGE_COMPILE);
+    assert(event.status_enum == PACKAGE_PROGRESS_STATUS_FAIL);
+    package_builder_apply_event(&session, &event);
+    assert(session.is_failed);
+    if (strcmp(session.failure_boundary, "START\xE2\x80\xA6") != 0) {
+        fprintf(stderr, "reason: %s\n", session.failure_boundary);
+    }
+    assert(strcmp(session.failure_boundary, "START\xE2\x80\xA6") == 0);
+    assert(strcmp(package_builder_get_output_line(&session, 0),
+                  "[compile] FAIL: START\xE2\x80\xA6") == 0);
+    assert(package_builder_get_output_mark(&session, 0, &sentence) == PACKAGE_BUILD_LINE_FAILED);
+
+    /* The build tools' own failure reads its message the same way. */
+    static const char install[] = "{\"event\":\"install-failed\",\"code\":\"FETCH_FAILED\","
+                                  "\"message\":\"Download stopped\\u0000 at 40%\"}";
+    assert(package_builder_parse_progress_line(install, sizeof(install) - 1u, &event));
+    assert(strcmp(event.message, "Download stopped\xE2\x80\xA6") == 0);
+
+    /* No NUL, no mark; a NUL in another field marks nothing in the message. */
+    static const char plain[] = "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"START\","
+                                "\"notice\":\"a\\u0000b\"}";
+    assert(package_builder_parse_progress_line(plain, sizeof(plain) - 1u, &event));
+    assert(strcmp(event.message, "START") == 0);
+
+    /* A message that fills its field before the NUL: the mark replaces its last characters,
+       never half of one. */
+    static char full[PACKAGE_BUILD_MESSAGE_LEN + 128];
+    size_t used = (size_t)snprintf(full, sizeof(full),
+                                   "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"x");
+    for (size_t i = 0; i < (PACKAGE_BUILD_MESSAGE_LEN - 3u) / 2u; ++i) {
+        memcpy(full + used, "\xC3\xA9", 2u); /* e-acute */
+        used += 2u;
+    }
+    used += (size_t)snprintf(full + used, sizeof(full) - used, "\\u0000TAIL\"}");
+    assert(used < sizeof(full));
+    assert(package_builder_parse_progress_line(full, used, &event));
+    size_t len = strlen(event.message);
+    assert(len < sizeof(event.message) && len > sizeof(event.message) - 8u);
+    assert(memcmp(event.message + len - 3u, "\xE2\x80\xA6", 3u) == 0);
+    assert(whole_utf8(event.message));
+}
+
 /* The review of 93d9ed634 (#4530 round 3): any event that carried a part count was taken for a
  * count update and left out of the output lines, so a warning or a failure with counters
  * disappeared from the log the Build screen shows. Counts come on nk_cli.py's RUNNING compile
@@ -703,6 +758,19 @@ static void test_counted_warning_stays_in_the_log(void) {
     assert(package_builder_get_output_mark(&session, 1, &sentence) == PACKAGE_BUILD_LINE_FAILED);
     assert(sentence != NULL && strcmp(sentence, "Stopped TAIL") == 0);
     assert(session.is_failed && strcmp(session.failure_boundary, "Stopped TAIL") == 0);
+
+    /* #4876: only the compile stage's own RUNNING count stays out of the log. A counted
+       RUNNING line of a stage the parser does not name is shown as it is written. */
+    static const char future[] = "{\"stage\":\"future\",\"status\":\"RUNNING\","
+                                 "\"message\":\"Needs attention TAIL\",\"completed\":1,\"total\":2}";
+    package_builder_init_session(&session, "TEST00001", "Count Test");
+    assert(package_builder_parse_progress_line(future, sizeof(future) - 1u, &event));
+    assert(event.parts_total == 2 && event.status_enum == PACKAGE_PROGRESS_STATUS_RUNNING);
+    package_builder_apply_event(&session, &event);
+    assert(session.output_line_count == 1);
+    assert(strcmp(package_builder_get_output_line(&session, 0),
+                  "[future] RUNNING: Needs attention TAIL") == 0);
+    assert(package_builder_get_output_mark(&session, 0, &sentence) == PACKAGE_BUILD_LINE_RAW);
 }
 
 static void test_python_and_cli_discovery(void) {
@@ -2740,6 +2808,60 @@ static void test_prereq_package_record_required(void) {
     assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_UNCHECKED);
     assert(tools_problem_says("GCC version 16.2.0rc1-6"));
 
+    /* #5224: a record with sizes finds a file cut short, which the presence check passes,
+       and offers the download; the size of a program a build runs can come from another
+       tool's record, as binutils and make keep theirs. A record without sizes checks as
+       before. On disk: helper.dll "helper", COPYING "notice", each program "program". */
+    const char *sized =
+        "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[],"
+        "\"file_sizes\":{\"msys64/ucrt64/bin/mingw32-make.exe\":%d}},"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"version\":\"16.2.0-6\","
+        "\"notices\":[\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\"],"
+        "\"package\":{\"dlls\":{\"ucrt64/bin/helper.dll\":\"digest\"}},"
+        "\"file_sizes\":{\"msys64/ucrt64/bin/helper.dll\":%d,"
+        "\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\":%d}}}}";
+    char sized_record[1024];
+    snprintf(sized_record, sizeof(sized_record), sized, 7, 6, 6);
+    bundle_test_write(prereqs_root, "installed.json", sized_record);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "help");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    assert(tools_problem_says("msys64/ucrt64/bin/helper.dll has the wrong size"));
+    assert(package_builder_load_prerequisites(fx.cli_path, &list, error, sizeof(error)));
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    assert(list.items[0].installed && !list.items[1].installed);
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "helper");
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/mingw32-make.exe", "prog");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    assert(tools_problem_says("msys64/ucrt64/bin/mingw32-make.exe has the wrong size"));
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/mingw32-make.exe", "program");
+    snprintf(sized_record, sizeof(sized_record), sized, 7, 6, 60);
+    bundle_test_write(prereqs_root, "installed.json", sized_record);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    assert(tools_problem_says("notices/mingw-w64-ucrt-x86_64-gcc/COPYING has the wrong size"));
+    /* The same short file under a record written before sizes passes, as before. */
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "help");
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"version\":\"16.2.0-6\","
+        "\"notices\":[\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\"],"
+        "\"package\":{\"dlls\":{\"ucrt64/bin/helper.dll\":\"digest\"}}}}}");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "helper");
+    /* A size the download could not have written is a damaged record, which it rewrites. */
+    static const char *const bad_sizes[] = { "[]", "{\"msys64/ucrt64/bin/helper.dll\":-1}",
+                                             "{\"msys64/ucrt64/bin/helper.dll\":\"6\"}",
+                                             "{\"msys64/ucrt64/bin/helper.dll\":6.5}" };
+    for (size_t i = 0; i < sizeof(bad_sizes) / sizeof(bad_sizes[0]); ++i) {
+        snprintf(sized_record, sizeof(sized_record),
+                 "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
+                 "\"mingw-w64-ucrt-x86_64-gcc\":{\"version\":\"16.2.0-6\",\"notices\":[],"
+                 "\"package\":{\"dlls\":{}},\"file_sizes\":%s}}}", bad_sizes[i]);
+        bundle_test_write(prereqs_root, "installed.json", sized_record);
+        assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+        assert(tools_problem_says("installed.json is damaged: mingw-w64-ucrt-x86_64-gcc"));
+    }
+
     /* The target really exists. Neither a sibling's notice nor a redirected
        directory under our own ID can supply this artifact's notice. */
     const char *prefix = "{\"installed\":{\"cpython-embed-amd64\":{},"
@@ -4459,7 +4581,9 @@ static void test_long_progress_lines_are_consumed(void) {
     package_builder_poll(&session, 1000u);
     assert(session.is_failed);
     assert(strncmp(session.failure_boundary, "BOUNDARY_LONG: ddd", 18) == 0);
-    assert(strcmp(session.current_message, "after giant") == 0);
+    /* Read after the failure: its line is in the log (the live message keeps the
+       failure's words, #4674). */
+    assert(session_output_has(&session, "[compile] RUNNING: after giant"));
     assert(session_output_has(&session, "PROGRESS_LINE_TOO_LONG"));
     /* The unterminated line is left for the next poll. */
     assert(session.progress_file_offset == size - (int64_t)strlen(partial));
@@ -4469,9 +4593,75 @@ static void test_long_progress_lines_are_consumed(void) {
     fputs("\"message\": \"Runtime package cached\"}\n", progress);
     assert(fclose(progress) == 0);
     package_builder_poll(&session, 1100u);
-    assert(strcmp(session.current_message, "Runtime package cached") == 0);
+    assert(session_output_has(&session, "[package] PASS: Runtime package cached"));
     assert(session.progress_file_offset ==
            nk_platform_get_file_size(session.progress_file_path));
+    (void)nk_remove_utf8(session.progress_file_path);
+}
+
+/* #4649: keep the head of oversized plain text, discard its remainder and read the
+ * next event in the same poll. */
+static void test_oversized_non_json_line_keeps_its_head(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: an oversized non-JSON progress line keeps its head\n");
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80012", "Oversized Text Fixture");
+    int n = snprintf(session.progress_file_path, sizeof(session.progress_file_path),
+                     "%s%coversized-text.progress", native_test_get_root(),
+                     nk_platform_path_separator());
+    assert(n > 0 && (size_t)n < sizeof(session.progress_file_path));
+    FILE *progress = nk_fopen_utf8(session.progress_file_path, "wb");
+    assert(progress != NULL);
+    fputs("HEADTEXT ", progress);
+    for (int i = 0; i < 300 * 1024; i++) fputc('t', progress);
+    fputs(" TAILTEXT\n", progress);
+    fputs("{\"stage\": \"compile\", \"status\": \"START\", \"message\": \"after text\"}\n",
+          progress);
+    assert(fclose(progress) == 0);
+
+    session.is_building = true;
+    package_builder_poll(&session, 1000u);
+    assert(session_output_has(&session, "PROGRESS_LINE_TOO_LONG"));
+    assert(strncmp(package_builder_get_output_line(&session, 0), "HEADTEXT ", 9) == 0);
+    assert(session_output_has(&session, "\xE2\x80\xA6"));
+    assert(!session_output_has(&session, "TAILTEXT"));
+    assert(strcmp(session.current_message, "after text") == 0);
+    assert(session.output_line_count == 3);
+    assert(strcmp(package_builder_get_output_line(&session, 2), "[compile] START: after text") == 0);
+    assert(session.progress_file_offset == nk_platform_get_file_size(session.progress_file_path));
+    (void)nk_remove_utf8(session.progress_file_path);
+}
+
+/* #4674: after a FAIL, a later event of a helper that has not ended yet kept the failed
+ * stage but replaced the live message, so the Build screen read "Package ready." under a
+ * failed compile until the card came. The failure's message now stays with its stage. */
+static void test_late_pass_keeps_the_failure_message(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a late PASS keeps the failure's message\n");
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80013", "Late Pass Fixture");
+    int n = snprintf(session.progress_file_path, sizeof(session.progress_file_path),
+                     "%s%clate-pass.progress", native_test_get_root(),
+                     nk_platform_path_separator());
+    assert(n > 0 && (size_t)n < sizeof(session.progress_file_path));
+    FILE *progress = nk_fopen_utf8(session.progress_file_path, "wb");
+    assert(progress != NULL);
+    fputs("{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"Compiler missing.\"}\n"
+          "{\"stage\":\"package\",\"status\":\"PASS\",\"message\":\"Package ready.\"}\n",
+          progress);
+    assert(fclose(progress) == 0);
+
+    session.is_building = true; /* no child: the poll reads the lines and nothing ends */
+    package_builder_poll(&session, 1000u);
+    assert(session.is_building);
+    assert(session.is_failed && !session.is_complete);
+    assert(session.current_stage == PACKAGE_BUILD_STAGE_FAILED);
+    assert(strcmp(session.current_stage_name, "compile") == 0);
+    if (strcmp(session.current_message, "Compiler missing.") != 0) {
+        fprintf(stderr, "live message: %s\n", session.current_message);
+    }
+    assert(strcmp(session.current_message, "Compiler missing.") == 0);
+    assert(strcmp(session.failure_boundary, "Compiler missing.") == 0);
+    /* The log still shows what the helper wrote. */
+    assert(session_output_has(&session, "[package] PASS: Package ready."));
     (void)nk_remove_utf8(session.progress_file_path);
 }
 
@@ -4826,6 +5016,8 @@ int main(int argc, char *argv[]) {
     test_pass_then_failed_exit_is_not_complete();
     test_install_complete_is_not_a_package_build();
     test_long_progress_lines_are_consumed();
+    test_oversized_non_json_line_keeps_its_head();
+    test_late_pass_keeps_the_failure_message();
     test_allowed_hosts_overflow_is_named();
     test_prerequisite_fetch_refuses_a_running_session();
 #if defined(_WIN32) || defined(_WIN64)
@@ -4838,6 +5030,7 @@ int main(int argc, char *argv[]) {
     test_output_marks_come_from_the_event();
     test_compiler_failure_reason_reaches_the_player_whole();
     test_event_names_are_read_whole();
+    test_message_cut_at_a_nul_is_marked();
     test_counted_warning_stays_in_the_log();
     test_failed_exit_reason_comes_from_progress();
     test_python_candidate_validation();
