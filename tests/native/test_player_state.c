@@ -16601,6 +16601,131 @@ static NkEntryKind fail_tool_inspection(const char *path, uint64_t *size) {
 }
 #endif
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) && !defined(__ANDROID__)
+static NkEntryKind fail_every_tool_inspection(const char *path, uint64_t *size) {
+    (void)path;
+    (void)size;
+    return NK_ENTRY_UNKNOWN;
+}
+
+/* #5431: the build tools cards a build shows before it starts, on every host. A build for this
+ * PC names Try again and offers it. A build for Android offers no retry, as Try again would
+ * start the PC build, so its card says to build the game again.
+ * Failing before: the card of a build for Android told the player to choose Try again. */
+static void test_build_tools_cards_name_only_their_buttons(void) {
+    static const char pc_unchecked[] =
+        "Nakagawa couldn't finish checking the build tools in the folder below, so it "
+        "downloaded and changed nothing. Make sure the folder's drive is connected and that you "
+        "can open the folder, then choose Try again.";
+    static const char android_unchecked[] =
+        "Nakagawa couldn't finish checking the build tools in the folder below, so it "
+        "downloaded and changed nothing. Make sure the folder's drive is connected and that you "
+        "can open the folder, then build the game again.";
+    static const char pc_blocked[] =
+        "Something in the build tools folder below is in the way, and downloading the tools "
+        "again can't replace it. Move it out of the way, or choose Remove build tools in "
+        "Settings, then choose Try again.";
+    static const char android_blocked[] =
+        "Something in the build tools folder below is in the way, and downloading the tools "
+        "again can't replace it. Move it out of the way, or choose Remove build tools in "
+        "Settings, then build the game again.";
+    const char sep = nk_platform_path_separator();
+    char root[NATIVE_TEST_PATH_MAX];
+    char user_root[NATIVE_TEST_PATH_MAX + 16];
+    char install_root[NATIVE_TEST_PATH_MAX + 16];
+    char path[NATIVE_TEST_PATH_MAX + 64];
+    assert(nk_platform_get_path(NK_PATH_CACHE, path, NK_MAX_PATH));
+    int n = snprintf(root, sizeof(root), "%s%ctools-card-buttons", path, sep);
+    assert(n > 0 && (size_t)n < sizeof(root));
+    if (nk_platform_dir_exists(root)) assert(native_test_remove_tree(root));
+    snprintf(user_root, sizeof(user_root), "%s%cuser", root, sep);
+    snprintf(install_root, sizeof(install_root), "%s%cinstall", root, sep);
+    assert(nk_platform_mkdir_p(user_root) && nk_platform_mkdir_p(install_root));
+    write_bundle_state_file(install_root, "tools/nk_cli.py", "# synthetic CLI\n");
+    write_bundle_state_file(install_root, "assets/prereq_manifest.json",
+        "{\"schema_version\":1,\"total_download_bytes\":100,\"artifacts\":["
+        "{\"id\":\"gcc\",\"name\":\"Synthetic gcc\",\"version\":\"1\","
+        "\"url\":\"https://example.com/gcc.pkg.tar.zst\",\"allowed_hosts\":[\"example.com\"],"
+        "\"filename\":\"gcc.pkg.tar.zst\",\"size_bytes\":100,"
+        "\"sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\","
+        "\"license\":\"GPL-3.0-or-later\",\"status\":\"ready\"}]}");
+    write_bundle_state_file(user_root, "prerequisites/installed.json",
+        "{\"schema_version\":1,\"installed\":{\"gcc\":{\"version\":\"1\",\"notices\":[],"
+        "\"package\":{\"name\":\"gcc\",\"version\":\"1\",\"dlls\":{"
+        "\"ucrt64/bin/helper.dll\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}}}}");
+    write_bundle_state_file(user_root, "prerequisites/msys64/ucrt64/bin/gcc.exe", "gcc");
+    write_bundle_state_file(user_root, "prerequisites/msys64/ucrt64/bin/mingw32-make.exe", "make");
+    /* A folder where a listed file belongs: the download cannot replace it. */
+    snprintf(path, sizeof(path), "%s%cprerequisites%cmsys64%cucrt64%cbin%chelper.dll", user_root,
+             sep, sep, sep, sep, sep);
+    assert(nk_platform_mkdir_p(path));
+
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    nk_library_init(&app->library);
+    snprintf(path, sizeof(path), "%s%ccards.iso", root, sep);
+    write_player_package_preflight_iso(path, "TEST00013", "Tools card fixture", false);
+    GameRecord *game = &app->games[0];
+    app->game_count = 1;
+    snprintf(game->disc_id, sizeof(game->disc_id), "TEST00013");
+    snprintf(game->title_id, sizeof(game->title_id), "experimental-test00013");
+    snprintf(game->title_name, sizeof(game->title_name), "Tools card fixture");
+    snprintf(game->disc_version, sizeof(game->disc_version), "1.00");
+    snprintf(game->selected_executable, sizeof(game->selected_executable), "EBOOT.BIN");
+    assert(strlen(path) < sizeof(game->iso_path));
+    memcpy(game->iso_path, path, strlen(path) + 1u);
+    game->iso_size_bytes = (uint64_t)nk_platform_get_file_size(path);
+    game->is_experimental = true;
+    game->executable_eboot_kind = NK_ISO_EXEC_MIPS_ELF32;
+    game->executable_selection = NK_ISO_EXEC_SELECTION_EBOOT;
+    assert(strlen(user_root) < sizeof(app->runtime_root));
+    assert(strlen(install_root) < sizeof(app->install_root));
+    memcpy(app->runtime_root, user_root, strlen(user_root) + 1u);
+    memcpy(app->install_root, install_root, strlen(install_root) + 1u);
+    write_experimental_profile_fixture(user_root, game->disc_id, game->title_id,
+                                       game->selected_executable, FIXTURE_SHA256);
+    write_bundle_state_file(root, "player.apk", "synthetic\n");
+    n = snprintf(app->android_export.apk_path, sizeof(app->android_export.apk_path),
+                 "%s%cplayer.apk", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(app->android_export.apk_path));
+
+    bool had_override = false;
+    char *saved_override = capture_environment_value("NK_INSTALL_ROOT", &had_override);
+    nk_ps_set_env("NK_INSTALL_ROOT", NULL);
+    package_builder_test_download_available = true;
+    for (int unchecked = 0; unchecked < 2; ++unchecked) {
+        for (int android = 0; android < 2; ++android) {
+            package_builder_inspect_entry = unchecked ? fail_every_tool_inspection
+                                                      : nk_platform_inspect_entry;
+            player_app_set_view(app, VIEW_LIBRARY);
+            assert(!(android ? player_app_start_android_export(app, 0)
+                             : player_app_start_package_build(app, 0)));
+            const char *code = unchecked ? "BUILD_TOOLS_UNCHECKED" : "BUILD_TOOLS_BLOCKED";
+            const char *want = unchecked ? (android ? android_unchecked : pc_unchecked)
+                                         : (android ? android_blocked : pc_blocked);
+            const char *retry = player_error_retry_label(&app->last_error);
+            if (app->active_view != VIEW_ERROR || strcmp(app->last_error.error_code, code) != 0 ||
+                strcmp(app->last_error.message, want) != 0) {
+                fprintf(stderr, "tools card (android %d): %s: %s\n", android,
+                        app->last_error.error_code, app->last_error.message);
+            }
+            assert(app->active_view == VIEW_ERROR && !app->build_session.is_building);
+            assert(strcmp(app->last_error.error_code, code) == 0);
+            assert(strcmp(app->last_error.message, want) == 0);
+            if (android) assert(retry == NULL);
+            else assert(retry && strcmp(retry, "Try again") == 0);
+        }
+    }
+    package_builder_inspect_entry = nk_platform_inspect_entry;
+    package_builder_test_download_available = false;
+    restore_environment_value("NK_INSTALL_ROOT", saved_override, had_override);
+    free(saved_override);
+    free(app);
+    assert(native_test_remove_tree(root));
+    puts("[PLAYER_STATE_TEST] build tools cards name only their buttons PASS");
+}
+#endif
+
 /* #3749: BUILD PACKAGE on a Windows release install (bin/ beside source/tools/nk_cli.py) with
  * no prereqs/ bundle and no Python of its own offers the pinned download, and starts no Python
  * from outside the install, not even to ask its version, though one stands ready on PYTHON and
@@ -31825,6 +31950,9 @@ int main(int argc, char **argv) {
     test_tools_cards_lead_with_cause_from_settings();
     test_bundled_prerequisite_build(self_executable);
     test_release_install_build_starts_no_outside_python(self_executable);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) && !defined(__ANDROID__)
+    test_build_tools_cards_name_only_their_buttons();
+#endif
     test_semicolon_data_folder_downloaded_tools_refused(self_executable);
     test_error_cards_are_plain();
     test_every_error_code_has_a_friendly_card();

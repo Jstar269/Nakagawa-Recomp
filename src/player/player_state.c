@@ -10535,17 +10535,26 @@ static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status,
             ? "Nakagawa couldn't finish checking the build tools in the folder below, so it "
               "downloaded and changed nothing. Make sure the folder's drive is connected and "
               "that you can open the folder, then open these notices again."
+            : retry_build
+            ? "Nakagawa couldn't finish checking the build tools in the folder below, so it "
+              "downloaded and changed nothing. Make sure the folder's drive is connected and "
+              "that you can open the folder, then choose Try again."
+            /* A build for Android offers no Try again, so the card names none (#5431). */
             : "Nakagawa couldn't finish checking the build tools in the folder below, so it "
               "downloaded and changed nothing. Make sure the folder's drive is connected and "
-              "that you can open the folder, then choose Try again.";
+              "that you can open the folder, then build the game again.";
     } else {
         message = settings
             ? "Something in the build tools folder below is in the way, and downloading the "
               "tools again can't replace it. Move it out of the way, or choose Remove build "
               "tools in Settings, then build a game."
+            : retry_build
+            ? "Something in the build tools folder below is in the way, and downloading the "
+              "tools again can't replace it. Move it out of the way, or choose Remove build "
+              "tools in Settings, then choose Try again."
             : "Something in the build tools folder below is in the way, and downloading the "
               "tools again can't replace it. Move it out of the way, or choose Remove build "
-              "tools in Settings, then choose Try again.";
+              "tools in Settings, then build the game again.";
     }
     char details[PLAYER_ERROR_DETAILS_MAX];
     snprintf(details, sizeof(details), "Build tools folder: %s\n%s.", root ? root : "",
