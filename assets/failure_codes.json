@@ -1714,6 +1714,12 @@
         "player"
       ]
     },
+    "DISC_PICKER_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "DISK_FULL": {
       "stage": "host",
       "in": [
@@ -2209,6 +2215,12 @@
       ]
     },
     "UPDATE_START_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "UPDATE_TRANSPORT_MISSING": {
       "stage": "host",
       "in": [
         "player"
