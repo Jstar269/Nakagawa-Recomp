@@ -1117,7 +1117,7 @@ skipped.
 ## On-device toolchain
 
 To compile a title's generated C on the device, the APK can carry a C toolchain: clang and lld
-21.1.8, GNU make 4.4.1, CPython 3.15.2 and a sysroot for `aarch64-linux-android29`. None of it comes
+23.1.8, GNU make 4.4.1, CPython 3.15.3 and a sysroot for `aarch64-linux-android29`. None of it comes
 from the NDK. `tools/android_toolchain.py` builds clang, lld, the runtimes, the sysroot and make
 from pinned sources, and stages the official CPython Android release unchanged
 ([`android/toolchain/PROVENANCE.md`](../android/toolchain/PROVENANCE.md) has every pin and licence).
@@ -1130,10 +1130,10 @@ section covers building it and putting it in the APK.
    UCRT64's `bin` on `PATH`:
 
    ```bash
-   python -I tools/android_toolchain.py --llvm-tarball <dl>/llvm-project-21.1.8.src.tar.xz \
+   python -I tools/android_toolchain.py --llvm-tarball <dl>/llvm-project-23.1.8.src.tar.xz \
      --bionic <bionic clone> --extra <pinned files> \
      --make-tarball <dl>/make-4.4.1.tar.gz \
-     --python-tarball <dl>/python-3.15.2-aarch64-linux-android.tar.gz \
+     --python-tarball <dl>/python-3.15.3-aarch64-linux-android.tar.gz \
      --sh C:/msys64/usr/bin/sh.exe --cmake <sdk>/cmake/4.1.2/bin/cmake.exe \
      --ninja <sdk>/cmake/4.1.2/bin/ninja.exe --work <scratch>/tc-work --out <scratch>/tc-out --jobs 3
    ```
