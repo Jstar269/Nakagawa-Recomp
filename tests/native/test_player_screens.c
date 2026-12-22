@@ -88,6 +88,7 @@ typedef struct {
 } EnhancedWords;
 static const char *const k_enhanced_ssaa_labels[] = {"2x", "4x", "4x anyway", "Off"};
 static const char *const k_enhanced_texscale_labels[] = {"2x", "3x", "4x", "5x", "6x", "Off"};
+static const char *const k_enhanced_wideshape_labels[] = {"Adaptive", "16:9", "21:9", "32:9"};
 enum { AUTO_LOAD_CHOICE, ACE_WAITS_CHOICE, LOAD_OFF_CHOICE };
 static const char *const k_enhanced_load_labels[] = {
     NK_UI_STR(ADAPTER_LOADING_AUTOMATIC), NK_UI_STR(ADAPTER_LOADING_SHORT_WAITS),
@@ -116,7 +117,8 @@ static const EnhancedWords k_enhanced_words[PLAYER_PART_COUNT] = {
     [PLAYER_PART_PEAK] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_TEXSCALE] = ENHANCED_WORDS(k_enhanced_texscale_labels),
     [PLAYER_PART_SMART2D] = ENHANCED_WORDS(k_enhanced_switch_labels),
-    [PLAYER_PART_DEPTH] = ENHANCED_WORDS(k_enhanced_switch_labels)};
+    [PLAYER_PART_DEPTH] = ENHANCED_WORDS(k_enhanced_switch_labels),
+    [PLAYER_PART_WIDE_SHAPE] = ENHANCED_WORDS(k_enhanced_wideshape_labels)};
 #undef ENHANCED_WORDS
 /* The most words any part has, for the stays-put test's steps. */
 enum { ENHANCED_MAX_WORDS = 6 };
@@ -4558,12 +4560,12 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
 static const struct {
     const char *tab;
     int count;
-    int parts[11];
+    int parts[12];
 } k_enhanced_shown[PLAYER_UI_ENHANCED_GROUP_COUNT] = {
-    {"PICTURE", 11,
-     {PLAYER_PART_FILTERING, PLAYER_PART_WIDE, PLAYER_PART_UPSCALE, PLAYER_PART_TEXPACK,
-      PLAYER_PART_TWIN, PLAYER_PART_SSAA, PLAYER_PART_MIPS, PLAYER_PART_TEXSCALE,
-      PLAYER_PART_SMART2D, PLAYER_PART_DEPTH, PLAYER_PART_TEXT}},
+    {"PICTURE", 12,
+     {PLAYER_PART_FILTERING, PLAYER_PART_WIDE, PLAYER_PART_WIDE_SHAPE, PLAYER_PART_UPSCALE,
+      PLAYER_PART_TEXPACK, PLAYER_PART_TWIN, PLAYER_PART_SSAA, PLAYER_PART_MIPS,
+      PLAYER_PART_TEXSCALE, PLAYER_PART_SMART2D, PLAYER_PART_DEPTH, PLAYER_PART_TEXT}},
     {"MOTION", 1, {PLAYER_PART_SMOOTH}},
     {"SOUND", 2, {PLAYER_PART_SAS, PLAYER_PART_PEAK}},
     {"CONTROLS", 1, {PLAYER_PART_STICK}},
@@ -5365,7 +5367,10 @@ static void test_settings_pages(void) {
                     (void)snprintf(message, sizeof(message),
                                    "page %d lists %s on its %s tab", (int)page,
                                    k_enhanced_parts[part].name, k_enhanced_shown[tab].tab);
-                    CHECK(strstr(dump, k_enhanced_parts[part].name) != NULL, message);
+                    if (part != PLAYER_PART_WIDE_SHAPE) {
+                        CHECK(strstr(dump, k_enhanced_parts[part].name) != NULL, message);
+                    }
+                    if (part == PLAYER_PART_WIDE_SHAPE) g_enhanced_value[PLAYER_PART_WIDE] = "On";
                     g_enhanced_focus_id = PLAYER_UI_ID_ENHANCED_PART(part);
                     for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
                         g_flow_text_size_pct = text_sizes[t];
@@ -5385,6 +5390,7 @@ static void test_settings_pages(void) {
                                                        true),
                               message);
                     }
+                    if (part == PLAYER_PART_WIDE_SHAPE) g_enhanced_value[PLAYER_PART_WIDE] = NULL;
                     g_flow_text_size_pct = saved_text;
                     g_enhanced_focus_id = 0u;
                 }
@@ -5407,7 +5413,8 @@ static void test_settings_pages(void) {
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_TEXSCALE) == 0x4686u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_SMART2D) == 0x4687u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_DEPTH) == 0x4688u &&
-              PLAYER_PART_COUNT >= 22,
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_WIDE_SHAPE) == 0x4689u &&
+              PLAYER_PART_COUNT >= 23,
           "the part rows' ids: 13 in the first range, the rest in the second, in part order");
     /* Every part's row, on the tab that shows it: the select button steps the part, Left and
        Right set the value before and after the one marked, and a click on a value sets that
@@ -5422,6 +5429,7 @@ static void test_settings_pages(void) {
         char message[220];
         CHECK(enhanced_tab_of(i) >= 0, "every part is on a tab");
         g_enhanced_tab = enhanced_tab_of(i);
+        if (i == PLAYER_PART_WIDE_SHAPE) g_enhanced_value[PLAYER_PART_WIDE] = "On";
         for (int word = 0; word < words; ++word) {
             if (strcmp(k_enhanced_words[i].labels[word], k_enhanced_parts[i].value) == 0) {
                 marked = word;
@@ -7820,7 +7828,10 @@ static void test_enhanced_target_sizes(void) {
                                  : enhanced_tab_of(row - 2);
                 g_enhanced_focus_id = id;
                 g_flow_text_size_pct = text_sizes[t];
+                g_enhanced_value[PLAYER_PART_WIDE] =
+                    (row - 2 == PLAYER_PART_WIDE_SHAPE) ? "On" : NULL;
                 draw = flow_case_layout(pages[g], 1280, 1600, &ui);
+                g_enhanced_value[PLAYER_PART_WIDE] = NULL;
                 for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
                     const NkUiDrawCmd *cmd = &draw->cmd[i];
                     int high = cmd->bounds[3] - cmd->bounds[1];
@@ -8469,6 +8480,7 @@ static void test_enhanced_page_fills_its_room(void) {
     const int saved_text = g_flow_text_size_pct;
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
     g_enhanced_focus_id = 0u;
+    g_enhanced_value[PLAYER_PART_WIDE] = "On";
     for (size_t v = 0u; v < sizeof(views) / sizeof(views[0]); ++v) {
         bool card_scrolls = true;
         int rows;
@@ -8482,6 +8494,7 @@ static void test_enhanced_page_fills_its_room(void) {
                        views[v].w, views[v].h, views[v].text, views[v].rows, rows);
         CHECK(!card_scrolls && rows == views[v].rows, message);
     }
+    g_enhanced_value[PLAYER_PART_WIDE] = NULL;
     g_enhanced_tab = saved_tab;
     g_enhanced_focus_id = saved_focus;
     g_flow_text_size_pct = saved_text;
@@ -8724,6 +8737,8 @@ static void test_enhanced_walk_at_every_text_size(void) {
                 names[count++] = "Back";
                 g_enhanced_tab = tab;
                 g_flow_text_size_pct = windows[w].text;
+                g_enhanced_value[PLAYER_PART_WIDE] =
+                    tab == PLAYER_UI_ENHANCED_GROUP_PICTURE ? "On" : NULL;
                 draw = flow_case_layout(pages[g], windows[w].w, windows[w].h, &ui);
                 if (draw == NULL || ui == NULL) {
                     CHECK(false, "Settings > Enhanced lays out for the walk");
@@ -8851,6 +8866,7 @@ static void test_enhanced_selected_value_styles(void) {
                 bool right = true;
                 char message[220];
                 memset(g_enhanced_value, 0, sizeof(g_enhanced_value));
+                if (part == PLAYER_PART_WIDE_SHAPE) g_enhanced_value[PLAYER_PART_WIDE] = "On";
                 g_enhanced_value[part] = word;
                 g_enhanced_tab = enhanced_tab_of(part);
                 draw = flow_case_layout(pages[g], 1280, 1600, &ui);
@@ -8996,6 +9012,7 @@ static void test_enhanced_rows_stay_put(void) {
             g_enhanced_tab = tab;
             memset(g_enhanced_value, 0, sizeof(g_enhanced_value));
             g_enhanced_mode_index = -1;
+            if (tab == PLAYER_UI_ENHANCED_GROUP_PICTURE) g_enhanced_value[PLAYER_PART_WIDE] = "On";
             base = enhanced_row_places(pages[g]);
             CHECK(base.box[0][0] >= 0 && base.box[0][1] > base.box[0][0] &&
                       base.box[1][0] >= 0 && base.box[1][1] > base.box[1][0],
@@ -9041,6 +9058,7 @@ static void test_enhanced_rows_stay_put(void) {
             for (int step = -3; step < 4 + PLAYER_PART_COUNT * ENHANCED_MAX_WORDS; ++step) {
                 EnhancedRowPlaces moved;
                 memset(g_enhanced_value, 0, sizeof(g_enhanced_value));
+                if (tab == PLAYER_UI_ENHANCED_GROUP_PICTURE) g_enhanced_value[PLAYER_PART_WIDE] = "On";
                 g_enhanced_mode_index = -1;
                 if (step == -3) {
                     if (pages[g] != FLOW_SETTINGS_ACE_TITLE) continue;
@@ -9049,6 +9067,7 @@ static void test_enhanced_rows_stay_put(void) {
                                    "page %d, %s: Smooth motion off at 60 FPS moves no row",
                                    (int)g, k_enhanced_shown[tab].tab);
                 } else if (step == -2) {
+                    if (tab == PLAYER_UI_ENHANCED_GROUP_PICTURE) continue;
                     g_enhanced_value[PLAYER_PART_SMOOTH] = "On";
                     g_enhanced_value[PLAYER_PART_WIDE] = "Off";
                     (void)snprintf(message, sizeof(message),
@@ -9065,6 +9084,10 @@ static void test_enhanced_rows_stay_put(void) {
                     int part = (step - 4) / ENHANCED_MAX_WORDS;
                     int value = (step - 4) % ENHANCED_MAX_WORDS;
                     if (enhanced_tab_of(part) != tab || value >= k_enhanced_words[part].count) {
+                        continue;
+                    }
+                    if (part == PLAYER_PART_WIDE &&
+                        strcmp(k_enhanced_words[part].labels[value], "Off") == 0) {
                         continue;
                     }
                     g_enhanced_value[part] = k_enhanced_words[part].labels[value];
@@ -13218,7 +13241,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
 /* SWITCH_PAGE_PLACES_BEGIN (generated by the probe of origin/main) */
 /* The Online page rows 0x455C, 0x4563 and 0x4565 sit one row lower than before the Local play
    switch (#4085), a row above them; 0x455C and 0x4565 sit lower again than on origin/main: the
-   news switch (#4897) is a new row above them. Every other place is origin/main's. */
+   news switch (#4897) is a new row above them. Enhanced tab 0's rows 0x4544, 0x454C, 0x454F,
+   0x4680-0x4682 and 0x4686-0x4688 sit one row lower too: the Picture shape row (#4966), shown
+   while Widescreen Fill is on, is a new row above them. Every other place is origin/main's. */
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x00462Fu, 324, 277, 436, 321},
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x004634u, 324, 427, 436, 471},
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x004635u, 324, 477, 436, 521},
@@ -13245,16 +13270,16 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x60000021u, 280, 80, 1000, 648},
     {FLOW_DEVLOG, -1, 1280, 720, 100, 0x004704u, 216, 586, 429, 630},
     {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004543u, 124, 373, 771, 417},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004544u, 124, 823, 771, 867},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004544u, 124, 868, 771, 912},
     {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004547u, 124, 418, 771, 462},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x00454Cu, 124, 463, 771, 507},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x00454Fu, 124, 553, 771, 597},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004680u, 124, 598, 771, 642},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004681u, 124, 643, 771, 687},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004682u, 124, 508, 771, 552},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004686u, 124, 688, 771, 732},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004687u, 124, 733, 771, 777},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004688u, 124, 778, 771, 822},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x00454Cu, 124, 508, 771, 552},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x00454Fu, 124, 598, 771, 642},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004680u, 124, 643, 771, 687},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004681u, 124, 688, 771, 732},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004682u, 124, 553, 771, 597},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004686u, 124, 733, 771, 777},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004687u, 124, 778, 771, 822},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004688u, 124, 823, 771, 867},
     {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
     {FLOW_SETTINGS_ACE, 1, 1280, 720, 100, 0x004548u, 124, 373, 771, 417},
     {FLOW_SETTINGS_ACE, 1, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
@@ -13298,16 +13323,16 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x60000021u, 210, 60, 750, 486},
     {FLOW_DEVLOG, -1, 960, 540, 100, 0x004704u, 164, 440, 329, 473},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004543u, 93, 304, 578, 337},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004544u, 93, 642, 578, 675},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004544u, 93, 675, 578, 708},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004547u, 93, 338, 578, 371},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x00454Cu, 93, 372, 578, 405},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x00454Fu, 93, 439, 578, 472},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004680u, 93, 473, 578, 506},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004681u, 93, 507, 578, 540},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004682u, 93, 405, 578, 438},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004686u, 93, 540, 578, 573},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004687u, 93, 574, 578, 607},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004688u, 93, 608, 578, 641},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x00454Cu, 93, 405, 578, 438},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x00454Fu, 93, 473, 578, 506},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004680u, 93, 507, 578, 540},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004681u, 93, 540, 578, 573},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004682u, 93, 439, 578, 472},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004686u, 93, 574, 578, 607},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004687u, 93, 608, 578, 641},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004688u, 93, 642, 578, 675},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x60000021u, 60, 69, 900, 477},
     {FLOW_SETTINGS_ACE, 1, 960, 540, 100, 0x004548u, 93, 304, 578, 337},
     {FLOW_SETTINGS_ACE, 1, 960, 540, 100, 0x60000021u, 60, 69, 900, 477},
@@ -13351,16 +13376,16 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_PAGE_CHEATS, -1, 960, 540, 150, 0x60000021u, 210, 60, 750, 486},
     {FLOW_DEVLOG, -1, 960, 540, 150, 0x004704u, 188, 440, 419, 473},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004543u, 93, 337, 629, 375},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004544u, 93, 720, 629, 757},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004544u, 93, 758, 629, 795},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004547u, 93, 375, 629, 413},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x00454Cu, 93, 414, 629, 451},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x00454Fu, 93, 490, 629, 528},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004680u, 93, 528, 629, 566},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004681u, 93, 567, 629, 604},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004682u, 93, 452, 629, 489},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004686u, 93, 605, 629, 642},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004687u, 93, 643, 629, 681},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004688u, 93, 681, 629, 719},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x00454Cu, 93, 452, 629, 489},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x00454Fu, 93, 528, 629, 566},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004680u, 93, 567, 629, 604},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004681u, 93, 605, 629, 642},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004682u, 93, 490, 629, 528},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004686u, 93, 643, 629, 681},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004687u, 93, 681, 629, 719},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004688u, 93, 720, 629, 757},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x60000021u, 60, 61, 900, 485},
     {FLOW_SETTINGS_ACE, 1, 960, 540, 150, 0x004548u, 93, 337, 629, 375},
     {FLOW_SETTINGS_ACE, 1, 960, 540, 150, 0x60000021u, 60, 61, 900, 485},
@@ -13404,16 +13429,16 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x60000021u, 140, 40, 500, 444},
     {FLOW_DEVLOG, -1, 640, 480, 150, 0x004704u, 127, 413, 283, 435},
     {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004543u, 62, 234, 425, 259},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004544u, 62, 489, 425, 514},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004544u, 62, 514, 425, 539},
     {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004547u, 62, 259, 425, 284},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x00454Cu, 62, 285, 425, 310},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x00454Fu, 62, 336, 425, 361},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004680u, 62, 361, 425, 386},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004681u, 62, 387, 425, 412},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004682u, 62, 310, 425, 335},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004686u, 62, 412, 425, 437},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004687u, 62, 438, 425, 463},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004688u, 62, 463, 425, 488},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x00454Cu, 62, 310, 425, 335},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x00454Fu, 62, 361, 425, 386},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004680u, 62, 387, 425, 412},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004681u, 62, 412, 425, 437},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004682u, 62, 336, 425, 361},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004686u, 62, 438, 425, 463},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004687u, 62, 463, 425, 488},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004688u, 62, 489, 425, 514},
     {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x60000021u, 40, 50, 600, 434},
     {FLOW_SETTINGS_ACE, 1, 640, 480, 150, 0x004548u, 62, 234, 425, 259},
     {FLOW_SETTINGS_ACE, 1, 640, 480, 150, 0x60000021u, 40, 50, 600, 434},
@@ -20199,6 +20224,64 @@ int main(int argc, char **argv) {
     test_flow_bytes_unit_boundaries();
     test_texture_scaling_rows();
     test_ssaa_warning_rows();
+    /* Picture shape (#4966): shown only when Widescreen is on, and fits at 960x540 with 150% text. */
+    {
+        NkUiId shape_row = PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_WIDE_SHAPE);
+        EnhancedRowPlaces off_places, on_places;
+        memset(g_enhanced_value, 0, sizeof(g_enhanced_value));
+        g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
+        g_enhanced_mode_index = -1;
+        off_places = enhanced_row_places(FLOW_SETTINGS_ACE);
+        CHECK(off_places.name[2 + PLAYER_PART_WIDE_SHAPE][0] < 0,
+              "Picture shape row is hidden when Widescreen is off");
+        g_enhanced_value[PLAYER_PART_WIDE] = "On";
+        on_places = enhanced_row_places(FLOW_SETTINGS_ACE);
+        CHECK(on_places.name[2 + PLAYER_PART_WIDE_SHAPE][0] >= 0 &&
+                  on_places.name[2 + PLAYER_PART_WIDE_SHAPE][1] >
+                      on_places.name[2 + PLAYER_PART_WIDE][1],
+              "Picture shape row appears under Widescreen when Widescreen is on");
+        CHECK(enhanced_row_shows(FLOW_SETTINGS_ACE, shape_row, PLAYER_PART_WIDE_SHAPE,
+                                 "Picture shape", "Adaptive"),
+              "Picture shape row shows its exact label and default Adaptive");
+        /* 960x540 with 150% text: row and all four value boxes fit inside the window. */
+        {
+            NkUi *ui = NULL;
+            int saved_text_pct = g_flow_text_size_pct;
+            g_flow_text_size_pct = 150;
+            g_enhanced_focus_id = shape_row;
+            const NkUiDrawList *draw = flow_case_layout(FLOW_SETTINGS_ACE, 960, 540, &ui);
+            bool saw_label = false;
+            int box_hits = 0;
+            bool clipped = false;
+            for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                const NkUiDrawCmd *cmd = &draw->cmd[i];
+                if (cmd->kind == NK_UI_DRAW_TEXT &&
+                    cmd->element_id == nk_ui_child_id(shape_row, 2u)) {
+                    saw_label = true;
+                    if (cmd->bounds[0] < 0 || cmd->bounds[2] > 960 ||
+                        cmd->bounds[1] < 0 || cmd->bounds[3] > 540) {
+                        clipped = true;
+                    }
+                }
+                for (int c = 0; c < 4; ++c) {
+                    if (cmd->element_id == ENHANCED_TEST_CHOICE_ID(PLAYER_PART_WIDE_SHAPE, c) &&
+                        cmd->kind == NK_UI_DRAW_RECTANGLE) {
+                        ++box_hits;
+                        if (cmd->bounds[0] < 0 || cmd->bounds[2] > 960 ||
+                            cmd->bounds[1] < 0 || cmd->bounds[3] > 540) {
+                            clipped = true;
+                        }
+                    }
+                }
+            }
+            CHECK(saw_label && box_hits == 4 && !clipped,
+                  "Picture shape row and its four choices fit at 960x540 with 150% text");
+            if (ui != NULL) nk_ui_destroy(ui);
+            g_flow_text_size_pct = saved_text_pct;
+            g_enhanced_focus_id = 0u;
+        }
+        memset(g_enhanced_value, 0, sizeof(g_enhanced_value));
+    }
     CHECK(build_library_golden(library, sizeof(library), &library_size),
           "build Library screen dumps");
     CHECK(build_title_golden(title, sizeof(title), &title_size),

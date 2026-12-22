@@ -1393,10 +1393,12 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
        part (#2150), which the library page names, "On (Ultra)". */
     const PlayerGraphicsPresetRow *preset =
         player_graphics_preset_row(player_app_graphics_preset(app));
+    bool wide_shown_on = false;
     for (size_t layout_index = 0;
          layout_index < sizeof(k_player_ui_enhanced_layout) / sizeof(k_player_ui_enhanced_layout[0]);
          layout_index++) {
         const int p = k_player_ui_enhanced_layout[layout_index].part;
+        if (p == PLAYER_PART_WIDE_SHAPE && !wide_shown_on) continue;
         const PlayerEnhancedPartInfo *info = player_enhanced_part(p);
         PlayerUiEnhancedRow *row = &model->enhanced_rows[model->enhanced_row_count++];
         int library = player_settings_library_part(settings, p);
@@ -1500,6 +1502,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
             row->disabled = true;
             row->disabled_reason = NK_UI_STR(ADAPTER_PART_LOGIC_60_ON);
         }
+        if (p == PLAYER_PART_WIDE) wide_shown_on = row->on;
     }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     {
@@ -4471,6 +4474,7 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
             const PlayerEnhancedPartInfo *info = player_enhanced_part(p);
             char part[64];
             if (info == NULL || play.part[p] == 0) continue;
+            if (p == PLAYER_PART_WIDE_SHAPE && play.part[PLAYER_PART_WIDE] == 0) continue;
             /* "16x texture filtering" for a part with levels, else "crisp system text". */
             if (info->value_count > 2) {
                 snprintf(part, sizeof(part), NK_UI_STR(ADAPTER_TITLE_PART_WITH_VALUE),
