@@ -485,10 +485,12 @@ class TestAndroidToolchainCredits(unittest.TestCase):
         (r"\| ([\d.]+), release tarball `make-", "**GNU make {} — "),
         (r"\| ([\d.]+), the official release `python-", "**CPython {} — "),
         (r"\| `openssl-([\d.]+)`", "OpenSSL {} (Apache-2.0)"),
+        (r"it bundles \(OpenSSL [\d.]+ and SQLite ([\d.]+)\)", "SQLite {} (public domain)"),
         (r"\| `bzip2-([\d.]+)`", "bzip2 {} (bzip2-1.0.6 licence)"),
         (r"tukaani-project/xz\) \| `v([\d.]+)`", "XZ Utils {} (liblzma"),
         (r"facebook/zstd\) \| `v([\d.]+)`", "Zstandard {} (BSD-3-Clause) code in its `_bz2`"),
-        (r"AOSP bionic\]\([^)]*\) \| `(android-[\w.]+)`", "**Android Open Source Project, `{}`**"),
+        # Four AOSP rows, which CREDITS.md names by one version, so they have to agree.
+        (r"\[AOSP [^\]]+\]\([^)]*\) \| `(android-[\w.]+)`", "**Android Open Source Project, `{}`**"),
         (r"Khronos Vulkan-Headers\]\([^)]*\) \| `v([\d.]+)`", "**Khronos Vulkan-Headers v{}**"),
     )
 
