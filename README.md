@@ -61,7 +61,9 @@ Windows 11 (64-bit) with a Vulkan graphics card, build tools included
 1. Extract the ZIP and start `bin\nakagawa_player.exe`.
 2. Drag in a disc image of a game you own: an `.iso`, `.cso`, `.zso` or `.chd`, or the `EBOOT.PBP` of a PSN release
    of a UMD game.
-3. Choose **Build package**, then **Play**.
+3. On **Game found**, choose **Add to library**. If the player copies the game's files, wait until the library
+   opens.
+4. Open the game's card and choose **Build game**, then **Play**.
 
 [Your first game on Windows](docs/FIRST_GAME.md) covers every step, updating and your saves. The ZIP isn't
 code-signed, so Windows may warn you the first time
