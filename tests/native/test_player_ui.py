@@ -348,7 +348,8 @@ def synthetic_art_iso(
 def write_large_library(scratch: Path, data: Path, count: int,
                         first_title_name: str | None = None,
                         first_disc_id: str | None = None,
-                        missing_sources: tuple[int, ...] = ()) -> None:
+                        missing_sources: tuple[int, ...] = (),
+                        first_fields: dict[str, object] | None = None) -> None:
     """A saved library of `count` experimental titles, each on its own synthetic
     disc with its own one-pixel ICON0.PNG, in the player's data folder `data`.
     The first title can have a specific name and disc ID for compatibility checks."""
@@ -370,6 +371,8 @@ def write_large_library(scratch: Path, data: Path, count: int,
             "iso_path": str(iso), "title_id": f"experimental-{disc_id.lower()}",
             "is_experimental": True, "selected_executable": "EBOOT.BIN",
         })
+    if first_fields:
+        games[0].update(first_fields)
     data.mkdir(parents=True)
     (data / "library.json").write_text(
         json.dumps({"schema_version": 1, "games": games}), encoding="utf-8")
@@ -2352,6 +2355,7 @@ class NativePlayerUiTests(unittest.TestCase):
         library_first_title_name: str | None = None,
         library_first_disc_id: str | None = None,
         library_missing_sources: tuple[int, ...] = (),
+        library_first_fields: dict[str, object] | None = None,
         dedicated_data_root: bool = False,
         settings: dict[str, object] | None = None,
         package_built_by: str | None = None,
@@ -2656,6 +2660,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     library_first_title_name,
                     library_first_disc_id,
                     library_missing_sources,
+                    library_first_fields,
                 )
             if settings is not None:
                 # A settings.json saved before this run, where the player reads it.
@@ -4249,6 +4254,31 @@ class NativePlayerUiTests(unittest.TestCase):
             if not shown or shown[-1] != screen:
                 shown.append(screen)
         return shown
+
+    def test_the_title_page_warns_only_for_a_recorded_no_start(self) -> None:
+        """#5355: the line that the game may not start up shows for a game whose record says it
+        does not start, never for one rated Won't boot from its status alone."""
+        events = ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1000")
+        cases: tuple[tuple[str, dict[str, object], str, str, str], ...] = (
+            ("recorded", {}, "TEST00005", "1",
+             "A_small_test_program_from_the_Nakagawa_project."),
+            ("unrecorded",
+             {"library_titles": 1,
+              "library_first_fields": {"status": 6, "is_experimental": False}},
+             "SCAL00000", "0", "It_doesn't_start_yet."),
+        )
+        for name, library, disc, note, line in cases:
+            with self.subTest(name=name):
+                run = self.next_ui_run("library", events, wait_background=True,
+                                       **library)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                last = frames[-1]
+                self.assertEqual((last["selected_disc"], last["next_route"]), (disc, "2"))
+                self.assertTrue(last["next_expect"].startswith(line), last["next_expect"])
+                # Both pages have the build button the line sits above, a rebuild on one.
+                self.assertRegex(last["next_primary_label"], "BUILD_GAME$", run["stdout"])
+                self.assertEqual(last["no_start_note"], note)
 
     def test_next_ui_about_tab_opens_by_mouse_keyboard_and_controller(self) -> None:
         """#1281: the ABOUT tab opens About, and Back returns where it came from."""

@@ -1036,6 +1036,11 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
          strcmp(app->wizard.status_message, invalid_disc_message) == 0) ||
         (app->active_view == VIEW_ERROR &&
          strcmp(app->last_error.message, invalid_disc_message) == 0);
+    /* Whether the title page's model has the line that the game may not start up (#5355). */
+    const bool no_start_note =
+        g_ui_test_next_ui != NULL &&
+        player_ui_nk_test_route(g_ui_test_next_ui) == PLAYER_UI_ROUTE_TITLE &&
+        player_ui_nk_test_no_start_note(g_ui_test_next_ui);
     bool backdrop_shown = false;
     int backdrop_index = g_ui_test_next_ui != NULL
         ? player_ui_nk_test_backdrop(g_ui_test_next_ui, &backdrop_shown) : -1;
@@ -1078,7 +1083,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "backdrop=%d backdrop_shown=%d disc_check=%d drop_pending=%zu drop_notice=%s "
            "music=%s game_music=%s inspect_layout=%d script_step=%u presented=%d font_bytes=%zu "
            "online_play_consented=%d cover_art=%d cheats=%d achievements=%d "
-           "news=%d news_count=%zu\n",
+           "news=%d news_count=%zu no_start_note=%d\n",
            frame_number, (unsigned long long)SDL_GetTicks(),
            player_ui_test_view_name(app->active_view),
            app->selected_game_index,
@@ -1174,7 +1179,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            player_app_online_play_consented(&app->settings) ? 1 : 0,
            app->settings.download_cover_art ? 1 : 0, app->settings.cheats ? 1 : 0,
            app->settings.achievements_enabled ? 1 : 0, app->settings.online_news ? 1 : 0,
-           app->news_feed.count);
+           app->news_feed.count,
+           no_start_note ? 1 : 0);
 
     /* RetroAchievements (#1316): its status line each time it changes, in hex so every byte
        reads back exactly. A UI regression run refuses the feature's actions unless

@@ -2224,6 +2224,8 @@ size_t player_ui_nk_shown_titles(const PlayerUiNk *player, int *out, size_t cap)
 const PlayerUiTitle *player_ui_nk_test_title(const PlayerUiNk *player, size_t index);
 /* Test only: the route the next UI shows, or 0 when it has none. */
 int player_ui_nk_test_route(const PlayerUiNk *player);
+/* Regression builds: the title page's model says the game is recorded as not starting. */
+bool player_ui_nk_test_no_start_note(const PlayerUiNk *player);
 /* Test only: what the last frame's build screen drew: 1 a written package
    ("Package built", Back to library), 0 a build running, -1 no build screen. */
 int player_ui_nk_test_build_built(const PlayerUiNk *player);
