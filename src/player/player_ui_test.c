@@ -527,10 +527,11 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
     if (strncmp(token, "BUILD_RUNNING_CARD=", 19) == 0) {
         const char *kind = token + 19;
         if (strcmp(kind, "pc") != 0 && strcmp(kind, "android") != 0 &&
-            strcmp(kind, "android-gone") != 0) return -1;
+            strcmp(kind, "android-gone") != 0 && strcmp(kind, "android-done") != 0) return -1;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD;
-        event->user.windowID = kind[0] == 'p' ? 0u : strcmp(kind, "android") == 0 ? 1u : 2u;
+        event->user.windowID = kind[0] == 'p' ? 0u : strcmp(kind, "android") == 0 ? 1u
+                               : strcmp(kind, "android-gone") == 0 ? 2u : 3u;
         return 1;
     }
     if (strncmp(token, "START_SYNTHETIC_BUILD=", 22) == 0) {
@@ -867,8 +868,9 @@ bool player_ui_test_start_synthetic_build(PlayerApp *app,
     return true;
 }
 
-/* The first game builds with no child process, for this PC (kind 0) or for Android (1, or 2
-   when that game is not in the library), and Build on the second game raises the card. */
+/* The first game builds with no child process, for this PC (kind 0) or for Android (1; 2 when
+   that game is not in the library; 3 when the build ends while the card is up), and Build on
+   the second game raises the card. */
 static bool player_ui_test_build_running_card(PlayerApp *app, unsigned kind) {
     if (app->game_count < 2) return false;
     const GameRecord *game = &app->games[0];
@@ -887,7 +889,12 @@ static bool player_ui_test_build_running_card(PlayerApp *app, unsigned kind) {
     }
     build->is_building = true;
     app->selected_game_index = 1;
-    return !player_app_start_package_build(app, 1) && app->active_view == VIEW_ERROR &&
+    bool started = player_app_start_package_build(app, 1);
+    if (kind == 3u) {
+        build->is_building = false;
+        build->is_complete = true;
+    }
+    return !started && app->active_view == VIEW_ERROR &&
            strcmp(app->last_error.error_code, "PACKAGE_BUILD_IN_PROGRESS") == 0;
 }
 
