@@ -123,7 +123,7 @@ final class TitleLibrary {
                     "SR_MOVIE_UPSCALE", "SR_NICKNAME", "SR_PRESENT_SCALING", "SR_PRESENT_UPSCALE",
                     "SR_REDUCE_MOTION", "SR_RESOLUTION_SCALE", "SR_SAVES_CLAIMS", "SR_SMART_2D",
                     "SR_TEX_DUMP", "SR_TEX_REPLACE", "SR_TEX_SCALE", "SR_UI_ROOT",
-                    "SR_USER_DATA_ROOT", "SR_VIDEO", "SR_VSYNC")));
+                    "SR_USER_DATA_ROOT", "SR_VIDEO", "SR_VSYNC", "SR_WINDOW_REQUIRED")));
 
     /**
      * The runtime's counters a device test turns on from adb (docs/ANDROID_DEVELOPMENT.md, "Run
