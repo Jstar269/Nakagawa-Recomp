@@ -44,6 +44,13 @@ With verified benchmark evidence, report flips per wall second and the median an
 p95 wall milliseconds between consecutive flips within each guarded window. One complete
 interval suffices here. A refused baseline exits with status 2 without writing a report.
 
+Release baseline job (--release-baseline PLAN.json --candidate COMMIT --baseline-out FOLDER)
+Launch every planned title and mode until the planned number of runs is accepted, and print the
+rows docs/COMPATIBILITY.md needs. Each run passes the guards above and the checks of its build,
+mode, renderer, cheats and host load. A refused run is named with its code and left out of every
+number; an arm short of its runs gets no row, and the exit status is 1. The same command
+continues an interrupted job. docs/DEBUGGING.md describes the plan.
+
 Malformed lines
 A line that carries the ``HOST_PRESENT_SUBMITTED`` tag, or starts with a telemetry tag, but does
 not match the emitter's format is counted as malformed and listed with its line number. It is
@@ -58,21 +65,32 @@ or refused by the summary validator.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
+import os
 import re
+import secrets
+import shutil
 import statistics
+import subprocess
 import sys
+import time
 from collections import Counter
 from collections.abc import Iterator
 from itertools import pairwise
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, TextIO, cast
 
 try:
     from perf_summary_diff import PerfSummaryError, load_summary
 except ModuleNotFoundError:
     from tools.perf_summary_diff import PerfSummaryError, load_summary
+
+try:
+    from picture_gate import inside_tracked_checkout
+except ModuleNotFoundError:
+    from tools.picture_gate import inside_tracked_checkout
 
 try:
     from soak_audit import ROUTE_OK
@@ -129,6 +147,11 @@ PRESENT_PATTERN = re.compile(
 PERF_PATTERN = _line_pattern("PERF", PERF_FIELDS)
 ATTRIB_PATTERN = _line_pattern("PERF_ATTRIB", ATTRIB_FIELDS)
 
+# src/rt/hle_route.c (sr_timing_package_activate) and src/core/nk_shared_helpers.c (nk_render_path_event_format).
+BOOT_STATE_PATTERN = re.compile(
+    r"BOOT_EVENT phase=(?:timing_active package=(?P<package>\S+)"
+    r"|render_path (?P<path>presenter=\S+ ge=\S+ fallback=\S+))"
+)
 BENCHMARK_MAX_WINDOWS = 64
 BENCHMARK_EVIDENCE_LIMIT = 65536
 _BENCH_ID = r"[a-zA-Z0-9_-]{1,64}"
@@ -204,7 +227,14 @@ DEFINITIONS: tuple[str, ...] = (
 
 
 class PerfAttributionError(ValueError):
-    """An input could not be read or does not match the format this tool reads."""
+    """An input could not be read or does not match the format this tool reads.
+
+    ``code`` is the refusal's stable name in a release baseline.
+    """
+
+    def __init__(self, message: str, code: str = "MEASUREMENT_REFUSED") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def _read_line(handle: TextIO, limit: int, path: Path, line_no: int) -> str:
@@ -277,6 +307,10 @@ class _Scan:
         self.auto_load_out_of_order = False
         self.paused = False
         self.pause_events = 0
+        self.cheats = False
+        self.ace = False
+        self.timing_packages: set[str] = set()
+        self.render_paths: set[str] = set()
 
     def feed(self, line_no: int, text: str, overlong: bool) -> None:
         self.lines += 1
@@ -295,6 +329,11 @@ class _Scan:
         if text.startswith(("SR_PAUSE: entered ", "SR_PAUSE: resumed ")) and not overlong:
             self.paused = text.startswith("SR_PAUSE: entered ")
             self.pause_events += 1
+        # src/rt/cheats.c prints a CHEATS: line in every run started with cheats on, a refused one included.
+        self.cheats |= "CHEATS: " in text
+        self.ace |= text.startswith("ACE_MODE: on ")
+        if event := BOOT_STATE_PATTERN.match(text):
+            (self.timing_packages if event["package"] else self.render_paths).add(event["package"] or event["path"])
         if text.startswith("ROUTE_OK:"):
             done = ROUTE_OK.fullmatch(text)
             if done is not None and not overlong:
@@ -546,17 +585,17 @@ def _warnings(scan: _Scan, telemetry: dict[str, Any], intervals: dict[str, Any])
 
 def _benchmark_windows(scan: _Scan, summary: dict[str, Any]) -> dict[str, Any]:
     if scan.benchmark_error is not None:
-        raise PerfAttributionError(scan.benchmark_error)
+        raise PerfAttributionError(scan.benchmark_error, "TRACE_INCOMPLETE")
     bench = summary.get("benchmark")
     if not isinstance(bench, dict) or bench.get("valid") is not True:
-        raise PerfAttributionError("missing or invalid benchmark summary")
+        raise PerfAttributionError("missing or invalid benchmark summary", "TRACE_INCOMPLETE")
     records = iter(scan.benchmarks)
     header_tag, header = next(records, ("", {}))
     if (header_tag != "PERF_BENCH_BEGIN" or header["origin_ns"] == 0
             or not 1 <= header["runtime_pid"] <= UINT32_MAX):
-        raise PerfAttributionError("missing benchmark start")
+        raise PerfAttributionError("missing benchmark start", "TRACE_INCOMPLETE")
     if any(type(bench.get(key)) is not type(value) or bench[key] != value for key, value in header.items()):
-        raise PerfAttributionError("benchmark log and summary identifiers disagree")
+        raise PerfAttributionError("benchmark log and summary identifiers disagree", "TRACE_INCOMPLETE")
     if not 1 <= header["planned"] <= BENCHMARK_MAX_WINDOWS:
         raise PerfAttributionError("invalid benchmark window count")
     ab = header["mode"] == "ge.vertex_cache"
@@ -569,16 +608,16 @@ def _benchmark_windows(scan: _Scan, summary: dict[str, Any]) -> dict[str, Any]:
         et, end = next(records, ("", {}))
         if (bt != "PERF_LOAD" or et != "PERF_LOAD" or begin["id"] != ordinal or end["id"] != ordinal
                 or begin["edge"] != "begin" or end["edge"] != "end"):
-            raise PerfAttributionError(f"window {ordinal}: missing, duplicate or crossed edge")
+            raise PerfAttributionError(f"window {ordinal}: missing, duplicate or crossed edge", "TRACE_INCOMPLETE")
         if not 1 <= begin["step"] < end["step"] <= 4096:
             raise PerfAttributionError(f"window {ordinal}: invalid route steps")
         if not begin["wall_ns"] < end["wall_ns"] <= summary["wall_ns"]:
-            raise PerfAttributionError(f"window {ordinal}: invalid wall time")
+            raise PerfAttributionError(f"window {ordinal}: invalid wall time", "CLOCK_AMBIGUOUS")
         monotonic = ("vblank", "guest_us", "wall_ns", *LOAD_COUNTERS)
         if (any(begin[key] > end[key] for key in monotonic) or end["vblank"] > UINT32_MAX
                 or previous is not None and (previous["step"] >= begin["step"]
                                              or any(previous[key] > begin[key] for key in monotonic))):
-            raise PerfAttributionError(f"window {ordinal}: observation moved backwards")
+            raise PerfAttributionError(f"window {ordinal}: observation moved backwards", "CLOCK_AMBIGUOUS")
         row: dict[str, Any] = {
             "id": ordinal,
             "begin_step": begin["step"], "end_step": end["step"],
@@ -606,10 +645,10 @@ def _benchmark_windows(scan: _Scan, summary: dict[str, Any]) -> dict[str, Any]:
     if (footer_tag != "PERF_BENCH_END" or footer != {"run_id": header["run_id"], "completed": count}
             or next(records, None) is not None or type(bench.get("completed")) is not int
             or bench["completed"] != count):
-        raise PerfAttributionError("missing or mismatched benchmark completion")
+        raise PerfAttributionError("missing or mismatched benchmark completion", "TRACE_INCOMPLETE")
     if (scan.route_failed or scan.route_done_count != 1 or scan.route_done is None or previous is None
             or scan.route_done[0] < previous["step"] or scan.route_done[1] < previous["vblank"]):
-        raise PerfAttributionError("benchmark lacks a successful route completion")
+        raise PerfAttributionError("benchmark lacks a successful route completion", "ROUTE_FAILED")
     return {**header, "windows": rows}
 
 
@@ -635,15 +674,15 @@ def _require_benchmark_evidence(
     if not isinstance(evidence, dict) or evidence.get("run_id") != benchmark["run_id"]:
         raise PerfAttributionError("benchmark evidence names another run")
     if type(evidence.get("exit_code")) is not int or evidence["exit_code"] != 0 or evidence.get("timed_out") is not False:
-        raise PerfAttributionError("benchmark run failed, timed out or did not record its exit")
+        raise PerfAttributionError("benchmark run failed, timed out or did not record its exit", "RUN_FAILED")
     if runtime is None or _file_sha256(runtime) != benchmark["runtime_sha256"]:
-        raise PerfAttributionError("measured runtime executable does not match the candidate")
+        raise PerfAttributionError("measured runtime executable does not match the candidate", "WRONG_BUILD")
     if route is None or _file_sha256(route) != benchmark["route_sha256"]:
-        raise PerfAttributionError("measured route bytes do not match the expected route")
+        raise PerfAttributionError("measured route bytes do not match the expected route", "WRONG_ROUTE")
     if captures is not None:
         for key, capture in zip(("present_trace_sha256", "perf_frames_sha256"), captures, strict=True):
             if evidence.get(key) != _file_sha256(capture):
-                raise PerfAttributionError(f"missing or mismatched capture digest: {key}")
+                raise PerfAttributionError(f"missing or mismatched capture digest: {key}", "CAPTURE_CHANGED")
     launch = evidence.get("launch")
     if (not isinstance(launch, dict) or type(launch.get("runtime_pid")) is not int
             or launch["runtime_pid"] != benchmark["runtime_pid"]):
@@ -667,27 +706,27 @@ def _require_benchmark_evidence(
     windows = benchmark["windows"]
     planned = [[row["begin_step"], row["end_step"]] for row in windows]
     if evidence.get("windows") != planned:
-        raise PerfAttributionError("recorded route windows differ from the benchmark plan")
+        raise PerfAttributionError("recorded route windows differ from the benchmark plan", "WRONG_ROUTE")
     if any(row["paused"] for row in windows):
-        raise PerfAttributionError("a measured window overlapped a runtime pause")
+        raise PerfAttributionError("a measured window overlapped a runtime pause", "PAUSED")
     load_treatment = evidence.get("load_treatment", "off")
     if load_treatment == "automatic" and benchmark["mode"] == "load":
         if any(not row["paced"] or not row["automatic_load_balanced"]
                or row["clock_changes"] != row["automatic_loads"] or row["automatic_loads"] == 0
                for row in windows):
-            raise PerfAttributionError("a window lacks a complete observed Automatic load")
+            raise PerfAttributionError("a window lacks a complete observed Automatic load", "CLOCK_AMBIGUOUS")
     elif load_treatment != "off":
         raise PerfAttributionError("unsupported benchmark load treatment")
     elif any(not row["paced"] or row["clock_changes"] != 0 or row["automatic_loads"] != 0 for row in windows):
-        raise PerfAttributionError("a measured window crossed a clock mode change or ran unpaced")
+        raise PerfAttributionError("a measured window crossed a clock mode change or ran unpaced", "CLOCK_AMBIGUOUS")
     host = evidence.get("host_observation")
     if (not isinstance(host, dict) or host.get("state") != "idle"
             or not isinstance(host.get("basis"), str) or not host["basis"].strip()):
-        raise PerfAttributionError("quiet-host observation is missing or reports a busy host")
+        raise PerfAttributionError("quiet-host observation is missing or reports a busy host", "HOST_NOT_IDLE")
     start, end = host.get("begin_wall_ns"), host.get("end_wall_ns")
     if (type(start) is not int or type(end) is not int or not 0 <= start <= windows[0]["begin_wall_ns"]
             or end < windows[-1]["end_wall_ns"]):
-        raise PerfAttributionError("quiet-host evidence does not cover all measured windows")
+        raise PerfAttributionError("quiet-host evidence does not cover all measured windows", "HOST_NOT_IDLE")
     if benchmark["mode"] == "ge.vertex_cache":
         if evidence["renderer"] != "software":
             raise PerfAttributionError("vertex-cache A/B requires the software GE")
@@ -729,13 +768,13 @@ def _frame_rows(path: Path, summary: dict[str, Any], first: int) -> list[tuple[i
             lines = _read_lines(file, path)
             _, header, _ = next(lines, (0, "", False))
             if header not in (FRAMES_HEADER, FRAMES_HEADER + GPU_HEADER):
-                raise PerfAttributionError("invalid SR_PERF_FRAMES header")
+                raise PerfAttributionError("invalid SR_PERF_FRAMES header", "TRACE_INCOMPLETE")
             columns = header.split(",")
             for number, text, overlong in lines:
                 fields = text.split(",")
                 error = f"SR_PERF_FRAMES line {number}"
                 if overlong or len(fields) != len(columns):
-                    raise PerfAttributionError(f"{error}: incomplete or oversized row")
+                    raise PerfAttributionError(f"{error}: incomplete or oversized row", "TRACE_INCOMPLETE")
                 # work_ms can be empty. With GPU queries unavailable all seven GPU fields are empty.
                 empty_gpu = text.endswith(",,,,,,,")
                 for name, value in zip(columns, fields, strict=True):
@@ -750,7 +789,8 @@ def _frame_rows(path: Path, summary: dict[str, Any], first: int) -> list[tuple[i
                 f, step = int(fields[0]), int(fields[1])
                 us = int(fields[3].replace(".", ""))
                 if f > UINT32_MAX or f - rows[-1][0] != step or not us:
-                    raise PerfAttributionError(f"{error}: inconsistent present VBlank or wall time")
+                    raise PerfAttributionError(
+                        f"{error}: inconsistent present VBlank or wall time", "CLOCK_AMBIGUOUS")
                 bins[min(step, 4)] += 1
                 rows.append((f, us))
     except OSError as exc:
@@ -761,9 +801,9 @@ def _frame_rows(path: Path, summary: dict[str, Any], first: int) -> list[tuple[i
             or any(type(frames.get(k)) is not int or frames[k] != v for k, v in expected.items())
             or frames.get("intervals_by_vblanks") != bins
             or any(type(n) is not int for n in frames["intervals_by_vblanks"])):
-        raise PerfAttributionError("SR_PERF_FRAMES and summary frames counters disagree")
+        raise PerfAttributionError("SR_PERF_FRAMES and summary frames counters disagree", "TRACE_INCOMPLETE")
     if not _work_matches(frames.get("work"), work_ns):
-        raise PerfAttributionError("SR_PERF_FRAMES and summary frame work disagree")
+        raise PerfAttributionError("SR_PERF_FRAMES and summary frame work disagree", "TRACE_INCOMPLETE")
     return rows
 
 
@@ -771,7 +811,7 @@ def _flip_times(scan: _Scan, path: Path, summary: dict[str, Any], edges: list[di
     """Align frame rows with ordered presents and guard edges, returning each flip's elapsed microseconds."""
     trace = scan.trace
     if not trace:
-        raise PerfAttributionError("no present trace for the flip baseline")
+        raise PerfAttributionError("no present trace for the flip baseline", "TRACE_INCOMPLETE")
     rows = _frame_rows(path, summary, trace[0][0])
     # sr_perf_present_frame records every flip and any same-address redraw. Vulkan
     # submissions and completions count different events. A redraw needs a matching
@@ -780,9 +820,9 @@ def _flip_times(scan: _Scan, path: Path, summary: dict[str, Any], edges: list[di
     available = Counter(f for f, _ in trace)
     recorded = Counter(f for f, _ in rows)
     if not required <= recorded <= available:
-        raise PerfAttributionError("SR_PERF_FRAMES and present trace do not match")
+        raise PerfAttributionError("SR_PERF_FRAMES and present trace do not match", "TRACE_INCOMPLETE")
     if any(required[f] < n < available[f] for f, n in recorded.items()):
-        raise PerfAttributionError("ambiguous SR_PERF_FRAMES redraw at a shared VBlank")
+        raise PerfAttributionError("ambiguous SR_PERF_FRAMES redraw at a shared VBlank", "CLOCK_AMBIGUOUS")
 
     # The CSV has no absolute origin. Carry the possible range of times for
     # the last frame, allowing half a microsecond of rounding per printed row.
@@ -795,10 +835,10 @@ def _flip_times(scan: _Scan, path: Path, summary: dict[str, Any], edges: list[di
         stop = edge["present_index"]
         if not stop and edge.get("edge") == "begin" and trace[0][0] == edge["vblank"]:
             # A lost pre-edge first present would turn an in-window repeat into a flip.
-            raise PerfAttributionError("ambiguous first present on the begin VBlank")
+            raise PerfAttributionError("ambiguous first present on the begin VBlank", "CLOCK_AMBIGUOUS")
         if ((stop and trace[stop - 1][0] > edge["vblank"])
                 or (stop < len(trace) and trace[stop][0] < edge["vblank"])):
-            raise PerfAttributionError("present VBlank contradicts a benchmark edge")
+            raise PerfAttributionError("present VBlank contradicts a benchmark edge", "CLOCK_AMBIGUOUS")
         for f, flip in trace[start:stop]:
             if not flip and recorded[f] == required[f]:
                 continue
@@ -809,13 +849,14 @@ def _flip_times(scan: _Scan, path: Path, summary: dict[str, Any], edges: list[di
                 latest += us * 1000 + 500
             earliest = max(earliest, lower)
             if earliest > latest:
-                raise PerfAttributionError("SR_PERF_FRAMES wall times contradict the preceding edge")
+                raise PerfAttributionError(
+                    "SR_PERF_FRAMES wall times contradict the preceding edge", "CLOCK_AMBIGUOUS")
             if flip:
                 times.append(elapsed)
         if stop:  # Before the first present there is no frame clock to constrain.
             latest = min(latest, edge["wall_ns"])
         if earliest > latest:
-            raise PerfAttributionError("SR_PERF_FRAMES wall times contradict the guarded run")
+            raise PerfAttributionError("SR_PERF_FRAMES wall times contradict the guarded run", "CLOCK_AMBIGUOUS")
         lower, start = edge["wall_ns"], stop
     return times
 
@@ -827,11 +868,12 @@ def _flip_baseline(scan: _Scan, path: Path, summary: dict[str, Any],
     results = []
     for window, begin, end in zip(benchmark["windows"], edges[::2], edges[1::2], strict=True):
         if window["clock_changes"] or window["automatic_loads"]:
-            raise PerfAttributionError("flip baseline requires normal pacing throughout the window")
+            raise PerfAttributionError(
+                "flip baseline requires normal pacing throughout the window", "CLOCK_AMBIGUOUS")
         flips = times[begin["flip_index"]:end["flip_index"]]
         intervals = sorted(b - a for a, b in pairwise(flips))
         if not intervals:
-            raise PerfAttributionError(f"window {window['id']}: no complete interval between flips")
+            raise PerfAttributionError(f"window {window['id']}: no complete interval between flips", "NO_INTERVAL")
         results.append({"id": window["id"], "flips": len(flips), "fps": len(flips) * 1e9 / window["wall_ns"],
                         "intervals": len(intervals), "median_ms": statistics.median(intervals) / 1000,
                         "p95_ms": intervals[(95 * len(intervals) - 1) // 100] / 1000})
@@ -847,6 +889,8 @@ def analyze(perf_path: Path, stderr_path: Path, evidence_path: Path | None = Non
     if flip_baseline is not None and evidence_path is None:
         raise PerfAttributionError("--flip-baseline requires --benchmark-evidence")
     scan = scan_log(stderr_path, trace_frames=flip_baseline is not None)
+    if flip_baseline is not None and scan.cheats:
+        raise PerfAttributionError("the run was started with cheats on", "CHEATS_ON")
     intervals = _interval_stats(scan.intervals)
     telemetry, cost = _cost_block(scan.perf_rows, scan.attrib_rows)
     telemetry["malformed_lines"] = scan.malformed_telemetry
@@ -876,11 +920,14 @@ def analyze(perf_path: Path, stderr_path: Path, evidence_path: Path | None = Non
             benchmark = _benchmark_windows(scan, document)
             if evidence_path is not None:
                 if scan.malformed_presents or scan.malformed_telemetry or scan.non_monotonic or telemetry["unpaired_lines"]:
-                    raise PerfAttributionError("measurement log contains malformed or incomplete telemetry")
+                    raise PerfAttributionError(
+                        "measurement log contains malformed or incomplete telemetry", "TRACE_INCOMPLETE")
                 captures = (stderr_path, flip_baseline) if flip_baseline is not None else None
                 _require_benchmark_evidence(evidence_path, benchmark, runtime, route, launcher, captures=captures)
                 if flip_baseline is not None:
                     result["flip_baseline"] = _flip_baseline(scan, flip_baseline, document, benchmark)
+                    result["run_state"] = {"ace": scan.ace, "timing_packages": sorted(scan.timing_packages),
+                                           "render_paths": sorted(scan.render_paths)}
             result["benchmark"] = benchmark
         except PerfAttributionError as exc:
             if evidence_path is not None:
@@ -1030,6 +1077,376 @@ def _all_warnings(result: dict[str, Any]) -> list[str]:
     return list(result["warnings"])
 
 
+# ---------------------------------------------------------------------------------------------
+# Release baseline: run each planned title and mode, then print the documented table row (#2750)
+# ---------------------------------------------------------------------------------------------
+
+BASELINE_COLUMNS = (
+    "Release (commit)", "Game and disc", "Mode", "Route", "PC and settings", "Host load and cache",
+    "Accepted runs", "Game FPS (framebuffer flips)", "Median interval per run (ms)",
+    "p95 interval per run (ms)",
+)
+BASELINE_HOST_KEYS = ("cpu", "gpu", "os", "driver", "display", "vsync", "presentation")
+BASELINE_CACHE = "warm (one unmeasured run first)"
+BASELINE_SAMPLE_SECONDS = 5.0
+MAX_OTHER_LOAD_PERCENT = 5.0
+# Repeating the run cannot change these, so the arm stops at the first one.
+BASELINE_FATAL = frozenset({"WRONG_BUILD", "WRONG_MODE", "WRONG_ROUTE", "CHEATS_ON", "RENDER_FALLBACK", "PLAN_CHANGED"})
+# The tool sets or withholds these itself. A plan that names one is refused.
+BASELINE_OWNED_ENV = re.compile(
+    r"SR_(PERF.*|CHEATS.*|PRESENT_TRACE|PADSCRIPT.*|ROUTE_.*|EXPERIMENTAL_60HZ|NOVBPACE|DETERMINISTIC_.*"
+    r"|RECORD|REPLAY|EXIT_AT_VBLANK|LOADSTATE|SAVESTATE_DIR|PAUSE_SCRIPT|VIDEO|HEADLESS_.*)", re.IGNORECASE)
+
+
+def _plan_fields(value: Any, where: str, required: dict[str, type], optional: dict[str, type]) -> dict[str, Any]:
+    if (not isinstance(value, dict) or value.keys() - required.keys() - optional.keys()
+            or required.keys() - value.keys()):
+        raise PerfAttributionError(f"{where}: needs exactly {', '.join(required)}"
+                                   + (f" and optionally {', '.join(optional)}" if optional else ""), "PLAN_INVALID")
+    for key, kind in {**required, **optional}.items():
+        if key in value and type(value[key]) is not kind:
+            raise PerfAttributionError(f"{where}.{key}: expected {kind.__name__}", "PLAN_INVALID")
+    return value
+
+
+def _published_text(value: Any, where: str) -> str:
+    """Text that goes into the public table: one short line that cannot break the row or hold a path."""
+    if (not isinstance(value, str) or not 1 <= len(value.strip()) <= 160
+            or re.search(r"[|\\<>{}\x00-\x1f]|\b[A-Za-z]:/|/(?:home|Users)/", value)
+            or value.strip().lower() in ("unknown", "unverified")):
+        raise PerfAttributionError(f"{where}: needs one short line of text without a path or table character",
+                                   "PLAN_INVALID")
+    return value.strip()
+
+
+def load_baseline_plan(path: Path, candidate: str) -> dict[str, Any]:
+    """Read the private plan and check every package and input before anything is launched."""
+    if re.fullmatch(r"[0-9a-f]{40}", candidate) is None:
+        raise PerfAttributionError("--candidate: needs the full 40-digit commit", "PLAN_INVALID")
+    try:
+        plan = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise PerfAttributionError(f"cannot read the baseline plan: {exc}", "PLAN_INVALID") from exc
+    _plan_fields(plan, "plan", {"release": str, "runs": int, "host": dict, "arms": list}, {})
+    _published_text(plan["release"], "plan.release")
+    if not 1 <= plan["runs"] <= 20 or not plan["arms"]:
+        raise PerfAttributionError("plan: needs 1 to 20 runs and at least one arm", "PLAN_INVALID")
+    host = _plan_fields(plan["host"], "plan.host", dict.fromkeys(BASELINE_HOST_KEYS, str), {})
+    for key in host:
+        host[key] = _published_text(host[key], f"plan.host.{key}")
+    names: set[str] = set()
+    for index, arm in enumerate(plan["arms"], 1):
+        _load_arm(arm, f"plan.arms[{index}]", path.resolve().parent, candidate, host)
+        if arm["name"] in names:
+            raise PerfAttributionError(f"plan.arms[{index}]: the same game, disc and mode twice", "PLAN_INVALID")
+        names.add(arm["name"])
+    return cast("dict[str, Any]", plan)
+
+
+def _load_arm(arm: Any, where: str, base: Path, candidate: str, host: dict[str, str]) -> None:
+    _plan_fields(arm, where, {"game": str, "disc": str, "mode": str, "route": str, "package": str, "pad": str,
+                              "arguments": list, "window": list, "exit_at_vblank": int, "env": dict,
+                              "timeout_seconds": int},
+                 {"timing_package": str, "seed": str})
+    digest = hashlib.sha256(json.dumps([host, arm], sort_keys=True).encode()).hexdigest()
+    for key in ("game", "disc", "route"):
+        arm[key] = _published_text(arm[key], f"{where}.{key}")
+    timing = arm.setdefault("timing_package", "")
+    if (arm["mode"], bool(timing)) not in (("Authentic", False), ("Ace", True)):
+        raise PerfAttributionError(f"{where}: mode is Authentic, or Ace with its timing_package", "PLAN_INVALID")
+    if timing:
+        _published_text(timing, f"{where}.timing_package")
+    window = arm["window"]
+    if len(window) != 2 or any(type(step) is not int for step in window) or not 1 <= window[0] < window[1] <= 4096:
+        raise PerfAttributionError(f"{where}.window: needs the two route steps [begin, end]", "PLAN_INVALID")
+    if (not all(isinstance(item, str) for item in (*arm["arguments"], *arm["env"].values()))
+            or arm["timeout_seconds"] < 1 or not 1 <= arm["exit_at_vblank"] <= UINT32_MAX):
+        raise PerfAttributionError(f"{where}: arguments and env hold text; timeout_seconds and exit_at_vblank are "
+                                   "positive", "PLAN_INVALID")
+    for key in arm["env"]:
+        if BASELINE_OWNED_ENV.fullmatch(key):
+            raise PerfAttributionError(f"{where}.env: {key} is set by the baseline itself", "PLAN_INVALID")
+    package = base / arm["package"]
+    pad = base / arm["pad"]
+    seed = base / arm["seed"] if "seed" in arm else None
+    if not pad.is_file() or (seed is not None and not seed.is_dir()):
+        raise PerfAttributionError(f"{where}: the pad route or the seed folder is missing", "PLAN_INVALID")
+    arm.update(package=package, pad=pad, seed=seed, plan_sha256=digest,
+               executable=_candidate_executable(package, candidate, where),
+               name=re.sub(r"[^a-z0-9]+", "-", f"{arm['disc']} {arm['mode']} {timing}".lower()).strip("-"))
+
+
+def _candidate_executable(package: Path, candidate: str, where: str) -> Path:
+    """The package's executable, only when the candidate's own installed player built it."""
+    try:
+        document = json.loads((package / "package.json").read_text(encoding="utf-8"))
+        recorded = document["executable"]["sha256"]
+        executable: Path = package / document["executable"]["path"]
+        source = document["runtime"].get("source_commit") or {}
+        built_from, origin = source.get("commit"), source.get("origin")
+    except (OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError) as exc:
+        raise PerfAttributionError(f"{where}: cannot read the runtime package: {exc}", "WRONG_BUILD") from exc
+    if built_from != candidate:
+        raise PerfAttributionError(f"{where}: the package was built from {built_from}, not the candidate {candidate}",
+                                   "WRONG_BUILD")
+    if origin != "install-record":
+        # A git checkout records its HEAD and says nothing about local changes.
+        raise PerfAttributionError(f"{where}: build the package with the candidate's own installed player, not a "
+                                   "source checkout", "WRONG_BUILD")
+    if not executable.resolve().is_relative_to(package.resolve()) or _file_sha256(executable) != recorded:
+        raise PerfAttributionError(f"{where}: the executable is not the one its package records", "WRONG_BUILD")
+    return executable
+
+
+def _host_cpu() -> tuple[float, float] | None:
+    """(busy, total) processor time of the whole PC, or None where it cannot be read."""
+    if sys.platform == "win32":
+        idle, kernel, user = (ctypes.c_uint64() for _ in range(3))
+        if not ctypes.WinDLL("kernel32").GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        total = kernel.value + user.value  # The kernel time includes the idle time.
+        return (total - idle.value) / 1e7, total / 1e7
+    try:
+        ticks = [int(value) for value in Path("/proc/stat").read_text(encoding="ascii").split("\n", 1)[0].split()[1:9]]
+        hz = os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError):
+        return None
+    return (sum(ticks) - ticks[3] - ticks[4]) / hz, sum(ticks) / hz
+
+
+def _process_cpu(process: subprocess.Popen[bytes], children: float) -> float | None:
+    """Processor seconds the measured process has used. ``children`` is os.times()'s count before it started."""
+    if sys.platform == "win32":
+        created, ended, kernel, user = (ctypes.c_uint64() for _ in range(4))
+        handle = ctypes.c_void_p(int(process._handle))  # type: ignore[attr-defined]
+        if not ctypes.WinDLL("kernel32").GetProcessTimes(handle, *map(ctypes.byref, (created, ended, kernel, user))):
+            return None
+        return (kernel.value + user.value) / 1e7
+    if process.poll() is not None:
+        return _children_cpu() - children
+    try:
+        fields = Path(f"/proc/{process.pid}/stat").read_text(encoding="utf-8").rpartition(")")[2].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _children_cpu() -> float:
+    times = os.times()
+    return times.children_user + times.children_system
+
+
+def _run_measured(command: list[str], cwd: Path, env: dict[str, str], timeout: int) -> dict[str, Any]:
+    """Run once, sampling how much of the PC other programs used. A failed sample ends the sampling."""
+    # (from ns, to ns, seconds other programs used, seconds the whole PC had)
+    samples: list[tuple[int, int, float, float]] = []
+    with (cwd / "stderr.log").open("wb") as log, (cwd / "stdout.log").open("wb") as out:
+        children = _children_cpu()
+        started = time.perf_counter_ns()
+        process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=log)
+        timed_out = running = True
+        try:
+            before, at = (_host_cpu(), _process_cpu(process, children)), 0
+            while running and at <= timeout * 1_000_000_000:
+                try:
+                    process.wait(BASELINE_SAMPLE_SECONDS)
+                    running = timed_out = False
+                except subprocess.TimeoutExpired:
+                    pass
+                now, after = time.perf_counter_ns() - started, (_host_cpu(), _process_cpu(process, children))
+                if before[0] and after[0] and before[1] is not None and after[1] is not None:
+                    busy, total = (b - a for a, b in zip(before[0], after[0], strict=True))
+                    sample = (at, now, busy - after[1] + before[1], total)
+                    if samples and samples[-1][1] == at and now - at < BASELINE_SAMPLE_SECONDS * 5e8:
+                        # The span up to the exit is too short to judge alone.
+                        last = samples.pop()
+                        sample = (last[0], now, last[2] + sample[2], last[3] + sample[3])
+                    samples.append(sample)
+                before, at = after, now
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+        elapsed = time.perf_counter_ns() - started
+    return {"pid": process.pid, "exit_code": process.returncode, "timed_out": timed_out, "elapsed_ns": elapsed,
+            "samples": [(at, to, max(0.0, 100 * used / total)) for at, to, used, total in samples if total > 0]}
+
+
+def _host_observation(run: dict[str, Any], scan: _Scan) -> dict[str, Any]:
+    """The quiet-host record: the busiest sample that touches the window, or unknown when a part has none."""
+    edges = [fields["wall_ns"] for tag, fields in scan.benchmarks if tag == "PERF_LOAD"]
+    result = {"state": "unknown", "basis": "the load of other programs was not measured for the whole window",
+              "begin_wall_ns": 0, "end_wall_ns": run["elapsed_ns"]}
+    if len(edges) != 2:
+        return result
+    # The perf clock starts shortly after the process does, so the window ends up to that much later here.
+    begin, end = edges[0], min(edges[1] + int(BASELINE_SAMPLE_SECONDS * 1e9), run["elapsed_ns"])
+    inside = [sample for sample in run["samples"] if sample[1] > begin and sample[0] < end]
+    if (not inside or inside[0][0] > begin or inside[-1][1] < edges[1]
+            or any(a[1] != b[0] for a, b in pairwise(inside))):
+        return result
+    load = max(sample[2] for sample in inside)
+    return {**result, "state": "idle" if load <= MAX_OTHER_LOAD_PERCENT else "busy", "other_load_percent": load,
+            "basis": f"other programs used at most {load:.1f}% of the processor in any sample of the window "
+                     f"(limit {MAX_OTHER_LOAD_PERCENT:g}%)"}
+
+
+def _capture(arm: dict[str, Any], host: dict[str, str], candidate: str, folder: Path) -> int:
+    """Launch the arm once from its starting state and record the run's evidence beside its captures."""
+    folder.mkdir(parents=True)
+    if arm["seed"] is not None:
+        shutil.copytree(arm["seed"], folder, dirs_exist_ok=True)
+    places = {"{run}": str(folder), "{package}": str(arm["package"].resolve())}
+
+    def place(text: str) -> str:
+        for key, value in places.items():
+            text = text.replace(key, value)
+        return text
+
+    run_id = f"baseline-{secrets.token_hex(16)}"
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith(("SR_", "NK_"))}
+    env.update({key: place(value) for key, value in arm["env"].items()})
+    env.update({
+        "SR_PERF": "1", "SR_PRESENT_TRACE": "1", "SR_PERF_JSON": str(folder / "perf.json"),
+        "SR_PERF_FRAMES": str(folder / "frames.csv"), "SR_PERF_RUN_ID": run_id,
+        "SR_PERF_WINDOWS": "{}-{}".format(*arm["window"]), "SR_PADSCRIPT": str(arm["pad"].resolve()),
+        # A finished route leaves the game running. This ends the run with its summary written.
+        "SR_EXIT_AT_VBLANK": str(arm["exit_at_vblank"]),
+        "SR_NOVBPACE": "0", "SR_EXPERIMENTAL_60HZ": "1" if arm["timing_package"] else "0",
+    })
+    command = [str(arm["executable"].resolve()), *map(place, arm["arguments"])]
+    try:
+        run = _run_measured(command, folder, env, arm["timeout_seconds"])
+        scan = scan_log(folder / "stderr.log")
+    except OSError as exc:
+        raise PerfAttributionError(f"cannot start the runtime: {exc}", "RUN_FAILED") from exc
+    frames = folder / "frames.csv"
+    evidence = {
+        "run_id": run_id, "operator_source_commit": candidate, "plan_sha256": arm["plan_sha256"],
+        "exit_code": run["exit_code"], "timed_out": run["timed_out"], "windows": [arm["window"]],
+        "launch": {"mode": "direct", "runtime_pid": run["pid"]},
+        "cpu": host["cpu"], "gpu": f"{host['gpu']}, {host['driver']}", "os": host["os"], "vsync": host["vsync"],
+        "renderer": next(iter(scan.render_paths), "unknown"), "cache_state": BASELINE_CACHE,
+        "host_observation": _host_observation(run, scan),
+        "present_trace_sha256": _file_sha256(folder / "stderr.log"),
+        "perf_frames_sha256": _file_sha256(frames) if frames.is_file() else None,
+    }
+    (folder / "evidence.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+    return cast("int", run["exit_code"])
+
+
+def measure_baseline_run(arm: dict[str, Any], candidate: str, folder: Path) -> dict[str, Any]:
+    """The guarded numbers of one captured run, or a named refusal."""
+    path = folder / "evidence.json"
+    try:
+        evidence = json.loads(path.read_text(encoding="utf-8"))
+        recorded = evidence["operator_source_commit"], evidence["plan_sha256"]
+    except (OSError, ValueError, RecursionError, KeyError, TypeError) as exc:
+        raise PerfAttributionError("the capture was not finished", "RUN_FAILED") from exc
+    if recorded[0] != candidate:
+        raise PerfAttributionError(f"the run measured {recorded[0]}, not the candidate {candidate}", "WRONG_BUILD")
+    if recorded[1] != arm["plan_sha256"]:
+        raise PerfAttributionError("the plan changed after this run: use a new output folder", "PLAN_CHANGED")
+    if evidence.get("exit_code") != 0 or evidence.get("timed_out") is not False:
+        raise PerfAttributionError(f"the runtime exited with {evidence.get('exit_code')}"
+                                   + (" at the time limit" if evidence.get("timed_out") else ""), "RUN_FAILED")
+    result = analyze(folder / "perf.json", folder / "stderr.log", path, runtime=arm["executable"],
+                     route=arm["pad"], flip_baseline=folder / "frames.csv")
+    state = result["run_state"]
+    expected = [arm["timing_package"]] if arm["timing_package"] else []
+    if state["timing_packages"] != expected or (state["ace"] and not expected):
+        raise PerfAttributionError(f"planned {arm['mode']}; the run reports timing packages {state['timing_packages']} "
+                                   f"and Ace features {'on' if state['ace'] else 'off'}", "WRONG_MODE")
+    if (len(state["render_paths"]) != 1
+            or not re.fullmatch(r"presenter=vulkan ge=\S+ fallback=none", state["render_paths"][0])):
+        raise PerfAttributionError(f"not the planned renderer: {state['render_paths']}", "RENDER_FALLBACK")
+    return {**result["flip_baseline"][0], "run": folder.name, "run_id": evidence["run_id"],
+            "renderer": state["render_paths"][0],
+            "other_load_percent": evidence["host_observation"]["other_load_percent"]}
+
+
+def _measure_arm(arm: dict[str, Any], plan: dict[str, Any], candidate: str, out: Path) -> dict[str, Any]:
+    """Collect the planned number of accepted runs, in at most twice as many attempts."""
+    accepted: list[dict[str, Any]] = []
+    refused: list[dict[str, str]] = []
+    warm = False
+    for attempt in range(1, 2 * plan["runs"] + 1):
+        folder = out / arm["name"] / f"run-{attempt:02d}"
+        try:
+            if not folder.exists():
+                if not warm:
+                    # The driver's and runtime's caches see the route once before anything is measured.
+                    if _capture(arm, plan["host"], candidate, out / arm["name"] / f"warm-up-{secrets.token_hex(4)}"):
+                        raise PerfAttributionError("the unmeasured warm-up run failed", "RUN_FAILED")
+                    warm = True
+                _capture(arm, plan["host"], candidate, folder)
+            row = measure_baseline_run(arm, candidate, folder)
+            if any(row["run_id"] == other["run_id"] or row["renderer"] != other["renderer"] for other in accepted):
+                raise PerfAttributionError("a copy of another run, or another renderer", "NOT_COMPARABLE")
+            accepted.append(row)
+            print(f"{arm['name']} {folder.name}: accepted", file=sys.stderr)
+        except (PerfAttributionError, PerfSummaryError) as exc:
+            code = getattr(exc, "code", "TRACE_INCOMPLETE")
+            refused.append({"run": folder.name, "code": code, "reason": str(exc)})
+            print(f"{arm['name']} {folder.name}: refused {code}: {exc}", file=sys.stderr)
+            if code in BASELINE_FATAL:
+                break
+        if len(accepted) == plan["runs"]:
+            break
+    return {"arm": arm["name"], "accepted": accepted, "refused": refused}
+
+
+def baseline_row(plan: dict[str, Any], arm: dict[str, Any], measured: dict[str, Any], candidate: str) -> list[str]:
+    runs, host = measured["accepted"], plan["host"]
+    mode = f"Ace, `{arm['timing_package']}`" if arm["timing_package"] else "Authentic"
+    return [
+        f"{plan['release']} (`{candidate[:12]}`)", f"{arm['game']}, {arm['disc']}", mode, arm["route"],
+        "; ".join([*(host[key] for key in BASELINE_HOST_KEYS[:5]), f"VSync {host['vsync']}", host["presentation"],
+                   "renderer " + runs[0]["renderer"].split()[1].removeprefix("ge=")]
+                  + (["hidden window"] if arm["env"].get("SR_WINDOW_HIDDEN", "0") not in ("", "0") else [])),
+        f"other programs at most {max(run['other_load_percent'] for run in runs):.1f}% of the CPU; {BASELINE_CACHE}",
+        f"{len(runs)} of {len(runs) + len(measured['refused'])}", _fps_range(runs),
+        ", ".join(f"{run['median_ms']:.2f}" for run in runs), ", ".join(f"{run['p95_ms']:.2f}" for run in runs),
+    ]
+
+
+def _fps_range(runs: list[dict[str, Any]]) -> str:
+    low, high = (f"{pick(run['fps'] for run in runs):.2f}" for pick in (min, max))
+    return low if low == high else f"{low} to {high}"
+
+
+def release_baseline(plan_path: Path, candidate: str, out: Path | None) -> int:
+    """0 when every arm has its row, 1 when one is still pending. Without ``out`` only the inputs are checked."""
+    plan = load_baseline_plan(plan_path, candidate)
+    if out is None:
+        print(f"plan ready: {len(plan['arms'])} arm(s), {plan['runs']} accepted run(s) each; nothing was launched")
+        return 0
+    out = out.resolve()
+    if inside_tracked_checkout(out):
+        raise PerfAttributionError("--baseline-out: captures are private, so choose a folder outside a checkout",
+                                   "PLAN_INVALID")
+    results = [_measure_arm(arm, plan, candidate, out) for arm in plan["arms"]]
+    done = [(arm, result) for arm, result in zip(plan["arms"], results, strict=True)
+            if len(result["accepted"]) == plan["runs"]]
+    lines: list[str] = []
+    if done:
+        lines = _table(list(BASELINE_COLUMNS), [baseline_row(plan, arm, result, candidate) for arm, result in done])
+        lines += ["", "Release notes:", ""]
+        lines += [f"- {arm['game']}, {arm['mode']}: {_fps_range(result['accepted'])} game FPS over {plan['runs']} "
+                  "run(s) ([route, PC, settings and method](COMPATIBILITY.md#release-performance-baselines))."
+                  for arm, result in done]
+        print("\n".join(lines))
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "baseline.json").write_text(json.dumps({"candidate": candidate, "arms": results}, indent=2),
+                                       encoding="utf-8")
+    (out / "baseline.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for result in results:
+        if len(result["accepted"]) != plan["runs"]:
+            print(f"pending: {result['arm']}: {len(result['accepted'])} of {plan['runs']} runs accepted, so no row",
+                  file=sys.stderr)
+    return 0 if len(done) == len(results) else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Present cadence and cost attribution for one SR_PERF run, or a diff of two runs")
@@ -1048,8 +1465,24 @@ def main(argv: list[str] | None = None) -> int:
                         help="expected parent executable for launcher-started benchmarks")
     parser.add_argument("--flip-baseline", type=Path, metavar="FRAMES.csv",
                         help="compute guarded flip FPS and intervals from the same run's SR_PERF_FRAMES CSV")
+    parser.add_argument("--release-baseline", type=Path, metavar="PLAN.json",
+                        help="run the planned release baseline and print its table rows")
+    parser.add_argument("--candidate", metavar="COMMIT", help="full commit of the frozen release candidate")
+    parser.add_argument("--baseline-out", type=Path, metavar="FOLDER",
+                        help="private folder for the captures; without it the plan is checked and nothing is launched")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     args = parser.parse_args(argv)
+    if args.release_baseline is not None:
+        if args.candidate is None or any(value is not None for value in (args.perf, args.stderr, args.diff,
+                                                                         args.benchmark_evidence, args.flip_baseline)):
+            parser.error("--release-baseline needs --candidate and takes no single-run input")
+        try:
+            return release_baseline(args.release_baseline, args.candidate, args.baseline_out)
+        except PerfAttributionError as exc:
+            print(f"error: {exc.code}: {exc}", file=sys.stderr)
+            return 2
+    if args.candidate is not None or args.baseline_out is not None:
+        parser.error("--candidate and --baseline-out need --release-baseline")
     if args.diff is not None:
         if any(value is not None for value in (args.perf, args.stderr, args.benchmark_evidence,
                                                args.benchmark_runtime, args.benchmark_route,

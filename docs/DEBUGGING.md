@@ -322,6 +322,67 @@ p95 use the milliseconds between successive flips in that window, including time
 same-address redraws. The tool checks the CSV against the summary's frame counters and the
 ordered presents. It exits with status 2 and prints no report if the guard fails, pacing changes,
 the records disagree, a redraw cannot be matched uniquely or a window has no complete interval.
+It also refuses a run started with cheats on.
+
+#### The release baseline in one command (#2750)
+
+`--release-baseline` launches the runs, records their evidence and prints the finished table rows:
+
+```powershell
+python tools/perf_attribution.py --release-baseline <private plan.json> --candidate <full commit>   # checks only
+python tools/perf_attribution.py --release-baseline <private plan.json> --candidate <full commit> `
+    --baseline-out <private folder>
+```
+
+The first form checks the plan, the packages and the inputs, and launches nothing. The second runs each arm, a
+title in one mode, until the planned number of runs is accepted, in at most twice as many attempts. One
+unmeasured run comes first, so the caches are warm. If the job is interrupted, start the same command again: it
+keeps the finished runs. For a new candidate or a changed plan, use a new folder.
+
+The plan is private JSON. Relative paths start at the plan's folder. In `arguments` and `env`, `{package}` is the
+package folder and `{run}` the run's own folder, which starts as a copy of `seed`:
+
+```json
+{
+  "release": "v0.1.0",
+  "runs": 5,
+  "host": {"cpu": "...", "gpu": "...", "os": "...", "driver": "...", "display": "2560x1440 at 120 Hz",
+           "vsync": "on", "presentation": "fullscreen, sharp scaling, render scale 2"},
+  "arms": [{
+    "game": "Hot Shots Tennis: Get a Grip (USA)", "disc": "UCUS-98701 1.01",
+    "mode": "Authentic", "route": "fixed exhibition, first serve to third point",
+    "package": "packages/UCUS98701", "pad": "hst.route", "window": [12, 48],
+    "seed": "hst-start", "exit_at_vblank": 18000,
+    "arguments": ["--image", "{package}/<name>_image.bin", "<base>", "<run entry>", "none", "none", "--sched", "--gui"],
+    "env": {"PSP_ISO": "...", "SR_DATAROOT": "..."}, "timeout_seconds": 900
+  }]
+}
+```
+
+- An `Ace` arm also names its `timing_package`. The tool turns the package on for that arm and off for `Authentic`.
+- `window` is the route's first and last landmark, as step ordinals. Each must be a step that proves the landmark.
+- `exit_at_vblank` ends the run, because a finished route leaves the game running. Choose a VBlank safely after the
+  route's `ROUTE_OK` line. A route still running then is refused.
+- `host`, `game`, `disc`, `mode` and `route` are published in the row. Everything else stays private.
+- No inherited `SR_` or `NK_` variable reaches the run. The tool sets the measurement, pacing, cheat, replay and route
+  switches itself and refuses a plan that names one.
+
+A refused run is named on stderr and in `baseline.json`, and no number includes it. An arm without its planned
+runs gets no row, and the exit status is 1. The refusals:
+
+| Name | The run is refused because |
+| --- | --- |
+| `WRONG_BUILD` | The package was not built from the candidate commit by the candidate's own installed player, or its executable changed. Checked before anything starts. |
+| `CHEATS_ON` | It was started with cheats on, even if none applied. |
+| `WRONG_MODE`, `RENDER_FALLBACK` | Its log reports another timing package or Ace feature than planned, or a fallback renderer. |
+| `TRACE_INCOMPLETE` | The log or the frame file is cut short, malformed, or disagrees with the run's summary. |
+| `CLOCK_AMBIGUOUS` | Pacing changed, the clocks contradict each other, or a flip cannot be placed in the window. |
+| `HOST_NOT_IDLE` | Other programs used over 5% of the processor in a 5-second sample of the window, or it was not measured. |
+| `ROUTE_FAILED`, `WRONG_ROUTE`, `RUN_FAILED`, `PAUSED`, `NO_INTERVAL` | The route, the exit, a pause or the window itself disqualifies it. |
+| `CAPTURE_CHANGED`, `PLAN_CHANGED`, `NOT_COMPARABLE` | A saved run was edited, belongs to another plan, or repeats another run. |
+| `MEASUREMENT_REFUSED` | Another guard above failed. The message says which. |
+
+`PLAN_INVALID` stops the job before it starts.
 
 ### Measured overhead of the perf counters (#282)
 

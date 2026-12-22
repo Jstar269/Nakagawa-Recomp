@@ -11,15 +11,21 @@ runtime fails this module rather than silently changing what the report means.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -745,7 +751,7 @@ class TestBenchmarkWindows(_BenchmarkFixture):
         self.assertIn("successful route completion", run.stderr)
 
 
-class TestFlipBaseline(_BenchmarkFixture):
+class _FlipFixture(_BenchmarkFixture):
     def setUp(self) -> None:
         super().setUp()
         self.document["benchmark"].update(mode="load", planned=1, completed=1)
@@ -804,6 +810,8 @@ class TestFlipBaseline(_BenchmarkFixture):
         self.assertEqual(run.stdout, "")
         self.assertIn(reason, run.stderr)
 
+
+class TestFlipBaseline(_FlipFixture):
     def test_log_order_at_edges_and_same_address_redraw(self) -> None:
         # The first in-window present repeats the pre-window address. The redraw
         # at 9 contributes 10 ms to the next flip, but does not add a flip.
@@ -943,6 +951,286 @@ class TestFlipBaseline(_BenchmarkFixture):
         self.set_frames([(9, 1, "50.000"), (12, 3, "100.000")])
         self.assertEqual(self.analyze()["benchmark"]["guard"], "PASS")
         self.refused("no complete interval")
+
+
+class TestReleaseBaseline(_FlipFixture):
+    """The one-command job, with a fake runtime that writes the synthetic capture of _FlipFixture.
+
+    Each run's known answer: 3 flips in 100 ms is 30 FPS, a repeated address adds none, and the
+    intervals 30.001 and 40.000 ms give a 35.0005 ms median and a 40 ms p95.
+    """
+
+    COMMIT = "c" * 40
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.good_lines = ["BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none t_ns=5", *self.lines,
+                           "BOOT_EVENT phase=exit_at_vblank vblanks=900 (SR_EXIT_AT_VBLANK=900)"]
+        self.package = self.root / "package"
+        self.package.mkdir()
+        (self.package / "game.exe").write_bytes(b"synthetic runtime")
+        self.record: dict[str, Any] = {
+            "executable": {"path": "game.exe", "sha256": self.runtime_sha},
+            "runtime": {"source_commit": {"commit": self.COMMIT, "origin": "install-record", "reason": None}},
+        }
+        seed = self.root / "seed"
+        (seed / "memstick").mkdir(parents=True)
+        (seed / "memstick" / "save").write_text("start", encoding="utf-8")
+        self.arm: dict[str, Any] = {
+            "game": "Synthetic Tennis", "disc": "TEST-00001 1.01", "mode": "Authentic", "route": "three points",
+            "package": "package", "pad": "planned.route", "arguments": ["--root", "{run}/memstick", "{package}"],
+            "window": [2, 5], "exit_at_vblank": 900, "env": {"SR_WINDOW_HIDDEN": "1", "SR_DATAROOT": "{run}/memstick"},
+            "timeout_seconds": 60, "seed": "seed",
+        }
+        self.plan: dict[str, Any] = {
+            "release": "v0.1.0", "runs": 1, "arms": [self.arm],
+            "host": {"cpu": "CPU X", "gpu": "GPU Y", "os": "Windows 11", "driver": "driver 1.2",
+                     "display": "2560x1440 at 120 Hz", "vsync": "on", "presentation": "sharp scaling, scale 2"},
+        }
+        self.out = self.root / "captures"
+        self.launches: list[tuple[list[str], dict[str, str]]] = []
+        # One entry per launch: the changes to that run. The first launch is the unmeasured warm-up.
+        self.script: list[dict[str, Any]] = []
+
+    def fake_run(self, command: list[str], cwd: Path, env: dict[str, str], timeout: int) -> dict[str, Any]:
+        self.launches.append((command, env))
+        # Every run starts from the seed, not from what the last one left.
+        self.assertEqual((cwd / "memstick" / "save").read_text(encoding="utf-8"), "start")
+        (cwd / "memstick" / "save").write_text("played", encoding="utf-8")
+        change = self.script[len(self.launches) - 1] if len(self.launches) <= len(self.script) else {}
+        run_id = env["SR_PERF_RUN_ID"]
+        lines = [line.replace("run_id=test-1", f"run_id={run_id}") for line in change.get("lines", self.good_lines)]
+        (cwd / "stderr.log").write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+        self.document["benchmark"]["run_id"] = run_id
+        (cwd / "perf.json").write_text(json.dumps(self.document), encoding="utf-8")
+        csv = change.get("csv", self.frames.read_text(encoding="utf-8"))
+        (cwd / "frames.csv").write_text(csv, encoding="utf-8")
+        return {"pid": change.get("pid", 51), "exit_code": change.get("exit_code", 0),
+                "timed_out": change.get("timed_out", False), "elapsed_ns": 10_000_000_000,
+                "samples": change.get("samples", [(0, 5_000_000_000, 1.25), (5_000_000_000, 10_000_000_000, 0.5)])}
+
+    def job(self, *, check: bool = False) -> tuple[int, str, str]:
+        (self.package / "package.json").write_text(json.dumps(self.record), encoding="utf-8")
+        plan = self.root / "plan.json"
+        plan.write_text(json.dumps(self.plan), encoding="utf-8")
+        args = ["--release-baseline", str(plan), "--candidate", self.COMMIT]
+        out, err = io.StringIO(), io.StringIO()
+        with (mock.patch.object(perf_attribution, "_run_measured", self.fake_run),
+              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
+            status = perf_attribution.main(args if check else [*args, "--baseline-out", str(self.out)])
+        return status, out.getvalue(), err.getvalue()
+
+    def refuses(self, code: str, change: dict[str, Any]) -> None:
+        self.launches, self.script = [], [{}, change, change]
+        self.out = self.root / f"captures-{len(list(self.root.iterdir()))}"
+        status, out, err = self.job()
+        self.assertEqual((status, out), (1, ""), err)
+        self.assertIn(f"run-01: refused {code}: ", err)
+        self.assertIn("pending: ", err)
+
+    def test_exact_row_and_a_refused_run_stays_out_of_every_number(self) -> None:
+        # The end edge at 250 ms makes 3 flips in 150 ms: 20 FPS. The present after it comes later too.
+        slow = {"lines": [line.replace("wall_ns=200000000", "wall_ns=250000000") for line in self.good_lines],
+                "csv": self.frames.read_text(encoding="utf-8").replace("50.000", "150.000")}
+        # 3 flips in 90 ms would be 33.33 FPS; that run was on a busy PC.
+        busy = {"lines": [line.replace("wall_ns=100000000", "wall_ns=110000000") for line in self.good_lines],
+                "samples": [(0, 5_000_000_000, 5.1), (5_000_000_000, 10_000_000_000, 0.0)]}
+        self.plan["runs"] = 2
+        self.script = [{"lines": []}, {}, busy, slow]
+        status, out, err = self.job()
+        self.assertEqual(status, 0, err)
+        self.assertIn("run-02: refused HOST_NOT_IDLE: ", err)
+        self.assertEqual(len(self.launches), 4)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "| " + " | ".join(perf_attribution.BASELINE_COLUMNS) + " |")
+        self.assertEqual(lines[2], (
+            "| v0.1.0 (`cccccccccccc`) | Synthetic Tennis, TEST-00001 1.01 | Authentic | three points | CPU X; GPU Y; "
+            "Windows 11; driver 1.2; 2560x1440 at 120 Hz; VSync on; sharp scaling, scale 2; renderer gpu; hidden window | "
+            "other programs at most 1.2% of the CPU; warm (one unmeasured run first) | 2 of 3 | 20.00 to 30.00 | "
+            "35.00, 35.00 | 40.00, 40.00 |"))
+        self.assertIn("- Synthetic Tennis, Authentic: 20.00 to 30.00 game FPS over 2 run(s) ([route, PC,", out)
+        # The same command continues the job: nothing is launched again and the numbers are the same.
+        again = self.job()
+        self.assertEqual(len(self.launches), 4)
+        self.assertEqual(again, (status, out, err))
+
+    def test_the_run_gets_its_own_folder_and_no_inherited_switch(self) -> None:
+        with mock.patch.dict("os.environ", {"SR_CHEATS": "1", "SR_FPS_CAP": "30", "NK_INPUT_PROFILE": "x"}):
+            self.assertEqual(self.job()[0], 0)
+        command, env = self.launches[1]
+        run = str(self.out.resolve() / "test-00001-1-01-authentic" / "run-01")
+        self.assertEqual(command, [str((self.package / "game.exe").resolve()), "--root", f"{run}/memstick",
+                                   str(self.package.resolve())])
+        self.assertFalse({"SR_CHEATS", "SR_FPS_CAP", "NK_INPUT_PROFILE"} & env.keys())
+        self.assertEqual({key: env[key] for key in env if key.startswith("SR_") and key != "SR_PERF_RUN_ID"}, {
+            "SR_PERF": "1", "SR_PRESENT_TRACE": "1", "SR_PERF_JSON": str(Path(run) / "perf.json"),
+            "SR_PERF_FRAMES": str(Path(run) / "frames.csv"), "SR_PERF_WINDOWS": "2-5",
+            "SR_PADSCRIPT": str(self.route.resolve()), "SR_EXIT_AT_VBLANK": "900", "SR_NOVBPACE": "0",
+            "SR_EXPERIMENTAL_60HZ": "0", "SR_WINDOW_HIDDEN": "1", "SR_DATAROOT": f"{run}/memstick"})
+
+    def test_every_invalid_run_is_refused_by_name(self) -> None:
+        good = self.good_lines
+        begin = next(i for i, line in enumerate(good) if "edge=begin" in line)
+        end = next(i for i, line in enumerate(good) if "edge=end" in line)
+        csv = self.frames.read_text(encoding="utf-8")
+
+        def swap(index: int, old: str, new: str) -> dict[str, Any]:
+            self.assertIn(old, good[index])
+            return {"lines": [*good[:index], good[index].replace(old, new), *good[index + 1:]]}
+
+        def insert(index: int, *new: str) -> dict[str, Any]:
+            return {"lines": [*good[:index], *new, *good[index:]]}
+
+        cases: list[tuple[str, str, dict[str, Any]]] = [
+            ("cheats applied", "CHEATS_ON", insert(1, "CHEATS: cheats.ini: 1 on, 0 refused, 0 off, 0 for other discs")),
+            ("cheats asked for", "CHEATS_ON", insert(1, "CHEATS: on, but SR_CHEATS_FILE names no cheat file; ...")),
+            ("timing package on", "WRONG_MODE", insert(1, "BOOT_EVENT phase=timing_active package=pkg.60 t_ns=6")),
+            ("Ace on", "WRONG_MODE", insert(1, "ACE_MODE: on (tier=ace, af=16, text=on)")),
+            ("software fallback", "RENDER_FALLBACK", swap(0, "ge=gpu fallback=none", "ge=software fallback=software_ge")),
+            ("no renderer line", "MEASUREMENT_REFUSED", {"lines": good[1:]}),
+            ("log cut in the window", "TRACE_INCOMPLETE", {"lines": good[:end]}),
+            ("log cut after the window", "TRACE_INCOMPLETE", {"lines": good[:-3]}),
+            ("no route verdict", "ROUTE_FAILED", {"lines": good[:-2]}),
+            ("route failed", "ROUTE_FAILED", {"lines": [*good, "ROUTE_FAIL: step 6"]}),
+            ("a present is missing", "TRACE_INCOMPLETE", {"lines": [*good[:end - 1], *good[end:]]}),
+            ("frame rows cut", "TRACE_INCOMPLETE", {"csv": csv.rsplit("\n", 2)[0] + "\n"}),
+            ("frame row cut in half", "TRACE_INCOMPLETE", {"csv": csv[:-20]}),
+            ("fast-forward in the window", "CLOCK_AMBIGUOUS", swap(end, "clock_epoch=0", "clock_epoch=1")),
+            ("turbo", "CLOCK_AMBIGUOUS", swap(begin, "paced=1", "paced=0")),
+            ("clock ran backwards", "CLOCK_AMBIGUOUS", swap(end, "wall_ns=200000000", "wall_ns=100000000")),
+            ("frame times outside the window", "CLOCK_AMBIGUOUS", swap(end, "wall_ns=200000000", "wall_ns=150000000")),
+            ("first present may be a repeat", "CLOCK_AMBIGUOUS", {"lines": [*good[:begin - 1], *good[begin:]]}),
+            ("redraw could be either present", "CLOCK_AMBIGUOUS",
+             insert(good.index(present_line(10, BUF_A)), present_line(9, BUF_B))),
+            ("paused", "PAUSED", insert(begin + 1, *TestBenchmarkWindows.pause_log())),
+            ("other route steps", "WRONG_ROUTE", swap(end, "step=5", "step=4")),
+            ("crash", "RUN_FAILED", {"exit_code": 3}),
+            ("time limit", "RUN_FAILED", {"exit_code": 1, "timed_out": True}),
+            ("busy PC", "HOST_NOT_IDLE", {"samples": [(0, 5_000_000_000, 5.1)]}),
+            ("load not measured", "HOST_NOT_IDLE", {"samples": []}),
+            ("another process", "MEASUREMENT_REFUSED", {"pid": 52}),
+        ]
+        for name, code, change in cases:
+            with self.subTest(name):
+                self.refuses(code, change)
+        self.set_frames([(9, 1, "50.000"), (12, 3, "100.000")])
+        self.refuses("NO_INTERVAL", {"lines": [*good[:begin + 1], present_line(9, BUF_B), *good[end:]]})
+
+    def test_ace_needs_its_own_timing_package(self) -> None:
+        self.arm.update(mode="Ace", timing_package="pkg.60")
+        for line in ("BOOT_EVENT phase=timing_active package=pkg.61 t_ns=6", "ACE_MODE: on (tier=ace)"):
+            self.refuses("WRONG_MODE", {"lines": [line, *self.good_lines]})
+        self.good_lines.insert(1, "BOOT_EVENT phase=timing_active package=pkg.60 t_ns=6")
+        self.out, self.script = self.root / "ace", []
+        status, out, err = self.job()
+        self.assertEqual(status, 0, err)
+        self.assertIn("| Ace, `pkg.60` |", out)
+        self.assertEqual(self.launches[-1][1]["SR_EXPERIMENTAL_60HZ"], "1")
+
+    def test_another_build_is_refused_before_anything_starts(self) -> None:
+        source = self.record["runtime"]["source_commit"]
+        for change in ({"commit": "d" * 40}, {"commit": None}, {"origin": "git"}):
+            with self.subTest(change), mock.patch.dict(source, change):
+                status, out, err = self.job()
+                self.assertEqual((status, out), (2, ""))
+                self.assertIn("error: WRONG_BUILD: ", err)
+        (self.package / "game.exe").write_bytes(b"synthetic runtimE")
+        self.assertIn("WRONG_BUILD", self.job()[2])
+        self.assertEqual(self.launches, [])
+
+    def test_a_saved_run_of_another_candidate_plan_or_run_is_refused(self) -> None:
+        self.assertEqual(self.job()[0], 0)
+        run = next(self.out.glob("*/run-01"))
+        evidence = json.loads((run / "evidence.json").read_text(encoding="utf-8"))
+        shutil.copytree(run, run.parent / "run-02")
+        for key, value, code in (("operator_source_commit", "d" * 40, "WRONG_BUILD"),
+                                 ("plan_sha256", "0" * 64, "PLAN_CHANGED"),
+                                 ("present_trace_sha256", "0" * 64, "CAPTURE_CHANGED")):
+            with self.subTest(key):
+                (run / "evidence.json").write_text(json.dumps({**evidence, key: value}), encoding="utf-8")
+                self.assertIn(f"run-01: refused {code}: ", self.job()[2])
+        (run / "evidence.json").write_text(json.dumps(evidence), encoding="utf-8")
+        self.plan["runs"] = 2
+        self.assertIn("run-02: refused NOT_COMPARABLE: ", self.job()[2])
+
+    def test_the_check_reads_the_plan_and_launches_nothing(self) -> None:
+        status, out, _ = self.job(check=True)
+        self.assertEqual((status, self.launches), (0, []))
+        self.assertIn("nothing was launched", out)
+        for where, change in (
+                (self.plan, {"runs": 0}), (self.plan, {"extra": 1}), (self.plan["host"], {"cpu": "unknown"}),
+                (self.plan["host"], {"gpu": "a | b"}), (self.arm, {"route": "C:\\captures"}),
+                (self.arm, {"mode": "Ace"}), (self.arm, {"timing_package": "pkg.60"}), (self.arm, {"window": [5, 2]}),
+                (self.arm, {"exit_at_vblank": 0}),
+                (self.arm, {"env": {"SR_CHEATS": "1"}}), (self.arm, {"env": {"SR_DETERMINISTIC_CLOCK": "1"}}),
+                (self.arm, {"pad": "missing.route"}), (self.plan, {"arms": [self.arm, self.arm]})):
+            with self.subTest(change), mock.patch.dict(where, change):
+                status, out, err = self.job(check=True)
+                self.assertEqual((status, out), (2, ""))
+                self.assertIn("error: PLAN_INVALID: ", err)
+
+    def test_captures_never_go_into_a_checkout(self) -> None:
+        self.out = ROOT / "docs" / "captures"
+        with mock.patch.object(perf_attribution, "inside_tracked_checkout", return_value=True) as inside:
+            status, _, err = self.job()
+        inside.assert_called_once_with(self.out)
+        self.assertEqual((status, self.launches), (2, []))
+        self.assertIn("private", err)
+
+    def test_host_load_covers_the_window_only(self) -> None:
+        second = 1_000_000_000
+        scan = perf_attribution._Scan()
+        scan.benchmarks = [("PERF_LOAD", {"wall_ns": 12 * second}), ("PERF_LOAD", {"wall_ns": 18 * second})]
+        spans = [(at * second, (at + 5) * second) for at in range(0, 30, 5)]
+
+        def state(loads: list[float], skip: int = -1) -> str:
+            samples = [(*span, load) for i, (span, load) in enumerate(zip(spans, loads, strict=True)) if i != skip]
+            return cast("str", perf_attribution._host_observation({"elapsed_ns": 30 * second, "samples": samples},
+                                                                  scan)["state"])
+
+        # The samples from 10 s to 25 s count: the perf clock starts a little after the process.
+        self.assertEqual(state([90, 90, 5, 5, 5, 90]), "idle")
+        for index in (2, 3, 4):
+            loads = [0.0] * 6
+            loads[index] = 5.1
+            self.assertEqual(state(loads), "busy")
+        for skip in (2, 3):
+            self.assertEqual(state([0.0] * 6, skip), "unknown")
+
+    def test_real_process_is_timed_sampled_and_stopped(self) -> None:
+        with mock.patch.object(perf_attribution, "BASELINE_SAMPLE_SECONDS", 0.2):
+            run = perf_attribution._run_measured(
+                [sys.executable, "-c", "import sys, time; time.sleep(0.7); print('x', file=sys.stderr); sys.exit(3)"],
+                self.root, dict(os.environ), 60)
+            self.assertEqual((run["exit_code"], run["timed_out"]), (3, False))
+            self.assertEqual((self.root / "stderr.log").read_text(encoding="utf-8"), "x\n")
+            self.assertGreaterEqual(run["elapsed_ns"], 700_000_000)
+            samples = run["samples"]
+            self.assertGreaterEqual(len(samples), 2)
+            self.assertEqual(samples[0][0], 0)
+            self.assertTrue(all(a[1] == b[0] for a, b in pairwise(samples)))
+            self.assertTrue(all(0 <= load <= 100 for _, _, load in samples))
+            run = perf_attribution._run_measured([sys.executable, "-c", "import time; time.sleep(60)"],
+                                                 self.root, dict(os.environ), 1)
+        self.assertTrue(run["timed_out"])
+        self.assertNotEqual(run["exit_code"], 0)
+        self.assertLess(run["elapsed_ns"], 30_000_000_000)
+
+    def test_run_state_lines_are_the_ones_the_runtime_prints(self) -> None:
+        def text(path: str) -> str:
+            return (ROOT / path).read_text(encoding="utf-8")
+
+        timing = c_literal_run(text("src/rt/hle_route.c"), '"BOOT_EVENT phase=timing_active').replace("%s", "pkg.60")
+        self.assertEqual(perf_attribution.BOOT_STATE_PATTERN.match(timing)["package"], "pkg.60")
+        shape = '"BOOT_EVENT phase=render_path presenter='
+        path = c_literal_run(text("src/core/nk_shared_helpers.c"), shape) % ("vulkan", "gpu", "none", "", "")
+        self.assertEqual(perf_attribution.BOOT_STATE_PATTERN.match(path)["path"],
+                         "presenter=vulkan ge=gpu fallback=none")
+        self.assertIn('"ACE_MODE: on (tier=', text("src/rt/ace.c"))
+        cheats = text("src/rt/cheats.c")
+        body = cheats[cheats.index("void sr_cheats_init(void)"):cheats.index("void sr_cheats_vblank(void)")]
+        # Each way out of a run with cheats on says so on a CHEATS: line.
+        self.assertGreaterEqual(body.count('"CHEATS: '), 6)
 
 
 class TestCli(unittest.TestCase):
