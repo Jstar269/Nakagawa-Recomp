@@ -123,11 +123,10 @@
     "status": "unreviewed"
   },
   "0x08d98894": {
-    "classification": "controlled_unsupported",
-    "handler": "h_ControlledUnsupported",
+    "classification": "dedicated",
+    "handler": "h_NpDrmEdataSetupKey",
     "name": "sceNpDrmEdataSetupKey",
-    "refusal_error": "0x80020002",
-    "status": "controlled_unsupported"
+    "status": "partial"
   },
   "0x08fff7a0": {
     "classification": "dedicated",
@@ -572,6 +571,12 @@
     "classification": "dedicated",
     "handler": "h_HprmIsMicrophoneExist",
     "name": "sceHprmIsMicrophoneExist",
+    "status": "partial"
+  },
+  "0x219ef5cc": {
+    "classification": "dedicated",
+    "handler": "h_NpDrmEdataGetDataSize",
+    "name": "sceNpDrmEdataGetDataSize",
     "status": "partial"
   },
   "0x21ff80e4": {

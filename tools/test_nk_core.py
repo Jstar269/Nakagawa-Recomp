@@ -336,13 +336,15 @@ class NkCoreTests(unittest.TestCase):
             text: str = nk_cli._bringup_human_summary(report)
             return text
 
-        self.assertIn("--user-data-root", summary("EXECUTABLE_UNSUPPORTED"))
         decrypt = summary("GUEST_MODULE_DECRYPTION_REQUIRED")
         self.assertNotIn("does not decrypt", decrypt)
-        self.assertIn("--user-data-root", decrypt)
-        # Both name the flag that runs the disc check here, so the player is not needed.
-        self.assertIn("--decrypt-with-disc-check", summary("EXECUTABLE_UNSUPPORTED"))
-        self.assertIn("--decrypt-with-disc-check", decrypt)
+        # The disc check runs on every bring-up (#5127): neither asks for a switch or for the
+        # player, and both point at the refusal named above.
+        for text in (summary("EXECUTABLE_UNSUPPORTED"), decrypt):
+            self.assertNotIn("--decrypt-with-disc-check", text)
+            self.assertNotIn("open this disc in the player", text)
+            self.assertIn("named above", text)
+            self.assertIn("--user-data-root", text)
         running = summary("LAUNCH_TIMEOUT", reached_stage="launch",
                           presentation={"frame_submissions": 310})
         self.assertIn("still running", running)

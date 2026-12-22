@@ -1686,6 +1686,23 @@ def display_refusal(build_dir: Path) -> int:
         raise RuntimeError("a Vulkan window opened without reading its surface formats through the "
                            "title's wrap, so the route tested nothing")
     if reads == 0:
+        # NOT_RUN needs the runtime's own word that the Vulkan presenter did not start (#4724):
+        # its named line, a window event of another presenter (the GDI window on Windows, or no
+        # window elsewhere), and the clean exit of the run that followed. An exit before the
+        # presenter (a missing image, a crash, a failed start) is a failure, not such a host.
+        presenter_failed = "gui_init: SDL3/Vulkan init failed" in output
+        other_window = ("phase=window_unavailable" in events
+                        or "phase=window_ready backend=gdi" in events)
+        if not (presenter_failed and other_window):
+            sys.stderr.write(output + events)
+            raise RuntimeError(f"the display-refusal title exited {completed.returncode} without reading "
+                               "its surface formats, and without the line saying the Vulkan presenter "
+                               "did not start and a window event of another presenter, so no "
+                               "presenter was tried")
+        if completed.returncode != 0:
+            sys.stderr.write(output + events)
+            raise RuntimeError(f"the display-refusal title ran without a Vulkan window and then exited "
+                               f"{completed.returncode}, not 0")
         print("DISPLAY_SMOKE_DISPLAY_REFUSAL status=NOT_RUN reason=no_vulkan_device_or_window "
               f"exit={completed.returncode}")
         return 0
@@ -2822,6 +2839,12 @@ def anime4k_smoke(build_dir: Path) -> int:
                           both_keys=({"SR_PRESENT_UPSCALE": "fsr1"}, "fsr1+movie-anime4k"))
 
 
+def _native_player_build() -> Path:
+    """The release player `make player` writes."""
+    suffix = ".exe" if os.name == "nt" else ""
+    return ROOT / "build" / f"nakagawa_player{suffix}"
+
+
 def run_player(build_dir: Path) -> int:
     """Drive PLAY NOW through the native player without human input.
 
@@ -2829,8 +2852,7 @@ def run_player(build_dir: Path) -> int:
     the same ``--iso --launch-now`` route used by the UI. The player's child
     boot log is read from its sandboxed Local AppData cache while the guest runs.
     """
-    suffix = ".exe" if os.name == "nt" else ""
-    player_build = ROOT / "build" / f"nakagawa_player{suffix}"
+    player_build = _native_player_build()
     if not player_build.is_file():
         raise RuntimeError(f"native player not found: {player_build}")
 
@@ -2842,6 +2864,14 @@ def run_player(build_dir: Path) -> int:
         shutil.copy2(player_build, player)
         for runtime_dll in player_build.parent.glob("*.dll"):
             shutil.copy2(runtime_dll, player_dir / runtime_dll.name)
+        # The release player reads its UI fonts from beside itself and stops without them
+        # (LAUNCHER_UNAVAILABLE, #4878). The sandbox gets the bundle a player package carries,
+        # through the staging tools/stage_runtime_dlls.py uses for one.
+        tools = str(ROOT / "tools")
+        if tools not in sys.path:
+            sys.path.append(tools)
+        import stage_runtime_dlls
+        stage_runtime_dlls.stage_ui_font_assets(player_dir, repo_root=ROOT)
 
         local_app_data = sandbox / "localappdata"
         iso_path = sandbox / "display-smoke.iso"

@@ -533,15 +533,21 @@ bool nk_update_parse_releases(const NkUpdateTarget *target, const char *json, si
     if (!newest) return false;
     memset(newest, 0, sizeof(*newest));
     NkJsonNode *root = json ? nk_json_parse(json, length, parse_error, sizeof(parse_error)) : NULL;
-    if (!nk_json_is_array(root)) {
+    /* "releases/latest" answers with one release, a list request with an array of them: the
+       one release is read as a list of one, so every rule below holds for it too. An object
+       that names no tag is GitHub's error answer, not a release. */
+    const bool one_release = nk_json_is_object(root) && json_string(root, "tag_name") != NULL;
+    size_t count;
+    if (!one_release && !nk_json_is_array(root)) {
         set_error(error, "UPDATE_ANSWER_UNREADABLE", NK_UI_STR(UPDATE_TITLE_UNEXPECTED_ANSWER),
                   NK_UI_STR(UPDATE_ANSWER_UNREADABLE_BODY));
         nk_json_free(root);
         return false;
     }
+    count = one_release ? 1u : nk_json_array_count(root);
     memset(&best_version, 0, sizeof(best_version));
-    for (size_t i = 0; i < nk_json_array_count(root); i++) {
-        const NkJsonNode *release = nk_json_array_get(root, i);
+    for (size_t i = 0; i < count; i++) {
+        const NkJsonNode *release = one_release ? root : nk_json_array_get(root, i);
         bool draft = false;
         bool prerelease = false;
         NkSemver version;
@@ -558,7 +564,13 @@ bool nk_update_parse_releases(const NkUpdateTarget *target, const char *json, si
         /* The Early Release channel, the only one so far, whatever target->channel holds
            (update_check.h): a GitHub pre-release is a Nightly's, and by SemVer
            "0.1.1-20261225" is newer than "0.1.0", so a date-stamped name is skipped too. */
-        (void)nk_json_get_bool(nk_json_obj_get(release, "prerelease"), &prerelease);
+        /* GitHub always sends a boolean. Only false is a full release; any other value that is
+           present (null, a string, a number) is read as a pre-release, so an odd answer never
+           offers a Nightly (#5119). An entry without the field is a full release, as before. */
+        {
+            const NkJsonNode *flag = nk_json_obj_get(release, "prerelease");
+            if (flag && !nk_json_get_bool(flag, &prerelease)) prerelease = true;
+        }
         if (prerelease || nk_semver_is_date_stamped(&version)) continue;
         if (!best || nk_semver_compare(&version, &best_version) > 0) {
             best = release;
@@ -797,6 +809,26 @@ static void offline_error(NkUpdateError *error) {
               NK_UI_STR(UPDATE_OFFLINE_BODY));
 }
 
+/* A request the transport did not open: the host has no HTTPS client to send it with
+   (PACKAGE_HTTP_REFUSED_NO_CLIENT), or GitHub was not reached. The transport's own words, a
+   TLS failure's among them, go to detail for the developer log. */
+static void unopened_error(const PackageHttpResponse *response, NkUpdateError *error) {
+    if (response->refused && strcmp(response->refused, PACKAGE_HTTP_REFUSED_LOCAL_CURL) == 0) {
+        set_error(error, "UPDATE_TRANSPORT_MISSING", NK_UI_STR(UPDATE_TRANSPORT_LOCAL_CURL_TITLE),
+                  NK_UI_STR(UPDATE_TRANSPORT_LOCAL_CURL_BODY));
+        return;
+    }
+    if (response->refused && strcmp(response->refused, PACKAGE_HTTP_REFUSED_NO_CLIENT) == 0) {
+        set_error(error, "UPDATE_TRANSPORT_MISSING", NK_UI_STR(UPDATE_TRANSPORT_MISSING_TITLE),
+                  NK_UI_STR(UPDATE_TRANSPORT_MISSING_BODY));
+        return;
+    }
+    offline_error(error);
+    if (error && response->failure) {
+        snprintf(error->detail, sizeof(error->detail), "%s", response->failure);
+    }
+}
+
 static PackageHttpOpen resolve_transport(PackageHttpOpen transport, void **context) {
     static const PackageHttpOptions options = { NK_UPDATE_USER_AGENT, NULL };
     if (transport) return transport;
@@ -810,10 +842,11 @@ static bool unsupported(NkUpdateError *error) {
     return false;
 }
 
-/* Reads a whole answer of at most cap bytes into a NUL-terminated buffer. */
+/* Reads a whole answer of at most cap bytes into a NUL-terminated buffer. When the request
+   was answered with a status that is not 200, *refused_status (when given) is that status. */
 static bool fetch_text(PackageHttpOpen transport, void *context, const char *url,
                        const char *allowed_hosts, size_t cap, char **out, size_t *out_length,
-                       NkUpdateError *error) {
+                       int *refused_status, NkUpdateError *error) {
     PackageHttpResponse response;
     char *buffer = NULL;
     size_t capacity;
@@ -822,9 +855,11 @@ static bool fetch_text(PackageHttpOpen transport, void *context, const char *url
     *out = NULL;
     *out_length = 0;
     memset(&response, 0, sizeof(response));
+    if (refused_status) *refused_status = 0;
     if (!url_host_allowed(url, allowed_hosts)) return unexpected_release(error);
     if (!transport(context, url, allowed_hosts, &response)) {
-        offline_error(error);
+        if (refused_status) *refused_status = response.http_status;
+        unopened_error(&response, error);
         return false;
     }
     if (!response.final_url || !url_host_allowed(response.final_url, allowed_hosts) ||
@@ -899,6 +934,7 @@ bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      NkUpdateCheckResult *result, NkUpdateError *error) {
     char *json = NULL;
     size_t length = 0;
+    int status = 0;
     bool ok;
     clear_error(error);
     if (!result) return false;
@@ -911,7 +947,13 @@ bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
     transport = resolve_transport(transport, &transport_context);
     if (!transport) return unsupported(error);
     if (!fetch_text(transport, transport_context, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS,
-                    NK_UPDATE_MAX_RELEASES_BYTES, &json, &length, error)) {
+                    NK_UPDATE_MAX_RELEASES_BYTES, &json, &length, &status, error)) {
+        /* GitHub answers 404 while the repository has no full release. */
+        if (status == 404) {
+            set_error(error, "UPDATE_NO_RELEASES", NK_UI_STR(UPDATE_NO_RELEASES_TITLE),
+                      NK_UI_STR(UPDATE_NO_RELEASES_BODY));
+            if (error) error->detail[0] = '\0';
+        }
         return false;
     }
     ok = nk_update_parse_releases(target, json, length, &result->newest, error);
@@ -972,8 +1014,8 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     clear_error(error);
     if (out_zip_path && out_zip_path_size) out_zip_path[0] = '\0';
     if (!release || !downloads_dir || !out_zip_path || !release->has_zip) {
-        set_error(error, "UPDATE_NO_WINDOWS_ZIP", NK_UI_STR(UPDATE_NO_WINDOWS_ZIP_TITLE),
-                  NK_UI_STR(UPDATE_NO_WINDOWS_ZIP_BODY));
+        set_error(error, "UPDATE_NO_WINDOWS_ZIP", NK_UI_STR(UPDATE_NO_DOWNLOAD_TITLE),
+                  NK_UI_STR(UPDATE_NO_DOWNLOAD_BODY));
         return false;
     }
     /* Nothing is fetched that could not be checked: no keys, no checksum file or
@@ -987,18 +1029,18 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     if (!transport) return unsupported(error);
     if (!fetch_text(transport, transport_context, release->checksum_url,
                     NK_UPDATE_DOWNLOAD_HOSTS, NK_UPDATE_MAX_CHECKSUM_BYTES, &checksum,
-                    &checksum_length, error)) {
+                    &checksum_length, NULL, error)) {
         return false;
     }
     if (!fetch_text(transport, transport_context, release->signature_url,
                     NK_UPDATE_DOWNLOAD_HOSTS, NK_UPDATE_MAX_SIGNATURE_BYTES, &signature,
-                    &signature_length, error)) {
+                    &signature_length, NULL, error)) {
         free(checksum);
         return false;
     }
     if (!fetch_text(transport, transport_context, release->signature_pq_url,
                     NK_UPDATE_DOWNLOAD_HOSTS, NK_UPDATE_MAX_SIGNATURE_PQ_BYTES, &signature_pq,
-                    &signature_pq_length, error)) {
+                    &signature_pq_length, NULL, error)) {
         free(signature);
         free(checksum);
         return false;
@@ -1036,10 +1078,13 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
         download_error(code, message, downloads_dir, error);
         return false;
     }
-    /* Antivirus software may remove a file as soon as it is written. */
+    /* Antivirus software may remove a file as soon as it is written: on Windows the card
+       names Windows Security, elsewhere only what to do. */
     if (!nk_platform_file_exists(destination)) {
         set_error(error, "UPDATE_DOWNLOAD_REMOVED", NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_TITLE),
-                  NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_BODY));
+                  nk_platform_host_kind() == NK_HOST_WINDOWS
+                      ? NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_BODY)
+                      : NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_ELSEWHERE_BODY));
         return false;
     }
     snprintf(out_zip_path, out_zip_path_size, "%s", destination);
@@ -1316,6 +1361,11 @@ bool nk_update_install_supported(void) {
 #else
     return false;
 #endif
+}
+
+bool nk_update_download_supported(void) {
+    const NkHostKind host = nk_platform_host_kind();
+    return host == NK_HOST_WINDOWS || host == NK_HOST_LINUX;
 }
 
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,

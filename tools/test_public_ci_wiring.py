@@ -587,6 +587,55 @@ class PublicCiWiringTests(unittest.TestCase):
                 for named in ("gpu-timestamps", "interlock", "ge-first-bad-draw-selftest"):
                     self.assertIn(named, text)
 
+    def test_gpu_coherence_step_fails_unless_the_submit_batch_twin_leg_passes(self) -> None:
+        """#3993: the --twin native --scale 4 submit-batch leg prints a SKIP line and exits 0 when the device
+        refuses the host twin (or the twin is not running), and then checks none of the twin's passes. The
+        step failed only on a dst-read mutant's SKIP, so on such a device it stayed green. Hosted lavapipe
+        provides the twin, so the step now requires the leg's own PASS line, which the selftest prints
+        only after the twin recorded ops in the case; failing on the SKIP sentence alone would pass a log
+        with no twin line at all (review of #5210). The step runs here with the make run replaced by a
+        log of each kind."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        step = _named_step("\n".join(_ci_job_blocks()["native_tools"]), "Run GPU coherence selftest on lavapipe")
+        # xvfb-run stands for the whole make run: it prints the log the case names.
+        script = 'xvfb-run() { cat "$NK_TEST_MAKE_LOG"; }\n' + _step_script(step)
+        twin_pass = "gpu coherence selftest: PASS submit-batch twin=on twin_ops=201 scale=4\n"
+        # The SKIP kinds the recipe passes with status 0 and the step keeps green (docs/CI.md).
+        passed = ("SKIP gpu-coherence-selftest gpu-timestamps (exit 77: the GE queue has no timestamp queries)\n"
+                  "gpu coherence selftest: SKIP gpu-timestamps (the GE queue has no timestamp queries)\n")
+        refused = ("gpu coherence selftest: SKIP submit-batch: the host twin was requested (SR_GPU_TWIN_COLOR=native) "
+                   "but this device refused it; the twin's passes are not checked\n")
+        not_running = refused.replace("this device refused it", "it is not running")
+        cases = {
+            "the twin leg ran": (twin_pass + passed, 0, ""),
+            "the device refused the twin": (refused + passed, 1, "the submit-batch twin leg skipped on lavapipe"),
+            "the twin is not running": (not_running, 1, "the submit-batch twin leg skipped on lavapipe"),
+            "a dst-read mutant skipped": (twin_pass + "dst-read mutant 4: SKIP (exit 77)\n", 1,
+                                          "its kill was not proven"),
+            "no twin line at all": (passed, 1, "no submit-batch PASS line with the host twin on"),
+            "the twin recorded no op": (twin_pass.replace("twin_ops=201", "twin_ops=0") + passed, 1,
+                                        "no submit-batch PASS line with the host twin on"),
+            "the twin ran at another scale": (twin_pass.replace("scale=4", "scale=1") + passed, 1,
+                                              "no submit-batch PASS line with the host twin on"),
+            "the line is not at the start": ("make: " + twin_pass + passed, 1,
+                                             "no submit-batch PASS line with the host twin on"),
+        }
+        # The scale the step requires is the one the recipe runs the twin leg at.
+        recipe = (ROOT / "mk" / "selftests.mk").read_text(encoding="utf-8")
+        self.assertIn("$(GPU_COHERENCE_RUN) --validation --twin native --scale 4 --case submit-batch\n", recipe)
+        for name, (log, status, message) in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory(prefix="gpu coherence ") as tmp:
+                make_log = Path(tmp) / "make.log"
+                make_log.write_text(log, encoding="utf-8")
+                env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "NK_LAVAPIPE_ICD": "/icd.json",
+                       "NK_TEST_MAKE_LOG": _bash_path(make_log)}
+                done = subprocess.run([bash, "--noprofile", "--norc", "-e", "-c", script], env=env,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, status, done.stdout + done.stderr)
+                self.assertIn(message, done.stderr)
+
     def test_lavapipe_is_found_once_per_job_and_every_vulkan_step_selects_it(self) -> None:
         """The find / fail-if-missing / export block was pasted into seven steps.
 
@@ -1357,9 +1406,9 @@ _WINDOWS_INSTALLER_STEPS = {
 # runtime-object compile gate.
 _WINDOWS_EVERY_PART = (
     "Check out repository",
-    "Set up Windows CPython 3.15.2",
+    "Set up Windows CPython 3.15.3",
     "Set up MSYS2 UCRT64",
-    "Pin the Windows Python toolchain (CPython 3.15.2)",
+    "Pin the Windows Python toolchain (CPython 3.15.3)",
     "Verify default and override compiler resolution",
     "Compute the persisted compiler cache key",
     "Restore the persisted compiler cache",
@@ -1729,15 +1778,15 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertIn(".PHONY: $(PUBLIC_TARGETS) $(INTERNAL_TARGETS)", targets)
 
     def test_windows_runtime_pins_windows_cpython_315_for_tools_and_make(self) -> None:
-        setup_name = "Set up Windows CPython 3.15.2"
+        setup_name = "Set up Windows CPython 3.15.3"
         setup = "\n".join(_required(self.steps[setup_name], f"workflow step {setup_name!r} is missing"))
-        self.assertIn('python-version: "3.15.2"', setup)
-        pin_name = "Pin the Windows Python toolchain (CPython 3.15.2)"
+        self.assertIn('python-version: "3.15.3"', setup)
+        pin_name = "Pin the Windows Python toolchain (CPython 3.15.3)"
         pin = "\n".join(_required(self.steps[pin_name], f"workflow step {pin_name!r} is missing"))
         self.assertIn("shell: pwsh", pin)
         self.assertIn("steps.windows-cpython.outputs.python-path", pin)
         self.assertIn('"PYTHON=$pythonPath`n"', pin)
-        self.assertIn("MSYS2 still ships Python 3.14.8", "\n".join(self.block))
+        self.assertIn("MSYS2 still ships Python 3.14.11", "\n".join(self.block))
         self.assertIn('cygpath -u "$PYTHON"', "\n".join(self.block))
 
     def test_native_core_tests_find_git_for_the_git_clean_check(self) -> None:
@@ -2006,6 +2055,8 @@ _NATIVE_SERIAL_GATES = {
         'python tools/shader_embed.py verify --shader-set psp --recompile --glslc "$sdk_dir/1.4.363.0/x86_64/bin/glslc"',
     "Configure, build, and test CMake Linux player": 'ctest --test-dir "$player_build" --output-on-failure',
     "Build the CMake Linux Release configuration": "-DBUILD_PLAYER=ON -DCMAKE_BUILD_TYPE=Release",
+    "Build the CMake Linux player against the bootstrapped SDL3":
+        'cmake --build "$bootstrap_build" --parallel 2 --target SDL3-shared nakagawa_player',
     "Run the pinned gu-cube player smoke":
         "python -m unittest -v tools.test_homebrew_corpus.CorpusRuntimeSmokeTests.test_gu_cube_runtime_smoke",
     "Build and run the Linux showcase headlessly": "make CC=gcc showcase-linux",
@@ -2154,6 +2205,35 @@ class NativeToolsPartitionTests(unittest.TestCase):
         self.assertNotIn("nakagawa-cmake-player", step)
         for prerequisite in ("Install the pinned SDL3 into the Linux prefix",
                              "Install and verify pinned SDL3_ttf and shaping libraries"):
+            self.assertLess(self.names.index(prerequisite), self.names.index(name))
+
+    def test_the_player_builds_against_the_sdl3_the_bootstrap_downloads(self) -> None:
+        """#4118: no hosted job configured NK_BOOTSTRAP_SDL3=ON, so the next change that lets the
+        project's -Werror reach the bootstrapped SDL3's sources again (#3614) would be found by a user.
+        The player part builds that SDL3 and the player in a tree of their own. The pinned SDL3 and
+        SDL3_ttf this job installs would be found first, so both lookups are turned off, the configure
+        must report the bootstrap, and the build names the bootstrapped library's target."""
+        name = "Build the CMake Linux player against the bootstrapped SDL3"
+        self.assertEqual(self.part_of(name), "player")
+        raw = _required(self.steps[name], f"missing {name!r}")
+        self.assertEqual([line.strip() for line in raw if line.strip().startswith("if:")],
+                         ["if: matrix.part == 'player'"])
+        step = "\n".join(line.strip() for line in raw)
+        for required in ("set -euo pipefail", 'bootstrap_build="$RUNNER_TEMP/nakagawa-cmake-bootstrap-sdl3"',
+                         'cmake -S . -B "$bootstrap_build" -G Ninja',
+                         "-DCMAKE_C_COMPILER=gcc -DBUILD_PLAYER=ON -DNK_BOOTSTRAP_SDL3=ON",
+                         "-DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON -DCMAKE_DISABLE_FIND_PACKAGE_SDL3_ttf=ON",
+                         'cmake --build "$bootstrap_build" --parallel 2 --target SDL3-shared nakagawa_player'):
+            self.assertIn(required, step)
+        self.assertNotIn("CMAKE_PREFIX_PATH", step)
+        self.assertNotIn("continue-on-error", step)
+        # The configure says it bootstraps the version CMakeLists.txt pins, and the step requires that line.
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        pinned = _matched(re.search(r'bootstrapping pinned official release SDL3 ([0-9.]+)"', cmake)).group(1)
+        self.assertIn(f'grep -Fq "bootstrapping pinned official release SDL3 {pinned}"', step)
+        self.assertLess(step.index("bootstrapping pinned official release SDL3"), step.index("cmake --build"))
+        for prerequisite in ("Install the pinned SDL3 into the Linux prefix",
+                             "Build the CMake Linux Release configuration"):
             self.assertLess(self.names.index(prerequisite), self.names.index(name))
 
     def test_every_serial_gate_runs_in_exactly_one_declared_part_with_its_command(self) -> None:
@@ -2407,7 +2487,8 @@ class AndroidBuildWiringTests(unittest.TestCase):
 
     def test_job_builds_and_checks_the_showcase_for_arm64(self) -> None:
         """#3444 stage 1: the job compiles the showcase packages' generated C for
-        aarch64-linux-android with the NDK Clang at the app's minimum API, against the SDL3 the
+        aarch64-linux-android with the NDK Clang at the API level a title library links for
+        (tools/nk_cli.py ANDROID_TITLE_API, no higher than the app's minSdk), against the SDL3 the
         APK just built, and requires tools/test_android_build.py's library checks to run."""
         block = _ci_job_blocks()["android_build"]
         names = ["Build the Android launcher APK for arm64-v8a",
@@ -2426,12 +2507,17 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertEqual(pspdev("android_build"), pspdev("native_tools"))
         python = "\n".join(_required(_ci_step(block, "Set up Python"), "Set up Python"))
         self.assertRegex(python, r"uses: actions/setup-python@[0-9a-f]{40} # v\d")
-        min_sdk = _matched(re.search(r"minSdk\s*=\s*(\d+)", self.gradle)).group(1)
+        min_sdk = int(_matched(re.search(r"minSdk\s*=\s*(\d+)", self.gradle)).group(1))
+        nk_cli = (ROOT / "tools" / "nk_cli.py").read_text(encoding="utf-8")
+        title_api = int(_matched(re.search(r"(?m)^ANDROID_TITLE_API = (\d+)\b", nk_cli)).group(1))
+        # A title library built for a higher API than the app's minimum would not load on every
+        # device the app installs on.
+        self.assertLessEqual(title_api, min_sdk)
         build = "\n".join(_required(_ci_step(block, "Build the showcase packages for arm64 Android"),
                                     "showcase build step"))
         self.assertIn("tests/fixtures/showcase/showcase.py build-prx --out-dir", build)
         self.assertIn("tests/fixtures/showcase/showcase.py build --target android --prebuilt-prx-dir", build)
-        self.assertIn(f"bin/aarch64-linux-android{min_sdk}-clang", build)
+        self.assertIn(f"bin/aarch64-linux-android{title_api}-clang", build)
         self.assertIn('"$ANDROID_HOME/ndk/$ndk_version/', build)
         self.assertIn(f'ndk_version={self._pinned()["ndk"]}', build)
         # The SDL3 the packages link against is the APK's own, with the headers Gradle fetched.
@@ -2442,8 +2528,70 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertIn('NK_ANDROID_SHOWCASE_REQUIRED: "1"', check)
         for variable in ("NK_ANDROID_SHOWCASE_DEMO_ROOT", "ANDROID_SDL3_LIBDIR", "NK_ANDROID_NDK_STUB_DIR"):
             self.assertIn(f"{variable}=", check)
-        self.assertIn(f"sysroot/usr/lib/aarch64-linux-android/{min_sdk}", check)
+        self.assertIn(f"sysroot/usr/lib/aarch64-linux-android/{title_api}", check)
         self.assertIn("-m unittest -v tools.test_android_build.AndroidShowcaseBuildTests", check)
+
+    APK_STEPS: ClassVar[dict[str, str]] = {
+        # #4644: the APK licence-text check, and #4977: the Build for Android export route.
+        "Check the licence texts in the debug APK": "AndroidApkLicenceTextTests",
+        "Run the Build for Android export route": "AndroidPackageExportRouteTests",
+    }
+
+    def test_job_runs_the_licence_check_and_the_export_route_on_the_apk_it_built(self) -> None:
+        """#4644, #4977: both tests reported NOT_RUN in every hosted run, because no job named an APK.
+        The job now runs each on the APK it built, after the showcase check, required: a missing input
+        fails the test, and the step passes only on unittest's bare OK, so no skip is reported green."""
+        block = _ci_job_blocks()["android_build"]
+        text = "\n".join(block)
+        positions = [_ci_step_index(block, name) for name in
+                     ("Build the Android launcher APK for arm64-v8a", "Check the showcase title libraries",
+                      *self.APK_STEPS)]
+        self.assertEqual(positions, sorted(positions))
+        apk = 'NK_ANDROID_EXPORT_APK="$GITHUB_WORKSPACE/android/app/build/outputs/apk/debug/app-debug.apk"'
+        self.assertIn("path: android/app/build/outputs/apk/debug/app-debug.apk", text)
+        for name, test_class in self.APK_STEPS.items():
+            with self.subTest(step=name):
+                step = _named_step(text, name)
+                fields = _step_fields(step)
+                self.assertNotIn("if", fields)
+                self.assertNotIn("continue-on-error", fields)
+                self.assertIn('NK_ANDROID_EXPORT_REQUIRED: "1"', step)
+                script = _step_script(step)
+                self.assertIn("set -euo pipefail", script)
+                self.assertIn(apk, script)
+                self.assertIn(f"python3 -m unittest -v tools.test_android_build.{test_class} 2>&1 | tee", script)
+        licence = _step_script(_named_step(text, "Check the licence texts in the debug APK"))
+        # The SDL3_ttf texts are checked byte for byte against the checkout Gradle fetched.
+        self.assertIn('"-Pnk.depsDir=$RUNNER_TEMP/android-deps"', self.job)
+        self.assertIn('NK_ANDROID_DEPS_DIR="$RUNNER_TEMP/android-deps"', licence)
+        export = _step_script(_named_step(text, "Run the Build for Android export route"))
+        # The pinned NDK, not the runner image's ANDROID_NDK_HOME, which the build would look at first.
+        self.assertIn(f'ndk_version={self._pinned()["ndk"]}', export)
+        self.assertIn('ndk="$ANDROID_HOME/ndk/$ndk_version"', export)
+        self.assertIn('ANDROID_NDK_HOME="$ndk" ANDROID_NDK_ROOT="$ndk"', export)
+        self.assertIn('ANDROID_SDL3_INCLUDE="$RUNNER_TEMP/android-deps/SDL/include"', export)
+
+    def test_the_apk_steps_pass_only_on_a_bare_ok(self) -> None:
+        """Each APK step runs with python3 replaced by unittest's last line for each outcome: a skip that
+        reached the end anyway, a failure or an error fails the step, and only a bare OK passes."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        text = "\n".join(_ci_job_blocks()["android_build"])
+        outcomes = {"OK": 0, "OK (skipped=1)": 1, "FAILED (failures=1)": 1, "FAILED (errors=1)": 1}
+        for name in self.APK_STEPS:
+            script = _step_script(_named_step(text, name))
+            for last, status in outcomes.items():
+                with self.subTest(step=name, last=last), tempfile.TemporaryDirectory(prefix="apk step ") as tmp:
+                    failed = last.startswith("FAILED")
+                    stub = f'python3() {{ printf "Ran 1 test\\n\\n%s\\n" "{last}"; return {int(failed)}; }}\n'
+                    env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "GITHUB_WORKSPACE": _bash_path(tmp),
+                           "ANDROID_HOME": _bash_path(tmp)}
+                    done = subprocess.run([bash, "--noprofile", "--norc", "-e", "-c", stub + script], env=env,
+                                          capture_output=True, text=True, timeout=60)
+                    self.assertEqual(done.returncode, status, done.stdout + done.stderr)
+                    if last == "OK (skipped=1)":
+                        self.assertIn("must run without a skip", done.stderr)
 
     def test_ci_required_reads_the_android_build(self) -> None:
         required_job = "\n".join(_ci_job_blocks()["ci_required"])
@@ -3507,7 +3655,7 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertEqual(export.count('echo "a publication gate failed before the candidate audit ran" >&2'), 3)
         job = "\n".join(self.blocks["public_export"])
         self.assertIn("fetch-depth: 0", job)
-        self.assertIn('python-version: "3.15.2"', job)
+        self.assertIn('python-version: "3.15.3"', job)
 
     def test_public_export_job_is_ungated_by_path(self) -> None:
         block = self.blocks["public_export"]
@@ -3564,7 +3712,7 @@ class PublicExportJobTests(unittest.TestCase):
         checkout = [line.strip() for line in _ci_step(block, "Check out repository") or [] if line.strip()]
         self.assertEqual(checkout[-2:], ["with:", "persist-credentials: false"])
         self.assertNotIn("fetch-depth: 0", "\n".join(block))
-        self.assertIn('          python-version: "3.15.2"', _ci_step(block, "Set up Python") or [])
+        self.assertIn('          python-version: "3.15.3"', _ci_step(block, "Set up Python") or [])
         # The same runner as public_export: the classifier's 26.04 choice.
         self.assertIn(f"    runs-on: {SELF_HOSTED_RUNS_ON_2604}", block)
         self.assertNotIn("security_publication", "\n".join(block))
@@ -3848,6 +3996,7 @@ class CoverageWiringTests(unittest.TestCase):
             "clang sanitizer builds; native-core-tests measures the same harness",
         "Configure, build, and test CMake Linux player": "an end-to-end player route",
         "Build the CMake Linux Release configuration": "compiles only",
+        "Build the CMake Linux player against the bootstrapped SDL3": "compiles only",
         "Run the pinned gu-cube player smoke": "an end-to-end player route",
         "Build and run the Linux showcase headlessly": "an end-to-end player route",
         "Build and run the profile-zero production route on Linux": "an end-to-end route",
@@ -5007,7 +5156,7 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         install_name = "Install SDL3 from the Windows prerequisite lock"
         install_index = _ci_step_index(job, install_name)
         self.assertLess(_ci_step_index(job, setup_name), install_index)
-        self.assertLess(_ci_step_index(job, "Pin the Windows Python toolchain (CPython 3.15.2)"), install_index)
+        self.assertLess(_ci_step_index(job, "Pin the Windows Python toolchain (CPython 3.15.3)"), install_index)
         self.assertLess(install_index, _ci_step_index(job, "Build the candidate player and synthetic smoke binaries"))
         setup = _named_step("\n".join(job), setup_name)
         fields = _step_fields(setup)
@@ -5886,6 +6035,74 @@ class AptInstallHelperTests(unittest.TestCase):
         self.assertIn(f"{invocation} build-essential", native_text)
         self.assertIn("libc6-dev-i386", native_text)
         self.assertIn("set -euo pipefail", native_text)
+
+    # A line that runs apt itself, outside a comment: apt-get, or apt with an install or index command.
+    _APT_RUN = re.compile(r"(?m)^[^#\n]*(\bapt-get\b|\bapt\s+(-\S+\s+)*(install|update|upgrade|full-upgrade)\b)")
+
+    @staticmethod
+    def _without_the_helper(text: str) -> str:
+        """The file with the workflow-level NK_APT_INSTALL body taken out: that body is the one place that
+        runs apt-get."""
+        lines = text.splitlines()
+        if "  NK_APT_INSTALL: |" not in lines:
+            return text
+        start = lines.index("  NK_APT_INSTALL: |")
+        end = start + 1
+        while end < len(lines) and (not lines[end].strip() or lines[end].startswith("    ")):
+            end += 1
+        return "\n".join(lines[:start] + lines[end:])
+
+    def test_no_workflow_runs_apt_outside_the_helper(self) -> None:
+        """#4590: the Linux candidate build in provenance-attestation.yml ran apt-get itself, so a slow or
+        failing default mirror failed the release attestation where ci.yml moves on to another mirror. The
+        check used to read ci.yml only; it now reads every workflow and action."""
+        for sample in ("          sudo timeout 900 apt-get install -y --no-install-recommends \\",
+                       "          sudo timeout 300 apt-get update",
+                       "          sudo apt-get install -y --no-install-recommends minisign > /dev/null",
+                       "          sudo apt install -y xvfb", "      run: sudo apt -qq update"):
+            with self.subTest(sample=sample):
+                self.assertRegex(sample, self._APT_RUN)
+        for sample in ("          # apt-get update fails when any source fails", 'bash -c "$NK_APT_INSTALL" nk-apt-install x',
+                       "| sudo tee /etc/apt/apt.conf.d/80-ci-apt-cache >/dev/null"):
+            with self.subTest(sample=sample):
+                self.assertNotRegex(sample, self._APT_RUN)
+        files = sorted((ROOT / ".github").rglob("*.yml")) + sorted((ROOT / ".github").rglob("*.yaml"))
+        self.assertIn(ROOT / ".github" / "workflows" / "provenance-attestation.yml", files)
+        for path in files:
+            with self.subTest(file=path.relative_to(ROOT).as_posix()):
+                self.assertIsNone(self._APT_RUN.search(self._without_the_helper(path.read_text(encoding="utf-8"))))
+
+    def test_every_workflow_that_calls_the_helper_carries_ci_yml_s_copy(self) -> None:
+        """A second copy of the helper is ci.yml's, byte for byte, with the same mirror list, so a fix to
+        one cannot leave the other behind."""
+        invocation = 'bash -c "$NK_APT_INSTALL" nk-apt-install'
+        callers = [path.name for path in sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+                   if invocation in _uncommented(path.read_text(encoding="utf-8"))]
+        self.assertIn("ci.yml", callers)
+        self.assertIn("provenance-attestation.yml", callers)
+        for name in callers:
+            for key in ("NK_APT_INSTALL", "NK_APT_MIRRORS"):
+                with self.subTest(workflow=name, key=key):
+                    self.assertEqual(_workflow_env_value(name, key), _workflow_env_value("ci.yml", key))
+
+    def test_the_linux_candidate_build_installs_through_the_helper(self) -> None:
+        """#4590: the release's Linux bundle installs its build packages the way ci.yml does."""
+        job = _workflow_job_blocks("provenance-attestation.yml")["candidate_linux_binary_l2"]
+        step = _ci_step(job, "Install the build tools and the desktop development packages")
+        assert step is not None
+        text = "\n".join(step)
+        command = " ".join(line.strip().rstrip("\\").strip() for line in _uncommented(text).splitlines())
+        self.assertIn('bash -c "$NK_APT_INSTALL" nk-apt-install --no-install-recommends build-essential cmake', command)
+        # The packages that decide the SDL3 build's desktop backends (#4055) are all still named.
+        for package in ("libwayland-dev", "libdecor-0-dev", "libpipewire-0.3-dev", "libpulse-dev", "libasound2-dev",
+                        "libudev-dev", "libdbus-1-dev", "libibus-1.0-dev", "libxkbcommon-dev", "libvulkan-dev"):
+            with self.subTest(package=package):
+                self.assertIn(f" {package}", command)
+        self.assertIn("set -euo pipefail", text)
+        self.assertNotIn("continue-on-error", text)
+        # The step's own limit, like the native install's in ci.yml, ends a hung unpack that the
+        # helper's attempts do not bound.
+        self.assertIn("timeout-minutes: 30", text)
 
 
 class Gcc16CanaryWiringTests(unittest.TestCase):
@@ -7190,7 +7407,8 @@ class CodeqlJavaLegTests(unittest.TestCase):
         names = [line.strip()[len("- name: "):] for line in self.analyze if line.strip().startswith("- name: ")]
         self.assertEqual(
             names[: names.index("Initialize CodeQL") + 1],
-            ["Check out trusted default branch", "Download materialized source data", self.STEP, "Initialize CodeQL"],
+            ["Check out trusted default branch", "Download materialized source data", CodeqlOneCopyTests.STEP,
+             self.STEP, "Initialize CodeQL"],
         )
 
     def test_only_the_candidates_java_sources_and_android_manifests_are_left(self) -> None:
@@ -7469,6 +7687,144 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
 
     def test_reserved_provenance_context_is_not_named_here(self) -> None:
         self.assertNotIn("Trusted provenance attestation", self.text)
+
+
+class CodeqlOneCopyTests(unittest.TestCase):
+    """The C/C++ and Python legs analyse the candidate's copy alone, not the default-branch checkout beside it.
+
+    With build-mode none these extractors index the job's whole working directory, not only
+    the source root. The analyze job checks out the default branch there and downloads the
+    candidate's copy into codeql-source/, so the dispatched run 50521624738 indexed every
+    C/C++ file and Python module twice, and a candidate source could be analysed against the
+    checkout's copy of a header (#5132). Before CodeQL starts, these legs must leave only the
+    checkout's .git and the candidate's copy.
+    """
+
+    STEP = "Leave only the candidate's copy in the working directory"
+    #: What the default-branch checkout tracks in this sample.
+    CHECKOUT = (
+        ".github/workflows/codeql.yml",
+        "Makefile",
+        "src/core/nk_a.c",
+        "src/core/nk_a.h",
+        "tools/ci_paths.py",
+    )
+
+    def setUp(self) -> None:
+        self.analyze = _workflow_job_blocks("codeql.yml")["analyze"]
+
+    def _step(self) -> list[str]:
+        step = _ci_step(self.analyze, self.STEP)
+        self.assertIsNotNone(step, "the C/C++ and Python legs must empty the checkout before CodeQL starts")
+        assert step is not None
+        return step
+
+    def _run(self, copy: Sequence[str] | None, *, untracked: Sequence[str] = (),
+             ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """Run the step's own script where the job runs it; return what it left there.
+
+        The working directory is a checkout that tracks ``CHECKOUT``, holding ``copy`` under
+        codeql-source/ (no such directory when it is None) and ``untracked`` beside it,
+        neither known to git.
+        """
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        script = _step_script("\n".join(self._step()))
+        # No variable of an enclosing git command (a hook runs these tests) may point this
+        # run at another repository.
+        env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+        env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
+        # Git for Windows' bash rewrites an argument that starts with "/" into a Windows path;
+        # the hosted bash passes the sparse pattern to git as written.
+        env.update({"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "work"
+            root.mkdir()
+            env["GIT_CEILING_DIRECTORIES"] = _bash_path(temporary)
+
+            def write(relative: str) -> None:
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("x\n", encoding="utf-8")
+
+            def git(*args: str) -> str:
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                       "-c", "commit.gpgsign=false", *args], cwd=root, env=env, check=True,
+                                      capture_output=True, text=True).stdout.strip()
+
+            git("init", "-q", "-b", "main")
+            for relative in self.CHECKOUT:
+                write(relative)
+            git("add", "-A")
+            git("commit", "-q", "-m", "the default branch")
+            head = git("rev-parse", "HEAD")
+            for relative in untracked:
+                write(relative)
+            if copy is not None:
+                (root / "codeql-source").mkdir()
+                for relative in copy:
+                    write(f"codeql-source/{relative}")
+            step = Path(temporary) / "step.sh"
+            step.write_text(script, encoding="utf-8", newline="\n")
+            done = subprocess.run([bash, _bash_path(step)], cwd=root, env=env, capture_output=True, text=True,
+                                  encoding="utf-8", timeout=120, check=False)
+            left = sorted(path.relative_to(root).as_posix() + ("/" if path.is_dir() else "")
+                          for path in root.rglob("*") if ".git" not in path.relative_to(root).parts[:1])
+            # The analysis reads the commit from the checkout's .git, so it must stay whole.
+            self.assertEqual(git("rev-parse", "HEAD"), head, "the checkout's .git must stay")
+            return done, left
+
+    def test_the_c_cpp_and_python_legs_empty_the_checkout_before_codeql_starts(self) -> None:
+        # The actions leg is left out: its extractor reads .github/workflows/ at the top of
+        # the working directory only, so without the checkout it would find no workflow.
+        step = "\n".join(self._step())
+        self.assertIn("        if: ${{ matrix.language == 'c-cpp' || matrix.language == 'python' }}", step)
+        names = [line.strip()[len("- name: "):] for line in self.analyze if line.strip().startswith("- name: ")]
+        self.assertLess(names.index("Download materialized source data"), names.index(self.STEP))
+        self.assertLess(names.index(self.STEP), names.index("Initialize CodeQL"))
+
+    def test_only_the_checkouts_git_and_the_candidates_copy_are_left(self) -> None:
+        done, left = self._run(["src/core/nk_a.c", "src/core/nk_a.h", "src/core/nk_b.c", "tools/ci_paths.py",
+                                ".github/workflows/codeql.yml"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # Every file of the copy stays, and nothing of the checkout is left beside it.
+        self.assertEqual(
+            left,
+            [
+                "codeql-source/",
+                "codeql-source/.github/",
+                "codeql-source/.github/workflows/",
+                "codeql-source/.github/workflows/codeql.yml",
+                "codeql-source/src/",
+                "codeql-source/src/core/",
+                "codeql-source/src/core/nk_a.c",
+                "codeql-source/src/core/nk_a.h",
+                "codeql-source/src/core/nk_b.c",
+                "codeql-source/tools/",
+                "codeql-source/tools/ci_paths.py",
+            ],
+        )
+
+    def test_a_missing_copy_fails_the_leg(self) -> None:
+        done, _ = self._run(None)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the materialized source directory is missing", done.stderr)
+
+    def test_an_empty_copy_fails_the_leg(self) -> None:
+        # Once the checkout is out of the way, an empty copy would leave CodeQL nothing at all.
+        done, left = self._run([])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the materialized source directory is empty", done.stderr)
+        self.assertEqual(left, ["codeql-source/"])
+
+    def test_a_file_the_checkout_does_not_track_fails_the_leg(self) -> None:
+        # A leftover of an earlier job on a runner that keeps its working directory: git does
+        # not know it, so the sparse checkout leaves it, and the leg must not analyse beside it.
+        done, left = self._run(["src/core/nk_a.c"], untracked=["stale/nk_old.c"])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("the working directory still holds other files: stale", done.stderr)
+        self.assertIn("stale/nk_old.c", left)
 
 
 class ClusterFuzzLiteWiringTests(unittest.TestCase):
@@ -8047,6 +8403,22 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
 
         with self._fake_scanner(broken_rule_config=False), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
+
+    def test_history_canary_scans_only_what_head_reaches(self) -> None:
+        """A bare `git .` scan defaults to `git log --all`, and the CI checkout fetches
+        every branch, so one unrelated branch's finding failed every pull request."""
+        import betterleaks_canary
+
+        commands: list[list[str]] = []
+        with self._fake_scanner(broken_rule_config=False) as fake, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
+            commands = [call.args[0] for call in fake.call_args_list
+                        if call.args and call.args[0] and call.args[0][0] == self.FAKE]
+        checkout = [command for command in commands if command[1:3] == ["git", "."]]
+        self.assertEqual(len(checkout), 1, commands)
+        options = [part for part in checkout[0] if part.startswith("--log-opts=")]
+        self.assertEqual(options, [f"--log-opts={betterleaks_canary.HISTORY_LOG_OPTIONS} HEAD"])
+        self.assertFalse(any("--all" in part for part in checkout[0]))
 
     def test_config_that_does_not_load_fails_the_positive_canary(self) -> None:
         import betterleaks_canary
