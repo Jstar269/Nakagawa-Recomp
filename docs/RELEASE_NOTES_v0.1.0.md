@@ -227,8 +227,9 @@ real window, a graphics card, sound, a controller or the Steam Deck; the checkli
    [where your data lives](SETUP.md#switching-to-the-new-data-folder).
 
 There is no installer. **Check for updates** uses your system's libcurl. **Download** appears only when this build and
-the new release both carry the project's update signatures; otherwise the page links to the release on GitHub. You
-unpack the new archive yourself.
+the new release both carry the project's update signatures; otherwise the page links to the release on GitHub.
+**Install** (Experimental) unpacks the checked archive into a new folder beside the running copy with the system's
+tar. It has not been tried on a real Linux desktop.
 
 A Linux x64 archive does not cover ARM Linux or establish that any specific handheld can play a game.
 

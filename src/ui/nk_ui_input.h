@@ -88,6 +88,7 @@ typedef struct {
     NkUiRepeatConfig config;
     NkUiRepeatRate rate;
     bool down[NK_UI_BTN_COUNT];
+    int down_device[NK_UI_BTN_COUNT]; /* while down: the device that pressed it */
     /* Who holds each direction (UP, DOWN, LEFT, RIGHT): the devices whose key or
        D-pad button is down, and the stick. A direction is one logical hold: it
        presses when its first holder goes down and lets go after its last. */

@@ -235,14 +235,18 @@ rebuild with SDL3_ttf installed.
   needs it. Without it the player starts as
   usual, and the Updates page shows a "libcurl is missing" card (`UPDATE_TRANSPORT_MISSING`) with
   the release page link. **Download** checks the release's `linux-x64.tar.gz` against its signed
-  SHA-256 and keeps it in the data folder's `downloads` folder. **Install** is not built on Linux
-  yet: the page opens that folder, and you unpack the archive yourself. Experimental until it has
+  SHA-256 and keeps it in the data folder's `downloads` folder. Experimental until it has
   run on a real Linux desktop ([`SETUP.md`](SETUP.md#network-use) has the request and its limits).
 - **Download cover art**, the Online play server list, **Download cheat database** and **Show news**
   use the same libcurl transport, each only after its own switch or button. Without a libcurl it can use, the
   server picker says so and offers the list that came with Nakagawa. RetroAchievements stays on Windows.
 - The launcher does not bring the game window to the front: X11 and Wayland leave focus to the
   window manager.
+- **Install** of a downloaded update works on Linux x86-64 too (Experimental until it has run on a real
+  Linux desktop, [#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)). It unpacks the release's `linux-x64.tar.gz` with the system's tar, `/usr/bin/tar` or
+  else `/bin/tar` (never one found on `PATH`), into a new folder beside the running copy, and tells you to
+  start `bin/nakagawa_player` from there. The running copy is not touched. Without tar the page says so
+  (`UPDATE_UNPACK_UNAVAILABLE`); install it from your system's packages, or unpack the archive yourself.
 
 ### Online play and ad hoc multiplayer on Linux
 

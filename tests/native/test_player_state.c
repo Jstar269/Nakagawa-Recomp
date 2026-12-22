@@ -85,6 +85,10 @@
 #include <winioctl.h>
 #include <wchar.h>
 #define test_rmdir _rmdir
+#define test_dup _dup
+#define test_dup2 _dup2
+#define test_close _close
+#define test_fileno _fileno
 #define nk_ps_chdir _chdir
 #define nk_ps_getcwd _getcwd
 #else
@@ -96,6 +100,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #define test_rmdir rmdir
+#define test_dup dup
+#define test_dup2 dup2
+#define test_close close
+#define test_fileno fileno
 #define nk_ps_chdir chdir
 #define nk_ps_getcwd getcwd
 #endif
@@ -12703,6 +12711,43 @@ static void test_android_export_outcome(void) {
     assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
     for (int frame = 0; frame < 3; frame++) assert(!player_app_apply_android_export_outcome(app));
 
+    /* #5427: Back to build on the "Build already running" card, for both kinds of build. A
+       build for Android asks for its own dialog, over the library; the PC build shows its card.
+       What runs is read when the button is chosen: an export that was written (kind 2), failed
+       (4) or was cancelled (5) by then still has its dialog, and a PC build that took its place
+       (3) has its card.
+       Failing before: a build for Android opened the PC build's card. */
+    for (int kind = 0; kind < 6; ++kind) {
+        package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+        if (kind != 0) {
+            snprintf(app->build_session.android_apk_path,
+                     sizeof(app->build_session.android_apk_path), "%s", "nakagawa.apk");
+        }
+        app->build_session.is_building = true;
+        app->android_export.open_dialog = false;
+        assert(!player_app_start_package_build(app, 0));
+        assert(app->active_view == VIEW_ERROR);
+        assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_IN_PROGRESS") == 0);
+        assert(strcmp(app->last_error.recovery_action_label, "Back to build") == 0);
+        if (kind == 2 || kind >= 4) {
+            app->build_session.is_building = false;
+            app->build_session.is_complete = kind == 2;
+            app->build_session.is_failed = kind == 4;
+            app->build_session.is_cancelled = kind == 5;
+        } else if (kind == 3) {
+            package_builder_init_session(&app->build_session, "ULUS99997", "PC fixture");
+            app->build_session.is_building = true;
+        }
+        player_app_error_recover(app);
+        const bool dialog = kind != 0 && kind != 3;
+        assert(app->android_export.open_dialog == dialog);
+        assert(app->active_view == (dialog ? VIEW_LIBRARY : VIEW_BUILDING_PACKAGE));
+    }
+    app->android_export.open_dialog = false;
+    app->build_session.is_building = false;
+    player_app_set_view(app, VIEW_LIBRARY);
+    memset(&app->last_error, 0, sizeof(app->last_error));
+
     /* The NDK's refusal opens the NDK screen. */
     package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
     snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
@@ -15136,7 +15181,8 @@ typedef struct {
 /* A synthetic READY shared stick made by the first move from two library games' old folders:
    the title's own save (rule a and its disc ID), the second game's own save, a save both had
    with the same bytes (SHARED), and, written after the move, a save no game owns. */
-static void stick_fixture_make(StickFixture *s, const char *disc) {
+static void stick_fixture_make_with_left_out(StickFixture *s, const char *disc,
+                                             const char *left_out) {
     char error[512];
     char file[NK_MAX_PATH * 3];
     NkMemstickSavePlan plan;
@@ -15162,11 +15208,23 @@ static void stick_fixture_make(StickFixture *s, const char *disc) {
     stick_test_file(s->other_old, "PSP/SAVEDATA/SHARED01/DATA.BIN", "shared");
     assert(nk_memstick_plan_legacy(s->f.saves_root, inputs, 2u, NULL, 0u, &plan));
     assert(nk_platform_file_lock_acquire(&lock, s->paths.lock, 0u));
+    if (left_out) {
+        char old[NK_MAX_PATH * 2];
+        stick_test_path(old, sizeof(old), s->f.saves_root, left_out);
+        stick_test_file(old, "PSP/SAVEDATA/LEFT04585DATA00/DATA.BIN", "left by choice");
+        assert(nk_memstick_leave_out_sources(s->f.saves_root, &left_out, 1u,
+                                           "MIGRATION_SOURCE_UNREADABLE", "test", error,
+                                           sizeof(error)) == NK_MEMSTICK_LAYOUT_OK);
+    }
     assert(nk_memstick_prepare_shared(s->f.saves_root, &plan, "test", error, sizeof(error)) ==
            NK_MEMSTICK_SHARED_READY);
     nk_platform_file_lock_release(&lock);
     nk_memstick_save_plan_free(&plan);
     stick_test_file(s->paths.stick, "PSP/SAVEDATA/STRAY00001/DATA.BIN", "nobody's");
+}
+
+static void stick_fixture_make(StickFixture *s, const char *disc) {
+    stick_fixture_make_with_left_out(s, disc, NULL);
 }
 
 /* Leaves the profile with no shared layout, as later cases expect. */
@@ -15704,7 +15762,17 @@ static void test_saves_interrupted_swaps(void) {
         memcpy(parent, aside, strlen(aside) + 1u);
         *strrchr(parent, nk_platform_path_separator()) = '\0';
         assert(nk_platform_mkdir_p(parent));
-        FILE *file = nk_fopen_utf8(marker, "wb");
+        FILE *file;
+        if (i == 2u) {
+            file = nk_fopen_utf8(marker, "wb");
+            assert(file && fputs("invalid-aside\n", file) >= 0 && fclose(file) == 0);
+            PlayerSaveUnitSummary summary;
+            assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
+            assert(summary.place == PLAYER_SAVES_REFUSED);
+            assert(summary.problem_kind == PLAYER_SAVE_UNITS_RECOVERY_UNKNOWN);
+            assert(strcmp(summary.recovery_path, marker) == 0);
+        }
+        file = nk_fopen_utf8(marker, "wb");
         assert(file && fprintf(file, "%s\n", cases[i].aside) > 0 && fclose(file) == 0);
         assert(nk_rename_utf8(live, aside) == 0 && nk_platform_path_missing(live));
 
@@ -15753,6 +15821,31 @@ static void test_saves_interrupted_swaps(void) {
                                            error, sizeof(error)) == PLAYER_SAVES_FAILED);
             }
             assert(nk_platform_path_missing(live) && nk_platform_file_exists(marker));
+            PlayerSaveUnitSummary summary;
+            assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
+            assert(summary.place == PLAYER_SAVES_REFUSED &&
+                   summary.problem_kind == (i < 2u ? PLAYER_SAVE_UNITS_RECOVERY_OLD
+                                                   : PLAYER_SAVE_UNITS_RECOVERY_SHARED) &&
+                   strstr(summary.recovery_path, stamp) != NULL &&
+                   strstr(summary.recovery_path, "Nakagawa") != NULL);
+            /* The marker is one for all games: another game's page must not call the old
+               folder its own, and keeps the path. */
+            assert(player_app_list_save_units(s.app, 1, NULL, 0u, &summary) == 0u);
+            assert(summary.place == PLAYER_SAVES_REFUSED &&
+                   summary.problem_kind == (i < 2u ? PLAYER_SAVE_UNITS_RECOVERY_UNKNOWN
+                                                   : PLAYER_SAVE_UNITS_RECOVERY_SHARED) &&
+                   strstr(summary.recovery_path, stamp) != NULL);
+            /* #5028: while another holder has the stick's lock, recovery has not run, so the
+               lock's own reason stays the problem and no failed recovery path is shown. */
+            NkFileLock other;
+            assert(nk_platform_file_lock_acquire(&other, s.paths.lock, 0u));
+            assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
+            assert(summary.place == PLAYER_SAVES_REFUSED);
+            assert(strstr(summary.problem, "STICK_IN_USE") != NULL);
+            assert(summary.problem_kind == PLAYER_SAVE_UNITS_PROBLEM_OTHER);
+            assert(summary.recovery_path[0] == '\0');
+            nk_platform_file_lock_release(&other);
+            assert(nk_platform_file_exists(marker));
             if (i == 0u) {
                 /* #5029: a launch that meets the swap it cannot recover is refused with the
                    card that says so, and the game does not start. */
@@ -30009,13 +30102,11 @@ static void memstick_join(char *out, size_t size, const char *base, const char *
     }
 }
 
-/* A file whose write time is `seconds` after 1970, so the move's newer-copy rule is fixed. */
-static void memstick_aged_file(MemstickOldFile *file, const char *folder, const char *relative,
-                               const char *text, uint32_t seconds) {
-    memstick_old_file(file, folder, relative, text);
+/* Set the write time of the file at `path` to `seconds` after 1970. */
+static void memstick_age_path(const char *path, uint32_t seconds) {
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR wide[NK_MAX_PATH + 96];
-    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, file->path, -1, wide,
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
                                (int)(sizeof(wide) / sizeof(wide[0]))) > 0);
     HANDLE handle = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                                 FILE_ATTRIBUTE_NORMAL, NULL);
@@ -30026,8 +30117,244 @@ static void memstick_aged_file(MemstickOldFile *file, const char *folder, const 
     assert(CloseHandle(handle));
 #else
     struct timespec times[2] = {{(time_t)seconds, 0}, {(time_t)seconds, 0}};
-    assert(utimensat(AT_FDCWD, file->path, times, 0) == 0);
+    assert(utimensat(AT_FDCWD, path, times, 0) == 0);
 #endif
+}
+
+/* A file whose write time is `seconds` after 1970, so the move's newer-copy rule is fixed. */
+static void memstick_aged_file(MemstickOldFile *file, const char *folder, const char *relative,
+                               const char *text, uint32_t seconds) {
+    memstick_old_file(file, folder, relative, text);
+    memstick_age_path(file->path, seconds);
+}
+
+/* The status the layout record gives the old folder `slot`, and where its record of the move
+   is (the file the source's record names). */
+static NkMemstickSourceStatus older_saves_status(const StickFixture *s, const char *slot,
+                                                 char *record, size_t record_size) {
+    NkMemstickLayout layout;
+    assert(nk_memstick_layout_read(s->f.saves_root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    const NkMemstickSource *source = nk_memstick_layout_find_source(&layout, slot);
+    assert(source && source->record[0]);
+    if (record) {
+        const char *name = source->record + strlen(NK_MEMSTICK_MIGRATION_NAME "/");
+        assert(!strncmp(source->record, NK_MEMSTICK_MIGRATION_NAME "/",
+                        strlen(NK_MEMSTICK_MIGRATION_NAME "/")) && !strchr(name, '/'));
+        removal_test_path(record, record_size, s->paths.migration, name, NULL, NULL);
+    }
+    NkMemstickSourceStatus status = source->status;
+    nk_memstick_layout_free(&layout);
+    return status;
+}
+
+/* #4585: the notice names at most three games; one more is "game", not "games". */
+static void test_older_saves_more_text(void) {
+    char text[96];
+    player_older_saves_more_text(1u, text, sizeof(text));
+    assert(strstr(text, "1 more game has") && !strstr(text, "games"));
+    player_older_saves_more_text(2u, text, sizeof(text));
+    assert(strstr(text, "2 more games have"));
+}
+
+/* The library's one notice line holds every notice at its longest: the older-saves notice comes
+   last, so a line sized without it cut it off. Failing-before: the page's buffer counted
+   neither that notice nor all of the drop summary. */
+static void test_library_notices_all_fit(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    static char joined[PLAYER_LIBRARY_NOTICES_MAX];
+    assert(app != NULL);
+#define FILL_NOTICE(field, letter) memset(app->field, letter, sizeof(app->field) - 1u)
+    FILL_NOTICE(content_import_notice, 'a');
+    FILL_NOTICE(data_folder_notice, 'b');
+    FILL_NOTICE(library_notice, 'c');
+    FILL_NOTICE(drop_notice, 'd');
+    FILL_NOTICE(cli_notice, 'e');
+    FILL_NOTICE(kept_copies_notice, 'f');
+    FILL_NOTICE(save_refused_notice, 'g');
+    FILL_NOTICE(cancel_notice, 'h');
+    FILL_NOTICE(older_saves_notice, 'i');
+#undef FILL_NOTICE
+    app->save_backup_failed = true;
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    const char *last = strrchr(joined, ' ');
+    assert(last && strcmp(last + 1, app->older_saves_notice) == 0);
+    free(app);
+    puts("[PLAYER_STATE_TEST] ALL LIBRARY NOTICES FIT PASSED");
+}
+
+/* #4585: after the move, an older Nakagawa (v0.0.4, from a pinned shortcut) still saves into
+   the game's old folder. The player finds it at start and names the game with the date on the
+   library, marks the game until the save is brought in, records "changed-after-move", and the
+   Bring In question names the copies by date, never "the older version". Nothing moves on its
+   own. */
+static void test_older_saves_after_move(void) {
+    const uint32_t moved = 1765000000u;  /* 2025-12-06, the time of the move's record */
+    const uint32_t saved = 1765800000u;  /* 2025-12-15 12:00 UTC */
+    const uint32_t resaved = 1765900000u;
+    StickFixture s;
+    char record[NK_MAX_PATH * 2], other_record[NK_MAX_PATH * 2], date[64], other_date[64];
+    char joined[4096], question[NK_MAX_PATH + 160], note[320], expected[320];
+    const char left_slot[] = "LFT04585";
+    char left_path[NK_MAX_PATH * 2];
+    stick_fixture_make_with_left_out(&s, "SVO04585", left_slot);
+    stick_test_path(left_path, sizeof(left_path), s.f.saves_root, left_slot);
+    PlayerApp *app = s.app;
+    app->active_view = VIEW_LIBRARY;
+    assert(older_saves_status(&s, "SVO04585", record, sizeof(record)) == NK_MEMSTICK_SOURCE_MOVED);
+    assert(older_saves_status(&s, "RMV01305", other_record, sizeof(other_record)) ==
+           NK_MEMSTICK_SOURCE_MOVED);
+    memstick_age_path(record, moved);
+    memstick_age_path(other_record, moved);
+    NkMemstickLayout layout;
+    assert(nk_memstick_layout_read(s.f.saves_root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    const NkMemstickSource *left = nk_memstick_layout_find_source(&layout, left_slot);
+    assert(left && left->status == NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE && left->record[0]);
+    char left_record[NK_MAX_PATH];
+    assert(strlen(left->record) < sizeof(left_record));
+    strcpy(left_record, left->record);
+    assert(nk_memstick_layout_put_source(&layout, "PND04585", NK_MEMSTICK_SOURCE_PENDING,
+                                        "", "STICK_IN_USE", NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    assert(nk_memstick_layout_write(s.f.saves_root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    nk_memstick_layout_free(&layout);
+
+    /* Nothing written since the move: no notice, no mark, and the record is left alone. */
+    char *ready = read_text_file(s.paths.record);
+    assert(ready);
+    player_app_check_older_saves(app, true);
+    assert(app->older_save_count == 0u && !app->older_saves_notice[0] &&
+           !player_app_older_save(app, 0) && !player_app_older_save(app, 1));
+    assert(saves_test_has_text(s.paths.record, ready));
+
+    /* The older Nakagawa saves a new save into this game's old folder. */
+    MemstickOldFile late;
+    memstick_aged_file(&late, s.f.saves, "PSP/SAVEDATA/SVO04585DATA09/DATA.BIN",
+                       "older player's progress", saved);
+    /* Keep the stick busy when the start-up mark would actually change the record. */
+    char log_path[NK_MAX_PATH * 2];
+    removal_test_path(log_path, sizeof(log_path), native_test_get_root(),
+                      "older-saves-lock.log", NULL, NULL);
+    FILE *log = nk_fopen_utf8(log_path, "wb");
+    assert(log && fflush(stdout) == 0);
+    const int console = test_dup(test_fileno(stdout));
+    assert(console >= 0 && test_dup2(test_fileno(log), test_fileno(stdout)) >= 0);
+    NkFileLock lock;
+    assert(nk_platform_file_lock_acquire(&lock, s.paths.lock, 0u));
+    player_app_check_older_saves(app, true);
+    assert(fflush(stdout) == 0 && test_dup2(console, test_fileno(stdout)) >= 0);
+    assert(test_close(console) == 0 && fclose(log) == 0);
+    assert(saves_test_has_text(s.paths.record, ready));
+    char *lock_log = read_text_file(log_path);
+    assert(lock_log && strstr(lock_log, "OLDER_SAVES_NOT_RECORDED: STICK_IN_USE"));
+    fputs(lock_log, stdout);
+    free(lock_log);
+    assert(older_saves_status(&s, "SVO04585", NULL, 0u) == NK_MEMSTICK_SOURCE_MOVED);
+    assert(app->older_save_count == 1u && app->older_saves_notice_visible);
+    assert(strstr(app->older_saves_notice, "Removal Fixture"));
+    nk_platform_file_lock_release(&lock);
+    free(ready);
+
+    player_app_check_older_saves(app, true);
+    assert(app->older_save_count == 1u);
+    const PlayerOlderSave *older = player_app_older_save(app, 0);
+    assert(older && older->saved_at == (int64_t)saved && !player_app_older_save(app, 1));
+    assert(player_app_save_date_text(older->saved_at, date, sizeof(date)));
+    assert(strstr(date, "December 1") && strstr(date, ", 2025"));
+    assert(strstr(app->older_saves_notice, "Removal Fixture") &&
+           strstr(app->older_saves_notice, date) &&
+           !strstr(app->older_saves_notice, "Next Fixture"));
+    assert(app->older_saves_notice_visible);
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    assert(strstr(joined, app->older_saves_notice));
+    /* A second image with this disc ID shares the old folder: each card is marked, and the
+       notice still names the game once. Failing-before: it named the game twice. */
+    char once[sizeof(app->older_saves_notice)];
+    snprintf(once, sizeof(once), "%s", app->older_saves_notice);
+    assert(app->game_count >= 1 && app->game_count < MAX_LIBRARY_GAMES);
+    app->games[app->game_count] = app->games[0];
+    ++app->game_count;
+    player_app_check_older_saves(app, true);
+    assert(player_app_older_save(app, 0) && player_app_older_save(app, app->game_count - 1));
+    assert(strcmp(app->older_saves_notice, once) == 0);
+    --app->game_count;
+    memset(&app->games[app->game_count], 0, sizeof(app->games[0]));
+    assert(older_saves_status(&s, "SVO04585", NULL, 0u) == NK_MEMSTICK_SOURCE_CHANGED_AFTER_MOVE);
+    assert(older_saves_status(&s, "RMV01305", NULL, 0u) == NK_MEMSTICK_SOURCE_MOVED);
+    assert(nk_memstick_layout_read(s.f.saves_root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    const NkMemstickSource *pending = nk_memstick_layout_find_source(&layout, "PND04585");
+    assert(pending && pending->status == NK_MEMSTICK_SOURCE_PENDING && !pending->record[0] &&
+           strcmp(pending->reason, "STICK_IN_USE") == 0);
+    left = nk_memstick_layout_find_source(&layout, left_slot);
+    assert(left && left->status == NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE &&
+           strcmp(left->record, left_record) == 0 &&
+           strcmp(left->reason, "MIGRATION_SOURCE_UNREADABLE") == 0);
+    nk_memstick_layout_free(&layout);
+    memstick_old_files_unchanged(&late, 1u);
+    assert(!stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SVO04585DATA09/DATA.BIN",
+                                "older player's progress"));
+
+    /* The library names it once; the mark stays until the save is brought in. A busy stick
+       keeps the record as it is and still finds the save. */
+    player_app_set_view(app, VIEW_SETTINGS);
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(!app->older_saves_notice[0] && !app->older_saves_notice_visible);
+    assert(nk_platform_file_lock_acquire(&lock, s.paths.lock, 0u));
+    player_app_check_older_saves(app, false);
+    nk_platform_file_lock_release(&lock);
+    assert(player_app_older_save(app, 0) && !app->older_saves_notice[0]);
+
+    /* Bring In asks with the date the older Nakagawa saved it. */
+    NkMemstickPlanUnit offer;
+    assert(player_app_bring_in_offer(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "SVO04585DATA09") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
+    player_app_bring_in_words(&offer, question, sizeof(question), note, sizeof(note));
+    assert(strstr(question, offer.name) && strstr(question, date));
+    assert(!strcmp(note, NK_UI_STR(REMOVE_SAVES_BRING_IN_ACTIVE)));
+    assert(player_app_bring_in(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    player_app_check_older_saves(app, false);
+    assert(app->older_save_count == 0u && !player_app_older_save(app, 0));
+    assert(older_saves_status(&s, "SVO04585", NULL, 0u) == NK_MEMSTICK_SOURCE_MOVED);
+
+    /* It saves over the game's own save, which the stick also holds: Bring In keeps the stick's
+       save active and says which copy is the later one, by date. */
+    char own_file[64], stick_own[NK_MAX_PATH * 3], old_param[NK_MAX_PATH * 3], param_file[64];
+    snprintf(own_file, sizeof(own_file), "%s/DATA.BIN", s.own);
+    snprintf(param_file, sizeof(param_file), "%s/PARAM.SFO", s.own);
+    stick_test_path(old_param, sizeof(old_param), s.f.saves, param_file);
+    memstick_age_path(old_param, moved - 86400u); /* the fixture wrote it now, before the move */
+    memstick_aged_file(&late, s.f.saves, own_file, "older player's later progress", resaved);
+    player_app_check_older_saves(app, false);
+    older = player_app_older_save(app, 0);
+    assert(older && older->saved_at == (int64_t)resaved);
+    assert(player_app_save_date_text(resaved, date, sizeof(date)));
+    assert(player_app_bring_in_offer(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, s.own + strlen("PSP/SAVEDATA/")) &&
+           offer.decision == NK_MEMSTICK_PLAN_KEEP);
+    /* The stick's copy was written by the move, today: it is the later one. */
+    player_app_bring_in_words(&offer, question, sizeof(question), note, sizeof(note));
+    assert(strstr(question, date));
+    assert(!strstr(question, "older version") && !strstr(note, "older version"));
+    stick_test_path(stick_own, sizeof(stick_own), s.paths.stick, own_file);
+    time_t now = time(NULL);
+    assert(player_app_save_date_text((int64_t)now, other_date, sizeof(other_date)));
+    snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_BRING_IN_KEEP_LATER_STICK),
+             other_date);
+    assert(!strcmp(note, expected));
+    /* With the stick's copy from before, the older Nakagawa's copy is the later one. */
+    memstick_age_path(stick_own, moved);
+    char stick_param[NK_MAX_PATH * 3];
+    stick_test_path(stick_param, sizeof(stick_param), s.paths.stick, param_file);
+    memstick_age_path(stick_param, moved);
+    player_app_bring_in_words(&offer, question, sizeof(question), note, sizeof(note));
+    assert(player_app_save_date_text(moved, other_date, sizeof(other_date)));
+    snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_BRING_IN_KEEP_LATER_HERE),
+             other_date);
+    assert(!strcmp(note, expected));
+    memstick_old_files_unchanged(&late, 1u);
+    assert(stick_test_has_text(s.paths.stick, own_file, "own old"));
+
+    assert(nk_platform_remove_tree(left_path, NULL));
+    stick_fixture_free(&s);
+    puts("[PLAYER_STATE_TEST] OLDER SAVES AFTER THE MOVE PASSED");
 }
 
 /* The step callback that changes an old folder during the copy: at its `s_change_call`th call
@@ -30908,6 +31235,27 @@ static void test_memstick_refusal_cards(const char *self) {
         assert(!strstr(card->message, "SR_MEMSTICK"));
         assert(strstr(card->boundary_text, "top folder of a whole drive"));
         assert(strstr(card->boundary_text, "Unset SR_MEMSTICK"));
+        assert(card->return_view == VIEW_LIBRARY && card->retry == PLAYER_ERROR_RETRY_NONE);
+    }
+
+    /* #5413: the launch gives this reason both for a folder another program owns and for one
+       it could not read (nk_launch.c), so the title is true for both and blames nobody. */
+    {
+        PlayerLaunchWork *launch = calloc(1u, sizeof(*launch));
+        assert(launch);
+        launch->game = app->games[0];
+        launch->failed_step = PLAYER_LAUNCH_STEP_START;
+        launch->result = NK_ERROR_PROCESS_SPAWN;
+        snprintf(launch->session.last_error, sizeof(launch->session.last_error), "%s",
+                 "HOMEBREW_FOLDER_TAKEN: PSP/GAME/MYHB");
+        assert(!player_app_launch_finish(app, launch));
+        free(launch);
+
+        const ErrorState *card = &app->last_error;
+        assert(app->active_view == VIEW_ERROR && !app->is_game_running);
+        assert(strcmp(card->error_code, "HOMEBREW_FOLDER_TAKEN") == 0);
+        assert(strcmp(card->title, "Can't use this homebrew folder") == 0);
+        assert(strcmp(card->boundary_text, "HOMEBREW_FOLDER_TAKEN: PSP/GAME/MYHB") == 0);
         assert(card->return_view == VIEW_LIBRARY && card->retry == PLAYER_ERROR_RETRY_NONE);
     }
 
@@ -32093,6 +32441,13 @@ int main(int argc, char **argv) {
 #endif
     nk_ps_set_env("MSYS_PATH", NULL);
     const bool ace_declarations_only = argc == 2 && strcmp(argv[1], "--ace-declarations") == 0;
+    if (argc == 2 && strcmp(argv[1], "--older-saves-after-move") == 0) {
+        native_test_create_root("older-saves-after-move");
+        native_test_isolate_user_data_roots();
+        test_older_saves_after_move();
+        test_library_notices_all_fit();
+        return 0;
+    }
     if (argc == 5 && strcmp(argv[1], "--wrap-psn-fixture") == 0) {
         char error[256];
         size_t iso_len, pbp_len;
@@ -32393,6 +32748,9 @@ int main(int argc, char **argv) {
     test_saves_interrupted_swaps();
     test_saves_ready_stick_restore_stops_part_way();
 #endif
+    test_older_saves_after_move();
+    test_older_saves_more_text();
+    test_library_notices_all_fit();
     test_single_instance_per_data_folder();
     test_disc_picker_failure_shows_a_card();
     test_ignored_argument_text_is_shown_visibly();
@@ -40989,6 +41347,29 @@ int main(int argc, char **argv) {
         /* 21c: back in the checkout, an empty PATH requests consent before
            any prerequisite download or child process starts. */
         assert(nk_ps_chdir(saved_cwd) == 0);
+        size_t manifest_size;
+        char *manifest_text = read_file_contents("assets/prereq_manifest.json", &manifest_size);
+        NkJsonNode *manifest = nk_json_parse(manifest_text, manifest_size, NULL, 0);
+        free(manifest_text);
+        assert(manifest);
+        /* The expected total is the sum of the ready artifacts' sizes, not the declared
+           field, so a loader that trusted the declaration would fail here; the
+           declaration must agree with that sum too. */
+        NkJsonNode *artifacts = nk_json_obj_get(manifest, "artifacts");
+        uint64_t manifest_total = 0;
+        for (size_t i = 0; i < nk_json_array_count(artifacts); i++) {
+            NkJsonNode *artifact = nk_json_array_get(artifacts, i);
+            const char *status = nk_json_get_string(nk_json_obj_get(artifact, "status"));
+            int64_t size_bytes;
+            if (!status || strcmp(status, "ready") != 0) continue;
+            assert(nk_json_get_int64(nk_json_obj_get(artifact, "size_bytes"), &size_bytes));
+            assert(size_bytes > 0);
+            manifest_total += (uint64_t)size_bytes;
+        }
+        int64_t declared_bytes;
+        assert(nk_json_get_int64(nk_json_obj_get(manifest, "total_download_bytes"), &declared_bytes));
+        assert(manifest_total > 0 && (uint64_t)declared_bytes == manifest_total);
+        nk_json_free(manifest);
         snprintf(capp->install_root, sizeof(capp->install_root), "%s", saved_cwd);
         char prior_path[32768];
         char prior_python[1024];
@@ -41010,7 +41391,7 @@ int main(int argc, char **argv) {
         assert(capp->active_view == VIEW_PREREQ_CONSENT);
         assert(capp->prerequisites.phase == PLAYER_PREREQ_CONSENT);
         assert(capp->prerequisites.item_count == 35);
-        assert(capp->prerequisites.total_bytes == UINT64_C(101892265));
+        assert(capp->prerequisites.total_bytes == manifest_total);
         assert(capp->build_session.is_building == false);
         /* Consent cancellation has no side effects. */
         player_app_prereq_cancel(capp);
@@ -41069,10 +41450,11 @@ int main(int argc, char **argv) {
         assert(capp->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP);
         assert(capp->active_view == VIEW_PREREQ_PROGRESS);
         player_app_prereq_update_progress(capp, "cpython-embed-amd64", 64, 128,
-                                          64, UINT64_C(101892265));
+                                          64, manifest_total);
         assert(strcmp(capp->prerequisites.current_item, "cpython-embed-amd64") == 0);
         assert(capp->prerequisites.item_received_bytes == 64);
         assert(capp->prerequisites.total_received_bytes == 64);
+        assert(capp->prerequisites.total_bytes == manifest_total);
         player_app_prereq_cancel(capp);
         assert(capp->prerequisites.cancel_requested);
         assert(capp->active_view == VIEW_PREREQ_PROGRESS);

@@ -5939,6 +5939,38 @@ class AndroidDeviceFacingResourceTests(unittest.TestCase):
             with self.subTest(text=text_file.name):
                 self.assertNotRegex(text_file.read_text(encoding="utf-8").lower(), r"sony|playstation")
 
+    def test_the_store_texts_claim_no_more_privacy_than_the_manifest_gives(self) -> None:
+        """#5514: the texts said "no permissions" and "no network access" after the app had both. While the
+        manifest declares a permission no text denies it, and with INTERNET the description and the first
+        release's changelog say what uses it. The app carries the public PSP game key tables, so no text says
+        it has no keys."""
+        manifest = (ANDROID / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+        declared = set(re.findall(r'<uses-permission[^>]*android:name="android\.permission\.(\w+)"', manifest))
+        self.assertIn("INTERNET", declared)
+        self.assertTrue((ROOT / "src/core/nk_psp_builtin_keys.c").is_file())
+        denial = re.compile(r"\bno (?:network|internet|permissions?|keys?)\b"
+                            r"|\bwithout (?:any )?(?:network|internet|permissions?)\b"
+                            r"|\b(?:doesn't|does not|never) (?:use|need|ask for)s? (?:the |any )?"
+                            r"(?:network|internet|permissions?)\b"
+                            r"|\bneeds? no (?:network|internet|permissions?)\b"
+                            r"|\b(?:is|fully|completely|always) offline\b(?! by default)", re.IGNORECASE)
+        for false in ("asks for no permissions", "has no network access", "needs no internet access",
+                      "doesn't use the network", "The app is offline", "works fully offline",
+                      "no firmware and no keys"):
+            self.assertIsNotNone(denial.search(false), false)
+        for true in ("asks for no location permission", "Offline by default", "is offline by default",
+                     "uses the network only for Online play"):
+            self.assertIsNone(denial.search(true), true)
+        texts = [self.STORE / "short_description.txt", self.STORE / "full_description.txt",
+                 *sorted((self.STORE / "changelogs").iterdir())]
+        for path in texts:
+            with self.subTest(text=path.name):
+                text = path.read_text(encoding="utf-8")
+                self.assertIsNone(denial.search(text))
+                if path.name in ("full_description.txt", "100999.txt"):
+                    self.assertIn("Offline by default", text)
+                    self.assertRegex(text, r"Online play and Local play\b.*\boff until you turn them on")
+
     def test_the_store_images_have_the_stores_sizes(self) -> None:
         for name, size in {"icon.png": (512, 512), "featureGraphic.png": (1024, 500)}.items():
             with self.subTest(name=name):

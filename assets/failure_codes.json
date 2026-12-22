@@ -2131,6 +2131,12 @@
         "player"
       ]
     },
+    "UPDATE_INSTALL_ARCHIVE_UNVERIFIED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "UPDATE_INSTALL_EXISTS": {
       "stage": "host",
       "in": [
