@@ -543,9 +543,10 @@ from the PC). On the game's page the app's **Choose exported file** reads it thr
 (`ACTION_OPEN_DOCUMENT`: no storage permission and no network), copies it to private storage with the checked
 copy a picked disc image gets, and unpacks it into `files/package-import/`. Import then runs unchanged on what
 was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its content) is refused with a line that
-says it is the disc and that the file comes from **Build for Android** on a computer; nothing is added. If the PC cannot write the file (a link or an odd file name in the package), the build says
-`ANDROID_FILE_SKIPPED` and the two folders are still the export. This route is Experimental, like the rest of
-the Android build route; the picker round trip on a device is unverified until a device result is recorded here.
+says it is the disc and that the file comes from **Build for Android** on a computer; nothing is added. If the PC
+cannot write the file (a link or an odd file name in the package), the build says `ANDROID_FILE_SKIPPED` and the two
+folders are still the export. This route is Experimental, like the rest of the Android build route; the picker round
+trip on a device is unverified until a device result is recorded here.
 
 The file is read as untrusted input. All integers are little-endian.
 

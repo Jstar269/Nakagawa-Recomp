@@ -17990,7 +17990,12 @@ static bool setup_text_matches(NkHostKind host, const char *actual, const char *
     };
     bool android = host == NK_HOST_ANDROID;
     bool ok = strcmp(actual, android ? phone : desktop) == 0;
+    /* The owner's one sentence that sends a phone's user to a computer (#5336); every other
+       text on a phone still may not name one. */
+    bool to_computer = strcmp(actual,
+        "Use Build for Android in Nakagawa on a computer, then copy the build to this device.") == 0;
     for (size_t i = 0; android && i < sizeof(forbidden) / sizeof(forbidden[0]); ++i) {
+        if (to_computer && strcmp(forbidden[i], "computer") == 0) continue;
         if (strstr(actual, forbidden[i]) != NULL) ok = false;
     }
     if (!ok) fprintf(stderr, "Unexpected setup text for host %d: %s\n", (int)host, actual);
@@ -17999,7 +18004,8 @@ static bool setup_text_matches(NkHostKind host, const char *actual, const char *
 
 static void test_setup_text_by_host(void) {
     static const NkHostKind hosts[] = {NK_HOST_ANDROID, NK_HOST_WINDOWS, NK_HOST_LINUX};
-    static const char advice[] = NK_UI_EN_SHARED_PACKAGE_TO_PHONE;
+    static const char advice[] =
+        "Use Build for Android in Nakagawa on a computer, then copy the build to this device.";
     char desktop_text[512], phone_text[512];
     PlayerApp *app = calloc(1, sizeof(*app));
     bool ok = true;
@@ -26792,6 +26798,12 @@ static bool test_android_file_inbox_has(const char *disc_id) {
     return nk_platform_file_exists(one) && nk_platform_file_exists(two);
 }
 
+static bool test_android_file_counted_unpack(const char *file_path, const char *disc_id,
+                                             const char *inbox, char *error, size_t error_size) {
+    ++g_test_android_file->unpack_calls;
+    return nk_title_manifest_unpack_android_file(file_path, disc_id, inbox, error, error_size);
+}
+
 /* #5336: the disc the player just added, picked again as the exported file. The real unpacker is
  * behind the job, as in main.c. Failing before: "This is not an exported game file from
  * Nakagawa.", with no word on what it is or what to do next. */
@@ -26809,7 +26821,7 @@ static void test_android_file_job_refuses_a_disc(void) {
     g_test_android_file = &t;
     PlayerAndroidFileJob job = {
         .source = source, .disc_id = "TEST00042", .inbox = g_test_android_inbox, .dest_dir = dest,
-        .copy = test_android_file_copy, .unpack = nk_title_manifest_unpack_android_file,
+        .copy = test_android_file_copy, .unpack = test_android_file_counted_unpack,
         .cancelled = test_android_file_cancelled, .progress = test_android_file_progress, .ctx = &t,
     };
     for (size_t i = 0u; i < sizeof(magic) / sizeof(magic[0]); ++i) {
@@ -26828,7 +26840,7 @@ static void test_android_file_job_refuses_a_disc(void) {
         bundle_test_tree_digest(g_test_android_inbox, after);
         assert(strcmp(error, "This is a disc image. Choose the .nkandroid file that Build for "
                              "Android makes on a computer.") == 0);
-        assert(t.copy_calls == 1u && strcmp(before, after) == 0);
+        assert(t.copy_calls == 1u && t.unpack_calls == 0u && strcmp(before, after) == 0);
         assert(test_android_file_left_over(dest) == 0u);
     }
     /* Any other file keeps the general refusal. */
@@ -26838,6 +26850,7 @@ static void test_android_file_job_refuses_a_disc(void) {
     t.claim_bytes = -1;
     assert(!player_android_file_run(&job, error, sizeof(error)));
     assert(strcmp(error, "This is not an exported game file from Nakagawa.") == 0);
+    assert(t.unpack_calls == 1u); /* the counter is wired to the unpacker */
     g_test_android_file = NULL;
 }
 
