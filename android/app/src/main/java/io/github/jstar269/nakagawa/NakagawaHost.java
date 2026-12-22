@@ -82,8 +82,16 @@ final class NakagawaHost {
          */
         static volatile long sCutoutInsets;
 
+        /**
+         * Without Android's default focus highlight, a gray tint over the whole view (#5342).
+         * Android draws it on a view that takes the focus while touch mode is off, and leaves it
+         * there when touch mode returns. This view fills the window and takes the focus back each
+         * time the on-screen keyboard closes, so one press of a button or key was enough to gray
+         * the player until the app closed. SDL's content shows its own focus.
+         */
         Surface(Context context) {
             super(context);
+            setDefaultFocusHighlightEnabled(false);
         }
 
         @Override
