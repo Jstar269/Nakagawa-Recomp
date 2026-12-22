@@ -204,11 +204,13 @@ static uint32_t canvas_hash(const Canvas *canvas) {
     return hash;
 }
 
-static void right_stick(Sint16 value) {
+static SDL_JoystickID attach_pad(const char *name, Uint16 vendor, Uint16 product);
+
+static void right_stick(SDL_JoystickID id, Sint16 value) {
     SDL_Event e;
     memset(&e, 0, sizeof(e));
     e.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
-    e.gaxis.which = 7;
+    e.gaxis.which = id;
     e.gaxis.axis = SDL_GAMEPAD_AXIS_RIGHTY;
     e.gaxis.value = value;
     (void)nk_overlay_host_event(g_host, (const union SDL_Event *)&e);
@@ -218,18 +220,30 @@ static void right_stick(Sint16 value) {
    host hears nothing: the next pause's card, too tall for this window, stays at its top. */
 static void test_a_stick_held_at_close_scrolls_no_later_pause(void) {
     uint32_t top;
+    SDL_JoystickID id;
+    SDL_Gamepad *pad;
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        printf("overlay host: SKIP the held stick: no SDL gamepad subsystem: %s\n", SDL_GetError());
+        return;
+    }
+    id = attach_pad("Overlay test pad", 0x045e, 0x0b12);
+    pad = id ? SDL_OpenGamepad(id) : NULL;
+    CHECK(pad != NULL, "stick: a virtual pad");
     CHECK(canvas_make(&g_canvas, 960, 300), "stick: a window too short for the card");
     nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     CHECK(settle(), "stick: the first pause draws");
     top = canvas_hash(&g_canvas);
-    right_stick(32767);
+    right_stick(id, 32767);
     CHECK(settle() && canvas_hash(&g_canvas) != top, "stick: it scrolls the card");
     nk_overlay_host_close(g_host);
-    right_stick(0);
+    right_stick(id, 0);
     nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     CHECK(settle() && canvas_hash(&g_canvas) == top,
           "stick: the next pause rests at the card's top");
     nk_overlay_host_close(g_host);
+    if (pad != NULL) SDL_CloseGamepad(pad);
+    if (id != 0) SDL_DetachVirtualJoystick(id);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
 
 static bool render_reset(void) {
@@ -521,6 +535,134 @@ static void test_both_controls_pages_name_one_pad(void) {
     }
     if (xbox != 0) SDL_DetachVirtualJoystick(xbox);
     if (dualsense != 0) SDL_DetachVirtualJoystick(dualsense);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
+static void pad_change(Uint32 type, SDL_JoystickID id) {
+    SDL_Event event;
+    memset(&event, 0, sizeof(event));
+    event.type = type;
+    event.gdevice.which = id;
+    (void)nk_overlay_host_event(g_host, &event);
+}
+
+static bool pad_button(SDL_JoystickID id, SDL_GamepadButton button, bool down) {
+    SDL_Event event;
+    memset(&event, 0, sizeof(event));
+    event.type = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+    event.gbutton.which = id;
+    event.gbutton.button = (Uint8)button;
+    event.gbutton.down = down;
+    return nk_overlay_host_event(g_host, &event);
+}
+
+/* Whether the open page comes to rest and nothing makes it due again for longer than the 400 ms
+   before a held direction repeats. */
+static bool stays_at_rest(void) {
+    Uint64 deadline;
+    if (!settle()) return false;
+    deadline = SDL_GetTicksNS() + 600000000u;
+    while (SDL_GetTicksNS() < deadline) {
+        if (nk_overlay_host_due(g_host, (double)SDL_GetTicksNS() / 1e9)) return false;
+        SDL_DelayNS(4000000u);
+    }
+    return true;
+}
+
+/* #5408: a controller plugged in during the pause replaces the remote in use. The game's input
+   opens the controller and closes the remote (pad_consider in src/rt/gpu_sdl3vk/sdl3vk.c), and
+   the overlay hears only of the arrival. Failing before: the closed remote stayed listed, so
+   after a key press the buttons were named for it, and what it held stayed held. */
+static void test_controller_replaces_a_remote(void) {
+    SDL_JoystickID remote, dualsense;
+    SDL_Gamepad *remote_pad, *dualsense_pad;
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        printf("overlay host: SKIP the replaced remote: no SDL gamepad subsystem: %s\n",
+               SDL_GetError());
+        return;
+    }
+    remote = attach_pad("Overlay test remote", 0x0000, 0x0000);
+    remote_pad = remote ? SDL_OpenGamepad(remote) : NULL;
+    CHECK(remote_pad != NULL, "remote: a virtual remote");
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)remote);
+    CHECK(settle(), "remote: draws");
+    CHECK(pad_button(remote, SDL_GAMEPAD_BUTTON_WEST, true), "remote: holds a button");
+    CHECK(pad_button(remote, SDL_GAMEPAD_BUTTON_DPAD_DOWN, true), "remote: holds a direction");
+
+    dualsense = attach_pad("Overlay test DualSense", 0x054c, 0x0ce6);
+    dualsense_pad = dualsense ? SDL_OpenGamepad(dualsense) : NULL;
+    CHECK(dualsense_pad != NULL, "remote: a controller is plugged in");
+    if (remote_pad != NULL) SDL_CloseGamepad(remote_pad);
+    pad_change(SDL_EVENT_GAMEPAD_ADDED, dualsense);
+    CHECK(stays_at_rest(), "remote: the direction it held stops repeating");
+    CHECK(pad_button(dualsense, SDL_GAMEPAD_BUTTON_WEST, true),
+          "remote: a button it held can be pressed on the controller");
+    (void)pad_button(dualsense, SDL_GAMEPAD_BUTTON_WEST, false);
+    CHECK(key(SDLK_DOWN) && settle(), "remote: a key press");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_SHAPES,
+          "remote: after a key the buttons are named for the controller");
+
+    /* The controller goes, and the game's input opens the remote again (pad_rescan). */
+    (void)pad_button(dualsense, SDL_GAMEPAD_BUTTON_WEST, true);
+    (void)pad_button(dualsense, SDL_GAMEPAD_BUTTON_WEST, false);
+    if (dualsense_pad != NULL) SDL_CloseGamepad(dualsense_pad);
+    if (dualsense != 0) SDL_DetachVirtualJoystick(dualsense);
+    remote_pad = remote ? SDL_OpenGamepad(remote) : NULL;
+    CHECK(remote_pad != NULL, "remote: the game's input opens the remote again");
+    pad_change(SDL_EVENT_GAMEPAD_REMOVED, dualsense);
+    CHECK(settle(), "remote: draws after the controller goes");
+    CHECK(g_model.pad_connected, "remote: opened again, it counts as connected");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "remote: opened again, its buttons are named");
+    nk_overlay_host_close(g_host);
+
+    if (remote_pad != NULL) SDL_CloseGamepad(remote_pad);
+    if (remote != 0) SDL_DetachVirtualJoystick(remote);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
+/* #5408: SDL can queue a press and a stick push of the remote behind the arrival of the
+   controller that replaces it. The game's input has closed the remote by the time they come here,
+   and no release follows. Failing before: the menu went on moving, the button counted as held,
+   and the buttons were named for the remote. */
+static void test_a_replaced_remote_is_not_heard(void) {
+    SDL_JoystickID remote, dualsense;
+    SDL_Gamepad *remote_pad, *dualsense_pad;
+    SDL_Event push;
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        printf("overlay host: SKIP the late presses: no SDL gamepad subsystem: %s\n", SDL_GetError());
+        return;
+    }
+    remote = attach_pad("Overlay test remote", 0x0000, 0x0000);
+    remote_pad = remote ? SDL_OpenGamepad(remote) : NULL;
+    CHECK(remote_pad != NULL, "late: a virtual remote");
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)remote);
+    CHECK(settle(), "late: draws");
+    dualsense = attach_pad("Overlay test DualSense", 0x054c, 0x0ce6);
+    dualsense_pad = dualsense ? SDL_OpenGamepad(dualsense) : NULL;
+    CHECK(dualsense_pad != NULL, "late: a controller is plugged in");
+    if (remote_pad != NULL) SDL_CloseGamepad(remote_pad);
+    pad_change(SDL_EVENT_GAMEPAD_ADDED, dualsense);
+
+    CHECK(!pad_button(remote, SDL_GAMEPAD_BUTTON_DPAD_DOWN, true),
+          "late: a direction pressed on the remote changes nothing");
+    CHECK(!pad_button(remote, SDL_GAMEPAD_BUTTON_WEST, true), "late: nor does a button");
+    memset(&push, 0, sizeof(push));
+    push.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+    push.gaxis.which = remote;
+    push.gaxis.axis = SDL_GAMEPAD_AXIS_LEFTY;
+    push.gaxis.value = 32767;
+    CHECK(!nk_overlay_host_event(g_host, &push), "late: nor does its stick");
+    CHECK(stays_at_rest(), "late: the menu does not move");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_SHAPES,
+          "late: the buttons are named for the controller");
+    CHECK(pad_button(dualsense, SDL_GAMEPAD_BUTTON_WEST, true),
+          "late: the button can be pressed on the controller");
+    nk_overlay_host_close(g_host);
+
+    if (dualsense_pad != NULL) SDL_CloseGamepad(dualsense_pad);
+    if (dualsense != 0) SDL_DetachVirtualJoystick(dualsense);
+    if (remote != 0) SDL_DetachVirtualJoystick(remote);
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
 
@@ -1073,6 +1215,8 @@ int main(int argc, char **argv) {
     test_prompts_follow_the_pad_in_use();
     test_pad_lost_hears_the_pads_the_game_opens();
     test_both_controls_pages_name_one_pad();
+    test_controller_replaces_a_remote();
+    test_a_replaced_remote_is_not_heard();
     test_reduce_motion_follows_the_player();
     test_canvas_composes_fewer_pixels();
     {
