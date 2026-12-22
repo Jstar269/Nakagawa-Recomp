@@ -2973,6 +2973,33 @@ static bool report_utf8_valid(const char *text) {
     return true;
 }
 
+/* #5038, #4648: account and machine names in the report's text, one vector per line:
+   {account, machine, text, what the redaction makes of it}. tools/test_report_bundle.py
+   (test_shared_name_vectors) reads this table and runs every line through
+   report_bundle.redact_text, so Copy details, the report link and the report ZIP mask
+   names by one rule: a name of two characters or more, as a whole word in any case,
+   with '-' and '.' ending a word (and '_' too beside a two-character name); and never
+   inside the redaction's own <path>, <user> and <host>. */
+static const struct {
+    const char *user;
+    const char *host;
+    const char *text;
+    const char *expected;
+} k_report_name_vectors[] = {
+    {"alice", "", "alice-pc and alice.iso", "<user>-pc and <user>.iso"},
+    {"alice", "", "ALICE and Alice", "<user> and <user>"},
+    {"al", "", "al_run, al-smith and pal", "<user>_run, <user>-smith and pal"},
+    {"bob", "", "bob_run and bobby", "bob_run and bobby"},
+    {"x", "", "x marks x", "x marks x"},
+    {"path", "", "Cannot open D:\\Games\\x.iso, by path", "Cannot open <path>, by <user>"},
+    {"alice", "user", "alice on user", "<user> on <host>"},
+    {"alice", "path", "D:\\x; on path", "<path>; on <host>"},
+    {"game", "box", "game.iso on box-2", "<user>.iso on <host>-2"},
+    {"alice", "", "<alice> and <ALICE>", "<<user>> and <<user>>"},
+    {"path", "", "path> and <path and <PATH>", "<user>> and <<user> and <<user>>"},
+    {"host", "user", "<host> <user> host user", "<host> <user> <user> <host>"},
+};
+
 /* Report this game: the discussion link, the search link, the known causes
    and the Copy details redaction. Synthetic profile folders and user names
    only; nothing here opens a browser or the network. */
@@ -3302,8 +3329,129 @@ static void test_report_this_game(void) {
                          "Env host ZEBRA-QUILL-42 and ZEBRA-QUILL-420");
                 assert(player_app_format_error_report(app, "v0.0.2-dev", report,
                                                       sizeof(report)) > 0);
+                /* #5038: the report link's own wrapper reads the same machine name. */
+                {
+                    char saved_title[sizeof(app->games[0].title_name)];
+                    memcpy(saved_title, app->games[0].title_name, sizeof(saved_title));
+                    snprintf(app->games[0].title_name, sizeof(app->games[0].title_name),
+                             "Played on ZEBRA-QUILL-42");
+                    assert(player_app_report_url(app, 0, &app->last_error, "v0.0.2-dev", url,
+                                                 sizeof(url)));
+                    memcpy(app->games[0].title_name, saved_title, sizeof(saved_title));
+                    assert(strstr(url, "%3Chost%3E") != NULL);
+                    assert(strstr(url, "ZEBRA") == NULL);
+                }
                 native_test_set_env(host_var, had_host == 1 ? saved_host : NULL);
                 assert(strstr(report, "Details: Env host <host> and ZEBRA-QUILL-420\n") != NULL);
+
+                /* #5038: on Linux and macOS HOSTNAME is often a shell variable that a desktop
+                   session never exports. With it unset or empty, the system's own machine name
+                   is still masked. USER is unset too: a machine named after its account
+                   ("alice-laptop") would show "<user>-laptop". */
+#if !defined(_WIN32) && !defined(_WIN64)
+                {
+                    char machine[256];
+                    char saved_user[256];
+                    int had_user = nk_platform_env_utf8("USER", saved_user, sizeof(saved_user));
+                    static const char *const no_host[] = {NULL, ""};
+                    native_test_set_env("USER", NULL);
+                    if (gethostname(machine, sizeof(machine)) == 0 &&
+                        memchr(machine, '\0', sizeof(machine)) != NULL &&
+                        strlen(machine) >= 2u) {
+                        for (size_t i = 0; i < sizeof(no_host) / sizeof(no_host[0]); ++i) {
+                            /* native_test_set_env clears a variable given "". */
+                            if (no_host[i] != NULL)
+                                assert(setenv("HOSTNAME", no_host[i], 1) == 0);
+                            else
+                                native_test_set_env("HOSTNAME", NULL);
+                            snprintf(app->last_error.details, sizeof(app->last_error.details),
+                                     "Machine %s here", machine);
+                            assert(player_app_format_error_report(app, "v0.0.2-dev", report,
+                                                                  sizeof(report)) > 0);
+                            assert(strstr(report, "Details: Machine <host> here\n") != NULL);
+                        }
+                    } else {
+                        printf("[PLAYER_STATE_TEST] machine-name check NOT_RUN: no usable "
+                               "name from gethostname\n");
+                    }
+                    native_test_set_env("USER", had_user == 1 ? saved_user : NULL);
+                    native_test_set_env("HOSTNAME", had_host == 1 ? saved_host : NULL);
+                }
+#endif
+            }
+
+            /* #5038, #4648: the shared vectors above, through Copy details. */
+            for (size_t i = 0; i < sizeof(k_report_name_vectors) / sizeof(k_report_name_vectors[0]);
+                 ++i) {
+                char want[256];
+                snprintf(app->last_error.details, sizeof(app->last_error.details), "%s",
+                         k_report_name_vectors[i].text);
+                app->last_error.boundary_text[0] = '\0';
+                app->last_error.log_file_path[0] = '\0';
+                assert(player_app_format_error_report_for(
+                           app, "v0.0.2-dev", NULL, k_report_name_vectors[i].user,
+                           k_report_name_vectors[i].host[0] ? k_report_name_vectors[i].host : NULL,
+                           report, sizeof(report)) > 0);
+                snprintf(want, sizeof(want), "\nDetails: %s\n", k_report_name_vectors[i].expected);
+                if (strstr(report, want) == NULL) {
+                    fprintf(stderr, "name vector %zu: %s\n", i, report);
+                    assert(!"shared name vector");
+                }
+            }
+
+            /* #4648: the report's own words stay whatever the account is called: an account
+               named "game" or "details" masks that word in what the report quotes, never in
+               the report's labels. */
+            {
+                snprintf(app->last_error.details, sizeof(app->last_error.details),
+                         "the game saw details");
+                assert(player_app_format_error_report_for(app, "v0.0.2-dev", NULL, "game",
+                                                          "details", report,
+                                                          sizeof(report)) > 0);
+                assert(strncmp(report, "Nakagawa Recomp problem report\n", 31) == 0);
+                assert(strstr(report, "\nGame: Report Fixture\n") != NULL);
+                assert(strstr(report, "\nDetails: the <user> saw <host>\n") != NULL);
+                PlayerReportFacts game_link = from_card;
+                game_link.problem = "the game stopped";
+                assert(player_report_discussion_url(&game_link, NULL, "game", "system", url,
+                                                    sizeof(url)));
+                assert(report_query_value(url, "body", value, sizeof(value)));
+                assert(strstr(value, "- Game: Report Fixture\n") != NULL);
+                assert(strstr(value, "- System: ") != NULL);
+                assert(strstr(value, "- Problem: the <user> stopped\n") != NULL);
+            }
+
+            /* Each value is redacted on its own, so each one is pinned: a name in any of them
+               is masked in Copy details and in the link. */
+            {
+                char saved_title[sizeof(app->games[0].title_name)];
+                ErrorState *card = &app->last_error;
+                memcpy(saved_title, app->games[0].title_name, sizeof(saved_title));
+                snprintf(app->games[0].title_name, sizeof(app->games[0].title_name), "alice 1");
+                snprintf(card->title, sizeof(card->title), "alice 2");
+                snprintf(card->failed_stage, sizeof(card->failed_stage), "alice 3");
+                snprintf(card->stop_boundary, sizeof(card->stop_boundary), "alice 4");
+                snprintf(card->report_steps, sizeof(card->report_steps), "alice 5");
+                snprintf(card->launch_package, sizeof(card->launch_package), "alice 6");
+                snprintf(card->launch_runtime_source, sizeof(card->launch_runtime_source),
+                         "alice 7");
+                card->about_launch = true;
+                assert(player_app_format_error_report_for(app, "alice 8", NULL, "alice", NULL,
+                                                          report, sizeof(report)) > 0);
+                memcpy(app->games[0].title_name, saved_title, sizeof(saved_title));
+                static const char *const lines[] = {
+                    "\nGame: <user> 1\n", "\nProblem: <user> 2\n", "\nStage: <user> 3\n",
+                    "\nBoundary: <user> 4\n", "\nSteps: <user> 5\n", "\nPackage: <user> 6\n",
+                    "\nRuntime source: <user> 7\n", "\nNakagawa Recomp <user> 8\n"};
+                for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i)
+                    assert(strstr(report, lines[i]) != NULL);
+                assert(strstr(report, "alice") == NULL);
+
+                PlayerReportFacts named = {"alice 1", "alice 2", "alice 3",
+                                           "alice 4", "alice 5", "alice 6"};
+                assert(player_report_discussion_url(&named, NULL, "alice", NULL, url,
+                                                    sizeof(url)));
+                assert(strstr(url, "alice") == NULL);
             }
 
             app->last_error = saved_error;
@@ -4801,6 +4949,9 @@ static void test_platform_seam_answers_for_this_host(void) {
     assert(strcmp(player_folder_open_failure_hint(NK_HOST_WINDOWS),
                   "Windows could not open it.") == 0);
     assert(strstr(player_folder_open_failure_hint(NK_HOST_LINUX), "xdg-utils") != NULL);
+    /* #5057: Android has no xdg-open; its card names no Linux program. */
+    assert(strstr(player_folder_open_failure_hint(NK_HOST_ANDROID), "xdg") == NULL);
+    assert(strstr(player_folder_open_failure_hint(NK_HOST_ANDROID), "Android") != NULL);
     {
         char message[1024];
         player_launcher_unavailable_message_for_host(NK_HOST_WINDOWS, "", false,
@@ -5851,11 +6002,24 @@ static void test_platform_cards_name_this_platform(void) {
         assert(strcmp(folder_app->last_error.error_code, "FOLDER_OPEN_FAILED") == 0);
         assert(folder_app->last_error.return_view == VIEW_SETTINGS);
         assert(strstr(folder_app->last_error.message, "Open it yourself") != NULL);
-        assert(strcmp(folder_app->last_error.details,
-                      "/synthetic/saves/TEST00001 (xdg-open failed)") == 0);
+        /* #4647: the path and the system's reason are kept apart. */
+        assert(strcmp(folder_app->last_error.details, "/synthetic/saves/TEST00001") == 0);
+        assert(strcmp(folder_app->last_error.boundary_text, "xdg-open failed") == 0);
 #if !defined(_WIN32) && !defined(_WIN64)
         assert(strstr(folder_app->last_error.message, "xdg-utils") != NULL);
 #endif
+        /* Copy details masks a folder outside the profile and keeps the reason: a path's
+           mask runs to the end of its line, so the reason must not share the path's line. */
+        player_app_set_folder_open_error(folder_app, "D:\\Synthetic\\saves\\TEST00001",
+                                         "Access is denied.");
+        {
+            static char report[PLAYER_ERROR_DETAILS_MAX + 4096];
+            assert(player_app_format_error_report_for(folder_app, "v0.0.2-dev", NULL, NULL,
+                                                      NULL, report, sizeof(report)) > 0);
+            assert(strstr(report, "Details: <path>\n") != NULL);
+            assert(strstr(report, "Reason: Access is denied.\n") != NULL);
+            assert(strstr(report, "Synthetic") == NULL);
+        }
         free(folder_app);
     }
     printf("[PLAYER_STATE_TEST] platform cards name this platform's fix PASS\n");
@@ -5955,8 +6119,9 @@ static void test_error_cards_are_plain(void) {
             profile[0] = '\0';
         if (nk_platform_env_utf8(windows ? "USERNAME" : "USER", user, sizeof(user)) != 1)
             user[0] = '\0';
-        if (nk_platform_env_utf8(windows ? "COMPUTERNAME" : "HOSTNAME", host, sizeof(host)) != 1)
-            host[0] = '\0';
+        if (nk_platform_env_utf8(windows ? "COMPUTERNAME" : "HOSTNAME", host, sizeof(host)) != 1 ||
+            host[0] == '\0')
+            (void)nk_platform_machine_name_utf8(host, sizeof(host));
         (void)player_display_text_with_home(report_run_log, profile, shown_home,
                                             sizeof(shown_home));
         /* When the build root sits under a real POSIX/Windows home folder while test
@@ -6007,15 +6172,18 @@ static void test_error_cards_are_plain(void) {
             const char *p = shown_user;
             while (*p != '\0' && out_used + 1 < sizeof(shown)) {
                 bool match = false;
+                /* The name rule of k_report_name_vectors: any case, '-' and '.' end a
+                   word, '_' continues one beside a name of three characters or more. */
                 if (hlen >= 2u &&
-                    (p == shown_user || !(isalnum((unsigned char)p[-1]) || p[-1] == '_' ||
-                                          p[-1] == '-' || p[-1] == '.'))) {
+                    (p == shown_user || !(isalnum((unsigned char)p[-1]) ||
+                                          (p[-1] == '_' && hlen >= 3u)))) {
                     size_t k = 0;
-                    while (k < hlen && p[k] != '\0' && nk_platform_path_chars_equal(p[k], host[k])) {
+                    while (k < hlen && p[k] != '\0' &&
+                           tolower((unsigned char)p[k]) == tolower((unsigned char)host[k])) {
                         ++k;
                     }
-                    if (k == hlen && !(isalnum((unsigned char)p[k]) || p[k] == '_' ||
-                                       p[k] == '-' || p[k] == '.')) {
+                    if (k == hlen && !(isalnum((unsigned char)p[k]) ||
+                                       (p[k] == '_' && hlen >= 3u))) {
                         match = true;
                     }
                 }
