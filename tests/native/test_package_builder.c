@@ -4156,6 +4156,28 @@ static void remove_lock_before_probe(const char *lock_path, void *ctx) {
     if (strcmp(lock_path, removal->target) == 0 && remove(lock_path) == 0) removal->removed = true;
 }
 
+typedef struct {
+    const char *entry;
+    const char *target;
+    bool swapped;
+} LockProbeSwap;
+
+#if (defined(_WIN32) || defined(_WIN64)) && !defined(SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)
+#define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
+#endif
+
+/* The lock was listed as a file; put a link to another free file in its place before the probe. */
+static void link_lock_before_probe(const char *lock_path, void *ctx) {
+    LockProbeSwap *swap = (LockProbeSwap *)ctx;
+    if (strcmp(lock_path, swap->entry) != 0 || remove(lock_path) != 0) return;
+#if defined(_WIN32) || defined(_WIN64)
+    swap->swapped = CreateSymbolicLinkA(swap->entry, swap->target,
+                                        SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != 0;
+#else
+    swap->swapped = symlink(swap->target, swap->entry) == 0;
+#endif
+}
+
 static void test_remove_tools_lock_scan_sees_every_entry(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: tool removal lock scan sees every entry\n");
     char data_root[NK_MAX_PATH];
@@ -4327,6 +4349,36 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
     assert(strstr(message, "Nakagawa could not test a build lock") == message);
     assert(strstr(message, entry) != NULL);
+
+    /* 5. A listed lock that is a link when probed (#4493): the probe tests the entry itself, not
+          the free file the link leads to. Failing before on Windows: the probe followed the
+          link, took that file's lock, and the tools went. */
+    char elsewhere[NK_MAX_PATH];
+    n = snprintf(elsewhere, sizeof(elsewhere), "%s%celsewhere.lock", data_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(elsewhere));
+    n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80018.lock", locks_dir, sep);
+    assert(n > 0 && (size_t)n < sizeof(entry));
+    assert(touch_path(elsewhere) && touch_path(entry));
+    LockProbeSwap swap;
+    memset(&swap, 0, sizeof(swap));
+    swap.entry = entry;
+    swap.target = elsewhere;
+    package_builder_test_set_lock_probe_hook(link_lock_before_probe, &swap);
+    removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                      message, sizeof(message));
+    package_builder_test_set_lock_probe_hook(NULL, NULL);
+    marker_kept = nk_platform_file_exists(marker);
+    if (swap.swapped) {
+        assert(remove(entry) == 0);
+        assert(!removed && marker_kept);
+        assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+        assert(strstr(message, "Nakagawa could not test a build lock") == message);
+        assert(strstr(message, entry) != NULL);
+    } else {
+        printf("[PACKAGE_BUILDER_TEST] a build lock swapped for a link refuses the removal SKIP "
+               "(this host made no file link)\n");
+        s_not_run_checks++;
+    }
 
     /* Every leg undone: nothing holds a lock, and the tools go. */
     assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
