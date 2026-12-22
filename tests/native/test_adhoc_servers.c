@@ -51,6 +51,7 @@ typedef struct {
     const char *body;
     size_t size;
     bool reachable;
+    const char *refused;     /* with reachable false: why nothing was sent, or NULL */
     bool has_content_length;
     uint64_t declared_length;
     bool fail_read;
@@ -87,7 +88,10 @@ static bool fake_open(void *context, const char *url, const char *allowed_hosts,
     net->opens++;
     snprintf(net->url, sizeof(net->url), "%s", url);
     snprintf(net->hosts, sizeof(net->hosts), "%s", allowed_hosts);
-    if (!net->answer.reachable) return false;
+    if (!net->answer.reachable) {
+        response->refused = net->answer.refused;
+        return false;
+    }
     net->offset = 0u;
     response->final_url = net->answer.final_url ? net->answer.final_url : url;
     response->has_content_length = net->answer.has_content_length;
@@ -179,6 +183,47 @@ static void test_fetch_refusals(void) {
     CHECK(nk_adhoc_list_fetch(fake_open, &net, true, &list, sink, &log) == NK_ADHOC_LIST_UNREACHABLE &&
               logged(&log, "did not answer"),
           "an unreachable list host is a named state");
+    {
+        /* #5446: a transport with no libcurl to use sends nothing, so the picker says what is wrong
+           on this device and never blames the list's host. Any other failure keeps that sentence. */
+        static const struct {
+            const char *refused;
+            NkAdhocListStatus status;
+            const char *said;
+        } cases[] = {
+            {PACKAGE_HTTP_REFUSED_NO_CLIENT, NK_ADHOC_LIST_NO_CLIENT,
+             "Live list unavailable: Nakagawa couldn't load this device's libcurl. Install it from "
+             "your system's packages, then restart Nakagawa."},
+            {PACKAGE_HTTP_REFUSED_LOCAL_CURL, NK_ADHOC_LIST_LOCAL_CURL,
+             "Live list unavailable: a libcurl file is beside the Nakagawa executable. Remove it, "
+             "then restart Nakagawa."},
+            {"refused: another reason", NK_ADHOC_LIST_UNREACHABLE,
+             "Live list unavailable: the list server did not answer."},
+            {NULL, NK_ADHOC_LIST_UNREACHABLE,
+             "Live list unavailable: the list server did not answer."},
+        };
+        for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            const bool sent = cases[i].status == NK_ADHOC_LIST_UNREACHABLE;
+            LogSink said = {0};
+            net = net_with(k_two, sizeof(k_two) - 1u);
+            net.answer.reachable = false;
+            net.answer.refused = cases[i].refused;
+            memset(&list, 0x5a, sizeof(list)); /* a refusal must clear it */
+            const NkAdhocListStatus got =
+                nk_adhoc_list_fetch(fake_open, &net, true, &list, sink, &said);
+            const char *text = nk_adhoc_list_status_text(got);
+            CHECK(got == cases[i].status && list.count == 0u && net.closes == 0,
+                  "refusal %zu: status %d (wanted %d), %zu servers kept", i, (int)got,
+                  (int)cases[i].status, list.count);
+            CHECK(strcmp(text, cases[i].said) == 0, "refusal %zu: the picker says \"%s\"", i, text);
+            CHECK(strlen(text) < 160u, "refusal %zu: the sentence fits the player's buffer", i);
+            CHECK(said.count == 1u && logged(&said, NK_ADHOC_LIST_HOST) == sent &&
+                      logged(&said, "nothing was sent") == !sent &&
+                      (sent || logged(&said, cases[i].refused)),
+                  "refusal %zu: the log names the host only when it was asked, else the reason: %s", i,
+                  said.lines[0]);
+        }
+    }
     net = net_with(k_two, sizeof(k_two) - 1u);
     net.answer.final_url = "https://evil.invalid/adhoc-servers.json";
     CHECK(nk_adhoc_list_fetch(fake_open, &net, true, &list, sink, &log) ==
