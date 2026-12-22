@@ -14322,6 +14322,26 @@ static void test_saves_on_a_ready_shared_stick(void) {
     assert(strstr(error, "SAVES_LAYOUT_IO") != NULL && !strstr(error, "STICK_IN_USE") &&
            backup[0] == '\0');
     assert(player_app_list_save_backups(app, 0, list, 16u, &total) == 0u && total == 0u);
+    {
+        /* #5029: a launch that finds an interrupted swap and cannot take the lock says so, the
+           sentence ending where it ends ("... could not be opened."), with no space after it. */
+        char marker[NK_MAX_PATH * 2];
+        static const char *const lock_io = "SAVES_LAYOUT_IO: the lock file of the shared Memory "
+                                           "Stick could not be opened.";
+        PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+        assert(work);
+        stick_test_path(marker, sizeof(marker), s.paths.saves, ".nakagawa-save-swap");
+        FILE *file = nk_fopen_utf8(marker, "wb");
+        assert(file && fprintf(file, "%s\n", "SVA04944-backup-20261129-095940") > 0 &&
+               fclose(file) == 0);
+        assert(!player_app_launch_begin(app, 0, work));
+        assert(strcmp(app->last_error.error_code, "SAVES_LAYOUT_IO") == 0);
+        if (strcmp(app->last_error.message, lock_io) != 0)
+            fprintf(stderr, "lock I/O card: \"%s\"\n", app->last_error.message);
+        assert(strcmp(app->last_error.message, lock_io) == 0);
+        assert(nk_remove_utf8(marker) == 0);
+        free(work);
+    }
     assert(nk_platform_remove_tree(s.paths.lock, NULL));
     assert(stick_test_has_text(s.paths.stick, relative, "own old"));
 
@@ -14740,6 +14760,22 @@ static void test_saves_interrupted_swaps(void) {
                                            error, sizeof(error)) == PLAYER_SAVES_FAILED);
             }
             assert(nk_platform_path_missing(live) && nk_platform_file_exists(marker));
+            if (i == 0u) {
+                /* #5029: a launch that meets the swap it cannot recover is refused with the
+                   card that says so, and the game does not start. */
+                PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+                assert(work);
+                assert(!player_app_launch_begin(s.app, 0, work));
+                assert(strcmp(s.app->last_error.error_code, "SAVES_LAYOUT_IO") == 0);
+                assert(strcmp(s.app->last_error.title, "Check your saves") == 0);
+                assert(strncmp(s.app->last_error.message, "Couldn't recover your save. Check ",
+                               strlen("Couldn't recover your save. Check ")) == 0);
+                assert(strstr(s.app->last_error.message, stamp) != NULL);
+                assert(strcmp(s.app->last_error.recovery_action_label, "Back to library") == 0 &&
+                       s.app->last_error.return_view == VIEW_LIBRARY);
+                assert(nk_platform_path_missing(live) && nk_platform_file_exists(marker));
+                free(work);
+            }
             assert(!player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
                                                       sizeof(error)));
             assert(strstr(error, stamp) && nk_platform_path_missing(live));
