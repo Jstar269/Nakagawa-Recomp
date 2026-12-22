@@ -51173,7 +51173,8 @@ static int vramdump_present_sidecar_exists(const char *dir, uint32_t vblank) {
 
 static int run_vramdump_present_child(void) {
     const char *log = getenv("NK_TEST_VRAMDUMP_LOG");
-    if (!log || !log[0] || !freopen(log, "w", stderr)) return 96;
+    /* Binary: the parent matches whole lines, and a Windows text stream would end each in CR LF. */
+    if (!log || !log[0] || !freopen(log, "wb", stderr)) return 96;
     const uint32_t front = 0x04000000u, back = 0x04088000u;
     reset_fixture();
     sr_hle_init();
