@@ -30588,9 +30588,9 @@ static void test_memstick_stock_restart(const char *self) {
     player_app_set_runtime_root(app, root);
     snprintf(app->player_version, sizeof(app->player_version), "test-player");
     /* The change during the copy comes through the player-state test seam
-       (NK_PLAYER_STATE_TEST_SEAMS). A build without the seams (contrib-check's strict compile,
-       tools/test_native_host_backends.py) cannot make that change, so it skips this case and says
-       so; the Makefile's player-state test build, which has the seams, runs it. */
+       (NK_PLAYER_STATE_TEST_SEAMS). A build without the seams (contrib-check's strict compile)
+       cannot make that change, so it skips this case and says so; the Makefile's player-state test
+       build and tools/test_native_host_backends.py, which have the seams, run it. */
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     /* All 65 folders were in the frozen plan. Restore only the last one on the card.
        Its save must stay out too, and every confirmed name must reach the record. */

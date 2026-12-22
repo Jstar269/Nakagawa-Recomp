@@ -91,6 +91,9 @@ def _compile_object(
     out = owner._object_dir / object_name
     compile_cmd = [
         "gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+        # As the make and CMake builds of test_player_state set it, for every object it links: without
+        # it the test cannot hide this machine's own MSYS2 from the build tools' search (#5236).
+        "-DNK_PLAYER_STATE_TEST_SEAMS",
         "-Isrc/core", "-Isrc/core/generated", "-Isrc/rt", *extra_flags,
         "-c", source, "-o", str(out),
     ]
