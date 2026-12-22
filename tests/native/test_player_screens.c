@@ -7798,6 +7798,9 @@ static void controller_live_input_reads_whole(const char *trigger_value) {
          "Pressed Cross, Circle, L1"},
         {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
          "Pressed Cross, Circle, L1"},
+        /* Three of the longer names on a PlayStation-type pad: whole as well. */
+        {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
+         "Pressed Triangle, Create, Options"},
         /* Four held buttons, or three on a pad of no known family, whose names are the longest,
            may end in an ellipsis; they still take no more than two rows. */
         {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
@@ -7839,7 +7842,7 @@ static void controller_live_input_reads_whole(const char *trigger_value) {
                         (void)snprintf(message, sizeof(message),
                                        "the live input reads \"%.80s\", not \"%s\", at %d x %d "
                                        "with %d%% text", seen, states[n][line], w, h, pct);
-                        CHECK(strcmp(seen, states[n][line]) == 0 || (n >= 3u && line == 3u),
+                        CHECK(strcmp(seen, states[n][line]) == 0 || (n >= 4u && line == 3u),
                               message);
                         CHECK(controls_line_count(draw, CONTROLS_TEST_LIVE_ID(line)) <=
                                   (line == 1u || line == 3u ? 2 : 1),
