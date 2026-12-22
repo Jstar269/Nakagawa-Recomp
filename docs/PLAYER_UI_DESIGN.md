@@ -1325,7 +1325,7 @@ so an improvement or a further drop fails the test until both are updated.
 | Text or edge | On | Ratio | Target | Where |
 | --- | --- | --- | --- | --- |
 | `dim` | `ground` | 4.16 | 4.5 | in ground-filled boxes, the update link in Settings and the file being copied in first run; disabled button labels; a dimmed row's chips and arrows |
-| `dim` | `panel` | 3.86 | 4.5 | the empty library's "Or drop a disc image onto this window."; the title page's developer line, in a card; the build-tool download's per-item line; disabled buttons on a card |
+| `dim` | `panel` | 3.86 | 4.5 | the title page's developer line, in a card; the build-tool download's per-item line; disabled buttons on a card |
 | `dim` | `control` | 3.55 | 4.5 | a disabled primary button |
 | `selected_neutral_edge_dimmed` | `control` | 2.64 | 3 | a dimmed row's current value against its own `surface_high` box (accepted when it was added, as a dimmed row is inert) |
 
@@ -1625,8 +1625,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"text": "error", "on": "wave_limit", "kind": "text", "roles": ["LABEL"], "where": "danger button labels over the waves"},
     {"text": "info", "on": "ground", "kind": "text", "roles": ["CAPTION"], "where": "the title page's tier note in its ground box (scr_title.c)"},
     {"text": "paper", "on": "panel", "kind": "text", "roles": ["TITLE", "HEADING", "TILE_TITLE", "BODY", "BODY_S", "DATA", "LABEL", "LABEL_S"], "where": "cards, dialogs, flow cards, the prompt bar's labels and glyphs, the in-game overlay's card"},
-    {"text": "muted", "on": "panel", "kind": "text", "roles": ["BODY", "BODY_S", "CAPTION", "EYEBROW", "DATA", "LABEL_S", "FOOTNOTE"], "where": "dialog messages (scr_error.c), card captions, the prompt bar's hint, the input chip, eyebrows in cards, untested tile status; About's credits note (scr_about.c); a game card's disc ID (nk_ui_tile); overlay footnotes (overlay_pause.c, overlay_quick.c, overlay_dev.c)"},
-    {"text": "dim", "on": "panel", "kind": "text", "roles": ["FOOTNOTE", "CAPTION", "DATA", "LABEL_S"], "where": "the empty library's note (scr_library.c); the developer line in a card (scr_title.c); the download's per-item line (scr_prereq.c); disabled buttons on a card"},
+    {"text": "muted", "on": "panel", "kind": "text", "roles": ["BODY", "BODY_S", "CAPTION", "EYEBROW", "DATA", "LABEL_S", "FOOTNOTE"], "where": "dialog messages (scr_error.c), card captions, the prompt bar's hint, the input chip, eyebrows in cards, untested tile status; the empty library's note (scr_library.c); About's credits note (scr_about.c); a game card's disc ID (nk_ui_tile); overlay footnotes (overlay_pause.c, overlay_quick.c, overlay_dev.c)"},
+    {"text": "dim", "on": "panel", "kind": "text", "roles": ["FOOTNOTE", "DATA", "LABEL_S"], "where": "the developer line in a card (scr_title.c); the download's per-item line (scr_prereq.c); disabled buttons on a card"},
     {"text": "accent_dark", "on": "panel", "kind": "text", "roles": ["EYEBROW", "LABEL_L", "BODY_S"], "where": "ON switch track and flow-card eyebrows (scr_flow_eyebrow callers); About's version line (scr_about.c); the building row (scr_build.c); the noted control (scr_controller.c)"},
     {"text": "ready", "on": "panel", "kind": "text", "roles": ["EYEBROW", "BODY_S", "LABEL_S"], "where": "a game card's Ready word (nk_ui_tile); a written problem report (scr_settings.c); the overlay's controller-connected eyebrow"},
     {"text": "warning", "on": "panel", "kind": "text", "roles": ["EYEBROW", "BODY_S", "CAPTION", "LABEL_S"], "where": "developer mode (scr_devlog.c); a report that failed (scr_settings.c); the overlay's quit and controller eyebrows; a card's needs-setup word"},
