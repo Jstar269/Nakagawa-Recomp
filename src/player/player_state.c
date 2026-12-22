@@ -6836,6 +6836,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"SAVES_ADD_FAILED", "Save not added"},
     {"SAVES_BACKUP_FAILED", "Not backed up"},
     {"SAVES_PICKER_FAILED", "Picker not shown"},
+    {"DISC_PICKER_FAILED", "Picker not shown"},
     {"SAVES_RESTORE_FAILED", "Not restored"},
     {"TEXTURE_PACK_PICKER_FAILED", "Picker not shown"},
     {"ANDROID_APK_PICKER_FAILED", "Picker not shown"},
@@ -8664,6 +8665,95 @@ void player_launch_work_run(PlayerLaunchWork *work) {
         printf("[PLAYER] Runtime process spawn failed: %s\n", session->last_error);
         work->failed_step = PLAYER_LAUNCH_STEP_START;
     }
+}
+
+/* The UTF-8 character at p[0..length): its byte count, or 0 when p does not begin a well-formed
+   one (a stray continuation byte, an overlong form, a surrogate, past U+10FFFF, cut short). */
+static size_t player_utf8_char(const unsigned char *p, size_t length, uint32_t *code_point) {
+    if (p[0] < 0x80u) {
+        *code_point = p[0];
+        return 1u;
+    }
+    const size_t count = (p[0] & 0xE0u) == 0xC0u ? 2u
+                         : (p[0] & 0xF0u) == 0xE0u ? 3u
+                         : (p[0] & 0xF8u) == 0xF0u ? 4u : 0u;
+    static const uint32_t least[5] = {0u, 0u, 0x80u, 0x800u, 0x10000u};
+    if (count == 0u) return 0u;
+    uint32_t value = p[0] & (0x7Fu >> count);
+    if (count > length) return 0u;
+    for (size_t i = 1u; i < count; i++) {
+        if ((p[i] & 0xC0u) != 0x80u) return 0u;
+        value = (value << 6) | (p[i] & 0x3Fu);
+    }
+    if (value < least[count] || value > 0x10FFFFu || (value >= 0xD800u && value <= 0xDFFFu)) {
+        return 0u;
+    }
+    *code_point = value;
+    return count;
+}
+
+size_t player_visible_text(const char *text, size_t length, char *out, size_t size) {
+    if (!out || size == 0u) return 0u;
+    size_t used = 0u;
+    const unsigned char *p = (const unsigned char *)(text ? text : "");
+    if (!text) length = 0u;
+    for (size_t i = 0u; i < length && p[i] != '\0';) {
+        uint32_t code_point = 0u;
+        size_t count = player_utf8_char(p + i, length - i, &code_point);
+        const bool hidden =
+            count == 0u || code_point < 0x20u || (code_point >= 0x7Fu && code_point <= 0x9Fu) ||
+            code_point == 0x061Cu || code_point == 0x200Bu || code_point == 0x200Eu ||
+            code_point == 0x200Fu || code_point == 0x2028u || code_point == 0x2029u ||
+            code_point == 0x2060u || code_point == 0xFEFFu ||
+            (code_point >= 0x202Au && code_point <= 0x202Eu) ||
+            (code_point >= 0x2066u && code_point <= 0x2069u);
+        const size_t written = hidden ? 1u : count;
+        if (used + written >= size) break;
+        if (hidden) {
+            out[used] = '?';
+        } else {
+            memcpy(out + used, p + i, count);
+        }
+        used += written;
+        i += count ? count : 1u;
+    }
+    out[used] = '\0';
+    return used;
+}
+
+bool player_second_start_message(const PlayerSecondStart *start, char *out, size_t size) {
+    if (!out || size == 0u) return false;
+    out[0] = '\0';
+    if (!start) return false;
+    char first[NK_MAX_PATH + 192];
+    first[0] = '\0';
+    if (start->start_game) {
+        (void)snprintf(first, sizeof(first), "%s", NK_UI_STR(SECOND_START_GAME));
+    } else if (start->disc_path && start->disc_path[0]) {
+        /* The file's name, never its folders, as the command-line notice names it. */
+        const char *name = start->disc_path;
+        for (const char *c = start->disc_path; *c; c++) {
+            if ((*c == '/' || *c == '\\') && c[1] != '\0') name = c + 1;
+        }
+        char shown[NK_MAX_PATH];
+        char quoted[NK_MAX_PATH + 3];
+        (void)player_visible_text(name, strlen(name), shown, sizeof(shown));
+        (void)snprintf(quoted, sizeof(quoted), "'%s'", shown);
+        (void)snprintf(first, sizeof(first), NK_UI_STR(SECOND_START_FILE_FORMAT), quoted);
+    } else if (start->ignored && start->ignored[0]) {
+        (void)snprintf(first, sizeof(first),
+                       start->ignored_bare ? NK_UI_STR(SECOND_START_FILE_FORMAT)
+                                           : NK_UI_STR(SECOND_START_OPTION_FORMAT),
+                       start->ignored);
+    }
+    if (start->window_shown) {
+        (void)snprintf(out, size, "%s", first);
+    } else if (first[0]) {
+        (void)snprintf(out, size, "%s %s", first, NK_UI_STR(SECOND_START_NOT_SHOWN_TOO));
+    } else {
+        (void)snprintf(out, size, "%s", NK_UI_STR(SECOND_START_NOT_SHOWN));
+    }
+    return out[0] != '\0';
 }
 
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size) {
@@ -14839,6 +14929,16 @@ void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *wh
     fprintf(stderr, "[PLAYER] PICK_DROPPED: a late %s picker reply was not used (%s).\n", name,
             why);
     if (app) player_dev_log_add(app, "picker", "a late %s picker reply was not used (%s)", name, why);
+}
+
+void player_app_disc_picker_failed(PlayerApp *app, const char *reason) {
+    if (!app) return;
+    const char *why = reason && reason[0] ? reason : "The system gave no reason.";
+    fprintf(stderr, "[PLAYER] DISC_PICKER_FAILED: the file picker could not open: %s\n", why);
+    player_app_set_error_with_details(app, "DISC_PICKER_FAILED", NK_UI_STR(DISC_PICKER_FAILED_TITLE),
+                                      NK_UI_STR(DISC_PICKER_FAILED_BODY), why, "Back",
+                                      app->active_view == VIEW_ERROR ? VIEW_LIBRARY
+                                                                     : app->active_view);
 }
 
 bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial) {

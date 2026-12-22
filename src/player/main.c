@@ -592,17 +592,19 @@ static char s_pick_allocation_failed;
    however late, never takes the slot of a newer request's reply. */
 typedef struct {
     unsigned serial;
+    bool failed;   /* the picker could not open (#5055): path holds SDL's reason */
     char path[1];
 } PlayerPickedDisc;
 static SDL_SpinLock s_disc_pick_lock;
 static unsigned s_disc_pick_latest;
 static unsigned s_disc_pick_failed_serial;
 
-static void player_queue_picked_disc(unsigned serial, const char *path) {
+static void player_queue_picked_disc(unsigned serial, const char *path, bool failed) {
     size_t size = strlen(path) + 1u;
     PlayerPickedDisc *copy = (PlayerPickedDisc *)malloc(offsetof(PlayerPickedDisc, path) + size);
     if (copy) {
         copy->serial = serial;
+        copy->failed = failed;
         memcpy(copy->path, path, size);
     }
     SDL_LockSpinlock(&s_disc_pick_lock);
@@ -626,9 +628,10 @@ static void player_queue_picked_disc(unsigned serial, const char *path) {
 static void SDLCALL on_file_dialog_callback(void *userdata, const char * const *filelist, int filter) {
     (void)filter;
     if (!filelist) {
-        fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", SDL_GetError());
+        const char *reason = SDL_GetError();
+        player_queue_picked_disc((unsigned)(uintptr_t)userdata, reason ? reason : "", true);
     } else if (filelist[0]) {
-        player_queue_picked_disc((unsigned)(uintptr_t)userdata, filelist[0]);
+        player_queue_picked_disc((unsigned)(uintptr_t)userdata, filelist[0], false);
     }
 }
 
@@ -649,6 +652,11 @@ static void player_take_disc_pick(PlayerApp *app, unsigned nav_serial) {
     }
     if (failed) {
         content_import_refused(app, false, "Out of memory retaining the picked file.");
+        return;
+    }
+    if (picked->failed) {
+        player_app_disc_picker_failed(app, picked->path);
+        free(picked);
         return;
     }
     char *path = picked->path;
@@ -6026,7 +6034,8 @@ static const PlayerCliOption k_player_cli_options[] = {
      false},
     {"--stage-only", NULL, "Stage the --iso image and exit.", false, true},
     {"--prepare", NULL,
-     "Stage the --iso image, build it for this PC without a window, print progress, then exit.",
+     "Stage the --iso image, build it for this device without a window, print progress, then "
+     "exit.",
      false, true},
     {"--expect-disc", "<disc ID>", "With --prepare: refuse any disc but this one.", false, true},
     {"--launch-now", NULL, "Start the --iso game without opening the launcher window.", false,
@@ -6104,8 +6113,12 @@ static const char *player_cli_file_name(const char *arg) {
     return name;
 }
 
-/* Notes one ignored argument (its first `length` bytes) in cli->ignored. */
+/* Notes one ignored argument (its first `length` bytes) in cli->ignored, each control or
+   bidirectional character in it shown as '?' (player_visible_text, #3781). */
 static void player_cli_ignore(PlayerCli *cli, const char *text, size_t length, bool bare) {
+    char shown[sizeof(cli->ignored)];
+    length = player_visible_text(text, length, shown, sizeof(shown));
+    text = shown;
     const size_t room = sizeof(cli->ignored) - 4u; /* "..." and its NUL always fit after */
     const size_t used = strlen(cli->ignored);
     const char *gap = cli->ignored_count > 0u ? ", " : "";
@@ -6137,9 +6150,11 @@ static bool player_cli_normalize(PlayerCli *cli, int argc, char *argv[]) {
         const char *arg = argv[i];
         if (strncmp(arg, "--", 2) != 0 || arg[2] == '\0') {
             if (!cli->refusal[0]) {
+                char shown[256]; /* the refusal's words and this always fit */
+                (void)player_visible_text(arg, strlen(arg), shown, sizeof(shown));
                 snprintf(cli->refusal, sizeof(cli->refusal),
                          "Unexpected argument '%s': every option starts with -- (a game is given "
-                         "as --iso <path> or --launch-title <disc ID>).", arg);
+                         "as --iso <path> or --launch-title <disc ID>).", shown);
             }
             const char *name = player_cli_file_name(arg);
             player_cli_ignore(cli, name, strlen(name), true);
@@ -6148,13 +6163,25 @@ static bool player_cli_normalize(PlayerCli *cli, int argc, char *argv[]) {
         const char *equals = strchr(arg, '=');
         const size_t name_length = equals ? (size_t)(equals - arg) : strlen(arg);
         const PlayerCliOption *option = player_cli_find(arg, name_length);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        /* A misspelt harness option would leave a UI test testing nothing (#3781). */
+        if (!option && name_length >= 10u && strncmp(arg, "--ui-test-", 10u) == 0) {
+            char shown[256];
+            (void)player_visible_text(arg, name_length, shown, sizeof(shown));
+            snprintf(cli->error, sizeof(cli->error), "Unknown option: %s.", shown);
+            return false;
+        }
+#endif
         if (!option) {
             if (!cli->refusal[0]) {
-                snprintf(cli->refusal, sizeof(cli->refusal), "Unknown option: %.*s.",
-                         (int)name_length, arg);
+                char shown[256]; /* the refusal's words and this always fit */
+                (void)player_visible_text(arg, name_length, shown, sizeof(shown));
+                snprintf(cli->refusal, sizeof(cli->refusal), "Unknown option: %s.", shown);
             }
             player_cli_ignore(cli, arg, name_length, false);
-            /* `--name value`: the next argument is its value, ignored with it, never shown. */
+            /* `--name value`: the next argument is its value, ignored with it, never shown. A
+               value that starts with -- can't be told from an option, so it is named as one:
+               hiding it would hide a mistyped option too (#3781). */
             if (!equals && i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) i++;
             continue;
         }
@@ -8168,7 +8195,7 @@ static void player_launch_title_log_not_kept(const PlayerRun *run) {
                                         NULL);
 }
 
-static int player_claim_single_instance(PlayerRun *run) {
+static int player_claim_single_instance(PlayerRun *run, const PlayerCli *cli) {
     char data_root[NK_MAX_PATH];
     if (run->screenshot_path || run->test_view || run->stage_only || run->app.launch_headless ||
         player_ui_test_active(&run->ui_test)) {
@@ -8200,14 +8227,30 @@ static int player_claim_single_instance(PlayerRun *run) {
     } else {
         fprintf(stderr, "[PLAYER] Nakagawa Recomp is already open; showing that window.\n");
     }
+    bool shown = false;
     if (run->instance.owner_pid > 0) {
         NkProcessHandle first;
         memset(&first, 0, sizeof(first));
         first.process_id = run->instance.owner_pid;
         first.is_active = true;
-        if (!nk_platform_bring_process_window_to_front(&first)) {
+        shown = nk_platform_bring_process_window_to_front(&first);
+        if (!shown) {
             fprintf(stderr, "[PLAYER] The open window could not be brought to the front.\n");
         }
+    }
+    /* A start from a file association, "Open with" or a shortcut has no console: what it did
+       not do is said in a box too, as a --launch-title start's is (#3781). */
+    const PlayerSecondStart second = {
+        .start_game = run->launch_now || run->launch_index_requested,
+        .disc_path = run->initial_iso_path,
+        .ignored = cli->ignored,
+        .ignored_bare = cli->ignored_bare,
+        .window_shown = shown,
+    };
+    char message[NK_MAX_PATH + 512];
+    if (!run->launch_title && player_second_start_message(&second, message, sizeof(message))) {
+        player_host_show_simple_message_box(SDL_MESSAGEBOX_WARNING, NK_UI_STR(SECOND_START_TITLE),
+                                            message, NULL);
     }
     return 0;
 }
@@ -8469,6 +8512,8 @@ static int player_load_library(PlayerRun *run) {
                     "from its ISO isn't supported yet. This game was not added; review its "
                     "compatibility checks before adding it to the library.";
                 fprintf(stderr, "[PLAYER] EXPERIMENTAL_LAUNCH_UNAVAILABLE: %s\n", message);
+                /* A headless run has no launcher to show the card in (#4901). */
+                if (app->launch_headless) return 3;
                 player_app_set_error(app, "EXPERIMENTAL_LAUNCH_UNAVAILABLE",
                                      "Experimental game can't launch yet", message,
                                      "Review compatibility", VIEW_EXPERIMENTAL_TITLE);
@@ -8995,7 +9040,7 @@ static int player_open_window(PlayerRun *run) {
     /* Initialize SDL3 */
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
-        player_show_start_failure(run, NK_UI_STR(ADAPTER_WINDOW_FAILED));
+        player_show_start_failure(run, NK_UI_STR(ADAPTER_START_SDL_FAILED));
         return 1;
     }
     /* SDL keeps the display awake from video start. The launcher is a menu that can stay open
@@ -9071,7 +9116,7 @@ static int player_open_window(PlayerRun *run) {
                          run->startup_window.height, win_flags);
     if (!run->window) {
         fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
-        player_show_start_failure(run, NK_UI_STR(ADAPTER_WINDOW_FAILED));
+        player_show_start_failure(run, NK_UI_STR(ADAPTER_START_WINDOW_FAILED));
         SDL_Quit();
         return 1;
     }
@@ -9112,7 +9157,7 @@ static int player_open_window(PlayerRun *run) {
     run->renderer = SDL_CreateRenderer(run->window, NULL);
     if (!run->renderer) {
         fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
-        player_show_start_failure(run, NK_UI_STR(ADAPTER_WINDOW_FAILED));
+        player_show_start_failure(run, NK_UI_STR(ADAPTER_START_RENDERER_FAILED));
         SDL_DestroyWindow(run->window);
         SDL_Quit();
         return 1;
@@ -10343,7 +10388,7 @@ int main(int argc, char *argv[]) {
     player_run_init(&run);
 
     int code = player_parse_command_line(&run, argc, argv);
-    if (code == PLAYER_RUN_CONTINUE) code = player_claim_single_instance(&run);
+    if (code == PLAYER_RUN_CONTINUE) code = player_claim_single_instance(&run, &cli);
     if (code == PLAYER_RUN_CONTINUE) code = player_load_library(&run);
     if (code == PLAYER_RUN_CONTINUE) {
         player_apply_test_view(&run.app, run.test_view);

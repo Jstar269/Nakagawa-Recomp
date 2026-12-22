@@ -2104,6 +2104,26 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
    joined by a space.
    Empty when none is set; a notice that does not fit whole is cut at the end of out. */
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
+/* Copies the first `length` bytes of text (to its NUL) into out[0..size) for a notice or a log
+   line (#3781): a control character (C0, DEL, C1, a line or paragraph separator), a
+   bidirectional control (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069), an invisible
+   U+200B, U+2060 or U+FEFF, and a byte that does not begin a well-formed UTF-8 character each
+   become one '?', so text a program was handed cannot hide or reorder what is around it. The
+   copy ends at the last whole character that fits. Returns the bytes written. */
+size_t player_visible_text(const char *text, size_t length, char *out, size_t size);
+/* A second start of the launcher when one is already open on the same data folder (#2006, #3781):
+   what it was asked to do, and whether the open window came to the front. */
+typedef struct {
+    bool start_game;         /* --launch-now or --launch-index */
+    const char *disc_path;   /* --iso, or NULL */
+    const char *ignored;     /* the ignored arguments, quoted (PlayerCli.ignored), or "" */
+    bool ignored_bare;       /* a file handed to the program is among them */
+    bool window_shown;       /* the open window was brought to the front */
+} PlayerSecondStart;
+/* The second start's message for a box into out: what it did not do and where to do it instead,
+   then whether the open window could not be shown. False, with out "", when the window came to
+   the front and nothing was asked of it. A --launch-title start has a box of its own. */
+bool player_second_start_message(const PlayerSecondStart *start, char *out, size_t size);
 /* A .iso by its name, or a compressed disc image or PSN package by its contents. */
 bool player_path_looks_like_disc_image(const char *path);
 
@@ -3186,6 +3206,9 @@ bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial
                             unsigned nav_serial);
 /* Names a picker reply that was not used (stderr and the developer log), without its path. */
 void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why);
+/* The disc picker could not open (#5055): a card says so, with `reason` (SDL's error, or empty)
+   in its details, and returns to the screen that asked. */
+void player_app_disc_picker_failed(PlayerApp *app, const char *reason);
 /* A request began: whatever an older one left is dropped, and only `serial` may answer. True when
    a held reply was dropped by it (the caller reports that with player_app_pick_dropped). */
 bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial);
