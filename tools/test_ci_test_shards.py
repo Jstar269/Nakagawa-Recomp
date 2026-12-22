@@ -8,7 +8,6 @@ from __future__ import annotations
 import ast
 from collections import Counter
 import contextlib
-import dataclasses
 import importlib
 import json
 import os
@@ -290,23 +289,6 @@ class LiveRepositoryPlanTests(unittest.TestCase):
                 self.assertEqual(_plan_problems(units, self.data, count), [])
         self.assertEqual(ci_test_shards.DEFAULT_NUM_SHARDS, ci_paths.PYTHON_SHARDS_FULL)
 
-    def test_a_weight_that_outgrows_a_shard_is_named_as_stale(self) -> None:
-        """The weights of 2026-11-30 gave this class 824.16 s, and so a shard of its own, long after it
-        had come down to about 40 s: that runner idled while three others took the job's time."""
-        heavy = "test_production_smoke.TestSanitizedBringup"
-        stale = dataclasses.replace(self.data, weights={**self.data.weights, heavy: 824.16})
-        problems = _plan_problems(self.units, stale, ci_paths.PYTHON_SHARDS_FULL)
-        self.assertEqual(len(problems), 1, problems)
-        self.assertIn(heavy, problems[0])
-        self.assertIn("refresh", problems[0])
-
-    def test_a_suite_that_outgrows_its_shards_is_named(self) -> None:
-        grown = dataclasses.replace(
-            self.data, weights={unit: 2 * seconds for unit, seconds in self.data.weights.items()})
-        problems = _plan_problems(self.units, grown, ci_paths.PYTHON_SHARDS_FULL)
-        self.assertEqual(len(problems), 1, problems)
-        self.assertIn("add a shard", problems[0])
-
     def test_split_modules_run_exactly_the_tests_unittests_loader_finds(self) -> None:
         """Drift guard: the class units of every split module, loaded by name, are the
         tests unittest's own loader finds in the module, none dropped and none twice."""
@@ -442,6 +424,36 @@ class LiveRepositoryPlanTests(unittest.TestCase):
                 self.assertIn(result["python_scope"], ci_test_shards.SELECTIONS)
                 self.assertEqual(json.loads(result["python_shards"]),
                                  list(range(int(result["python_num_shards"]))))
+
+
+class PlanRuleTests(unittest.TestCase):
+    """``_plan_problems`` on data of its own, so a refresh of the committed weights cannot break these."""
+
+    SHARDS = 6
+    HEAVY = "test_heavy"
+
+    def problems(self, heavy: float, small: float = 6.0) -> list[str]:
+        """The rule on one heavy unit beside 600 small ones: 3600 s of small units by default."""
+        weights = {self.HEAVY: heavy} | {f"test_small{index:03d}": small for index in range(600)}
+        return _plan_problems(sorted(weights), _data(weights), self.SHARDS)
+
+    def test_a_weight_that_fits_in_a_shard_is_accepted(self) -> None:
+        for heavy in (40.0, 250.0, 500.0):
+            with self.subTest(heavy=heavy):
+                self.assertEqual(self.problems(heavy), [])
+
+    def test_a_weight_that_outgrows_a_shard_is_named_as_stale(self) -> None:
+        """The weights of 2026-11-30 gave test_production_smoke.TestSanitizedBringup 824 s, and so a
+        shard of its own, long after it had come down to about 40 s: that runner idled while three
+        others took the job's time. The other five shards plan to 720 s here."""
+        problems = self.problems(824.0)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(f"plan from 720 to 824 s; the heaviest unit is {self.HEAVY}: refresh", problems[0])
+
+    def test_a_suite_that_outgrows_its_shards_is_named(self) -> None:
+        problems = self.problems(40.0, small=12.0)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("add a shard", problems[0])
 
 
 class PlannerTests(unittest.TestCase):
