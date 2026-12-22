@@ -4257,7 +4257,8 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_the_title_page_warns_only_for_a_recorded_no_start(self) -> None:
         """#5355: the line that the game may not start up shows for a game whose record says it
-        does not start, never for one rated Won't boot from its status alone."""
+        does not start, never for one rated Won't boot from its status alone or recorded as
+        playable."""
         events = ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1000")
         cases: tuple[tuple[str, dict[str, object], str, str, str], ...] = (
             ("recorded", {}, "TEST00005", "1",
@@ -4266,6 +4267,8 @@ class NativePlayerUiTests(unittest.TestCase):
              {"library_titles": 1,
               "library_first_fields": {"status": 6, "is_experimental": False}},
              "SCAL00000", "0", "It_doesn't_start_yet."),
+            ("recorded as playable", {"library_titles": 1, "library_first_disc_id": "UCUS98701"},
+             "UCUS98701", "0", "Plays_full_matches_and_Story_Mode."),
         )
         for name, library, disc, note, line in cases:
             with self.subTest(name=name):
