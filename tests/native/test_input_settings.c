@@ -232,19 +232,19 @@ static void test_binding_words_follow_the_pad(void) {
         {PAD_BUTTON(BACK), {"Back (Select)", "View", "Minus", "Create"}},
         {PAD_BUTTON(GUIDE), {"Guide (Home)", "Guide", "Home", "PS button"}},
         {PAD_BUTTON(START), {"Start", "Menu", "Plus", "Options"}},
-        {PAD_BUTTON(LEFT_STICK), {"Left Stick Click", "LS", "Left Stick Click", "L3"}},
-        {PAD_BUTTON(RIGHT_STICK), {"Right Stick Click", "RS", "Right Stick Click", "R3"}},
+        {PAD_BUTTON(LEFT_STICK), {"Left stick click", "LS", "Left stick click", "L3"}},
+        {PAD_BUTTON(RIGHT_STICK), {"Right stick click", "RS", "Right stick click", "R3"}},
         {PAD_BUTTON(LEFT_SHOULDER), {"LB (L1)", "LB", "L", "L1"}},
         {PAD_BUTTON(RIGHT_SHOULDER), {"RB (R1)", "RB", "R", "R1"}},
-        {PAD_BUTTON(DPAD_UP), EVERY_PAD("D-Pad Up")},
-        {PAD_BUTTON(DPAD_DOWN), EVERY_PAD("D-Pad Down")},
-        {PAD_BUTTON(DPAD_LEFT), EVERY_PAD("D-Pad Left")},
-        {PAD_BUTTON(DPAD_RIGHT), EVERY_PAD("D-Pad Right")},
-        {PAD_BUTTON(MISC1), {"Misc Button", "Share", "Capture", "Mic"}},
-        {PAD_BUTTON(RIGHT_PADDLE1), EVERY_PAD("Right Paddle 1")},
-        {PAD_BUTTON(LEFT_PADDLE1), EVERY_PAD("Left Paddle 1")},
-        {PAD_BUTTON(RIGHT_PADDLE2), EVERY_PAD("Right Paddle 2")},
-        {PAD_BUTTON(LEFT_PADDLE2), EVERY_PAD("Left Paddle 2")},
+        {PAD_BUTTON(DPAD_UP), EVERY_PAD("D-pad up")},
+        {PAD_BUTTON(DPAD_DOWN), EVERY_PAD("D-pad down")},
+        {PAD_BUTTON(DPAD_LEFT), EVERY_PAD("D-pad left")},
+        {PAD_BUTTON(DPAD_RIGHT), EVERY_PAD("D-pad right")},
+        {PAD_BUTTON(MISC1), {"Misc button", "Share", "Capture", "Mic"}},
+        {PAD_BUTTON(RIGHT_PADDLE1), EVERY_PAD("Right paddle 1")},
+        {PAD_BUTTON(LEFT_PADDLE1), EVERY_PAD("Left paddle 1")},
+        {PAD_BUTTON(RIGHT_PADDLE2), EVERY_PAD("Right paddle 2")},
+        {PAD_BUTTON(LEFT_PADDLE2), EVERY_PAD("Left paddle 2")},
         {PAD_BUTTON(TOUCHPAD), EVERY_PAD("Touchpad")},
         {PAD_TRIGGER(LEFT), {"LT (L2)", "LT", "ZL", "L2"}},
         {PAD_TRIGGER(RIGHT), {"RT (R2)", "RT", "ZR", "R2"}}
@@ -288,14 +288,14 @@ static void test_binding_words_follow_the_pad(void) {
     input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
     NkBindingSource east = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_EAST, 0 };
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_TRIANGLE, east));
-    assert(strcmp(state.note, "Circle was Circle's. Circle now uses Triangle.") == 0);
+    assert(strcmp(state.note, "PSP Circle now uses Triangle, not Circle.") == 0);
     /* So does the note for a control left with its other input. */
     input_settings_init(&state);
     input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
     state.profile.psp_buttons[INPUT_CONTROL_BTN_SELECT].primary.type = NK_BINDING_NONE;
     NkBindingSource l1 = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_LEFT_SHOULDER, 0 };
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_SELECT, l1));
-    assert(strcmp(state.note, "L1 was L Trigger (L1)'s. L Trigger (L1) keeps L2.") == 0);
+    assert(strcmp(state.note, "PSP L trigger (L1) keeps L2, not L1.") == 0);
     /* A conflict found before the page named the pad, as a saved mapping's is when it is
      * loaded, is described in the pad's words too, and again when the pad changes. */
     input_settings_init(&state);
@@ -303,14 +303,14 @@ static void test_binding_words_follow_the_pad(void) {
         state.profile.psp_buttons[INPUT_CONTROL_BTN_CROSS].primary;
     input_settings_refresh_conflicts(&state);
     assert(strcmp(input_settings_get_conflict_summary(&state),
-                  "Conflict: A (Cross) bound to both Cross and Square") == 0);
+                  "Conflict: PSP Cross and Square both use A (Cross)") == 0);
     input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
     assert(input_settings_get_conflict_count(&state) == 1);
     assert(strcmp(input_settings_get_conflict_summary(&state),
-                  "Conflict: Cross bound to both Cross and Square") == 0);
+                  "Conflict: PSP Cross and Square both use Cross") == 0);
     input_settings_set_pad_names(&state, INPUT_PAD_NAMES_A_EAST);
     assert(strcmp(input_settings_get_conflict_summary(&state),
-                  "Conflict: B bound to both Cross and Square") == 0);
+                  "Conflict: PSP Cross and Square both use B") == 0);
     printf("[INPUT_SETTINGS_TEST] Subtest 1c PASSED!\n");
 }
 
@@ -343,14 +343,14 @@ static void test_pad_button_names_are_plain(void) {
     assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_SOUTH), "A") == 0);
     assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_LEFT_SHOULDER), "LB") == 0);
     assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_RIGHT_PADDLE1),
-                  "Right Paddle 1") == 0);
+                  "Right paddle 1") == 0);
     assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_LEFT_PADDLE2),
-                  "Left Paddle 2") == 0);
+                  "Left paddle 2") == 0);
     /* A paddle on a binding row. */
     NkBindingSource paddle = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_RIGHT_PADDLE2, 0 };
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_HOLD, paddle));
     input_settings_format_binding(&state, INPUT_CONTROL_BTN_HOLD, words, sizeof(words));
-    assert(strcmp(words, "Right Paddle 2") == 0);
+    assert(strcmp(words, "Right paddle 2") == 0);
     /* No state names an unknown pad's buttons. */
     assert(strcmp(input_settings_pad_button_name(NULL, NK_HOST_BUTTON_SOUTH), "A (Cross)") == 0);
     printf("[INPUT_SETTINGS_TEST] Subtest 1d PASSED!\n");
@@ -491,7 +491,7 @@ static void test_conflict_detection(void) {
     assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_CROSS].primary.index == NK_HOST_BUTTON_EAST);
     assert(!input_settings_has_conflicts(&state));
     assert(state.note_control == INPUT_CONTROL_BTN_CROSS && !state.note_error);
-    assert(strcmp(state.note, "A (Cross) was Cross's. Cross now uses B (Circle).") == 0);
+    assert(strcmp(state.note, "PSP Cross now uses B (Circle), not A (Cross).") == 0);
     assert(state.dirty);
     assert(nk_input_profile_validate(&state.profile, diag, sizeof(diag)) == NK_OK);
     const char *tmp_save = SR_SELFTEST_BUILD_ROOT "/test_conflict_save.json";
@@ -504,7 +504,7 @@ static void test_conflict_detection(void) {
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_HOME, src_south));
     assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_CIRCLE].primary.type == NK_BINDING_NONE);
     assert(state.note_control == INPUT_CONTROL_BTN_CIRCLE && state.note_error);
-    assert(strcmp(state.note, "A (Cross) was Circle's. Circle has no button now: choose one.") == 0);
+    assert(strcmp(state.note, "PSP Circle lost A (Cross) and has no button now: choose one.") == 0);
     assert(nk_input_profile_validate(&state.profile, diag, sizeof(diag)) == NK_OK);
 
     /* A button's own second input swaps with its first. */
@@ -1641,7 +1641,7 @@ static void test_keyboard_keys(void) {
     assert(!input_settings_is_capturing(&state));
     assert(state.profile.psp_keys[NK_PSP_BTN_START].primary == key_x);
     assert(state.profile.psp_keys[NK_PSP_BTN_CROSS].primary == key_c);
-    assert(strcmp(state.note, "X was Cross's. Cross now uses C.") == 0);
+    assert(strcmp(state.note, "PSP Cross now uses C, not X.") == 0);
     assert(state.note_control == INPUT_CONTROL_BTN_CROSS && !state.note_error);
     assert(input_settings_assign_key(&state, INPUT_CONTROL_BTN_START, key_c));
     assert(state.profile.psp_keys[NK_PSP_BTN_CROSS].primary == key_x);
@@ -1649,7 +1649,7 @@ static void test_keyboard_keys(void) {
     assert(input_settings_assign_key(&state, INPUT_CONTROL_BTN_CIRCLE,
                                      nk_host_key_from_name("rshift")));
     assert(state.profile.psp_keys[NK_PSP_BTN_SELECT].secondary == nk_host_key_from_name("z"));
-    assert(strcmp(state.note, "Right Shift was Select's. Select now uses Z.") == 0);
+    assert(strcmp(state.note, "PSP Select now uses Z, not Right Shift.") == 0);
     assert(input_settings_assign_key(&state, INPUT_CONTROL_BTN_CIRCLE, nk_host_key_from_name("z")));
     assert(state.profile.psp_keys[NK_PSP_BTN_SELECT].secondary == nk_host_key_from_name("rshift"));
     /* Escape, F1 and codes past the key table cannot be bound at all. */
@@ -1728,7 +1728,7 @@ static void test_stick_keys_and_saving(void) {
     }
     assert(!input_settings_control_has_keys(INPUT_CONTROL_ANALOG_STICK));
     assert(!input_settings_start_capture(&state, INPUT_CONTROL_STICK_UP));
-    assert(strcmp(input_settings_control_name(INPUT_CONTROL_STICK_RIGHT), "Stick Right") == 0);
+    assert(strcmp(input_settings_control_name(INPUT_CONTROL_STICK_RIGHT), "Stick right") == 0);
 
     /* On the keyboard a stick key is captured like a button's, and a key a button uses
      * swaps with it. Nothing is written while the wait runs; the change is written
@@ -1739,7 +1739,7 @@ static void test_stick_keys_and_saving(void) {
     assert(input_settings_feed_capture_key(&state, nk_host_key_from_name("w")));
     assert(state.profile.stick_keys[NK_PSP_STICK_UP].primary == nk_host_key_from_name("w"));
     assert(state.profile.psp_keys[NK_PSP_BTN_RTRIGGER].primary == nk_host_key_from_name("i"));
-    assert(strcmp(state.note, "W was R Trigger (R1)'s. R Trigger (R1) now uses I.") == 0);
+    assert(strcmp(state.note, "PSP R trigger (R1) now uses I, not W.") == 0);
     assert(nk_input_profile_validate(&state.profile, diag, sizeof(diag)) == NK_OK);
     assert(state.dirty);
     assert(input_settings_save_if_dirty(&state) == NK_OK);

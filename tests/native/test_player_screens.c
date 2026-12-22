@@ -952,14 +952,16 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
 /* input_settings.c's names and its default bindings, in its own words: the
    longest it writes, so the rows are laid out as tight as they get. */
 static const char *const k_pad_names[PLAYER_UI_CONTROLLER_BUTTONS] = {
-    "Select", "Start", "D-Pad Up", "D-Pad Right", "D-Pad Down", "D-Pad Left",
-    "L Trigger (L1)", "R Trigger (R1)", "Triangle", "Circle", "Cross", "Square", "Home", "Hold"
+    "Select", "Start", "D-pad up", "D-pad right", "D-pad down", "D-pad left",
+    "L trigger (L1)", "R trigger (R1)", "Triangle", "Circle", "Cross", "Square", "Home", "Hold"
 };
 static const char *const k_pad_bindings[PLAYER_UI_CONTROLLER_BUTTONS] = {
-    "Back (Select)", "Start", "D-Pad Up", "D-Pad Right", "D-Pad Down",
-    "D-Pad Left", "LB (L1) / LT (L2)", "RB (R1) / RT (R2)",
+    "Back (Select)", "Start", "D-pad up", "D-pad right", "D-pad down",
+    "D-pad left", "LB (L1) / LT (L2)", "RB (R1) / RT (R2)",
     "Y (Triangle)", "B (Circle)", "A (Cross)", "X (Square)", "Guide (Home)", "None (Unbound)"
 };
+/* When set, the status line of FLOW_CONTROLLER_GAME. */
+static const char *g_flow_pad_status;
 /* When set, Select's controller binding in the controller cases. */
 static const char *k_pad_bindings_override;
 /* input_settings.c's words for the profile's default keyboard keys (#1299), with Cross and
@@ -986,7 +988,7 @@ static const PlayerUiBindingGlyph k_key_glyphs[PLAYER_UI_CONTROLLER_BUTTONS] = {
 };
 /* The stick's four default keys (#1299), up, down, left and right. */
 static const char *const k_stick_key_names[PLAYER_UI_CONTROLLER_STICK_KEYS] = {
-    "Stick Up", "Stick Down", "Stick Left", "Stick Right"
+    "Stick up", "Stick down", "Stick left", "Stick right"
 };
 static const char *const k_stick_key_bindings[PLAYER_UI_CONTROLLER_STICK_KEYS] = {
     "I", "K", "J", "L"
@@ -1050,8 +1052,9 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
         pad.capturing = 10;
         pad.conflicted[8] = true;
         pad.conflicted[11] = true;
-        pad.status = "Conflict: Y (Triangle) bound to both Triangle and Square";
+        pad.status = "Conflict: PSP Triangle and Square both use Y (Triangle)";
         pad.status_error = true;
+        if (g_flow_pad_status) pad.status = g_flow_pad_status;
     } else if (which == FLOW_CONTROLLER_KEYS) {
         /* The keyboard keys of a game's own mapping, with Start waiting for a key. */
         pad.keyboard = true;
@@ -6628,7 +6631,7 @@ static void test_controller_and_developer_log_pages(void) {
     CHECK(dump_flow_case(FLOW_CONTROLLER_GAME, dump, sizeof(dump)) &&
               strstr(dump, "TEST00005 ONLY") != NULL &&
               strstr(dump, "\"PRESS A BUTTON…\"") != NULL &&
-              strstr(dump, "Conflict: Y (Triangle)") != NULL &&
+              strstr(dump, "both use Y (Triangle)") != NULL &&
               strstr(dump, "\"USE THE GLOBAL MAPPING\"") != NULL,
           "a game's own mapping is named, with the waiting control and the conflict");
     CHECK(dump_flow_case(FLOW_DEVLOG, dump, sizeof(dump)) &&
@@ -6893,8 +6896,11 @@ static void test_controller_touch_pad(void) {
         };
         static const int text_sizes[] = {100, 125, 150};
         static const struct { FlowCase which; const char *status; } pages[] = {
-            {FLOW_CONTROLLER_GAME, "Conflict: Y (Triangle) bound to both Triangle and Square"},
-            {FLOW_CONTROLLER_KEYS, "Press the key for Start. 5 s left; Esc stops."}
+            {FLOW_CONTROLLER_GAME, "Conflict: PSP Triangle and Square both use Y (Triangle)"},
+            {FLOW_CONTROLLER_KEYS, "Press the key for Start. 5 s left; Esc stops."},
+            /* The notes input_settings.c writes when another control's input is taken. */
+            {FLOW_CONTROLLER_GAME, "PSP L trigger (L1) now uses RB (R1), not LB (L1)."},
+            {FLOW_CONTROLLER_GAME, "PSP Circle lost A (Cross) and has no button now: choose one."}
         };
         char message[240];
         for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
@@ -6902,6 +6908,7 @@ static void test_controller_touch_pad(void) {
             for (int on = 0; on <= 1; ++on) {
                 g_flow_touch_pad = on;
                 for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+                    g_flow_pad_status = pages[p].status;
                     for (size_t s = 0u; s < sizeof(windows) / sizeof(windows[0]); ++s) {
                         const int w = windows[s].w, h = windows[s].h;
                         (void)snprintf(message, sizeof(message),
@@ -6937,6 +6944,7 @@ static void test_controller_touch_pad(void) {
     }
     g_flow_text_size_pct = saved_text_size_pct;
     g_flow_touch_pad = -1;
+    g_flow_pad_status = NULL;
 }
 
 /* #1791: mouse aiming on the Controls page. With the keyboard keys shown, a button under

@@ -325,7 +325,7 @@ void input_settings_set_pad_names(InputSettingsState *state, InputPadNames names
 
 /**
  * @brief A pad button's name in the binding words' terms (#5091): the label the pad of
- * `state->pad_names` prints on it ("Cross", "LB", "Right Paddle 1"), never its profile name.
+ * `state->pad_names` prints on it ("Cross", "LB", "Right paddle 1"), never its profile name.
  */
 const char *input_settings_pad_button_name(const InputSettingsState *state, int button);
 

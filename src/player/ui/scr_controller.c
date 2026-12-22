@@ -320,7 +320,7 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model, f
     /* Cards pad 20 px either side; the two columns of rows have 16 px between. */
     buttons_inner = column - NK_UI_SPACE_4 - stick_card - 2.0f * NK_UI_SPACE_5;
     half = (buttons_inner - NK_UI_SPACE_4) * 0.5f;
-    /* The longest name, "L Trigger (L1)", needs about 100 px; the rest of the row is
+    /* The longest name, "L trigger (L1)", needs about 100 px; the rest of the row is
        the binding's glyph and its words. */
     name_width = half * 0.36f;
     if (name_width > 104.0f) name_width = 104.0f;

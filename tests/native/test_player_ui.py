@@ -8106,7 +8106,7 @@ class NativePlayerUiTests(unittest.TestCase):
         and every change is written to the profile the game is handed."""
         # Up from the first binding is KEYBOARD; Down twice from it is Start's key.
         to_start = ("WAIT_MS=100", "KEY_UP", "KEY_RETURN", "WAIT_MS=100", "KEY_DOWN", "KEY_DOWN")
-        # Down from L Trigger, the last row of the first column, then Left, is Reset to
+        # Down from L trigger, the last row of the first column, then Left, is Reset to
         # defaults, the first of the buttons under the cards.
         to_reset = ("KEY_DOWN",) * 6 + ("KEY_LEFT",)
         save = self.next_ui_run(

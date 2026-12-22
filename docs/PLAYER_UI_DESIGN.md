@@ -1016,8 +1016,9 @@ while a button is awaited, or which controller is connected. Two cards side by s
 
 An input another control already uses moves to the control chosen, and that control takes the chosen one's input in
 its place, so one input never drives two controls and every mapping can be saved. The status line names what changed
-("A (Cross) was Cross's. Cross now uses B (Circle)."); a control left with nothing (the chosen one had no input to
-give) is named in `error` so it can be bound next. Nothing a player does here can take the launcher's own keys and
+("PSP Cross now uses B (Circle), not A (Cross)."), calling the PSP's control PSP because a PlayStation pad has a
+Cross of its own; a control left with nothing (the chosen one had no input to give) is named in `error` so
+it can be bound next. Nothing a player does here can take the launcher's own keys and
 buttons, which are fixed: the arrows, Enter and Esc, and the pad's D-pad, south and east buttons.
 
 With KEYBOARD (#1299) the rows show each control's keys by their names on a US keyboard (`KEYS · GLOBAL MAPPING`),
