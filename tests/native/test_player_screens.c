@@ -4121,20 +4121,29 @@ static bool devlog_follows_resize_and_text_size(void) {
         (void)snprintf(newest, sizeof(newest), "[%03zu] [runtime]", count - 1u);
         ok = ok && draw_shows(draw, newest);
     }
-    /* Scrolled up by the player, a resize and new lines leave the log where it was. */
+    /* Scrolled up by the player, a resize and new lines leave the log where it was: the
+       newest line stays out of view, and the first line shown before still shows (#4840),
+       so a jump elsewhere or an empty log fails. */
     if (ok) {
         NkUiEvent page;
+        char kept[32] = "";
         memset(&page, 0, sizeof(page));
         page.type = NK_UI_EV_PAGE;
         page.down = true;
         page.dir = NK_UI_DIR_LEFT;
         nk_ui_push_event(ui, &page);
         draw = devlog_frames(ui, 2);
+        for (size_t line = 0u; line < count && kept[0] == '\0'; ++line) {
+            char text[32];
+            (void)snprintf(text, sizeof(text), "[%03zu] [runtime]", line);
+            if (draw_shows(draw, text)) (void)snprintf(kept, sizeof(kept), "%s", text);
+        }
+        ok = kept[0] != '\0' && strcmp(kept, "[000] [runtime]") != 0;
         devlog_set_window(ui, 1280, 540, 100);
         count += 5u;
         g_devlog_line_count = count;
         draw = devlog_frames(ui, 3);
-        ok = !draw_shows(draw, "[149] [runtime]");
+        ok = ok && !draw_shows(draw, "[149] [runtime]") && draw_shows(draw, kept);
     }
     g_devlog_line_count = PLAYER_UI_DEVELOPER_LOG_LINES;
     g_flow_width = 1280.0f;
@@ -7188,6 +7197,40 @@ static NkUiId flow_focus_after_moves(FlowCase which, NkUiId from, const NkUiNavD
     focused = nk_ui_focused(ui);
     nk_ui_destroy(ui);
     return focused;
+}
+
+/* #4764: Build tools and cache. Up and Down reach every control in reading order: the three
+   buttons at the right edge of their size lines overlap no column of the rows above, so by
+   position alone Down went from Build speed straight to Back. At 100% and 150% text. */
+static void test_build_cache_up_down_reach_every_control(void) {
+    static const NkUiId order[] = {
+        PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES, PLAYER_UI_ID_SETTINGS_BUILD_SPEED,
+        PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
+        PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART, PLAYER_UI_ID_SETTINGS_BACK
+    };
+    static const NkUiNavDir down[] = {NK_UI_DIR_DOWN};
+    static const NkUiNavDir up[] = {NK_UI_DIR_UP};
+    static const int text_sizes[] = {100, 150};
+    const size_t n = sizeof(order) / sizeof(order[0]);
+    int saved_text_size_pct = g_flow_text_size_pct;
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t i = 0u; i + 1u < n; ++i) {
+            NkUiId below = flow_focus_after_moves(FLOW_SETTINGS_BUILD_CACHE, order[i], down, 1u);
+            NkUiId above = flow_focus_after_moves(FLOW_SETTINGS_BUILD_CACHE, order[i + 1u], up,
+                                                  1u);
+            if (below != order[i + 1u] || above != order[i]) {
+                fprintf(stderr, "  text %d%%: Down from %u reached %u, Up from %u reached %u\n",
+                        text_sizes[t], (unsigned)order[i], (unsigned)below,
+                        (unsigned)order[i + 1u], (unsigned)above);
+            }
+            CHECK(below == order[i + 1u] && above == order[i],
+                  "Build tools and cache: Up and Down do not walk Share libraries, Build speed, "
+                  "Clear shared library cache, Remove build tools, Refresh cover art and Back "
+                  "in order");
+        }
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
 }
 
 /* #4239: the Android touch pad button. A desktop Controls page has none; on Android it names
@@ -12914,6 +12957,25 @@ static void test_small_text_colours(void) {
             CHECK(credits_rgba == theme.muted, "About credits note uses muted text");
             CHECK(enhanced_contrast(credits_rgba, theme.surface_raised) >= 4.5,
                   "About credits note reaches 4.5:1 on its card");
+        }
+
+        /* #5358: the empty library's drop hint, a note inside the card, reaches 4.5:1 in
+           every launcher theme. */
+        {
+            PlayerUiLibraryModel library = {0};
+            library.logical_width = 1280.0f;
+            library.logical_height = 800.0f;
+            library.page_size = player_ui_library_page_size(1280.0f, 800.0f, &library.columns);
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_library(ui, &library);
+            draw = end_frame(ui);
+            const NkUiDrawCmd *hint =
+                find_command(draw, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000063u), NK_UI_DRAW_TEXT, 0u);
+            uint32_t hint_rgba = hint != NULL ? hint->rgba_pm : 0u;
+            CHECK(hint != NULL, "a PC's empty library draws its drop hint");
+            CHECK(hint_rgba == theme.muted, "empty library drop hint uses muted text");
+            CHECK(enhanced_contrast(hint_rgba, theme.surface_raised) >= 4.5,
+                  "empty library drop hint reaches 4.5:1 on its card");
         }
         nk_ui_destroy(ui);
     }
@@ -19978,6 +20040,29 @@ static void test_page_scroll_bar(void) {
                 CHECK(draw != NULL, "scrolled settings frame succeeds");
                 CHECK(nk_ui_focused(ui) != thumb_id, "scroll bar thumb is not focusable");
                 if (draw != NULL) {
+                    /* #5006: at the end, the bottom action row (Done through Factory reset)
+                       sits whole in the body, above the prompt bar. */
+                    static const NkUiId k_bottom_row[] = {
+                        PLAYER_UI_ID_SETTINGS_DONE, PLAYER_UI_ID_SETTINGS_ONLINE,
+                        PLAYER_UI_ID_SETTINGS_NOTICES, PLAYER_UI_ID_SETTINGS_BUILD_CACHE,
+                        PLAYER_UI_ID_SETTINGS_FONTS, PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT,
+                        PLAYER_UI_ID_SETTINGS_OPEN_DATA_FOLDER, PLAYER_UI_ID_SETTINGS_OPEN_LOGS,
+                        PLAYER_UI_ID_SETTINGS_FACTORY_RESET
+                    };
+                    bool row_whole = true;
+                    for (size_t b = 0u; b < sizeof(k_bottom_row) / sizeof(k_bottom_row[0]); ++b) {
+                        NkUiRect button;
+                        if (!nk_ui_element_rect(ui, k_bottom_row[b], &button) ||
+                            button.y < body.y - 0.5f ||
+                            button.y + button.h > body.y + body.h + 0.5f ||
+                            button.y + button.h > prompts.y + 0.5f) {
+                            row_whole = false;
+                        }
+                    }
+                    CHECK(row_whole, "after scrolling to the end, the bottom action row sits "
+                                     "whole in the body, above the prompt bar");
+                }
+                if (draw != NULL) {
                     bool has_end = draw_list_rect_for_id(draw, thumb_id, thumb_end);
                     CHECK(has_end, "scroll bar thumb still drawn after scrolling to end");
                     if (has_end) {
@@ -20000,6 +20085,117 @@ static void test_page_scroll_bar(void) {
             }
         }
         nk_ui_destroy(ui);
+    }
+    /* #5006: the other pages that opt in draw the bar exactly when their body scrolls,
+       and the Settings lists that draw their own bar (the Enhancements list, the Online
+       play servers, a notice's text) get no second one. */
+    {
+        static const struct { FlowCase which; NkUiId body; int w, h, pct; bool scrolls; } pages[] = {
+            {FLOW_PAGE_TITLE_TALL, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), 960, 540, 150, true},
+            {FLOW_PAGE_TITLE, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), 1280, 720, 100, false},
+            {FLOW_PAGE_LIBRARY, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000020u), 1280, 720, 100,
+             false},
+            {FLOW_PAGE_ABOUT, k_about_body, 960, 540, 150, true}
+        };
+        static const struct { FlowCase which; NkUiId list; } lists[] = {
+            {FLOW_SETTINGS_ACE, ENHANCED_TEST_LIST_ID(0)},
+            {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, ONLINE_PLAY_TEST_LIST}
+        };
+        const NkUiId doc_box = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x002001u);
+        int box[4];
+        for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+            NkUi *ui = NULL;
+            NkUiScrollState state;
+            const NkUiDrawList *draw;
+            bool scrolls;
+            g_flow_text_size_pct = pages[p].pct;
+            draw = flow_case_layout(pages[p].which, pages[p].w, pages[p].h, &ui);
+            scrolls = ui != NULL && nk_ui_scroll_state(ui, pages[p].body, &state) &&
+                      state.max_offset > 0.5f;
+            CHECK(scrolls == pages[p].scrolls, "the page scrolls at this size, or fits");
+            CHECK(draw_list_rect_for_id(draw, nk_ui_child_id(pages[p].body, k_thumb_part), box) ==
+                      scrolls,
+                  "an opted-in page draws its scroll bar exactly when its body scrolls");
+            nk_ui_destroy(ui);
+        }
+        g_flow_text_size_pct = 100;
+        {
+            /* Love All opts in too; its credits are longer than any window. */
+            const NkUiId credits_list = player_ui_love_all_list_id();
+            PlayerUiLoveAllModel credits = {1280.0f, 720.0f, false, 0.0f};
+            NkUiConfig config;
+            NkUiScrollState state;
+            const NkUiDrawList *draw = NULL;
+            NkUi *ui;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "Love All ui created");
+            if (ui != NULL) {
+                set_test_viewport(ui, 1280, 720);
+                for (int frame = 0; frame < 3; ++frame) {
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_love_all(ui, &credits);
+                    draw = end_frame(ui);
+                }
+                CHECK(nk_ui_scroll_state(ui, credits_list, &state) && state.max_offset > 0.5f &&
+                          draw_list_rect_for_id(draw, nk_ui_child_id(credits_list, k_thumb_part),
+                                                box),
+                      "Love All draws its scroll bar while its credits scroll");
+                nk_ui_destroy(ui);
+            }
+        }
+        for (size_t l = 0u; l < sizeof(lists) / sizeof(lists[0]); ++l) {
+            NkUi *ui = NULL;
+            NkUiScrollState state;
+            const NkUiDrawList *draw = flow_case_layout(lists[l].which, 1280, 720, &ui);
+            CHECK(ui != NULL && nk_ui_scroll_state(ui, lists[l].list, &state) &&
+                      state.max_offset > 0.5f,
+                  "the Settings list scrolls at 1280 x 720");
+            CHECK(!draw_list_rect_for_id(draw, nk_ui_child_id(lists[l].list, k_thumb_part), box) &&
+                      !draw_list_rect_for_id(draw, nk_ui_child_id(lists[l].list, k_track_part), box),
+                  "a Settings list with its own scroll bar gets no second one");
+            nk_ui_destroy(ui);
+        }
+        {
+            const char *lines[60];
+            char filler[60][32];
+            NkUiConfig config;
+            NkUiViewport viewport = {1280, 720, 1.0f, 100, 100, 0.0f, 0.0f};
+            PlayerUiSettingsModel model;
+            NkUiScrollState state;
+            const NkUiDrawList *draw = NULL;
+            NkUi *ui;
+            for (size_t i = 0u; i < 60u; ++i) {
+                (void)snprintf(filler[i], sizeof(filler[i]), "Notice line %02zu", i);
+                lines[i] = filler[i];
+            }
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "notice text ui created");
+            if (ui != NULL) {
+                nk_ui_set_viewport(ui, &viewport);
+                memset(&model, 0, sizeof(model));
+                model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+                model.license_doc_kind = PLAYER_UI_LICENSE_DOC_LICENSE;
+                model.license_doc_lines = lines;
+                model.license_doc_line_count = 60u;
+                model.logical_width = 1280.0f;
+                model.logical_height = 720.0f;
+                for (int frame = 0; frame < 3; ++frame) {
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_settings(ui, &model);
+                    draw = end_frame(ui);
+                }
+                CHECK(nk_ui_scroll_state(ui, doc_box, &state) && state.max_offset > 0.5f,
+                      "a long notice's text scrolls");
+                CHECK(!draw_list_rect_for_id(draw, nk_ui_child_id(doc_box, k_thumb_part), box) &&
+                          !draw_list_rect_for_id(draw, nk_ui_child_id(doc_box, k_track_part), box),
+                      "a notice's text, with its own scroll bar, gets no second one");
+                nk_ui_destroy(ui);
+            }
+        }
     }
     /* A page that fits at 1280 x 720 (100 % text) draws no scroll bar. */
     {
@@ -20098,6 +20294,7 @@ int main(int argc, char **argv) {
     test_controller_and_developer_log_pages();
     test_controller_keyboard_page();
     test_controller_mouse_aim();
+    test_build_cache_up_down_reach_every_control();
     test_controller_touch_pad();
     test_controller_binding_glyphs();
     test_version_line();

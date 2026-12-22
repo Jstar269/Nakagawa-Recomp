@@ -1893,7 +1893,8 @@ pulls of WASAPI and the 1024-frame pulls of DirectSound on the reference PC, a 1
 2048-frame channel holds nothing back, and a 256-frame one holds 665 or 1248 frames. A channel
 the device has played dry (a pull came while its stream had nothing to give) gets the hold as
 silence ahead of its next push; when that push is a counted dropout, `starved_ms` includes the
-silence. The start-up line
+silence. The time the device stood stopped while a window move or resize held the game is not
+silence and is left out, a refused restart and its retry included. The start-up line
 `audio: the host device takes N frames at R Hz per pull (T ms, M mixer frames)` gives SDL's chunk
 size at the device's rate and the same in 44.1 kHz mixer frames; the hold uses the mixer-frame
 figure, or the larger pull the device was measured to take: the widest single pull since the

@@ -7484,7 +7484,7 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
    cause. The player sends nothing itself. */
 
 const char *player_platform_name(void) {
-    static char name[48];
+    static char name[64];
     const char *os;
     switch (nk_platform_host_kind()) {
         case NK_HOST_WINDOWS: os = "Windows"; break;
@@ -7494,12 +7494,20 @@ const char *player_platform_name(void) {
         default: os = "another system"; break;
     }
 #if defined(__x86_64__) || defined(_M_X64)
-    snprintf(name, sizeof(name), "%s (x86-64)", os);
+    const char *arch = "x86-64";
 #elif defined(__aarch64__) || defined(_M_ARM64)
-    snprintf(name, sizeof(name), "%s (arm64)", os);
+    const char *arch = "arm64";
 #else
-    snprintf(name, sizeof(name), "%s", os);
+    const char *arch = NULL;
 #endif
+    /* A report names a handheld or a TV beside its system (#5109): a Steam Deck is a Linux PC to
+       the host kind. A desktop, or a device the platform cannot tell, reads as before. */
+    const NkDeviceForm form = nk_platform_device_form();
+    const char *device = form != NK_DEVICE_DESKTOP && form != NK_DEVICE_UNKNOWN
+        ? nk_device_form_name(form) : NULL;
+    if (arch && device) snprintf(name, sizeof(name), "%s (%s, %s)", os, arch, device);
+    else if (arch || device) snprintf(name, sizeof(name), "%s (%s)", os, arch ? arch : device);
+    else snprintf(name, sizeof(name), "%s", os);
     return name;
 }
 

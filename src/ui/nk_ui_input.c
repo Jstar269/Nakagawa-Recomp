@@ -98,6 +98,12 @@ static size_t nk_ui_input_note_device(NkUiInput *input, int device, NkUiPadFamil
     }
 }
 
+size_t nk_ui_input_host_press(NkUiInput *input, int device, NkUiPadFamily family,
+                              NkUiEvent *out, size_t cap) {
+    if (input == NULL) return 0u;
+    return nk_ui_input_note_device(input, device, family, out, cap, 0u);
+}
+
 static int nk_ui_input_dir_index(NkUiNavDir dir) {
     switch (dir) {
     case NK_UI_DIR_UP: return 0;
