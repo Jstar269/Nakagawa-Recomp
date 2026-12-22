@@ -12711,6 +12711,43 @@ static void test_android_export_outcome(void) {
     assert(app->active_view == VIEW_LIBRARY && app->last_error.error_code[0] == '\0');
     for (int frame = 0; frame < 3; frame++) assert(!player_app_apply_android_export_outcome(app));
 
+    /* #5427: Back to build on the "Build already running" card, for both kinds of build. A
+       build for Android asks for its own dialog, over the library; the PC build shows its card.
+       What runs is read when the button is chosen: an export that was written (kind 2), failed
+       (4) or was cancelled (5) by then still has its dialog, and a PC build that took its place
+       (3) has its card.
+       Failing before: a build for Android opened the PC build's card. */
+    for (int kind = 0; kind < 6; ++kind) {
+        package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
+        if (kind != 0) {
+            snprintf(app->build_session.android_apk_path,
+                     sizeof(app->build_session.android_apk_path), "%s", "nakagawa.apk");
+        }
+        app->build_session.is_building = true;
+        app->android_export.open_dialog = false;
+        assert(!player_app_start_package_build(app, 0));
+        assert(app->active_view == VIEW_ERROR);
+        assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_IN_PROGRESS") == 0);
+        assert(strcmp(app->last_error.recovery_action_label, "Back to build") == 0);
+        if (kind == 2 || kind >= 4) {
+            app->build_session.is_building = false;
+            app->build_session.is_complete = kind == 2;
+            app->build_session.is_failed = kind == 4;
+            app->build_session.is_cancelled = kind == 5;
+        } else if (kind == 3) {
+            package_builder_init_session(&app->build_session, "ULUS99997", "PC fixture");
+            app->build_session.is_building = true;
+        }
+        player_app_error_recover(app);
+        const bool dialog = kind != 0 && kind != 3;
+        assert(app->android_export.open_dialog == dialog);
+        assert(app->active_view == (dialog ? VIEW_LIBRARY : VIEW_BUILDING_PACKAGE));
+    }
+    app->android_export.open_dialog = false;
+    app->build_session.is_building = false;
+    player_app_set_view(app, VIEW_LIBRARY);
+    memset(&app->last_error, 0, sizeof(app->last_error));
+
     /* The NDK's refusal opens the NDK screen. */
     package_builder_init_session(&app->build_session, "ULUS99998", "Android fixture");
     snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
