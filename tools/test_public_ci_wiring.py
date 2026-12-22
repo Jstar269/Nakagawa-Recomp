@@ -1406,9 +1406,9 @@ _WINDOWS_INSTALLER_STEPS = {
 # runtime-object compile gate.
 _WINDOWS_EVERY_PART = (
     "Check out repository",
-    "Set up Windows CPython 3.15.2",
+    "Set up Windows CPython 3.15.3",
     "Set up MSYS2 UCRT64",
-    "Pin the Windows Python toolchain (CPython 3.15.2)",
+    "Pin the Windows Python toolchain (CPython 3.15.3)",
     "Verify default and override compiler resolution",
     "Compute the persisted compiler cache key",
     "Restore the persisted compiler cache",
@@ -1778,15 +1778,15 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertIn(".PHONY: $(PUBLIC_TARGETS) $(INTERNAL_TARGETS)", targets)
 
     def test_windows_runtime_pins_windows_cpython_315_for_tools_and_make(self) -> None:
-        setup_name = "Set up Windows CPython 3.15.2"
+        setup_name = "Set up Windows CPython 3.15.3"
         setup = "\n".join(_required(self.steps[setup_name], f"workflow step {setup_name!r} is missing"))
-        self.assertIn('python-version: "3.15.2"', setup)
-        pin_name = "Pin the Windows Python toolchain (CPython 3.15.2)"
+        self.assertIn('python-version: "3.15.3"', setup)
+        pin_name = "Pin the Windows Python toolchain (CPython 3.15.3)"
         pin = "\n".join(_required(self.steps[pin_name], f"workflow step {pin_name!r} is missing"))
         self.assertIn("shell: pwsh", pin)
         self.assertIn("steps.windows-cpython.outputs.python-path", pin)
         self.assertIn('"PYTHON=$pythonPath`n"', pin)
-        self.assertIn("MSYS2 still ships Python 3.14.8", "\n".join(self.block))
+        self.assertIn("MSYS2 still ships Python 3.14.11", "\n".join(self.block))
         self.assertIn('cygpath -u "$PYTHON"', "\n".join(self.block))
 
     def test_native_core_tests_find_git_for_the_git_clean_check(self) -> None:
@@ -3655,7 +3655,7 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertEqual(export.count('echo "a publication gate failed before the candidate audit ran" >&2'), 3)
         job = "\n".join(self.blocks["public_export"])
         self.assertIn("fetch-depth: 0", job)
-        self.assertIn('python-version: "3.15.2"', job)
+        self.assertIn('python-version: "3.15.3"', job)
 
     def test_public_export_job_is_ungated_by_path(self) -> None:
         block = self.blocks["public_export"]
@@ -3712,7 +3712,7 @@ class PublicExportJobTests(unittest.TestCase):
         checkout = [line.strip() for line in _ci_step(block, "Check out repository") or [] if line.strip()]
         self.assertEqual(checkout[-2:], ["with:", "persist-credentials: false"])
         self.assertNotIn("fetch-depth: 0", "\n".join(block))
-        self.assertIn('          python-version: "3.15.2"', _ci_step(block, "Set up Python") or [])
+        self.assertIn('          python-version: "3.15.3"', _ci_step(block, "Set up Python") or [])
         # The same runner as public_export: the classifier's 26.04 choice.
         self.assertIn(f"    runs-on: {SELF_HOSTED_RUNS_ON_2604}", block)
         self.assertNotIn("security_publication", "\n".join(block))
@@ -5156,7 +5156,7 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         install_name = "Install SDL3 from the Windows prerequisite lock"
         install_index = _ci_step_index(job, install_name)
         self.assertLess(_ci_step_index(job, setup_name), install_index)
-        self.assertLess(_ci_step_index(job, "Pin the Windows Python toolchain (CPython 3.15.2)"), install_index)
+        self.assertLess(_ci_step_index(job, "Pin the Windows Python toolchain (CPython 3.15.3)"), install_index)
         self.assertLess(install_index, _ci_step_index(job, "Build the candidate player and synthetic smoke binaries"))
         setup = _named_step("\n".join(job), setup_name)
         fields = _step_fields(setup)
@@ -6035,6 +6035,74 @@ class AptInstallHelperTests(unittest.TestCase):
         self.assertIn(f"{invocation} build-essential", native_text)
         self.assertIn("libc6-dev-i386", native_text)
         self.assertIn("set -euo pipefail", native_text)
+
+    # A line that runs apt itself, outside a comment: apt-get, or apt with an install or index command.
+    _APT_RUN = re.compile(r"(?m)^[^#\n]*(\bapt-get\b|\bapt\s+(-\S+\s+)*(install|update|upgrade|full-upgrade)\b)")
+
+    @staticmethod
+    def _without_the_helper(text: str) -> str:
+        """The file with the workflow-level NK_APT_INSTALL body taken out: that body is the one place that
+        runs apt-get."""
+        lines = text.splitlines()
+        if "  NK_APT_INSTALL: |" not in lines:
+            return text
+        start = lines.index("  NK_APT_INSTALL: |")
+        end = start + 1
+        while end < len(lines) and (not lines[end].strip() or lines[end].startswith("    ")):
+            end += 1
+        return "\n".join(lines[:start] + lines[end:])
+
+    def test_no_workflow_runs_apt_outside_the_helper(self) -> None:
+        """#4590: the Linux candidate build in provenance-attestation.yml ran apt-get itself, so a slow or
+        failing default mirror failed the release attestation where ci.yml moves on to another mirror. The
+        check used to read ci.yml only; it now reads every workflow and action."""
+        for sample in ("          sudo timeout 900 apt-get install -y --no-install-recommends \\",
+                       "          sudo timeout 300 apt-get update",
+                       "          sudo apt-get install -y --no-install-recommends minisign > /dev/null",
+                       "          sudo apt install -y xvfb", "      run: sudo apt -qq update"):
+            with self.subTest(sample=sample):
+                self.assertRegex(sample, self._APT_RUN)
+        for sample in ("          # apt-get update fails when any source fails", 'bash -c "$NK_APT_INSTALL" nk-apt-install x',
+                       "| sudo tee /etc/apt/apt.conf.d/80-ci-apt-cache >/dev/null"):
+            with self.subTest(sample=sample):
+                self.assertNotRegex(sample, self._APT_RUN)
+        files = sorted((ROOT / ".github").rglob("*.yml")) + sorted((ROOT / ".github").rglob("*.yaml"))
+        self.assertIn(ROOT / ".github" / "workflows" / "provenance-attestation.yml", files)
+        for path in files:
+            with self.subTest(file=path.relative_to(ROOT).as_posix()):
+                self.assertIsNone(self._APT_RUN.search(self._without_the_helper(path.read_text(encoding="utf-8"))))
+
+    def test_every_workflow_that_calls_the_helper_carries_ci_yml_s_copy(self) -> None:
+        """A second copy of the helper is ci.yml's, byte for byte, with the same mirror list, so a fix to
+        one cannot leave the other behind."""
+        invocation = 'bash -c "$NK_APT_INSTALL" nk-apt-install'
+        callers = [path.name for path in sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+                   if invocation in _uncommented(path.read_text(encoding="utf-8"))]
+        self.assertIn("ci.yml", callers)
+        self.assertIn("provenance-attestation.yml", callers)
+        for name in callers:
+            for key in ("NK_APT_INSTALL", "NK_APT_MIRRORS"):
+                with self.subTest(workflow=name, key=key):
+                    self.assertEqual(_workflow_env_value(name, key), _workflow_env_value("ci.yml", key))
+
+    def test_the_linux_candidate_build_installs_through_the_helper(self) -> None:
+        """#4590: the release's Linux bundle installs its build packages the way ci.yml does."""
+        job = _workflow_job_blocks("provenance-attestation.yml")["candidate_linux_binary_l2"]
+        step = _ci_step(job, "Install the build tools and the desktop development packages")
+        assert step is not None
+        text = "\n".join(step)
+        command = " ".join(line.strip().rstrip("\\").strip() for line in _uncommented(text).splitlines())
+        self.assertIn('bash -c "$NK_APT_INSTALL" nk-apt-install --no-install-recommends build-essential cmake', command)
+        # The packages that decide the SDL3 build's desktop backends (#4055) are all still named.
+        for package in ("libwayland-dev", "libdecor-0-dev", "libpipewire-0.3-dev", "libpulse-dev", "libasound2-dev",
+                        "libudev-dev", "libdbus-1-dev", "libibus-1.0-dev", "libxkbcommon-dev", "libvulkan-dev"):
+            with self.subTest(package=package):
+                self.assertIn(f" {package}", command)
+        self.assertIn("set -euo pipefail", text)
+        self.assertNotIn("continue-on-error", text)
+        # The step's own limit, like the native install's in ci.yml, ends a hung unpack that the
+        # helper's attempts do not bound.
+        self.assertIn("timeout-minutes: 30", text)
 
 
 class Gcc16CanaryWiringTests(unittest.TestCase):
@@ -8335,6 +8403,22 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
 
         with self._fake_scanner(broken_rule_config=False), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
+
+    def test_history_canary_scans_only_what_head_reaches(self) -> None:
+        """A bare `git .` scan defaults to `git log --all`, and the CI checkout fetches
+        every branch, so one unrelated branch's finding failed every pull request."""
+        import betterleaks_canary
+
+        commands: list[list[str]] = []
+        with self._fake_scanner(broken_rule_config=False) as fake, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
+            commands = [call.args[0] for call in fake.call_args_list
+                        if call.args and call.args[0] and call.args[0][0] == self.FAKE]
+        checkout = [command for command in commands if command[1:3] == ["git", "."]]
+        self.assertEqual(len(checkout), 1, commands)
+        options = [part for part in checkout[0] if part.startswith("--log-opts=")]
+        self.assertEqual(options, [f"--log-opts={betterleaks_canary.HISTORY_LOG_OPTIONS} HEAD"])
+        self.assertFalse(any("--all" in part for part in checkout[0]))
 
     def test_config_that_does_not_load_fails_the_positive_canary(self) -> None:
         import betterleaks_canary

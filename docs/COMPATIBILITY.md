@@ -132,8 +132,9 @@ silently uses another build's addresses. A title that lists no builds is not que
 
 ## Homebrew limits
 
-Picking a supported unencrypted homebrew `EBOOT.PBP` in the player writes a
-small private disc image from the package
+Picking a supported homebrew `EBOOT.PBP` in the player, unencrypted or signed (its encrypted
+program is decrypted as a disc's is: [Encrypted executables](SETUP.md#encrypted-executables)),
+writes a small private disc image from the package
 ([#2143](https://github.com/Jstar269/nakagawa-recomp/issues/2143); how to add it is in
 [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md#homebrew)) and imports it like any other disc. Homebrew is **Experimental**: nobody has checked it unless a row below says so. Some kinds of homebrew
 cannot run, and each stops with a named refusal rather than a silent failure:
@@ -145,7 +146,7 @@ cannot run, and each stops with a named refusal rather than a silent failure:
 | Homebrew that reads files beside its `EBOOT.PBP` (data, configuration) | Fine | The folder the package is in comes with it: the import keeps a copy, and the program runs from `ms0:/PSP/GAME/<folder>/` on its title's Memory Stick, as on a PSP, so it opens its own files there and what it writes stays there. A file the folder lacks is missing, as on a PSP. A release that changes only the files beside the program, copied over the folder and picked again, replaces at the next start each file the program left as it was; a file it changed or wrote stays. A release whose program changed is another title, with its own Memory Stick. The import refuses each of the following as `HOMEBREW_FOLDER_UNSUPPORTED`: a folder over 1 GiB, 4,096 files and folders or 16 levels of folders; one holding a link or a file kept in the cloud; one whose own name is not up to 64 printable English characters (letters, digits, spaces and punctuation other than `\ / : * ? " < > \|`, not ending in a space or a dot); one holding a name a Memory Stick can't (a control character or one of those nine characters); one that is or holds one of your personal folders (home, Desktop, Documents, Downloads and the like, whose files are yours, not the program's); and a package not named `EBOOT.PBP` in capitals (the one name a PSP starts a program from). A program whose key another program already has is refused by name (`HOMEBREW_KEY_TAKEN`), and nothing of the other is replaced. A program is added from one folder: the same `EBOOT.PBP` in a second folder is refused by name (`HOMEBREW_ALREADY_ADDED`), and the message names what clears it: removing the title with its disc copy, or, once it has left the library, **Delete kept copy**. A program added before its folder came along stops at launch, asking for its `EBOOT.PBP` again. A PRX module the program loads from its folder is code, not data: only the program in the `EBOOT.PBP` is recompiled. |
 | Script engines (Lua players and similar) | Fine | Scripts are data, not code. |
 | Network homebrew | Some initialization and offline ad hoc calls run without using the network. Unsupported imports stop by name and registered refusals return a PSP error. | Explicitly enabling Online play allows supported ad hoc calls to use the selected relay. See [Networking / WLAN](#subsystem-compatibility) below for the remaining limits. |
-| An encrypted program in a package, a PSOne Classic, a firmware updater | Refused at import: `PBP_ENCRYPTED_EXECUTABLE_UNSUPPORTED`, `PSONE_CLASSIC_UNSUPPORTED`, `FIRMWARE_OUT_OF_SCOPE` | The Experimental [font import](SETUP.md#your-own-firmware) is a separate action. A PSN release of a UMD game is converted to a disc image instead. |
+| An encrypted program in a package that can't be decrypted, a PSOne Classic, a firmware updater | Refused at import: the decryption result's code (such as `KEY_REQUIRED`, `INTEGRITY_FAILURE` or `FIRMWARE_OUT_OF_SCOPE`), `PSONE_CLASSIC_UNSUPPORTED`, `FIRMWARE_OUT_OF_SCOPE` | A signed program is decrypted with the built-in game tables, through the same boundary and refusals as a disc's ([#5125](https://github.com/Jstar269/nakagawa-recomp/issues/5125)); an encrypted program beside data in `DATA.PSAR` is refused as `PBP_PACKAGE_UNSUPPORTED`. The Experimental [font import](SETUP.md#your-own-firmware) is a separate action. A PSN release of a UMD game is converted to a disc image instead. |
 
 The player classifies a package in `src/core/nk_pbp_homebrew.c` and names the refusal in
 `player_psn_package_inspect`; `tests/native/test_player_state.c` covers the import, each refusal, hostile
@@ -520,6 +521,11 @@ When two images share a disc ID, `nk_cli.py build-package` needs `--iso-path` to
 player's remove refuses to guess which of the two to take out. `--iso-path` must name an image the library holds for
 that disc ID: an image it does not hold stops the build before it compiles anything, and the message says to add
 that image to the library first.
+
+The player tells the two apart by the end of each image's path: its card shows `retail/Game.iso` or `fan/Game.iso`
+where the shared disc ID would be, and Remove from library names it too (#4415). Rebuild now and Add
+to queue on one image's page build from that image; if it leaves the library first, the queue drops it rather than
+build the other image (#4923).
 
 ### Catching a title that went backwards
 

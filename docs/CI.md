@@ -77,7 +77,7 @@ where it ran before:
   export still failed `CI required`. They are their own job again, `guest_fixtures` (see
   [Hygiene beside the substantive gates](#hygiene-beside-the-substantive-gates)), and wait
   for the export step no more.
-- The profile-zero steps' `python3` is the job's CPython 3.15.2, not the runner image's own;
+- The profile-zero steps' `python3` is the job's CPython 3.15.3, not the runner image's own;
   `guest_fixtures` keeps that Python setup.
 
 The jobs:
@@ -119,7 +119,7 @@ The jobs:
 - **Guest fixtures.** The job runs under the former job's condition (`allow_substantive` and
   `run_python` or `run_windows`) plus `run_installer`, the condition its steps carried in
   `public_export` as `BUILD_PROFILE_ZERO` and still carry. It builds the profile-zero fixture
-  and uploads the same `profile-zero-fixture` artifact, with `python3` the job's CPython 3.15.2
+  and uploads the same `profile-zero-fixture` artifact, with `python3` the job's CPython 3.15.3
   as in `public_export`, rather than the runner image's. It then builds Nakagawa Font Copy and
   the two homebrew fixtures
   (`tests/fixtures/pspdev_phase5`, `tests/fixtures/homebrew_view`) and uploads them as `homebrew-fixtures`
@@ -730,7 +730,10 @@ skip counted at coefficient 0) and requires each to fail with its own message.
 
 Every `ci.yml` step that installs Ubuntu packages (the native parts' and `c_coverage`'s
 dependencies, and `libc6-dev-i386` for the quick checks' 32-bit format check) runs one helper, the
-workflow-level `NK_APT_INSTALL`. It installs only the packages that are missing, so an
+workflow-level `NK_APT_INSTALL`. So does the candidate Linux build of `provenance-attestation.yml`, the
+release's Linux bundle, from a byte-for-byte copy of the helper and its mirror list in that workflow
+([#4590](https://github.com/Jstar269/nakagawa-recomp/issues/4590)); no other workflow installs Ubuntu
+packages. It installs only the packages that are missing, so an
 image that carries them needs no mirror. Otherwise it probes each mirror in
 `NK_APT_MIRRORS` once for the release's `InRelease`, points the Ubuntu sources at the
 mirrors that answered, in list order, and makes up to three attempts, moving the head mirror to
@@ -764,8 +767,9 @@ never reach the pool's image or the next job, and every job repeats the fetch un
 image carries the package.
 
 `tools/test_public_ci_wiring.py` (`AptInstallHelperTests`) runs the helper against stubs. It
-fails if a `ci.yml` step calls `apt-get` itself, if a failing source outside Ubuntu fails the
-install, if the helper drops a source's `Signed-By`, or if
+fails if a step of any workflow or action runs `apt-get` (or `apt install` or `apt update`) itself, if
+a workflow's copy of the helper or the mirror list is not `ci.yml`'s byte for byte, if a failing source
+outside Ubuntu fails the install, if the helper drops a source's `Signed-By`, or if
 any workflow switches apt's signature check off: `--allow-unauthenticated`,
 `--allow-insecure-repositories`, `--allow-downgrade-to-insecure-repositories`, `force-yes`
 as a flag or setting, a `trusted` source option with any value, or an `AllowInsecure*`,
@@ -2831,7 +2835,7 @@ WSL distro and every runner container; a fine-grained token scoped to this repos
 with only those permissions is the intended form.
 
 The pool's image matches what the hosted Ubuntu 24.04 jobs rely on (the native apt
-packages, Python 3.15.2 in the tool cache, CMake 3.31.6 so the SDL3 caches match, and
+packages, Python 3.15.3 in the tool cache, CMake 3.31.6 so the SDL3 caches match, and
 the CodeQL bundle the pinned CodeQL action uses). Its
 build files and supervisor are kept in the maintainer's workspace, not in this
 repository, because nobody else can run them.
@@ -2843,9 +2847,9 @@ first on `PATH` (#294). The contract is explicit:
 
 | Job / environment | Python running `tools/*` and the fixture generators |
 | --- | --- |
-| Linux jobs (`hygiene`, `public_export`, `guest_fixtures`, `python_tools`, `native_tools`) | `actions/setup-python` CPython 3.15.2 |
+| Linux jobs (`hygiene`, `public_export`, `guest_fixtures`, `python_tools`, `native_tools`) | `actions/setup-python` CPython 3.15.3 |
 | `classify` and `ci_required` | the runner image's own `python`: these two jobs have no `actions/setup-python` step |
-| `windows_runtime` (MSYS2 UCRT64 shell) | Windows CPython 3.15.2 from `actions/setup-python`, passed through `PYTHON`; MSYS2's UCRT64 Python 3.14.8 is not used for repository tools |
+| `windows_runtime` (MSYS2 UCRT64 shell) | Windows CPython 3.15.3 from `actions/setup-python`, passed through `PYTHON`; MSYS2's UCRT64 Python 3.14.11 is not used for repository tools |
 | Local Windows runs | Windows CPython 3.15.x from the python.org installer; set `PYTHON` explicitly when MSYS2 comes first on `PATH` |
 
 Stages that invoke the repository's PowerShell asset-copy script opt into

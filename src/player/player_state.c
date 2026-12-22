@@ -1120,6 +1120,102 @@ int player_app_count_games_with_disc_id(const PlayerApp *app, const char *disc_i
     return count;
 }
 
+/* The file a card stands for, as the person added it: the compressed image, else the ISO. */
+static const char *player_game_added_image(const GameRecord *game) {
+    return game->source_image_path[0] ? game->source_image_path : game->iso_path;
+}
+
+static bool player_image_separator(char c) {
+    return c == '/' || c == '\\';
+}
+
+/* Where, in path, the shortest end that other does not also end with starts, in whole
+   names: the file name when the two differ, else the folder above it, and so on. The two
+   are told apart at the first name of that end. 0 (the whole path) when other ends with
+   all of path. */
+static size_t player_image_end_apart(const char *path, const char *other) {
+    size_t end = strlen(path);
+    size_t other_end = strlen(other);
+    for (;;) {
+        size_t start = end;
+        size_t other_start = other_end;
+        while (start > 0 && !player_image_separator(path[start - 1])) start--;
+        while (other_start > 0 && !player_image_separator(other[other_start - 1])) other_start--;
+        if (end - start != other_end - other_start ||
+            memcmp(path + start, other + other_start, end - start) != 0 || start == 0) {
+            return start;
+        }
+        end = start - 1;
+        if (other_start == 0) {
+            /* other has no folder left: path's next folder up tells them apart. */
+            while (end > 0 && !player_image_separator(path[end - 1])) end--;
+            return end;
+        }
+        other_end = other_start - 1;
+    }
+}
+
+const char *player_app_image_label(const PlayerApp *app, int index) {
+    if (!app || index < 0 || index >= app->game_count || !app->games[index].disc_id[0]) {
+        return NULL;
+    }
+    const GameRecord *game = &app->games[index];
+    const char *path = player_game_added_image(game);
+    size_t start = SIZE_MAX;
+    for (int i = 0; path[0] && i < app->game_count; i++) {
+        if (i == index || strcmp(app->games[i].disc_id, game->disc_id) != 0) continue;
+        size_t apart = player_image_end_apart(path, player_game_added_image(&app->games[i]));
+        if (apart < start) start = apart;
+    }
+    return start == SIZE_MAX ? NULL : path + start;
+}
+
+typedef struct {
+    const char *disc_id;
+    int index;
+} PlayerDiscIdSlot;
+
+static int player_disc_id_slot_order(const void *a, const void *b) {
+    const PlayerDiscIdSlot *x = (const PlayerDiscIdSlot *)a;
+    const PlayerDiscIdSlot *y = (const PlayerDiscIdSlot *)b;
+    int order = strcmp(x->disc_id, y->disc_id);
+    return order ? order : (x->index > y->index) - (x->index < y->index);
+}
+
+void player_app_image_labels(const PlayerApp *app, const char **labels, int count) {
+    if (!app || !labels || count <= 0) return;
+    if (count > app->game_count) count = app->game_count;
+    PlayerDiscIdSlot *slots = malloc((size_t)count * sizeof(*slots));
+    if (!slots) {
+        /* The same labels, one card at a time. */
+        for (int i = 0; i < count; i++) labels[i] = player_app_image_label(app, i);
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        labels[i] = NULL;
+        slots[i].disc_id = app->games[i].disc_id;
+        slots[i].index = i;
+    }
+    qsort(slots, (size_t)count, sizeof(*slots), player_disc_id_slot_order);
+    for (int first = 0, next; first < count; first = next) {
+        for (next = first + 1;
+             next < count && strcmp(slots[next].disc_id, slots[first].disc_id) == 0; next++) {}
+        if (next - first < 2 || !slots[first].disc_id[0]) continue;
+        for (int i = first; i < next; i++) {
+            const char *path = player_game_added_image(&app->games[slots[i].index]);
+            size_t start = SIZE_MAX;
+            for (int j = first; path[0] && j < next; j++) {
+                if (j == i) continue;
+                size_t apart = player_image_end_apart(
+                    path, player_game_added_image(&app->games[slots[j].index]));
+                if (apart < start) start = apart;
+            }
+            labels[slots[i].index] = start == SIZE_MAX ? NULL : path + start;
+        }
+    }
+    free(slots);
+}
+
 int player_app_find_built_game(const PlayerApp *app, const char *disc_id,
                                const char *iso_path) {
     int index = iso_path && iso_path[0]
@@ -6218,6 +6314,12 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
     return true;
 }
 
+/* What a cancel left the person with, for the library to show once (#4884). */
+static void player_app_note_cancel(PlayerApp *app, const char *text) {
+    snprintf(app->cancel_notice, sizeof(app->cancel_notice), "%s", text ? text : "");
+    app->cancel_notice_visible = app->cancel_notice[0] && app->active_view == VIEW_LIBRARY;
+}
+
 void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->request_launch)
@@ -6250,6 +6352,12 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
         app->save_refused_notice_visible = false;
     }
     if (view == VIEW_LIBRARY && app->save_refused_notice[0]) app->save_refused_notice_visible = true;
+    /* And a cancel that returned here (#4884). */
+    if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->cancel_notice_visible) {
+        app->cancel_notice[0] = '\0';
+        app->cancel_notice_visible = false;
+    }
+    if (view == VIEW_LIBRARY && app->cancel_notice[0]) app->cancel_notice_visible = true;
     if (view != VIEW_ACE_SETTINGS) app->enhanced_page_disc[0] = '\0';
     if (view != VIEW_PSP_FONTS) {
         app->fonts_page_from_title = false;
@@ -6363,8 +6471,9 @@ void player_app_drop_finish(PlayerApp *app) {
             }
             kept++;
         } else if (!first_skipped[0]) {
-            snprintf(first_skipped, sizeof(first_skipped), "%s",
-                     player_path_base_name(app->drop_paths[i]));
+            /* Shortened between characters, as a too-long path's name is (#4810). */
+            player_shorten_file_name(player_path_base_name(app->drop_paths[i]), first_skipped,
+                                     sizeof(first_skipped));
         }
     }
     /* past the queue's limit; the files whose path is too long are named on their own */
@@ -6384,9 +6493,7 @@ void player_app_drop_finish(PlayerApp *app) {
             used += (size_t)snprintf(out + used, cap - used,
                                      " None is a disc image (.iso, .cso, .zso, .chd or .pbp), "
                                      "so nothing was opened.");
-        } else if (kept == 1) {
-            used += (size_t)snprintf(out + used, cap - used, " The disc image opens now.");
-        } else {
+        } else if (kept > 1) {
             used += (size_t)snprintf(out + used, cap - used,
                                      " The %zu disc images open one at a time: add each "
                                      "game, then the next one opens.", kept);
@@ -6468,7 +6575,9 @@ void player_app_drop_show_refusal(PlayerApp *app) {
 }
 
 bool player_app_drop_take(PlayerApp *app, char *out, size_t out_size) {
-    if (!app || !out || out_size == 0 || app->drop_next >= app->drop_count) return false;
+    /* A drop still arriving hands out nothing: its files are not filtered or summarised until
+       player_app_drop_finish, so taking one now would add half a batch (#4989). */
+    if (!app || !out || out_size == 0 || app->drop_active || app->drop_next >= app->drop_count) return false;
     snprintf(out, out_size, "%s", app->drop_paths[app->drop_next]);
     app->drop_next++;
     return true;
@@ -6510,6 +6619,18 @@ void player_app_set_pick_again_error(PlayerApp *app, const char *code, const cha
     if (!app) return;
     player_app_set_error(app, code, title, message, "Choose another disc", return_view);
     app->last_error.pick_again = true;
+}
+
+void player_app_error_recover(PlayerApp *app) {
+    if (!app) return;
+    player_app_discard_launch_request(app);
+    if (app->last_error.return_view == VIEW_PREREQ_CONSENT &&
+        app->prerequisites.phase == PLAYER_PREREQ_FAILED) {
+        player_app_prereq_retry(app);
+    } else {
+        player_app_set_view(app, app->last_error.return_view);
+        if (app->last_error.pick_again) app->request_file_picker = true;
+    }
 }
 
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
@@ -8552,7 +8673,8 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
     const char *notices[] = {app->content_import_notice,
                              app->save_backup_failed ? NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED) : "",
                              app->data_folder_notice, app->library_notice, app->drop_notice,
-                             app->cli_notice, app->kept_copies_notice, app->save_refused_notice};
+                             app->cli_notice, app->kept_copies_notice, app->save_refused_notice,
+                             app->cancel_notice};
     for (size_t i = 0u; i < sizeof(notices) / sizeof(notices[0]); ++i) {
         if (notices[i][0] == '\0') continue;
         size_t used = strlen(out);
@@ -10759,6 +10881,82 @@ void player_app_build_check_reported(PlayerApp *app) {
     if (app) app->build_check_outstanding_generation = 0;
 }
 
+void player_app_package_status_queue_game(PlayerApp *app, int game_index, bool force,
+                                          uint64_t now_ms, bool requested[MAX_LIBRARY_GAMES],
+                                          bool force_requested[MAX_LIBRARY_GAMES]) {
+    if (!app || game_index < 0 || game_index >= app->game_count) return;
+    const PlayerRuntimePackageCacheEntry *cached =
+        &app->runtime_package_cache[game_index];
+    const GameRecord *game = &app->games[game_index];
+    bool same_game = player_runtime_package_cache_entry_is_for(cached, game);
+    /* Worker creation failures recover on a bounded title-keyed backoff.
+       Explicit retries bypass the deadline; ordinary selection and periodic
+       scans can re-arm only after it expires. */
+    bool worker_start_failed =
+        player_app_runtime_package_worker_start_failed(app, game);
+    bool retry_due = player_app_runtime_package_worker_start_failed_retry_due(
+        app, game, now_ms);
+    if (!force && worker_start_failed && !retry_due) return;
+    if (!force && same_game && cached->validation_failed &&
+        !worker_start_failed) return;
+    requested[game_index] = true;
+    if (force) force_requested[game_index] = true;
+    /* A queued-but-not-yet-started title has no status of its own. Claiming it
+       as checking keeps the card from offering a build for a package that may
+       already be prepared; a title that already has a status keeps it, so the
+       BUILD/REBUILD actions do not blink away on every rescan. */
+    if (!same_game || !cached->status_valid) {
+        player_app_runtime_package_cache_mark_pending(app, game_index);
+    }
+}
+
+int player_app_package_status_pick(const PlayerApp *app, bool shown_only, const int *shown,
+                                   size_t shown_count,
+                                   const bool requested[MAX_LIBRARY_GAMES],
+                                   const bool force_requested[MAX_LIBRARY_GAMES]) {
+    if (!app) return -1;
+    int selected = app->selected_game_index;
+    if (selected >= 0 && selected < app->game_count && requested[selected]) {
+        return selected;
+    }
+    if (shown_only) {
+        for (size_t i = 0; shown && i < shown_count; i++) {
+            if (shown[i] >= 0 && shown[i] < app->game_count && requested[shown[i]]) {
+                return shown[i];
+            }
+        }
+    }
+    for (int i = 0; i < app->game_count; i++) {
+        if (requested[i] && (!shown_only || force_requested[i])) return i;
+    }
+    return -1;
+}
+
+void player_app_package_status_requests_rebuild(PlayerApp *app, bool queue_all,
+                                                uint64_t running_check_generation,
+                                                uint64_t now_ms,
+                                                bool requested[MAX_LIBRARY_GAMES],
+                                                bool force_requested[MAX_LIBRARY_GAMES]) {
+    if (!app) return;
+    memset(requested, 0, sizeof(bool) * MAX_LIBRARY_GAMES);
+    memset(force_requested, 0, sizeof(bool) * MAX_LIBRARY_GAMES);
+    if (queue_all) {
+        for (int i = 0; i < app->game_count; i++) {
+            player_app_package_status_queue_game(app, i, false, now_ms, requested,
+                                                 force_requested);
+        }
+    }
+    /* The rebuilt requests lost the post-build check's forced priority, and an
+       off-screen card is not checked without it: the queue waits for this check
+       (#4558). A worker already running for the build still reports it. */
+    int build_check_card = player_app_build_check_card(app);
+    if (build_check_card >= 0 &&
+        running_check_generation != app->build_check_outstanding_generation) {
+        player_app_package_status_queue_game(app, build_check_card, true, now_ms, requested,
+                                             force_requested);
+    }
+}
+
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
                              bool python_missing, bool toolchain_missing) {
     if (!app || game_index < 0 || game_index >= app->game_count ||
@@ -10912,6 +11110,7 @@ void player_app_prereq_finish_cancel(PlayerApp *app) {
     app->prerequisite_bootstrap_ready = false;
     app->prerequisite_cancel_sent = false;
     app->active_view = VIEW_LIBRARY;
+    player_app_note_cancel(app, NK_UI_STR(LIBRARY_TOOLS_CANCELED));
 }
 
 bool player_app_prereq_take_resume(PlayerApp *app) {
@@ -14466,10 +14665,12 @@ bool player_app_apply_build_outcome(PlayerApp *app) {
             session->failure_boundary[0] ? session->failure_boundary
                                          : "Package build failed.",
             session->log_file_path);
-    } else if (app->active_view == VIEW_BUILDING_PACKAGE) {
-        player_app_set_view(app, VIEW_LIBRARY);
     } else {
-        return false;
+        /* Cancel build, on the build screen or after it was left: said once on the library
+           (#4884), as the game's page offers the build again. */
+        player_app_note_cancel(app, NK_UI_STR(LIBRARY_BUILD_CANCELED));
+        if (app->active_view != VIEW_BUILDING_PACKAGE) return false;
+        player_app_set_view(app, VIEW_LIBRARY);
     }
     return true;
 }
@@ -15846,13 +16047,53 @@ static bool player_app_delete_kept_from_error(PlayerApp *app) {
     return true;
 }
 
+/* The KeyStore an encrypted program in a package is decrypted with (#5125): the built-in
+   game tables, as for a disc's EBOOT.BIN (player_disc_keys_load with module false), never the
+   disc-library recipes, which the boundary refuses for bytes from a package anyway. NULL,
+   with the reason in error, when it can't be made. */
+static NkKeystore *player_homebrew_keys(char *error, size_t error_size) {
+    NkKeystore *keys = nk_keystore_create();
+    if (keys == NULL) {
+        snprintf(error, error_size, "out of memory");
+        return NULL;
+    }
+    if (!player_disc_keys_load(keys, false, error, error_size)) {
+        nk_keystore_free(keys);
+        return NULL;
+    }
+    return keys;
+}
+
+/* A package's encrypted program the boundary refused, or whose result did not check out:
+   the boundary's named result, in the disc route's plain words. */
+static void player_homebrew_decrypt_refused(const char *label, const NkPbpHomebrew *program,
+                                            const NkPspCtx *ctx, char *code, size_t code_size,
+                                            char *message, size_t message_size) {
+    const char *status = program->decrypt_result[0] ? program->decrypt_result
+                                                    : "INTERNAL_ERROR";
+    const char *reason = player_decrypt_plain_reason(status);
+    if (strcmp(status, "MALFORMED_INPUT") == 0 || strcmp(status, "INTEGRITY_FAILURE") == 0 ||
+        strcmp(status, "DECOMPRESS_FAILURE") == 0) {
+        reason = "the program in the package looks damaged or changed";
+    } else if (strcmp(status, "VALIDATION_FAILURE") == 0) {
+        reason = "what came out is not a PSP program it can run";
+    }
+    fprintf(stderr, "[PLAYER] homebrew package program not decrypted: %s: %s\n", status,
+            ctx->message);
+    player_psn_result(code, code_size, status, message, message_size,
+                      "%s holds an encrypted program, and Nakagawa couldn't decrypt it: %s. "
+                      "Nothing was kept.", label, reason);
+}
+
 static bool player_homebrew_package_inspect(const char *pbp_path, const NkPbpInfo *info,
                                             PlayerPsnPackage *package,
                                             char *code, size_t code_size,
                                             char *message, size_t message_size) {
     NkPspCtx ctx;
     NkPbpHomebrew program;
+    NkKeystore *keys;
     char label[160];
+    char key_error[160];
     char data_root[NK_MAX_PATH];
     char view_root[MAX_PATH_LEN];
     char folder[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
@@ -15860,13 +16101,27 @@ static bool player_homebrew_package_inspect(const char *pbp_path, const NkPbpInf
     char other[MAX_PATH_LEN];
     int rc;
     snprintf(label, sizeof(label), "%.120s", info->title[0] ? info->title : "This package");
-    nk_psp_ctx_init(&ctx, NULL);
-    rc = nk_pbp_homebrew_inspect_file(&ctx, pbp_path, info, &program);
+    key_error[0] = '\0';
+    keys = player_homebrew_keys(key_error, sizeof(key_error));
+    if (keys == NULL) {
+        player_psn_result(code, code_size, "INTERNAL_ERROR", message, message_size,
+                          "%s", key_error);
+        return false;
+    }
+    nk_psp_ctx_init(&ctx, keys);
+    rc = nk_pbp_homebrew_inspect_file(&ctx, pbp_path, info, nk_container_decrypt, &program);
+    nk_keystore_free(keys);
     if (rc == NK_PSP_ERR_UNSUPPORTED && program.kind == NK_PBP_HB_ENCRYPTED) {
-        player_psn_result(code, code_size, "PBP_ENCRYPTED_EXECUTABLE_UNSUPPORTED", message,
-                          message_size,
-                          "%s holds an encrypted program. Only unencrypted homebrew is imported "
-                          "from a package; add a disc image (.iso) of a game instead.", label);
+        player_homebrew_decrypt_refused(label, &program, &ctx, code, code_size, message,
+                                        message_size);
+        return false;
+    }
+    if (rc == NK_PSP_ERR_UNSUPPORTED && program.kind == NK_PBP_HB_PACKAGE_DATA) {
+        player_psn_result(code, code_size, "PBP_PACKAGE_UNSUPPORTED", message, message_size,
+                          "%s has an encrypted program and keeps its data in a DATA.PSAR "
+                          "that is not a disc image, which Nakagawa can't read yet. Only "
+                          "homebrew and PSN releases of UMD games are added from a package.",
+                          label);
         return false;
     }
     if (rc == NK_PSP_ERR_UNSUPPORTED && program.kind == NK_PBP_HB_KERNEL_MODE) {
@@ -15885,8 +16140,8 @@ static bool player_homebrew_package_inspect(const char *pbp_path, const NkPbpInf
     }
     if (rc != NK_PSP_OK) {
         player_psn_result(code, code_size, "PBP_PACKAGE_UNSUPPORTED", message, message_size,
-                          "%s is a PSP package Nakagawa can't open. Only unencrypted homebrew "
-                          "and PSN releases of UMD games are added from a package.", label);
+                          "%s is a PSP package Nakagawa can't open. Only homebrew and PSN "
+                          "releases of UMD games are added from a package.", label);
         return false;
     }
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) {
@@ -15983,8 +16238,8 @@ bool player_psn_package_inspect(const char *pbp_path, PlayerPsnPackage *package,
         }
         player_psn_result(code, code_size, "PBP_PACKAGE_UNSUPPORTED", message, message_size,
                           "%s is a PSP package Nakagawa can't open yet. Only PSN releases "
-                          "of UMD games are converted; add a disc image (.iso) of the game "
-                          "instead.", label);
+                          "of UMD games are converted; add a disc image of the game instead.",
+                          label);
         return false;
     case NK_PSP_ERR_INPUT:
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
@@ -16116,8 +16371,23 @@ static bool player_homebrew_package_convert(const PlayerPsnPackage *package,
             }
             return false;
         }
-        rc = nk_pbp_homebrew_convert_file(&ctx, package->pbp_path, &info, package->iso_path,
-                                          &hooks, &program);
+        {
+            char key_error[160];
+            NkKeystore *keys;
+            key_error[0] = '\0';
+            /* The package is inspected again inside the conversion, an encrypted program
+               decrypted again with the built-in tables (#5125). */
+            keys = player_homebrew_keys(key_error, sizeof(key_error));
+            if (keys == NULL) {
+                rc = nk_psp_fail(&ctx, NK_PSP_ERR_INTERNAL, NULL, "%s", key_error);
+            } else {
+                nk_psp_ctx_init(&ctx, keys);
+                rc = nk_pbp_homebrew_convert_file(&ctx, package->pbp_path, &info,
+                                                  nk_container_decrypt, package->iso_path,
+                                                  &hooks, &program);
+                nk_keystore_free(keys);
+            }
+        }
         if (rc == NK_PSP_OK && (strcmp(program.key, package->disc_id) != 0 ||
                                 strcmp(program.identity_sha256, package->identity_sha256) != 0)) {
             if (had_image) {
@@ -16275,10 +16545,19 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
     }
     fprintf(stderr, "[PLAYER] PSN package conversion stopped: %s: %s\n", status, ctx.message);
     player_psn_label(&info, label, sizeof(label));
+    /* Past the identification, the image's only form refused by name is a block a packaging
+       tool marked (nk_npumdimg_open, #5125). PPSSPP fails such a block, except a last one,
+       which it takes as read without reading it ("demos make by fake_np"); no public
+       reference says what the block holds, so it stays refused rather than guessed. */
     player_psn_result(code, code_size, status, message, message_size,
                       "%s could not be turned into a disc image: %s. Nothing was kept.",
                       label, rc == NK_PSP_ERR_CONTEXT
                           ? "it is tied to the PSP that downloaded it"
+                          : rc == NK_PSP_ERR_UNSUPPORTED &&
+                                    info.payload == NK_PBP_PAYLOAD_NPUMDIMG
+                          ? "a packaging tool made it, not the PlayStation Store, and Nakagawa "
+                            "converts only PlayStation Store releases. Add the disc image "
+                            "it was made from instead"
                           : player_decrypt_plain_reason(status));
     return false;
 }
@@ -16513,6 +16792,16 @@ void player_app_psn_conversion_finish(PlayerApp *app) {
     if (app->active_view == VIEW_SETUP_WIZARD) {
         app->wizard.step = WIZARD_STEP_SELECT_GAME;
         app->wizard.iso_selected = false;
+    }
+}
+
+void player_app_psn_conversion_canceled(PlayerApp *app, const char *message) {
+    if (app == NULL || message == NULL || !message[0]) return;
+    if (app->active_view == VIEW_SETUP_WIZARD) {
+        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "%.200s",
+                 message);
+    } else {
+        player_app_note_cancel(app, message);
     }
 }
 
@@ -17820,7 +18109,7 @@ static void player_build_compatibility_preflight_for_game(
                              NULL, 0);
         player_preflight_set_plain(preflight,
             "This game's disc image path names a Windows device, not a file. Add the "
-            "disc again from its .iso file.");
+            "disc again from its disc image.");
     } else if (!disc_readable) {
         player_preflight_add(preflight, "DISC_SFO", PREFLIGHT_UNSUPPORTED,
                              "Disc metadata could not be read safely; PARAM.SFO and executables were not trusted.",
@@ -18827,6 +19116,27 @@ static int player_rebuild_find_count(const PlayerRebuildQueue *queue, int count,
     return -1;
 }
 
+/* PlayerRebuildEntry.image for an image path: FNV-1a, never 0. */
+static uint64_t player_rebuild_image_key(const char *iso_path) {
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    for (const unsigned char *c = (const unsigned char *)iso_path; c && *c; c++) {
+        hash = (hash ^ *c) * 0x100000001b3ULL;
+    }
+    return hash ? hash : 1u;
+}
+
+/* The card a queue entry builds: the image that queued it (#4923), else the first card
+   with its disc ID. -1 when that image left the library, though another image of the disc
+   stays: the queue never builds from an image nobody asked for. */
+static int player_rebuild_entry_game(const PlayerApp *app, const PlayerRebuildEntry *entry) {
+    if (!entry->image) return player_app_find_game_by_disc_id(app, entry->disc_id);
+    for (int i = 0; i < app->game_count; i++) {
+        if (strcmp(app->games[i].disc_id, entry->disc_id) == 0 &&
+            player_rebuild_image_key(app->games[i].iso_path) == entry->image) return i;
+    }
+    return -1;
+}
+
 static int player_rebuild_selected(const PlayerApp *app, const char *disc_id) {
     int index = disc_id && *disc_id ? player_app_find_game_by_disc_id(app, disc_id) : -1;
     return player_rebuild_find_count(&app->rebuild_queue, app->rebuild_queue.count, disc_id,
@@ -19010,11 +19320,14 @@ void player_app_rebuild_reminder_play_anyway(PlayerApp *app) {
     player_app_request_launch(app, index);
 }
 
+static bool player_rebuild_enqueue(PlayerApp *app, const char *disc_id, const char *iso_path);
+
 void player_app_rebuild_reminder_rebuild_now(PlayerApp *app) {
     if (!app || !app->outdated.reminder_visible) return;
     app->outdated.reminder_visible = false;
-    if (player_app_resolve_game(app, &app->outdated.reminder_game) < 0) return;
-    (void)player_app_rebuild_enqueue(app, app->outdated.reminder_game.disc_id);
+    int index = player_app_resolve_game(app, &app->outdated.reminder_game);
+    if (index < 0) return;
+    (void)player_rebuild_enqueue(app, app->games[index].disc_id, app->games[index].iso_path);
 }
 
 const PlayerRebuildEntry *player_app_rebuild_entry(const PlayerApp *app,
@@ -19134,8 +19447,15 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
     if (written <= 0 || (size_t)written >= sizeof(tmp_path)) return false;
     FILE *f = nk_fopen_utf8(tmp_path, "wb");
     if (!f) return false;
+    int schema = PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION;
+    for (int i = 0; i < app->rebuild_queue.count; i++) {
+        if (app->rebuild_queue.entries[i].image) {
+            schema = PLAYER_REBUILD_QUEUE_SCHEMA_VERSION;
+            break;
+        }
+    }
     fprintf(f, "{\n  \"format\": \"%s\",\n  \"schema_version\": %d,\n  \"titles\": [",
-            PLAYER_REBUILD_QUEUE_FORMAT, PLAYER_REBUILD_QUEUE_SCHEMA_VERSION);
+            PLAYER_REBUILD_QUEUE_FORMAT, schema);
     for (int i = 0; i < app->rebuild_queue.count; i++) {
         /* Disc IDs are checked to be plain letters, digits, - and _ when they
            are read back, so they need no escaping. */
@@ -19144,6 +19464,7 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
                 i ? "," : "", entry->disc_id, player_queue_kind_name(entry->kind),
                 player_rebuild_state_name(entry->state));
         if (entry->pinned) fprintf(f, ", \"variant\": \"%s\"", entry->variant);
+        if (entry->image) fprintf(f, ", \"image\": \"%016llx\"", (unsigned long long)entry->image);
         fputc('}', f);
     }
     fprintf(f, "\n  ]\n}\n");
@@ -19154,6 +19475,12 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
         return false;
     }
     return player_rebuild_queue_sync_paused(app);
+}
+
+static uint64_t player_rebuild_read_image(const NkJsonNode *node) {
+    const char *key = nk_json_get_string(node);
+    if (!key || strlen(key) != 16u || strspn(key, "0123456789abcdefABCDEF") != 16u) return 0u;
+    return (uint64_t)strtoull(key, NULL, 16);
 }
 
 bool player_app_rebuild_queue_load(PlayerApp *app) {
@@ -19218,9 +19545,13 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
         PlayerRebuildState state;
         /* Schema 1 queued only rebuilds and had no kind. */
         PlayerQueueKind kind = PLAYER_QUEUE_REBUILD;
-        const NkJsonNode *target = schema == 3 ? nk_json_obj_get(item, "variant") : NULL;
+        const NkJsonNode *target = schema >= PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION
+            ? nk_json_obj_get(item, "variant") : NULL;
+        const NkJsonNode *image_node = schema >= PLAYER_REBUILD_QUEUE_SCHEMA_VERSION
+            ? nk_json_obj_get(item, "image") : NULL;
         const char *variant = target ? nk_json_get_string(target) : NULL;
-        size_t members = schema == 1 ? 2u : target ? 4u : 3u;
+        const uint64_t image = image_node ? player_rebuild_read_image(image_node) : 0u;
+        size_t members = schema == 1 ? 2u : 3u + (target != NULL) + (image_node != NULL);
         if (!item || item->type != NK_JSON_OBJECT || item->u.obj.count != members ||
             !player_rebuild_disc_id_valid(disc_id) ||
             !player_rebuild_state_from_name(
@@ -19229,6 +19560,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
                 nk_json_get_string(nk_json_obj_get(item, "kind")), &kind)) ||
             (target && (!variant || kind != PLAYER_QUEUE_REBUILD ||
                         (*variant && !nk_title_manifest_enhancement_variant_valid(variant)))) ||
+            (image_node && !image) ||
             player_rebuild_find_count(queue, count, disc_id, variant) >= 0) {
             why = "has an invalid title";
             break;
@@ -19238,6 +19570,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
         queue->entries[count].state = state;
         queue->entries[count].kind = kind;
         queue->entries[count].pinned = target != NULL;
+        queue->entries[count].image = image;
         snprintf(queue->entries[count].variant, sizeof(queue->entries[count].variant), "%s",
                  variant ? variant : "");
         count++;
@@ -19262,7 +19595,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
                        queue->held ? "loaded, paused," : "resumed", count,
                        schema == 1 ? " (from a schema 1 rebuild queue)" : "");
     /* Legacy entries still follow PLAY when their turn comes. */
-    if (schema < PLAYER_REBUILD_QUEUE_SCHEMA_VERSION && !player_app_rebuild_queue_save(app)) {
+    if (schema < PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION && !player_app_rebuild_queue_save(app)) {
         player_dev_log_add(app, "rebuild", "the old queue file could not be rewritten");
     }
     return true;
@@ -19274,11 +19607,14 @@ static void player_rebuild_queue_drop(PlayerRebuildQueue *queue, int index) {
     queue->count--;
 }
 
-/* Adds (or re-queues) one title, last in the queue. */
-static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, PlayerQueueKind kind) {
+/* Adds (or re-queues) one title, last in the queue, to build from the image at iso_path
+   (NULL: the first card with the disc ID). */
+static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, const char *iso_path,
+                                     PlayerQueueKind kind) {
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     if (!player_rebuild_disc_id_valid(disc_id)) return false;
-    int game = player_app_find_game_by_disc_id(app, disc_id);
+    int game = iso_path ? player_app_find_game_by_image(app, disc_id, iso_path)
+                        : player_app_find_game_by_disc_id(app, disc_id);
     if (game < 0) return false;
     const char *variant = app->games[game].enhancement_package_id;
     int index = player_rebuild_find_count(queue, queue->count, disc_id, variant);
@@ -19298,6 +19634,7 @@ static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, Player
     queue->entries[queue->count].pinned = siblings;
     snprintf(queue->entries[queue->count].variant, sizeof(queue->entries[queue->count].variant),
              "%s", siblings ? variant : "");
+    queue->entries[queue->count].image = iso_path ? player_rebuild_image_key(iso_path) : 0u;
     queue->count++;
     return true;
 }
@@ -19323,12 +19660,15 @@ static void player_rebuild_queue_begin_run(PlayerApp *app) {
     }
 }
 
-bool player_app_rebuild_enqueue(PlayerApp *app, const char *disc_id) {
-    if (!app) return false;
+static bool player_rebuild_enqueue(PlayerApp *app, const char *disc_id, const char *iso_path) {
     player_rebuild_queue_begin_run(app);
-    int added = player_rebuild_queue_add(app, disc_id, PLAYER_QUEUE_REBUILD) ? 1 : 0;
+    int added = player_rebuild_queue_add(app, disc_id, iso_path, PLAYER_QUEUE_REBUILD) ? 1 : 0;
     if (added) player_dev_log_add(app, "rebuild", "%s queued for a rebuild", disc_id);
     return player_rebuild_queue_start(app, added);
+}
+
+bool player_app_rebuild_enqueue(PlayerApp *app, const char *disc_id) {
+    return app && player_rebuild_enqueue(app, disc_id, NULL);
 }
 
 bool player_app_build_queue_add(PlayerApp *app, int game_index) {
@@ -19337,7 +19677,7 @@ bool player_app_build_queue_add(PlayerApp *app, int game_index) {
     PlayerQueueKind kind = player_app_game_is_outdated(app, game) ? PLAYER_QUEUE_REBUILD
                                                                     : PLAYER_QUEUE_BUILD;
     player_rebuild_queue_begin_run(app);
-    if (!player_rebuild_queue_add(app, game->disc_id, kind)) return false;
+    if (!player_rebuild_queue_add(app, game->disc_id, game->iso_path, kind)) return false;
     int total = 0;
     int place = player_app_build_queue_place(app, game->disc_id, &total);
     player_dev_log_add(app, "rebuild", "%s added to the build queue (%d of %d)",
@@ -19363,7 +19703,7 @@ int player_app_build_queue_entry_game(const PlayerApp *app, int entry) {
         !player_rebuild_waiting(&app->rebuild_queue.entries[entry])) {
         return -1;
     }
-    return player_app_find_game_by_disc_id(app, app->rebuild_queue.entries[entry].disc_id);
+    return player_rebuild_entry_game(app, &app->rebuild_queue.entries[entry]);
 }
 
 bool player_app_build_queue_offers_pause(const PlayerApp *app) {
@@ -19549,6 +19889,7 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id) {
             entry->kind = PLAYER_QUEUE_REBUILD;
             entry->state = PLAYER_REBUILD_PENDING;
             entry->pinned = true;
+            entry->image = 0u;
             snprintf(entry->disc_id, sizeof(entry->disc_id), "%s", title->disc_id);
             snprintf(entry->variant, sizeof(entry->variant), "%s", variant);
             ++added;
@@ -19568,7 +19909,7 @@ bool player_app_rebuild_all(PlayerApp *app) {
     player_rebuild_queue_begin_run(app);
     int added = 0;
     for (int i = 0; i < app->outdated.count; i++) {
-        if (player_rebuild_queue_add(app, app->outdated.titles[i].disc_id,
+        if (player_rebuild_queue_add(app, app->outdated.titles[i].disc_id, NULL,
                                      PLAYER_QUEUE_REBUILD)) {
             added++;
         }
@@ -19747,7 +20088,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
     for (int i = queue->count - 1; i >= 0; i--) {
         const PlayerRebuildEntry *entry = &queue->entries[i];
         if (entry->state != PLAYER_REBUILD_PENDING) continue;
-        int index = player_app_find_game_by_disc_id(app, entry->disc_id);
+        int index = player_rebuild_entry_game(app, entry);
         bool rebuilt_since = !entry->pinned && entry->kind == PLAYER_QUEUE_REBUILD &&
             app->outdated.scanned && app->outdated.identity_known &&
             index >= 0 && !player_app_game_is_outdated(app, &app->games[index]) &&
@@ -19763,7 +20104,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
     for (int i = 0; i < queue->count; i++) {
         PlayerRebuildEntry *entry = &queue->entries[i];
         if (entry->state != PLAYER_REBUILD_PENDING) continue;
-        int index = player_app_find_game_by_disc_id(app, entry->disc_id);
+        int index = player_rebuild_entry_game(app, entry);
         if (index < 0) continue;                  /* dropped above */
         const GameRecord *game = &app->games[index];
         if ((app->is_game_running &&

@@ -1146,6 +1146,11 @@ typedef struct {
     PlayerQueueKind kind;
     bool pinned;  /* false follows PLAY at start, true with "" means Authentic */
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    /* The image whose page queued it (#4923), as a hash of its iso_path: two images can
+       share a disc ID and its package folder, and the build reads this one. A whole path
+       would add 2 MB to a queue of NK_MAX_GAMES entries. 0, for Rebuild all and old
+       entries without an image, is the first card with the disc ID. */
+    uint64_t image;
 } PlayerRebuildEntry;
 
 /* The build queue: one queue for Add to queue and Rebuild all, one build at a
@@ -1157,6 +1162,7 @@ typedef struct {
  * running when the player closed is saved as "pending" and starts again.
  * Schema 1 had no kind: every title in it is a rebuild, and the next save
  * writes schema 3. Schema 3 adds an optional "variant" for pinned rebuilds.
+ * A queue with an image selection uses schema 4 and a hexadecimal "image" key.
  * Without it (including schemas 1 and 2), follow PLAY. A file with another
  * format or an unknown member is not resumed. A file with a newer schema_version is not resumed and never
  * replaced or removed: this player's queue then lasts until it closes. The
@@ -1168,7 +1174,8 @@ typedef struct {
  * The marker exists only while a queue is paused; a marker with no queue file
  * beside it is stale (an older player finished the queue) and goes at start. */
 #define PLAYER_REBUILD_QUEUE_FORMAT "nakagawa-rebuild-queue"
-#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 3
+#define PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION 3
+#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 4
 #define PLAYER_REBUILD_QUEUE_FILE "rebuild-queue.json"
 #define PLAYER_REBUILD_QUEUE_PAUSED_FILE "rebuild-queue-paused"
 
@@ -1599,6 +1606,10 @@ struct PlayerApp {
      * once. */
     char save_refused_notice[768];
     bool save_refused_notice_visible; /* the library has shown it; leaving it clears it */
+    /* A cancel that returns to the library (#4884): the build tools download, a build, or a
+     * conversion started from the library, as the library shows it once. */
+    char cancel_notice[192];
+    bool cancel_notice_visible; /* the library has shown it; leaving it clears it */
     /* The save folders the running launch's boot events name as refused and not recovered
      * since, by their own names, in a list that grows with the run (save_refused_cap rows);
      * save_refused_total is how many the runtime holds refused after its last event, which also
@@ -2028,6 +2039,9 @@ void player_app_set_view(PlayerApp *app, PlayerView view);
 void player_app_set_error(PlayerApp *app, const char *code, const char *title, const char *msg, const char *recovery_label, PlayerView return_view);
 void player_app_set_pick_again_error(PlayerApp *app, const char *code, const char *title,
                                      const char *message, PlayerView return_view);
+/* The error card's recovery button: back to its return view, opening the disc picker only for a
+   card that still asks to pick again; a failed build tools download retries instead. */
+void player_app_error_recover(PlayerApp *app);
 /* player_app_set_error, plus the technical text a plain card keeps in its
    details box and in Copy details (a tool's own error line, a path). */
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
@@ -2066,7 +2080,8 @@ void player_app_set_folder_open_error(PlayerApp *app, const char *path, const ch
    is: the caller runs the single-file path it always has. Of several, the disc images (.iso,
    .cso, .zso, .chd, .pbp) are queued and the rest are skipped; drop_notice says which, once.
    player_app_drop_take then hands the queued images out one at a time, oldest first, and
-   returns false when none is left. A queue is cleared with its summary when the library is
+   returns false when none is left, and while a drop is still arriving: a batch is taken only
+   whole, after player_app_drop_finish has filtered it (#4989). A queue is cleared with its summary when the library is
    left with nothing queued. A path too long for a queue slot (the player reads no path of
    NK_MAX_PATH bytes or more, the file picker's limit too) is never queued and never
    truncated: a lone one is refused by player_app_drop_show_refusal (the picker's
@@ -2760,6 +2775,15 @@ int player_app_error_subject_index(const PlayerApp *app, const ErrorState *error
 int player_app_find_package_card(const PlayerApp *app, const GameRecord *game);
 /* How many cards carry disc_id (two images can share one). */
 int player_app_count_games_with_disc_id(const PlayerApp *app, const char *disc_id);
+/* What tells a card's image apart when another card has its disc ID (#4415): the shortest
+   end of the file's path, in whole names, that no other image of that disc ID ends with,
+   such as "retail/Game.iso" beside "fan/Game.iso", or "Game (fan).iso" beside
+   "Game.iso". It points into the card's own path (the compressed file the person added,
+   else the ISO). NULL when no other card has the disc ID. */
+const char *player_app_image_label(const PlayerApp *app, int index);
+/* player_app_image_label for each of the first count cards, among those cards, into
+   labels[0..count), with one sort instead of a scan of the library per card. */
+void player_app_image_labels(const PlayerApp *app, const char **labels, int count);
 /* The card of one image, by its disc ID and file, or -1. */
 int player_app_find_game_by_image(const PlayerApp *app, const char *disc_id,
                                   const char *iso_path);
@@ -3106,6 +3130,9 @@ bool player_app_psn_conversion_take_request(PlayerApp *app);
 void player_app_psn_conversion_progress(PlayerApp *app, uint64_t done_bytes,
                                         uint64_t total_bytes);
 void player_app_psn_conversion_finish(PlayerApp *app);
+/* A conversion that was canceled, after player_app_psn_conversion_finish: its message goes on
+   the wizard's status line when the wizard is open, else on the library once (#4884). */
+void player_app_psn_conversion_canceled(PlayerApp *app, const char *message);
 
 /* HOMEBREW_ALREADY_ADDED (review of #2426, S1): the program in package (its pbp_path,
  * iso_path, disc_id and title, which the inspection or the conversion filled in) was added
@@ -3538,6 +3565,31 @@ bool player_app_build_check_outstanding(const PlayerApp *app);
 /* The library entry whose outstanding check must still reach a worker, or -1. A launcher that
    rebuilds its check requests asks for this entry again, off screen or not. */
 int player_app_build_check_card(const PlayerApp *app);
+/* The launcher's package checks (main.c): requested[] holds the titles queued for a check and
+   force_requested[] those that go even while off screen (after a build or a staging).
+   Queues one title, unless its worker failed to start and the retry is not due (now_ms) or its
+   last check failed; force queues it regardless. */
+void player_app_package_status_queue_game(PlayerApp *app, int game_index, bool force,
+                                          uint64_t now_ms, bool requested[MAX_LIBRARY_GAMES],
+                                          bool force_requested[MAX_LIBRARY_GAMES]);
+/* The next queued title to check, or -1: the selected one, then those of `shown` (the titles the
+   launcher draws, when shown_only), then any forced one. A title off screen waits until it is
+   shown: a full check hashes the disc's executable and modules, and checking every title of a
+   large library at every start read every disc. With shown_only false any queued title goes, in
+   library order. */
+int player_app_package_status_pick(const PlayerApp *app, bool shown_only, const int *shown,
+                                   size_t shown_count,
+                                   const bool requested[MAX_LIBRARY_GAMES],
+                                   const bool force_requested[MAX_LIBRARY_GAMES]);
+/* The package cache changed: every request is cleared and, with queue_all, each title queued
+   again. A post-build check still outstanding (player_app_build_check_card) is queued forced
+   once more, unless the running check is already the one for that build
+   (running_check_generation, 0 with none running). */
+void player_app_package_status_requests_rebuild(PlayerApp *app, bool queue_all,
+                                                uint64_t running_check_generation,
+                                                uint64_t now_ms,
+                                                bool requested[MAX_LIBRARY_GAMES],
+                                                bool force_requested[MAX_LIBRARY_GAMES]);
 /* The package check of the finished build session has reported, whatever it found. */
 void player_app_build_check_reported(PlayerApp *app);
 /* Per-build consent and progress state. Consent is never persisted. */
