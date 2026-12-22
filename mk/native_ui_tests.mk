@@ -294,7 +294,8 @@ nk-cheats-selftest:
 # The RetroAchievements bridge (src/core/nk_achievements.c, #1316) on the vendored rcheevos
 # rc_client, against an in-process fake server: login, game load, a softcore unlock on synthetic
 # guest memory, the PSP memory map's bounds and the retroachievements.org-only request gate.
-# No socket and no network. Its runtime needs libm (fmod). Strict c99 as the core: rcheevos calls
+# No network: its route test runs a server of its own on 127.0.0.1 (LOOPBACK_TEST_LIBS). Its
+# runtime needs libm (fmod). Strict c99 as the core: rcheevos calls
 # strdup, strcasecmp and strncasecmp, which glibc declares only outside strict ISO mode, so Linux
 # gets _DEFAULT_SOURCE and <strings.h> as CMakeLists.txt gives the player (MinGW declares them).
 # An implicit declaration is an error here on every compiler: one that only warns (GCC 13) would
@@ -311,7 +312,7 @@ define ACHIEVEMENTS_SELFTEST_CMD
 	$(CC) $(NC_CFLAGS_CORE) -Werror=implicit-function-declaration $(ACHIEVEMENTS_SELFTEST_LIBC_FLAGS) \
 		-Isrc/core -Ithird_party/rcheevos/include -Ithird_party/rcheevos/src \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(ACHIEVEMENTS_SELFTEST_SRCS) $(NC_OBJS_CORE) \
-		-lm $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_nk_achievements$(EXE_EXT)
+		-lm $(PLAYER_PLATFORM_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_nk_achievements$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_nk_achievements$(EXE_EXT)
 endef
 

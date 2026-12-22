@@ -153,9 +153,8 @@ bool nk_platform_sync_file(FILE *f);
 bool nk_platform_random_bytes(void *out, size_t n);
 /* Put dir's own entries (names added, renamed or removed in it) on the disk:
  * fsync on the directory on POSIX, where a file system that cannot sync a
- * directory (EINVAL) counts as done. NTFS journals directory changes and
- * nk_rename_utf8 renames with MOVEFILE_WRITE_THROUGH, so Win32 has nothing to
- * do and returns true when dir exists. */
+ * directory (EINVAL) counts as done. FlushFileBuffers on the directory's handle
+ * on Win32, where a file system that has no such flush counts as done too. */
 bool nk_platform_sync_dir(const char *dir);
 /* Call fn(root, ctx) for the root of each drive the computer has mounted that a user could
  * plug in or carry: on Win32 the root of every fixed or removable drive letter; on macOS each
@@ -935,6 +934,78 @@ typedef enum {
 } NkHostKind;
 
 NkHostKind nk_platform_host_kind(void);
+
+/* What kind of device this is, beside which system it runs (#5109): a Steam Deck is a Linux PC
+   and a TV box runs Android, but neither is used like a desk computer. Decided once, from what
+   the system reports locally (nothing is sent anywhere), by nk_device_form_from's rule below,
+   so the rule compiles and is tested on every host. NK_DEVICE_UNKNOWN
+   means "keep today's behaviour"; callers treat it like the host kind alone. */
+typedef enum {
+    NK_DEVICE_UNKNOWN = 0,
+    NK_DEVICE_DESKTOP,
+    NK_DEVICE_HANDHELD,
+    NK_DEVICE_PHONE_OR_TABLET,
+    NK_DEVICE_TV
+} NkDeviceForm;
+
+/* What the platform layer read about the device, each NULL when the system did not say
+   (nk_platform_device_form, #5109). host is an NkHostKind. */
+typedef struct {
+    int host;
+    const char *board_vendor;  /* Linux: /sys/devices/virtual/dmi/id/board_vendor */
+    const char *product_name;  /* Linux: /sys/devices/virtual/dmi/id/product_name */
+    const char *steam_deck;    /* SteamDeck, which Steam sets to 1 on a Steam Deck */
+    const char *android_form;  /* NK_ANDROID_DEVICE_FORM from the launcher: "tv" or "touch" */
+} NkDeviceFacts;
+
+/* True when fact, its trailing whitespace ignored, is exactly word. */
+static inline bool nk_device_fact_is(const char *fact, const char *word) {
+    if (!fact) return false;
+    size_t n = strlen(fact);
+    while (n && (fact[n - 1] == '\n' || fact[n - 1] == '\r' || fact[n - 1] == ' ' ||
+                 fact[n - 1] == '\t')) {
+        --n;
+    }
+    return n == strlen(word) && strncmp(fact, word, n) == 0;
+}
+
+/* The device form (an NkDeviceForm) for facts: a Steam Deck (Valve's board, product Jupiter or
+   Galileo, or SteamDeck=1) is a handheld; another Windows, Linux or macOS machine a desktop; an
+   Android device a TV when the launcher says so, else a phone or tablet; anything else unknown.
+   Trailing whitespace in a fact is ignored, as /sys files end with a newline. Inline, so a
+   harness that builds one platform file alone links nothing more. */
+static inline int nk_device_form_from(const NkDeviceFacts *facts) {
+    if (!facts) return NK_DEVICE_UNKNOWN;
+    switch ((NkHostKind)facts->host) {
+        case NK_HOST_WINDOWS:
+        case NK_HOST_LINUX:
+        case NK_HOST_MACOS:
+            if (nk_device_fact_is(facts->steam_deck, "1") ||
+                (nk_device_fact_is(facts->board_vendor, "Valve") &&
+                 (nk_device_fact_is(facts->product_name, "Jupiter") ||
+                  nk_device_fact_is(facts->product_name, "Galileo")))) {
+                return NK_DEVICE_HANDHELD;
+            }
+            return NK_DEVICE_DESKTOP;
+        case NK_HOST_ANDROID:
+            return nk_device_fact_is(facts->android_form, "tv") ? NK_DEVICE_TV : NK_DEVICE_PHONE_OR_TABLET;
+        default:
+            return NK_DEVICE_UNKNOWN;
+    }
+}
+
+/* "desktop", "handheld", "phone or tablet", "TV" or "unknown". */
+static inline const char *nk_device_form_name(int form) {
+    switch (form) {
+        case NK_DEVICE_DESKTOP: return "desktop";
+        case NK_DEVICE_HANDHELD: return "handheld";
+        case NK_DEVICE_PHONE_OR_TABLET: return "phone or tablet";
+        case NK_DEVICE_TV: return "TV";
+        default: return "unknown";
+    }
+}
+
+NkDeviceForm nk_platform_device_form(void);
 
 /* Linux Steam integration: discover the common per-user Steam root and conservatively check
    `$HOME/.steam/steam.pid`. The supplied account check distinguishes usable roots from ones

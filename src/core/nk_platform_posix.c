@@ -2519,6 +2519,32 @@ bool nk_platform_can_front_process_windows(void) {
     return false;
 }
 
+/* The first line of a small /sys file, or "" (#5109). */
+static const char *device_sys_line(const char *path, char *out, size_t size) {
+    out[0] = '\0';
+    FILE *file = fopen(path, "rb");
+    if (!file) return out;
+    if (!fgets(out, (int)size, file)) out[0] = '\0';
+    fclose(file);
+    return out;
+}
+
+NkDeviceForm nk_platform_device_form(void) {
+    static int form = -1;
+    if (form < 0) {
+        char vendor[64], product[64];
+        NkDeviceFacts facts = {
+            nk_platform_host_kind(),
+            device_sys_line("/sys/devices/virtual/dmi/id/board_vendor", vendor, sizeof(vendor)),
+            device_sys_line("/sys/devices/virtual/dmi/id/product_name", product, sizeof(product)),
+            getenv("SteamDeck"),
+            getenv("NK_ANDROID_DEVICE_FORM"),
+        };
+        form = nk_device_form_from(&facts);
+    }
+    return (NkDeviceForm)form;
+}
+
 NkHostKind nk_platform_host_kind(void) {
 #if defined(__ANDROID__)   /* before __linux__, which Android also defines */
     return NK_HOST_ANDROID;

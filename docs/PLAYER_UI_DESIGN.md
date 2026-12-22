@@ -58,7 +58,7 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 | `surface_high` | `#18202B` | chips, focused secondary button, focused row |
 | `line` | `#1C232D` | hairlines, card edges |
 | `line_strong` | `#2E3846` | control and chip borders, focused card edge |
-| `selected_neutral_edge` | `#6B7684` | edge of a current value marked without the accent (4.2:1 on the ground, 3.5:1 on `surface_high`) |
+| `selected_neutral_edge` | `#6B7684` | edge of a current value marked without the accent (4.2:1 on the ground, 3.5:1 on `surface_high`); a page's scroll bar thumb (3.4:1 on its `line` track) |
 | `selected_neutral_edge_dimmed` | `#576270` | that edge on a dimmed row, a step weaker (3.1:1 on the ground; 2.6:1 on `surface_high`, its own box, under 3:1 and accepted because a dimmed row is inert) |
 | `paper` | `#F5F7FA` | primary text |
 | `muted` | `#9AA4B2` | secondary text (7.6:1 on the ground) |
@@ -359,7 +359,7 @@ size, scaled up with a linear filter, and keep the frame until the command chang
 | Component | Call | Spec |
 | --- | --- | --- |
 | Button | `nk_ui_button(ui, id, label, flags)` | label centred, `LABEL` caps; 44 px (`_LARGE` 52 with `LABEL_L`, `_SMALL` 34 with `LABEL_S`); fits its label (`_GROW` fills); primary = accent fill, ink text; secondary = clear fill, `line_strong` edge, paper text; danger = `error` text; disabled = `dim` text, `line` edge (primary keeps a `surface_high` fill) |
-| Game card | `nk_ui_tile(ui, id, &spec)` | `surface_raised`, `line` edge, radius 12; art panel flush with the top (tint per title, badge top-left; the disc's own `ICON0.PNG` once read, a showcase demo's picture, or the "ART FROM YOUR DISC" placeholder); name in `TILE_TITLE` (two lines); meta row: marker + status word in the status colour, disc ID right in `muted`. The badge says YOUR DISC, or BETA / UNOFFICIAL for a disc whose own ID is not a retail disc ID (a beta or prototype; its disc ID is the X... key Nakagawa derived from its contents, [Betas and other non-retail discs](YOUR_OWN_GAMES.md#betas-and-other-non-retail-discs)) |
+| Game card | `nk_ui_tile(ui, id, &spec)` | `surface_raised`, `line` edge, radius 12; art panel flush with the top (tint per title, badge top-left; the disc's own `ICON0.PNG` once read, a showcase demo's picture, or the "ART FROM YOUR DISC" placeholder); name in `TILE_TITLE` (two lines); meta row: marker + status word in the status colour, disc ID right in `muted` (when another card has the disc ID, the end of the image's path that tells the two apart, such as `retail/Game.iso`, cut to the room the status leaves; Remove from library names it too, #4415). The badge says YOUR DISC, or BETA / UNOFFICIAL for a disc whose own ID is not a retail disc ID (a beta or prototype; its disc ID is the X... key Nakagawa derived from its contents, [Betas and other non-retail discs](YOUR_OWN_GAMES.md#betas-and-other-non-retail-discs)) |
 | Add card | `nk_ui_add_tile` | ground fill, `line_strong` edge; 44 px outlined plus in accent, centred name and one-line note |
 | Hero | `nk_ui_hero` | the title's art panel at 480:272 with a badge caption and the size note; the disc's `PIC1.PNG` fills it, else its `ICON0.PNG` sits centred, else the placeholder |
 | Status pill | `nk_ui_status_pill` | 26 px, `surface_high`, `line_strong`, radius 4, `LABEL_S` in the status colour, marker first |
@@ -389,7 +389,9 @@ decode falls back to the project-drawn geometric form, which tests and SDL-free 
   what the action's key does (`nk_ui_prompt_tap`), so the library's prompt bar offers FIND and SETTINGS to tap. A
   tapped BACK is the system's Back, as Android's back button (`SDLK_AC_BACK`) is. The chip says TOUCH. The next
   key, click, wheel notch or pad press, or a pad that connects, ends touch; the system's Back leaves the active
-  input as it is.
+  input as it is. A press the player answers before the launcher sees it, such as Esc leaving Settings or Start in
+  the library, ends touch too (`player_ui_nk_note_host_press`, #4629); keys typed into the find box or the nickname
+  editor do not.
 - A pad that connects switches the set at once; when it disconnects the set falls back to another connected pad or
   to the keyboard. Pointer motion alone never switches.
 
@@ -402,7 +404,7 @@ device pixels. Clay's image elements hold one picture each, cannot crop to fill,
 deriving the height from the width, so they would not make this simpler.
 
 Optional launcher sounds (Kenney's CC0 "Interface Sounds": a tick when focus moves, a chime on confirm, a click on
-back) are off by default; **UI sounds** in Settings (`ui_sounds` in `settings.json`) turns them on. While they are off
+back) are off by default; **Menu sounds** in Settings (`ui_sounds` in `settings.json`) turns them on. While they are off
 no audio device is opened, and they never play while a game runs.
 
 Optional launcher music ([#2207](https://github.com/Jstar269/nakagawa-recomp/issues/2207)) is off by default too:
@@ -486,8 +488,8 @@ model for every input: a Find action (a button, and a controller button) opens a
 as you type, with an on-screen keyboard for controllers, and Esc or B clears and closes it. Typing a letter to open it
 would collide with the letter shortcuts, so "/" and Ctrl+F open it from a hardware keyboard and every letter shortcut stays (#1742). A library holds up to 4096 games; only the page shown reads
 its disc icons and checks its packages, so a page of a large library costs what a small library does. Empty library: one centred 640 px card with a disc icon, `TITLE` "Add your first game", a `BODY`
-line, the primary START SETUP WIZARD button (the default focus), CHOOSE A DISC IMAGE, and a caption about dropping an
-.iso onto the window. Android is not a PC and its window takes no dropped file (`player_ui_host_is_pc`): there the
+line, the primary START SETUP WIZARD button (the default focus), CHOOSE A DISC IMAGE, and a caption about dropping a
+disc image onto the window. Android is not a PC and its window takes no dropped file (`player_ui_host_is_pc`): there the
 card, TEST THIS DEVICE, the setup wizard and the title page say "this device" instead of "this PC", and neither the
 card nor the wizard mentions dropping a file.
 
@@ -742,9 +744,13 @@ refused. A `LABEL_S` `muted` line counts the list ("CHEATS 1-4 OF 12"), with PRE
 the page, at its right, so paging stays on screen however long the reasons below are. A box then lists four at a time: each row
 shows the cheat's name in `paper` and the same switch. A cheat that cannot run also shows CANNOT RUN or
 ON, CANNOT RUN in `DATA` and the reason in `BODY_S`, both in `warning`. It can be switched off, but cannot be
-switched on. At the 960 x 540 minimum window a page whose four rows all carry reasons is taller than the
-card, which then scrolls; the buttons and every row's switch stay on screen before any scroll. Back closes the card. Prompt
-bar: MOVE, SELECT, BACK.
+switched on. At the 960 x 540 minimum window a page whose rows carry reasons can be taller than the card, which
+then scrolls. On the test page (four rows, two of them with reasons, under a refused change), at 100% text the
+buttons, PREVIOUS, NEXT and every row's switch are on screen before any scroll, and the last reason is reached by
+scrolling. At 150% text the buttons, PREVIOUS, NEXT and only the first row's switch are; the card scrolls to the
+other three switches (`test_cheats_panel` and the switch places in `tests/native/test_player_screens.c`). Each reason adds lines
+above the rows after it, so a page with more reasons needs the scroll sooner. Back closes the card. Prompt bar: MOVE,
+SELECT, BACK.
 
 ### About (built)
 
@@ -1241,13 +1247,27 @@ wording, do not exist yet.
 - Focus ring 7.2:1 on the ground, at least 6.1:1 on any surface, 4.4:1 over the brightest wave point and 3.7:1 on
   the scrim over a white game frame; high-contrast focus for any background, from Settings > Accessibility or a
   Windows contrast theme.
-- Targets are at least 44 px high, except small controls (34 px at 100% text): the library's heading-row buttons
-  and the on-screen keyboard's keys, small so that a row of cards still fits under the find box at 1280 x 720. The
+- Targets are at least 44 px high, except small controls (`NK_UI_BUTTON_SMALL`, 34 px at 100% text). A control
+  is small by one rule: it acts on one row or item of a list, pages a list, or is a secondary button beside a
+  card's main actions or on a notice. A screen's or card's main actions are at least 44 px high, as are the value buttons of
+  Settings > Accessibility. Under that rule, the small controls are the value, switch and - / + buttons on the rows
+  of the main Settings page and the Controls page (with the Controls page's stick, controller and calibrate
+  buttons), the storage rows' buttons in Settings, the build queue's row buttons, a save's RESTORE and the Saves
+  card's NEWER and OLDER, a cheat's switch and the Cheats card's PREVIOUS and NEXT, the account buttons of Add to
+  Steam, Build for Android's OPEN FOLDER, the game page's HIDE on its picture notice, the setup wizard's font
+  buttons, the buttons on the library's update, disc check and rebuild notices, and the error card's SEE EXISTING
+  REPORTS (with REPORT THIS GAME too when the card offers a known issue). Two more are small to save room: the
+  library's heading-row buttons (FIND, SORT and the page buttons) and the on-screen keyboard's keys, so that a row
+  of cards still fits under the find box at 1280 x 720. The in-game menu's entries under RESUME turn small only
+  when the full-size menu does not fit the game window (`overlay_pause.c`). RESUME is 52 px in the full menu and
+  44 px in the compact menu. The
   interface size (100 to 200%) scales the whole layout through the density, and the text size (100, 125 or 150%)
   scales type alone, with the layout reflowing around it.
 - Reduce motion holds the waves and makes transitions cuts; Automatic follows Windows' Animation effects and Android's
   Remove animations.
-- Launcher sounds are off by default and never replace a visual cue.
+- **Menu sounds** (`ui_sounds`) and **Launcher music** are off by default. **Game page music**, a game's own
+  startup clip on its page, is on by default ([Components](#components) describes all three). No sound replaces a
+  visual cue.
 - Colour never carries meaning alone: a status is a marker shape and a word, a selected value has an edge or a fill
   as well as its text colour, and a key the on-screen keyboard cannot type loses its outline as well as dimming.
 - Not there yet: no screen-reader support
@@ -1305,7 +1325,7 @@ so an improvement or a further drop fails the test until both are updated.
 | Text or edge | On | Ratio | Target | Where |
 | --- | --- | --- | --- | --- |
 | `dim` | `ground` | 4.16 | 4.5 | in ground-filled boxes, the update link in Settings and the file being copied in first run; disabled button labels; a dimmed row's chips and arrows |
-| `dim` | `panel` | 3.86 | 4.5 | the empty library's "Or drop a disc image onto this window."; the title page's developer line, in a card; the build-tool download's per-item line; disabled buttons on a card |
+| `dim` | `panel` | 3.86 | 4.5 | the title page's developer line, in a card; the build-tool download's per-item line; disabled buttons on a card |
 | `dim` | `control` | 3.55 | 4.5 | a disabled primary button |
 | `selected_neutral_edge_dimmed` | `control` | 2.64 | 3 | a dimmed row's current value against its own `surface_high` box (accepted when it was added, as a dimmed row is inert) |
 
@@ -1440,7 +1460,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"name": "placeholder", "value": "#3A4552", "role": "art placeholder outline, inactive prompt glyph dots"},
     {"name": "capture", "value": "#223046", "role": "a row waiting for a button press; drawn nowhere on main"},
     {"name": "accent_hover", "value": "#8FB8F2", "role": "primary button or lit option under the pointer"},
-    {"name": "selected_neutral_edge", "value": "#6B7684", "role": "edge of a current value marked without the accent"},
+    {"name": "selected_neutral_edge", "value": "#6B7684", "role": "edge of a current value marked without the accent; a page's scroll bar thumb"},
     {"name": "selected_neutral_edge_dimmed", "value": "#576270", "role": "that edge on a dimmed row"}
   ],
   "outside_theme": [
@@ -1605,8 +1625,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"text": "error", "on": "wave_limit", "kind": "text", "roles": ["LABEL"], "where": "danger button labels over the waves"},
     {"text": "info", "on": "ground", "kind": "text", "roles": ["CAPTION"], "where": "the title page's tier note in its ground box (scr_title.c)"},
     {"text": "paper", "on": "panel", "kind": "text", "roles": ["TITLE", "HEADING", "TILE_TITLE", "BODY", "BODY_S", "DATA", "LABEL", "LABEL_S"], "where": "cards, dialogs, flow cards, the prompt bar's labels and glyphs, the in-game overlay's card"},
-    {"text": "muted", "on": "panel", "kind": "text", "roles": ["BODY", "BODY_S", "CAPTION", "EYEBROW", "DATA", "LABEL_S", "FOOTNOTE"], "where": "dialog messages (scr_error.c), card captions, the prompt bar's hint, the input chip, eyebrows in cards, untested tile status; About's credits note (scr_about.c); a game card's disc ID (nk_ui_tile); overlay footnotes (overlay_pause.c, overlay_quick.c, overlay_dev.c)"},
-    {"text": "dim", "on": "panel", "kind": "text", "roles": ["FOOTNOTE", "CAPTION", "DATA", "LABEL_S"], "where": "the empty library's note (scr_library.c); the developer line in a card (scr_title.c); the download's per-item line (scr_prereq.c); disabled buttons on a card"},
+    {"text": "muted", "on": "panel", "kind": "text", "roles": ["BODY", "BODY_S", "CAPTION", "EYEBROW", "DATA", "LABEL_S", "FOOTNOTE"], "where": "dialog messages (scr_error.c), card captions, the prompt bar's hint, the input chip, eyebrows in cards, untested tile status; the empty library's note (scr_library.c); About's credits note (scr_about.c); a game card's disc ID (nk_ui_tile); overlay footnotes (overlay_pause.c, overlay_quick.c, overlay_dev.c)"},
+    {"text": "dim", "on": "panel", "kind": "text", "roles": ["FOOTNOTE", "DATA", "LABEL_S"], "where": "the developer line in a card (scr_title.c); the download's per-item line (scr_prereq.c); disabled buttons on a card"},
     {"text": "accent_dark", "on": "panel", "kind": "text", "roles": ["EYEBROW", "LABEL_L", "BODY_S"], "where": "ON switch track and flow-card eyebrows (scr_flow_eyebrow callers); About's version line (scr_about.c); the building row (scr_build.c); the noted control (scr_controller.c)"},
     {"text": "ready", "on": "panel", "kind": "text", "roles": ["EYEBROW", "BODY_S", "LABEL_S"], "where": "a game card's Ready word (nk_ui_tile); a written problem report (scr_settings.c); the overlay's controller-connected eyebrow"},
     {"text": "warning", "on": "panel", "kind": "text", "roles": ["EYEBROW", "BODY_S", "CAPTION", "LABEL_S"], "where": "developer mode (scr_devlog.c); a report that failed (scr_settings.c); the overlay's quit and controller eyebrows; a card's needs-setup word"},
@@ -1652,7 +1672,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"text": "accent_pressed", "on": "pressed", "kind": "edge", "where": "a held ON switch's track"},
     {"text": "accent_dark", "on": "ground", "kind": "edge", "where": "ON switch track"},
     {"text": "selected_neutral_edge", "on": "panel", "kind": "edge", "where": "OFF switch edge"},
-    {"text": "selected_neutral_edge", "on": "ground", "kind": "edge", "where": "OFF switch edge and a selected Off or the library's value, against the list (settings_enhanced_chip)"},
+    {"text": "selected_neutral_edge", "on": "ground", "kind": "edge", "where": "OFF switch edge and a selected Off or the library's value, against the list (settings_enhanced_chip); a page's scroll bar thumb (nk_ui_paint_scrollbar)"},
     {"text": "selected_neutral_edge", "on": "control", "kind": "edge", "where": "OFF switch edge and the selected value edge against its own box"},
     {"text": "selected_neutral_edge_dimmed", "on": "ground", "kind": "edge", "where": "a dimmed row's current value, against the list"},
     {"text": "selected_neutral_edge_dimmed", "on": "control", "kind": "edge", "where": "OFF switch edge and the selected value edge against its own box"}

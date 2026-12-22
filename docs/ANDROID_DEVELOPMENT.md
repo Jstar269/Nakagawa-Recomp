@@ -166,7 +166,7 @@ below are the ones this was built and tested with.
 
 - Android SDK with platform `android-37.2`, build-tools 37.0.0, platform-tools, CMake 4.1.2 and
   NDK 30.0.16248370 (`android sdk install` from cmdline-tools 23, or the SDK manager).
-- Gradle 9.9.3 (`android/gradle/wrapper/gradle-wrapper.properties` pins it; run
+- Gradle 9.9.4 (`android/gradle/wrapper/gradle-wrapper.properties` pins it; run
   `gradle -p android wrapper` once to create a local `gradlew`, which stays untracked).
   The root build script pins Android Gradle plugin 9.5.3 and its built-in Kotlin support to
   Kotlin Gradle plugin 2.5.0. The dependency constraints cover AGP's transitive tools
@@ -288,9 +288,9 @@ Without the three variables it reports `NOT_RUN` as a skip.
 
 ### The release APK
 
-A release carries the launcher-only APK for arm64-v8a
-([#4004](https://github.com/Jstar269/Nakagawa-Recomp/issues/4004)). Build it from a clean checkout
-of the release's commit, without `nk.demos`, `nk.titles` or `nk.toolchain`:
+A release that ships Android carries the launcher-only APK for arm64-v8a
+([#4004](https://github.com/Jstar269/Nakagawa-Recomp/issues/4004)); no published release has carried one yet.
+Build it from a clean checkout of the release's commit, without `nk.demos`, `nk.titles` or `nk.toolchain`:
 
 ```bash
 gradle -p android assembleRelease -Pnk.abis=arm64-v8a
@@ -1068,8 +1068,20 @@ system answered once per change (the `nakagawa-title` lines of the capture above
 With `SR_PERF=1` the `PERF_PACING` line (see [`DEBUGGING.md`](DEBUGGING.md)) carries the present's
 acquire, fence and queue time, the VBLANK waits that had a VBLANK owed first, and the core the game
 thread was on. A debug build starts a title with it by `--esa env "SR_PERF=1"` as under
-[Run in the emulator](#run-in-the-emulator). Both requests are measured, not yet proven to help:
-nothing here says a match is smoother.
+[Run in the emulator](#run-in-the-emulator). A title started from the app gets the counters while a
+file named `perf-counters` is in the app's data folder (#5088). They are off by default. They go to
+the system log under `nakagawa-title` and to the title's run log, which the launcher keeps as
+`files/Nakagawa/logs/game-<DISC_ID>-last.txt` once the run has ended. A line that begins
+`nk_android_title: performance counters on (SR_PERF=1)` says that the file turned them on. A debug
+build lets `adb` create and remove the file:
+
+```bash
+adb shell run-as io.github.jstar269.nakagawa touch files/Nakagawa/perf-counters
+adb shell run-as io.github.jstar269.nakagawa rm files/Nakagawa/perf-counters
+```
+
+A launch that gives `SR_PERF` a number, `--esa env "SR_PERF=0"` included, keeps its own value. Both
+requests are measured, not yet proven to help: nothing here says a match is smoother.
 
 ## Native tests on a device
 
@@ -1117,7 +1129,7 @@ skipped.
 ## On-device toolchain
 
 To compile a title's generated C on the device, the APK can carry a C toolchain: clang and lld
-21.1.8, GNU make 4.4.1, CPython 3.15.2 and a sysroot for `aarch64-linux-android29`. None of it comes
+23.1.8, GNU make 4.4.1, CPython 3.15.3 and a sysroot for `aarch64-linux-android29`. None of it comes
 from the NDK. `tools/android_toolchain.py` builds clang, lld, the runtimes, the sysroot and make
 from pinned sources, and stages the official CPython Android release unchanged
 ([`android/toolchain/PROVENANCE.md`](../android/toolchain/PROVENANCE.md) has every pin and licence).
@@ -1130,10 +1142,10 @@ section covers building it and putting it in the APK.
    UCRT64's `bin` on `PATH`:
 
    ```bash
-   python -I tools/android_toolchain.py --llvm-tarball <dl>/llvm-project-21.1.8.src.tar.xz \
+   python -I tools/android_toolchain.py --llvm-tarball <dl>/llvm-project-23.1.8.src.tar.xz \
      --bionic <bionic clone> --extra <pinned files> \
      --make-tarball <dl>/make-4.4.1.tar.gz \
-     --python-tarball <dl>/python-3.15.2-aarch64-linux-android.tar.gz \
+     --python-tarball <dl>/python-3.15.3-aarch64-linux-android.tar.gz \
      --sh C:/msys64/usr/bin/sh.exe --cmake <sdk>/cmake/4.1.2/bin/cmake.exe \
      --ninja <sdk>/cmake/4.1.2/bin/ninja.exe --work <scratch>/tc-work --out <scratch>/tc-out --jobs 3
    ```

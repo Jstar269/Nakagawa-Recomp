@@ -439,7 +439,9 @@ static void test_mouse_aim_settings(void) {
     InputSettingsState state;
     input_settings_init(&state);
     char path[512];
-    snprintf(path, sizeof(path), "%s/mouse_aim_profile.json", SR_SELFTEST_BUILD_ROOT);
+    const int written = snprintf(path, sizeof(path), "%s/mouse_aim_profile.json", native_test_get_root());
+    assert(written > 0 && (size_t)written < sizeof(path));
+    assert(native_test_path_within(path, native_test_get_root()));
 
     assert(!state.profile.aim.mouse && state.profile.aim.sensitivity == NK_AIM_SENSITIVITY_DEFAULT);
     assert(input_settings_set_aim_mouse(&state, true) && state.profile.aim.mouse && state.dirty);
