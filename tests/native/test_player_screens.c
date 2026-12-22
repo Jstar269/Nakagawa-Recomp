@@ -451,6 +451,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                   widest value every row can show, and the keyboard keys with aiming on. */
                 FLOW_CONTROLLER_AIM, FLOW_CONTROLLER_AIM_ON, FLOW_CONTROLLER_KEYS_AIM_ON,
                FLOW_PAGE_ACE_OFFER,
+               /* The library's Back question (#5343), at its longest. */
+               FLOW_PAGE_LEAVE,
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
                FLOW_PAGE_LOVE_ALL,
 #endif
@@ -1897,6 +1899,16 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         queue.logical_height = g_flow_height;
         return player_ui_screen_queue(ui, &queue);
     }
+    if (which == FLOW_PAGE_LEAVE) {
+        PlayerUiLeaveModel leave;
+        memset(&leave, 0, sizeof(leave));
+        leave.full_screen = true;
+        leave.running_game = "Synthetic Showcase Scene is still running. Quitting closes it, and "
+                             "anything since the game's last save is lost.";
+        leave.logical_width = g_flow_width;
+        leave.logical_height = g_flow_height;
+        return player_ui_screen_leave(ui, &leave);
+    }
     if (which == FLOW_PAGE_STOP) {
         PlayerUiStopModel stop;
         memset(&stop, 0, sizeof(stop));
@@ -3237,7 +3249,7 @@ static void test_router(void) {
           !nk_ui_router_push(router, (PlayerUiRoute)0) &&
           !nk_ui_router_replace(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
           !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
-          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_ANDROID + 1)),
+          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_LEAVE + 1)),
           "router refuses routes it does not draw");
     CHECK(nk_ui_router_current(router) == PLAYER_UI_ROUTE_ABOUT &&
           nk_ui_router_depth(router) == 1u, "a refused route leaves the stack alone");
@@ -15483,7 +15495,8 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
            PC's Build for Android result card. */
         {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file", PLAYER_UI_ID_TITLE_ANDROID_FILE, false},
         {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file-working", PLAYER_UI_ID_TITLE_SAVES, true},
-        {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER, false}
+        {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER, false},
+        {FLOW_PAGE_LEAVE, "leave", PLAYER_UI_ID_LEAVE_CANCEL, false}
     };
     SDL_Surface *surface = SDL_CreateSurface(pixel_w, pixel_h, SDL_PIXELFORMAT_RGBA32);
     SDL_Renderer *renderer = surface != NULL ? SDL_CreateSoftwareRenderer(surface) : NULL;
@@ -18317,6 +18330,107 @@ static void test_stop_game_asks_first(void) {
               nk_ui_router_current(router) == PLAYER_UI_ROUTE_TITLE,
           "Back (Esc or B) pops the question back to the title page");
     nk_ui_router_destroy(router);
+}
+
+static PlayerUiAction activate_leave_button(NkUiId id, const PlayerUiLeaveModel *model) {
+    NkUiConfig config;
+    NkUiEvent activate;
+    NkUi *ui;
+    PlayerUiAction result = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    ui = screen_ui_create(&config);
+    if (ui == NULL) return result;
+    set_test_viewport(ui, 1280, 800);
+    nk_ui_focus(ui, id);
+    memset(&activate, 0, sizeof(activate));
+    activate.type = NK_UI_EV_ACTIVATE;
+    activate.down = true;
+    nk_ui_push_event(ui, &activate);
+    nk_ui_begin(ui, 0.0);
+    result = player_ui_screen_leave(ui, model);
+    (void)end_frame(ui);
+    nk_ui_destroy(ui);
+    return result;
+}
+
+/* #5343: Back at the library asks whether to quit. CANCEL holds focus first; a full-screen
+   launcher also offers to leave full screen, a window has only CANCEL and QUIT; a running game
+   is named. Android's full-screen setting is kept out of the model (test_player_ui.py). */
+static void test_leave_asks_first(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiTextBackend text = screen_test_text_backend();
+    const NkUiTheme *theme = nk_ui_theme_n1();
+    for (int full_screen = 0; full_screen <= 1; ++full_screen) {
+        for (int game = 0; game <= 1; ++game) {
+            NkUiConfig config;
+            PlayerUiLeaveModel leave;
+            NkUi *ui;
+            char expect[96];
+            memset(&leave, 0, sizeof(leave));
+            leave.full_screen = full_screen != 0;
+            leave.running_game = game ? "Synthetic Scene is still running." : NULL;
+            leave.logical_width = 1280.0f;
+            leave.logical_height = 800.0f;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            config.text = &text;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the leave question");
+            if (ui == NULL) return;
+            set_test_viewport(ui, 1280, 800);
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_leave(ui, &leave);
+                (void)end_frame(ui);
+            }
+            (void)dump_frame(ui, dump, sizeof(dump));
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LEAVE_CANCEL, "Cancel has the first focus");
+            CHECK(dump_says(dump, "Quit Nakagawa?"), "the question is the same everywhere");
+            CHECK(!dump_says(dump, "keep it open"), "the question has no body text");
+            CHECK((strstr(dump, "\"LEAVE FULLSCREEN\"") != NULL) == leave.full_screen,
+                  "only a full-screen launcher offers to leave full screen");
+            {
+                const char *cancel = strstr(dump, "\"CANCEL\"");
+                const char *leaving = strstr(dump, "\"LEAVE FULLSCREEN\"");
+                const char *quit = strstr(dump, "\"QUIT\"");
+                CHECK(cancel != NULL && quit != NULL && cancel < quit &&
+                          (leaving == NULL || (cancel < leaving && leaving < quit)),
+                      "Cancel, Leave fullscreen, Quit, in that order");
+            }
+            CHECK(dump_says(dump, "Synthetic Scene is still running.") == (game != 0),
+                  "a running game is named, and none otherwise");
+            (void)snprintf(expect, sizeof(expect), "%08X \"QUIT\"",
+                           (unsigned)theme->error);
+            CHECK(strstr(dump, expect) != NULL, "Quit is the danger button");
+            nk_ui_destroy(ui);
+            CHECK(activate_leave_button(PLAYER_UI_ID_LEAVE_CANCEL, &leave).kind ==
+                      PLAYER_UI_ACTION_BACK, "Cancel closes the question");
+            CHECK(activate_leave_button(PLAYER_UI_ID_LEAVE_QUIT, &leave).kind ==
+                      PLAYER_UI_ACTION_QUIT, "Quit quits");
+            CHECK(!leave.full_screen ||
+                      activate_leave_button(PLAYER_UI_ID_LEAVE_FULL_SCREEN, &leave).kind ==
+                          PLAYER_UI_ACTION_LEAVE_FULL_SCREEN, "Leave full screen leaves it");
+        }
+    }
+    /* Full screen with a game running (FLOW_PAGE_LEAVE): the buttons stay whole and the warning
+       stays in small windows and with big text. */
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const char *const labels[] = {"CANCEL", "LEAVE FULLSCREEN", "QUIT"};
+    const int saved = g_flow_text_size_pct;
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        g_flow_text_size_pct = sizes[i].pct;
+        for (size_t b = 0u; b < sizeof(labels) / sizeof(labels[0]); ++b) {
+            CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_LEAVE, sizes[i].w, sizes[i].h,
+                                                 labels[b]),
+                  "the leave question's buttons are whole");
+        }
+        CHECK(flow_case_text_holds(FLOW_PAGE_LEAVE, sizes[i].w, sizes[i].h, FLOW_ID_LEAD,
+                                   "Synthetic"),
+              "the running game is still named");
+    }
+    g_flow_text_size_pct = saved;
 }
 
 static PlayerUiAction activate_rebuild_button(NkUiId id, const PlayerUiRebuildModel *model) {
@@ -21308,6 +21422,7 @@ int main(int argc, char **argv) {
     test_outcome_lines_take_their_colour();
     test_cancel_job_questions();
     test_stop_game_asks_first();
+    test_leave_asks_first();
     test_rebuild_prompt_reminder_and_banner();
     test_rebuild_choice_goldens();
     test_build_queue_screens();
