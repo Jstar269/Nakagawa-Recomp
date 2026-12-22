@@ -162,7 +162,8 @@ class PackageCacheTests(unittest.TestCase):
         name = "cache/packages/ABCD12345"
 
         def check(child: Path = folder / "entries") -> Path:
-            return nk_cli._require_package_directory(root, child, "Package cache")
+            checked: Path = nk_cli._require_package_directory(root, child, "Package cache")
+            return checked
 
         self.assertEqual(check(), folder / "entries", "a folder not made yet is accepted")
         folder.write_text("a file", encoding="ascii")
