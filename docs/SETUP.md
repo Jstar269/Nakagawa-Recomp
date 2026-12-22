@@ -793,7 +793,7 @@ The supported and tested core development environment is:
 - Windows 11 x64. Older or unsupported Windows versions may work, but receive no compatibility guarantee.
 - PowerShell 7.6+ (`pwsh`) as the shell you type into. Windows PowerShell 5.1 is not supported for that,
   although the build tools fall back to it where PowerShell 7 is missing ([Which PowerShell](#prerequisites)).
-- CPython 3.15.x (3.14.x is also accepted, `>=3.14,<3.16`), with `python` resolving to that feature line. 3.15 is the default: hosted CI uses 3.15.3 and the pinned prerequisite 3.15.2.
+- CPython 3.15.x (3.14.x is also accepted, `>=3.14,<3.16`), with `python` resolving to that feature line. 3.15 is the default: hosted CI and the pinned prerequisite both use 3.15.3.
 - Current MSYS2 UCRT64 GCC/G++, GNU Make, SDL3, and Vulkan loader packages. The release
   manifest's `toolchain_policy` records only the floors the code actually needs: a C11 compiler
   (GCC 4.9+), GNU Make 4.0+ (the title link uses `$(file ...)`), SDL3 3.x, a Vulkan SDK for API 1.1+, and Python 3.15 (the manifest says `>=3.15,<3.16`; the tooling itself also accepts 3.14, see the first bullet). The rolling
@@ -2089,16 +2089,16 @@ open, the queue pauses, setup stays on screen, and the error appears when you re
 cards explain offline, redirect, size, hash, and disk errors and offer a retry.
 
 The pinned candidate download set is recorded in
-[`assets/prereq_manifest.json`](../assets/prereq_manifest.json): CPython 3.15.2
+[`assets/prereq_manifest.json`](../assets/prereq_manifest.json): CPython 3.15.3
 and 34 MSYS2 UCRT64 packages (GCC/binutils, make, SDL3 and `SDL3_ttf` with the
 readable-font runtime closure — FreeType, HarfBuzz, Graphite2, libpng, bzip2,
 Brotli, GLib, and PCRE2 — Vulkan headers/loader, and their runtime dependencies),
-totaling 101,892,265 bytes. Package hashes and
+totaling 117,557,862 bytes. Package hashes and
 sizes come from the signed MSYS2 repository database; the Python hash is from
-python.org's release page. The manifest's `source_snapshot_date` dates the MSYS2
-package pins only, and a package re-pinned after that snapshot (Brotli 1.2.1 for
-CVE-2026-111497; SDL3, the mingw-w64 CRT, headers and winpthreads, libiconv, libpng, tzdata and
-zlib on 2026-11-05) records its own `sha256_source.retrieved_utc`; the locked developer-tool pins carry their own retrieval
+python.org's release page. The manifest's `source_snapshot_date` identifies the signed UCRT64
+database snapshot used for the MSYS2 packages. It includes the required package dependencies,
+including libffi for GLib and wineditline for PCRE2. A later individual re-pin records its own
+`sha256_source.retrieved_utc`. The locked developer-tool pins carry their own retrieval
 date in `assets/pypi_tool_metadata_*.json`. `tools/requirements-lock.txt` contains developer and
 build-generation tools; the consumer `build-package` path needs no third-party
 Python packages, and `glslc` is only used by opt-in shader regeneration.
@@ -2106,7 +2106,7 @@ Python packages, and `glslc` is only used by opt-in shader regeneration.
 Each artifact also names its corresponding source in the manifest's `sources` list: the MSYS2
 source package (`*.src.tar.zst`) of its pkgbase at the same version, or the CPython source
 release, pinned by URL, size and SHA-256 ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)).
-The CPython entry also names the source releases of the libraries built into its runtime
+The CPython entry also names the exact Windows build inputs for the libraries in its runtime
 (`bundled_sources`), and `source_notices` copies licence files out of the pinned sources for the
 packages whose binaries carry none. The player never downloads them. A release publishes them as one archive next to its zip, and
 the zip's bundled build tools leave out the GFDL-licensed manuals in `share/doc`, `share/info`
@@ -2388,10 +2388,8 @@ Release packaging is a maintainer step, not part of the player:
 `python -m tools.nk_core.prereq_fetcher` with `--bundle-dest` or `--source-archive` downloads
 the same pinned archives and their source files to build a release
 ([`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md#recreate-the-package)). It uses the two hosts in
-the table and, for the source releases of the libraries built into the CPython runtime, also
-`github.com` (whose downloads redirect to `release-assets.githubusercontent.com` and
-`codeload.github.com`), `www.sqlite.org`, `sourceware.org` and `www.bytereef.org`. The player
-never passes those options.
+the table and, for CPython's Windows build inputs, also `github.com`, whose tag archive
+downloads redirect to `codeload.github.com`. The player never passes those options.
 
 #### Adding an opt-in host or feature
 
