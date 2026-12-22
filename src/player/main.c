@@ -3481,6 +3481,8 @@ static bool player_ui_action_names_game(const PlayerUiAction *action) {
     }
 }
 
+static void player_calibration_bind(PlayerRun *run, const PlayerApp *app);
+
 static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
                                      const PlayerUiAction *action) {
     int index;
@@ -3513,6 +3515,9 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     if (action->kind == PLAYER_UI_ACTION_CONTROLLER) {
         player_ui_controller_apply(app, (PlayerUiControllerOp)action->primary,
                                    action->title_index);
+        if ((PlayerUiControllerOp)action->primary == PLAYER_UI_CONTROLLER_CALIBRATE) {
+            player_calibration_bind(run, app);
+        }
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_DEVELOPER_LOG) {
@@ -6598,7 +6603,13 @@ struct PlayerRun {
     bool window_frame_measured;
     bool applied_launcher_fullscreen;
     bool launcher_handoff_attempted;
+    /* The pad in use: the one pressed last, which Settings names and the prompts follow.
+       Every connected controller is open and works (#4982); SDL keeps that set. */
     SDL_Gamepad *gamepad;
+    SDL_JoystickID gamepad_logged;   /* the pad the log last named as in use */
+    /* The pad a guided calibration reads, the one in use as Calibrate was chosen (0: none).
+       Another pad used meanwhile never joins its samples. */
+    SDL_JoystickID calibration_pad;
     NkAch *achievements;
     /* The bridge is entered from this thread and from the guest-memory channel's frame service
        (player_ach_serve_frame); achievements_lock is the lock it was given, and it also guards
@@ -9235,48 +9246,64 @@ static NkPadCandidate player_pad_candidate(SDL_Gamepad *pad) {
                             joy ? SDL_GetNumJoystickHats(joy) : 0};
 }
 
+static const char *player_pad_name(SDL_Gamepad *gamepad) {
+    return input_settings_controller_name(SDL_GetGamepadName(gamepad), SDL_GetGamepadVendor(gamepad),
+                                          SDL_GetGamepadProduct(gamepad));
+}
+
 /* A failed open must leave both the working device and its Settings label intact.
- * Only publish the final selection after a scan, so prompts never show a transient pad. */
+ * Only publish the final selection after a scan, so prompts never show a transient pad.
+ * Every controller that connects is opened and works (#4982), and the log names it, at
+ * start-up too; a peer does not take the selection from the pad in use by arriving. */
 static void player_pad_consider(PlayerRun *run, SDL_JoystickID id) {
+    if (!id || !player_ui_test_pad_allowed(id) || SDL_GetGamepadFromID(id)) return;
     const NkPadCandidate current = player_pad_candidate(run->gamepad);
-    if (!id || current.id == id || nk_pad_is_controller(current)) return;
     SDL_Gamepad *next = SDL_OpenGamepad(id);
     if (!next) return;
-    if (!nk_pad_should_select(current, player_pad_candidate(next))) {
+    const NkPadCandidate candidate = player_pad_candidate(next);
+    if (!nk_pad_should_keep_open(current, candidate)) {
         SDL_CloseGamepad(next);
         return;
     }
-    if (run->gamepad) SDL_CloseGamepad(run->gamepad);
-    run->gamepad = next;
+    printf("[PLAYER] Gamepad connected: %s\n", player_pad_name(next));
+    if (nk_pad_should_select(current, candidate)) {
+        if (run->gamepad) SDL_CloseGamepad(run->gamepad);   /* only a remote is ever replaced */
+        run->gamepad = next;
+    }
 }
 
 static void player_controller_connected(PlayerSettings *settings, SDL_Gamepad *gamepad) {
-    const char *name = input_settings_controller_name(SDL_GetGamepadName(gamepad),
-                                                      SDL_GetGamepadVendor(gamepad),
-                                                      SDL_GetGamepadProduct(gamepad));
-    snprintf(settings->controller_name, sizeof(settings->controller_name), "%s", name);
+    snprintf(settings->controller_name, sizeof(settings->controller_name), "%s",
+             player_pad_name(gamepad));
     settings->controller_connected = true;
 }
 
-/* The final selection's recognised name (#4481) labels Settings; no pad clears it. */
+/* The final selection's recognised name (#4481) labels Settings; no pad clears it. The log
+ * says which pad is in use each time that changes (#4982). */
 static void player_pad_publish(PlayerRun *run) {
     PlayerSettings *settings = &run->app.settings;
     if (!run->gamepad) {
         settings->controller_connected = false;
         settings->controller_name[0] = '\0';
+        run->gamepad_logged = 0;
         return;
     }
     player_controller_connected(settings, run->gamepad);
     player_ui_nk_note_gamepad(run->next_ui, SDL_GetGamepadID(run->gamepad), true);
+    if (run->gamepad_logged != SDL_GetGamepadID(run->gamepad)) {
+        run->gamepad_logged = SDL_GetGamepadID(run->gamepad);
+        printf("[PLAYER] Gamepad in use: %s\n", settings->controller_name);
+    }
 }
 
+/* A pad still open takes over the use from the one that went, before the others are opened. */
 static void player_pad_rescan(PlayerRun *run, SDL_JoystickID removed) {
     int count = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&count);
-    for (int i = 0; ids && i < count; i++) {
+    for (int i = 0; ids && !run->gamepad && i < count; i++)
+        if (ids[i] != removed) run->gamepad = SDL_GetGamepadFromID(ids[i]);
+    for (int i = 0; ids && i < count; i++)
         if (ids[i] != removed) player_pad_consider(run, ids[i]);
-        if (nk_pad_is_controller(player_pad_candidate(run->gamepad))) break;
-    }
     SDL_free(ids);
     player_pad_publish(run);
 }
@@ -9295,33 +9322,61 @@ static void player_pad_event(PlayerRun *run, const SDL_Event *event) {
                 s_pad_select_held = false;
             }
             player_pad_publish(run);
-            printf("[PLAYER] Gamepad connected%s%s\n",
-                   run->app.settings.controller_name[0] ? ": " : "",
-                   run->app.settings.controller_name);
+        }
+    } else if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+               (event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
+                nk_pad_axis_claims_use(event->gaxis.value))) {
+        /* The pad pressed last, or steered with a stick or trigger pushed halfway, is the one
+           in use (#4982): Settings names it and the prompts follow it, as they follow its
+           press or move already. */
+        SDL_Gamepad *used = SDL_GetGamepadFromID(event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN
+                                                     ? event->gbutton.which
+                                                     : event->gaxis.which);
+        if (used && used != run->gamepad) {
+            run->gamepad = used;
+            player_pad_publish(run);
         }
     } else if (event->type == SDL_EVENT_GAMEPAD_REMOVED) {
+        SDL_Gamepad *gone = SDL_GetGamepadFromID(id);
         player_ui_nk_note_gamepad(run->next_ui, id, false);
-        if (run->gamepad && SDL_GetGamepadID(run->gamepad) == id) {
+        if (gone && gone != run->gamepad) {
+            printf("[PLAYER] Gamepad disconnected: %s\n", player_pad_name(gone));
+            SDL_CloseGamepad(gone);
+        } else if (run->gamepad && SDL_GetGamepadID(run->gamepad) == id) {
             s_pad_select_held = false;
+            printf("[PLAYER] Gamepad disconnected: %s\n", player_pad_name(run->gamepad));
             SDL_CloseGamepad(run->gamepad);
             run->gamepad = NULL;
-            printf("[PLAYER] Gamepad disconnected\n");
             player_pad_rescan(run, id);
         }
     }
 }
 
-/* Whether a pad button event comes from a device that is not the selected one. */
-static bool player_pad_button_is_stale(const PlayerRun *run, const SDL_Event *event) {
+/* Whether a pad button event comes from a device that is not open (#4517). */
+static bool player_pad_button_is_stale(const SDL_Event *event) {
     if (event->type != SDL_EVENT_GAMEPAD_BUTTON_DOWN && event->type != SDL_EVENT_GAMEPAD_BUTTON_UP)
         return false;
-    return nk_pad_event_is_stale(run->gamepad ? SDL_GetGamepadID(run->gamepad) : 0,
-                                 event->gbutton.which);
+    return nk_pad_event_from_closed_pad(SDL_GetGamepadFromID(event->gbutton.which) != NULL,
+                                        event->gbutton.which);
+}
+
+/* Closes every pad the launcher opened, the one in use included. */
+static void player_pad_close_all(PlayerRun *run) {
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    for (int i = 0; ids && i < count; i++) {
+        SDL_Gamepad *pad = SDL_GetGamepadFromID(ids[i]);
+        if (pad && pad != run->gamepad) SDL_CloseGamepad(pad);
+    }
+    SDL_free(ids);
+    if (run->gamepad) SDL_CloseGamepad(run->gamepad);
+    run->gamepad = NULL;
 }
 
 /* Select a controller, start the background jobs and draw the first frame. */
 static void player_loop_start(PlayerRun *run) {
     PlayerApp *app = &run->app;
+    player_ui_test_attach_start_pads(&run->ui_test);
     player_pad_rescan(run, 0);
     player_package_status_queue_all(app, run->package_status_requested,
                                    run->package_status_force_requested);
@@ -9577,12 +9632,15 @@ static void player_frame_events(PlayerRun *run) {
             /* A pad arriving or leaving updates the player's state first: the
                launcher also takes these events for its prompts, and a consumed
                event left Settings and the wizard saying "keyboard and mouse"
-               with a controller attached. */
-            if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)
+               with a controller attached. A press or a stick pushed halfway makes its
+               pad the one in use (#4982) before it reaches the launcher. */
+            if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED ||
+                event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+                event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION)
                 player_pad_event(run, &event);
-            /* A press or release queued by a device that lost the selection (a remote the
+            /* A press or release queued by a device that is closed now (a remote the
                controller just replaced) is dropped: it is no one's input now (#4517). */
-            if (!player_pad_button_is_stale(run, &event) &&
+            if (!player_pad_button_is_stale(&event) &&
                 !player_dispatch_ui_event(app, run->next_ui, run->window, &run->running,
                                           &close_request_handled_in_batch,
                                           &event)) {
@@ -9989,6 +10047,15 @@ static void player_frame_requests(PlayerRun *run) {
 #define PLAYER_CALIBRATION_MAX_STEP_MS 100u
 
 /* The running game and the window handoff to it, and the controller's live input. */
+/* Calibrate starts a calibration on the pad in use as it is chosen. The sampling reads that
+   pad until the calibration ends, though a press of another pad, even in the next event
+   batch, makes that pad the one in use (#4980). */
+static void player_calibration_bind(PlayerRun *run, const PlayerApp *app) {
+    if (run == NULL) return;
+    run->calibration_pad = run->gamepad && input_settings_is_calibrating(&app->input_settings)
+        ? SDL_GetGamepadID(run->gamepad) : 0;
+}
+
 static void player_frame_game_session(PlayerRun *run) {
     PlayerApp *app = &run->app;
     /* The launcher music follows the launch: a starting game fades it out, and
@@ -10067,13 +10134,28 @@ static void player_frame_game_session(PlayerRun *run) {
                                          &run->applied_launcher_fullscreen);
     }
 
-    /* Live input sampling for controller settings monitor (#357) */
-    if (run->gamepad) {
+    /* Live input sampling for controller settings monitor (#357). A guided calibration reads
+       only the pad Calibrate recorded (player_calibration_bind), though another pad's press
+       or move makes that pad the one in use: its rest and extremes come from one stick
+       (#4980). If that pad goes, the calibration is cancelled rather than finished on
+       another. */
+    SDL_Gamepad *sampled = run->gamepad;
+    if (!input_settings_is_calibrating(&app->input_settings)) {
+        run->calibration_pad = 0;
+    } else {
+        sampled = run->calibration_pad ? SDL_GetGamepadFromID(run->calibration_pad) : NULL;
+        if (run->calibration_pad && !sampled) {
+            input_settings_cancel_calibration(&app->input_settings);
+            run->calibration_pad = 0;
+            printf("[PLAYER] Calibration cancelled: its controller was disconnected\n");
+        }
+    }
+    if (sampled) {
         for (int b = 0; b < NK_HOST_BUTTON_COUNT; b++) {
-            app->host_buttons_live[b] = SDL_GetGamepadButton(run->gamepad, (SDL_GamepadButton)b);
+            app->host_buttons_live[b] = SDL_GetGamepadButton(sampled, (SDL_GamepadButton)b);
         }
         for (int a = 0; a < NK_HOST_AXIS_COUNT; a++) {
-            app->host_axes_live[a] = SDL_GetGamepadAxis(run->gamepad, (SDL_GamepadAxis)a);
+            app->host_axes_live[a] = SDL_GetGamepadAxis(sampled, (SDL_GamepadAxis)a);
         }
     } else {
         memset(app->host_buttons_live, 0, sizeof(app->host_buttons_live));
@@ -10256,10 +10338,7 @@ static int player_shutdown(PlayerRun *run) {
     }
     player_ui_test_package_gate_destroy();
 
-    if (run->gamepad) {
-        SDL_CloseGamepad(run->gamepad);
-        run->gamepad = NULL;
-    }
+    player_pad_close_all(run);
     player_ui_test_destroy_target(&run->ui_test, run->renderer);
     player_ui_nk_destroy(run->next_ui);
     SDL_DestroyRenderer(run->renderer);

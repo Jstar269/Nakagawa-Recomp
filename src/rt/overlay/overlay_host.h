@@ -43,8 +43,11 @@ bool nk_overlay_host_is_open(const NkOverlayHost *host);
    pages': it is not passed here. SDL_EVENT_RENDER_DEVICE_RESET is taken while the
    pages are closed too: it drops the backend's textures (nk_ui_sdlr_reset). The game's
    input takes a pad's arrival or loss first, so a pad counts as connected here when that
-   input has it open (#4981). */
-bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event);
+   input has it open (#4981). pad_in_use is the game's pad in use once the presenter has seen
+   the event (sdl3vk_pad_in_use), 0 for none: a pad that arrives open beside it does not take
+   the prompts. */
+bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event,
+                           uint32_t pad_in_use);
 /* True when time alone needs a new frame: a held direction repeating, the frame
    after a page change, which navigates by the page's own layout, or a transition
    still easing. */

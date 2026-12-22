@@ -1378,71 +1378,6 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
                          "gui.c sets the play-paused state outside enter and leave")
 
 
-class LauncherControllerSelectionWiringSourceTests(unittest.TestCase):
-    """#4287 with #4481: the launcher chooses a controller over a remote and labels the pad it
-    chose with its recognised name. No harness attaches SDL devices to the launcher, so these
-    pins read src/player/main.c. The rules are tested elsewhere: nk_pad_should_select in
-    test_input_profile.c and input_settings_controller_name in test_input_settings.c."""
-
-    def assert_has(self, body: str, pattern: str, message: str) -> None:
-        if re.search(pattern, body) is None:
-            self.fail(message)
-
-    def test_the_chosen_pad_carries_the_recognised_name(self) -> None:
-        main = _c_code("src/player/main.c")
-        named = _c_function_body(main, "player_controller_connected")
-        self.assert_has(named, r"input_settings_controller_name\(SDL_GetGamepadName\(gamepad\),\s*"
-                               r"SDL_GetGamepadVendor\(gamepad\),\s*SDL_GetGamepadProduct\(gamepad\)\)",
-                        "the launcher no longer names a pad from its name, vendor and product")
-        publish = _c_function_body(main, "player_pad_publish")
-        self.assert_has(publish, r"player_controller_connected\(settings, run->gamepad\);",
-                        "the chosen pad is not published with its recognised name (#4481)")
-        self.assertNotIn("SDL_GetGamepadName(", publish,
-                         "the chosen pad is labelled with SDL's raw name, not the recognised one")
-        self.assert_has(publish, r"if \(!run->gamepad\) \{\s*settings->controller_connected = false;"
-                                 r"\s*settings->controller_name\[0\] = '\\0';\s*return;",
-                        "losing every pad no longer clears the controller badge and name")
-        self.assertEqual(main.count("player_controller_connected("), 2,
-                         "a pad is named outside the one publication of the final choice")
-
-    def test_every_pad_change_goes_through_the_controller_choice(self) -> None:
-        main = _c_code("src/player/main.c")
-        events = _c_function_body(main, "player_frame_events")
-        self.assert_has(events, r"if \(event\.type == SDL_EVENT_GAMEPAD_ADDED \|\| "
-                                r"event\.type == SDL_EVENT_GAMEPAD_REMOVED\)\s*"
-                                r"player_pad_event\(run, &event\);",
-                        "the launcher's events no longer reach the controller choice")
-        start = _c_function_body(main, "player_loop_start")
-        self.assert_has(start, r"player_pad_rescan\(run, 0\);",
-                        "the launcher no longer chooses among the pads present at start")
-        for name, body in (("player_frame_events", events), ("player_loop_start", start)):
-            self.assertNotIn("SDL_OpenGamepad(", body,
-                             f"{name} opens a pad itself, so a remote can hold a controller off")
-        added = _c_function_body(main, "player_pad_event")
-        self.assert_has(added, r"player_pad_consider\(run, id\);",
-                        "a pad that connects while a remote is open is not considered")
-        self.assert_has(added, r"player_pad_rescan\(run, id\);",
-                        "losing the chosen pad no longer chooses among the pads left")
-
-    def test_a_press_queued_by_the_replaced_device_is_dropped(self) -> None:
-        """#4517: nk_pad_event_is_stale (test_input_profile.c) is the rule; the launcher must
-        apply it to every pad button event before the event reaches the UI."""
-        main = _c_code("src/player/main.c")
-        stale = _c_function_body(main, "player_pad_button_is_stale")
-        self.assert_has(stale, r"SDL_EVENT_GAMEPAD_BUTTON_DOWN\s*&&\s*event->type\s*!=\s*"
-                               r"SDL_EVENT_GAMEPAD_BUTTON_UP\)\s*return false;",
-                        "the stale check no longer covers both the press and the release")
-        self.assert_has(stale, r"nk_pad_event_is_stale\(run->gamepad \? SDL_GetGamepadID\(run->gamepad\) "
-                               r": 0,\s*event->gbutton\.which\)",
-                        "the stale check no longer compares the event's device with the selected pad")
-        events = _c_function_body(main, "player_frame_events")
-        self.assert_has(events, r"if \(!player_pad_button_is_stale\(run, &event\) &&\s*"
-                                r"!player_dispatch_ui_event\(",
-                        "a button event from the replaced device still reaches the launcher")
-        self.assertEqual(main.count("player_dispatch_ui_event("), 2,
-                         "the launcher dispatches events somewhere the stale check does not guard")
-
-
 class ControlsPadWordsWiringSourceTests(unittest.TestCase):
     """#4987: the Controls page names pad inputs in the words of the pad its glyphs show. No
     harness attaches a pad of a known family to the launcher, so this pin reads the adapter. The
@@ -8242,6 +8177,301 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertLess(int(back[-1]["calib_elapsed"]), 1000, back[-1])
         self.assertGreater(int(back[-1]["calib_samples"]), int(back[0]["calib_samples"]),
                            "it keeps sampling on the frames after the return")
+
+    # SDL virtual gamepads (player_ui_test.c): NK_UI_TEST_VPADS attaches pads before the
+    # launcher chooses one, and VPAD_ steps attach, press, move and unplug them.
+    @staticmethod
+    def vpads(kinds: str) -> dict[str, str]:
+        return {"NK_UI_TEST_VPADS": kinds}
+
+    @staticmethod
+    def vpad_press(slot: int, button: str) -> tuple[str, str]:
+        """A press and its release: each is seen at SDL's next event pump, a step apart."""
+        return (f"VPAD_DOWN={slot}:{button}", f"VPAD_UP={slot}:{button}")
+
+    @staticmethod
+    def pad_lines(run: dict[str, object]) -> list[dict[str, str]]:
+        """Each change of the pads the launcher has: the test slots it has open, the controller
+        Settings names and the prompts it draws (player_ui_test_report_pads)."""
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        return [dict(item.split("=", 1) for item in line.split()[2:])
+                for line in stdout.splitlines() if line.startswith("[PLAYER_UI_TEST] pads ")]
+
+    @staticmethod
+    def pad_log(run: dict[str, object]) -> list[str]:
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        return [line for line in stdout.splitlines() if line.startswith("[PLAYER] Gamepad ")]
+
+    def assert_pads(self, line: dict[str, str], open_slots: str, controller: str,
+                    prompts: str, run: dict[str, object]) -> None:
+        self.assertEqual((line["open"], line["controller"], line["prompts"]),
+                         (open_slots, controller, prompts), "\n".join(self.pad_log(run)))
+
+    def test_next_ui_two_controllers_both_work_and_the_last_one_pressed_is_in_use(self) -> None:
+        """#4982 with #4981: with two controllers connected, the launcher opens both. The one
+        pressed last is in use: Settings names it and the prompts are its own, from the first
+        frame. Unplugging the other changes nothing.
+
+        Failing before: the launcher opened the first controller only, so the second one's
+        press was never heard and Settings named only the first."""
+        focus = self.CONTROLLER_FOCUS
+        run = self.next_ui_run(
+            "controller",
+            ("WAIT_MS=100",) + self.vpad_press(2, "dpdown") +
+            ("WAIT_MS=50", "VPAD_DETACH=1", "WAIT_MS=50") + self.vpad_press(2, "dpup") +
+            ("WAIT_MS=50",),
+            env_extra=self.vpads("dualsense,xbox"),
+        )
+        self.assertEqual(self.focus_trail(run), [focus["select"], focus["start"], focus["select"]],
+                         "both of the second controller's presses move the focus")
+        pads = self.pad_lines(run)
+        self.assertEqual(pads[0]["frame"], "0", pads)
+        self.assert_pads(pads[0], "12", "Nakagawa_test_DualSense", "shapes", run)
+        self.assertEqual(pads[0]["connected"], "1")
+        self.assert_pads(pads[1], "12", "Nakagawa_test_Xbox_pad", "letters_a_south", run)
+        self.assert_pads(pads[-1], "2", "Nakagawa_test_Xbox_pad", "letters_a_south", run)
+        self.assertEqual(len(pads), 3, pads)
+        self.assertEqual(self.pad_log(run), [
+            "[PLAYER] Gamepad connected: Nakagawa test DualSense",
+            "[PLAYER] Gamepad connected: Nakagawa test Xbox pad",
+            "[PLAYER] Gamepad in use: Nakagawa test DualSense",
+            "[PLAYER] Gamepad in use: Nakagawa test Xbox pad",
+            "[PLAYER] Gamepad disconnected: Nakagawa test DualSense",
+        ])
+
+    def test_next_ui_unplugging_the_controller_in_use_hands_over_to_the_other(self) -> None:
+        """#4982: when the controller in use is unplugged, the other one, already open, is in
+        use at once: its prompts are drawn and its press is heard."""
+        focus = self.CONTROLLER_FOCUS
+        run = self.next_ui_run(
+            "controller",
+            ("WAIT_MS=100",) + self.vpad_press(1, "dpdown") +
+            ("WAIT_MS=50", "VPAD_DETACH=1", "WAIT_MS=50") + self.vpad_press(2, "dpup") +
+            ("WAIT_MS=50",),
+            env_extra=self.vpads("dualsense,xbox"),
+        )
+        self.assertEqual(self.focus_trail(run), [focus["select"], focus["start"], focus["select"]])
+        pads = self.pad_lines(run)
+        self.assert_pads(pads[0], "12", "Nakagawa_test_DualSense", "shapes", run)
+        self.assert_pads(pads[-1], "2", "Nakagawa_test_Xbox_pad", "letters_a_south", run)
+        self.assertEqual(self.pad_log(run)[-2:], [
+            "[PLAYER] Gamepad disconnected: Nakagawa test DualSense",
+            "[PLAYER] Gamepad in use: Nakagawa test Xbox pad",
+        ])
+
+    def test_next_ui_a_controller_takes_over_from_a_remote(self) -> None:
+        """#4767, for #4287, #4481 and #4517, on SDL virtual pads: a controller that arrives
+        replaces the remote in use, and a press the remote queued before the controller
+        arrived is dropped, so only the controller's press reaches the launcher. A controller
+        beats a remote at start in either order, and is named by its recognised name."""
+        focus = self.CONTROLLER_FOCUS
+        takeover = ("WAIT_MS=100", "VPAD_DOWN=1:dpdown+ATTACH=2:xbox", "VPAD_UP=1:dpdown",
+                    "WAIT_MS=50")
+        run = self.next_ui_run(
+            "controller", takeover + self.vpad_press(2, "dpdown") + ("WAIT_MS=50",),
+            env_extra=self.vpads("remote"),
+        )
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(self.focus_trail(run), [focus["select"], focus["start"]],
+                         "one of the two presses reaches the launcher")
+        moved = next(frame for frame in frames if frame["next_focus"] == focus["start"])
+        self.assertGreaterEqual(int(moved["script_step"]), len(takeover) + 1,
+                                "the focus moves only after the controller's press")
+        pads = self.pad_lines(run)
+        self.assert_pads(pads[0], "1", "Nakagawa_test_remote", "letters_a_south", run)
+        self.assert_pads(pads[-1], "2", "Nakagawa_test_Xbox_pad", "letters_a_south", run)
+        self.assertIn("[PLAYER] Gamepad in use: Nakagawa test Xbox pad", self.pad_log(run))
+
+        for kinds in ("remote,xbox", "xbox,remote"):
+            with self.subTest(kinds=kinds):
+                start = self.next_ui_run("controller", ("WAIT_MS=100",),
+                                         env_extra=self.vpads(kinds))
+                slot = str(kinds.split(",").index("xbox") + 1)
+                self.assert_pads(self.pad_lines(start)[0], slot, "Nakagawa_test_Xbox_pad",
+                                 "letters_a_south", start)
+
+        # #4481: SDL names an Elite Series 2 on Bluetooth LE by its family only; Settings
+        # names the model. Losing every pad clears the name and the badge.
+        elite = self.next_ui_run("controller", ("WAIT_MS=100", "VPAD_DETACH=1", "WAIT_MS=50"),
+                                 env_extra=self.vpads("elite"))
+        pads = self.pad_lines(elite)
+        self.assertEqual((pads[0]["controller"], pads[0]["connected"]),
+                         ("Xbox_Elite_Series_2", "1"))
+        self.assertEqual((pads[-1]["open"], pads[-1]["controller"], pads[-1]["connected"]),
+                         ("-", "none", "0"))
+
+    def test_next_ui_steering_with_a_controller_makes_it_the_one_in_use(self) -> None:
+        """#4982: a stick pushed halfway uses its pad as a press does. With the DualSense in
+        use, the Xbox pad's left stick moves the focus, and Settings, the log and the prompts
+        all name the Xbox pad. A stick short of halfway, as a resting pad's drift, changes
+        nothing.
+
+        Failing before: only a press made a pad the one in use, so once the Xbox pad's stick
+        had moved the focus the prompts were its letters while Settings named the DualSense."""
+        focus = self.CONTROLLER_FOCUS
+        run = self.next_ui_run(
+            "controller",
+            ("WAIT_MS=100", "VPAD_AXIS=2:lefty:16383", "WAIT_MS=50", "VPAD_AXIS=2:lefty:16384",
+             "WAIT_MS=50", "VPAD_AXIS=2:lefty:0", "WAIT_MS=50"),
+            env_extra=self.vpads("dualsense,xbox"),
+        )
+        self.assertEqual(self.focus_trail(run), [focus["select"], focus["start"]],
+                         "the stick moves the focus once, from halfway")
+        pads = self.pad_lines(run)
+        self.assert_pads(pads[0], "12", "Nakagawa_test_DualSense", "shapes", run)
+        self.assert_pads(pads[-1], "12", "Nakagawa_test_Xbox_pad", "letters_a_south", run)
+        self.assertEqual(len(pads), 2, pads)
+        self.assertEqual(self.pad_log(run)[-1], "[PLAYER] Gamepad in use: Nakagawa test Xbox pad")
+
+    def test_next_ui_a_calibration_reads_only_the_controller_it_started_on(self) -> None:
+        """#4980 with #4982: a guided calibration reads the pad Calibrate was chosen with all
+        through. The other controller's press during it makes that controller the one in use,
+        but its stick, held off centre, never joins the samples. Unplugging the pad being
+        calibrated cancels the calibration, and the log says so, also when the other
+        controller was pressed in the very next event batch, before the first sample.
+
+        Failing before: the calibration read the pad in use, so after the DualSense's press
+        its stick's -16000 became the calibrated minimum; and after the Xbox pad was
+        unplugged, the calibration went on with the DualSense's stick. With the calibration's
+        pad recorded at its first sample, a DualSense press in the batch after Calibrate's
+        made the DualSense the pad calibrated, and unplugging the Xbox pad cancelled nothing."""
+        press = self.vpad_press
+        to_calibrate = (press(1, "dpright") + press(1, "dpright") + press(1, "dpdown") +
+                        press(1, "dpdown") + press(1, "dpdown"))
+        start = (("WAIT_MS=100", "VPAD_AXIS=2:leftx:-16000") + to_calibrate +
+                 ("VPAD_AXIS=1:leftx:1200+AXIS=1:lefty:-800",) + press(1, "a") +
+                 ("WAIT_MS=1300",))
+
+        def extreme(axis: str, rest: int, level: int) -> tuple[str, ...]:
+            # Short of halfway, so the stick does not move the page's focus.
+            return (f"VPAD_AXIS=1:{axis}:{level}", "WAIT_MS=50", f"VPAD_AXIS=1:{axis}:{rest}",
+                    "WAIT_MS=50")
+
+        def stage_changes(run: dict[str, object]) -> list[str]:
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            stages = [frame["calib_stage"] for frame in frames]
+            return [stage for index, stage in enumerate(stages)
+                    if index == 0 or stage != stages[index - 1]]
+
+        mixed = self.next_ui_run(
+            "controller",
+            start + extreme("leftx", 1200, 12000) + extreme("leftx", 1200, -12000) +
+            press(2, "leftstick") + ("WAIT_MS=50",) + extreme("lefty", -800, -12000) +
+            extreme("lefty", -800, 12000) + press(1, "a") + ("WAIT_MS=50",) + press(1, "a") +
+            ("WAIT_MS=100",),
+            env_extra=self.vpads("xbox,dualsense"),
+        )
+        self.assertEqual(stage_changes(mixed), ["0", "1", "2", "3", "0"],
+                         "rest, extremes and the result, then accepted")
+        self.assertIn("[PLAYER] Gamepad in use: Nakagawa test DualSense", self.pad_log(mixed),
+                      "the DualSense's press made it the one in use")
+        calibration = self.saved_profile(mixed)["calibration"]
+        assert isinstance(calibration, dict)
+        self.assertEqual([(calibration[axis]["host_axis"], calibration[axis]["rest"],
+                           calibration[axis]["min_val"], calibration[axis]["max_val"])
+                          for axis in ("analog_x", "analog_y")],
+                         [("leftx", 1200, -12000, 12000), ("lefty", -800, -12000, 12000)])
+
+        gone = self.next_ui_run(
+            "controller",
+            start + extreme("leftx", 1200, 12000) + ("VPAD_DETACH=1", "WAIT_MS=100"),
+            env_extra=self.vpads("xbox,dualsense"),
+        )
+        self.assertEqual(stage_changes(gone), ["0", "1", "2", "0"],
+                         "the calibration ends with its controller, with no result")
+        cancelled = "[PLAYER] Calibration cancelled: its controller was disconnected"
+        stdout = gone["stdout"]
+        assert isinstance(stdout, str)
+        self.assertIn(cancelled, stdout.splitlines())
+
+        # Calibrate starts on the Xbox pad's press, and the DualSense's press arrives with
+        # that press's release, before the calibration's first sample.
+        early = self.next_ui_run(
+            "controller",
+            ("WAIT_MS=100", "VPAD_AXIS=2:leftx:-16000") + to_calibrate +
+            ("VPAD_DOWN=1:a", "VPAD_UP=1:a+DOWN=2:leftstick", "VPAD_UP=2:leftstick",
+             "VPAD_DETACH=1", "WAIT_MS=100"),
+            env_extra=self.vpads("xbox,dualsense"),
+        )
+        self.assertEqual(self.pad_log(early)[-2:], [
+            "[PLAYER] Gamepad in use: Nakagawa test DualSense",
+            "[PLAYER] Gamepad disconnected: Nakagawa test Xbox pad",
+        ])
+        self.assertEqual(stage_changes(early), ["0", "1", "0"],
+                         "the calibration ends with the pad Calibrate was chosen with")
+        stdout = early["stdout"]
+        assert isinstance(stdout, str)
+        self.assertIn(cancelled, stdout.splitlines())
+
+    def test_next_ui_controller_setup_on_a_virtual_pad_is_saved_and_applied(self) -> None:
+        """#4980: an SDL virtual Xbox pad drives the controller page: one of its presses
+        rebinds Start, its left stick calibrates the PSP stick, and the profile the page saves
+        is the one the next launch applies."""
+        press = self.vpad_press
+        to_calibrate = (press(1, "dpup") + press(1, "dpright") + press(1, "dpright") +
+                        press(1, "dpdown") + press(1, "dpdown") + press(1, "dpdown"))
+        # The stick's extremes, each held for a few frames and let go to its rest. The stick
+        # also moves the page's focus: right, left, up and down leave it on the step's own
+        # button.
+        extremes: tuple[str, ...] = ()
+        for axis, rest, level in (("leftx", 1200, 29000), ("leftx", 1200, -30000),
+                                  ("lefty", -800, -31000), ("lefty", -800, 30000)):
+            extremes += (f"VPAD_AXIS=1:{axis}:{level}", "WAIT_MS=50",
+                         f"VPAD_AXIS=1:{axis}:{rest}", "WAIT_MS=50")
+        setup = self.next_ui_run(
+            "controller",
+            ("WAIT_MS=100",) + press(1, "dpdown") + press(1, "a") + press(1, "x") +
+            ("WAIT_MS=50",) + to_calibrate +
+            ("VPAD_AXIS=1:leftx:1200+AXIS=1:lefty:-800",) + press(1, "a") +
+            ("WAIT_MS=1300",) + extremes + press(1, "a") + ("WAIT_MS=50",) + press(1, "a") +
+            ("WAIT_MS=100",),
+            env_extra=self.vpads("xbox"),
+        )
+        frames = setup["frames"]
+        assert isinstance(frames, list)
+        self.assert_pads(self.pad_lines(setup)[0], "1", "Nakagawa_test_Xbox_pad",
+                         "letters_a_south", setup)
+        self.assertIn("1", [frame["controller_capturing"] for frame in frames])
+        stages = [frame["calib_stage"] for frame in frames]
+        self.assertEqual(frames[stages.index("3") - 1]["next_focus"], str(0x462A),
+                         "the extremes step is finished from its own button")
+        self.assertEqual([stage for index, stage in enumerate(stages)
+                          if index == 0 or stage != stages[index - 1]], ["0", "1", "2", "3", "0"],
+                         "rest, extremes and the result, then accepted")
+        profile = self.saved_profile(setup)
+        buttons = {entry["control"]: entry["primary"]
+                   for entry in profile["psp_bindings"]}  # type: ignore[union-attr]
+        self.assertEqual((buttons["start"], buttons["square"]), ("west", "start"),
+                         "Start takes the pad's X; Square takes Start's old button")
+        calibration = profile["calibration"]
+        assert isinstance(calibration, dict)
+        self.assertEqual([(calibration[axis]["host_axis"], calibration[axis]["rest"],
+                           calibration[axis]["min_val"], calibration[axis]["max_val"])
+                          for axis in ("analog_x", "analog_y")],
+                         [("leftx", 1200, -30000, 29000), ("lefty", -800, -31000, 30000)])
+
+        # The next launch: the saved profile is the one applied. A change made then is saved
+        # with the bindings and the calibration it loaded.
+        with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
+            saved = Path(tmp) / "controller-profile.json"
+            saved.write_text(str(setup["profile_text"]), encoding="utf-8")
+            relaunch = self.next_ui_run(
+                "controller", ("WAIT_MS=100",) + press(1, "a") + press(1, "y") + ("WAIT_MS=100",),
+                env_extra={**self.vpads("xbox"), "NK_INPUT_PROFILE": str(saved)},
+            )
+            frames = relaunch["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual((frames[0]["profile_fallback"], frames[0]["start_binding"]), ("0", "2"),
+                             "the next launch starts with Start on the pad's X")
+            again = json.loads(saved.read_text(encoding="utf-8"))
+        buttons = {entry["control"]: entry["primary"] for entry in again["psp_bindings"]}
+        self.assertEqual((buttons["select"], buttons["start"], buttons["triangle"]),
+                         ("north", "west", "back"))
+        self.assertEqual(again["calibration"], calibration, "the calibration is kept")
 
     def test_next_ui_keyboard_keys_rebind_refuse_reset_and_save(self) -> None:
         """#1299: KEYBOARD shows the keys; a chosen button takes the next key pressed,

@@ -383,9 +383,12 @@ bool nk_overlay_host_is_open(const NkOverlayHost *host) {
     return host != NULL && host->state.open;
 }
 
-bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event) {
+bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event, uint32_t pad_in_use) {
     NkUiEvent translated[8];
     size_t count;
+    bool keep_device = false;
+    int kept_device = NK_UI_DEVICE_KEYBOARD_MOUSE;
+    NkUiPadFamily kept_family = NK_UI_PAD_NEUTRAL;
     if (host == NULL || event == NULL) return false;
     if (event->type == SDL_EVENT_RENDER_DEVICE_RESET) {
         /* Every texture the backend made is gone (SDL3: they must be recreated), open
@@ -406,9 +409,23 @@ bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event) {
        before the arrival is noted, while it is still the device used last, the remote lets go of
        all it held (#5408). */
     if (event->type == SDL_EVENT_GAMEPAD_ADDED) host_drop_closed_pads(host);
+    /* One the game opens beside the pad in use (a second controller, #4982) counts as
+       connected, but the device used last keeps the prompts until the new pad is used. */
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED && pad_in_use != 0u &&
+        (uint32_t)event->gdevice.which != pad_in_use && host->input.input.have_device) {
+        keep_device = true;
+        kept_device = nk_ui_input_last_device(&host->input.input);
+        kept_family = nk_ui_input_last_family(&host->input.input);
+    }
     count = nk_ui_sdl_input_translate(&host->input, event, (double)SDL_GetTicksNS() / 1e9,
                                       translated, sizeof(translated) / sizeof(translated[0]));
     for (size_t i = 0u; i < count; ++i) nk_ui_push_event(host->ui, &translated[i]);
+    if (keep_device) {
+        size_t kept = nk_ui_input_device_change(&host->input.input, kept_device, kept_family,
+                                                true, translated,
+                                                sizeof(translated) / sizeof(translated[0]));
+        for (size_t i = 0u; i < kept; ++i) nk_ui_push_event(host->ui, &translated[i]);
+    }
     /* When the pad in use goes, the game's input opens another connected pad in its place
        (pad_rescan in sdl3vk.c) before this event comes here, and no added event follows for
        it: told now, it counts as connected and the prompts follow it (#4981). */

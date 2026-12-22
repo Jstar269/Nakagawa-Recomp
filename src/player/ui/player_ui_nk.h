@@ -2252,6 +2252,9 @@ bool player_ui_nk_test_laid_out(const PlayerUiNk *player);
 /* Test only: how many SDL render device resets the next UI's backend has taken
    (NkUiSdlrStats.device_resets), -1 without a backend. */
 int player_ui_nk_test_device_resets(const PlayerUiNk *player);
+/* Test only: the prompt glyph set the launcher draws now (an NkUiPromptStyle), -1 without a
+   next UI. */
+int player_ui_nk_test_prompt_style(const PlayerUiNk *player);
 /* Test only: the game whose picture is behind the library (the art rest), -1 for
    none; *shown tells it fading in or whole from fading out. */
 int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown);
