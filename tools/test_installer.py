@@ -128,12 +128,10 @@ class InstallerScriptTests(unittest.TestCase):
         self.assertIn("Tasks: desktopicon", icons[1])
         self.assertIn("Flags: unchecked", _section(self.text, "Tasks"))
 
-    def test_the_only_run_entry_is_the_optional_launch_and_never_silent(self):
-        entries = [line for line in _section(self.text, "Run").splitlines() if line.strip()]
-        self.assertEqual(len(entries), 1)
-        self.assertIn("postinstall", entries[0])
-        self.assertIn("skipifsilent", entries[0])
-        self.assertIn("runasoriginaluser", entries[0])
+    def test_setup_never_launches_the_player(self):
+        script = _code(self.text)
+        self.assertIsNone(re.search(r"(?im)^\s*\[run\]", script), "Setup must have no [Run] section")
+        self.assertIsNone(re.search(r"(?i)\bpostinstall\b", script), "Setup must have no postinstall flag")
 
     def test_the_files_are_the_package_and_get_deterministic_times(self):
         files = [line for line in _section(self.text, "Files").splitlines() if line.strip()]

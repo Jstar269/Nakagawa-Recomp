@@ -113,9 +113,6 @@ Source: "{#PackageDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubd
 Name: "{userprograms}\{#ShortcutName}"; Filename: "{app}\bin\{#AppExe}"; WorkingDir: "{app}\bin"; AppUserModelID: "{#AppUserModelID}"
 Name: "{userdesktop}\{#ShortcutName}"; Filename: "{app}\bin\{#AppExe}"; WorkingDir: "{app}\bin"; AppUserModelID: "{#AppUserModelID}"; Tasks: desktopicon
 
-[Run]
-Filename: "{app}\bin\{#AppExe}"; Description: "Start {#AppName}"; Flags: postinstall nowait skipifsilent runasoriginaluser
-
 [Code]
 const
   USER_DATA_FOLDER_COUNT = 5;
