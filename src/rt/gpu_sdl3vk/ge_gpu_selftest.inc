@@ -11767,6 +11767,7 @@ int gegpu_selftest_init_left(void) {
     for (int i = 0; i < READBACK_FRAMES; i++)
         n += s_readback[i].fence != VK_NULL_HANDLE || s_readback[i].buf != VK_NULL_HANDLE ||
              s_readback[i].mem != VK_NULL_HANDLE;
+    n += s_tex_n + s_tex_retired_n + s_xs_retired_n;
     return n;
 }
 
@@ -19093,7 +19094,18 @@ static int coherence_run_batch_state_elision(void) {
  * tex-evict-bound (alone: it fills the texture cache): with the cache full, no lookup destroys more
  * than TEX_EVICT_STEP textures, so none holds the scheduler thread for the time a quarter of the
  * cache takes (#1296), and no evicted texture is destroyed while a recording that may sample it is
- * open or unfinished. Failing before: one lookup destroyed 256.
+ * open or unfinished. A recording never holds back more than half the retired list, retired
+ * textures go once the GPU is done (at a present too), and an eviction whose lookup then fails
+ * leaves every kept entry findable. Failing before: one lookup destroyed 256.
+ *
+ * tex-evict-draw (alone, under the validation layer): 2040 textures, each drawn once in a cell of
+ * its own, so half of them are evicted while queued, open or submitted draws sample them. Every
+ * cell shows its texture. Textures stay retired at the end, for shutdown to free.
+ *
+ * tex-evict-submit-fail (alone, under the validation layer: the backend records nothing more after
+ * it): the wait for a full retired list submits the open recording, and the submit fails. The
+ * lookup draws white and evicts nothing; later evictions stay inside the list, and shutdown frees
+ * what is retired.
  *
  * tex-evict-fail (alone: it fills the texture cache): a full cache whose eviction cannot retire
  * the GPU's work (the drain fails, injected) takes no entry past the cache. The lookup draws the
@@ -19169,7 +19181,7 @@ static int coherence_run_tex_evict_bound(void) {
     /* Half the cache again, so evictions follow one another as a scene change makes them. */
     unsigned long most = 0, total = 0;
     uint64_t longest_ns = 0;
-    int first = 1;
+    int first = 1, held = 0;
     for (uint32_t j = 0; ok && j < MAX_TEX / 2u; j++, i++) {
         aud_tex_new(i);
         const int evicts = s_tex_n >= MAX_TEX;
@@ -19187,12 +19199,15 @@ static int coherence_run_tex_evict_bound(void) {
                     set == s_white_set, s_tex_n);
             ok = 0;
         }
+        int behind_open = 0;
+        for (int r = 0; r < s_tex_retired_n; r++) behind_open += s_tex_retired[r].after > s_submit_serial;
+        if (behind_open > held) held = behind_open;
         if (!evicts || !first) continue;
         first = 0;
         /* The uploads above are in a recording that is still open: it is the last that may name what
          * this eviction took, so nothing of it goes, however often it is asked, until it finishes. */
         const TexRetired *last = &s_tex_retired[TEX_EVICT_STEP - 1];
-        const int none = tex_retire_collect(TEX_RETIRE_MAX);
+        const int none = tex_retire_collect();
         if (freed || none || !s_cmd_slot || s_tex_retired_n != TEX_EVICT_STEP || last->after != open_serial) {
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL the first eviction destroyed %lu textures, then "
                     "%d, and kept %d (want 0, 0 and %d) behind recording %llu (want %llu, open=%d)\n", name,
@@ -19206,18 +19221,168 @@ static int coherence_run_tex_evict_bound(void) {
                 "%lu went in all\n", name, most, TEX_EVICT_STEP, total);
         ok = 0;
     }
-    if (s_nbatch) (void)submit_pending();
-    /* Once the GPU is done, every retired texture goes, a step at a time. */
-    if (ok && (!cmd_drain(GEGPU_BOUNDARY_LIFETIME) || tex_retire_collect(1) != 1)) ok = 0;
-    while (ok && s_tex_retired_n)
-        if (!tex_retire_collect(TEX_EVICT_STEP)) {
-            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %d retired textures stay after the GPU's work\n",
-                    name, s_tex_retired_n);
+    if (ok && held >= TEX_RETIRE_MAX / 2) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL an open recording held back %d retired textures "
+                "(want fewer than %d)\n", name, held, TEX_RETIRE_MAX / 2);
+        ok = 0;
+    }
+    /* A full cache again, then an eviction whose new texture fails to upload: nothing is added to the
+     * index after it, and every entry it kept or moved must still be found. */
+    for (; ok && s_tex_n < MAX_TEX; i++) { aud_tex_new(i); ok = tex_get() != s_white_set; }
+    if (ok) {
+        aud_tex_new(i++);
+        s_selftest_upload_fail_after = 0u;
+        const VkDescriptorSet set = tex_get();
+        const int failed = s_selftest_upload_fail_after == UINT32_MAX;
+        s_selftest_upload_fail_after = UINT32_MAX;
+        const int kept = s_tex_n;
+        int lost = !failed || set != s_white_set || kept != MAX_TEX - TEX_EVICT_STEP ? kept : -1;
+        for (int e = 0; lost < 0 && e < kept; e++) {
+            s_ge->tex_addr = s_ge->tex_mip_addr[0] = s_tex[e].addr;
+            if (tex_get() == s_white_set || s_tex_n != kept) lost = e;
+        }
+        if (lost >= 0) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL an eviction whose upload failed (injected=%d "
+                    "white=%d) kept %d entries, and entry %d was not found again\n", name, failed,
+                    set == s_white_set, kept, lost);
             ok = 0;
         }
+    }
+    /* Misses until two steps are retired, the newest behind the open recording. Then the GPU finishes
+     * with nobody waiting on a fence: a step goes when asked, and one at a present. */
+    for (int m = 0; ok && (s_tex_retired_n < 2 * TEX_EVICT_STEP ||
+                           s_tex_retired[s_tex_retired_n - 1].after <= s_submit_serial); m++) {
+        aud_tex_new(i++);
+        ok = tex_get() != s_white_set && m < MAX_TEX / 2;
+    }
+    if (s_nbatch) (void)submit_pending();
+    if (ok) {
+        ok = cmd_batch_flush() && vkQueueWaitIdle(s_queue) == VK_SUCCESS;
+        const int n0 = s_tex_retired_n;
+        const uint64_t newest = s_tex_retired[n0 - 1].after;
+        const int unseen = newest > s_submit_done, asked = tex_retire_collect();
+        if (!unseen || newest > s_submit_done) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL the last recording finished unnoticed (new=%d)\n",
+                    name, unseen);
+            ok = 0;
+        }
+        (void)gegpu_present(0x08000000u, 3, 512u);
+        if (!ok || asked != TEX_EVICT_STEP || s_tex_retired_n != n0 - 2 * TEX_EVICT_STEP) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %d retired textures: %d went when asked, and %d "
+                    "stay after a present (want %d and %d)\n", name, n0, asked, s_tex_retired_n, TEX_EVICT_STEP,
+                    n0 - 2 * TEX_EVICT_STEP);
+            ok = 0;
+        }
+    }
     *s_ge = saved;
     if (ok) printf("gpu coherence selftest: PASS %s at most %lu textures destroyed per lookup, %lu in all; longest "
                    "lookup %.3f ms\n", name, most, total, (double)longest_ns / 1e6);
+    return ok;
+}
+
+static int coherence_run_tex_evict_draw(void) {
+    const char *name = "tex-evict-draw";
+    enum { CELLS = 2040, ACROSS = 60 };
+    _Static_assert(CELLS > MAX_TEX + 2 * TEX_RETIRE_MAX && CELLS / ACROSS * 8 <= FB_H, "evictions, and room for a cell each");
+    const uint32_t base = 0x04100000u;
+    uint32_t *fb = (uint32_t *)SR_HOST(base);
+    coherence_reset_targets();
+    memset(fb, 0, 512u * FB_H * 4u);
+    sr_gpu_vram_dirty(base, 512u * FB_H * 4u);
+    GeState saved = *s_ge;
+    wrap_state(base, 512u);
+    s_ge->tex_enable = 1; s_ge->tex_func = 3;
+    s_ge->tex_fmt = 3u; s_ge->tex_w = 8; s_ge->tex_h = 8; s_ge->tex_bufw = 8u;
+    s_ge->tex_mip_bufw[0] = 8u; s_ge->tex_mip_wlog2[0] = 3u; s_ge->tex_mip_hlog2[0] = 3u;
+    ge_set_gpu_hooks(&k_hooks);
+    int ok = 1;
+    unsigned long most = 0;
+    int peak = 0;
+    for (uint32_t i = 0; ok && i < CELLS; i++) {
+        aud_tex_new(i);
+        GeVtx a, b;
+        const float x = (float)(i % ACROSS * 8u), y = (float)(i / ACROSS * 8u);
+        wrap_vtx(&a, x, y, 0xFFFFFFFFu); a.u = 0.0f; a.v = 0.0f;
+        wrap_vtx(&b, x + 8.0f, y + 8.0f, 0xFFFFFFFFu); b.u = 8.0f; b.v = 8.0f;
+        s_tmpl_ok = 0;   /* the texture state changed without a GE command */
+        const unsigned long freed0 = s_selftest_tex_freed;
+        ok = hook_sprite(&a, &b, 0);
+        if (s_selftest_tex_freed - freed0 > most) most = s_selftest_tex_freed - freed0;
+        if (s_tex_retired_n > peak) peak = s_tex_retired_n;
+    }
+    ok = submit_pending() && ok && s_cur && target_readback(s_cur);
+    unsigned bad = 0, first = 0;
+    for (uint32_t i = 0; ok && i < CELLS; i++) {
+        const uint32_t want = ((i * 2654435761u) >> 8) & 0xFFFFFFu;
+        const uint32_t got = fb[(i / ACROSS * 8u + 4u) * 512u + i % ACROSS * 8u + 4u] & 0xFFFFFFu;
+        if (got != want && !bad++) first = i;
+    }
+    if (!ok || bad || most > (unsigned long)TEX_EVICT_STEP || peak > TEX_RETIRE_MAX || !s_tex_retired_n) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL drawn=%d, %u of %d cells wrong (first %u), %lu "
+                "destroyed at one draw, %d retired at most and %d at the end\n", name, ok, bad, CELLS, first,
+                most, peak, s_tex_retired_n);
+        ok = 0;
+    }
+    *s_ge = saved;
+    if (ok) printf("gpu coherence selftest: PASS %s %d textures drawn with %d cached; at most %lu destroyed at one "
+                   "draw and %d retired\n", name, CELLS, MAX_TEX, most, peak);
+    return ok;
+}
+
+static int coherence_run_tex_evict_submit_fail(void) {
+    const char *name = "tex-evict-submit-fail";
+    coherence_reset_targets();
+    if (s_nbatch) (void)submit_pending();
+    s_ge->tex_fmt = 3u; s_ge->tex_w = 8; s_ge->tex_h = 8; s_ge->tex_bufw = 8u;
+    s_ge->tex_swizzle = 0; s_ge->tex_filter = 0u; s_ge->tex_wrap = 0u; s_ge->tex_max_level = 0u;
+    s_ge->tex_mip_bufw[0] = 8u; s_ge->tex_mip_wlog2[0] = 3u; s_ge->tex_mip_hlog2[0] = 3u;
+    /* A full list and a full cache. A GPU this fast never lets the list fill, so what is retired is
+     * marked as waiting for a later recording, and at the end for the one that is open. */
+    int ok = 1;
+    uint32_t i = 0;
+    while (ok && (s_tex_n < MAX_TEX || s_tex_retired_n < TEX_RETIRE_MAX || !s_cmd_slot)) {
+        aud_tex_new(i++);
+        ok = tex_get() != s_white_set && i < 4u * MAX_TEX;
+        for (int r = 0; r < s_tex_retired_n; r++) s_tex_retired[r].after = s_submit_serial + 1000u;
+    }
+    if (!ok) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL setup: entries=%d retired=%d\n", name, s_tex_n,
+                s_tex_retired_n);
+        return 0;
+    }
+    for (int r = 0; r < s_tex_retired_n; r++) s_tex_retired[r].after = s_submit_serial + 1u;
+    const unsigned long freed0 = s_selftest_tex_freed;
+    s_selftest_submit_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    aud_tex_new(i++);
+    const VkDescriptorSet set = tex_get();
+    const int injected = s_selftest_submit_result == VK_SUCCESS;
+    s_selftest_submit_result = VK_SUCCESS;
+    if (!injected || set != s_white_set || s_tex_n != MAX_TEX || s_tex_retired_n != TEX_RETIRE_MAX ||
+        s_selftest_tex_freed != freed0) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the lookup whose submit failed: injected=%d white=%d "
+                "entries=%d (want %d) retired=%d (want %d) destroyed=%lu (want 0)\n", name, injected,
+                set == s_white_set, s_tex_n, MAX_TEX, s_tex_retired_n, TEX_RETIRE_MAX,
+                s_selftest_tex_freed - freed0);
+        return 0;
+    }
+    /* The dropped recording is over as soon as the work before it is: a drain says so, and what
+     * waited for it goes. More evictions than the list holds must stay inside it. */
+    if (!cmd_drain(GEGPU_BOUNDARY_LIFETIME) || tex_retire_collect() != TEX_EVICT_STEP) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL textures retired behind the dropped recording stay "
+                "(%d)\n", name, s_tex_retired_n);
+        return 0;
+    }
+    for (int e = 0; ok && e < 2 * TEX_RETIRE_MAX / TEX_EVICT_STEP; e++) {
+        aud_tex_new(i++);
+        const int white = tex_get() == s_white_set, evicted = tex_evict_lru();
+        if (!white || !evicted || s_tex_retired_n > TEX_RETIRE_MAX) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL after the failed submit: white=%d evicted=%d "
+                    "retired=%d (the list holds %d)\n", name, white, evicted, s_tex_retired_n, TEX_RETIRE_MAX);
+            ok = 0;
+        }
+    }
+    if (ok) printf("gpu coherence selftest: PASS %s evicted nothing at the failed submit and at most a list "
+                   "after it; %d stay retired for shutdown\n", name, s_tex_retired_n);
     return ok;
 }
 
@@ -19267,13 +19432,19 @@ static int coherence_run_tex_evict_fail(void) {
             ok = 0;
         }
     }
-    /* Entries used again out of slot order, so the least recently used are not the first slots. */
-    for (uint32_t j = 0; ok && j < MAX_TEX / 2; j++) {
-        const uint32_t addr = AUD_TEX + ((j * 37u) % MAX_TEX) * 256u;
-        s_ge->tex_addr = s_ge->tex_mip_addr[0] = addr;
+    /* Entries used again out of slot order: the next step's victims first, the last slots among them,
+     * so an earlier victim's slot takes an entry that goes later in the same step. */
+    static const int oldest[TEX_EVICT_STEP] = { 5, MAX_TEX - 1, 9, MAX_TEX - 2, 700, MAX_TEX - 5, 3, MAX_TEX - 4 };
+    for (int j = 0; ok && j < TEX_EVICT_STEP + MAX_TEX; j++) {
+        const int slot = j < TEX_EVICT_STEP ? oldest[j] : (j - TEX_EVICT_STEP) * 37 % MAX_TEX;
+        int victim = 0;
+        for (int v = 0; j >= TEX_EVICT_STEP && v < TEX_EVICT_STEP; v++) victim |= oldest[v] == slot;
+        if (victim) continue;
+        s_ge->tex_addr = s_ge->tex_mip_addr[0] = s_tex[slot].addr;
         const int n0 = s_tex_n;
         if (tex_get() == s_white_set || s_tex_n != n0) {
-            fprintf(stderr, "gpu coherence selftest [%s]: FAIL texture %08x was not found again\n", name, addr);
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL slot %d (%08x) was not found again\n", name, slot,
+                    s_tex[slot].addr);
             ok = 0;
         }
         if (s_nbatch) (void)submit_pending();
@@ -21224,6 +21395,8 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "clear-masks") == 0) return coherence_run_clear_masks();
         if (strcmp(only, "soft-shadow") == 0) return coherence_run_soft_shadow();
         if (strcmp(only, "tex-evict-bound") == 0) return coherence_run_tex_evict_bound();
+        if (strcmp(only, "tex-evict-draw") == 0) return coherence_run_tex_evict_draw();
+        if (strcmp(only, "tex-evict-submit-fail") == 0) return coherence_run_tex_evict_submit_fail();
         if (strcmp(only, "tex-evict-fail") == 0) return coherence_run_tex_evict_fail();
         if (strcmp(only, "target-evict-pending") == 0) return coherence_run_target_evict_pending();
         if (strcmp(only, "target-rekey") == 0) return coherence_run_target_rekey();
@@ -21409,9 +21582,11 @@ int gegpu_ace_af_selftest(void) {
         fprintf(stderr, "gpu ace selftest: SKIP (this device has no anisotropic filtering)\n");
         return 77;
     }
-    if (s_tex_pool_sets != 2u * MAX_TEX) {
+    /* Two sets per entry, for the cached entries and the evicted ones not yet destroyed. */
+    const uint32_t want_sets = 2u * (MAX_TEX + TEX_RETIRE_MAX);
+    if (s_tex_pool_sets != want_sets) {
         fprintf(stderr, "gpu ace selftest: FAIL texture pool has %u sets, expected %u\n",
-                s_tex_pool_sets, 2u * MAX_TEX);
+                s_tex_pool_sets, want_sets);
         return 0;
     }
     if (!coherence_run_psp_sample_points()) return 0;

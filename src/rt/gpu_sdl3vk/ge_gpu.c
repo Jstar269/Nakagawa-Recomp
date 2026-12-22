@@ -1712,7 +1712,7 @@ static int cmd_wait_slot(SubmitSlot *slot, GeGpuReplayBoundaryKind boundary) {
     return 1;
 }
 
-static int cmd_drain(GeGpuReplayBoundaryKind boundary) {
+static int cmd_drain_slots(GeGpuReplayBoundaryKind boundary) {
     if (!cmd_batch_flush()) return 0;
     VkFence fences[SUBMIT_FRAMES];
     int slots[SUBMIT_FRAMES];
@@ -1765,6 +1765,14 @@ static int cmd_drain(GeGpuReplayBoundaryKind boundary) {
     return 1;
 }
 
+/* Submit the open recording and wait for everything. Nothing is open or in flight then, so every
+ * number is over, one an abandoned recording took (cmd_abandon_recording) included. */
+static int cmd_drain(GeGpuReplayBoundaryKind boundary) {
+    if (!cmd_drain_slots(boundary)) return 0;
+    s_submit_done = s_submit_serial;
+    return 1;
+}
+
 /* Note, without waiting, the recordings whose fences have signalled (s_submit_done). The slots
  * stay as they are: cmd_wait_slot and cmd_drain still reset them. */
 static void submit_poll_done(void) {
@@ -1811,13 +1819,15 @@ static int cmd_begin_fresh(void) {
 
 /* A recording that could not be ended or submitted is dropped: nothing in it reaches the GPU.
  * The open recording is closed (s_cmd_slot, s_cmd) so no caller records into it or ends it again,
- * and s_cmd_failed stops every later recording. */
+ * and s_cmd_failed stops every later recording. It still takes the number it would have been
+ * submitted under: objects retired behind it wait for that number (tex_evict_lru, tex_xs_retire). */
 static int cmd_abandon_recording(const char *what, VkResult vr) {
     fprintf(stderr, "gegpu: %s failed: %d: the GE recording is dropped and no further GPU work is "
             "recorded this run\n", what, (int)vr);
     s_cmd_slot = NULL;
     s_cmd = VK_NULL_HANDLE;
     s_cmd_failed = 1;
+    s_submit_serial++;
     return 0;
 }
 
@@ -1863,6 +1873,17 @@ static int cmd_batch_flush(void) {
     for (unsigned i = 0; i < SR_PERF_GE_REASON_COUNT; i++)
         if (s_cmd_slot->reason_mask == (1u << i)) { reason = (SrPerfGeReason)i; break; }
     return cmd_finish_submit(reason, s_async_submit);
+}
+
+/* Wait until every recording numbered up to `serial` has finished, submitting the open one first
+ * when it is among them. Later recordings stay in flight. Returns 0 when a submit or wait failed. */
+static int cmd_wait_serial(uint64_t serial, GeGpuReplayBoundaryKind boundary) {
+    if (serial > s_submit_serial && !cmd_batch_flush()) return 0;
+    for (int i = 0; i < SUBMIT_FRAMES; i++)
+        if (s_submit[i].in_flight && s_submit[i].serial <= serial && !cmd_wait_slot(&s_submit[i], boundary))
+            return 0;
+    if (s_submit_done < serial) s_submit_done = serial;   /* `serial` may be an abandoned number, in no slot */
+    return 1;
 }
 
 /* CPU upload/readback operations and other callers of cmd_begin are boundaries. Submit
@@ -5733,12 +5754,6 @@ static void tex_entry_free(TexEnt *e) {
     tex_gl_free(e);
 }
 
-/* qsort order for tex_evict_lru: cache slots by their use stamp, oldest first. */
-static int tex_lru_order(const void *a, const void *b) {
-    const uint64_t la = s_tex[*(const int *)a].lru, lb = s_tex[*(const int *)b].lru;
-    return la < lb ? -1 : la > lb;
-}
-
 #ifdef SR_GPU_COHERENCE_SELFTEST
 /* The coherence selftest's tex-evict-fail cell: the next eviction finds the retired list full and
  * the wait for the GPU fails. */
@@ -5752,60 +5767,72 @@ static int s_selftest_tex_evict_drain_fail = 0;
  *
  * So a miss that finds the cache full takes the TEX_EVICT_STEP least recently used entries out of
  * it, and their objects wait here until every recording that may sample them has finished on the
- * GPU, as the retired scaled copies do. At most TEX_EVICT_STEP textures are destroyed per call. */
+ * GPU, as the retired scaled copies do. The list takes and gives back whole steps, so one eviction
+ * destroys at most one. */
 #define TEX_EVICT_STEP 8
-#define TEX_RETIRE_MAX (4 * TEX_EVICT_STEP)
+#define TEX_RETIRE_MAX (8 * TEX_EVICT_STEP)
 typedef struct { uint64_t after; TexEnt e; } TexRetired;
 static TexRetired s_tex_retired[TEX_RETIRE_MAX];   /* oldest first: `after` never falls */
 static int s_tex_retired_n;
 
-/* Destroy up to `max` retired textures no recording can still sample, oldest first, and return
- * how many went. Nothing waits. */
-static int tex_retire_collect(int max) {
+/* Destroy the oldest retired step, if no recording can still sample it, and return how many
+ * textures went. Nothing waits. */
+static int tex_retire_collect(void) {
     if (!s_tex_retired_n) return 0;
     submit_poll_done();
     int n = 0;
-    while (n < max && n < s_tex_retired_n && s_tex_retired[n].after <= s_submit_done)
+    while (n < TEX_EVICT_STEP && n < s_tex_retired_n && s_tex_retired[n].after <= s_submit_done)
         tex_entry_free(&s_tex_retired[n++].e);
     s_tex_retired_n -= n;
     if (n) memmove(s_tex_retired, s_tex_retired + n, (size_t)s_tex_retired_n * sizeof(s_tex_retired[0]));
     return n;
 }
 
-/* Take the TEX_EVICT_STEP least recently used entries out of the cache. The caller submits the
- * batches first, so the recordings submitted or open now are the last that can name them. Only a
- * retired list the GPU has not caught up with waits for it. Returns 0, having evicted nothing,
- * when that wait failed. */
-static int tex_evict_lru(void) {
-    const int freed = tex_retire_collect(TEX_EVICT_STEP);
-    const int full = s_tex_retired_n > TEX_RETIRE_MAX - TEX_EVICT_STEP;
+/* Room in the retired list for one more step, or 0. Only a list the GPU has not caught up with
+ * waits, and only for the recordings its oldest step needs. */
+static int tex_retire_room(void) {
+    (void)tex_retire_collect();
 #ifdef SR_GPU_COHERENCE_SELFTEST
     if (s_selftest_tex_evict_drain_fail) { s_selftest_tex_evict_drain_fail = 0; return 0; }
 #endif
-    if (full) {
-        if (!cmd_drain(GEGPU_BOUNDARY_LIFETIME)) return 0;
-        (void)tex_retire_collect(TEX_EVICT_STEP - freed);
+    if (s_tex_retired_n <= TEX_RETIRE_MAX - TEX_EVICT_STEP) return 1;
+    return cmd_wait_serial(s_tex_retired[TEX_EVICT_STEP - 1].after, GEGPU_BOUNDARY_LIFETIME) &&
+           tex_retire_collect() == TEX_EVICT_STEP;
+}
+
+/* Take the TEX_EVICT_STEP least recently used entries out of the cache. The caller submits the
+ * batches first, so the recordings submitted or open now are the last that can name them. Returns
+ * 0, having evicted nothing, when the retired list is full and the GPU's work could not be
+ * retired. */
+static int tex_evict_lru(void) {
+    if (!tex_retire_room()) return 0;
+    /* The oldest entries, oldest first (the use stamps are unique), each swap-removed: the last
+     * entry moves into its slot. */
+    int victim[TEX_EVICT_STEP], k = 0;
+    for (int i = 0; i < s_tex_n; i++) {
+        const uint64_t lru = s_tex[i].lru;
+        if (k == TEX_EVICT_STEP && lru > s_tex[victim[k - 1]].lru) continue;
+        int at = k < TEX_EVICT_STEP ? k++ : k - 1;
+        for (; at > 0 && s_tex[victim[at - 1]].lru > lru; at--) victim[at] = victim[at - 1];
+        victim[at] = i;
     }
-    /* Oldest first, each swap-removed (the last entry moves into its slot). The stamps are unique
-     * (s_texlru++), so one sort picks the victims, in the order, and leaves the array, that a
-     * minimum scan per victim would. */
-    static int order[MAX_TEX], slot_rank[MAX_TEX], rank_slot[TEX_EVICT_STEP];
-    const int k = s_tex_n < TEX_EVICT_STEP ? s_tex_n : TEX_EVICT_STEP;
-    for (int i = 0; i < s_tex_n; i++) { order[i] = i; slot_rank[i] = -1; }
-    qsort(order, (size_t)s_tex_n, sizeof(order[0]), tex_lru_order);
-    for (int r = 0; r < k; r++) { rank_slot[r] = order[r]; slot_rank[order[r]] = r; }
     for (int r = 0; r < k; r++) {
-        const int v = rank_slot[r], last = s_tex_n - 1;
+        const int v = victim[r], last = s_tex_n - 1;
         tex_shadow_release(&s_tex[v]);   /* host memory: no recording reads it */
         TexRetired *t = &s_tex_retired[s_tex_retired_n++];
         t->after = s_submit_serial + (s_cmd_slot ? 1u : 0u);   /* the open recording is submitted next */
         t->e = s_tex[v];
         s_tex[v] = s_tex[last];
-        slot_rank[v] = slot_rank[last];
-        if (slot_rank[v] >= 0) rank_slot[slot_rank[v]] = v;   /* a later victim moved into the slot */
+        for (int q = r + 1; q < k; q++)
+            if (victim[q] == last) victim[q] = v;   /* a later victim moved into the slot */
         s_tex_n--;
     }
     tex_index_rebuild();
+    /* A recording that holds back half the list goes to the GPU now, without a wait, so that it is
+     * finished by the time its step is wanted. */
+    if (s_tex_retired_n >= TEX_RETIRE_MAX / 2 &&
+        s_tex_retired[s_tex_retired_n - TEX_RETIRE_MAX / 2].after > s_submit_serial)
+        (void)cmd_batch_flush();   /* a failure is reported there, and the upload that follows fails */
     return 1;
 }
 
@@ -11150,7 +11177,7 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     readback_poll();
     tex_dump_collect();   /* the texture dump's finished files, counted (no wait; nothing when none is out) */
     tex_xs_retire_collect();   /* retired scaled copies the GPU is done with (no wait; nothing when none) */
-    (void)tex_retire_collect(TEX_EVICT_STEP);   /* and the textures evicted from the cache */
+    (void)tex_retire_collect();   /* and a step of the textures evicted from the cache */
     /* Fill keeps a canvas for each of the last two display buffers (no effect while it is off). */
     ge_wide_note_display(fbaddr);
     /* Display buffers in main RAM (movie frames, CPU-composed screens) are never
@@ -12101,8 +12128,9 @@ static void gegpu_release(void) {
     s_tex_n = 0;
     tex_left_destroy();
     tex_index_rebuild();
-    s_submit_done = s_submit_serial;   /* the device is idle: every retired texture and copy can go */
-    (void)tex_retire_collect(TEX_RETIRE_MAX);
+    for (int i = 0; i < s_tex_retired_n; i++) tex_entry_free(&s_tex_retired[i].e);
+    s_tex_retired_n = 0;
+    s_submit_done = s_submit_serial;   /* the device is idle: every retired copy can go */
     tex_xs_retire_collect();
     tex_hm_shutdown();
     if (s_glyphs_asked) {

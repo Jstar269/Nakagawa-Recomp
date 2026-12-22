@@ -1529,10 +1529,11 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # over damaged, foreign and other-driver files and with the switch off or refused. target-image-fail
 # (#3783) then runs once more under the validation layer (`--validation`): the case finds a Vulkan
 # object left in a slot, but only the layer's count of objects left at device destroy finds an
-# image a failed allocation did not free. Three cells then
+# image a failed allocation did not free. Five cells then
 # run alone, each in its own process: tex-evict-bound fills the texture cache and bounds how many
-# textures one lookup destroys, tex-evict-fail fills it and injects a failed
-# eviction drain, and submit-fail injects a failed queue submit, after which the backend records
+# textures one lookup destroys, tex-evict-draw draws with textures that are then evicted (under the
+# validation layer, which also finds any left at device destroy), tex-evict-submit-fail fails the
+# submit an eviction waits for (the same), tex-evict-fail injects a failed eviction wait, and submit-fail injects a failed queue submit, after which the backend records
 # nothing more. Last, init-fail runs gegpu_init with depth=32 and a failure injected after every
 # part is set up: the Ace report must find no part confirmed by the failed init.
 # Selected legs run under the Khronos validation layer with synchronization validation on
@@ -1824,6 +1825,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --case pipeline-clear-prewarm-retry
 	$(GPU_COHERENCE_RUN) --validation --case target-image-fail
 	$(GPU_COHERENCE_RUN) --case tex-evict-bound
+	$(GPU_COHERENCE_RUN) --validation --case tex-evict-draw
+	$(GPU_COHERENCE_RUN) --validation --case tex-evict-submit-fail
 	$(GPU_COHERENCE_RUN) --case tex-evict-fail
 	$(GPU_COHERENCE_RUN) --case submit-fail
 	$(GPU_COHERENCE_RUN) --depth 32 --init-fail
