@@ -552,16 +552,8 @@ size_t nk_overlay_host_font_bytes(const NkOverlayHost *host) {
 }
 
 NkUiPadFamily nk_overlay_host_pad_family(const NkOverlayHost *host) {
-    const NkUiInput *input;
-    NkUiPadFamily family;
-    if (host == NULL) return NK_UI_PAD_NEUTRAL;
-    input = &host->input.input;
-    family = nk_ui_input_last_family(input);
-    if (family == NK_UI_PAD_KEYBOARD) {
-        /* The keyboard was used last: name the buttons for the pad that is there. */
-        family = input->pad_count > 0u ? input->pad_families[0] : NK_UI_PAD_NEUTRAL;
-    }
-    return family;
+    /* The launcher's Controls page asks the same of its own pad (#5091). */
+    return host != NULL ? nk_ui_input_pad_family(&host->input.input) : NK_UI_PAD_NEUTRAL;
 }
 
 NkOverlayScreen nk_overlay_host_screen(const NkOverlayHost *host) {
