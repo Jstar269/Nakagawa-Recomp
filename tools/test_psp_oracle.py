@@ -5178,6 +5178,9 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-KERNEL-PARTITION-001",
                 # The 2026-12-09 (UTC) ge-transfer-mirror (#3578, boot 314, game context) run of beabf427d.
                 "PSP-GE-XFER-MIRROR-001",
+                # The 2026-12-22 (UTC) hle-io-open-cells (#2811) and cpu-edges (#3915) runs of
+                # f9cb9ff68, XMB context, three launches each on a boot of its own.
+                "PSP-HLE-IO-OPEN-001", "PSP-CPU-EDGES-001",
             },
         )
         self.assertEqual(
@@ -7387,6 +7390,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #2361: 170 records named in a literal table, k_hle_ashort_names.
         ("hle-audio-rest-short", 206, "hle_audio_rest_short", None,
          "HLE_CASE_AUDIO_REST_SHORT", "PSP-HLE-AUDIO-REST-002"),
+        # #2811: rows named in the k_hle_ioc_* tables; HleIoOpenCellsProbeTests checks them.
+        ("hle-io-open-cells", 208, "hle_io_open_cells", None,
+         "HLE_CASE_IO_OPEN_CELLS", "PSP-HLE-IO-OPEN-001"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -7602,6 +7608,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         "sceIoLseek", "sceIoLseek32", "sceIoIoctl", "sceIoMkdir",
         # hle-io-seek-edges: the async write on a read-only descriptor and its bounded poll.
         "sceIoWriteAsync", "sceIoPollAsync", "sceIoWaitAsync",
+        # hle-io-open-cells: the flash0: asynchronous seeks.
+        "sceIoLseekAsync", "sceIoLseek32Async",
         "sceNetInit", "sceNetTerm", "sceNetInetInit", "sceNetInetTerm",
         "sceNetApctlInit", "sceNetApctlTerm", "sceNetAdhocInit", "sceNetAdhocTerm",
         "sceNetAdhocctlInit", "sceNetAdhocctlTerm",
@@ -8155,6 +8163,9 @@ class HleMeasureProbeTests(unittest.TestCase):
                           # hle-io-seek-edges: its ms0: file on a setup failure, the file the
                           # RDONLY|CREAT|EXCL cell created (only when it exists), then cleanup.
                           "HLE_ISE_FILE", "HLE_ISE_MISSING", "HLE_ISE_FILE", "HLE_ISE_MISSING",
+                          # hle-io-open-cells: its ms0: file before a missing-file row, on a setup
+                          # failure and in the cleanup, then its own host0: file.
+                          "HLE_IOC_FILE", "HLE_IOC_FILE", "HLE_IOC_FILE", "HLE_IOC_HOST_FILE",
                           # hle-io-trunc: its ms0: file, then the same file again (the cell).
                           "HLE_IT_PATH", "HLE_IT_PATH"])
         issues = probe_source(self.fixture / "probe_hle_issues.c")
@@ -9508,7 +9519,7 @@ class HleIssuesProbeTests(unittest.TestCase):
             "HLE_CASE_NULL_CODE_REGISTRATION", "HLE_CASE_NULL_THREAD_INVOCATION",
             "HLE_CASE_NULL_CALLBACK_INVOCATION",
         ]
-        for macro in ["HLE_CASE_VFPU_FORMS", "HLE_CASE_INTR_CAUSE",
+        for macro in ["HLE_CASE_VFPU_FORMS", "HLE_CASE_INTR_CAUSE", "HLE_CASE_CPU_EDGES",
                       *new_macros, *reversed(macros)]:
             start = text.rindex(f"#if PSP_ORACLE_CASE == {macro}\n")
             end = text.index(f"#endif /* {macro} */", start) + len(f"#endif /* {macro} */")
@@ -9698,10 +9709,14 @@ class HleIssuesProbeTests(unittest.TestCase):
             "(uint32_t)(sceKernelGetSystemTimeLow() - t) < hold",
             "(uint32_t)(sceKernelGetSystemTimeLow() - t0) < us",
             "(uint32_t)(sceKernelGetSystemTimeLow() - base) < us",
+            "(uint32_t)(sceKernelGetSystemTimeLow() - start) < CE_COUNT_WINDOW_US",
         ]))
         for banned in ("for (;;)", "do {", "goto ", "malloc(", "sceKernelAllocPartitionMemory"):
             self.assertNotIn(banned, code)
-        bound = r"(?:\d+u?|[A-Z][A-Z0-9_]*|sizeof\(\w+\)|first \+ n && k < 16u|count && .*|n|nexec|s_end|BA_OPERANDS / n|nin|nout|nrec|last|c0|c1|nidx|ncells)"
+        bound = r"(?:\d+u?|[A-Z][A-Z0-9_]*|sizeof\(\w+\)|first \+ n && k < 16u|count && .*|count|n|nexec|s_end|BA_OPERANDS / n|nin|nout|nrec|last|c0|c1|nidx|ncells)"
+        # cpu-edges' count: a table's row count or a kernel call's word count, both constants.
+        self.assertEqual(set(re.findall(r"(?:ce_divides\(\"\w+\", \w+|ce_kernel\(\w+, &?\w+), (\w+)", code)),
+                         {"CE_DIV_ROWS", "CE_DIVU_ROWS", "7u", "1u"})
         # The one variable bound: the stored handler calls, capped at IC_TCALLS.
         self.assertIn("const uint32_t n = s_ic_tcount < IC_TCALLS ? s_ic_tcount : IC_TCALLS;", code)
         headers = [code[loop.end():_c_close(code, loop.end() - 1)]
@@ -9738,7 +9753,7 @@ class HleIssuesProbeTests(unittest.TestCase):
         helpers = {name for name, body in functions.items()
                    if self.MEASURED_CALL_RE.search(body) and "hle_step(" not in body
                    and name not in self.HANDLERS}
-        self.assertEqual(helpers, {"ic_vbl_align", "ca_snap"})
+        self.assertEqual(helpers, {"ic_vbl_align", "ca_snap", "ce_kernel"})
         event_re = re.compile(r"\bhle_step\(|\bhle_record\(|" + self.MEASURED_CALL_RE.pattern
                               + r"|\b(?:" + "|".join(sorted(helpers)) + r")\(")
         checked = 0
@@ -10028,8 +10043,8 @@ class HleIssuesProbeTests(unittest.TestCase):
 
     def test_pass_only_cases_reject_fail_and_skip_rows(self) -> None:
         helper = HleMeasureProbeTests("test_case_ids_are_registered_once_and_match_the_families")
-        for case in ("hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit",
-                     "hle-self-stop-unload", "vfpu-quad-wb"):
+        for case in ("hle-io-seek", "hle-io-seek-edges", "hle-io-open-cells", "cpu-edges",
+                     "hle-nickname-limit", "hle-self-stop-unload", "vfpu-quad-wb"):
             spec, counts = CAMPAIGN_PROBE_CASES[case]
             clean = helper._stream(case)
             self.assertTrue(parse_campaign_probe_output(helper._body(clean), case).complete)
@@ -17814,6 +17829,128 @@ class HleIoSeekMemoryStickSetupAndCleanupTests(unittest.TestCase):
         self.assertNotIn("while (", body)
 
 
+class HleIoOpenCellsProbeTests(unittest.TestCase):
+    """CASE=hle-io-open-cells (208, PSP-HLE-IO-OPEN-001) in probe_hle_measure.c (#2811)."""
+
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        probe = probe_source(fixture / "probe_hle_measure.c")
+        start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_IO_OPEN_CELLS\n")
+        cls.section = _c_code(probe[start:probe.index("#endif /* HLE_CASE_IO_OPEN_CELLS */", start)])
+
+    def test_the_streams_rows_match_the_probes_tables(self) -> None:
+        rows = [row for row, _count in parse_golden.HLE_IO_OPEN_CELLS_ROWS]
+        names = re.findall(r'\{"((?:io-open|io-ioctl|io-flash)-[a-z0-9-]+)"', self.section)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(sorted(names),
+                         sorted(row for row in rows if row.startswith(("io-open", "io-ioctl", "io-flash"))
+                                and not row.endswith(("-setup", "-cleanup"))))
+        seeks = re.findall(r'"io-seek-(ms|fat|host)-([a-z0-9-]+)"', self.section)
+        self.assertEqual(seeks, [(device, name) for name in parse_golden.HLE_IO_OPEN_SEEKS
+                                 for device in ("ms", "fat", "host")])
+
+    def test_each_rows_word_count_is_its_record_calls(self) -> None:
+        counts = dict(parse_golden.HLE_IO_OPEN_CELLS_ROWS)
+        functions = _c_functions(self.section)
+        for prefix, function in (("io-open-ms-creat", "hle_ioc_open"), ("io-open-fat-", "hle_ioc_open"),
+                                 ("io-seek-", "hle_ioc_seeks"), ("io-ioctl-", "hle_ioc_ioctl"),
+                                 ("io-write-async-", "hle_ioc_write_async"),
+                                 ("io-flash-async-", "hle_ioc_flash_seek_async"),
+                                 ("io-flash-font-", "hle_ioc_font")):
+            with self.subTest(prefix=prefix):
+                written = set(re.findall(r"hle_record\([^;]*, w, (\d+)u\);", functions[function][1]))
+                expected = {str(n) for row, n in counts.items() if row.startswith(prefix)}
+                self.assertEqual(written, expected)
+
+    def test_flash0_is_only_opened_read_only(self) -> None:
+        opens = re.findall(r"sceIoOpen\(([^;]*)\);", self.section)
+        self.assertEqual(opens, [
+            "path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777",   # hle_ioc_make
+            "path, PSP_O_RDONLY, 0777",                               # hle_ioc_intact
+            "r->path, r->flags, 0777",                                # the open rows
+            "path, PSP_O_RDONLY, 0777",                               # the seek rows
+            "path, PSP_O_RDONLY, 0777",                               # the async writes
+            "HLE_IOC_FILE, PSP_O_RDONLY, 0777",                       # the ioctl rows
+            '"flash0:/font/ltn0.pgf", PSP_O_RDONLY, 0',
+            "path, PSP_O_RDONLY, 0",                                  # the other fonts
+        ])
+        # The writer is handed only the probe's own files, and so is the async write.
+        self.assertEqual(set(re.findall(r"hle_ioc_make\((HLE\w+)\)", self.section)),
+                         {"HLE_IOC_FILE", "HLE_IOC_HOST_FILE"})
+        self.assertEqual(re.findall(r'hle_ioc_write_async\("[a-z-]+", (\w+)\);', self.section),
+                         ["HLE_IOC_FAT_FILE", "HLE_IOC_HOST_FILE"])
+        table = self.section[self.section.index("k_hle_ioc_open_rows[] = {"):]
+        self.assertNotIn("flash", table[:table.index("};")])
+
+    def test_the_setup_and_cleanup_touch_only_the_probes_directory(self) -> None:
+        body = self.section[self.section.index("static void hle_ioc_ms(void)"):]
+        body = body[:body.index("\n}\n")]
+        self.assertIn("const int made = pre >= 0 ? -1 : sceIoMkdir(HLE_IOC_DIR, 0777);", body)
+        self.assertIn("const int ready = made >= 0 && hle_ioc_make(HLE_IOC_FILE);", body)
+        self.assertRegex(body, r"if \(made >= 0\) \{\s*hle_step\([^;]*;\s*\(void\)sceIoRemove\(HLE_IOC_FILE\);"
+                               r"\s*\(void\)sceIoRmdir\(HLE_IOC_DIR\);\s*\}\s*return;")
+        self.assertIn('hle_record("io-open-ms-cleanup", post >= 0 ? "FAIL" : "PASS", 0u, w, 3u);', body)
+        self.assertNotRegex(self.section, r"\bwhile\s*\(|sceIoWaitAsync")
+
+
+class CpuEdgesProbeTests(unittest.TestCase):
+    """CASE=cpu-edges (209, PSP-CPU-EDGES-001) in probe_hle_issues.c (#3915)."""
+
+    makefile: ClassVar[str]
+    probe: ClassVar[str]
+    raw: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.probe = probe_source(fixture / "probe_hle_issues.c")
+        start = cls.probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_CPU_EDGES\n")
+        cls.raw = cls.probe[start:cls.probe.index("#endif /* HLE_CASE_CPU_EDGES */", start)]
+        cls.section = _c_code(cls.raw)
+
+    def test_route_registration_and_log(self) -> None:
+        self.assertIn("else ifeq ($(CASE),cpu-edges)\nCASE_ID = 209\n", self.makefile)
+        self.assertIn("#define HLE_CASE_CPU_EDGES 209\n", self.probe)
+        self.assertIn('#define HLE_CAMPAIGN_ID "cpu-edges"\n#define HLE_TEST_ID "PSP-CPU-EDGES-001"\n'
+                      '#define HLE_LOG "host0:/cpu_edges_log.txt"', self.probe)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "cpu-edges").name,
+                         "cpu_edges_log.txt")
+        self.assertIn("cpu-edges", parse_golden.HLE_OBSERVATION_CASES)
+
+    def test_link_gate_pins_the_imports_exactly(self) -> None:
+        start = _matched(re.search(r"^ifeq \(\$\(CASE\),cpu-edges\)\n", self.makefile, re.MULTILINE)).start()
+        block = self.makefile[start:self.makefile.index("\nendif\n", start)]
+        self.assertEqual(dict(re.findall(r"--exact-library (\w+)=([0-9A-Fx,]+)", block)), {
+            "KUBridge": "0x9060F69D",                       # kuKernelCall
+            "sceReg": "0x92E41280,0xFA8A5739",              # open and close, nothing else
+            "scePower": "0x737486F2,0xFDB5BFE9,0xBD681969",
+            "Kernel_Library": "0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B",
+        })
+        self.assertEqual(set(re.findall(r"\b(sceReg\w+)\s*\(", self.section)),
+                         {"sceRegOpenRegistry", "sceRegCloseRegistry"})
+        self.assertIn("sceRegOpenRegistry(&reg, 1, &handle)", self.section)
+
+    def test_kernel_mode_writes_only_the_interrupt_enable_word_and_restores_it(self) -> None:
+        self.assertEqual(set(re.findall(r"ce_kernel\((ce_\w+),", self.section)),
+                         {"ce_mtic", "ce_count_read"})
+        self.assertNotRegex(self.raw, r"\bmtc0\b|\beret\b|\bcache\b")
+        self.assertEqual(re.findall(r"mtic (\S+), \$0", self.raw), ["$zero", "%0"])
+
+    def test_rows_match_the_probes_tables(self) -> None:
+        rows = dict(parse_golden.CPU_EDGES_ROWS)
+        for op in ("div", "divu"):
+            table = self.section[self.section.index(f"k_ce_{op}[] = {{"):]
+            pairs = re.findall(r"\{0?x?\w+, 0?x?\w+\}", table[:table.index("};")])
+            self.assertEqual(len(pairs), sum(1 for row in rows if re.fullmatch(rf"{op}-\d\d", row)))
+        self.assertEqual(re.findall(r'ce_llsc\("([a-z-]+)"', self.section),
+                         [row for row in rows if row.startswith("llsc-")])
+
+
 class HleUtilityNoneProbeTests(unittest.TestCase):
     """CASE=hle-utility-none (140, PSP-HLE-UTILITY-NONE-001) in probe_hle_measure.c: #1386's
     utility dialog calls at NONE. The build imports no InitStart, so no dialog can open."""
@@ -23252,6 +23389,8 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-utility-attended-gamedata", "PSP-HLE-UTILITY-DIALOG-005", "NOT_RUN"),
             ("hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", "MEASURED"),
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
+            ("hle-io-open-cells", "PSP-HLE-IO-OPEN-001", "MEASURED"),
+            ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
             ("ge-depth-bounds", "PSP-GE-RASTER-004", "MEASURED"),

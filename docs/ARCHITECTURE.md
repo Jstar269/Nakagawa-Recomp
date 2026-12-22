@@ -501,7 +501,9 @@ it (`PSP-LLSC-001`, [hardware oracle index](HARDWARE_ORACLE.md#measured-to-date-
 a second `sc` after a successful one, with no new `ll`, stores and writes 1, and an `sc` to an
 address other than the one `ll` loaded also stores and writes 1, so `sc` keeps the link and
 compares no address. `tests/native/cpu_lle_selftest.c` and `src/ref/selftest.cpp` run the probe's
-three windows against those words.
+three windows against those words. `PSP-CPU-EDGES-001` measured the events: an `sc` stores and
+writes 1 after a store to the linked word or to its neighbor since the `ll`, and stores nothing and
+writes 0 after a syscall (`sceKernelGetThreadId`) or a thread switch, 8 of 8 trials each.
 
 The MIPS32 contract clears LLbit on an exception return (ERET). On the PSP every event that can
 run other code between a thread's `ll` and its `sc` -- a thread switch, an interrupt, a callback,
