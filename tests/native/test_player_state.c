@@ -38346,7 +38346,7 @@ int main(int argc, char **argv) {
         dev->settings.developer_mode = true;
         dev->active_view = VIEW_ONLINE_SETTINGS;
 
-        /* The wizard step: Welcome -> Options -> Select game, and skipping
+        /* The wizard step: Welcome -> Developer -> Select game, and skipping
            turns developer mode off. Every first run passes through it: it needs no game. */
         dev->active_view = VIEW_SETUP_WIZARD;
         dev->wizard.step = WIZARD_STEP_WELCOME;

@@ -1406,15 +1406,16 @@ typedef struct {
 typedef struct {
     const PlayerUiTitle *title;
     const char *inbox_folder; /* The destination for a missing package. */
+    bool inbox_folder_shown;  /* Developer mode: the page draws that path (#5509). */
     /* The Android inbox notice (#4498), in drawing order; NULL lines are not drawn. */
     const char *android_inbox_state;
     const char *android_inbox_plays;
     const char *android_inbox_reason;
     /* What Replace and play does (#4498); the page draws that button under it. */
     const char *android_inbox_replace;
-    /* The exported file (#4212): the page offers Choose exported file beside the inbox folder
-       line. While a copy runs, android_file_working is its one line ("... 42%") and the button
-       is not drawn. */
+    /* The exported file (#4212): the page offers Choose exported file where it has an inbox
+       folder, its path drawn or not. While a copy runs, android_file_working is its one line
+       ("... 42%") and the button is not drawn. */
     const char *android_file_working;
     size_t title_index;
     const char *achievements_status; /* the signed-in game's achievement status, or NULL */
