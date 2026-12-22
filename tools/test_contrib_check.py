@@ -2821,12 +2821,17 @@ class TestInterruptStopsTheStep(unittest.TestCase):
     DRIVER = """
         import _thread
         import pathlib
+        import signal
         import sys
         import threading
         import time
 
         sys.path.insert(0, sys.argv[1])
         import contrib_check
+
+        # A shell can start its background jobs (CI's quick test lanes) with SIGINT ignored, and
+        # their children inherit that. A gate started from a terminal has the default handler.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
 
         root = pathlib.Path(sys.argv[2])
         contrib_check.ROOT = root
