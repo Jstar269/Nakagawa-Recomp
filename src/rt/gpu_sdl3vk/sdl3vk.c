@@ -3509,6 +3509,7 @@ uint32_t sdl3vk_consume_button_pulses(void) {
 }
 void sdl3vk_analog(uint8_t *lx, uint8_t *ly) { if (lx) *lx = s_lx; if (ly) *ly = s_ly; }
 int  sdl3vk_pad_present(void) { return s_pad_present; }
+uint32_t sdl3vk_pad_in_use(void) { return s_pad ? (uint32_t)SDL_GetGamepadID(s_pad) : 0u; }
 
 uint32_t sdl3vk_take_pad_pulses(void) {
     uint32_t pulses = s_pad_pulse;
