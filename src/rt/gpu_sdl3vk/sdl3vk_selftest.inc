@@ -4881,6 +4881,57 @@ static void *pace_test_show_pass(void *cmd, void *src, int *w, int *h, const str
     return NULL;
 }
 
+/* ---- the swapchain image's fence (#4303) ------------------------------------------------------
+ * Before drawing to the image it acquired, a present waits for the submission that last drew to
+ * that image. The frame slots reuse their fences and the slot cursor moves on its own, so when the
+ * display hands the images out in another order than the slots cycle, a slot's fence can already
+ * stand for a newer submission to another image. Three slots, acquire order 0, 1, 2, 1, 0: the
+ * fourth present (slot 0, image 1) waits for the second's submission (slot 1), the last to draw
+ * image 1; the fifth (slot 1, image 0) waits for nothing, as the first present's submission, the
+ * last to draw image 0, was seen finished when slot 0 was reused. No Vulkan: the fences are
+ * stand-in handles, and each slot's reuse does the bookkeeping wait_present_frame does once its
+ * fence has signalled.
+ * MUTANT: drop the clear in present_frame_finished -- the fifth present waits for the fourth's
+ *   submission. */
+static int sdl3vk_image_fence_selftest(void) {
+    enum { SLOTS = 3, PRESENTS = 5 };
+    VkFence saved[sizeof s_swap_img_fence / sizeof s_swap_img_fence[0]];
+    memcpy(saved, s_swap_img_fence, sizeof saved);
+    const uint64_t saved_submitted = s_present_submitted, saved_completed = s_present_completed;
+    memset(s_swap_img_fence, 0, sizeof s_swap_img_fence);
+    PresentFrame slot[SLOTS];
+    memset(slot, 0, sizeof slot);
+    for (unsigned i = 0; i < SLOTS; i++) slot[i].fence = (VkFence)(uintptr_t)(0x1000u + i);
+    static const uint32_t order[PRESENTS] = { 0, 1, 2, 1, 0 };
+    static const int want[PRESENTS] = { -1, -1, -1, 1, -1 };   /* the slot waited for; -1 none */
+    int ok = 1;
+    for (unsigned k = 0; k < PRESENTS; k++) {
+        PresentFrame *f = &slot[k % SLOTS];
+        if (f->submitted) present_frame_finished(f);   /* the slot's fence has signalled */
+        const VkFence wait = present_image_claim(order[k], f);
+        int got = wait ? SLOTS : -1;
+        for (unsigned i = 0; i < SLOTS; i++)
+            if (wait && wait == slot[i].fence) got = (int)i;
+        if (got != want[k]) {
+            char waited[64];
+            if (got < 0) (void)snprintf(waited, sizeof waited, "nothing");
+            else if (got == SLOTS) (void)snprintf(waited, sizeof waited, "a fence of no slot");
+            else (void)snprintf(waited, sizeof waited, "slot %d's submission of present %llu", got,
+                                (unsigned long long)slot[got].serial);
+            fprintf(stderr, "image fence: present %u (slot %u, image %u) waited for %s; want %s\n",
+                    k + 1u, k % SLOTS, (unsigned)order[k], waited,
+                    want[k] < 0 ? "nothing" : "slot 1's submission of present 2");
+            ok = 0;
+        }
+        present_frame_submitted(f);
+    }
+    memcpy(s_swap_img_fence, saved, sizeof saved);
+    s_present_submitted = saved_submitted;
+    s_present_completed = saved_completed;
+    if (ok) printf("gpu capture selftest: image fences OK (acquire order 0, 1, 2, 1, 0 over 3 slots)\n");
+    return ok;
+}
+
 static int sdl3vk_present_pacing_selftest(void) {
     static uint32_t px[PSP_W * PSP_H];
     const uint64_t period = 16683333u;   /* one guest VBLANK, 1001/60000 s */
@@ -5398,6 +5449,12 @@ static int sdl3vk_capture_selftest_body(void) {
     /* ---- pause input claim and release mask (#1159); no Vulkan needed -------------- */
     if (!sdl3vk_pause_input_selftest()) {
         fprintf(stderr, "gpu capture selftest: pause input selftest failed\n");
+        return 1;
+    }
+
+    /* ---- the swapchain image's fence bookkeeping (#4303); no Vulkan needed --------- */
+    if (!sdl3vk_image_fence_selftest()) {
+        fprintf(stderr, "gpu capture selftest: image fence selftest failed\n");
         return 1;
     }
 
