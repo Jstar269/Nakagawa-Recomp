@@ -4941,6 +4941,7 @@ static void test_every_error_code_has_a_friendly_card(void) {
             {"PREREQUISITE_FETCH_START_FAILED", "Install failed"},
             {"DISK_WRITE_FAILED", "Install failed"},
             {"DISK_FULL", "Disk full"},
+            {"DATA_DIR_UNAVAILABLE", "Data folder needed"},
             {"PREREQUISITE_MANIFEST_INVALID", "Build tools damaged"},
             {"PREREQUISITE_BUNDLE_INVALID", "Build tools damaged"},
             {"OFFLINE_OR_NETWORK_ERROR", "Download failed"},
@@ -21455,6 +21456,45 @@ static void test_title_play_full_table_makes_room(void) {
     free(app);
 }
 
+/* #5217: a choice that still does not fit after the room is made names a full settings table,
+ * not an engine result with no name (INTERNAL_ERROR), and a title missing from the library
+ * after its add reported success names that lookup, not a library that could not be saved.
+ * Each card has its own badge. Failing before: INTERNAL_ERROR under "Player problem", and
+ * LIBRARY_WRITE_FAILED raised inline in main.c. */
+static void test_title_cards_name_only_what_was_established(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    printf("[PLAYER_STATE_TEST] Subtest: title cards name only what was established\n");
+    assert(app != NULL);
+    app->game_count = 2;
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST90081");
+    snprintf(app->games[1].disc_id, sizeof(app->games[1].disc_id), "TEST90082");
+    /* Every entry belongs to a library title, so dropping removed discs makes no room. */
+    for (int i = 0; i < MAX_LIBRARY_GAMES; i++) {
+        PlayerTitlePlay *entry = &app->settings.title_play[i];
+        memset(entry, 0, sizeof(*entry));
+        snprintf(entry->key, sizeof(entry->key), "TEST90082");
+        entry->mode = PLAYER_PLAY_AUTHENTIC;
+        entry->logic_60 = -1;
+        for (int p = 0; p < PLAYER_PART_COUNT; p++) entry->part[p] = -1;
+    }
+    app->settings.title_play_count = MAX_LIBRARY_GAMES;
+    player_app_cycle_title_play_mode(app, 0);
+    assert(strcmp(app->last_error.error_code, "TITLE_SETTINGS_FULL") == 0);
+    assert(strcmp(player_error_badge(&app->last_error), "Settings full") == 0);
+    assert(player_app_title_play_mode(app, 0) == PLAYER_PLAY_LIBRARY);    /* nothing changed */
+    assert(app->settings.title_play_count == MAX_LIBRARY_GAMES);
+
+    player_app_set_added_title_missing_error(app);
+    assert(strcmp(app->last_error.error_code, "LIBRARY_TITLE_NOT_FOUND") == 0);
+    assert(strcmp(app->last_error.title, "Game not found in library") == 0);
+    assert(strcmp(app->last_error.message,
+                  "The title could not be found in the library after adding it. Add the "
+                  "disc again from the library.") == 0);
+    assert(strcmp(player_error_badge(&app->last_error), "Game not found") == 0);
+    assert(app->last_error.return_view == VIEW_LIBRARY);
+    free(app);
+}
+
 static void test_play_mode_settings_mapping(void) {
     char sep = nk_platform_path_separator();
     char cache_root[512], root[700], path[800];
@@ -31834,6 +31874,7 @@ int main(int argc, char **argv) {
     test_play_mode_settings_mapping();
     test_play_mode_settings_malformed_enhanced();
     test_title_play_full_table_makes_room();
+    test_title_cards_name_only_what_was_established();
     test_play_mode_smooth_motion();
     test_play_mode_sas_settings();
     test_play_mode_cull_settings();

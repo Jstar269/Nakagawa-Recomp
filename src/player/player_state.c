@@ -1854,7 +1854,7 @@ static bool player_app_title_play_store(PlayerApp *app, const PlayerTitlePlay *e
                            "dropped to make room", dropped);
     }
     if (title_play_store(&app->settings, entry)) return true;
-    player_app_set_error(app, "INTERNAL_ERROR", "Setting not saved",
+    player_app_set_error(app, "TITLE_SETTINGS_FULL", "Setting not saved",
                          "Nakagawa couldn't save this game's play setting: the list of game "
                          "settings is full. Nothing was changed.",
                          "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
@@ -6779,6 +6779,13 @@ void player_app_set_library_write_error(PlayerApp *app) {
                          "Back to library", VIEW_LIBRARY);
 }
 
+void player_app_set_added_title_missing_error(PlayerApp *app) {
+    player_app_set_error(app, "LIBRARY_TITLE_NOT_FOUND", "Game not found in library",
+                         "The title could not be found in the library after adding it. Add the "
+                         "disc again from the library.",
+                         "Back to library", VIEW_LIBRARY);
+}
+
 void player_app_set_link_open_error(PlayerApp *app, const char *url, const char *reason) {
     PlayerView back;
     if (!app) return;
@@ -6913,6 +6920,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"TEXTURE_PACK_REFUSED", "Texture pack refused"},
     {"PACKAGE_REBUILD_NOT_INCOMPATIBLE", "Rebuild not needed"},
     {"LIBRARY_WRITE_FAILED", "Library not saved"},
+    {"LIBRARY_TITLE_NOT_FOUND", "Game not found"},
     {"FOLDER_OPEN_FAILED", "Folder not opened"},
     {"LINK_OPEN_FAILED", "Link not opened"},
     {"ISO_CORRUPT", "Disc image problem"},
@@ -6943,9 +6951,10 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"FACTORY_RESET_BUSY", "Reset waiting"},
     {"FACTORY_RESET_FAILED", "Reset stopped"},
     {"FACTORY_RESET_UNVERIFIED_ROOT", "Reset refused"},
-    /* A defect in the player (docs/FAILURE_CODES.md), such as a full per-game play
-       table: whichever operation raised it, the badge does not guess its subject. */
+    /* A defect in the player (docs/FAILURE_CODES.md): whichever operation raised it, the
+       badge does not guess its subject. */
     {"INTERNAL_ERROR", "Player problem"},
+    {"TITLE_SETTINGS_FULL", "Settings full"},
     /* The build tools download's own codes (tools/nk_core/prereq_fetcher.py). */
     {"DISK_FULL", "Disk full"},
     {"OFFLINE_OR_NETWORK_ERROR", "Download failed"},
