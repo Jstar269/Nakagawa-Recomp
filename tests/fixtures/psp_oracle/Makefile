@@ -271,6 +271,10 @@ CASE_ID = 162
 # open-flag and async-write cells on a probe-owned file (probe_hle_measure.c, PSP-HLE-IO-SEEK-002).
 else ifeq ($(CASE),hle-io-seek-edges)
 CASE_ID = 186
+# 208: #2811's cells those two left open: ms0:/fatms0: open flags, seeks past 4 GiB off flash0:,
+# flash0: async seeks and other fonts, ioctl forms (probe_hle_measure.c, PSP-HLE-IO-OPEN-001).
+else ifeq ($(CASE),hle-io-open-cells)
+CASE_ID = 208
 # 164: W-NET-1's nickname limit: owner_name key info and the system-parameter string length
 # refusals, read-only (probe_hle_measure.c, PSP-HLE-NICKNAME-001).
 else ifeq ($(CASE),hle-nickname-limit)
@@ -473,6 +477,10 @@ CASE_ID = 135
 # interrupt-enable word read in kernel mode across a suspended VBLANK.
 else ifeq ($(CASE),intr-cause)
 CASE_ID = 120
+# 209: #3915's CPU edges (probe_hle_issues.c): div/divu, ll/sc across events, mtic, Count rate
+# and sceRegCloseRegistry on a closed or forged handle.
+else ifeq ($(CASE),cpu-edges)
+CASE_ID = 209
 # 124: the module_start thread cell (probe_module_start.c): does the kernel delete the thread
 # that ran module_start, and free its stack, once module_start returns.
 else ifeq ($(CASE),module-start)
@@ -773,6 +781,9 @@ OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-io-seek-edges)
 TARGET = $(BUILD_DIR)/hle_io_seek_edges
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-io-open-cells)
+TARGET = $(BUILD_DIR)/hle_io_open_cells
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-nickname-limit)
 TARGET = $(BUILD_DIR)/hle_nickname_limit
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
@@ -790,6 +801,9 @@ TARGET = $(BUILD_DIR)/vfpu_forms
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),intr-cause)
 TARGET = $(BUILD_DIR)/intr_cause
+OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),cpu-edges)
+TARGET = $(BUILD_DIR)/cpu_edges
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),vfpu-funnel)
 TARGET = $(BUILD_DIR)/vfpu_funnel
@@ -1120,6 +1134,16 @@ ifeq ($(CASE),intr-cause)
 LIBS += -lpspkubridge
 USER_MODE_IMPORT_GATE_ARGS += --exact-library KUBridge=0x9060F69D
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceDisplay=0x984C27E7,0x9C6EAAD7
+USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library SystemCtrlForUser
+endif
+# cpu-edges: kuKernelCall, the registry's open and close only, the clock set and its two getters,
+# and from Kernel_Library the same four calls as intr-cause.
+ifeq ($(CASE),cpu-edges)
+LIBS += -lpspkubridge -lpspreg -lpsppower
+USER_MODE_IMPORT_GATE_ARGS += --exact-library KUBridge=0x9060F69D
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceReg=0x92E41280,0xFA8A5739
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
 USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library SystemCtrlForUser
 endif
