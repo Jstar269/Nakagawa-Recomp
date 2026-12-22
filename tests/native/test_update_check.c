@@ -3946,7 +3946,7 @@ static bool closed_streams_install(const char *archive, const char *target, cons
     return ok;
 }
 
-#define UNPACK_YOURSELF ". Unpack the archive yourself."
+#define UNPACK_YOURSELF ". You can also unpack the archive yourself."
 static bool ends_with(const char *text, const char *end) {
     size_t length = strlen(text), tail = strlen(end);
     return length >= tail && strcmp(text + length - tail, end) == 0;
@@ -4022,12 +4022,12 @@ static void test_linux_install_findings(void) {
     assert(fclose(file) == 0);
     no_log_ok = !install_fixture(archive, target, NULL, &error) &&
                 strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0 &&
-                strstr(error.message, "This system's tar stopped with code ") != NULL &&
-                strstr(error.message, "while unpacking. Unpack the archive yourself.") != NULL &&
-                strstr(error.message, "output") == NULL;
+                strstr(error.message, "Couldn't unpack the new version (tar stopped with code ") != NULL &&
+                strstr(error.message, "). You can also unpack the archive yourself.") != NULL &&
+                strstr(error.message, "details") == NULL;
     no_log_ok = !install_fixture(archive, target, "", &error) &&
-                strstr(error.message, "while unpacking. Unpack the archive yourself.") != NULL &&
-                strstr(error.message, "output") == NULL && no_log_ok;
+                strstr(error.message, "). You can also unpack the archive yourself.") != NULL &&
+                strstr(error.message, "details") == NULL && no_log_ok;
     no_log_ok = !install_fixture(archive, target, log, &error) &&
                 strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0 &&
                 strstr(error.message, log) != NULL && nk_platform_file_exists(log) &&
