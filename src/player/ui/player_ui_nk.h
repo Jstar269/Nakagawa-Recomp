@@ -117,6 +117,7 @@ typedef enum {
     PLAYER_UI_ACTION_KEEP_JOB,
     PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB,
     PLAYER_UI_ACTION_LEAVE_BUILD,      /* the package is written: back to the library */
+    PLAYER_UI_ACTION_BUILD_DETAILS,    /* a written build's output lines: show or hide them */
     PLAYER_UI_ACTION_PREREQ_ACCEPT,    /* download the listed build tools */
     PLAYER_UI_ACTION_PREREQ_CANCEL,
     PLAYER_UI_ACTION_ERROR_RECOVER,    /* the error card's recovery action */
@@ -1319,7 +1320,9 @@ typedef struct {
     const char *title_line;        /* "Game name (DISC-ID)" */
     int stage;
     bool asking_cancel;
-    bool built;                    /* written; being checked before PLAY */
+    bool built;                    /* the package is written */
+    bool checking;                 /* built: its check before PLAY has not ended */
+    bool details;                  /* built: the output lines show, not just that compiling ended */
     float fraction;                /* compiled share of the parts, -1 when unknown */
     const char *notice;            /* compile-stage "other apps may feel slower" note */
     /* "Build speed: Balanced. 6 parts at a time, ..." while building, or NULL */
@@ -1482,6 +1485,7 @@ enum {
     PLAYER_UI_ID_BUILD_ACTION = 0x4001u,
     PLAYER_UI_ID_JOB_KEEP = 0x4002u,
     PLAYER_UI_ID_JOB_CANCEL = 0x4003u,
+    PLAYER_UI_ID_BUILD_DETAILS = 0x4004u,
     PLAYER_UI_ID_PREREQ_ACCEPT = 0x4101u,
     PLAYER_UI_ID_PREREQ_CANCEL = 0x4102u,
     PLAYER_UI_ID_ERROR_RECOVER = 0x4201u,
@@ -2236,6 +2240,9 @@ int player_ui_nk_test_route(const PlayerUiNk *player);
 /* Test only: what the last frame's build screen drew: 1 a written package
    ("Package built", Back to library), 0 a build running, -1 no build screen. */
 int player_ui_nk_test_build_built(const PlayerUiNk *player);
+/* The same for whether that card said the build is being checked, and showed its lines. */
+int player_ui_nk_test_build_checking(const PlayerUiNk *player);
+int player_ui_nk_test_build_details(const PlayerUiNk *player);
 /* Test only: the control the next UI focuses, or 0. */
 unsigned player_ui_nk_test_focus(const PlayerUiNk *player);
 /* Test only: where that control is by the last layout, in logical px; false when nothing
