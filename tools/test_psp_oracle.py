@@ -4034,9 +4034,8 @@ class PspOracleBuildRouteTests(unittest.TestCase):
             self.makefile,
             re.MULTILINE,
         )
-        # Sequential probe.c and HLE cases use distinct numbered ranges. The count and
-        # the id set are exact: a probe PR bumps both, and an accidental removal fails here.
-        self.assertEqual(len(routes), 184)
+        # Sequential probe.c and HLE cases use distinct numbered ranges. The id set is exact: a
+        # probe PR extends it, and an accidental removal fails here.
         names = [name for name, _ in routes]
         ids = [int(case_id) for _, case_id in routes]
         self.assertEqual(len(names), len(set(names)))
@@ -16703,6 +16702,29 @@ class KernelSemanticsProbeTests(unittest.TestCase):
         self.assertEqual(_campaign_completeness_contract("kernel-semantics"),
                          "strict-golden-sequence")
         self.assertNotIn("kernel-semantics", CAMPAIGN_QUEUE_CASES)
+
+    def test_partition_frag_contracts_match_the_records_the_probe_writes(self) -> None:
+        """Cases 202 and 203 (#4050): the registered stream has each row the run function writes,
+        in its order, with the out-word count of that row's hle_record calls."""
+        for case, test_id, run, free_sizes in (
+            ("partition-frag", "PSP-KERNEL-PARTITION-002", "pf_run", "pf_free_sizes"),
+            ("partition-high-frag", "PSP-KERNEL-PARTITION-003", "pf3_run", "pf3_free_sizes"),
+        ):
+            with self.subTest(case=case):
+                spec, counts = CAMPAIGN_PROBE_CASES[case]
+                self.assertEqual(spec.test_id, test_id)
+                self.assertEqual(_campaign_completeness_contract(case), "strict-golden-sequence")
+                functions = _c_functions(_c_code(self.probe))
+                written: dict[str, set[int]] = {}
+                for name, args in re.findall(r"\b(pf3?_\w+)\(([^;]*)\);", functions[run][1]):
+                    body = functions[name][1]
+                    if name == free_sizes:
+                        body = body.replace("case_id", args.split(",")[0].strip())
+                    for row, words in re.findall(
+                            r'hle_record\("([\w-]+)",[^;]*, out, (\d+)\);', body):
+                        written.setdefault(row, set()).add(int(words))
+                self.assertEqual(tuple(written), spec.semantic_cases)
+                self.assertEqual(written, {row: {counts[row]} for row in spec.semantic_cases})
 
     def test_writer_round_trip_and_lifecycle_are_the_hle_issues_copies(self) -> None:
         shared = self.issues[self.issues.index("#define HLE_SENTINEL 0xA5A5A5A5u\n"):

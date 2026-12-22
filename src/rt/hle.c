@@ -772,7 +772,7 @@ int partition_high_modelled(void) {
  * highest free block below it that does, carved from that block's top. This applies the
  * PSP_SMEM_High rule (sched.c stack_range_alloc, PSP-THREAD-K0-001, measured on a block freed at the
  * partition's top) to the blocks freed below the bump pointer: the highest free range that holds the
- * block, at its top (PSP-KERNEL-PARTITION-002 and -003, measured with several free ranges). The
+ * block, at its top (PSP-KERNEL-PARTITION-003, measured with several free ranges). The
  * carved range leaves the free list, so no Low request reuses it, and partition_hole_release gives
  * it back. Where the highest placement cannot be taken the request fails rather than going lower. */
 static int partition_high_block_overlaps(uint32_t base, uint32_t end) {
