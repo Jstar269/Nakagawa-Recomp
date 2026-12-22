@@ -273,6 +273,16 @@ static void test_binding_words_follow_the_pad(void) {
             assert(strcmp(words, cases[c].words[names]) == 0);
         }
     }
+    /* A stick direction on a control, and the stick itself. */
+    static const char *const axes[] = {"Left stick X +", "Left stick Y +", "Right stick X +",
+                                       "Right stick Y +"};
+    for (int axis = NK_HOST_AXIS_LEFTX; axis <= NK_HOST_AXIS_RIGHTY; axis++) {
+        bind->primary = (NkBindingSource){NK_BINDING_HOST_AXIS_POS, axis, 0};
+        input_settings_format_binding(&state, INPUT_CONTROL_BTN_SELECT, words, sizeof(words));
+        assert(strcmp(words, axes[axis - NK_HOST_AXIS_LEFTX]) == 0);
+    }
+    input_settings_format_binding(&state, INPUT_CONTROL_ANALOG_STICK, words, sizeof(words));
+    assert(strncmp(words, "Left stick (DZ: ", 16) == 0);
     /* The default L and R, two inputs each, in the pad's words. */
     input_settings_init(&state);
     input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
@@ -1728,7 +1738,18 @@ static void test_stick_keys_and_saving(void) {
     }
     assert(!input_settings_control_has_keys(INPUT_CONTROL_ANALOG_STICK));
     assert(!input_settings_start_capture(&state, INPUT_CONTROL_STICK_UP));
-    assert(strcmp(input_settings_control_name(INPUT_CONTROL_STICK_RIGHT), "Stick right") == 0);
+    {
+        /* Every control's name, in the pause menu's sentence case. */
+        static const char *const names[] = {
+            "Select", "Start", "D-pad up", "D-pad right", "D-pad down", "D-pad left",
+            "L trigger (L1)", "R trigger (R1)", "Triangle", "Circle", "Cross", "Square",
+            "Home", "Hold", "Analog stick", "Stick up", "Stick down", "Stick left", "Stick right"
+        };
+        assert(sizeof(names) / sizeof(names[0]) == INPUT_CONTROL_TOTAL_COUNT);
+        for (int i = 0; i < INPUT_CONTROL_TOTAL_COUNT; ++i) {
+            assert(strcmp(input_settings_control_name(i), names[i]) == 0);
+        }
+    }
 
     /* On the keyboard a stick key is captured like a button's, and a key a button uses
      * swaps with it. Nothing is written while the wait runs; the change is written
