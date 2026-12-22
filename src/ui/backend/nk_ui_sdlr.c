@@ -205,6 +205,7 @@ struct NkUiSdlr {
     bool waves_valid;
     NkUiWavesCommand waves_last;
     NkUiSdlrImageEntry images[NK_UI_SDLR_IMAGE_CACHE];
+    SDL_FColor *outside;       /* 2.0 throughout, one for each vertex (nk_ui_sdlr_box) */
     uint64_t render_count;
     const NkUiPixelRect *area; /* the part of the target being drawn, NULL for all of it */
     NkUiSdlrKept *kept;        /* what a kept target shows (nk_ui_sdlr_render_changes) */
@@ -749,6 +750,7 @@ void nk_ui_sdlr_destroy(NkUiSdlr *r) {
     free(r->entries);
     free(r->table);
     free(r->colors);
+    free(r->outside);
     free(r->glyphs);
     free(r->quad_vertices);
     free(r->quad_indices);
@@ -1126,7 +1128,8 @@ static bool nk_ui_sdlr_draw_triangles(NkUiSdlr *r, const NkUiDrawList *list,
     return SDL_RenderGeometryRaw(r->renderer, NULL,
                                  &list->v[0].x, (int)sizeof(NkUiVertex),
                                  r->colors, (int)sizeof(SDL_FColor),
-                                 r->software ? NULL : &list->v[0].u, (int)sizeof(NkUiVertex),
+                                 r->software ? &r->outside[0].r : &list->v[0].u,
+                                 r->software ? (int)sizeof(SDL_FColor) : (int)sizeof(NkUiVertex),
                                  (int)list->nv, list->idx + first, (int)count,
                                  (int)sizeof(uint32_t));
 }
@@ -1137,7 +1140,10 @@ static bool nk_ui_sdlr_draw_triangles(NkUiSdlr *r, const NkUiDrawList *list,
    multiplied by their alpha again. And it looks for boxes with the wrong stride in the texture
    coordinates, so whether it finds one depends on unrelated vertices (SDL 3.4.18,
    SDL_SW_RenderGeometryRaw; #5474). The same shape so came out darker in some lists than in
-   others. Boxes are drawn here instead, in the blend mode set, and SDL never meets one. */
+   others. A command that is a box is drawn here instead, in the blend mode set. SDL finds none in
+   the rest, such as in a thin corner: it takes a box only when its texture coordinates are 0 to 1,
+   and the ones it gets (NkUiSdlr.outside) are all 2. It uses them for nothing else, as there is no
+   texture, and reads the same ones with either stride. */
 static bool nk_ui_sdlr_box(const NkUiDrawList *list, const NkUiDrawCmd *cmd, SDL_FRect *box) {
     const uint32_t *idx = list->idx + cmd->first;
     const NkUiVertex *a;
@@ -1184,6 +1190,15 @@ static bool nk_ui_sdlr_begin(NkUiSdlr *r, const NkUiDrawList *list) {
             return false;
         }
         r->colors = grown;
+        grown = (SDL_FColor *)realloc(r->outside, list->nv * sizeof(*grown));
+        if (grown == NULL) {
+            return false;
+        }
+        r->outside = grown;
+        for (i = 0; i < list->nv; ++i) {
+            const SDL_FColor two = {2.0f, 2.0f, 2.0f, 2.0f};
+            r->outside[i] = two;
+        }
         r->color_capacity = list->nv;
     }
     for (i = 0; i < list->nv; ++i) {

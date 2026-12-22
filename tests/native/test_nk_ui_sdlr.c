@@ -999,6 +999,59 @@ static int test_translucent_boxes_keep_their_colour(void) {
     return 1;
 }
 
+static int test_soft_edges_keep_their_colour(void) {
+    /* One colour on an empty target: a soft edge is that colour times its own alpha, whatever the
+       radius, width and scale. In the corners of thin borders SDL's software renderer found
+       boxes, and drew the edges after one with their alpha applied twice, and with gaps. */
+    static const float densities[] = {1.0f, 1.5f, 2.0f, 2.625f};
+    Target target;
+    NkUiSdlr *backend;
+    size_t d;
+    int radius;
+    int width;
+    CHECK(target_open(&target, 200, 96), "open a render target");
+    backend = nk_ui_sdlr_create(target.renderer, NULL);
+    CHECK(backend != NULL, "create the backend");
+    for (d = 0; d < sizeof(densities) / sizeof(densities[0]); ++d) {
+        for (radius = 1; radius <= 14; ++radius) {
+            for (width = 0; width <= 4; ++width) {   /* 0: a filled rectangle */
+                const float corners[4] = {(float)radius, (float)radius, (float)radius, (float)radius};
+                const NkUiRect rect = {3.0f, 3.0f, 60.0f, 30.0f};
+                NkUiDrawBuffer buffer;
+                bool added;
+                int x;
+                int y;
+                memset(&buffer, 0, sizeof(buffer));
+                added = width == 0 ? nk_ui_draw_add_rect(&buffer, rect, densities[d], (float)radius,
+                                                         0xFFFFFFFFu, 1u)
+                                   : nk_ui_draw_add_border_corners(&buffer, rect, densities[d],
+                                                                   (float)width, corners,
+                                                                   0xFFFFFFFFu, 1u);
+                CHECK(added, "queue a rounded shape");
+                target_clear(&target, 0u);
+                CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render it");
+                for (y = 0; y < target.surface->h; ++y) {
+                    for (x = 0; x < target.surface->w; ++x) {
+                        const uint32_t p = target_pixel(&target, x, y);
+                        const int alpha = (int)(p & 0xFFu);
+                        const int shade = (int)(p >> 24);
+                        if (shade - alpha > 3 || alpha - shade > 3) {
+                            printf("FAIL scale %.3f radius %d width %d: pixel %d,%d is %08x\n",
+                                   (double)densities[d], radius, width, x, y, p);
+                            ++g_failures;
+                            return 0;
+                        }
+                    }
+                }
+                nk_ui_draw_buffer_destroy(&buffer);
+            }
+        }
+    }
+    nk_ui_sdlr_destroy(backend);
+    target_close(&target);
+    return 1;
+}
+
 /* ---- a kept target (#5041) ---- */
 
 typedef struct {
@@ -2093,6 +2146,7 @@ int main(void) {
     RUN(test_unbalanced_scissor_end_is_malformed);
     RUN(test_geometry_failure_fails_the_render);
     RUN(test_translucent_boxes_keep_their_colour);
+    RUN(test_soft_edges_keep_their_colour);
     RUN(test_changes_leave_the_pixels_of_a_whole_draw);
 #undef RUN
     nk_ui_ttf_destroy(g_ttf);
