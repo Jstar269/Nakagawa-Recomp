@@ -1785,6 +1785,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     }
     model.saves_folder = player->settings_saves;
     model.online_news = app->settings.online_news;
+    model.news_available = app->news_available;
     model.online_reports = app->settings.online_reports;
     model.developer_mode = app->settings.developer_mode;
     {
@@ -6771,7 +6772,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.build_commit = NK_PLAYER_BUILD_COMMIT;
         model.data_root_line = player->data_root_line;
         model.love_all = player_app_has_theme_unlock(app, LAUNCHER_THEME_UNLOCK_WAVE);
-        model.news_on = app->settings.online_news;
+        /* Stored On in a build that cannot fetch the news shows no card (#5061). */
+        model.news_on = app->settings.online_news && app->news_available;
         model.news_state = app->news_state;
         model.news_feed = &app->news_feed;
         model.news_error = app->news_error;

@@ -513,6 +513,9 @@ static const char *g_build_cache_notice = NULL;
 static const char *g_online_play_note = NULL;
 /* The server picker with Online play off (#1139): no list, and its line saying so. */
 static bool g_online_play_picker_off = false;
+/* Show news (#5061): a build with no news transport, and one where Show news is stored On. */
+static bool g_news_unavailable = false;
+static bool g_news_stored_on = false;
 
 /* The check rows player_state.c gives a disc, in its words (#1302). */
 static const PlayerUiCheckRow k_disc_rows_ready[] = {
@@ -817,6 +820,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
        build that cannot, with both settings Off, shows only Developer mode and Nickname. */
     settings.discord_available = which == FLOW_SETTINGS_ONLINE;
     settings.discord_presence = which == FLOW_SETTINGS_ONLINE_DISCORD_ON;
+    settings.news_available = !g_news_unavailable;
+    settings.online_news = g_news_stored_on;
     settings.download_cover_art = false;
     settings.cheats = false;
     settings.shared_cache_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "42.5 MB";
@@ -1519,7 +1524,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             about.news_feed = which == FLOW_ABOUT_NEWS_READY ? &feed : &empty_feed;
         } else if (which == FLOW_ABOUT_NEWS_FAILED) {
             about.news_state = NK_NEWS_FAILED;
-            about.news_error = "Couldn't load the news. Try Refresh later.";
+            about.news_error = NK_UI_STR(ABOUT_NEWS_FAILED);
         } else if (which == FLOW_ABOUT_NEWS_LOADING) {
             about.news_state = NK_NEWS_LOADING;
         }
@@ -5939,6 +5944,7 @@ static void test_settings_pages(void) {
             six.online_play_row_value = "On (socom.cc)";
             six.download_cover_art = true;
             six.online_news = true;
+            six.news_available = true;
             six.logical_width = 1280.0f;
             six.logical_height = 800.0f;
             for (int frame = 0; frame < 2; ++frame) {
@@ -11062,6 +11068,7 @@ static void test_online_page_on_state_and_lead(void) {
         memset(&model, 0, sizeof(model));
         model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
         model.nickname = "Player";
+        model.news_available = true;
         model.online_play = true;
         model.online_play_server = long_host ? k_long_host : "socom.cc";
         (void)snprintf(value, sizeof value, "On (%s)", model.online_play_server);
@@ -11242,6 +11249,7 @@ static bool online_page_host_on_button(NkHostKind host, const char *server, cons
     model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
     model.host = host;
     model.nickname = "Player";
+    model.news_available = true;
     model.online_play = true;
     model.online_play_server = server;
     (void)snprintf(value, sizeof value, "On (%s)", server);
@@ -11497,10 +11505,11 @@ static void test_news_card(void) {
     const char *const ready[] = {"NEWS", "2026-12-18", "2026-12-17", "2026-12-16",
                                  "TitleEnd", "BodyEnd", "READ MORE", "REFRESH"};
     const char *const loading[] = {"NEWS", "Loading news.", "REFRESH"};
-    const char *const failed[] = {"NEWS", "Couldn't load the news.", "later.", "REFRESH"};
+    const char *const failed[] = {"NEWS", "Couldn't load the news.", "REFRESH"};
     const char *const empty[] = {"NEWS", "No news right now.", "REFRESH"};
-    const char *const consent[] = {"SHOW NEWS: OFF", "Reads news from",
-                                   "raw.githubusercontent.com", "sent."};
+    /* The switch's sentence, then its details line naming the one host it contacts. */
+    const char *const consent[] = {"SHOW NEWS: OFF", "Nakagawa Recomp!", "Reads the news from",
+                                   "raw.githubusercontent.com."};
     const int saved = g_flow_text_size_pct;
 
     for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
@@ -11557,6 +11566,48 @@ static void test_news_card(void) {
         CHECK(activate_flow_button(PLAYER_UI_ID_ABOUT_NEWS_REFRESH,
                                    FLOW_ABOUT_NEWS_LOADING).kind == PLAYER_UI_ACTION_NONE,
               "Refresh is disabled while the feed loads");
+        CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_ABOUT_NEWS_REFRESH,
+                                                  FLOW_ABOUT_NEWS_FAILED),
+                             PLAYER_UI_SETTINGS_REFRESH_NEWS),
+              "Refresh asks again after the news could not be loaded");
+    }
+    {
+        /* #5061: a build that cannot fetch the news does not offer Show news. Stored On, the row
+           stays so it can be turned off, and says why it does nothing. */
+        static char dump[262144];
+        NkUi *ui = NULL;
+        g_news_unavailable = true;
+        CHECK(!flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "SHOW NEWS") &&
+                  activate_flow_button(PLAYER_UI_ID_SETTINGS_NEWS, FLOW_SETTINGS_ONLINE).kind ==
+                      PLAYER_UI_ACTION_NONE &&
+                  flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "CHEATS: OFF"),
+              "a build with no news transport hides the Show news row");
+        (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui);
+        if (ui != NULL) {
+            for (int step = 0; step < 6; ++step) {
+                push_nav(ui, NK_UI_DIR_DOWN);
+                nk_ui_begin(ui, 0.0);
+                (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE);
+                (void)nk_ui_end(ui);
+            }
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_SETTINGS_CHEATS,
+                  "Down from Download cover art goes to Cheats when Show news is hidden");
+            nk_ui_destroy(ui);
+        }
+        g_news_stored_on = true;
+        ui = NULL;
+        CHECK(flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui) != NULL && ui != NULL &&
+                  nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+                  strstr(dump, "\"SHOW NEWS: ON\"") != NULL &&
+                  dump_says(dump, NK_UI_STR(SETTINGS_SHOW_NEWS_STORED_ON)) &&
+                  strstr(dump, "raw.githubusercontent.com") == NULL,
+              "stored On in a build with no news transport, Show news stays and says it can't load");
+        if (ui != NULL) nk_ui_destroy(ui);
+        CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_NEWS, FLOW_SETTINGS_ONLINE),
+                             PLAYER_UI_SETTINGS_TOGGLE_NEWS),
+              "the stored-On Show news row can be turned off");
+        g_news_stored_on = false;
+        g_news_unavailable = false;
     }
 }
 

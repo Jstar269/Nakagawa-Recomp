@@ -2249,13 +2249,19 @@ static int SDLCALL player_news_thread(void *context) {
 }
 
 static void player_news_failed(PlayerApp *app, NkNewsStatus status) {
+    /* A failed Refresh shows no older headlines under its error line (#5061). */
+    memset(&app->news_feed, 0, sizeof(app->news_feed));
     app->news_state = NK_NEWS_FAILED;
     SDL_strlcpy(app->news_error, NK_UI_STR(ABOUT_NEWS_FAILED), sizeof(app->news_error));
     player_dev_log_add(app, "news", "%s", nk_news_status_name(status));
 }
 
 static void player_news_start(PlayerApp *app) {
-    if (!app->settings.online_news || app->news_state != NK_NEWS_IDLE || app->news_job) return;
+    /* A build with no transport makes no request and logs no unreachable network (#5061). */
+    if (!app->news_available || !app->settings.online_news || app->news_state != NK_NEWS_IDLE ||
+        app->news_job) {
+        return;
+    }
     PlayerNewsJob *job = calloc(1, sizeof(*job));
     SDL_Thread *thread = NULL;
     if (job) {
@@ -8011,6 +8017,8 @@ static void player_note_data_layout(PlayerApp *app) {
 static void player_run_init(PlayerRun *run) {
     memset(run, 0, sizeof(*run));
     player_app_init(&run->app);
+    run->app.news_available = player_ui_test_news_transport() != NULL ||
+                              package_builder_native_transport() != NULL;
     snprintf(run->app.player_version, sizeof(run->app.player_version), "%s", NK_PLAYER_VERSION);
     player_note_data_layout(&run->app);
     const char *executable_directory = SDL_GetBasePath();
