@@ -192,10 +192,10 @@ PLAYER_NOT_CODES = {
     "LICENSE",
     # single words. Keyboard keys, gamepad buttons and labels, and the UI test harness's tokens
     "ALT", "BACK", "BACKSPACE", "BKSP", "CLOSE", "CREATE", "CTRL", "DEL", "DOWN", "EAST", "END",
-    "ESCAPE", "EXTRA", "F1", "F12", "GUIDE", "HOME", "INS", "L1", "L2", "L3", "LB", "LEFT", "LS",
-    "LT", "NONE", "NORTH", "P1", "P2", "P3", "P4", "PAGEDOWN", "PAGEUP", "QUIT", "R1", "R2", "R3",
-    "RB", "RETURN", "RIGHT", "RS", "RT", "SHIFT", "SLASH", "SOUTH", "SPACE", "START", "TAB", "TOUCH",
-    "UP", "VIEW", "WEST", "ZL", "ZR",
+    "ESCAPE", "EXTRA", "F1", "F11", "F12", "GUIDE", "HOME", "INS", "L1", "L2", "L3", "LB", "LEFT",
+    "LS", "LT", "NONE", "NORTH", "P1", "P2", "P3", "P4", "PAGEDOWN", "PAGEUP", "QUIT", "R1", "R2",
+    "R3", "RB", "RETURN", "RIGHT", "RS", "RT", "SHIFT", "SLASH", "SOUTH", "SPACE", "START", "TAB",
+    "TOUCH", "UP", "VIEW", "WEST", "ZL", "ZR",
     # preflight check names
     "EXECUTABLE", "EXPERIMENTAL",
     # runtime-package and cover-art status words, a disc check's result and the package

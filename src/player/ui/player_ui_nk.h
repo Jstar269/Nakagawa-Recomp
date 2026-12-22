@@ -49,7 +49,8 @@ typedef enum {
     PLAYER_UI_ROUTE_QUEUE = 10,    /* the build queue: its order, Remove, Resume */
     PLAYER_UI_ROUTE_LOVE_ALL = 11, /* the hidden credits (launcher_secret.h) */
     PLAYER_UI_ROUTE_CHEATS = 12,   /* a title's cheats: each one on or off (#2639) */
-    PLAYER_UI_ROUTE_ANDROID = 13   /* a title's Build for Android (#3956, Experimental) */
+    PLAYER_UI_ROUTE_ANDROID = 13,  /* a title's Build for Android (#3956, Experimental) */
+    PLAYER_UI_ROUTE_LEAVE = 14     /* Back at the library: leave full screen or quit (#5343) */
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
@@ -117,6 +118,7 @@ typedef enum {
     PLAYER_UI_ACTION_KEEP_JOB,
     PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB,
     PLAYER_UI_ACTION_LEAVE_BUILD,      /* the package is written: back to the library */
+    PLAYER_UI_ACTION_BUILD_DETAILS,    /* a written build's output lines: show or hide them */
     PLAYER_UI_ACTION_PREREQ_ACCEPT,    /* download the listed build tools */
     PLAYER_UI_ACTION_PREREQ_CANCEL,
     PLAYER_UI_ACTION_ERROR_RECOVER,    /* the error card's recovery action */
@@ -181,6 +183,8 @@ typedef enum {
     PLAYER_UI_ACTION_ACE_NOT_NOW,
     PLAYER_UI_ACTION_HIDE_FONT_NOTE,    /* the title page's font note: Hide, for .title_index's game */
     PLAYER_UI_ACTION_OPEN_LOVE_ALL,     /* About's Love All: the hidden credits */
+    PLAYER_UI_ACTION_LEAVE_FULL_SCREEN, /* the library's Back question (#5343): */
+    PLAYER_UI_ACTION_QUIT,              /* the launcher to a window, or closed */
     PLAYER_UI_ACTION_CANCEL_SAVES_MOVE, /* the start card's Cancel while the saves move (#2744) */
     PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
     PLAYER_UI_ACTION_ANDROID,           /* a Build for Android dialog control; .primary carries
@@ -1319,7 +1323,9 @@ typedef struct {
     const char *title_line;        /* "Game name (DISC-ID)" */
     int stage;
     bool asking_cancel;
-    bool built;                    /* written; being checked before PLAY */
+    bool built;                    /* the package is written */
+    bool checking;                 /* built: its check before PLAY has not ended */
+    bool details;                  /* built: the output lines show, not just that compiling ended */
     float fraction;                /* compiled share of the parts, -1 when unknown */
     const char *notice;            /* compile-stage "other apps may feel slower" note */
     /* "Build speed: Balanced. 6 parts at a time, ..." while building, or NULL */
@@ -1482,6 +1488,7 @@ enum {
     PLAYER_UI_ID_BUILD_ACTION = 0x4001u,
     PLAYER_UI_ID_JOB_KEEP = 0x4002u,
     PLAYER_UI_ID_JOB_CANCEL = 0x4003u,
+    PLAYER_UI_ID_BUILD_DETAILS = 0x4004u,
     PLAYER_UI_ID_PREREQ_ACCEPT = 0x4101u,
     PLAYER_UI_ID_PREREQ_CANCEL = 0x4102u,
     PLAYER_UI_ID_ERROR_RECOVER = 0x4201u,
@@ -1526,6 +1533,9 @@ enum {
     PLAYER_UI_ID_REMOVE_DISC_COPY = 0x4404u,
     PLAYER_UI_ID_STOP_KEEP = 0x4411u,
     PLAYER_UI_ID_STOP_CONFIRM = 0x4412u,
+    PLAYER_UI_ID_LEAVE_CANCEL = 0x4413u,
+    PLAYER_UI_ID_LEAVE_FULL_SCREEN = 0x4414u,
+    PLAYER_UI_ID_LEAVE_QUIT = 0x4415u,
     PLAYER_UI_ID_SAVES_BACK_UP = 0x4421u,
     PLAYER_UI_ID_SAVES_ADD = 0x4422u,
     PLAYER_UI_ID_SAVES_OPEN_FOLDER = 0x4423u,
@@ -1887,6 +1897,18 @@ typedef struct {
 
 PlayerUiAction player_ui_screen_stop(NkUi *ui, const PlayerUiStopModel *model);
 
+/* Back at the library, where there is no page to go back to (#5343): leave full
+   screen, quit, or CANCEL, which holds focus first and is Back. A launcher in a
+   window, and Android, have no full screen to leave: CANCEL and QUIT only. */
+typedef struct {
+    bool full_screen;
+    const char *running_game;   /* what quitting does to the game that runs, or NULL */
+    float logical_width;
+    float logical_height;
+} PlayerUiLeaveModel;
+
+PlayerUiAction player_ui_screen_leave(NkUi *ui, const PlayerUiLeaveModel *model);
+
 /* Saves (#1883, #2744): back up, restore and add saves, open the save folder,
    or confirm bringing in an older player's save on a READY shared stick.
    Restore and Add back up first. Bring in publishes without overwriting. */
@@ -2236,6 +2258,9 @@ int player_ui_nk_test_route(const PlayerUiNk *player);
 /* Test only: what the last frame's build screen drew: 1 a written package
    ("Package built", Back to library), 0 a build running, -1 no build screen. */
 int player_ui_nk_test_build_built(const PlayerUiNk *player);
+/* The same for whether that card said the build is being checked, and showed its lines. */
+int player_ui_nk_test_build_checking(const PlayerUiNk *player);
+int player_ui_nk_test_build_details(const PlayerUiNk *player);
 /* Test only: the control the next UI focuses, or 0. */
 unsigned player_ui_nk_test_focus(const PlayerUiNk *player);
 /* Test only: where that control is by the last layout, in logical px; false when nothing

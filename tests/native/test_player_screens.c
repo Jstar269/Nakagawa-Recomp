@@ -451,6 +451,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                   widest value every row can show, and the keyboard keys with aiming on. */
                 FLOW_CONTROLLER_AIM, FLOW_CONTROLLER_AIM_ON, FLOW_CONTROLLER_KEYS_AIM_ON,
                FLOW_PAGE_ACE_OFFER,
+               /* The library's Back question (#5343), at its longest. */
+               FLOW_PAGE_LEAVE,
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
                FLOW_PAGE_LOVE_ALL,
 #endif
@@ -1900,6 +1902,16 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         queue.logical_height = g_flow_height;
         return player_ui_screen_queue(ui, &queue);
     }
+    if (which == FLOW_PAGE_LEAVE) {
+        PlayerUiLeaveModel leave;
+        memset(&leave, 0, sizeof(leave));
+        leave.full_screen = true;
+        leave.running_game = "Synthetic Showcase Scene is still running. Quitting closes it, and "
+                             "anything since the game's last save is lost.";
+        leave.logical_width = g_flow_width;
+        leave.logical_height = g_flow_height;
+        return player_ui_screen_leave(ui, &leave);
+    }
     if (which == FLOW_PAGE_STOP) {
         PlayerUiStopModel stop;
         memset(&stop, 0, sizeof(stop));
@@ -2069,6 +2081,7 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         build.title_line = "Synthetic Showcase Scene (TEST00007)";
         build.stage = which == FLOW_BUILT ? 4 : 2;
         build.built = which == FLOW_BUILT;
+        build.checking = build.built;
         build.asking_cancel = which == FLOW_CANCEL_BUILD;
         build.fraction = which == FLOW_BUILD_PARTS ? 0.25f : -1.0f;
         build.message = which == FLOW_BUILD_PARTS
@@ -3239,7 +3252,7 @@ static void test_router(void) {
           !nk_ui_router_push(router, (PlayerUiRoute)0) &&
           !nk_ui_router_replace(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
           !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
-          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_ANDROID + 1)),
+          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_LEAVE + 1)),
           "router refuses routes it does not draw");
     CHECK(nk_ui_router_current(router) == PLAYER_UI_ROUTE_ABOUT &&
           nk_ui_router_depth(router) == 1u, "a refused route leaves the stack alone");
@@ -14541,6 +14554,117 @@ static const NkUiDrawList *build_frames(NkUi *ui, const PlayerUiBuildModel *mode
     return draw;
 }
 
+/* #5357: a written build is still being checked, so its card says that, not that the build
+   finished, and no compile progress line stands beside it: one line says compiling ended.
+   The lines are one press away, whole, and one press hides them again. */
+static void test_written_build_card_reads_as_checking(void) {
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {640, 480, 100}, {960, 540, 150}, {640, 480, 150}};
+    static char dump[CASE_DUMP_CAP];
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        NkUiViewport vp = launcher_viewport(sizes[i].w, sizes[i].h, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUiConfig config = {0};
+        PlayerUiBuildModel model = {0};
+        PlayerUiBuildScroll keep = {0.0f, false, false};
+        PlayerUiAction pressed = {0};
+        NkUiEvent right = {.type = NK_UI_EV_NAV, .down = true};
+        NkUiEvent accept = {.type = NK_UI_EV_ACTIVATE, .down = true};
+        char shown[128];
+        double clock_s = 0.0;
+        right.dir = NK_UI_DIR_RIGHT;
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create a written build's UI");
+        if (!ui) continue;
+        vp.text_size_pct = sizes[i].pct;
+        nk_ui_set_viewport(ui, &vp);
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        model.title_line = "Synthetic Showcase Scene (TEST00007)";
+        model.stage = 2;
+        model.fraction = 0.4f;
+        model.message = "Compiling part 13 of 31";
+        model.lines[0] = "[compile] 1204 of 3311 functions";
+        model.lines[1] = "[compile] chunk 13 of 31";
+        model.line_count = 2u;
+        model.scroll = &keep;
+        /* While it builds: the lines show, with no control that would hide them. */
+        const NkUiDrawList *draw = build_frames(ui, &model, &clock_s);
+        CHECK(draw_text_of(draw, FLOW_ID_EYEBROW, shown, sizeof(shown)) && strstr(shown, "BUILDING") &&
+                  draw_text_of(draw, FLOW_ID_LOG + 2u, shown, sizeof(shown)) &&
+                  !draw_text_of(draw, PLAYER_UI_ID_BUILD_DETAILS, shown, sizeof(shown)) &&
+                  !draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)),
+              "a running build shows its lines and no details control");
+        model.stage = 4;
+        model.built = true;
+        model.checking = true;
+        draw = build_frames(ui, &model, &clock_s);
+        CHECK(draw_text_of(draw, FLOW_ID_EYEBROW, shown, sizeof(shown)) &&
+                  strstr(shown, "CHECKING THE BUILD") != NULL,
+              "a written build's badge says it is being checked");
+        CHECK(draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)) &&
+                  strcmp(shown, "Compiling finished.") == 0 && build_text_whole(draw, FLOW_ID_COMPILED),
+              "one line says compiling finished, whole");
+        CHECK(dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) && strstr(dump, "[compile]") == NULL &&
+                  strstr(dump, "FINISHED\"") == NULL,
+              "no compile progress line and no finished badge stand beside the check");
+        CHECK(build_text_whole(draw, PLAYER_UI_ID_BUILD_ACTION) &&
+                  build_text_whole(draw, PLAYER_UI_ID_BUILD_DETAILS),
+              "Back to library and Show details are both whole");
+        CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_BUILD_ACTION, "Back to library keeps the default focus");
+        for (int details = 0; details < 2; ++details) {
+            model.details = details != 0;
+            draw = build_frames(ui, &model, &clock_s);
+            CHECK(draw_text_of(draw, PLAYER_UI_ID_BUILD_DETAILS, shown, sizeof(shown)) &&
+                      strcmp(shown, details ? "HIDE DETAILS" : "SHOW DETAILS") == 0,
+                  "the details control names what a press does");
+            if (!details) nk_ui_push_event(ui, &right);
+            (void)build_frames(ui, &model, &clock_s);
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_BUILD_DETAILS, "Right reaches the details control, "
+                                                                   "which keeps the focus when it is used");
+            nk_ui_push_event(ui, &accept);
+            nk_ui_begin(ui, clock_s += 1.0 / 60.0);
+            pressed = player_ui_screen_build(ui, &model);
+            (void)end_frame(ui);
+            CHECK(pressed.kind == PLAYER_UI_ACTION_BUILD_DETAILS, "a press asks for the other state");
+        }
+        CHECK(draw_text_of(draw, FLOW_ID_LOG + 1u, shown, sizeof(shown)) &&
+                  strcmp(shown, model.lines[0]) == 0 && build_text_whole(draw, FLOW_ID_LOG + 2u) &&
+                  !draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)),
+              "Show details brings the build's own lines back, the newest whole");
+        /* No check runs (it ended while the card was away, or a build for Android): the card
+           says finished and names no check, with the lines hidden or shown. */
+        model.checking = false;
+        for (int details = 0; details < 2; ++details) {
+            model.details = details != 0;
+            draw = build_frames(ui, &model, &clock_s);
+            CHECK(draw_text_of(draw, FLOW_ID_EYEBROW, shown, sizeof(shown)) &&
+                      strstr(shown, "BUILD FINISHED") != NULL &&
+                      draw_text_of(draw, FLOW_ID_MESSAGE, shown, sizeof(shown)) &&
+                      strcmp(shown, "Compiling finished.") == 0 &&
+                      !draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)) &&
+                      draw_text_of(draw, FLOW_ID_LOG + 1u, shown, sizeof(shown)) == model.details,
+                  "a written build with no check running reads as finished, once");
+            CHECK(dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) &&
+                      strstr(dump, "Checking it") == NULL && strstr(dump, "CHECKING") == NULL &&
+                      strstr(dump, "2DD4BFFF \"" FLOW_MARK_DOT " BUILD FINISHED\"") != NULL &&
+                      build_text_whole(draw, PLAYER_UI_ID_BUILD_DETAILS),
+                  "its badge has the ready colour, nothing speaks of a check, and its lines are one press away");
+        }
+        model.checking = true;
+        /* A build that wrote no line has nothing to show. */
+        model.line_count = 0u;
+        draw = build_frames(ui, &model, &clock_s);
+        CHECK(!draw_text_of(draw, PLAYER_UI_ID_BUILD_DETAILS, shown, sizeof(shown)) &&
+                  draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)),
+              "with no output there is no details control and no wait for output");
+        nk_ui_destroy(ui);
+    }
+}
+
 /* The review of #4530's build lines: at 960x540 and 640x480 with 150 % text the card scrolls,
    and the newest line, a failure among them, fell below it as the log grew. The newest line
    stays whole in view as each of four long lines arrives; Page Up and Page Down (the pad's
@@ -15382,7 +15506,8 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
            PC's Build for Android result card. */
         {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file", PLAYER_UI_ID_TITLE_ANDROID_FILE, false},
         {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file-working", PLAYER_UI_ID_TITLE_SAVES, true},
-        {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER, false}
+        {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER, false},
+        {FLOW_PAGE_LEAVE, "leave", PLAYER_UI_ID_LEAVE_CANCEL, false}
     };
     SDL_Surface *surface = SDL_CreateSurface(pixel_w, pixel_h, SDL_PIXELFORMAT_RGBA32);
     SDL_Renderer *renderer = surface != NULL ? SDL_CreateSoftwareRenderer(surface) : NULL;
@@ -18218,6 +18343,107 @@ static void test_stop_game_asks_first(void) {
     nk_ui_router_destroy(router);
 }
 
+static PlayerUiAction activate_leave_button(NkUiId id, const PlayerUiLeaveModel *model) {
+    NkUiConfig config;
+    NkUiEvent activate;
+    NkUi *ui;
+    PlayerUiAction result = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    ui = screen_ui_create(&config);
+    if (ui == NULL) return result;
+    set_test_viewport(ui, 1280, 800);
+    nk_ui_focus(ui, id);
+    memset(&activate, 0, sizeof(activate));
+    activate.type = NK_UI_EV_ACTIVATE;
+    activate.down = true;
+    nk_ui_push_event(ui, &activate);
+    nk_ui_begin(ui, 0.0);
+    result = player_ui_screen_leave(ui, model);
+    (void)end_frame(ui);
+    nk_ui_destroy(ui);
+    return result;
+}
+
+/* #5343: Back at the library asks whether to quit. CANCEL holds focus first; a full-screen
+   launcher also offers to leave full screen, a window has only CANCEL and QUIT; a running game
+   is named. Android's full-screen setting is kept out of the model (test_player_ui.py). */
+static void test_leave_asks_first(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiTextBackend text = screen_test_text_backend();
+    const NkUiTheme *theme = nk_ui_theme_n1();
+    for (int full_screen = 0; full_screen <= 1; ++full_screen) {
+        for (int game = 0; game <= 1; ++game) {
+            NkUiConfig config;
+            PlayerUiLeaveModel leave;
+            NkUi *ui;
+            char expect[96];
+            memset(&leave, 0, sizeof(leave));
+            leave.full_screen = full_screen != 0;
+            leave.running_game = game ? "Synthetic Scene is still running." : NULL;
+            leave.logical_width = 1280.0f;
+            leave.logical_height = 800.0f;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            config.text = &text;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the leave question");
+            if (ui == NULL) return;
+            set_test_viewport(ui, 1280, 800);
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_leave(ui, &leave);
+                (void)end_frame(ui);
+            }
+            (void)dump_frame(ui, dump, sizeof(dump));
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LEAVE_CANCEL, "Cancel has the first focus");
+            CHECK(dump_says(dump, "Quit Nakagawa?"), "the question is the same everywhere");
+            CHECK(!dump_says(dump, "keep it open"), "the question has no body text");
+            CHECK((strstr(dump, "\"LEAVE FULLSCREEN\"") != NULL) == leave.full_screen,
+                  "only a full-screen launcher offers to leave full screen");
+            {
+                const char *cancel = strstr(dump, "\"CANCEL\"");
+                const char *leaving = strstr(dump, "\"LEAVE FULLSCREEN\"");
+                const char *quit = strstr(dump, "\"QUIT\"");
+                CHECK(cancel != NULL && quit != NULL && cancel < quit &&
+                          (leaving == NULL || (cancel < leaving && leaving < quit)),
+                      "Cancel, Leave fullscreen, Quit, in that order");
+            }
+            CHECK(dump_says(dump, "Synthetic Scene is still running.") == (game != 0),
+                  "a running game is named, and none otherwise");
+            (void)snprintf(expect, sizeof(expect), "%08X \"QUIT\"",
+                           (unsigned)theme->error);
+            CHECK(strstr(dump, expect) != NULL, "Quit is the danger button");
+            nk_ui_destroy(ui);
+            CHECK(activate_leave_button(PLAYER_UI_ID_LEAVE_CANCEL, &leave).kind ==
+                      PLAYER_UI_ACTION_BACK, "Cancel closes the question");
+            CHECK(activate_leave_button(PLAYER_UI_ID_LEAVE_QUIT, &leave).kind ==
+                      PLAYER_UI_ACTION_QUIT, "Quit quits");
+            CHECK(!leave.full_screen ||
+                      activate_leave_button(PLAYER_UI_ID_LEAVE_FULL_SCREEN, &leave).kind ==
+                          PLAYER_UI_ACTION_LEAVE_FULL_SCREEN, "Leave full screen leaves it");
+        }
+    }
+    /* Full screen with a game running (FLOW_PAGE_LEAVE): the buttons stay whole and the warning
+       stays in small windows and with big text. */
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const char *const labels[] = {"CANCEL", "LEAVE FULLSCREEN", "QUIT"};
+    const int saved = g_flow_text_size_pct;
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        g_flow_text_size_pct = sizes[i].pct;
+        for (size_t b = 0u; b < sizeof(labels) / sizeof(labels[0]); ++b) {
+            CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_LEAVE, sizes[i].w, sizes[i].h,
+                                                 labels[b]),
+                  "the leave question's buttons are whole");
+        }
+        CHECK(flow_case_text_holds(FLOW_PAGE_LEAVE, sizes[i].w, sizes[i].h, FLOW_ID_LEAD,
+                                   "Synthetic"),
+              "the running game is still named");
+    }
+    g_flow_text_size_pct = saved;
+}
+
 static PlayerUiAction activate_rebuild_button(NkUiId id, const PlayerUiRebuildModel *model) {
     NkUiConfig config;
     NkUiEvent activate;
@@ -18998,7 +19224,7 @@ static PlayerUiAction android_fonts_frame(NkUi *ui, const PlayerUiTitleModel *ti
 static void test_android_inbox_page(void) {
     static const struct { NkInboxCopy copy; const char *words; } cases[] = {
         {NK_INBOX_PENDING, NK_UI_EN_TITLE_PACKAGE_CHECKING},
-        {NK_INBOX_EMPTY, "Choose the exported file, or copy this game's packages and title-input-identities folders here."},
+        {NK_INBOX_EMPTY, "Build this game with Build for Android in Nakagawa on a computer, then choose its .nkandroid file here."},
         {NK_INBOX_NESTED, "Move packages and title-input-identities up one folder."},
         {NK_INBOX_MISSING_IDENTITY, "Copy the title-input-identities folder again."},
         {NK_INBOX_MISSING_MANIFEST, "Copy the packages folder again to include the missing manifest."},
@@ -19229,9 +19455,16 @@ static void test_android_fonts_offer_no_psp_search(void) {
 
 static void check_phone_setup_text(const char *dump) {
     static const char *const forbidden[] = {
-        "PC", "computer", "drive", "Close other programs", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE,
+        "PC", "drive", "Close other programs", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE,
         "Reinstall", "build it there", "build the game next"
     };
+    /* The owner's transfer sentence (#5336) is the only place a phone names a computer: its
+       one "computer" is allowed when the whole sentence is on screen, and no other. */
+    const size_t allowed = dump_says(dump,
+        "Use Build for Android in Nakagawa on a computer, then copy the build to this device.");
+    size_t computers = 0u;
+    for (const char *at = dump; (at = strstr(at, "computer")) != NULL; ++at) ++computers;
+    CHECK(computers == allowed, "computer");
     for (size_t i = 0; i < sizeof(forbidden) / sizeof(forbidden[0]); ++i) {
         CHECK(!dump_says(dump, forbidden[i]), forbidden[i]);
     }
@@ -19247,7 +19480,8 @@ static void test_package_actions_by_host(NkUi *ui) {
         {NK_HOST_ANDROID, false}, {NK_HOST_WINDOWS, true}, {NK_HOST_LINUX, true},
         {NK_HOST_ANDROID, true} /* same device wording with local tools */
     };
-    static const char advice[] = NK_UI_EN_SHARED_PACKAGE_TO_PHONE;
+    static const char advice[] =
+        "Use Build for Android in Nakagawa on a computer, then copy the build to this device.";
     static char dump[CASE_DUMP_CAP];
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         const bool phone = cases[i].host == NK_HOST_ANDROID;
@@ -21207,6 +21441,7 @@ int main(int argc, char **argv) {
     test_outcome_lines_take_their_colour();
     test_cancel_job_questions();
     test_stop_game_asks_first();
+    test_leave_asks_first();
     test_rebuild_prompt_reminder_and_banner();
     test_rebuild_choice_goldens();
     test_build_queue_screens();
@@ -21221,6 +21456,7 @@ int main(int argc, char **argv) {
     test_safe_area_pixel_rect();
     test_library_touch_prompts();
     test_build_output_lines();
+    test_written_build_card_reads_as_checking();
     test_build_log_follows_newest_line();
     for (int pad = 0; pad < 2; ++pad) {
         test_build_cancel_visible(pad != 0, true);

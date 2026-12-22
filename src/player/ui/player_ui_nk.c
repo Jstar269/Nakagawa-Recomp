@@ -214,6 +214,8 @@ struct PlayerUiNk {
     /* The build screen's model on this frame: 1 the package is written, 0 it is
        building, -1 the frame drew no build screen. */
     int build_built;
+    int build_checking;
+    int build_details;
     /* The build card's scrolling, kept for the build whose session_generation is
        build_scroll_session: a new build starts it again. */
     PlayerUiBuildScroll build_scroll;
@@ -407,6 +409,7 @@ struct PlayerUiNk {
     PlayerAndroidExportState android_shown;  /* the state drawn last frame */
     /* STOP GAME asks first: the title page the question was asked from. */
     bool stop_focus_pending;
+    bool leave_focus_pending;   /* the library's Back question (PLAYER_UI_ROUTE_LEAVE) */
     /* The older-build prompt or launch reminder (PLAYER_UI_ROUTE_REBUILD) is
        open; Back closing it answers with the second choice. */
     bool rebuild_pushed;
@@ -2578,6 +2581,10 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         model.asking_cancel = app->asking_cancel;
         model.built = build->is_complete && !build->is_failed;
         player->build_built = model.built ? 1 : 0;
+        model.checking = model.built && player_app_build_being_checked(app);
+        model.details = app->build_details_generation == build->session_generation;
+        player->build_checking = model.checking ? 1 : 0;
+        player->build_details = model.details ? 1 : 0;
         switch (build->current_stage) {
             case PACKAGE_BUILD_STAGE_EXTRACT: model.stage = 1; break;
             case PACKAGE_BUILD_STAGE_COMPILE: model.stage = 2; break;
@@ -2940,6 +2947,14 @@ int player_ui_nk_test_route(const PlayerUiNk *player) {
 
 int player_ui_nk_test_build_built(const PlayerUiNk *player) {
     return player != NULL ? player->build_built : -1;
+}
+
+int player_ui_nk_test_build_checking(const PlayerUiNk *player) {
+    return player != NULL ? player->build_checking : -1;
+}
+
+int player_ui_nk_test_build_details(const PlayerUiNk *player) {
+    return player != NULL ? player->build_details : -1;
 }
 
 unsigned player_ui_nk_test_focus(const PlayerUiNk *player) {
@@ -4153,7 +4168,15 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
             if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
         } else if (translated[i].type == NK_UI_EV_BACK) {
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
-            (void)nk_ui_router_handle_event(player->router, &translated[i]);
+            if (nk_ui_router_depth(player->router) == 1u) {
+                /* The library, with no page to go back to: ask (#5343). */
+                if (translated[i].down) {
+                    player->leave_focus_pending =
+                        nk_ui_router_push(player->router, PLAYER_UI_ROUTE_LEAVE);
+                }
+            } else {
+                (void)nk_ui_router_handle_event(player->router, &translated[i]);
+            }
         } else {
             nk_ui_push_event(player->ui, &translated[i]);
         }
@@ -5547,6 +5570,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     player->last_presented = false;
     player->about_drawn = false;
     player->build_built = -1;
+    player->build_checking = -1;
+    player->build_details = -1;
     player->ace_offer_unseen = -1;
     if (!SDL_GetRenderOutputSize(renderer, &pixel_w, &pixel_h) ||
         pixel_w <= 0 || pixel_h <= 0) {
@@ -6481,6 +6506,34 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 (void)nk_ui_router_pop(player->router);
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
+        }
+    } else if (route == PLAYER_UI_ROUTE_LEAVE) {
+        PlayerUiLeaveModel model;
+        char running[NK_MAX_TITLE_LEN + 128];
+        if (player->leave_focus_pending) {
+            nk_ui_focus(player->ui, PLAYER_UI_ID_LEAVE_CANCEL);
+            player->leave_focus_pending = false;
+        }
+        memset(&model, 0, sizeof(model));
+        NkHostKind host = nk_platform_host_kind();
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        if (getenv("NK_UI_TEST_ANDROID_LEAVE")) host = NK_HOST_ANDROID;
+#endif
+        /* On Android the setting hides the system bars: there is no window to go back to. */
+        model.full_screen = app->settings.launcher_fullscreen && player_ui_host_is_pc(host);
+        if (app->is_game_running) {
+            /* The close box's words, on one line: this card is that question too. */
+            (void)player_app_quit_confirmation_message(app, running, sizeof(running));
+            for (char *at = running; (at = strchr(at, '\n')) != NULL;) *at = ' ';
+            model.running_game = nk_ui_frame_text(player->ui, running);
+        }
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        action = player_ui_screen_leave(player->ui, &model);
+        if (action.kind != PLAYER_UI_ACTION_NONE) {
+            if (action.kind != PLAYER_UI_ACTION_BACK && out_action != NULL) *out_action = action;
+            (void)nk_ui_router_pop(player->router);
+            action.kind = PLAYER_UI_ACTION_NONE;
         }
     } else if (route == PLAYER_UI_ROUTE_REMOVE) {
         int index = player_app_resolve_game(app, &player->title_game);

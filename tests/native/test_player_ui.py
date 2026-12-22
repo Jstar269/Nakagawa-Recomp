@@ -10993,12 +10993,15 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn((key, "Beta / unofficial"), badges, stdout)
         self.assertNotIn((key, "Your disc"), badges)
 
+    QUIT_FROM_LIBRARY = ("KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN")
+
     def test_quit_from_library_runs_through_sdl_event_loop(self) -> None:
-        run = self.run_player("library", ("KEY_ESCAPE",))
+        run, trail, quit = self.leave_run(*self.QUIT_FROM_LIBRARY)
+        self.assertEqual(trail, [self.LEAVE_CANCEL, self.LEAVE_QUIT])
+        self.assertTrue(quit, "choosing Quit closes the player before the script ends")
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "library")
-        self.assertEqual(frames[-1]["running"], "0")
 
     # The launcher reaches every flow from the library: the setup wizard from an
     # empty library, Settings, the file picker and quit.
@@ -11023,10 +11026,8 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = picker["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["picker"], "1")
-        quit_run = self.run_player("library", ("KEY_ESCAPE",))
-        frames = quit_run["frames"]
-        assert isinstance(frames, list)
-        self.assertEqual(frames[-1]["running"], "0")
+        _, trail, quit = self.leave_run(*self.QUIT_FROM_LIBRARY)
+        self.assertEqual((trail, quit), ([self.LEAVE_CANCEL, self.LEAVE_QUIT], True))
 
     @unittest.skipUnless(os.name == "nt", "Windows build tools download")
     def test_build_tools_question_keeps_focus(self) -> None:
@@ -11119,6 +11120,7 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(stage_frames[1]["extraction_cancel"], "1", key)
 
     BUILD_ACTION = str(0x4001)
+    BUILD_DETAILS = str(0x4004)
 
     JOB_KEEP = str(0x4002)
     JOB_CANCEL = str(0x4003)
@@ -11186,6 +11188,51 @@ class NativePlayerUiTests(unittest.TestCase):
                         # Install succeeded and resumed the original request, whose title left.
                         self.assertEqual(last["error"], "PREREQUISITE_TITLE_GONE")
                         self.assertEqual(last["view"], "error")
+
+    def test_written_build_keeps_its_lines_one_press_away(self) -> None:
+        # #5357: the build ends while its card is up and its check has not: the card's lines
+        # are behind Show details, which a press opens and another closes. Back to library
+        # keeps the default focus. The token presses Return too, so the build ends behind the
+        # cancel question, whose own button takes that press.
+        run = self.run_player("building", (
+            "KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100",
+            "FINISH_JOB_WITH_RETURN", "WAIT_MS=100", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100",
+            "KEY_RETURN", "WAIT_MS=100", "KEY_LEFT", "KEY_RETURN"))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((frames[0]["next_build_built"], frames[0]["next_build_details"]), ("0", "0"))
+        trail = self.focus_trail(run)
+        start = trail.index(self.BUILD_ACTION)
+        self.assertEqual(trail[start:start + 3],
+                         [self.BUILD_ACTION, self.BUILD_DETAILS, self.BUILD_ACTION])
+        shown = [frame["next_build_details"] for frame in frames if frame["next_build_built"] == "1"]
+        self.assertEqual([state for i, state in enumerate(shown) if i == 0 or shown[i - 1] != state],
+                         ["0", "1", "0"], "shown by one press, hidden by the next")
+        self.assertEqual({frame["next_build_checking"] for frame in frames
+                          if frame["next_build_built"] == "1"}, {"1"})
+        self.assertEqual(frames[-1]["view"], "library")
+        self.assertEqual(frames[-1]["package_cancelled"], "0")
+
+    def test_next_written_build_starts_with_its_lines_hidden(self) -> None:
+        # #5357: lines shown for one build stay its own. A build for Android has no package
+        # check, so its card, which Back to build opens, never says that one runs.
+        finish = ("KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100",
+                  "FINISH_JOB_WITH_RETURN", "WAIT_MS=100")
+        for kind, checking in (("pc", "1"), ("android", "0")):
+            with self.subTest(kind=kind):
+                run = self.run_player("building", (
+                    *finish, "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100",
+                    f"CARD_BUILD={kind}", "WAIT_MS=100", *finish))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                seen: list[tuple[str, str, str]] = []
+                for frame in frames:
+                    state = (frame["next_build_built"], frame["next_build_checking"],
+                             frame["next_build_details"])
+                    if not seen or seen[-1] != state:
+                        seen.append(state)
+                self.assertEqual(seen, [("0", "0", "0"), ("1", "1", "0"), ("1", "1", "1"),
+                                        ("0", "0", "0"), ("1", checking, "0")])
 
     def test_cancel_job_back_before_download_or_after_build(self) -> None:
         for view in ("ready", "build-ready"):
@@ -13578,6 +13625,130 @@ class NativePlayerUiTests(unittest.TestCase):
         other = self.title_frame_with_a_game_running("TEST00001")
         self.assertEqual(other["next_package"], self.PACKAGE_READY)
 
+    LEAVE_CANCEL = str(0x4413)  # PLAYER_UI_ID_LEAVE_CANCEL
+    LEAVE_FULL_SCREEN = str(0x4414)  # PLAYER_UI_ID_LEAVE_FULL_SCREEN
+    LEAVE_QUIT = str(0x4415)  # PLAYER_UI_ID_LEAVE_QUIT
+    LIBRARY_VIEW, TITLE_VIEW = ("library", "1"), ("library", "2")
+    LEAVE_VIEW = ("library", "14")  # PLAYER_UI_ROUTE_LEAVE
+
+    def leave_run(self, *events: str, view: str = "library", **kwargs: object
+                  ) -> tuple[dict[str, object], list[str], bool]:
+        """A run, the focuses the leave question showed, and whether a choice quit the player:
+        it then closed before the script's last steps."""
+        script = ("WAIT_MS=100", *events, "WAIT_MS=200", "WAIT_MS=100")
+        run = self.next_ui_run(view, script, **kwargs)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        trail: list[str] = []
+        for frame in frames:
+            if frame["next_route"] == self.LEAVE_VIEW[1] and trail[-1:] != [frame["next_focus"]]:
+                trail.append(frame["next_focus"])
+        self.assertNotIn("QUIT_DIALOG", str(run["stdout"]), "no box a controller cannot answer")
+        return run, trail, int(frames[-1]["script_step"]) < len(script)
+
+    def test_back_at_the_library_asks_to_leave(self) -> None:
+        """#5343: every Back at the library opens the question on Cancel; the next closes it."""
+        for back in ("KEY_ESCAPE", "PAD_EAST", "KEY_AC_BACK", "KEY_BACKSPACE"):
+            with self.subTest(back=back):
+                run, trail, quit = self.leave_run(back, "WAIT_MS=100", back)
+                self.assertEqual(self.screens(run),
+                                 [self.LIBRARY_VIEW, self.LEAVE_VIEW, self.LIBRARY_VIEW])
+                self.assertEqual((trail, quit), ([self.LEAVE_CANCEL], False))
+        run, _, quit = self.leave_run("KEY_ESCAPE_HOLD", "WAIT_MS=100", "KEY_ESCAPE_REPEAT",
+                                      "WAIT_MS=50", "KEY_ESCAPE_REPEAT", "KEY_ESCAPE_UP")
+        self.assertEqual((self.screens(run), quit),
+                         ([self.LIBRARY_VIEW, self.LEAVE_VIEW], False), "a held Esc asks once")
+        run, _, quit = self.leave_run("KEY_ESCAPE", view="empty")
+        self.assertEqual((self.screens(run)[-1], quit), (self.LEAVE_VIEW, False),
+                         "a library with no games asks too")
+
+    def test_cancel_returns_focus_to_the_same_control(self) -> None:
+        """#5343: Cancel puts focus back where it was, not on the library's first control."""
+        run, trail, quit = self.leave_run("KEY_RIGHT", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100",
+                                          "KEY_RETURN")
+        self.assertEqual((trail, quit), ([self.LEAVE_CANCEL], False))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        asked = next(i for i, f in enumerate(frames) if f["next_route"] == self.LEAVE_VIEW[1])
+        before = frames[asked - 1]["next_focus"]
+        self.assertNotEqual(before, frames[0]["next_focus"], "the arrow moved the focus")
+        self.assertEqual(frames[-1]["next_route"], self.LIBRARY_VIEW[1])
+        self.assertEqual(frames[-1]["next_focus"], before)
+
+    def test_android_offers_no_leave_full_screen(self) -> None:
+        """#5343: Android's full-screen setting hides the system bars, so it has Cancel and Quit
+        only: one Right from Cancel is Quit."""
+        _, trail, quit = self.leave_run(
+            "KEY_F11", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100",
+            "KEY_RETURN", env_extra={"NK_UI_TEST_ANDROID_LEAVE": "1"})
+        self.assertEqual((trail, quit), ([self.LEAVE_CANCEL, self.LEAVE_QUIT], True))
+
+    def test_back_on_a_games_page_goes_to_the_library_first(self) -> None:
+        """#5343: a game's page always has the library to go back to; the next Back asks."""
+        for select, back in (("KEY_RETURN", "KEY_ESCAPE"), ("PAD_SOUTH", "PAD_EAST")):
+            with self.subTest(back=back):
+                run, trail, quit = self.leave_run(select, "WAIT_MS=100", back, "WAIT_MS=100",
+                                                     back)
+                self.assertEqual(self.screens(run), [self.LIBRARY_VIEW, self.TITLE_VIEW,
+                                                     self.LIBRARY_VIEW, self.LEAVE_VIEW])
+                self.assertEqual((trail, quit), ([self.LEAVE_CANCEL], False))
+
+    def test_the_leave_question_does_what_each_choice_says(self) -> None:
+        """#5343, by keyboard alone and by controller alone (F11 only sets full screen up)."""
+        for back, right, select in (("KEY_ESCAPE", "KEY_RIGHT", "KEY_RETURN"),
+                                    ("PAD_EAST", "PAD_DPAD_RIGHT", "PAD_SOUTH")):
+            with self.subTest(back=back, choice="cancel"):
+                run, _, quit = self.leave_run(back, "WAIT_MS=100", select)
+                self.assertEqual((self.screens(run)[-1], quit), (self.LIBRARY_VIEW, False))
+            with self.subTest(back=back, choice="quit from a window"):
+                _, trail, quit = self.leave_run(back, "WAIT_MS=100", right, "WAIT_MS=100",
+                                                   select)
+                self.assertEqual((trail, quit), ([self.LEAVE_CANCEL, self.LEAVE_QUIT], True))
+            with self.subTest(back=back, choice="leave full screen"):
+                run, trail, quit = self.leave_run(
+                    "KEY_F11", "WAIT_MS=100", back, "WAIT_MS=100", right, "WAIT_MS=100", select,
+                    "WAIT_MS=100", back, "WAIT_MS=100", right)
+                self.assertEqual(self.screens(run), [self.LIBRARY_VIEW, self.LEAVE_VIEW] * 2)
+                self.assertEqual((trail, quit),
+                                 ([self.LEAVE_CANCEL, self.LEAVE_FULL_SCREEN, self.LEAVE_CANCEL,
+                                   self.LEAVE_QUIT], False),
+                                 "the second question is a window's, so the first left full screen")
+            with self.subTest(back=back, choice="quit from full screen"):
+                _, trail, quit = self.leave_run(
+                    "KEY_F11", "WAIT_MS=100", back, "WAIT_MS=100", right, "WAIT_MS=100", right,
+                    "WAIT_MS=100", select)
+                self.assertEqual((trail, quit),
+                                 ([self.LEAVE_CANCEL, self.LEAVE_FULL_SCREEN, self.LEAVE_QUIT],
+                                  True))
+
+    def test_the_leave_question_is_the_only_one_with_a_game_running(self) -> None:
+        """#5343: a controller cannot answer the host's box, so quitting here never opens it."""
+        def drawn(run: dict[str, object]) -> str:
+            texts = re.findall(r"leave_text text=(.*)", str(run["stdout"]))
+            self.assertTrue(texts, "the question's text was reported")
+            return " ".join(texts[-1].split())
+
+        run, trail, quit = self.leave_run(
+            "PAD_EAST", "WAIT_MS=100", "PAD_DPAD_RIGHT", "WAIT_MS=100", "PAD_SOUTH",
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00005",
+                       "NK_UI_TEST_MESSAGEBOX_FAIL": "1"})
+        self.assertEqual((trail, quit), ([self.LEAVE_CANCEL, self.LEAVE_QUIT], True))
+        self.assertIn("Nakagawa Test Program is still running. Quitting closes it, and anything "
+                      "since the game's last save is lost.", drawn(run))
+        run, _, _ = self.leave_run("PAD_EAST", "WAIT_MS=100")
+        self.assertNotIn("is still running", drawn(run))
+
+    def test_back_in_the_find_box_closes_only_its_keyboard(self) -> None:
+        """#5343: the first Back closes the find box; the library's question needs another."""
+        for back in ("KEY_ESCAPE", "PAD_EAST", "KEY_AC_BACK"):
+            with self.subTest(back=back):
+                run, trail, quit = self.leave_run("KEY_SLASH", "TEXT=synth", "WAIT_MS=100",
+                                                     back)
+                self.assertEqual((self.screens(run), trail, quit), ([self.LIBRARY_VIEW], [], False))
+                run, _, _ = self.leave_run("KEY_SLASH", "TEXT=synth", "WAIT_MS=100", back,
+                                           "WAIT_MS=100", back)
+                self.assertEqual(self.screens(run), [self.LIBRARY_VIEW, self.LEAVE_VIEW])
+
     STOP_ROUTE = "6"  # PLAYER_UI_ROUTE_STOP
     STOP_KEEP = str(0x4411)  # PLAYER_UI_ID_STOP_KEEP
 
@@ -13739,11 +13910,12 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(after[1], running[1], f"the page lost its focus: {steps}")
         self.assertEqual(after[3], running[3], f"a clean exit changed the view: {steps}")
         self.assertEqual(after[4], "NONE", f"a clean exit raised a card: {steps}")
-        # Esc then leaves the page for the library, and the second Esc stays there.
+        # Esc then leaves the page for the library, and the second Esc asks there (#5343).
         later = steps[ended[0] + 1:]
         self.assertTrue(later, f"Esc did not leave the page: {steps}")
         self.assertEqual(later[0][0], "1", f"Esc did not return to the library: {steps}")
-        self.assertEqual(later[-1][0], "1", f"the second Esc left the library: {steps}")
+        self.assertEqual(later[-1][0], self.LEAVE_VIEW[1],
+                         f"the second Esc did not ask at the library: {steps}")
         self.assertTrue(all(step[2] == "0" for step in later), steps)
 
     def test_a_game_that_crashes_shows_its_card_over_its_title_page(self) -> None:
