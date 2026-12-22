@@ -3229,7 +3229,7 @@ typedef struct {
    checked private copy for job->disc_id and deletes the copy, whatever the outcome. True: both of
    the game's folders are in the inbox. False: nothing was added and `error` holds one sentence
    (not worth showing when the job was cancelled). The unpacker is never called for a copy that was refused
-   or cancelled. */
+   or cancelled, or for a disc image, which gets its own sentence (#5336). */
 bool player_android_file_run(const PlayerAndroidFileJob *job, char *error, size_t error_size);
 bool player_app_content_import_matches(const PlayerApp *app, const char *path);
 /* True when the disc's picked file matches the pending content import copy.

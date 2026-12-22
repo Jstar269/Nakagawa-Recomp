@@ -14918,6 +14918,15 @@ static void android_file_progress(void *ctx, uint64_t copied, int64_t expected) 
     if (job->progress) job->progress(job->ctx, copied, expected);
 }
 
+/* A disc image, by its content: the picked document's name is not trusted (#5336). */
+static bool android_file_is_disc(const char *path) {
+    if (nk_disc_image_format(path) != NK_DISC_FORMAT_NONE) return true;
+    NkIsoReader *reader = nk_iso_reader_open(path);
+    if (!reader) return false;
+    nk_iso_reader_close(reader);
+    return true;
+}
+
 /* Runs under the imports lock with the checked private copy, which is deleted afterwards. */
 static bool android_file_consume(void *ctx, const char *path, const char *name, char *error,
                                  size_t error_size) {
@@ -14925,6 +14934,10 @@ static bool android_file_consume(void *ctx, const char *path, const char *name, 
     (void)name;
     if (android_file_cancelled(ctx)) {
         if (error && error_size) error[0] = '\0';
+        return false;
+    }
+    if (android_file_is_disc(path)) {
+        if (error && error_size) snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_IS_DISC));
         return false;
     }
     if (job->unpack(path, job->disc_id, job->inbox, error, error_size)) return true;

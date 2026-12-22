@@ -26792,6 +26792,56 @@ static bool test_android_file_inbox_has(const char *disc_id) {
     return nk_platform_file_exists(one) && nk_platform_file_exists(two);
 }
 
+/* #5336: the disc the player just added, picked again as the exported file. The real unpacker is
+ * behind the job, as in main.c. Failing before: "This is not an exported game file from
+ * Nakagawa.", with no word on what it is or what to do next. */
+static void test_android_file_job_refuses_a_disc(void) {
+    static const char *const magic[] = {NULL, "CISO", "ZISO", "MComprHD"};
+    char root[NK_MAX_PATH], source[NK_MAX_PATH], dest[NK_MAX_PATH], where[NK_MAX_PATH], error[256];
+    TestAndroidFile t;
+    test_content_uri_path(root, native_test_get_root(), "android-file-disc");
+    test_content_uri_path(dest, root, "imports-android-file");
+    test_content_uri_path(g_test_android_inbox, root, "inbox");
+    test_content_uri_path(source, root, "picked.nkandroid");
+    test_content_uri_path(where, g_test_android_inbox, "keep.txt");
+    assert(nk_platform_mkdir_p(g_test_android_inbox));
+    write_text_file(where, "already here");
+    g_test_android_file = &t;
+    PlayerAndroidFileJob job = {
+        .source = source, .disc_id = "TEST00042", .inbox = g_test_android_inbox, .dest_dir = dest,
+        .copy = test_android_file_copy, .unpack = nk_title_manifest_unpack_android_file,
+        .cancelled = test_android_file_cancelled, .progress = test_android_file_progress, .ctx = &t,
+    };
+    for (size_t i = 0u; i < sizeof(magic) / sizeof(magic[0]); ++i) {
+        char before[65], after[65];
+        if (magic[i]) {
+            uint8_t image[256] = {0};
+            memcpy(image, magic[i], strlen(magic[i]));
+            write_binary_file(source, image, sizeof(image));
+        } else {
+            write_iso_with_fixture_eboot(source, NULL, 0u, 0u);
+        }
+        memset(&t, 0, sizeof(t));
+        t.claim_bytes = -1;
+        bundle_test_tree_digest(g_test_android_inbox, before);
+        assert(!player_android_file_run(&job, error, sizeof(error)));
+        bundle_test_tree_digest(g_test_android_inbox, after);
+        assert(strcmp(error, "This is a disc image, not the exported file. On your PC, open this game "
+                             "in Nakagawa and choose Build for Android. Copy the .nkandroid file it "
+                             "makes to this device, then choose that file.") == 0);
+        assert(t.copy_calls == 1u && strcmp(before, after) == 0);
+        assert(test_android_file_left_over(dest) == 0u);
+    }
+    /* Any other file keeps the general refusal. */
+    write_text_file(source, "not a disc, and long enough to hold the exported file's whole header, "
+                            "which is eighty bytes");
+    memset(&t, 0, sizeof(t));
+    t.claim_bytes = -1;
+    assert(!player_android_file_run(&job, error, sizeof(error)));
+    assert(strcmp(error, "This is not an exported game file from Nakagawa.") == 0);
+    g_test_android_file = NULL;
+}
+
 static void test_android_file_job(void) {
     char root[NK_MAX_PATH], source[NK_MAX_PATH], dest[NK_MAX_PATH], error[256];
     TestAndroidFile t;
@@ -39356,6 +39406,7 @@ int main(int argc, char **argv) {
     test_picker_reply_must_match_its_request();
     test_replaced_pick_again_card_opens_no_picker();
     test_android_file_job();
+    test_android_file_job_refuses_a_disc();
     assert(test_content_uri_import_verified(NULL));
 
     /* Last: it changes how this whole process loads libraries. */
