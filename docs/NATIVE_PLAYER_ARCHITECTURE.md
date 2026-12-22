@@ -74,7 +74,7 @@ The native player uses the existing SDL3 and Vulkan runtime to render its in-win
 | **Couch / Controller Navigation** | **First-Class** (SDL3 Gamepad API) | Complex focus management | Moderate | Web Gamepad API limits |
 | **Unified Game Window** | **Target** (launcher and title currently run as separate processes) | No (Separate launcher & render window) | No | No |
 | **In-Game Overlay Capable** | **Yes** (the pause overlay draws with nk_ui inside the runtime; the F3 performance HUD draws with SDL debug text) | No | No | No |
-| **Linux / Steam Deck Parity** | **Not supported** (the player builds on Linux for development; there is no Linux release and platform acceptance has not run) | Good | Good | WebKitGTK packaging fragmentation |
+| **Linux / Steam Deck Parity** | **Experimental** (the player builds on Linux and `make linux-portable` writes an Experimental archive of that local build, not a release asset; there is no Linux release, platform acceptance has not run, and the Steam Deck is untested) | Good | Good | WebKitGTK packaging fragmentation |
 | **macOS (Metal/MoltenVK)** | **Not supported** (framework capability only; project acceptance not run) | Framework capability; project acceptance not run | Framework capability; project acceptance not run | Framework capability; project acceptance not run |
 | **Build-System Burden** | **Target: native Makefile path** (developer toolchain still required today) | Heavy (CMake + MOC + UIC) | Heavy (Requires Cargo / Rustc) | Heavy (Node + Rust toolchains) |
 | **Startup Latency** | **Target estimate; not acceptance evidence** | ~300–600 ms | ~100 ms | ~400–800 ms |
@@ -244,7 +244,7 @@ ISO/XB path, each progress update carries only:
 
 Instead of exposing raw exception stack traces or compiler lines, errors provide a stable code, human explanation, and actionable remediation. Each code below is followed by the error card's title in parentheses, then its sentence:
 
-- `ISO_CORRUPT` (*"Not a PSP disc image"*): *"This file isn't a PSP disc image."*
+- `ISO_CORRUPT` (*"Not a PSP disc image"*): *"That file isn't a PSP disc image. Choose another one."*
 - `STAGED_EXECUTABLE_INVALID` (*"Prepared game file is invalid"*): the launch check's own reason for refusing the prepared executable.
 - `LIBRARY_WRITE_FAILED` (*"Could not save to library"*): *"The game could not be saved to your library. Free some disk space and check that your user data folder can be written to, then try again."*
 - `SOURCE_NOT_FOUND` (*"Game file not found"*): *"Nakagawa could not locate the source ISO file on disk."* Only the player's `--view=error` test view raises it today.

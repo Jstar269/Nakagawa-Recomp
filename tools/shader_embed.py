@@ -141,14 +141,14 @@ def regenerate(
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
 
 
-# The pinned glslc is the LunarG Vulkan SDK 1.4.363.0's (shaderc v2026.4): both manifests record
+# The pinned glslc comes from LunarG Vulkan SDK 1.4.370.0. Both manifests record
 # its ``--version`` text. The hosted job downloads the SDK's Linux archive, checks it against this
 # SHA-256 (the value LunarG publishes beside it) and unpacks only the glslc member.
 GLSLC_RELEASE = {
-    "sdk": "1.4.363.0",
-    "linux_url": "https://sdk.lunarg.com/sdk/download/1.4.363.0/linux/vulkansdk-linux-x86_64-1.4.363.0.tar.xz",
-    "linux_sha256": "197962f5cbf80baf2775a03336a01cee7c8745686c65aaa70d3f751ade4d7e43",
-    "linux_member": "1.4.363.0/x86_64/bin/glslc",
+    "sdk": "1.4.370.0",
+    "linux_url": "https://sdk.lunarg.com/sdk/download/1.4.370.0/linux/vulkansdk-linux-x86_64-1.4.370.0.tar.xz",
+    "linux_sha256": "bb620dd5874ca198e07aebaff9a5824af6dc15074927dc93c43dc525bf42fdc4",
+    "linux_member": "1.4.370.0/x86_64/bin/glslc",
 }
 
 
@@ -294,16 +294,16 @@ FSR3_SHADERS = tuple(
      Path(f"src/rt/gpu_sdl3vk/fsr3_{name}_comp.inc"))
     for name in FSR3_PASSES
 )
-# The reference compiler: DirectXShaderCompiler release v1.9.2609, both archives pinned by
-# SHA-256. Its Windows and Linux builds and the Vulkan SDK 1.4.363.0 DXC (the same commit,
-# 01b62ad47) give identical bytes for these passes; the hosted job checks the Linux build.
+# The reference compiler is Microsoft's DirectXShaderCompiler release v1.10.2611.
+# Both archives are pinned by SHA-256. The hosted job uses the Linux archive.
 DXC_RELEASE = {
-    "tag": "v1.9.2609",
-    "commit": "01b62ad47",
-    "windows_archive": "dxc_2026_09_29.zip",
-    "windows_sha256": "ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1",
-    "linux_archive": "linux_dxc_2026_09_28.x86_x64.tar.gz",
-    "linux_sha256": "96faadc7f5c282d2ffda49804beb4c3ee38127bc252b723234e3c5cdf7aa39a1",
+    "tag": "v1.10.2611",
+    "commit": "b6a4228f9",
+    "version": "1.10.2611.19",
+    "windows_archive": "dxc_2026_11_26.zip",
+    "windows_sha256": "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113",
+    "linux_archive": "linux_dxc_2026_11_25.x86_x64.tar.gz",
+    "linux_sha256": "71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005",
 }
 DXC_OPTIONS = (
     "-T", "cs_6_2", "-E", "CS", "-spirv", f"-fspv-target-env={TARGET_ENV}", "-HV", "2021",
@@ -377,13 +377,10 @@ def dxc_version(dxc: str) -> str:
 
 
 def dxc_is_pinned(version: str) -> bool:
-    """The pinned release's compiler library reports `1.9(<build>-01b62ad4)(1.9.2609.<n>)`.
-
-    The Windows dxc adds ` - 1.9.2609.<n> (01b62ad47)` after it; the Linux one prints the library
-    part alone, so the check reads the part both share.
-    """
+    """Match the compiler-library version reported by the two release builds."""
     commit = re.escape(DXC_RELEASE["commit"][:8])
-    return re.search(rf"\(\d+-{commit}\)\(1\.9\.2609\.\d+\)", version) is not None
+    release = re.escape(DXC_RELEASE["version"])
+    return re.search(rf"\(\d+-{commit}\)\({release}\)", version) is not None
 
 
 def _dxc_args(defines: tuple[str, ...] = FSR3_DEFINES) -> list[str]:

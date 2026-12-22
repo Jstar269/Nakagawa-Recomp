@@ -76,6 +76,7 @@ enum {
     PLAYER_UI_TEST_ACTION_CLIPBOARD = -20261216,
     PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD = -20261217,
     PLAYER_UI_TEST_ACTION_JOB_RESULT = -20261218,
+    PLAYER_UI_TEST_ACTION_CARD_BUILD = -20261226,
     PLAYER_UI_TEST_ACTION_WAIT_NEWS = -20261219,
     PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES = -20261220,
     PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED = -20261221,
@@ -273,6 +274,7 @@ void player_ui_test_report_copied_details(bool copied, const char *report);
 PackageHttpOpen player_ui_test_update_transport(void);
 PackageHttpOpen player_ui_test_cover_art_transport(void);
 PackageHttpOpen player_ui_test_adhoc_list_transport(void);
+bool player_ui_test_adhoc_list_no_transport(void);
 PackageHttpOpen player_ui_test_cheat_db_transport(void);
 PackageHttpOpen player_ui_test_news_transport(void);
 /* RetroAchievements (#4760): every request answered from NK_UI_TEST_ACH_DIR's files, never
@@ -430,6 +432,7 @@ static inline void player_ui_test_report_copied_details(bool copied, const char 
 static inline PackageHttpOpen player_ui_test_update_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_cover_art_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_adhoc_list_transport(void) { return NULL; }
+static inline bool player_ui_test_adhoc_list_no_transport(void) { return false; }
 static inline PackageHttpOpen player_ui_test_cheat_db_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_news_transport(void) { return NULL; }
 static inline PlayerUiTestHttpRequest player_ui_test_achievements_transport(void) {
