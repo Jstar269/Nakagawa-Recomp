@@ -6212,10 +6212,24 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             /* A PC has no inbox: the regression run's Android page gets a stand-in path, so the
                page's inbox folder and its Choose exported file can be looked at. */
             if (model.host == NK_HOST_ANDROID && !model.inbox_folder &&
+                player_app_cached_runtime_package_status(app, game) == NK_RUNTIME_PACKAGE_MISSING &&
                 model.title->package_state == PLAYER_UI_PACKAGE_MISSING)
                 model.inbox_folder = "Android/data/test/files/package-import";
 #endif
             model.inbox_folder_shown = app->settings.developer_mode;
+            /* A game with a package keeps the button, or a newer build could never come in
+               (#5524): the file goes to the inbox, whose notice then offers Replace and play. */
+            {
+                const char *inbox = nk_platform_android_package_inbox();
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+                if (model.host == NK_HOST_ANDROID && !inbox) inbox = "Android/data/test/files/package-import";
+#endif
+                model.android_file_offered =
+                    model.inbox_folder != NULL ||
+                    (inbox != NULL &&
+                     model.title->package_state != PLAYER_UI_PACKAGE_CHECKING &&
+                     player_app_android_file_can_replace(app, index));
+            }
             {
                 /* The exported file being added for this game: one line with its percent. */
                 static char working[96];
@@ -6239,8 +6253,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.android_inbox_state = inbox_notice.state;
                 model.android_inbox_plays = inbox_notice.plays;
                 model.android_inbox_reason = inbox_notice.reason;
-                /* Not while a game runs or starts: the launch would be dropped. */
-                if (player_app_can_replace_and_play(app, index))
+                /* Not while a game runs or starts: the launch would be dropped. Not while a file
+                   is being added for this game: it takes the place of the build shown here. */
+                if (player_app_can_replace_and_play(app, index) && model.android_file_working == NULL)
                     model.android_inbox_replace = inbox_notice.replace;
             }
             model.title_index = (size_t)index;

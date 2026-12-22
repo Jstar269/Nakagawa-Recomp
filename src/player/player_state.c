@@ -8575,10 +8575,27 @@ bool player_app_android_package_available(const PlayerApp *app, const GameRecord
            player_android_package_inbox(root, game) != NULL;
 }
 
-bool player_app_can_replace_and_play(const PlayerApp *app, int index) {
-    return app && index >= 0 && index < app->game_count && player_android_inbox_folder() &&
+static bool player_app_android_package_idle(const PlayerApp *app, int index) {
+    return app && index >= 0 && index < app->game_count &&
            !app->is_game_running && !app->launch_pending &&
            !player_app_game_build_running(app, &app->games[index]);
+}
+
+bool player_app_can_replace_and_play(const PlayerApp *app, int index) {
+    return player_app_android_package_idle(app, index) && player_android_inbox_folder();
+}
+
+/* A game whose package the user copies over: not a demo or an enhancement's entry, and its
+   disc image is a file. */
+static bool player_game_takes_android_package(const GameRecord *game) {
+    return game && !game->is_sample && !player_game_is_showcase(game) &&
+           !game->is_showcase_package && game->iso_path[0] && !game->enhancement_package_id[0] &&
+           !nk_platform_path_is_device(game->iso_path);
+}
+
+bool player_app_android_file_can_replace(const PlayerApp *app, int index) {
+    return player_app_android_package_idle(app, index) && !app->android_file.busy &&
+           player_game_takes_android_package(&app->games[index]);
 }
 
 bool player_app_request_replace_and_play(PlayerApp *app, int index) {
@@ -8607,9 +8624,7 @@ NkAndroidInboxComparison player_android_package_recheck(
     bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
     memset(out, 0, sizeof(*out));
-    if (!inbox || !root || !game || game->is_sample || player_game_is_showcase(game) ||
-        game->is_showcase_package || !game->iso_path[0] || game->enhancement_package_id[0] ||
-        nk_platform_path_is_device(game->iso_path)) return NK_ANDROID_INBOX_NONE;
+    if (!inbox || !root || !player_game_takes_android_package(game)) return NK_ANDROID_INBOX_NONE;
     NkAndroidInboxComparison result = nk_title_manifest_compare_android_package(
         inbox, root, game->disc_id, game->title_id, game->is_experimental,
         game->selected_executable, game->disc_version, game->iso_path, SR_CPUSTATE_ABI_VERSION,

@@ -1814,6 +1814,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.build_unavailable = true;
         title.inbox_folder = "Android/data/io.github.jstar269.nakagawa/files/package-import";
         title.inbox_folder_shown = g_android_folder_shown;
+        title.android_file_offered = true;
         if (g_android_file_working) {
             (void)snprintf(working, sizeof(working), NK_UI_STR(TITLE_ANDROID_FILE_WORKING_FORMAT), 42);
             title.android_file_working = working;
@@ -19684,6 +19685,7 @@ static void test_android_exported_file_page(void) {
     model.host = NK_HOST_ANDROID;
     model.build_unavailable = true;
     model.inbox_folder = "Android/data/io.github.jstar269.nakagawa/files/package-import/";
+    model.android_file_offered = true;
     model.logical_width = 1280.0f;
     model.logical_height = 800.0f;
     player_ui_package_action(&game, false, NK_RUNTIME_PACKAGE_MISSING, false, false);
@@ -19711,7 +19713,35 @@ static void test_android_exported_file_page(void) {
           "the button cannot be pressed while a file is added");
     model.android_file_working = NULL;
 
-    /* A PC's page, and an Android page with no inbox line, never offer it. */
+    /* A game with a build keeps the button, for a newer one (#5524): PLAY stays the first
+       choice, and a file being added shows its line there too. Failing before: only a page
+       with no package had it. */
+    {
+        PlayerUiTitle playable = k_titles[3];
+        PlayerUiTitleModel ready = model;
+        ready.title = &playable;
+        ready.inbox_folder = NULL;
+        playable.package_state = PLAYER_UI_PACKAGE_READY;
+        playable.primary_action = PLAYER_UI_PRIMARY_PLAY;
+        playable.primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_PLAY);
+        playable.primary_action_enabled = true;
+        nk_ui_focus(ui, 0u);
+        (void)android_fonts_frame(ui, &ready, NULL, 0u, dump, sizeof(dump));
+        (void)android_fonts_frame(ui, &ready, NULL, 0u, dump, sizeof(dump));
+        CHECK(strstr(dump, "\"PLAY\"") != NULL && strstr(dump, "\"CHOOSE EXPORTED FILE\"") != NULL,
+              "an installed game's page offers PLAY and Choose exported file");
+        CHECK(strstr(dump, "package-import") == NULL, "and no import folder");
+        act = android_fonts_frame(ui, &ready, NULL, PLAYER_UI_ID_TITLE_ANDROID_FILE, dump, sizeof(dump));
+        CHECK(act.kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE && act.title_index == 3u,
+              "pressing it asks for the picker for that game");
+        ready.android_file_working = "Adding the exported file: 42%";
+        (void)android_fonts_frame(ui, &ready, NULL, 0u, dump, sizeof(dump));
+        (void)android_fonts_frame(ui, &ready, NULL, 0u, dump, sizeof(dump));
+        CHECK(strstr(dump, "42%") != NULL && strstr(dump, "CHOOSE EXPORTED FILE") == NULL,
+              "while a file is added an installed game's page shows its percent too");
+    }
+
+    /* A PC's page, and an Android page that takes no file, never offer it. */
     model.host = NK_HOST_WINDOWS;
     model.build_unavailable = false;
     (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
@@ -19720,10 +19750,11 @@ static void test_android_exported_file_page(void) {
     model.host = NK_HOST_ANDROID;
     model.build_unavailable = true;
     model.inbox_folder = NULL;
+    model.android_file_offered = false;
     (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
     (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
     CHECK(strstr(dump, "CHOOSE EXPORTED FILE") == NULL,
-          "an Android page that has no inbox folder offers no file either");
+          "an Android page that takes no exported file offers none");
     nk_ui_destroy(ui);
 
     /* The page fits: the button whole at the small window and at 150 % text, and the working
