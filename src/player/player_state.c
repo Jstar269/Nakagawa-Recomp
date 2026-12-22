@@ -7791,6 +7791,15 @@ const char *player_runtime_stop_feature(const char *boundary) {
     return "a system feature";
 }
 
+PlayerCardText player_window_unavailable_card_for_host(NkHostKind host) {
+    if (host == NK_HOST_ANDROID) {
+        return (PlayerCardText){ NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_TITLE_DEVICE),
+                                 NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_MESSAGE_DEVICE) };
+    }
+    return (PlayerCardText){ NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_TITLE),
+                             NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_MESSAGE) };
+}
+
 void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                                     const char *boundary, unsigned int issue,
                                     int exit_code, uint64_t elapsed_ms,
@@ -7838,8 +7847,8 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
         /* No presenter could open the game window, so the game was not started (#5083, gui.c
            gui_window_unavailable_stop). The card says what to check; the cause is in the log,
            whose path the card shows. */
-        player_app_set_error(app, code, NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_TITLE),
-                             NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_MESSAGE),
+        const PlayerCardText card = player_window_unavailable_card_for_host(nk_platform_host_kind());
+        player_app_set_error(app, code, card.title, card.message,
                              NK_UI_STR(ERROR_BACK_TO_LIBRARY), VIEW_LIBRARY);
         snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
                  NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_REASON_FORMAT), where);

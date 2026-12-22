@@ -114,6 +114,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ERROR_STICK_IN_USE_MESSAGE_FORMAT "%s has the shared Memory Stick. Close it, then " "start this game."
 #define NK_UI_EN_ERROR_WINDOW_UNAVAILABLE_TITLE "Game window couldn't open"
 #define NK_UI_EN_ERROR_WINDOW_UNAVAILABLE_MESSAGE "Nakagawa couldn't open a window for the game, so it didn't start. Check that a display is connected and your graphics driver supports Vulkan, then select Restart game."
+#define NK_UI_EN_ERROR_WINDOW_UNAVAILABLE_TITLE_DEVICE "Game graphics couldn't start"
+#define NK_UI_EN_ERROR_WINDOW_UNAVAILABLE_MESSAGE_DEVICE "Nakagawa couldn't start graphics for the game, so it didn't run. Install any Android updates, then select Restart game. If this keeps happening, your device may not support Vulkan 1.1, which Nakagawa needs."
 #define NK_UI_EN_ERROR_WINDOW_UNAVAILABLE_REASON_FORMAT "Stopped at %s: no game window could be opened."
 #define NK_UI_EN_ERROR_HOMEBREW_FOLDER_TAKEN_TITLE "Another program has this folder"
 #define NK_UI_EN_ERROR_HOMEBREW_FOLDER_TAKEN_MESSAGE "The Memory Stick already has a folder with this name from another program, so this game wasn't started. Nothing was changed."

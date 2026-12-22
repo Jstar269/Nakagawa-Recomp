@@ -16658,6 +16658,21 @@ static void test_homebrew_stop_cards_name_their_limit(void) {
     assert(strcmp(app->last_error.stop_boundary, "window-unavailable") == 0);
     assert(app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME);
     assert(player_error_offers_report(&app->last_error));
+
+    /* Android has its own words (the owner's wording, 2026-12-22): a phone has no window to
+       open or display to connect. Every PC host keeps the card above. */
+    static const NkHostKind pcs[] = { NK_HOST_WINDOWS, NK_HOST_LINUX, NK_HOST_MACOS };
+    for (size_t i = 0; i < sizeof(pcs) / sizeof(pcs[0]); i++) {
+        const PlayerCardText pc = player_window_unavailable_card_for_host(pcs[i]);
+        assert(strcmp(pc.title, app->last_error.title) == 0);
+        assert(strcmp(pc.message, app->last_error.message) == 0);
+    }
+    const PlayerCardText phone = player_window_unavailable_card_for_host(NK_HOST_ANDROID);
+    assert(strcmp(phone.title, "Game graphics couldn't start") == 0);
+    assert(strcmp(phone.message,
+                  "Nakagawa couldn't start graphics for the game, so it didn't run. Install any "
+                  "Android updates, then select Restart game. If this keeps happening, your device "
+                  "may not support Vulkan 1.1, which Nakagawa needs.") == 0);
     free(app);
 }
 

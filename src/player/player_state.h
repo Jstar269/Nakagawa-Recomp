@@ -2207,6 +2207,13 @@ const char *player_plain_reason(const char *text);
 /* What a runtime stop boundary needed, in plain words ("ad hoc wireless play",
    "a processor feature", ...); "a system feature" for an unknown name. */
 const char *player_runtime_stop_feature(const char *boundary);
+/* The title and message of the window-unavailable card (#5083). A PC's names a window and a
+   display; Android's names neither, and says what a phone's player can do. */
+typedef struct {
+    const char *title;
+    const char *message;
+} PlayerCardText;
+PlayerCardText player_window_unavailable_card_for_host(NkHostKind host);
 /* The cards for a game that ended on its own: RUNTIME_SEMANTIC_BOUNDARY (the
    runtime stopped at a named boundary, tracked by issue when non-zero),
    RUNTIME_PREMATURE_EXIT, RUNTIME_ERROR_EXIT, and RUNTIME_START_TIMEOUT (the
