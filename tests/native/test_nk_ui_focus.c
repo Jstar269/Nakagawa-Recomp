@@ -2765,6 +2765,31 @@ static int test_sdl_translation(void) {
         CHECK(!nk_ui_input_next_wake(&gone.input, &wake),
               "removal: no repeat survives the pad that held the D-pad");
     }
+    {
+        /* And of a button (#5408): the first press of it on another pad counts. A button the
+           keyboard holds stays held. */
+        NkUiSdlInput gone;
+        nk_ui_sdl_input_init(&gone);
+        e = pad_button(SDL_GAMEPAD_BUTTON_WEST, true);
+        n = tr(&gone, &e, 60.0);
+        CHECK(n >= 1 && g_out[n - 1].type == NK_UI_EV_OPTIONS, "removal: pad 41 holds a button");
+        e = key_event(SDLK_RETURN, true, false, SDL_KMOD_NONE);
+        n = tr(&gone, &e, 60.1);
+        CHECK(n >= 1 && g_out[n - 1].type == NK_UI_EV_ACTIVATE, "removal: the keyboard holds Enter");
+        memset(&e, 0, sizeof(e));
+        e.type = SDL_EVENT_GAMEPAD_REMOVED;
+        e.gdevice.which = 41;
+        (void)tr(&gone, &e, 60.2);
+        e = pad_button(SDL_GAMEPAD_BUTTON_WEST, true);
+        e.gbutton.which = 52;
+        n = tr(&gone, &e, 60.3);
+        CHECK(n >= 1 && g_out[n - 1].type == NK_UI_EV_OPTIONS,
+              "removal: a button the pad held can be pressed on another pad");
+        e = key_event(SDLK_RETURN, false, false, SDL_KMOD_NONE);
+        n = tr(&gone, &e, 60.4);
+        CHECK(n == 1 && g_out[0].type == NK_UI_EV_ACTIVATE && !g_out[0].down,
+              "removal: the keyboard still held Enter");
+    }
 
     /* #5337: the right stick scrolls by how far it is pushed, and belongs to the pad that
        pushed it until it comes back to rest or that pad goes. */

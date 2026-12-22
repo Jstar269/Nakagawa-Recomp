@@ -329,6 +329,17 @@ static void host_drop_closed_pads(NkOverlayHost *host) {
     }
 }
 
+/* Whether the event is a button or an axis of a pad the game's input has closed: SDL can queue
+   one behind the arrival of the controller that replaced the pad. */
+static bool host_event_of_closed_pad(const SDL_Event *event) {
+    switch (event->type) {
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP: return SDL_GetGamepadFromID(event->gbutton.which) == NULL;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: return SDL_GetGamepadFromID(event->gaxis.which) == NULL;
+    default: return false;
+    }
+}
+
 /* Tells the input model of each pad the game's input has open that it does not list yet,
    other than the pad that has gone. */
 static void host_note_opened_pads(NkOverlayHost *host, SDL_JoystickID gone) {
@@ -394,6 +405,8 @@ bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event) {
         return host->state.open;
     }
     if (!host->state.open) return false;
+    /* No release would follow a press taken here (#5408). */
+    if (host_event_of_closed_pad(event)) return false;
     /* A pad that arrives while the menu is open and that the game's input leaves closed (a
        remote beside a controller) sends no input: it neither leads the prompts nor counts as
        connected (#4981). The game's input sees the event first (poll_input_on_this_stack in
@@ -403,8 +416,7 @@ bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event) {
         return false;
     }
     /* A controller that takes over from a remote closes it (pad_consider in sdl3vk.c). Dropped
-       before the arrival is noted, while it is still the device used last, the remote lets go of
-       all it held (#5408). */
+       here, the remote lets go of all it held (#5408). */
     if (event->type == SDL_EVENT_GAMEPAD_ADDED) host_drop_closed_pads(host);
     count = nk_ui_sdl_input_translate(&host->input, event, (double)SDL_GetTicksNS() / 1e9,
                                       translated, sizeof(translated) / sizeof(translated[0]));
