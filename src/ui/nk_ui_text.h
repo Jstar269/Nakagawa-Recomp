@@ -112,7 +112,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ERROR_STICK_IN_USE_TITLE "Another game is using the Memory Stick"
 #define NK_UI_EN_ERROR_STICK_IN_USE_MESSAGE "Another game has the shared Memory Stick. Close it, " "then start this game."
 #define NK_UI_EN_ERROR_STICK_IN_USE_MESSAGE_FORMAT "%s has the shared Memory Stick. Close it, then " "start this game."
-#define NK_UI_EN_ERROR_HOMEBREW_FOLDER_TAKEN_TITLE "Another program has this folder"
+#define NK_UI_EN_ERROR_HOMEBREW_FOLDER_TAKEN_TITLE "This homebrew's folder can't be used"
 #define NK_UI_EN_ERROR_HOMEBREW_FOLDER_TAKEN_MESSAGE "The Memory Stick already has a folder with this name from another program, so this game wasn't started. Nothing was changed."
 #define NK_UI_EN_ERROR_SAVES_NOT_MOVED_TITLE "Your saves could not be moved"
 #define NK_UI_EN_ERROR_SAVES_NOT_MOVED_MESSAGE "The game wasn't started: its saves on the shared Memory Stick couldn't be made ready. Keep the saves folder as it is. Use Copy details if you need help."

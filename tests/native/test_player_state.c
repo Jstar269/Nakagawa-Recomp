@@ -28660,6 +28660,27 @@ static void test_memstick_refusal_cards(const char *self) {
         assert(card->return_view == VIEW_LIBRARY && card->retry == PLAYER_ERROR_RETRY_NONE);
     }
 
+    /* #5413: the launch gives this reason both for a folder another program owns and for one
+       it could not read (nk_launch.c), so the title is true for both and blames nobody. */
+    {
+        PlayerLaunchWork *launch = calloc(1u, sizeof(*launch));
+        assert(launch);
+        launch->game = app->games[0];
+        launch->failed_step = PLAYER_LAUNCH_STEP_START;
+        launch->result = NK_ERROR_PROCESS_SPAWN;
+        snprintf(launch->session.last_error, sizeof(launch->session.last_error), "%s",
+                 "HOMEBREW_FOLDER_TAKEN: PSP/GAME/MYHB");
+        assert(!player_app_launch_finish(app, launch));
+        free(launch);
+
+        const ErrorState *card = &app->last_error;
+        assert(app->active_view == VIEW_ERROR && !app->is_game_running);
+        assert(strcmp(card->error_code, "HOMEBREW_FOLDER_TAKEN") == 0);
+        assert(strcmp(card->title, "This homebrew's folder can't be used") == 0);
+        assert(strcmp(card->boundary_text, "HOMEBREW_FOLDER_TAKEN: PSP/GAME/MYHB") == 0);
+        assert(card->return_view == VIEW_LIBRARY && card->retry == PLAYER_ERROR_RETRY_NONE);
+    }
+
     /* Through the launch: a record from a newer version, then a damaged one, each with and
        without an old save folder. The record and the old save stay byte for byte. */
     static const struct {
