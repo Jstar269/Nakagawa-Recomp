@@ -961,6 +961,44 @@ static int test_image_commands(void) {
    target, like the 500,000,000 px box that asked SDL's software renderer for
    128 GB (#3538). Refusing it here keeps such a request from ever reaching a host
    whose kernel would commit it, where it was killed instead (exit 137). */
+static int test_translucent_boxes_keep_their_colour(void) {
+    /* A translucent rectangle, border and rounded rectangle have the colour asked for, whatever
+       is drawn before them. SDL's software renderer multiplied a box's colour by its alpha once
+       more, or not, by where its vertices stood in the list, and then that of every shape after
+       it in the same call (#5474). */
+    Target target;
+    NkUiSdlr *backend;
+    int before;
+    CHECK(target_open(&target, 64, 32), "open a render target");
+    backend = nk_ui_sdlr_create(target.renderer, NULL);
+    CHECK(backend != NULL, "create the backend");
+    for (before = 0; before < 8; ++before) {
+        NkUiDrawBuffer buffer;
+        int i;
+        memset(&buffer, 0, sizeof(buffer));
+        for (i = 0; i < before; ++i) {
+            CHECK(nk_ui_draw_add_rect(&buffer, (NkUiRect){40.0f, 4.0f, 20.0f, 20.0f}, 1.0f,
+                                      i % 2 ? 5.0f : 0.0f, 0x204060FFu, 1u), "something else");
+        }
+        CHECK(nk_ui_draw_add_rect(&buffer, (NkUiRect){4.0f, 4.0f, 10.0f, 10.0f}, 1.0f, 0.0f,
+                                  0xC0804080u, 2u) &&
+                  nk_ui_draw_add_border(&buffer, (NkUiRect){20.0f, 4.0f, 12.0f, 12.0f}, 1.0f, 3.0f,
+                                        0xC0804080u, 3u) &&
+                  nk_ui_draw_add_rect(&buffer, (NkUiRect){4.0f, 18.0f, 30.0f, 12.0f}, 1.0f, 4.0f,
+                                      0xC0804080u, 4u), "a translucent box, border and pill");
+        target_clear(&target, 0x000000FFu);
+        CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render the list");
+        CHECK(color_close(target_pixel(&target, 8, 8), 0x604020FFu, 1) &&
+                  color_close(target_pixel(&target, 21, 10), 0x604020FFu, 1) &&
+                  color_close(target_pixel(&target, 18, 24), 0x604020FFu, 1),
+              "a translucent shape has its own colour");
+        nk_ui_draw_buffer_destroy(&buffer);
+    }
+    nk_ui_sdlr_destroy(backend);
+    target_close(&target);
+    return 1;
+}
+
 /* ---- a kept target (#5041) ---- */
 
 typedef struct {
@@ -977,9 +1015,7 @@ static int scene_pick(ChangeScene *scene, int count) {
 }
 
 /* One page of about 40 commands, of every kind a page has. Each slot keeps its command
-   between steps unless this step picks it to move, recolour or leave out. Square boxes and
-   borders are opaque, as on every pause page: SDL's software renderer blends a translucent one
-   by where it stands in the list, so no two whole draws need agree on it. */
+   between steps unless this step picks it to move, recolour or leave out. */
 static bool scene_build(ChangeScene *scene, uint8_t state[40]) {
     static const char *const words[] = {"Resume", "Settings", "Controls", "Quit to Library"};
     bool ok = true;
@@ -998,7 +1034,7 @@ static bool scene_build(ChangeScene *scene, uint8_t state[40]) {
             ok = nk_ui_draw_add_rect(&scene->buffer, rect, 1.0f, 6.0f, rgba, 1u);
             break;
         case 1:
-            ok = nk_ui_draw_add_border(&scene->buffer, rect, 1.25f, 2.0f, rgba | 0xFFu, 2u);
+            ok = nk_ui_draw_add_border(&scene->buffer, rect, 1.25f, 2.0f, rgba, 2u);
             break;
         case 2:
         case 5:
@@ -1016,7 +1052,7 @@ static bool scene_build(ChangeScene *scene, uint8_t state[40]) {
         case 6:
             ok = nk_ui_draw_add_scissor(&scene->buffer, true, box, 6u) &&
                  nk_ui_draw_add_rect(&scene->buffer, (NkUiRect){0.0f, 0.0f, 320.0f, 240.0f}, 1.0f,
-                                     0.0f, rgba | 0xFFu, 7u) &&
+                                     0.0f, rgba, 7u) &&
                  nk_ui_draw_add_text(&scene->buffer, (NkUiPixelRect){x + 20, y, x + 90, y + 40},
                                      "Clipped", 7u, 0, 18, 0xFFFFFFFFu, 8u) &&
                  nk_ui_draw_add_scissor(&scene->buffer, false, box, 6u);
@@ -1823,15 +1859,15 @@ static int test_geometry_failure_fails_the_render(void) {
     CHECK(target_open(&target, 16, 16), "open a render target");
     backend = nk_ui_sdlr_create(target.renderer, NULL);
     CHECK(backend != NULL, "create the backend");
-    /* Enough neighbouring rectangles that their one batch needs over a
+    /* Enough neighbouring rounded rectangles that their one batch needs over a
        megabyte of SDL vertex data. */
-    for (i = 0; i < 30000; ++i) {
-        if (!nk_ui_draw_add_rect(&buffer, (NkUiRect){(float)(i % 16), 0.0f, 1.0f, 1.0f}, 1.0f,
-                                 0.0f, 0xFF0000FFu, 1u)) {
+    for (i = 0; i < 1000; ++i) {
+        if (!nk_ui_draw_add_rect(&buffer, (NkUiRect){0.0f, 0.0f, 16.0f, 16.0f}, 1.0f, 4.0f,
+                                 0xFF0000FFu, 1u)) {
             break;
         }
     }
-    CHECK(i == 30000, "queue the rectangles");
+    CHECK(i == 1000, "queue the rectangles");
     target_clear(&target, 0x000000FFu);
     g_fail_large_allocations = true;
     rendered = nk_ui_sdlr_render(backend, &buffer.list);
@@ -1839,7 +1875,7 @@ static int test_geometry_failure_fails_the_render(void) {
     CHECK(!rendered, "geometry SDL refused fails the render");
     target_clear(&target, 0x000000FFu);
     CHECK(nk_ui_sdlr_render(backend, &buffer.list), "the next render succeeds");
-    CHECK(target_pixel(&target, 4, 0) == 0xFF0000FFu, "and draws the rectangles");
+    CHECK(target_pixel(&target, 8, 8) == 0xFF0000FFu, "and draws the rectangles");
     nk_ui_draw_buffer_destroy(&buffer);
     nk_ui_sdlr_destroy(backend);
     target_close(&target);
@@ -2056,6 +2092,7 @@ int main(void) {
     RUN(test_oversized_waves_are_cut_to_the_target);
     RUN(test_unbalanced_scissor_end_is_malformed);
     RUN(test_geometry_failure_fails_the_render);
+    RUN(test_translucent_boxes_keep_their_colour);
     RUN(test_changes_leave_the_pixels_of_a_whole_draw);
 #undef RUN
     nk_ui_ttf_destroy(g_ttf);
