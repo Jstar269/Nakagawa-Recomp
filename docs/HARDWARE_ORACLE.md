@@ -141,6 +141,21 @@ proposals. Each claim covers only the exact fixture named:
   band changed exactly as far as the request reached; with a source tail the over-read guard bytes arrived in
   the destination. Nothing past a request changed and the source stayed intact. Every request lies inside
   memory the probe owns, so these cells say nothing about a span across an unmapped edge.
+- **DMA 8 MiB copy** (issue #303, large transfers): on a PSP-3000 / system software 6.61, pspver 6.6.0, XMB
+  context (2026-12-20, boot 334, commit `c25ed74c4`; `dma-size-matrix-cell` PRX built with
+  `DMAC_SIZE_REQUEST=0x00800000u`, sha256 `29d56861387bbcf3180dff56be8dd3cad10cea949269f24959f0e968c1fa81c5`,
+  after the `transport-write` preflight, sha256
+  `befeef79c2f1b3c8ccc26984278f66237c041c33a96e256ad14522ce922beddd`; both envelopes acceptance-eligible),
+  `size-matrix-memcpy-0x00800000` and `size-matrix-try-0x00800000` each returned 0 in 3/3 calls and moved
+  all `0x800000` bytes between two `0x802000`-byte partition-2 blocks the probe owns (HighAligned at 4 KiB,
+  main RAM, both spans page aligned, cache written back and invalidated around each call; every 4-byte word
+  of the pattern unique). Nothing in either block's redzones changed and the source stayed intact. The slowest
+  of the three calls took 54,437 us (`sceDmacMemcpy`) and 54,138 us (`sceDmacTryMemcpy`). The runtime copies
+  the whole span, as measured; its channel window for sizes above `0x100000` extends the `0x80000`-`0x100000`
+  timing segment and gives about 69,319 us here, longer than any measured call. That is one size and a
+  slowest-of-three figure, not the mean of 16 back-to-back calls the timing table uses, so it does not give the
+  curve above 1 MiB. An earlier launch of the same cell at `2b6e62156` (boot 333) is CAPTURED only: its
+  plain High blocks were not page aligned under the XMB, so both records were setup SKIPs and no DMA ran.
 - **VFPU fixtures** (live record: issue #40): Group A vhdp/vdot NaN/Inf
   matrix, 13 records PASS across 4 launches in two sessions; Group B 91-cell
   overlap matrix, all PASS across 3 bitwise-identical launches; same qualified
@@ -1208,8 +1223,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   `check_vfpu_forms_measured` in `tests/native/vfpu_interp_selftest.c` pins every no-prefix word above in both lanes.
   `vwbn.s` applies the rule at every exponent; only the eight listed have cells. Unmeasured, and failing closed in
   both lanes: a pending prefix (the T and D prefixes were never set), the other widths, `vf2h`, `vrnds`, and
-  `vc2i`. `vus2i.s/.p` are implemented in both lanes from an unrecorded PSP read (probe case `vfpu-vus2i`,
-  which also read `vs2i`). The exact identity-prefix `vus2i.t` word `0xd03a8008` uses
+  `vc2i`. `vus2i.s/.p` are implemented in both lanes from the recorded PSP read `PSP-VFPU-VUS2I-001` (probe case
+  `vfpu-vus2i` on a PSP-3000, 2026-11-08, which also read `vs2i`). The exact identity-prefix `vus2i.t` word `0xd03a8008` uses
   the later `PSP-VFPU-RESERVED-001` result. Other `.t` operand encodings and `.q` still stop.
   `vuc2i` and `vc2i` with `.q` size bits (a source register field with neither the transpose nor the offset bit)
   are taken in both lanes from the words pspautotests `e37443a6` recorded on a PSP, not from this run;

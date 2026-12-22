@@ -17,7 +17,7 @@
 > images receive program-header, entry, load-range, and BSS geometry checks;
 > retail `~PSP` containers are recognized but their encrypted inner ELF remains
 > a separate decryption capability. The library card drives the same route
-> without scripts: **BUILD PACKAGE** runs `tools/nk_cli.py build-package` with
+> without scripts: **BUILD GAME** runs `tools/nk_cli.py build-package` with
 > live stage progress, and **PLAY** starts a validated package (or a
 > non-experimental catalog title's developer runtime,
 > [#483](https://github.com/Jstar269/nakagawa-recomp/pull/483)).
@@ -74,7 +74,7 @@ The native player uses the existing SDL3 and Vulkan runtime to render its in-win
 | **Couch / Controller Navigation** | **First-Class** (SDL3 Gamepad API) | Complex focus management | Moderate | Web Gamepad API limits |
 | **Unified Game Window** | **Target** (launcher and title currently run as separate processes) | No (Separate launcher & render window) | No | No |
 | **In-Game Overlay Capable** | **Yes** (the pause overlay draws with nk_ui inside the runtime; the F3 performance HUD draws with SDL debug text) | No | No | No |
-| **Linux / Steam Deck Parity** | **Not supported** (the player builds on Linux for development; there is no Linux release and platform acceptance has not run) | Good | Good | WebKitGTK packaging fragmentation |
+| **Linux / Steam Deck Parity** | **Experimental** (the player builds on Linux and `make linux-portable` writes an Experimental archive of that local build, not a release asset; there is no Linux release, platform acceptance has not run, and the Steam Deck is untested) | Good | Good | WebKitGTK packaging fragmentation |
 | **macOS (Metal/MoltenVK)** | **Not supported** (framework capability only; project acceptance not run) | Framework capability; project acceptance not run | Framework capability; project acceptance not run | Framework capability; project acceptance not run |
 | **Build-System Burden** | **Target: native Makefile path** (developer toolchain still required today) | Heavy (CMake + MOC + UIC) | Heavy (Requires Cargo / Rustc) | Heavy (Node + Rust toolchains) |
 | **Startup Latency** | **Target estimate; not acceptance evidence** | ~300–600 ms | ~100 ms | ~400–800 ms |
@@ -157,7 +157,7 @@ is not built
 
 1. **Immediate Window Appearance**: The SDL3 window presents the UI before any disc read, indexing or extraction. Its latency is not measured.
 2. **Game Library View**: Displays supported games. If the library has no game, a card says *"Add your first game"* and offers START SETUP WIZARD and CHOOSE A DISC IMAGE; once it has games, the grid ends with an *"Add a disc image you own"* tile.
-3. **Native File Selection**: CHOOSE A DISC IMAGE, or that tile (*"Choose an .iso file"*), invokes SDL3's native file-dialog API; the platform backend supplies the operating-system picker behavior.
+3. **Native File Selection**: CHOOSE A DISC IMAGE, or that tile (*"Choose a disc image"*), invokes SDL3's native file-dialog API; the platform backend supplies the operating-system picker behavior.
 4. **Instant ISO Qualification**: The inspector reads the ISO9660 PVD and `PARAM.SFO` in memory, extracting `DISC_ID` (e.g. `UCUS98701`) and Title. The region is not read from `PARAM.SFO`: a catalog title's manifest names it, and an experimental profile takes it from the disc ID's prefix.
 5. **Transactional Preparation**: one staging transaction (`player_stage_title`
    in `src/player/setup_staging.c`) serves every route that sets up a disc's files:
@@ -205,12 +205,12 @@ is not built
 6. **One-Click Play**: The hero card exposes *"PLAY"* when a validating
    package is present or, for a non-experimental catalog title, when the
    launcher resolves that title's developer runtime ([#483](https://github.com/Jstar269/nakagawa-recomp/pull/483)).
-   Otherwise it shows *"REBUILD PACKAGE"* for a stale or an incompatible
+   Otherwise it shows *"REBUILD GAME"* for a stale or an incompatible
    package (the incompatible one with a line saying why it no longer fits),
-   *"BUILD PACKAGE"* for a missing one, `RUNTIME REQUIRED` for a staged entry with no runnable
+   *"BUILD GAME"* for a missing one, `RUNTIME REQUIRED` for a staged entry with no runnable
    runtime, and `PREPARATION UNAVAILABLE` when nothing is staged. When a package
-   status worker cannot start, the package card says *"The package could not be
-   checked."* and the button offers `RETRY PACKAGE CHECK`; ordinary background
+   status worker cannot start, the package card says *"The build couldn't be
+   checked."* and the button offers `CHECK BUILD AGAIN`; ordinary background
    rescans retry that failure only after a bounded backoff.
 
 ---
@@ -244,7 +244,7 @@ ISO/XB path, each progress update carries only:
 
 Instead of exposing raw exception stack traces or compiler lines, errors provide a stable code, human explanation, and actionable remediation. Each code below is followed by the error card's title in parentheses, then its sentence:
 
-- `ISO_CORRUPT` (*"Not a PSP disc image"*): *"This file isn't a PSP disc image."*
+- `ISO_CORRUPT` (*"Not a PSP disc image"*): *"That file isn't a PSP disc image. Choose another one."*
 - `STAGED_EXECUTABLE_INVALID` (*"Prepared game file is invalid"*): the launch check's own reason for refusing the prepared executable.
 - `LIBRARY_WRITE_FAILED` (*"Could not save to library"*): *"The game could not be saved to your library. Free some disk space and check that your user data folder can be written to, then try again."*
 - `SOURCE_NOT_FOUND` (*"Game file not found"*): *"Nakagawa could not locate the source ISO file on disk."* Only the player's `--view=error` test view raises it today.

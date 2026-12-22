@@ -224,11 +224,23 @@ requires every trial to return zero, copy the complete requested prefix, leave
 the requested tail and all source/destination redzones unchanged, and emit all
 16 matrix records in full-matrix mode. `dma-size-matrix-cell` emits the two
 API records for exactly one selected size and is used for incremental hardware
-sessions; the runner validates the requested size, block ownership fields,
+sessions. It also takes `0x200000`, `0x400000` and `0x800000` (2, 4 and 8 MiB),
+which the full matrix leaves out: #303's large transfers, which the maintainer's
+2026-12-01 safety plan allows with both spans in partition-2 blocks the probe
+owns. Both size-matrix cases take their blocks as HighAligned (sysmem type 4) at
+`0x1000`: under the XMB, a plain High block is not page aligned, so the first 8 MiB
+launch (2026-12-20, boot 333) ended in two setup SKIPs with no DMA issued. In the
+copied pattern, byte k of each 4-byte word holds 6-bit field k of
+the word's index, so every word of a span up to 64 MiB is unique and a word
+copied to the wrong place does not read as copied; the runner validates the requested size, block ownership fields,
 guard counts, and complete two-record pair before that session qualifies.
 These partition-owned spans control for transfer size without assuming that
 unallocated VRAM is available to the probe. The probe itself does not promote
-results to public hardware evidence.
+results to public hardware evidence. The `0x800000` cell is **MEASURED** on
+2026-12-20 (PSP-3000, system software 6.61, XMB context, boot 334, `c25ed74c4`;
+both records PASS and acceptance-eligible): both APIs returned 0 and copied all
+8 MiB, slowest call 54.4 ms ([HARDWARE_ORACLE.md](../../../docs/HARDWARE_ORACLE.md#measured-to-date-index--exact-cells-only-do-not-generalize)).
+The `0x200000` and `0x400000` cells are not run.
 
 The existing runner can retain and validate one selected size after launching
 the PRX. Build one `dma-size-matrix-cell` PRX for a supported request and use

@@ -2544,7 +2544,6 @@ static uint32_t h_SynthReal(CpuState *s) {
                 "0x3eaba285": ("sceHttpAddExtraHeader", "0x80010086"),
                 "0x438a385a": ("sceGeSaveContext", "0x80020002"),
                 "0x0bf608fb": ("sceGeRestoreContext", "0x80020002"),
-                "0x08d98894": ("sceNpDrmEdataSetupKey", "0x80020002"),
                 "0xf9275d98": ("sceKernelLoadModuleBufferUsbWlan", "0x80020002"),
                 "0x72189c48": ("sceImposeSetUMDPopup", "0x80010086"),
                 "0x8c943191": ("sceImposeGetBatteryIconStatus", "0x80010086"),

@@ -328,8 +328,9 @@ static void sched_away_clear(void) {
     s_pump_away = NULL;
     s_pump_away_n = s_pump_away_cap = 0u;
 }
-/* Host time before this has already been excluded or reported: the end of the last held pump
- * and of the last away period taken. A period never counts anything before it again. */
+/* Host time before this has already been excluded, reported or seen by the guest: the end of the
+ * last held pump and of the last away period taken, and the last guest clock read
+ * (vtime_take_host_sample). A period never counts anything before it again. */
 static uint64_t s_away_floor_ns;
 /* A host event pump the window system held (#4335, sched_host_pump_leave): how deep the pump
  * calls are nested, and the holds counted so far. */
@@ -2127,10 +2128,19 @@ static uint64_t host_us(void) {
     return (pace_ns() - s_clock_epoch_ns) / 1000u;
 }
 
-/* A paced run's guest clock follows the host clock and never steps back. */
+/* A paced run's guest clock follows the host clock and never steps back. The guest has then seen
+ * the host clock up to this reading, so an away period reported after it is cut there (#4719): it
+ * takes out no host time from before the reading, as no period takes out again what a hold already
+ * did (s_away_floor_ns). The presenter starts a period at the background event, and the game ran on
+ * from there until the poll that reports it; without the cut, the next reading would come back
+ * earlier by as long as the game ran, and guest time and alarms would wait for the host clock to
+ * catch up. A reading inside a host pump or the pause is not the guest's and leaves the floor. */
 static void vtime_take_host_sample(void) {
-    uint64_t t = host_us();
+    const uint64_t raw = host_raw_ns();
+    sched_away_take();
+    const uint64_t t = (pace_ns_at(host_adjusted_ns(raw)) - s_clock_epoch_ns) / 1000u;
     if (t > s_vtime_us) s_vtime_us = t;
+    if (!s_host_pump_depth && !s_pause_active && raw > s_away_floor_ns) s_away_floor_ns = raw;
 }
 
 /* Observe host time without manufacturing guest time in deterministic mode.  All
@@ -5297,7 +5307,8 @@ int sched_reset_for_loadexec(void) {
     s_pause_count = 0u;
     s_away_pending_ns = 0u;
     sched_away_clear();
-    s_away_floor_ns = 0u;
+    /* The guest clock (s_vtime_us, s_clock_epoch_ns) goes on in the next program, so s_away_floor_ns
+     * does too: a period reported after the reset takes back no clock read before it (#4719). */
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     memset(s_pause_refusal_reported, 0, sizeof(s_pause_refusal_reported));
     s_pause_clock_regression_reported = 0;

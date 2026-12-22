@@ -222,9 +222,12 @@ typedef struct Link {
     uint64_t opened_ms;
     uint64_t last_rx_ms;
     uint64_t stall_ms; /* when the queued bytes last moved; meaningful while tx_len > 0 */
-    uint8_t *rx;
+    uint8_t *rx;   /* the unread bytes are rx[rx_off, rx_len) */
+    size_t rx_off;
     size_t rx_len;
     size_t rx_cap;
+    size_t rx_need; /* the unread bytes the packet at the front needs, when it stopped for more */
+    int rx_held;    /* the last processing stopped because the pump's budget ran out */
     uint8_t *tx;
     size_t tx_len;
     size_t tx_cap;
@@ -305,6 +308,15 @@ struct NkLanHost {
     Player players[NK_LAN_HOST_MAX_LOBBY];
     Group groups[NK_LAN_HOST_MAX_LOBBY];
     DataConn data[NK_LAN_HOST_MAX_DATA];
+    unsigned data_first;  /* the data slot each pass starts at: where the last budget ran out */
+    int budget_out_at;    /* this pump: the slot where the budget ran out, or -1 */
+    uint32_t frames_left; /* this pump's budget (NK_LAN_HOST_FRAMES_PER_PUMP, _BYTES_PER_PUMP) */
+    size_t bytes_left;
+    uint32_t frames_last_pump;
+    uint64_t rx_moved;    /* bytes moved inside receive buffers since start */
+#ifdef NK_LAN_HOST_TEST_HOOKS
+    uint64_t ptp_bytes_queued;
+#endif
     NkLanHostStats st;
     uint32_t logged[WHY_COUNT];
 };
@@ -449,7 +461,7 @@ static void link_free(Link *l, bool rx_owned) {
     free(l->tx);
     l->rx = NULL;
     l->tx = NULL;
-    l->rx_len = l->tx_len = l->tx_cap = 0u;
+    l->rx_off = l->rx_len = l->tx_len = l->tx_cap = 0u;
 }
 
 static void link_mark(Link *l, int why) {
@@ -489,18 +501,44 @@ static bool link_room(const Link *l, size_t n) {
     return !l->closing && l->tx_len <= l->tx_limit && n <= l->tx_limit - l->tx_len;
 }
 
+static size_t link_unread(const Link *l) { return l->rx_len - l->rx_off; }
+static const uint8_t *link_next(const Link *l) { return l->rx + l->rx_off; }
+
+static bool stream_input_done(const Link *l) {
+    const size_t unread = link_unread(l);
+    /* At EOF, an incomplete header or body cannot become a complete block. */
+    return unread == 0u || unread < l->rx_need;
+}
+
+/* Takes n bytes off the front: the read offset moves and nothing is copied (#5062). */
 static void link_consume(Link *l, size_t n) {
-    if (n >= l->rx_len) {
-        l->rx_len = 0u;
+    if (n >= link_unread(l)) {
+        l->rx_off = l->rx_len = 0u;
         return;
     }
-    memmove(l->rx, l->rx + n, l->rx_len - n);
-    l->rx_len -= n;
+    l->rx_off += n;
+}
+
+static void link_discard(Link *l) { l->rx_off = l->rx_len = 0u; }
+
+/* Once the buffer is full to its end, moves the unread bytes to its front when at least half of it
+ * has been read (the move is then no larger than what was read since the last one) or when the
+ * packet at the front needs the room (a packet is moved at most once). So the bytes moved stay
+ * within about twice the bytes read, however small the packets. */
+static void link_make_room(NkLanHost *h, Link *l) {
+    if (l->rx_off == 0u || l->rx_len < l->rx_cap) return;
+    const size_t unread = link_unread(l);
+    if (l->rx_off < l->rx_cap / 2u && l->rx_need <= unread) return;
+    memmove(l->rx, l->rx + l->rx_off, unread);
+    h->rx_moved += unread;
+    l->rx_off = 0u;
+    l->rx_len = unread;
 }
 
 /* Reads what fits in the receive buffer. */
-static void link_read(Link *l, uint64_t now) {
+static void link_read(NkLanHost *h, Link *l, uint64_t now) {
     if (l->closing || l->eof) return;
+    link_make_room(h, l);
     while (l->rx_len < l->rx_cap) {
         const long got = host_recv(l->fd, l->rx + l->rx_len, l->rx_cap - l->rx_len);
         if (got > 0) {
@@ -758,8 +796,9 @@ static void host_login(NkLanHost *h, int pi, const uint8_t *pkt) {
 static void lobby_process(NkLanHost *h, int pi, uint64_t now) {
     Player *p = &h->players[pi];
     Link *l = &p->link;
-    while (!l->closing && l->rx_len > 0u) {
-        const uint8_t op = l->rx[0];
+    l->rx_need = 0u;
+    while (!l->closing && link_unread(l) > 0u) {
+        const uint8_t op = link_next(l)[0];
         size_t need;
         switch (op) {
         case NK_LOBBY_PING:
@@ -780,13 +819,16 @@ static void lobby_process(NkLanHost *h, int pi, uint64_t now) {
             link_mark(l, WHY_WRONG_STATE);
             return;
         }
-        if (l->rx_len < need) return;
+        if (link_unread(l) < need) {
+            l->rx_need = need;
+            return;
+        }
         if (!link_rate_ok(l, now, h->lim.lobby_packets_per_s, UINT64_MAX, need)) {
             link_mark(l, WHY_FLOOD);
             return;
         }
         uint8_t pkt[NK_LOBBY_LOGIN_SIZE];
-        memcpy(pkt, l->rx, need);
+        memcpy(pkt, link_next(l), need);
         link_consume(l, need);
         switch (op) {
         case NK_LOBBY_LOGIN: host_login(h, pi, pkt); break;
@@ -953,7 +995,7 @@ static void data_start(NkLanHost *h, int di, uint64_t now) {
  * closes the connection. */
 static void data_parse_init(NkLanHost *h, int di, uint64_t now) {
     DataConn *d = &h->data[di];
-    const uint8_t *in = d->link.rx;
+    const uint8_t *in = link_next(&d->link);
     const uint32_t kind = get_u32le(in);
     memcpy(d->src, in + 4, NK_RELAY_MAC_LEN);
     d->sport = get_u16le(in + 12);
@@ -1004,22 +1046,43 @@ static void data_try_bind(NkLanHost *h, int di, uint64_t now) {
     data_start(h, di, now);
 }
 
+/* One PDP datagram or PTP block from this pump's budget; false, taking nothing, once it has run
+ * out. A frame is taken while any bytes are left, so the largest one always passes. */
+static bool budget_take(NkLanHost *h, int di, size_t bytes) {
+    if (h->frames_left == 0u || h->bytes_left == 0u) {
+        h->data[di].link.rx_held = 1;
+        if (h->budget_out_at < 0) h->budget_out_at = di;
+        return false;
+    }
+    h->frames_left--;
+    h->bytes_left = bytes < h->bytes_left ? h->bytes_left - bytes : 0u;
+    return true;
+}
+
 /* PDP frames: the receiver's MAC and port, the size, the datagram. Each goes to the PDP socket of
  * a player of the same game at that MAC and port, with the sender's MAC and port in its header.
  * No socket there, or a receiver whose queue is full, drops it, as UDP does. */
 static void data_pdp(NkLanHost *h, int di, uint64_t now) {
     DataConn *d = &h->data[di];
     Link *l = &d->link;
-    while (!l->closing && l->rx_len >= NK_RELAY_PDP_HEADER_SIZE) {
+    while (!l->closing && link_unread(l) > 0u) {
         uint8_t mac[NK_RELAY_MAC_LEN];
         uint16_t port = 0u;
         uint32_t size = 0u;
-        if (!nk_relay_parse_pdp_header(l->rx, mac, &port, &size)) {
+        if (link_unread(l) < NK_RELAY_PDP_HEADER_SIZE) {
+            l->rx_need = NK_RELAY_PDP_HEADER_SIZE;
+            return;
+        }
+        if (!nk_relay_parse_pdp_header(link_next(l), mac, &port, &size)) {
             link_mark(l, WHY_BAD_PACKET);
             return;
         }
         const size_t total = NK_RELAY_PDP_HEADER_SIZE + (size_t)size;
-        if (l->rx_len < total) return;
+        if (link_unread(l) < total) {
+            l->rx_need = total;
+            return;
+        }
+        if (!budget_take(h, di, total)) return;
         if (!link_rate_ok(l, now, h->lim.data_frames_per_s, h->lim.data_bytes_per_s, total)) {
             link_mark(l, WHY_FLOOD);
             return;
@@ -1038,7 +1101,7 @@ static void data_pdp(NkLanHost *h, int di, uint64_t now) {
         } else {
             uint8_t hdr[NK_RELAY_PDP_HEADER_SIZE];
             (void)nk_relay_pdp_header(hdr, d->src, d->sport, size);
-            if (link_queue(&h->data[ri].link, now, hdr, sizeof hdr, l->rx + NK_RELAY_PDP_HEADER_SIZE, size))
+            if (link_queue(&h->data[ri].link, now, hdr, sizeof hdr, link_next(l) + NK_RELAY_PDP_HEADER_SIZE, size))
                 h->st.pdp_delivered++;
             else
                 h->st.pdp_dropped_full++;
@@ -1057,22 +1120,33 @@ static void data_stream(NkLanHost *h, int di, uint64_t now) {
     if (!peer) {
         /* What this end sends now has nowhere to go; it is read and dropped while it drains. */
         link_drain(l, WHY_FOLLOWS);
-        l->rx_len = 0u;
+        link_discard(l);
         return;
     }
-    while (!l->closing && l->rx_len >= NK_RELAY_PTP_DATA_HEADER_SIZE) {
+    while (!l->closing && link_unread(l) > 0u) {
         uint32_t size = 0u;
-        if (!nk_relay_parse_ptp_data_header(l->rx, &size)) {
+        if (link_unread(l) < NK_RELAY_PTP_DATA_HEADER_SIZE) {
+            l->rx_need = NK_RELAY_PTP_DATA_HEADER_SIZE;
+            return;
+        }
+        if (!nk_relay_parse_ptp_data_header(link_next(l), &size)) {
             link_mark(l, WHY_BAD_PACKET);
             return;
         }
         const size_t total = NK_RELAY_PTP_DATA_HEADER_SIZE + (size_t)size;
-        if (l->rx_len < total || !link_room(&peer->link, total)) return;
+        if (link_unread(l) < total) {
+            l->rx_need = total;
+            return;
+        }
+        if (!link_room(&peer->link, total) || !budget_take(h, di, total)) return;
         if (!link_rate_ok(l, now, h->lim.data_frames_per_s, h->lim.data_bytes_per_s, total)) {
             link_mark(l, WHY_FLOOD);
             return;
         }
-        if (!link_queue(&peer->link, now, l->rx, total, NULL, 0u)) return;
+        if (!link_queue(&peer->link, now, link_next(l), total, NULL, 0u)) return;
+#ifdef NK_LAN_HOST_TEST_HOOKS
+        h->ptp_bytes_queued += total;
+#endif
         link_consume(l, total);
     }
 }
@@ -1080,8 +1154,13 @@ static void data_stream(NkLanHost *h, int di, uint64_t now) {
 static void data_process(NkLanHost *h, int di, uint64_t now) {
     DataConn *d = &h->data[di];
     if (d->link.closing) return;
+    d->link.rx_need = 0u;
+    d->link.rx_held = 0;
     if (d->state == DATA_WAIT_INIT) {
-        if (d->link.rx_len < NK_RELAY_INIT_SIZE) return;
+        if (link_unread(&d->link) < NK_RELAY_INIT_SIZE) {
+            d->link.rx_need = NK_RELAY_INIT_SIZE;
+            return;
+        }
         data_parse_init(h, di, now);
     }
     if (d->link.closing) return;
@@ -1092,7 +1171,7 @@ static void data_process(NkLanHost *h, int di, uint64_t now) {
     case DATA_LISTEN:
     case DATA_CONNECT_WAIT:
         /* Nothing comes from a listener or a connect before its accept. */
-        if (d->link.rx_len > 0u) link_mark(&d->link, WHY_WRONG_STATE);
+        if (link_unread(&d->link) > 0u) link_mark(&d->link, WHY_WRONG_STATE);
         break;
     case DATA_STREAM: data_stream(h, di, now); break;
     default: break;
@@ -1420,33 +1499,44 @@ void nk_lan_host_pump(NkLanHost *h) {
     h->last_real_ms = real;
     h->clock_ms += step;
     const uint64_t now = h->clock_ms;
+    /* The pump's budget of relayed frames, across every data connection (#5062). Both passes
+     * start at the slot where the last budget ran out, so the work left there goes on first and
+     * every connection gets its turn. */
+    h->frames_left = NK_LAN_HOST_FRAMES_PER_PUMP;
+    h->bytes_left = NK_LAN_HOST_BYTES_PER_PUMP;
+    h->budget_out_at = -1;
+    const unsigned first = h->data_first;
 
     accept_lobby(h, now);
     accept_data(h, now);
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; i++) {
         Player *p = &h->players[i];
         if (p->state == LOBBY_FREE) continue;
-        link_read(&p->link, now);
+        link_read(h, &p->link, now);
         lobby_process(h, (int)i, now);
         if (p->link.eof) link_mark(&p->link, WHY_PEER_CLOSED);
     }
-    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
+    for (unsigned n = 0u; n < NK_LAN_HOST_MAX_DATA; n++) {
+        const unsigned i = (first + n) % NK_LAN_HOST_MAX_DATA;
         DataConn *d = &h->data[i];
         if (d->state == DATA_FREE) continue;
-        link_read(&d->link, now);
+        link_read(h, &d->link, now);
         data_process(h, (int)i, now);
     }
     /* A second pass lets a block or connect that waited on a stream partner or a login go on. */
-    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
+    for (unsigned n = 0u; n < NK_LAN_HOST_MAX_DATA; n++) {
+        const unsigned i = (first + n) % NK_LAN_HOST_MAX_DATA;
         DataConn *d = &h->data[i];
         if (d->state != DATA_FREE) data_process(h, (int)i, now);
-        /* A connection whose peer ended it, once what it sent is relayed: a stream's partner
-         * hears of it as its own end. */
-        if (d->state != DATA_FREE && d->link.eof && !d->link.closing &&
-            (d->state != DATA_STREAM || d->link.rx_len == 0u ||
+        /* End an EOF stream after relaying its complete blocks. A block waiting on the
+         * budget or its partner's queue must still be relayed. */
+        if (d->state != DATA_FREE && d->link.eof && !d->link.closing && !d->link.rx_held &&
+            (d->state != DATA_STREAM || stream_input_done(&d->link) ||
              !data_ref(h, d->partner, d->partner_serial)))
             link_mark(&d->link, WHY_PEER_CLOSED);
     }
+    if (h->budget_out_at >= 0) h->data_first = (unsigned)h->budget_out_at;
+    h->frames_last_pump = NK_LAN_HOST_FRAMES_PER_PUMP - h->frames_left;
     check_times(h, now);
     sweep(h, now);
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; i++)
@@ -1459,6 +1549,22 @@ void nk_lan_host_pump(NkLanHost *h) {
     }
     sweep(h, now);
 }
+
+#ifdef NK_LAN_HOST_TEST_HOOKS
+void nk_lan_host_work_for_test(const NkLanHost *h, NkLanHostWorkForTest *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!h) return;
+    out->rx_bytes_moved = h->rx_moved;
+    out->ptp_bytes_queued = h->ptp_bytes_queued;
+    out->frames_last_pump = h->frames_last_pump;
+}
+
+bool nk_lan_host_stream_input_done_for_test(size_t buffered, size_t needed) {
+    const Link l = {.rx_off = 8u, .rx_len = 8u + buffered, .rx_need = needed};
+    return stream_input_done(&l);
+}
+#endif
 
 uint16_t nk_lan_host_lobby_port(const NkLanHost *h) { return h ? h->lobby_port : 0u; }
 uint16_t nk_lan_host_data_port(const NkLanHost *h) { return h ? h->data_port : 0u; }
