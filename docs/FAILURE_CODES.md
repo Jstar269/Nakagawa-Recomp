@@ -426,6 +426,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `DESTINATION_WRITE_FAILED` | player | A verified download could not be moved into place, or its downloads folder could not be prepared. |
 | `DISC_IMPORT_FAILED` | player | The launcher could not copy the picked Android document into its library. The message names the cause. |
 | `DISC_PATH_TOO_LONG` | player | The disc image picked in the file picker, or dropped alone on the window, is in a folder too deep to read, so it was not added. |
+| `DISC_PICKER_FAILED` | player | The file picker for a disc image could not open, whichever button or key opened it (such as **Choose a disc image** or **Choose an .iso file**). The card's details give the system's reason. Nothing was added. |
 | `DISK_FULL` | player | The disk is full. |
 | `DISK_WRITE_FAILED` | player | The Python runtime's staging folder could not be prepared, or its files could not be moved into app data. |
 | `ERROR_UNKNOWN` | player | The player raised an error without a code. This is a defect in the player. |
@@ -478,11 +479,11 @@ Do not rename, remove or rewrite modules in the original image.
 | `TRUNCATED_BODY` | player | A download ended early. |
 | `UPDATE_ANSWER_TOO_LARGE` | player | GitHub's answer to the update check was much larger than expected. |
 | `UPDATE_ANSWER_UNEXPECTED` | player | GitHub's release list named a page or file outside this repository. |
-| `UPDATE_ANSWER_UNREADABLE` | player | GitHub's answer was not a list of releases. |
+| `UPDATE_ANSWER_UNREADABLE` | player | GitHub's answer was not a release. |
 | `UPDATE_CHECKSUM_CONFLICT` | player | The release's checksum file and GitHub's checksum disagree. |
 | `UPDATE_CHECKSUM_INVALID` | player | The release's checksum file is not in the expected form. |
-| `UPDATE_CHECKSUM_MISSING` | player | The release publishes no checksum for its Windows ZIP. |
-| `UPDATE_CHECKSUM_WRONG_FILE` | player | The release's checksum file is for another file than its Windows ZIP. |
+| `UPDATE_CHECKSUM_MISSING` | player | The release publishes no checksum for this system's download. |
+| `UPDATE_CHECKSUM_WRONG_FILE` | player | The release's checksum file is for another file than this system's download. |
 | `UPDATE_DOWNLOAD_CANCELLED` | player | The update download was cancelled. |
 | `UPDATE_DOWNLOAD_REMOVED` | player | The checked download is no longer in its folder. |
 | `UPDATE_HASH_MISMATCH` | player | The download did not match the release's SHA-256. |
@@ -497,9 +498,9 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_INSTALL_PATH` | player | The folder for the new version has too long a path. |
 | `UPDATE_NO_RELEASES` | player | GitHub lists no release. |
 | `UPDATE_NO_SIGNING_KEY` | player | This build does not carry both update signing keys, so it fetches no update. |
-| `UPDATE_NO_WINDOWS_ZIP` | player | The release has no Windows ZIP. |
+| `UPDATE_NO_WINDOWS_ZIP` | player | The release has no download for this system (the Windows ZIP, or the Linux archive; the code keeps its first name). |
 | `UPDATE_OFFLINE` | player | GitHub could not be reached. |
-| `UPDATE_PLATFORM_UNSUPPORTED` | player | Checking for updates works on Windows only. |
+| `UPDATE_PLATFORM_UNSUPPORTED` | player | This step of updating is not built for this system: the check and the download work on Windows and Linux, Install on Windows only. |
 | `UPDATE_REDIRECT_REJECTED` | player | GitHub redirected to a host the updater does not use. |
 | `UPDATE_SAVE_FAILED` | player | The download could not be saved. |
 | `UPDATE_SIGNATURE_INVALID` | player | The release's signature does not match its checksum file. |
@@ -507,6 +508,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_SIGNATURE_UNKNOWN_KEY` | player | The release is signed with a key this build does not know. |
 | `UPDATE_SIGNATURE_UNREADABLE` | player | The release's signature file is not in the expected form. |
 | `UPDATE_START_FAILED` | player | An update step could not start. |
+| `UPDATE_TRANSPORT_MISSING` | player | The Linux player cannot use libcurl. The system library is missing or incomplete, or a libcurl file was found beside the executable. |
 | `UPDATE_UNPACK_FAILED` | player | Windows' archive tool did not start. |
 | `UPDATE_UNPACK_UNAVAILABLE` | player | Windows' archive tool was not found. |
 | `UPDATE_VERSION_UNKNOWN` | player | This build carries no version to compare. |

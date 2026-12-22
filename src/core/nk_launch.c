@@ -459,6 +459,14 @@ static const char *launch_memstick_verdict_reason(NkMemstickRootVerdict verdict)
     }
 }
 
+#if defined(NK_LAUNCH_TEST_SEAMS) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+static const char *s_test_memstick_volume_root;
+
+void nk_launch_test_set_memstick_volume_root(const char *path) {
+    s_test_memstick_volume_root = path;
+}
+#endif
+
 /* Applies nk_launch_memstick_root_verdict to a Memory Stick root candidate before anything is
  * created or written through it (#3739). A candidate that does not exist yet is judged by its
  * nearest existing folder, resolved through links, junctions and subst drives. On refusal
@@ -480,6 +488,14 @@ static bool launch_memstick_root_allowed(NkLaunchSession *session, const char *c
         probe[length] = '\0';
     }
     while (probe[0] != '\0') {
+#if defined(NK_LAUNCH_TEST_SEAMS) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+        if (s_test_memstick_volume_root && strcmp(probe, s_test_memstick_volume_root) == 0) {
+            found = is_root = true;
+            kind = NK_VOLUME_FIXED;
+            safe_copy_path(resolved, sizeof(resolved), probe);
+            break;
+        }
+#endif
         if (nk_platform_volume_info(probe, &kind, &is_root, resolved, sizeof(resolved))) {
             found = true;
             break;
@@ -3336,15 +3352,15 @@ static bool launch_run_log_disc_id_ok(const char *disc_id) {
 #if defined(NK_LAUNCH_TEST_SEAMS)
 static NkLaunchRunLogCheckpointFn s_run_log_checkpoint = NULL;
 static void *s_run_log_checkpoint_ctx = NULL;
-static bool s_run_log_identity_unreadable = false;
+static unsigned s_run_log_identity_failures;
 
 void nk_launch_test_set_run_log_checkpoint(NkLaunchRunLogCheckpointFn fn, void *ctx) {
     s_run_log_checkpoint = fn;
     s_run_log_checkpoint_ctx = ctx;
 }
 
-void nk_launch_test_set_run_log_identity_unreadable(bool unreadable) {
-    s_run_log_identity_unreadable = unreadable;
+void nk_launch_test_fail_run_log_identity_reads(unsigned mask) {
+    s_run_log_identity_failures = mask;
 }
 
 static void launch_run_log_checkpoint(NkLaunchRunLogPoint point, const char *staged_path) {
@@ -3362,7 +3378,9 @@ static void launch_run_log_identity(const char *path, uint64_t *volume, uint64_t
     *volume = 0;
     *file_id = 0;
 #if defined(NK_LAUNCH_TEST_SEAMS)
-    if (s_run_log_identity_unreadable) return; /* as a lookup that fails */
+    bool fail_read = (s_run_log_identity_failures & 1u) != 0;
+    s_run_log_identity_failures >>= 1;
+    if (fail_read) return;
 #endif
     nk_platform_file_change_identity(path, &changed, volume, file_id);
 }

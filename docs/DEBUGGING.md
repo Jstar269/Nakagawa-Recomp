@@ -1898,7 +1898,8 @@ pulls of WASAPI and the 1024-frame pulls of DirectSound on the reference PC, a 1
 2048-frame channel holds nothing back, and a 256-frame one holds 665 or 1248 frames. A channel
 the device has played dry (a pull came while its stream had nothing to give) gets the hold as
 silence ahead of its next push; when that push is a counted dropout, `starved_ms` includes the
-silence. The start-up line
+silence. The time the device stood stopped while a window move or resize held the game is not
+silence and is left out, a refused restart and its retry included. The start-up line
 `audio: the host device takes N frames at R Hz per pull (T ms, M mixer frames)` gives SDL's chunk
 size at the device's rate and the same in 44.1 kHz mixer frames; the hold uses the mixer-frame
 figure, or the larger pull the device was measured to take: the widest single pull since the
@@ -2997,7 +2998,9 @@ retail title is private: keep it out of the repository and every upload.
    pass draws nothing, and
    `RENDER_NOTICE: hidden for the rest of this run` when the person hides it; no capture or recording holds the
    notice. Primitives the GPU renderer hands to the software rasterizer during a frame (`GEGPU_FALLBACK_*`) are
-   not part of this line and are not named over the picture.
+   not part of this line and are not named over the picture, except when a render target's or depth surface's image
+   could not be made for want of memory: the same chip then says "Out of graphics memory" once per run, and the run
+   prints `RENDER_NOTICE: gpu_memory is shown over the picture until hidden` (#3783).
 5. Check what the GPU renderer hands to the software rasterizer: while the GPU GE runs, `gegpu_fallback_counts`
    counts each primitive drawn by `ge.c` instead, and each synchronous readback that took, by reason, always.
    After each accepted present `gui_present` steps the rule in `src/core/nk_shared_helpers.h`
