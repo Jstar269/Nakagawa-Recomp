@@ -2080,6 +2080,40 @@ def native_transport_callers(root: Path) -> set[str]:
     return callers
 
 
+# The platform's credential store (Windows Credential Manager): its read, write and delete. Only the
+# three player_ach_credential_* wrappers in src/player/main.c call them, because a UI regression
+# build's wrappers keep the token in the run's memory instead (#4760). The bare name counts, so a
+# function pointer or a macro alias is found like a call, and so does Windows' own API.
+CREDENTIAL_STORE_USE = re.compile(
+    r"\b(?:nk_platform_credential_(?:read|write|delete)|Cred(?:Read|Write|Delete)[AW]?)\b")
+CREDENTIAL_STORE_LAYER = frozenset({"src/core/nk_platform.h", "src/core/nk_platform_posix.c",
+                                    "src/core/nk_platform_win32.c"})
+CREDENTIAL_STORE_WRAPPER = re.compile(
+    r"^static bool player_ach_credential_(?:read|write|delete)\([^;{}]*\)\s*\{.*?^}\n",
+    re.MULTILINE | re.DOTALL)
+
+
+def credential_store_callers(root: Path) -> dict[str, list[str]]:
+    """Each source under root/src or root/tests that names a credential store function outside
+    main.c's wrappers, with the names it uses. CREDENTIAL_STORE_LAYER, which declares and
+    defines the platform's, is not read."""
+    callers = {}
+    suffixes = (*NETWORK_EGRESS_SCOPES[0][1], ".inc")
+    for scope in ("src", "tests"):
+        for path in sorted((root / scope).rglob("*")):
+            rel = path.relative_to(root).as_posix()
+            if (not path.is_file() or path.suffix not in suffixes
+                    or rel in CREDENTIAL_STORE_LAYER):
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if rel == "src/player/main.c":
+                text = CREDENTIAL_STORE_WRAPPER.sub("", text)
+            calls = CREDENTIAL_STORE_USE.findall(text)
+            if calls:
+                callers[rel] = calls
+    return callers
+
+
 # Listening for inbound connections (#4085; maintainer decisions of 2026-12-09 on that issue): only
 # Local play's LAN host listens, after its own consent card, on the one home-network address the
 # user chose. Another listener is a new inbound path: it needs its own maintainer decision, a
@@ -2788,6 +2822,63 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertIn("player_ach_badge_decodes(", cache[:cache.index("\n}\n")])
         self.assertIn("nk_secure_zero(job->response_body, job->response_body_size);", main)
 
+    def test_factory_reset_reports_a_credential_delete_failure(self) -> None:
+        main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        reset = main[main.index("if (app->request_factory_reset) {"):
+                     main.index("if (app->request_package_status_retry) {")]
+        # The delete goes through the wrapper: a UI regression build confirms a factory reset
+        # (test_settings_factory_reset_asks_then_moves_the_data_aside), and a direct platform
+        # call there deleted the token of the PC that ran the tests (#5100).
+        self.assertRegex(reset, r"if \(player_app_factory_reset\(app, stamp\) &&\s+"
+                                r"nk_platform_credential_store_available\(\) &&\s+"
+                                r"!player_ach_credential_delete\(\)\)")
+        self.assertNotIn("nk_platform_credential_delete", reset)
+        self.assertIn("player_host_show_simple_message_box(SDL_MESSAGEBOX_WARNING", reset)
+        self.assertIn("Your RetroAchievements sign-in token could not be removed.", reset)
+
+    def test_only_the_credential_wrappers_call_the_platform_store(self) -> None:
+        # The UI regression build's player keeps the token in the run's memory (#4760), and that
+        # holds only while every read, write and delete goes through main.c's three wrappers.
+        # A call anywhere else, in the player or in a native test, reaches the store of the PC
+        # that runs it (#5100).
+        self.assertEqual(credential_store_callers(REPO_ROOT), {})
+        main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        for op in ("read", "write", "delete"):
+            wrapper = main[main.index(f"static bool player_ach_credential_{op}("):]
+            wrapper = wrapper[:wrapper.index("\n}\n")]
+            self.assertEqual(CREDENTIAL_STORE_USE.findall(wrapper),
+                             [f"nk_platform_credential_{op}"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, text in (
+                    ("src/core/nk_platform_posix.c",
+                     "bool nk_platform_credential_delete(const char *target) {\n}\n"),
+                    ("src/player/main.c",
+                     "static bool player_ach_credential_delete(void) {\n"
+                     "    return nk_platform_credential_delete(k_ach_credential_target);\n}\n"
+                     "static void reset(void) {\n"
+                     "    (nk_platform_credential_delete)(k_ach_credential_target);\n}\n"),
+                    ("src/player/alias.h",
+                     "#define STORE_DELETE nk_platform_credential_delete\n"),
+                    ("src/core/nk_platform_other.c",
+                     "bool (*store_delete)(const char *) = nk_platform_credential_delete;\n"),
+                    ("src/player/player_state.c",
+                     "bool ok = nk_platform_credential_store_available();\n"
+                     "bool stored = nk_platform_credential_write(target, name, token);\n"),
+                    ("tests/native/store_selftest.inc",
+                     "int main(void) { return nk_platform_credential_read(t, u, 1, s, 1); }\n"),
+                    ("tests/native/store_selftest.c",
+                     "int main(void) { return !CredDeleteW(target, CRED_TYPE_GENERIC, 0); }\n")):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text, encoding="utf-8")
+            self.assertEqual(credential_store_callers(root),
+                             {"src/core/nk_platform_other.c": ["nk_platform_credential_delete"],
+                              "src/player/alias.h": ["nk_platform_credential_delete"],
+                              "src/player/main.c": ["nk_platform_credential_delete"],
+                              "src/player/player_state.c": ["nk_platform_credential_write"],
+                              "tests/native/store_selftest.c": ["CredDeleteW"],
+                              "tests/native/store_selftest.inc": ["nk_platform_credential_read"]})
+
     def test_achievement_account_and_channel_rules_in_the_player(self) -> None:
         # src/player/main.c has no native harness; these read its source for the rules the
         # audit of 2026-11-17 found broken (the bridge's side runs in achievements-selftest).
@@ -2797,17 +2888,26 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertNotIn("(void)nk_platform_credential_delete(k_ach_credential_target)", main)
         self.assertNotIn("(void)player_ach_credential_delete()", main)
         self.assertNotIn("player_achievements_end_account(run, true)", main)
+        sign_out = main[main.index("static void player_achievements_sign_out(PlayerRun *run) {"):]
+        sign_out = sign_out[:sign_out.index("static void player_achievements_settings_action(")]
+        self.assertEqual(sign_out.count("player_ach_credential_delete()"), 1)
         self.assertEqual(
             main.count("player_achievements_end_account(run, player_ach_credential_delete());"), 2)
         # Turning the switch off completes a pending Sign out instead of cancelling it.
         action = main[main.index("static void player_achievements_settings_action(PlayerRun *run, "
                                  "PlayerUiSettingsOp op) {"):]
+        action = action[:action.index("\n}\n")]
         toggle_off = action[action.index("if (app->settings.achievements_enabled) {"):
                             action.index('"RetroAchievements is off."')]
         self.assertNotIn("run->achievements_signout_pending = false;\n            if", toggle_off)
         self.assertNotRegex(toggle_off, r"achievements_login_pending\)\s*run->achievements_"
                                         r"signout_pending = false")
         self.assertLess(toggle_off.index("if (run->achievements_signout_pending) {"),
+                        toggle_off.index("player_achievements_end_account(run, removed);"))
+        deletion = "player_ach_credential_delete();"
+        self.assertEqual(action.count(deletion), 1)
+        self.assertEqual(toggle_off.count(deletion), 1)
+        self.assertLess(toggle_off.index(deletion),
                         toggle_off.index("player_achievements_end_account(run, removed);"))
         # After a factory reset no queue file is written: every save goes through the guard.
         guard = main[main.index("static bool player_achievements_queue_saves_allowed("):]
