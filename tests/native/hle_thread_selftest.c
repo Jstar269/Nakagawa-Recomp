@@ -5619,10 +5619,13 @@ static void test_io_memory_stick_cells_through_syscall(void) {
     expect(ms_cell_path_call(MS_CELL_GETSTAT, missing_guest, 0u) == MS_ENOENT &&
                !ms_cell_host_exists(missing_guest),
            "the refused read-only create creates nothing");
-    expect(ms_cell_refused_open(missing_parent_guest, 0x0a01u) == 0x80010086u &&
-               ms_cell_refused_open(missing_parent_guest, 0x0601u) == 0x80010086u &&
+    expect(ms_cell_refused_open(missing_parent_guest, 0x0a01u) == MS_ENOENT &&
                !ms_cell_host_exists(missing_parent_guest),
-           "read-only create EXCL or TRUNC under a missing parent stays at its named boundary");
+           "a read-only exclusive create under a missing directory is 0x80010002");
+    expect(ms_cell_refused_open(missing_parent_guest, 0x0601u) == 0x80010086u &&
+               ms_cell_refused_open(missing_parent_guest, 0x0301u) == 0x80010086u &&
+               !ms_cell_host_exists(missing_parent_guest),
+           "read-only create TRUNC or APPEND under a missing directory stays at its named boundary");
     fd_host_path(host, sizeof(host), missing_guest);
     nk_remove_utf8(host);
 
@@ -5634,7 +5637,7 @@ static void test_io_memory_stick_cells_through_syscall(void) {
     char ms0_umd_host[512];
     fd_host_path(ms0_umd_host, sizeof(ms0_umd_host), ms0_umd_guest);
     nk_remove_utf8(ms0_umd_host);
-    expect(ms_cell_refused_open(ms0_umd_guest, 0x0601u) == 0x80010086u &&
+    expect(ms_cell_refused_open(ms0_umd_guest, 0x0601u) == MS_EINVAL &&
                !ms_cell_host_exists(ms0_umd_guest),
            "read-only CREAT|TRUNC does not fall through to a same-named ISO file when ms0 is missing");
     expect(ms_cell_refused_open(ms0_umd_guest, 0x0a01u) == 0x80010016u &&
@@ -5651,9 +5654,9 @@ static void test_io_memory_stick_cells_through_syscall(void) {
     expect(ms_cell_refused_open(ms0_umd_guest, 0x0601u) == 0x80010016u &&
                fd_host_bytes_equal(ms0_umd_host, ms0_umd_bytes, sizeof(ms0_umd_bytes)),
            "read-only CREAT|TRUNC on the Memory Stick file refuses without truncating the ISO alias");
-    expect(ms_cell_refused_open(ms0_umd_guest, 0x0a01u) == 0x80010086u &&
+    expect(ms_cell_refused_open(ms0_umd_guest, 0x0a01u) == MS_EEXIST &&
                fd_host_bytes_equal(ms0_umd_host, ms0_umd_bytes, sizeof(ms0_umd_bytes)),
-           "read-only CREAT|EXCL on an existing Memory Stick file stays at its unmeasured boundary");
+           "read-only CREAT|EXCL on an existing Memory Stick file is 0x80010011");
     /* A plain read-only open of the same name is a Memory Stick open too: it reads the
      * Memory Stick file, and a missing one is not found, whatever the disc holds. */
     memset(SR_HOST_LINEAR(MS_CELL_BACK), 0, 64u);
@@ -5746,27 +5749,40 @@ static void test_io_memory_stick_cells_through_syscall(void) {
         }
         expect(fd_host_bytes_equal(host, pattern, MS_SIZE),
                "measured Memory Stick file ioctls leave the file bytes unchanged");
-        MEM_W32(MS_CELL_IOCTL_OUT, 0xa5a5a5a5u);
-        expect(ms_cell_fd_call(MS_CELL_LSEEK32, fd, 8u, 0u) == 8u &&
-                   ms_cell_ioctl(fd, 0x01020004u, 0u, 0u, MS_CELL_IOCTL_OUT, 2u) ==
-                       0x80010086u &&
-                   MEM_R32(MS_CELL_IOCTL_OUT) == 0xa5a5a5a5u &&
-                   ms_cell_fd_call(MS_CELL_LSEEK32, fd, 0u, 1u) == 8u,
-               "an ioctl query with an undersized output stays at the named boundary");
-        MEM_W32(MS_CELL_IOCTL_OUT, 0xa5a5a5a5u);
-        MEM_W32(MS_CELL_IOCTL_IN, 0u);
-        MEM_W32(MS_CELL_IOCTL_IN + 4u, 0u);
-        MEM_W32(MS_CELL_IOCTL_IN + 8u, 0u);
-        MEM_W32(MS_CELL_IOCTL_IN + 12u, 1u);  /* SEEK_CUR: not a measured form */
-        expect(ms_cell_ioctl(fd, 0x01010005u, MS_CELL_IOCTL_IN, 16u, 0u, 0u) == 0x80010086u &&
-                   ms_cell_fd_call(MS_CELL_LSEEK32, fd, 0u, 1u) == 8u,
-               "a Memory Stick file ioctl seek from SEEK_CUR stays at the named boundary");
-        expect(ms_cell_ioctl(fd, 0x01020004u, MS_CELL_IOCTL_IN, 4u, MS_CELL_IOCTL_OUT, 8u) ==
-                   0x80010086u && MEM_R32(MS_CELL_IOCTL_OUT) == 0xa5a5a5a5u,
-               "a Memory Stick file ioctl query with an input buffer stays at the named boundary");
-        expect(ms_cell_ioctl(fd, 0x01d20001u, 0u, 0u, MS_CELL_IOCTL_OUT, 4u) == 0u &&
-                   MEM_R32(MS_CELL_IOCTL_OUT) == 8u,
-               "a Memory Stick file ioctl command no cell measured keeps the plain-file answer");
+        /* PSP-HLE-IO-OPEN-001 io-ioctl-ms-*: other whences, a reserved word, short or missing
+         * buffers and more of the UMD driver's commands answer the same. */
+        static const struct { uint32_t cmd, inlen, outlen, in[4]; } ioctl_forms[] = {
+            {0x01010005u, 16u, 0u, {4u, 0u, 0u, 1u}},
+            {0x01010005u, 16u, 0u, {0xfffffffcu, 0xffffffffu, 0u, 2u}},
+            {0x01010005u, 16u, 0u, {8u, 0u, 1u, 0u}},
+            {0x01010005u, 12u, 0u, {8u, 0u, 0u, 0u}},
+            {0x01010005u, 0u, 0u, {0u, 0u, 0u, 0u}},
+            {0x01020004u, 0u, 2u, {0u, 0u, 0u, 0u}},
+            {0x01020004u, 4u, 4u, {0u, 0u, 0u, 0u}},
+            {0x01020007u, 0u, 4u, {0u, 0u, 0u, 0u}},
+            {0x01030008u, 4u, 64u, {4u, 0u, 0u, 0u}},
+            {0x01020001u, 0u, 64u, {0u, 0u, 0u, 0u}},
+            {0x01020002u, 0u, 64u, {0u, 0u, 0u, 0u}},
+            {0x01d20001u, 0u, 4u, {0u, 0u, 0u, 0u}},
+            {0x01f30003u, 4u, 64u, {16u, 0u, 0u, 0u}},
+            {0x01f100a6u, 16u, 0u, {8u, 0u, 0u, 0u}},
+        };
+        for (size_t i = 0; i < sizeof(ioctl_forms) / sizeof(ioctl_forms[0]); i++) {
+            char msg[128];
+            for (uint32_t w = 0; w < 4u; w++) MEM_W32(MS_CELL_IOCTL_IN + 4u * w, ioctl_forms[i].in[w]);
+            MEM_W32(MS_CELL_IOCTL_OUT, 0xa5a5a5a5u);
+            snprintf(msg, sizeof(msg), "Memory Stick ioctl form %u (0x%08x) is 0x80020325, unchanged",
+                     (unsigned)i, ioctl_forms[i].cmd);
+            expect(ms_cell_fd_call(MS_CELL_LSEEK32, fd, 8u, 0u) == 8u &&
+                       ms_cell_ioctl(fd, ioctl_forms[i].cmd,
+                                     ioctl_forms[i].inlen ? MS_CELL_IOCTL_IN : 0u,
+                                     ioctl_forms[i].inlen,
+                                     ioctl_forms[i].outlen ? MS_CELL_IOCTL_OUT : 0u,
+                                     ioctl_forms[i].outlen) == MS_IOCTL_INVALID &&
+                       MEM_R32(MS_CELL_IOCTL_OUT) == 0xa5a5a5a5u &&
+                       ms_cell_fd_call(MS_CELL_LSEEK32, fd, 0u, 1u) == 8u,
+                   msg);
+        }
 
         MEM_W32(MS_CELL_IOCTL_OUT, 0xa5a5a5a5u);
         MEM_W32(MS_CELL_IOCTL_OUT + 4u, 0xa5a5a5a5u);
@@ -5793,9 +5809,9 @@ static void test_io_memory_stick_cells_through_syscall(void) {
         ioctl_async_submit = ms_cell_ioctl_async(fd, 0x01020004u, 0u, 0u, MS_CELL_IOCTL_OUT, 2u);
         ioctl_async_wait = ms_cell_wait_async(fd, MS_CELL_STAT);
         expect(ioctl_async_submit == 0u && ioctl_async_wait == 0u &&
-                   MEM_R32(MS_CELL_STAT) == 0x80010086u &&
+                   MEM_R32(MS_CELL_STAT) == MS_IOCTL_INVALID &&
                    MEM_R32(MS_CELL_IOCTL_OUT) == 0xa5a5a5a5u,
-               "an async Memory Stick file ioctl in an unmeasured form completes at the named boundary");
+               "an async Memory Stick file ioctl with a short buffer completes with 0x80020325");
         expect(ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u,
                "the ioctl test closes the probe file");
     }
@@ -5812,14 +5828,67 @@ static void test_io_memory_stick_cells_through_syscall(void) {
     expect(ms_cell_refused_open(file_guest, 0x0601u) == MS_EINVAL &&
                fd_host_bytes_equal(host, pattern, MS_SIZE),
            "PSP_O_RDONLY | PSP_O_CREAT | PSP_O_TRUNC is 0x80010016 without truncating");
-    expect(ms_cell_refused_open(file_guest, 0x0A01u) == 0x80010086u &&
+    /* PSP-HLE-IO-OPEN-001: the same flags through ms0: and fatms0:, the same card, in every form a
+     * path can name it. The lowercase forms with a slash are measured, the others inferred. */
+#define MS_FORM(prefix) {prefix, prefix "NAKAGAWA_IO_1380.BIN", prefix "NAKAGAWA_IO_1380_MISSING.BIN", \
+                         prefix "NAKAGAWA_IO_1380_NO_PARENT/item.bin"}
+    static const struct { const char *name, *file, *missing, *no_dir; } devices[] = {
+        MS_FORM("ms0:/"), MS_FORM("fatms0:/"), MS_FORM("MS0:/"), MS_FORM("FATMS0:/"),
+        MS_FORM("ms0:"), MS_FORM("fatms0:"),
+    };
+#undef MS_FORM
+    for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++) {
+        const char *device = devices[i].name;
+        char msg[160];
+        fd = ms_cell_path_call(MS_CELL_OPEN, devices[i].file, 0x0201u);
+        snprintf(msg, sizeof(msg), "%s PSP_O_RDONLY | PSP_O_CREAT opens an existing file", device);
+        expect(fd >= 3u && fd < 64u && ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u, msg);
+        snprintf(msg, sizeof(msg), "%s read-only create APPEND, TRUNC and plain TRUNC refuse an existing "
+                 "file with 0x80010016, EXCL with 0x80010011, and keep its bytes", device);
+        expect(ms_cell_refused_open(devices[i].file, 0x0301u) == MS_EINVAL &&
+                   ms_cell_refused_open(devices[i].file, 0x0601u) == MS_EINVAL &&
+                   ms_cell_refused_open(devices[i].file, 0x0401u) == MS_EINVAL &&
+                   ms_cell_refused_open(devices[i].file, 0x0A01u) == MS_EEXIST &&
+                   fd_host_bytes_equal(host, pattern, MS_SIZE), msg);
+        snprintf(msg, sizeof(msg), "%s read-only creates of a missing file are 0x80010016 and make nothing",
+                 device);
+        expect(ms_cell_refused_open(devices[i].missing, 0x0201u) == MS_EINVAL &&
+                   ms_cell_refused_open(devices[i].missing, 0x0301u) == MS_EINVAL &&
+                   ms_cell_refused_open(devices[i].missing, 0x0601u) == MS_EINVAL &&
+                   ms_cell_refused_open(devices[i].missing, 0x0A01u) == MS_EINVAL &&
+                   !ms_cell_host_exists(missing_guest), msg);
+        snprintf(msg, sizeof(msg), "%s read-only exclusive create under a missing directory is 0x80010002",
+                 device);
+        expect(ms_cell_refused_open(devices[i].no_dir, 0x0A01u) == MS_ENOENT, msg);
+        /* 64-bit seeks outside the file's reach on a read-only descriptor. */
+        fd = ms_cell_path_call(MS_CELL_OPEN, devices[i].file, 0x0001u);
+        static const struct { int64_t offset; uint32_t whence; } far_seeks[] = {
+            {0x100000000ll, 0u}, {0x100000001ll, 0u}, {0x200000000ll, 0u}, {INT64_MAX, 0u}, {-1, 0u},
+            {0x100000000ll - 8, 1u}, {0x100000000ll - MS_SIZE, 2u},
+        };
+        for (size_t k = 0; k < sizeof(far_seeks) / sizeof(far_seeks[0]); k++) {
+            snprintf(msg, sizeof(msg), "%s far seek %u is 0x80010016:ffffffff at position 8", device,
+                     (unsigned)k);
+            expect(ms_cell_fd_call(MS_CELL_LSEEK32, fd, 8u, 0u) == 8u &&
+                       ms_cell_seek64(fd, far_seeks[k].offset, far_seeks[k].whence, &high) ==
+                           MS_EINVAL && high == 0xffffffffu &&
+                       ms_cell_fd_call(MS_CELL_LSEEK32, fd, 0u, 1u) == 8u, msg);
+        }
+        snprintf(msg, sizeof(msg), "%s sceIoWriteAsync on a read-only descriptor is 0x80020323 at once",
+                 device);
+        expect(ms_cell_fd_call(MS_CELL_WRITE_ASYNC, fd, MS_CELL_BACK, 4u) == MS_BADF &&
+                   ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u &&
+                   fd_host_bytes_equal(host, pattern, MS_SIZE), msg);
+    }
+    expect(ms_cell_refused_open(file_guest, 0x0503u) == MS_EINVAL &&
                fd_host_bytes_equal(host, pattern, MS_SIZE),
-           "PSP_O_RDONLY | PSP_O_CREAT | PSP_O_EXCL on an existing file remains unmeasured");
-    expect(ms_cell_refused_open(missing_guest, 0x0A01u) == MS_EINVAL &&
-               ms_cell_refused_open(missing_guest, 0x0301u) == 0x80010086u &&
-               ms_cell_refused_open(missing_guest, 0x0601u) == 0x80010086u &&
-               !ms_cell_host_exists(missing_guest),
-           "read-only create EXCL on a missing file is 0x80010016; APPEND and TRUNC stay bounded");
+           "PSP_O_RDWR | PSP_O_TRUNC | PSP_O_APPEND on an existing ms0: file is 0x80010016, uncut");
+    expect(ms_cell_refused_open("fatms0:/NAKAGAWA_IO_1380.BIN", 0x0503u) == 0x80010086u &&
+               ms_cell_refused_open(file_guest, 0x0502u) == 0x80010086u &&
+               ms_cell_refused_open(missing_guest, 0x0401u) == 0x80010086u &&
+               ms_cell_refused_open(file_guest, 0x0E01u) == 0x80010086u &&
+               !ms_cell_host_exists(missing_guest) && fd_host_bytes_equal(host, pattern, MS_SIZE),
+           "the Memory Stick open flags no cell measures keep their named boundaries");
 
     /* io-seek-ms-write-rdonly: a write through a PSP_O_RDONLY descriptor. */
     fd = ms_cell_path_call(MS_CELL_OPEN, file_guest, 0x0001u);
@@ -7153,9 +7222,10 @@ static void test_fd_namespace(void) {
                    fd_host_bytes_equal(flags_host, (const uint8_t *)"", 0u),
                "TRUNC with no write ends at an empty file");
 
-        /* PSP_O_TRUNC without write access (PSP_O_RDONLY | PSP_O_TRUNC), or with PSP_O_APPEND,
-         * is no measured cell: it stops at the named boundary before any host open, and the
-         * existing file keeps its bytes instead of being emptied through a host truncation. */
+        /* PSP_O_TRUNC without write access (PSP_O_RDONLY | PSP_O_TRUNC), or with PSP_O_APPEND:
+         * the two measured cells answer 0x80010016 (PSP-HLE-IO-OPEN-001), the others stop at the
+         * named boundary before any host open. Either way the existing file keeps its bytes
+         * instead of being emptied through a host truncation. */
         fd_set_path(&cpu, path_addr, flags_guest);
         uint32_t keep_fd = sr_hle_test_io_open(&cpu);
         fd_guest_copy(payload_addr, "keep", 4u);
@@ -7165,21 +7235,25 @@ static void test_fd_namespace(void) {
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = keep_fd;
         (void)sr_hle_test_io_close(&cpu);
-        static const uint32_t unmeasured_trunc[] = {
-            0x0401u, 0x0502u, 0x0503u, 0x0702u  /* RDONLY|TRUNC, WRONLY|APPEND|TRUNC, RDWR, +CREAT */
+        static const struct { uint32_t flags, answer; } refused_trunc[] = {
+            {0x0401u, 0x80010016u},  /* RDONLY|TRUNC, measured */
+            {0x0503u, 0x80010016u},  /* RDWR|APPEND|TRUNC, measured on ms0: */
+            {0x0502u, 0x80010086u},  /* WRONLY|APPEND|TRUNC */
+            {0x0702u, 0x80010086u},  /* WRONLY|APPEND|TRUNC|CREAT */
         };
-        for (size_t i = 0; i < sizeof(unmeasured_trunc) / sizeof(unmeasured_trunc[0]); i++) {
+        for (size_t i = 0; i < sizeof(refused_trunc) / sizeof(refused_trunc[0]); i++) {
             fd_set_path(&cpu, path_addr, flags_guest);
-            cpu.r[5] = unmeasured_trunc[i];
+            cpu.r[5] = refused_trunc[i].flags;
             uint32_t rc = sr_hle_test_io_open(&cpu);
             if (rc < 64u) {
                 memset(&cpu, 0, sizeof(cpu));
                 cpu.r[4] = rc;
                 (void)sr_hle_test_io_close(&cpu);
             }
-            expect(rc == 0x80010086u &&
+            expect(rc == refused_trunc[i].answer &&
                        fd_host_bytes_equal(flags_host, (const uint8_t *)"keep", 4u),
-                   "unmeasured PSP_O_TRUNC stops at the named boundary and leaves the file intact");
+                   "PSP_O_TRUNC without write access or with PSP_O_APPEND gives the measured "
+                   "refusal or the named stop, and leaves the file intact");
         }
         remove(flags_host);
     }
@@ -10397,6 +10471,7 @@ static void test_npdrm_licensee_key(void) {
 #define SYSREG_E_NOT_FOUND 0x8008271du  /* measured */
 #define SYSREG_E_IO 0x80010005u
 #define SYSREG_E_BAD_HANDLE 0x8008272eu /* measured */
+#define SYSREG_E_CLOSE_HANDLE 0x80082715u /* measured: sceRegCloseRegistry */
 #define SYSREG_E_NOMEM 0x8001000cu
 #define SYSREG_E_ACCES 0x8001000du
 #define SYSREG_E_EXIST 0x80010011u
@@ -11076,7 +11151,8 @@ static void test_sysreg_virtual_registry(void) {
         for (uint32_t i = 0; i < opened; i++) (void)sysreg_call(NID_SCE_REG_CLOSE_CATEGORY, held[i], 0u, 0u, 0u, 0u);
     }
     expect(sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, reg, 0u, 0u, 0u, 0u) == 0u, "sceRegCloseRegistry closes the registry");
-    expect(sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, reg, 0u, 0u, 0u, 0u) == SYSREG_E_BAD_HANDLE,
+    expect(sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, reg, 0u, 0u, 0u, 0u) == SYSREG_E_CLOSE_HANDLE &&
+               sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, 0xffffffffu, 0u, 0u, 0u, 0u) == SYSREG_E_CLOSE_HANDLE,
            "a closed registry handle is refused");
     {
         static uint32_t handles[513];
@@ -11098,7 +11174,7 @@ static void test_sysreg_virtual_registry(void) {
         expect(r == 0u && old_cat != 0u, "LoadExec fixture: the old program opens /CONFIG/SYSTEM");
         sr_hle_loadexec_reset_guest_state();
         expect(sysreg_call(NID_SCE_REG_CLOSE_CATEGORY, old_cat, 0u, 0u, 0u, 0u) == SYSREG_E_BAD_HANDLE &&
-                   sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, old_reg, 0u, 0u, 0u, 0u) == SYSREG_E_BAD_HANDLE,
+                   sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, old_reg, 0u, 0u, 0u, 0u) == SYSREG_E_CLOSE_HANDLE,
                "after LoadExec the old program's registry and category handles are refused");
         const uint32_t next_reg = sysreg_open_registry(1u, &r);
         const uint32_t next_cat = next_reg ? sysreg_open_category(next_reg, "/CONFIG/SYSTEM", 1u, &r) : 0u;
@@ -78215,31 +78291,40 @@ static void test_flash0_font_device(void) {
                    "the measured flash0 32-bit SEEK_CUR past EOF refuses and keeps position");
 
             const uint32_t seek_size = ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 0u, 2u);
-            uint32_t submit = 0u, low = 0u, high = 0u;
-            expect(ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 8u, 0u) == 8u &&
-                       ms_cell_seek32_async(syscall_fd, -9, 1u, &submit, &low, &high) == 0u &&
-                       submit == 0u && low == 0xffffffffu && high == 0xffffffffu &&
-                       ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 0u, 1u) == 8u,
-                   "unmeasured flash0 sceIoLseek32Async keeps its prior -1 result and position");
-            expect(ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 8u, 0u) == 8u &&
-                       ms_cell_seek32_async(syscall_fd, (int32_t)(seek_size + 8u), 1u,
-                                            &submit, &low, &high) == 0u &&
-                       submit == 0u && low == seek_size + 16u && high == 0u &&
-                       ms_cell_seek32_async(syscall_fd, 0, 1u, &submit, &low, &high) == 0u &&
-                       low == seek_size + 16u,
-                   "unmeasured flash0 sceIoLseek32Async keeps its prior past-EOF result");
-            expect(ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 8u, 0u) == 8u &&
-                       ms_cell_seek64_async(syscall_fd, -9, 1u, &submit, &low, &high) == 0u &&
-                       submit == 0u && low == 0xffffffffu && high == 0xffffffffu &&
-                       ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 0u, 1u) == 8u,
-                   "unmeasured flash0 sceIoLseekAsync keeps its prior -1 result and position");
-            expect(ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 8u, 0u) == 8u &&
-                       ms_cell_seek64_async(syscall_fd, (int64_t)seek_size + 8, 1u,
-                                            &submit, &low, &high) == 0u &&
-                       submit == 0u && low == seek_size + 16u && high == 0u &&
-                       ms_cell_seek32_async(syscall_fd, 0, 1u, &submit, &low, &high) == 0u &&
-                       low == seek_size + 16u,
-                   "unmeasured flash0 sceIoLseekAsync keeps its prior past-EOF result");
+            /* PSP-HLE-IO-OPEN-001 io-flash-async-*: the completions answer as the direct calls. */
+            const struct {
+                const char *name;
+                int wide;
+                int64_t offset;
+                uint32_t whence, low, high, position;
+            } async_seeks[] = {
+                {"64 SET 16", 1, 16, 0u, 16u, 0u, 16u},
+                {"64 SET size + 16", 1, (int64_t)seek_size + 16, 0u, 0x80010016u, 0xffffffffu, 8u},
+                {"64 SET -1", 1, -1, 0u, 0x80010016u, 0xffffffffu, 8u},
+                {"64 SET 0x100000000", 1, 0x100000000ll, 0u, 0x80010016u, 0u, 8u},
+                {"64 CUR -9", 1, -9, 1u, 0x80010016u, 0xffffffffu, 8u},
+                {"64 END 16", 1, 16, 2u, 0x80010016u, 0xffffffffu, 8u},
+                {"32 SET 16", 0, 16, 0u, 16u, 0u, 16u},
+                {"32 SET size + 16", 0, (int64_t)seek_size + 16, 0u, 0x80010016u, 0xffffffffu, 8u},
+                {"32 SET -1", 0, -1, 0u, 0x80010016u, 0xffffffffu, 8u},
+            };
+            for (size_t i = 0; i < sizeof(async_seeks) / sizeof(async_seeks[0]); i++) {
+                char msg[128];
+                uint32_t submit = 1u, low = 0u, high = 0u;
+                expect(ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 8u, 0u) == 8u,
+                       "the asynchronous flash0 seek starts at position 8");
+                const uint32_t waited = async_seeks[i].wide
+                    ? ms_cell_seek64_async(syscall_fd, async_seeks[i].offset, async_seeks[i].whence,
+                                           &submit, &low, &high)
+                    : ms_cell_seek32_async(syscall_fd, (int32_t)async_seeks[i].offset,
+                                           async_seeks[i].whence, &submit, &low, &high);
+                snprintf(msg, sizeof(msg), "flash0 async seek %s completes as measured (0x%08x:%08x)",
+                         async_seeks[i].name, high, low);
+                expect(waited == 0u && submit == 0u && low == async_seeks[i].low &&
+                           high == async_seeks[i].high &&
+                           ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 0u, 1u) ==
+                               async_seeks[i].position, msg);
+            }
             expect(ms_cell_fd_call(MS_CELL_CLOSE, syscall_fd, 0u, 0u) == 0u,
                    "the syscall flash0 descriptor closes");
         }
