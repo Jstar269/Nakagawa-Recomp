@@ -4384,7 +4384,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
         assert(remove(entry) == 0);
         assert(!removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-        assert(strstr(message, "Nakagawa could not test a build lock") == message);
+        assert(strstr(message, "Nakagawa couldn't check a build lock") == message);
         assert(strstr(message, entry) != NULL);
     } else {
         printf("[PACKAGE_BUILDER_TEST] a build lock swapped for a link refuses the removal SKIP "
