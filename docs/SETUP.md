@@ -26,7 +26,7 @@ of your own, not to build the player or run its tests). The versions are floors;
    SDL3, SDL3_ttf, and the Vulkan headers and loader.
 4. **CPython 3.15.x** (3.14.x is also accepted) on `PATH`. Read [PATH order](#path-order) before you install the Python tooling.
 5. **The Vulkan SDK**, a current release, from [LunarG](https://vulkan.lunarg.com/sdk/home).
-   LunarG Vulkan SDK 1.4.363.1 is recommended for Windows development. With no SDK installed, the build uses the
+   LunarG Vulkan SDK 1.4.370.0 is recommended for Windows development. With no SDK installed, the build uses the
    MSYS2 Vulkan headers and loader of item 3 instead (the [supported baseline](#supported-development-baseline)
    gives the order); the SDK's `glslc` is needed only to regenerate the checked-in shader headers.
 6. **Git for Windows**, to clone the repository and fetch optional third-party source.

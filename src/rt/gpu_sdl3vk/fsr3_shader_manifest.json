@@ -40,15 +40,16 @@
       "../../include/gpu"
     ],
     "release": {
-      "commit": "01b62ad47",
-      "linux_archive": "linux_dxc_2026_09_28.x86_x64.tar.gz",
-      "linux_sha256": "96faadc7f5c282d2ffda49804beb4c3ee38127bc252b723234e3c5cdf7aa39a1",
-      "tag": "v1.9.2609",
-      "windows_archive": "dxc_2026_09_29.zip",
-      "windows_sha256": "ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1"
+      "commit": "b6a4228f9",
+      "linux_archive": "linux_dxc_2026_11_25.x86_x64.tar.gz",
+      "linux_sha256": "71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005",
+      "tag": "v1.10.2611",
+      "version": "1.10.2611.19",
+      "windows_archive": "dxc_2026_11_26.zip",
+      "windows_sha256": "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
     },
     "target_environment": "vulkan1.1",
-    "version": "dxcompiler.dll: 1.9(5512-01b62ad4)(1.9.2609.5) - 1.9.2609.5 (01b62ad47)"
+    "version": "dxcompiler.dll: 1.10(5607-b6a4228f)(1.10.2611.19) - 1.10.2611.19 (b6a4228f9)"
   },
   "schema_version": 2,
   "shaders": [

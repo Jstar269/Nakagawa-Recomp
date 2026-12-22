@@ -9,8 +9,8 @@
     "compiler": "GCC >= 13.0.0 (MSYS2 UCRT64)",
     "make": "GNU Make >= 4.4",
     "python": "Python 3.15.x",
-    "vulkan_sdk": "Vulkan SDK 1.4.363.1",
-    "glslc": "glslc from Vulkan SDK",
+    "vulkan_sdk": "Vulkan SDK 1.4.370.0",
+    "glslc": "glslc from Vulkan SDK 1.4.370.0",
     "sdl": "SDL3 3.4.20"
   },
   "lockfiles": {
@@ -133,7 +133,7 @@
       "name": "Vulkan loader and headers",
       "license": "Apache-2.0",
       "origin": "https://github.com/KhronosGroup/Vulkan-Loader",
-      "revision": "reference_environment vulkan-sdk-1.4.363.0",
+      "revision": "reference_environment vulkan-sdk-1.4.370.0",
       "notice_path": "NOTICE.md",
       "evidence_path": "assets/release_manifest.json",
       "disposition": "external_system_dependency"
