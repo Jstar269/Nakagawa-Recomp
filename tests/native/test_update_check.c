@@ -3667,17 +3667,18 @@ static void test_install_unpack_failures(void) {
     assert(!nk_update_install(archive, target, log_path, NULL, &error));
     assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
     assert(strstr(error.message, "stopped with code") != NULL);
+    assert(strstr(error.message, "Couldn't unpack the new version (Windows' archive tool ") == error.message);
     assert(strstr(error.message, log_path) != NULL);
-    assert(strstr(error.message, "Unpack the ZIP yourself.") != NULL);
+    assert(strstr(error.message, "You can also unpack the ZIP yourself.") != NULL);
     assert(nk_platform_file_exists(log_path));
     assert(nk_platform_path_missing(target));
 
     assert(!nk_update_install(archive, target, NULL, NULL, &error));
     assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
     assert(strstr(error.message, "stopped with code") != NULL);
-    assert(strstr(error.message, "output") == NULL);
+    assert(strstr(error.message, "details") == NULL);
     assert(strstr(error.message, "logs folder") == NULL);
-    assert(strstr(error.message, "Unpack the ZIP yourself.") != NULL);
+    assert(strstr(error.message, "). You can also unpack the ZIP yourself.") != NULL);
     assert(nk_platform_path_missing(target));
 
     /* Unpacked whole, but without the player the release lists. */
