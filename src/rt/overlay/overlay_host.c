@@ -451,7 +451,7 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
         ++host->page_frames;
     }
     if (list == NULL) return false;
-    return nk_ui_sdlr_render(host->backend, list);
+    return nk_ui_sdlr_render_changes(host->backend, list);
 }
 
 NkOverlayCanvas nk_overlay_canvas_for(int window_w, int window_h, float display_scale) {

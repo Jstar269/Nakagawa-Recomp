@@ -89,6 +89,12 @@ bool nk_ui_sdlr_render(NkUiSdlr *renderer, const NkUiDrawList *list) {
     return false;
 }
 
+bool nk_ui_sdlr_render_changes(NkUiSdlr *renderer, const NkUiDrawList *list) {
+    (void)renderer;
+    (void)list;
+    return false;
+}
+
 void nk_ui_sdlr_get_stats(const NkUiSdlr *renderer, NkUiSdlrStats *out) {
     (void)renderer;
     if (out != NULL) {
@@ -122,6 +128,10 @@ void nk_ui_sdlr_get_stats(const NkUiSdlr *renderer, NkUiSdlrStats *out) {
 #define NK_UI_SDLR_IMAGE_CACHE 64
 /* Larger images are left out (nk_ui decoders cap them far lower). */
 #define NK_UI_SDLR_IMAGE_MAX_SIDE 8192
+/* nk_ui_sdlr_render_changes: the areas drawn again apart from each other, and the most
+   command pairs compared one by one (beyond it every command that is left counts as changed). */
+#define NK_UI_SDLR_MAX_CHANGES 8
+#define NK_UI_SDLR_MAX_PAIRS (1024u * 1024u)
 
 typedef struct {
     int font;
@@ -159,6 +169,12 @@ typedef struct {
     SDL_Texture *texture;
 } NkUiSdlrImageEntry;
 
+/* One command of the list a kept target shows, and the pixels it can touch. */
+typedef struct {
+    uint64_t digest;
+    NkUiPixelRect box;
+} NkUiSdlrKept;
+
 struct NkUiSdlr {
     SDL_Renderer *renderer;
     bool software;
@@ -190,6 +206,15 @@ struct NkUiSdlr {
     NkUiWavesCommand waves_last;
     NkUiSdlrImageEntry images[NK_UI_SDLR_IMAGE_CACHE];
     uint64_t render_count;
+    const NkUiPixelRect *area; /* the part of the target being drawn, NULL for all of it */
+    NkUiSdlrKept *kept;        /* what a kept target shows (nk_ui_sdlr_render_changes) */
+    uint32_t kept_count;
+    uint32_t kept_capacity;
+    NkUiSdlrKept *incoming;    /* the same for the list being drawn; swapped when it is */
+    uint32_t incoming_capacity;
+    bool kept_valid;
+    int kept_w;
+    int kept_h;
     NkUiSdlrStats stats;
 };
 
@@ -469,9 +494,9 @@ static void nk_ui_sdlr_apply_clip(NkUiSdlr *r, NkUiSdlrClip *clip) {
     SDL_SetRenderClipRect(r->renderer, &sdl_rect);
 }
 
-/* Back to the open scissor's clip, or none when no scissor is open. */
+/* Back to the open scissor's clip, or with no scissor open to the area being drawn, or none. */
 static void nk_ui_sdlr_restore_clip(NkUiSdlr *r, NkUiSdlrClip *clip) {
-    if (clip->depth == 1) {
+    if (clip->depth == 1 && r->area == NULL) {
         SDL_SetRenderClipRect(r->renderer, NULL);
         clip->empty = false;
     } else {
@@ -491,6 +516,12 @@ static bool nk_ui_sdlr_clip_command(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
     int y1 = cmd->clip[3];
     rect.x = cmd->clip[0];
     rect.y = cmd->clip[1];
+    if (r->area != NULL) {
+        rect.x = SDL_max(rect.x, r->area->x0);
+        rect.y = SDL_max(rect.y, r->area->y0);
+        x1 = SDL_min(x1, r->area->x1);
+        y1 = SDL_min(y1, r->area->y1);
+    }
     if ((int64_t)x1 - rect.x > INT_MAX || (int64_t)y1 - rect.y > INT_MAX) {
         SDL_Rect view;
         if (!SDL_GetRenderViewport(r->renderer, &view)) {
@@ -731,6 +762,8 @@ void nk_ui_sdlr_destroy(NkUiSdlr *r) {
         }
     }
     free(r->waves_pixels);
+    free(r->kept);
+    free(r->incoming);
     free(r);
 }
 
@@ -743,6 +776,7 @@ void nk_ui_sdlr_set_scale(NkUiSdlr *r, float density) {
     }
     nk_ui_sdlr_drop_atlas(r);
     r->density = density;
+    r->kept_valid = false;
 }
 
 void nk_ui_sdlr_reset(NkUiSdlr *r) {
@@ -766,6 +800,7 @@ void nk_ui_sdlr_reset(NkUiSdlr *r) {
         }
     }
     memset(r->images, 0, sizeof(r->images));
+    r->kept_valid = false;
     ++r->stats.device_resets;
 }
 
@@ -1091,19 +1126,52 @@ static bool nk_ui_sdlr_draw_triangles(NkUiSdlr *r, const NkUiDrawList *list,
     return SDL_RenderGeometryRaw(r->renderer, NULL,
                                  &list->v[0].x, (int)sizeof(NkUiVertex),
                                  r->colors, (int)sizeof(SDL_FColor),
-                                 &list->v[0].u, (int)sizeof(NkUiVertex),
+                                 r->software ? NULL : &list->v[0].u, (int)sizeof(NkUiVertex),
                                  (int)list->nv, list->idx + first, (int)count,
                                  (int)sizeof(uint32_t));
 }
 
-bool nk_ui_sdlr_render(NkUiSdlr *r, const NkUiDrawList *list) {
-    NkUiSdlrClip clip;
-    SDL_Rect previous_clip;
-    SDL_BlendMode previous_blend = SDL_BLENDMODE_NONE;
-    bool had_clip;
-    bool ok = true;
-    uint32_t batch_first = 0;
-    uint32_t batch_count = 0;
+/* SDL's software renderer draws two triangles that make an upright box of one colour as a filled
+   box, but with SDL_BLENDMODE_BLEND whatever the blend mode is, which multiplies a premultiplied
+   colour by its alpha again; and it looks for such boxes with the wrong stride in the texture
+   coordinates, so whether it finds one depends on the vertices around it (SDL 3.4.18,
+   SDL_SW_RenderGeometryRaw). A translucent box so came out darker in some lists than in others.
+   These are drawn as boxes here, in the blend mode set. */
+static bool nk_ui_sdlr_box(const NkUiDrawList *list, const NkUiDrawCmd *cmd, SDL_FRect *box) {
+    const uint32_t *idx = list->idx + cmd->first;
+    const NkUiVertex *a;
+    const NkUiVertex *b;
+    const NkUiVertex *c;
+    const NkUiVertex *d;
+    if (cmd->count != 6u || idx[3] != idx[0] || idx[4] != idx[2]) {
+        return false;
+    }
+    a = &list->v[idx[0]];
+    b = &list->v[idx[1]];
+    c = &list->v[idx[2]];
+    d = &list->v[idx[5]];
+    if (b->x != c->x || b->y != a->y || d->x != a->x || d->y != c->y || c->x < a->x ||
+        c->y < a->y || b->rgba_pm != a->rgba_pm || c->rgba_pm != a->rgba_pm ||
+        d->rgba_pm != a->rgba_pm) {
+        return false;
+    }
+    box->x = a->x;
+    box->y = a->y;
+    box->w = c->x - a->x;
+    box->h = c->y - a->y;
+    return true;
+}
+
+static bool nk_ui_sdlr_draw_box(NkUiSdlr *r, const SDL_FRect *box, const SDL_FColor *color) {
+    if (box->w == 0.0f || box->h == 0.0f) {
+        return true; /* SDL would draw it one pixel wide */
+    }
+    return SDL_SetRenderDrawColorFloat(r->renderer, color->r, color->g, color->b, color->a) &&
+           SDL_RenderFillRect(r->renderer, box);
+}
+
+/* Checks a list and readies its vertex colours; false when it cannot be drawn. */
+static bool nk_ui_sdlr_begin(NkUiSdlr *r, const NkUiDrawList *list) {
     uint32_t i;
     if (r == NULL || list == NULL || !nk_ui_sdlr_list_valid(list)) {
         return false;
@@ -1120,12 +1188,35 @@ bool nk_ui_sdlr_render(NkUiSdlr *r, const NkUiDrawList *list) {
     for (i = 0; i < list->nv; ++i) {
         r->colors[i] = nk_ui_sdlr_color(list->v[i].rgba_pm);
     }
+    return true;
+}
+
+static bool nk_ui_sdlr_meet(const NkUiPixelRect *a, const NkUiPixelRect *b) {
+    return a->x0 < b->x1 && b->x0 < a->x1 && a->y0 < b->y1 && b->y0 < a->y1;
+}
+
+/* Draws a list nk_ui_sdlr_begin accepted: all of it, or with an area only the pixels inside it,
+   for which `boxes` says what each command can touch. */
+static bool nk_ui_sdlr_draw(NkUiSdlr *r, const NkUiDrawList *list, const NkUiPixelRect *area,
+                            const NkUiSdlrKept *boxes) {
+    NkUiSdlrClip clip;
+    SDL_Rect previous_clip;
+    SDL_BlendMode previous_blend = SDL_BLENDMODE_NONE;
+    SDL_FColor previous_color = {0.0f, 0.0f, 0.0f, 0.0f};
+    SDL_FRect box;
+    bool had_clip;
+    bool ok = true;
+    uint32_t batch_first = 0;
+    uint32_t batch_count = 0;
+    uint32_t i;
     had_clip = SDL_RenderClipEnabled(r->renderer);
     memset(&previous_clip, 0, sizeof(previous_clip));
     if (had_clip) {
         SDL_GetRenderClipRect(r->renderer, &previous_clip);
     }
     SDL_GetRenderDrawBlendMode(r->renderer, &previous_blend);
+    SDL_GetRenderDrawColorFloat(r->renderer, &previous_color.r, &previous_color.g,
+                                &previous_color.b, &previous_color.a);
     SDL_SetRenderDrawBlendMode(r->renderer, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
     memset(&clip, 0, sizeof(clip));
     clip.depth = 1;
@@ -1133,11 +1224,25 @@ bool nk_ui_sdlr_render(NkUiSdlr *r, const NkUiDrawList *list) {
     clip.stack[0].y0 = INT_MIN / 2;
     clip.stack[0].x1 = INT_MAX / 2;
     clip.stack[0].y1 = INT_MAX / 2;
-    SDL_SetRenderClipRect(r->renderer, NULL);
+    r->area = area;
+    if (area != NULL) {
+        clip.stack[0] = *area;
+    }
+    nk_ui_sdlr_restore_clip(r, &clip);
 
     for (i = 0; i < list->ncmd && ok; ++i) {
         const NkUiDrawCmd *cmd = &list->cmd[i];
         bool geometry = cmd->kind == NK_UI_DRAW_RECTANGLE || cmd->kind == NK_UI_DRAW_BORDER;
+        if (area != NULL && cmd->kind != NK_UI_DRAW_SCISSOR_START &&
+            cmd->kind != NK_UI_DRAW_SCISSOR_END && !nk_ui_sdlr_meet(&boxes[i].box, area)) {
+            continue;
+        }
+        if (geometry && !clip.empty && r->software && nk_ui_sdlr_box(list, cmd, &box)) {
+            ok = nk_ui_sdlr_draw_triangles(r, list, batch_first, batch_count) &&
+                 nk_ui_sdlr_draw_box(r, &box, &r->colors[list->idx[cmd->first]]);
+            batch_count = 0;
+            continue;
+        }
         if (geometry && !clip.empty) {
             /* Commands append their indices in order, so neighbours batch. */
             if (batch_count > 0 && cmd->first == batch_first + batch_count) {
@@ -1208,9 +1313,265 @@ bool nk_ui_sdlr_render(NkUiSdlr *r, const NkUiDrawList *list) {
         ok = false;
     }
 
+    r->area = NULL;
     SDL_SetRenderDrawBlendMode(r->renderer, previous_blend);
+    SDL_SetRenderDrawColorFloat(r->renderer, previous_color.r, previous_color.g, previous_color.b,
+                                previous_color.a);
     SDL_SetRenderClipRect(r->renderer, had_clip ? &previous_clip : NULL);
     return ok;
+}
+
+bool nk_ui_sdlr_render(NkUiSdlr *r, const NkUiDrawList *list) {
+    return nk_ui_sdlr_begin(r, list) && nk_ui_sdlr_draw(r, list, NULL, NULL);
+}
+
+/* ---- a kept target ---- */
+
+static bool nk_ui_sdlr_rect_empty(const NkUiPixelRect *rect) {
+    return rect->x1 <= rect->x0 || rect->y1 <= rect->y0;
+}
+
+static NkUiPixelRect nk_ui_sdlr_rect_union(const NkUiPixelRect *a, const NkUiPixelRect *b) {
+    NkUiPixelRect both;
+    both.x0 = SDL_min(a->x0, b->x0);
+    both.y0 = SDL_min(a->y0, b->y0);
+    both.x1 = SDL_max(a->x1, b->x1);
+    both.y1 = SDL_max(a->y1, b->y1);
+    return both;
+}
+
+/* A coordinate as a pixel of a target `limit` wide, moved `margin` pixels outwards first. */
+static int nk_ui_sdlr_edge(float at, int margin, int limit) {
+    float pixel = (margin < 0 ? floorf(at) : ceilf(at)) + (float)margin;
+    if (!(pixel > 0.0f)) return 0;
+    return pixel < (float)limit ? (int)pixel : limit;
+}
+
+/* The part of a command's clip on a w x h target. */
+static NkUiPixelRect nk_ui_sdlr_clip_box(const NkUiDrawCmd *cmd, int w, int h) {
+    NkUiPixelRect box;
+    box.x0 = SDL_clamp(cmd->clip[0], 0, w);
+    box.y0 = SDL_clamp(cmd->clip[1], 0, h);
+    box.x1 = SDL_clamp(cmd->clip[2], 0, w);
+    box.y1 = SDL_clamp(cmd->clip[3], 0, h);
+    return box;
+}
+
+/* The pixels a rectangle or border can touch: its vertices' box, with a pixel for the rounding,
+   inside the open scissor. Its own clip does not cut it (nk_ui_sdlr_clip_command). */
+static NkUiPixelRect nk_ui_sdlr_geometry_box(const NkUiDrawList *list, const NkUiDrawCmd *cmd,
+                                             const NkUiPixelRect *scissor, int w, int h) {
+    NkUiPixelRect box = {0, 0, 0, 0};
+    uint32_t i;
+    for (i = 0; i < cmd->count; ++i) {
+        const NkUiVertex *v = &list->v[list->idx[cmd->first + i]];
+        NkUiPixelRect at;
+        at.x0 = nk_ui_sdlr_edge(v->x, -1, w);
+        at.y0 = nk_ui_sdlr_edge(v->y, -1, h);
+        at.x1 = nk_ui_sdlr_edge(v->x, 1, w);
+        at.y1 = nk_ui_sdlr_edge(v->y, 1, h);
+        box = i == 0 ? at : nk_ui_sdlr_rect_union(&box, &at);
+    }
+    box.x0 = SDL_max(box.x0, scissor->x0);
+    box.y0 = SDL_max(box.y0, scissor->y0);
+    box.x1 = SDL_min(box.x1, scissor->x1);
+    box.y1 = SDL_min(box.y1, scissor->y1);
+    return box;
+}
+
+/* What each command of a list is and the pixels of a w x h target it can touch. */
+static void nk_ui_sdlr_describe(const NkUiDrawList *list, NkUiSdlrKept *out, int w, int h) {
+    NkUiPixelRect scissors[NK_UI_DRAW_CLIP_DEPTH + 1u] = {{0, 0, 0, 0}};
+    uint32_t depth = 0;
+    uint32_t i;
+    scissors[0].x1 = w;
+    scissors[0].y1 = h;
+    for (i = 0; i < list->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &list->cmd[i];
+        const NkUiPixelRect none = {0, 0, 0, 0};
+        out[i].digest = nk_ui_draw_command_digest(list, i);
+        out[i].box = none;
+        if (cmd->kind == NK_UI_DRAW_SCISSOR_START) {
+            /* Its clip is its scissor inside those around it, and a valid list nests no deeper. */
+            scissors[++depth] = nk_ui_sdlr_clip_box(cmd, w, h);
+        } else if (cmd->kind == NK_UI_DRAW_SCISSOR_END) {
+            --depth;
+        } else if (cmd->kind == NK_UI_DRAW_RECTANGLE || cmd->kind == NK_UI_DRAW_BORDER) {
+            out[i].box = nk_ui_sdlr_geometry_box(list, cmd, &scissors[depth], w, h);
+        } else {
+            out[i].box = nk_ui_sdlr_clip_box(cmd, w, h);
+        }
+    }
+}
+
+/* Adds an area to draw again. Areas that meet become one, and so do the last two when there
+   are too many. */
+static void nk_ui_sdlr_add_change(NkUiPixelRect *areas, int *count, NkUiPixelRect add) {
+    int i = 0;
+    if (nk_ui_sdlr_rect_empty(&add)) {
+        return;
+    }
+    while (i < *count) {
+        if (nk_ui_sdlr_meet(&areas[i], &add) ||
+            (*count == NK_UI_SDLR_MAX_CHANGES && i == *count - 1)) {
+            add = nk_ui_sdlr_rect_union(&areas[i], &add);
+            areas[i] = areas[--*count];
+            i = 0;
+        } else {
+            ++i;
+        }
+    }
+    areas[(*count)++] = add;
+}
+
+/* The areas in which two lists can draw different pixels. A pixel shows the commands that touch
+   it, in order, so the commands of a longest common subsequence change nothing: only the boxes
+   of the others count. False when out of memory. */
+static bool nk_ui_sdlr_changes(const NkUiSdlrKept *old, uint32_t n, const NkUiSdlrKept *now,
+                               uint32_t m, NkUiPixelRect *areas, int *count) {
+    uint16_t *length;
+    uint32_t i;
+    uint32_t j;
+    while (n > 0 && m > 0 && old->digest == now->digest) {
+        ++old; ++now; --n; --m;
+    }
+    while (n > 0 && m > 0 && old[n - 1].digest == now[m - 1].digest) {
+        --n; --m;
+    }
+    if (n == 0 || m == 0 || n >= UINT16_MAX || m >= UINT16_MAX ||
+        n + 1u > NK_UI_SDLR_MAX_PAIRS / (m + 1u)) {
+        for (i = 0; i < n; ++i) nk_ui_sdlr_add_change(areas, count, old[i].box);
+        for (j = 0; j < m; ++j) nk_ui_sdlr_add_change(areas, count, now[j].box);
+        return true;
+    }
+    /* length[i][j]: the longest common subsequence of old from i on and now from j on. */
+    length = (uint16_t *)calloc((size_t)(n + 1u) * (m + 1u), sizeof(*length));
+    if (length == NULL) {
+        return false;
+    }
+#define NK_UI_SDLR_LENGTH(row, column) length[(size_t)(row) * (m + 1u) + (column)]
+    for (i = n; i-- > 0;) {
+        for (j = m; j-- > 0;) {
+            NK_UI_SDLR_LENGTH(i, j) = old[i].digest == now[j].digest
+                ? (uint16_t)(NK_UI_SDLR_LENGTH(i + 1u, j + 1u) + 1u)
+                : SDL_max(NK_UI_SDLR_LENGTH(i + 1u, j), NK_UI_SDLR_LENGTH(i, j + 1u));
+        }
+    }
+    i = 0;
+    j = 0;
+    while (i < n || j < m) {
+        if (i < n && j < m && old[i].digest == now[j].digest) {
+            ++i; ++j;
+        } else if (j == m ||
+                   (i < n && NK_UI_SDLR_LENGTH(i + 1u, j) >= NK_UI_SDLR_LENGTH(i, j + 1u))) {
+            nk_ui_sdlr_add_change(areas, count, old[i++].box);
+        } else {
+            nk_ui_sdlr_add_change(areas, count, now[j++].box);
+        }
+    }
+#undef NK_UI_SDLR_LENGTH
+    free(length);
+    return true;
+}
+
+/* SDL's software renderer samples a scaled image or waves texture from the edge of the clip, so
+   part of one would differ from the whole: an area that meets one takes in all of it. */
+static void nk_ui_sdlr_take_in_scaled(const NkUiDrawList *list, const NkUiSdlrKept *now,
+                                      NkUiPixelRect *areas, int *count) {
+    bool grew;
+    do {
+        uint32_t i;
+        grew = false;
+        for (i = 0; i < list->ncmd && !grew; ++i) {
+            const NkUiPixelRect *box = &now[i].box;
+            int k;
+            if (list->cmd[i].kind != NK_UI_DRAW_CUSTOM) continue;
+            for (k = 0; k < *count && !grew; ++k) {
+                if (nk_ui_sdlr_meet(&areas[k], box) &&
+                    (box->x0 < areas[k].x0 || box->y0 < areas[k].y0 ||
+                     box->x1 > areas[k].x1 || box->y1 > areas[k].y1)) {
+                    nk_ui_sdlr_add_change(areas, count, *box);
+                    grew = true;
+                }
+            }
+        }
+    } while (grew);
+}
+
+static bool nk_ui_sdlr_clear_area(NkUiSdlr *r, const NkUiPixelRect *area) {
+    SDL_FRect rect = {(float)area->x0, (float)area->y0, (float)(area->x1 - area->x0),
+                      (float)(area->y1 - area->y0)};
+    SDL_BlendMode blend = SDL_BLENDMODE_NONE;
+    SDL_FColor color = {0.0f, 0.0f, 0.0f, 0.0f};
+    SDL_Rect clip = {0, 0, 0, 0};
+    bool clipped = SDL_RenderClipEnabled(r->renderer);
+    bool ok;
+    if (clipped) SDL_GetRenderClipRect(r->renderer, &clip);
+    SDL_GetRenderDrawBlendMode(r->renderer, &blend);
+    SDL_GetRenderDrawColorFloat(r->renderer, &color.r, &color.g, &color.b, &color.a);
+    SDL_SetRenderClipRect(r->renderer, NULL);
+    ok = SDL_SetRenderDrawBlendMode(r->renderer, SDL_BLENDMODE_NONE) &&
+         SDL_SetRenderDrawColor(r->renderer, 0, 0, 0, 0) &&
+         SDL_RenderFillRect(r->renderer, &rect);
+    SDL_SetRenderDrawColorFloat(r->renderer, color.r, color.g, color.b, color.a);
+    SDL_SetRenderDrawBlendMode(r->renderer, blend);
+    SDL_SetRenderClipRect(r->renderer, clipped ? &clip : NULL);
+    return ok;
+}
+
+bool nk_ui_sdlr_render_changes(NkUiSdlr *r, const NkUiDrawList *list) {
+    NkUiPixelRect areas[NK_UI_SDLR_MAX_CHANGES];
+    NkUiPixelRect all = {0, 0, 0, 0};
+    NkUiSdlrKept *drawn;
+    uint32_t capacity;
+    int count = 0;
+    int k;
+    bool same;
+    if (r == NULL) {
+        return false;
+    }
+    same = r->kept_valid;
+    r->kept_valid = false; /* until every pixel below is drawn */
+    r->stats.changes_px = 0;
+    if (!SDL_GetRenderOutputSize(r->renderer, &all.x1, &all.y1) || !nk_ui_sdlr_begin(r, list)) {
+        return false;
+    }
+    if (list->ncmd > r->incoming_capacity) {
+        NkUiSdlrKept *grown = (NkUiSdlrKept *)realloc(r->incoming, list->ncmd * sizeof(*grown));
+        if (grown == NULL) {
+            return false;
+        }
+        r->incoming = grown;
+        r->incoming_capacity = list->ncmd;
+    }
+    nk_ui_sdlr_describe(list, r->incoming, all.x1, all.y1);
+    if (same && r->kept_w == all.x1 && r->kept_h == all.y1) {
+        if (!nk_ui_sdlr_changes(r->kept, r->kept_count, r->incoming, list->ncmd, areas, &count)) {
+            return false;
+        }
+        nk_ui_sdlr_take_in_scaled(list, r->incoming, areas, &count);
+    } else {
+        nk_ui_sdlr_add_change(areas, &count, all);
+    }
+    for (k = 0; k < count; ++k) {
+        if (!nk_ui_sdlr_clear_area(r, &areas[k]) ||
+            !nk_ui_sdlr_draw(r, list, &areas[k], r->incoming)) {
+            return false;
+        }
+        r->stats.changes_px += (uint64_t)(areas[k].x1 - areas[k].x0) *
+                               (uint64_t)(areas[k].y1 - areas[k].y0);
+    }
+    drawn = r->incoming;
+    capacity = r->incoming_capacity;
+    r->incoming = r->kept;
+    r->incoming_capacity = r->kept_capacity;
+    r->kept = drawn;
+    r->kept_capacity = capacity;
+    r->kept_count = list->ncmd;
+    r->kept_w = all.x1;
+    r->kept_h = all.y1;
+    r->kept_valid = true;
+    return true;
 }
 
 #endif /* NK_UI_WITH_SDL */
