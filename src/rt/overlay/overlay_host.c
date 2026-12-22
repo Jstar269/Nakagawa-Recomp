@@ -345,6 +345,24 @@ static void host_note_opened_pads(NkOverlayHost *host, SDL_JoystickID gone) {
     SDL_free(pads);
 }
 
+/* Lists the game's pad in use last, so the pages name its buttons whenever no pad was the device
+   used last: after a key press, or once another pad in use has gone. The device used last stays. */
+static void host_list_pad_in_use_last(NkOverlayHost *host, uint32_t pad_in_use) {
+    NkUiInput *input = &host->input.input;
+    const bool had_device = input->have_device;
+    const bool touch = input->touch;
+    const int device = nk_ui_input_last_device(input);
+    const NkUiPadFamily family = nk_ui_input_last_family(input);
+    NkUiEvent ignored[4];
+    if (pad_in_use == 0u || SDL_GetGamepadFromID((SDL_JoystickID)pad_in_use) == NULL) return;
+    if (input->pad_count > 0u && input->pad_ids[input->pad_count - 1u] == (int)pad_in_use) return;
+    host_note_pad(host, SDL_EVENT_GAMEPAD_ADDED, (SDL_JoystickID)pad_in_use);
+    if (!had_device || device == (int)pad_in_use) return;
+    (void)nk_ui_input_device_change(input, device, family, true, ignored,
+                                    sizeof(ignored) / sizeof(ignored[0]));
+    input->touch = touch;
+}
+
 void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint32_t pad_in_use) {
     int count = 0;
     SDL_JoystickID *pads;
@@ -432,6 +450,7 @@ bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event, uint32_t
     if (event->type == SDL_EVENT_GAMEPAD_REMOVED) {
         host_note_opened_pads(host, event->gdevice.which);
     }
+    host_list_pad_in_use_last(host, pad_in_use);
     /* A pad coming or going changes the controller dialog and the prompt set even
        when it brings no UI event. */
     return count > 0u || event->type == SDL_EVENT_GAMEPAD_ADDED ||

@@ -1089,6 +1089,45 @@ static void test_one_font_set_per_process(const char *root) {
     CHECK(nk_overlay_font_sets_open() == before, "one set: the last user frees the set");
 }
 
+/* Two gaps the second controller (#4982) opens beside the one-pad rule of #5091: the pages name
+   the pad in use after a key press, and once another pad in use has gone. */
+static void test_the_pad_in_use_is_named_without_a_press(void) {
+    SDL_JoystickID a, b, c;
+    SDL_Gamepad *pa, *pb, *pc;
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) return;
+    a = attach_pad("Overlay test Xbox pad", 0x045e, 0x0b12);
+    b = attach_pad("Overlay test DualSense", 0x054c, 0x0ce6);
+    pa = SDL_OpenGamepad(a);
+    pb = SDL_OpenGamepad(b);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)b);
+    pad_press(a, SDL_GAMEPAD_BUTTON_DPAD_DOWN, (uint32_t)a);
+    {
+        SDL_Event e;
+        memset(&e, 0, sizeof(e));
+        e.type = SDL_EVENT_KEY_DOWN;
+        e.key.key = SDLK_DOWN;
+        e.key.down = true;
+        (void)nk_overlay_host_event(g_host, &e, (uint32_t)a);
+    }
+    CHECK(settle() && nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "in use: after a key the pad pressed last is named");
+    nk_overlay_host_close(g_host);
+    c = attach_pad("Overlay test Xbox pad", 0x045e, 0x0b12);
+    pc = SDL_OpenGamepad(c);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)c);
+    SDL_CloseGamepad(pc);
+    SDL_DetachVirtualJoystick(c);
+    (void)pad_event(SDL_EVENT_GAMEPAD_REMOVED, c, (uint32_t)a);
+    CHECK(settle() && nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "in use: the pad that takes over from a lost one is named");
+    nk_overlay_host_close(g_host);
+    SDL_CloseGamepad(pa);
+    SDL_CloseGamepad(pb);
+    SDL_DetachVirtualJoystick(a);
+    SDL_DetachVirtualJoystick(b);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
 int main(int argc, char **argv) {
     char error[256];
     const char *root = argc > 1 ? argv[1] : ".";
@@ -1140,6 +1179,7 @@ int main(int argc, char **argv) {
     test_pad_lost_hears_the_pads_the_game_opens();
     test_both_controls_pages_name_one_pad();
     test_controller_replaces_a_remote();
+    test_the_pad_in_use_is_named_without_a_press();
     test_reduce_motion_follows_the_player();
     test_canvas_composes_fewer_pixels();
     {
