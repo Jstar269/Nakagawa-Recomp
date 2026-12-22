@@ -3502,6 +3502,7 @@ static bool player_ui_action_names_game(const PlayerUiAction *action) {
         case PLAYER_UI_ACTION_CHECK_INPUT_AGAIN:
         case PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER:
         case PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE:
+        case PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE:
         case PLAYER_UI_ACTION_HIDE_FONT_NOTE:
             return true;
         case PLAYER_UI_ACTION_QUEUE:
@@ -3680,6 +3681,12 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     if (action->kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE) {
         /* The title page's Choose exported file (#4212): the picker opens in the next frame. */
         (void)player_app_android_file_ask(app, (int)action->title_index);
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE) {
+        /* The inbox notice's Replace and play (#4498): the launch replaces the installed
+           package only once the inbox's passes Import's check, then starts the game. */
+        (void)player_app_request_replace_and_play(app, (int)action->title_index);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER) {
