@@ -219,14 +219,14 @@ static void right_stick(Sint16 value) {
 static void test_a_stick_held_at_close_scrolls_no_later_pause(void) {
     uint32_t top;
     CHECK(canvas_make(&g_canvas, 960, 300), "stick: a window too short for the card");
-    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     CHECK(settle(), "stick: the first pause draws");
     top = canvas_hash(&g_canvas);
     right_stick(32767);
     CHECK(settle() && canvas_hash(&g_canvas) != top, "stick: it scrolls the card");
     nk_overlay_host_close(g_host);
     right_stick(0);
-    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     CHECK(settle() && canvas_hash(&g_canvas) == top,
           "stick: the next pause rests at the card's top");
     nk_overlay_host_close(g_host);
