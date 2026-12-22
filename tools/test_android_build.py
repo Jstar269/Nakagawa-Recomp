@@ -34,6 +34,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import textwrap
 import types
 from typing import IO, Any, NoReturn
 import unittest
@@ -46,6 +47,8 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_test_runner as runner  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
+import stage_install  # noqa: E402
+from test_release_notes_download_checks import POWERSHELL_7, find_shell, shell_env  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ANDROID = ROOT / "android"
@@ -2002,6 +2005,7 @@ class AndroidDeviceMetadataTests(unittest.TestCase):
         notes belong to another change and are left out here."""
         fastlane = ROOT / "fastlane" / "metadata" / "android"
         texts = sorted(fastlane.rglob("*.txt")) + [ROOT / "README.md"]
+        # The v0.1.0 notes are corrected in their own release-notes lane (#4369).
         texts += [path for path in sorted((ROOT / "docs").glob("*.md")) if path.name != "RELEASE_NOTES_v0.1.0.md"]
         old = re.compile(r"Android (?:10|Q)(?: or later| or newer| and later|\+)", re.IGNORECASE)
         for path in texts:
@@ -2309,6 +2313,181 @@ class AndroidReleaseSigningTests(unittest.TestCase):
             text = workflow.read_text(encoding="utf-8")
             with self.subTest(workflow=workflow.name):
                 self.assertNotRegex(text, r"nk\.signing\.|NK_ANDROID_SIGNING_|(?i:keystore)|apksigner\s+sign")
+
+    @staticmethod
+    def _section(text: str, heading: str) -> str:
+        """The body of the Markdown section under `heading` (a whole heading line), up to the next
+        heading of the same or a higher level."""
+        level = len(heading) - len(heading.lstrip("#"))
+        match = re.search(rf"(?ms)^{re.escape(heading)}\n(.*?)(?=^#{{1,{level}}} |\Z)", text)
+        if match is None:
+            raise AssertionError(f"no section {heading!r}")
+        return match.group(1)
+
+    @staticmethod
+    def _asset_check_names(step: str, variables: Mapping[str, str]) -> list[str]:
+        """The file names the one `--check-assets` command of a step passes, its PowerShell variables
+        read from `variables` and its continuation lines joined."""
+        commands = re.findall(r"(?m)^ *python tools/stage_install\.py --check-assets ((?:.*`\n)*.*)$", step)
+        if len(commands) != 1:
+            raise AssertionError(f"{len(commands)} --check-assets commands in the step, not 1")
+        names = []
+        for argument in commands[0].replace("`\n", " ").split():
+            match = re.fullmatch(r'"?(\$[A-Za-z]+)([^"$]*)"?', argument)
+            if match is None or match.group(1) not in variables:
+                raise AssertionError(f"{argument!r} is not one of the release's files")
+            names.append(variables[match.group(1)] + match.group(2))
+        return names
+
+    def _sign_the_apk(self) -> tuple[str, re.Match[str], re.Match[str]]:
+        """'Sign the APK', its checksum recipe block (the whole block, the APK's name and the
+        recipe's last two lines) and the guard block (whole) that checks the file the recipe wrote."""
+        steps = self._section((ROOT / "docs" / "RELEASE_SIGNING.md").read_text(encoding="utf-8"), "### Sign the APK")
+        block = re.search(r"(?m)^   ```powershell\n(   \$Apk = '([^']+)'\n   \$ApkHash = (.+)\n   (.+)\n)   ```$", steps)
+        self.assertIsNotNone(block, "Sign the APK gives no command that writes the APK's checksum file")
+        guards = [found for found in re.finditer(r"(?ms)^   ```powershell\n(.*?)^   ```$", steps)
+                  if "Test-Path" in found.group(1) and "-cnotmatch" in found.group(1)]
+        self.assertEqual(len(guards), 1, "Sign the APK has no guard after the checksum recipe")
+        assert block is not None
+        return steps, block, guards[0]
+
+    def test_the_apk_checksum_guard_stops_in_powershell_7(self) -> None:
+        """#4004: step 3's recipe and guard, run unchanged in PowerShell 7 on files made here. The
+        guard passes the recipe's own file and stops, with its own message, on each file the
+        owner must not sign: an APK missing under $Apk (step 2's --out mistyped, where the recipe
+        writes a line with no hash), a line with no hash, a missing or empty checksum file, and
+        another file's hash. Without pwsh this test is a visible skip, never a pass."""
+        shell, reason = find_shell(*POWERSHELL_7)
+        if shell is None:
+            self.skipTest(reason)
+        _, block, guard = self._sign_the_apk()
+        name = block.group(2).replace("<version>", "0.1.0")
+        recipe = textwrap.dedent(block.group(1)).replace("<version>", "0.1.0")
+        # The guard runs whole inside try, so its message comes back on one line; the recipe runs
+        # outside, as pasted, so its failures do not stop it before it writes the file.
+        checked = f"try {{\n{textwrap.dedent(guard.group(1))}'GUARD PASSED'\n}} catch {{ 'GUARD STOPPED: ' + $_.Exception.Message }}\n"
+        data = b"release apk bytes"
+        digest = hashlib.sha256(data).hexdigest()
+        missing, form = f"There is no file named {name} here.", (
+            f"{name}.sha256 is not one line of a lower-case SHA-256, two spaces and the APK's name.")
+        cases = (
+            # (case, files made first, run the recipe before the guard, the guard's last line)
+            ("the recipe's own file", {name: data}, True, "GUARD PASSED"),
+            ("step 2's --out mistyped", {name.replace("0.1.0", "0.1.O"): data}, True, f"GUARD STOPPED: {missing}"),
+            ("a line with no hash", {name: data, f"{name}.sha256": f"  {name}\r\n".encode()}, False, f"GUARD STOPPED: {form}"),
+            ("no checksum file", {name: data}, False, f"GUARD STOPPED: There is no file named {name}.sha256 here."),
+            ("an empty checksum file", {name: data, f"{name}.sha256": b""}, False, f"GUARD STOPPED: {form}"),
+            ("another file's hash", {name: data, f"{name}.sha256": f"{hashlib.sha256(b'other').hexdigest()}  {name}\r\n".encode()},
+             False, f"GUARD STOPPED: {name}.sha256 does not hold the SHA-256 of {name}."),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            for index, (case, files, run_recipe, expected) in enumerate(cases):
+                with self.subTest(case=case):
+                    folder = Path(temp) / f"case{index}"
+                    folder.mkdir()
+                    for file, content in files.items():
+                        (folder / file).write_bytes(content)
+                    script = (recipe if run_recipe else f"$Apk = '{name}'\n") + checked
+                    done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script], cwd=folder,
+                                          env=shell_env(os.environ, Path(temp) / "home"), capture_output=True,
+                                          encoding="utf-8", errors="replace", timeout=120)
+                    printed = [line for line in done.stdout.splitlines() if line.strip()]
+                    self.assertEqual(printed[-1:], [expected], done.stdout + done.stderr)
+                    if expected == "GUARD PASSED":
+                        self.assertEqual(done.stderr.strip(), "")
+                        written = (folder / f"{name}.sha256").read_text(encoding="utf-8")
+                        self.assertRegex(written, rf"\A{digest}  {re.escape(name)}\r?\n\Z")
+
+    def test_the_owners_apk_steps_check_the_build_and_write_the_checksum_as_the_zips(self) -> None:
+        """#4004: the owner's APK steps run the release build's own checks, write the APK's checksum
+        file with the ZIP recipe's two lines (one lower-case SHA-256, two spaces, the file name alone),
+        under the asset name the release contract and the player's updater use, and check the names
+        of the release's whole list twice: before the checksum file is signed, and with the
+        signatures before anything is attached."""
+        steps, block, guard = self._sign_the_apk()
+        self.assertIn("(ANDROID_DEVELOPMENT.md#the-release-apk), run its 16 KB check", steps)
+        self.assertIn("(ANDROID_DEVELOPMENT.md#check-that-the-release-apk-is-reproducible)", steps)
+        preview = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
+        recipe = re.search(r"(?m)^    \$AssetHash = (.+)\n    (\"\$AssetHash  .+)$", preview)
+        self.assertIsNotNone(recipe, "PREVIEW_RELEASE.md no longer writes the ZIP's checksum file as this test reads it")
+        assert recipe is not None
+        # "$Asset" -> "$Apk" also turns the recipe's "$AssetHash" into "$ApkHash".
+        self.assertEqual(block.group(3), recipe.group(1).replace("$Asset", "$Apk"))
+        self.assertEqual(block.group(4), recipe.group(2).replace("$Asset", "$Apk"))
+        self.assertIn("-Encoding utf8NoBOM", block.group(4))
+        apk = block.group(2)
+
+        # A guard runs after the recipe and before anything is checked or signed: when step 2's
+        # --out name differs from $Apk, Get-FileHash fails and the recipe still writes a checksum
+        # file with no hash, which both name checks pass. Its line pattern is applied here as
+        # PowerShell's case-sensitive -cnotmatch applies it; test_the_apk_checksum_guard_stops_in_powershell_7
+        # runs the block itself.
+        self.assertLess(block.end(), guard.start())
+        self.assertLess(guard.end(), steps.index("python tools/stage_install.py --check-assets"))
+        self.assertLess(guard.end(), steps.index("Then sign"))
+        self.assertIn("sign nothing", " ".join(steps[block.end():guard.start()].split()))
+        name = apk.replace("<version>", "0.1.0")
+        parts = re.search(r"-cnotmatch \('([^']+)' \+ \[regex\]::Escape\(\(Split-Path -Leaf \$Apk\)\) \+ '([^']+)'\)",
+                          guard.group(1))
+        self.assertIsNotNone(parts, "the guard no longer matches the checksum line as this test reads it")
+        assert parts is not None
+        pattern = parts.group(1) + re.escape(name) + parts.group(2)
+        digest = hashlib.sha256(b"apk").hexdigest()
+        for written in (f"{digest}  {name}\r\n", f"{digest}  {name}\n"):
+            self.assertIsNotNone(re.search(pattern, written), repr(written))
+        for wrong in (f"  {name}\r\n", f"{digest.upper()}  {name}\r\n", f"{digest} {name}\r\n",
+                      f"{digest}  dist/{name}\r\n", f"{digest}  {name}\r\n{digest}  {name}\r\n", ""):
+            self.assertIsNone(re.search(pattern, wrong), repr(wrong))
+        self.assertIn(f"`{apk}`", self._section(preview, "## Release asset names"))
+        updater = (ROOT / "src" / "player" / "update_check.c").read_text(encoding="utf-8")
+        self.assertIn(f'"{apk.replace("<version>", "%s")}"', updater)
+        self.assertIn("`nakagawa-recomp <version> android-arm64 apk checksum`", steps)
+        self.assertIn("(PREVIEW_RELEASE.md#release-asset-names)", steps)
+
+        # The release's other files, as the package step in PREVIEW_RELEASE.md names them.
+        version = "0.1.0"
+        defined = dict(re.findall(r'(?m)^\$(Zip|SourceZip) = Join-Path \$ArtifactRoot "([^"]+)"$', preview))
+        self.assertEqual(sorted(defined), ["SourceZip", "Zip"])
+        variables = {f"${name}": path.replace("$Version", version) for name, path in defined.items()}
+        variables["$Apk"] = apk.replace("<version>", version)
+        step3, step4 = (re.search(rf"(?ms)^{n}\. (.*?)(?=^{n + 1}\. |\Z)", steps) for n in (3, 4))
+        self.assertIsNotNone(step3)
+        self.assertIsNotNone(step4)
+        assert step3 is not None and step4 is not None
+        step3_text, step4_text = step3.group(1), step4.group(1)
+
+        def codes(names: list[str]) -> set[str]:
+            return {problem.split(":", 1)[0] for problem in stage_install.check_release_assets(names)}
+
+        # Step 3 checks the whole list before the checksum file is signed: the list without any
+        # signature passes, so a mistyped APK name is caught before an offline session, and the
+        # step names the codes such a name gets.
+        unsigned = self._asset_check_names(step3_text, variables)
+        flat3 = " ".join(step3_text.split())
+        self.assertLess(flat3.index("--check-assets"), flat3.index(f"Then sign `{apk}.sha256` twice"))
+        self.assertEqual(stage_install.check_release_assets(unsigned), [])
+        self.assertIn(f"{variables['$Apk']}.sha256", unsigned)
+        self.assertEqual([name for name in unsigned if ".minisig" in name], [])
+        for typo, code in ((apk.replace("<version>", "0.1.O"), "ASSET_NAME_UNKNOWN"),
+                           (apk.replace("<version>", "0.1.1"), "ASSET_VERSION_MIXED")):
+            mistyped = [name.replace(variables["$Apk"], typo) for name in unsigned]
+            self.assertIn(code, codes(mistyped), typo)
+            self.assertIn(f"`{code}`", step3_text)
+
+        # Step 4 checks the same whole list with the signatures, and says what a run on the APK's
+        # files alone reports: exactly the codes the asset check gives for them.
+        signed = self._asset_check_names(step4_text, variables)
+        self.assertEqual(stage_install.check_release_assets(signed), [])
+        self.assertLessEqual(set(unsigned), set(signed))
+        added = set(signed) - set(unsigned)
+        self.assertTrue(all(name.endswith((".minisig", ".minisig2")) for name in added), added)
+        apk_files = [f"{variables['$Apk']}{suffix}" for suffix in ("", ".sha256", ".sha256.minisig", ".sha256.minisig2")]
+        self.assertLessEqual(set(apk_files), set(signed))
+        alone = codes(apk_files)
+        self.assertEqual(alone, {"ASSET_PLAYER_MISSING", "ASSET_SOURCE_MISSING"})
+        for code in alone:
+            self.assertIn(f"`{code}`", step4_text)
+        self.assertIn("Then attach the APK", " ".join(step4_text.split()))
 
 
 # The device scratch folder, kept out of literals: the publication audit reads a literal
