@@ -33,8 +33,8 @@ every process it started is stopped when it ends, and it passes only with
 unittest's ``OK``.  A module past its limit is stopped and named, with the last
 test it started, and no further module starts; an interrupt or ``SIGTERM`` stops
 the running modules the same way.
-With ``CONTRIB_TEST_JOBS`` above 1 the modules run in that many parallel lanes
-planned from the measured weights (``plan_unit_batches``).  A module on the reviewed
+The modules run in up to ``CONTRIB_TEST_JOBS`` parallel lanes (``DEFAULT_UNIT_JOBS``
+when unset) planned from the measured weights (``plan_unit_batches``).  A module on the reviewed
 ``NARROWABLE_MODULES`` list, selected only for naming a changed ``src/`` or
 ``tests/native/`` file, leaves out the classes its review lets it drop that do not
 name it (``python_test_selection``; ``CONTRIB_WHOLE_MODULES=1`` runs it whole),
@@ -1113,8 +1113,8 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
     # Only the two comment-only edits reviewed in #4174. Keep every class for source changes.
     "tools.test_production_smoke": NarrowableModule(
         keep=dict.fromkeys((
-            "TestProductionSmoke", "TestStagedRunFailClosed", "TestProductionSmokePackage",
-            "TestCodegenStageReuse", "TestSharedObjectCache", "TestFlightSmokeProjection",
+            "TestProductionSmoke", "TestExecutableName", "TestStagedRunFailClosed",
+            "TestProductionSmokePackage", "TestCodegenStageReuse", "TestSharedObjectCache", "TestFlightSmokeProjection",
             "TestPresenterContract", "TestSanitizedBringup", "TestBringupCaptureRounds",
             "TestBringupReportOpcodeNames", "TestProductStatusCopy", "DisplaySmokeFirstFrameSidecarTests",
             "DisplaySmokeRecordingTests", "DisplaySmokeVramdumpCaptureTests",
@@ -1126,6 +1126,7 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
                 ("enumerate", "imported:analyze", "imported:imports", "imported:makefile_text",
                  "imported:prxload", "imported:test_import_name_safety", "parse", "process"),
                 "generates synthetic binaries, lists scratch chunks and checks Make and workflow files"),
+            "TestExecutableName": ((), "generates the synthetic fixture into scratch folders and mocks the spawn"),
             "TestStagedRunFailClosed": (("process",), "stages synthetic executables and adjacent libraries"),
             "TestProductionSmokePackage": _SMOKE_PACKAGE_READS,
             "TestCodegenStageReuse": _SMOKE_PACKAGE_READS,
@@ -1236,6 +1237,7 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
             "TestSourceMediaIdentity": "calls nk_cli (not reviewed; seconds)",
             "TestPackageDiskSpace": "calls nk_cli (not reviewed; seconds)",
             "TestBuildFailureDiagnosis": "fakes a failed build (not reviewed; seconds)",
+            "TestShownWindowEvidence": "reads synthetic present events and frame files (not reviewed; seconds)",
             "TestRuntimeDllStaging": "stages runtime DLLs (not reviewed; seconds)",
             "TestRuntimeManifest": "parses runtime manifests (not reviewed; seconds)",
             "TestPackageBuilderPythonProbe": "compiles the package builder's Python probe (not reviewed; "
@@ -2364,10 +2366,11 @@ UNIT_MODULE_MIN_TIMEOUT: dict[str, int] = {"tools.test_player_package_route": 36
 UNIT_TIMEOUT_PER_MEASURED_SECOND = 6
 #: Measured seconds of work that justify one more parallel lane of test processes.
 UNIT_SECONDS_PER_PROCESS = 300
-#: Environment variable that sets the parallel lanes.  The default is one: the modules
-#: share one checkout and the workstation's RAM lock grants one slot, and two parallel runs of the
-#: #2981 selection each failed a different test that passes alone.
+#: Environment variable that sets the parallel lanes.
 UNIT_JOBS_ENV = "CONTRIB_TEST_JOBS"
+#: The parallel lanes when ``CONTRIB_TEST_JOBS`` is unset (the maintainer's choice in #3928).  The
+#: lanes share one checkout, so the modules that edit tracked files still run alone afterwards.
+DEFAULT_UNIT_JOBS = 2
 #: Seconds a stopped test process gets to exit before the gate reports it as still running.
 UNIT_STOP_SECONDS = 30
 
@@ -2407,7 +2410,7 @@ def _unit_jobs() -> int:
         if jobs < 1:
             raise ValueError(f"{UNIT_JOBS_ENV} must be a positive integer, got {raw!r}")
         return jobs
-    return 1
+    return DEFAULT_UNIT_JOBS
 
 
 def _module_weight(module: str, data: ci_test_shards.WeightData) -> float:
@@ -3186,11 +3189,12 @@ DEFAULT_HEAVY_JOBS = 3
 
 
 def _unit_lanes(modules: list[str]) -> int:
-    """The most test-module processes the Python step runs at once (``CONTRIB_TEST_JOBS``)."""
+    """Reserve only the lanes the weighted planner will run concurrently."""
     try:
-        return max(1, min(_unit_jobs(), len(modules)))
-    except ValueError:
-        return 1  # the Python step reports the bad value itself
+        parallel, alone = plan_unit_batches(modules, ci_test_shards.load_weight_data(), _unit_jobs())
+        return max(len(parallel), len(alone))
+    except (ci_test_shards.ShardDataError, ValueError):
+        return 1  # unit_gate reports the planning error
 
 
 def _gate_jobs(busy: int) -> int:

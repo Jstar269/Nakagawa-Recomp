@@ -437,6 +437,22 @@ static void present_frame_finished(PresentFrame *f) {
     f->submitted = 0;
     f->source = VK_NULL_HANDLE;
     if (f->serial > s_present_completed) s_present_completed = f->serial;
+    /* The swapchain images this submission drew to need no wait any more. Left in the table, the
+     * fence would stand for the slot's next submission, which draws to another image, and a
+     * present of this image would wait for that one instead (#4303). */
+    for (size_t i = 0; i < sizeof s_swap_img_fence / sizeof s_swap_img_fence[0]; i++)
+        if (s_swap_img_fence[i] == f->fence) s_swap_img_fence[i] = VK_NULL_HANDLE;
+}
+
+/* Claims swapchain image idx, just acquired, for slot f's coming submission and returns the fence
+ * to wait for before drawing to it: the slot's whose submission last drew to the image while that
+ * submission may still run, or VK_NULL_HANDLE. Every present path waits for its slot first
+ * (wait_present_frame), which clears that slot's images (present_frame_finished), so a fence in
+ * the table always stands for the submission that drew to its image. */
+static VkFence present_image_claim(uint32_t idx, PresentFrame *f) {
+    const VkFence wait = s_swap_img_fence[idx] != f->fence ? s_swap_img_fence[idx] : VK_NULL_HANDLE;
+    s_swap_img_fence[idx] = f->fence;
+    return wait;
 }
 
 static void present_frame_submitted(PresentFrame *f) {
@@ -1136,6 +1152,43 @@ static int create_swapchain(void) {
  * window. A VkSurfaceKHR made on the old window can present nothing more, so it is replaced, not
  * treated as a lost renderer; the device and everything made on it stay. */
 
+/* The platform window a VkSurfaceKHR is made from, as SDL holds it now: on Android the
+ * ANativeWindow in SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, which SDL releases on the Java UI
+ * thread when the surface is destroyed, with no lock the presenter can take; NULL elsewhere. The
+ * surface selftest stands in its own windows (s_surface_window_fn, NULL in production).
+ * s_surf_window is the window s_surf was made from, NULL when that is not known. */
+static void *(*s_surface_window_fn)(void) = NULL;
+static void *s_surf_window = NULL;
+
+static void *surface_native_window(void) {
+    if (s_surface_window_fn) return s_surface_window_fn();
+#ifdef SDL_PLATFORM_ANDROID
+    return SDL_GetPointerProperty(SDL_GetWindowProperties(s_win),
+                                  SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+#else
+    return NULL;
+#endif
+}
+
+/* Makes a VkSurfaceKHR from the window and records the window it was made from (#5089). A
+ * surface holds its window: vkCreateAndroidSurfaceKHR takes a reference to the ANativeWindow and
+ * vkDestroySurfaceKHR gives it back (VK_KHR_android_surface), so the recorded window stays valid
+ * while the surface lives, whatever SDL does with its own reference. SDL reads the window inside
+ * SDL_Vulkan_CreateSurface, so it is the window read both before and after the call; when the two
+ * reads differ, the window the surface was made from is not known and none is recorded. */
+static bool create_window_surface(VkSurfaceKHR *out) {
+    void *const before = surface_native_window();
+    const bool created = SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, out);
+    void *const after = surface_native_window();
+    s_surf_window = created && before && before == after ? before : NULL;
+    return created;
+}
+
+/* The window the Android frame-rate request goes to (#4815): the one the live surface was made
+ * from, which that surface keeps alive, never the window SDL holds now, which SDL can release
+ * between the read and the call (#5089). NULL while no surface holds a known window. */
+static void *frame_rate_window(void) { return s_surf != VK_NULL_HANDLE ? s_surf_window : NULL; }
+
 /* 1 while the platform has no window surface to make a VkSurfaceKHR from. */
 static int window_surface_absent(void) {
     if (s_app_background || s_no_window_surface_fault) return 1;
@@ -1179,13 +1232,14 @@ static int replace_surface(void) {
         vkDestroySurfaceKHR(s_inst, s_surf, NULL);
         s_surf = VK_NULL_HANDLE;
     }
+    s_surf_window = NULL;
     VkSurfaceKHR made = VK_NULL_HANDLE;
     bool created;
     if (s_surface_create_fault) {
         s_surface_create_fault = 0;
         created = SDL_SetError("surface creation failed (selftest fault)");
     } else {
-        created = SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, &made);
+        created = create_window_surface(&made);
     }
     if (!created) {
         if (window_surface_gone()) return 0;   /* gone again before it could be made */
@@ -1998,7 +2052,7 @@ int sdl3vk_init(const char *title) {
                 "sdl3vk: could not create the validation messenger\n");
     }
 
-    INIT_OK(SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, &s_surf),
+    INIT_OK(create_window_surface(&s_surf),
             "sdl3vk: SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError());
 
     /* Physical device: among the first 16 the instance lists, those with a graphics queue that
@@ -3509,6 +3563,7 @@ uint32_t sdl3vk_consume_button_pulses(void) {
 }
 void sdl3vk_analog(uint8_t *lx, uint8_t *ly) { if (lx) *lx = s_lx; if (ly) *ly = s_ly; }
 int  sdl3vk_pad_present(void) { return s_pad_present; }
+uint32_t sdl3vk_pad_in_use(void) { return s_pad ? (uint32_t)SDL_GetGamepadID(s_pad) : 0u; }
 
 uint32_t sdl3vk_take_pad_pulses(void) {
     uint32_t pulses = s_pad_pulse;
@@ -4511,10 +4566,11 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
  * Frame rate. The window asked for none, so a 120 Hz panel ran a 60 Hz override and frames landed
  * on 16.7 ms steps. ANativeWindow_setFrameRate (Android 11, API 30) tells the system the rate the
  * title shows pictures at, with FIXED_SOURCE compatibility: ace_display_rate_hz of the Ace
- * detector's class (59.94 Hz when there is none, which is every title with Ace off). It is sent
- * again when the rate changes and when the window changes (the surface replacement of #360 gives
- * SDL a new ANativeWindow). SDL 3.4.22 has no call for it, so it is the NDK's, found at run time
- * because the project's minSdk is 29. A zero return means the system took the request, not that
+ * detector's class (59.94 Hz when there is none, which is every title with Ace off). It goes
+ * only to the window the live surface was made from, which that surface keeps alive
+ * (frame_rate_window, #5089), and is sent again when the rate changes and when a new surface
+ * replaces the old one (#360). SDL 3.4.22 has no call for it, so it is the NDK's, found at run time
+ * because a title library links for API 29. A zero return means the system took the request, not that
  * the display switched: dumpsys shows the mode.
  *
  * Performance hint. An APerformanceHint session (Android 13, API 33; no permission) for this
@@ -4563,8 +4619,7 @@ static float android_title_rate_hz(void) {
 
 static void android_send_frame_rate(void) {
     float hz = android_title_rate_hz();
-    ANativeWindow *window = (ANativeWindow *)SDL_GetPointerProperty(
-        SDL_GetWindowProperties(s_win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+    ANativeWindow *window = (ANativeWindow *)frame_rate_window();
     if (!window) return;
     if (window == s_adr.window && s_surface_gen == s_adr.surface_gen && hz == s_adr.hz) return;
     if (!s_adr.rate_tried) {
@@ -4757,9 +4812,10 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             if (ar == VK_ERROR_DEVICE_LOST) s_renderer_terminal = 1;
             why = "swapchain acquire failed"; goto fail;
         }
-        if (s_swap_img_fence[idx] && s_swap_img_fence[idx] != f->fence) {
+        const VkFence image_fence = present_image_claim(idx, f);
+        if (image_fence) {
             uint64_t wait_started = sr_perf_now_ns();
-            VkResult iw = PSTEP_VK(PSTEP_IMAGE_WAIT, vkWaitForFences(s_dev, 1, &s_swap_img_fence[idx],
+            VkResult iw = PSTEP_VK(PSTEP_IMAGE_WAIT, vkWaitForFences(s_dev, 1, &image_fence,
                                                                      VK_TRUE, UINT64_MAX));
             if (wait_started) {
                 sr_perf_vulkan_wait(wait_started, 0);
@@ -4767,7 +4823,6 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             }
             if (iw != VK_SUCCESS) { why = "swapchain image fence wait failed"; goto fail_acquired; }
         }
-        s_swap_img_fence[idx] = f->fence;
 
         VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -5665,10 +5720,9 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
     /* From here to the submit a failure leaves the image acquired and f->sem_acq to be
      * signalled, as in present_common: the renderer is terminal (#1377). */
     const char *fail_why = NULL;
-    if (s_swap_img_fence[idx] && s_swap_img_fence[idx] != f->fence &&
-        vkWaitForFences(s_dev, 1, &s_swap_img_fence[idx], VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+    const VkFence image_fence = present_image_claim(idx, f);
+    if (image_fence && vkWaitForFences(s_dev, 1, &image_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
         fail_why = "swapchain image fence wait failed";
-    s_swap_img_fence[idx] = f->fence;
 
     VkCommandBuffer cmd = f->cmd;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -6239,10 +6293,9 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
         return -1;
     }
     const char *fail_why = NULL;
-    if (s_swap_img_fence[idx] && s_swap_img_fence[idx] != f->fence &&
-        vkWaitForFences(s_dev, 1, &s_swap_img_fence[idx], VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+    const VkFence image_fence = present_image_claim(idx, f);
+    if (image_fence && vkWaitForFences(s_dev, 1, &image_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
         fail_why = "swapchain image fence wait failed";
-    s_swap_img_fence[idx] = f->fence;
 
     VkCommandBuffer cmd = f->cmd;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -6449,6 +6502,7 @@ static void shutdown_on_this_stack(void *unused) {
     s_interlock_asked = false;
     if (s_surf)        vkDestroySurfaceKHR(s_inst, s_surf, NULL);
     s_surf = VK_NULL_HANDLE;
+    s_surf_window = NULL;
     if (s_validation_msgr && s_validation_destroy) {
         s_validation_destroy(s_inst, s_validation_msgr, NULL);
         s_validation_msgr = VK_NULL_HANDLE;

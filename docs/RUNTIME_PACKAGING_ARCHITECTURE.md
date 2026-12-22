@@ -56,7 +56,7 @@ The native player loads a generic runtime engine, which dynamically loads a titl
 ### Option C: Isolated Process per Title + Native Host Launcher (Adopted Architecture)
 
 > **Implementation boundary:** the public source validates and launches a prepared
-> runtime as a child process, and the library's **BUILD PACKAGE** action creates that
+> runtime as a child process, and the library's **BUILD GAME** action creates that
 > runtime from a staged disc entry with live progress. It does not create a runtime
 > from an arbitrary ISO in one click; that, and the distribution work in Section 4,
 > remain target work.
@@ -551,8 +551,10 @@ What the player does (it suggests a rebuild and never forces one):
 * When a game has other old builds, the update prompt and the launch reminder
   offer to rebuild those too. Rebuild all in the library and Rebuild on the
   game's page open the same choice. The main button still rebuilds only the
-  version selected for play. The extra choice includes every old build the
-  player can still make for those games, even if the play mode changes later.
+  version selected for play; beside that offer, the update prompt's main button
+  reads Rebuild current versions instead of Rebuild all (#5053). The extra choice
+  includes every old build the player can still make for those games, even if
+  the play mode changes later.
 * After Later, a library line ("N games were built by an older Nakagawa.")
   offers Rebuild all and Hide. Hide lasts for the session; the line comes back
   at the next start while outdated games remain.
@@ -561,7 +563,7 @@ What the player does (it suggests a rebuild and never forces one):
   session (Rebuild now or Play anyway); Play anyway launches as before.
 * Rebuild all queues the outdated games in the build queue, which builds one
   game at a time, behind whatever the user is doing, through the same package
-  builder as BUILD PACKAGE. On Windows, after the tools finish installing, a queued build stays in the background.
+  builder as BUILD GAME. On Windows, after the tools finish installing, a queued build stays in the background.
   A build you started on its own still opens the build card. The library line counts ("Rebuilding 2 of 5", or
   "Building 2 of 5" once the queue holds a first build) and each card shows
   its state, its place in the queue and its compile progress. The line and
@@ -576,7 +578,7 @@ What the player does (it suggests a rebuild and never forces one):
   card asks for the disc again; a failed or cancelled build is noted on its
   card and the queue moves on.
 * The same queue takes first builds: a game with no package offers Add to
-  queue beside BUILD PACKAGE on its page, and Remove from queue while it
+  queue beside BUILD GAME on its page, and Remove from queue while it
   waits. The library line's Queue opens the queue: the game building first,
   then the ones that wait, each with Up, Down and Remove, and one Pause button
   that becomes Resume while the queue is paused. Pause lets the build that
@@ -594,7 +596,10 @@ What the player does (it suggests a rebuild and never forces one):
   running is saved as `pending` and starts again. A rebuild can also name a
   `variant` (empty for Authentic, the package ID for Ace). Without it, the
   build follows PLAY when its turn comes. Schemas 1 (all rebuilds) and 2
-  keep that behavior and are rewritten as schema 3. A file
+  keep that behavior and are rewritten as schema 3. A queue that names a
+  specific image uses schema 4. Its `image` key links the entry to the selected
+  library image after restart. If that image leaves the library, the entry
+  is skipped. A file
   with another format or an unknown member is left in place and not resumed;
   a file with a newer `schema_version` is not resumed and is never replaced or
   removed. The file goes when nothing is pending.
@@ -720,7 +725,7 @@ The folders are the per-user ones of [`SETUP.md`](SETUP.md) (on Windows
 | `<config>/settings.json` (`src/player/player_state.c`) | `schema_version` 1 (before v0.0.1), 2 (v0.0.1 and later) | 1 to 2: an `fps_cap` of 30 or 60 becomes PSP timing; `settings.json.v1.bak` on the first save. `online_news` loads as false unless `news_area_version` is a positive unsigned 32-bit integer. Saves write the marker as 1 | Refused by the reader for a readable version at or below 1,000,000; defaults, and every Settings page says changes are not saved. Above 1,000,000 the reader still sets the newer-format notice, but the writer's probe does not see that version, so the shared guard does not refuse a save |
 | `<config>/input_profile.json` (`src/core/nk_input_profile.c`) | `schema_version` 1, 2 (per-title map, #520), 3 (keyboard keys, #1299; v0.0.1 and later), 4 (analog stick keys), 5 (mouse aiming, #1791), 6 (mouse buttons as keys, #1791), 7 (the Android touch pad, #4239) | 1 to 2: no per-title map; 2 to 3: default keys; 3 to 4: default stick keys (I, K, J, L), with a direction left unbound when its default key is already a button's key; 4 to 5: aiming off; 5 to 6 and 6 to 7: nothing changes (7: the touch pad stays on). `.v1.bak` to `.v6.bak` on the first save | Refused by the reader for a readable version at or below 1,000,000; the Controls page names it and its changes do not replace it in that case. Above 1,000,000 the reader still calls it newer, but the writer's probe does not, so the save path can replace it |
 | `<saves>/<DISC_ID>/` and `<saves>/Memory Stick/`, with the layout record `<saves>/nakagawa-saves.json` (#2744) | The stick contents are the PSP's own Memory Stick layout (`PSP/SAVEDATA/...`), defined by the PSP rather than by Nakagawa. The per-game folders are the package launch root of v0.0.1 to v0.0.3; a package launch now uses the shared `Memory Stick`, and the layout record says what state it is in: `schema_version` 1, the only version so far (`src/core/nk_memstick_layout.h`) | No record: the first package launch copies the per-game folders to the shared stick and leaves them as they were, so an older player still reads them | The record is refused by name, `SAVES_LAYOUT_NEWER`: no game starts and nothing in `<saves>` changes |
-| `<data>/packages/<DISC_ID>/package.json`, `build-report.json`, `completion-manifest.json` | `nakagawa-aot-package` schema 3 (the player still reads v2), cache key and completion schema 2, and the ABI epochs of section 6 (the cache and completion schemas are unchanged since v0.0.1) | Built output, not user data: a package from another epoch is INCOMPATIBLE and its card offers REBUILD PACKAGE | INCOMPATIBLE with the card line "built by a newer Nakagawa (package format N; this player reads 3)". The player never changes it; only a rebuild the user asks for replaces it |
+| `<data>/packages/<DISC_ID>/package.json`, `build-report.json`, `completion-manifest.json` | `nakagawa-aot-package` schema 3 (the player still reads v2), cache key and completion schema 2, and the ABI epochs of section 6 (the cache and completion schemas are unchanged since v0.0.1) | Built output, not user data: a package from another epoch is INCOMPATIBLE and its card offers REBUILD GAME | INCOMPATIBLE with the card line "built by a newer Nakagawa (package format N; this player reads 3)". The player never changes it; only a rebuild the user asks for replaces it |
 | `<data>/title-input-identities/<DISC_ID>/title-input-identity.json` | `schema_version` 2 | Rebuilt by the next package build | Read as absent; the package card asks for a rebuild |
 | `<data>/imported-packages/<DISC_ID>.json` (Android: the package Import last installed, #4942). Import writes it when it installs a package; **Remove from library** deletes it with the package | `schema_version` 1, the only version so far | (none exist) | Read as absent: the title page shows the inbox notices it showed before the record |
 | `<data>/fonts/v2/manifest.json` | `schema_version` 2, also named by the folder | n/a (v0.0.1 wrote `v2`) | A later layout gets a folder of its own and leaves `v2` as it is |
@@ -987,8 +992,8 @@ layout. Nothing in it is written at run time, so it can sit in a read-only folde
 | `bin/runtime-manifest.json` | The runtime identity record (below). |
 | `bin/assets/fonts/ui/`, `bin/font/nk*.pgf` | The project's own UI fonts and generated PGF fonts. No firmware font. |
 | `bin/THIRD_PARTY_NOTICES/`, `SOURCE.txt`, `RELINK.md` | Licence texts for every bundled binary, the exact source commit, LGPL relinking. |
-| `source/` | The public-safe source export BUILD PACKAGE runs from (`tools/nk_cli.py`, the Makefile, `assets/prereq_manifest.json`). |
-| `prereqs/` | The pinned build prerequisites (#1285), checked by the player against `installed.json` and `bundle-inventory.txt` before BUILD PACKAGE uses them. |
+| `source/` | The public-safe source export BUILD GAME runs from (`tools/nk_cli.py`, the Makefile, `assets/prereq_manifest.json`). |
+| `prereqs/` | The pinned build prerequisites (#1285), checked by the player against `installed.json` and `bundle-inventory.txt` before BUILD GAME uses them. |
 | `docs/`, `README.md`, `LICENSE`, `NOTICE.md`, `CREDITS.md`, `START HERE.txt` | User documentation. |
 | `SBOM.*`, `toolchain.json`, `SHA256SUMS.txt` | SPDX 2.3, SPDX 3 and CycloneDX SBOMs, which carry the SHA-256 `bin/runtime-manifest.json` records for each executable and DLL in `bin/` (`verify_sbom.py --package-dir` checks it), the attested toolchain record, and the SHA-256 of every other file. |
 
@@ -1113,7 +1118,7 @@ only; the per-user folders above stay until the user deletes them.
   `tools/verify_installer.py`).
 * **A runtime or AOT epoch change forces a rebuild, never a stale launch.** Packages live in the
   per-user data folder and are keyed on the epochs of Section 6. A package built by another epoch
-  is INCOMPATIBLE: the card offers REBUILD PACKAGE and the old code is never started. Saves and
+  is INCOMPATIBLE: the card offers REBUILD GAME and the old code is never started. Saves and
   title inputs are not keyed on an epoch and survive.
 * **Uninstall removes only what the install wrote.** `python tools/stage_install.py --uninstall --dest
   <folder>` removes `bin/`, `source/`, the icon, the install marker and the shortcuts and desktop entries the

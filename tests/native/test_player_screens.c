@@ -88,6 +88,7 @@ typedef struct {
 } EnhancedWords;
 static const char *const k_enhanced_ssaa_labels[] = {"2x", "4x", "4x anyway", "Off"};
 static const char *const k_enhanced_texscale_labels[] = {"2x", "3x", "4x", "5x", "6x", "Off"};
+static const char *const k_enhanced_wideshape_labels[] = {"Adaptive", "16:9", "21:9", "32:9"};
 enum { AUTO_LOAD_CHOICE, ACE_WAITS_CHOICE, LOAD_OFF_CHOICE };
 static const char *const k_enhanced_load_labels[] = {
     NK_UI_STR(ADAPTER_LOADING_AUTOMATIC), NK_UI_STR(ADAPTER_LOADING_SHORT_WAITS),
@@ -116,7 +117,8 @@ static const EnhancedWords k_enhanced_words[PLAYER_PART_COUNT] = {
     [PLAYER_PART_PEAK] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_TEXSCALE] = ENHANCED_WORDS(k_enhanced_texscale_labels),
     [PLAYER_PART_SMART2D] = ENHANCED_WORDS(k_enhanced_switch_labels),
-    [PLAYER_PART_DEPTH] = ENHANCED_WORDS(k_enhanced_switch_labels)};
+    [PLAYER_PART_DEPTH] = ENHANCED_WORDS(k_enhanced_switch_labels),
+    [PLAYER_PART_WIDE_SHAPE] = ENHANCED_WORDS(k_enhanced_wideshape_labels)};
 #undef ENHANCED_WORDS
 /* The most words any part has, for the stays-put test's steps. */
 enum { ENHANCED_MAX_WORDS = 6 };
@@ -197,6 +199,14 @@ static size_t dump_frame_at(const NkUi *ui, char *dump, size_t cap, int line) {
 static NkUi *screen_ui_create(NkUiConfig *config) {
     if (config->report_error == NULL) config->report_error = fail_on_duplicate_id;
     return nk_ui_create(config);
+}
+
+/* Another screen's cache, as the in-app document viewer's tests set it (#5031). */
+static unsigned g_foreign_cache_frees;
+
+static void foreign_screen_cache_free(void *cache) {
+    free(cache);
+    ++g_foreign_cache_frees;
 }
 
 static bool screen_test_raster(void *user, int font, int px, uint32_t glyph,
@@ -354,7 +364,7 @@ static const PlayerUiTitle k_demo_only_titles[] = {
 };
 
 /* What-to-expect cards: a player tier with plain words, with known issues, the
-   developer view's category, and the screen's own fallback with no tier. */
+   developer view's category, and no card when nothing is known (#4320). */
 static const struct {
     PlayerUiTier tier;
     const char *expect;
@@ -382,15 +392,15 @@ static const PlayerUiPrereqItem k_prereqs[] = {
 typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CONSENT,
                FLOW_PROGRESS, FLOW_CANCEL_BUILD, FLOW_CANCEL_DOWNLOAD,
                FLOW_ERROR, FLOW_ERROR_LONG, FLOW_ERROR_REASON_591,
-               FLOW_ERROR_REASON_2047, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
+               FLOW_ERROR_REASON_2047, FLOW_ERROR_SENTENCE_PATH,
+               FLOW_ERROR_SENTENCE_PATH_DETAILS, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
                FLOW_WIZ_BAD_DISC, FLOW_WIZ_CHOSEN,
                FLOW_WIZ_COPYING, FLOW_WIZ_VERIFY, FLOW_WIZ_EXPERIMENTAL, FLOW_WIZ_FONTS,
-               FLOW_WIZ_READY, FLOW_WIZ_STAGED, FLOW_WIZ_OPTIONS, FLOW_WIZ_OPTIONS_ON, FLOW_WIZ_BLOCKED,
+               FLOW_WIZ_READY, FLOW_WIZ_STAGED, FLOW_WIZ_OPTIONS, FLOW_WIZ_BLOCKED,
                FLOW_WIZ_COPY_FAILED, FLOW_WIZ_GUIDED, FLOW_ERROR_STOP, FLOW_ERROR_CRASH,
                FLOW_DISC_CHECKING, FLOW_DISC_SUPPORTED,
                FLOW_DISC_UNTESTED, FLOW_DISC_FONTS, FLOW_DISC_IMPORTED, FLOW_DISC_BLOCKED, FLOW_DISC_UNSUPPORTED,
                FLOW_DISC_GUIDED, FLOW_SETTINGS, FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_ONLINE_DEVICE,
-               FLOW_SETTINGS_ONLINE_ON,
                FLOW_SETTINGS_ONLINE_PLAY, FLOW_SETTINGS_ONLINE_PLAY_CARD,
                FLOW_SETTINGS_ONLINE_PLAY_SERVERS,
                /* RetroAchievements (#1316): its consent card and its sign-in form. */
@@ -440,6 +450,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                /* Mouse aiming (#1791): its settings off and at their defaults, on with the
                   widest value every row can show, and the keyboard keys with aiming on. */
                 FLOW_CONTROLLER_AIM, FLOW_CONTROLLER_AIM_ON, FLOW_CONTROLLER_KEYS_AIM_ON,
+               FLOW_PAGE_ACE_OFFER,
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
                FLOW_PAGE_LOVE_ALL,
 #endif
@@ -459,7 +470,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
 static int g_inbox_case = 0;
 /* FLOW_PAGE_TITLE_ANDROID_FILE: the page while an exported file is being added. */
 static bool g_android_file_working = false;
-#define INBOX_CASES 9
+#define INBOX_CASES 8
 /* The older copy this app already imported (TITLE_INBOX_IMPORTED): the last case. */
 #define INBOX_CASE_IMPORTED (INBOX_CASES - 1)
 
@@ -469,6 +480,10 @@ static float g_flow_width = 1280.0f;
 static float g_flow_height = 800.0f;
 /* The text size flow_case_layout lays a case out at (NkUiViewport.text_size_pct). */
 static int g_flow_text_size_pct = 100;
+/* FLOW_PAGE_TITLE_ACE with Play mode in its ENHANCEMENTS card instead of beside PLAY, as
+   main laid it out before the Ace offer (#4263): the card at its fullest, which main's
+   switch-place and 60 FPS row tests measure. */
+static bool g_flow_title_ace_mode_in_card;
 /* Settings > Build tools and cache while its three sizes are being measured. */
 static bool g_storage_measuring;
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
@@ -480,9 +495,13 @@ static bool g_pseudo_report_text;
 static const char *g_online_play_host = NULL;
 /* The picker's PPSSPP list is its shipped copy (the download unavailable). */
 static bool g_online_play_list_shipped = false;
+/* Whether the build has a transport for PPSSPP's list (#4954). */
+static bool g_online_play_list_downloadable = true;
 /* What the card's server reads as, where a case names its own (the player's model reads it
    with nk_adhoc_relay_parse_server, unit-tested in test_nk_adhoc_relay.c). */
 static const char *g_online_play_card_host = NULL;
+/* Why the shipped copy is shown, where a case names it, or NULL for a server that did not answer. */
+static const char *g_online_play_list_why = NULL;
 /* RetroAchievements' sign-in form (#1316): empty instead of filled in. */
 static bool g_ra_form_empty = false;
 /* The Online play card's page shows Local play's card (#4085), with this line, or none. */
@@ -497,6 +516,9 @@ static const char *g_build_cache_notice = NULL;
 static const char *g_online_play_note = NULL;
 /* The server picker with Online play off (#1139): no list, and its line saying so. */
 static bool g_online_play_picker_off = false;
+/* Show news (#5061): a build with no news transport, and one where Show news is stored On. */
+static bool g_news_unavailable = false;
+static bool g_news_stored_on = false;
 
 /* The check rows player_state.c gives a disc, in its words (#1302). */
 static const PlayerUiCheckRow k_disc_rows_ready[] = {
@@ -610,6 +632,8 @@ static const char *const k_font_lines[18];
 static bool g_fonts_missing;
 static bool g_fonts_disc_added;
 static bool g_fonts_details;
+/* A failed import's message on the PSP fonts page, in place of the done one, when set. */
+static const char *g_fonts_failure;
 static const char k_no_fonts_summary[] =
     "None of the 18 PSP fonts is your PSP's original yet, so games show a stand-in that looks different.";
 
@@ -638,7 +662,6 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     };
     memset(&settings, 0, sizeof(settings));
     settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_DEVICE ||
-                    which == FLOW_SETTINGS_ONLINE_ON ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
                     which == FLOW_SETTINGS_ONLINE_NO_DISCORD
         ? PLAYER_UI_SETTINGS_PAGE_ONLINE
@@ -725,6 +748,9 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
                 part == PLAYER_PART_CULL || part == PLAYER_PART_STICK ||
                 part == PLAYER_PART_PAD ||
                 part == PLAYER_PART_SHADOW ? "Ace only" : NULL;
+            /* As player_enhanced_part_experimental names them (test_player_state.c pins it). */
+            settings.enhanced_rows[i].experimental =
+                part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
             CHECK(k_enhanced_words[part].count > 0,
                   "every Settings > Enhanced part has its words in this test");
             settings.enhanced_rows[i].labels = k_enhanced_words[part].labels;
@@ -791,14 +817,14 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.game_music = true;
     settings.controller_line = "keyboard and mouse";
     settings.saves_folder = "C:/synthetic/Nakagawa/saves";
-    /* Off, the default; its own case has the stored setting On (#2007). */
-    settings.online_mode = which == FLOW_SETTINGS_ONLINE_ON;
-    /* Discord status (#2259): a build that can show it on the plain page; the stored online
-       mode case is a build that cannot, where the row is hidden; and a build that cannot with
+    /* Discord status (#2259): a build that can show it on the plain page; a build that cannot,
+       where the row is hidden; and a build that cannot with
        Discord status stored On, where the row stays so it can be turned off. The page of a
        build that cannot, with both settings Off, shows only Developer mode and Nickname. */
     settings.discord_available = which == FLOW_SETTINGS_ONLINE;
     settings.discord_presence = which == FLOW_SETTINGS_ONLINE_DISCORD_ON;
+    settings.news_available = !g_news_unavailable;
+    settings.online_news = g_news_stored_on;
     settings.download_cover_art = false;
     settings.cheats = false;
     settings.shared_cache_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "42.5 MB";
@@ -857,9 +883,12 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.online_play_servers = servers;
         settings.online_play_server_count = sizeof(servers) / sizeof(servers[0]);
         settings.online_play_list_status =
-            g_online_play_list_shipped ? "Live list unavailable: the list server did not answer."
+            g_online_play_list_shipped
+                ? (g_online_play_list_why ? g_online_play_list_why
+                                          : "Live list unavailable: the list server did not answer.")
                                        : "Downloaded now from the list's host.";
         settings.online_play_list_live = !g_online_play_list_shipped;
+        settings.online_play_list_downloadable = g_online_play_list_downloadable;
     }
     settings.share_system_libraries = true;
     settings.build_speed = "Background";
@@ -935,8 +964,9 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         for (size_t i = 0u; i < sizeof(k_font_lines) / sizeof(k_font_lines[0]); ++i) {
             settings.font_lines[settings.font_line_count++] = font_line(i);
         }
-        settings.font_message = g_fonts_missing ? NULL : "Imported 3 fonts from C:/synthetic/psp-fonts.";
-        settings.font_message_kind = PLAYER_UI_NOTE_DONE;
+        settings.font_message = g_fonts_failure ? g_fonts_failure
+                                : g_fonts_missing ? NULL : "Imported 3 fonts from C:/synthetic/psp-fonts.";
+        settings.font_message_kind = g_fonts_failure ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_DONE;
         settings.font_own_count = g_fonts_missing ? 0 : 3;
         settings.font_disc_title = g_fonts_disc_added ? "Synthetic disc" : NULL;
         settings.font_details = g_fonts_details;
@@ -964,6 +994,11 @@ static const char *const k_pad_bindings[PLAYER_UI_CONTROLLER_BUTTONS] = {
 };
 /* When set, Select's controller binding in the controller cases. */
 static const char *k_pad_bindings_override;
+/* L Trigger's binding, the live input's four lines and the trigger's value, where a test sets
+   its own. */
+static const char *k_pad_trigger_binding_override;
+static const char *const *k_pad_live_override;
+static const char *k_pad_trigger_value_override;
 /* input_settings.c's words for the profile's default keyboard keys (#1299), with Cross and
    Square on the mouse's left and back buttons (#1791). */
 static const char *const k_key_bindings[PLAYER_UI_CONTROLLER_BUTTONS] = {
@@ -1031,6 +1066,7 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     if (k_pad_bindings_override != NULL && !keys) {
         pad.bindings[0] = k_pad_bindings_override;
     }
+    if (k_pad_trigger_binding_override != NULL) pad.bindings[6] = k_pad_trigger_binding_override;
     pad.capturing = -1;
     pad.scope = "global mapping";
     pad.deadzone = "Dead zone 24%";
@@ -1043,6 +1079,10 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     pad.live[1] = "PSP      0, 255  moving";
     pad.live[2] = "Triggers L 32767  R 0";
     pad.live[3] = "Pressed south, east, left_shoulder";
+    for (size_t i = 0u; k_pad_live_override != NULL && i < 4u; ++i) {
+        pad.live[i] = k_pad_live_override[i];
+    }
+    if (k_pad_trigger_value_override != NULL) pad.trigger = k_pad_trigger_value_override;
     pad.live_count = 4u;
     if (which == FLOW_CONTROLLER_GAME) {
         /* One game's own mapping, a control waiting for a press, and a conflict. */
@@ -1203,9 +1243,7 @@ static PlayerUiAction draw_wizard_case(NkUi *ui, FlowCase which) {
                                   "Sound 80% \xC2\xB7 Package ready";
             break;
         case FLOW_WIZ_OPTIONS:
-        case FLOW_WIZ_OPTIONS_ON:
             wizard.step = 1;
-            wizard.online_mode = which == FLOW_WIZ_OPTIONS_ON;
             break;
         case FLOW_WIZ_BLOCKED:
             /* #1280: an experimental disc this version cannot use. */
@@ -1301,6 +1339,22 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.logical_height = g_flow_height;
         return player_ui_screen_title(ui, &title);
     }
+    if (which == FLOW_PAGE_ACE_OFFER) {
+        static PlayerUiTitle fixture;
+        fixture = k_titles[6];
+        fixture.ace_enabled = fixture.ace_shown = true;
+        fixture.ace_label = "Play mode: Authentic (library default)";
+        fixture.options_enabled = fixture.options_shown = true;
+        PlayerUiTitleModel title = {0};
+        title.title = &fixture;
+        title.title_index = 6u;
+        title.logical_width = g_flow_width;
+        title.logical_height = g_flow_height;
+        title.mode_by_play = true;
+        title.offer_ace = true;
+        title.font_note_text = PLAYER_FONT_NOTE_TEXT;
+        return player_ui_screen_title(ui, &title);
+    }
     if (which == FLOW_PAGE_TITLE_ACE) {
         /* The ENHANCEMENTS card at its fullest: Ace with its line and last session, Enhanced
            options, and Ace's 60 FPS switch beside them. */
@@ -1319,6 +1373,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.enhancement_shown = true;
         fixture.enhancement_enabled = true;
         memset(&title, 0, sizeof(title));
+        title.mode_by_play = !g_flow_title_ace_mode_in_card;
         title.title = &fixture;
         title.title_index = 6u;
         title.logical_width = g_flow_width;
@@ -1392,7 +1447,6 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
                 {NK_UI_STR(TITLE_INBOX_ARRIVING), NULL, false},
                 {NK_UI_STR(TITLE_INBOX_UNUSABLE), NULL, false},
                 {NK_UI_STR(TITLE_INBOX_UNKNOWN), NK_UI_STR(TITLE_INBOX_UNKNOWN_READ), false},
-                {NK_UI_STR(TITLE_INBOX_UNKNOWN), NK_UI_STR(TITLE_INBOX_UNKNOWN_AFTER), false},
                 {NK_UI_STR(TITLE_INBOX_UNKNOWN), NK_UI_STR(TITLE_INBOX_UNKNOWN_INSTALLED), false},
                 {NK_UI_STR(TITLE_INBOX_IMPORTED), NULL, false},
             };
@@ -1401,8 +1455,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             title.android_inbox_plays =
                 g_inbox_case == INBOX_CASE_IMPORTED ? NULL : NK_UI_STR(TITLE_INBOX_PLAYS);
             title.android_inbox_reason = cases[g_inbox_case].reason;
-            title.android_inbox_before = cases[g_inbox_case].steps ? NK_UI_STR(TITLE_INBOX_BEFORE) : NULL;
-            title.android_inbox_steps = cases[g_inbox_case].steps ? NK_UI_STR(TITLE_INBOX_STEPS) : NULL;
+            title.android_inbox_replace = cases[g_inbox_case].steps ? NK_UI_STR(TITLE_INBOX_REPLACE) : NULL;
         } else if (which == FLOW_PAGE_TITLE_FONT_NOTE) {
             title.font_note_text = PLAYER_FONT_NOTE_TEXT;
         }
@@ -1485,7 +1538,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             about.news_feed = which == FLOW_ABOUT_NEWS_READY ? &feed : &empty_feed;
         } else if (which == FLOW_ABOUT_NEWS_FAILED) {
             about.news_state = NK_NEWS_FAILED;
-            about.news_error = "Couldn't load the news. Try Refresh later.";
+            about.news_error = NK_UI_STR(ABOUT_NEWS_FAILED);
         } else if (which == FLOW_ABOUT_NEWS_LOADING) {
             about.news_state = NK_NEWS_LOADING;
         }
@@ -1899,6 +1952,12 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
     "abcdefghijklmnopqrstuvwxyz"
 #define ERROR_REASON_END "END-OF-REASON"
 
+/* A 95-character path at the end of an error card's sentence, as the card for a build lock that
+   cannot be checked ends with the lock file to delete (#5404). */
+#define ERROR_SENTENCE_PATH \
+    "C:/synthetic/work/nakagawa-data/cache/build-locks/" \
+    "build-package-synthetic-title-0123456789.lock"
+
 static const char *error_long_reason(size_t bytes) {
     static char reasons[2][2100];
     static const char lead[] = "compile error at " ERROR_REASON_PATH " " ERROR_REASON_RUN " ";
@@ -1934,12 +1993,17 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         which == FLOW_NICKNAME_REFUSED) {
         /* #2197: the nickname editor and its on-screen keyboard: the first-launch
            prompt with nothing typed, Settings' editor with all 32 bytes used (the
-           widest text), and an empty Done refused (the note makes it the tallest). */
+           widest text), and a refused Done (the note makes it the tallest). The nickname
+           editor refuses spaces alone, since Done with nothing typed keeps the name (#4873,
+           #4911); the server editor still refuses an empty Done. */
         static char typed[NK_NICKNAME_MAX_BYTES + 1u];
         static UiKeyboard keyboard;
         PlayerUiNicknameModel nickname;
         (void)snprintf(typed, sizeof(typed), "%s",
-                       which == FLOW_NICKNAME_FULL ? "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW" : "");
+                       which == FLOW_NICKNAME_FULL ? "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"
+                       : which == FLOW_NICKNAME_REFUSED && g_server_refused_reason == NULL
+                           ? "   "
+                           : "");
         ui_keyboard_init(&keyboard, typed, NK_NICKNAME_MAX_BYTES, player_ui_nickname_accepts,
                          NULL);
         memset(&nickname, 0, sizeof(nickname));
@@ -2095,6 +2159,22 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         error.recovery_label = "Back to library";
         error.retry_label = "Try again";
         error.copy_available = true;
+        error.logical_width = g_flow_width;
+        error.logical_height = g_flow_height;
+        return player_ui_screen_error(ui, &error);
+    }
+    if (which == FLOW_ERROR_SENTENCE_PATH || which == FLOW_ERROR_SENTENCE_PATH_DETAILS) {
+        /* #5404: the sentence itself ends with a path, on the narrow card and on the wider one
+           a Details box gets. Synthetic text, no real folder. */
+        PlayerUiErrorModel error;
+        memset(&error, 0, sizeof(error));
+        error.badge = "Problem";
+        error.title = "The build tools were not removed";
+        error.message = "A synthetic lock could not be checked, so no files were removed. When no "
+                        "build is running, delete this lock file, then try again: "
+                        ERROR_SENTENCE_PATH;
+        error.details = which == FLOW_ERROR_SENTENCE_PATH_DETAILS ? "Synthetic details." : NULL;
+        error.recovery_label = "Back to library";
         error.logical_width = g_flow_width;
         error.logical_height = g_flow_height;
         return player_ui_screen_error(ui, &error);
@@ -3312,6 +3392,10 @@ static NkUiTextSize screen_test_wide_measure(void *user, int font, int px, const
     return measured;
 }
 
+/* The measure flow_case_layout lays its page out with. */
+static NkUiTextSize (*g_flow_measure)(void *user, int font, int px, const char *text,
+                                      size_t length) = screen_test_wide_measure;
+
 /* The error card keeps a CLI_NOT_FOUND-sized details text whole in the
    960 x 540 minimum window: the fix it ends with must not be cut off. It was,
    at six lines of a 700 px card. */
@@ -3447,7 +3531,7 @@ static const NkUiDrawList *flow_case_layout(FlowCase which, int width, int heigh
     const NkUiDrawList *draw = NULL;
     NkUi *ui;
     viewport.text_size_pct = g_flow_text_size_pct;
-    text.measure = screen_test_wide_measure;
+    text.measure = g_flow_measure;
     memset(&config, 0, sizeof(config));
     config.host = NK_UI_HOST_LAUNCHER;
     config.text = &text;
@@ -3521,6 +3605,61 @@ static bool flow_case_has_scroll(FlowCase which, int width, int height) {
                    nk_ui_scroll_state(ui, FLOW_ID_CARD, &state) && state.max_offset > 0.0f;
     if (ui != NULL) nk_ui_destroy(ui);
     return scrolls;
+}
+
+/* #5337: in a window too short for the page, a controller goes down to where the page is
+   scrolled and back up until Up moves no more: the page's own start (its title, its heading)
+   shows again, though none of it takes focus. */
+static void test_up_shows_the_top_of_the_page(void) {
+    static const struct {
+        const char *name;
+        FlowCase which;
+        NkUiId body;
+        int width, height;
+    } pages[] = {
+        {"library, finding", FLOW_PAGE_LIBRARY_FIND, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000020u),
+         853, 480},
+        {"a game's page", FLOW_PAGE_TITLE_TALL, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u),
+         800, 480},
+        {"news", FLOW_ABOUT_NEWS_READY, NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000020u), 800, 480},
+        {"settings", FLOW_SETTINGS, NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000020u), 800, 480}
+    };
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    g_flow_text_size_pct = 150;
+    for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+        NkUi *ui = NULL;
+        NkUiScrollState body = {0.0f, 0.0f, 0.0f};
+        float furthest = 0.0f;
+        const NkUiDrawList *draw = flow_case_layout(pages[p].which, pages[p].width,
+                                                    pages[p].height, &ui);
+        const NkUiViewport viewport = launcher_viewport(pages[p].width, pages[p].height, 1.0f);
+        const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        CHECK(draw != NULL && ui != NULL, "lay the page out");
+        g_flow_width = scale.logical_w;
+        g_flow_height = scale.logical_h;
+        for (int press = 0; ui != NULL && press < 80; ++press) {
+            push_nav(ui, press < 40 ? NK_UI_DIR_DOWN : NK_UI_DIR_UP);
+            for (int frame = 0; frame < 4; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)draw_flow_case(ui, pages[p].which);
+                (void)end_frame(ui);
+            }
+            if (nk_ui_scroll_state(ui, pages[p].body, &body) && body.offset > furthest) {
+                furthest = body.offset;
+            }
+        }
+        if (furthest <= 0.0f || body.offset != 0.0f) {
+            fprintf(stderr, "%s: scrolled to %.1f of %.1f, then rests at %.1f\n",
+                    pages[p].name, (double)furthest, (double)body.max_offset,
+                    (double)body.offset);
+        }
+        CHECK(furthest > 0.0f, "moving down scrolls the page");
+        CHECK(body.offset == 0.0f, "moving back up shows the page's top");
+        g_flow_width = 1280.0f;
+        g_flow_height = 800.0f;
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
 }
 
 static bool dump_flow_case_sized(FlowCase which, int width, int height, char *dump, size_t cap) {
@@ -4092,20 +4231,29 @@ static bool devlog_follows_resize_and_text_size(void) {
         (void)snprintf(newest, sizeof(newest), "[%03zu] [runtime]", count - 1u);
         ok = ok && draw_shows(draw, newest);
     }
-    /* Scrolled up by the player, a resize and new lines leave the log where it was. */
+    /* Scrolled up by the player, a resize and new lines leave the log where it was: the
+       newest line stays out of view, and the first line shown before still shows (#4840),
+       so a jump elsewhere or an empty log fails. */
     if (ok) {
         NkUiEvent page;
+        char kept[32] = "";
         memset(&page, 0, sizeof(page));
         page.type = NK_UI_EV_PAGE;
         page.down = true;
         page.dir = NK_UI_DIR_LEFT;
         nk_ui_push_event(ui, &page);
         draw = devlog_frames(ui, 2);
+        for (size_t line = 0u; line < count && kept[0] == '\0'; ++line) {
+            char text[32];
+            (void)snprintf(text, sizeof(text), "[%03zu] [runtime]", line);
+            if (draw_shows(draw, text)) (void)snprintf(kept, sizeof(kept), "%s", text);
+        }
+        ok = kept[0] != '\0' && strcmp(kept, "[000] [runtime]") != 0;
         devlog_set_window(ui, 1280, 540, 100);
         count += 5u;
         g_devlog_line_count = count;
         draw = devlog_frames(ui, 3);
-        ok = !draw_shows(draw, "[149] [runtime]");
+        ok = ok && !draw_shows(draw, "[149] [runtime]") && draw_shows(draw, kept);
     }
     g_devlog_line_count = PLAYER_UI_DEVELOPER_LOG_LINES;
     g_flow_width = 1280.0f;
@@ -4476,12 +4624,12 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
 static const struct {
     const char *tab;
     int count;
-    int parts[11];
+    int parts[12];
 } k_enhanced_shown[PLAYER_UI_ENHANCED_GROUP_COUNT] = {
-    {"PICTURE", 11,
-     {PLAYER_PART_FILTERING, PLAYER_PART_WIDE, PLAYER_PART_UPSCALE, PLAYER_PART_TEXPACK,
-      PLAYER_PART_TWIN, PLAYER_PART_SSAA, PLAYER_PART_MIPS, PLAYER_PART_TEXSCALE,
-      PLAYER_PART_SMART2D, PLAYER_PART_DEPTH, PLAYER_PART_TEXT}},
+    {"PICTURE", 12,
+     {PLAYER_PART_FILTERING, PLAYER_PART_WIDE, PLAYER_PART_WIDE_SHAPE, PLAYER_PART_UPSCALE,
+      PLAYER_PART_TEXPACK, PLAYER_PART_TWIN, PLAYER_PART_SSAA, PLAYER_PART_MIPS,
+      PLAYER_PART_TEXSCALE, PLAYER_PART_SMART2D, PLAYER_PART_DEPTH, PLAYER_PART_TEXT}},
     {"MOTION", 1, {PLAYER_PART_SMOOTH}},
     {"SOUND", 2, {PLAYER_PART_SAS, PLAYER_PART_PEAK}},
     {"CONTROLS", 1, {PLAYER_PART_STICK}},
@@ -4808,6 +4956,99 @@ static bool enhanced_row_shows(FlowCase which, NkUiId row, int part, const char 
     }
     if (ui != NULL) nk_ui_destroy(ui);
     return shows;
+}
+
+static bool drawn_text_rect(NkUi *ui, const NkUiDrawList *draw, int pixel_w, NkUiId id,
+                            NkUiRect *out, bool *clipped);
+static bool rect_inside(NkUiRect rect, NkUiRect view);
+
+/* #5067 (owner decision): an Experimental part's row carries the EXPERIMENTAL tag beside its
+   name, as an Ace-only part's carries ACE ONLY. Whether part `part`'s row, focused on the page
+   `which` in a width x height window at the current text size, draws that tag whole: its word
+   in full, neither cut to an ellipsis nor clipped, its box inside the row, after the row's name
+   and before the row's value. The panel beside the list tags the focused part EXPERIMENTAL
+   too. *stepper says whether the row shows its value as "< value >" (the stepper form). */
+/* The words of one small tag beside part `part`'s name on the page, "" for none: `child` 3 is the
+   row's condition tag (ACE ONLY), 9 its EXPERIMENTAL tag. The row is focused, as when it is read. */
+static void enhanced_row_tag(FlowCase which, int part, uint32_t child, char *out,
+                             size_t out_size) {
+    const NkUiId row = PLAYER_UI_ID_ENHANCED_PART(part);
+    const NkUiId saved_focus = g_enhanced_focus_id;
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw;
+    out[0] = '\0';
+    g_enhanced_focus_id = row;
+    draw = flow_case_layout(which, 1600, 1200, &ui);
+    g_enhanced_focus_id = saved_focus;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || !command_shows(cmd) ||
+            cmd->element_id != nk_ui_child_id(nk_ui_child_id(row, child), 1u)) {
+            continue;
+        }
+        const NkUiTextRun *word = (const NkUiTextRun *)cmd->custom;
+        if (word != NULL && word->text != NULL) {
+            snprintf(out, out_size, "%.*s", (int)word->length, word->text);
+        }
+    }
+}
+
+static bool enhanced_experimental_tag_whole(FlowCase which, int width, int height, int part,
+                                            bool *stepper) {
+    const NkUiId row = PLAYER_UI_ID_ENHANCED_PART(part);
+    const NkUiId tag = nk_ui_child_id(row, 9u);
+    const NkUiId panel_tag = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001709u);
+    const NkUiId saved_focus = g_enhanced_focus_id;
+    NkUi *ui = NULL;
+    const NkUiDrawList *draw;
+    const NkUiTextRun *word = NULL;
+    const NkUiTextRun *panel_word = NULL;
+    NkUiRect row_rect = {0}, tag_rect = {0}, value_rect = {0}, name_rect = {0}, text_rect = {0};
+    bool name_clipped = false, text_clipped = true;
+    bool whole;
+    g_enhanced_focus_id = row;
+    draw = flow_case_layout(which, width, height, &ui);
+    g_enhanced_focus_id = saved_focus;
+    *stepper = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || !command_shows(cmd)) continue;
+        if (cmd->element_id == nk_ui_child_id(tag, 1u)) word = (const NkUiTextRun *)cmd->custom;
+        if (cmd->element_id == nk_ui_child_id(panel_tag, 1u)) {
+            panel_word = (const NkUiTextRun *)cmd->custom;
+        }
+        if (cmd->element_id == nk_ui_child_id(row, 8u)) *stepper = true;
+    }
+    whole = ui != NULL && word != NULL && word->text != NULL &&
+            word->length == strlen("EXPERIMENTAL") &&
+            memcmp(word->text, "EXPERIMENTAL", word->length) == 0 &&
+            panel_word != NULL && panel_word->text != NULL &&
+            panel_word->length == strlen("EXPERIMENTAL") &&
+            memcmp(panel_word->text, "EXPERIMENTAL", panel_word->length) == 0 &&
+            nk_ui_element_rect(ui, row, &row_rect) && nk_ui_element_rect(ui, tag, &tag_rect) &&
+            (nk_ui_element_rect(ui, nk_ui_child_id(row, 4u), &value_rect) ||
+             nk_ui_element_rect(ui, nk_ui_child_id(row, 6u), &value_rect)) &&
+            drawn_text_rect(ui, draw, width, nk_ui_child_id(row, 2u), &name_rect,
+                            &name_clipped) &&
+            drawn_text_rect(ui, draw, width, nk_ui_child_id(tag, 1u), &text_rect,
+                            &text_clipped) &&
+            !text_clipped && rect_inside(tag_rect, row_rect) &&
+            rect_inside(text_rect, tag_rect) &&
+            tag_rect.x >= name_rect.x + name_rect.w - 0.5f &&
+            tag_rect.x + tag_rect.w <= value_rect.x + 0.5f;
+    if (!whole) {
+        fprintf(stderr, "  part %d's EXPERIMENTAL tag at %d x %d, %d%% text: row \"%.*s\", panel "
+                "\"%.*s\", clipped %d, tag %.1f+%.1f, name ends %.1f, value starts %.1f, row "
+                "%.1f+%.1f\n", part, width, height, g_flow_text_size_pct,
+                word != NULL && word->text != NULL ? (int)word->length : 0,
+                word != NULL && word->text != NULL ? word->text : "",
+                panel_word != NULL && panel_word->text != NULL ? (int)panel_word->length : 0,
+                panel_word != NULL && panel_word->text != NULL ? panel_word->text : "",
+                (int)text_clipped, tag_rect.x, tag_rect.w, name_rect.x + name_rect.w,
+                value_rect.x, row_rect.x, row_rect.w);
+    }
+    if (ui != NULL) nk_ui_destroy(ui);
+    return whole;
 }
 
 static void test_settings_pages(void) {
@@ -5190,7 +5431,10 @@ static void test_settings_pages(void) {
                     (void)snprintf(message, sizeof(message),
                                    "page %d lists %s on its %s tab", (int)page,
                                    k_enhanced_parts[part].name, k_enhanced_shown[tab].tab);
-                    CHECK(strstr(dump, k_enhanced_parts[part].name) != NULL, message);
+                    if (part != PLAYER_PART_WIDE_SHAPE) {
+                        CHECK(strstr(dump, k_enhanced_parts[part].name) != NULL, message);
+                    }
+                    if (part == PLAYER_PART_WIDE_SHAPE) g_enhanced_value[PLAYER_PART_WIDE] = "On";
                     g_enhanced_focus_id = PLAYER_UI_ID_ENHANCED_PART(part);
                     for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
                         g_flow_text_size_pct = text_sizes[t];
@@ -5210,6 +5454,7 @@ static void test_settings_pages(void) {
                                                        true),
                               message);
                     }
+                    if (part == PLAYER_PART_WIDE_SHAPE) g_enhanced_value[PLAYER_PART_WIDE] = NULL;
                     g_flow_text_size_pct = saved_text;
                     g_enhanced_focus_id = 0u;
                 }
@@ -5232,7 +5477,8 @@ static void test_settings_pages(void) {
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_TEXSCALE) == 0x4686u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_SMART2D) == 0x4687u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_DEPTH) == 0x4688u &&
-              PLAYER_PART_COUNT >= 22,
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_WIDE_SHAPE) == 0x4689u &&
+              PLAYER_PART_COUNT >= 23,
           "the part rows' ids: 13 in the first range, the rest in the second, in part order");
     /* Every part's row, on the tab that shows it: the select button steps the part, Left and
        Right set the value before and after the one marked, and a click on a value sets that
@@ -5247,6 +5493,7 @@ static void test_settings_pages(void) {
         char message[220];
         CHECK(enhanced_tab_of(i) >= 0, "every part is on a tab");
         g_enhanced_tab = enhanced_tab_of(i);
+        if (i == PLAYER_PART_WIDE_SHAPE) g_enhanced_value[PLAYER_PART_WIDE] = "On";
         for (int word = 0; word < words; ++word) {
             if (strcmp(k_enhanced_words[i].labels[word], k_enhanced_parts[i].value) == 0) {
                 marked = word;
@@ -5450,20 +5697,80 @@ static void test_settings_pages(void) {
               strstr(dump, "\xE2\x80\xA6\"") == NULL,
           "a title page makes inherited values visible as Library values");
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_ADVANCED;
-    CHECK(dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1200, dump, sizeof(dump)) &&
-              strstr(dump, "ACE ONLY") != NULL &&
-              strstr(dump, "Loading speed") != NULL,
-          "Ace-only options carry a small condition tag");
+    /* Each row on the Advanced tab carries its own tag: an Ace-only part says ACE ONLY beside its
+       name, and Loading speed, which is not Ace only, says EXPERIMENTAL (#5068, #5067). */
+    {
+        static const struct { int part; const char *ace, *experimental; } tags[] = {
+            {PLAYER_PART_CULL, "ACE ONLY", ""},
+            {PLAYER_PART_PAD, "ACE ONLY", ""},
+            {PLAYER_PART_SHADOW, "ACE ONLY", ""},
+            {PLAYER_PART_LOAD, "", "EXPERIMENTAL"}};
+        bool tagged = true;
+        for (size_t t = 0u; t < sizeof(tags) / sizeof(tags[0]); ++t) {
+            char ace[32], experimental[32];
+            enhanced_row_tag(FLOW_SETTINGS_ACE_TITLE, tags[t].part, 3u, ace, sizeof(ace));
+            enhanced_row_tag(FLOW_SETTINGS_ACE_TITLE, tags[t].part, 9u, experimental,
+                             sizeof(experimental));
+            if (strcmp(ace, tags[t].ace) != 0 || strcmp(experimental, tags[t].experimental) != 0) {
+                fprintf(stderr, "part %d: tags \"%s\" and \"%s\", wanted \"%s\" and \"%s\"\n",
+                        tags[t].part, ace, experimental, tags[t].ace, tags[t].experimental);
+                tagged = false;
+            }
+        }
+        CHECK(tagged, "Ace-only options carry a small condition tag, and Loading speed does not");
+    }
+    /* #5067 (owner decision): Loading speed says it is Experimental by the tag beside its name,
+       not by a word at the start of its description, which shows only while the row has focus. */
     g_enhanced_focus_id = PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_LOAD);
     {
         bool ok = dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1200, dump, sizeof(dump));
         const char *panel = ok ? strstr(dump, "FOCUSED OPTION") : NULL;
-        const char *exp = panel != NULL ? strstr(panel, "Experimental.") : NULL;
-        const char *first = panel != NULL ? strstr(panel, "Automatic speeds up") : NULL;
-        CHECK(exp != NULL && first != NULL && exp < first,
-              "Loading speed panel description marks it Experimental before the old first words");
+        CHECK(panel != NULL && strstr(panel, "Automatic speeds up") != NULL &&
+                  strstr(panel, "Experimental.") == NULL,
+              "Loading speed's description no longer says Experimental. at its start");
     }
     g_enhanced_focus_id = 0u;
+    /* The tag stays whole beside the name at 100% and 150% text, in the stepper form too: on a
+       game's page Loading speed's four choices turn into "< value >" (#5067). */
+    {
+        static const struct { int width, height; } windows[] = {{1280, 720}, {960, 540}};
+        static const int text_sizes[] = {100, 125, 150};
+        static const struct { int part; PlayerUiEnhancedGroup tab; } parts[] = {
+            {PLAYER_PART_LOAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED},
+            {PLAYER_PART_TEXPACK, PLAYER_UI_ENHANCED_GROUP_PICTURE}};
+        static const FlowCase pages[] = {FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_TITLE};
+        const int saved = g_flow_text_size_pct;
+        bool whole = true;
+        bool load_stepper = false;
+        bool load_stepper_at_150 = false;
+        for (size_t p = 0u; p < sizeof(parts) / sizeof(parts[0]); ++p) {
+            g_enhanced_tab = parts[p].tab;
+            for (size_t g = 0u; g < sizeof(pages) / sizeof(pages[0]); ++g) {
+                for (size_t w = 0u; w < sizeof(windows) / sizeof(windows[0]); ++w) {
+                    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+                        bool stepper = false;
+                        g_flow_text_size_pct = text_sizes[t];
+                        if (!enhanced_experimental_tag_whole(pages[g], windows[w].width,
+                                                             windows[w].height, parts[p].part,
+                                                             &stepper)) {
+                            whole = false;
+                        }
+                        if (stepper && parts[p].part == PLAYER_PART_LOAD) {
+                            load_stepper = true;
+                            if (text_sizes[t] == 150) load_stepper_at_150 = true;
+                        }
+                    }
+                }
+            }
+        }
+        g_flow_text_size_pct = saved;
+        CHECK(whole, "Loading speed and Texture pack show the EXPERIMENTAL tag whole beside "
+                     "their names at every window and text size, and the panel tags them too");
+        /* Texture pack's values fit beside its name and tag at every size, so Loading speed is
+           the row whose stepper form is checked. */
+        CHECK(load_stepper && load_stepper_at_150,
+              "and the check covers Loading speed in its stepper form, at 150% text too");
+    }
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
     /* #2007: Settings has one row, which opens the page; the default and what Enhanced is live
        on that page. */
@@ -5495,16 +5802,15 @@ static void test_settings_pages(void) {
     g_enhanced_focus_id = 0u;
     CHECK(flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "SHOW NEWS: OFF"),
           "Show news is off by default");
-    /* #2007: Online mode and its Reports switch stay hidden by default. #4259: the
-       options step and the Online and developer page point to the opt-ins in Settings. */
+    /* #2007, #4834: the options step and the Online and developer page offer no Online mode
+       switch or Reports button. #4259: their one line tells the player to turn on online
+       features in Settings, never that none are built. */
     CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
               strstr(dump, "Turn on online features in Settings.") != NULL &&
               strstr(dump, "aren't built") == NULL &&
               strstr(dump, "ONLINE MODE") == NULL &&
               strstr(dump, "REPORTS:") == NULL && strstr(dump, "\"DEVELOPER MODE: ") != NULL &&
-              strstr(dump, "\"ONLINE PLAY: ") != NULL &&
-              activate_flow_button(PLAYER_UI_ID_SETTINGS_ONLINE_MODE, FLOW_SETTINGS_ONLINE).kind ==
-                  PLAYER_UI_ACTION_NONE,
+              strstr(dump, "\"ONLINE PLAY: ") != NULL,
           "Online and developer shows one plain line instead of an inert online switch");
     CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
               strstr(dump, "\"ONLINE PLAY: OFF\"") != NULL &&
@@ -5650,7 +5956,6 @@ static void test_settings_pages(void) {
         PlayerUiSettingsModel six;
         const NkUiDrawList *draw = NULL;
         static const NkUiId full_order[] = {
-            PLAYER_UI_ID_SETTINGS_ONLINE_MODE,
             PLAYER_UI_ID_SETTINGS_DEVELOPER,
             PLAYER_UI_ID_SETTINGS_DISCORD,
             PLAYER_UI_ID_SETTINGS_NICKNAME,
@@ -5671,7 +5976,6 @@ static void test_settings_pages(void) {
             set_test_viewport(ui, 1280, 800);
             memset(&six, 0, sizeof(six));
             six.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
-            six.online_mode = true;
             six.developer_mode = true;
             six.discord_available = true;
             six.discord_presence = true;
@@ -5680,6 +5984,7 @@ static void test_settings_pages(void) {
             six.online_play_row_value = "On (socom.cc)";
             six.download_cover_art = true;
             six.online_news = true;
+            six.news_available = true;
             six.logical_width = 1280.0f;
             six.logical_height = 800.0f;
             for (int frame = 0; frame < 2; ++frame) {
@@ -5688,7 +5993,7 @@ static void test_settings_pages(void) {
                 draw = nk_ui_end(ui);
             }
             CHECK(draw != NULL && nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
-                      strstr(dump, "\"ONLINE MODE: ON\"") != NULL &&
+                      strstr(dump, "\"ONLINE MODE") == NULL &&
                       strstr(dump, "\"ONLINE PLAY: ON (SOCOM.CC)\"") != NULL &&
                       strstr(dump, "\"DOWNLOAD COVER ART: ON\"") != NULL &&
                       strstr(dump, "\"SHOW NEWS: ON\"") != NULL &&
@@ -5713,9 +6018,9 @@ static void test_settings_pages(void) {
             nk_ui_destroy(ui);
         }
     }
-    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE_ON, dump, sizeof(dump)) &&
+    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE_NO_DISCORD, dump, sizeof(dump)) &&
               strstr(dump, "DISCORD STATUS") == NULL &&
-              activate_flow_button(PLAYER_UI_ID_SETTINGS_DISCORD, FLOW_SETTINGS_ONLINE_ON).kind ==
+              activate_flow_button(PLAYER_UI_ID_SETTINGS_DISCORD, FLOW_SETTINGS_ONLINE_NO_DISCORD).kind ==
                   PLAYER_UI_ACTION_NONE,
           "a build that can't show Discord status has no row for it");
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_DISCORD_ON, 960, 540, dump, sizeof(dump)) &&
@@ -5725,40 +6030,49 @@ static void test_settings_pages(void) {
                                                   FLOW_SETTINGS_ONLINE_DISCORD_ON),
                              PLAYER_UI_SETTINGS_TOGGLE_DISCORD),
           "a stored On keeps its Discord status row, so it can be turned off");
-    /* A stored online_mode of On still shows its switch, so it can be turned off. */
-    CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_ON, 960, 540, dump, sizeof(dump)) &&
-              strstr(dump, "Online mode is on in your settings") != NULL &&
-              settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_ONLINE_MODE,
-                                                  FLOW_SETTINGS_ONLINE_ON),
-                             PLAYER_UI_SETTINGS_TOGGLE_ONLINE),
-          "Online and developer offers the switch while the stored online mode is On");
-    CHECK(flow_row_sentence_is_beside_button(FLOW_SETTINGS_ONLINE_ON,
-                                             PLAYER_UI_ID_SETTINGS_ONLINE_MODE,
-                                             "Online mode is on in your settings"),
-          "Settings > Online keeps the stored Online mode sentence beside its button at design size");
-    CHECK(flow_case_fits(FLOW_WIZ_OPTIONS_ON, 960, 540, dump, sizeof(dump)) &&
-              strstr(dump, "Online mode is on in your settings") != NULL &&
-              wizard_op_is(activate_flow_button(PLAYER_UI_ID_WIZARD_ONLINE, FLOW_WIZ_OPTIONS_ON),
-                           PLAYER_UI_WIZARD_TOGGLE_ONLINE),
-          "the options step offers the switch while the stored online mode is On");
-    CHECK(flow_row_sentence_is_beside_button(FLOW_WIZ_OPTIONS_ON, PLAYER_UI_ID_WIZARD_ONLINE,
-                                             "Online mode is on in your settings"),
-          "wizard Options keeps the stored Online mode sentence beside its button at design size");
     CHECK(dump_flow_case(FLOW_WIZ_OPTIONS, dump, sizeof(dump)) &&
               strstr(dump, "Turn on online features in Settings.") != NULL &&
               strstr(dump, "aren't built") == NULL &&
-              strstr(dump, "ONLINE MODE") == NULL &&
-              activate_flow_button(PLAYER_UI_ID_WIZARD_ONLINE, FLOW_WIZ_OPTIONS).kind ==
-                  PLAYER_UI_ACTION_NONE,
+              strstr(dump, "ONLINE MODE") == NULL,
           "the options step shows one plain line instead of an inert online switch");
+    CHECK(flow_case_fits(FLOW_PAGE_ACE_OFFER, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\"TURN ON ACE\"") && strstr(dump, "\"NOT NOW\"") &&
+              !strstr(dump, "stand-in fonts"),
+          "the Ace offer fits the small window in place of the font note");
+    CHECK(activate_flow_button(PLAYER_UI_ID_TITLE_TURN_ON_ACE, FLOW_PAGE_ACE_OFFER).kind ==
+              PLAYER_UI_ACTION_TURN_ON_ACE &&
+          activate_flow_button(PLAYER_UI_ID_TITLE_ACE_NOT_NOW, FLOW_PAGE_ACE_OFFER).kind ==
+              PLAYER_UI_ACTION_ACE_NOT_NOW,
+          "the two Ace offer buttons select distinct actions");
+    for (int narrow = 0; narrow <= 1; ++narrow) {
+        NkUi *ui = NULL;
+        int text_size = g_flow_text_size_pct;
+        g_flow_text_size_pct = narrow ? 150 : 100;
+        const NkUiDrawList *draw = flow_case_layout(FLOW_PAGE_ACE_OFFER,
+                                                    narrow ? 960 : 1280, narrow ? 540 : 720, &ui);
+        g_flow_text_size_pct = text_size;
+        const NkUiDrawCmd *play = NULL, *mode = NULL;
+        for (uint32_t i = 0; draw && i < draw->ncmd; ++i) {
+            const NkUiDrawCmd *cmd = &draw->cmd[i];
+            if (cmd->kind != NK_UI_DRAW_TEXT || !command_shows(cmd)) continue;
+            if (cmd->element_id == PLAYER_UI_ID_TITLE_PRIMARY) play = cmd;
+            if (cmd->element_id == PLAYER_UI_ID_TITLE_ACE) mode = cmd;
+        }
+        CHECK(ui && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY &&
+                  play && mode && play->bounds[2] < mode->bounds[0] &&
+                  play->bounds[1] == mode->bounds[1] && mode->clip[3] == mode->bounds[3],
+              narrow ? "Play mode stays beside PLAY at 960 x 540 with 150% text"
+                     : "PLAY stays focused with Play mode visible beside it at 1280 x 720");
+        if (ui) nk_ui_destroy(ui);
+    }
     CHECK(flow_case_fits(FLOW_PAGE_TITLE_ACE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"PLAY MODE: ACE\"") != NULL &&
               strstr(dump, "\"ENHANCED OPTIONS\"") != NULL &&
               strstr(dump, "the game ran at 30 Hz.") != NULL &&
               strstr(dump, "\"60 FPS GAME LOGIC: OFF\"") != NULL &&
               strstr(dump, "Ace Mode") == NULL,
-          "the title page's ENHANCEMENTS card shows the play mode, Enhanced options, the "
-          "last session and Ace's 60 FPS switch");
+          "the title page shows Play mode, Enhanced options, the last session and "
+          "Ace's 60 FPS switch");
     CHECK(activate_flow_button(PLAYER_UI_ID_TITLE_ACE, FLOW_PAGE_TITLE_ACE).kind ==
               PLAYER_UI_ACTION_CYCLE_PLAY_MODE,
           "the title page's play mode button steps library default, Authentic, Enhanced, Ace");
@@ -5836,7 +6150,9 @@ static void test_settings_pages(void) {
     CHECK(dump_flow_case(FLOW_SETTINGS_NOTICES, dump, sizeof(dump)) &&
               strstr(dump, "synthetic-compiler 14.2") != NULL &&
               strstr(dump, "build tools are incomplete") != NULL &&
-              strstr(dump, "Start a build to review the download.") != NULL &&
+              /* #5054: what the next build does, not a review the page can't start.
+                 Failing before: "Start a build to review the download." */
+              strstr(dump, "The next build will ask before downloading them") != NULL &&
               strstr(dump, "GNU GPL version 3.") != NULL &&
               strstr(dump, "also allows later versions;") != NULL,
           "the notices list the downloaded tools and the program's licence: GNU GPL version 3, "
@@ -5844,7 +6160,7 @@ static void test_settings_pages(void) {
     g_notices_host = NK_HOST_LINUX;
     CHECK(dump_flow_case(FLOW_SETTINGS_NOTICES, dump, sizeof(dump)) &&
               strstr(dump, "Use your system's Python, GCC and make.") != NULL &&
-              strstr(dump, "review the download") == NULL,
+              strstr(dump, "next build will ask") == NULL,
           "a Windows data folder on Linux points to system tools");
     g_notices_host = NK_HOST_WINDOWS;
     /* #4477: installed tools found incomplete are offered again as a repair; the card says
@@ -6009,6 +6325,99 @@ static void test_settings_pages(void) {
                       (PlayerUiSettingsOp)act.primary == PLAYER_UI_SETTINGS_BACK,
                   "Back leaves the in-app document viewer");
             nk_ui_destroy(ui);
+        }
+        /* #4561: in the small windows the launcher is laid out at, at 150% text and with
+           glyphs as wide as the mono face, each bundled document's button is on screen and
+           whole once focused, and opens its document; the viewer then shows the document's
+           title, its first line and a whole Back that leaves it. */
+        {
+            static const struct { int w; int h; } small[] = {{960, 540}, {853, 480}, {640, 480}};
+            static const char *const buttons[PLAYER_UI_LICENSE_DOC_COUNT] = {
+                "LICENCE", "NOTICES", "CREDITS"};
+            static const char *const titles[PLAYER_UI_LICENSE_DOC_COUNT] = {
+                "Licence", "Notices", "Credits"};
+            for (size_t z = 0u; z < sizeof(small) / sizeof(small[0]); ++z) {
+                for (size_t d = 0u; d < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++d) {
+                    for (int page = 0; page < 2; ++page) {
+                        const char *lines[2] = {docs[d].sample_line,
+                                                "Second line of bundled document."};
+                        NkUiTextBackend text = screen_test_text_backend();
+                        NkUiViewport viewport = launcher_viewport(small[z].w, small[z].h, 1.0f);
+                        NkUiScale scale;
+                        NkUiId focus = page == 0 ? docs[d].button_id : PLAYER_UI_ID_SETTINGS_BACK;
+                        PlayerUiSettingsOp want = page == 0 ? docs[d].expected_op
+                                                            : PLAYER_UI_SETTINGS_BACK;
+                        const char *needle = page == 0 ? buttons[d] : "BACK";
+                        PlayerUiSettingsModel model;
+                        NkUiConfig config;
+                        NkUiEvent activate;
+                        const NkUiDrawList *draw = NULL;
+                        PlayerUiAction act;
+                        NkUi *ui;
+                        const int failed_before = failures;
+                        viewport.text_size_pct = 150;
+                        scale = nk_ui_scale_for_viewport(&viewport);
+                        text.measure = screen_test_wide_measure;
+                        memset(&model, 0, sizeof(model));
+                        model.host = NK_HOST_ANDROID;
+                        model.logical_width = scale.logical_w;
+                        model.logical_height = scale.logical_h;
+                        if (page == 0) {
+                            model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+                            for (size_t b = 0u; b < (size_t)PLAYER_UI_LICENSE_DOC_COUNT; ++b) {
+                                model.bundled_license_docs[b] = true;
+                            }
+                        } else {
+                            model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+                            model.license_doc_kind = docs[d].doc;
+                            model.license_doc_lines = lines;
+                            model.license_doc_line_count = 2u;
+                        }
+                        memset(&config, 0, sizeof(config));
+                        config.host = NK_UI_HOST_LAUNCHER;
+                        config.text = &text;
+                        ui = screen_ui_create(&config);
+                        CHECK(ui != NULL, "small-window bundled-document ui created");
+                        if (ui == NULL) continue;
+                        nk_ui_set_viewport(ui, &viewport);
+                        /* The focus graph and a scroll to the focused control use the frame
+                           before's layout: the third frame is drawn where focus put it. */
+                        for (int frame = 0; frame < 3; ++frame) {
+                            nk_ui_begin(ui, 0.0);
+                            (void)player_ui_screen_settings(ui, &model);
+                            draw = end_frame(ui);
+                            if (frame == 0) nk_ui_focus(ui, focus);
+                        }
+                        CHECK(draw_shows_whole(draw, needle, small[z].w, small[z].h),
+                              page == 0 ? "each bundled document's button is whole on screen in "
+                                          "a small window at 150% text"
+                                        : "the document viewer's Back is whole on screen in a "
+                                          "small window at 150% text");
+                        if (page == 1) {
+                            CHECK(draw_shows_whole(draw, titles[d], small[z].w, small[z].h) &&
+                                      draw_shows(draw, docs[d].sample_line),
+                                  "the document viewer shows the document's title and first "
+                                  "line in a small window at 150% text");
+                        }
+                        memset(&activate, 0, sizeof(activate));
+                        activate.type = NK_UI_EV_ACTIVATE;
+                        activate.down = true;
+                        nk_ui_push_event(ui, &activate);
+                        nk_ui_begin(ui, 0.0);
+                        act = player_ui_screen_settings(ui, &model);
+                        (void)end_frame(ui);
+                        CHECK(act.kind == PLAYER_UI_ACTION_SETTINGS &&
+                                  (PlayerUiSettingsOp)act.primary == want,
+                              page == 0 ? "a bundled document's button opens it in a small window"
+                                        : "Back leaves the document viewer in a small window");
+                        if (failures > failed_before) {
+                            fprintf(stderr, "  (#4561 case: %d x %d, document %zu, %s)\n",
+                                    small[z].w, small[z].h, d, page == 0 ? "notices" : "viewer");
+                        }
+                        nk_ui_destroy(ui);
+                    }
+                }
+            }
         }
         /* #4642: long licence lines wrap by measured width at Large (125%) and Larger (150%)
            text sizes on 1280x720 without ellipsis truncation, and continuation rows are
@@ -6241,6 +6650,31 @@ static void test_settings_pages(void) {
                           scroll_narrow.max_offset > scroll_wide.max_offset,
                       "in-app document viewer rebuilds wrapped row cache when text size or "
                       "available width changes");
+                /* #5031: the rows rebuilt for the new text size are the rows a viewer opened
+                   at that size wraps: the page is exactly as long. Clay measuring the rows in
+                   view alone would pass the call counts above with stale rows. */
+                {
+                    NkUi *fresh = screen_ui_create(&config);
+                    NkUiViewport large = {1280, 720, 1.0f, 100, 150, 0.0f, 0.0f};
+                    NkUiScrollState scroll_fresh;
+                    memset(&scroll_fresh, 0, sizeof(scroll_fresh));
+                    model.logical_width = 1280.0f;
+                    if (fresh != NULL) {
+                        nk_ui_set_viewport(fresh, &large);
+                        for (int frame = 0; frame < 2; ++frame) {
+                            nk_ui_begin(fresh, 0.0);
+                            (void)player_ui_screen_settings(fresh, &model);
+                            (void)end_frame(fresh);
+                        }
+                        (void)nk_ui_scroll_state(fresh, doc_box_id, &scroll_fresh);
+                        nk_ui_destroy(fresh);
+                    }
+                    model.logical_width = 640.0f;
+                    CHECK(fresh != NULL && scroll_fresh.max_offset > 0.0f &&
+                              fabsf(scroll_wide.max_offset - scroll_fresh.max_offset) < 0.5f,
+                          "after a text size change the viewer's page is as long as one opened "
+                          "at that size");
+                }
 
                 model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
                 nk_ui_begin(ui, 0.0);
@@ -6248,6 +6682,38 @@ static void test_settings_pages(void) {
                 (void)end_frame(ui);
                 CHECK(nk_ui_screen_cache(ui) == NULL,
                       "leaving the in-app document viewer frees its wrapped row cache");
+                /* #5031: the viewer frees and reads only its own cache. Another screen's stays
+                   while Settings shows another page, and the viewer replaces it with its own
+                   rows instead of reading it as rows. */
+                {
+                    void *foreign = calloc(1u, 4096u);
+                    g_foreign_cache_frees = 0u;
+                    nk_ui_set_screen_cache(ui, foreign, foreign_screen_cache_free);
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_settings(ui, &model);
+                    (void)end_frame(ui);
+                    CHECK(foreign != NULL && nk_ui_screen_cache(ui) == foreign &&
+                              g_foreign_cache_frees == 0u,
+                          "Settings leaves another screen's cache alone");
+                    if (nk_ui_screen_cache(ui) != foreign) {
+                        foreign = calloc(1u, 4096u);
+                        nk_ui_set_screen_cache(ui, foreign, foreign_screen_cache_free);
+                        g_foreign_cache_frees = 0u;
+                    }
+                    model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_settings(ui, &model);
+                    (void)end_frame(ui);
+                    CHECK(g_foreign_cache_frees == 1u && nk_ui_screen_cache(ui) != NULL &&
+                              nk_ui_screen_cache(ui) != foreign,
+                          "the document viewer replaces another screen's cache with its own");
+                    model.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_settings(ui, &model);
+                    (void)end_frame(ui);
+                    CHECK(nk_ui_screen_cache(ui) == NULL,
+                          "leaving the viewer again frees its own cache");
+                }
                 nk_ui_destroy(ui);
             }
         }
@@ -6265,6 +6731,12 @@ static void test_settings_pages(void) {
                   strstr(dump, "GPL-3.0-or-later") == NULL,
               "the About licence card says GNU GPL version 3, free and open source, and that "
               "third-party parts keep their own licenses");
+        /* #4561: the card says where the project's own license, notices and credits open:
+           under its own Third-party notices button, which offers each document. */
+        CHECK(strstr(NK_UI_EN_ABOUT_LICENCE_SUMMARY, NK_UI_EN_ABOUT_NOTICES) != NULL &&
+                  strstr(NK_UI_EN_ABOUT_LICENCE_SUMMARY, "license, notices and credits") != NULL,
+              "the About licence line points to Third-party notices for the license, notices "
+              "and credits");
         (void)flow_case_layout(FLOW_PAGE_ABOUT, 1280, 720, &ui);
         CHECK(ui != NULL && nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000020u),
                                                &body) &&
@@ -6275,7 +6747,8 @@ static void test_settings_pages(void) {
     /* #4754: the licence and credits cards are as tall as their own words. Neither leaves
        more than its bottom padding (18 px, with a pixel of rounding) under its last line, so the
        credits card is never half empty beside the licence card, at the window sizes the
-       launcher is laid out at and at every text size. */
+       launcher is laid out at and at every text size. Neither ends above its last line either,
+       which would leave the words running out of the card (#4784). */
     {
         static const struct { int w; int h; } sizes[] = {
             {1280, 720}, {960, 540}, {1366, 705}, {853, 480}
@@ -6305,11 +6778,11 @@ static void test_settings_pages(void) {
                             last_bottom = cmd->bounds[3];
                         }
                     }
-                    CHECK(card_bottom > 0 && last_bottom > 0 &&
-                              (float)(card_bottom - last_bottom) <= 19.0f * density,
-                          "each About card ends where its own words end");
-                    if (card_bottom <= 0 || last_bottom <= 0 ||
-                        (float)(card_bottom - last_bottom) > 19.0f * density) {
+                    const bool ends = card_bottom > 0 && last_bottom > 0 &&
+                                      card_bottom >= last_bottom &&
+                                      (float)(card_bottom - last_bottom) <= 19.0f * density;
+                    CHECK(ends, "each About card ends where its own words end, not above them");
+                    if (!ends) {
                         fprintf(stderr, "About %s card %dx%d at %d%%: card bottom %d, last line %d\n",
                                 cards[c].name, sizes[z].w, sizes[z].h, pct, card_bottom,
                                 last_bottom);
@@ -6534,6 +7007,24 @@ static void test_psp_fonts_page(void) {
         }
         g_fonts_details = false;
         g_fonts_missing = false;
+        g_flow_text_size_pct = saved;
+    }
+
+    /* #5215: a failed disc import's next step and, on the line after it, the importer's reason
+       and code are drawn whole at the smallest window and the largest text. */
+    {
+        static const char *const ends[] = {"Nothing", "below.", "(PSAR_FONT_FIRMWARE_CONFLICT)"};
+        int saved = g_flow_text_size_pct;
+        g_fonts_failure = NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_FIRMWARE) "\n"
+                          "The firmware font folder already contains a different set "
+                          "(PSAR_FONT_FIRMWARE_CONFLICT)";
+        for (int pct = 100; pct <= 150; pct += 50) {
+            g_flow_text_size_pct = pct;
+            CHECK(flow_case_text_whole(FLOW_SETTINGS_FONTS, 640, 480, FLOW_ID_CARD, ends,
+                                       sizeof(ends) / sizeof(ends[0])),
+                  "a failed disc import shows its next step, reason and code whole");
+        }
+        g_fonts_failure = NULL;
         g_flow_text_size_pct = saved;
     }
 }
@@ -6839,6 +7330,40 @@ static NkUiId flow_focus_after_moves(FlowCase which, NkUiId from, const NkUiNavD
     return focused;
 }
 
+/* #4764: Build tools and cache. Up and Down reach every control in reading order: the three
+   buttons at the right edge of their size lines overlap no column of the rows above, so by
+   position alone Down went from Build speed straight to Back. At 100% and 150% text. */
+static void test_build_cache_up_down_reach_every_control(void) {
+    static const NkUiId order[] = {
+        PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES, PLAYER_UI_ID_SETTINGS_BUILD_SPEED,
+        PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
+        PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART, PLAYER_UI_ID_SETTINGS_BACK
+    };
+    static const NkUiNavDir down[] = {NK_UI_DIR_DOWN};
+    static const NkUiNavDir up[] = {NK_UI_DIR_UP};
+    static const int text_sizes[] = {100, 150};
+    const size_t n = sizeof(order) / sizeof(order[0]);
+    int saved_text_size_pct = g_flow_text_size_pct;
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t i = 0u; i + 1u < n; ++i) {
+            NkUiId below = flow_focus_after_moves(FLOW_SETTINGS_BUILD_CACHE, order[i], down, 1u);
+            NkUiId above = flow_focus_after_moves(FLOW_SETTINGS_BUILD_CACHE, order[i + 1u], up,
+                                                  1u);
+            if (below != order[i + 1u] || above != order[i]) {
+                fprintf(stderr, "  text %d%%: Down from %u reached %u, Up from %u reached %u\n",
+                        text_sizes[t], (unsigned)order[i], (unsigned)below,
+                        (unsigned)order[i + 1u], (unsigned)above);
+            }
+            CHECK(below == order[i + 1u] && above == order[i],
+                  "Build tools and cache: Up and Down do not walk Share libraries, Build speed, "
+                  "Clear shared library cache, Remove build tools, Refresh cover art and Back "
+                  "in order");
+        }
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+}
+
 /* #4239: the Android touch pad button. A desktop Controls page has none; on Android it names
    the state, sits next to the device choices, returns the op that flips the setting, and with
    the pad Off the page says how
@@ -6942,6 +7467,412 @@ static void test_controller_touch_pad(void) {
     }
     g_flow_text_size_pct = saved_text_size_pct;
     g_flow_touch_pad = -1;
+}
+
+/* The parts of a row of the Controls page as scr_controller.c numbers them: a row's name, and
+   the last line of the live input (the buttons held). */
+#define CONTROLS_TEST_NAME_ID(control) \
+    NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x000100u + (uint32_t)(control) * 4u + 2u)
+#define CONTROLS_TEST_LIVE_ID(line) \
+    NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x001040u + (uint32_t)(line))
+
+/* A keyboard page's rows: the PSP buttons, then the stick's four keys. */
+#define CONTROLS_ROWS (PLAYER_UI_CONTROLLER_BUTTONS + PLAYER_UI_CONTROLLER_STICK_KEYS)
+static size_t controls_row_control(size_t row) {
+    return row < PLAYER_UI_CONTROLLER_BUTTONS
+               ? row : PLAYER_UI_CONTROLLER_STICK_KEY + row - PLAYER_UI_CONTROLLER_BUTTONS;
+}
+
+/* What element `id` drew, its lines joined by a space each. */
+static void controls_text(const NkUiDrawList *draw, NkUiId id, char *out, size_t cap) {
+    EnhancedLines lines;
+    memset(&lines, 0, sizeof(lines));
+    enhanced_lines_add(&lines, draw, id, 0);
+    enhanced_lines_join(&lines, out, cap);
+}
+
+/* The box of the button that rebinds `control`, in window pixels: the pieces of its border
+   and fill together. False when it draws none. */
+static bool controls_button_box(const NkUiDrawList *draw, size_t control, int box[4]) {
+    bool found = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const int *piece = draw->cmd[i].bounds;
+        if (draw->cmd[i].element_id != PLAYER_UI_ID_CONTROLLER_BUTTON(control) ||
+            draw->cmd[i].kind == NK_UI_DRAW_TEXT) {
+            continue;
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (!found || (k < 2 ? piece[k] < box[k] : piece[k] > box[k])) box[k] = piece[k];
+        }
+        found = true;
+    }
+    return found;
+}
+
+/* Where one move in each direction goes from each of the 14 PSP buttons' bindings, in a
+   window of width x height at the current text size; 0 for a move that leaves them, since
+   what lies nearest beyond them depends on the heights of the other card. */
+static bool controls_focus_map(FlowCase which, int width, int height,
+                               NkUiId to[PLAYER_UI_CONTROLLER_BUTTONS][4]) {
+    static const NkUiNavDir dirs[4] = {NK_UI_DIR_UP, NK_UI_DIR_DOWN, NK_UI_DIR_LEFT,
+                                       NK_UI_DIR_RIGHT};
+    NkUi *ui = NULL;
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+    bool drawn = flow_case_layout(which, width, height, &ui) != NULL;
+    memset(to, 0, PLAYER_UI_CONTROLLER_BUTTONS * sizeof(to[0]));
+    g_flow_width = scale.logical_w;
+    g_flow_height = scale.logical_h;
+    for (size_t control = 0u; drawn && control < PLAYER_UI_CONTROLLER_BUTTONS; ++control) {
+        for (size_t d = 0u; d < 4u; ++d) {
+            nk_ui_focus(ui, PLAYER_UI_ID_CONTROLLER_BUTTON(control));
+            for (int frame = 0; frame < 3; ++frame) {
+                if (frame == 2) push_nav(ui, dirs[d]);
+                nk_ui_begin(ui, 0.0);
+                (void)draw_flow_case(ui, which);
+                (void)end_frame(ui);
+            }
+            for (size_t other = 0u; other < PLAYER_UI_CONTROLLER_BUTTONS; ++other) {
+                NkUiId id = PLAYER_UI_ID_CONTROLLER_BUTTON(other);
+                if (nk_ui_focused(ui) == id) to[control][d] = id;
+            }
+        }
+    }
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    nk_ui_destroy(ui);
+    return drawn;
+}
+
+/* #5354: at 150 % text the Controls page cut three names to one "D-Pad…", the trigger rows to
+   half their mapping, and the live input. At every text size, in every launcher window, each
+   row shows its whole name, wrapped where it has to be, and its whole binding, so no two rows
+   read the same; the held buttons show whole too. The binding buttons keep their height, the
+   two columns' rows stay level, and an arrow key between them goes where it goes at 100 %. */
+static void test_controller_rows_read_whole(void) {
+    static const struct { int w; int h; } windows[] = {
+        {1280, 720}, {960, 540}, {1366, 705}, {853, 480}, {1280, 800}, {1920, 1080}
+    };
+    static const int text_sizes[] = {90, 100, 125, 150};
+    static const FlowCase pages[] = {FLOW_CONTROLLER, FLOW_CONTROLLER_GAME, FLOW_CONTROLLER_KEYS,
+                                     FLOW_CONTROLLER_KEYS_AIM_ON};
+    static const char *const stick_names[PLAYER_UI_CONTROLLER_STICK_KEYS] = {
+        NK_UI_EN_CONTROLLER_UP, NK_UI_EN_CONTROLLER_DOWN, NK_UI_EN_CONTROLLER_LEFT,
+        NK_UI_EN_CONTROLLER_RIGHT
+    };
+    static char dump[CASE_DUMP_CAP];
+    static NkUiId focus_at_100[PLAYER_UI_CONTROLLER_BUTTONS][4];
+    static NkUiId focus[PLAYER_UI_CONTROLLER_BUTTONS][4];
+    int saved_text_size_pct = g_flow_text_size_pct;
+    int saved_touch_pad = g_flow_touch_pad;
+    char message[320];
+    for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+        const FlowCase which = pages[p];
+        const bool keys = which == FLOW_CONTROLLER_KEYS || which == FLOW_CONTROLLER_KEYS_AIM_ON;
+        const size_t rows = keys ? CONTROLS_ROWS : PLAYER_UI_CONTROLLER_BUTTONS;
+        for (int touch_pad = -1; touch_pad <= 1; ++touch_pad) {
+            for (size_t s = 0u; s < sizeof(windows) / sizeof(windows[0]); ++s) {
+                for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+                    const int w = windows[s].w, h = windows[s].h;
+                    char seen[CONTROLS_ROWS][200];
+                    int box[CONTROLS_ROWS][4];
+                    NkUi *ui = NULL;
+                    const NkUiDrawList *draw;
+                    NkUiViewport viewport = launcher_viewport(w, h, 1.0f);
+                    const float density = nk_ui_scale_for_viewport(&viewport).density;
+                    g_flow_touch_pad = touch_pad;
+                    g_flow_text_size_pct = text_sizes[t];
+                    (void)snprintf(message, sizeof(message),
+                                   "Controls case %d, touch pad %d, does not fit %d x %d at %d%% "
+                                   "text", (int)which, touch_pad, w, h, text_sizes[t]);
+                    CHECK(flow_case_fits(which, w, h, dump, sizeof(dump)), message);
+                    draw = flow_case_layout(which, w, h, &ui);
+                    for (size_t control = 0u; control < rows; ++control) {
+                        const size_t id = controls_row_control(control);
+                        const bool stick = control >= PLAYER_UI_CONTROLLER_BUTTONS;
+                        const size_t key = control - PLAYER_UI_CONTROLLER_BUTTONS;
+                        const char *name = stick ? stick_names[key] : k_pad_names[control];
+                        const char *binding = stick ? k_stick_key_bindings[key]
+                                              : keys ? k_key_bindings[control]
+                                                     : k_pad_bindings[control];
+                        char expect[64];
+                        char words[200];
+                        size_t n = 0u;
+                        if (which == FLOW_CONTROLLER_GAME && control == 10u) {
+                            binding = NK_UI_EN_CONTROLLER_PRESS_A_BUTTON;
+                        }
+                        if (which == FLOW_CONTROLLER_KEYS && control == 1u) {
+                            binding = NK_UI_EN_CONTROLLER_PRESS_A_KEY;
+                        }
+                        for (; binding[n] != '\0' && n + 1u < sizeof(expect); ++n) {
+                            expect[n] = binding[n] >= 'a' && binding[n] <= 'z'
+                                            ? (char)(binding[n] - 'a' + 'A') : binding[n];
+                        }
+                        expect[n] = '\0';
+                        controls_text(draw, CONTROLS_TEST_NAME_ID(id), seen[control],
+                                      sizeof(seen[control]));
+                        controls_text(draw, PLAYER_UI_ID_CONTROLLER_BUTTON(id), words,
+                                      sizeof(words));
+                        (void)snprintf(message, sizeof(message),
+                                       "Controls case %d, touch pad %d: \"%s\" bound to \"%s\" "
+                                       "reads \"%.60s\", \"%.60s\" at %d x %d with %d%% text",
+                                       (int)which, touch_pad, name, expect, seen[control], words,
+                                       w, h, text_sizes[t]);
+                        CHECK(strcmp(seen[control], name) == 0 && strcmp(words, expect) == 0,
+                              message);
+                        for (size_t other = 0u; other < control; ++other) {
+                            CHECK(strcmp(seen[other], seen[control]) != 0,
+                                  "two rows of the Controls page show the same name");
+                        }
+                        (void)snprintf(message, sizeof(message),
+                                       "Controls case %d: \"%s\" has no button as tall as at "
+                                       "100%% text, level with its neighbour, at %d x %d with "
+                                       "%d%% text", (int)which, name, w, h, text_sizes[t]);
+                        CHECK(controls_button_box(draw, id, box[control]) &&
+                                  abs(box[control][3] - box[control][1] -
+                                      (int)(34.0f * density + 0.5f)) <= 1 &&
+                                  (stick || control < PLAYER_UI_CONTROLLER_BUTTONS / 2u ||
+                                   box[control][1] ==
+                                       box[control - PLAYER_UI_CONTROLLER_BUTTONS / 2u][1]),
+                              message);
+                    }
+                    if (!keys) {
+                        char held[200];
+                        controls_text(draw, CONTROLS_TEST_LIVE_ID(3), held, sizeof(held));
+                        (void)snprintf(message, sizeof(message),
+                                       "the held buttons read \"%.80s\" at %d x %d with %d%% text",
+                                       held, w, h, text_sizes[t]);
+                        CHECK(strcmp(held, "Pressed south, east, left_shoulder") == 0, message);
+                    }
+                    if (ui != NULL) nk_ui_destroy(ui);
+                }
+            }
+        }
+        g_flow_touch_pad = -1;
+        for (size_t s = 0u; s < 2u; ++s) {
+            g_flow_text_size_pct = 100;
+            CHECK(controls_focus_map(which, windows[s].w, windows[s].h, focus_at_100),
+                  "the Controls page draws at 100% text");
+            for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+                g_flow_text_size_pct = text_sizes[t];
+                (void)snprintf(message, sizeof(message),
+                               "Controls case %d: an arrow key goes elsewhere than at 100%% text, "
+                               "at %d x %d with %d%% text", (int)which, windows[s].w,
+                               windows[s].h, text_sizes[t]);
+                CHECK(controls_focus_map(which, windows[s].w, windows[s].h, focus) &&
+                          memcmp(focus, focus_at_100, sizeof(focus)) == 0,
+                      message);
+            }
+        }
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+    g_flow_touch_pad = saved_touch_pad;
+}
+
+/* As screen_test_wide_measure, with the body face's narrow letters half as wide: there, as in
+   the shipped font, "D-Pad Up" is wider than "R Trigger" and "Triangle". */
+static NkUiTextSize controls_narrow_letters_measure(void *user, int font, int px,
+                                                    const char *text, size_t length) {
+    NkUiTextSize measured = screen_test_wide_measure(user, font, px, text, length);
+    for (size_t i = 0u; font == NK_UI_FONT_BODY && text != NULL && px > 0 && i < length; ++i) {
+        if (text[i] != '\0' && strchr("fijlrt(). ", text[i]) != NULL) {
+            measured.width -= (float)px * 0.31f;
+        }
+    }
+    return measured;
+}
+
+/* The lines a Controls element's text takes. */
+static int controls_line_count(const NkUiDrawList *draw, NkUiId id) {
+    EnhancedLines lines;
+    memset(&lines, 0, sizeof(lines));
+    enhanced_lines_add(&lines, draw, id, 0);
+    return lines.count;
+}
+
+/* #5354: a binding of two inputs that a player chose is longer than the 20 characters the page
+   keeps whole. It takes the most room from the names, so every name of two words wraps, and
+   the page still fits its window with each name whole. */
+static void test_controller_long_binding_fits(void) {
+    static const struct { int w; int h; } windows[] = {
+        {1280, 720}, {960, 540}, {1366, 705}, {853, 480}, {1280, 800}, {1280, 960}
+    };
+    static const struct { FlowCase which; const char *binding; } pages[] = {
+        {FLOW_CONTROLLER, "Y (Triangle) / LT (L2)"},
+        {FLOW_CONTROLLER_GAME, "Right Stick Click / LT (L2)"},
+        {FLOW_CONTROLLER_KEYS, "Backspace / Right Shift"},
+        {FLOW_CONTROLLER_KEYS_AIM_ON, "Middle Click / Right Shift"}
+    };
+    static char dump[CASE_DUMP_CAP];
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    const int saved_touch_pad = g_flow_touch_pad;
+    char message[320];
+    g_flow_measure = controls_narrow_letters_measure;
+    for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+        k_pad_trigger_binding_override = pages[p].binding;
+        for (int touch_pad = -1; touch_pad <= 1; ++touch_pad) {
+            for (size_t s = 0u; s < sizeof(windows) / sizeof(windows[0]); ++s) {
+                for (int pct = 100; pct <= 150; pct += 25) {
+                    const int w = windows[s].w, h = windows[s].h;
+                    const NkUiDrawList *draw;
+                    NkUi *ui = NULL;
+                    int wrapped = 0;
+                    g_flow_touch_pad = touch_pad;
+                    g_flow_text_size_pct = pct;
+                    (void)snprintf(message, sizeof(message),
+                                   "Controls case %d, touch pad %d, with \"%s\" does not fit "
+                                   "%d x %d at %d%% text", (int)pages[p].which, touch_pad,
+                                   pages[p].binding, w, h, pct);
+                    CHECK(flow_case_fits(pages[p].which, w, h, dump, sizeof(dump)), message);
+                    draw = flow_case_layout(pages[p].which, w, h, &ui);
+                    for (size_t control = 0u; control < PLAYER_UI_CONTROLLER_BUTTONS; ++control) {
+                        char seen[200];
+                        controls_text(draw, CONTROLS_TEST_NAME_ID(control), seen, sizeof(seen));
+                        (void)snprintf(message, sizeof(message),
+                                       "Controls case %d with \"%s\": \"%s\" reads \"%.60s\" at "
+                                       "%d x %d with %d%% text", (int)pages[p].which,
+                                       pages[p].binding, k_pad_names[control], seen, w, h, pct);
+                        CHECK(strcmp(seen, k_pad_names[control]) == 0, message);
+                        if (controls_line_count(draw, CONTROLS_TEST_NAME_ID(control)) == 2) {
+                            ++wrapped;
+                        }
+                    }
+                    /* The four D-pad names and the two triggers', or this test proves little. */
+                    if (pct == 150 && w == 1280) {
+                        char heading[64];
+                        CHECK(wrapped == 6, "a long binding wraps all six names of two words");
+                        /* A tall window has room for the heading as well as the wrapped names. */
+                        controls_text(draw, NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x001000u), heading,
+                                      sizeof(heading));
+                        CHECK((h == 960) == (heading[0] != '\0'),
+                              "a page with wrapped names has its heading only in a tall window");
+                    }
+                    if (ui != NULL) nk_ui_destroy(ui);
+                }
+            }
+        }
+    }
+    k_pad_trigger_binding_override = NULL;
+    g_flow_measure = screen_test_wide_measure;
+    g_flow_text_size_pct = saved_text_size_pct;
+    g_flow_touch_pad = saved_touch_pad;
+}
+
+/* #5354: at every text size the stick card shows its values and the live input whole, at rest
+   as with buttons held, and going from one to the other moves nothing else on the page. */
+static void controller_live_input_reads_whole(const char *trigger_value) {
+    static const struct { int w; int h; } windows[] = {
+        {1280, 720}, {960, 540}, {1366, 705}, {853, 480}, {1280, 800}, {1920, 1080}
+    };
+    static const char *const states[][4] = {
+        {"Stick       0,      0", "PSP    128, 128  in dead zone", "Triggers L 0  R 0",
+         "Pressed nothing"},
+        {"Stick  -32768,  32767", "PSP      0, 255  moving", "Triggers L 32767  R 0",
+         "Pressed south, east, left_shoulder"},
+        {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
+         "Pressed south, east, left_shoulder"},
+        /* Four held buttons may end in an ellipsis; they still take no more than two rows. */
+        {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
+         "Pressed left_shoulder, right_shoulder, dpad_down, dpad_right"},
+        {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
+         "Pressed east, right_shoulder, dpad_left, dpad_right"}
+    };
+    static char dump[CASE_DUMP_CAP];
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    const int saved_touch_pad = g_flow_touch_pad;
+    char message[320];
+    k_pad_trigger_value_override = trigger_value;
+    for (int touch_pad = -1; touch_pad <= 1; ++touch_pad) {
+        for (size_t s = 0u; s < sizeof(windows) / sizeof(windows[0]); ++s) {
+            for (int pct = 100; pct <= 150; pct += 25) {
+                const int w = windows[s].w, h = windows[s].h;
+                int below[2] = {0, 0};
+                g_flow_touch_pad = touch_pad;
+                g_flow_text_size_pct = pct;
+                for (size_t n = 0u; n < sizeof(states) / sizeof(states[0]); ++n) {
+                    const NkUiDrawList *draw;
+                    NkUi *ui = NULL;
+                    char seen[200];
+                    int at[2] = {-1, -1};
+                    int bottom = 0;
+                    int prompts = 0;
+                    k_pad_live_override = states[n];
+                    (void)snprintf(message, sizeof(message),
+                                   "Controls with live input %d, touch pad %d, does not fit "
+                                   "%d x %d at %d%% text", (int)n, touch_pad, w, h, pct);
+                    CHECK(flow_case_fits(FLOW_CONTROLLER, w, h, dump, sizeof(dump)), message);
+                    CHECK(strstr(dump, trigger_value) != NULL,
+                          "the stick card shows its value whole");
+                    draw = flow_case_layout(FLOW_CONTROLLER, w, h, &ui);
+                    for (size_t line = 0u; line < 4u; ++line) {
+                        controls_text(draw, CONTROLS_TEST_LIVE_ID(line), seen, sizeof(seen));
+                        (void)snprintf(message, sizeof(message),
+                                       "the live input reads \"%.80s\", not \"%s\", at %d x %d "
+                                       "with %d%% text", seen, states[n][line], w, h, pct);
+                        CHECK(strcmp(seen, states[n][line]) == 0 || (n >= 3u && line == 3u),
+                              message);
+                        CHECK(controls_line_count(draw, CONTROLS_TEST_LIVE_ID(line)) <=
+                                  (line == 1u || line == 3u ? 2 : 1),
+                              "the live input takes more rows than are kept free for it");
+                    }
+                    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                        if (draw->cmd[i].element_id == PLAYER_UI_ID_CONTROLLER_RESET) {
+                            at[0] = draw->cmd[i].bounds[1];
+                            if (draw->cmd[i].bounds[3] > bottom) bottom = draw->cmd[i].bounds[3];
+                        }
+                        if (draw->cmd[i].element_id == NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x40u) &&
+                            draw->cmd[i].kind == NK_UI_DRAW_RECTANGLE) {
+                            prompts = draw->cmd[i].bounds[1];
+                        }
+                        if (draw->cmd[i].element_id == PLAYER_UI_ID_CONTROLLER_BUTTON(0u)) {
+                            at[1] = draw->cmd[i].bounds[1];
+                        }
+                    }
+                    (void)snprintf(message, sizeof(message),
+                                   "touching the controller moves the page at %d x %d with %d%% "
+                                   "text (touch pad %d)", w, h, pct, touch_pad);
+                    CHECK(at[0] >= 0 && at[1] >= 0 &&
+                              (n == 0u || (at[0] == below[0] && at[1] == below[1])), message);
+                    if (touch_pad < 0) {
+                        NkUiViewport viewport = launcher_viewport(w, h, 1.0f);
+                        const float density = nk_ui_scale_for_viewport(&viewport).density;
+                        (void)snprintf(message, sizeof(message),
+                                       "the bottom buttons end at %d, the prompt bar starts at %d: "
+                                       "no 16 px margin at %d x %d with %d%% text", bottom, prompts,
+                                       w, h, pct);
+                        CHECK((float)(prompts - bottom) >= 16.0f * density - 1.0f, message);
+                    }
+                    if (n == 0u) memcpy(below, at, sizeof(below));
+                    if (ui != NULL) nk_ui_destroy(ui);
+                }
+            }
+        }
+    }
+    k_pad_live_override = NULL;
+    k_pad_trigger_value_override = NULL;
+    g_flow_text_size_pct = saved_text_size_pct;
+    g_flow_touch_pad = saved_touch_pad;
+}
+
+/* A mono face as wide as the shipped one, measured in whole pixels as a font engine does. */
+static NkUiTextSize controls_whole_pixel_measure(void *user, int font, int px, const char *text,
+                                                 size_t length) {
+    NkUiTextSize measured = screen_test_wide_measure(user, font, px, text, length);
+    measured.width = floorf(measured.width * (0.6f / 0.62f) + 0.001f);
+    return measured;
+}
+
+static void test_controller_live_input_reads_whole(void) {
+    /* The longest value widens the stick card, so the live input is also drawn beside the
+       default one. */
+    static const char *const values[] = {"Triggers at 100%", "Triggers at 49%"};
+    for (size_t i = 0u; i < sizeof(values) / sizeof(values[0]); ++i) {
+        g_flow_measure = screen_test_wide_measure;
+        controller_live_input_reads_whole(values[i]);
+        g_flow_measure = controls_whole_pixel_measure;
+        controller_live_input_reads_whole(values[i]);
+    }
+    g_flow_measure = screen_test_wide_measure;
 }
 
 /* #1791: mouse aiming on the Controls page. With the keyboard keys shown, a button under
@@ -7422,7 +8353,10 @@ static void test_enhanced_target_sizes(void) {
                                  : enhanced_tab_of(row - 2);
                 g_enhanced_focus_id = id;
                 g_flow_text_size_pct = text_sizes[t];
+                g_enhanced_value[PLAYER_PART_WIDE] =
+                    (row - 2 == PLAYER_PART_WIDE_SHAPE) ? "On" : NULL;
                 draw = flow_case_layout(pages[g], 1280, 1600, &ui);
+                g_enhanced_value[PLAYER_PART_WIDE] = NULL;
                 for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
                     const NkUiDrawCmd *cmd = &draw->cmd[i];
                     int high = cmd->bounds[3] - cmd->bounds[1];
@@ -7487,6 +8421,64 @@ static void test_font_note_target_sizes(void) {
         if (ui != NULL) nk_ui_destroy(ui);
     }
     g_flow_text_size_pct = saved_text;
+}
+
+/* Where Right from `from` on the font note's page lands, in a width x height window at text_pct
+   text size: 0 when `from` could not be focused. */
+static NkUiId font_note_right_from(NkUiId from, int width, int height, int text_pct) {
+    const int saved_text = g_flow_text_size_pct;
+    NkUi *ui = NULL;
+    NkUiId landed = 0u;
+    g_flow_text_size_pct = text_pct;
+    (void)flow_case_layout(FLOW_PAGE_TITLE_FONT_NOTE, width, height, &ui);
+    if (ui != NULL) {
+        NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        g_flow_width = scale.logical_w;
+        g_flow_height = scale.logical_h;
+        nk_ui_focus(ui, from);
+        for (int step = 0; step < 2; ++step) {
+            if (step) push_nav(ui, NK_UI_DIR_RIGHT);
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)draw_flow_case(ui, FLOW_PAGE_TITLE_FONT_NOTE);
+                (void)end_frame(ui);
+            }
+            if (!step && nk_ui_focused(ui) != from) break;
+            landed = nk_ui_focused(ui);
+        }
+        g_flow_width = 1280.0f;
+        g_flow_height = 800.0f;
+        nk_ui_destroy(ui);
+    }
+    g_flow_text_size_pct = saved_text;
+    return landed;
+}
+
+/* #5122: Right from the font note's Hide lands on Back, the action row's last button, at every
+   window and text size, and Right from its first button lands on Hide even where the row wraps.
+   Failing before: Hide had no right neighbour, so the buttons' widths decided: at 150 % text
+   Right from Hide moved nowhere and elsewhere it reached Back (and, by #5121's account, Enhanced
+   options in the ENHANCEMENTS card before a label there got shorter). */
+static void test_font_note_right_neighbours(void) {
+    static const int sizes[][2] = {{1280, 800}, {1280, 720}, {1920, 1080}, {960, 540}, {640, 480}};
+    static const int text_sizes[] = {100, 125, 150, 200};
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+            const int w = sizes[i][0], h = sizes[i][1], pct = text_sizes[t];
+            NkUiId hide = font_note_right_from(PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE, w, h, pct);
+            NkUiId get = font_note_right_from(PLAYER_UI_ID_TITLE_FONT_NOTE_GET, w, h, pct);
+            char why[160];
+            (void)snprintf(why, sizeof(why),
+                           "%dx%d at %d%% text: Right from Hide reaches Back (got %04X)", w, h,
+                           pct, (unsigned)hide);
+            CHECK(hide == PLAYER_UI_ID_TITLE_BACK, why);
+            (void)snprintf(why, sizeof(why),
+                           "%dx%d at %d%% text: Right from Get fonts reaches Hide (got %04X)", w,
+                           h, pct, (unsigned)get);
+            CHECK(get == PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE, why);
+        }
+    }
 }
 
 /* Draws `frames` more frames of a page in a window whose logical size `scale` gives, a
@@ -8013,6 +9005,7 @@ static void test_enhanced_page_fills_its_room(void) {
     const int saved_text = g_flow_text_size_pct;
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
     g_enhanced_focus_id = 0u;
+    g_enhanced_value[PLAYER_PART_WIDE] = "On";
     for (size_t v = 0u; v < sizeof(views) / sizeof(views[0]); ++v) {
         bool card_scrolls = true;
         int rows;
@@ -8026,6 +9019,7 @@ static void test_enhanced_page_fills_its_room(void) {
                        views[v].w, views[v].h, views[v].text, views[v].rows, rows);
         CHECK(!card_scrolls && rows == views[v].rows, message);
     }
+    g_enhanced_value[PLAYER_PART_WIDE] = NULL;
     g_enhanced_tab = saved_tab;
     g_enhanced_focus_id = saved_focus;
     g_flow_text_size_pct = saved_text;
@@ -8268,6 +9262,8 @@ static void test_enhanced_walk_at_every_text_size(void) {
                 names[count++] = "Back";
                 g_enhanced_tab = tab;
                 g_flow_text_size_pct = windows[w].text;
+                g_enhanced_value[PLAYER_PART_WIDE] =
+                    tab == PLAYER_UI_ENHANCED_GROUP_PICTURE ? "On" : NULL;
                 draw = flow_case_layout(pages[g], windows[w].w, windows[w].h, &ui);
                 if (draw == NULL || ui == NULL) {
                     CHECK(false, "Settings > Enhanced lays out for the walk");
@@ -8395,6 +9391,7 @@ static void test_enhanced_selected_value_styles(void) {
                 bool right = true;
                 char message[220];
                 memset(g_enhanced_value, 0, sizeof(g_enhanced_value));
+                if (part == PLAYER_PART_WIDE_SHAPE) g_enhanced_value[PLAYER_PART_WIDE] = "On";
                 g_enhanced_value[part] = word;
                 g_enhanced_tab = enhanced_tab_of(part);
                 draw = flow_case_layout(pages[g], 1280, 1600, &ui);
@@ -8409,6 +9406,34 @@ static void test_enhanced_selected_value_styles(void) {
                     }
                     CHECK(found, "each library On/Off part has a switch track in its stored state");
                     nk_ui_destroy(ui);
+                    continue;
+                }
+                if (title && part == PLAYER_PART_LOAD) {
+                    /* #5067: on a game's page Loading speed's four values do not fit beside its
+                       name and its EXPERIMENTAL tag, so the row shows "< value >" (the stepper
+                       form the owner's decision names), with the value it marks in that box. */
+                    const NkUiId stepper = nk_ui_child_id(PLAYER_UI_ID_ENHANCED_PART(part), 8u);
+                    const NkUiTextRun *shown = NULL;
+                    char want[64];
+                    if (word != NULL) {
+                        (void)snprintf(want, sizeof(want), "%s", word);
+                    } else {
+                        (void)snprintf(want, sizeof(want), NK_UI_STR(ADAPTER_MODE_LIBRARY_VALUE),
+                                       k_enhanced_parts[part].value);
+                    }
+                    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                        if (draw->cmd[i].kind == NK_UI_DRAW_TEXT &&
+                            draw->cmd[i].element_id == stepper) {
+                            shown = (const NkUiTextRun *)draw->cmd[i].custom;
+                        }
+                    }
+                    (void)snprintf(message, sizeof(message),
+                                   "page %d: Loading speed at %s shows that value as \"< value >\"",
+                                   (int)g, want);
+                    CHECK(shown != NULL && shown->text != NULL && shown->length == strlen(want) &&
+                              memcmp(shown->text, want, shown->length) == 0,
+                          message);
+                    if (ui != NULL) nk_ui_destroy(ui);
                     continue;
                 }
                 for (int box = 0; box < boxes; ++box) {
@@ -8512,6 +9537,7 @@ static void test_enhanced_rows_stay_put(void) {
             g_enhanced_tab = tab;
             memset(g_enhanced_value, 0, sizeof(g_enhanced_value));
             g_enhanced_mode_index = -1;
+            if (tab == PLAYER_UI_ENHANCED_GROUP_PICTURE) g_enhanced_value[PLAYER_PART_WIDE] = "On";
             base = enhanced_row_places(pages[g]);
             CHECK(base.box[0][0] >= 0 && base.box[0][1] > base.box[0][0] &&
                       base.box[1][0] >= 0 && base.box[1][1] > base.box[1][0],
@@ -8557,6 +9583,7 @@ static void test_enhanced_rows_stay_put(void) {
             for (int step = -3; step < 4 + PLAYER_PART_COUNT * ENHANCED_MAX_WORDS; ++step) {
                 EnhancedRowPlaces moved;
                 memset(g_enhanced_value, 0, sizeof(g_enhanced_value));
+                if (tab == PLAYER_UI_ENHANCED_GROUP_PICTURE) g_enhanced_value[PLAYER_PART_WIDE] = "On";
                 g_enhanced_mode_index = -1;
                 if (step == -3) {
                     if (pages[g] != FLOW_SETTINGS_ACE_TITLE) continue;
@@ -8565,6 +9592,7 @@ static void test_enhanced_rows_stay_put(void) {
                                    "page %d, %s: Smooth motion off at 60 FPS moves no row",
                                    (int)g, k_enhanced_shown[tab].tab);
                 } else if (step == -2) {
+                    if (tab == PLAYER_UI_ENHANCED_GROUP_PICTURE) continue;
                     g_enhanced_value[PLAYER_PART_SMOOTH] = "On";
                     g_enhanced_value[PLAYER_PART_WIDE] = "Off";
                     (void)snprintf(message, sizeof(message),
@@ -8581,6 +9609,10 @@ static void test_enhanced_rows_stay_put(void) {
                     int part = (step - 4) / ENHANCED_MAX_WORDS;
                     int value = (step - 4) % ENHANCED_MAX_WORDS;
                     if (enhanced_tab_of(part) != tab || value >= k_enhanced_words[part].count) {
+                        continue;
+                    }
+                    if (part == PLAYER_PART_WIDE &&
+                        strcmp(k_enhanced_words[part].labels[value], "Off") == 0) {
                         continue;
                     }
                     g_enhanced_value[part] = k_enhanced_words[part].labels[value];
@@ -8956,6 +9988,155 @@ static bool title_end_shows_after_scroll(FlowCase which, int width, int height,
     }
     nk_ui_destroy(ui);
     return shown;
+}
+
+/* Whether draw holds the Try Ace card's box, all of it inside its clip. */
+static bool offer_card_whole(const NkUiDrawList *draw) {
+    bool found = false;
+    for (uint32_t i = 0u; i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->element_id != NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00007Cu) ||
+            cmd->kind != NK_UI_DRAW_RECTANGLE) {
+            continue;
+        }
+        if (cmd->clip[0] > cmd->bounds[0] || cmd->clip[1] > cmd->bounds[1] ||
+            cmd->clip[2] < cmd->bounds[2] || cmd->clip[3] < cmd->bounds[3]) {
+            return false;
+        }
+        found = true;
+    }
+    return found;
+}
+
+/* Two more frames of `which` on ui, laid out for a width x height window, its page body
+   scrolled to `offset` first when that is not negative, and a dialog over it when `dialog`:
+   the second frame's draw list. */
+static const NkUiDrawList *offer_frames(NkUi *ui, FlowCase which, int width, int height,
+                                        float offset, bool dialog) {
+    const NkUiDrawList *draw = NULL;
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    NkUiScale scale;
+    viewport.text_size_pct = g_flow_text_size_pct;
+    scale = nk_ui_scale_for_viewport(&viewport);
+    g_flow_width = scale.logical_w;
+    g_flow_height = scale.logical_h;
+    if (offset >= 0.0f) nk_ui_scroll_to(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), offset);
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        if (!dialog) {
+            (void)draw_flow_case(ui, which);
+        } else {
+            /* The page and, declared in the same container, a dialog floating over it. */
+            NkUiLayout both = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0.0f);
+            if (nk_ui_begin_container(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00F002u), &both,
+                                      NULL)) {
+                (void)draw_flow_case(ui, which);
+                if (nk_ui_dialog_begin(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00F000u), 400.0f)) {
+                    (void)nk_ui_button(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00F001u), "OK", 0u);
+                    nk_ui_end_container(ui);
+                }
+                nk_ui_end_container(ui);
+            }
+        }
+        draw = end_frame(ui);
+    }
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    return draw;
+}
+
+/* #4505 review: the one-time Try Ace card counts as seen (player_ui_title_offer_seen) only
+   when a frame drew all of it inside the page's visible body, with no dialog over it, in a
+   window the player can see: never for a frame of another page, a card scrolled partly or
+   wholly out of view, a dialog over the page, a frame the page scrolls on from, or a
+   minimised window. This page ends with the card: at 960 x 540 with 150% text it scrolls far
+   enough to take part of the card out of view, and the other sizes are checked for as much
+   as their page scrolls. A card wholly out of view is the player regression's
+   (test_next_ui_ace_offer_counts_only_once_seen), on a page longer than this one. */
+static void test_ace_offer_counts_only_when_seen(void) {
+    static const struct { int w; int h; int text; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    const int text_size = g_flow_text_size_pct;
+    for (size_t k = 0u; k < sizeof(sizes) / sizeof(sizes[0]); ++k) {
+        const int width = sizes[k].w;
+        const int height = sizes[k].h;
+        const bool scrolls = width == 960 && sizes[k].text == 150;
+        NkUi *ui = NULL;
+        NkUiRect card;
+        NkUiRect body;
+        NkUiScrollState state;
+        const NkUiDrawList *draw;
+        float top = 0.0f;
+        bool measured;
+        g_flow_text_size_pct = sizes[k].text;
+        draw = flow_case_layout(FLOW_PAGE_ACE_OFFER, width, height, &ui);
+        CHECK(ui != NULL && draw != NULL && player_ui_title_offer_seen(ui, draw, true),
+              "the offer drawn whole in a window the player sees is seen");
+        CHECK(ui != NULL && !player_ui_title_offer_seen(ui, draw, false),
+              "the same frame in a window no one can see (minimised) is not");
+        CHECK(!player_ui_title_offer_seen(ui, NULL, true), "a frame that was not drawn is not");
+        if (ui == NULL) continue;
+        measured = nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00007Cu), &card) &&
+                   nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), &body) &&
+                   nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), &state);
+        CHECK(measured, "the card and the page body are laid out");
+        if (measured) top = card.y - body.y;
+        if (scrolls && measured) {
+            CHECK(state.max_offset > top,
+                  "at 960 x 540 with 150% text the page scrolls part of the card out of view");
+        }
+        /* The page's end: the top of the card, or more, above the body's top. */
+        if (measured && state.max_offset > top) {
+            draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, width, height, state.max_offset, false);
+            CHECK(draw != NULL && !player_ui_title_offer_seen(ui, draw, true),
+                  "a card scrolled partly out of view is not seen");
+        }
+        /* All of it above. */
+        if (measured && state.max_offset >= top + card.h) {
+            draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, width, height, top + card.h, false);
+            CHECK(draw != NULL && !player_ui_title_offer_seen(ui, draw, true),
+                  "a card the page scrolled past is not seen");
+        }
+        draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, width, height, 0.0f, false);
+        CHECK(draw != NULL && player_ui_title_offer_seen(ui, draw, true),
+              "scrolled back, the card is seen");
+        draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, width, height, -1.0f, true);
+        CHECK(draw != NULL && !player_ui_title_offer_seen(ui, draw, true),
+              "a card with a dialog over it is not seen");
+        draw = offer_frames(ui, FLOW_PAGE_TITLE_ACE, width, height, 0.0f, false);
+        CHECK(draw != NULL && !player_ui_title_offer_seen(ui, draw, true),
+              "a frame of the page without the card is not, though the card was laid out before");
+        /* Back on the card page at its top, then focus sent to REPORT A PROBLEM below the
+           view: the frame of the move still draws the card whole, but the page scrolls away
+           from it from the next frame on. */
+        draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, width, height, 0.0f, false);
+        CHECK(draw != NULL && player_ui_title_offer_seen(ui, draw, true),
+              "back on the page, the card is seen");
+        if (measured && nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_REPORT, &card) &&
+            card.y + card.h > body.y + body.h) {
+            NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+            NkUiScale scale;
+            viewport.text_size_pct = g_flow_text_size_pct;
+            scale = nk_ui_scale_for_viewport(&viewport);
+            g_flow_width = scale.logical_w;
+            g_flow_height = scale.logical_h;
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, FLOW_PAGE_ACE_OFFER);
+            /* Set within the frame, as a key press would be: the scroll waits for the next. */
+            nk_ui_focus(ui, PLAYER_UI_ID_TITLE_REPORT);
+            draw = end_frame(ui);
+            g_flow_width = 1280.0f;
+            g_flow_height = 800.0f;
+            CHECK(draw != NULL && offer_card_whole(draw) && !nk_ui_scroll_settled(ui),
+                  "the frame of the move draws the card whole, with the page about to scroll");
+            CHECK(draw != NULL && !player_ui_title_offer_seen(ui, draw, true),
+                  "a card shown only on the frame before the page scrolls away is not seen");
+        } else {
+            CHECK(!scrolls, "at 960 x 540 with 150% text REPORT A PROBLEM starts below the view");
+        }
+        nk_ui_destroy(ui);
+    }
+    g_flow_text_size_pct = text_size;
 }
 
 /* #2245: every screen keeps its prompt bar whole at every window size the launcher
@@ -9762,6 +10943,95 @@ static void test_online_play_picker_cut_row_click(void) {
     g_flow_text_size_pct = saved;
 }
 
+/* #5052: a pad reaches Port offset on the picker. With PPSSPP's list shown, Down from the own
+   server's row lands on Port offset and Down again on the list's first row, and Up walks back
+   the same way, both where Port offset sits beside the row and where it sits under it (a long
+   typed host stacks them). With Online play off, Up from Back lands on Port offset.
+   Failing-before: Port offset carried the own row's neighbours, so Down from the own row and Up
+   from the list's first row passed it by, and Back's Up landed on the own row. */
+static void test_online_play_port_offset_walk(void) {
+    static const char *const hosts[] = {
+        NULL, ("weekend-league-relay-for-players-who-meet-every-friday-and-sund."
+               "the-longest-host-name-this-player-accepts-for-own-serve.example")};
+    static const struct { int w; int h; } sizes[] = {{960, 540}, {1280, 720}};
+    static const int text_sizes[] = {100, 150};
+    const NkUiId own = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER;
+    const NkUiId port = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT;
+    const NkUiId listed = PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE + 5u;
+    const int saved = g_flow_text_size_pct;
+    for (size_t k = 0u; k < sizeof(hosts) / sizeof(hosts[0]); ++k) {
+        g_online_play_host = hosts[k];
+        for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+            g_flow_text_size_pct = text_sizes[t];
+            for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+                static const struct { NkUiId from; NkUiNavDir dir; int to; } steps[] = {
+                    {PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER, NK_UI_DIR_DOWN, 1},
+                    {PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT, NK_UI_DIR_DOWN, 2},
+                    {PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE + 5u, NK_UI_DIR_UP, 1},
+                    {PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT, NK_UI_DIR_UP, 0}};
+                const NkUiId lands[] = {own, port, listed};
+                const int w = sizes[z].w;
+                const int h = sizes[z].h;
+                NkUi *ui = NULL;
+                NkUiRect row;
+                NkUiRect beside;
+                char message[240];
+                bool stacked = false;
+                bool ok = flow_case_layout(FLOW_SETTINGS_ONLINE_PLAY_SERVERS, w, h, &ui) != NULL &&
+                          ui != NULL && nk_ui_element_rect(ui, own, &row) &&
+                          nk_ui_element_rect(ui, port, &beside);
+                if (ok) {
+                    stacked = beside.y >= row.y + row.h - 0.5f;
+                    /* The long host is the stacked case this test is for. */
+                    ok = hosts[k] == NULL || stacked;
+                }
+                for (size_t s = 0u; ok && s < sizeof(steps) / sizeof(steps[0]); ++s) {
+                    nk_ui_focus(ui, steps[s].from);
+                    for (int f = 0; f < 3; ++f) {
+                        (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_SERVERS, w, h);
+                    }
+                    push_nav(ui, steps[s].dir);
+                    (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_SERVERS, w, h);
+                    ok = nk_ui_focused(ui) == lands[steps[s].to];
+                    if (!ok) {
+                        fprintf(stderr, "  %s from %08X landed on %08X, not %08X\n",
+                                steps[s].dir == NK_UI_DIR_DOWN ? "Down" : "Up",
+                                (unsigned)steps[s].from, (unsigned)nk_ui_focused(ui),
+                                (unsigned)lands[steps[s].to]);
+                    }
+                }
+                (void)snprintf(message, sizeof(message),
+                               "at %d x %d, %d%% text, Port offset %s the own row: Up and Down "
+                               "walk the own row, Port offset and the list's first row in turn",
+                               w, h, text_sizes[t], stacked ? "under" : "beside");
+                CHECK(ok, message);
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+        }
+    }
+    g_online_play_host = hosts[1];
+    g_online_play_picker_off = true;
+    g_flow_text_size_pct = 100;
+    {
+        NkUi *ui = NULL;
+        bool ok = flow_case_layout(FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 1280, 720, &ui) != NULL &&
+                  ui != NULL;
+        if (ok) {
+            nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_BACK);
+            (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 1280, 720);
+            push_nav(ui, NK_UI_DIR_UP);
+            (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 1280, 720);
+            ok = nk_ui_focused(ui) == port;
+        }
+        CHECK(ok, "with Online play off and Port offset under the own row, Up from Back lands "
+                  "on Port offset");
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    g_online_play_picker_off = false;
+    g_online_play_host = NULL;
+    g_flow_text_size_pct = saved;
+}
+
 /* The text drawn for element `id` with its line breaks taken out, in `out`; false where none is
    drawn. */
 static bool draw_text_of(const NkUiDrawList *draw, NkUiId id, char *out, size_t cap) {
@@ -9986,6 +11256,147 @@ static void test_title_render_notice_full_text(void) {
     }
 }
 
+/* #4415: two cards for two images with one disc ID, at 1280 x 720. Each card names the end of
+   its file's path where the shared disc ID would be, a long one shortened inside its card; the
+   cards keep their size; Remove from library names the image too. A card with no other image
+   of its disc ID still shows the disc ID. */
+static void test_shared_disc_id_image_labels(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char long_label[] =
+        "a-much-longer-folder-name-for-the-fan-translation-of-this-disc/Game.iso";
+    static const char retail_label[] =
+        "a-very-long-common-folder-name-for-the-shared-disc-retail/Game.iso";
+    static const char modified_label[] =
+        "a-very-long-common-folder-name-for-the-shared-disc-modified/Game.iso";
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiViewport viewport = {1280, 720, 1.0f, 0, 100, 1280.0f, 720.0f};
+    PlayerUiTitle titles[4];
+    const char *labels[4] = {NULL, NULL, NULL, NULL};
+    PlayerUiLibraryModel model;
+    PlayerUiRemoveModel remove;
+    const NkUiDrawList *draw = NULL;
+    NkUiRect plain[4], card_rect = {0}, label_rect = {0};
+    bool clipped = false;
+    char shown[256];
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the shared disc ID context");
+    if (ui == NULL) return;
+    nk_ui_set_viewport(ui, &viewport);
+    for (size_t i = 0u; i < 4u; ++i) titles[i] = k_titles[i];
+    titles[2] = k_titles[3];
+    memset(&model, 0, sizeof(model));
+    model.titles = titles;
+    model.title_count = 4u;
+    model.logical_width = 1280.0f;
+    model.logical_height = 720.0f;
+    (void)player_ui_library_page_size_at(1280.0f, 720.0f, 1.0f, false, 0u, &model.columns);
+    model.page_size = 4u;
+    for (int frame = 0; frame < 3; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_library(ui, &model);
+        draw = end_frame(ui);
+    }
+    bool sized = draw != NULL && g_ended_ok;
+    for (size_t i = 0u; i < 4u; ++i) {
+        sized = sized && nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(i), &plain[i]);
+    }
+    CHECK(sized, "the library's cards have a size without image labels");
+
+    labels[2] = "retail/Game.iso";
+    labels[3] = long_label;
+    model.image_labels = labels;
+    for (int frame = 0; frame < 3; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_library(ui, &model);
+        draw = end_frame(ui);
+    }
+    CHECK(draw != NULL && g_ended_ok, "draw the library with two images of one disc ID");
+    for (size_t i = 0u; i < 4u; ++i) {
+        NkUiRect now = {0};
+        CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(i), &now) && same_rect(now, plain[i]),
+              "an image label leaves every library card the size and place it has without one");
+    }
+    NkUiId card = PLAYER_UI_ID_LIBRARY_ITEM(2);
+    NkUiId label = nk_ui_child_id(card, 10u);
+    CHECK(draw_text_of(draw, label, shown, sizeof(shown)) &&
+              strcmp(shown, "retail/Game.iso") == 0,
+          "a card whose disc ID another card shares names its image's file");
+    CHECK(nk_ui_element_rect(ui, card, &card_rect) &&
+              drawn_text_rect(ui, draw, viewport.pixel_w, label, &label_rect, &clipped) &&
+              rect_inside(label_rect, card_rect) && !clipped,
+          "the image's name is drawn whole inside its card");
+    card = PLAYER_UI_ID_LIBRARY_ITEM(3);
+    label = nk_ui_child_id(card, 10u);
+    CHECK(draw_text_of(draw, label, shown, sizeof(shown)) &&
+              strncmp(shown, "a-much-longer", 13u) == 0 && strlen(shown) < strlen(long_label) &&
+              strstr(shown, "\xE2\x80\xA6") != NULL,
+          "a long image name is shortened, keeping the folder that tells the images apart");
+    CHECK(nk_ui_element_rect(ui, card, &card_rect) &&
+              drawn_text_rect(ui, draw, viewport.pixel_w, label, &label_rect, &clipped) &&
+              rect_inside(label_rect, card_rect) && !clipped,
+          "the shortened name stays inside its card");
+    CHECK(draw_text_of(draw, nk_ui_child_id(PLAYER_UI_ID_LIBRARY_ITEM(1), 10u), shown,
+                       sizeof(shown)) && strcmp(shown, k_titles[1].disc_id) == 0,
+          "a card with no other image of its disc ID still shows the disc ID");
+
+    /* The distinguishing text is beyond the tile's one-line width. Read each
+       path before activation, first from focus and then by moving the pointer. */
+    labels[2] = retail_label;
+    labels[3] = modified_label;
+    nk_ui_focus(ui, PLAYER_UI_ID_LIBRARY_ITEM(2));
+    nk_ui_begin(ui, 0.0);
+    PlayerUiAction selected = player_ui_screen_library(ui, &model);
+    draw = end_frame(ui);
+    CHECK(selected.kind == PLAYER_UI_ACTION_NONE && draw_shows_whole(draw, retail_label, 1280, 720),
+          "a focused shared-disc card shows the path beyond the common folder prefix");
+    NkUiEvent hover = {0};
+    hover.type = NK_UI_EV_POINTER;
+    hover.x = card_rect.x + card_rect.w * 0.5f;
+    hover.y = card_rect.y + card_rect.h * 0.5f;
+    nk_ui_push_event(ui, &hover);
+    nk_ui_begin(ui, 0.0);
+    selected = player_ui_screen_library(ui, &model);
+    draw = end_frame(ui);
+    CHECK(selected.kind == PLAYER_UI_ACTION_NONE && draw_shows_whole(draw, modified_label, 1280, 720) &&
+              !draw_shows_whole(draw, retail_label, 1280, 720),
+          "hovering the other shared-disc card shows its path before clicking");
+
+    memset(&remove, 0, sizeof(remove));
+    remove.title = titles[2].title;
+    remove.disc_id = titles[2].disc_id;
+    remove.title_index = 2u;
+    remove.files_shared = true;
+    remove.logical_width = 1280.0f;
+    remove.logical_height = 720.0f;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_remove(ui, &remove);
+    (void)end_frame(ui);
+    CHECK(dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) && !dump_says(dump, "This is the image at"),
+          "Remove from library names no image when no other has the disc ID");
+    remove.image_label = "retail/Game.iso";
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_remove(ui, &remove);
+    (void)end_frame(ui);
+    CHECK(dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) && g_ended_ok &&
+              dump_says(dump, "This is the image at retail/Game.iso."),
+          "Remove from library says which image leaves");
+    char deep_label[NK_MAX_PATH];
+    memset(deep_label, 'p', 400u);
+    memcpy(deep_label + 400u, "/Modified.iso", sizeof("/Modified.iso"));
+    remove.image_label = deep_label;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_remove(ui, &remove);
+    (void)end_frame(ui);
+    CHECK(dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) && g_ended_ok &&
+              dump_says(dump, "Modified.iso."),
+          "Remove from library retains the distinguishing end of a long path");
+    nk_ui_destroy(ui);
+}
+
 /* Whether PLAY's button and its label are drawn whole, unclipped and inside the window. */
 static bool title_play_whole(const NkUiDrawList *draw, int width, int height) {
     bool button = false;
@@ -10004,9 +11415,9 @@ static bool title_play_whole(const NkUiDrawList *draw, int width, int height) {
 
 static void test_title_android_inbox_notice(void) {
     /* Last words of each line: a wrapped line is drawn as several runs. The notice's first
-       line ends "has not changed."; the steps state adds the warning and the steps. The
-       older-copy notice is one line, which ends "your installed build." */
-    static const char *const steps_ends[] = {"changed.", "build.", "kept.", "play."};
+       line ends "is unchanged."; the offer adds what Replace and play does (#4498).
+       The older-copy notice is one line, which ends "your installed build." (#4942) */
+    static const char *const steps_ends[] = {"changed.", "build.", "kept."};
     static const char *const state_ends[] = {"changed.", "build."};
     static const char *const imported_ends[] = {"build."};
     static const struct { int w, h, pct; } sizes[] = {
@@ -10028,13 +11439,16 @@ static void test_title_android_inbox_notice(void) {
                   "PLAY is whole on screen at rest with the inbox notice");
             CHECK(draw && ui && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
                   "Play stays the default controller focus");
+            NkUiRect replace;
+            CHECK(ui && nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE, &replace) == (c == 0),
+                  "Replace and play is drawn only with its line");
             nk_ui_destroy(ui);
             ui = NULL;
-            /* The notice, its warning and its steps are reached by scrolling, uncut. */
+            /* The notice and what Replace and play does are reached by scrolling, uncut. */
             const char *const *ends = c == 0 ? steps_ends
                                       : c == INBOX_CASE_IMPORTED ? imported_ends : state_ends;
             CHECK(flow_case_text_whole(FLOW_PAGE_TITLE_INBOX, sizes[s].w, sizes[s].h, body, ends,
-                                       c == 0 ? 4u : c == INBOX_CASE_IMPORTED ? 1u : 2u),
+                                       c == 0 ? 3u : c == INBOX_CASE_IMPORTED ? 1u : 2u),
                   "the whole inbox notice can be read without truncation");
         }
     }
@@ -10053,6 +11467,14 @@ static void test_title_android_inbox_notice(void) {
         (void)end_frame(ui);
         CHECK(result.kind == PLAYER_UI_ACTION_PRIMARY && result.primary == PLAYER_UI_PRIMARY_PLAY,
               "controller activation still plays the installed game");
+        /* The button, once focused, asks for the replace of this page's game. */
+        nk_ui_focus(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE);
+        nk_ui_push_event(ui, &accept);
+        nk_ui_begin(ui, 0.0);
+        result = draw_flow_case(ui, FLOW_PAGE_TITLE_INBOX);
+        (void)end_frame(ui);
+        CHECK(result.kind == PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE && result.title_index == 6u,
+              "Replace and play asks for the replace of its own game");
         g_flow_width = 1280.0f;
         g_flow_height = 800.0f;
         nk_ui_destroy(ui);
@@ -10109,6 +11531,7 @@ static void test_online_page_on_state_and_lead(void) {
         memset(&model, 0, sizeof(model));
         model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
         model.nickname = "Player";
+        model.news_available = true;
         model.online_play = true;
         model.online_play_server = long_host ? k_long_host : "socom.cc";
         (void)snprintf(value, sizeof value, "On (%s)", model.online_play_server);
@@ -10167,6 +11590,153 @@ static void test_online_page_on_state_and_lead(void) {
         }
         nk_ui_destroy(ui);
     }
+}
+
+/* One frame of a Settings page drawn from `model` at its logical size, the UI kept in `*out_ui`
+   for the caller to read and destroy. */
+static const NkUiDrawList *settings_model_layout(const PlayerUiSettingsModel *model,
+                                                 NkUi **out_ui) {
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    const NkUiDrawList *draw = NULL;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    *out_ui = ui;
+    if (ui == NULL) return NULL;
+    set_test_viewport(ui, (int)model->logical_width, (int)model->logical_height);
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, model);
+        draw = end_frame(ui);
+    }
+    return draw;
+}
+
+/* The text runs in `draw` that hold `needle`, shown or not. */
+static size_t draw_runs_holding(const NkUiDrawList *draw, const char *needle) {
+    const size_t needle_length = strlen(needle);
+    size_t count = 0u;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiTextRun *run = (const NkUiTextRun *)draw->cmd[i].custom;
+        if (draw->cmd[i].kind != NK_UI_DRAW_TEXT || run == NULL) continue;
+        for (size_t at = 0u; at + needle_length <= run->length; ++at) {
+            if (memcmp(run->text + at, needle, needle_length) == 0) {
+                ++count;
+                break;
+            }
+        }
+    }
+    return count;
+}
+
+/* #4797: a warning about the settings file (here the one a corrupt file leaves) tells the
+   player that changes are not saved, so every Settings page shows it once, not only the pages
+   with a notice line of their own. LICENSE_DOC is the last page. */
+static void test_settings_notice_on_every_page(void) {
+    static const char k_notice[] = "Settings file is corrupt; defaults restored.";
+    for (int page = PLAYER_UI_SETTINGS_PAGE_MAIN; page <= PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+         ++page) {
+        PlayerUiSettingsModel model;
+        NkUi *ui = NULL;
+        char message[96];
+        memset(&model, 0, sizeof(model));
+        model.page = (PlayerUiSettingsPage)page;
+        model.notice = k_notice;
+        model.logical_width = 1280.0f;
+        model.logical_height = 800.0f;
+        (void)snprintf(message, sizeof(message),
+                       "Settings page %d shows the settings-file warning once", page);
+        {
+            const NkUiDrawList *draw = settings_model_layout(&model, &ui);
+            CHECK(draw_shows(draw, "Settings file is corrupt") &&
+                      draw_runs_holding(draw, "Settings file is corrupt") == 1u,
+                  message);
+        }
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+}
+
+/* #4829: the Cheat database page draws what is installed, then what the last try did, then its
+   code as a detail: read from the drawn text, so the check fails if the page stops drawing a
+   line the app state still holds. The words are player_state.c's. */
+static void test_cheat_db_page_draws_its_status(void) {
+    const NkUiId installed = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u + 0x7D0u);
+    const NkUiId status = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u + 0x7D1u);
+    const NkUiId detail = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u + 0x7D8u);
+    PlayerUiSettingsModel model;
+    const NkUiDrawList *draw;
+    NkUi *ui = NULL;
+    memset(&model, 0, sizeof(model));
+    model.page = PLAYER_UI_SETTINGS_PAGE_CHEAT_DB;
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    draw = settings_model_layout(&model, &ui);
+    CHECK(draw_text_is(draw, installed, "Not installed yet.") && !draw_shows(draw, "Detail:"),
+          "with nothing installed or tried, the page says so and shows no result or detail");
+    if (ui != NULL) nk_ui_destroy(ui);
+
+    model.cheat_db_installed = "2026-12-18";
+    model.cheat_db_status = "Cheats added for 1 game. All start off.";
+    model.cheat_db_status_ok = true;
+    draw = settings_model_layout(&model, &ui);
+    CHECK(draw_text_is(draw, installed, "Installed on 2026-12-18.") &&
+              draw_text_is(draw, status, "Cheats added for 1 game. All start off.") &&
+              !draw_shows(draw, "Detail:"),
+          "after a download the page draws the installed day and the success line");
+    if (ui != NULL) nk_ui_destroy(ui);
+
+    model.cheat_db_status = "That file isn't a cheat database. Nothing was changed.";
+    model.cheat_db_status_ok = false;
+    model.cheat_db_detail = "CHEAT_DB_NOT_A_DATABASE: no _S line";
+    draw = settings_model_layout(&model, &ui);
+    CHECK(draw_text_is(draw, installed, "Installed on 2026-12-18.") &&
+              draw_text_is(draw, status, "That file isn't a cheat database. Nothing was changed.") &&
+              draw_text_is(draw, detail, "Detail: CHEAT_DB_NOT_A_DATABASE: no _S line"),
+          "after a refusal the page draws the installed day, the refusal and its code as a detail");
+    if (ui != NULL) nk_ui_destroy(ui);
+}
+
+/* #5068: on a device Online play's row is named "Online play (Experimental)", so a host that fits
+   on the button beside "Online play" may not fit beside that name. The button reads "On" and the
+   host moves to the row's sentence where it does not fit beside the name the row shows. */
+static bool online_page_host_on_button(NkHostKind host, const char *server, const char *button) {
+    PlayerUiSettingsModel model;
+    char value[128];
+    static char dump[262144];
+    NkUi *ui = NULL;
+    bool on_button = false;
+    memset(&model, 0, sizeof(model));
+    model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
+    model.host = host;
+    model.nickname = "Player";
+    model.news_available = true;
+    model.online_play = true;
+    model.online_play_server = server;
+    (void)snprintf(value, sizeof value, "On (%s)", server);
+    model.online_play_row_value = value;
+    model.logical_width = 1280.0f;
+    model.logical_height = 720.0f;
+    if (settings_model_layout(&model, &ui) != NULL && nk_ui_dump(ui, dump, sizeof(dump)) > 0u) {
+        on_button = strstr(dump, button) != NULL;
+    }
+    if (ui != NULL) nk_ui_destroy(ui);
+    return on_button;
+}
+
+static void test_online_play_device_row_measures_its_own_name(void) {
+    /* Wide enough to leave "Online play (Experimental)" and narrow enough to fit beside
+       "Online play", at 1280 x 720 with the test font. */
+    static const char k_host[] = "league-relay.test";
+    CHECK(online_page_host_on_button(NK_HOST_WINDOWS, k_host,
+                                     "\"ONLINE PLAY: ON (LEAGUE-RELAY.TEST)\""),
+          "on a PC the host fits on the button beside Online play");
+    CHECK(online_page_host_on_button(NK_HOST_ANDROID, k_host,
+                                     "\"ONLINE PLAY (EXPERIMENTAL): ON\"") &&
+              !online_page_host_on_button(NK_HOST_ANDROID, k_host, "(LEAGUE-RELAY"),
+          "on a device the same host leaves the button, which reads On beside its longer name");
 }
 
 static void test_online_play_list_heading_gaps(void) {
@@ -10398,10 +11968,11 @@ static void test_news_card(void) {
     const char *const ready[] = {"NEWS", "2026-12-18", "2026-12-17", "2026-12-16",
                                  "TitleEnd", "BodyEnd", "READ MORE", "REFRESH"};
     const char *const loading[] = {"NEWS", "Loading news.", "REFRESH"};
-    const char *const failed[] = {"NEWS", "Couldn't load the news.", "later.", "REFRESH"};
+    const char *const failed[] = {"NEWS", "Couldn't load the news.", "REFRESH"};
     const char *const empty[] = {"NEWS", "No news right now.", "REFRESH"};
-    const char *const consent[] = {"SHOW NEWS: OFF", "Reads news from",
-                                   "raw.githubusercontent.com", "sent."};
+    /* The switch's sentence, then its details line naming the one host it contacts. */
+    const char *const consent[] = {"SHOW NEWS: OFF", "Nakagawa Recomp!", "Reads the news from",
+                                   "raw.githubusercontent.com."};
     const int saved = g_flow_text_size_pct;
 
     for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
@@ -10458,6 +12029,48 @@ static void test_news_card(void) {
         CHECK(activate_flow_button(PLAYER_UI_ID_ABOUT_NEWS_REFRESH,
                                    FLOW_ABOUT_NEWS_LOADING).kind == PLAYER_UI_ACTION_NONE,
               "Refresh is disabled while the feed loads");
+        CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_ABOUT_NEWS_REFRESH,
+                                                  FLOW_ABOUT_NEWS_FAILED),
+                             PLAYER_UI_SETTINGS_REFRESH_NEWS),
+              "Refresh asks again after the news could not be loaded");
+    }
+    {
+        /* #5061: a build that cannot fetch the news does not offer Show news. Stored On, the row
+           stays so it can be turned off, and says why it does nothing. */
+        static char dump[262144];
+        NkUi *ui = NULL;
+        g_news_unavailable = true;
+        CHECK(!flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "SHOW NEWS") &&
+                  activate_flow_button(PLAYER_UI_ID_SETTINGS_NEWS, FLOW_SETTINGS_ONLINE).kind ==
+                      PLAYER_UI_ACTION_NONE &&
+                  flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "CHEATS: OFF"),
+              "a build with no news transport hides the Show news row");
+        (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui);
+        if (ui != NULL) {
+            for (int step = 0; step < 6; ++step) {
+                push_nav(ui, NK_UI_DIR_DOWN);
+                nk_ui_begin(ui, 0.0);
+                (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE);
+                (void)nk_ui_end(ui);
+            }
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_SETTINGS_CHEATS,
+                  "Down from Download cover art goes to Cheats when Show news is hidden");
+            nk_ui_destroy(ui);
+        }
+        g_news_stored_on = true;
+        ui = NULL;
+        CHECK(flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui) != NULL && ui != NULL &&
+                  nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+                  strstr(dump, "\"SHOW NEWS: ON\"") != NULL &&
+                  dump_says(dump, NK_UI_STR(SETTINGS_SHOW_NEWS_STORED_ON)) &&
+                  strstr(dump, "raw.githubusercontent.com") == NULL,
+              "stored On in a build with no news transport, Show news stays and says it can't load");
+        if (ui != NULL) nk_ui_destroy(ui);
+        CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_NEWS, FLOW_SETTINGS_ONLINE),
+                             PLAYER_UI_SETTINGS_TOGGLE_NEWS),
+              "the stored-On Show news row can be turned off");
+        g_news_stored_on = false;
+        g_news_unavailable = false;
     }
 }
 
@@ -10506,6 +12119,22 @@ static void test_online_play_text_is_never_cut(void) {
                                        sizeof(names) / sizeof(names[0])),
               "at 960 x 540 with 150% text no label in the picker is elided: every server's "
               "whole name and whole host, and the own server's row with its Port offset");
+        g_flow_text_size_pct = saved;
+    }
+    {
+        /* #5446: the longest reason the picker gives, no libcurl to use, is read to its end. */
+        static const char *const why_ends[] = {"Live list unavailable", "restart Nakagawa."};
+        g_online_play_list_shipped = true;
+        g_online_play_list_why =
+            "Live list unavailable: Nakagawa couldn't load this device's libcurl. Install it from "
+            "your system's packages, then restart Nakagawa."; /* pinned in test_adhoc_servers.c */
+        g_flow_text_size_pct = 150;
+        CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 960, 540,
+                                   ONLINE_PLAY_TEST_LIST, why_ends,
+                                   sizeof(why_ends) / sizeof(why_ends[0])),
+              "at 960 x 540 with 150% text the picker shows the whole missing-libcurl sentence");
+        g_online_play_list_why = NULL;
+        g_online_play_list_shipped = false;
         g_flow_text_size_pct = saved;
     }
     {
@@ -10565,6 +12194,22 @@ static void test_online_play_text_is_never_cut(void) {
         }
         g_flow_text_size_pct = saved;
     }
+    {
+        /* #4954: a build that cannot download the list says so on the card, whole, in place
+           of the sentence that names the list's host (the case above). */
+        static const char *const shipped[] = {"This version can't", "the list that came"};
+        g_online_play_list_downloadable = false;
+        g_flow_text_size_pct = 150;
+        CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540,
+                                   PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, shipped,
+                                   sizeof(shipped) / sizeof(shipped[0])) &&
+                  strstr(NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_SHIPPED),
+                         NK_ADHOC_LIST_HOST) == NULL,
+              "without a download the Online play card says the shipped list is used, whole at "
+              "960 x 540, 150% text");
+        g_flow_text_size_pct = saved;
+        g_online_play_list_downloadable = true;
+    }
     CHECK(online_play_console_button_stays_in_view(),
           "the notice NEW CONSOLE ID leaves does not push the focused button past the card's "
           "edge at 960 x 540 with 150% text");
@@ -10618,13 +12263,11 @@ static void test_game_page_text_is_never_cut(void) {
         {FLOW_SETTINGS_ACHIEVEMENTS_CARD, NULL, 0u, "RetroAchievements' consent card", 125},
         {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, NULL, 0u, "RetroAchievements' sign-in form", 125},
         {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, NULL, 0u, "the Online play server picker", 125},
-        {FLOW_SETTINGS_ONLINE_ON, NULL, 0u, "Settings > Online with Online mode on", 125},
         {FLOW_SETTINGS_ONLINE_DISCORD_ON, NULL, 0u, "Settings > Online with Discord status on",
          125},
         {FLOW_SETTINGS_ONLINE_NO_DISCORD, NULL, 0u, "Settings > Online without Discord status",
          125},
-        {FLOW_WIZ_OPTIONS, NULL, 0u, "wizard's options", 125},
-        {FLOW_WIZ_OPTIONS_ON, NULL, 0u, "wizard's options with Online mode on", 125}
+        {FLOW_WIZ_OPTIONS, NULL, 0u, "wizard's options", 125}
     };
     int saved = g_flow_text_size_pct;
     for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
@@ -10863,6 +12506,22 @@ static void test_refresh_advice_classifier(void) {
     CHECK(strstr(text, "Your display runs at 75 Hz") != NULL, "the advisory names a whole rate");
     player_ui_refresh_advisory_text(143.98, text, sizeof(text));
     CHECK(strstr(text, "143.98 Hz") != NULL, "the advisory keeps a fractional rate's decimals");
+    /* #4777: the fractional rate's note is the whole-rate note with the decimals: it names the
+       rate, then gives the same advice, a multiple of 60 such as 120 or 240 Hz. */
+    {
+        char whole[192];
+        const char *advice;
+        const char *fraction_advice = strstr(text, "143.98 Hz.");
+        player_ui_refresh_advisory_text(144.0, whole, sizeof(whole));
+        advice = strstr(whole, "144 Hz.");
+        CHECK(strncmp(text, "Your display runs at 143.98 Hz. ", 32u) == 0 &&
+                  fraction_advice != NULL && advice != NULL &&
+                  strcmp(fraction_advice + strlen("143.98 Hz."),
+                         advice + strlen("144 Hz.")) == 0 &&
+                  strstr(text, "set it to a multiple of 60, such as 120 or 240 Hz.") != NULL,
+              "a fractional rate's note is the whole sentence: its rate, then the advice a "
+              "whole rate gets");
+    }
     player_ui_refresh_advisory_text(60.0, text, sizeof(text));
     CHECK(text[0] == '\0', "a silent rate gives an empty advisory");
     player_ui_refresh_advisory_text(144.0, text, 16u);
@@ -11054,6 +12713,221 @@ static void test_error_card_keeps_a_long_reason(void) {
                 CHECK(error_card_paged_shows(cases[c], sizes[s].w, sizes[s].h,
                                              ERROR_REASON_END),
                       what);
+            }
+        }
+    }
+    g_flow_text_size_pct = 100;
+}
+
+/* #5404: a path in the error card's sentence, wider than the card, is drawn whole: broken across
+   lines inside the card as the Details box breaks one, with no line cut off at the card's edge. */
+static void test_error_card_sentence_keeps_a_long_path(void) {
+    static const struct { int w; int h; } sizes[] = {
+        {1280, 720}, {1366, 705}, {960, 540}, {853, 480}
+    };
+    static const int text_sizes[] = {100, 125, 150};
+    static const FlowCase cases[] = {FLOW_ERROR_SENTENCE_PATH, FLOW_ERROR_SENTENCE_PATH_DETAILS};
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+                NkUi *ui = NULL;
+                const NkUiDrawList *draw =
+                    flow_case_layout(cases[c], sizes[s].w, sizes[s].h, &ui);
+                char what[200];
+                (void)snprintf(what, sizeof(what),
+                               "error card %s Details, %d x %d window, %d%% text: the path in the "
+                               "sentence is drawn whole, no line cut off at the card's edge",
+                               cases[c] == FLOW_ERROR_SENTENCE_PATH ? "without" : "with",
+                               sizes[s].w, sizes[s].h, text_sizes[t]);
+                CHECK(draw_text_holds(draw, FLOW_ID_MESSAGE, ERROR_SENTENCE_PATH) &&
+                          draw_runs_not_cut_at_sides(draw, FLOW_ID_MESSAGE),
+                      what);
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+        }
+    }
+    g_flow_text_size_pct = 100;
+}
+
+/* The error card `which` in a width x height window at the test's text size, laid out for
+   `frames` frames a sixtieth of a second apart with `focus` (when not 0) focused before the
+   first: the card as a person sees it once it has settled. The caller destroys *out_ui. */
+static const NkUiDrawList *error_card_settled(FlowCase which, int width, int height,
+                                              NkUiId focus, int frames, NkUi **out_ui) {
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+    const NkUiDrawList *draw = NULL;
+    NkUi *ui;
+    viewport.text_size_pct = g_flow_text_size_pct;
+    text.measure = screen_test_wide_measure;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    *out_ui = ui;
+    if (ui == NULL) return NULL;
+    nk_ui_set_viewport(ui, &viewport);
+    if (focus != 0u) nk_ui_focus(ui, focus);
+    for (int frame = 0; frame < frames; ++frame) {
+        nk_ui_begin(ui, (double)frame / 60.0);
+        g_flow_width = scale.logical_w;
+        g_flow_height = scale.logical_h;
+        (void)draw_flow_case(ui, which);
+        draw = end_frame(ui);
+    }
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    return draw;
+}
+
+/* #4846: the Details box takes all the room the card has. Once the card settles, it never
+   scrolls itself, and a Details box that scrolls leaves the card no shorter than the room
+   between the bars. */
+static void test_error_card_details_take_the_room(void) {
+    static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {853, 480}};
+    static const int text_sizes[] = {100, 125, 150};
+    static const FlowCase cases[] = {FLOW_ERROR_REASON_591, FLOW_ERROR_REASON_2047};
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            NkUiViewport viewport = launcher_viewport(sizes[s].w, sizes[s].h, 1.0f);
+            const float room = nk_ui_scale_for_viewport(&viewport).logical_h -
+                               NK_UI_TOP_BAR_HEIGHT - NK_UI_PROMPT_BAR_HEIGHT -
+                               2.0f * NK_UI_SPACE_4;
+            for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+                NkUi *ui = NULL;
+                NkUiScrollState card;
+                NkUiScrollState details;
+                bool laid_out;
+                bool fills;
+                char what[200];
+                (void)error_card_settled(cases[c], sizes[s].w, sizes[s].h, 0u, 8, &ui);
+                laid_out = ui != NULL && nk_ui_scroll_state(ui, FLOW_ID_CARD, &card) &&
+                           nk_ui_scroll_state(ui, FLOW_ID_DETAILS + 4u, &details);
+                fills = laid_out && card.max_offset <= 0.5f &&
+                        (details.max_offset <= 0.5f || card.viewport >= room - 1.0f);
+                (void)snprintf(what, sizeof(what),
+                               "%s reason, %d x %d window, %d%% text: the card does not scroll, "
+                               "and a Details box that scrolls has all the card's room",
+                               cases[c] == FLOW_ERROR_REASON_591 ? "591-byte" : "2,047-byte",
+                               sizes[s].w, sizes[s].h, text_sizes[t]);
+                CHECK(fills, what);
+                if (laid_out && !fills) {
+                    fprintf(stderr, "  card %.1f of %.1f room (scrolls %.1f), details %.1f "
+                                    "(scrolls %.1f)\n", card.viewport, room, card.max_offset,
+                            details.viewport, details.max_offset);
+                }
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+        }
+    }
+    g_flow_text_size_pct = 100;
+}
+
+/* Whether `id` draws a focus ring: a border of its own that reaches past its fill. */
+static bool draw_has_focus_ring(const NkUiDrawList *draw, NkUiId id) {
+    const NkUiDrawCmd *fill = NULL;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd && fill == NULL; ++i) {
+        if (draw->cmd[i].element_id == id && draw->cmd[i].kind == NK_UI_DRAW_RECTANGLE) {
+            fill = &draw->cmd[i];
+        }
+    }
+    for (uint32_t i = 0u; fill != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->element_id == id && cmd->kind == NK_UI_DRAW_BORDER &&
+            cmd->bounds[1] < fill->bounds[1] - 2) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* #4847: with Back to library focused, once the card has settled its focus ring is whole and
+   on screen, with the 2,047-byte reason and at 150% text too. */
+static void test_error_card_focus_ring_settles(void) {
+    static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {853, 480}};
+    static const int text_sizes[] = {100, 150};
+    static const FlowCase cases[] = {FLOW_ERROR_REASON_591, FLOW_ERROR_REASON_2047,
+                                     FLOW_ERROR_STOP};
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+                NkUi *ui = NULL;
+                const NkUiDrawList *draw = error_card_settled(
+                    cases[c], sizes[s].w, sizes[s].h, PLAYER_UI_ID_ERROR_RECOVER, 30, &ui);
+                char what[200];
+                (void)snprintf(what, sizeof(what),
+                               "error card %d, %d x %d window, %d%% text: Back to library keeps "
+                               "the focus and its ring is whole on the settled card",
+                               (int)cases[c], sizes[s].w, sizes[s].h, text_sizes[t]);
+                CHECK(ui != NULL && nk_ui_focused(ui) == PLAYER_UI_ID_ERROR_RECOVER &&
+                          draw_has_focus_ring(draw, PLAYER_UI_ID_ERROR_RECOVER) &&
+                          draw_button_on_screen(draw, PLAYER_UI_ID_ERROR_RECOVER, sizes[s].w,
+                                                sizes[s].h),
+                      what);
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+        }
+    }
+    g_flow_text_size_pct = 100;
+}
+
+/* The text runs drawn whole in the window (unclipped, inside it), joined with one space
+   between runs and runs of spaces made one, so a sentence wrapped over lines reads whole. */
+static void draw_whole_runs_joined(const NkUiDrawList *draw, int width, int height, char *out,
+                                   size_t cap) {
+    size_t used = 0u;
+    out[0] = '\0';
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+        if (cmd->kind != NK_UI_DRAW_TEXT || run == NULL || !command_shows(cmd) ||
+            cmd->clip[0] != cmd->bounds[0] || cmd->clip[1] != cmd->bounds[1] ||
+            cmd->clip[2] != cmd->bounds[2] || cmd->clip[3] != cmd->bounds[3] ||
+            cmd->bounds[0] < 0 || cmd->bounds[1] < 0 || cmd->bounds[2] > width ||
+            cmd->bounds[3] > height) {
+            continue;
+        }
+        for (size_t k = 0u; k <= run->length && used + 1u < cap; ++k) {
+            const char ch = k < run->length ? run->text[k] : ' ';
+            if (ch == ' ' && (used == 0u || out[used - 1u] == ' ')) continue;
+            out[used++] = ch;
+        }
+    }
+    out[used] = '\0';
+}
+
+/* #5002: the error card's hint shows whole at every text size and window: on one line in the
+   prompt bar where it fits there, otherwise wrapped on the card. */
+static void test_error_card_hint_shows_whole(void) {
+    static char joined[CASE_DUMP_CAP];
+    static const struct { int w; int h; } sizes[] = {
+        {960, 540}, {1280, 720}, {1366, 705}, {853, 480}
+    };
+    static const int text_sizes[] = {100, 125, 150};
+    static const struct { FlowCase which; const char *hint; } cases[] = {
+        {FLOW_ERROR_STOP, NK_UI_EN_ERROR_REPORT_AND_COPY_HINT},
+        {FLOW_ERROR_REASON_591, NK_UI_EN_ERROR_COPY_HINT},
+        {FLOW_ERROR_REASON_2047, NK_UI_EN_ERROR_COPY_HINT}
+    };
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+                NkUi *ui = NULL;
+                const NkUiDrawList *draw =
+                    error_card_settled(cases[c].which, sizes[s].w, sizes[s].h, 0u, 8, &ui);
+                char what[200];
+                draw_whole_runs_joined(draw, sizes[s].w, sizes[s].h, joined, sizeof(joined));
+                (void)snprintf(what, sizeof(what),
+                               "error card %d, %d x %d window, %d%% text: the whole hint shows",
+                               (int)cases[c].which, sizes[s].w, sizes[s].h, text_sizes[t]);
+                CHECK(strstr(joined, cases[c].hint) != NULL, what);
+                if (ui != NULL) nk_ui_destroy(ui);
             }
         }
     }
@@ -11744,6 +13618,25 @@ static void test_small_text_colours(void) {
             CHECK(enhanced_contrast(credits_rgba, theme.surface_raised) >= 4.5,
                   "About credits note reaches 4.5:1 on its card");
         }
+
+        /* #5358: the empty library's drop hint, a note inside the card, reaches 4.5:1 in
+           every launcher theme. */
+        {
+            PlayerUiLibraryModel library = {0};
+            library.logical_width = 1280.0f;
+            library.logical_height = 800.0f;
+            library.page_size = player_ui_library_page_size(1280.0f, 800.0f, &library.columns);
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_library(ui, &library);
+            draw = end_frame(ui);
+            const NkUiDrawCmd *hint =
+                find_command(draw, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000063u), NK_UI_DRAW_TEXT, 0u);
+            uint32_t hint_rgba = hint != NULL ? hint->rgba_pm : 0u;
+            CHECK(hint != NULL, "a PC's empty library draws its drop hint");
+            CHECK(hint_rgba == theme.muted, "empty library drop hint uses muted text");
+            CHECK(enhanced_contrast(hint_rgba, theme.surface_raised) >= 4.5,
+                  "empty library drop hint reaches 4.5:1 on its card");
+        }
         nk_ui_destroy(ui);
     }
 }
@@ -11805,7 +13698,7 @@ static void test_title_play_then_fonts(void) {
         }
         PlayerUiTitle older = k_titles[0];
         char warning[32];
-        older.library_status = "Out of date";
+        older.library_status = "Older build"; /* player_state.c's word for it (#4877) */
         older.status_marker = "▲";
         older.status_rgba = nk_ui_theme_n1()->warning;
         older.rebuild_offered = true;
@@ -11815,8 +13708,8 @@ static void test_title_play_then_fonts(void) {
         const NkUiDrawList *draw = end_frame(ui);
         CHECK(find_command(draw, package, NK_UI_DRAW_RECTANGLE, 0u) &&
                   draw_text_of(draw, nk_ui_child_id(package, 2u), warning, sizeof(warning)) &&
-                  strcmp(warning, "OUT OF DATE") == 0,
-              "a playable older build keeps OUT OF DATE on the package card beside Rebuild");
+                  strcmp(warning, "OLDER BUILD") == 0,
+              "a playable older build keeps OLDER BUILD on the package card beside Rebuild");
         model.title = &k_titles[1];
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_title(ui, &model);
@@ -11994,6 +13887,69 @@ static void test_settings_switch_held_press(int w, int h, int pct, bool touch) {
     nk_ui_destroy(ui);
 }
 
+/* The Settings page drawn at now_s: the left edge of VSync's knob, or -1. */
+static int settings_vsync_knob(NkUi *ui, const PlayerUiSettingsModel *model, double now_s,
+                               const NkUiDrawList **out) {
+    const NkUiId knob = nk_ui_child_id(nk_ui_child_id(PLAYER_UI_ID_SETTINGS_VSYNC, 4u), 1u);
+    nk_ui_begin(ui, now_s);
+    (void)player_ui_screen_settings(ui, model);
+    *out = end_frame(ui);
+    const NkUiDrawCmd *cmd = find_command(*out, knob, NK_UI_DRAW_RECTANGLE, 0u);
+    return cmd ? (int)cmd->bounds[0] : -1;
+}
+
+/* #5338: on the Settings page, VSync's word changes in the first frame and its knob then slides
+   to the new end over NK_UI_MOTION_FAST, whatever the display's rate: the same time after the
+   change it is at the same place at 60 and at 120 frames a second. Under Reduce motion the
+   first frame has it at its end. */
+static void test_settings_switch_slides(int w, int h, int pct) {
+    static const int rates[] = {60, 120};
+    const NkUiId id = PLAYER_UI_ID_SETTINGS_VSYNC;
+    int at_30_hz[2][5];
+    for (size_t r = 0; r < sizeof(rates) / sizeof(rates[0]); ++r) {
+        NkUiTextBackend text = screen_test_text_backend();
+        PlayerUiSettingsModel model;
+        const NkUiDrawList *draw = NULL;
+        NkUiPrefs prefs = {0};
+        char word[16];
+        float density = 1.0f;
+        const double start_s = 5.0;
+        NkUi *ui = settings_main_ui(w, h, pct, &model, &text, &density);
+        CHECK(ui != NULL, "create the Settings page for a sliding switch");
+        if (!ui) return;
+        nk_ui_set_prefs(ui, &prefs);
+        const int on = settings_vsync_knob(ui, &model, start_s - 1.0, &draw);
+        check_switch(draw, id, true, false, density);
+        model.vsync = false;
+        int last = settings_vsync_knob(ui, &model, start_s, &draw);
+        CHECK(on >= 0 && last == on && nk_ui_in_motion(ui) &&
+                  draw_text_of(draw, id, word, sizeof(word)) && strcmp(word, "OFF") == 0,
+              "a changed switch reads its new state at once and its knob starts where it was");
+        int between = 0;
+        const int per_step = rates[r] / 30;
+        for (int frame = 1; frame <= per_step * 5; ++frame) {
+            const int knob = settings_vsync_knob(ui, &model, start_s + (double)frame / rates[r], &draw);
+            CHECK(knob <= last, "the knob moves towards its new end only");
+            between += knob < on && nk_ui_in_motion(ui) ? 1 : 0;
+            last = knob;
+            if (frame % per_step == 0) at_30_hz[r][frame / per_step - 1] = knob;
+        }
+        /* 0.12 s holds 7 frames at 60 Hz and 14 at 120 Hz. */
+        CHECK(between == rates[r] * 12 / 100, "the knob is drawn between its ends in every frame of the slide");
+        CHECK(last < on && !nk_ui_in_motion(ui), "then it rests at the other end");
+        check_switch(draw, id, false, false, density);
+        prefs.reduce_motion = true;
+        nk_ui_set_prefs(ui, &prefs);
+        model.vsync = true;
+        CHECK(settings_vsync_knob(ui, &model, start_s + 1.0, &draw) == on && !nk_ui_in_motion(ui),
+              "Reduce motion: the knob is at its end in the first frame");
+        check_switch(draw, id, true, false, density);
+        nk_ui_destroy(ui);
+    }
+    CHECK(memcmp(at_30_hz[0], at_30_hz[1], sizeof(at_30_hz[0])) == 0,
+          "the slide takes the same path at 60 and 120 frames a second");
+}
+
 /* #4530 round 6: a switch elsewhere takes the place of a button too, and changes nothing
    else about its page. On Controls (mouse aiming), the wizard's options, Settings > Online,
    Online play, Updates and Build tools and cache, the Cheats panel, a game page's 60 FPS
@@ -12015,7 +13971,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
 /* SWITCH_PAGE_PLACES_BEGIN (generated by the probe of origin/main) */
 /* The Online page rows 0x455C, 0x4563 and 0x4565 sit one row lower than before the Local play
    switch (#4085), a row above them; 0x455C and 0x4565 sit lower again than on origin/main: the
-   news switch (#4897) is a new row above them. Every other place is origin/main's. */
+   news switch (#4897) is a new row above them. Enhanced tab 0's rows 0x4544, 0x454C, 0x454F,
+   0x4680-0x4682 and 0x4686-0x4688 sit one row lower too: the Picture shape row (#4966), shown
+   while Widescreen Fill is on, is a new row above them. Every other place is origin/main's. */
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x00462Fu, 324, 277, 436, 321},
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x004634u, 324, 427, 436, 471},
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x004635u, 324, 477, 436, 521},
@@ -12042,16 +14000,16 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x60000021u, 280, 80, 1000, 648},
     {FLOW_DEVLOG, -1, 1280, 720, 100, 0x004704u, 216, 586, 429, 630},
     {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004543u, 124, 373, 771, 417},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004544u, 124, 823, 771, 867},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004544u, 124, 868, 771, 912},
     {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004547u, 124, 418, 771, 462},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x00454Cu, 124, 463, 771, 507},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x00454Fu, 124, 553, 771, 597},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004680u, 124, 598, 771, 642},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004681u, 124, 643, 771, 687},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004682u, 124, 508, 771, 552},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004686u, 124, 688, 771, 732},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004687u, 124, 733, 771, 777},
-    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004688u, 124, 778, 771, 822},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x00454Cu, 124, 508, 771, 552},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x00454Fu, 124, 598, 771, 642},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004680u, 124, 643, 771, 687},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004681u, 124, 688, 771, 732},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004682u, 124, 553, 771, 597},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004686u, 124, 733, 771, 777},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004687u, 124, 778, 771, 822},
+    {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004688u, 124, 823, 771, 867},
     {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
     {FLOW_SETTINGS_ACE, 1, 1280, 720, 100, 0x004548u, 124, 373, 771, 417},
     {FLOW_SETTINGS_ACE, 1, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
@@ -12095,16 +14053,16 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x60000021u, 210, 60, 750, 486},
     {FLOW_DEVLOG, -1, 960, 540, 100, 0x004704u, 164, 440, 329, 473},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004543u, 93, 304, 578, 337},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004544u, 93, 642, 578, 675},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004544u, 93, 675, 578, 708},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004547u, 93, 338, 578, 371},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x00454Cu, 93, 372, 578, 405},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x00454Fu, 93, 439, 578, 472},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004680u, 93, 473, 578, 506},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004681u, 93, 507, 578, 540},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004682u, 93, 405, 578, 438},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004686u, 93, 540, 578, 573},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004687u, 93, 574, 578, 607},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004688u, 93, 608, 578, 641},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x00454Cu, 93, 405, 578, 438},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x00454Fu, 93, 473, 578, 506},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004680u, 93, 507, 578, 540},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004681u, 93, 540, 578, 573},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004682u, 93, 439, 578, 472},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004686u, 93, 574, 578, 607},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004687u, 93, 608, 578, 641},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004688u, 93, 642, 578, 675},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x60000021u, 60, 69, 900, 477},
     {FLOW_SETTINGS_ACE, 1, 960, 540, 100, 0x004548u, 93, 304, 578, 337},
     {FLOW_SETTINGS_ACE, 1, 960, 540, 100, 0x60000021u, 60, 69, 900, 477},
@@ -12148,16 +14106,16 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_PAGE_CHEATS, -1, 960, 540, 150, 0x60000021u, 210, 60, 750, 486},
     {FLOW_DEVLOG, -1, 960, 540, 150, 0x004704u, 188, 440, 419, 473},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004543u, 93, 337, 629, 375},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004544u, 93, 720, 629, 757},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004544u, 93, 758, 629, 795},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004547u, 93, 375, 629, 413},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x00454Cu, 93, 414, 629, 451},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x00454Fu, 93, 490, 629, 528},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004680u, 93, 528, 629, 566},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004681u, 93, 567, 629, 604},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004682u, 93, 452, 629, 489},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004686u, 93, 605, 629, 642},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004687u, 93, 643, 629, 681},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004688u, 93, 681, 629, 719},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x00454Cu, 93, 452, 629, 489},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x00454Fu, 93, 528, 629, 566},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004680u, 93, 567, 629, 604},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004681u, 93, 605, 629, 642},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004682u, 93, 490, 629, 528},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004686u, 93, 643, 629, 681},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004687u, 93, 681, 629, 719},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004688u, 93, 720, 629, 757},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x60000021u, 60, 61, 900, 485},
     {FLOW_SETTINGS_ACE, 1, 960, 540, 150, 0x004548u, 93, 337, 629, 375},
     {FLOW_SETTINGS_ACE, 1, 960, 540, 150, 0x60000021u, 60, 61, 900, 485},
@@ -12201,16 +14159,16 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x60000021u, 140, 40, 500, 444},
     {FLOW_DEVLOG, -1, 640, 480, 150, 0x004704u, 127, 413, 283, 435},
     {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004543u, 62, 234, 425, 259},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004544u, 62, 489, 425, 514},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004544u, 62, 514, 425, 539},
     {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004547u, 62, 259, 425, 284},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x00454Cu, 62, 285, 425, 310},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x00454Fu, 62, 336, 425, 361},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004680u, 62, 361, 425, 386},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004681u, 62, 387, 425, 412},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004682u, 62, 310, 425, 335},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004686u, 62, 412, 425, 437},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004687u, 62, 438, 425, 463},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004688u, 62, 463, 425, 488},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x00454Cu, 62, 310, 425, 335},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x00454Fu, 62, 361, 425, 386},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004680u, 62, 387, 425, 412},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004681u, 62, 412, 425, 437},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004682u, 62, 336, 425, 361},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004686u, 62, 438, 425, 463},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004687u, 62, 463, 425, 488},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004688u, 62, 489, 425, 514},
     {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x60000021u, 40, 50, 600, 434},
     {FLOW_SETTINGS_ACE, 1, 640, 480, 150, 0x004548u, 62, 234, 425, 259},
     {FLOW_SETTINGS_ACE, 1, 640, 480, 150, 0x60000021u, 40, 50, 600, 434},
@@ -12405,6 +14363,7 @@ static void test_settings_main_page_keeps_its_shape(void) {
         test_settings_main_rows_stay_level(sizes[i].w, sizes[i].h, sizes[i].pct);
         test_settings_switch_held_press(sizes[i].w, sizes[i].h, sizes[i].pct, false);
         test_settings_switch_held_press(sizes[i].w, sizes[i].h, sizes[i].pct, true);
+        test_settings_switch_slides(sizes[i].w, sizes[i].h, sizes[i].pct);
     }
     /* The smallest window at the design text size: its cards open whole and the page buttons
        scroll into view, as on main; Left and Right keep to the row beside all the same. */
@@ -12417,9 +14376,11 @@ static void test_settings_main_page_keeps_its_shape(void) {
     }
     test_settings_main_walk_back_keeps_the_row(960, 540, 100);
     test_settings_switch_held_cue(960, 540, 100);
+    g_flow_title_ace_mode_in_card = true;
     test_switch_pages_keep_main_rows();
     test_title_ace_row_keeps_its_order();
     test_title_ace_vertical_wrap();
+    g_flow_title_ace_mode_in_card = false;
 }
 
 /* The build card borrows its four lines from the session's output ring, each with the mark
@@ -14139,6 +16100,11 @@ static void test_stalled_game_offers_stop_once(void) {
     CHECK(stops == 1u, "a stalled game's page offers STOP GAME once");
     CHECK(strstr(dump, "KEEP WAITING") != NULL, "the stall card keeps Keep waiting");
     CHECK(strstr(dump, "hasn't drawn anything new") != NULL, "a no-new-frames card says so");
+    /* #4885: this Stop game stops at once, with no question, so the card says what it costs.
+       Failing before: the cost was first read on the card after the stop. */
+    CHECK(strstr(dump, "Stopping it loses") != NULL &&
+              strstr(dump, "anything since its last save.") != NULL,
+          "a no-new-frames card says what Stop game loses");
     /* #308: frames keep coming but show nothing: the same card, worded for a black screen. */
     model.stalled_game_dark_picture = true;
     for (int frame = 0; frame < 2; ++frame) {
@@ -14148,6 +16114,9 @@ static void test_stalled_game_offers_stop_once(void) {
     }
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "only a black screen") != NULL, "a dark-picture card names the black screen");
+    CHECK(strstr(dump, "Stopping it loses") != NULL &&
+              strstr(dump, "anything since its last save.") != NULL,
+          "a dark-picture card says what Stop game loses");
     CHECK(strstr(dump, "hasn't drawn anything new") == NULL, "a dark-picture card drops the no-frames text");
     CHECK(strstr(dump, "KEEP WAITING") != NULL, "the dark-picture card keeps Keep waiting");
     model.stalled_game_dark_picture = false;
@@ -14262,6 +16231,98 @@ static void test_title_enhancement_card(void) {
     CHECK(strstr(dump, "Its enhancement package is missing. Turn it off") != NULL,
           "a saved switch without its package says why and how to get the original game");
     nk_ui_destroy(ui);
+}
+
+/* #4320 (the owner, 2026-12-11): a game nothing is known about has no What to expect card;
+   one plain line right under the action row says there are no test results and the game may
+   not start, whatever its package state and host. Words, known issues or a tier alone each
+   keep the card and drop the line, and a running game is not told that it may not start. */
+static void test_title_unknown_game_has_no_expect_card(void) {
+    static const struct {
+        const char *name;
+        PlayerUiTier tier;
+        const char *expect;
+        const char *known_issues;
+        bool known;
+    } cases[] = {
+        {"nothing", PLAYER_UI_TIER_NONE, NULL, NULL, false},
+        {"empty words", PLAYER_UI_TIER_NONE, "", "", false},
+        {"words only", PLAYER_UI_TIER_NONE, "Starts a synthetic stage.", "", true},
+        {"issues only", PLAYER_UI_TIER_NONE, NULL, "Known issues: no synthetic sound.", true},
+        {"tier only", PLAYER_UI_TIER_IN_GAME, NULL, NULL, true},
+    };
+    const NkUiId card_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000005u);
+    const NkUiId line_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00002Bu);
+    const NkUiId folder_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x0000D6u);
+    const char *line = NK_UI_EN_TITLE_COMPATIBILITY_NO_RESULTS;
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        for (int state = PLAYER_UI_PACKAGE_MISSING; state <= PLAYER_UI_PACKAGE_RUNNING; ++state) {
+            for (int android = 0; android < 2; ++android) {
+                const bool wanted = !cases[i].known && state != PLAYER_UI_PACKAGE_RUNNING;
+                PlayerUiTitle title = k_titles[0];
+                PlayerUiTitleModel model;
+                const NkUiDrawList *draw;
+                char what[256];
+                bool card = false;
+                int back_bottom = -1;
+                int line_top = -1;
+                int folder_top = -1;
+                NkUi *ui = screen_ui_create(&config);
+                CHECK(ui != NULL, "unknown-game title ui created");
+                if (ui == NULL) continue;
+                set_test_viewport(ui, 1280, 800);
+                title.compatibility_tier = cases[i].tier;
+                title.compatibility_expect = cases[i].expect;
+                title.compatibility_known_issues = cases[i].known_issues;
+                title.compatibility_category = NULL;
+                title.package_state = (PlayerUiPackageState)state;
+                if (state == PLAYER_UI_PACKAGE_RUNNING) {
+                    title.primary_action_label = "STOP GAME";
+                    title.primary_action = PLAYER_UI_PRIMARY_STOP_GAME;
+                }
+                memset(&model, 0, sizeof(model));
+                model.title = &title;
+                model.logical_width = 1280.0f;
+                model.logical_height = 800.0f;
+                if (android) {
+                    model.host = NK_HOST_ANDROID;
+                    model.inbox_folder = "Android/data/synthetic/package-import/";
+                }
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_title(ui, &model);
+                draw = end_frame(ui);
+                for (uint32_t c = 0u; draw != NULL && c < draw->ncmd; ++c) {
+                    const NkUiDrawCmd *cmd = &draw->cmd[c];
+                    if (!command_shows(cmd)) continue;
+                    if (cmd->element_id == card_id) card = true;
+                    if (cmd->element_id == PLAYER_UI_ID_TITLE_BACK && cmd->bounds[3] > back_bottom) {
+                        back_bottom = cmd->bounds[3];
+                    }
+                    if (cmd->element_id == line_id) line_top = cmd->bounds[1];
+                    if (cmd->element_id == folder_id && folder_top < 0) {
+                        folder_top = cmd->bounds[1];
+                    }
+                }
+                (void)snprintf(what, sizeof(what),
+                               "%s, package state %d, %s: the What to expect card shows only when "
+                               "something is known, and the no-results line right under the action "
+                               "row only when nothing is and the game is not running",
+                               cases[i].name, state, android ? "Android" : "PC");
+                CHECK(draw != NULL, "draw the unknown-game title");
+                CHECK(card == cases[i].known, what);
+                CHECK(draw != NULL && draw_shows_whole(draw, line, 1280, 800) == wanted, what);
+                if (wanted) {
+                    CHECK(back_bottom > 0 && line_top >= back_bottom && line_top - back_bottom <= 48 &&
+                              (android ? folder_top > line_top : folder_top < 0),
+                          what);
+                }
+                nk_ui_destroy(ui);
+            }
+        }
+    }
 }
 
 static void test_title_with_a_running_game(void) {
@@ -14562,7 +16623,7 @@ static void test_remove_from_library(void) {
               strstr(dump, "Disc files Nakagawa copied") != NULL &&
               strstr(dump, "40.0 MB") != NULL,
           "the dialog lists each item with its size");
-    CHECK(strstr(dump, "LISTED FILE SIZE: 43.5 MB") != NULL, "the dialog totals the files listed");
+    CHECK(strstr(dump, "FREES 43.5 MB") != NULL, "the dialog totals the files listed");
     CHECK(dump_says(dump, disc_warning),
           "the dialog warns to back up disc images before removing the game");
     CHECK(strstr(dump, "Your saves stay.") != NULL &&
@@ -14610,15 +16671,15 @@ static void test_remove_from_library(void) {
           "the disc-image backup warning still shows with the disc copy box ticked");
     /* Audit F-7ec512c1: the ticked disc copy (5.0 MB) is freed too, so the total counts
        it. Failing-before: the total stayed at the built files' 43.5 MB. */
-    CHECK(strstr(dump, "LISTED FILE SIZE: 48.5 MB") != NULL &&
-              strstr(dump, "LISTED FILE SIZE: 43.5 MB") == NULL,
+    CHECK(strstr(dump, "FREES 48.5 MB") != NULL &&
+              strstr(dump, "FREES 43.5 MB") == NULL,
           "the total counts the ticked disc copy");
     remove.item_count = 0u;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
     (void)nk_ui_end(ui);
     (void)nk_ui_dump(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "LISTED FILE SIZE: 5.0 MB") != NULL,
+    CHECK(strstr(dump, "FREES 5.0 MB") != NULL,
           "with nothing built, the listed size still includes the selected disc copy");
     remove.item_count = sizeof(items) / sizeof(items[0]);
     action = activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove);
@@ -15779,6 +17840,55 @@ static PlayerUiAction activate_cheats_button(NkUiId id, const PlayerUiCheatsMode
     (void)end_frame(ui);
     nk_ui_destroy(ui);
     return result;
+}
+
+/* #5338: the next page of cheats reuses the rows' ids. Each switch there is at its own cheat's
+   end in the first frame, and a cheat switched on that page still slides. */
+static void test_cheats_page_turn_slides_nothing(void) {
+    PlayerUiCheatsRow rows[2][PLAYER_UI_CHEATS_ROW_CAP];
+    NkUiConfig config = {0};
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiCheatsModel cheats = {0};
+    const NkUiDrawList *draw;
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the Cheats pages");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (size_t i = 0u; i < PLAYER_UI_CHEATS_ROW_CAP; ++i) {
+        const bool on = i % 2u == 0u;
+        rows[0][i] = (PlayerUiCheatsRow){"Synthetic cheat", on ? "On" : "Off", NULL, on, true};
+        rows[1][i] = (PlayerUiCheatsRow){"Synthetic cheat", on ? "Off" : "On", NULL, !on, true};
+    }
+    cheats.title = "Synthetic Untested Fixture";
+    cheats.switch_on = true;
+    cheats.row_count = PLAYER_UI_CHEATS_ROW_CAP;
+    cheats.total = 2u * PLAYER_UI_CHEATS_ROW_CAP;
+    cheats.logical_width = 1280.0f;
+    cheats.logical_height = 800.0f;
+    for (size_t page = 0u; page < 3u; ++page) {   /* the first page, Next, Previous */
+        cheats.rows = rows[page % 2u];
+        cheats.first_row = page % 2u * PLAYER_UI_CHEATS_ROW_CAP;
+        nk_ui_begin(ui, 1.0 + (double)page);
+        (void)player_ui_screen_cheats(ui, &cheats);
+        draw = end_frame(ui);
+        for (size_t i = 0u; i < PLAYER_UI_CHEATS_ROW_CAP; ++i) {
+            check_switch(draw, (NkUiId)(PLAYER_UI_ID_CHEATS_ROW_BASE + (NkUiId)i), cheats.rows[i].on, false,
+                         nk_ui_density(ui));
+        }
+        /* The first frame of the page can move the focus ring, so motion is asked a frame later. */
+        nk_ui_begin(ui, 1.5 + (double)page);
+        (void)player_ui_screen_cheats(ui, &cheats);
+        (void)end_frame(ui);
+        CHECK(!nk_ui_in_motion(ui), "a turned page rests");
+    }
+    rows[0][0].on = false;
+    nk_ui_begin(ui, 4.0);
+    (void)player_ui_screen_cheats(ui, &cheats);
+    (void)end_frame(ui);
+    CHECK(nk_ui_in_motion(ui), "a cheat switched on its page slides");
+    nk_ui_destroy(ui);
 }
 
 static unsigned cheats_op(PlayerUiAction action) {
@@ -17331,16 +19441,16 @@ static void test_host_words_on_android(void) {
                                                                &library.columns);
     (void)library_frame_dump(ui, &library, NULL);
     frame = library_frame_dump(ui, &library, NULL);
-    CHECK(strstr(frame, "ready to play on this device.") != NULL &&
-              strstr(frame, "Or drop an .iso onto this window.") != NULL &&
+    CHECK(strstr(frame, "play on this device.") != NULL &&
+              strstr(frame, "Or drop a disc image onto this window.") != NULL &&
               strstr(frame, "\"TEST THIS PC\"") != NULL,
           "a PC's empty library shows its setup help, offers the drop and Test this PC");
     library.host = NK_HOST_ANDROID;
     (void)library_frame_dump(ui, &library, NULL);
     frame = library_frame_dump(ui, &library, NULL);
-    CHECK(strstr(frame, "ready to play on this device.") != NULL &&
+    CHECK(strstr(frame, "play on this device.") != NULL &&
               strstr(frame, "this PC") == NULL && strstr(frame, "THIS PC") == NULL &&
-              strstr(frame, "drop an .iso") == NULL && strstr(frame, "this window") == NULL &&
+              strstr(frame, "drop a disc image") == NULL && strstr(frame, "this window") == NULL &&
               strstr(frame, "\"TEST THIS DEVICE\"") != NULL,
           "on Android the empty library says this device and offers no drop");
 
@@ -17356,7 +19466,7 @@ static void test_host_words_on_android(void) {
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
         CHECK(strstr(dump, "this PC") == NULL && strstr(dump, "A PC ") == NULL &&
-                  strstr(dump, "this window") == NULL && strstr(dump, "drop an") == NULL,
+                  strstr(dump, "this window") == NULL && strstr(dump, "drop one") == NULL,
               "on Android the wizard never says this PC, a PC or this window");
         if (step == 0) {
             CHECK(strstr(dump, "copies its files to this device.") != NULL &&
@@ -17384,7 +19494,7 @@ static void test_host_words_on_android(void) {
         } else {
             CHECK(step == 0 ? strstr(dump, "Your games stay on this PC.") != NULL &&
                                   strstr(dump, "Keyboard and mouse, or a controller") != NULL
-                            : strstr(dump, "or drop an .iso file onto this window.") != NULL,
+                            : strstr(dump, "or drop one onto this window.") != NULL,
                   "a PC's wizard keeps its words");
         }
     }
@@ -17885,8 +19995,9 @@ static void test_nickname_keyboard(void) {
                   dump_flow_case(FLOW_NICKNAME_REFUSED, dump, sizeof(dump)) &&
                   strstr(dump, "Use 1 to 32 letters.") != NULL &&
                   strstr(dump, "count more.") != NULL &&
-                  strstr(dump, "A nickname is 1 to 32 bytes") == NULL,
-              "a refused nickname shows the short refusal sentence");
+                  strstr(dump, "A nickname is 1 to 32 bytes") == NULL &&
+                  strstr(dump, "3 / 32 bytes") != NULL,
+              "a nickname of spaces alone is refused with the short refusal sentence");
         CHECK(dump_flow_case(FLOW_NICKNAME_FIRST, dump, sizeof(dump)) &&
                   strstr(dump, "Use 1 to 32 letters") == NULL,
               "the first-launch nickname prompt shows no refusal before one happens");
@@ -18072,6 +20183,9 @@ static size_t test_display_home(const char *in, char *out, size_t out_size) {
 /* One Settings > Updates frame at `step`, with the folder or error message given,
    drawn by a context that applies test_display_home. data_folder and portable say
    where this copy keeps its data when a new version would not find it (#4583). */
+/* A host with Download and no Install (Linux, #5102): the model of the next page drawn. */
+static bool g_update_page_download_only;
+
 static bool dump_update_page_data(PlayerUiUpdateStep step, const char *folder, const char *message,
                                   const char *data_folder, bool portable, char *dump, size_t cap) {
     NkUiConfig config;
@@ -18097,6 +20211,15 @@ static bool dump_update_page_data(PlayerUiUpdateStep step, const char *folder, c
     settings.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
     settings.update_error_title = "Couldn't install the update";
     settings.update_error_message = message;
+    if (g_update_page_download_only) {
+        settings.update_download_only = true;
+        settings.update_has_zip = true;
+        settings.update_can_download = true;
+        settings.update_zip_name = "nakagawa-recomp-0.0.6-linux-x64.tar.gz";
+        settings.update_zip_bytes = 284758051ull;
+        settings.update_page_url =
+            "https://github.com/Jstar269/nakagawa-recomp/releases/tag/v0.0.6";
+    }
     settings.logical_width = 1280.0f;
     settings.logical_height = 800.0f;
     for (int frame = 0; frame < 2; ++frame) {
@@ -18243,6 +20366,46 @@ static void test_update_page_shows_a_long_data_folder_whole(void) {
                              : "a long data folder is whole after Install");
         }
     }
+}
+
+/* #5102: where Download works and Install is not built (Linux), the page offers the
+   download, then the folder that holds the checked file, and never Install: no Install
+   button, no step that needs one, and nothing that names Windows, a ZIP or an .exe.
+   Failing-before: the page had one text for every host, so a downloaded update offered
+   Install and told a portable copy to make a portable.txt in a bin folder. */
+static void test_update_page_without_install(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char folder[] = "/opt/games/nakagawa/data/downloads";
+    static const char data[] = "/opt/games/nakagawa/data";
+    /* A button's label is drawn in capitals. */
+    static const char *const windows_words[] = {
+        "Install", "INSTALL", "Windows", "ZIP", ".exe", "portable.txt", "bin folder", "Setup"
+    };
+    g_update_page_download_only = true;
+    for (int portable = 0; portable < 2; ++portable) {
+        bool ok = dump_update_page_data(PLAYER_UI_UPDATE_AVAILABLE, folder, NULL,
+                                        portable ? data : NULL, portable != 0, dump, sizeof(dump));
+        for (size_t i = 0u; ok && i < sizeof(windows_words) / sizeof(windows_words[0]); ++i) {
+            ok = strstr(dump, windows_words[i]) == NULL;
+        }
+        CHECK(ok && strstr(dump, "\"DOWNLOAD\"") != NULL && strstr(dump, "linux-x64.tar.gz") != NULL &&
+                  strstr(dump, "unpack") != NULL,
+              "download only: the newer version offers Download and says nothing is installed");
+        ok = dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL,
+                                   portable ? data : NULL, portable != 0, dump, sizeof(dump));
+        for (size_t i = 0u; ok && i < sizeof(windows_words) / sizeof(windows_words[0]); ++i) {
+            ok = strstr(dump, windows_words[i]) == NULL;
+        }
+        CHECK(ok && strstr(dump, "\"OPEN FOLDER\"") != NULL && strstr(dump, "Unpack") != NULL &&
+                  strstr(dump, "downloads") != NULL,
+              "download only: the checked file's folder is the next step, with no Install");
+    }
+    g_update_page_download_only = false;
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, NULL, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "\"INSTALL\"") != NULL && strstr(dump, "Install") != NULL &&
+              strstr(dump, "unpacks it") != NULL,
+          "where Install is built, the downloaded update still offers it");
 }
 
 /* Audit 2026-11-17: the Updates page names the update's folder whole, shows
@@ -18394,7 +20557,9 @@ static bool dump_text_says(const char *dump, const char *sentence) {
 }
 
 /* Button text in draw order is the golden for each confirmation. The
-   second page action cancels without answering a launch or update prompt. */
+   second page action cancels without answering a launch or update prompt. With
+   another old version offered, the main button that queues each game's current
+   version says so rather than "Rebuild all" (#5053). */
 static void test_rebuild_choice_goldens(void) {
     static const struct {
         PlayerUiRebuildOp origin;
@@ -18404,9 +20569,11 @@ static void test_rebuild_choice_goldens(void) {
         const char *with_others;
     } goldens[] = {
         {PLAYER_UI_REBUILD_NONE, PLAYER_UI_REBUILD_ALL, PLAYER_UI_REBUILD_LATER,
-         "REBUILD ALL LATER", "REBUILD ALL LATER REBUILD EVERY OLD VERSION OF THESE GAMES"},
+         "REBUILD ALL LATER",
+         "REBUILD CURRENT VERSIONS LATER REBUILD EVERY OLD VERSION OF THESE GAMES"},
         {PLAYER_UI_REBUILD_ALL, PLAYER_UI_REBUILD_ALL, PLAYER_UI_REBUILD_NONE,
-         "REBUILD ALL CANCEL", "REBUILD ALL CANCEL REBUILD EVERY OLD VERSION OF THESE GAMES"},
+         "REBUILD ALL CANCEL",
+         "REBUILD CURRENT VERSIONS CANCEL REBUILD EVERY OLD VERSION OF THESE GAMES"},
         {PLAYER_UI_REBUILD_NONE, PLAYER_UI_REBUILD_NOW, PLAYER_UI_REBUILD_PLAY_ANYWAY,
          "REBUILD NOW PLAY ANYWAY", "REBUILD NOW PLAY ANYWAY REBUILD ALL OLD VERSIONS"},
         {PLAYER_UI_REBUILD_TITLE, PLAYER_UI_REBUILD_TITLE, PLAYER_UI_REBUILD_NONE,
@@ -18437,9 +20604,12 @@ static void test_rebuild_choice_goldens(void) {
                 (void)end_frame(ui);
             }
             (void)dump_frame(ui, dump, sizeof(dump));
-            CHECK(dump_text_says(dump, goldens[i].buttons) &&
-                  dump_text_says(dump, goldens[i].with_others) == model.offer_others,
+            CHECK(model.offer_others ? dump_text_says(dump, goldens[i].with_others)
+                                     : dump_text_says(dump, goldens[i].buttons) &&
+                                           !dump_text_says(dump, goldens[i].with_others),
                   "the confirmation offers extra packages only when another build is old");
+            CHECK(!model.offer_others || strstr(dump, "\"REBUILD ALL\"") == NULL,
+                  "with another old version offered, no button says Rebuild all");
             CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_REBUILD_PRIMARY, "extra packages are opt-in");
             nk_ui_destroy(ui);
             PlayerUiAction primary = activate_rebuild_button(PLAYER_UI_ID_REBUILD_PRIMARY, &model);
@@ -18743,6 +20913,29 @@ static void test_page_scroll_bar(void) {
                 CHECK(draw != NULL, "scrolled settings frame succeeds");
                 CHECK(nk_ui_focused(ui) != thumb_id, "scroll bar thumb is not focusable");
                 if (draw != NULL) {
+                    /* #5006: at the end, the bottom action row (Done through Factory reset)
+                       sits whole in the body, above the prompt bar. */
+                    static const NkUiId k_bottom_row[] = {
+                        PLAYER_UI_ID_SETTINGS_DONE, PLAYER_UI_ID_SETTINGS_ONLINE,
+                        PLAYER_UI_ID_SETTINGS_NOTICES, PLAYER_UI_ID_SETTINGS_BUILD_CACHE,
+                        PLAYER_UI_ID_SETTINGS_FONTS, PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT,
+                        PLAYER_UI_ID_SETTINGS_OPEN_DATA_FOLDER, PLAYER_UI_ID_SETTINGS_OPEN_LOGS,
+                        PLAYER_UI_ID_SETTINGS_FACTORY_RESET
+                    };
+                    bool row_whole = true;
+                    for (size_t b = 0u; b < sizeof(k_bottom_row) / sizeof(k_bottom_row[0]); ++b) {
+                        NkUiRect button;
+                        if (!nk_ui_element_rect(ui, k_bottom_row[b], &button) ||
+                            button.y < body.y - 0.5f ||
+                            button.y + button.h > body.y + body.h + 0.5f ||
+                            button.y + button.h > prompts.y + 0.5f) {
+                            row_whole = false;
+                        }
+                    }
+                    CHECK(row_whole, "after scrolling to the end, the bottom action row sits "
+                                     "whole in the body, above the prompt bar");
+                }
+                if (draw != NULL) {
                     bool has_end = draw_list_rect_for_id(draw, thumb_id, thumb_end);
                     CHECK(has_end, "scroll bar thumb still drawn after scrolling to end");
                     if (has_end) {
@@ -18765,6 +20958,117 @@ static void test_page_scroll_bar(void) {
             }
         }
         nk_ui_destroy(ui);
+    }
+    /* #5006: the other pages that opt in draw the bar exactly when their body scrolls,
+       and the Settings lists that draw their own bar (the Enhancements list, the Online
+       play servers, a notice's text) get no second one. */
+    {
+        static const struct { FlowCase which; NkUiId body; int w, h, pct; bool scrolls; } pages[] = {
+            {FLOW_PAGE_TITLE_TALL, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), 960, 540, 150, true},
+            {FLOW_PAGE_TITLE, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), 1280, 720, 100, false},
+            {FLOW_PAGE_LIBRARY, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000020u), 1280, 720, 100,
+             false},
+            {FLOW_PAGE_ABOUT, k_about_body, 960, 540, 150, true}
+        };
+        static const struct { FlowCase which; NkUiId list; } lists[] = {
+            {FLOW_SETTINGS_ACE, ENHANCED_TEST_LIST_ID(0)},
+            {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, ONLINE_PLAY_TEST_LIST}
+        };
+        const NkUiId doc_box = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x002001u);
+        int box[4];
+        for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+            NkUi *ui = NULL;
+            NkUiScrollState state;
+            const NkUiDrawList *draw;
+            bool scrolls;
+            g_flow_text_size_pct = pages[p].pct;
+            draw = flow_case_layout(pages[p].which, pages[p].w, pages[p].h, &ui);
+            scrolls = ui != NULL && nk_ui_scroll_state(ui, pages[p].body, &state) &&
+                      state.max_offset > 0.5f;
+            CHECK(scrolls == pages[p].scrolls, "the page scrolls at this size, or fits");
+            CHECK(draw_list_rect_for_id(draw, nk_ui_child_id(pages[p].body, k_thumb_part), box) ==
+                      scrolls,
+                  "an opted-in page draws its scroll bar exactly when its body scrolls");
+            nk_ui_destroy(ui);
+        }
+        g_flow_text_size_pct = 100;
+        {
+            /* Love All opts in too; its credits are longer than any window. */
+            const NkUiId credits_list = player_ui_love_all_list_id();
+            PlayerUiLoveAllModel credits = {1280.0f, 720.0f, false, 0.0f};
+            NkUiConfig config;
+            NkUiScrollState state;
+            const NkUiDrawList *draw = NULL;
+            NkUi *ui;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "Love All ui created");
+            if (ui != NULL) {
+                set_test_viewport(ui, 1280, 720);
+                for (int frame = 0; frame < 3; ++frame) {
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_love_all(ui, &credits);
+                    draw = end_frame(ui);
+                }
+                CHECK(nk_ui_scroll_state(ui, credits_list, &state) && state.max_offset > 0.5f &&
+                          draw_list_rect_for_id(draw, nk_ui_child_id(credits_list, k_thumb_part),
+                                                box),
+                      "Love All draws its scroll bar while its credits scroll");
+                nk_ui_destroy(ui);
+            }
+        }
+        for (size_t l = 0u; l < sizeof(lists) / sizeof(lists[0]); ++l) {
+            NkUi *ui = NULL;
+            NkUiScrollState state;
+            const NkUiDrawList *draw = flow_case_layout(lists[l].which, 1280, 720, &ui);
+            CHECK(ui != NULL && nk_ui_scroll_state(ui, lists[l].list, &state) &&
+                      state.max_offset > 0.5f,
+                  "the Settings list scrolls at 1280 x 720");
+            CHECK(!draw_list_rect_for_id(draw, nk_ui_child_id(lists[l].list, k_thumb_part), box) &&
+                      !draw_list_rect_for_id(draw, nk_ui_child_id(lists[l].list, k_track_part), box),
+                  "a Settings list with its own scroll bar gets no second one");
+            nk_ui_destroy(ui);
+        }
+        {
+            const char *lines[60];
+            char filler[60][32];
+            NkUiConfig config;
+            NkUiViewport viewport = {1280, 720, 1.0f, 100, 100, 0.0f, 0.0f};
+            PlayerUiSettingsModel model;
+            NkUiScrollState state;
+            const NkUiDrawList *draw = NULL;
+            NkUi *ui;
+            for (size_t i = 0u; i < 60u; ++i) {
+                (void)snprintf(filler[i], sizeof(filler[i]), "Notice line %02zu", i);
+                lines[i] = filler[i];
+            }
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "notice text ui created");
+            if (ui != NULL) {
+                nk_ui_set_viewport(ui, &viewport);
+                memset(&model, 0, sizeof(model));
+                model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+                model.license_doc_kind = PLAYER_UI_LICENSE_DOC_LICENSE;
+                model.license_doc_lines = lines;
+                model.license_doc_line_count = 60u;
+                model.logical_width = 1280.0f;
+                model.logical_height = 720.0f;
+                for (int frame = 0; frame < 3; ++frame) {
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_settings(ui, &model);
+                    draw = end_frame(ui);
+                }
+                CHECK(nk_ui_scroll_state(ui, doc_box, &state) && state.max_offset > 0.5f,
+                      "a long notice's text scrolls");
+                CHECK(!draw_list_rect_for_id(draw, nk_ui_child_id(doc_box, k_thumb_part), box) &&
+                          !draw_list_rect_for_id(draw, nk_ui_child_id(doc_box, k_track_part), box),
+                      "a notice's text, with its own scroll bar, gets no second one");
+                nk_ui_destroy(ui);
+            }
+        }
     }
     /* A page that fits at 1280 x 720 (100 % text) draws no scroll bar. */
     {
@@ -18812,6 +21116,10 @@ int main(int argc, char **argv) {
     test_refresh_advice_classifier();
     test_error_details_fit_the_minimum_window();
     test_error_card_keeps_a_long_reason();
+    test_error_card_sentence_keeps_a_long_path();
+    test_error_card_details_take_the_room();
+    test_error_card_focus_ring_settles();
+    test_error_card_hint_shows_whole();
     test_every_screen_fits_the_window();
     test_tall_title_page_scrolls();
     test_page_scroll_bar();
@@ -18820,6 +21128,7 @@ int main(int argc, char **argv) {
     test_enhanced_rows_stay_put();
     test_enhanced_target_sizes();
     test_font_note_target_sizes();
+    test_font_note_right_neighbours();
     test_enhanced_selected_value_styles();
     test_enhanced_walk_at_every_text_size();
     test_enhanced_title_with_an_ellipsis();
@@ -18832,12 +21141,14 @@ int main(int argc, char **argv) {
     test_enhanced_page_fills_its_room();
     test_enhanced_row_with_nine_values();
     test_prompt_bar_stays_whole();
+    test_ace_offer_counts_only_when_seen();
     test_game_page_text_is_never_cut();
     test_online_play_text_is_never_cut();
     test_news_card();
     test_build_cache_moved_tools_folder_is_whole();
     test_online_play_picker_rows();
     test_online_play_picker_cut_row_click();
+    test_online_play_port_offset_walk();
     test_online_play_own_server_shown();
     test_online_play_list_heading_gaps();
     test_online_page_on_state_and_lead();
@@ -18849,12 +21160,19 @@ int main(int argc, char **argv) {
     test_disc_cards();
     test_input_guides();
     test_settings_pages();
+    test_settings_notice_on_every_page();
+    test_cheat_db_page_draws_its_status();
+    test_online_play_device_row_measures_its_own_name();
     test_display_settings_reach_the_design_system();
     test_accessibility_settings_reach_the_design_system();
     test_controller_and_developer_log_pages();
     test_controller_keyboard_page();
     test_controller_mouse_aim();
+    test_build_cache_up_down_reach_every_control();
     test_controller_touch_pad();
+    test_controller_rows_read_whole();
+    test_controller_long_binding_fits();
+    test_controller_live_input_reads_whole();
     test_controller_binding_glyphs();
     test_version_line();
     test_library_status();
@@ -18862,6 +21180,7 @@ int main(int argc, char **argv) {
     test_settings_main_page_keeps_its_shape();
     test_title_play_then_fonts();
     test_design_system_layout();
+    test_title_unknown_game_has_no_expect_card();
     test_title_with_a_running_game();
     test_title_enhancement_card();
     test_stalled_game_offers_stop_once();
@@ -18871,10 +21190,12 @@ int main(int argc, char **argv) {
     test_remove_from_library();
     test_saves_dialog();
     test_cheats_panel();
+    test_cheats_page_turn_slides_nothing();
     test_cheats_lead_bounds_the_file_name();
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();
     test_update_page_names_the_data_that_stays();
+    test_update_page_without_install();
     test_update_page_shows_a_long_data_folder_whole();
     test_wizard_refused_pick_is_not_chosen();
     test_add_to_steam_dialog();
@@ -18906,9 +21227,11 @@ int main(int argc, char **argv) {
     test_build_log_following_is_the_players();
     test_build_log_follows_again_at_the_end();
     test_build_bar_shows_compiled_parts();
+    test_up_shows_the_top_of_the_page();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();
+    test_shared_disc_id_image_labels();
     test_title_android_inbox_notice();
     test_library_centres_in_a_wide_window();
     test_library_sort_button();
@@ -18922,6 +21245,64 @@ int main(int argc, char **argv) {
     test_flow_bytes_unit_boundaries();
     test_texture_scaling_rows();
     test_ssaa_warning_rows();
+    /* Picture shape (#4966): shown only when Widescreen is on, and fits at 960x540 with 150% text. */
+    {
+        NkUiId shape_row = PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_WIDE_SHAPE);
+        EnhancedRowPlaces off_places, on_places;
+        memset(g_enhanced_value, 0, sizeof(g_enhanced_value));
+        g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
+        g_enhanced_mode_index = -1;
+        off_places = enhanced_row_places(FLOW_SETTINGS_ACE);
+        CHECK(off_places.name[2 + PLAYER_PART_WIDE_SHAPE][0] < 0,
+              "Picture shape row is hidden when Widescreen is off");
+        g_enhanced_value[PLAYER_PART_WIDE] = "On";
+        on_places = enhanced_row_places(FLOW_SETTINGS_ACE);
+        CHECK(on_places.name[2 + PLAYER_PART_WIDE_SHAPE][0] >= 0 &&
+                  on_places.name[2 + PLAYER_PART_WIDE_SHAPE][1] >
+                      on_places.name[2 + PLAYER_PART_WIDE][1],
+              "Picture shape row appears under Widescreen when Widescreen is on");
+        CHECK(enhanced_row_shows(FLOW_SETTINGS_ACE, shape_row, PLAYER_PART_WIDE_SHAPE,
+                                 "Picture shape", "Adaptive"),
+              "Picture shape row shows its exact label and default Adaptive");
+        /* 960x540 with 150% text: row and all four value boxes fit inside the window. */
+        {
+            NkUi *ui = NULL;
+            int saved_text_pct = g_flow_text_size_pct;
+            g_flow_text_size_pct = 150;
+            g_enhanced_focus_id = shape_row;
+            const NkUiDrawList *draw = flow_case_layout(FLOW_SETTINGS_ACE, 960, 540, &ui);
+            bool saw_label = false;
+            int box_hits = 0;
+            bool clipped = false;
+            for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                const NkUiDrawCmd *cmd = &draw->cmd[i];
+                if (cmd->kind == NK_UI_DRAW_TEXT &&
+                    cmd->element_id == nk_ui_child_id(shape_row, 2u)) {
+                    saw_label = true;
+                    if (cmd->bounds[0] < 0 || cmd->bounds[2] > 960 ||
+                        cmd->bounds[1] < 0 || cmd->bounds[3] > 540) {
+                        clipped = true;
+                    }
+                }
+                for (int c = 0; c < 4; ++c) {
+                    if (cmd->element_id == ENHANCED_TEST_CHOICE_ID(PLAYER_PART_WIDE_SHAPE, c) &&
+                        cmd->kind == NK_UI_DRAW_RECTANGLE) {
+                        ++box_hits;
+                        if (cmd->bounds[0] < 0 || cmd->bounds[2] > 960 ||
+                            cmd->bounds[1] < 0 || cmd->bounds[3] > 540) {
+                            clipped = true;
+                        }
+                    }
+                }
+            }
+            CHECK(saw_label && box_hits == 4 && !clipped,
+                  "Picture shape row and its four choices fit at 960x540 with 150% text");
+            if (ui != NULL) nk_ui_destroy(ui);
+            g_flow_text_size_pct = saved_text_pct;
+            g_enhanced_focus_id = 0u;
+        }
+        memset(g_enhanced_value, 0, sizeof(g_enhanced_value));
+    }
     CHECK(build_library_golden(library, sizeof(library), &library_size),
           "build Library screen dumps");
     CHECK(build_title_golden(title, sizeof(title), &title_size),

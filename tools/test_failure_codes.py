@@ -172,10 +172,12 @@ PLAYER_NOT_CODES = {
     "MOUSE_DOWN", "MOUSE_UP", "MOUSE_X1", "MOUSE_X1_DOWN", "MOUSE_X1_UP", "OPEN_FOLDER",
     "AC_BACK", "TOUCH_DOWN", "TOUCH_UP",
     "ASSERT_GAME_RUNNING", "DROP_BEGIN", "DROP_COMPLETE", "FOCUS_GAINED", "FOCUS_LOST",
-    "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET", "WINDOW_EXPOSED", "MODAL_EXPOSE",
-    "FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN",
+    "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET", "WINDOW_EXPOSED", "WINDOW_MINIMIZED",
+    "WINDOW_RESTORED", "MODAL_EXPOSE", "FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN",
+    "QUEUE_BEHIND_BUILD_CHECK", "SYNC_DURING_BUILD_CHECK",
     "DISPLAY_SCALE_CHANGED", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
-    "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD", "END_OTHER_PACKAGE_BUILD",
+    "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_F", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD",
+    "END_OTHER_PACKAGE_BUILD",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
     # one it removes from a release-bundle build's environment (#4199)
     "MSYS_PATH", "VK_SDK_PATH",
@@ -183,6 +185,9 @@ PLAYER_NOT_CODES = {
     # error code, which the Refresh notice replaces with its own text; neither reaches the problem report
     "COVER_ART_CLEAR_FAILED", "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "REDIRECT_REFUSED",
     "TOO_LARGE",
+    # Remove build tools with no download folder: a success the Settings notice words itself
+    # (#4798); it never reaches the problem report
+    "TOOLS_NOT_DOWNLOADED",
     # the bundled licence document the licence viewer opens (player_state.c); a file name, not a code
     "LICENSE",
     # single words. Keyboard keys, gamepad buttons and labels, and the UI test harness's tokens
@@ -930,6 +935,58 @@ def cmd_build_package():
                          "registered but no longer in the player")
 
 
+def _c_block_at(text: str, start: int) -> str:
+    """The braced block that opens at or after ``start``, braces included."""
+    open_brace = text.index("{", start)
+    depth = 0
+    for index in range(open_brace, len(text)):
+        depth += {"{": 1, "}": -1}.get(text[index], 0)
+        if depth == 0:
+            return text[open_brace:index + 1]
+    raise AssertionError("unbalanced block")
+
+
+def _registered_literals(text: str) -> set[str]:
+    return set(C_CODE.findall(text)) & set(REGISTRY["codes"])
+
+
+class EstablishedCauseTests(unittest.TestCase):
+    """#5217: a player card's code names what its branch established, and nothing more."""
+
+    def test_a_logs_folder_that_was_not_made_is_not_reported_as_a_full_disk(self) -> None:
+        # player_app_logs_dir fails when the folder's path or the folder itself cannot be made;
+        # nothing there measures free space, so DISK_FULL would name an unestablished cause.
+        sites = 0
+        for path in sorted((ROOT / "src" / "player").glob("*.c")):
+            text = path.read_text(encoding="utf-8")
+            for match in re.finditer(r"if \(!player_app_logs_dir\(", text):
+                sites += 1
+                with self.subTest(path=path.name, offset=match.start()):
+                    self.assertEqual(_registered_literals(_c_block_at(text, match.end())),
+                                     {"DATA_DIR_UNAVAILABLE"})
+        self.assertGreaterEqual(sites, 2, "the build and the build-tools download both check it")
+
+    def test_a_full_title_settings_table_has_its_own_code(self) -> None:
+        body = _c_function("src/player/player_state.c", "player_app_title_play_store")
+        self.assertEqual(_registered_literals(body), {"TITLE_SETTINGS_FULL"})
+
+    def test_a_title_missing_after_its_add_is_not_a_library_write_failure(self) -> None:
+        # Every branch of main.c that finds no title after its add either stops without a card
+        # or raises the lookup's own card; none raises a code of its own.
+        main = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        carded = 0
+        for match in re.finditer(
+                r"(\w+) = player_app_find_added_game\([^;]*\);\s*if \(\1 < 0\) \{", main):
+            branch = _c_block_at(main, match.end() - 1)
+            with self.subTest(offset=match.start()):
+                self.assertEqual(_registered_literals(branch), set())
+            carded += "player_app_set_added_title_missing_error(app);" in branch
+        self.assertEqual(carded, 1, "PLAY NOW after adding a disc raises the lookup's card")
+        helper = _c_function("src/player/player_state.c",
+                             "player_app_set_added_title_missing_error")
+        self.assertEqual(_registered_literals(helper), {"LIBRARY_TITLE_NOT_FOUND"})
+
+
 class LibraryTests(unittest.TestCase):
     def test_library_records_use_registered_codes(self) -> None:
         found: set[str] = set()
@@ -976,6 +1033,10 @@ class StopBoundaryTests(unittest.TestCase):
         display = re.findall(r'#define GUI_DISPLAY_UNSUPPORTED_BOUNDARY\s+"([a-z0-9-]+)"', gui)
         self.assertEqual(len(display), 1)
         names |= set(display)
+        # And no presenter able to open the window a launch needs (#5083).
+        window = re.findall(r'#define GUI_WINDOW_UNAVAILABLE_BOUNDARY\s+"([a-z0-9-]+)"', gui)
+        self.assertEqual(len(window), 1)
+        names |= set(window)
         prefixes = set(re.findall(r'"(unsupported-import-)"', hle))
         boundaries = REGISTRY["stop_boundaries"]
         self.assertEqual(names, set(boundaries["names"]))
@@ -1002,6 +1063,75 @@ class LiveCodeTests(unittest.TestCase):
         self.assertEqual(sorted(set(REGISTRY["codes"]) - quoted), [],
                          "move a code no emitter uses to \"retired\"")
 
+
+class DestinationConflictStepsTests(unittest.TestCase):
+    """The MIGRATION_DESTINATION_CONFLICT card points at its row, and the row's by-hand steps are
+    the ones the refusal-cards case in ``tests/native/test_player_state.c`` follows: the record
+    check, the new folder's name and the folders moved, in the row's order."""
+
+    TEST = (ROOT / "tests" / "native" / "test_player_state.c").read_text(encoding="utf-8")
+    CARD = (ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8")
+
+    @classmethod
+    def _row(cls) -> str:
+        rows = [line for line in DOC.splitlines()
+                if line.startswith("| `MIGRATION_DESTINATION_CONFLICT` |")]
+        assert len(rows) == 1, rows
+        return rows[0]
+
+    @classmethod
+    def _steps(cls) -> dict[int, str]:
+        parts = re.split(r"\((\d)\) ", cls._row())
+        return {int(number): text for number, text in zip(parts[1::2], parts[2::2], strict=True)}
+
+    def _c_string(self, name: str) -> str:
+        match = re.search(r'#define %s ("(?:[^"\\]|\\.)*")' % name, self.TEST)
+        self.assertIsNotNone(match, name)
+        assert match is not None
+        value = ast.literal_eval(match.group(1))
+        self.assertIsInstance(value, str, name)
+        assert isinstance(value, str)
+        return value
+
+    def test_the_card_names_the_row_and_keeps_only_the_old_folders(self) -> None:
+        match = re.search(r'#define NK_UI_EN_ERROR_SAVES_CONFLICT_MESSAGE ((?:"[^"]*"\s*)+)',
+                          self.CARD)
+        self.assertIsNotNone(match)
+        assert match is not None
+        card = "".join(re.findall(r'"([^"]*)"', match.group(1)))
+        self.assertIn("Leave your original save folders where they are", card)
+        self.assertIn("Copy details has the steps", card)
+        self.assertNotIn("docs/", card)
+        self.assertNotIn("already copied", card)
+        steps = re.search(r'#define NK_UI_EN_ERROR_SAVES_CONFLICT_STEPS ("[^"]*")', self.CARD)
+        self.assertIsNotNone(steps)
+        assert steps is not None
+        self.assertEqual('"docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT"', steps.group(1))
+        self.assertLess(len(card.encode("utf-8")), 512)  # ErrorState.message
+
+    def test_the_row_moves_exactly_what_the_native_test_moves(self) -> None:
+        steps = self._steps()
+        self.assertEqual(sorted(steps), [1, 2, 3, 4, 5, 6])
+        listed = re.search(r"memstick_by_hand_moves\[\] = \{(.*?)\};", self.TEST, re.S)
+        self.assertIsNotNone(listed)
+        assert listed is not None
+        moves = re.findall(r'"([^"]*)"', listed.group(1))
+        self.assertEqual(re.findall(r"`saves/([^`]+)`", steps[5]), moves)
+        self.assertIn("`%s`" % self._c_string("MEMSTICK_BY_HAND_STATE"), steps[3])
+        self.assertIn("`%s`" % self._c_string("MEMSTICK_BY_HAND_FOLDER"), steps[4])
+
+    def test_no_step_moves_without_a_copy_or_merges_two_folders(self) -> None:
+        steps = self._steps()
+        self.assertEqual(sorted(steps), [1, 2, 3, 4, 5, 6])
+        self.assertIn("Copy the whole `saves` folder into a new, empty folder", steps[2])
+        self.assertIn("keep that copy until your saves load", steps[2])
+        self.assertTrue(steps[5].startswith("With the copy from step 2 kept, move"))
+        self.assertIn("never use a folder that already exists", steps[4])
+        for number, text in steps.items():
+            if number != 5:
+                self.assertNotRegex(text, r"\b[Mm]ove (each|the|it|them)\b", number)
+        self.assertIn("delete nothing", self._row())
+        self.assertNotIn("any files already copied in place", self._row())
 
 if __name__ == "__main__":
     unittest.main()
