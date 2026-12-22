@@ -348,6 +348,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_TITLE_PACKAGE_RUNNING "Built and running. Stop the game to rebuild or change " "settings."
 #define NK_UI_EN_TITLE_PACKAGE_RUNNING_DEVICE "The game is running. Stop it to change settings."
 #define NK_UI_EN_TITLE_PACKAGE_NOT_READY "This game isn't built yet."
+#define NK_UI_EN_TITLE_WONT_BOOT_BUILD "This game doesn't start in Nakagawa yet. You can build it for testing, but that won't make it playable."
 #define NK_UI_EN_TITLE_ACHIEVEMENT_ROW_POINTS_FORMAT "%u"
 #define NK_UI_EN_TITLE_ACHIEVEMENT_UNTITLED "Untitled achievement"
 #define NK_UI_EN_TITLE_ACHIEVEMENT_NONE "No achievements this session"

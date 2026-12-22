@@ -60,6 +60,7 @@
 #define TITLE_ID_RENDER_PILL TITLE_ID(0x000073u)
 #define TITLE_ID_RENDER_TEXT TITLE_ID(0x000074u)
 #define TITLE_ID_LOCAL_PLAY TITLE_ID(0x000075u) /* Local play: this game hosts the room */
+#define TITLE_ID_WONT_BOOT_BUILD TITLE_ID(0x000076u)
 #define TITLE_ID_FONT_NOTE TITLE_ID(0x000078u)
 #define TITLE_ID_FONT_EYEBROW TITLE_ID(0x000079u)
 #define TITLE_ID_FONT_TEXT TITLE_ID(0x00007Au)
@@ -910,6 +911,13 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             if (model->local_play_line != NULL && model->local_play_line[0] != '\0') {
                 nk_ui_text_role(ui, TITLE_ID_LOCAL_PLAY, model->local_play_line, NK_UI_TYPE_BODY_S,
                                 theme->accent_dark);
+            }
+            /* Won't boot (#5355): building stays possible, so the page says right above the
+               build button that a build will not make the game playable. */
+            if (title->compatibility_tier == PLAYER_UI_TIER_WONT_BOOT &&
+                title->package_state == PLAYER_UI_PACKAGE_MISSING && !model->build_unavailable) {
+                nk_ui_text_role(ui, TITLE_ID_WONT_BOOT_BUILD, NK_UI_STR(TITLE_WONT_BOOT_BUILD),
+                                NK_UI_TYPE_BODY_S, theme->warning);
             }
             /* One action row on the column's left edge, every button the same
                52 px height; the focus ring may spill into the column gap. */

@@ -288,7 +288,7 @@ static const PlayerUiTitle k_titles[] = {
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
      NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Phase Five", "TEST00004", "Needs setup", "",
-     "Player launch stops at the package boundary.", "", NULL, "",
+     NK_UI_EN_ADAPTER_COMPAT_CANNOT_RUN, "", NULL, "",
      "", "", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_WONT_BOOT, true, false, false, false, false, false, false, "",
@@ -14929,8 +14929,7 @@ static int capture_screens(const char *directory) {
     }
     title.title = &setup_fixture;
     title.title_index = 4u;
-    setup_fixture.library_status_detail =
-        "Build the package for this PC before playing. It takes a few minutes.";
+    setup_fixture.library_status_detail = NK_UI_EN_TITLE_PACKAGE_NOT_READY;
     setup_fixture.input_note =
         "Nakagawa decrypts this game's program from your own disc, on this PC.";
     nk_ui_focus(ui, PLAYER_UI_ID_TITLE_PRIMARY);
@@ -15412,6 +15411,97 @@ static void test_title_enhancement_card(void) {
     CHECK(strstr(dump, "Its enhancement package is missing. Turn it off") != NULL,
           "a saved switch without its package says why and how to get the original game");
     nk_ui_destroy(ui);
+}
+
+/* #5355: a Won't boot game can still be built, so its page says beside the build
+   button that a build will not make it playable. */
+static void test_title_wont_boot_warning(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const struct {
+        PlayerUiTier tier;
+        PlayerUiPackageState state;
+        NkRuntimePackageStatus package;
+        bool blocked;
+        bool can_build;
+        bool warned;
+        const char *what;
+    } cases[] = {
+        {PLAYER_UI_TIER_WONT_BOOT, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, false,
+         true, true, "a Won't boot game offered for a build has the warning"},
+        {PLAYER_UI_TIER_WONT_BOOT, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_INCOMPATIBLE,
+         false, true, true, "a Won't boot game offered for a rebuild has the warning"},
+        {PLAYER_UI_TIER_WONT_BOOT, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, true,
+         true, true, "a Won't boot game whose build waits for files has the warning"},
+        {PLAYER_UI_TIER_WONT_BOOT, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, false,
+         false, false, "a device that cannot build has no build warning"},
+        {PLAYER_UI_TIER_WONT_BOOT, PLAYER_UI_PACKAGE_BUILDING, NK_RUNTIME_PACKAGE_MISSING, true,
+         true, false, "a game being built has no build warning"},
+        {PLAYER_UI_TIER_TITLE_SCREEN, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING,
+         false, true, false, "a game that starts has no build warning"},
+        {PLAYER_UI_TIER_NONE, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, false, true,
+         false, "an unrated game has no build warning"},
+    };
+    static const int sizes[][3] = {{1280, 800, 100}, {960, 540, 150}};
+    NkUiTextBackend text = screen_test_text_backend();
+    for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            NkUiConfig config;
+            PlayerUiTitle game = k_titles[4];
+            PlayerUiTitleModel model;
+            PlayerUiAction pressed;
+            const NkUiDrawList *draw;
+            const NkUiDrawCmd *button, *first = NULL, *last = NULL;
+            NkUiViewport viewport = {sizes[s][0], sizes[s][1], 1.0f, 100, sizes[s][2], 0.0f, 0.0f};
+            NkUi *ui;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            config.text = &text;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the Won't boot page");
+            if (ui == NULL) return;
+            nk_ui_set_viewport(ui, &viewport);
+            memset(&model, 0, sizeof(model));
+            model.title = &game;
+            model.logical_width = (float)sizes[s][0];
+            model.logical_height = (float)sizes[s][1];
+            model.build_unavailable = !cases[i].can_build;
+            game.compatibility_tier = cases[i].tier;
+            game.package_state = cases[i].state;
+            player_ui_package_action(&game, cases[i].can_build, cases[i].package, false,
+                                     cases[i].blocked);
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_title(ui, &model);
+            draw = end_frame(ui);
+            (void)dump_frame(ui, dump, sizeof(dump));
+            CHECK(dump_says(dump, NK_UI_EN_TITLE_WONT_BOOT_BUILD) == cases[i].warned,
+                  cases[i].what);
+            CHECK(strstr(dump, "package boundary") == NULL &&
+                      dump_says(dump, NK_UI_EN_ADAPTER_COMPAT_CANNOT_RUN),
+                  "the rating line reads in player words");
+            /* A build that waits for files is a disabled button: a dashed
+               outline with no fill, whose first dash starts past the corner. */
+            button = find_command(draw, PLAYER_UI_ID_TITLE_PRIMARY,
+                                  game.primary_action_enabled ? NK_UI_DRAW_RECTANGLE
+                                                              : NK_UI_DRAW_BORDER, 0u);
+            for (uint32_t c = 0u; draw != NULL && c < draw->ncmd; ++c) {
+                if (draw->cmd[c].element_id != NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x76u)) continue;
+                if (first == NULL) first = &draw->cmd[c];
+                last = &draw->cmd[c];
+            }
+            if (cases[i].warned) {
+                CHECK(button != NULL && first != NULL &&
+                          (cases[i].blocked || first->bounds[0] == button->bounds[0]) &&
+                          last->bounds[3] <= button->bounds[1] &&
+                          button->bounds[1] - last->bounds[3] <= 32,
+                      "the warning sits right above the build button, on its left edge");
+            }
+            pressed = activate_title_button(PLAYER_UI_ID_TITLE_PRIMARY, &model);
+            CHECK(pressed.kind == (game.primary_action_enabled ? PLAYER_UI_ACTION_PRIMARY
+                                                               : PLAYER_UI_ACTION_NONE),
+                  "the warning does not change what the build button does");
+            nk_ui_destroy(ui);
+        }
+    }
 }
 
 static void test_title_with_a_running_game(void) {
@@ -20082,6 +20172,7 @@ int main(int argc, char **argv) {
     test_title_play_then_fonts();
     test_design_system_layout();
     test_title_with_a_running_game();
+    test_title_wont_boot_warning();
     test_title_enhancement_card();
     test_stalled_game_offers_stop_once();
     test_default_focus_lands_on_the_main_action();
