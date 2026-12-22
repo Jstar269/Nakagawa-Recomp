@@ -333,6 +333,16 @@ class ShowcaseSystemFontTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as empty:
             showcase.check_system_fonts("TEST00007", self._log(source="user-imported"), Path(empty))
 
+    def test_the_smoke_stops_at_a_missing_font_and_names_its_log(self) -> None:
+        package = self._package()
+        with mock.patch.multiple(showcase, BUILD_ROOT=package / "build",
+                                 SCREENSHOT_ROOT=package / "screenshots"), \
+                mock.patch.object(showcase, "_runtime_command", return_value=([], {}, package)), \
+                mock.patch.object(showcase, "_run_runtime", return_value=self._log(missing=17)), \
+                self.assertRaisesRegex(showcase.ShowcaseError,
+                                       r"registry index 17; see .*runtime\.log$"):
+            showcase.smoke_all()
+
 
 class ShowcaseScriptedPressTests(unittest.TestCase):
     """A failed check that depends on a scripted press says whether the guest read it."""

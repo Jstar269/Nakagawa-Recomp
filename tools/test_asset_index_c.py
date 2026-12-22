@@ -753,7 +753,7 @@ class TestProjectFontAssetCopy(unittest.TestCase):
                       "a non-terminal observation fails closed with one bounded diagnostic")
 
 
-class TestPosixProjectFontStaging(unittest.TestCase):
+class TestPosixAssetCopyStep(unittest.TestCase):
     """The ``compile`` recipe's own copy step (ASSET_COPY_STEP), as Make expands it.
 
     ``OS=`` clears Windows' own variable, so the Makefile derives a POSIX build on every host.
