@@ -2439,6 +2439,9 @@ class AndroidBuildWiringTests(unittest.TestCase):
             "gradle": _matched(gradle).group(1),
         }
 
+    def test_android_build_runs_on_hosted_ubuntu_2604(self) -> None:
+        self.assertIn("    runs-on: ubuntu-26.04", self.job.splitlines())
+
     def test_job_installs_exactly_the_pinned_toolchain(self) -> None:
         pinned = self._pinned()
         self.assertIn(f'"platforms;{pinned["platform"]}"', self.job)
@@ -2899,7 +2902,7 @@ class AndroidGradleDependencyStoreTests(unittest.TestCase):
         self.assertIn(_GRADLE_STORE_PATH, self.restore)
         restore = self._joined(self.restore)
         self.assertIn(
-            "key: >- android-gradle-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ "
+            "key: >- android-gradle-deps-v1-ubuntu-26.04-${{ runner.os }}-${{ runner.arch }}-${{ "
             "hashFiles('android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', "
             "'android/gradle.properties', 'android/settings.gradle.kts', 'android/build.gradle.kts', "
             "'android/app/build.gradle.kts') }}",
@@ -2916,7 +2919,7 @@ class AndroidGradleDependencyStoreTests(unittest.TestCase):
         # exact key or from nothing, so it saves exactly what its own build used.
         self.assertIn(
             "restore-keys: >- ${{ needs.classify.outputs.save_compiler_cache != 'true' && "
-            "format('android-gradle-deps-v1-{0}-{1}-', runner.os, runner.arch) || '' }}",
+            "format('android-gradle-deps-v1-ubuntu-26.04-{0}-{1}-', runner.os, runner.arch) || '' }}",
             restore,
         )
 
@@ -4250,7 +4253,7 @@ class CoverageWiringTests(unittest.TestCase):
             sorted({re.sub(r"@.*", "", line[len("uses: "):]) for line in uses}),
             ["actions/checkout", "actions/download-artifact", "codecov/codecov-action"],
         )
-        self.assertIn("    runs-on: ubuntu-24.04", block)
+        self.assertIn("    runs-on: ubuntu-26.04", block)
         self.assertNotIn("defaults:", "\n".join(block))
         self.assertNotIn("working-directory:", "\n".join(block))
         # No candidate byte on the execution path (review of #2891). The pinned wrapper
@@ -4385,8 +4388,8 @@ SELF_HOSTED_RUNS_ON = """${{ fromJSON(needs.classify.outputs.linux_runner || '"u
 SELF_HOSTED_RUNS_ON_2604 = """${{ fromJSON(needs.classify.outputs.linux_runner_2604 || '"ubuntu-26.04"') }}"""
 #: The jobs that read each: every Linux job of CI except classify, which decides, and
 #: linux_gcc16, a container job that needs Docker on a hosted runner.
-SELF_HOSTED_JOBS = frozenset({"native_tools", "python_tools"})
-SELF_HOSTED_JOBS_2604 = frozenset({"hygiene", "public_export", "guest_fixtures", "ci_required"})
+SELF_HOSTED_JOBS = frozenset({"native_tools"})
+SELF_HOSTED_JOBS_2604 = frozenset({"hygiene", "public_export", "guest_fixtures", "python_tools", "ci_required"})
 #: Trusted CodeQL's analyses read the runner its prepare job chose (tools/ci_paths.py
 #: codeql_runner).
 CODEQL_RUNS_ON = """${{ fromJSON(needs.prepare.outputs.analyze_runner || '"ubuntu-26.04"') }}"""
@@ -6235,7 +6238,7 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
 
     def test_runs_on_a_hosted_arm64_runner_in_the_gcc16_container(self) -> None:
         self.assertIn("    name: Linux arm64 canary", self.text)
-        self.assertIn("    runs-on: ubuntu-24.04-arm", self.text)
+        self.assertIn("    runs-on: ubuntu-26.04-arm", self.text)
         image = re.compile(r"(?m)^      image: (public\.ecr\.aws/docker/library/fedora@sha256:[0-9a-f]{64}) # fedora:45, ")
         mine, theirs = image.search(self.text), image.search(self.gcc16)
         assert mine is not None and theirs is not None
@@ -6304,7 +6307,7 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
     def test_docs_describe_the_canary(self) -> None:
         section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
                                     "### Linux arm64 canary")
-        for fact in ("`linux_arm64`", "`ubuntu-24.04-arm`", "multi-architecture index", "`aarch64`",
+        for fact in ("`linux_arm64`", "`ubuntu-26.04-arm`", "multi-architecture index", "`aarch64`",
                      "`coro-selftest-asm`", "`fp-convert-selftest`", "`profile-zero-e2e`", "Not required",
                      "no `continue-on-error`", "#3444", "does not prove the run is native"):
             with self.subTest(fact=fact):
@@ -7123,7 +7126,8 @@ class QuickTierJobTests(CiRunHarness):
                 text = "\n".join(block)
                 self.assertEqual(_job_if(block), "always() && needs.classify.result == 'success' && "
                                  f"needs.classify.outputs.tier == 'light' && needs.classify.outputs.{flag} == 'true'")
-                self.assertIn("    runs-on: ubuntu-24.04", block)
+                runner = "ubuntu-26.04" if job == "quick_python" else "ubuntu-24.04"
+                self.assertIn(f"    runs-on: {runner}", block)
                 self.assertIn("    permissions:\n      contents: read\n    needs: [classify]", text)
                 self.assertIn(f"    timeout-minutes: {self.LIMITS[job]}", block)
                 for word in ("secrets.", "id-token", "continue-on-error", "linux_runner", "pull_request_target"):
