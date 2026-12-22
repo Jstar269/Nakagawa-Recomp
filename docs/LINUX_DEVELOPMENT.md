@@ -239,6 +239,47 @@ rebuild with SDL3_ttf installed.
 - The launcher does not bring the game window to the front: X11 and Wayland leave focus to the
   window manager.
 
+### Online play and ad hoc multiplayer on Linux
+
+**Online play** (ad hoc multiplayer through a relay server) and **Local play** (devices on one home
+network, Experimental) are both in the Linux build, and both are off by default. They work as on Windows:
+each has its own switch on **Settings > Online and developer**, and nothing connects or listens until
+you choose **TURN ON** on the card that names the server or address. The traffic is unencrypted.
+[`SETUP.md`](SETUP.md#network-use) lists the servers, the ports and what is sent, and
+[`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#online-play) has the design. On Linux:
+
+- **Server list.** With Online play on, the server picker downloads PPSSPP's list through the system's
+  libcurl. Only the list needs libcurl: the relay connection and Local play use the system's own sockets.
+  When the download fails, the picker offers the copy shipped with the player. If libcurl is missing or
+  refused, the picker says only that the list server did not answer
+  ([#5446](https://github.com/Jstar269/nakagawa-recomp/issues/5446)); **Check for updates** names the
+  libcurl problem.
+- **Hosting Local play.** **Host here** offers the private and link-local IPv4 addresses of the
+  interfaces that are up, loopback left out, one at a time. That can include a bridge or VPN address, so
+  check that the card names your home network's address. A firewall on the hosting device must let in
+  TCP ports 27312 and 27313.
+
+**Not verified on Linux:** downloading the live server list, a game played through a real relay, and
+Local play between two devices. The tests below don't cover them.
+
+The tests use only this machine: an in-process fake or `127.0.0.1`, never the internet.
+
+```bash
+# Packets, the in-process lobby, the relay client on 127.0.0.1, and the server list
+make CC=gcc relay-codec-selftest adhoc-net-selftest relay-client-selftest adhoc-servers-selftest
+
+# Local play's host on 127.0.0.1
+make CC=gcc lan-host-selftest
+
+# The whole HLE suite, then only its ad hoc cases (this build needs no SDL3 or Vulkan)
+make CC=gcc GAME_NAME=ci BUILD_DIR=build/headless NK_HEADLESS_SDL3=1 hle-thread-selftest
+build/headless/hle_thread_selftest.exe --adhocctl
+```
+
+On some Linux machines `lan-host-selftest` fails one check, "the receiver that never reads is
+disconnected" ([#5270](https://github.com/Jstar269/nakagawa-recomp/issues/5270)). With SDL3 installed,
+Make refuses `NK_HEADLESS_SDL3=1`; leave it out and install the Vulkan loader's development files too.
+
 ### If a qualified Linux archive is available
 
 Use the Linux x64 archive listed in that release's notes, not a workflow bundle or source archive.
