@@ -180,6 +180,17 @@ typedef enum {
     PACKAGE_TOOLS_OK, PACKAGE_TOOLS_INCOMPLETE, PACKAGE_TOOLS_BLOCKED, PACKAGE_TOOLS_UNCHECKED
 } PackageToolsStatus;
 
+/* What the player can do about the finding, where its likely cause is known (#4562), so
+ * the card leads with that: LINK_TARGET_MISSING is a BLOCKED tools folder that is a link
+ * or junction to a folder that cannot be found, most likely on a drive that is not
+ * connected. RECORD_UNCHECKABLE is an UNCHECKED record past what the player can check
+ * (too many files, a GCC version it cannot read): checking again finds the same, and only
+ * removing the tools puts it right. NONE for every other finding. */
+typedef enum {
+    PACKAGE_TOOLS_CAUSE_NONE, PACKAGE_TOOLS_CAUSE_LINK_TARGET_MISSING,
+    PACKAGE_TOOLS_CAUSE_RECORD_UNCHECKABLE
+} PackageToolsCause;
+
 #define PACKAGE_TOOLS_PROBLEM_MAX (NK_MAX_PATH + 128)
 
 typedef struct {
@@ -190,6 +201,8 @@ typedef struct {
     /* The first finding at that status, a path below the tools folder and what is wrong
      * with it ("msys64/ucrt64/bin/x.dll is empty"); empty when the status is OK. */
     char problem[PACKAGE_TOOLS_PROBLEM_MAX];
+    /* The likely cause of that finding. */
+    PackageToolsCause cause;
 } PackagePrerequisiteList;
 
 #define PACKAGE_BUILD_MAX_OUTPUT_LINES 8
@@ -421,16 +434,18 @@ void package_builder_describe_cli_not_found(
 /* Locate a host build tool ("gcc", "mingw32-make") on PATH only: the spawned
  * build child sees exactly this PATH, so no hidden fallback location counts. */
 bool package_builder_find_tool(const char *name, char *out_path, size_t out_size);
-/* The per-user download root counts only on Windows, the one platform with a
- * pinned prerequisite download (<root>/prerequisites/msys64/ucrt64/bin, which the
- * build child gets on PATH). Elsewhere the build uses the system's tools, so the
- * lookup is PATH only. */
+/* Where the build looks (#4714). On Windows, the one platform with a pinned prerequisite
+ * download: the toolchain bin folder the build puts first on PATH (package_builder_start),
+ * which is the download (<root>/prerequisites/msys64/ucrt64/bin) or else a system MSYS2
+ * UCRT64 install (a UCRT64 bin on PATH, then MSYS_PATH, then the default install), and
+ * then PATH. Elsewhere the build uses the system's tools, so the lookup is PATH only. */
 bool package_builder_find_tool_in_root(const char *name, const char *data_root,
                                        char *out_path, size_t out_size);
-/* Whether the per-user download has a gcc under data_root but its bin folder contains
- * the PATH list separator (';'), so the resolver rejects it as not one PATH entry and
- * the child cannot run it (#4205). Windows only; false elsewhere. */
-bool package_builder_downloaded_tools_in_separator_path(const char *data_root);
+/* Whether the per-user download's bin folder under data_root contains the PATH list
+ * separator (';'), so the resolver rejects a download there as not one PATH entry and the
+ * child cannot run it (#4205), whether or not the tools are downloaded yet (#4713).
+ * Windows only; false elsewhere. */
+bool package_builder_download_path_not_one_entry(const char *data_root);
 
 /* Read the pinned prerequisites from assets/prereq_manifest.json adjacent to
  * the source tree containing cli_path. Only ready artifacts with an HTTPS URL,
@@ -445,15 +460,19 @@ void package_builder_mark_prerequisites_installed(PackagePrerequisiteList *list,
 void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *list,
                                                       const char *prerequisites_root);
 /* No per-user install means the system tools may be used. problem (may be NULL) gets
- * the list's problem line. */
+ * the list's problem line, and cause (may be NULL) its likely cause. */
 PackageToolsStatus package_builder_per_user_tools_status(const char *cli_path, const char *data_root,
-                                                         char *problem, size_t problem_size);
+                                                         char *problem, size_t problem_size,
+                                                         PackageToolsCause *cause);
 /* The folder GCC keeps cc1 and collect2 in is named for the GCC version alone: "16.2.0"
  * for the pinned package version "16.2.0-6", or for "1~16.2.0-6" with an MSYS2 epoch
  * (which pacman writes "1:"). False for a version it cannot read. */
 bool package_builder_gcc_version_folder(const char *package_version, char *out, size_t out_size);
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 extern NkEntryKind (*package_builder_inspect_entry)(const char *, uint64_t *);
+/* The default MSYS2 UCRT64 install the build and its preflight look in after MSYS_PATH
+ * ("C:/msys64/ucrt64"); a test points it at a folder of its own, or at none (NULL). */
+extern const char *package_builder_msys_default_prefix;
 #endif
 
 /* Bundled build prerequisites (#1285). A release zip carries the pinned tree in
@@ -510,6 +529,10 @@ typedef struct {
     /* Set, with false returned, when the transport refused the request before sending it, and
      * why: nothing was sent, so sending it again is refused the same way. NULL otherwise. */
     const char *refused;
+    /* Set, with false returned, when the host's HTTPS client tried the request and got no
+     * answer, in the client's own words (a TLS failure, a timeout): text for a log, never for
+     * the page. NULL otherwise, and wherever the client says nothing. */
+    const char *failure;
 } PackageHttpResponse;
 
 typedef bool (*PackageHttpOpen)(void *context, const char *url,
@@ -523,8 +546,9 @@ typedef bool (*PackageDownloadContinue)(void *context, uint64_t received,
  * timeouts). package_http_cancel ends the request using it now: a WinHTTP call in progress on it
  * fails (its handle is closed), and no later call on it, a read of its response included, starts. A
  * request started after it is refused before anything is opened or sent
- * (PackageHttpResponse.refused). Destroy it only once no request uses it. NULL from create when
- * there is no memory, or where there is no native transport. */
+ * (PackageHttpResponse.refused). The libcurl transport checks a flag between library calls.
+ * A synchronous DNS lookup can delay that check until it returns. Destroy it only
+ * once no request uses it. NULL from create when there is no memory. */
 typedef struct PackageHttpCancel PackageHttpCancel;
 PackageHttpCancel *package_http_cancel_create(void);
 void package_http_cancel(PackageHttpCancel *cancel);
@@ -547,8 +571,9 @@ void package_http_cancel_destroy(PackageHttpCancel *cancel);
  * thread. Only WinHTTP's asynchronous mode, where the request's own thread closes the handle,
  * would remove it.
  * A cancel serves one request thread: while one slot is in a call, begin on another is false.
- * With a NULL cancel, begin is true for a handle, end is true and release closes it. Where
- * there is no native transport the cancel is NULL. The slot is the transport's; tests give
+ * With a NULL cancel, begin is true for a handle, end is true and release closes it. Off
+ * Windows no handle is closed from another thread: begin and end are false once a cancel
+ * came, and the slot's handle stays its own to close. The slot is the transport's; tests give
  * their own close. */
 typedef struct PackageHttpCallSlot {
     void *handle;
@@ -569,17 +594,30 @@ typedef struct {
     PackageHttpCancel *cancel;
 } PackageHttpOptions;
 
-/* The native HTTPS transport (WinHTTP, redirects followed only within the allowed
- * hosts), or NULL where there is none. Its context is NULL or a PackageHttpOptions. */
+/* The native HTTPS transport, redirects followed only within the allowed hosts: WinHTTP on
+ * Windows, the system's libcurl on Linux (loaded at the first request, never at start; where
+ * it is missing every request is refused with PACKAGE_HTTP_REFUSED_NO_CLIENT), NULL where
+ * there is none (Android's is the player host's, built on package_http_open_following). Its
+ * context is NULL or a PackageHttpOptions. A status other than 200 fails, and the response
+ * then carries it in http_status. */
 PackageHttpOpen package_builder_native_transport(void);
 
-/* One HTTPS request through the same native WinHTTP implementation used by the download
+/* One HTTPS request through the same native implementation used by the download
  * transport. The caller supplies an exact allowed-host set; redirects are refused, and
- * non-200 HTTP responses are returned for the caller to parse. */
+ * non-200 HTTP responses are returned for the caller to parse. The libcurl transport sends
+ * GET only: any other method fails there with nothing sent. */
 bool package_builder_native_transport_request(
     void *options, const char *url, const char *allowed_hosts,
     const char *method, const char *content_type,
     const void *body, size_t body_size, PackageHttpResponse *response);
+/* The same GET, except that a redirect to a full https:// URL in allowed_hosts is followed, at
+ * most five times, each hop checked against allowed_hosts. Any other redirect is not followed: its
+ * Location comes back as response->final_url for the caller's check to refuse. That includes a
+ * relative Location, which is used as it is written. A sixth redirect, or one without a Location,
+ * returns false. Other non-200 answers come back for the caller to read, as with the request
+ * above (#5244). */
+bool package_builder_native_transport_get_following(
+    void *options, const char *url, const char *allowed_hosts, PackageHttpResponse *response);
 /* Whether `url` is an https:// URL whose host (no user info, no port) is one of the
  * ';'-separated `allowed_hosts`, compared without case: the check every caller makes
  * on PackageHttpResponse.final_url after a transport followed redirects. */
@@ -597,12 +635,24 @@ typedef struct {
     bool (*read)(void *context, unsigned char *buffer, size_t capacity,
                  size_t *bytes_read);
     void (*close)(void *context);
+    /* With false returned, and either may stay NULL: why nothing was sent
+       (PackageHttpResponse.refused), or the client's own words for a request that got no
+       answer (PackageHttpResponse.failure). Both must outlive the call. */
+    const char *refused;
+    const char *failure;
 } PackageHttpHop;
 
 /* Sends one GET for url with user_agent and fills hop. False when no answer arrived (no
-   connection, a TLS failure, a timeout), and then hop has nothing to close. */
+   connection, a TLS failure, a timeout) or nothing was sent, and then hop has nothing to
+   close. url passed the caller's host check and is otherwise untrusted text: a redirect's
+   Location reaches the client as the server wrote it. */
 typedef bool (*PackageHttpGetOnce)(void *context, const char *url, const char *user_agent,
                                    PackageHttpHop *hop);
+
+/* PackageHttpResponse.refused when a host's HTTPS client is not there to send anything
+   (Linux: the system's libcurl is missing, or lacks a function the transport needs). */
+#define PACKAGE_HTTP_REFUSED_NO_CLIENT "refused: this device has no HTTPS client to use"
+#define PACKAGE_HTTP_REFUSED_LOCAL_CURL "refused: libcurl beside the Nakagawa executable"
 
 /* The redirect rule the WinHTTP transport keeps, for any host's one-request client: url
    must be allowed (package_builder_url_allowed); a 301, 302, 303, 307 or 308 is followed to
@@ -614,10 +664,69 @@ typedef bool (*PackageHttpGetOnce)(void *context, const char *url, const char *u
    (NULL options or user agent: "NakagawaRecomp/PrerequisiteBootstrap", as WinHTTP's);
    one of NK_ACH_USER_AGENT_MAX bytes or more is refused (response->refused) before anything
    is sent. options->cancel is not used: ending a request is the client's own. Every answer
-   that is not handed back is closed. */
+   that is not handed back is closed. When it fails, response->http_status is the status that
+   failed it (0 when no answer arrived), and refused and failure are the client's. */
 bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
                                  const PackageHttpOptions *options, const char *url,
                                  const char *allowed_hosts, PackageHttpResponse *response);
+
+/* The same client for the single request of the native entry point above: url
+   must be allowed, no redirect is followed, and whatever status answers comes back, with
+   true, for the caller to read (final_url is url). */
+bool package_http_open_once(PackageHttpGetOnce get_once, void *get_context,
+                            const PackageHttpOptions *options, const char *url,
+                            const char *allowed_hosts, PackageHttpResponse *response);
+
+/* The functions of libcurl the Linux transport calls, typed as libcurl's C interface
+   declares them with its handles written as void * and its enumerations as int. The
+   transport takes them from the system's libcurl at run time (package_http_curl_system), so
+   the player builds and starts without libcurl. Transfer tests give a table of their own
+   and send nothing. */
+typedef struct {
+    int (*global_init)(long flags);
+    void *(*easy_init)(void);
+    int (*easy_setopt)(void *easy, int option, ...);
+    int (*easy_getinfo)(void *easy, int info, ...);
+    int (*easy_pause)(void *easy, int bitmask);
+    void (*easy_cleanup)(void *easy);
+    const char *(*easy_strerror)(int code);
+    void *(*multi_init)(void);
+    int (*multi_add_handle)(void *multi, void *easy);
+    int (*multi_remove_handle)(void *multi, void *easy);
+    int (*multi_perform)(void *multi, int *running_handles);
+    int (*multi_poll)(void *multi, void *extra_fds, unsigned int extra_nfds, int timeout_ms,
+                      int *numfds);
+    void *(*multi_info_read)(void *multi, int *msgs_in_queue);
+    int (*multi_cleanup)(void *multi);
+} PackageCurlApi;
+
+/* Fills api with what lookup finds under each function's libcurl name. False, with api
+   cleared, when one is missing: a libcurl without a function the transport needs is no
+   libcurl. */
+bool package_http_curl_bind(PackageCurlApi *api,
+                            void *(*lookup)(void *context, const char *symbol), void *context);
+
+/* The system's libcurl ("libcurl.so.4", else "libcurl-gnutls.so.4"), loaded and bound on the
+   first call from any thread and kept for the life of the process. NULL when it is missing,
+   incomplete, refused because a copy is beside the executable, or on a host other than Linux.
+   Loading it connects to nothing. */
+const PackageCurlApi *package_http_curl_system(void);
+
+/* What package_http_curl_get_once takes as its context. */
+typedef struct {
+    const PackageCurlApi *api;    /* NULL: refused with PACKAGE_HTTP_REFUSED_NO_CLIENT */
+    PackageHttpCancel *cancel;    /* NULL: ended only by its timeouts or its reader's close */
+} PackageCurlClient;
+
+/* A PackageHttpGetOnce over libcurl: one anonymous GET with the user agent and nothing else
+   of the caller's. libcurl follows no redirect (the caller's rule decides), speaks HTTPS
+   only, and checks the certificate and the host name: its defaults, asked for by name and
+   never turned off. The connect timeout is 15 seconds except during synchronous DNS, and
+   libcurl stops a transfer below 1 byte per second for 30 seconds. The body is pulled by the
+   hop's read, a chunk at a time. A
+   url that holds a space or a control character is refused unsent. */
+bool package_http_curl_get_once(void *context, const char *url, const char *user_agent,
+                                PackageHttpHop *hop);
 /* Opens the session the native transport would open for `options`, reads back the user
  * agent it carries into `agent`, and closes it: nothing is sent. NULL when it opened, else the
  * refusal PackageHttpResponse.refused would name (or that this build has no native transport),
@@ -626,7 +735,8 @@ const char *package_builder_native_session_user_agent(const PackageHttpOptions *
                                                       char *agent, size_t agent_size);
 
 /* Download one manifest item to a .part file, check exact byte count and SHA-256,
- * then atomically promote it. A NULL transport selects native WinHTTP. */
+ * then atomically promote it. A NULL transport selects native WinHTTP on Windows; elsewhere
+ * it is refused (PLATFORM_UNSUPPORTED), so a caller on another host passes its transport. */
 bool package_builder_download_verified(
     const PackagePrerequisite *item, const char *destination,
     PackageHttpOpen transport, void *transport_context,
@@ -682,7 +792,11 @@ void package_builder_request_prerequisite_cancel(
 /* Deletes the per-user download folder, <data_root>/prerequisites. Returns false, with
  * error_code and error_message set, when data_root is missing, the path is too long, or
  * some files could not be removed. On success error_message is empty unless only
- * a link was removed, in which case it tells the player where the tools remain. */
+ * a link was removed: it then tells the player where the tools remain or, for a link
+ * whose folder cannot be found (a dangling link: its drive not connected, or the folder
+ * gone), that Nakagawa could not find the build tools folder. With no download folder
+ * there is nothing to remove: it returns true with error_code TOOLS_NOT_DOWNLOADED and
+ * no message (#4798). */
 bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
                                             char *error_message, size_t error_message_size);
@@ -768,6 +882,23 @@ void package_builder_refresh(PackageBuildSession *session);
 
 /* Terminate child process cleanly and transition to CANCELLED. */
 void package_builder_cancel(PackageBuildSession *session);
+
+/* What the host is told about a running build (#5103). Android keeps the build going in a
+   foreground service while the screen is off or another app is in front, with this progress in
+   its notification; other hosts are told nothing. */
+typedef struct {
+    bool running;      /* a build's child process runs (is_building) */
+    int percent;       /* compile parts done, 0 to 100; -1 until the compile stage counts them */
+    int process_id;    /* the child's process ID while running, else 0 */
+    char title[NK_MAX_TITLE_LEN];  /* the game's title while running, else empty */
+} PackageBuildHostState;
+
+/* The state `session` is in for the host. A session that is not building reads as all zero, so
+   a build's end is one change however it ended. */
+void package_builder_host_state(const PackageBuildSession *session, PackageBuildHostState *out);
+/* Whether the host must be told again: anything in the two states differs. */
+bool package_builder_host_state_changed(const PackageBuildHostState *before,
+                                        const PackageBuildHostState *now);
 
 #ifdef __cplusplus
 }

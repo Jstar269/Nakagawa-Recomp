@@ -356,7 +356,7 @@ class RecompLauncherManifestPlayerTests(unittest.TestCase):
             self.assertEqual(len(values), len(words), part)
             self.assertIn(default, values, part)
             defaults[part] = words[values.index(default)]
-            if defaults[part] not in ("off", "0"):
+            if defaults[part] not in ("off", "0", "adaptive"):
                 expected[part] = defaults[part]
         self.assertEqual(expected, {"af": "16", "text": "on", "notice": "on"})
         self.assertEqual(ensured, expected)

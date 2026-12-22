@@ -39,7 +39,7 @@ Install with `sudo apt update && sudo apt install`:
   ([`CONTRIBUTING.md`](../CONTRIBUTING.md#dependencies)) in it.
 - `libvulkan-dev`, `vulkan-tools` (Vulkan headers and tools). `glslc` is needed only to regenerate
   the embedded shaders (the opt-in `make shaders` target). The committed shaders record the Vulkan
-  SDK 1.4.363.0 `glslc` (`GLSLC_RELEASE` in `tools/shader_embed.py`), and
+  SDK 1.4.370.0 `glslc` (`GLSLC_RELEASE` in `tools/shader_embed.py`), and
   `make shader-repro-verify` checks them byte for byte only with that `glslc`; any other is a SKIP.
 - The development packages SDL3 needs to open a window, play sound and find controllers on a
   desktop, installed before SDL3 is built from source (the release job's list, in
@@ -212,7 +212,7 @@ The player builds with the CMake route above or `make CC=gcc player`. Its launch
 (`sdl3-ttf` through `pkg-config`); a player built without it says so when it starts and asks for a
 rebuild with SDL3_ttf installed.
 
-- **BUILD PACKAGE** runs the system's own CPython, `gcc` and `make` from `PATH`. For CPython it
+- **BUILD GAME** runs the system's own CPython, `gcc` and `make` from `PATH`. For CPython it
   looks for a 3.15 as `python3.15`, `python3` or `python`, and only when no 3.15 is runnable for a
   3.14 as `python3.14`, `python3` or `python`; each is version-checked. `PYTHON` picks the
   interpreter instead, by a name looked up on `PATH` (`PYTHON=python3.15`) or by its path. Nothing is downloaded on Linux: the pinned prerequisite download is Windows-only. When a
@@ -224,9 +224,19 @@ rebuild with SDL3_ttf installed.
   `$HOME/.steam/steam`. Exit Steam first. The player checks `$HOME/.steam/steam.pid`; a missing
   PID file is treated as closed, while a live PID or an unreadable or malformed file blocks the
   write. Steam shortcuts and artwork stay in that user's Steam account folders.
-- **Check for updates** works on Windows only for now, and so do downloading and installing an
-  update. On Linux the check stops at once (`UPDATE_PLATFORM_UNSUPPORTED`) and says that the release
-  page on GitHub lists every version.
+- **Check for updates** and **Download** reach GitHub through the system's libcurl
+  (`libcurl.so.4`, or Debian's `libcurl-gnutls.so.4`), which the player loads when the first
+  request is made. The player uses standard system library directories and refuses requests if
+  a libcurl file with either name is beside its executable. Nothing links it and no build step
+  needs it. Without it the player starts as
+  usual, and the Updates page shows a "libcurl is missing" card (`UPDATE_TRANSPORT_MISSING`) with
+  the release page link. **Download** checks the release's `linux-x64.tar.gz` against its signed
+  SHA-256 and keeps it in the data folder's `downloads` folder. **Install** is not built on Linux
+  yet: the page opens that folder, and you unpack the archive yourself. Experimental until it has
+  run on a real Linux desktop ([`SETUP.md`](SETUP.md#network-use) has the request and its limits).
+- **Download cover art**, the Online play server list, **Download cheat database** and **Show news**
+  use the same libcurl transport, each only after its own switch or button. Without a libcurl it can use, the
+  server picker says so and offers the list that came with Nakagawa. RetroAchievements stays on Windows.
 - The launcher does not bring the game window to the front: X11 and Wayland leave focus to the
   window manager.
 

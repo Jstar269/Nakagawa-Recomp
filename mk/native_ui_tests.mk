@@ -37,7 +37,7 @@ endef
 
 define PACKAGE_BUILDER_TEST_BIN_CMD
 $(CC) $(NC_CFLAGS_PLAYER) -DNK_PLAYER_UI_REGRESSION_TEST -DPYTHON_VERSION_PROBE_TIMEOUT_MS=3000 -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c \
-	tests/native/native_test_isolation.c tests/native/test_package_builder.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_package_builder$(EXE_EXT)
+	tests/native/native_test_isolation.c tests/native/test_package_builder.c $(PLAYER_EXTRA_LIBS) $(PACKAGE_BUILDER_WRAP_KILL) -o $(BUILD_ROOT)/test_package_builder$(EXE_EXT)
 endef
 
 # Check for updates: answers from a fake transport and the recorded Releases API fixture,
@@ -63,8 +63,10 @@ endef
 # Windows needs Winsock for it, Linux nothing more.
 LOOPBACK_TEST_LIBS := $(if $(filter windows,$(NK_TARGET_OS)),-lws2_32,)
 
+# The cover art route test decodes the cover it installed with the library page's own PNG
+# decoder (src/ui/nk_ui_image.c, #4776).
 define COVER_ART_TEST_BIN_CMD
-$(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/cover_art.c \
+$(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/cover_art.c -Isrc/ui src/ui/nk_ui_image.c \
 	tests/native/native_test_isolation.c tests/native/test_cover_art.c $(PLAYER_EXTRA_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_cover_art$(EXE_EXT)
 endef
 
@@ -292,7 +294,8 @@ nk-cheats-selftest:
 # The RetroAchievements bridge (src/core/nk_achievements.c, #1316) on the vendored rcheevos
 # rc_client, against an in-process fake server: login, game load, a softcore unlock on synthetic
 # guest memory, the PSP memory map's bounds and the retroachievements.org-only request gate.
-# No socket and no network. Its runtime needs libm (fmod). Strict c99 as the core: rcheevos calls
+# No network: its route test runs a server of its own on 127.0.0.1 (LOOPBACK_TEST_LIBS). Its
+# runtime needs libm (fmod). Strict c99 as the core: rcheevos calls
 # strdup, strcasecmp and strncasecmp, which glibc declares only outside strict ISO mode, so Linux
 # gets _DEFAULT_SOURCE and <strings.h> as CMakeLists.txt gives the player (MinGW declares them).
 # An implicit declaration is an error here on every compiler: one that only warns (GCC 13) would
@@ -309,7 +312,7 @@ define ACHIEVEMENTS_SELFTEST_CMD
 	$(CC) $(NC_CFLAGS_CORE) -Werror=implicit-function-declaration $(ACHIEVEMENTS_SELFTEST_LIBC_FLAGS) \
 		-Isrc/core -Ithird_party/rcheevos/include -Ithird_party/rcheevos/src \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(ACHIEVEMENTS_SELFTEST_SRCS) $(NC_OBJS_CORE) \
-		-lm $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_nk_achievements$(EXE_EXT)
+		-lm $(PLAYER_PLATFORM_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_nk_achievements$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_nk_achievements$(EXE_EXT)
 endef
 
@@ -680,7 +683,7 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 	$(call ADHOC_SERVERS_TEST_BIN_CMD)
 	$(BUILD_ROOT_RUN)/test_adhoc_servers$(EXE_EXT)
 	$(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/cheat_db.c \
-		tests/native/native_test_isolation.c tests/native/test_cheat_db.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_cheat_db$(EXE_EXT)
+		tests/native/native_test_isolation.c tests/native/test_cheat_db.c $(PLAYER_EXTRA_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_cheat_db$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_cheat_db$(EXE_EXT)
 	$(call DISCORD_PRESENCE_TEST_BIN_CMD)
 	$(BUILD_ROOT_RUN)/test_discord_presence$(EXE_EXT)
@@ -708,7 +711,7 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 		tests/native/pcm_wav_dump.c tests/native/test_pcm_wav_dump.c -o $(BUILD_ROOT)/test_pcm_wav_dump$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_pcm_wav_dump$(EXE_EXT)
 	$(CC) $(NC_CFLAGS_CORE) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \
-		src/rt/prx_loader.c src/rt/archive_vfs.c \
+		src/rt/prx_loader.c src/rt/archive_vfs.c src/rt/pgd.c \
 		tests/native/test_fuzz_parsers.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_fuzz_parsers$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_fuzz_parsers$(EXE_EXT) --iters 100
 	$(call PSMF_PRODUCER_SELFTEST_CMD,100)
@@ -751,7 +754,7 @@ DISC_EXPAND_UBSAN_FLAGS := -fsanitize=undefined -fno-sanitize-recover=all
 fuzz-parsers:
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c99 -Wall -Wextra $(FUZZ_SAN_FLAGS) -Isrc/core -Isrc/core/generated -Isrc/rt -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		$(PLAYER_CORE_SOURCES) $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/archive_vfs.c \
+		$(PLAYER_CORE_SOURCES) $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/archive_vfs.c src/rt/pgd.c \
 		tests/native/test_fuzz_parsers.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_fuzz_parsers$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_fuzz_parsers$(EXE_EXT) --iters $(FUZZ_ITERS)
 	$(MAKE) --no-print-directory psmf-producer-selftest \

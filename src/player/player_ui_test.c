@@ -205,13 +205,18 @@ static int player_ui_test_music_state(const char *name) {
 /* PICK_FILE=<path>: the file the next host picker returns, and whether the script has
    reached it. PICK_FILES=<path>|<path>...: the files it returns when the user picked
    several, in that order (s_ui_test_pick then holds them one after another, each ended by
-   a NUL). The main thread is the one that set the harness up. */
+   a NUL). PICK_FAIL=<reason>: the picker could not open, with SDL's error set to <reason>
+   (a count of -1). The main thread is the one that set the harness up. */
 #define UI_TEST_PICK_MAX 8
 static char s_ui_test_pick[1024];
 static int s_ui_test_pick_count;
 static bool s_ui_test_pick_pending;
 static SDL_AtomicInt s_ui_test_cheat_db_background;
 static SDL_ThreadID s_ui_test_main_thread;
+/* ENHANCEMENT_ARRIVES=<disc ID>: the title whose declaration appears, and whether it has
+   (a disc check held for it waits on that). */
+static char s_ui_test_arrival_disc[MAX_DISC_ID_LEN];
+static SDL_AtomicInt s_ui_test_enhancement_arrived;
 
 /* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
    system clipboard, so a run never reads or changes the clipboard of the person running
@@ -280,6 +285,31 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.timestamp = timeout;
         return 1;
     }
+    /* WAIT_DISC_CHECK=<timeout ms>: until no disc check runs or waits, and a frame drawn after
+       the last one ended is laid out, so the check's library synchronization has been read
+       and drawn. The check hashes the image on a worker; a fixed wait raced a slow one. */
+    if (strncmp(token, "WAIT_DISC_CHECK=", 16) == 0) {
+        uint64_t timeout = 0;
+        if (!player_ui_test_parse_positive_u64(token + 16, &timeout) ||
+            timeout > UINT32_MAX) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK;
+        event->user.timestamp = timeout;
+        return 1;
+    }
+    /* PRESENT_FAILS=<n>: SDL refuses to present the next n frames the launcher draws, as a
+       window's frame can be refused (player_ui_nk_present); 0 ends the refusals. */
+    if (strncmp(token, "PRESENT_FAILS=", 14) == 0) {
+        uint64_t count = 0;
+        if (strcmp(token + 14, "0") != 0 &&
+            (!player_ui_test_parse_positive_u64(token + 14, &count) || count > UINT32_MAX)) {
+            return -1;
+        }
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_PRESENT_FAILS;
+        event->user.windowID = (Uint32)count;
+        return 1;
+    }
     /* WAIT_OUTDATED_SCAN=<timeout ms>: until the scan for games an older Nakagawa built has
        been applied, with none still running or asked for. The scan hashes the source tree
        on a worker, so it takes as long as the machine does; a fixed wait raced it. */
@@ -336,6 +366,14 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
     if (strcmp(token, "MODAL_EXPOSE_AFTER_RETURN") == 0) {
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN;
+        return 1;
+    }
+    /* The launcher window minimised, or shown again, as the player reads its flags
+       (player_ui_test_window_flags): the run keeps drawing, as a hidden test window does. */
+    if (strcmp(token, "WINDOW_MINIMIZED") == 0 || strcmp(token, "WINDOW_RESTORED") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED;
+        event->user.windowID = strcmp(token, "WINDOW_MINIMIZED") == 0 ? 1u : 0u;
         return 1;
     }
     if (strcmp(token, "DISPLAY_SCALE_CHANGED") == 0) {
@@ -479,6 +517,14 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.windowID = strcmp(token, "START_OTHER_PACKAGE_BUILD") == 0;
         return 1;
     }
+    if (strcmp(token, "QUEUE_BEHIND_BUILD_CHECK") == 0 ||
+        strcmp(token, "SYNC_DURING_BUILD_CHECK") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = strcmp(token, "QUEUE_BEHIND_BUILD_CHECK") == 0
+            ? PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK
+            : PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK;
+        return 1;
+    }
     if (strncmp(token, "START_SYNTHETIC_BUILD=", 22) == 0) {
         uint64_t ordinal = 0;
         if (!player_ui_test_parse_positive_u64(token + 22, &ordinal) ||
@@ -572,6 +618,16 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.windowID = with_input ? 1u : 0u;
         return 1;
     }
+    if (strncmp(token, "PICK_FAIL=", 10) == 0) {
+        /* The next host picker cannot open: its callback gets no file list, and SDL's error
+           is the given reason (#5055). */
+        if (!token[10] || strlen(token + 10) >= sizeof(s_ui_test_pick)) return -1;
+        snprintf(s_ui_test_pick, sizeof(s_ui_test_pick), "%s", token + 10);
+        s_ui_test_pick_count = -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
+        return 1;
+    }
     if (strncmp(token, "CLIPBOARD_HEX=", 14) == 0) {
         /* The harness's clipboard (player_ui_test_clipboard_text). A NUL byte, an odd
            count or more than the buffer holds is a script error. */
@@ -610,6 +666,16 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         s_ui_test_pick_count = count;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
+        return 1;
+    }
+    /* ENHANCEMENT_ARRIVES=<disc ID>: the title's own Ace declaration appears in the user's
+       enhancements folder at this step, as one copied in while the player runs. The player
+       reads it at its next library synchronization, not here. */
+    if (strncmp(token, "ENHANCEMENT_ARRIVES=", 20) == 0) {
+        if (!token[20] || strlen(token + 20) >= sizeof(s_ui_test_arrival_disc)) return -1;
+        snprintf(s_ui_test_arrival_disc, sizeof(s_ui_test_arrival_disc), "%s", token + 20);
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES;
         return 1;
     }
     if (strncmp(token, "DROP_FILE=", 10) == 0) {
@@ -704,10 +770,21 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->key.down = true;
         return 1;
     }
+    if (strcmp(token, "KEY_CTRL_F") == 0) {
+        /* F with the left Ctrl held: the library's find box (#5024). */
+        event->type = SDL_EVENT_KEY_DOWN;
+        event->key.key = SDLK_F;
+        event->key.scancode = SDL_SCANCODE_F;
+        event->key.mod = SDL_KMOD_LCTRL;
+        event->key.down = true;
+        return 1;
+    }
     if (strncmp(token, "KEY_", 4) == 0 || strncmp(token, "PAD_", 4) == 0) {
         /* A key or pad button held across frames: KEY_<name>_HOLD presses it and keeps it down,
            KEY_<name>_REPEAT is the operating system's repeat of a key still down, and
-           KEY_<name>_UP lets go (the same with PAD_). Without a suffix a press is a whole tap. */
+           KEY_<name>_UP lets go. PAD_<name>_HOLD and PAD_<name>_UP are the same for a pad
+           button; a pad has no repeat of its own, so PAD_<name>_REPEAT is refused (#4832).
+           Without a suffix a press is a whole tap. */
         static const char *const suffixes[] = {"_HOLD", "_REPEAT", "_UP"};
         char base[64];
         size_t length = strlen(token);
@@ -1008,7 +1085,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "prereq_items=%zu prereq_bytes=%llu game_running=%d build_stage=%d "
            "running=%d pixels=%016llx "
            "render_ns=%llu package_validations=%llu "
-           "online_mode=%d developer_mode=%d online_play=%d online_play_server=%s "
+           "developer_mode=%d online_play=%d online_play_server=%s "
            "dev_log_lines=%zu next_primary=%d next_primary_label=%s next_detail=%s "
            "next_preflight=%s next_preflight_code=%s next_preflight_detail=%s "
            "next_preflight_action=%s next_build_built=%d "
@@ -1080,7 +1157,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            (unsigned long long)player_ui_test_frame_hash(renderer),
            (unsigned long long)render_elapsed_ns,
            (unsigned long long)validation_calls,
-           app->settings.online_mode ? 1 : 0, app->settings.developer_mode ? 1 : 0,
+           app->settings.developer_mode ? 1 : 0,
            app->settings.online_play ? 1 : 0,
            app->settings.online_play_server[0] ? app->settings.online_play_server : "none",
            player_dev_log_count(app), next_primary, next_primary_label, next_detail,
@@ -1122,8 +1199,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            app->news_feed.count);
 
     /* RetroAchievements (#1316): its status line each time it changes, in hex so every byte
-       reads back exactly. A UI regression run refuses the feature's actions, and this is where
-       a test reads that it did. */
+       reads back exactly. A UI regression run refuses the feature's actions unless
+       NK_UI_TEST_ACH_DIR names its answers (#4760), and this is where a test reads what it did. */
     static char last_achievements_status[sizeof(app->achievements_status)];
     if (strcmp(last_achievements_status, app->achievements_status) != 0) {
         snprintf(last_achievements_status, sizeof(last_achievements_status), "%s",
@@ -1155,6 +1232,13 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
             printf("[PLAYER_UI_TEST] nickname_refused frame=%d refused=%d\n", frame_number,
                    nickname_refused);
             last_nickname_refused = nickname_refused;
+        }
+        /* Touch as the active input, each time it changes (#4629). */
+        static int last_touch = -1;
+        int touch = player_ui_nk_test_touch(g_ui_test_next_ui) ? 1 : 0;
+        if (touch != last_touch) {
+            printf("[PLAYER_UI_TEST] touch frame=%d active=%d\n", frame_number, touch);
+            last_touch = touch;
         }
         /* The library's find box (#2206) while it is open, in hex the same way. */
         const char *find = player_ui_nk_test_find(g_ui_test_next_ui);
@@ -1240,6 +1324,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
 /* ---- The seam main.c calls (player_ui_test.h). Each moved here from main.c unchanged. ---- */
 
 #include "nk_platform.h"
+#include "nk_psp_keystore.h"
 #include "nk_title_manifest.h"
 #include "update_check.h"
 #include "cover_art.h"
@@ -1250,11 +1335,42 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
    background job before the restarted synthetic build owns the queue. */
 static bool s_ui_test_defer_cache_rescan_once;
 static bool s_ui_test_drop_worker_event;
+static SDL_Semaphore *s_ui_test_package_gate;
+static const char *s_ui_test_package_gate_disc;
 static const char *s_ui_test_catalog_reload_path;
 static unsigned s_ui_test_catalog_reload_count;
 static unsigned s_ui_test_catalog_reload_completed;
 static bool s_ui_test_catalog_reload_started;
 static bool s_ui_test_catalog_reload_failed;
+
+/* ENHANCEMENT_ARRIVES: <data root>/enhancements/<disc>-60hz.json for the game's library title
+   id, the file a user copies in (docs/ENHANCEMENT_CONTRACT.md section 9.4). */
+static bool player_ui_test_write_enhancement(const PlayerApp *app, const char *disc_id) {
+    char root[NK_MAX_PATH];
+    char folder[NK_MAX_PATH];
+    char path[NK_MAX_PATH];
+    char leaf[MAX_DISC_ID_LEN];
+    const GameRecord *game = NULL;
+    for (int i = 0; i < app->game_count && i < MAX_LIBRARY_GAMES; i++) {
+        if (strcmp(app->games[i].disc_id, disc_id) == 0) game = &app->games[i];
+    }
+    if (!game || !game->title_id[0] || !player_app_data_root(app, root, sizeof(root))) {
+        return false;
+    }
+    snprintf(leaf, sizeof(leaf), "%s", disc_id);
+    for (char *c = leaf; *c; c++) {
+        if (*c >= 'A' && *c <= 'Z') *c = (char)(*c - 'A' + 'a');
+    }
+    int n = snprintf(folder, sizeof(folder), "%s/enhancements", root);
+    if (n < 0 || (size_t)n >= sizeof(folder) || !nk_platform_mkdir_p(folder)) return false;
+    n = snprintf(path, sizeof(path), "%s/%s-60hz.json", folder, leaf);
+    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    FILE *f = nk_fopen_utf8(path, "wb");
+    if (!f) return false;
+    int wrote = fprintf(f, "{\"id\": \"fixture-60hz\", \"target_title_id\": \"%s\"}",
+                        game->title_id);
+    return (fclose(f) == 0) & (wrote > 0);
+}
 
 void player_ui_test_init(PlayerUiTest *t) {
     memset(t, 0, sizeof(*t));
@@ -1299,6 +1415,14 @@ bool player_ui_test_parse_arg(PlayerUiTest *t, const char *arg) {
 }
 
 void player_ui_test_check_environment(PlayerUiTest *t) {
+    s_ui_test_package_gate_disc = t->mode ? getenv("NK_UI_TEST_PACKAGE_GATE_DISC") : NULL;
+    if (s_ui_test_package_gate_disc) {
+        s_ui_test_package_gate = SDL_CreateSemaphore(0);
+        if (!s_ui_test_package_gate) {
+            fprintf(stderr, "[PLAYER_UI_TEST] cannot hold package worker: %s\n", SDL_GetError());
+            t->failed = true;
+        }
+    }
     {
         const char *fake_running = getenv("NK_UI_TEST_GAME_RUNNING");
         t->fake_game_running = t->mode && fake_running && fake_running[0];
@@ -1453,6 +1577,13 @@ static bool ui_test_sample_badge(NkUiImage *out, unsigned index, bool locked, bo
     return nk_ui_image_decode_png(png, at, &limits, out) == NK_UI_IMAGE_OK;
 }
 
+static void ui_test_tools_progress(PlayerApp *app) {
+    /* Hold the download between bootstrap and fetch. No network or child. */
+    player_app_prereq_accept(app, false);
+    app->prerequisite_job_started = true;
+    player_app_prereq_update_progress(app, "Synthetic tool", 30, 100, 30, 100);
+}
+
 void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
     if (t->iso_path && app->selected_game_index >= 0 &&
         app->selected_game_index < app->game_count) {
@@ -1494,12 +1625,17 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
                          app->games[running_index].title_name);
             }
             app->child_window_ready = !starting;
+            app->child_first_frame = !starting;
         }
     }
+    /* A running game or a bound executable has completed library discovery. */
+    if (t->fake_game_running || (t->mode && bind_test_eboot && strcmp(bind_test_eboot, "1") == 0)) {
+        player_app_refresh_title_enhancements(app);
+    }
     /* RetroAchievements' signed-in states for the pictures of its rows and its title card
-       (#1316). A UI regression run never signs in or reaches a server, so the state is set
-       here: "signed-in" is an account with no set loaded; "list:<disc ID>" adds a Casual Mode set
-       of eight synthetic achievements for that title, as the player lists one. */
+       (#1316). A UI regression run reaches no server, so the state is set here: "signed-in"
+       is an account with no set loaded; "list:<disc ID>" adds a Casual Mode set of eight
+       synthetic achievements for that title, as the player lists one. */
     const char *achievements = t->mode ? getenv("NK_UI_TEST_ACHIEVEMENTS") : NULL;
     if (achievements && achievements[0]) {
         app->achievements_store_available = true;
@@ -1578,14 +1714,40 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
             snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
                      "12 achievements available.");
         }
+    } else if (t->mode && player_ui_test_achievements_from_files()) {
+        /* NK_UI_TEST_ACH_DIR (#4760): the client runs against that folder's files and keeps
+           its token in this run's memory, so the switch is offered on any PC, signed out. */
+        app->achievements_store_available = true;
+        snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
+                 "Sign in to connect.");
     }
     const char *tools = getenv("NK_UI_TEST_TOOLS");
-    if (t->mode && tools && player_app_prereq_begin(app, 0, false, true) &&
+    if (t->mode && tools && strcmp(tools, "progress-after-library") != 0 &&
+        player_app_prereq_begin(app, 0, false, true) &&
         strcmp(tools, "progress") == 0) {
-        /* Hold the download between bootstrap and fetch. No network or child. */
-        player_app_prereq_accept(app, false);
-        app->prerequisite_job_started = true;
-        player_app_prereq_update_progress(app, "Synthetic tool", 30, 100, 30, 100);
+        ui_test_tools_progress(app);
+    }
+    if (t->mode && getenv("NK_UI_TEST_QUEUE_TOOLS_CANCELLED") && app->game_count >= 2 &&
+        player_app_prereq_begin(app, 0, false, true)) {
+        /* #4733: what the build queue's own start leaves on Windows when its first game has
+           no build tools: that entry active with no build, and the tools question for it.
+           Back on the question cancels it, and the queue's next step pauses the queue. No
+           build or download runs. */
+        PlayerRebuildQueue *queue = &app->rebuild_queue;
+        memset(queue, 0, sizeof(*queue));
+        for (int i = 0; i < 2; i++) {
+            snprintf(queue->entries[i].disc_id, sizeof(queue->entries[i].disc_id), "%.*s",
+                     (int)sizeof(queue->entries[i].disc_id) - 1, app->games[i].disc_id);
+            queue->entries[i].state = i == 0 ? PLAYER_REBUILD_ACTIVE : PLAYER_REBUILD_PENDING;
+            queue->entries[i].kind = PLAYER_QUEUE_BUILD;
+        }
+        queue->count = 2;
+        queue->active = true;
+        app->prerequisites.from_queue = true;
+        player_app_prereq_cancel(app);
+        printf("[PLAYER_UI_TEST] queue_tools_cancelled first=%s second=%s phase=%d\n",
+               queue->entries[0].disc_id, queue->entries[1].disc_id,
+               (int)app->prerequisites.phase);
     }
     if (t->error_code) {
         if (strcmp(t->error_code, "CLI_NOT_FOUND") == 0) {
@@ -1791,10 +1953,12 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         if (events && strlen(events) < sizeof(app->boot_event_file_path) &&
             strlen(events) < sizeof(app->launch_session.boot_event_file_path)) {
             /* As on a launch from the title page, the normal window handoff
-               reads the file live, and GAME_EXIT takes the final drain. */
+               reads the file live, and GAME_EXIT takes the final drain. The file
+               says whether a frame came, so the run starts without one. */
             memcpy(app->boot_event_file_path, events, strlen(events) + 1u);
             memcpy(app->launch_session.boot_event_file_path, events, strlen(events) + 1u);
             app->child_window_ready = false;
+            app->child_first_frame = false;
         }
     }
     if (app->active_view == VIEW_ONLINE_SETTINGS && app->cheat_db.busy) {
@@ -1896,6 +2060,24 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         } else if (ui_test_now >= t->wait_deadline) {
             fprintf(stderr, "[PLAYER_UI_TEST] wait_laid_out result=FAIL frame=%d\n",
                     t->frame);
+            t->failed = true;
+            t->quit_queued = true;
+            *running = false;
+        } else {
+            ui_test_block_script = true;
+        }
+    }
+    if (t->waiting_for_disc_check) {
+        const bool idle = !app->disc_check.running && app->disc_check.count == 0;
+        if (!idle) t->wait_layout_frame = t->frame;
+        if (idle && t->frame > t->wait_layout_frame && g_ui_test_next_ui != NULL &&
+            player_ui_nk_test_laid_out(g_ui_test_next_ui)) {
+            printf("[PLAYER_UI_TEST] wait_disc_check result=PASS frame=%d\n", t->frame);
+            t->waiting_for_disc_check = false;
+        } else if (ui_test_now >= t->wait_deadline) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_disc_check result=FAIL running=%d "
+                    "waiting=%d frame=%d\n", app->disc_check.running ? 1 : 0,
+                    app->disc_check.count, t->frame);
             t->failed = true;
             t->quit_queued = true;
             *running = false;
@@ -2073,6 +2255,43 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             }
             session->is_building = start;
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK) {
+            /* Slot 0 is the startup worker. Slot 1 is a completed manual build.
+               Queue the remaining titles while leaving the filtered library in view. */
+            bool queued = s_ui_test_package_gate && background_pending && app->game_count == 7;
+            if (queued) {
+                const GameRecord *built = &app->games[1];
+                package_builder_init_session(&app->build_session, built->disc_id, built->title_name);
+                app->build_session.is_complete = true;
+                for (int i = 2; i < app->game_count; ++i) {
+                    if (!player_app_build_queue_add(app, i)) queued = false;
+                }
+            }
+            if (!queued) {
+                fprintf(stderr, "[PLAYER_UI_TEST] could not queue five builds behind the check\n");
+                t->failed = true;
+                *running = false;
+            }
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK) {
+            /* Removing slot 0 shifts the built title. Any force bit still at its
+               old index cannot pick it after the real library/cache sync. */
+            const uint64_t previous = app->runtime_package_cache_generation;
+            bool removed = background_pending && player_app_build_check_card(app) == 1 &&
+                player_app_remove_game(app, 0);
+            if (removed && player_app_build_check_card(app) == 0 &&
+                app->runtime_package_cache_generation != previous) {
+                printf("[PLAYER_UI_TEST] build_check_sync before=%llu after=%llu session=%llu\n",
+                       (unsigned long long)previous,
+                       (unsigned long long)app->runtime_package_cache_generation,
+                       (unsigned long long)app->build_session.session_generation);
+            } else {
+                fprintf(stderr, "[PLAYER_UI_TEST] library sync did not move the pending build check\n");
+                t->failed = true;
+                *running = false;
+            }
+            player_ui_test_package_gate_release();
+        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_START_SYNTHETIC_BUILD) {
             bool started = player_ui_test_start_synthetic_build(
                 app, scripted_event.user.windowID);
@@ -2113,6 +2332,15 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             t->wait_layout_frame = t->frame;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_layout = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK) {
+            t->wait_layout_frame = t->frame;
+            t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
+            t->waiting_for_disc_check = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_PRESENT_FAILS) {
+            player_ui_nk_test_fail_presents(scripted_event.user.windowID);
+            printf("[PLAYER_UI_TEST] present_fails count=%u\n", scripted_event.user.windowID);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN) {
             t->wait_started_ms = ui_test_now;
@@ -2180,6 +2408,21 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                    matches ? "PASS" : "FAIL",
                    player_ui_test_view_name(app->active_view));
             if (!matches) {
+                t->failed = true;
+                t->quit_queued = true;
+                *running = false;
+            }
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED) {
+            t->window_minimized = scripted_event.user.windowID != 0u;
+            printf("[PLAYER_UI_TEST] window minimized=%d\n", t->window_minimized ? 1 : 0);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES) {
+            bool wrote = player_ui_test_write_enhancement(app, s_ui_test_arrival_disc);
+            printf("[PLAYER_UI_TEST] enhancement_arrives disc=%s result=%s\n",
+                   s_ui_test_arrival_disc, wrote ? "PASS" : "FAIL");
+            SDL_SetAtomicInt(&s_ui_test_enhancement_arrived, 1);
+            if (!wrote) {
                 t->failed = true;
                 t->quit_queued = true;
                 *running = false;
@@ -2335,6 +2578,14 @@ static void player_ui_test_report_list_order(const PlayerApp *app) {
 }
 
 void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app) {
+    /* The initial draw has already populated the library grid before the scripted frames. */
+    if (t->mode && t->frame == 0 && app->active_view == VIEW_LIBRARY) {
+        const char *tools = getenv("NK_UI_TEST_TOOLS");
+        if (tools && strcmp(tools, "progress-after-library") == 0 &&
+            player_app_prereq_begin(app, 0, false, true)) {
+            ui_test_tools_progress(app);
+        }
+    }
     if (t->modal_expose_before_render) {
         /* The event pump delivered the key, but the regular draw has yet to consume it. */
         t->modal_expose_before_render = false;
@@ -2434,11 +2685,37 @@ static void player_ui_test_report_about_text(void) {
     fflush(stdout);
 }
 
+/* #4733: the text the build queue screen drew, so a run can read its lead line as the queue
+   is reordered or emptied. */
+static void player_ui_test_report_queue_text(const PlayerApp *app) {
+    static uint64_t last_hash;
+    static bool drawn;
+    uint64_t hash;
+    if (g_ui_test_next_ui == NULL ||
+        player_ui_nk_test_route(g_ui_test_next_ui) != PLAYER_UI_ROUTE_QUEUE) {
+        last_hash = 0u;
+        drawn = false;
+        return;
+    }
+    /* The screen it opened from drew the frame the route changed on. */
+    if (!drawn) {
+        drawn = true;
+        return;
+    }
+    const char *text = player_ui_test_drawn_text(&hash);
+    if (hash == last_hash) return;
+    last_hash = hash;
+    printf("[PLAYER_UI_TEST] queue_text count=%d paused=%d text=%s\n", app->rebuild_queue.count,
+           app->rebuild_queue.paused ? 1 : 0, text);
+    fflush(stdout);
+}
+
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
                               bool running, const char *invalid_disc_message) {
     if (t->mode) {
         player_ui_test_report_update_text(app);
         player_ui_test_report_about_text();
+        player_ui_test_report_queue_text(app);
         t->frame++;
         player_ui_test_report_list_order(app);
         uint64_t validations = player_app_ui_test_validation_calls();
@@ -2495,6 +2772,43 @@ void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
             }
         }
     }
+}
+
+void player_ui_test_package_gate_wait(const GameRecord *game) {
+    if (s_ui_test_package_gate && strcmp(s_ui_test_package_gate_disc, game->disc_id) == 0) {
+        SDL_WaitSemaphore(s_ui_test_package_gate);
+    }
+}
+
+void player_ui_test_package_gate_release(void) {
+    if (s_ui_test_package_gate) SDL_SignalSemaphore(s_ui_test_package_gate);
+}
+
+void player_ui_test_package_gate_destroy(void) {
+    if (s_ui_test_package_gate) SDL_DestroySemaphore(s_ui_test_package_gate);
+    s_ui_test_package_gate = NULL;
+}
+
+void player_ui_test_report_build_check_start(const PlayerApp *app, const PlayerUiNk *ui,
+                                             int index, bool forced) {
+    if (!s_ui_test_package_gate) return;
+    int shown[PLAYER_UI_SHOWN_TITLES_MAX];
+    const bool shown_only = player_ui_nk_view_active(ui, app);
+    size_t count = player_ui_nk_shown_titles(ui, shown, PLAYER_UI_SHOWN_TITLES_MAX);
+    bool visible = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (shown[i] == index) visible = true;
+    }
+    int pending = 0;
+    for (int i = 0; i < app->rebuild_queue.count; ++i) {
+        if (app->rebuild_queue.entries[i].state == PLAYER_REBUILD_PENDING) ++pending;
+    }
+    printf("[PLAYER_UI_TEST] build_check_worker disc=%s index=%d cache=%llu session=%llu "
+           "forced=%d shown_only=%d shown=%d selected=%d pending=%d\n",
+           app->games[index].disc_id, index,
+           (unsigned long long)app->runtime_package_cache_generation,
+           (unsigned long long)app->build_session.session_generation,
+           forced, shown_only, visible, app->selected_game_index == index, pending);
 }
 
 void player_ui_test_catalog_begin(PlayerUiTestCatalog *c) {
@@ -2651,6 +2965,11 @@ typedef struct UiTestPickCall {
 
 static int SDLCALL player_ui_test_pick_thread(void *data) {
     const UiTestPickCall *call = (const UiTestPickCall *)data;
+    if (s_ui_test_pick_count < 0) {
+        (void)SDL_SetError("%s", s_ui_test_pick);
+        call->callback(call->userdata, NULL, -1);
+        return 0;
+    }
     const char *files[UI_TEST_PICK_MAX + 1];
     const char *next = s_ui_test_pick;
     for (int i = 0; i < s_ui_test_pick_count; i++) {
@@ -2684,6 +3003,17 @@ void player_ui_test_report_pick_taken(const char *what) {
 
 void player_ui_test_hold_disc_check(void) {
     const char *hold = getenv("NK_UI_TEST_DISC_CHECK_HOLD_MS");
+    if (hold && strcmp(hold, "arrival") == 0) {
+        /* Until the script's ENHANCEMENT_ARRIVES has run, so the check's library
+           synchronization is the first to read the declaration. The bound only keeps a
+           script without that step from hanging; the run's own timeout reports it. */
+        uint64_t expired = SDL_GetTicks() + 60000u;
+        while (SDL_GetAtomicInt(&s_ui_test_enhancement_arrived) == 0 &&
+               SDL_GetTicks() < expired) {
+            SDL_Delay(1u);
+        }
+        return;
+    }
     if (hold && hold[0]) SDL_Delay((Uint32)strtoul(hold, NULL, 10));
 }
 
@@ -2703,9 +3033,11 @@ void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
     if (launch->slow_start_ms > 0u) SDL_Delay(launch->slow_start_ms);
 }
 
-void player_ui_test_report_held_action_dropped(const char *disc_id) {
-    printf("[PLAYER_UI_TEST] held_action_dropped disc=%s\n",
-           disc_id && disc_id[0] ? disc_id : "none");
+void player_ui_test_report_held_action_dropped(const PlayerApp *app, const char *disc_id) {
+    const size_t lines = player_dev_log_count(app);
+    printf("[PLAYER_UI_TEST] held_action_dropped disc=%s log=%s\n",
+           disc_id && disc_id[0] ? disc_id : "none",
+           lines ? player_dev_log_line(app, lines - 1u) : "none");
 }
 
 void player_ui_test_report_launch_worker(bool launcher_audio_closed) {
@@ -2926,6 +3258,12 @@ PackageHttpOpen player_ui_test_adhoc_list_transport(void) {
     return player_adhoc_list_test_open;
 }
 
+/* NK_UI_TEST_ADHOC_LIST_NO_TRANSPORT: the player starts as a build with no HTTPS transport does
+   (#4954), on any host. A request it still made would print adhoc_list_request above. */
+bool player_ui_test_adhoc_list_no_transport(void) {
+    return getenv("NK_UI_TEST_ADHOC_LIST_NO_TRANSPORT") != NULL;
+}
+
 /* Every request from the regression build arrives here, even without a fixture. */
 static bool player_cheat_db_test_open(void *context, const char *url, const char *allowed_host,
                                      PackageHttpResponse *out) {
@@ -2979,6 +3317,150 @@ static bool player_news_test_open(void *context, const char *url, const char *al
 
 PackageHttpOpen player_ui_test_news_transport(void) {
     return player_news_test_open;
+}
+
+/* RetroAchievements in a UI regression run (#4760). The player's own leg
+   (player_ach_http_thread_main) sends every request here, and nothing leaves the PC: a POST is
+   answered by NK_UI_TEST_ACH_DIR/<r>.json, r being the request's name in its "r" field, a GET by
+   the file named as the URL's last part. Each request prints one line: its method, the URL
+   without its query, the allowed host, the content type, the user agent and the names of its
+   form fields, never their values, so no password or token is printed.
+   NK_UI_TEST_ACH_FINAL_URL stands for an answer from another address, as a transport reports
+   one it was redirected to. */
+static bool ui_test_ach_name_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '_';
+}
+
+/* text[0..length) as the answer's file name when it is one: name characters and dots, not
+   starting with a dot, so it stays inside the folder. */
+static bool ui_test_ach_file_name(const char *text, size_t length, bool dots, char *out,
+                                  size_t out_size) {
+    bool ok = length > 0u && length < out_size && text[0] != '.';
+    for (size_t i = 0u; ok && i < length; i++)
+        ok = ui_test_ach_name_char(text[i]) || (dots && text[i] == '.');
+    if (ok) {
+        memcpy(out, text, length);
+        out[length] = '\0';
+    }
+    return ok;
+}
+
+static bool player_ach_test_request(void *options, const char *url, const char *allowed_hosts,
+                                    const char *method, const char *content_type,
+                                    const void *body, size_t body_size,
+                                    PackageHttpResponse *out) {
+    const PackageHttpOptions *http = (const PackageHttpOptions *)options;
+    const char *user_agent = http && http->user_agent ? http->user_agent : "(none)";
+    const char *dir = getenv("NK_UI_TEST_ACH_DIR");
+    const char *final_url = getenv("NK_UI_TEST_ACH_FINAL_URL");
+    const char *form = (const char *)body;
+    const bool post = method && strcmp(method, "POST") == 0;
+    char fields[256] = "";
+    size_t fields_length = 0u;
+    char name[96] = "";
+    char path[NK_MAX_PATH];
+    if (!url || !out) return false;
+    memset(out, 0, sizeof(*out));
+    const size_t url_length = strcspn(url, "?");
+    for (size_t at = 0u; post && form && at < body_size;) {
+        const size_t key = at;
+        while (at < body_size && form[at] != '=' && form[at] != '&') at++;
+        const size_t key_length = at - key;
+        if (at < body_size && form[at] == '=') at++;
+        const size_t value = at;
+        while (at < body_size && form[at] != '&') at++;
+        const size_t value_length = at - value;
+        if (at < body_size) at++;
+        /* Only a name is printed: anything else in a key's place is shown as "?". */
+        char shown[32];
+        if (!ui_test_ach_file_name(form + key, key_length, false, shown, sizeof shown))
+            snprintf(shown, sizeof shown, "?");
+        const size_t shown_length = strlen(shown);
+        if (fields_length + shown_length + 2u < sizeof fields) {
+            if (fields_length) fields[fields_length++] = ',';
+            memcpy(fields + fields_length, shown, shown_length + 1u);
+            fields_length += shown_length;
+        }
+        if (key_length == 1u && form[key] == 'r')
+            (void)ui_test_ach_file_name(form + value, value_length, false, name, sizeof name);
+    }
+    if (!post) {
+        const char *leaf = url + url_length;
+        while (leaf > url && leaf[-1] != '/') leaf--;
+        (void)ui_test_ach_file_name(leaf, (size_t)(url + url_length - leaf), true, name,
+                                    sizeof name);
+    }
+    printf("[PLAYER_UI_TEST] ach_request method=%s url=%.*s allow=%s content_type=%s "
+           "user_agent=%s fields=%s\n", method ? method : "(none)", (int)url_length, url,
+           allowed_hosts ? allowed_hosts : "(none)", content_type ? content_type : "(none)",
+           user_agent, fields[0] ? fields : "(none)");
+    fflush(stdout);
+    if (!dir || !dir[0] || !name[0]) return false;
+    const int written = snprintf(path, sizeof(path), "%s%c%s%s", dir,
+                                 nk_platform_path_separator(), name, post ? ".json" : "");
+    if (written <= 0 || (size_t)written >= sizeof(path) ||
+        !player_ui_test_file_response(path, url, out)) return false;
+    if (final_url && final_url[0]) {
+        PlayerUpdateTestResponse *response = (PlayerUpdateTestResponse *)out->context;
+        snprintf(response->final_url, sizeof(response->final_url), "%s", final_url);
+    }
+    out->http_status = 200;
+    return true;
+}
+
+PlayerUiTestHttpRequest player_ui_test_achievements_transport(void) {
+    return player_ach_test_request;
+}
+
+bool player_ui_test_achievements_from_files(void) {
+    const char *dir = getenv("NK_UI_TEST_ACH_DIR");
+    return dir && dir[0];
+}
+
+/* The run's own credential store: the account name and token one sign-in brought, in memory
+   only, wiped by a delete. It prints whether each call worked and the token's length, never
+   the token. */
+static char s_ui_test_ach_username[256];
+static char s_ui_test_ach_token[1024];
+static bool s_ui_test_ach_stored;
+
+bool player_ui_test_credential_read(char *username, size_t username_size, char *token,
+                                    size_t token_size) {
+    const size_t username_length = strlen(s_ui_test_ach_username);
+    const size_t token_length = strlen(s_ui_test_ach_token);
+    const bool ok = s_ui_test_ach_stored && username && token &&
+                    username_length < username_size && token_length < token_size;
+    if (ok) {
+        memcpy(username, s_ui_test_ach_username, username_length + 1u);
+        memcpy(token, s_ui_test_ach_token, token_length + 1u);
+    }
+    printf("[PLAYER_UI_TEST] ach_credential read=%d\n", ok ? 1 : 0);
+    fflush(stdout);
+    return ok;
+}
+
+bool player_ui_test_credential_write(const char *username, const char *token) {
+    const bool ok = username && token && strlen(username) < sizeof(s_ui_test_ach_username) &&
+                    strlen(token) < sizeof(s_ui_test_ach_token);
+    if (ok) {
+        snprintf(s_ui_test_ach_username, sizeof(s_ui_test_ach_username), "%s", username);
+        snprintf(s_ui_test_ach_token, sizeof(s_ui_test_ach_token), "%s", token);
+        s_ui_test_ach_stored = true;
+    }
+    printf("[PLAYER_UI_TEST] ach_credential write=%d token_bytes=%u\n", ok ? 1 : 0,
+           ok ? (unsigned)strlen(token) : 0u);
+    fflush(stdout);
+    return ok;
+}
+
+bool player_ui_test_credential_delete(void) {
+    nk_secure_zero(s_ui_test_ach_username, sizeof(s_ui_test_ach_username));
+    nk_secure_zero(s_ui_test_ach_token, sizeof(s_ui_test_ach_token));
+    s_ui_test_ach_stored = false;
+    printf("[PLAYER_UI_TEST] ach_credential delete=1\n");
+    fflush(stdout);
+    return true;
 }
 
 /* One key file of NK_UI_TEST_UPDATE_DIR, read whole. False when it is absent or
