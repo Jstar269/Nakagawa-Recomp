@@ -3610,6 +3610,9 @@ class AndroidPackageExportRouteTests(unittest.TestCase):
         self.assertTrue((export / "title-input-identities" / route.DISC_ID /
                          "title-input-identity.json").is_file())
         self.assertEqual(android_package_manifest_problems(package), [])
+        # #5428: the whole export in one file, which a dot file left in the package prevents.
+        self.assertTrue((export / f"{route.DISC_ID}{nk_cli.ANDROID_FILE_SUFFIX}").is_file(),
+                        (built.stdout + built.stderr)[-4000:])
         self.assertEqual([path.name for path in package.rglob("*.dll")], [])
         document = json.loads((package / "package.json").read_text(encoding="utf-8"))
         library = package / document["executable"]["path"]
