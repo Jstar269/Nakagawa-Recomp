@@ -3944,6 +3944,12 @@ static bool closed_streams_install(const char *archive, const char *target, cons
     return ok;
 }
 
+#define UNPACK_YOURSELF ". Unpack the archive yourself."
+static bool ends_with(const char *text, const char *end) {
+    size_t length = strlen(text), tail = strlen(end);
+    return length >= tail && strcmp(text + length - tail, end) == 0;
+}
+
 static void test_linux_install_findings(void) {
     const char *root = native_test_get_root();
     char archive[NATIVE_TEST_PATH_MAX + 48];
@@ -4023,7 +4029,27 @@ static void test_linux_install_findings(void) {
     no_log_ok = !install_fixture(archive, target, log, &error) &&
                 strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0 &&
                 strstr(error.message, log) != NULL && nk_platform_file_exists(log) &&
+                ends_with(error.message, UNPACK_YOURSELF) &&
                 nk_platform_path_missing(staging) && nk_platform_path_missing(target) && no_log_ok;
+    /* A log path longer than the 300 bytes the message shows: the next step is still whole.
+       Failing-before: with a log the message ended after its path. */
+    {
+        char folder[NATIVE_TEST_PATH_MAX + 200];
+        char long_log[NATIVE_TEST_PATH_MAX + 400];
+        char name[161];
+        memset(name, 'n', sizeof(name) - 1u);
+        name[sizeof(name) - 1u] = '\0';
+        snprintf(folder, sizeof(folder), "%s/%s", root, name);
+        snprintf(long_log, sizeof(long_log), "%s/%s", folder, name);
+        assert(strlen(long_log) > 300u);
+        assert(nk_platform_mkdir_p(folder));
+        no_log_ok = !install_fixture(archive, target, long_log, &error) &&
+                    strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0 &&
+                    strncmp(strstr(error.message, root) ? strstr(error.message, root) : "",
+                            long_log, 300u) == 0 &&
+                    ends_with(error.message, UNPACK_YOURSELF) && no_log_ok;
+        assert(nk_platform_remove_tree(folder, NULL));
+    }
     printf("[UPDATE_CHECK_TEST] install unpack log messages: %s\n", no_log_ok ? "PASS" : "FAIL");
     assert(nk_remove_utf8(archive) == 0);
     if (!nk_platform_path_missing(log)) assert(nk_remove_utf8(log) == 0);
