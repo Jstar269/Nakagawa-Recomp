@@ -139,6 +139,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ERROR_SAVES_CONFLICT_STEPS "docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT"
 #define NK_UI_EN_ERROR_STICK_FOLDER_TITLE "Can't use this Memory Stick folder"
 #define NK_UI_EN_ERROR_STICK_FOLDER_MESSAGE "The game didn't start. Use a separate folder on this device's internal drive for your saves, then try again."
+#define NK_UI_EN_ERROR_FOLDER_OPEN_ANDROID "Android could not open it."
 #define NK_UI_EN_ERROR_SAVES_PATH_TOO_LONG_TITLE "The saves folder path is too long"
 #define NK_UI_EN_ERROR_SAVES_PATH_TOO_LONG_MESSAGE "The game wasn't started: Nakagawa's folder path is so long that moving saves to the shared Memory Stick would exceed the system limit. Your saves were not changed. Move Nakagawa to a shorter path; docs/FAILURE_CODES.md (MIGRATION_PATH_TOO_LONG) has the steps."
 /* Cards that name a next step (#4886, #4895, #5056, #5054). */

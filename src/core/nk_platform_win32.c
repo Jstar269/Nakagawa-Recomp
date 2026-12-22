@@ -2774,6 +2774,15 @@ int nk_platform_env_utf8(const char *name, char *out, size_t cap) {
     return env_get_utf8(wname, out, cap) ? 1 : -1;
 }
 
+bool nk_platform_machine_name_utf8(char *out, size_t cap) {
+    WCHAR name[MAX_COMPUTERNAME_LENGTH + 1];
+    DWORD len = (DWORD)(sizeof(name) / sizeof(name[0]));
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    if (!GetComputerNameW(name, &len) || len == 0) return false;
+    return wide_to_utf8(name, out, cap);
+}
+
 unsigned long nk_platform_process_id(void) {
     return (unsigned long)_getpid();
 }

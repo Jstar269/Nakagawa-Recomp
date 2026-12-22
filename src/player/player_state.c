@@ -1000,10 +1000,13 @@ static void player_user_env_utf8(bool home, char *out, size_t out_size) {
     if (nk_platform_env_utf8(name, out, out_size) != 1) out[0] = '\0';
 }
 
+/* The machine name: COMPUTERNAME or HOSTNAME, else the system's own name, as the report
+   ZIP adds platform.node() (#5038). HOSTNAME is often an unexported shell variable. */
 static void player_host_env_utf8(char *out, size_t out_size) {
     bool windows = nk_platform_host_kind() == NK_HOST_WINDOWS;
     const char *name = windows ? "COMPUTERNAME" : "HOSTNAME";
-    if (nk_platform_env_utf8(name, out, out_size) != 1) out[0] = '\0';
+    if (nk_platform_env_utf8(name, out, out_size) == 1 && out[0] != '\0') return;
+    (void)nk_platform_machine_name_utf8(out, out_size);
 }
 
 size_t player_display_text(const char *in, char *out, size_t out_size) {
@@ -5534,8 +5537,10 @@ void player_app_set_developer_mode(PlayerApp *app, bool on) {
 
 /* ---- Developer log ---------------------------------------------------------------- */
 
+/* An account or machine name matches in any case, as in the report ZIP
+   (tools/nk_core/report_bundle.py, _name_regex; #5038). */
 static bool player_dev_log_char_eq(char a, char b) {
-    return nk_platform_path_chars_equal(a, b);
+    return tolower((unsigned char)a) == tolower((unsigned char)b);
 }
 
 static size_t player_dev_log_match(const char *at, const char *needle) {
@@ -5547,8 +5552,19 @@ static size_t player_dev_log_match(const char *at, const char *needle) {
     return n;
 }
 
-static bool player_dev_log_word_char(char c) {
-    return isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.';
+/* What continues a word around a name, as in the report ZIP's _name_regex (#5038): a letter
+   or digit, and '_' beside a name of three characters or more. '-' and '.' end a word, so
+   "alice-pc" and "alice.iso" show the name. */
+static bool player_dev_log_word_char(char c, size_t name_len) {
+    return isalnum((unsigned char)c) || (c == '_' && name_len >= 3u);
+}
+
+/* The name at `at` is the word inside one of the redaction's own markers, which stay as
+   they are whatever the account or machine is called (#4648). */
+static bool player_redact_in_marker(const char *start, const char *at, size_t len) {
+    return at > start && at[-1] == '<' && at[len] == '>' && len == 4u &&
+           (memcmp(at, "path", 4u) == 0 || memcmp(at, "user", 4u) == 0 ||
+            memcmp(at, "host", 4u) == 0);
 }
 
 bool player_dev_log_redact(const char *in, const char *profile, const char *user,
@@ -5578,9 +5594,10 @@ bool player_dev_log_redact(const char *in, const char *profile, const char *user
            report must not show it (AGENTS.md section 5). A single letter is left, so the
            words "a" and "I" stay. */
         if (put == NULL && user_len >= 2 &&
-            (p == (in ? in : "") || !player_dev_log_word_char(p[-1]))) {
+            (p == (in ? in : "") || !player_dev_log_word_char(p[-1], user_len))) {
             skip = player_dev_log_match(p, user);
-            if (skip > 0 && !player_dev_log_word_char(p[skip])) {
+            if (skip > 0 && !player_dev_log_word_char(p[skip], user_len) &&
+                !player_redact_in_marker(in ? in : "", p, skip)) {
                 put = "<user>";
             } else {
                 skip = 0;
@@ -5612,9 +5629,11 @@ static bool player_redact_whole_word(const char *in, const char *word, const cha
     if (!out || out_size == 0) return false;
     while (*p != '\0') {
         size_t skip = 0;
-        if (word_len >= 2 && (p == src || !player_dev_log_word_char(p[-1]))) {
+        if (word_len >= 2 && (p == src || !player_dev_log_word_char(p[-1], word_len))) {
             skip = player_dev_log_match(p, word);
-            if (skip == 0 || player_dev_log_word_char(p[skip])) skip = 0;
+            if (skip == 0 || player_dev_log_word_char(p[skip], word_len) ||
+                player_redact_in_marker(src, p, skip))
+                skip = 0;
         }
         if (skip > 0) {
             if (used + rep_len >= out_size) { fits = false; break; }
@@ -6728,6 +6747,8 @@ void player_app_set_cli_not_found_error(PlayerApp *app,
 
 const char *player_folder_open_failure_hint(NkHostKind host) {
     if (host == NK_HOST_WINDOWS) return "Windows could not open it.";
+    /* Android has no xdg-open: SDL hands the folder to an Android app instead (#5057). */
+    if (host == NK_HOST_ANDROID) return NK_UI_STR(ERROR_FOLDER_OPEN_ANDROID);
     /* SDL opens folders through xdg-open (xdg-utils), which a minimal
        install or a WSL distribution can lack. */
     return "Nakagawa asks xdg-open (from xdg-utils) to show folders, and that "
@@ -6766,9 +6787,12 @@ void player_app_set_folder_open_error(PlayerApp *app, const char *path, const ch
                    "yourself; its path is in the details.", how);
     player_app_set_error(app, "FOLDER_OPEN_FAILED", "Couldn't open the folder", message,
                          "Back", back);
-    (void)snprintf(app->last_error.details, sizeof(app->last_error.details), "%s%s%s%s",
-                   path ? path : "", reason && reason[0] ? " (" : "",
-                   reason && reason[0] ? reason : "", reason && reason[0] ? ")" : "");
+    /* The path and the host's reason are kept apart (#4647): Copy details masks a path
+       outside the profile to the end of its line, which would take a reason beside it. */
+    (void)snprintf(app->last_error.details, sizeof(app->last_error.details), "%s",
+                   path ? path : "");
+    (void)snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
+                   "%s", reason ? reason : "");
 }
 
 void player_app_set_library_write_error(PlayerApp *app) {
@@ -7336,13 +7360,13 @@ static void player_report_redact_outside_paths(const char *in, char *out, size_t
    such as Public kept), any remaining drive, \\?\, file:///, WSL /mnt/<letter>/ or
    UNC path as "<path>", then the account name as a whole word as "<user>", then the
    machine name as a whole word as "<host>". */
-static void player_report_redact(const char *in, const char *profile, const char *user,
+static bool player_report_redact(const char *in, const char *profile, const char *user,
                                  const char *host, char *out, size_t out_size) {
-    if (!out || out_size == 0) return;
+    if (!out || out_size == 0) return false;
     out[0] = '\0';
     const char *src = in ? in : "";
     size_t src_len = strlen(src);
-    if (src_len > (SIZE_MAX - 64u) / 3u) return;
+    if (src_len > (SIZE_MAX - 64u) / 3u) return false;
     size_t shrink_cap = src_len + 16u;
     size_t path_cap = src_len * 2u + 64u;
     size_t user_cap = src_len * 3u + 64u;
@@ -7355,7 +7379,7 @@ static void player_report_redact(const char *in, const char *profile, const char
         free(buf_b);
         free(buf_c);
         free(buf_d);
-        return;
+        return false;
     }
     (void)player_display_text_with_home(src, profile, buf_a, shrink_cap);
     player_report_redact_users_dir(buf_a, buf_b, shrink_cap);
@@ -7367,6 +7391,40 @@ static void player_report_redact(const char *in, const char *profile, const char
     free(buf_b);
     free(buf_c);
     free(buf_d);
+    return true;
+}
+
+/* The report being written: each quoted value is redacted on its own, so the report's own
+   labels and header never become "<user>" or "<host>", whatever the account or machine is
+   called (#4648). A value whose redaction could not run ends the report: never raw text. */
+typedef struct {
+    char *out;
+    size_t out_size;
+    size_t used;
+    const char *profile;
+    const char *user;
+    const char *host;
+    bool ok;
+} PlayerReportText;
+
+static void player_report_add(PlayerReportText *report, const char *label, const char *value) {
+    if (!report->ok || !value || !value[0]) return;
+    size_t n = strlen(value);
+    /* As player_report_redacted_text sizes it; the longest replacement ("<user>" for a
+       two-letter name) needs three times what it replaces. */
+    if (n > (SIZE_MAX - 64u) / 5u) {
+        report->ok = false;
+        return;
+    }
+    char *shown = (char *)malloc(n * 5u + 64u);
+    if (!shown || !player_report_redact(value, report->profile, report->user, report->host,
+                                        shown, n * 5u + 64u)) {
+        free(shown);
+        report->ok = false;
+        return;
+    }
+    player_report_append(report->out, report->out_size, &report->used, label, shown);
+    free(shown);
 }
 
 static const char *player_package_status_word(NkRuntimePackageStatus status) {
@@ -7404,31 +7462,27 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     out[0] = '\0';
     if (!app) return 0;
     const ErrorState *error = &app->last_error;
-    char raw[PLAYER_ERROR_DETAILS_MAX + 4096];
-    size_t used = 0;
-    raw[0] = '\0';
-    player_report_append(raw, sizeof(raw), &used, "", "Nakagawa Recomp problem report");
-    player_report_append(raw, sizeof(raw), &used, "Nakagawa Recomp ",
-                         version && version[0] ? version : "(unknown version)");
-    player_report_append(raw, sizeof(raw), &used, "System: ", player_platform_name());
-    player_report_append(raw, sizeof(raw), &used, "Problem: ", error->title);
-    player_report_append(raw, sizeof(raw), &used, "Code: ", error->error_code);
+    PlayerReportText report = {out, out_size, 0, profile, user, host, true};
+    player_report_append(out, out_size, &report.used, "", "Nakagawa Recomp problem report");
+    player_report_add(&report, "Nakagawa Recomp ",
+                      version && version[0] ? version : "(unknown version)");
+    player_report_add(&report, "System: ", player_platform_name());
+    player_report_add(&report, "Problem: ", error->title);
+    player_report_add(&report, "Code: ", error->error_code);
     int index = player_app_error_subject_index(app, error);
     if (index >= 0) {
-        player_report_append(raw, sizeof(raw), &used, "Game: ", app->games[index].title_name);
+        player_report_add(&report, "Game: ", app->games[index].title_name);
     }
-    player_report_append(raw, sizeof(raw), &used, "Disc ID: ", error->subject_disc_id);
+    player_report_add(&report, "Disc ID: ", error->subject_disc_id);
     if (index >= 0) {
-        player_report_append(raw, sizeof(raw), &used, "Disc version: ",
-                             app->games[index].disc_version);
+        player_report_add(&report, "Disc version: ", app->games[index].disc_version);
     }
     /* Beside the player's own commit on the version line (#2875). A card about a
        launch names the package that launch spawned, as it recorded it then (#2998);
        the library's stored status may be another build's by now. */
     if (error->about_launch) {
-        player_report_append(raw, sizeof(raw), &used, "Package: ", error->launch_package);
-        player_report_append(raw, sizeof(raw), &used, "Runtime source: ",
-                             error->launch_runtime_source);
+        player_report_add(&report, "Package: ", error->launch_package);
+        player_report_add(&report, "Runtime source: ", error->launch_runtime_source);
     } else if (index >= 0) {
         const PlayerRuntimePackageCacheEntry *package =
             player_runtime_cache_for_game(app, &app->games[index]);
@@ -7436,27 +7490,26 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
             char line[128];
             player_package_report_line(package->status, package->package_identity, line,
                                        sizeof(line));
-            player_report_append(raw, sizeof(raw), &used, "Package: ", line);
-            player_report_append(raw, sizeof(raw), &used, "Runtime source: ",
-                                 package->runtime_source);
+            player_report_add(&report, "Package: ", line);
+            player_report_add(&report, "Runtime source: ", package->runtime_source);
         }
     }
-    player_report_append(raw, sizeof(raw), &used, "Boundary: ", error->stop_boundary);
+    player_report_add(&report, "Boundary: ", error->stop_boundary);
     {
         unsigned int issue = player_error_known_issue(error);
         if (issue != 0) {
             char line[16];
             snprintf(line, sizeof(line), "#%u", issue);
-            player_report_append(raw, sizeof(raw), &used, "Known issue: ", line);
+            player_report_add(&report, "Known issue: ", line);
         }
     }
-    player_report_append(raw, sizeof(raw), &used, "Stage: ", error->failed_stage);
-    player_report_append(raw, sizeof(raw), &used, "Reason: ", error->boundary_text);
-    player_report_append(raw, sizeof(raw), &used, "Steps: ", error->report_steps);
-    player_report_append(raw, sizeof(raw), &used, "Details: ", error->details);
+    player_report_add(&report, "Stage: ", error->failed_stage);
+    player_report_add(&report, "Reason: ", error->boundary_text);
+    player_report_add(&report, "Steps: ", error->report_steps);
+    player_report_add(&report, "Details: ", error->details);
     /* The launch card summarizes long lists. Copy the same stock IDs the retry would use. */
-    player_report_append(raw, sizeof(raw), &used, "Save folders: ", error->leave_out_saves);
-    player_report_append(raw, sizeof(raw), &used, "Log file: ", error->log_file_path);
+    player_report_add(&report, "Save folders: ", error->leave_out_saves);
+    player_report_add(&report, "Log file: ", error->log_file_path);
     /* The last few boot events say how far the game got. They come from this
        error's own run log (logs/game-<disc>-last.txt, #1303), never from the
        developer log: that log spans every launch of the session and holds only
@@ -7513,16 +7566,20 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
         fclose(run_log);
     }
     if (native_crash_reported)
-        player_report_append(raw, sizeof(raw), &used, "Runtime: ", "reported a native crash");
-    player_report_append(raw, sizeof(raw), &used, "Renderer: ", renderer);
+        player_report_append(out, out_size, &report.used, "Runtime: ",
+                             "reported a native crash");
+    player_report_add(&report, "Renderer: ", renderer);
     if (event_count > 0) {
-        player_report_append(raw, sizeof(raw), &used, "", "Last boot events:");
+        player_report_append(out, out_size, &report.used, "", "Last boot events:");
         for (size_t i = 0; i < event_count; ++i) {
-            player_report_append(raw, sizeof(raw), &used, "  ",
-                                 events[(event_next + 8u - event_count + i) % 8u]);
+            player_report_add(&report, "  ",
+                              events[(event_next + 8u - event_count + i) % 8u]);
         }
     }
-    player_report_redact(raw, profile, user, host, out, out_size);
+    if (!report.ok) {
+        out[0] = '\0';
+        return 0;
+    }
     return strlen(out);
 }
 
@@ -7738,29 +7795,33 @@ bool player_report_discussion_url(const PlayerReportFacts *facts, const char *pr
     char disc_version[24];
     char version[64];
     char platform[48];
-    char raw[1024];
-    char title[sizeof(raw)];
-    char body[sizeof(raw)];
+    char title[1024];
+    char body[1024];
     size_t used = 0;
     if (!facts || !out || out_size == 0) return false;
     out[0] = '\0';
+    /* Each fact is redacted on its own, so the link's own words ("Game", "System", the
+       headings) stay whatever the account or machine is called (#4648). */
     player_report_redacted_text(name, sizeof(name), facts->title_name, profile, user, host, 96u);
     player_report_redacted_text(problem, sizeof(problem), facts->problem, profile, user, host, 96u);
-    player_report_copy_text(disc_id, sizeof(disc_id), facts->disc_id, 31u);
-    player_report_copy_text(disc_version, sizeof(disc_version), facts->disc_version, 23u);
-    player_report_copy_text(version, sizeof(version), facts->version, 63u);
-    player_report_copy_text(platform, sizeof(platform), facts->platform, 47u);
+    player_report_redacted_text(disc_id, sizeof(disc_id), facts->disc_id, profile, user, host,
+                                31u);
+    player_report_redacted_text(disc_version, sizeof(disc_version), facts->disc_version,
+                                profile, user, host, 23u);
+    player_report_redacted_text(version, sizeof(version), facts->version, profile, user, host,
+                                63u);
+    player_report_redacted_text(platform, sizeof(platform), facts->platform, profile, user,
+                                host, 47u);
     if (!disc_id[0]) return false;
 
     /* "<game title> (<DISC_ID>): <boundary or crash>". */
-    snprintf(raw, sizeof(raw), "%s (%s)%s%s", name[0] ? name : "Unknown game", disc_id,
+    snprintf(title, sizeof(title), "%s (%s)%s%s", name[0] ? name : "Unknown game", disc_id,
              problem[0] ? ": " : "", problem);
-    player_report_redact(raw, profile, user, host, title, sizeof(title));
     /* The facts, then the two parts the reporter writes. GitHub renders the
        body as Markdown. A .github/DISCUSSION_TEMPLATE/compatibility-reports.yml
        form, when one is added, takes its fields by id instead of body
        (&disc_id=...&what_i_did=...); this one body is for the plain form. */
-    snprintf(raw, sizeof(raw),
+    snprintf(body, sizeof(body),
              "- Game: %s\n"
              "- Disc ID: %s\n"
              "- Disc version: %s\n"
@@ -7773,7 +7834,6 @@ bool player_report_discussion_url(const PlayerReportFacts *facts, const char *pr
              disc_version[0] ? disc_version : "unknown",
              version[0] ? version : "unknown", platform[0] ? platform : "unknown",
              problem[0] ? "- Problem: " : "", problem, problem[0] ? "\n" : "");
-    player_report_redact(raw, profile, user, host, body, sizeof(body));
 
     size_t limit = PLAYER_REPORT_URL_MAX < out_size - 1u ? PLAYER_REPORT_URL_MAX : out_size - 1u;
     static const char base[] = PLAYER_REPORT_REPO_URL "/discussions/new?category="
