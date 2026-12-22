@@ -91,6 +91,9 @@ def _compile_object(
     out = owner._object_dir / object_name
     compile_cmd = [
         "gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+        # As the make and CMake builds of test_player_state set it, for every object it links: without
+        # it the test cannot hide this machine's own MSYS2 from the build tools' search (#5236).
+        "-DNK_PLAYER_STATE_TEST_SEAMS",
         "-Isrc/core", "-Isrc/core/generated", "-Isrc/rt", *extra_flags,
         "-c", source, "-o", str(out),
     ]
@@ -963,13 +966,16 @@ class NativeHostExitSourceTests(unittest.TestCase):
                          "gui_pause_compose still copies the whole base surface on the CPU")
         self.assertIn("s_pause_base_dirty = 0;\n        s_pause_base_upload = 1;", compose,
                       "a recomposed base is not marked for upload")
-        self.assertLess(compose.index("SDL_SetSurfaceClipRect(s_pause_surface, NULL);"),
-                        compose.index("SDL_FillSurfaceRect(s_pause_surface, NULL, 0)"),
-                        "the menu layer is cleared inside the last clip, not the whole layer")
+        # #5041: the host keeps the pages' layer and draws again only what changed, so the
+        # presenter clears it only for the notice, which draws all of it.
         clear_menu = "SDL_FillSurfaceRect(s_pause_surface, NULL, 0)"
-        self.assertIn(clear_menu, compose, "the menu surface is not cleared to transparent")
-        self.assertLess(compose.index(clear_menu), compose.index("if (s_pause_host) {"),
-                        "the menu surface must be cleared before drawing")
+        pages, notice = compose.split("        if (!drawn) return 0;\n    } else {\n")
+        self.assertNotIn(clear_menu, pages, "the pages' layer is cleared, so all of it is drawn again")
+        self.assertLess(notice.index("SDL_SetSurfaceClipRect(s_pause_surface, NULL);"),
+                        notice.index(clear_menu),
+                        "the notice's layer is cleared inside the last clip, not the whole layer")
+        self.assertLess(notice.index(clear_menu), notice.index("pause_notice_layout("),
+                        "the notice's layer must be cleared before drawing")
         self.assertIn("nk_overlay_host_draw(s_pause_host, s_pause_ren, canvas.display_scale,\n"
                       "                                          pixels_per_point * canvas.share, &canvas, &model,",
                       compose, "the pages are drawn for another image than the canvas")

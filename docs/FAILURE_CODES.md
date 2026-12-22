@@ -128,7 +128,7 @@ message and code, and puts both in the developer log.
 | `PSAR_FONT_NO_UPDATER` | decrypt, player | The disc lookup found no updater file at the required path. |
 | `PSAR_FONT_READ_FAILED` | decrypt, player | The selected file could not be opened or sized. |
 | `PSAR_FONT_RECOVERY_REQUIRED` | decrypt, player | No new fonts were committed. Retry the import to recover unlisted files. If recovery still fails, check the cache and its pending record. |
-| `PSAR_FONT_VERSION` | decrypt, player | The archive revision or declared updater version is missing, unsafe or unsupported. |
+| `PSAR_FONT_VERSION` | decrypt, player | The archive revision or declared updater version is missing, unsafe or unsupported. The import reads updaters up to version 3.52; try a disc with version 3.52 or older. |
 | `PSAR_FONT_WRITE_FAILED` | decrypt, player | A folder, lock, recovery, staging or publication step failed before the cache manifest was committed. Check the message before retrying. |
 | `PSONE_CLASSIC_UNSUPPORTED` | decrypt, disc, player | The package is a PSOne Classic, a PlayStation game for the PSP's emulator, which Nakagawa does not support yet. |
 | `RESOURCE_LIMIT` | decrypt, player | The file on the disc is empty or over the decryption size limit, or memory for it could not be allocated. |
@@ -493,8 +493,9 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_HASH_MISMATCH` | player | The download did not match the release's SHA-256. |
 | `UPDATE_INCOMPLETE_DOWNLOAD` | player | The download is not the size the release lists. |
 | `UPDATE_INSTALLED_BY_SETUP` | player | This copy was installed with Setup, so it updates by running the new release's Setup. |
+| `UPDATE_INSTALL_ARCHIVE_UNVERIFIED` | player | Linux could not verify a sealed copy of the downloaded archive against the signed checksum. Download the new version again. |
 | `UPDATE_INSTALL_EXISTS` | player | The new version is already unpacked. |
-| `UPDATE_INSTALL_INCOMPLETE` | player | Unpacking the new version finished, but a file the release's `SHA256SUMS.txt` lists (or `bin\nakagawa_player.exe`) is missing, or the ZIP has no `SHA256SUMS.txt`. The ZIP was checked when it was downloaded, so a missing file means unpacking lost it, often to Windows Security. |
+| `UPDATE_INSTALL_INCOMPLETE` | player | What was unpacked is not a whole release, so Nakagawa removed it: a file the release's `SHA256SUMS.txt` lists, or the player itself, is missing, or there is no `SHA256SUMS.txt`. On Linux also a link, a special file or an entry outside the archive's one folder, or a player that is not marked as a program. The download was checked before, so on Windows a missing file means unpacking lost it, often to Windows Security. |
 | `UPDATE_INSTALL_LEFTOVER` | player | A folder Nakagawa did not make is where the new version unpacks. (Nakagawa's own unpack left by an interrupted install is removed on the next try.) |
 | `UPDATE_INSTALL_LEFTOVER_IN_USE` | player | An interrupted install's unpack folder could not be removed; something has it open. |
 | `UPDATE_INSTALL_MOVE_FAILED` | player | The new version could not be moved into place. |
@@ -504,7 +505,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_NO_SIGNING_KEY` | player | This build does not carry both update signing keys, so it fetches no update. |
 | `UPDATE_NO_WINDOWS_ZIP` | player | The release has no download for this system (the Windows ZIP, or the Linux archive; the code keeps its first name). |
 | `UPDATE_OFFLINE` | player | GitHub could not be reached. |
-| `UPDATE_PLATFORM_UNSUPPORTED` | player | This step of updating is not built for this system: the check and the download work on Windows and Linux, Install on Windows only. |
+| `UPDATE_PLATFORM_UNSUPPORTED` | player | This step of updating is not built for this system: the check and the download work on Windows and Linux, Install on Windows and Linux x86-64. |
 | `UPDATE_REDIRECT_REJECTED` | player | GitHub redirected to a host the updater does not use. |
 | `UPDATE_SAVE_FAILED` | player | The download could not be saved. |
 | `UPDATE_SIGNATURE_INVALID` | player | The release's signature does not match its checksum file. |
@@ -513,8 +514,8 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_SIGNATURE_UNREADABLE` | player | The release's signature file is not in the expected form. |
 | `UPDATE_START_FAILED` | player | An update step could not start. |
 | `UPDATE_TRANSPORT_MISSING` | player | The Linux player cannot use libcurl. The system library is missing or incomplete, or a libcurl file was found beside the executable. |
-| `UPDATE_UNPACK_FAILED` | player | Windows' archive tool did not start, or stopped with an error while unpacking. The message names its output file only when the player kept one. The downloaded ZIP is left in place, and **Open folder** shows it, to unpack by hand. |
-| `UPDATE_UNPACK_UNAVAILABLE` | player | Windows' archive tool was not found. |
+| `UPDATE_UNPACK_FAILED` | player | The archive tool (Windows' `tar.exe`, or on Linux the system's tar) did not start, or stopped with an error while unpacking. The message names its output file only when the player kept one. The download is left in place, and **Open folder** shows it, to unpack by hand. |
+| `UPDATE_UNPACK_UNAVAILABLE` | player | The archive tool was not found: Windows' `tar.exe`, or on Linux the system's tar in `/usr/bin` or `/bin`. |
 | `UPDATE_VERSION_UNKNOWN` | player | This build carries no version to compare. |
 | `ARCHIVE_INVALID` | player | A verified build-tool archive has a file entry with no readable payload. Keep the archive unchanged and report the tool name and reviewed error; retrying the same pinned archive may repeat the failure. |
 | `ARCHIVE_LINK_REJECTED` | player | A link in the tool archive is not safe to install. Leave the archive unchanged and report the reviewed error. |

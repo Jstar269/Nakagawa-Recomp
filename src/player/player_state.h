@@ -41,6 +41,19 @@
    says how many more there were. */
 #define PLAYER_SAVE_REFUSED_MAX 4u
 
+/* The most old save folders the player keeps as changed after the move (#4585); the library
+   notice says how many more games there were. */
+#define PLAYER_OLDER_SAVES_MAX 32u
+/* The library notice names at most this many games, then how many more. */
+#define PLAYER_OLDER_SAVES_NOTICE_GAMES 3u
+
+/* An old per-game save folder an older Nakagawa wrote a save to after the move to the shared
+   Memory Stick (#4585), by its folder name (a disc ID) and when that save was written. */
+typedef struct {
+    char slot[NK_MAX_DISC_ID_LEN];
+    int64_t saved_at; /* Unix seconds */
+} PlayerOlderSave;
+
 
 #define MAX_LIBRARY_GAMES NK_MAX_GAMES
 #define MAX_TITLE_LEN NK_MAX_TITLE_LEN
@@ -631,6 +644,7 @@ typedef struct {
     NkUpdateCheckResult check;
     uint64_t received_bytes;
     char zip_path[NK_MAX_PATH];
+    NkUpdateArchiveIdentity archive_identity;
     char install_dir[NK_MAX_PATH];
     NkUpdateError error;
 } PlayerUpdateState;
@@ -736,6 +750,10 @@ typedef struct {
     /* The build tools download was started by this export: it builds for Android when the
        download ends, not for the PC. */
     bool resume_after_tools;
+    /* Back to build was chosen while the running build was this export: the UI opens its
+       dialog once, on the library, or drops the request when another view opened first
+       (#5427). */
+    bool open_dialog;
 } PlayerAndroidExport;
 
 /* The single exported file (#4212): a game's page asks main.c for Android's file picker, and a
@@ -1633,6 +1651,13 @@ struct PlayerApp {
      * conversion started from the library, as the library shows it once. */
     char cancel_notice[192];
     bool cancel_notice_visible; /* the library has shown it; leaving it clears it */
+    /* The old save folders an older Nakagawa wrote to after the move (#4585), as
+     * player_app_check_older_saves last found them: the library marks those games, and
+     * older_saves_notice names them once on the library after the player starts. */
+    PlayerOlderSave older_saves[PLAYER_OLDER_SAVES_MAX];
+    size_t older_save_count;
+    char older_saves_notice[768];
+    bool older_saves_notice_visible; /* the library has shown it; leaving it clears it */
     /* The save folders the running launch's boot events name as refused and not recovered
      * since, by their own names, in a list that grows with the run (save_refused_cap rows);
      * save_refused_total is how many the runtime holds refused after its last event, which also
@@ -1785,8 +1810,9 @@ bool player_app_remove_game(PlayerApp *app, int game_index);
 
 /* Remove from library (#1304). What Nakagawa built for one game, found from
  * its disc ID under the player's own roots (never from a stored path): the
- * built package, the build cache, and the disc files it extracted. The disc
- * image on the user's PC is never part of it. Two groups are listed apart and
+ * built package (with Android's import record of it, #4942), the build cache,
+ * and the disc files it extracted. The disc image on the user's PC is never
+ * part of it. Two groups are listed apart and
  * go only when asked: the saves, and the disc copy (#2003): the decrypted
  * files (titles/<ID>/decrypted, which may also hold files the user put there)
  * and the disc image Nakagawa expanded or converted (<data>/discs/<ID>). */
@@ -1797,8 +1823,8 @@ typedef enum {
     PLAYER_REMOVAL_KIND_COUNT
 } PlayerRemovalKind;
 
-/* The fixed folders (eleven at most) and the title's enhanced builds, one folder
-   per variant left in packages/. */
+/* The fixed paths (eleven folders and the import record, twelve at most) and the
+   title's enhanced builds, one folder per variant left in packages/. */
 #define PLAYER_REMOVAL_PATH_CAP 32
 
 typedef struct {
@@ -1941,6 +1967,13 @@ typedef struct {
     bool shared;             /* another library game claims it too */
 } PlayerSaveUnit;
 
+typedef enum {
+    PLAYER_SAVE_UNITS_PROBLEM_OTHER = 0,
+    PLAYER_SAVE_UNITS_RECOVERY_OLD,     /* in the listed game's own old folder */
+    PLAYER_SAVE_UNITS_RECOVERY_SHARED,
+    PLAYER_SAVE_UNITS_RECOVERY_UNKNOWN  /* an unreadable marker, or another game's old folder */
+} PlayerSaveUnitsProblemKind;
+
 typedef struct {
     PlayerSavesPlace place;
     size_t unit_count;       /* the game's units, its own and shared */
@@ -1949,6 +1982,8 @@ typedef struct {
     uint64_t own_bytes;      /* the size of its own ones: what Remove with saves deletes */
     size_t unclaimed_count;  /* units on the stick no library game claims */
     char problem[160];       /* why the units could not be read ("SAVES_CLAIMS_DAMAGED"), or "" */
+    PlayerSaveUnitsProblemKind problem_kind;
+    char recovery_path[NK_MAX_PATH * 2]; /* the whole path of a failed swap recovery, or "" */
 } PlayerSaveUnitSummary;
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
@@ -2018,6 +2053,28 @@ NkMemstickCollisionResult player_app_bring_in_offer(const PlayerApp *app, int ga
                                                     NkMemstickPlanUnit *offer);
 NkMemstickCollisionResult player_app_bring_in(const PlayerApp *app, int game_index,
                                               const NkMemstickPlanUnit *offer);
+/* The Bring In question and its note for `offer`, with the date each copy was saved (#4585):
+ * the copy in the game's old folder is the one the older Nakagawa saved, and the note says
+ * which copy is the later one and which stays active. A date that cannot be read leaves the
+ * words without it. */
+void player_app_bring_in_words(const NkMemstickPlanUnit *offer, char *question,
+                               size_t question_size, char *note, size_t note_size);
+/* Find the old save folders an older Nakagawa wrote to after the move (#4585) and keep them in
+ * app->older_saves: player_app_init calls it with `announce`, and the Saves page again after a
+ * Bring In. When the record's statuses differ from the finding and the stick's lock is
+ * free, the record is updated ("changed-after-move" or "moved" again); nothing else is written,
+ * and no save is moved. With `announce`, older_saves_notice names the library games among
+ * them. A stick that is not ready finds none; a check that cannot read the saves keeps none
+ * and says so in the output with its named code. */
+void player_app_check_older_saves(PlayerApp *app, bool announce);
+/* The game's entry in app->older_saves, or NULL. */
+const PlayerOlderSave *player_app_older_save(const PlayerApp *app, int game_index);
+/* The older-saves notice's sentence for the games it does not name: "1 more game has one
+   too." or "<n> more games have one too.". */
+void player_older_saves_more_text(unsigned long extra, char *out, size_t size);
+/* `when` as a date in local time, such as "December 15, 2025". False, with out empty, when it
+   cannot be told. */
+bool player_app_save_date_text(int64_t when, char *out, size_t out_size);
 /* The current local time as a backup stamp, YYYYMMDD-HHMMSS. */
 void player_app_save_stamp_now(char *out, size_t out_size);
 /* Writes a backup of the title's save folder (on the shared stick, its units), named with
@@ -2126,9 +2183,19 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
 /* The Library screen's one notice line into out: the content import notice, a failed automatic
    save backup before the latest Play (save_backup_failed, #3405), the data folder notice, the
    library file's notice, the drop summary, what the command line had that was ignored
-   (cli_notice) and the first move's kept copies (#2744), in that order, each one that is set,
-   joined by a space.
-   Empty when none is set; a notice that does not fit whole is cut at the end of out. */
+   (cli_notice), the first move's kept copies (#2744), the saves the last run's recovery
+   refused (#4584), the last cancel (#4884) and the games an older Nakagawa saved after the move
+   (#4585), in that order, each one that is set, joined by a space.
+   Empty when none is set; a notice that does not fit whole is cut at the end of out, which
+   PLAYER_LIBRARY_NOTICES_MAX bytes never does. */
+#define PLAYER_LIBRARY_NOTICES_MAX \
+    (sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED)) + \
+     sizeof(((PlayerApp *)0)->content_import_notice) + \
+     sizeof(((PlayerApp *)0)->data_folder_notice) + sizeof(((PlayerApp *)0)->library_notice) + \
+     sizeof(((PlayerApp *)0)->drop_notice) + sizeof(((PlayerApp *)0)->cli_notice) + \
+     sizeof(((PlayerApp *)0)->kept_copies_notice) + \
+     sizeof(((PlayerApp *)0)->save_refused_notice) + sizeof(((PlayerApp *)0)->cancel_notice) + \
+     sizeof(((PlayerApp *)0)->older_saves_notice))
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
 /* Copies the first `length` bytes of text (to its NUL) into out[0..size) for a notice or a log
    line (#3781): a control character (C0, DEL, C1, a line or paragraph separator), a
@@ -3039,14 +3106,17 @@ NkAndroidInboxComparison player_android_package_recheck(
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
 bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size);
 /* What the page shows while a check that found a change runs: a result that offered
-   Replace and play or a refusal no longer holds, so it reads as being checked again,
-   with no offer. True when it changed the report. */
+   Replace and play or a refusal, or that called the inbox copy an older one
+   (`inbox_imported`), no longer holds, so it reads as being checked again, with no
+   offer. True when it changed the report. */
 bool player_android_inbox_pending(NkAndroidInboxReport *report);
 bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown);
 /* What the title page says, in the order it is drawn; NULL lines are not drawn. Replace
    and play (`replace`, its line; the page draws the button with it) is offered only for
    DIFFERENT, where no other entry shares the disc ID in this window (`disc_id_shared`) or
-   in the library file (the report's `library_shared`): they share the package. */
+   in the library file (the report's `library_shared`): they share the package. An inbox
+   copy Import or Replace installed before, which the installed build has since replaced
+   (the report's `inbox_imported`), gets its state line alone (#4942). */
 typedef struct {
     const char *state;
     const char *plays;

@@ -269,6 +269,7 @@ size_t nk_ui_input_button(NkUiInput *input, NkUiInputButton button, bool down,
         return 0u; /* an OS key repeat, or a release that never had a press */
     }
     input->down[button] = down;
+    input->down_device[button] = device;
     event = nk_ui_input_make_event(type, device, family);
     event.dir = dir;
     if (down) {
@@ -414,6 +415,7 @@ size_t nk_ui_input_system_back(NkUiInput *input, bool down, double now_s,
         return 0u;
     }
     input->down[NK_UI_BTN_BACK] = down;
+    input->down_device[NK_UI_BTN_BACK] = NK_UI_DEVICE_KEYBOARD_MOUSE;
     if (!down) {
         return 0u;
     }
@@ -506,8 +508,13 @@ size_t nk_ui_input_device_change(NkUiInput *input, int device, NkUiPadFamily fam
         input->last_device = device;
         input->last_family = family;
         input->touch = false;
-    } else if (input->have_device && input->last_device == device) {
-        input->have_device = false;
+    } else {
+        /* No release comes from a pad that has gone: a button it held could not be pressed on
+           another one. */
+        for (size_t i = 0u; i < NK_UI_BTN_COUNT; ++i) {
+            if (input->down_device[i] == device) input->down[i] = false;
+        }
+        if (input->have_device && input->last_device == device) input->have_device = false;
     }
     event = nk_ui_input_make_event(NK_UI_EV_DEVICE, device, family);
     event.down = connected;
@@ -571,19 +578,23 @@ bool nk_ui_input_pad_connected(const NkUiInput *input) {
     return input != NULL && input->pad_count > 0u;
 }
 
-NkUiPromptStyle nk_ui_input_pad_prompt_style(const NkUiInput *input) {
+NkUiPadFamily nk_ui_input_pad_family(const NkUiInput *input) {
+    NkUiPadFamily family;
     if (input == NULL) {
-        return NK_UI_PROMPT_NEUTRAL;
+        return NK_UI_PAD_NEUTRAL;
     }
     if (input->have_device && input->last_family != NK_UI_PAD_KEYBOARD) {
-        return nk_ui_prompt_style_for_family(input->last_family);
+        return input->last_family;
     }
-    if (input->pad_count > 0u) {
-        NkUiPromptStyle style =
-            nk_ui_prompt_style_for_family(input->pad_families[input->pad_count - 1u]);
-        return style == NK_UI_PROMPT_KEYCAPS ? NK_UI_PROMPT_NEUTRAL : style;
+    if (input->pad_count == 0u) {
+        return NK_UI_PAD_NEUTRAL;
     }
-    return NK_UI_PROMPT_NEUTRAL;
+    family = input->pad_families[input->pad_count - 1u];
+    return family == NK_UI_PAD_KEYBOARD ? NK_UI_PAD_NEUTRAL : family;
+}
+
+NkUiPromptStyle nk_ui_input_pad_prompt_style(const NkUiInput *input) {
+    return nk_ui_prompt_style_for_family(nk_ui_input_pad_family(input));
 }
 
 NkUiPadFamily nk_ui_input_last_family(const NkUiInput *input) {

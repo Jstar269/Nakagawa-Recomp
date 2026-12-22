@@ -148,7 +148,8 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
 
 ## Online play (Experimental)
 
-The app declares one permission, `android.permission.INTERNET`, so the game in `:title` can connect to the relay you choose.
+The app declares `android.permission.INTERNET`, so the game in `:title` can connect to the relay you choose. The other
+permissions are [below](#permissions-5103).
 
 [Online play](ONLINE_FEATURES.md#online-play) is off by default. Android grants the permission to the whole app
 at install time. The player still asks you to approve each server. The relay uses unencrypted TCP through
@@ -694,6 +695,15 @@ not confirm" notice, which offers nothing.
   where Replace reads the image again in full. An installed build that fails its own checks counts as
   different only when its completion record lists other files; a damaged copy of the same build gets no
   notice.
+- **An older build this app already imported.** The inbox copy is the build **Import and play** installed
+  before, and the installed build, which passes its own checks, has replaced it since, for example by a
+  build made on the device ([#4900](https://github.com/Jstar269/nakagawa-recomp/issues/4900)). The copy
+  isn't needed, and the page says so in one line: Import won't use it, and **Play** starts the installed build.
+  **Replace and play** is not offered for it. Import, and Replace and play, write this record when they
+  install a package: `imported-packages/<DISC>.json` in the player's data folder holds the SHA-256 of the
+  package's completion record, and **Remove from library** deletes it with the installed build. Nothing else
+  reads it, and a package imported before the record existed gets the other notices instead
+  ([#4942](https://github.com/Jstar269/nakagawa-recomp/issues/4942)).
 - **A build is waiting, but it cannot replace the installed one from here.** Either its record of your disc
   does not match the one the app keeps, even only in formatting (Import keeps the record already in the app),
   or another library entry uses the same disc ID, in this app's library or in the library file the check
@@ -1006,7 +1016,9 @@ needs route B.
   animates, with sound, and returning leaves no "Game couldn't start" message. Note whether it
   turns to landscape: in the portrait emulator it stayed portrait, letterboxed. If the library is empty, the log says why
   (`Showcase <disc> (<id>) skipped: ...`).
-- **Rotate** the device while the demo runs.
+- **Rotate** the device while the demo runs. A handheld with its own buttons and a home screen fixed
+  to landscape keeps one rotation, its home screen's (`HANDHELD_LANDSCAPE` in the log: 0 or 8, or
+  -1 on every other device, which turns as before; #5470).
 - **Fold and unfold** while the demo runs. The screen size changes, so the presenter has to
   recreate its swapchain.
 - **Background and return.** Press Home while the demo runs, wait ten seconds, and switch back;
@@ -1276,7 +1288,7 @@ checks the list below, where each one is asked for, and what a refusal leaves wo
 
 | Permission | What uses it | When Android asks | If it is refused |
 | --- | --- | --- | --- |
-| `INTERNET` | Online play and the update check ([above](#online-play-experimental)) | Never: granted at install | Not applicable |
+| `INTERNET` | Online play ([above](#online-play-experimental)) and Local play | Never: granted at install | Not applicable |
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `WAKE_LOCK` | `BuildService`, while a package build runs on the device | Never: granted at install | Not applicable |
 | `POST_NOTIFICATIONS` | `BuildService`'s notification: the game's title and the build's percent | Android 13 and later, when a build on the device starts (not on its later progress) | The build runs as before; Android lists the service in its task manager instead of showing the notification |
 | `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title` | Android 17 and later, at Local play's **TURN ON** | Local play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed |
@@ -1313,7 +1325,8 @@ shows at **TURN ON** also covers the game in `:title`. A player who already allo
 permission is not asked again. An Online play relay on a home-network address is blocked the same way; the app
 asks only at Local play's **TURN ON**.
 
-The update check's install permission (`REQUEST_INSTALL_PACKAGES`, asked for only when the player presses
+Nothing else uses the network on Android: the update check, news, cover art and the cheat database have no HTTPS client
+there yet. The update check's install permission (`REQUEST_INSTALL_PACKAGES`, asked for only when the player presses
 Install) is part of [#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102). Network state, vibration and
 Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet.
 

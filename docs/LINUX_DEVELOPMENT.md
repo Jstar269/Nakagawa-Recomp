@@ -235,14 +235,58 @@ rebuild with SDL3_ttf installed.
   needs it. Without it the player starts as
   usual, and the Updates page shows a "libcurl is missing" card (`UPDATE_TRANSPORT_MISSING`) with
   the release page link. **Download** checks the release's `linux-x64.tar.gz` against its signed
-  SHA-256 and keeps it in the data folder's `downloads` folder. **Install** is not built on Linux
-  yet: the page opens that folder, and you unpack the archive yourself. Experimental until it has
+  SHA-256 and keeps it in the data folder's `downloads` folder. Experimental until it has
   run on a real Linux desktop ([`SETUP.md`](SETUP.md#network-use) has the request and its limits).
 - **Download cover art**, the Online play server list, **Download cheat database** and **Show news**
   use the same libcurl transport, each only after its own switch or button. Without a libcurl it can use, the
   server picker says so and offers the list that came with Nakagawa. RetroAchievements stays on Windows.
 - The launcher does not bring the game window to the front: X11 and Wayland leave focus to the
   window manager.
+- **Install** of a downloaded update works on Linux x86-64 too (Experimental until it has run on a real
+  Linux desktop, [#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)). It unpacks the release's `linux-x64.tar.gz` with the system's tar, `/usr/bin/tar` or
+  else `/bin/tar` (never one found on `PATH`), into a new folder beside the running copy, and tells you to
+  start `bin/nakagawa_player` from there. The running copy is not touched. Without tar the page says so
+  (`UPDATE_UNPACK_UNAVAILABLE`); install it from your system's packages, or unpack the archive yourself.
+
+### Online play and ad hoc multiplayer on Linux
+
+**Online play** (ad hoc multiplayer through a relay server) and **Local play** (devices on one home
+network, Experimental) are both in the Linux build, and both are off by default. They work as on Windows:
+each has its own switch on **Settings > Online and developer**, and nothing connects or listens until
+you choose **TURN ON** on the card that names the server or address. Turning one on turns the other off.
+The game traffic is unencrypted; the server list is downloaded over HTTPS.
+[`SETUP.md`](SETUP.md#network-use) lists the servers, the ports and what is sent, and
+[`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#online-play) has the design. On Linux:
+
+- **Server list.** With Online play on, the server picker downloads PPSSPP's list through the system's
+  libcurl. Only the list needs libcurl: the relay connection and Local play use the system's own sockets.
+  When the download fails, the picker offers the copy shipped with the player. If Nakagawa can't load the
+  system's libcurl, or finds a libcurl file beside its own executable, the picker says so and what to do.
+  Restart Nakagawa after you fix it.
+- **Hosting Local play.** **Host here** offers the private and link-local IPv4 addresses of the
+  interfaces that are up, loopback left out, one at a time. That can include a bridge or VPN address, so
+  check that the card names your home network's address. A firewall on the hosting device must let in
+  TCP ports 27312 and 27313.
+
+**Not verified on Linux:** downloading the live server list, a game played through a real relay, and
+Local play between two devices. The tests below don't cover them.
+
+The tests use only this machine: an in-process fake or `127.0.0.1`, never the internet.
+
+```bash
+# Packets, the in-process lobby, the relay client on 127.0.0.1, and the server list
+make CC=gcc relay-codec-selftest adhoc-net-selftest relay-client-selftest adhoc-servers-selftest
+
+# Local play's host on 127.0.0.1
+make CC=gcc lan-host-selftest
+
+# The whole HLE suite, then only its ad hoc cases (this build needs no SDL3 or Vulkan)
+make CC=gcc GAME_NAME=ci BUILD_DIR=build/headless NK_HEADLESS_SDL3=1 hle-thread-selftest
+build/headless/hle_thread_selftest.exe --adhocctl
+```
+
+With SDL3 installed, Make refuses `NK_HEADLESS_SDL3=1`; leave it out and install the Vulkan loader's
+development files too.
 
 ### If a qualified Linux archive is available
 
