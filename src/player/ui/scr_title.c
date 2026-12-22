@@ -923,11 +923,15 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         result = action(PLAYER_UI_ACTION_TURN_ON_ACE, model->title_index,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
+                    /* Focus on either button shows the card's heading and text with it, so a
+                       page scrolled past the card does not leave them out of view (#4521). */
+                    nk_ui_focus_shows(ui, PLAYER_UI_ID_TITLE_TURN_ON_ACE, TITLE_ID_OFFER_CARD);
                     nk_ui_flow_item(ui, &buttons, nk_ui_button_width(ui, later, flags));
                     if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ACE_NOT_NOW, later, flags)) {
                         result = action(PLAYER_UI_ACTION_ACE_NOT_NOW, model->title_index,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
+                    nk_ui_focus_shows(ui, PLAYER_UI_ID_TITLE_ACE_NOT_NOW, TITLE_ID_OFFER_CARD);
                     nk_ui_flow_end(ui, &buttons);
                 }
                 nk_ui_end_container(ui);
