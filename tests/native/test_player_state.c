@@ -26670,13 +26670,10 @@ static void test_replaced_pick_again_card_opens_no_picker(void) {
     free(app);
 }
 
-/* #5363: a file to add that is not there gets its own card, with its path and Choose another
+/* #5363: a file to add that is not there gets its own card, with its name and Choose another
  * disc; one that is there, whatever it holds, is left for the disc check. */
 static void test_missing_file_to_add_says_so(void) {
-    static const char rest[] = " isn't there any more. Choose it again, or choose another disc.";
-    static const char whole[] =
-        "no-such-folder/moved game.iso isn't there any more. Choose it again, or choose another disc.";
-    char path[600];
+    static const char whole[] = "moved game.iso may have been moved or deleted.";
     char kept[128];
     const char *message;
     FILE *file;
@@ -26695,24 +26692,18 @@ static void test_missing_file_to_add_says_so(void) {
     player_app_error_recover(app);
     assert(app->active_view == VIEW_LIBRARY && app->request_file_picker);
 
-    /* A long path keeps its end, whole characters only, at every cut. */
-    for (size_t extra = 0u; extra < 10u; ++extra) {
-        size_t used = extra;
-        memset(path, 'a', extra);
-        while (used < 400u) {
-            memcpy(path + used, "/\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC", 10u);
-            used += 10u;
-        }
-        (void)snprintf(path + used, sizeof(path) - used, "/game.iso");
-        app->active_view = VIEW_LIBRARY;
-        assert(player_app_refuse_missing_file(app, path));
-        assert(strncmp(message, "\xE2\x80\xA6", 3u) == 0);
-        assert(((unsigned char)message[3] & 0xC0u) != 0x80u);
-        assert(strlen(message) > strlen(rest) + 9u);
-        assert(strcmp(message + strlen(message) - strlen(rest), rest) == 0);
-        assert(strncmp(message + strlen(message) - strlen(rest) - 9u, "/game.iso", 9u) == 0);
-        assert(strlen(message) < sizeof(app->wizard.status_message));
-    }
+    /* Either separator; a long name keeps its start and its end; a path to no name is left alone. */
+    app->active_view = VIEW_LIBRARY;
+    assert(player_app_refuse_missing_file(app, "no-such-folder\\moved game.iso") &&
+           strcmp(message, whole) == 0);
+    app->active_view = VIEW_LIBRARY;
+    assert(player_app_refuse_missing_file(
+        app, "no-such-folder/Synthetic-Showcase-Scene-With-A-Longer-Than-Long-File-Name-In-Full.iso"));
+    assert(strcmp(message, "Synthetic-Showcase-Scene-With-A-L...ng-File-Name-In-Full.iso may have "
+                           "been moved or deleted.") == 0);
+    app->active_view = VIEW_LIBRARY;
+    assert(!player_app_refuse_missing_file(app, "no-such-folder/no-such-folder/"));
+    assert(app->active_view == VIEW_LIBRARY);
 
     /* The wizard keeps its step and says it on the status line. */
     player_app_start_setup_wizard(app);

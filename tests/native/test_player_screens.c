@@ -19567,15 +19567,12 @@ static void test_wizard_refused_pick_is_not_chosen(void) {
     CHECK(strstr(dump, expect) != NULL, "the refusal reads in the warning colour");
 }
 
-/* #5363: a missing file's message starts with its path, which can be one long word. The error card
-   and the wizard's Game step break it onto lines and show all of it. */
-static void test_missing_file_path_stays_in_its_box(void) {
+/* #5363: a missing file's message starts with its file name, up to 60 bytes that can be one long
+   word. The error card and the wizard's Game step break it onto lines and show all of it. */
+static void test_missing_file_name_stays_in_its_box(void) {
     static const char message[] =
-        "\xE2\x80\xA6"
-        "a-long-folder-name-for-my-games/another-long-folder-name-inside-it/"
-        "and-one-more-folder-to-make-it-really-long/Synthetic-Showcase-Scene.iso"
-        " isn't there any more. Choose it again, or choose another disc.";
-    static const char path_end[] = "Synthetic-Showcase-Scene.iso";
+        "Synthetic-Showcase-Scene-With-A-L...ng-File-Name-In-Full.iso may have been moved or deleted.";
+    static const char name_end[] = "ng-File-Name-In-Full.iso";
     static const struct { int w; int h; int text_pct; } sizes[] = {
         {1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
     static const NkUiId status_text = NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x001005u);
@@ -19615,9 +19612,9 @@ static void test_missing_file_path_stays_in_its_box(void) {
                 else (void)player_ui_screen_wizard(ui, &wizard);
                 draw = end_frame(ui);
             }
-            CHECK(draw_runs_not_cut_at_sides(draw, id) && draw_text_holds(draw, id, path_end),
-                  card ? "the error card shows a missing file's whole path"
-                       : "the wizard shows a missing file's whole path");
+            CHECK(draw_runs_not_cut_at_sides(draw, id) && draw_text_holds(draw, id, name_end),
+                  card ? "the error card shows a missing file's whole name"
+                       : "the wizard shows a missing file's whole name");
             nk_ui_destroy(ui);
         }
     }
@@ -20153,7 +20150,7 @@ int main(int argc, char **argv) {
     test_update_page_without_install();
     test_update_page_shows_a_long_data_folder_whole();
     test_wizard_refused_pick_is_not_chosen();
-    test_missing_file_path_stays_in_its_box();
+    test_missing_file_name_stays_in_its_box();
     test_add_to_steam_dialog();
     test_build_for_android_dialog();
     test_android_ready_card_deep_path_and_widths();

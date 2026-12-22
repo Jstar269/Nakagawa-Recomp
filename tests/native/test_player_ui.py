@@ -13601,6 +13601,29 @@ class FirstRunRouteTests(unittest.TestCase):
                               result.stderr.splitlines())
                 self.assertNotIn("DIALOG_HIDDEN", result.stderr)
 
+    def test_a_missing_startup_iso_says_so(self) -> None:
+        """#5363: a missing file given as --iso, of any kind, gets the missing file's card."""
+        for name in ("moved.iso", "moved.cso", "EBOOT.PBP"):
+            with (self.subTest(name=name),
+                  tempfile.TemporaryDirectory(prefix=".missing-iso-", dir=ROOT) as tmp):
+                scratch = Path(tmp)
+                runtime_root = scratch / "runtime"
+                runtime_root.mkdir()
+                completed = subprocess.run(
+                    [str(PLAYER_EXE), f"--iso={scratch / 'gone' / name}",
+                     "--ui-test-events=WAIT_VIEW=error,5000;KEY_RETURN;WAIT_MS=100;QUIT",
+                     f"--ui-test-screenshot={scratch / 'last-frame.bmp'}",
+                     f"--runtime-root={runtime_root}"],
+                    cwd=ROOT, env=self.scratch_env(scratch), capture_output=True,
+                    text=True, timeout=30, check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                frames = parse_frames(completed.stdout)
+                card = next(frame for frame in frames if frame["view"] == "error")
+                self.assertEqual(card["error"], "SOURCE_NOT_FOUND", completed.stdout)
+                self.assertEqual(frames[-1]["view"], "library")
+                self.assertEqual(frames[-1]["picker"], "1")
+
     def test_bad_startup_iso_opens_error_card_and_keeps_launcher_running(self) -> None:
         with tempfile.TemporaryDirectory(prefix=".first-run-invalid-iso-", dir=ROOT) as tmp:
             scratch = Path(tmp)

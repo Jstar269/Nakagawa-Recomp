@@ -15094,20 +15094,12 @@ void player_app_wizard_refuse(PlayerApp *app, const char *code, const char *mess
 }
 
 bool player_app_refuse_missing_file(PlayerApp *app, const char *path) {
-    static const char rest[] = " isn't there any more. Choose it again, or choose another disc.";
-    static const char cut[] = "\xE2\x80\xA6";
-    char shown[MAX_PATH_LEN];
+    char name[64];
     char message[sizeof(app->wizard.status_message)];
-    const char *tail = shown;
-    const size_t room = sizeof(message) - sizeof(rest);
     if (!app || !nk_platform_path_missing(path)) return false;
-    (void)player_display_text(path, shown, sizeof(shown));
-    if (strlen(shown) > room) {
-        /* The end of a long path names the file. */
-        tail += strlen(shown) - (room - strlen(cut));
-        while (((unsigned char)*tail & 0xC0u) == 0x80u) tail++;
-    }
-    snprintf(message, sizeof(message), "%s%.*s%s", tail == shown ? "" : cut, (int)room, tail, rest);
+    player_shorten_file_name(player_path_base_name(path), name, sizeof(name));
+    if (!name[0]) return false; /* a path that ends in a separator names no file */
+    snprintf(message, sizeof(message), "%s may have been moved or deleted.", name);
     if (app->active_view == VIEW_SETUP_WIZARD) {
         player_app_wizard_refuse(app, "SOURCE_NOT_FOUND", message);
     } else {
