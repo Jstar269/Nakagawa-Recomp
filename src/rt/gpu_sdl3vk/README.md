@@ -459,9 +459,11 @@ go on decides the transition:
   driver ends the run with status 2 before the game starts. A list that kept growing on every
   read, with no `B8G8R8A8_UNORM` or `R8G8B8A8_UNORM` pair in the part read, is not known to be
   unusable (`sdl3vk_display_unsettled`, not `sdl3vk_display_unsupported`), but it ends the same
-  way: no window, a named stop, status 2. While the game runs, the renderer turns terminal, and
-  the run stops the same way. Every such stop is named `display-unsupported`, and the launcher's
-  card says the game can't be shown on this display and to try HDR off or another display.
+  way: no window, a named stop, status 2. While the game runs, the renderer turns terminal and
+  the run stops at the same named stop, then shuts down in order as a closed window does, so the
+  run ends with status 0: status 2 belongs to the refusal at the start only. Every such stop is
+  named `display-unsupported`, and the launcher's card says the game can't be shown on this
+  display and to try HDR off or another display.
 - An armed capture's readback buffer is made before the acquire, so a failure to make it fails
   the capture and nothing else.
 - The present that turns the renderer terminal prints one line naming why
