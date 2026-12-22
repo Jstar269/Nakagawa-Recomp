@@ -188,6 +188,30 @@ env:
     echo "::error::nk-apt-install: installing ${missing[*]} failed on every attempt" >&2
     exit 1
 
+  # One CMake for every Linux job that runs it (#5440); the images ship different releases.
+  # To update: change the version, and the hash to that release's line for
+  # cmake-<version>-linux-x86_64.tar.gz in Kitware's cmake-<version>-SHA-256.txt.
+  NK_CMAKE_VERSION: "4.5.2"
+  NK_CMAKE_SHA256: 0a00a79ae6bf9f829d9b88a9b1a770db7a5d6fc188cc18cdec698916ec9c257a
+  # Run as: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+  # Puts the pinned release first on PATH for the job's later steps. It fails, never falls
+  # back to the image's CMake, when the download, the hash or the version is wrong.
+  NK_CMAKE_INSTALL: |
+    set -euo pipefail
+    name="cmake-$NK_CMAKE_VERSION-linux-x86_64"
+    archive="$RUNNER_TEMP/$name.tar.gz"
+    curl --fail --location --retry 3 --output "$archive" \
+      "https://github.com/Kitware/CMake/releases/download/v$NK_CMAKE_VERSION/$name.tar.gz"
+    printf '%s  %s\n' "$NK_CMAKE_SHA256" "$archive" | sha256sum --check --strict
+    tar -xzf "$archive" -C "$RUNNER_TEMP"
+    rm "$archive"
+    version="$("$RUNNER_TEMP/$name/bin/cmake" --version | sed -n 1p)"
+    if [ "$version" != "cmake version $NK_CMAKE_VERSION" ]; then
+      echo "::error::nk-cmake-install: expected CMake $NK_CMAKE_VERSION, got: $version" >&2
+      exit 1
+    fi
+    echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
+
 jobs:
   classify:
     name: Classify change
@@ -822,6 +846,10 @@ jobs:
           sudo rm -rf "$archives/partial" "$archives/lock"
           sudo chmod -R a+rX "$archives"
 
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+
       # The pinned SDL3 install is cached under an exact key: the pinned version and
       # commit, the gcc and cmake that build it, and this workflow file (which holds
       # the configure flags). Only the SDL3 install is cached, never repository
@@ -1045,6 +1073,10 @@ jobs:
         # The same hashed lock the Python tooling job installs.
         run: python -m pip install --disable-pip-version-check --require-hashes -r tools/requirements-lock.txt
 
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+
       # Each lane runs its units in one unittest process, in a checkout of its own (a worktree of
       # this one), as each shard of the Python tooling job does, so a module that edits tracked
       # files never shares a tree with another lane. The planner's exit status stops the step
@@ -1161,6 +1193,10 @@ jobs:
           # The cache action runs as the runner user; make the root-owned .deb files readable.
           sudo rm -rf "$archives/partial" "$archives/lock"
           sudo chmod -R a+rX "$archives"
+
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
 
       # The pinned SDL3 install is cached under an exact key: the pinned version and
       # commit, the gcc and cmake that build it, and this workflow file (which holds
@@ -1423,6 +1459,10 @@ jobs:
           # The checkout itself is not installed: the tests import from tools/, and
           # building it would fetch an unhashed setuptools (Scorecard PinnedDependencies).
 
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+
       - name: Enforce tools mypy baseline
         # The baseline reads the whole tools/ tree, not a shard's modules, so one shard
         # runs it. Shard 0 is in every shard list (tools/ci_paths.py python_shards).
@@ -1598,6 +1638,10 @@ jobs:
           # The cache action runs as the runner user; make the root-owned .deb files readable.
           sudo rm -rf "$archives/partial" "$archives/lock"
           sudo chmod -R a+rX "$archives"
+
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
 
       # The pinned SDL3 install is cached under an exact key: the pinned version and
       # commit, the gcc and cmake that build it, and this workflow file (which holds
@@ -2716,6 +2760,10 @@ jobs:
           sudo rm -rf "$archives/partial" "$archives/lock"
           sudo chmod -R a+rX "$archives"
 
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+
       # The pinned SDL3 install is cached under an exact key: the pinned version and
       # commit, the gcc and cmake that build it, and this workflow file (which holds
       # the configure flags). Only the SDL3 install is cached, never repository
@@ -3304,6 +3352,11 @@ jobs:
           gradle_bin=$(find "$RUNNER_TEMP/gradle" -maxdepth 2 -type d -name bin -print -quit)
           test -x "$gradle_bin/gradle"
           echo "$gradle_bin" >> "$GITHUB_PATH"
+
+      - name: Install the pinned CMake
+        # For Gradle's fetchNativeDeps, which runs the cmake on PATH. The native build uses the SDK's.
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
 
       # #3545: Gradle's dependency store (the plugins and libraries the build downloads, never a
       # build output) is kept between runs, so a run that restores it asks the public Maven

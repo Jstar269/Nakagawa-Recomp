@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import unittest
@@ -1145,7 +1146,7 @@ class PublicCiWiringTests(unittest.TestCase):
         commit = "4efb4a0d95e8187a77f2574d197e6843e483c5bf"
         tools = textwrap.dedent("""\
             gcc() { [[ $# == 1 && $1 == -dumpfullversion ]] || return 63; echo 13.3.0; }
-            cmake() { [[ $# == 1 && $1 == --version ]] || return 64; echo 'cmake version 3.31.6'; }
+            cmake() { [[ $# == 1 && $1 == --version ]] || return 64; echo 'cmake version 4.5.2'; }
         """)
         for job in ("native_tools", "c_coverage"):
             with self.subTest(job=job), tempfile.TemporaryDirectory(prefix="SDL3 cache ") as tmp:
@@ -1169,7 +1170,7 @@ class PublicCiWiringTests(unittest.TestCase):
                 self.assertEqual(github_env.read_text(encoding="utf-8").splitlines(),
                                  [f"SDL3_VERSION={version}", f"SDL3_COMMIT={commit}"])
                 self.assertEqual(github_output.read_text(encoding="utf-8").splitlines(),
-                                 [f"key=sdl3-{version}-{commit}-gcc13.3.0-cmake3.31.6-{workflow_hash}"])
+                                 [f"key=sdl3-{version}-{commit}-gcc13.3.0-cmake4.5.2-{workflow_hash}"])
 
                 directory = Path(tmp) / "directory"
                 directory.mkdir()
@@ -2100,6 +2101,7 @@ _NATIVE_EVERY_PART = (
     "Set up Python",
     "Restore the native apt package cache",
     "Install native test dependencies",
+    "Install the pinned CMake",
     "Key the pinned SDL3 install",
     "Restore the pinned SDL3 install",
     "Install the pinned SDL3 into the Linux prefix",
@@ -3926,6 +3928,7 @@ class CoverageWiringTests(unittest.TestCase):
         "Set up Python",
         "Restore the native apt package cache",
         "Install native test dependencies",
+        "Install the pinned CMake",
         "Key the pinned SDL3 install",
         "Restore the pinned SDL3 install",
         "Build pinned SDL3 for headless Linux runtime",
@@ -5800,6 +5803,97 @@ _APT_STUBS = {
 }
 
 
+class CmakePinTests(unittest.TestCase):
+    """#5440: every Linux job of ci.yml that runs CMake installs the one pinned release first."""
+
+    STEP = "Install the pinned CMake"
+    #: Each job that runs cmake, itself or through Gradle or a Python test, and a step the pin must precede.
+    FIRST_USE: ClassVar[dict[str, str]] = {
+        "quick_c_compile": "Key the pinned SDL3 install",
+        "quick_python": "Run the Python tests selected for the change",
+        "quick_player_ui": "Key the pinned SDL3 install",
+        "python_tools": "Enforce tools mypy baseline",
+        "native_tools": "Key the pinned SDL3 install",
+        "c_coverage": "Key the pinned SDL3 install",
+        "android_build": "Build the Android launcher APK for arm64-v8a",
+    }
+
+    def pin(self, key: str) -> str:
+        found = re.findall(rf'(?m)^ +{key}: "?([^"\n]*)"?$', _workflow_text("ci.yml"))
+        self.assertEqual(len(found), 1, f"{key} must be set once, for every job")
+        return found[0]
+
+    def run_helper(self, *, sha256: str | None = None, reports: str | None = None,
+                   ) -> tuple[subprocess.CompletedProcess[str], str, str]:
+        """The helper as the steps run it, with a curl that serves a small archive of the test's own."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        holder = tempfile.TemporaryDirectory(prefix="CMake pin ")
+        self.addCleanup(holder.cleanup)
+        scratch = Path(holder.name)
+        version = self.pin("NK_CMAKE_VERSION")
+        name = f"cmake-{version}-linux-x86_64"
+        program = f"#!/bin/sh\necho 'cmake version {reports or version}'\n".encode()
+        served = scratch / "served.tar.gz"
+        with tarfile.open(served, "w:gz") as archive:
+            member = tarfile.TarInfo(f"{name}/bin/cmake")
+            member.size, member.mode = len(program), 0o755
+            archive.addfile(member, io.BytesIO(program))
+        runner_temp = scratch / "runner temp"
+        runner_temp.mkdir()
+        github_path = scratch / "path"
+        github_path.write_text("", encoding="utf-8")
+        curl = ('curl() { while [ "$#" -gt 1 ]; do case "$1" in --output) out="$2"; shift ;; esac; shift; done; '
+                'echo "url=$1"; cp "$NK_TEST_SERVED" "$out"; }; export -f curl; ')
+        env = {
+            **os.environ,
+            "NK_CMAKE_INSTALL": _workflow_env_value("ci.yml", "NK_CMAKE_INSTALL"),
+            "NK_CMAKE_VERSION": version,
+            "NK_CMAKE_SHA256": sha256 or hashlib.sha256(served.read_bytes()).hexdigest(),
+            "NK_TEST_SERVED": _bash_path(served),
+            "RUNNER_TEMP": _bash_path(runner_temp),
+            "GITHUB_PATH": _bash_path(github_path),
+        }
+        done = subprocess.run([bash, "-c", curl + 'bash -c "$NK_CMAKE_INSTALL" nk-cmake-install'],
+                              capture_output=True, text=True, env=env, timeout=60, check=False)
+        return done, github_path.read_text(encoding="utf-8"), f"{_bash_path(runner_temp)}/{name}/bin\n"
+
+    def test_the_pin_is_one_exact_release_and_hash(self) -> None:
+        self.assertRegex(self.pin("NK_CMAKE_VERSION"), r"\A\d+\.\d+\.\d+\Z")
+        self.assertRegex(self.pin("NK_CMAKE_SHA256"), r"\A[0-9a-f]{64}\Z")
+
+    def test_the_helper_puts_the_verified_release_on_path(self) -> None:
+        done, path, expected = self.run_helper()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(path, expected)
+        self.assertRegex(done.stdout, r"(?m)^url=https://github\.com/Kitware/CMake/releases/download/"
+                                      r"v(\d+\.\d+\.\d+)/cmake-\1-linux-x86_64\.tar\.gz$")
+
+    def test_a_wrong_hash_or_version_fails_and_leaves_path_alone(self) -> None:
+        for case, options in (("hash", {"sha256": "0" * 64}), ("version", {"reports": "3.31.6"})):
+            with self.subTest(wrong=case):
+                done, path, _ = self.run_helper(**options)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertEqual(path, "")
+
+    def test_every_job_that_runs_cmake_installs_the_pin_first(self) -> None:
+        blocks = _workflow_job_blocks("ci.yml")
+        for job, first_use in self.FIRST_USE.items():
+            with self.subTest(job=job):
+                step = _uncommented("\n".join(_ci_step(blocks[job], self.STEP) or []))
+                self.assertIn('run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install', step)
+                self.assertNotIn("if:", step)
+                self.assertNotIn("continue-on-error", step)
+                self.assertLess(_ci_step_index(blocks[job], self.STEP), _ci_step_index(blocks[job], first_use))
+        # A job that starts to run cmake itself needs the step too. This reads the workflow only, so it
+        # cannot see a cmake that make, Gradle or a Python test starts.
+        for job, block in blocks.items():
+            if re.search(r"(?m)(^|[\s(;&|])cmake (-|\\$)", _uncommented("\n".join(block))):
+                with self.subTest(runs_cmake=job):
+                    self.assertIn(job, self.FIRST_USE)
+
+
 class AptInstallHelperTests(unittest.TestCase):
     """The workflow's one apt helper (NK_APT_INSTALL), run as the steps run it, against stubs.
 
@@ -7072,6 +7166,7 @@ class QuickTierJobTests(CiRunHarness):
         "Set up Python",
         "Restore the native apt package cache",
         "Install native test dependencies",
+        "Install the pinned CMake",
         "Key the pinned SDL3 install",
         "Restore the pinned SDL3 install",
         "Build pinned SDL3 for headless Linux runtime",
