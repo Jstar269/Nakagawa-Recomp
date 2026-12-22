@@ -364,7 +364,7 @@ static const PlayerUiTitle k_demo_only_titles[] = {
 };
 
 /* What-to-expect cards: a player tier with plain words, with known issues, the
-   developer view's category, and the screen's own fallback with no tier. */
+   developer view's category, and no card when nothing is known (#4320). */
 static const struct {
     PlayerUiTier tier;
     const char *expect;
@@ -16224,6 +16224,98 @@ static void test_title_enhancement_card(void) {
     nk_ui_destroy(ui);
 }
 
+/* #4320 (the owner, 2026-12-11): a game nothing is known about has no What to expect card;
+   one plain line right under the action row says there are no test results and the game may
+   not start, whatever its package state and host. Words, known issues or a tier alone each
+   keep the card and drop the line, and a running game is not told that it may not start. */
+static void test_title_unknown_game_has_no_expect_card(void) {
+    static const struct {
+        const char *name;
+        PlayerUiTier tier;
+        const char *expect;
+        const char *known_issues;
+        bool known;
+    } cases[] = {
+        {"nothing", PLAYER_UI_TIER_NONE, NULL, NULL, false},
+        {"empty words", PLAYER_UI_TIER_NONE, "", "", false},
+        {"words only", PLAYER_UI_TIER_NONE, "Starts a synthetic stage.", "", true},
+        {"issues only", PLAYER_UI_TIER_NONE, NULL, "Known issues: no synthetic sound.", true},
+        {"tier only", PLAYER_UI_TIER_IN_GAME, NULL, NULL, true},
+    };
+    const NkUiId card_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000005u);
+    const NkUiId line_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00002Bu);
+    const NkUiId folder_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x0000D6u);
+    const char *line = NK_UI_EN_TITLE_COMPATIBILITY_NO_RESULTS;
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        for (int state = PLAYER_UI_PACKAGE_MISSING; state <= PLAYER_UI_PACKAGE_RUNNING; ++state) {
+            for (int android = 0; android < 2; ++android) {
+                const bool wanted = !cases[i].known && state != PLAYER_UI_PACKAGE_RUNNING;
+                PlayerUiTitle title = k_titles[0];
+                PlayerUiTitleModel model;
+                const NkUiDrawList *draw;
+                char what[256];
+                bool card = false;
+                int back_bottom = -1;
+                int line_top = -1;
+                int folder_top = -1;
+                NkUi *ui = screen_ui_create(&config);
+                CHECK(ui != NULL, "unknown-game title ui created");
+                if (ui == NULL) continue;
+                set_test_viewport(ui, 1280, 800);
+                title.compatibility_tier = cases[i].tier;
+                title.compatibility_expect = cases[i].expect;
+                title.compatibility_known_issues = cases[i].known_issues;
+                title.compatibility_category = NULL;
+                title.package_state = (PlayerUiPackageState)state;
+                if (state == PLAYER_UI_PACKAGE_RUNNING) {
+                    title.primary_action_label = "STOP GAME";
+                    title.primary_action = PLAYER_UI_PRIMARY_STOP_GAME;
+                }
+                memset(&model, 0, sizeof(model));
+                model.title = &title;
+                model.logical_width = 1280.0f;
+                model.logical_height = 800.0f;
+                if (android) {
+                    model.host = NK_HOST_ANDROID;
+                    model.inbox_folder = "Android/data/synthetic/package-import/";
+                }
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_title(ui, &model);
+                draw = end_frame(ui);
+                for (uint32_t c = 0u; draw != NULL && c < draw->ncmd; ++c) {
+                    const NkUiDrawCmd *cmd = &draw->cmd[c];
+                    if (!command_shows(cmd)) continue;
+                    if (cmd->element_id == card_id) card = true;
+                    if (cmd->element_id == PLAYER_UI_ID_TITLE_BACK && cmd->bounds[3] > back_bottom) {
+                        back_bottom = cmd->bounds[3];
+                    }
+                    if (cmd->element_id == line_id) line_top = cmd->bounds[1];
+                    if (cmd->element_id == folder_id && folder_top < 0) {
+                        folder_top = cmd->bounds[1];
+                    }
+                }
+                (void)snprintf(what, sizeof(what),
+                               "%s, package state %d, %s: the What to expect card shows only when "
+                               "something is known, and the no-results line right under the action "
+                               "row only when nothing is and the game is not running",
+                               cases[i].name, state, android ? "Android" : "PC");
+                CHECK(draw != NULL, "draw the unknown-game title");
+                CHECK(card == cases[i].known, what);
+                CHECK(draw != NULL && draw_shows_whole(draw, line, 1280, 800) == wanted, what);
+                if (wanted) {
+                    CHECK(back_bottom > 0 && line_top >= back_bottom && line_top - back_bottom <= 48 &&
+                              (android ? folder_top > line_top : folder_top < 0),
+                          what);
+                }
+                nk_ui_destroy(ui);
+            }
+        }
+    }
+}
+
 static void test_title_with_a_running_game(void) {
     static char dump[CASE_DUMP_CAP];
     NkUiConfig config;
@@ -21079,6 +21171,7 @@ int main(int argc, char **argv) {
     test_settings_main_page_keeps_its_shape();
     test_title_play_then_fonts();
     test_design_system_layout();
+    test_title_unknown_game_has_no_expect_card();
     test_title_with_a_running_game();
     test_title_enhancement_card();
     test_stalled_game_offers_stop_once();
