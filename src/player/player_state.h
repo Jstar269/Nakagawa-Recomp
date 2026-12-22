@@ -14,6 +14,7 @@
 #include "nk_launch.h"
 #include "nk_steam_shortcuts.h"
 #include "nk_font.h"
+#include "nk_psp_psar_fonts.h"
 #include "nk_nickname.h"
 #include "nk_adhoc_relay.h"
 #include "nk_shared_helpers.h"
@@ -1310,6 +1311,10 @@ struct PlayerApp {
         size_t line_count;
     } license_doc;
     PlayerUpdateState update;
+    /* This build has a transport that can fetch the news (#5061): the native HTTPS sender, or the
+       UI regression run's file-backed one. Elsewhere Show news is offered only while stored On, so
+       it can be turned off. */
+    bool news_available;
     NkNewsState news_state;
     NkNewsFeed news_feed;
     char news_error[128];
@@ -1372,6 +1377,7 @@ struct PlayerApp {
     NkAdhocServerList online_play_list;
     char online_play_list_status[192];
     bool online_play_list_live;     /* the downloaded list, not the shipped copy */
+    bool online_play_list_downloadable; /* this build has a transport for it (main.c, at start) */
     bool online_play_list_busy;     /* a download is running */
     /* The console ID the page shows (main.c reads it on opening the page), and the last
        New console ID's result. */
@@ -1460,6 +1466,10 @@ struct PlayerApp {
        that launch alone (player_app_launch_begin), whether it starts or not. A new request clears
        it, and so does the event loop when it drops the request without a launch. */
     char launch_without_pack[PLAYER_DISC_ID_KEY_LEN];
+    /* The game whose requested launch first replaces its installed package with the inbox's
+       (#4498), armed by the title page's Replace and play (player_app_request_replace_and_play)
+       and taken like launch_without_pack. */
+    char launch_replace_package[PLAYER_DISC_ID_KEY_LEN];
     /* "Start without these saves" (#2744), armed by the SAVES_NOT_MOVED card with its
        request_launch and taken by that launch alone, like launch_without_pack: the game's key
        and the old folders the user chose to leave out of the first move, one per line. */
@@ -1534,6 +1544,9 @@ struct PlayerApp {
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
     bool fonts_page_details;
+    /* The build whose written card shows its output lines (its session_generation; 0 for
+       none), so the next build's card starts with them hidden (#5357). */
+    uint64_t build_details_generation;
     /* A warning about the settings file or the launcher window (load, fullscreen): every
        Settings page shows it, and it stays while the cause does. */
     char settings_notice[NK_MAX_PATH + 128];
@@ -1772,8 +1785,9 @@ bool player_app_remove_game(PlayerApp *app, int game_index);
 
 /* Remove from library (#1304). What Nakagawa built for one game, found from
  * its disc ID under the player's own roots (never from a stored path): the
- * built package, the build cache, and the disc files it extracted. The disc
- * image on the user's PC is never part of it. Two groups are listed apart and
+ * built package (with Android's import record of it, #4942), the build cache,
+ * and the disc files it extracted. The disc image on the user's PC is never
+ * part of it. Two groups are listed apart and
  * go only when asked: the saves, and the disc copy (#2003): the decrypted
  * files (titles/<ID>/decrypted, which may also hold files the user put there)
  * and the disc image Nakagawa expanded or converted (<data>/discs/<ID>). */
@@ -1784,8 +1798,8 @@ typedef enum {
     PLAYER_REMOVAL_KIND_COUNT
 } PlayerRemovalKind;
 
-/* The fixed folders (eleven at most) and the title's enhanced builds, one folder
-   per variant left in packages/. */
+/* The fixed paths (eleven folders and the import record, twelve at most) and the
+   title's enhanced builds, one folder per variant left in packages/. */
 #define PLAYER_REMOVAL_PATH_CAP 32
 
 typedef struct {
@@ -2079,11 +2093,14 @@ void player_launcher_unavailable_message_for_host(NkHostKind host, const char *r
    card adds its own closing words. */
 const char *player_data_dir_unavailable_text(NkHostKind host);
 /* The FOLDER_OPEN_FAILED card's sentence on how the host was asked to show a
-   folder: Windows' own shell, or xdg-open (through SDL) elsewhere. */
+   folder: Windows' own shell, Android's (through SDL), or xdg-open (through SDL)
+   elsewhere. */
 const char *player_folder_open_failure_hint(NkHostKind host);
 /* FOLDER_OPEN_FAILED: the file manager could not be asked to show path (reason
    is the host's error, or empty). The card names the folder so the user can
-   open it themselves, and returns to the view it was raised from. */
+   open it themselves, and returns to the view it was raised from. The path is the
+   card's details and the reason its boundary text, so Copy details masks the one
+   and keeps the other (#4647). */
 void player_app_set_folder_open_error(PlayerApp *app, const char *path, const char *reason);
 /* Dropped files (#2007). player_app_drop_begin starts a batch, player_app_drop_add adds each
    file, and player_app_drop_finish closes it. A lone file is returned as it is, whatever it
@@ -2139,6 +2156,8 @@ bool player_path_looks_like_disc_image(const char *path);
 
 /* LIBRARY_WRITE_FAILED: a title could not be stored in the library file. */
 void player_app_set_library_write_error(PlayerApp *app);
+/* LIBRARY_TITLE_NOT_FOUND: the add succeeded, but the title is not in the library afterward. */
+void player_app_set_added_title_missing_error(PlayerApp *app);
 /* LINK_OPEN_FAILED: the browser could not be asked to open url (reason is the
    host's error, or empty). The card puts the address in its details so the
    user can paste it into a browser, and returns to the view it was raised
@@ -2168,8 +2187,10 @@ bool player_app_retry_from_error(PlayerApp *app);
    disc ID and version, stage, details, log file, the system, the renderer,
    the package check and the last runtime boot events. The user's profile
    folder is shown as "~", outside paths as "<path>", the user name as
-   "<user>", and the machine name as "<host>". Only the clipboard sees it;
-   nothing is sent anywhere. Returns its length. */
+   "<user>", and the machine name as "<host>", in each value on its own, so the
+   report's labels stay whatever the names are (#4648). Only the clipboard sees it;
+   nothing is sent anywhere. Returns its length, 0 when a value could not be
+   redacted. */
 size_t player_app_format_error_report(const PlayerApp *app, const char *version,
                                       char *out, size_t out_size);
 /* The same report with the profile folder, user name and machine name given
@@ -2971,6 +2992,9 @@ typedef struct {
     size_t save_backup_library_count;
     /* Results, written by player_launch_work_run. */
     bool installed_android_package;
+    /* This launch replaces the installed package with the inbox's first (#4498). */
+    bool replace_android_package;
+    bool replace_refused; /* that replace failed: package_error is its reason */
     PlayerLaunchStep failed_step;
     NkResult result;
     NkLaunchDataRootStatus data_root_status;
@@ -2994,8 +3018,15 @@ typedef struct {
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
 const char *player_package_not_ready_text(NkHostKind host);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
-/* `library` is the library file Remove reads again (player_android_inbox_library_path);
-   the steps are given only where it can be read. The rule the result follows is at
+/* Whether Replace and play can start for the game at `index` now: this host has an inbox, no
+   game runs or is starting, and no build of this game runs. The page offers it only then. */
+bool player_app_can_replace_and_play(const PlayerApp *app, int index);
+/* The title page's Replace and play (#4498): asks for a launch of the game at `index` that
+   first replaces its installed package with the inbox's, once that passes Import's check.
+   False, with nothing armed, where player_app_can_replace_and_play is false. */
+bool player_app_request_replace_and_play(PlayerApp *app, int index);
+/* `library` is the library file (player_android_inbox_library_path); Replace and play is
+   offered only where it can be read. The rule the result follows is at
    player_android_package_recheck in player_state.c. */
 NkAndroidInboxComparison player_android_package_probe(
     const char *inbox, const char *root, const char *library, const GameRecord *game,
@@ -3008,21 +3039,23 @@ NkAndroidInboxComparison player_android_package_recheck(
     bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
 bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size);
-/* What the page shows while a check that found a change runs: a result that gave
-   steps or a refusal no longer holds, so it reads as being checked again, without
-   steps. True when it changed the report. */
+/* What the page shows while a check that found a change runs: a result that offered
+   Replace and play or a refusal, or that called the inbox copy an older one
+   (`inbox_imported`), no longer holds, so it reads as being checked again, with no
+   offer. True when it changed the report. */
 bool player_android_inbox_pending(NkAndroidInboxReport *report);
 bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown);
-/* What the title page says, in the order it is drawn; NULL lines are not drawn. The
-   steps (before, steps) are given only for DIFFERENT, where no other entry shares the
-   disc ID in this window (`disc_id_shared`) or in the library file (the report's
-   `library_shared`): Remove keeps a shared package. */
+/* What the title page says, in the order it is drawn; NULL lines are not drawn. Replace
+   and play (`replace`, its line; the page draws the button with it) is offered only for
+   DIFFERENT, where no other entry shares the disc ID in this window (`disc_id_shared`) or
+   in the library file (the report's `library_shared`): they share the package. An inbox
+   copy Import or Replace installed before, which the installed build has since replaced
+   (the report's `inbox_imported`), gets its state line alone (#4942). */
 typedef struct {
     const char *state;
     const char *plays;
     const char *reason;
-    const char *before;
-    const char *steps;
+    const char *replace;
 } PlayerAndroidInboxNotice;
 bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *shown,
                                  const NkAndroidInboxReport *report, bool disc_id_shared,
@@ -3262,7 +3295,7 @@ typedef struct {
    checked private copy for job->disc_id and deletes the copy, whatever the outcome. True: both of
    the game's folders are in the inbox. False: nothing was added and `error` holds one sentence
    (not worth showing when the job was cancelled). The unpacker is never called for a copy that was refused
-   or cancelled. */
+   or cancelled, or for a disc image, which gets its own sentence (#5336). */
 bool player_android_file_run(const PlayerAndroidFileJob *job, char *error, size_t error_size);
 bool player_app_content_import_matches(const PlayerApp *app, const char *path);
 /* True when the disc's picked file matches the pending content import copy.
@@ -3311,6 +3344,10 @@ bool player_app_fonts_import_folder(PlayerApp *app, const char *folder);
 /* The selected library card owns the source of the explicit disc font import. */
 const GameRecord *player_app_fonts_disc(const PlayerApp *app);
 bool player_app_fonts_import_from_disc(PlayerApp *app);
+/* The PSP fonts page's message for a disc font import's result (nk_psp_import_fonts): its own
+   message when ok, else a next step for its status, then its message and status, as a warning,
+   with one developer log line naming both (#5215). */
+void player_app_note_disc_font_import(PlayerApp *app, bool ok, const NkPsarFontResult *result);
 /* The message for an import's result: how many of its files were imported and, for each one
    that should have been and was not, its name and why, as a warning. A file left out by
    design (NkFontFileOutcome.not_game_font: a PSP's arib.pgf) is named after that and is no
@@ -3598,6 +3635,10 @@ bool player_app_take_build_check(PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
    reported, can still report (its library entry is there) and its session is still the
    current one. The build queue starts no build while this holds (#4558). */
 bool player_app_build_check_outstanding(const PlayerApp *app);
+/* The build session's package is written and its check runs or is about to (the helper is
+   still exiting). False once the check has reported, and for a build that gets none: one for
+   Android, or one whose library entry is gone (#5357). */
+bool player_app_build_being_checked(const PlayerApp *app);
 /* The library entry whose outstanding check must still reach a worker, or -1. A launcher that
    rebuilds its check requests asks for this entry again, off screen or not. */
 int player_app_build_check_card(const PlayerApp *app);
@@ -3760,6 +3801,8 @@ void player_app_remove_prerequisites(PlayerApp *app);
  * is the backup suffix (YYYYMMDD-HHMMSS). */
 #define PLAYER_FACTORY_RESET_FOLDERS 5
 void player_app_open_factory_reset(PlayerApp *app);
+/* The FACTORY_RESET_UNVERIFIED_ROOT card's text; folders_named: its details name a folder. */
+const char *player_factory_reset_unverified_text(NkHostKind host, bool folders_named);
 size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_PATH],
                                         size_t cap);
 bool player_app_factory_reset(PlayerApp *app, const char *stamp);

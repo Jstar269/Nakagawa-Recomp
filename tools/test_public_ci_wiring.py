@@ -7560,11 +7560,14 @@ class CodeqlJavaLegTests(unittest.TestCase):
         return step
 
     def _run(self, copy: Sequence[str], *, checkout: Sequence[str] = CHECKOUT, untracked: Sequence[str] = (),
+             links: Sequence[tuple[str, str]] = (),
              ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         """Run the step's own script where the job runs it; return what it left there.
 
         The working directory is a checkout that tracks ``checkout``, holding ``copy``
-        under codeql-source/ and ``untracked`` beside it, neither known to git.
+        under codeql-source/ and ``untracked`` beside it, neither known to git. Each of
+        ``links`` is a symbolic link in the copy: its path there, and what it points to,
+        relative to the link's own folder.
         """
         bash, reason = _step_bash()
         if bash is None:
@@ -7600,6 +7603,13 @@ class CodeqlJavaLegTests(unittest.TestCase):
                 write(relative)
             for relative in copy:
                 write(f"codeql-source/{relative}")
+            for relative, target in links:
+                link = root / "codeql-source" / relative
+                link.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    link.symlink_to(target, target_is_directory=(link.parent / target).is_dir())
+                except OSError as error:  # Windows without the right to make one
+                    self.skipTest(f"this host cannot make a symbolic link: {error}")
             step = Path(temporary) / "step.sh"
             step.write_text(script, encoding="utf-8", newline="\n")
             done = subprocess.run([bash, _bash_path(step)], cwd=root, env=env, capture_output=True, text=True,
@@ -7675,6 +7685,33 @@ class CodeqlJavaLegTests(unittest.TestCase):
             ],
         )
         self.assertIn("kept 3 Java sources and Android manifests, removed 16 other files of the copy", done.stdout)
+
+    def test_symbolic_links_in_the_copy_are_never_kept(self) -> None:
+        """#5170: a symlinked Java source, Android manifest and directory are taken out of the
+        copy, though each leads to a file the step keeps. Failing-before (mutants): keeping a
+        symlinked file of either name, or never unlinking a symlinked directory."""
+        example = "android/app/src/main/java/io/example"
+        done, left = self._run(
+            [f"{example}/Main.java"],
+            links=[(f"{example}/Linked.java", "Main.java"),
+                   (f"{example}/AndroidManifest.xml", "Main.java"),
+                   ("android/app/src/main/java/io/linked", "example")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(
+            left,
+            [
+                "codeql-source/",
+                "codeql-source/android/",
+                "codeql-source/android/app/",
+                "codeql-source/android/app/src/",
+                "codeql-source/android/app/src/main/",
+                "codeql-source/android/app/src/main/java/",
+                "codeql-source/android/app/src/main/java/io/",
+                f"codeql-source/{example}/",
+                f"codeql-source/{example}/Main.java",
+            ],
+        )
+        self.assertIn("kept 1 Java sources and Android manifests, removed 2 other files of the copy", done.stdout)
 
     def test_a_copy_with_nothing_to_analyse_fails_the_leg(self) -> None:
         # The checkout's own Java sources do not count: they are not the candidate's.
@@ -8117,6 +8154,37 @@ class ClusterFuzzLiteWiringTests(unittest.TestCase):
         self.assertIn("  schedule:", on_text)
         self.assertIn("  workflow_dispatch:", on_text)
         self.assertIn("mode: ${{ github.event_name == 'pull_request' && 'code-change' || 'batch' }}", self.text)
+
+    def test_a_hang_ends_at_a_step_limit_and_fails_the_check(self) -> None:
+        """#5444: a hung artifact lookup in `Build fuzzers` ran to the job's old 20-minute limit."""
+        block = "\n".join(_workflow_job_blocks("clusterfuzzlite.yml")["nk-json"])
+        steps = {name: _named_step(block, name) for name in re.findall(r"(?m)^ {6}- name: (.+)$", block)}
+        self.assertEqual(len(steps), len(re.findall(r"(?m)^ {6}- ", block)), "every step has a name")
+        limits = {}
+        for name, step in steps.items():
+            found = re.findall(r"(?m)^ {8}timeout-minutes: (\d+)$", step)
+            self.assertEqual(len(found), 1, f"{name}: expected one step-level timeout-minutes")
+            limits[name] = int(found[0])
+        self.assertEqual(limits, {"Build fuzzers": 6, "Run changed-code fuzzing": 8})
+        job_limits = [int(value) for value in re.findall(r"(?m)^ {4}timeout-minutes: (\d+)$", block)]
+        self.assertEqual(job_limits, [16])
+        self.assertGreaterEqual(job_limits[0], sum(limits.values()))
+        # The fuzzing step's limit leaves room for the longest configured run.
+        seconds = re.findall(r"(?m)^ {10}fuzz-seconds: .*&& (\d+) \|\| (\d+) \}\}$", block)
+        self.assertEqual(len(seconds), 1)
+        self.assertGreater(limits["Run changed-code fuzzing"] * 60, max(int(value) for value in seconds[0]))
+        # A limit that is reached must turn the check red.
+        self.assertNotIn("continue-on-error", self.text)
+        self.assertNotIn("dry-run", self.text)
+
+    def test_the_build_skips_the_coverage_lookup(self) -> None:
+        # Nothing here uploads a coverage report, so the lookup can only find nothing or hang.
+        # It would choose between targets, and there is one: a second one reopens the choice.
+        block = "\n".join(_workflow_job_blocks("clusterfuzzlite.yml")["nk-json"])
+        self.assertIn("\n          keep-unaffected-fuzz-targets: true\n", _named_step(block, "Build fuzzers"))
+        self.assertNotRegex(self.text, r"(?m)^\s*(mode|sanitizer): .*coverage")
+        build = (ROOT / ".clusterfuzzlite" / "build.sh").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r'-o "\$OUT/([^"]+)"', build), ["nk_json_fuzzer"])
 
     def test_the_check_is_not_a_trust_verdict_producer(self) -> None:
         # A pull request that does not start it must not be left waiting on it.

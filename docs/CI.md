@@ -513,6 +513,13 @@ Clang/libFuzzer build is defined by `.clusterfuzzlite/Dockerfile` and
 at 60 seconds with a 4 KiB maximum input. The target does not use title files,
 retail inputs, or hardware.
 
+A hang fails the check in minutes: `Build fuzzers` (normally about one minute) stops at 6
+minutes, the fuzzing step (a little over five minutes on the nightly run) at 8, and the whole job
+at 16. The build sets the action's `keep-unaffected-fuzz-targets` input. Without it, a pull request
+run searches the repository's artifacts for a coverage report to decide which fuzz targets to
+drop, and that search hung for up to 19 minutes (#5444). The project uploads no coverage report
+and has one target, so the search had nothing to decide.
+
 ### Project website (GitHub Pages)
 
 `.github/workflows/pages.yml` publishes the project website,
@@ -636,7 +643,8 @@ gate runs in exactly one part with the command it had in the serial job:
 
 The `routes` part builds the pinned PSPSDK `gu-cube` sample offline and runs it through a fresh
 native player profile under Xvfb and lavapipe. It checks the refused filename, package validation,
-120 accepted presents and changing cube pixels. The environment requires the test to run.
+120 accepted presents, changing cube pixels, and a scripted pause: the guest's clock stops, the
+pause menu is drawn, and the guest's frames continue after it. The environment requires the test to run.
 [Homebrew corpus](COMPATIBILITY.md#homebrew-corpus) gives the local command.
 The same part runs the profile-zero production route (`make profile-zero-e2e` with
 `NK_PROFILE_ZERO_REQUIRED=1`). Both build their own player and guest under a scratch build root,
