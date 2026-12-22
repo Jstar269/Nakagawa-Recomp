@@ -53,7 +53,7 @@ typedef struct {
     bool reachable;
     const char *refused;     /* with reachable false: why nothing was sent, or NULL */
     int http_status;         /* with reachable false: the HTTP error the host answered with, or 0 */
-    const char *failure;     /* with reachable false: the client's words for no answer, or NULL */
+    const char *failure;     /* with reachable false: the client's own reason, or NULL */
     bool has_content_length;
     uint64_t declared_length;
     bool fail_read;
@@ -185,7 +185,7 @@ static void test_fetch_refusals(void) {
     FakeNet net = net_with(k_two, sizeof(k_two) - 1u);
     net.answer.reachable = false;
     CHECK(nk_adhoc_list_fetch(fake_open, &net, true, &list, sink, &log) == NK_ADHOC_LIST_UNREACHABLE &&
-              logged(&log, "no answer from " NK_ADHOC_LIST_HOST),
+              logged(&log, "the request to " NK_ADHOC_LIST_HOST " failed"),
           "an unreachable list host is a named state");
     {
         /* #5446: a transport with no libcurl to use sends nothing, so the picker says what is wrong
@@ -217,10 +217,10 @@ static void test_fetch_refusals(void) {
              ": " NK_ADHOC_LIST_HOST " answered HTTP 500"},
             {NULL, 0, "SSL certificate problem: certificate has expired", NK_ADHOC_LIST_UNREACHABLE,
              kNotDownloaded,
-             ": no answer from " NK_ADHOC_LIST_HOST
-             ": SSL certificate problem: certificate has expired"},
+             ": the request to " NK_ADHOC_LIST_HOST
+             " failed: SSL certificate problem: certificate has expired"},
             {NULL, 0, NULL, NK_ADHOC_LIST_UNREACHABLE, kNotDownloaded,
-             ": no answer from " NK_ADHOC_LIST_HOST},
+             ": the request to " NK_ADHOC_LIST_HOST " failed"},
         };
         for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
             LogSink said = {0};

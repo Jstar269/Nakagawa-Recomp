@@ -211,8 +211,9 @@ NkAdhocListStatus nk_adhoc_list_parse(const char *text, size_t len, NkAdhocServe
 }
 
 /* A request the transport did not open: nothing was sent (there is no libcurl it can use, for one),
- * the list's host answered with an HTTP error, or no answer came. The picker's sentence is the same
- * for the last two; the log says which it was, with the HTTPS client's own words where it gives any. */
+ * the list's host answered with an HTTP error, or the request failed. The picker's sentence is the
+ * same for the last two; the log says which it was, with the HTTPS client's own reason where it
+ * gives one (WinHTTP gives none). */
 static NkAdhocListStatus list_unopened(const PackageHttpResponse *response, NkAdhocListLogFn log,
                                        void *log_context) {
     NkAdhocListStatus status = NK_ADHOC_LIST_UNREACHABLE;
@@ -229,7 +230,7 @@ static NkAdhocListStatus list_unopened(const PackageHttpResponse *response, NkAd
         list_log(log, log_context, "online play: live server list unavailable: %s answered HTTP %d",
                  NK_ADHOC_LIST_HOST, response->http_status);
     } else {
-        list_log(log, log_context, "online play: live server list unavailable: no answer from %s%s%s",
+        list_log(log, log_context, "online play: live server list unavailable: the request to %s failed%s%s",
                  NK_ADHOC_LIST_HOST, response->failure ? ": " : "",
                  response->failure ? response->failure : "");
     }
