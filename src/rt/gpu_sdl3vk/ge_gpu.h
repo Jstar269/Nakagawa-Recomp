@@ -340,12 +340,13 @@ void gegpu_selftest_init_fail(int on);
  * production boot file after init. */
 void gegpu_selftest_twin_refusal_prepare(int mode);
 int gegpu_selftest_twin_refusal_check(int mode, const char *event_path);
-/* After the init-fail run's gegpu_init: how many of the objects its steps made are still held
- * (0: the failed init released them all). */
+/* After gegpu_shutdown, or the init-fail run's gegpu_init: how many of the objects the init's steps
+ * made, and of the cached and retired textures, are still held (0: all were released). */
 int gegpu_selftest_init_left(void);
 /* Ace Mode's texture filtering (src/rt/ace.h): the anisotropy level the renderer uses (0 in an
  * authentic run), the anisotropic samplers it has made, and its texture descriptor pool's
- * size. Invariant A2: an authentic run makes none and keeps MAX_TEX sets. mips_entries: the
+ * size. Invariant A2: an authentic run makes none and keeps one set per cache entry, the
+ * evicted ones not yet destroyed included. mips_entries: the
  * cache entries given a host mip chain (tex_mips.h, mips=on); none in an authentic run. */
 typedef struct {
     int af;
