@@ -400,13 +400,13 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
                 ui->pointer_press_id = focused;
                 ui->press_x = event->x;
                 ui->press_y = event->y;
-                if (focused != 0u && nk_ui_focus_set(ui->focus_graph, focused)) {
+                if (focused != 0u && nk_ui_focus_press(ui->focus_graph, focused)) {
                     nk_ui_bind_activations(ui, i, focused);
                     ui->focused = focused;
                 }
                 nk_ui_consume_event(ui, i);
             } else if (release && focused != 0u && focused == ui->pointer_press_id &&
-                       nk_ui_focus_set(ui->focus_graph, focused)) {
+                       nk_ui_focus_press(ui->focus_graph, focused)) {
                 nk_ui_bind_activations(ui, i, focused);
                 ui->pointer_press_id = 0u;
                 ui->focused = focused;
@@ -2731,6 +2731,12 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
 void nk_ui_focus_beside(NkUi *ui, NkUiId id, NkUiId left, NkUiId right) {
     if (ui != NULL && ui->focus_graph != NULL) {
         (void)nk_ui_focus_link_beside(ui->focus_graph, id, left, right);
+    }
+}
+
+void nk_ui_focus_shows(NkUi *ui, NkUiId id, NkUiId context) {
+    if (ui != NULL && ui->focus_graph != NULL) {
+        (void)nk_ui_focus_reveal_with(ui->focus_graph, id, context);
     }
 }
 

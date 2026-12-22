@@ -191,9 +191,12 @@ three of its 16 px lines; a drag with the mouse held, or a finger, moves it with
 moment; a drag that scrolls more than 8 px is no click on the control it started on. A control inside it that takes
 focus, by key, pad or pointer, is scrolled fully into view, by the least it takes. Where scroll containers nest (a
 list inside a page that scrolls, up to `NK_UI_FOCUS_SCROLL_DEPTH` deep) every container around the control scrolls,
-the innermost first, each to show what the one inside it shows of the control. What lies above a page's first
+the innermost first, each to show what the one inside it shows of the control. A control can name an element around
+it, such as its card (`nk_ui_focus_shows`): focus moved to it then shows the whole element where it fits, else the
+control and as much of the element above it as fits. What lies above a page's first
 control takes no focus, so a move or Tab to that control shows the page's top with it when both fit, and Up from there,
-whether it leaves the page or finds nothing, scrolls the page to its top (#5337). A press only shows what it is on. A move is judged on the layout
+whether it leaves the page or finds nothing, scrolls the page to its top (#5337). A click shows the control alone, so
+it stays under the pointer. A move is judged on the layout
 before it, and a page that describes its focused control changes height with the focus, so the two layouts after a
 focus change bring the focused control into view again where they put it (`NK_UI_FOCUS_REVEAL_FRAMES`). Later, a
 page can still change shape under the focused control on its own (a card appears above it, or a library refresh
