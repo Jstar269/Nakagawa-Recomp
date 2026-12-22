@@ -2185,6 +2185,51 @@ static void gui_ace_ui_release(void) {
 #endif /* !SR_GUI_PRESENT_SELFTEST */
 #endif /* SR_SDL3VK */
 
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
+/* No presenter could open the game window (#5083): the Vulkan window did not start and no GDI
+ * window could take its place, or a frame copy could not be allocated. A launch that needs a
+ * window (SR_WINDOW_REQUIRED, which the player sets) is not run without one: gui_init names the
+ * stop and the driver ends the run before the game starts (gui_window_refused). The launcher
+ * shows it as its "Game window couldn't open" card. Any other window launch keeps running with
+ * no window, as framebuffer capture and headless routes rely on. */
+#define GUI_WINDOW_UNAVAILABLE_BOUNDARY "window-unavailable"
+static int s_window_refused;
+
+/* A named stop's event, with no t_ns: the shape the player's reader takes it in
+ * (player_read_semantic_stop). */
+static void gui_stop_event(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, 0u, format, args);
+    va_end(args);
+}
+
+static int gui_window_required(void) {
+    const char *required = getenv("SR_WINDOW_REQUIRED");
+    return required && required[0] && strcmp(required, "0") != 0;
+}
+
+/* What a run with no window does next, for the line that names the presenter's failure. */
+static const char *gui_no_window_outcome(void) {
+    return gui_window_required() ? "the game is not started"
+                                 : "running without a window (framebuffer capture still works)";
+}
+
+/* After the window_unavailable event: in a launch that needs a window, the named line, then the
+ * stop event the player names the run's end by, once. */
+static void gui_window_unavailable_stop(void) {
+    if (!gui_window_required() || s_window_refused) return;
+    s_window_refused = 1;
+    fprintf(stderr, "WINDOW_UNAVAILABLE: %s: no presenter could open the game window (the lines "
+                    "above say why); the game is not started\n", GUI_WINDOW_UNAVAILABLE_BOUNDARY);
+    fflush(stderr);
+    gui_stop_event("BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s",
+                   GUI_WINDOW_UNAVAILABLE_BOUNDARY);
+}
+
+int gui_window_refused(void) { return s_window_refused; }
+#endif /* !SR_GUI_DIALOG_RENDER_SELFTEST */
+
 #ifndef SR_GUI_PRESENT_SELFTEST
 /* Releases what gui_init set up: called by the driver once the scheduler has returned, and at
  * process exit for a run that ends any other way (sceKernelExitGame's exit()). The SR_PERF
@@ -2330,6 +2375,7 @@ void gui_init(const char *title) {
                     fprintf(stderr, "gui_init: frame copy allocation failed\n");
                     sdl3vk_shutdown();
                     sr_gui_boot_event("BOOT_EVENT phase=window_unavailable backend=vulkan");
+                    gui_window_unavailable_stop();
                     return;
                 }
                 s_sdl3 = 1;
@@ -2448,21 +2494,21 @@ void gui_init(const char *title) {
         r.right - r.left, r.bottom - r.top, 0, 0, GetModuleHandleA(0), 0);
     if (!s_hwnd) {
         /* No window, so none is claimed: the refusal is reported and s_on stays 0, as on a
-         * host without GDI. The guest keeps running and framebuffer capture keeps working. */
+         * host without GDI. The guest keeps running and framebuffer capture keeps working,
+         * unless the launch needs a window (gui_window_unavailable_stop, #5083). */
         DWORD window_error = GetLastError();
         if (class_error)
             fprintf(stderr, "gui_init: the GDI window class could not be registered (Win32 error "
-                            "%lu); running without a window (framebuffer capture still works)\n",
-                    (unsigned long)class_error);
+                            "%lu); %s\n", (unsigned long)class_error, gui_no_window_outcome());
         else
             fprintf(stderr, "gui_init: the GDI window could not be created (Win32 error %lu); "
-                            "running without a window (framebuffer capture still works)\n",
-                    (unsigned long)window_error);
+                            "%s\n", (unsigned long)window_error, gui_no_window_outcome());
         s_on = 0;
 #ifdef SR_SDL3VK
         gui_texdump_at_start();   /* nor without a window: an asked-for dump is refused and said */
 #endif
         sr_gui_boot_event("BOOT_EVENT phase=window_unavailable backend=gdi");
+        gui_window_unavailable_stop();
         return;
     }
     s_px = (uint32_t *)malloc(PSP_W * PSP_H * 4);
@@ -2471,6 +2517,7 @@ void gui_init(const char *title) {
         DestroyWindow(s_hwnd);
         s_hwnd = NULL;
         sr_gui_boot_event("BOOT_EVENT phase=window_unavailable backend=gdi");
+        gui_window_unavailable_stop();
         return;
     }
     s_bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -2497,15 +2544,17 @@ void gui_init(const char *title) {
     /* No Win32/GDI window exists here, so there is no fallback to take. The
      * refusal is reported and s_on stays 0: the runtime keeps executing the
      * guest and the framebuffer capture/diagnostics keep working, but nothing
-     * claims a window that was never created. */
+     * claims a window that was never created. A launch that needs a window
+     * stops instead (gui_window_unavailable_stop, #5083). */
     fprintf(stderr,
             "gui_init: SDL3/Vulkan init failed and no Win32/GDI presenter exists on "
-            "this host; running without a window (framebuffer capture still works)\n");
+            "this host; %s\n", gui_no_window_outcome());
     s_on = 0;
 #ifdef SR_SDL3VK
     gui_texdump_at_start();   /* nor without a window: an asked-for dump is refused and said */
 #endif
     sr_gui_boot_event("BOOT_EVENT phase=window_unavailable backend=none");
+    gui_window_unavailable_stop();
 #endif /* _WIN32 */
 }
 
@@ -3100,6 +3149,21 @@ typedef struct PauseStats {
 } PauseStats;
 static PauseStats s_pause_stats;
 
+/* Pixels of the last composed menu layer the pages (or the notice) drew on: the layer is
+ * cleared to transparent before each frame, so 0 means the pause showed only the frozen frame
+ * (#4974). Read once, on leave, while the canvas exists. */
+static uint64_t gui_pause_menu_pixels(void) {
+    uint64_t drawn = 0;
+    if (!s_pause_surface) return 0;
+    for (int y = 0; y < s_pause_surface->h; y++) {
+        const uint8_t *row = (const uint8_t *)s_pause_surface->pixels +
+                             (size_t)y * (size_t)s_pause_surface->pitch;
+        /* RGBA32 and BGRA32 both name the bytes in memory order, alpha last. */
+        for (int x = 0; x < s_pause_surface->w; x++) drawn += row[(size_t)x * 4u + 3u] != 0;
+    }
+    return drawn;
+}
+
 static void gui_pause_stats_log(void) {
     const PauseStats *st = &s_pause_stats;
     const double avg_ms = st->interval_count ? (double)st->interval_ns / (double)st->interval_count / 1e6 : 0.0;
@@ -3121,12 +3185,13 @@ static void gui_pause_stats_log(void) {
     fprintf(stderr,
             "SR_PAUSE: stats canvas=%dx%d display=%dx%d period_us=%llu loops=%llu presents=%llu "
             "changed=%llu retries=%llu late=%llu avg_ms=%.2f p95_ms=%.2f max_ms=%.2f "
-            "compose_avg_ms=%.2f present_avg_ms=%.2f\n",
+            "compose_avg_ms=%.2f present_avg_ms=%.2f menu_pixels=%llu\n",
             st->canvas_w, st->canvas_h, st->display_w, st->display_h,
             (unsigned long long)st->period_us, (unsigned long long)st->loops,
             (unsigned long long)st->presents, (unsigned long long)st->changed,
             (unsigned long long)st->retries, (unsigned long long)st->late,
-            avg_ms, p95_ms, max_ms, compose_avg_ms, present_avg_ms);
+            avg_ms, p95_ms, max_ms, compose_avg_ms, present_avg_ms,
+            (unsigned long long)gui_pause_menu_pixels());
 }
 static NkOverlayHost *s_pause_host;      /* the pages; NULL shows the base and the notice (no SDL3_ttf or fonts) */
 static int          s_pause_host_tried;
@@ -3771,8 +3836,8 @@ void gui_pause_leave(void) {
     sdl3vk_set_input_claim(NULL, NULL);
     sdl3vk_overlay_release();
     nk_overlay_host_close(s_pause_host);
+    gui_pause_stats_log();   /* reads the canvas */
     gui_pause_free_canvas();
-    gui_pause_stats_log();
     memset(&s_pause_stats, 0, sizeof(s_pause_stats));
     s_pause_base_upload = 0;
     s_pause_open = 0;
@@ -3875,13 +3940,6 @@ static int gui_dialog_automation(void) {
  * The launcher shows it as its "Display not supported" card. */
 #define GUI_DISPLAY_UNSUPPORTED_BOUNDARY "display-unsupported"
 static int s_renderer_lost_stopped;
-
-static void gui_stop_event(const char *format, ...) {
-    va_list args;
-    va_start(args, format);
-    nk_shared_boot_event_vwrite(stderr, 0u, format, args);
-    va_end(args);
-}
 
 /* The player-facing line for a display the presenter cannot draw into (sdl3vk printed the
  * technical one, naming every pair the surface offers and the usages it allows), then the stop
@@ -6327,6 +6385,7 @@ static void selftest_memory_notice(void) {
     s_render_notice = saved;
     printf("gui_present_selftest: memory notice PASS\n");
 }
+#endif /* SR_SDL3VK */
 
 /* Lines of path that are exactly line. */
 static int selftest_count_lines(const char *path, const char *line) {
@@ -6341,6 +6400,42 @@ static int selftest_count_lines(const char *path, const char *line) {
     return n;
 }
 
+/* #5083: when no presenter could open the game window, a launch that needs one (the player sets
+ * SR_WINDOW_REQUIRED) is a named stop under the window-unavailable boundary, once, and the
+ * driver's question answers yes; any other window launch keeps running with no window and writes
+ * no stop. */
+static void selftest_window_unavailable_is_a_named_stop(const char *self) {
+    static const char stop[] =
+        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=window-unavailable\n";
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s.window.events", self);
+    (void)remove(path);
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", path);
+
+    s_window_refused = 0;
+    for (int i = 0; i < 3; i++) {
+        selftest_dialog_env("SR_WINDOW_REQUIRED", i == 0 ? NULL : i == 1 ? "" : "0");
+        assert(strcmp(gui_no_window_outcome(), "the game is not started") != 0);
+        gui_window_unavailable_stop();
+        assert(!gui_window_refused());
+        assert(selftest_count_lines(path, stop) == 0);
+    }
+
+    selftest_dialog_env("SR_WINDOW_REQUIRED", "1");
+    assert(strcmp(gui_no_window_outcome(), "the game is not started") == 0);
+    gui_window_unavailable_stop();
+    assert(gui_window_refused());
+    assert(selftest_count_lines(path, stop) == 1);
+    gui_window_unavailable_stop();   /* a second failure says nothing more */
+    assert(selftest_count_lines(path, stop) == 1);
+
+    selftest_dialog_env("SR_WINDOW_REQUIRED", NULL);
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", NULL);
+    (void)remove(path);
+    s_window_refused = 0;
+}
+
+#ifdef SR_SDL3VK
 /* The FSR API boundary for gui_upscale_init and the two callbacks it installs in the
  * presenter. fsr1-selftest separately runs the real Vulkan allocation/size failure paths;
  * this stand-in only delivers their callback and checks which GUI instance owns it. */
@@ -6642,6 +6737,7 @@ int main(int argc, char **argv) {
     selftest_cpu_source_span_covers_the_read();
     selftest_render_notice();
     selftest_dialog_host_wiring();
+    selftest_window_unavailable_is_a_named_stop(argv[0]);
 #ifdef _WIN32
     assert(argc >= 1 && argv[0]);
     selftest_gdi_notice(argv[0]);

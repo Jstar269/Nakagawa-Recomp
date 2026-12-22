@@ -1548,6 +1548,44 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertLess(player.index('nk_platform_host_startup("nakagawa");'),
                         player.index('nk_platform_setup_standard_streams("player-output.txt");'))
 
+    def test_the_debug_title_activity_needs_a_permission_only_adb_holds(self) -> None:
+        """A debug build exports TitleActivity so adb can start a title, and the CI artifact
+        testers install is a debug build: the merged debug manifest asks every caller outside
+        the app for android.permission.DUMP, which adb's shell holds and an ordinary app is never
+        granted (#5129). A signature permission the app declared would keep adb out as well.
+        The merge is the one the manifest merger makes: the debug attributes over the main
+        ones, exported replaced by tools:replace."""
+        android_ns = "{http://schemas.android.com/apk/res/android}"
+
+        def title_activity(path: Path) -> dict[str, str]:
+            root = ET.parse(path).getroot()
+            for activity in root.iter("activity"):
+                if activity.get(f"{android_ns}name") == ".TitleActivity":
+                    return {key.removeprefix(android_ns): value for key, value in activity.attrib.items()
+                            if key.startswith(android_ns)}
+            self.fail(f"{path} declares no TitleActivity")
+
+        main = title_activity(ANDROID / "app" / "src" / "main" / "AndroidManifest.xml")
+        debug_path = ANDROID / "app" / "src" / "debug" / "AndroidManifest.xml"
+        debug = title_activity(debug_path)
+        self.assertEqual(main["exported"], "false")
+        self.assertNotIn("permission", main)
+        merged = {**main, **debug}
+        self.assertEqual(merged["exported"], "true")
+        self.assertEqual(merged.get("permission"), "android.permission.DUMP")
+        debug_root = ET.parse(debug_path).getroot()
+        # The app neither declares a permission an app could ask for nor requests DUMP itself.
+        self.assertEqual(list(debug_root.iter("permission")), [])
+        for manifest in (debug_path, ANDROID / "app" / "src" / "main" / "AndroidManifest.xml"):
+            requested = {element.get(f"{android_ns}name")
+                         for element in ET.parse(manifest).getroot().iter("uses-permission")}
+            self.assertNotIn("android.permission.DUMP", requested)
+        # No intent filter: only an explicit start by component reaches it.
+        for manifest in (debug_path, ANDROID / "app" / "src" / "main" / "AndroidManifest.xml"):
+            for activity in ET.parse(manifest).getroot().iter("activity"):
+                if activity.get(f"{android_ns}name") == ".TitleActivity":
+                    self.assertEqual(list(activity.iter("intent-filter")), [])
+
     def test_title_activity_runs_in_its_own_process(self) -> None:
         text = (ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
         block = re.search(r'<activity\s+android:name="\.TitleActivity"(.*?)/>', text, re.S)
@@ -1743,6 +1781,27 @@ class AndroidAppContractTests(unittest.TestCase):
                     self.assertEqual(ran.returncode, status)
                     self.assertEqual((work / f"exit-{mode}").read_text(encoding="utf-8"), f"{status}\n")
                     self.assertEqual((work / f"trace-{mode}").read_text(encoding="utf-8"), trace)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_the_title_shim_never_writes_a_status_through_a_link(self) -> None:
+        """A link left at a status file's temporary name is removed, not written through: the
+        file it points to keeps its bytes, and the pid and exit files get their numbers (#5129)."""
+        with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
+            work = Path(tmp)
+            program = self._build_title_shim(work)
+            victim = work / "victim.txt"
+            victim.write_text("keep\n", encoding="ascii")
+            pid_file, exit_file = work / "title-launch-1-1.pid", work / "title-launch-1-1.exit"
+            for status_file in (pid_file, exit_file):
+                Path(f"{status_file}.tmp").symlink_to(victim)
+            env = dict(os.environ, NK_ANDROID_EXIT_FILE=str(exit_file), NK_ANDROID_PID_FILE=str(pid_file),
+                       NK_TEST_TRACE=str(work / "trace"))
+            process = subprocess.Popen([str(program), "order"], env=env)
+            self.assertEqual(process.wait(timeout=60), 3)
+            self.assertEqual(victim.read_text(encoding="ascii"), "keep\n")
+            self.assertEqual(pid_file.read_text(encoding="ascii"), f"{process.pid}\n")
+            self.assertEqual(exit_file.read_text(encoding="ascii"), "3\n")
+            self.assertFalse(pid_file.is_symlink() or exit_file.is_symlink())
 
     @staticmethod
     def _build_title_shim(work: Path) -> Path:
@@ -3770,8 +3829,34 @@ public final class TitleLibraryProbe {
             return;
         }
         if (args[0].equals("--launch-file")) {
+            for (int i = 3; i < args.length; i++) {
+                System.out.println(TitleLibrary.launchFile(args[i], args[1], args[2]) == null ? "REFUSED" : "OK");
+            }
+            return;
+        }
+        if (args[0].equals("--boot-events")) {
             for (int i = 2; i < args.length; i++) {
-                System.out.println(TitleLibrary.launchFile(args[i], args[1]) == null ? "REFUSED" : "OK");
+                System.out.println(TitleLibrary.bootEventsFile(args[i], args[1]) == null ? "REFUSED" : "OK");
+            }
+            return;
+        }
+        if (args[0].equals("--variable")) {
+            for (int i = 2; i < args.length; i++) {
+                int eq = args[i].indexOf('=');
+                boolean taken = TitleLibrary.launchVariable(args[i].substring(0, eq), args[i].substring(eq + 1), args[1]);
+                System.out.println(taken ? "OK" : "REFUSED");
+            }
+            return;
+        }
+        if (args[0].equals("--launch-variables")) {
+            for (String name : new java.util.TreeSet<>(TitleLibrary.launchVariables())) System.out.println(name);
+            return;
+        }
+        if (args[0].equals("--arguments")) {
+            // Each list as am start's --esa gives it: its arguments joined by commas.
+            for (int i = 2; i < args.length; i++) {
+                String[] list = args[i].isEmpty() ? new String[0] : args[i].split(",", -1);
+                System.out.println(TitleLibrary.launchArguments(list, args[1]) ? "OK" : "REFUSED");
             }
             return;
         }
@@ -3941,36 +4026,188 @@ class AndroidTitleLibraryTests(unittest.TestCase):
             ["STOP", "STOP", "FRAME"])
 
     def test_only_the_launchers_status_files_are_accepted(self) -> None:
-        """A debug build exports TitleActivity, so its env extra may come from any app: the exit
-        and pid files it names are written by renaming over them, and only the launcher's
-        title-launch-<pid>-<serial>.<exit|pid> names are taken."""
-        cache = (self.files / "Nakagawa" / "cache").as_posix()
-        self.assertEqual(self._probe("--launch-file", "exit", f"{cache}/title-launch-4242-1.exit"), ["OK"])
-        self.assertEqual(self._probe("--launch-file", "pid", f"{cache}/title-launch-4242-17.pid"), ["OK"])
+        """A debug build lets adb start TitleActivity, so its env extra need not come from the
+        launcher: the exit and pid files it names are written by renaming over them, and only
+        the launcher's title-launch-<pid>-<serial>.<exit|pid> names directly in the app's cache
+        folder are taken (#5129)."""
+        cache = self.files / "Nakagawa" / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        c = cache.as_posix()
+        self.assertEqual(self._probe("--launch-file", "exit", c, f"{c}/title-launch-4242-1.exit",
+                                     f"{c}/../cache/title-launch-4242-2.exit"), ["OK", "OK"])
+        self.assertEqual(self._probe("--launch-file", "pid", c, f"{c}/title-launch-4242-17.pid"), ["OK"])
+        elsewhere = self.files / "Nakagawa"
         refused = [
             (self.files / "Nakagawa" / "settings.json").as_posix(),
-            f"{cache}/title-launch-4242-1.pid",          # the other status file
-            f"{cache}/title-launch-4242-1.exit.tmp",
-            f"{cache}/title-launch-x-1.exit",
-            f"{cache}/title-launch-1-1.exit/../settings.json",
+            f"{c}/title-launch-4242-1.pid",          # the other status file
+            f"{c}/title-launch-4242-1.exit.tmp",
+            f"{c}/title-launch-x-1.exit",
+            f"{c}/title-launch-1-1.exit/../settings.json",
+            f"{elsewhere.as_posix()}/title-launch-4242-1.exit",   # the launcher's name, another folder
+            f"{self.outside.as_posix()}/title-launch-4242-1.exit",
+            f"{c}/sub/title-launch-4242-1.exit",
+            "title-launch-4242-1.exit",                # relative
             "",
         ]
-        self.assertEqual(self._probe("--launch-file", "exit", *refused), ["REFUSED"] * len(refused))
+        if self.links:
+            link = self.files / "cache-link"
+            if not link.exists():
+                link.symlink_to(self.outside)
+            refused.append(f"{link.as_posix()}/title-launch-4242-1.exit")   # a folder that resolves out
+        self.assertEqual(self._probe("--launch-file", "exit", c, *refused), ["REFUSED"] * len(refused))
+
+    def test_only_the_launchers_boot_event_file_is_accepted(self) -> None:
+        """The log extra and SR_BOOT_EVENT_FILE are appended to by the title (NK_ANDROID_LOG_FILE in
+        nk_platform_host_startup): only player-boot-<pid>-<sequence>.events directly in the app's
+        cache folder is taken, the rule watchStartup already applied (#5129)."""
+        cache = self.files / "Nakagawa" / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        c = cache.as_posix()
+        self.assertEqual(self._probe("--boot-events", c, f"{c}/player-boot-311-4.events"), ["OK"])
+        refused = [f"{c}/player-boot-311-4.events.tmp", f"{c}/player-boot-x-4.events",
+                   f"{c}/run.log", f"{self.files.as_posix()}/player-boot-311-4.events",
+                   f"{self.outside.as_posix()}/player-boot-311-4.events", "player-boot-311-4.events", ""]
+        self.assertEqual(self._probe("--boot-events", c, *refused), ["REFUSED"] * len(refused))
+
+    def test_only_the_launchers_variables_are_taken(self) -> None:
+        """Every variable the launcher sends is taken; the app's own folders, the library
+        loader's variables, the title's log and any other name are not, nor a path in a numeric
+        counter a device test may set from adb (#5129)."""
+        cache = self.files / "Nakagawa" / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        c = cache.as_posix()
+        names = self._probe("--launch-variables")
+        taken = [f"{name}=value" for name in names if name != "SR_BOOT_EVENT_FILE"]
+        taken += [f"SR_BOOT_EVENT_FILE={c}/player-boot-1-1.events", "SR_GPU_GE=", "SR_GESTAT=1",
+                  "SR_EXIT_AT_VBLANK=600", "SR_PERF=1",
+                  f"NK_ANDROID_EXIT_FILE={c}/title-launch-1-1.exit",
+                  f"NK_ANDROID_PID_FILE={c}/title-launch-1-1.pid"]
+        self.assertEqual(self._probe("--variable", c, *taken), ["OK"] * len(taken))
+        refused = [
+            f"NK_ANDROID_DATA_DIR={self.outside.as_posix()}", f"NK_ANDROID_APP_DIR={c}",
+            f"NK_ANDROID_NATIVE_LIB_DIR={c}", f"NK_ANDROID_LOG_FILE={c}/player-boot-1-1.events",
+            f"NK_ANDROID_PACKAGE_INBOX={c}", "HOME=home",
+            "TMPDIR=tmp", "SR_NOT_SENT=1", "sr_gpu_ge=1",
+            f"SR_BOOT_EVENT_FILE={self.outside.as_posix()}/player-boot-1-1.events",
+            f"NK_ANDROID_EXIT_FILE={self.outside.as_posix()}/title-launch-1-1.exit",
+            f"NK_ANDROID_PID_FILE={c}/title-launch-1-1.exit",
+            f"SR_GESTAT={c}/x", "SR_PERF=", "SR_EXIT_AT_VBLANK=-1", "SR_GESTAT=1234567890",
+        ]
+        self.assertEqual(self._probe("--variable", c, *refused), ["REFUSED"] * len(refused))
+
+    def test_the_variable_list_is_the_launchers(self) -> None:
+        """TitleLibrary's list is every name the launch code puts in a title's environment, and
+        nothing more, so a variable the launcher adds reaches the title and one it drops is no
+        longer taken."""
+        launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
+        sent = set(re.findall(r'"([A-Z][A-Z0-9_]*)=', launch))
+        self.assertIn("SR_MEMSTICK", sent)   # the pattern still reads the launch code
+        self.assertEqual(set(self._probe("--launch-variables")), sent)
+
+    def _image(self) -> Path:
+        """A bundled title's image where nk.titles puts it, titles/<id>/<id>_image.bin in the
+        app's files folder (docs/ANDROID_DEVELOPMENT.md, "Run in the emulator")."""
+        image = self.files / "titles" / "showcase-scene-v1" / "showcase-scene-v1_image.bin"
+        image.parent.mkdir(parents=True, exist_ok=True)
+        image.write_bytes(b"\0" * 16)
+        return image
+
+    def test_only_the_launchers_argument_lists_are_taken(self) -> None:
+        """Every argument list the launcher builds for a title is taken (launch_start_child in
+        src/core/nk_launch.c, less the program path, as SDL supplies argv[0]): the image in the
+        app's files folder, the base as 0x%x and the entry as 0x%08x, both trace slots none, then
+        --gui or --sched; with no image, nothing or --gui alone (#5129)."""
+        image = self._image().as_posix()
+        package = self.files / "Nakagawa" / "packages" / "ULUS00000" / "ULUS00000_image.bin"
+        package.write_bytes(b"\0" * 16)
+        taken = [f"--image,{image},0x8804000,0x088040ec,none,none,--gui",
+                 f"--image,{package.as_posix()},0x8804000,0x08804000,none,none,--sched",
+                 "--gui", ""]
+        # The adb route docs/ANDROID_DEVELOPMENT.md documents still starts the title.
+        docs = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
+        documented = re.findall(r'--esa args "([^"]+)"', docs)
+        self.assertTrue(documented, "the documentation shows the debug am start command")
+        taken += [value.replace("<app files>", self.files.as_posix()) for value in documented]
+        self.assertEqual(self._probe("--arguments", self.files.as_posix(), *taken), ["OK"] * len(taken))
+
+    def test_a_trace_slot_that_names_a_file_is_refused(self) -> None:
+        """The runtime reads the first trace slot and opens the second for writing, which empties
+        the file it names (sr_trace_open in src/rt/recomp.c), such as the player's settings. The
+        launcher sends none for both, so any other value refuses the launch (#5129)."""
+        head = f"--image,{self._image().as_posix()},0x8804000,0x088040ec"
+        settings = (self.files / "Nakagawa" / "settings.json").as_posix()
+        refused = [f"{head},none,{settings},--gui", f"{head},{settings},none,--gui",
+                   f"{head},none,trace.txt,--sched", f"{head},none,,--gui", f"{head},None,none,--gui"]
+        self.assertEqual(self._probe("--arguments", self.files.as_posix(), *refused),
+                         ["REFUSED"] * len(refused))
+
+    def test_an_argument_list_the_launcher_never_builds_is_refused(self) -> None:
+        """A count, flag, address or image the launcher never sends is refused: the driver's ELF
+        form, whose last slot is the trace it writes; a missing or extra flag or option; an image
+        outside the app's files folder, missing, or a folder (#5129)."""
+        image = self._image().as_posix()
+        outside = self.outside / "image.bin"
+        outside.write_bytes(b"\0" * 16)
+        f = self.files.as_posix()
+        tail = "0x8804000,0x088040ec,none,none,--gui"
+        refused = [
+            f"{f}/Nakagawa/packages/ULUS00000/libULUS00000.so,none,none",      # the driver's ELF form
+            f"--image,{image},0x8804000,0x088040ec,none,none",                 # no --gui or --sched
+            f"--image,{image},0x8804000,0x088040ec,none,none,--sched,--gui",   # one too many
+            f"--image,{image},{tail},--expect-u32=0x08800000:0x1",
+            f"--image,{image},0x8804000,0x088040ec,none,none,--headless",
+            "--sched", "--gui,--gui", "--image", "none",
+            f"--image,{outside.as_posix()},{tail}",                            # outside the files folder
+            f"--image,{f}/../../outside/image.bin,{tail}",                     # a .. escape
+            f"--image,titles/showcase-scene-v1/showcase-scene-v1_image.bin,{tail}",   # relative
+            f"--image,{f}/titles/missing_image.bin,{tail}",
+            f"--image,{f}/titles,{tail}",                                      # a folder
+            f"--image,{image},zzzz,0x088040ec,none,none,--gui",
+            f"--image,{image},0x8804000,0x1088040ec,none,none,--gui",          # nine digits
+        ]
+        if self.links:
+            link = self.files / "escape_image.bin"
+            if not os.path.lexists(link):
+                link.symlink_to(outside)
+            refused.append(f"--image,{link.as_posix()},{tail}")              # a link that resolves out
+        self.assertEqual(self._probe("--arguments", f, *refused), ["REFUSED"] * len(refused))
 
     def test_a_status_is_recorded_only_when_written_in_full(self) -> None:
         """As nk_android_title.c's write_number_file: the temporary file is renamed over the
         status file only after the whole number is written, so a failed write publishes
-        nothing the launcher could read as a status."""
+        nothing the launcher could read as a status. A file an earlier write left at the
+        temporary name is replaced. No symbolic link is needed, so a host without them still
+        checks writeStatus."""
         folder = self.work / "status"
         folder.mkdir(exist_ok=True)
         good = folder / "title-launch-1-1.exit"
         self.assertEqual(self._probe("--write-status", str(good), "126"), ["RECORDED"])
         self.assertEqual(good.read_text(encoding="ascii"), "126\n")
         self.assertFalse((folder / "title-launch-1-1.exit.tmp").exists())
+        left = folder / "title-launch-1-4.exit"
+        (folder / "title-launch-1-4.exit.tmp").write_text("99999", encoding="ascii")
+        self.assertEqual(self._probe("--write-status", str(left), "7"), ["RECORDED"])
+        self.assertEqual(left.read_text(encoding="ascii"), "7\n")
         bad = folder / "title-launch-1-2.exit"
         (folder / "title-launch-1-2.exit.tmp").mkdir()   # the temporary file cannot be written
         self.assertEqual(self._probe("--write-status", str(bad), "126"), ["FAILED"])
         self.assertFalse(os.path.lexists(bad), "a failed write must not be renamed into place")
+
+    def test_a_status_is_never_written_through_a_link(self) -> None:
+        """A link left at the temporary name is replaced, not written through: the file it
+        points to keeps its bytes, and the status file gets the number (#5129)."""
+        if not self.links:
+            self.skipTest("NOT_RUN: symbolic links are not available")
+        folder = self.work / "status-link"
+        folder.mkdir(exist_ok=True)
+        victim = self.outside / "victim.txt"
+        victim.write_text("keep\n", encoding="ascii")
+        status = folder / "title-launch-1-3.exit"
+        (folder / "title-launch-1-3.exit.tmp").symlink_to(victim)
+        self.assertEqual(self._probe("--write-status", str(status), "7"), ["RECORDED"])
+        self.assertEqual(victim.read_text(encoding="ascii"), "keep\n")
+        self.assertFalse(status.is_symlink())
+        self.assertEqual(status.read_text(encoding="ascii"), "7\n")
 
     def test_title_activity_loads_only_what_title_library_allows(self) -> None:
         source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
@@ -3984,14 +4221,35 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         self.assertLess(source.index("NakagawaHost.setenv(name, value);"),
                         source.index("TitleLibrary.resolve("))
 
-    def test_title_activity_takes_only_the_launchers_status_files(self) -> None:
+    def test_title_activity_takes_only_the_launchers_arguments(self) -> None:
+        """args reach the runtime (getArguments) only when TitleLibrary.launchArguments takes
+        them; any other list ends the launch as a refused library does, with status 126 in the
+        exit file the env loop took first, before SDL starts (#5129)."""
         source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
                   "nakagawa" / "TitleActivity.java").read_text(encoding="utf-8")
-        check = source.index("TitleLibrary.launchFile(value, suffix) == null")
-        self.assertIn('name.equals("NK_ANDROID_EXIT_FILE") ? "exit"', source)
-        self.assertIn('name.equals("NK_ANDROID_PID_FILE") ? "pid"', source)
+        checked = "if (!TitleLibrary.launchArguments(mArgs, getFilesDir().getPath())) {"
+        self.assertIn(checked, source)
+        check = source.index(checked)
+        started = source.index("super.onCreate(savedInstanceState);")
+        self.assertLess(check, started)
+        self.assertRegex(source[check:started], r"^if \(!TitleLibrary\.launchArguments\(mArgs, getFilesDir\(\)"
+                                                r"\.getPath\(\)\)\) \{[^}]*endProcess\(EXIT_REFUSED\);[^\n]*\n"
+                                                r"\s+return;")
+        self.assertLess(source.index("if (args != null) mArgs = args;"), check)
+        self.assertEqual(source.count("mArgs ="), 2)   # the field's empty list, then the extra
+        self.assertLess(source.index("NakagawaHost.setenv(name, value);"), check)
+        self.assertRegex(source, r"protected String\[\] getArguments\(\) \{\s+return mArgs;\s+\}")
+
+    def test_title_activity_takes_only_the_launchers_variables(self) -> None:
+        source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
+                  "nakagawa" / "TitleActivity.java").read_text(encoding="utf-8")
+        check = source.index("if (!TitleLibrary.launchVariable(name, value, cache)) {")
         self.assertLess(check, source.index("NakagawaHost.setenv(name, value);"))
         self.assertIn("continue;", source[check:source.index("NakagawaHost.setenv(name, value);")])
+        self.assertEqual(source.count("NakagawaHost.setenv("), 2)   # the env loop and the checked log
+        logged = source.index('NakagawaHost.setenv("NK_ANDROID_LOG_FILE", log);')
+        self.assertLess(source.index("TitleLibrary.bootEventsFile(log, cache) == null"), logged)
+        self.assertIn('String cache = new File(NakagawaHost.dataDir(this), "cache").getPath();', source)
         # The exit status is written only through TitleLibrary.writeStatus.
         self.assertIn("TitleLibrary.writeStatus(mExitFile, status)", source)
         self.assertNotIn("renameTo(", source)

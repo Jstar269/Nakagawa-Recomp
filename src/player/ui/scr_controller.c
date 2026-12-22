@@ -16,7 +16,9 @@
 #include "nk_ui_widgets.h"
 #include "scr_shared.h"
 
+#include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #define PAD_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, (offset))
 #define PAD_ID_ROOT PAD_ID(0x000001u)
@@ -62,6 +64,9 @@ static const char *controller_button_label(NkUi *ui, const char *label, float wi
                             width - 2.0f * NK_UI_SPACE_3 - 2.0f, 1);
 }
 
+/* The PSP buttons' rows in each of the page's two columns. */
+#define PAD_ROWS (PLAYER_UI_CONTROLLER_BUTTONS / 2u)
+
 /* A binding's glyph, centred in a cell as wide as the widest one (CREATE, six letters
    on a pill, is 43.6 px at 20 px tall), so the buttons after it line up. */
 #define PAD_GLYPH_HEIGHT 20.0f
@@ -83,30 +88,115 @@ static void controller_glyph(NkUi *ui, const PlayerUiControllerModel *model, siz
     nk_ui_end_container(ui);
 }
 
+/* A control's name and its end: the longest, "L Trigger (L1)", has 14 characters. */
+#define PAD_NAME_CAP 64u
+/* A name on two lines is a label, not a paragraph: set at 16 px a line, the two are no taller
+   than the 34 px button beside them, and at 150 % text a page whose six rows with a name of
+   two words all wrap still fits the launcher's 720 px design height. */
+#define PAD_NAME_LINE_HEIGHT 16.0f
+
+/* Breaks a control's name into two lines at the space that leaves the longer of them the
+   shortest, and returns the width that one needs; a name with no space needs its own width.
+   `out` takes the name with its line break; a name too long for it stays on one line. */
+static float controller_break_name(NkUi *ui, const char *name, char *out, size_t cap) {
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
+    float need = nk_ui_text_width(ui, name, &text);
+    size_t best = 0u;
+    (void)snprintf(out, cap, "%s", name);
+    if (strlen(name) >= cap) return need;
+    for (size_t i = 1u; name[i] != '\0'; ++i) {
+        float first;
+        float rest;
+        if (name[i] != ' ' || name[i + 1u] == '\0') continue;
+        out[i] = '\0';
+        first = nk_ui_text_width(ui, out, &text);
+        out[i] = ' ';
+        rest = nk_ui_text_width(ui, name + i + 1u, &text);
+        if (rest > first) first = rest;
+        if (first < need) {
+            need = first;
+            best = i;
+        }
+    }
+    if (best > 0u) out[best] = '\n';
+    return need;
+}
+
+/* The width in which every one of `names` shows whole on `lines` lines (1 or 2). */
+static float controller_names_width(NkUi *ui, const char *const *names, size_t count, int lines) {
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
+    char broken[PAD_NAME_CAP];
+    float widest = 0.0f;
+    for (size_t i = 0u; i < count; ++i) {
+        const char *name = safe_text(names[i], NK_UI_STR(CONTROLLER_BUTTON));
+        float need = lines > 1 ? controller_break_name(ui, name, broken, sizeof(broken))
+                               : nk_ui_text_width(ui, name, &text);
+        if (need > widest) widest = need;
+    }
+    return ceilf(widest);
+}
+
+/* The width the buttons of `count` controls from `first` need to show their bindings, and the
+   words a control waiting for an input shows, whole. */
+static float controller_bindings_width(NkUi *ui, const PlayerUiControllerModel *model,
+                                       size_t first, size_t count) {
+    float widest = nk_ui_button_width(ui, model->keyboard ? NK_UI_STR(CONTROLLER_PRESS_A_KEY)
+                                                          : NK_UI_STR(CONTROLLER_PRESS_A_BUTTON),
+                                      NK_UI_BUTTON_SMALL);
+    for (size_t i = first; i < first + count; ++i) {
+        float need = nk_ui_button_width(ui, safe_text(model->bindings[i], NK_UI_STR(CONTROLLER_NONE)),
+                                        NK_UI_BUTTON_SMALL);
+        if (need > widest) widest = need;
+    }
+    /* controller_button_label keeps 2 px spare beside the padding. */
+    return widest + 2.0f;
+}
+
+/* Whether a control's name takes a second line in a name column this wide. */
+static bool controller_name_wraps(NkUi *ui, const char *name, float name_width) {
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
+    return nk_ui_text_width(ui, safe_text(name, NK_UI_STR(CONTROLLER_BUTTON)), &text) > name_width;
+}
+
 /* One PSP control: its name, the glyph of what it is bound to, then its binding in
-   words on the button that rebinds it. The control the status note names (it gave
+   words on the button that rebinds it. A name wider than its column wraps onto a second
+   line; `two_lines` gives the row that height even when its own name needs one line, so it
+   stays level with the row beside it. The control the status note names (it gave
    its input to the last binding) has its name in the note's colour. */
 static void controller_row(NkUi *ui, const PlayerUiControllerModel *model, size_t control,
-                           const char *name, float name_width, float button_width,
-                           PlayerUiAction *result) {
+                           const char *name, float name_width, bool two_lines,
+                           float button_width, PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_2);
     NkUiId base = (NkUiId)(PAD_ID_ROWS + (NkUiId)control * 4u);
     bool capturing = model->capturing == (int)control;
     bool noted = model->noted == (int)control;
+    const char *shown = safe_text(name, NK_UI_STR(CONTROLLER_BUTTON));
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S,
                                     model->conflicted[control] || (noted && model->status_error)
                                         ? theme->error
                                         : noted ? theme->accent_dark : theme->paper);
     row.align_y = NK_UI_ALIGN_CENTER;
+    if (two_lines) {
+        text.line_height = PAD_NAME_LINE_HEIGHT;
+        row.height.min = 2.0f * nk_ui_line_height(ui, &text);
+    }
+    if (two_lines && controller_name_wraps(ui, name, name_width)) {
+        char broken[PAD_NAME_CAP];
+        if (controller_break_name(ui, shown, broken, sizeof(broken)) <= name_width) {
+            shown = nk_ui_frame_text(ui, broken);
+        } else {
+            shown = nk_ui_text_clamp(ui, shown, &text, name_width, 2);
+        }
+    } else {
+        shown = nk_ui_text_clamp(ui, shown, &text, name_width, 1);
+    }
     if (!nk_ui_begin_container(ui, base, &row, NULL)) return;
     {
         NkUiLayout cell = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(name_width), sizing_fit(),
                                       0.0f);
         if (nk_ui_begin_container(ui, base + 1u, &cell, NULL)) {
-            nk_ui_text(ui, base + 2u,
-                       nk_ui_text_clamp(ui, safe_text(name, NK_UI_STR(CONTROLLER_BUTTON)), &text, name_width, 1),
-                       &text);
+            nk_ui_text(ui, base + 2u, shown, &text);
             nk_ui_end_container(ui);
         }
     }
@@ -124,6 +214,13 @@ static void controller_row(NkUi *ui, const PlayerUiControllerModel *model, size_
     nk_ui_end_container(ui);
 }
 
+/* The room the - and + steps take after a value in words, with the gaps before them. */
+static float controller_steps_width(NkUi *ui) {
+    return nk_ui_button_width(ui, NK_UI_STR(CONTROLLER_DECREASE), NK_UI_BUTTON_SMALL) +
+           nk_ui_button_width(ui, NK_UI_STR(CONTROLLER_INCREASE), NK_UI_BUTTON_SMALL) +
+           2.0f * NK_UI_SPACE_2;
+}
+
 /* A value in words with the - and + steps that change it. */
 static void controller_stepper(NkUi *ui, uint32_t k, const char *value, float width,
                                NkUiId down, NkUiId up, PlayerUiControllerOp down_op,
@@ -135,8 +232,7 @@ static void controller_stepper(NkUi *ui, uint32_t k, const char *value, float wi
     row.align_y = NK_UI_ALIGN_CENTER;
     if (!nk_ui_begin_container(ui, base, &row, NULL)) return;
     {
-        /* Each step is its sign and the small button's padding. */
-        float text_width = width - 2.0f * (2.0f * NK_UI_SPACE_3 + 10.0f) - 2.0f * NK_UI_SPACE_2;
+        float text_width = width - controller_steps_width(ui);
         NkUiLayout cell = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), 0.0f);
         if (nk_ui_begin_container(ui, base + 1u, &cell, NULL)) {
             nk_ui_text(ui, base + 2u, nk_ui_text_clamp(ui, safe_text(value, ""), &text,
@@ -194,14 +290,43 @@ static void controller_stick_choice(NkUi *ui, const PlayerUiControllerModel *mod
     nk_ui_end_container(ui);
 }
 
-static void controller_live(NkUi *ui, const PlayerUiControllerModel *model, float width) {
+/* The width of the live input's triggers line at its longest, both pressed all the way. */
+static float controller_triggers_width(NkUi *ui) {
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_DATA, 0u);
+    char line[96];
+    (void)snprintf(line, sizeof(line), NK_UI_STR(ADAPTER_CONTROL_TRIGGERS_LIVE), 32767, 32767);
+    /* The layout's sum of its words may come out a pixel wider than the line. */
+    return ceilf(nk_ui_text_width(ui, line, &text)) + 1.0f;
+}
+
+/* The live input's lines. With `wrap`, for larger text, the PSP stick's line and that of the
+   buttons held may take a second row each; the card is wide enough for the other two
+   (controller_columns). The room for both rows is kept free while they are not used, so that
+   moving the stick or pressing a button does not move the page. */
+#define PAD_LIVE_WRAPPED_LINES 2u
+static void controller_live(NkUi *ui, const PlayerUiControllerModel *model, float width,
+                            bool wrap) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout lines = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 2.0f);
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+    if (wrap) {
+        lines.gap = 0.0f;
+        lines.height.min = (float)(PLAYER_UI_CONTROLLER_LIVE_LINES + PAD_LIVE_WRAPPED_LINES) *
+                           nk_ui_line_height(ui, &text);
+    }
     if (!nk_ui_begin_container(ui, PAD_ID_LIVE, &lines, NULL)) return;
     for (size_t i = 0u; i < model->live_count && i < PLAYER_UI_CONTROLLER_LIVE_LINES; ++i) {
-        nk_ui_text(ui, (NkUiId)(PAD_ID_TEXT + 0x40u + (NkUiId)i),
-                   nk_ui_text_clamp(ui, safe_text(model->live[i], " "), &text, width, 1), &text);
+        const char *line = safe_text(model->live[i], " ");
+        text.wrap = wrap && nk_ui_text_width(ui, line, &text) + 1.0f > width;
+        if (text.wrap) {
+            /* A row the layout breaks also has to hold the space after its last word, which
+               the clamp does not count: without room for it the two rows became three. */
+            line = nk_ui_text_clamp(ui, line, &text,
+                                    width - nk_ui_text_width(ui, " ", &text) - 1.0f, 2);
+        } else {
+            line = nk_ui_text_clamp(ui, line, &text, width, 1);
+        }
+        nk_ui_text(ui, (NkUiId)(PAD_ID_TEXT + 0x40u + (NkUiId)i), line, &text);
     }
     nk_ui_end_container(ui);
 }
@@ -241,27 +366,33 @@ static void controller_device(NkUi *ui, const PlayerUiControllerModel *model,
 }
 
 /* For the keyboard, the stick card holds the stick's four keys, each rebound like a
-   button's (#1299), then says which keys stay with Nakagawa. */
+   button's (#1299), then says which keys stay with Nakagawa. The names have 48 px, or as
+   much as the longest needs at a larger text size. */
 #define PAD_STICK_NAME_WIDTH 48.0f
+static const char *const k_stick_directions[PLAYER_UI_CONTROLLER_STICK_KEYS] = {
+    NK_UI_STR(CONTROLLER_UP), NK_UI_STR(CONTROLLER_DOWN),
+    NK_UI_STR(CONTROLLER_LEFT), NK_UI_STR(CONTROLLER_RIGHT)
+};
+static float controller_stick_name_width(NkUi *ui) {
+    float need = controller_names_width(ui, k_stick_directions, PLAYER_UI_CONTROLLER_STICK_KEYS, 1);
+    return need > PAD_STICK_NAME_WIDTH ? need : PAD_STICK_NAME_WIDTH;
+}
+
 static void controller_keyboard_card(NkUi *ui, const PlayerUiControllerModel *model, float card,
                                      PlayerUiAction *result) {
     static const char *const kept[] = {NK_UI_STR(CONTROLLER_PAUSE_KEY_HINT), NK_UI_STR(CONTROLLER_FRAME_RATE_KEY_HINT)};
-    static const char *const directions[PLAYER_UI_CONTROLLER_STICK_KEYS] = {
-        NK_UI_STR(CONTROLLER_UP), NK_UI_STR(CONTROLLER_DOWN),
-        NK_UI_STR(CONTROLLER_LEFT), NK_UI_STR(CONTROLLER_RIGHT)
-    };
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
     float inner = card - 2.0f * NK_UI_SPACE_5;
+    float name_width = controller_stick_name_width(ui);
     if (!nk_ui_card_begin(ui, PAD_ID_STICK, sizing_fixed(card), sizing_grow(), NK_UI_SPACE_2)) {
         return;
     }
     nk_ui_eyebrow(ui, PAD_ID_TEXT + 0x21u, NK_UI_STR(CONTROLLER_ANALOG_STICK));
     for (size_t i = 0u; i < PLAYER_UI_CONTROLLER_STICK_KEYS; ++i) {
-        controller_row(ui, model, PLAYER_UI_CONTROLLER_STICK_KEY + i, directions[i],
-                       PAD_STICK_NAME_WIDTH,
-                       inner - PAD_STICK_NAME_WIDTH - PAD_GLYPH_CELL - 2.0f * NK_UI_SPACE_2,
-                       result);
+        controller_row(ui, model, PLAYER_UI_CONTROLLER_STICK_KEY + i, k_stick_directions[i],
+                       name_width, false,
+                       inner - name_width - PAD_GLYPH_CELL - 2.0f * NK_UI_SPACE_2, result);
     }
     nk_ui_eyebrow(ui, PAD_ID_TEXT + 0x20u, NK_UI_STR(CONTROLLER_KEYS_NAKAGAWA_KEEPS));
     for (size_t i = 0u; i < sizeof(kept) / sizeof(kept[0]); ++i) {
@@ -271,12 +402,106 @@ static void controller_keyboard_card(NkUi *ui, const PlayerUiControllerModel *mo
     nk_ui_end_container(ui);
 }
 
-static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model, float width,
-                               float height, PlayerUiAction *result) {
+/* The Controls page's columns: the page's own, up to 1120 px at the design text size, the
+   stick card, one column of binding rows, and its names. */
+#define PAD_COLUMN_WIDTH 1120.0f
+#define PAD_NAME_WIDTH 104.0f
+typedef struct {
+    float column;
+    float stick_card;
+    float buttons_inner;
+    float half;
+    float name_width;
+    bool wraps[PAD_ROWS]; /* a name in this row, in either column, takes two lines */
+    bool any_wraps;
+} ControllerColumns;
+
+/* Sizes the columns for their words. `room` is the width between the page's gutters. Where
+   the names and the bindings do not fit side by side, the page's column first grows into the
+   room beside it, then a name wraps onto a second line, so no name is cut and no binding of up
+   to PLAYER_UI_CONTROLLER_BINDING_CHARS (#5354). */
+static ControllerColumns controller_columns(NkUi *ui, const PlayerUiControllerModel *model,
+                                            float room) {
+    ControllerColumns c;
+    const float beside_words = PAD_GLYPH_CELL + 2.0f * NK_UI_SPACE_2;
+    const float names = controller_names_width(ui, model->names, PLAYER_UI_CONTROLLER_BUTTONS, 1);
+    const float bindings = controller_bindings_width(ui, model, 0u, PLAYER_UI_CONTROLLER_BUTTONS);
+    /* Cards pad 20 px either side; the two columns of rows have 16 px between, as the cards
+       have. */
+    const float around = 2.0f * NK_UI_SPACE_4 + 2.0f * NK_UI_SPACE_5;
+    float whole;
+    memset(&c, 0, sizeof(c));
+    c.column = room < PAD_COLUMN_WIDTH ? room : PAD_COLUMN_WIDTH;
+    c.stick_card = c.column >= 1000.0f ? 320.0f : 260.0f;
+    {
+        const char *const values[] = {model->deadzone, model->trigger};
+        float need = 2.0f * NK_UI_SPACE_5;
+        if (model->keyboard) {
+            need += controller_stick_name_width(ui) + beside_words +
+                    controller_bindings_width(ui, model, PLAYER_UI_CONTROLLER_STICK_KEY,
+                                              PLAYER_UI_CONTROLLER_STICK_KEYS);
+        } else {
+            const float triggers = controller_triggers_width(ui);
+            float words = controller_names_width(ui, values, 2u, 1) + controller_steps_width(ui);
+            if (words < triggers) words = triggers;
+            need += words;
+        }
+        if (need > c.stick_card) c.stick_card = need;
+    }
+    whole = 2.0f * (names + beside_words + bindings) + around + c.stick_card;
+    if (whole > c.column) c.column = whole < room ? whole : room;
+    c.buttons_inner = c.column - NK_UI_SPACE_4 - c.stick_card - 2.0f * NK_UI_SPACE_5;
+    c.half = (c.buttons_inner - NK_UI_SPACE_4) * 0.5f;
+    c.name_width = c.half * 0.36f;
+    if (c.name_width > PAD_NAME_WIDTH) c.name_width = PAD_NAME_WIDTH;
+    {
+        /* What the bindings leave: no wider than the names, and never less than two lines of
+           every name take. */
+        float left = c.half - beside_words - bindings;
+        if (names > c.name_width || left < c.name_width) {
+            float two_lines =
+                controller_names_width(ui, model->names, PLAYER_UI_CONTROLLER_BUTTONS, 2);
+            c.name_width = left < names ? left : names;
+            if (c.name_width < two_lines) c.name_width = two_lines;
+        }
+    }
+    for (size_t row = 0u; row < PAD_ROWS; ++row) {
+        c.wraps[row] = controller_name_wraps(ui, model->names[row], c.name_width) ||
+                       controller_name_wraps(ui, model->names[PAD_ROWS + row], c.name_width);
+        if (c.wraps[row]) c.any_wraps = true;
+    }
+    return c;
+}
+
+/* Whether the page has the height for its tall layout: with its heading and wider gaps. */
+static bool controller_tall(NkUi *ui, const PlayerUiControllerModel *model,
+                            const ControllerColumns *columns, float height) {
+    NkUiTextStyle display = nk_ui_type(NK_UI_TYPE_DISPLAY, 0u);
+    /* What the tall layout adds to the compact one: the heading, and the wider gaps between
+       the column's three parts and between the seven rows of each column of bindings. */
+    float extra = nk_ui_line_height(ui, &display) + NK_UI_SPACE_1 +
+                  2.0f * (NK_UI_SPACE_4 - NK_UI_SPACE_2) +
+                  (float)(PAD_ROWS - 1u) * (NK_UI_SPACE_2 - NK_UI_SPACE_1);
+    if (!model->offer_touch_pad && !columns->any_wraps) return height >= 680.0f;
+    /* And the wider top margin, which a compact page with wrapped names gives up. */
+    if (columns->any_wraps) extra += NK_UI_SPACE_7 - NK_UI_SPACE_4;
+    /* The touch pad button, a two-line status and the recovery hint make the head taller than
+       on a desktop, and a wrapped name makes its row taller, so 680 px does not hold. The
+       compact layout is made to fit the launcher's 720 px design height with them at every
+       text size; the tall one is taken only with its own extra height on top of that. */
+    return height >= PAD_DESIGN_HEIGHT + extra;
+}
+
+static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
+                               const ControllerColumns *columns, bool tall,
+                               PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     bool show_touch_pad_hint = model->offer_touch_pad && !model->touch_pad_on;
-    float column = width - 2.0f * (width < NK_UI_NARROW_WIDTH ? NK_UI_GUTTER_NARROW
-                                                              : NK_UI_GUTTER);
+    const float column = columns->column;
+    const float stick_card = columns->stick_card;
+    const float buttons_inner = columns->buttons_inner;
+    const float half = columns->half;
+    const float name_width = columns->name_width;
     const char *status = safe_text(model->status, NK_UI_STR(CONTROLLER_REMAP_INSTRUCTIONS));
     NkUiTextStyle status_text = nk_ui_type(NK_UI_TYPE_BODY_S,
                                            model->status_error ? theme->error : theme->muted);
@@ -289,41 +514,12 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model, f
        without the button, so a conflict still names both controls and a key capture still
        says how to stop (#4239). */
     int status_lines = model->offer_touch_pad ? 2 : 1;
-    bool tall;
-    float stick_card;
-    float buttons_inner;
-    float half;
-    float name_width;
     char eyebrow[160];
     NkUiLayout layout;
-    if (column > 1120.0f) column = 1120.0f;
     status_width = column - controller_device_width(ui) - NK_UI_SPACE_3;
     if (model->offer_touch_pad) {
-        NkUiTextStyle display = nk_ui_type(NK_UI_TYPE_DISPLAY, theme->paper);
-        /* What the tall layout adds to the compact one: the heading, and the wider gaps
-           between the column's three parts and between the seven rows of each column of
-           bindings. */
-        float tall_extra = nk_ui_line_height(ui, &display) + NK_UI_SPACE_1 +
-                           2.0f * (NK_UI_SPACE_4 - NK_UI_SPACE_2) +
-                           (float)(PLAYER_UI_CONTROLLER_BUTTONS / 2u - 1u) *
-                               (NK_UI_SPACE_2 - NK_UI_SPACE_1);
         status_width -= nk_ui_button_width(ui, touch_pad_label, NK_UI_BUTTON_ROW) + NK_UI_SPACE_3;
-        /* The button, a two-line status and the recovery hint make the head taller than on
-           a desktop, so the 680 px cut below does not hold. The compact layout is made to
-           fit the launcher's 720 px design height with them at every text size; the tall one
-           is taken only with its own extra height on top of that. */
-        tall = height >= PAD_DESIGN_HEIGHT + tall_extra;
-    } else {
-        tall = height >= 680.0f;
     }
-    stick_card = column >= 1000.0f ? 320.0f : 260.0f;
-    /* Cards pad 20 px either side; the two columns of rows have 16 px between. */
-    buttons_inner = column - NK_UI_SPACE_4 - stick_card - 2.0f * NK_UI_SPACE_5;
-    half = (buttons_inner - NK_UI_SPACE_4) * 0.5f;
-    /* The longest name, "L Trigger (L1)", needs about 100 px; the rest of the row is
-       the binding's glyph and its words. */
-    name_width = half * 0.36f;
-    if (name_width > 104.0f) name_width = 104.0f;
     layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(column), sizing_fit(),
                          tall ? NK_UI_SPACE_4 : NK_UI_SPACE_2);
     if (!nk_ui_begin_container(ui, PAD_ID_COLUMN, &layout, NULL)) return;
@@ -386,9 +582,10 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model, f
                                                &list, NULL)) {
                         continue;
                     }
-                    for (size_t row = 0u; row < PLAYER_UI_CONTROLLER_BUTTONS / 2u; ++row) {
-                        size_t control = col * (PLAYER_UI_CONTROLLER_BUTTONS / 2u) + row;
+                    for (size_t row = 0u; row < PAD_ROWS; ++row) {
+                        size_t control = col * PAD_ROWS + row;
                         controller_row(ui, model, control, model->names[control], name_width,
+                                       columns->wraps[row],
                                        half - name_width - PAD_GLYPH_CELL - 2.0f * NK_UI_SPACE_2,
                                        result);
                     }
@@ -420,7 +617,7 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model, f
                 *result = controller_op(PLAYER_UI_CONTROLLER_CALIBRATE, 0u);
             }
             nk_ui_eyebrow(ui, PAD_ID_TEXT + 0x21u, NK_UI_STR(CONTROLLER_LIVE_INPUT));
-            controller_live(ui, model, inner);
+            controller_live(ui, model, inner, nk_ui_text_scale(ui) > 1.0f);
             nk_ui_end_container(ui);
         }
         nk_ui_end_container(ui);
@@ -636,7 +833,7 @@ static void controller_calibration(NkUi *ui, const PlayerUiControllerModel *mode
         nk_ui_progress_bar(ui, FLOW_ID_BAR, inner, model->calibration_fraction, 0.0);
     }
     if (scr_wizard_box_begin(ui, 0u)) {
-        controller_live(ui, model, inner - 32.0f);
+        controller_live(ui, model, inner - 32.0f, false);
         nk_ui_end_container(ui);
     }
     row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
@@ -671,12 +868,15 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
     bool aiming;
     bool calibrating;
+    bool tall = false;
+    ControllerColumns columns;
     NkUiLayout layout;
     float width;
     float height;
     if (ui == NULL || model == NULL) return result;
     width = model->logical_width > 80.0f ? model->logical_width : 1280.0f;
     height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
+    memset(&columns, 0, sizeof(columns));
     aiming = model->page == PLAYER_UI_CONTROLLER_PAGE_AIM;
     calibrating = model->page != PLAYER_UI_CONTROLLER_PAGE_MAPPING && !aiming;
     (void)nk_ui_waves_element(ui, PAD_ID_WAVES, (NkUiRect){0.0f, 0.0f, width, height}, 0u);
@@ -692,12 +892,22 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
         layout.align_y = NK_UI_ALIGN_CENTER;
         layout.padding_top = layout.padding_bottom = NK_UI_SPACE_4;
     } else {
-        layout.padding_top = height >= 680.0f ? NK_UI_SPACE_7 : NK_UI_SPACE_4;
+        columns = controller_columns(ui, model, width - 2.0f * (width < NK_UI_NARROW_WIDTH
+                                                                    ? NK_UI_GUTTER_NARROW
+                                                                    : NK_UI_GUTTER));
+        tall = controller_tall(ui, model, &columns, height);
+        /* A short window's margin, that of a page whose wrapped names need the height, and that
+           of larger text at the design height, where the rows kept free for the live input
+           would leave the buttons at the bottom no margin. */
+        layout.padding_top = height < 680.0f || (!tall && columns.any_wraps) ||
+                                     (nk_ui_text_scale(ui) > 1.0f &&
+                                      height < PAD_DESIGN_HEIGHT + NK_UI_SPACE_4)
+                                 ? NK_UI_SPACE_4 : NK_UI_SPACE_7;
     }
     if (nk_ui_begin_container(ui, PAD_ID_BODY, &layout, NULL)) {
         if (aiming) controller_aim(ui, model, width, &result);
         else if (calibrating) controller_calibration(ui, model, width, &result);
-        else controller_mapping(ui, model, width, height, &result);
+        else controller_mapping(ui, model, &columns, tall, &result);
         nk_ui_end_container(ui);
     }
     nk_ui_prompt_bar(ui, PAD_ID_PROMPTS, "",
