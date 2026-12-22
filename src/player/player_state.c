@@ -6065,6 +6065,15 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
     if (have_build) {
         ok = player_removal_add(plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS, NULL,
                                 build_root, "packages", disc, NULL) && ok;
+        /* Android's import record (#4942), imported-packages/<DISC>.json, names the package
+           Import installed: it goes with the package. Import names it by the normalized
+           disc ID, so a disc ID that is not a PSP one has none. */
+        char key[PLAYER_DISC_ID_KEY_LEN], record[PLAYER_DISC_ID_KEY_LEN + 8];
+        if (player_disc_id_key(disc, key)) {
+            snprintf(record, sizeof(record), "%s.json", key);
+            ok = player_removal_add(plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS, NULL,
+                                    build_root, "imported-packages", record, NULL) && ok;
+        }
         /* Every enhanced build of the title: the timing, culling and timing+culling
            variants, and one left from a package since removed or replaced. Each is a
            packages/<DISC>-enhanced-<variant> folder (nk_title_manifest_package_dir_name),
@@ -8626,11 +8635,13 @@ bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t o
 }
 
 bool player_android_inbox_pending(NkAndroidInboxReport *report) {
-    if (report->result != NK_ANDROID_INBOX_DIFFERENT && report->result != NK_ANDROID_INBOX_BLOCKED &&
+    if (!report->inbox_imported && report->result != NK_ANDROID_INBOX_DIFFERENT &&
+        report->result != NK_ANDROID_INBOX_BLOCKED &&
         report->result != NK_ANDROID_INBOX_UNUSABLE) return false;
     report->result = NK_ANDROID_INBOX_UNKNOWN;
     report->doubt = NK_ANDROID_INBOX_DOUBT_READ;
     report->installed_plays = false;
+    report->inbox_imported = false;
     report->stamp_ok = false;
     return true;
 }
@@ -8648,6 +8659,14 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
                                  PlayerAndroidInboxNotice *out) {
     memset(out, 0, sizeof(*out));
     if (!player_android_inbox_same_game(checked, shown)) return false;
+    /* The inbox copy is the build Import or Replace installed before, and the installed build
+       that plays has replaced it (#4942): it is older and not needed. One line, and no offer of
+       Replace and play, which would switch back to it. The comparison sets this only for a
+       DIFFERENT result. */
+    if (report->inbox_imported && report->installed_plays) {
+        out->state = NK_UI_STR(TITLE_INBOX_IMPORTED);
+        return true;
+    }
     switch (report->result) {
     case NK_ANDROID_INBOX_DIFFERENT:
     case NK_ANDROID_INBOX_BLOCKED:

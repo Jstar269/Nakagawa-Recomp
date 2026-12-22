@@ -58,6 +58,7 @@ public class TitleActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        NakagawaHost.holdHandheldLandscape(this);
         NakagawaHost.prepare(this);
         String library = getIntent().getStringExtra(EXTRA_LIBRARY);
         String[] args = getIntent().getStringArrayExtra(EXTRA_ARGS);
@@ -214,13 +215,16 @@ public class TitleActivity extends SDLActivity {
     /**
      * Ends this process with {@code status}, as a desktop child ends when its program cannot run:
      * the status goes to NK_ANDROID_EXIT_FILE, which the launcher reads
-     * (nk_platform_is_process_running in src/core/nk_platform_posix.c).
+     * (nk_platform_is_process_running in src/core/nk_platform_posix.c). The activity is finished
+     * first: Android starts an activity on screen again when its process ends without that, and it
+     * would only refuse again, without end, over the launcher and its message (#5484).
      */
     private void endProcess(int status) {
         if (mExitFile != null && !TitleLibrary.writeStatus(mExitFile, status)) {
             Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not record the exit status " + status
                     + " in " + mExitFile);
         }
+        finish();
         Process.killProcess(Process.myPid());
         System.exit(status);
     }
@@ -234,9 +238,13 @@ public class TitleActivity extends SDLActivity {
      */
     static final String LANDSCAPE_ORIENTATIONS = "LandscapeLeft LandscapeRight";
 
-    /** SDL's request for the window's rotation, always with {@link #LANDSCAPE_ORIENTATIONS}. */
+    /**
+     * SDL's request for the window's rotation, always with {@link #LANDSCAPE_ORIENTATIONS}, unless
+     * the device is a handheld held one way up.
+     */
     @Override
     public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        if (NakagawaHost.holdHandheldLandscape(this)) return;
         super.setOrientationBis(w, h, resizable, LANDSCAPE_ORIENTATIONS);
     }
 

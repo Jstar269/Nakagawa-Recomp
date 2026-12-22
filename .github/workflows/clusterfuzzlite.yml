@@ -31,17 +31,26 @@ jobs:
   nk-json:
     name: nk_json parser (AddressSanitizer)
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    # The two step limits below plus two minutes for the image pulls (about 30 seconds). A step
+    # that reaches its limit fails the check (docs/CI.md, "ClusterFuzzLite C fuzzing").
+    timeout-minutes: 16
     permissions:
       contents: read
     steps:
       - name: Build fuzzers
+        # Normally about one minute.
+        timeout-minutes: 6
         uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
         with:
           language: c
           sanitizer: address
+          # Skips a search of the repository's artifacts for a coverage report, which hung
+          # (#5444). This project uploads none, and the report only picks between fuzz targets.
+          keep-unaffected-fuzz-targets: true
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Run changed-code fuzzing
+        # The nightly run's 300 fuzz-seconds take a little over five minutes.
+        timeout-minutes: 8
         uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
         with:
           language: c

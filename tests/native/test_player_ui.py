@@ -1446,6 +1446,35 @@ class LauncherControllerSelectionWiringSourceTests(unittest.TestCase):
                          "the launcher dispatches events somewhere the stale check does not guard")
 
 
+class ControlsPadWordsWiringSourceTests(unittest.TestCase):
+    """#4987: the Controls page names pad inputs in the words of the pad its glyphs show. No
+    harness attaches a pad of a known family to the launcher, so this pin reads the adapter. The
+    words are tested in test_input_settings.c (test_binding_words_follow_the_pad)."""
+
+    def test_the_page_names_inputs_in_the_pads_words(self) -> None:
+        adapter = _c_code("src/player/ui/player_ui_nk.c")
+        render = _c_function_body(adapter, "player_ui_render_controller")
+        call = re.search(r"input_settings_set_pad_names\(&app->input_settings,\s*player_ui_pad_names\("
+                         r"nk_ui_input_pad_prompt_style\(&player->input\.input\)\)\);", render)
+        if call is None:
+            self.fail("the Controls page no longer gives the input settings the pad's family")
+        self.assertLess(call.start(), render.index("input_settings_format_binding("),
+                        "the binding words are formatted before the page names the pad")
+
+    def test_live_input_names_held_buttons_plainly(self) -> None:
+        """#5091: the held buttons in Live input read as the pad prints them ("Cross", "LB"),
+        not by their profile names ("south", "left_shoulder"). The names are tested in
+        test_input_settings.c (test_pad_button_names_are_plain)."""
+        adapter = _c_code("src/player/ui/player_ui_nk.c")
+        render = _c_function_body(adapter, "player_ui_render_controller")
+        held = render[render.index("ADAPTER_CONTROL_BUTTONS_DOWN"):
+                      render.index("ADAPTER_CONTROL_NO_BUTTONS_DOWN")]
+        self.assertIn("input_settings_pad_button_name(input, b)", held,
+                      "Live input no longer names a held button in the pad's words")
+        self.assertNotIn("nk_host_button_name(", adapter,
+                         "the launcher shows a pad button by its profile name")
+
+
 class LegacyRendererSourceTests(unittest.TestCase):
     """The old renderer is gone (#2071): nk_ui is the launcher, with no switch back."""
 
@@ -8632,7 +8661,7 @@ class NativePlayerUiTests(unittest.TestCase):
         and every change is written to the profile the game is handed."""
         # Up from the first binding is KEYBOARD; Down twice from it is Start's key.
         to_start = ("WAIT_MS=100", "KEY_UP", "KEY_RETURN", "WAIT_MS=100", "KEY_DOWN", "KEY_DOWN")
-        # Down from L Trigger, the last row of the first column, then Left, is Reset to
+        # Down from L trigger, the last row of the first column, then Left, is Reset to
         # defaults, the first of the buttons under the cards.
         to_reset = ("KEY_DOWN",) * 6 + ("KEY_LEFT",)
         save = self.next_ui_run(

@@ -426,6 +426,104 @@ static void test_pad_lost_hears_the_pads_the_game_opens(void) {
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
 
+static bool pad_event(Uint32 type, SDL_JoystickID id) {
+    SDL_Event e;
+    memset(&e, 0, sizeof(e));
+    e.type = type;
+    e.gdevice.which = id;
+    return nk_overlay_host_event(g_host, (const union SDL_Event *)&e);
+}
+
+/* What the launcher does for a pad event (player_ui_nk_note_gamepad): its input hears only
+   of the pad it selects. */
+static void launcher_note(NkUiSdlInput *launcher, Uint32 type, SDL_JoystickID id) {
+    SDL_Event e;
+    NkUiEvent ignored[8];
+    memset(&e, 0, sizeof(e));
+    e.type = type;
+    e.gdevice.which = id;
+    (void)nk_ui_sdl_input_translate(launcher, (const union SDL_Event *)&e,
+                                    (double)SDL_GetTicksNS() / 1e9, ignored,
+                                    sizeof(ignored) / sizeof(ignored[0]));
+}
+
+static void launcher_key(NkUiSdlInput *launcher, SDL_Keycode code) {
+    SDL_Event e;
+    NkUiEvent ignored[8];
+    memset(&e, 0, sizeof(e));
+    e.type = SDL_EVENT_KEY_DOWN;
+    e.key.key = code;
+    e.key.down = true;
+    (void)nk_ui_sdl_input_translate(launcher, (const union SDL_Event *)&e,
+                                    (double)SDL_GetTicksNS() / 1e9, ignored,
+                                    sizeof(ignored) / sizeof(ignored[0]));
+}
+
+/* Both pages' pad: the launcher's words and the pause table's. */
+static bool both_name(const NkUiSdlInput *launcher, NkUiPadFamily family) {
+    return nk_ui_input_pad_family(&launcher->input) == family &&
+           nk_overlay_host_pad_family(g_host) == family;
+}
+
+/* #5091: with two pads connected, the pause Controls table names the pad the launcher's
+   Controls page names. The launcher and the game each open one pad, the one they select,
+   and the launcher's input hears of no other. `played` is that pad here and `other` stays
+   closed until the game takes it in place of a lost one. Run both ways round, so the order
+   SDL lists the pads in does not decide it. Failing before: the pause host registered the
+   closed pad too, whose family SDL cannot tell, and named it as an unknown pad. */
+static void check_one_pad_named(SDL_JoystickID played, NkUiPadFamily played_family,
+                                SDL_JoystickID other, NkUiPadFamily other_family) {
+    NkUiSdlInput launcher;
+    SDL_Gamepad *open_pad = SDL_OpenGamepad(played);
+    CHECK(open_pad != NULL, "one pad: the pad played with opens");
+    nk_ui_sdl_input_init(&launcher);
+    launcher_note(&launcher, SDL_EVENT_GAMEPAD_ADDED, played);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)played);
+    CHECK(settle(), "one pad: the menu draws");
+    CHECK(both_name(&launcher, played_family), "one pad: a new pause names the pad played with");
+    launcher_key(&launcher, SDLK_DOWN);
+    CHECK(key(SDLK_DOWN), "one pad: a key on the menu");
+    CHECK(both_name(&launcher, played_family), "one pad: so do both after a key");
+    CHECK(!pad_event(SDL_EVENT_GAMEPAD_ADDED, other), "one pad: a pad left closed changes nothing");
+    CHECK(both_name(&launcher, played_family),
+          "one pad: a pad the game does not take is not named");
+    /* The pad goes, and the launcher and the game each take the other, then report it. */
+    SDL_CloseGamepad(open_pad);
+    open_pad = SDL_OpenGamepad(other);
+    CHECK(open_pad != NULL, "one pad: the other pad opens");
+    launcher_note(&launcher, SDL_EVENT_GAMEPAD_REMOVED, played);
+    launcher_note(&launcher, SDL_EVENT_GAMEPAD_ADDED, other);
+    (void)pad_event(SDL_EVENT_GAMEPAD_REMOVED, played);
+    CHECK(both_name(&launcher, other_family), "one pad: both name the pad taken instead");
+    CHECK(settle() && g_model.pad_connected, "one pad: and a pad is still connected");
+    SDL_CloseGamepad(open_pad);
+    (void)pad_event(SDL_EVENT_GAMEPAD_REMOVED, other);
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_NEUTRAL,
+          "one pad: with none open, no family is named");
+    CHECK(settle() && !g_model.pad_connected, "one pad: and none is connected");
+    nk_overlay_host_close(g_host);
+}
+
+static void test_both_controls_pages_name_one_pad(void) {
+    SDL_JoystickID xbox;
+    SDL_JoystickID dualsense;
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        CHECK(false, "one pad: the SDL gamepad subsystem starts");
+        fprintf(stderr, "  %s\n", SDL_GetError());
+        return;
+    }
+    xbox = attach_pad("Overlay test Xbox pad", 0x045e, 0x0b12);
+    dualsense = attach_pad("Overlay test DualSense", 0x054c, 0x0ce6);
+    CHECK(xbox != 0 && dualsense != 0, "one pad: two virtual pads attach");
+    if (xbox != 0 && dualsense != 0) {
+        check_one_pad_named(xbox, NK_UI_PAD_LETTERS_A_SOUTH, dualsense, NK_UI_PAD_SHAPES);
+        check_one_pad_named(dualsense, NK_UI_PAD_SHAPES, xbox, NK_UI_PAD_LETTERS_A_SOUTH);
+    }
+    if (xbox != 0) SDL_DetachVirtualJoystick(xbox);
+    if (dualsense != 0) SDL_DetachVirtualJoystick(dualsense);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
 /* #4621: the pause pages on a handheld (a 1920x1080 window at display scale 2.625, as on a
    1080p Android handheld at 420 dpi, or at 2) and a 4K window at display scale 2 are composed
    on a canvas the GPU scales up, not at the window's size: fewer pixels composed per changed
@@ -945,6 +1043,7 @@ int main(int argc, char **argv) {
     test_pad_lost_and_resize();
     test_prompts_follow_the_pad_in_use();
     test_pad_lost_hears_the_pads_the_game_opens();
+    test_both_controls_pages_name_one_pad();
     test_reduce_motion_follows_the_player();
     test_canvas_composes_fewer_pixels();
     {

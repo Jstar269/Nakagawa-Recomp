@@ -3001,6 +3001,11 @@ retail title is private: keep it out of the repository and every upload.
    not part of this line and are not named over the picture, except when a render target's or depth surface's image
    could not be made for want of memory: the same chip then says "Out of graphics memory" once per run, and the run
    prints `RENDER_NOTICE: gpu_memory is shown over the picture until hidden` (#3783).
+   The runtime also says some refusals the game is told about only by a PSP error (a refused save, a protected
+   disc file it could not read) in a short message in the game window's top-right toast, for 3 s (`gui_toast`,
+   #4850, #4948, #4939). Each prints `TOAST: shown: <caption>: <text>`, or
+   `TOAST: not shown (<reason>): <caption>: <text>` in a window that draws no in-game message (GDI, offscreen) or
+   cannot make the in-game UI.
 5. Check what the GPU renderer hands to the software rasterizer: while the GPU GE runs, `gegpu_fallback_counts`
    counts each primitive drawn by `ge.c` instead, and each synchronous readback that took, by reason, always.
    After each accepted present `gui_present` steps the rule in `src/core/nk_shared_helpers.h`
