@@ -14,6 +14,7 @@
 #include "nk_launch.h"
 #include "nk_steam_shortcuts.h"
 #include "nk_font.h"
+#include "nk_psp_psar_fonts.h"
 #include "nk_nickname.h"
 #include "nk_adhoc_relay.h"
 #include "nk_shared_helpers.h"
@@ -3311,6 +3312,10 @@ bool player_app_fonts_import_folder(PlayerApp *app, const char *folder);
 /* The selected library card owns the source of the explicit disc font import. */
 const GameRecord *player_app_fonts_disc(const PlayerApp *app);
 bool player_app_fonts_import_from_disc(PlayerApp *app);
+/* The PSP fonts page's message for a disc font import's result (nk_psp_import_fonts): its own
+   message when ok, else a next step for its status, then its message and status, as a warning,
+   with one developer log line naming both (#5215). */
+void player_app_note_disc_font_import(PlayerApp *app, bool ok, const NkPsarFontResult *result);
 /* The message for an import's result: how many of its files were imported and, for each one
    that should have been and was not, its name and why, as a warning. A file left out by
    design (NkFontFileOutcome.not_game_font: a PSP's arib.pgf) is named after that and is no

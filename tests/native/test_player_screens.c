@@ -622,6 +622,8 @@ static const char *const k_font_lines[18];
 static bool g_fonts_missing;
 static bool g_fonts_disc_added;
 static bool g_fonts_details;
+/* A failed import's message on the PSP fonts page, in place of the done one, when set. */
+static const char *g_fonts_failure;
 static const char k_no_fonts_summary[] =
     "None of the 18 PSP fonts is your PSP's original yet, so games show a stand-in that looks different.";
 
@@ -947,8 +949,9 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         for (size_t i = 0u; i < sizeof(k_font_lines) / sizeof(k_font_lines[0]); ++i) {
             settings.font_lines[settings.font_line_count++] = font_line(i);
         }
-        settings.font_message = g_fonts_missing ? NULL : "Imported 3 fonts from C:/synthetic/psp-fonts.";
-        settings.font_message_kind = PLAYER_UI_NOTE_DONE;
+        settings.font_message = g_fonts_failure ? g_fonts_failure
+                                : g_fonts_missing ? NULL : "Imported 3 fonts from C:/synthetic/psp-fonts.";
+        settings.font_message_kind = g_fonts_failure ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_DONE;
         settings.font_own_count = g_fonts_missing ? 0 : 3;
         settings.font_disc_title = g_fonts_disc_added ? "Synthetic disc" : NULL;
         settings.font_details = g_fonts_details;
@@ -6949,6 +6952,24 @@ static void test_psp_fonts_page(void) {
         }
         g_fonts_details = false;
         g_fonts_missing = false;
+        g_flow_text_size_pct = saved;
+    }
+
+    /* #5215: a failed disc import's next step and, on the line after it, the importer's reason
+       and code are drawn whole at the smallest window and the largest text. */
+    {
+        static const char *const ends[] = {"Nothing", "below.", "(PSAR_FONT_FIRMWARE_CONFLICT)"};
+        int saved = g_flow_text_size_pct;
+        g_fonts_failure = NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_FIRMWARE) "\n"
+                          "The firmware font folder already contains a different set "
+                          "(PSAR_FONT_FIRMWARE_CONFLICT)";
+        for (int pct = 100; pct <= 150; pct += 50) {
+            g_flow_text_size_pct = pct;
+            CHECK(flow_case_text_whole(FLOW_SETTINGS_FONTS, 640, 480, FLOW_ID_CARD, ends,
+                                       sizeof(ends) / sizeof(ends[0])),
+                  "a failed disc import shows its next step, reason and code whole");
+        }
+        g_fonts_failure = NULL;
         g_flow_text_size_pct = saved;
     }
 }
