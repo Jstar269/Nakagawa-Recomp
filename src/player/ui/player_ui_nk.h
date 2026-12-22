@@ -572,14 +572,14 @@ typedef enum {
     PLAYER_UI_NOTE_ERROR
 } PlayerUiNoteKind;
 
-/* The setup wizard's steps that a first run shows: Welcome, Online and
-   developer options, Select game and Verify. Copying the files ends on the
-   library card, and the fonts are imported in Settings > PSP fonts. */
+/* The setup wizard's steps that a first run shows: Welcome, Developer
+   mode, Select game and Verify. Copying the files ends on the library
+   card, and the fonts are imported in Settings > PSP fonts. */
 #define PLAYER_UI_WIZARD_ROUTE_STEPS 4
 
-/* The setup wizard (VIEW_SETUP_WIZARD). step is 0-5: Welcome, Online and
-   developer options, Select game, Verify, then Fonts and system and Ready,
-   which only the older state-only callers reach. */
+/* The setup wizard (VIEW_SETUP_WIZARD). step is 0-5: Welcome, Developer
+   mode, Select game, Verify, then Fonts and system and Ready, which only the
+   older state-only callers reach. */
 typedef struct {
     int step;
     /* Select game */
@@ -622,7 +622,7 @@ typedef struct {
     /* Ready */
     bool runtime_ready;
     const char *summary_line;
-    /* Online and developer options */
+    /* Developer mode */
     bool developer_mode;
     float logical_width;
     float logical_height;
