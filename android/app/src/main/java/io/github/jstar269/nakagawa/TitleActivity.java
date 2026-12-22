@@ -56,6 +56,7 @@ public class TitleActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        NakagawaHost.holdHandheldLandscape(this);
         NakagawaHost.prepare(this);
         String library = getIntent().getStringExtra(EXTRA_LIBRARY);
         String[] args = getIntent().getStringArrayExtra(EXTRA_ARGS);
@@ -223,9 +224,13 @@ public class TitleActivity extends SDLActivity {
      */
     static final String LANDSCAPE_ORIENTATIONS = "LandscapeLeft LandscapeRight";
 
-    /** SDL's request for the window's rotation, always with {@link #LANDSCAPE_ORIENTATIONS}. */
+    /**
+     * SDL's request for the window's rotation, always with {@link #LANDSCAPE_ORIENTATIONS}, unless
+     * the device is a handheld held one way up.
+     */
     @Override
     public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        if (NakagawaHost.holdHandheldLandscape(this)) return;
         super.setOrientationBis(w, h, resizable, LANDSCAPE_ORIENTATIONS);
     }
 

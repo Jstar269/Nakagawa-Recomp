@@ -33,6 +33,15 @@
          uses no Wi-Fi API, scan, broadcast or multicast. -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 
+    <!-- Lets the app read how the system's home screen is held (NakagawaHost.systemHomes, #5470):
+         a handheld whose home screen is fixed to one landscape keeps the player that way up. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
+    </queries>
+
     <!-- NoActionBar: the activities draw only SDL's surface, so the default theme's title bar
          ("Nakagawa", about 270 px on a phone) would only cover the top of the player.
          appCategory="game": the system groups the app with games, and on Android 16 and later a

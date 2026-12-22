@@ -997,7 +997,9 @@ needs route B.
   animates, with sound, and returning leaves no "Game couldn't start" message. Note whether it
   turns to landscape: in the portrait emulator it stayed portrait, letterboxed. If the library is empty, the log says why
   (`Showcase <disc> (<id>) skipped: ...`).
-- **Rotate** the device while the demo runs.
+- **Rotate** the device while the demo runs. A handheld with its own buttons and a home screen fixed
+  to landscape keeps one rotation, its home screen's (`HANDHELD_LANDSCAPE` in the log: 0 or 8, or
+  -1 on every other device, which turns as before; #5470).
 - **Fold and unfold** while the demo runs. The screen size changes, so the presenter has to
   recreate its swapchain.
 - **Background and return.** Press Home while the demo runs, wait ten seconds, and switch back;
