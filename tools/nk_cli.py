@@ -2607,7 +2607,7 @@ def _package_codegen_options(manifest: dict, environment: dict[str, str]) -> dic
     # Mirrors the planner: the LLVM IR backend (#330) names its sources and toolchain.
     options.update(package_cache.llvm_backend_options(environment, repository_root=ROOT))
     # Mirrors the planner: how many code captures the build translates (#4010).
-    options.update(package_cache.code_capture_options(options["codegen_user_args"]))
+    options.update(package_cache.code_capture_options(options["codegen_user_args"], repository_root=ROOT))
     return options
 
 
@@ -2662,6 +2662,8 @@ def _current_package_cache_key(
         options = _package_codegen_options(manifest, environment)
         # Mirrors the planner: an Android package names the APK libSDL3.so it links (#3967).
         sdl3_library_sha256 = package_cache.android_sdl3_library_sha256(environment, target=target)
+    except package_cache.CodeCaptureCacheError as exc:
+        raise PackageBuildError(f"{CODE_CAPTURE_INVALID}: {exc}") from exc
     except package_cache.PackageCacheError as exc:
         raise PackageBuildError(str(exc)) from exc
     return package_cache.build_cache_key(
@@ -4522,6 +4524,9 @@ _PACKAGE_PROFILE_FILES = frozenset({
     "codegen_profile.json", "runtime_profile.json", "recomp_profile.json",
 })
 _PACKAGE_COMPILER_SUFFIXES = frozenset({".c", ".o", ".d", ".map", ".rsp", ".mk", ".rc"})
+# Make's stamps that carry a value in their name (mk/pipeline.mk). They only decide whether
+# objects are rebuilt, and the cleanup removes those objects too.
+_PACKAGE_STAMP_PREFIXES = (".flight-identity-", ".recomp-trace-")
 
 
 def _package_build_output_paths(root: Path) -> frozenset[str]:
@@ -4558,6 +4563,7 @@ def _remove_package_build_outputs(
         discard = (
             path.suffix.lower() in _PACKAGE_COMPILER_SUFFIXES
             or package_cache._PROFILE_STAMP_HASH_RE.search(name) is not None
+            or name.startswith(_PACKAGE_STAMP_PREFIXES)
             or name in _PACKAGE_PROFILE_FILES
             or name in {
                 ".game-inputs", ".codegen-profile-entries",
@@ -8599,7 +8605,12 @@ def main() -> int:
 
     p_launch = subparsers.add_parser("launch", help="Plan launch arguments for a prepared game")
     p_launch.add_argument("game_dir", help="Path to prepared game directory (containing manifest.json)")
-    p_launch.add_argument("--profile", default="Standard", choices=["Standard", "Performance", "Benchmark", "Diagnostics"])
+    p_launch.add_argument("--profile", default="Standard",
+                          choices=["Standard", "Performance", "Benchmark", "Diagnostics"],
+                          help="The runtime's debug logging in the plan: Standard leaves SR_DEBUG "
+                               "as the environment sets it, Performance turns it off, Benchmark "
+                               "logs file operations (SR_DEBUG=0x20), Diagnostics logs every "
+                               "category (SR_DEBUG=0xFF)")
     p_launch.add_argument("--fps-cap", type=int, default=-1,
                           help="Host presentation cap (-1 uses PSP scanout pacing)")
     p_launch.add_argument("--software", action="store_true", help="Use software GE rasterizer")
