@@ -1785,8 +1785,9 @@ bool player_app_remove_game(PlayerApp *app, int game_index);
 
 /* Remove from library (#1304). What Nakagawa built for one game, found from
  * its disc ID under the player's own roots (never from a stored path): the
- * built package, the build cache, and the disc files it extracted. The disc
- * image on the user's PC is never part of it. Two groups are listed apart and
+ * built package (with Android's import record of it, #4942), the build cache,
+ * and the disc files it extracted. The disc image on the user's PC is never
+ * part of it. Two groups are listed apart and
  * go only when asked: the saves, and the disc copy (#2003): the decrypted
  * files (titles/<ID>/decrypted, which may also hold files the user put there)
  * and the disc image Nakagawa expanded or converted (<data>/discs/<ID>). */
@@ -1797,8 +1798,8 @@ typedef enum {
     PLAYER_REMOVAL_KIND_COUNT
 } PlayerRemovalKind;
 
-/* The fixed folders (eleven at most) and the title's enhanced builds, one folder
-   per variant left in packages/. */
+/* The fixed paths (eleven folders and the import record, twelve at most) and the
+   title's enhanced builds, one folder per variant left in packages/. */
 #define PLAYER_REMOVAL_PATH_CAP 32
 
 typedef struct {
@@ -3039,14 +3040,17 @@ NkAndroidInboxComparison player_android_package_recheck(
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
 bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size);
 /* What the page shows while a check that found a change runs: a result that offered
-   Replace and play or a refusal no longer holds, so it reads as being checked again,
-   with no offer. True when it changed the report. */
+   Replace and play or a refusal, or that called the inbox copy an older one
+   (`inbox_imported`), no longer holds, so it reads as being checked again, with no
+   offer. True when it changed the report. */
 bool player_android_inbox_pending(NkAndroidInboxReport *report);
 bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown);
 /* What the title page says, in the order it is drawn; NULL lines are not drawn. Replace
    and play (`replace`, its line; the page draws the button with it) is offered only for
    DIFFERENT, where no other entry shares the disc ID in this window (`disc_id_shared`) or
-   in the library file (the report's `library_shared`): they share the package. */
+   in the library file (the report's `library_shared`): they share the package. An inbox
+   copy Import or Replace installed before, which the installed build has since replaced
+   (the report's `inbox_imported`), gets its state line alone (#4942). */
 typedef struct {
     const char *state;
     const char *plays;
