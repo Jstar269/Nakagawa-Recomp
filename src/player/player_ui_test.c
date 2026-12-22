@@ -525,14 +525,16 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         return 1;
     }
     if (strncmp(token, "BUILD_RUNNING_CARD=", 19) == 0) {
-        const char *kind = token + 19;
-        if (strcmp(kind, "pc") != 0 && strcmp(kind, "android") != 0 &&
-            strcmp(kind, "android-gone") != 0 && strcmp(kind, "android-done") != 0) return -1;
-        event->type = SDL_EVENT_USER;
-        event->user.code = PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD;
-        event->user.windowID = kind[0] == 'p' ? 0u : strcmp(kind, "android") == 0 ? 1u
-                               : strcmp(kind, "android-gone") == 0 ? 2u : 3u;
-        return 1;
+        static const char *const kinds[] = {"pc", "android", "android-gone", "android-done",
+                                            "android-failed", "android-cancelled"};
+        for (Uint32 kind = 0; kind < SDL_arraysize(kinds); ++kind) {
+            if (strcmp(token + 19, kinds[kind]) != 0) continue;
+            event->type = SDL_EVENT_USER;
+            event->user.code = PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD;
+            event->user.windowID = kind;
+            return 1;
+        }
+        return -1;
     }
     if (strncmp(token, "START_SYNTHETIC_BUILD=", 22) == 0) {
         uint64_t ordinal = 0;
@@ -869,8 +871,8 @@ bool player_ui_test_start_synthetic_build(PlayerApp *app,
 }
 
 /* The first game builds with no child process, for this PC (kind 0) or for Android (1; 2 when
-   that game is not in the library; 3 when the build ends while the card is up), and Build on
-   the second game raises the card. */
+   that game is not in the library; 3, 4 or 5 when the build is written, fails or is cancelled
+   while the card is up), and Build on the second game raises the card. */
 static bool player_ui_test_build_running_card(PlayerApp *app, unsigned kind) {
     if (app->game_count < 2) return false;
     const GameRecord *game = &app->games[0];
@@ -890,9 +892,11 @@ static bool player_ui_test_build_running_card(PlayerApp *app, unsigned kind) {
     build->is_building = true;
     app->selected_game_index = 1;
     bool started = player_app_start_package_build(app, 1);
-    if (kind == 3u) {
+    if (kind >= 3u) {
         build->is_building = false;
-        build->is_complete = true;
+        build->is_complete = kind == 3u;
+        build->is_failed = kind == 4u;
+        build->is_cancelled = kind == 5u;
     }
     return !started && app->active_view == VIEW_ERROR &&
            strcmp(app->last_error.error_code, "PACKAGE_BUILD_IN_PROGRESS") == 0;
