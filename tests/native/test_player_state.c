@@ -9066,9 +9066,17 @@ static void test_build_queue_waits_for_own_build_check(PlayerApp *app, const cha
         const uint64_t own_generation = app->build_session.session_generation;
 
         /* The build ended: main.c takes it for its package check. */
+        assert(!player_app_build_being_checked(app));             /* not taken yet */
+        app->build_session.is_building = true;                    /* its helper still exits */
+        assert(player_app_build_being_checked(app));
+        app->build_session.is_building = false;
         assert(player_app_take_build_check(app, disc_id, &generation, &index));
         assert(index == 0 && generation == own_generation);
         assert(player_app_build_check_outstanding(app));
+        assert(player_app_build_being_checked(app));
+        app->build_session.is_failed = true;
+        assert(!player_app_build_being_checked(app));
+        app->build_session.is_failed = false;
         /* A library change invalidates the package cache and main.c rebuilds its check
            requests: it asks for this card's check again, shown or not. */
         assert(player_app_build_check_card(app) == 0);
@@ -9119,10 +9127,12 @@ static void test_build_queue_waits_for_own_build_check(PlayerApp *app, const cha
             /* The check reports: the queue goes on by itself. */
             player_app_build_check_reported(app);
             assert(player_app_build_check_card(app) < 0);
+            assert(!player_app_build_being_checked(app));         /* #5357: it has reported */
         } else {
             /* Its library entry is gone, so it cannot report: the queue does not wait for it. */
             app->games[0].disc_id[0] = '\0';
             assert(!player_app_build_check_outstanding(app) && player_app_build_check_card(app) < 0);
+            assert(!player_app_build_being_checked(app));
         }
         player_app_rebuild_queue_step(app);
         app->games[0].disc_id[0] = own_disc_id[0];
@@ -12431,6 +12441,14 @@ static void test_android_export_outcome(void) {
     app->build_session.is_cancelled = true;
     assert(player_app_apply_android_export_outcome(app));
     assert(app->android_export.state == PLAYER_ANDROID_EXPORT_IDLE);
+
+    /* An export that is written gets no package check, not even while its helper exits (#5357). */
+    app->build_session.is_cancelled = false;
+    app->build_session.is_complete = true;
+    for (int exiting = 1; exiting >= 0; --exiting) {
+        app->build_session.is_building = exiting != 0;
+        assert(!player_app_build_being_checked(app));
+    }
 
     /* A PC build is not an export, and its outcome is the PC build's as before. */
     package_builder_init_session(&app->build_session, "ULUS99998", "PC fixture");
