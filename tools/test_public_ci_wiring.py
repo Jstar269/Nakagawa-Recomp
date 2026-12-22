@@ -3458,8 +3458,8 @@ class PublicExportJobTests(unittest.TestCase):
         "!(needs.classify.outputs.allow_substantive == 'true' && needs.classify.outputs.run_native == 'true') }}"
     )
     MARKDOWN_STEPS = {
-        "Set up Node.js": 'node-version: "26.13.1"',
-        "Lint repository Markdown": "run: npx --yes markdownlint-cli2@0.24.1",
+        "Set up Node.js": 'node-version: "26.15.1"',
+        "Lint repository Markdown": "run: npx --yes markdownlint-cli2@0.25.0",
     }
     MARKDOWN_CONDITION = "if: ${{ !cancelled() && needs.classify.outputs.run_markdown == 'true' }}"
     # The steps of the former profile_zero_fixture job, in guest_fixtures after its checkout and
