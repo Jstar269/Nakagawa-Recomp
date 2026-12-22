@@ -40,21 +40,24 @@ Developer mode switch starts off. Skipping the step keeps developer mode off.
 ## Settings > Online and developer
 
 The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**, **Online play**,
-**Local play**, **Download cover art**, **Show news**, **Cheats**, **Achievements** where it can run, and
-**Cheat database**. The page says "Turn on online features in Settings." Where RetroAchievements can run, it
-instead says "RetroAchievements stays off until you turn it on and agree to what is sent." When **Achievements** is on,
-the page shows the account row and skips the hint.
+**Local play**, **Download cover art**, **Show news** in a build that can load the news, **Cheats**,
+**Achievements** where it can run, and **Cheat database**. The page says "Turn on online features in Settings."
+Where RetroAchievements can run, it instead says "RetroAchievements stays off until you turn it on and agree to
+what is sent." When **Achievements** is on, the page shows the account row and skips the hint.
 
 | Switch or setting | Default | What it does |
 | --- | --- | --- |
 | Developer mode (`developer_mode`) | Off | Shows a local developer log. |
-| Show news (`online_news`) | Off | "Reads news from raw.githubusercontent.com when you open About. Nothing about you is sent." |
+| Show news (`online_news`) | Off | "Get the latest information on Nakagawa Recomp!", with the details line "Reads the news from raw.githubusercontent.com." |
 | `online_reports` | Off | Reserved for in-player reports. |
 | `news_area_version` | Written as `1` | Records the version of the news consent in this file. |
 
 A stored `online_news: true` from a build before the News card is not consent. Show news loads as off unless
 `news_area_version` is a positive unsigned 32-bit integer. The next settings save writes the setting's
 current value and `"news_area_version": 1`. Turn on Show news in Settings to opt in.
+
+A stored `online_reports: true` is not consent either. No build sends reports, and when in-player reports
+ship, only the choice made then turns them on.
 
 The `online_mode` setting that earlier versions stored is gone (#4834): it gated nothing, a settings file that
 still has the key loads without error, the key is ignored, and the next save leaves it out. A single switch that
@@ -103,18 +106,19 @@ Built for v0.0.3 (#2259): Discord Rich Presence, as PPSSPP offers it,
 opt-in and off by default. The project's Discord application ID has been set since #4896, so a
 Windows build shows the switch.
 
-- **Settings > Online and developer** has a **Discord status** switch in a build that has the project's Discord
-  application ID, off by default (`discord_presence` in `settings.json`; anything but `true` reads as off).
+- **Settings > Online and developer** has a **Discord status** switch in a build that can show Discord status
+  (see **Which builds show it** below), off by default (`discord_presence` in `settings.json`; anything but
+  `true` reads as off).
 - **No network connection.** The player writes to the Discord app on the same PC through its local
   named pipe (`discord-ipc-0` to `discord-ipc-9`; `src/player/discord_presence.c`, over
   `nk_platform_local_pipe_*`). The protocol is written from Discord's public RPC documentation: a
   framed JSON handshake with the application ID, then `SET_ACTIVITY`. No Discord SDK is used or
   vendored.
-- **What Discord receives:** the game's title from the disc's own metadata (the disc ID when it
-  names no title), the play mode (Authentic, Enhanced or Ace) and the start time, plus the player's
-  process ID, which the protocol requires. Never a path, save, user name or anything from the
-  game's memory. Discord shows these on the user's profile; that is the disclosure the switch
-  asks about.
+- **What Discord receives:** the game's title as the library shows it (for a disc that names no
+  title, the catalog name of a known game or `PSP Title (<ID>)`), the play mode (Authentic, Enhanced
+  or Ace) and the start time, plus the player's process ID, which the protocol requires. Never a
+  path, save, user name or anything from the game's memory. Discord shows these on the user's
+  profile; that is the disclosure the switch asks about.
 - **Quiet failure.** If Discord isn't running, the player tries each pipe once, at most once a
   minute, and logs nothing. A write gives up after 250 ms and no read waits, so the launcher never
   stalls. The status clears when the game exits and when the player closes.
@@ -304,6 +308,9 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
 ## News
 
 Built for v0.1.0 (#4897). **Show news** is off by default and has its own switch in Settings > Online and developer.
+Only a build with an HTTPS transport for it, Windows and Linux today, offers the switch (#5061). Elsewhere the row
+shows only while Show news is stored On, says that news isn't available in this version, and turns it off; About
+shows no News card and the player makes no request.
 
 - The first visit to **About** after turning Show news on or starting with it on starts one request.
   **Refresh** asks again. Turning the switch off clears the card and cancels any active fetch.
@@ -315,7 +322,10 @@ Built for v0.1.0 (#4897). **Show news** is off by default and has its own switch
 - The file uses format `nakagawa-news` and schema version 1. The player reads up to 16 KiB, skips items of
   unknown kinds, and retains the first five news items in file order. About shows up to three, with a date,
   title and plain text. **Read more** opens an optional link to this repository in your browser.
-- An unreachable host or invalid feed shows one line in the card. The developer log records the status name.
+- An unreachable host or invalid feed shows one line in the card, without the items of an earlier fetch. The
+  developer log records the status name. A `schema_version` too large for a 64-bit integer is an invalid feed, and
+  so is a string with a bidirectional or invisible format character (U+200B, U+202A to U+202E, U+2066 to U+2069,
+  U+FEFF).
 
 ## Reports
 

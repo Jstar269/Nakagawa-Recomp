@@ -1005,6 +1005,14 @@ bool input_settings_assign_binding(InputSettingsState *state, int control_idx, N
             state->note_error = true;
             return false;
         }
+        /* The window takes Guide as the pause button and never hands it to the game
+           (sdl3vk.c), so a PSP button bound to it would never fire. */
+        if (source.type == NK_BINDING_HOST_BUTTON && source.index == NK_HOST_BUTTON_GUIDE) {
+            snprintf(state->note, sizeof(state->note),
+                     "That button opens the pause menu. Choose another one.");
+            state->note_error = true;
+            return false;
+        }
     }
     if (source.type != NK_BINDING_NONE && sources_equal(&bind->primary, &source)) return true;
     NkBindingSource previous = bind->primary;

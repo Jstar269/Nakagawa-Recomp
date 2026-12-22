@@ -58,7 +58,7 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 | `surface_high` | `#18202B` | chips, focused secondary button, focused row |
 | `line` | `#1C232D` | hairlines, card edges |
 | `line_strong` | `#2E3846` | control and chip borders, focused card edge |
-| `selected_neutral_edge` | `#6B7684` | edge of a current value marked without the accent (4.2:1 on the ground, 3.5:1 on `surface_high`) |
+| `selected_neutral_edge` | `#6B7684` | edge of a current value marked without the accent (4.2:1 on the ground, 3.5:1 on `surface_high`); a page's scroll bar thumb (3.4:1 on its `line` track) |
 | `selected_neutral_edge_dimmed` | `#576270` | that edge on a dimmed row, a step weaker (3.1:1 on the ground; 2.6:1 on `surface_high`, its own box, under 3:1 and accepted because a dimmed row is inert) |
 | `paper` | `#F5F7FA` | primary text |
 | `muted` | `#9AA4B2` | secondary text (7.6:1 on the ground) |
@@ -191,7 +191,9 @@ three of its 16 px lines; a drag with the mouse held, or a finger, moves it with
 moment; a drag that scrolls more than 8 px is no click on the control it started on. A control inside it that takes
 focus, by key, pad or pointer, is scrolled fully into view, by the least it takes. Where scroll containers nest (a
 list inside a page that scrolls, up to `NK_UI_FOCUS_SCROLL_DEPTH` deep) every container around the control scrolls,
-the innermost first, each to show what the one inside it shows of the control. A move is judged on the layout
+the innermost first, each to show what the one inside it shows of the control. What lies above a page's first
+control takes no focus, so a move or Tab to that control shows the page's top with it when both fit, and Up from there,
+whether it leaves the page or finds nothing, scrolls the page to its top (#5337). A press only shows what it is on. A move is judged on the layout
 before it, and a page that describes its focused control changes height with the focus, so the two layouts after a
 focus change bring the focused control into view again where they put it (`NK_UI_FOCUS_REVEAL_FRAMES`). Later, a
 page can still change shape under the focused control on its own (a card appears above it, or a library refresh
@@ -200,6 +202,10 @@ view is scrolled back into view, focus unchanged, while one the user scrolled aw
 When the focused control itself goes (a card replaced or removed under it) or turns off, focus falls back to the
 page's default control, else its first one that is not destructive, and that control is scrolled into view as a
 move would scroll it.
+The pad's right stick scrolls without moving focus, up to 1200 px a second in proportion to the push
+(`NK_UI_EV_SCROLL`): the innermost container around the focused control that has room that way, or the largest one on
+the screen when the focus is in none that scrolls, and never a page behind a card. The next move brings the focus back
+into view, one with nowhere to go too.
 The launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
 again once it settles. A wheel over anything else is
 the screen's own: the library turns its page with it. Only the lines a long list shows are laid out, with spacers
@@ -243,7 +249,10 @@ reserve room for text from its own measurements (`nk_ui_text_width`, `nk_ui_butt
 not from constants. At a larger text size:
 
 - a column sized for its words grows to the widest of them (check rows, the setting rows' button column, the licence
-  card, the Controls page's CONTROLLER and KEYBOARD pair and stick button);
+  card, the Controls page's CONTROLLER and KEYBOARD pair and stick button, and its two columns of bindings, for
+  which the page's 1120 px column grows into the room beside it);
+- a PSP control's name on the Controls page that still does not fit beside its binding wraps onto a second line, so no
+  row is cut and no two rows read the same (#5354);
 - a row of buttons wraps onto a second row when it would run past its column (`nk_ui_flow_begin`: the Settings
   actions, the title page's actions);
 - the setting rows on Accessibility, the online options, Updates and build tools put each sentence under its
@@ -389,7 +398,9 @@ decode falls back to the project-drawn geometric form, which tests and SDL-free 
   what the action's key does (`nk_ui_prompt_tap`), so the library's prompt bar offers FIND and SETTINGS to tap. A
   tapped BACK is the system's Back, as Android's back button (`SDLK_AC_BACK`) is. The chip says TOUCH. The next
   key, click, wheel notch or pad press, or a pad that connects, ends touch; the system's Back leaves the active
-  input as it is.
+  input as it is. A press the player answers before the launcher sees it, such as Esc leaving Settings or Start in
+  the library, ends touch too (`player_ui_nk_note_host_press`, #4629); keys typed into the find box or the nickname
+  editor do not.
 - A pad that connects switches the set at once; when it disconnects the set falls back to another connected pad or
   to the keyboard. Pointer motion alone never switches.
 
@@ -546,14 +557,16 @@ refused to present does not use it up.
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
 for a game with Ace, then SAVES (the
-[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. Its eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
-and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a title no one has tried). Below it come
+[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. A game nothing is known about (no record, no words, no tier) has no card: one `BODY_S` `muted`
+line right under the action row says "No test results yet. This game may not start.", except while the game runs
+(#4320). The card's eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
+and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a result without a tier). Below it come
 one or two plain sentences on what to expect on this PC in `BODY_S` `paper`, then the known issues in `muted`
 when there are any. The tier comes from the title's own player record, or else from its `docs/COMPATIBILITY.md`
 status word through the table in [Status words](COMPATIBILITY.md#status-words). The status word itself describes
 the project's test route and read as a claim about the user's game (#1297), so only developer mode names it, in a
-`FOOTNOTE`. A title with an enhancement package then has an ENHANCEMENTS card (eyebrow and a tag, OPTIONAL for a
-package the maintainer released and EXPERIMENTAL for any other; [ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#910-experimental-or-released)
+`FOOTNOTE` on the card. A title with an enhancement package then has an ENHANCEMENTS card (eyebrow and a tag,
+OPTIONAL for a package the maintainer released and EXPERIMENTAL for any other; [ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#910-experimental-or-released)
 section 9.10). Only a package found in the source tree's `assets/enhancements/` can read OPTIONAL, never one from
 the user's data folder, which is tagged EXPERIMENTAL whatever it declares. The card holds the switch 60 FPS GAME
 LOGIC: ON or OFF (the Settings switch, never the default focus, disabled while a game starts or runs or the title's
@@ -810,8 +823,12 @@ sits immediately before a 46 x 26 pill at the right of the control area. Its rou
 - A disabled switch keeps the word and knob position. The word and knob use `dim`, the track uses
   `line_strong` and its edge uses `selected_neutral_edge_dimmed`.
 
-Both the word and the knob position identify the state without colour. The knob changes ends immediately,
-including with Reduce motion. Interface size scales the track and knob. Text size scales only the label.
+Both the word and the knob position identify the state without colour. When a switch on screen changes
+state, its knob slides to the other end over `NK_UI_MOTION_FAST` with the same ease-out as the other
+transitions, and the track and knob colours follow it (#5338). The state, the word, focus and input change at
+once: only the drawing eases. A switch that first appears, a list row that now shows another item
+(`nk_ui_toggle_subject`: the next page of cheats), a disabled one, and every switch under Reduce motion, is
+drawn at its end at once. Interface size scales the track and knob. Text size scales only the label.
 The full control area is a single target. It is as tall as the button the switch took the place of
 (`nk_ui_button_configuration` with the same flags: a control-height button on Controls, the wizard, the online
 and update settings, the game page and the developer log; a small button on the Settings rows and the cheat
@@ -1083,6 +1100,20 @@ Under the cards RESET TO DEFAULTS (the device shown only) and, with a game selec
 USE THE GLOBAL MAPPING; BACK sits at the right end, under the stick card. There is no save step: every change is
 written to the input profile as it is made, and a write that fails says so in the status line. The page opens on the
 first binding.
+
+Every row shows its whole name, and its whole binding when that has at most 20 characters, in every launcher window at
+every text size (`test_controller_rows_read_whole`, #5354). Each default binding and each single input is within that;
+two inputs a player binds to one control may be longer, and the button then ends them with "…" where they do not fit.
+(On the keyboard page the stick's four keys share the width: bindings that long on them as well can cut a button's
+sooner.) The names have 104 px, or what the bindings leave them where the text is larger; a name wider than that takes
+two lines of 16 px, scaled with the text. The button keeps its 34 px, and the row beside it takes the same height, so
+the two columns stay level and an arrow key goes to the row it goes to at 100%. A page with a wrapped name takes the
+compact layout of a short window (no heading, narrower gaps and top margin) unless the window has the height for both.
+Above 100% text the PSP stick's line of LIVE INPUT and the line of held buttons may each take a second row. Room for
+both is kept free while it is not needed, so that moving the stick or pressing a button does not move the page. More
+held buttons than two rows hold end in "…". At 720 px tall that page has the narrower top margin, so the buttons at
+the bottom keep theirs.
+
 Calibration replaces the cards with a 720 px dialog card per step: rest (a progress bar, CANCEL only), range
 (FINISH) and result (ACCEPT), each with its live numbers. Esc or East cancels a step and returns to CALIBRATE STICK.
 Every page, the mouse aiming settings included, fits 960 x 540.
@@ -1217,7 +1248,8 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
    and listed in [`FAILURE_CODES.md`](FAILURE_CODES.md).
 2. Title (`TITLE`, `paper`): what happened, in plain words; "Something went wrong" only when the caller gave none.
 3. The failed stage, when there is one, as a `warning` status pill ("Failed stage: …").
-4. Message (`BODY`, `muted`): what to do next.
+4. Message (`BODY`, `muted`): what to do next. A path in it that is wider than the card is broken across lines
+   (`nk_ui_text_break`), as in Details.
 5. Details (`DATA`, `muted`, wrapped in a ground-filled box): paths, the boundary, the log file.
 6. Buttons: the recovery action first and primary (default "Back to library"), then a retry when the failure can
    be retried, then COPY DETAILS.
@@ -1329,7 +1361,7 @@ so an improvement or a further drop fails the test until both are updated.
 | Text or edge | On | Ratio | Target | Where |
 | --- | --- | --- | --- | --- |
 | `dim` | `ground` | 4.16 | 4.5 | in ground-filled boxes, the update link in Settings and the file being copied in first run; disabled button labels; a dimmed row's chips and arrows |
-| `dim` | `panel` | 3.86 | 4.5 | the empty library's "Or drop a disc image onto this window."; the title page's developer line, in a card; the build-tool download's per-item line; disabled buttons on a card |
+| `dim` | `panel` | 3.86 | 4.5 | the title page's developer line, in a card; the build-tool download's per-item line; disabled buttons on a card |
 | `dim` | `control` | 3.55 | 4.5 | a disabled primary button |
 | `selected_neutral_edge_dimmed` | `control` | 2.64 | 3 | a dimmed row's current value against its own `surface_high` box (accepted when it was added, as a dimmed row is inert) |
 
@@ -1464,7 +1496,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"name": "placeholder", "value": "#3A4552", "role": "art placeholder outline, inactive prompt glyph dots"},
     {"name": "capture", "value": "#223046", "role": "a row waiting for a button press; drawn nowhere on main"},
     {"name": "accent_hover", "value": "#8FB8F2", "role": "primary button or lit option under the pointer"},
-    {"name": "selected_neutral_edge", "value": "#6B7684", "role": "edge of a current value marked without the accent"},
+    {"name": "selected_neutral_edge", "value": "#6B7684", "role": "edge of a current value marked without the accent; a page's scroll bar thumb"},
     {"name": "selected_neutral_edge_dimmed", "value": "#576270", "role": "that edge on a dimmed row"}
   ],
   "outside_theme": [
@@ -1629,8 +1661,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"text": "error", "on": "wave_limit", "kind": "text", "roles": ["LABEL"], "where": "danger button labels over the waves"},
     {"text": "info", "on": "ground", "kind": "text", "roles": ["CAPTION"], "where": "the title page's tier note in its ground box (scr_title.c)"},
     {"text": "paper", "on": "panel", "kind": "text", "roles": ["TITLE", "HEADING", "TILE_TITLE", "BODY", "BODY_S", "DATA", "LABEL", "LABEL_S"], "where": "cards, dialogs, flow cards, the prompt bar's labels and glyphs, the in-game overlay's card"},
-    {"text": "muted", "on": "panel", "kind": "text", "roles": ["BODY", "BODY_S", "CAPTION", "EYEBROW", "DATA", "LABEL_S", "FOOTNOTE"], "where": "dialog messages (scr_error.c), card captions, the prompt bar's hint, the input chip, eyebrows in cards, untested tile status; About's credits note (scr_about.c); a game card's disc ID (nk_ui_tile); overlay footnotes (overlay_pause.c, overlay_quick.c, overlay_dev.c)"},
-    {"text": "dim", "on": "panel", "kind": "text", "roles": ["FOOTNOTE", "CAPTION", "DATA", "LABEL_S"], "where": "the empty library's note (scr_library.c); the developer line in a card (scr_title.c); the download's per-item line (scr_prereq.c); disabled buttons on a card"},
+    {"text": "muted", "on": "panel", "kind": "text", "roles": ["BODY", "BODY_S", "CAPTION", "EYEBROW", "DATA", "LABEL_S", "FOOTNOTE"], "where": "dialog messages (scr_error.c), card captions, the prompt bar's hint, the input chip, eyebrows in cards, untested tile status; the empty library's note (scr_library.c); About's credits note (scr_about.c); a game card's disc ID (nk_ui_tile); overlay footnotes (overlay_pause.c, overlay_quick.c, overlay_dev.c)"},
+    {"text": "dim", "on": "panel", "kind": "text", "roles": ["FOOTNOTE", "DATA", "LABEL_S"], "where": "the developer line in a card (scr_title.c); the download's per-item line (scr_prereq.c); disabled buttons on a card"},
     {"text": "accent_dark", "on": "panel", "kind": "text", "roles": ["EYEBROW", "LABEL_L", "BODY_S"], "where": "ON switch track and flow-card eyebrows (scr_flow_eyebrow callers); About's version line (scr_about.c); the building row (scr_build.c); the noted control (scr_controller.c)"},
     {"text": "ready", "on": "panel", "kind": "text", "roles": ["EYEBROW", "BODY_S", "LABEL_S"], "where": "a game card's Ready word (nk_ui_tile); a written problem report (scr_settings.c); the overlay's controller-connected eyebrow"},
     {"text": "warning", "on": "panel", "kind": "text", "roles": ["EYEBROW", "BODY_S", "CAPTION", "LABEL_S"], "where": "developer mode (scr_devlog.c); a report that failed (scr_settings.c); the overlay's quit and controller eyebrows; a card's needs-setup word"},
@@ -1676,7 +1708,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"text": "accent_pressed", "on": "pressed", "kind": "edge", "where": "a held ON switch's track"},
     {"text": "accent_dark", "on": "ground", "kind": "edge", "where": "ON switch track"},
     {"text": "selected_neutral_edge", "on": "panel", "kind": "edge", "where": "OFF switch edge"},
-    {"text": "selected_neutral_edge", "on": "ground", "kind": "edge", "where": "OFF switch edge and a selected Off or the library's value, against the list (settings_enhanced_chip)"},
+    {"text": "selected_neutral_edge", "on": "ground", "kind": "edge", "where": "OFF switch edge and a selected Off or the library's value, against the list (settings_enhanced_chip); a page's scroll bar thumb (nk_ui_paint_scrollbar)"},
     {"text": "selected_neutral_edge", "on": "control", "kind": "edge", "where": "OFF switch edge and the selected value edge against its own box"},
     {"text": "selected_neutral_edge_dimmed", "on": "ground", "kind": "edge", "where": "a dimmed row's current value, against the list"},
     {"text": "selected_neutral_edge_dimmed", "on": "control", "kind": "edge", "where": "OFF switch edge and the selected value edge against its own box"}
