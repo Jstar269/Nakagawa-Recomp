@@ -373,6 +373,8 @@ def write_large_library(scratch: Path, data: Path, count: int,
             "is_experimental": True, "selected_executable": "EBOOT.BIN",
             **((first_fields or {}) if index == 0 else {}),
         })
+    if first_fields:
+        games[0].update(first_fields)
     data.mkdir(parents=True)
     (data / "library.json").write_text(
         json.dumps({"schema_version": 1, "games": games}), encoding="utf-8")
@@ -4481,6 +4483,34 @@ class NativePlayerUiTests(unittest.TestCase):
             if not shown or shown[-1] != screen:
                 shown.append(screen)
         return shown
+
+    def test_the_title_page_warns_only_for_a_recorded_no_start(self) -> None:
+        """#5355: the line that the game may not start up shows for a game whose record says it
+        does not start, never for one rated Won't boot from its status alone or recorded as
+        playable."""
+        events = ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1000")
+        cases: tuple[tuple[str, dict[str, object], str, str, str], ...] = (
+            ("recorded", {}, "TEST00005", "1",
+             "A_small_test_program_from_the_Nakagawa_project."),
+            ("unrecorded",
+             {"library_titles": 1,
+              "library_first_fields": {"status": 6, "is_experimental": False}},
+             "SCAL00000", "0", "It_doesn't_start_yet."),
+            ("recorded as playable", {"library_titles": 1, "library_first_disc_id": "UCUS98701"},
+             "UCUS98701", "0", "Plays_full_matches_and_Story_Mode."),
+        )
+        for name, library, disc, note, line in cases:
+            with self.subTest(name=name):
+                run = self.next_ui_run("library", events, wait_background=True,
+                                       **library)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                last = frames[-1]
+                self.assertEqual((last["selected_disc"], last["next_route"]), (disc, "2"))
+                self.assertTrue(last["next_expect"].startswith(line), last["next_expect"])
+                # Both pages have the build button the line sits above, a rebuild on one.
+                self.assertRegex(last["next_primary_label"], "BUILD_GAME$", run["stdout"])
+                self.assertEqual(last["no_start_note"], note)
 
     def test_next_ui_about_tab_opens_by_mouse_keyboard_and_controller(self) -> None:
         """#1281: the ABOUT tab opens About, and Back returns where it came from."""
