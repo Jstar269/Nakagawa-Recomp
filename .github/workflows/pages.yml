@@ -70,7 +70,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       - name: Check that every local reference resolves
         # Fail on a src, srcset or href (or an absolute link to the site itself) that names a local
@@ -107,7 +107,7 @@ jobs:
         run: python -m unittest -v tools.test_site_mobile
 
       - name: Upload the Pages artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: _site
 
