@@ -13260,13 +13260,19 @@ static void test_adhocctl_handler_fault_stops(const char *self) {
     remove(bundle);
 }
 
+/* A lobby port the selftest owns, defined with the socket helpers below (#4739). */
+static int adh_owned_port_open(char *spec, size_t spec_size);
+static int adh_owned_port_close(void);
+
 /* #1139 online play: when SR_ADHOC_ENABLED=1 and SR_ADHOC_SERVER is set, sceNetAdhocInit and
  * sceNetAdhocMatchingInit initialize cleanly (and when disabled they stay refused with 0x80010086). */
 static void test_adhoc_online_play_init_contract(void) {
     extern void hle_net_reset(void);
     const uint32_t loaded_end = adh_fixture_begin();
+    char server[64] = "";
+    expect(adh_owned_port_open(server, sizeof(server)), "adhoc online: the cell's own lobby port listens");
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
-    hle_test_setenv("SR_ADHOC_SERVER", "127.0.0.1:27312");
+    hle_test_setenv("SR_ADHOC_SERVER", server);
     hle_net_reset();
     CpuState cpu;
     memset(&cpu, 0, sizeof(cpu));
@@ -13287,6 +13293,8 @@ static void test_adhoc_online_play_init_contract(void) {
     hle_net_reset();
     hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
+    expect(adh_owned_port_close() == 0,
+           "adhoc online: AdhocInit and MatchingInit open no lobby connection (only AdhocctlInit does)");
     adh_fixture_end(loaded_end);
 }
 
@@ -13378,8 +13386,11 @@ static void test_adhoc_offline_refusal_stays_closed(void) {
         hle_net_reset();
     }
     /* Enabling opt-in online play after offline refusals works (no permanent HLE lockout). */
+    char server[64] = "";
+    expect(adh_owned_port_open(server, sizeof(server)),
+           "adhoc offline->online: the cell's own lobby port listens");
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
-    hle_test_setenv("SR_ADHOC_SERVER", "127.0.0.1:27312");
+    hle_test_setenv("SR_ADHOC_SERVER", server);
     hle_net_reset();
     CpuState cpu;
     memset(&cpu, 0, sizeof(cpu));
@@ -13389,6 +13400,7 @@ static void test_adhoc_offline_refusal_stays_closed(void) {
     hle_net_reset();
     hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
+    expect(adh_owned_port_close() == 0, "adhoc offline->online: AdhocInit opens no lobby connection");
     adh_fixture_end(loaded_end);
 }
 
@@ -13415,12 +13427,14 @@ static struct {
     int event[16];
     int optlen[16];
     uint8_t opt[16][32];
+    int priority[16]; /* the priority of the thread the handler ran on, -1 with none current */
 } s_adh_p2_match;
 
 static void adh_p2_match_cb_fn(CpuState *cpu) {
     const int idx = s_adh_p2_match.count++;
     if (idx < 16) {
         s_adh_p2_match.event[idx] = (int)cpu->r[5];
+        s_adh_p2_match.priority[idx] = s_cur >= 0 ? s_tcb[s_cur].priority : -1;
         int ol = (int)cpu->r[7];
         if (ol < 0) ol = 0;
         if (ol > 31) ol = 31;
@@ -14442,6 +14456,66 @@ static void adh_p2_usleep(unsigned long us) {
     (void)nanosleep(&ts, NULL);
 }
 #endif
+
+/* #4739: a lobby port the selftest owns, for the cells that name a relay they must never reach.
+ * Before, they named the default 127.0.0.1:27312, so a run that did connect logged in to whatever
+ * relay another lane had listening there. The socket listens on an ephemeral loopback port and
+ * never answers; adh_owned_port_close counts what connected, so the cell can check that nothing
+ * did, and closes it. Both ports in the spec are that one port. */
+static adh_p2_sock_t s_adh_owned_lsn = ADH_P2_BAD_SOCK;
+static int adh_owned_port_open(char *spec, size_t spec_size) {
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 0;
+#endif
+    s_adh_owned_lsn = socket(AF_INET, SOCK_STREAM, 0);
+    if (s_adh_owned_lsn == ADH_P2_BAD_SOCK) {
+#ifdef _WIN32
+        (void)WSACleanup();
+#endif
+        return 0;
+    }
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t sl = sizeof(sa);
+    if (bind(s_adh_owned_lsn, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(s_adh_owned_lsn, 8) != 0 ||
+        getsockname(s_adh_owned_lsn, (struct sockaddr *)&sa, &sl) != 0) {
+        adh_p2_close_sock(s_adh_owned_lsn);
+        s_adh_owned_lsn = ADH_P2_BAD_SOCK;
+#ifdef _WIN32
+        (void)WSACleanup();
+#endif
+        return 0;
+    }
+#ifdef _WIN32
+    u_long on = 1u;
+    (void)ioctlsocket(s_adh_owned_lsn, FIONBIO, &on);
+#else
+    const int fl = fcntl(s_adh_owned_lsn, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(s_adh_owned_lsn, F_SETFL, fl | O_NONBLOCK);
+#endif
+    const unsigned port = (unsigned)ntohs(sa.sin_port);
+    const int n = snprintf(spec, spec_size, "127.0.0.1:%u,%u", port, port);
+    return n > 0 && (size_t)n < spec_size;
+}
+static int adh_owned_port_close(void) {
+    int connected = 0;
+    if (s_adh_owned_lsn == ADH_P2_BAD_SOCK) return 0;
+    for (;;) {
+        adh_p2_sock_t c = accept(s_adh_owned_lsn, NULL, NULL);
+        if (c == ADH_P2_BAD_SOCK) break;
+        connected++;
+        adh_p2_close_sock(c);
+    }
+    adh_p2_close_sock(s_adh_owned_lsn);
+    s_adh_owned_lsn = ADH_P2_BAD_SOCK;
+#ifdef _WIN32
+    (void)WSACleanup();
+#endif
+    return connected;
+}
 
 /* Audit 2026-11-17 (F-ba5fd499): closes a listening socket so that a server thread blocked in
  * accept() on it returns. On POSIX, close() alone does not wake an accept() in another thread and
@@ -17629,6 +17703,430 @@ static void test_adhoc_online_all_39_handlers_real_tcp(void) {
 #endif
 }
 
+/* #4956: four consoles in one group through the loopback relay. The guest is the third to join
+ * a group two relay-client peers made, and a third peer joins it as the fourth, so the cell covers what
+ * a two-console run cannot: the members a newcomer hears of when the group holds three, the
+ * guest's peer list in the order the members arrived, a broadcast and unicast PDP fan-out to and
+ * from three peers, and a matching host that takes three clients. The peers are the real relay
+ * client (nk_adhoc_relay_client.c), each with its own lobby and data connections. */
+enum { F4_PEERS = 3 };
+static NkAdhocTransport *s_f4_peer[F4_PEERS];
+static AdhP2MiniRelay *s_f4_srv;
+static int s_f4_done;
+static const uint8_t s_f4_mac[F4_PEERS][6] = {
+    {0x02u, 0x44u, 0x56u, 0x00u, 0x00u, 0x01u},
+    {0x02u, 0x44u, 0x56u, 0x00u, 0x00u, 0x02u},
+    {0x02u, 0x44u, 0x56u, 0x00u, 0x00u, 0x03u},
+};
+static const char *const s_f4_nick[F4_PEERS] = {"Four1", "Four2", "Four3"};
+static struct {
+    int count;
+    int event[32];
+    uint8_t mac[32][6];
+} s_f4_match;
+
+static void f4_match_cb_fn(CpuState *cpu) {
+    const int idx = s_f4_match.count++;
+    if (idx < 32) {
+        s_f4_match.event[idx] = (int)cpu->r[5];
+        memset(s_f4_match.mac[idx], 0, 6u);
+        if (cpu->r[6])
+            for (uint32_t i = 0u; i < 6u; i++) s_f4_match.mac[idx][i] = MEM_R8(cpu->r[6] + i);
+    }
+    cpu->r[2] = 0u;
+}
+
+static int f4_match_events(int event, const uint8_t mac[6]) {
+    int n = 0;
+    for (int i = 0; i < s_f4_match.count && i < 32; i++)
+        if (s_f4_match.event[i] == event && memcmp(s_f4_match.mac[i], mac, 6u) == 0) n++;
+    return n;
+}
+
+static void f4_step(CpuState *cpu, unsigned sleep_ms, uint32_t delay_us) {
+#ifdef _WIN32
+    Sleep((DWORD)sleep_ms);
+#else
+    adh_p2_usleep((unsigned long)sleep_ms * 1000ul);
+#endif
+    for (int p = 0; p < F4_PEERS; p++)
+        if (s_f4_peer[p]) s_f4_peer[p]->ops->pump(s_f4_peer[p]);
+    cpu->r[4] = delay_us;
+    (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+    for (int p = 0; p < F4_PEERS; p++)
+        if (s_f4_peer[p]) s_f4_peer[p]->ops->pump(s_f4_peer[p]);
+}
+
+/* Takes peer p's lobby events until its join is answered (CONNECT_BSSID), keeping the MACs of the
+ * members it heard of, in order. Returns whether the answer came. */
+static int f4_join_answered(CpuState *cpu, int p, uint8_t members[][6], int *member_count, int cap) {
+    *member_count = 0;
+    for (int w = 0; w < 400; w++) {
+        f4_step(cpu, 2u, 1000u);
+        NkLobbyEvent evs[8];
+        const size_t n = s_f4_peer[p]->ops->take_events(s_f4_peer[p], evs, 8u);
+        for (size_t k = 0; k < n; k++) {
+            if (evs[k].kind == NK_LOBBY_CONNECT && *member_count < cap)
+                memcpy(members[(*member_count)++], evs[k].mac, 6u);
+            if (evs[k].kind == NK_LOBBY_CONNECT_BSSID) return 1;
+        }
+    }
+    return 0;
+}
+
+/* The guest's peer list: the number of entries, and each entry's MAC and nickname. */
+static int f4_peer_list(uint8_t macs[][6], char nicks[][16], int cap) {
+    MEM_W32(ADH_P2_LEN, 512u);
+    if (adh(0xe162cb14u /* GetPeerList */, ADH_P2_LEN, ADH_P2_BUF, 0u) != 0u) return -1;
+    const int n = (int)(MEM_R32(ADH_P2_LEN) / 152u);
+    for (int e = 0; e < n && e < cap; e++) {
+        const uint32_t base = ADH_P2_BUF + (uint32_t)e * 152u;
+        for (uint32_t i = 0u; i < 6u; i++) macs[e][i] = MEM_R8(base + 132u + i);
+        for (uint32_t i = 0u; i < 15u; i++) nicks[e][i] = (char)MEM_R8(base + 4u + i);
+        nicks[e][15] = '\0';
+    }
+    return n;
+}
+
+static void f4_main_fn(CpuState *cpu) {
+    static const uint8_t group[8] = {'F', 'O', 'U', 'R', 'P', 'L', 'A', 'Y'};
+    char msg[256];
+    uint8_t heard[8][6];
+    int heard_n = 0;
+
+    /* The first two peers make the group, one after the other. */
+    for (int p = 0; p < 2; p++) {
+        NkAdhocTransport *t = s_f4_peer[p];
+        snprintf(msg, sizeof(msg), "four players: %s logs in and joins FOURPLAY", s_f4_nick[p]);
+        expect(t->ops->login(t, s_f4_mac[p], s_f4_nick[p], "TEST00044") == NK_NET_OK &&
+                   t->ops->connect(t, group) == NK_NET_OK,
+               msg);
+        const int answered = f4_join_answered(cpu, p, heard, &heard_n, 8);
+        snprintf(msg, sizeof(msg), "four players: %s's join is answered and it hears of the %d member(s) "
+                 "already there (heard %d)", s_f4_nick[p], p, heard_n);
+        expect(answered && heard_n == p && (p == 0 || memcmp(heard[0], s_f4_mac[0], 6u) == 0), msg);
+    }
+    /* The third peer logs in now, so it holds a lobby place before the guest, and joins later. */
+    expect(s_f4_peer[2]->ops->login(s_f4_peer[2], s_f4_mac[2], s_f4_nick[2], "TEST00044") == NK_NET_OK,
+           "four players: Four3 logs in");
+    for (int w = 0; w < 400 && strcmp(s_f4_srv->last_login_nick, "Four3") != 0; w++) f4_step(cpu, 2u, 1000u);
+    expect(strcmp(s_f4_srv->last_login_nick, "Four3") == 0, "four players: the relay has Four3's login");
+
+    /* The guest joins as the third member. */
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '4', '4'};
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    s_adh_events = 0u;
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+               adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+               adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
+           "four players: guest sceNetInit, AdhocctlInit and AddHandler return 0");
+    uint8_t self_mac[6];
+    for (uint32_t i = 0u; i < 6u; i++) self_mac[i] = MEM_R8(ADH_P2_SELF_MAC + i);
+    expect(adh(ADH_NID_CONNECT, adh_name(0, "FOURPLAY"), 0u, 0u) == 0u, "four players: guest Connect(FOURPLAY) returns 0");
+    for (int w = 0; w < 400 && !(adh_state() == 1u && s_adh_events >= 1u); w++) f4_step(cpu, 2u, 1000u);
+    snprintf(msg, sizeof(msg), "four players: the guest's handler gets CONNECT (1) and the state is CONNECTED "
+             "(state=%u events=%u)", adh_state(), s_adh_events);
+    expect(adh_state() == 1u && s_adh_events >= 1u && ADH_AT(0).event == 1 && ADH_AT(0).error == 0u, msg);
+
+    uint8_t macs[8][6];
+    char nicks[8][16];
+    int listed = 0;
+    for (int w = 0; w < 400; w++) {
+        listed = f4_peer_list(macs, nicks, 8);
+        if (listed >= 2) break;
+        f4_step(cpu, 2u, 1000u);
+    }
+    snprintf(msg, sizeof(msg), "four players: the guest lists the two members already there, Four1 then Four2, "
+             "in the order they arrived (listed %d: %s, %s)", listed, listed > 0 ? nicks[0] : "-",
+             listed > 1 ? nicks[1] : "-");
+    expect(listed == 2 && memcmp(macs[0], s_f4_mac[0], 6u) == 0 && strcmp(nicks[0], "Four1") == 0 &&
+               memcmp(macs[1], s_f4_mac[1], 6u) == 0 && strcmp(nicks[1], "Four2") == 0,
+           msg);
+    /* Both earlier members hear of the guest. */
+    for (int p = 0; p < 2; p++) {
+        int heard_guest = 0;
+        for (int w = 0; w < 200 && !heard_guest; w++) {
+            NkLobbyEvent evs[8];
+            const size_t n = s_f4_peer[p]->ops->take_events(s_f4_peer[p], evs, 8u);
+            for (size_t k = 0; k < n; k++)
+                if (evs[k].kind == NK_LOBBY_CONNECT && memcmp(evs[k].mac, self_mac, 6u) == 0) heard_guest = 1;
+            if (!heard_guest) f4_step(cpu, 2u, 1000u);
+        }
+        snprintf(msg, sizeof(msg), "four players: %s hears of the guest joining", s_f4_nick[p]);
+        expect(heard_guest, msg);
+    }
+
+    /* The fourth join: Four3 joins a group of three. */
+    expect(s_f4_peer[2]->ops->connect(s_f4_peer[2], group) == NK_NET_OK, "four players: Four3 joins FOURPLAY");
+    const int fourth = f4_join_answered(cpu, 2, heard, &heard_n, 8);
+    int heard_four1 = 0, heard_four2 = 0, heard_guest = 0;
+    for (int m = 0; m < heard_n; m++) {
+        if (memcmp(heard[m], s_f4_mac[0], 6u) == 0) heard_four1++;
+        if (memcmp(heard[m], s_f4_mac[1], 6u) == 0) heard_four2++;
+        if (memcmp(heard[m], self_mac, 6u) == 0) heard_guest++;
+    }
+    snprintf(msg, sizeof(msg), "four players: the fourth to join hears of the three members, Four1, Four2 and the "
+             "guest, once each (heard %d)", heard_n);
+    expect(fourth && heard_n == 3 && heard_four1 == 1 && heard_four2 == 1 && heard_guest == 1, msg);
+    for (int w = 0; w < 400; w++) {
+        listed = f4_peer_list(macs, nicks, 8);
+        if (listed >= 3) break;
+        f4_step(cpu, 2u, 1000u);
+    }
+    snprintf(msg, sizeof(msg), "four players: the guest lists Four3 after Four1 and Four2 (listed %d, third %s)",
+             listed, listed > 2 ? nicks[2] : "-");
+    expect(listed == 3 && memcmp(macs[0], s_f4_mac[0], 6u) == 0 && memcmp(macs[1], s_f4_mac[1], 6u) == 0 &&
+               memcmp(macs[2], s_f4_mac[2], 6u) == 0 && strcmp(nicks[2], "Four3") == 0,
+           msg);
+    expect(adh_state() == 1u && s_adh_events == 1u,
+           "four players: a member joining raises no adhocctl event on the guest");
+
+    /* PDP: a broadcast and a datagram to each peer, then one from each peer. */
+    expect(adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u, "four players: AdhocInit");
+    int peer_pdp[F4_PEERS];
+    for (int p = 0; p < F4_PEERS; p++) peer_pdp[p] = s_f4_peer[p]->ops->pdp_open(s_f4_peer[p], 0x3401u);
+    expect(peer_pdp[0] >= 0 && peer_pdp[1] >= 0 && peer_pdp[2] >= 0, "four players: each peer opens PDP 0x3401");
+    const int32_t pdp_id = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x3402u, 0x1000u);
+    expect(pdp_id > 0, "four players: guest PdpCreate on 0x3402");
+    for (int w = 0; w < 10; w++) f4_step(cpu, 2u, 5000u);
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, 0xffu);
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_BUF + i, (uint8_t)"TO_ALL"[i]);
+    expect(adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)pdp_id, ADH_P2_PEER_MAC, 0x3401u,
+                         ADH_P2_BUF, 6u, 0u, 0u, 0u) == 0u,
+           "four players: guest PdpSend to the broadcast address");
+    for (int p = 0; p < F4_PEERS; p++) {
+        for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, s_f4_mac[p][i]);
+        char to[8];
+        snprintf(to, sizeof(to), "TO_F%d", p + 1);
+        for (uint32_t i = 0u; i < 5u; i++) MEM_W8(ADH_P2_BUF + i, (uint8_t)to[i]);
+        snprintf(msg, sizeof(msg), "four players: guest PdpSend %s to %s", to, s_f4_nick[p]);
+        expect(adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)pdp_id, ADH_P2_PEER_MAC, 0x3401u,
+                             ADH_P2_BUF, 5u, 0u, 0u, 0u) == 0u,
+               msg);
+    }
+    for (int p = 0; p < F4_PEERS; p++) {
+        int got_all = 0, got_own = 0, got_other = 0;
+        char own[8];
+        snprintf(own, sizeof(own), "TO_F%d", p + 1);
+        for (int w = 0; w < 200 && !(got_all && got_own); w++) {
+            f4_step(cpu, 2u, 2000u);
+            uint8_t rx[64], from[6];
+            uint16_t port = 0u;
+            uint32_t len = 0u;
+            while (s_f4_peer[p]->ops->pdp_recv(s_f4_peer[p], peer_pdp[p], from, &port, rx, sizeof(rx), &len) ==
+                   NK_NET_OK) {
+                const int from_guest = memcmp(from, self_mac, 6u) == 0 && port == 0x3402u;
+                if (from_guest && len == 6u && memcmp(rx, "TO_ALL", 6u) == 0) got_all++;
+                else if (from_guest && len == 5u && memcmp(rx, own, 5u) == 0) got_own++;
+                else got_other++;
+            }
+        }
+        snprintf(msg, sizeof(msg), "four players: %s gets the broadcast and its own datagram from the guest, "
+                 "once each, and no other (broadcast %d, own %d, other %d)", s_f4_nick[p], got_all, got_own,
+                 got_other);
+        expect(got_all == 1 && got_own == 1 && got_other == 0, msg);
+    }
+    for (int p = 0; p < F4_PEERS; p++) {
+        char from_peer[8];
+        snprintf(from_peer, sizeof(from_peer), "F%d_TO_G", p + 1);
+        snprintf(msg, sizeof(msg), "four players: %s sends %s to the guest", s_f4_nick[p], from_peer);
+        expect(s_f4_peer[p]->ops->pdp_send(s_f4_peer[p], peer_pdp[p], self_mac, 0x3402u, from_peer, 7u) ==
+                   NK_NET_OK,
+               msg);
+    }
+    int from_each[F4_PEERS] = {0, 0, 0};
+    int stray = 0;
+    for (int w = 0; w < 200 && (from_each[0] + from_each[1] + from_each[2]) < 3; w++) {
+        f4_step(cpu, 2u, 2000u);
+        for (;;) {
+            MEM_W32(ADH_P2_LEN, 64u);
+            if (adh_call_full(0xdfe53e03u /* PdpRecv */, cpu->r[29], (uint32_t)pdp_id, ADH_P2_BUF + 64u,
+                              ADH_P2_PORT, ADH_P2_BUF, ADH_P2_LEN, 0u, 1u /* NONBLOCK */, 0u) != 0u)
+                break;
+            int matched = 0;
+            for (int p = 0; p < F4_PEERS; p++) {
+                char from_peer[8];
+                snprintf(from_peer, sizeof(from_peer), "F%d_TO_G", p + 1);
+                int same = MEM_R32(ADH_P2_LEN) == 7u && MEM_R16(ADH_P2_PORT) == 0x3401u;
+                for (uint32_t i = 0u; same && i < 6u; i++)
+                    if (MEM_R8(ADH_P2_BUF + 64u + i) != s_f4_mac[p][i]) same = 0;
+                for (uint32_t i = 0u; same && i < 7u; i++)
+                    if (MEM_R8(ADH_P2_BUF + i) != (uint8_t)from_peer[i]) same = 0;
+                if (same) { from_each[p]++; matched = 1; }
+            }
+            if (!matched) stray++;
+        }
+    }
+    snprintf(msg, sizeof(msg), "four players: the guest's PdpRecv reads one datagram from each peer, each from "
+             "its sender's MAC and port (Four1 %d, Four2 %d, Four3 %d, other %d)", from_each[0], from_each[1],
+             from_each[2], stray);
+    expect(from_each[0] == 1 && from_each[1] == 1 && from_each[2] == 1 && stray == 0, msg);
+    expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)pdp_id, 0u, 0u) == 0u, "four players: PdpDelete");
+    for (int p = 0; p < F4_PEERS; p++) (void)s_f4_peer[p]->ops->pdp_close(s_f4_peer[p], peer_pdp[p]);
+
+    /* Matching: the guest hosts up to four, and each peer joins it as a client. */
+    sr_test_register_guest_fn(ADH_P2_MATCH_CB, f4_match_cb_fn);
+    memset(&s_f4_match, 0, sizeof(s_f4_match));
+    int peer_mpdp[F4_PEERS];
+    for (int p = 0; p < F4_PEERS; p++) peer_mpdp[p] = s_f4_peer[p]->ops->pdp_open(s_f4_peer[p], 0x5401u);
+    expect(peer_mpdp[0] >= 0 && peer_mpdp[1] >= 0 && peer_mpdp[2] >= 0,
+           "four players: each peer opens its matching PDP on 0x5401");
+    for (int w = 0; w < 10; w++) f4_step(cpu, 2u, 5000u);
+    expect(adh(0x2a2a1e07u /* MatchingInit */, 0x20000u, 0u, 0u) == 0u, "four players: MatchingInit");
+    const uint32_t saved_sp = MEM_R32(cpu->r[29]);
+    MEM_W32(cpu->r[29], ADH_P2_MATCH_CB);
+    const int32_t mid = (int32_t)adh_call_full(0xca5eda6fu /* MatchingCreate */, cpu->r[29], 1u /* HOST */,
+                                               4u /* maxnum */, 0x5401u, 0x1000u, 100000u, 2000000u, 5u,
+                                               100000u);
+    MEM_W32(cpu->r[29], saved_sp);
+    expect(mid > 0, "four players: MatchingCreate as a host of up to four");
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_P2_OPT + i, (uint8_t)"FOUR"[i]);
+    expect(adh_call_full(0x93ef3843u /* MatchingStart */, cpu->r[29], (uint32_t)mid, 0x30u, 0x2000u, 0x30u,
+                         0x2000u, 4u, ADH_P2_OPT, 0u) == 0u,
+           "four players: MatchingStart");
+    int hello[F4_PEERS] = {0, 0, 0};
+    for (int w = 0; w < 200 && !(hello[0] && hello[1] && hello[2]); w++) {
+        f4_step(cpu, 2u, 20000u);
+        for (int p = 0; p < F4_PEERS; p++) {
+            uint8_t rx[64], from[6];
+            uint16_t port = 0u;
+            uint32_t len = 0u;
+            while (s_f4_peer[p]->ops->pdp_recv(s_f4_peer[p], peer_mpdp[p], from, &port, rx, sizeof(rx), &len) ==
+                   NK_NET_OK)
+                if (len >= 9u && rx[0] == 1u && memcmp(rx + 5, "FOUR", 4u) == 0 && memcmp(from, self_mac, 6u) == 0)
+                    hello[p] = 1;
+        }
+    }
+    snprintf(msg, sizeof(msg), "four players: each peer hears the host's HELLO with its option (%d %d %d)",
+             hello[0], hello[1], hello[2]);
+    expect(hello[0] && hello[1] && hello[2], msg);
+    const uint8_t join_pkt[7] = {2u, 2u, 0u, 0u, 0u, 'J', 'N'};
+    const uint8_t acc_pkt[5] = {3u, 0u, 0u, 0u, 0u};
+    for (int p = 0; p < F4_PEERS; p++) {
+        snprintf(msg, sizeof(msg), "four players: %s asks to join the host", s_f4_nick[p]);
+        expect(s_f4_peer[p]->ops->pdp_send(s_f4_peer[p], peer_mpdp[p], self_mac, 0x5401u, join_pkt,
+                                           sizeof(join_pkt)) == NK_NET_OK,
+               msg);
+        for (int w = 0; w < 200 && f4_match_events(2, s_f4_mac[p]) < 1; w++) f4_step(cpu, 2u, 20000u);
+        snprintf(msg, sizeof(msg), "four players: the host's handler gets REQUEST (2) from %s", s_f4_nick[p]);
+        expect(f4_match_events(2, s_f4_mac[p]) == 1, msg);
+        for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, s_f4_mac[p][i]);
+        snprintf(msg, sizeof(msg), "four players: SelectTarget accepts %s", s_f4_nick[p]);
+        expect(adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC, 0u, 0u, 0u) == 0u, msg);
+        expect(s_f4_peer[p]->ops->pdp_send(s_f4_peer[p], peer_mpdp[p], self_mac, 0x5401u, acc_pkt,
+                                           sizeof(acc_pkt)) == NK_NET_OK,
+               "four players: the peer answers ACCEPT");
+        for (int w = 0; w < 200 && f4_match_events(7, s_f4_mac[p]) < 1; w++) f4_step(cpu, 2u, 20000u);
+        snprintf(msg, sizeof(msg), "four players: the host's handler gets ESTABLISHED (7) with %s", s_f4_nick[p]);
+        expect(f4_match_events(7, s_f4_mac[p]) == 1, msg);
+    }
+    MEM_W32(ADH_P2_LEN, 128u);
+    const uint32_t members_rc = adh(0xc58bcd9eu /* MatchingGetMembers */, (uint32_t)mid, ADH_P2_LEN, ADH_P2_BUF);
+    snprintf(msg, sizeof(msg), "four players: MatchingGetMembers counts four members (rc=0x%08x bytes=%u)",
+             members_rc, MEM_R32(ADH_P2_LEN));
+    expect(members_rc == 0u && MEM_R32(ADH_P2_LEN) == 48u, msg);
+    /* Which four, not only how many: a list that repeats one client has the same length. */
+    for (int who = 0; who <= F4_PEERS; who++) {
+        const uint8_t *mac = who < F4_PEERS ? s_f4_mac[who] : self_mac;
+        int listed = 0;
+        for (uint32_t e = 0u; e < 4u; e++) {
+            int same = 1;
+            for (uint32_t i = 0u; i < 6u; i++) same &= MEM_R8(ADH_P2_BUF + e * 12u + 4u + i) == mac[i];
+            listed += same;
+        }
+        snprintf(msg, sizeof(msg), "four players: MatchingGetMembers lists %s once (%d times)",
+                 who < F4_PEERS ? s_f4_nick[who] : "the guest", listed);
+        expect(listed == 1, msg);
+    }
+    for (int p = 0; p < F4_PEERS; p++) {
+        char data[8];
+        snprintf(data, sizeof(data), "MD_F%d", p + 1);
+        for (uint32_t i = 0u; i < 5u; i++) MEM_W8(ADH_P2_BUF + i, (uint8_t)data[i]);
+        for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, s_f4_mac[p][i]);
+        snprintf(msg, sizeof(msg), "four players: MatchingSendData sends %s to %s", data, s_f4_nick[p]);
+        expect(adh_call5(0xf79472d7u /* SendData */, (uint32_t)mid, ADH_P2_PEER_MAC, 5u, ADH_P2_BUF, 0u) == 0u, msg);
+    }
+    for (int p = 0; p < F4_PEERS; p++) {
+        char own[8];
+        snprintf(own, sizeof(own), "MD_F%d", p + 1);
+        int got_own = 0, got_other = 0;
+        for (int w = 0; w < 200 && !got_own; w++) {
+            f4_step(cpu, 2u, 10000u);
+            uint8_t rx[128], from[6];
+            uint16_t port = 0u;
+            uint32_t len = 0u;
+            while (s_f4_peer[p]->ops->pdp_recv(s_f4_peer[p], peer_mpdp[p], from, &port, rx, sizeof(rx), &len) ==
+                   NK_NET_OK) {
+                if (len < 1u || rx[0] != 5u) continue; /* the other matching packets */
+                if (len == 10u && memcmp(rx + 5, own, 5u) == 0) got_own++;
+                else got_other++;
+            }
+        }
+        snprintf(msg, sizeof(msg), "four players: %s gets its own matching data and no other peer's "
+                 "(own %d, other %d)", s_f4_nick[p], got_own, got_other);
+        expect(got_own == 1 && got_other == 0, msg);
+    }
+    expect(adh(0x32b156b3u /* MatchingStop */, (uint32_t)mid, 0u, 0u) == 0u &&
+               adh(0xf16eaf4fu /* MatchingDelete */, (uint32_t)mid, 0u, 0u) == 0u &&
+               adh(0x7945ecdau /* MatchingTerm */, 0u, 0u, 0u) == 0u,
+           "four players: MatchingStop, MatchingDelete and MatchingTerm");
+    for (int p = 0; p < F4_PEERS; p++) (void)s_f4_peer[p]->ops->pdp_close(s_f4_peer[p], peer_mpdp[p]);
+    expect(adh(0xa62c6f57u /* AdhocTerm */, 0u, 0u, 0u) == 0u && adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u &&
+               adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
+           "four players: AdhocTerm, Disconnect, AdhocctlTerm and sceNetTerm");
+    for (int p = 0; p < F4_PEERS; p++) (void)s_f4_peer[p]->ops->logout(s_f4_peer[p]);
+    s_f4_done = 1;
+}
+
+static void test_adhoc_four_players_real_tcp(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "four players: WSAStartup");
+#endif
+    static AdhP2MiniRelay srv;
+    expect(mr_start(&srv), "four players: the test relay listens on 127.0.0.1");
+    s_f4_srv = &srv;
+    if (srv.running) {
+        NkAdhocRelayConfig pcfg = {"127.0.0.1", srv.lobby_port, srv.data_port, 0u};
+        NkAdhocRelayClient *rc[F4_PEERS] = {NULL, NULL, NULL};
+        int made = 1;
+        for (int p = 0; p < F4_PEERS; p++) {
+            rc[p] = nk_relay_client_create(&pcfg);
+            if (!rc[p]) made = 0;
+            s_f4_peer[p] = rc[p] ? nk_relay_client_transport(rc[p]) : NULL;
+        }
+        expect(made, "four players: three peer relay clients created");
+        if (made) {
+            char srv_spec[64];
+            snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port,
+                     (unsigned)srv.data_port);
+            s_f4_done = 0;
+            const uint32_t loaded_end = adh_fixture_begin();
+            hle_test_setenv("SR_ADHOC_ENABLED", "1");
+            hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
+            hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+            hle_net_reset();
+            adh_run(ADH_P2_MAIN, f4_main_fn);
+            expect(s_f4_done == 1, "four players: the flow reached its end");
+            hle_net_reset();
+            hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+            hle_test_setenv("SR_ADHOC_SERVER", NULL);
+            hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+            adh_fixture_end(loaded_end);
+        }
+        for (int p = 0; p < F4_PEERS; p++) {
+            s_f4_peer[p] = NULL;
+            if (rc[p]) nk_relay_client_destroy(rc[p]);
+        }
+        mr_stop(&srv);
+    }
+    s_f4_srv = NULL;
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
 extern void sr_hle_test_volatile_mem_reset(void);
 static TCB *fixture_thread(uint32_t uid, int state, int priority);
 
@@ -19017,8 +19515,10 @@ static void test_netconf_adhoc_dialog(void) {
     /* Online play off, even with a stale server. A numeric address would open the lobby
      * socket during AdhocctlInit without waiting for a DNS worker. */
     uint32_t loaded_end = adh_fixture_begin();
+    char server[64] = "";
+    expect(adh_owned_port_open(server, sizeof(server)), "netconf ad hoc offline: the cell's own lobby port listens");
     hle_test_setenv("SR_ADHOC_ENABLED", "0");
-    hle_test_setenv("SR_ADHOC_SERVER", "127.0.0.1:27312");
+    hle_test_setenv("SR_ADHOC_SERVER", server);
     hle_net_reset();
     sr_hle_test_osk_slot_reset();
     s_ncf_done = 0;
@@ -19029,6 +19529,7 @@ static void test_netconf_adhoc_dialog(void) {
            "netconf ad hoc offline: Online play off never attempts a relay socket");
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
     hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+    expect(adh_owned_port_close() == 0, "netconf ad hoc offline: nothing connected to the named relay");
     sr_hle_test_osk_slot_reset();
     adh_fixture_end(loaded_end);
 
@@ -78920,9 +79421,12 @@ enum {
     ADH2P_ROLE_JOIN = 2,
     ADH2P_ROLE_OFFLINE = 3,
     ADH2P_WAIT_MS = 20000,    /* host time either child waits for the other at each meeting point */
-    ADH2P_CHILD_MS = 90000,   /* host time the parent gives each child before stopping it */
+    ADH2P_CHILD_MS = 90000,   /* host time the parent gives the whole run of children */
     ADH2P_PDP_PORT = 0x3100u,
-    ADH2P_MATCH_PORT = 0x5101u
+    ADH2P_MATCH_PORT = 0x5101u,
+    /* Two different priorities, so the cell shows which one the matching thread takes (#4779). */
+    ADH2P_EVENT_PRI = 0x12,
+    ADH2P_INPUT_PRI = 0x31
 };
 static int s_adh2p_role;
 static int s_adh2p_done;
@@ -79048,7 +79552,7 @@ static void adh2p_main_fn(CpuState *cpu) {
     /* As Hot Shots Tennis calls it: an input-thread stack size of 0. sceNetAdhocMatchingStart
      * takes no stack size check (only Start2 does), so the game's lobby starts. */
     const uint32_t started = adh_call_full(0x93ef3843u /* MatchingStart */, cpu->r[29], (uint32_t)mid,
-                                           0x11u, 0x2000u, 0x11u, 0u,
+                                           ADH2P_EVENT_PRI, 0x2000u, ADH2P_INPUT_PRI, 0u,
                                            role == ADH2P_ROLE_HOST ? 7u : 0u, ADH_P2_OPT, 0u);
     snprintf(msg, sizeof(msg), "%s: MatchingStart with an input-thread stack size of 0 returns 0 "
              "(got 0x%08x)", tag, started);
@@ -79084,6 +79588,19 @@ static void adh2p_main_fn(CpuState *cpu) {
     }
     strncat(msg, ")", sizeof(msg) - strlen(msg) - 1u);
     expect(established, msg);
+    /* The one matching thread delivers every event, at the event thread's priority, never the
+     * input thread's. */
+    int at_event_pri = s_adh_p2_match.count > 0;
+    snprintf(msg, sizeof(msg), "%s: the matching handler runs at the event thread's priority 0x%02x, "
+             "not the input thread's 0x%02x (priorities:", tag, (unsigned)ADH2P_EVENT_PRI,
+             (unsigned)ADH2P_INPUT_PRI);
+    for (int i = 0; i < s_adh_p2_match.count && i < 16; i++) {
+        const size_t used = strlen(msg);
+        snprintf(msg + used, sizeof(msg) - used, " 0x%02x", (unsigned)s_adh_p2_match.priority[i]);
+        if (s_adh_p2_match.priority[i] != ADH2P_EVENT_PRI) at_event_pri = 0;
+    }
+    strncat(msg, ")", sizeof(msg) - strlen(msg) - 1u);
+    expect(at_event_pri, msg);
     MEM_W32(ADH_P2_LEN, 0u);
     const uint32_t members_rc = adh(0xc58bcd9eu /* MatchingGetMembers */, (uint32_t)mid, ADH_P2_LEN, 0u);
     snprintf(msg, sizeof(msg), "%s: MatchingGetMembers counts two members (rc=0x%08x bytes=%u)", tag, members_rc,
@@ -79202,31 +79719,60 @@ static void adh2p_spawn(Adh2pChild *c, const char *self, const char *mode) {
 #endif
 }
 
-/* The child's exit status, or -1 when it did not start or had to be stopped after `ms`. */
-static int adh2p_reap(Adh2pChild *c, unsigned ms) {
-    if (!c->started) return -1;
-#ifdef _WIN32
-    DWORD status = 0;
-    int rc = -1;
-    if (WaitForSingleObject(c->proc, ms) == WAIT_OBJECT_0 && GetExitCodeProcess(c->proc, &status))
-        rc = (int)status;
-    else
-        (void)TerminateProcess(c->proc, 124u);
-    CloseHandle(c->proc);
-    return rc;
-#else
-    const uint64_t deadline = sr_host_monotonic_ms() + ms;
-    int status = 0;
-    for (;;) {
-        pid_t got = waitpid(c->pid, &status, WNOHANG);
-        if (got == c->pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-        if (got < 0 || sr_host_monotonic_ms() >= deadline) break;
-        adh_p2_usleep(5000ul);
+/* Waits for every child until the host time `deadline` (sr_host_monotonic_ms) and stores each one's
+ * exit status in rcs[i], or -1 for a child that did not start or had to be stopped (#4780). The
+ * children are polled together, and a caller that reaps twice passes the same deadline, so a failing
+ * run ends after one time limit. A child still running at the deadline is stopped, and its end is
+ * waited for (bounded on Windows, where TerminateProcess only starts it) before its handle is
+ * closed. */
+enum { ADH2P_STOP_WAIT_MS = 5000 };
+static void adh2p_reap_all(Adh2pChild *cs, int *rcs, int count, uint64_t deadline) {
+    int pending = 0;
+    for (int i = 0; i < count; i++) {
+        rcs[i] = -1;
+        if (cs[i].started) pending++;
     }
-    (void)kill(c->pid, SIGKILL);
-    (void)waitpid(c->pid, &status, 0);
-    return -1;
+    while (pending > 0) {
+        for (int i = 0; i < count; i++) {
+            Adh2pChild *c = &cs[i];
+            if (!c->started) continue;
+#ifdef _WIN32
+            if (WaitForSingleObject(c->proc, 0u) != WAIT_OBJECT_0) continue;
+            DWORD status = 0;
+            if (GetExitCodeProcess(c->proc, &status)) rcs[i] = (int)status;
+            CloseHandle(c->proc);
+#else
+            int status = 0;
+            const pid_t got = waitpid(c->pid, &status, WNOHANG);
+            if (got == 0) continue;
+            if (got == c->pid && WIFEXITED(status)) rcs[i] = WEXITSTATUS(status);
 #endif
+            c->started = 0;
+            pending--;
+        }
+        if (pending == 0 || sr_host_monotonic_ms() >= deadline) break;
+#ifdef _WIN32
+        Sleep(5u);
+#else
+        adh_p2_usleep(5000ul);
+#endif
+    }
+    for (int i = 0; i < count; i++) {
+        Adh2pChild *c = &cs[i];
+        if (!c->started) continue;
+#ifdef _WIN32
+        (void)TerminateProcess(c->proc, 124u);
+        if (WaitForSingleObject(c->proc, ADH2P_STOP_WAIT_MS) != WAIT_OBJECT_0)
+            fprintf(stderr, "two-process: child %d had not ended %u ms after TerminateProcess\n", i,
+                    (unsigned)ADH2P_STOP_WAIT_MS);
+        CloseHandle(c->proc);
+#else
+        int status = 0;
+        (void)kill(c->pid, SIGKILL);
+        (void)waitpid(c->pid, &status, 0);
+#endif
+        c->started = 0;
+    }
 }
 
 static void test_adhoc_two_process_loopback(const char *self) {
@@ -79249,11 +79795,15 @@ static void test_adhoc_two_process_loopback(const char *self) {
     /* The launcher's shutdown marker is the caller's, not this cell's: the children start with none. */
     char *saved_off_file = hle_test_env_save("SR_ADHOC_OFF_FILE");
     hle_test_setenv("SR_ADHOC_OFF_FILE", NULL);
-    Adh2pChild host, join;
-    adh2p_spawn(&host, self, "--adhoc-two-process-host");
-    adh2p_spawn(&join, self, "--adhoc-two-process-join");
-    const int host_rc = adh2p_reap(&host, ADH2P_CHILD_MS);
-    const int join_rc = adh2p_reap(&join, ADH2P_CHILD_MS);
+    /* One deadline for all three children (#4780). */
+    const uint64_t deadline = sr_host_monotonic_ms() + ADH2P_CHILD_MS;
+    Adh2pChild pair[2];
+    int pair_rc[2];
+    adh2p_spawn(&pair[0], self, "--adhoc-two-process-host");
+    adh2p_spawn(&pair[1], self, "--adhoc-two-process-join");
+    adh2p_reap_all(pair, pair_rc, 2, deadline);
+    const int host_rc = pair_rc[0];
+    const int join_rc = pair_rc[1];
     /* The relay's thread reads the last DISCONNECT frames on its own time. */
     for (int w = 0; w < 200 && relay.leaves_seen < 2; w++) {
 #ifdef _WIN32
@@ -79277,12 +79827,18 @@ static void test_adhoc_two_process_loopback(const char *self) {
     /* Online play off: the same binary, the same relay address, and nothing reaches the relay. */
     relay.last_login_ok = 0;
     hle_test_setenv("SR_ADHOC_ENABLED", "0");
+    /* Read just before the child starts, so a late join from the two above cannot stand in for one
+     * by this child (#4779). */
+    const int joins_before = atomic_load(&relay.joins_answered);
     Adh2pChild alone;
+    int alone_rc;
     adh2p_spawn(&alone, self, "--adhoc-two-process-offline");
-    const int alone_rc = adh2p_reap(&alone, ADH2P_CHILD_MS);
+    adh2p_reap_all(&alone, &alone_rc, 1, deadline);
     snprintf(msg, sizeof(msg), "two-process: with Online play off the child refuses the online calls "
-             "(exit %d) and the relay sees no login", alone_rc);
-    expect(alone_rc == 0 && relay.last_login_ok == 0 && atomic_load(&relay.joins_answered) == 2, msg);
+             "(exit %d) and the relay sees no login and no join (joins %d before, %d after)", alone_rc,
+             joins_before, atomic_load(&relay.joins_answered));
+    expect(alone_rc == 0 && relay.last_login_ok == 0 && atomic_load(&relay.joins_answered) == joins_before,
+           msg);
     hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
     hle_test_env_restore("SR_ADHOC_OFF_FILE", saved_off_file);
@@ -83464,6 +84020,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_turned_off_ends_data_streams();
         test_adhoc_d8_d9_regressions();
         test_adhoc_online_all_39_handlers_real_tcp();
+        test_adhoc_four_players_real_tcp();
         test_adhoc_two_process_loopback(argv[0]);
         fprintf(stderr, "adhocctl: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
@@ -83710,6 +84267,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_turned_off_ends_data_streams();
     test_adhoc_d8_d9_regressions();
     test_adhoc_online_all_39_handlers_real_tcp();
+    test_adhoc_four_players_real_tcp();
     test_adhoc_two_process_loopback(argv[0]);
     test_unregistered_batch_profiler_refer_null();
     test_kernel_import_sweep_ge_head();
