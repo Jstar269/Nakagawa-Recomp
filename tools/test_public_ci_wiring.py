@@ -1158,7 +1158,8 @@ class PublicCiWiringTests(unittest.TestCase):
                 github_env = Path(tmp) / "env"
                 github_output = Path(tmp) / "output"
                 env = dict(os.environ, LC_ALL="C", GITHUB_ENV=_bash_path(github_env),
-                           GITHUB_OUTPUT=_bash_path(github_output), NK_APT_PACKAGES="clang cmake")
+                           GITHUB_OUTPUT=_bash_path(github_output), NK_APT_PACKAGES="clang cmake",
+                           RUNNER_TEMP=_bash_path(tmp))
                 result = subprocess.run(
                     [*shell, script], cwd=ROOT, env=env,
                     capture_output=True, text=True, timeout=30, check=False,
@@ -1167,11 +1168,11 @@ class PublicCiWiringTests(unittest.TestCase):
                 exported = github_env.read_text(encoding="utf-8").splitlines()
                 self.assertEqual(exported[:2], [f"SDL3_VERSION={version}", f"SDL3_COMMIT={commit}"])
                 self.assertEqual(len(exported), 3)
-                self.assertRegex(exported[2], r"^NK_SDL3_CMAKE_ARGS=-G Ninja -D")
-                options = exported[2].partition("=")[2]
-                options_hash = hashlib.sha256(f"clang cmake\n{options}\n".encode()).hexdigest()[:16]
-                self.assertEqual(github_output.read_text(encoding="utf-8").splitlines(),
-                                 [f"key=sdl3-v2-{version}-{commit}-gcc13.3.0-cmake3.31.6-{options_hash}"])
+                recipe = (Path(tmp) / "build-sdl3.sh").read_bytes()
+                recipe_hash = hashlib.sha256(b"clang cmake\n" + recipe).hexdigest()[:16]
+                published = f"sdl3-v2-{version}-{commit}-gcc13.3.0-cmake3.31.6-{recipe_hash}"
+                self.assertEqual(exported[2], f"NK_SDL3_KEY={published}")
+                self.assertEqual(github_output.read_text(encoding="utf-8").splitlines(), [f"key={published}"])
 
                 directory = Path(tmp) / "directory"
                 directory.mkdir()
@@ -1192,7 +1193,7 @@ class PublicCiWiringTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=30, check=False,
                 )
                 self.assertEqual(result.returncode, 65, result.stderr)
-                self.assertFalse(failed_output.exists(), "a failed options hash must not publish a cache key")
+                self.assertFalse(failed_output.exists(), "a failed recipe hash must not publish a cache key")
 
     def test_workflow_run_scalar_preserves_comments_and_heredoc_payload(self) -> None:
         job = textwrap.dedent("""\
@@ -2118,10 +2119,11 @@ _NATIVE_EVERY_PART = (
 # showcase evidence upload, which can only fire in the part that ran the showcase.
 _NATIVE_OWN_CONDITION = {
     "Keep only this run's apt archives for the main save":
-        "if: needs.classify.outputs.save_compiler_cache == 'true' && matrix.part == 'core'",
+        "if: needs.classify.outputs.save_compiler_cache == 'true' && matrix.part == 'core' && "
+        "runner.environment == 'github-hosted'",
     "Save the native apt packages from a main run":
         "if: needs.classify.outputs.save_compiler_cache == 'true' && matrix.part == 'core' && "
-        "steps.apt-archives.outputs.key != ''",
+        "runner.environment == 'github-hosted' && steps.apt-archives.outputs.key != ''",
     "Build pinned SDL3 for headless Linux runtime": "if: steps.sdl3-cache.outputs.cache-hit != 'true'",
     "Build pinned SDL3_ttf with vendored FreeType and HarfBuzz":
         "if: steps.sdl3-ttf-cache.outputs.cache-hit != 'true'",
@@ -2954,11 +2956,12 @@ class NativeCacheKeyTests(unittest.TestCase):
     libraries and save the packages again, once per pull request."""
 
     JOBS = ("quick_c_compile", "quick_player_ui", "native_tools", "c_coverage")
-    APT_KEY, SDL_KEY, TTF_KEY = (
+    APT_STEP, SDL_STEP, TTF_STEP = (
         "Key the native apt packages", "Key the pinned SDL3 install", "Key the pinned SDL3_ttf install")
     RESTORE = "Restore the native apt package cache"
     TRIM = "Keep only this run's apt archives for the main save"
     SAVE = "Save the native apt packages from a main run"
+    RECIPES = {SDL_STEP: "build-sdl3.sh", TTF_STEP: "build-sdl3-ttf.sh"}
     TOOLS = "gcc() { echo 13.3.0; }\ncmake() { echo 'cmake version 3.31.6'; }\n"
 
     def setUp(self) -> None:
@@ -2982,7 +2985,7 @@ class NativeCacheKeyTests(unittest.TestCase):
         keys: dict[str, str] = {}
         with tempfile.TemporaryDirectory(prefix="cache keys ") as tmp:
             exported: dict[str, str] = {}
-            for name in (self.APT_KEY, self.SDL_KEY, self.TTF_KEY):
+            for name in (self.APT_STEP, self.SDL_STEP, self.TTF_STEP):
                 script = self._script(name)
                 for step, old, new in edits:
                     if step == name:
@@ -2994,10 +2997,12 @@ class NativeCacheKeyTests(unittest.TestCase):
                 result = subprocess.run(
                     [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", self.TOOLS + script], cwd=workdir,
                     env={**os.environ, **exported, "LC_ALL": "C", "GITHUB_ENV": _bash_path(github_env),
-                         "GITHUB_OUTPUT": _bash_path(output)},
+                         "GITHUB_OUTPUT": _bash_path(output), "RUNNER_TEMP": _bash_path(tmp)},
                     capture_output=True, text=True, timeout=30, check=False)
                 self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
-                exported.update(line.split("=", 1) for line in github_env.read_text(encoding="utf-8").splitlines())
+                for line in github_env.read_text(encoding="utf-8").splitlines():
+                    variable, _, value = line.partition("=")
+                    exported[variable] = value
                 line, = output.read_text(encoding="utf-8").splitlines()
                 self.assertTrue(line.startswith("key="), line)
                 keys[name] = line[len("key="):]
@@ -3015,15 +3020,21 @@ class NativeCacheKeyTests(unittest.TestCase):
         base = self._keys()
         self.assertEqual(base, self._keys())
         self.assertEqual(len(set(base.values())), 3)
-        everything = {self.APT_KEY, self.SDL_KEY, self.TTF_KEY}
-        libraries = {self.SDL_KEY, self.TTF_KEY}
+        for step in self.RECIPES:
+            self.assertIn("-gcc13.3.0-cmake3.31.6-", base[step])
+        everything = {self.APT_STEP, self.SDL_STEP, self.TTF_STEP}
+        libraries = {self.SDL_STEP, self.TTF_STEP}
         for step, old, new, changed in (
-            (self.APT_KEY, " xvfb", " xvfb libwayland-dev", everything),
-            (self.SDL_KEY, "SDL3_VERSION=3.4.22", "SDL3_VERSION=3.4.23", libraries),
-            (self.SDL_KEY, "SDL3_COMMIT=4efb4a0d", "SDL3_COMMIT=00000000", libraries),
-            (self.SDL_KEY, "-DSDL_X11=ON", "-DSDL_X11=OFF", libraries),
-            (self.TTF_KEY, "SDL3_TTF_COMMIT=a1ce3670", "SDL3_TTF_COMMIT=00000000", {self.TTF_KEY}),
-            (self.TTF_KEY, "-DSDLTTF_HARFBUZZ=ON", "-DSDLTTF_HARFBUZZ=OFF", {self.TTF_KEY}),
+            (self.APT_STEP, " xvfb", " xvfb libwayland-dev", everything),
+            (self.SDL_STEP, "SDL3_VERSION=3.4.22", "SDL3_VERSION=3.4.23", libraries),
+            (self.SDL_STEP, "SDL3_COMMIT=4efb4a0d", "SDL3_COMMIT=00000000", libraries),
+            (self.SDL_STEP, "-DSDL_X11=ON", "-DSDL_X11=OFF", libraries),
+            # A change to the build outside its options, and a rebuild asked for by hand.
+            (self.SDL_STEP, '\ncmake -S "$RUNNER_TEMP/SDL" ', '\nCFLAGS=-O0 cmake -S "$RUNNER_TEMP/SDL" ', libraries),
+            (self.SDL_STEP, "sdl3-v2-", "sdl3-v3-", libraries),
+            (self.TTF_STEP, "--init --depth 1", "--init --recursive", {self.TTF_STEP}),
+            (self.TTF_STEP, "SDL3_TTF_COMMIT=a1ce3670", "SDL3_TTF_COMMIT=00000000", {self.TTF_STEP}),
+            (self.TTF_STEP, "-DSDLTTF_HARFBUZZ=ON", "-DSDLTTF_HARFBUZZ=OFF", {self.TTF_STEP}),
         ):
             with self.subTest(step=step, new=new):
                 keys = self._keys((step, old, new))
@@ -3035,16 +3046,25 @@ class NativeCacheKeyTests(unittest.TestCase):
                 install = _uncommented(self._step("Install native test dependencies", job))
                 self.assertIn('read -ra packages <<< "${NK_APT_PACKAGES:?}"', install)
                 self.assertRegex(install, r'(?m) nk-apt-install "\$\{packages\[@\]\}"$')
-                for name, variable, commit in (
-                    ("Build pinned SDL3 for headless Linux runtime", "NK_SDL3_CMAKE_ARGS", "SDL3_COMMIT"),
-                    ("Build pinned SDL3_ttf with vendored FreeType and HarfBuzz", "NK_SDL3_TTF_CMAKE_ARGS",
-                     "SDL3_TTF_COMMIT"),
+                job_text = "\n".join(self.blocks[job])
+                for key_step, build_step, commit in (
+                    (self.SDL_STEP, "Build pinned SDL3 for headless Linux runtime", "SDL3_COMMIT"),
+                    (self.TTF_STEP, "Build pinned SDL3_ttf with vendored FreeType and HarfBuzz", "SDL3_TTF_COMMIT"),
                 ):
-                    build = _uncommented(self._step(name, job))
-                    self.assertIn(f'read -ra options <<< "${{{variable}:?}}"', build)
-                    self.assertIn('"${options[@]}"', build)
-                    self.assertIn(f'fetch --depth 1 origin "${commit}"', build)
-                    self.assertNotRegex(build, r"\s-[DG]", "an option outside the key step does not reach the key")
+                    # The build step runs the hashed recipe and adds nothing to it.
+                    fields = _step_fields(_named_step(job_text, build_step))
+                    self.assertEqual(set(fields), {"if", "run"})
+                    self.assertEqual(fields["run"], f'bash "$RUNNER_TEMP/{self.RECIPES[key_step]}"')
+                    head = f"""cat > "$RUNNER_TEMP/{self.RECIPES[key_step]}" <<'RECIPE'\n"""
+                    recipe = _step_script(_named_step(job_text, key_step)).partition(head)[2].partition("RECIPE\n")[0]
+                    self.assertTrue(recipe.startswith("set -euo pipefail\noptions=(\n"), recipe)
+                    self.assertIn('"${options[@]}"', recipe)
+                    self.assertIn(f'fetch --depth 1 origin "${commit}"', recipe)
+                    self.assertEqual(re.findall(r"(?m)^(\w+)=\S+ ", recipe), ["DESTDIR"],
+                                     "a build setting belongs in the options, not in front of a command")
+                # A variable set for the whole job would reach the library builds but not their keys.
+                self.assertNotRegex(_uncommented(job_text),
+                                    r"(?m)^\s+(?:CC|CXX|C(?:XX|PP)?FLAGS|LDFLAGS|CMAKE_\w+)\s*:")
 
     def test_only_a_main_run_saves_the_apt_archives(self) -> None:
         ci = _workflow_text("ci.yml")
@@ -3067,6 +3087,15 @@ class NativeCacheKeyTests(unittest.TestCase):
             # tools/test_ci_paths.py proves this output false for every pull request and landing batch.
             self.assertTrue(condition.startswith("needs.classify.outputs.save_compiler_cache == 'true' && "), condition)
             self.assertNotIn("||", condition)
+            # The pool's image already has the packages, so a run there would save a smaller set.
+            for environment, main, saved in (
+                ("github-hosted", "true", True), ("self-hosted", "true", False), ("github-hosted", "false", False),
+            ):
+                with self.subTest(step=step.splitlines()[0].strip(), environment=environment, main=main):
+                    self.assertIs(_actions_eval(condition, {
+                        "needs": {"classify": {"outputs": {"save_compiler_cache": main}}},
+                        "matrix": {"part": "core"}, "runner": {"environment": environment},
+                        "steps": {"apt-archives": {"outputs": {"key": "apt-x"}}}}), saved)
         path = "path: ${{ runner.temp }}/apt-archives"
         self.assertIn(path, save)
         self.assertIn(path, self._step(self.RESTORE))

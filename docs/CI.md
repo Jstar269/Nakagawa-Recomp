@@ -771,7 +771,10 @@ and `c_coverage`) restore the downloaded `.deb` files from the Actions cache, so
 matters less. "Key the native apt packages" holds the list and hashes it into the key. Only a run
 of `main` on `main` saves an entry (`save_compiler_cache`, the decision the
 [Windows compiler cache](#cost-and-caching-rules) uses), in `native_tools`' `core` part: GitHub lets
-every pull request read the entries of `main`, but no pull request read another's. The save first
+every pull request read the entries of `main`, but no pull request read another's. It saves only on a
+GitHub-hosted runner, as the nightly run's always is: the image of the
+[self-hosted pool](#self-hosted-linux-runners) already has the packages, so a run there downloads few
+or none and would save a smaller set. The save first
 removes the archives of packages that are not installed at that version, and its key adds a hash of
 the file names left, so an updated package makes a new entry and an unchanged set saves nothing.
 `NativeCacheKeyTests` in `tools/test_public_ci_wiring.py` pins these rules and the SDL3 and SDL3_ttf keys.
@@ -978,10 +981,11 @@ SDL3 from its pinned 3.4.22 release commit with X11, Vulkan, offscreen, desktop 
 and SDL3_ttf 3.2.2 from upstream commit
 `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b`, with vendored FreeType and HarfBuzz enabled.
 The SDL3 and SDL3_ttf staged installs are cached under keys naming their pinned source versions
-and commits, the SDL3 pin where applicable, the gcc and cmake versions, and a hash of the configure
-options and the installed Ubuntu packages, so an edit elsewhere in the workflow keeps them. The key
-steps hold those options and the build steps read them from there; a build step that changes in any
-other way raises the `v2` in its key. A cache hit skips the build while the pkg-config and runtime feature checks still run. The
+and commits, the SDL3 pin where applicable, the gcc and cmake versions, and a hash of the whole build
+recipe, so an edit elsewhere in the workflow keeps them. Each key step writes the recipe as a script
+and hashes it, and the build step only runs that script. The SDL3 hash also covers the names of the
+Ubuntu packages the job asks for, not their versions: raise the `v2` in its key to rebuild for a newer
+`-dev` package. The SDL3_ttf hash covers the whole SDL3 key, so it changes with it. A cache hit skips the build while the pkg-config and runtime feature checks still run. The
 SDL3_ttf build asserts that CMake selected vendored FreeType and HarfBuzz; a runtime probe prints
 their versions and fails if either backend is unavailable. The job installs Mesa's Vulkan drivers, Vulkan tools,
 the Khronos validation layer, Xvfb, and the X11/XTest development libraries needed by the pinned

@@ -839,11 +839,13 @@ jobs:
           sudo chmod -R a+rX "$archives"
 
       # The pinned SDL3 install is cached under an exact key: the pinned version and
-      # commit, the gcc and cmake that build it, and a hash of its configure options
-      # and of the installed packages (SDL3 enables what their headers offer). The
-      # build step takes its options from here; raise v2 when it changes in any other
-      # way. Only the SDL3 install is cached, never repository objects. A hit restores the staged install instead of rebuilding it; the
-      # install and pkg-config checks below run on both paths.
+      # commit, the gcc and cmake that build it, and a hash of the package list (SDL3
+      # enables what their headers offer) and of the whole build recipe. The recipe is
+      # written here and the build step only runs it, so an edit to any part of the
+      # build makes a new key. The list holds the package names, not their versions:
+      # raise v2 to rebuild for a newer -dev package. Only the SDL3 install is cached,
+      # never repository objects. A hit restores the staged install instead of
+      # rebuilding it; the install and pkg-config checks below run on both paths.
       - name: Key the pinned SDL3 install
         id: sdl3-key
         shell: bash
@@ -854,6 +856,8 @@ jobs:
             echo "SDL3_VERSION=$SDL3_VERSION"
             echo "SDL3_COMMIT=$SDL3_COMMIT"
           } >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/build-sdl3.sh" <<'RECIPE'
+          set -euo pipefail
           options=(
             -G Ninja
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local
@@ -862,11 +866,22 @@ jobs:
             -DSDL_VULKAN=ON -DSDL_X11=ON
             -DSDL_OFFSCREEN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON
           )
-          echo "NK_SDL3_CMAKE_ARGS=${options[*]}" >> "$GITHUB_ENV"
-          options_hash="$(printf '%s\n' "${NK_APT_PACKAGES:?}" "${options[*]}" | sha256sum | cut -c1-16)"
+          git init "$RUNNER_TEMP/SDL"
+          git -C "$RUNNER_TEMP/SDL" remote add origin https://github.com/libsdl-org/SDL.git
+          git -C "$RUNNER_TEMP/SDL" fetch --depth 1 origin "$SDL3_COMMIT"
+          git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
+          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" "${options[@]}"
+          cmake --build "$RUNNER_TEMP/SDL/build" --parallel "$(nproc)"
+          rm -rf "$RUNNER_TEMP/sdl3-stage"
+          DESTDIR="$RUNNER_TEMP/sdl3-stage" cmake --install "$RUNNER_TEMP/SDL/build"
+          RECIPE
+          recipe_hash="$(printf '%s\n' "${NK_APT_PACKAGES:?}" | cat - "$RUNNER_TEMP/build-sdl3.sh" \
+            | sha256sum | cut -c1-16)"
           gcc_version="$(gcc -dumpfullversion)"
           cmake_version="$(cmake --version | sed -n 1p | awk '{print $3}')"
-          echo "key=sdl3-v2-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$options_hash" >> "$GITHUB_OUTPUT"
+          key="sdl3-v2-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$recipe_hash"
+          echo "NK_SDL3_KEY=$key" >> "$GITHUB_ENV"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
 
       - name: Restore the pinned SDL3 install
         id: sdl3-cache
@@ -880,16 +895,7 @@ jobs:
         # Runs only on a cache miss. DESTDIR stages the install so the cache holds
         # exactly the files the install step copies into /usr/local.
         if: steps.sdl3-cache.outputs.cache-hit != 'true'
-        run: |
-          git init "$RUNNER_TEMP/SDL"
-          git -C "$RUNNER_TEMP/SDL" remote add origin https://github.com/libsdl-org/SDL.git
-          git -C "$RUNNER_TEMP/SDL" fetch --depth 1 origin "$SDL3_COMMIT"
-          git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
-          read -ra options <<< "${NK_SDL3_CMAKE_ARGS:?}"
-          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" "${options[@]}"
-          cmake --build "$RUNNER_TEMP/SDL/build" --parallel "$(nproc)"
-          rm -rf "$RUNNER_TEMP/sdl3-stage"
-          DESTDIR="$RUNNER_TEMP/sdl3-stage" cmake --install "$RUNNER_TEMP/SDL/build"
+        run: bash "$RUNNER_TEMP/build-sdl3.sh"
 
       - name: Install the pinned SDL3 into the Linux prefix
         run: |
@@ -903,8 +909,8 @@ jobs:
           test "$(pkg-config --modversion sdl3)" = "$SDL3_VERSION"
 
       # SDL3_ttf has its own staged install cache. The exact SDL3_ttf and SDL3
-      # commits, toolchain versions, and a hash of both libraries' configure options
-      # and of the installed packages key the cache, as for SDL3; only the
+      # commits, toolchain versions, and a hash of the SDL3 key it is built against
+      # and of its own whole build recipe key the cache, as for SDL3; only the
       # installed files are cached, and the version and shaping backend are
       # checked after installation on both cache paths.
       - name: Key the pinned SDL3_ttf install
@@ -917,6 +923,8 @@ jobs:
             echo "SDL3_TTF_VERSION=$SDL3_TTF_VERSION"
             echo "SDL3_TTF_COMMIT=$SDL3_TTF_COMMIT"
           } >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/build-sdl3-ttf.sh" <<'RECIPE'
+          set -euo pipefail
           options=(
             -G Ninja
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local
@@ -924,12 +932,24 @@ jobs:
             -DSDLTTF_INSTALL=ON -DSDLTTF_SAMPLES=OFF -DSDLTTF_STRICT=ON
             -DSDLTTF_VENDORED=ON -DSDLTTF_HARFBUZZ=ON
           )
-          echo "NK_SDL3_TTF_CMAKE_ARGS=${options[*]}" >> "$GITHUB_ENV"
-          options_hash="$(printf '%s\n' "${NK_APT_PACKAGES:?}" "${NK_SDL3_CMAKE_ARGS:?}" "${options[*]}" \
+          git init "$RUNNER_TEMP/SDL_ttf"
+          git -C "$RUNNER_TEMP/SDL_ttf" remote add origin https://github.com/libsdl-org/SDL_ttf.git
+          git -C "$RUNNER_TEMP/SDL_ttf" fetch --depth 1 origin "$SDL3_TTF_COMMIT"
+          git -C "$RUNNER_TEMP/SDL_ttf" checkout --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/SDL_ttf" submodule update --init --depth 1
+          cmake -S "$RUNNER_TEMP/SDL_ttf" -B "$RUNNER_TEMP/SDL_ttf/build" "${options[@]}" \
+            2>&1 | tee "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored freetype library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored harfbuzz library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          cmake --build "$RUNNER_TEMP/SDL_ttf/build" --parallel "$(nproc)"
+          rm -rf "$RUNNER_TEMP/sdl3-ttf-stage"
+          DESTDIR="$RUNNER_TEMP/sdl3-ttf-stage" cmake --install "$RUNNER_TEMP/SDL_ttf/build"
+          RECIPE
+          recipe_hash="$(printf '%s\n' "${NK_SDL3_KEY:?}" | cat - "$RUNNER_TEMP/build-sdl3-ttf.sh" \
             | sha256sum | cut -c1-16)"
           gcc_version="$(gcc -dumpfullversion)"
           cmake_version="$(cmake --version | sed -n 1p | awk '{print $3}')"
-          echo "key=sdl3-ttf-v2-$SDL3_TTF_VERSION-$SDL3_TTF_COMMIT-sdl3-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$options_hash" >> "$GITHUB_OUTPUT"
+          echo "key=sdl3-ttf-v2-$SDL3_TTF_VERSION-$SDL3_TTF_COMMIT-sdl3-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$recipe_hash" >> "$GITHUB_OUTPUT"
 
       - name: Restore the pinned SDL3_ttf install
         id: sdl3-ttf-cache
@@ -940,21 +960,7 @@ jobs:
 
       - name: Build pinned SDL3_ttf with vendored FreeType and HarfBuzz
         if: steps.sdl3-ttf-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          git init "$RUNNER_TEMP/SDL_ttf"
-          git -C "$RUNNER_TEMP/SDL_ttf" remote add origin https://github.com/libsdl-org/SDL_ttf.git
-          git -C "$RUNNER_TEMP/SDL_ttf" fetch --depth 1 origin "$SDL3_TTF_COMMIT"
-          git -C "$RUNNER_TEMP/SDL_ttf" checkout --detach FETCH_HEAD
-          git -C "$RUNNER_TEMP/SDL_ttf" submodule update --init --depth 1
-          read -ra options <<< "${NK_SDL3_TTF_CMAKE_ARGS:?}"
-          cmake -S "$RUNNER_TEMP/SDL_ttf" -B "$RUNNER_TEMP/SDL_ttf/build" "${options[@]}" \
-            2>&1 | tee "$RUNNER_TEMP/sdl3-ttf-configure.log"
-          grep -Fq 'Using vendored freetype library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
-          grep -Fq 'Using vendored harfbuzz library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
-          cmake --build "$RUNNER_TEMP/SDL_ttf/build" --parallel "$(nproc)"
-          rm -rf "$RUNNER_TEMP/sdl3-ttf-stage"
-          DESTDIR="$RUNNER_TEMP/sdl3-ttf-stage" cmake --install "$RUNNER_TEMP/SDL_ttf/build"
+        run: bash "$RUNNER_TEMP/build-sdl3-ttf.sh"
 
       - name: Install and verify pinned SDL3_ttf and shaping libraries
         run: |
@@ -1209,11 +1215,13 @@ jobs:
           sudo chmod -R a+rX "$archives"
 
       # The pinned SDL3 install is cached under an exact key: the pinned version and
-      # commit, the gcc and cmake that build it, and a hash of its configure options
-      # and of the installed packages (SDL3 enables what their headers offer). The
-      # build step takes its options from here; raise v2 when it changes in any other
-      # way. Only the SDL3 install is cached, never repository objects. A hit restores the staged install instead of rebuilding it; the
-      # install and pkg-config checks below run on both paths.
+      # commit, the gcc and cmake that build it, and a hash of the package list (SDL3
+      # enables what their headers offer) and of the whole build recipe. The recipe is
+      # written here and the build step only runs it, so an edit to any part of the
+      # build makes a new key. The list holds the package names, not their versions:
+      # raise v2 to rebuild for a newer -dev package. Only the SDL3 install is cached,
+      # never repository objects. A hit restores the staged install instead of
+      # rebuilding it; the install and pkg-config checks below run on both paths.
       - name: Key the pinned SDL3 install
         id: sdl3-key
         shell: bash
@@ -1224,6 +1232,8 @@ jobs:
             echo "SDL3_VERSION=$SDL3_VERSION"
             echo "SDL3_COMMIT=$SDL3_COMMIT"
           } >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/build-sdl3.sh" <<'RECIPE'
+          set -euo pipefail
           options=(
             -G Ninja
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local
@@ -1232,11 +1242,22 @@ jobs:
             -DSDL_VULKAN=ON -DSDL_X11=ON
             -DSDL_OFFSCREEN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON
           )
-          echo "NK_SDL3_CMAKE_ARGS=${options[*]}" >> "$GITHUB_ENV"
-          options_hash="$(printf '%s\n' "${NK_APT_PACKAGES:?}" "${options[*]}" | sha256sum | cut -c1-16)"
+          git init "$RUNNER_TEMP/SDL"
+          git -C "$RUNNER_TEMP/SDL" remote add origin https://github.com/libsdl-org/SDL.git
+          git -C "$RUNNER_TEMP/SDL" fetch --depth 1 origin "$SDL3_COMMIT"
+          git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
+          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" "${options[@]}"
+          cmake --build "$RUNNER_TEMP/SDL/build" --parallel "$(nproc)"
+          rm -rf "$RUNNER_TEMP/sdl3-stage"
+          DESTDIR="$RUNNER_TEMP/sdl3-stage" cmake --install "$RUNNER_TEMP/SDL/build"
+          RECIPE
+          recipe_hash="$(printf '%s\n' "${NK_APT_PACKAGES:?}" | cat - "$RUNNER_TEMP/build-sdl3.sh" \
+            | sha256sum | cut -c1-16)"
           gcc_version="$(gcc -dumpfullversion)"
           cmake_version="$(cmake --version | sed -n 1p | awk '{print $3}')"
-          echo "key=sdl3-v2-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$options_hash" >> "$GITHUB_OUTPUT"
+          key="sdl3-v2-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$recipe_hash"
+          echo "NK_SDL3_KEY=$key" >> "$GITHUB_ENV"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
 
       - name: Restore the pinned SDL3 install
         id: sdl3-cache
@@ -1250,16 +1271,7 @@ jobs:
         # Runs only on a cache miss. DESTDIR stages the install so the cache holds
         # exactly the files the install step copies into /usr/local.
         if: steps.sdl3-cache.outputs.cache-hit != 'true'
-        run: |
-          git init "$RUNNER_TEMP/SDL"
-          git -C "$RUNNER_TEMP/SDL" remote add origin https://github.com/libsdl-org/SDL.git
-          git -C "$RUNNER_TEMP/SDL" fetch --depth 1 origin "$SDL3_COMMIT"
-          git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
-          read -ra options <<< "${NK_SDL3_CMAKE_ARGS:?}"
-          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" "${options[@]}"
-          cmake --build "$RUNNER_TEMP/SDL/build" --parallel "$(nproc)"
-          rm -rf "$RUNNER_TEMP/sdl3-stage"
-          DESTDIR="$RUNNER_TEMP/sdl3-stage" cmake --install "$RUNNER_TEMP/SDL/build"
+        run: bash "$RUNNER_TEMP/build-sdl3.sh"
 
       - name: Install the pinned SDL3 into the Linux prefix
         run: |
@@ -1273,8 +1285,8 @@ jobs:
           test "$(pkg-config --modversion sdl3)" = "$SDL3_VERSION"
 
       # SDL3_ttf has its own staged install cache. The exact SDL3_ttf and SDL3
-      # commits, toolchain versions, and a hash of both libraries' configure options
-      # and of the installed packages key the cache, as for SDL3; only the
+      # commits, toolchain versions, and a hash of the SDL3 key it is built against
+      # and of its own whole build recipe key the cache, as for SDL3; only the
       # installed files are cached, and the version and shaping backend are
       # checked after installation on both cache paths.
       - name: Key the pinned SDL3_ttf install
@@ -1287,6 +1299,8 @@ jobs:
             echo "SDL3_TTF_VERSION=$SDL3_TTF_VERSION"
             echo "SDL3_TTF_COMMIT=$SDL3_TTF_COMMIT"
           } >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/build-sdl3-ttf.sh" <<'RECIPE'
+          set -euo pipefail
           options=(
             -G Ninja
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local
@@ -1294,12 +1308,24 @@ jobs:
             -DSDLTTF_INSTALL=ON -DSDLTTF_SAMPLES=OFF -DSDLTTF_STRICT=ON
             -DSDLTTF_VENDORED=ON -DSDLTTF_HARFBUZZ=ON
           )
-          echo "NK_SDL3_TTF_CMAKE_ARGS=${options[*]}" >> "$GITHUB_ENV"
-          options_hash="$(printf '%s\n' "${NK_APT_PACKAGES:?}" "${NK_SDL3_CMAKE_ARGS:?}" "${options[*]}" \
+          git init "$RUNNER_TEMP/SDL_ttf"
+          git -C "$RUNNER_TEMP/SDL_ttf" remote add origin https://github.com/libsdl-org/SDL_ttf.git
+          git -C "$RUNNER_TEMP/SDL_ttf" fetch --depth 1 origin "$SDL3_TTF_COMMIT"
+          git -C "$RUNNER_TEMP/SDL_ttf" checkout --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/SDL_ttf" submodule update --init --depth 1
+          cmake -S "$RUNNER_TEMP/SDL_ttf" -B "$RUNNER_TEMP/SDL_ttf/build" "${options[@]}" \
+            2>&1 | tee "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored freetype library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored harfbuzz library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          cmake --build "$RUNNER_TEMP/SDL_ttf/build" --parallel "$(nproc)"
+          rm -rf "$RUNNER_TEMP/sdl3-ttf-stage"
+          DESTDIR="$RUNNER_TEMP/sdl3-ttf-stage" cmake --install "$RUNNER_TEMP/SDL_ttf/build"
+          RECIPE
+          recipe_hash="$(printf '%s\n' "${NK_SDL3_KEY:?}" | cat - "$RUNNER_TEMP/build-sdl3-ttf.sh" \
             | sha256sum | cut -c1-16)"
           gcc_version="$(gcc -dumpfullversion)"
           cmake_version="$(cmake --version | sed -n 1p | awk '{print $3}')"
-          echo "key=sdl3-ttf-v2-$SDL3_TTF_VERSION-$SDL3_TTF_COMMIT-sdl3-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$options_hash" >> "$GITHUB_OUTPUT"
+          echo "key=sdl3-ttf-v2-$SDL3_TTF_VERSION-$SDL3_TTF_COMMIT-sdl3-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$recipe_hash" >> "$GITHUB_OUTPUT"
 
       - name: Restore the pinned SDL3_ttf install
         id: sdl3-ttf-cache
@@ -1310,21 +1336,7 @@ jobs:
 
       - name: Build pinned SDL3_ttf with vendored FreeType and HarfBuzz
         if: steps.sdl3-ttf-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          git init "$RUNNER_TEMP/SDL_ttf"
-          git -C "$RUNNER_TEMP/SDL_ttf" remote add origin https://github.com/libsdl-org/SDL_ttf.git
-          git -C "$RUNNER_TEMP/SDL_ttf" fetch --depth 1 origin "$SDL3_TTF_COMMIT"
-          git -C "$RUNNER_TEMP/SDL_ttf" checkout --detach FETCH_HEAD
-          git -C "$RUNNER_TEMP/SDL_ttf" submodule update --init --depth 1
-          read -ra options <<< "${NK_SDL3_TTF_CMAKE_ARGS:?}"
-          cmake -S "$RUNNER_TEMP/SDL_ttf" -B "$RUNNER_TEMP/SDL_ttf/build" "${options[@]}" \
-            2>&1 | tee "$RUNNER_TEMP/sdl3-ttf-configure.log"
-          grep -Fq 'Using vendored freetype library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
-          grep -Fq 'Using vendored harfbuzz library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
-          cmake --build "$RUNNER_TEMP/SDL_ttf/build" --parallel "$(nproc)"
-          rm -rf "$RUNNER_TEMP/sdl3-ttf-stage"
-          DESTDIR="$RUNNER_TEMP/sdl3-ttf-stage" cmake --install "$RUNNER_TEMP/SDL_ttf/build"
+        run: bash "$RUNNER_TEMP/build-sdl3-ttf.sh"
 
       - name: Install and verify pinned SDL3_ttf and shaping libraries
         run: |
@@ -1676,12 +1688,14 @@ jobs:
           sudo chmod -R a+rX "$archives"
 
       # Only a trusted run on main saves (save_compiler_cache, as for the Windows compiler cache), in
-      # one part. Archives of packages this run did not install (an older version, a package dropped
+      # one part, and only on a GitHub-hosted runner: the self-hosted pool's image already has the
+      # packages, so a run there downloads few or none and would save a smaller set.
+      # Archives of packages this run did not install (an older version, a package dropped
       # from the list) are removed first, and the key hashes the names left, which carry each version:
       # an update in the Ubuntu archive makes a new entry, and an unchanged set saves nothing.
       - name: Keep only this run's apt archives for the main save
         id: apt-archives
-        if: needs.classify.outputs.save_compiler_cache == 'true' && matrix.part == 'core'
+        if: needs.classify.outputs.save_compiler_cache == 'true' && matrix.part == 'core' && runner.environment == 'github-hosted'
         shell: bash
         env:
           PACKAGES_KEY: ${{ steps.apt-key.outputs.key }}
@@ -1705,18 +1719,20 @@ jobs:
           fi
 
       - name: Save the native apt packages from a main run
-        if: needs.classify.outputs.save_compiler_cache == 'true' && matrix.part == 'core' && steps.apt-archives.outputs.key != ''
+        if: needs.classify.outputs.save_compiler_cache == 'true' && matrix.part == 'core' && runner.environment == 'github-hosted' && steps.apt-archives.outputs.key != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/apt-archives
           key: ${{ steps.apt-archives.outputs.key }}
 
       # The pinned SDL3 install is cached under an exact key: the pinned version and
-      # commit, the gcc and cmake that build it, and a hash of its configure options
-      # and of the installed packages (SDL3 enables what their headers offer). The
-      # build step takes its options from here; raise v2 when it changes in any other
-      # way. Only the SDL3 install is cached, never repository objects. A hit restores the staged install instead of rebuilding it; the
-      # install and pkg-config checks below run on both paths.
+      # commit, the gcc and cmake that build it, and a hash of the package list (SDL3
+      # enables what their headers offer) and of the whole build recipe. The recipe is
+      # written here and the build step only runs it, so an edit to any part of the
+      # build makes a new key. The list holds the package names, not their versions:
+      # raise v2 to rebuild for a newer -dev package. Only the SDL3 install is cached,
+      # never repository objects. A hit restores the staged install instead of
+      # rebuilding it; the install and pkg-config checks below run on both paths.
       - name: Key the pinned SDL3 install
         id: sdl3-key
         shell: bash
@@ -1727,6 +1743,8 @@ jobs:
             echo "SDL3_VERSION=$SDL3_VERSION"
             echo "SDL3_COMMIT=$SDL3_COMMIT"
           } >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/build-sdl3.sh" <<'RECIPE'
+          set -euo pipefail
           options=(
             -G Ninja
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local
@@ -1735,11 +1753,22 @@ jobs:
             -DSDL_VULKAN=ON -DSDL_X11=ON
             -DSDL_OFFSCREEN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON
           )
-          echo "NK_SDL3_CMAKE_ARGS=${options[*]}" >> "$GITHUB_ENV"
-          options_hash="$(printf '%s\n' "${NK_APT_PACKAGES:?}" "${options[*]}" | sha256sum | cut -c1-16)"
+          git init "$RUNNER_TEMP/SDL"
+          git -C "$RUNNER_TEMP/SDL" remote add origin https://github.com/libsdl-org/SDL.git
+          git -C "$RUNNER_TEMP/SDL" fetch --depth 1 origin "$SDL3_COMMIT"
+          git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
+          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" "${options[@]}"
+          cmake --build "$RUNNER_TEMP/SDL/build" --parallel "$(nproc)"
+          rm -rf "$RUNNER_TEMP/sdl3-stage"
+          DESTDIR="$RUNNER_TEMP/sdl3-stage" cmake --install "$RUNNER_TEMP/SDL/build"
+          RECIPE
+          recipe_hash="$(printf '%s\n' "${NK_APT_PACKAGES:?}" | cat - "$RUNNER_TEMP/build-sdl3.sh" \
+            | sha256sum | cut -c1-16)"
           gcc_version="$(gcc -dumpfullversion)"
           cmake_version="$(cmake --version | sed -n 1p | awk '{print $3}')"
-          echo "key=sdl3-v2-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$options_hash" >> "$GITHUB_OUTPUT"
+          key="sdl3-v2-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$recipe_hash"
+          echo "NK_SDL3_KEY=$key" >> "$GITHUB_ENV"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
 
       - name: Restore the pinned SDL3 install
         id: sdl3-cache
@@ -1753,16 +1782,7 @@ jobs:
         # Runs only on a cache miss. DESTDIR stages the install so the cache holds
         # exactly the files the install step copies into /usr/local.
         if: steps.sdl3-cache.outputs.cache-hit != 'true'
-        run: |
-          git init "$RUNNER_TEMP/SDL"
-          git -C "$RUNNER_TEMP/SDL" remote add origin https://github.com/libsdl-org/SDL.git
-          git -C "$RUNNER_TEMP/SDL" fetch --depth 1 origin "$SDL3_COMMIT"
-          git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
-          read -ra options <<< "${NK_SDL3_CMAKE_ARGS:?}"
-          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" "${options[@]}"
-          cmake --build "$RUNNER_TEMP/SDL/build" --parallel "$(nproc)"
-          rm -rf "$RUNNER_TEMP/sdl3-stage"
-          DESTDIR="$RUNNER_TEMP/sdl3-stage" cmake --install "$RUNNER_TEMP/SDL/build"
+        run: bash "$RUNNER_TEMP/build-sdl3.sh"
 
       - name: Install the pinned SDL3 into the Linux prefix
         run: |
@@ -1776,8 +1796,8 @@ jobs:
           test "$(pkg-config --modversion sdl3)" = "$SDL3_VERSION"
 
       # SDL3_ttf has its own staged install cache. The exact SDL3_ttf and SDL3
-      # commits, toolchain versions, and a hash of both libraries' configure options
-      # and of the installed packages key the cache, as for SDL3; only the
+      # commits, toolchain versions, and a hash of the SDL3 key it is built against
+      # and of its own whole build recipe key the cache, as for SDL3; only the
       # installed files are cached, and the version and shaping backend are
       # checked after installation on both cache paths.
       - name: Key the pinned SDL3_ttf install
@@ -1790,6 +1810,8 @@ jobs:
             echo "SDL3_TTF_VERSION=$SDL3_TTF_VERSION"
             echo "SDL3_TTF_COMMIT=$SDL3_TTF_COMMIT"
           } >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/build-sdl3-ttf.sh" <<'RECIPE'
+          set -euo pipefail
           options=(
             -G Ninja
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local
@@ -1797,12 +1819,24 @@ jobs:
             -DSDLTTF_INSTALL=ON -DSDLTTF_SAMPLES=OFF -DSDLTTF_STRICT=ON
             -DSDLTTF_VENDORED=ON -DSDLTTF_HARFBUZZ=ON
           )
-          echo "NK_SDL3_TTF_CMAKE_ARGS=${options[*]}" >> "$GITHUB_ENV"
-          options_hash="$(printf '%s\n' "${NK_APT_PACKAGES:?}" "${NK_SDL3_CMAKE_ARGS:?}" "${options[*]}" \
+          git init "$RUNNER_TEMP/SDL_ttf"
+          git -C "$RUNNER_TEMP/SDL_ttf" remote add origin https://github.com/libsdl-org/SDL_ttf.git
+          git -C "$RUNNER_TEMP/SDL_ttf" fetch --depth 1 origin "$SDL3_TTF_COMMIT"
+          git -C "$RUNNER_TEMP/SDL_ttf" checkout --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/SDL_ttf" submodule update --init --depth 1
+          cmake -S "$RUNNER_TEMP/SDL_ttf" -B "$RUNNER_TEMP/SDL_ttf/build" "${options[@]}" \
+            2>&1 | tee "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored freetype library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored harfbuzz library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          cmake --build "$RUNNER_TEMP/SDL_ttf/build" --parallel "$(nproc)"
+          rm -rf "$RUNNER_TEMP/sdl3-ttf-stage"
+          DESTDIR="$RUNNER_TEMP/sdl3-ttf-stage" cmake --install "$RUNNER_TEMP/SDL_ttf/build"
+          RECIPE
+          recipe_hash="$(printf '%s\n' "${NK_SDL3_KEY:?}" | cat - "$RUNNER_TEMP/build-sdl3-ttf.sh" \
             | sha256sum | cut -c1-16)"
           gcc_version="$(gcc -dumpfullversion)"
           cmake_version="$(cmake --version | sed -n 1p | awk '{print $3}')"
-          echo "key=sdl3-ttf-v2-$SDL3_TTF_VERSION-$SDL3_TTF_COMMIT-sdl3-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$options_hash" >> "$GITHUB_OUTPUT"
+          echo "key=sdl3-ttf-v2-$SDL3_TTF_VERSION-$SDL3_TTF_COMMIT-sdl3-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$recipe_hash" >> "$GITHUB_OUTPUT"
 
       - name: Restore the pinned SDL3_ttf install
         id: sdl3-ttf-cache
@@ -1813,21 +1847,7 @@ jobs:
 
       - name: Build pinned SDL3_ttf with vendored FreeType and HarfBuzz
         if: steps.sdl3-ttf-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          git init "$RUNNER_TEMP/SDL_ttf"
-          git -C "$RUNNER_TEMP/SDL_ttf" remote add origin https://github.com/libsdl-org/SDL_ttf.git
-          git -C "$RUNNER_TEMP/SDL_ttf" fetch --depth 1 origin "$SDL3_TTF_COMMIT"
-          git -C "$RUNNER_TEMP/SDL_ttf" checkout --detach FETCH_HEAD
-          git -C "$RUNNER_TEMP/SDL_ttf" submodule update --init --depth 1
-          read -ra options <<< "${NK_SDL3_TTF_CMAKE_ARGS:?}"
-          cmake -S "$RUNNER_TEMP/SDL_ttf" -B "$RUNNER_TEMP/SDL_ttf/build" "${options[@]}" \
-            2>&1 | tee "$RUNNER_TEMP/sdl3-ttf-configure.log"
-          grep -Fq 'Using vendored freetype library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
-          grep -Fq 'Using vendored harfbuzz library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
-          cmake --build "$RUNNER_TEMP/SDL_ttf/build" --parallel "$(nproc)"
-          rm -rf "$RUNNER_TEMP/sdl3-ttf-stage"
-          DESTDIR="$RUNNER_TEMP/sdl3-ttf-stage" cmake --install "$RUNNER_TEMP/SDL_ttf/build"
+        run: bash "$RUNNER_TEMP/build-sdl3-ttf.sh"
 
       - name: Install and verify pinned SDL3_ttf and shaping libraries
         run: |
@@ -2859,11 +2879,13 @@ jobs:
           sudo chmod -R a+rX "$archives"
 
       # The pinned SDL3 install is cached under an exact key: the pinned version and
-      # commit, the gcc and cmake that build it, and a hash of its configure options
-      # and of the installed packages (SDL3 enables what their headers offer). The
-      # build step takes its options from here; raise v2 when it changes in any other
-      # way. Only the SDL3 install is cached, never repository objects. A hit restores the staged install instead of rebuilding it; the
-      # install and pkg-config checks below run on both paths.
+      # commit, the gcc and cmake that build it, and a hash of the package list (SDL3
+      # enables what their headers offer) and of the whole build recipe. The recipe is
+      # written here and the build step only runs it, so an edit to any part of the
+      # build makes a new key. The list holds the package names, not their versions:
+      # raise v2 to rebuild for a newer -dev package. Only the SDL3 install is cached,
+      # never repository objects. A hit restores the staged install instead of
+      # rebuilding it; the install and pkg-config checks below run on both paths.
       - name: Key the pinned SDL3 install
         id: sdl3-key
         shell: bash
@@ -2874,6 +2896,8 @@ jobs:
             echo "SDL3_VERSION=$SDL3_VERSION"
             echo "SDL3_COMMIT=$SDL3_COMMIT"
           } >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/build-sdl3.sh" <<'RECIPE'
+          set -euo pipefail
           options=(
             -G Ninja
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local
@@ -2882,11 +2906,22 @@ jobs:
             -DSDL_VULKAN=ON -DSDL_X11=ON
             -DSDL_OFFSCREEN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON
           )
-          echo "NK_SDL3_CMAKE_ARGS=${options[*]}" >> "$GITHUB_ENV"
-          options_hash="$(printf '%s\n' "${NK_APT_PACKAGES:?}" "${options[*]}" | sha256sum | cut -c1-16)"
+          git init "$RUNNER_TEMP/SDL"
+          git -C "$RUNNER_TEMP/SDL" remote add origin https://github.com/libsdl-org/SDL.git
+          git -C "$RUNNER_TEMP/SDL" fetch --depth 1 origin "$SDL3_COMMIT"
+          git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
+          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" "${options[@]}"
+          cmake --build "$RUNNER_TEMP/SDL/build" --parallel "$(nproc)"
+          rm -rf "$RUNNER_TEMP/sdl3-stage"
+          DESTDIR="$RUNNER_TEMP/sdl3-stage" cmake --install "$RUNNER_TEMP/SDL/build"
+          RECIPE
+          recipe_hash="$(printf '%s\n' "${NK_APT_PACKAGES:?}" | cat - "$RUNNER_TEMP/build-sdl3.sh" \
+            | sha256sum | cut -c1-16)"
           gcc_version="$(gcc -dumpfullversion)"
           cmake_version="$(cmake --version | sed -n 1p | awk '{print $3}')"
-          echo "key=sdl3-v2-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$options_hash" >> "$GITHUB_OUTPUT"
+          key="sdl3-v2-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$recipe_hash"
+          echo "NK_SDL3_KEY=$key" >> "$GITHUB_ENV"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
 
       - name: Restore the pinned SDL3 install
         id: sdl3-cache
@@ -2900,16 +2935,7 @@ jobs:
         # Runs only on a cache miss. DESTDIR stages the install so the cache holds
         # exactly the files the install step copies into /usr/local.
         if: steps.sdl3-cache.outputs.cache-hit != 'true'
-        run: |
-          git init "$RUNNER_TEMP/SDL"
-          git -C "$RUNNER_TEMP/SDL" remote add origin https://github.com/libsdl-org/SDL.git
-          git -C "$RUNNER_TEMP/SDL" fetch --depth 1 origin "$SDL3_COMMIT"
-          git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
-          read -ra options <<< "${NK_SDL3_CMAKE_ARGS:?}"
-          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" "${options[@]}"
-          cmake --build "$RUNNER_TEMP/SDL/build" --parallel "$(nproc)"
-          rm -rf "$RUNNER_TEMP/sdl3-stage"
-          DESTDIR="$RUNNER_TEMP/sdl3-stage" cmake --install "$RUNNER_TEMP/SDL/build"
+        run: bash "$RUNNER_TEMP/build-sdl3.sh"
 
       - name: Install the pinned SDL3 into the Linux prefix
         run: |
@@ -2923,8 +2949,8 @@ jobs:
           test "$(pkg-config --modversion sdl3)" = "$SDL3_VERSION"
 
       # SDL3_ttf has its own staged install cache. The exact SDL3_ttf and SDL3
-      # commits, toolchain versions, and a hash of both libraries' configure options
-      # and of the installed packages key the cache, as for SDL3; only the
+      # commits, toolchain versions, and a hash of the SDL3 key it is built against
+      # and of its own whole build recipe key the cache, as for SDL3; only the
       # installed files are cached, and the version and shaping backend are
       # checked after installation on both cache paths.
       - name: Key the pinned SDL3_ttf install
@@ -2937,6 +2963,8 @@ jobs:
             echo "SDL3_TTF_VERSION=$SDL3_TTF_VERSION"
             echo "SDL3_TTF_COMMIT=$SDL3_TTF_COMMIT"
           } >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/build-sdl3-ttf.sh" <<'RECIPE'
+          set -euo pipefail
           options=(
             -G Ninja
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local
@@ -2944,12 +2972,24 @@ jobs:
             -DSDLTTF_INSTALL=ON -DSDLTTF_SAMPLES=OFF -DSDLTTF_STRICT=ON
             -DSDLTTF_VENDORED=ON -DSDLTTF_HARFBUZZ=ON
           )
-          echo "NK_SDL3_TTF_CMAKE_ARGS=${options[*]}" >> "$GITHUB_ENV"
-          options_hash="$(printf '%s\n' "${NK_APT_PACKAGES:?}" "${NK_SDL3_CMAKE_ARGS:?}" "${options[*]}" \
+          git init "$RUNNER_TEMP/SDL_ttf"
+          git -C "$RUNNER_TEMP/SDL_ttf" remote add origin https://github.com/libsdl-org/SDL_ttf.git
+          git -C "$RUNNER_TEMP/SDL_ttf" fetch --depth 1 origin "$SDL3_TTF_COMMIT"
+          git -C "$RUNNER_TEMP/SDL_ttf" checkout --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/SDL_ttf" submodule update --init --depth 1
+          cmake -S "$RUNNER_TEMP/SDL_ttf" -B "$RUNNER_TEMP/SDL_ttf/build" "${options[@]}" \
+            2>&1 | tee "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored freetype library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          grep -Fq 'Using vendored harfbuzz library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
+          cmake --build "$RUNNER_TEMP/SDL_ttf/build" --parallel "$(nproc)"
+          rm -rf "$RUNNER_TEMP/sdl3-ttf-stage"
+          DESTDIR="$RUNNER_TEMP/sdl3-ttf-stage" cmake --install "$RUNNER_TEMP/SDL_ttf/build"
+          RECIPE
+          recipe_hash="$(printf '%s\n' "${NK_SDL3_KEY:?}" | cat - "$RUNNER_TEMP/build-sdl3-ttf.sh" \
             | sha256sum | cut -c1-16)"
           gcc_version="$(gcc -dumpfullversion)"
           cmake_version="$(cmake --version | sed -n 1p | awk '{print $3}')"
-          echo "key=sdl3-ttf-v2-$SDL3_TTF_VERSION-$SDL3_TTF_COMMIT-sdl3-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$options_hash" >> "$GITHUB_OUTPUT"
+          echo "key=sdl3-ttf-v2-$SDL3_TTF_VERSION-$SDL3_TTF_COMMIT-sdl3-$SDL3_VERSION-$SDL3_COMMIT-gcc$gcc_version-cmake$cmake_version-$recipe_hash" >> "$GITHUB_OUTPUT"
 
       - name: Restore the pinned SDL3_ttf install
         id: sdl3-ttf-cache
@@ -2960,21 +3000,7 @@ jobs:
 
       - name: Build pinned SDL3_ttf with vendored FreeType and HarfBuzz
         if: steps.sdl3-ttf-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          git init "$RUNNER_TEMP/SDL_ttf"
-          git -C "$RUNNER_TEMP/SDL_ttf" remote add origin https://github.com/libsdl-org/SDL_ttf.git
-          git -C "$RUNNER_TEMP/SDL_ttf" fetch --depth 1 origin "$SDL3_TTF_COMMIT"
-          git -C "$RUNNER_TEMP/SDL_ttf" checkout --detach FETCH_HEAD
-          git -C "$RUNNER_TEMP/SDL_ttf" submodule update --init --depth 1
-          read -ra options <<< "${NK_SDL3_TTF_CMAKE_ARGS:?}"
-          cmake -S "$RUNNER_TEMP/SDL_ttf" -B "$RUNNER_TEMP/SDL_ttf/build" "${options[@]}" \
-            2>&1 | tee "$RUNNER_TEMP/sdl3-ttf-configure.log"
-          grep -Fq 'Using vendored freetype library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
-          grep -Fq 'Using vendored harfbuzz library' "$RUNNER_TEMP/sdl3-ttf-configure.log"
-          cmake --build "$RUNNER_TEMP/SDL_ttf/build" --parallel "$(nproc)"
-          rm -rf "$RUNNER_TEMP/sdl3-ttf-stage"
-          DESTDIR="$RUNNER_TEMP/sdl3-ttf-stage" cmake --install "$RUNNER_TEMP/SDL_ttf/build"
+        run: bash "$RUNNER_TEMP/build-sdl3-ttf.sh"
 
       - name: Install and verify pinned SDL3_ttf and shaping libraries
         run: |
