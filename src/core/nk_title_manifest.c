@@ -6914,6 +6914,55 @@ static bool android_inbox_result_final(const NkAndroidInboxReport *report) {
            (report->result == NK_ANDROID_INBOX_UNKNOWN && report->doubt != NK_ANDROID_INBOX_DOUBT_READ);
 }
 
+/* The import record (#4942): imported-packages/<DISC>.json in the library's root holds the
+ * completion record digest of the package Import last installed for the disc (schema_version 1;
+ * another version names none). The title page
+ * reads it to tell an inbox copy this app already imported, and has since replaced, from a
+ * build it has not seen. It only names a build: no check or launch reads it, and a record
+ * that is missing or cannot be read names none. Remove from library deletes it with the
+ * package (player_app_plan_game_removal). */
+static bool android_import_record_path(const char *root, const char *disc, const char *suffix,
+                                       char *out, size_t size) {
+    char relative[64];
+    int written = snprintf(relative, sizeof(relative), "imported-packages/%s.json%s", disc, suffix);
+    return written > 0 && (size_t)written < sizeof(relative) &&
+           package_join_path(out, size, root, relative);
+}
+
+static bool android_import_record_write(const char *root, const char *disc, const char *digest) {
+    char folder[NK_MAX_PATH * 2], path[NK_MAX_PATH * 2], temporary[NK_MAX_PATH * 2];
+    if (!package_join_path(folder, sizeof(folder), root, "imported-packages") ||
+        !nk_platform_mkdir_p_private(folder) || !package_path_is_within(root, folder) ||
+        !android_import_record_path(root, disc, "", path, sizeof(path)) ||
+        !android_import_record_path(root, disc, ".tmp", temporary, sizeof(temporary)))
+        return false;
+    FILE *out = nk_platform_fopen_private(temporary, "wb");
+    if (!out) return false;
+    bool ok = fprintf(out, "{\"schema_version\":1,\"completion_sha256\":\"%s\"}\n", digest) > 0 &&
+              nk_platform_sync_file(out);
+    ok = fclose(out) == 0 && ok;
+    ok = ok && nk_rename_utf8(temporary, path) == 0 && nk_platform_sync_dir(folder);
+    if (!ok && !nk_platform_path_missing(temporary)) (void)nk_remove_utf8(temporary);
+    return ok;
+}
+
+static bool android_import_record_names(const char *root, const char *disc, const char *digest) {
+    char path[NK_MAX_PATH * 2], error[128];
+    char *text = NULL;
+    size_t length = 0;
+    const char *recorded = NULL;
+    if (!android_import_record_path(root, disc, "", path, sizeof(path)) ||
+        nk_platform_path_missing(path) ||
+        !package_read_json(path, 4096u, NULL, &text, &length, error, sizeof(error))) return false;
+    JsonNode *record = json_parse(text, length, error, sizeof(error));
+    free(text);
+    bool names = record && package_number(obj_get(record, "schema_version"), 1) &&
+                 package_sha256(obj_get(record, "completion_sha256"), &recorded) &&
+                 strcmp(recorded, digest) == 0;
+    if (record) json_free(record);
+    return names;
+}
+
 NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     const char *inbox, const char *root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -7014,6 +7063,8 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
          !package_comparison_still_current(&snapshots[0], root, disc, &packages[0]))) goto done;
     out->result = result;
     out->doubt = doubt;
+    out->inbox_imported = result == NK_ANDROID_INBOX_DIFFERENT && out->installed_plays &&
+                          android_import_record_names(root, disc, packages[1].completion_digest);
     goto done;
 cancelled:
 done:
@@ -7580,6 +7631,10 @@ static bool android_package_install(
                !nk_platform_sync_dir(packages)) {
         goto done;
     }
+    /* The package is in place: a record that cannot be written only leaves the title page
+       without it, which reads as before (#4942). */
+    if (!android_import_record_write(user_data_root, disc, info.completion_digest))
+        fprintf(stderr, "[PLAYER] The Android package import record could not be written.\n");
     if (reason && reason_size) reason[0] = '\0';
     if (!nk_platform_remove_tree(staging, NULL))
         fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");

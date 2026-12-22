@@ -694,6 +694,15 @@ not confirm" notice, which offers nothing.
   where Replace reads the image again in full. An installed build that fails its own checks counts as
   different only when its completion record lists other files; a damaged copy of the same build gets no
   notice.
+- **An older build this app already imported.** The inbox copy is the build **Import and play** installed
+  before, and the installed build, which passes its own checks, has replaced it since, for example by a
+  build made on the device ([#4900](https://github.com/Jstar269/nakagawa-recomp/issues/4900)). The copy
+  isn't needed, and the page says so in one line: Import won't use it, and **Play** starts the installed build.
+  **Replace and play** is not offered for it. Import, and Replace and play, write this record when they
+  install a package: `imported-packages/<DISC>.json` in the player's data folder holds the SHA-256 of the
+  package's completion record, and **Remove from library** deletes it with the installed build. Nothing else
+  reads it, and a package imported before the record existed gets the other notices instead
+  ([#4942](https://github.com/Jstar269/nakagawa-recomp/issues/4942)).
 - **A build is waiting, but it cannot replace the installed one from here.** Either its record of your disc
   does not match the one the app keeps, even only in formatting (Import keeps the record already in the app),
   or another library entry uses the same disc ID, in this app's library or in the library file the check
