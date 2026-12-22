@@ -2238,33 +2238,56 @@ def write_update_fixture(
 ) -> None:
     """Synthetic GitHub answers for Check for updates, as the regression build's
     transport reads them from NK_UI_TEST_UPDATE_DIR: releases.json for
-    the Releases API's latest release, then each asset by its file name. The ZIP has the release
-    ZIP's layout (bin/nakagawa_player.exe and SHA256SUMS.txt), with fixed dates so
-    one release's files are the same bytes in every run. The checksum file is signed
+    the Releases API's latest release, then each asset by its file name. On Windows the ZIP
+    has the release ZIP's layout (bin/nakagawa_player.exe and SHA256SUMS.txt); elsewhere the
+    .tar.gz has the Linux archive's (one folder named after it, holding the program
+    bin/nakagawa_player and SHA256SUMS.txt, #5102). Fixed dates keep one release's files
+    the same bytes in every run. The checksum file is signed
     both ways with the TEST-ONLY signers: a .minisig (unless signed is False;
     bad_signature signs other bytes) and a post-quantum .minisig2 (unless signed or
     signed_pq is False; bad_signature_pq signs other bytes). update_signing_key.pub
     and update_signing_key_pq.pub give the regression player those signers' public
     keys (unless player_key is False: a build with no keys; player_key_pq False
     leaves out the second, which the player treats the same way)."""
+    import gzip
     import io
+    import tarfile
     import zipfile
 
     # The release file a player on this host takes (update_check.h, nk_update_asset_name):
-    # the Windows ZIP on Windows, the Linux archive on Linux. Only Windows unpacks it (Linux
-    # downloads and checks it, #5102), so its bytes are the ZIP's on every host.
-    platform_file = "windows-x64.zip" if sys.platform == "win32" else "linux-x64.tar.gz"
+    # the Windows ZIP on Windows, the Linux archive on Linux.
+    windows = sys.platform == "win32"
+    platform_file = "windows-x64.zip" if windows else "linux-x64.tar.gz"
     name = f"nakagawa-recomp-{version}-{platform_file}"
-    files = {"bin/nakagawa_player.exe": b"synthetic player\n", "START HERE.txt": b"synthetic\n"}
+    player = "bin/nakagawa_player.exe" if windows else "bin/nakagawa_player"
+    files = {player: b"synthetic player\n", "START HERE.txt": b"synthetic\n"}
     listed = dict(files)
     if missing_file:
-        listed["bin/SDL3.dll"] = b"listed but left out of the ZIP\n"
+        listed["bin/SDL3.dll" if windows else "bin/libSDL3.so.0"] = b"listed but left out\n"
     sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {path}\n" for path, data in listed.items())
+    entries = [*files.items(), ("SHA256SUMS.txt", sums.encode("ascii"))]
     archive = io.BytesIO()
-    with zipfile.ZipFile(archive, "w") as package:
-        for path, data in [*files.items(), ("SHA256SUMS.txt", sums.encode("ascii"))]:
-            package.writestr(zipfile.ZipInfo(path, date_time=(2026, 11, 4, 12, 0, 0)), data)
-    data = archive.getvalue()
+    if windows:
+        with zipfile.ZipFile(archive, "w") as package:
+            for path, data in entries:
+                package.writestr(zipfile.ZipInfo(path, date_time=(2026, 11, 4, 12, 0, 0)), data)
+        data = archive.getvalue()
+    else:
+        # tools/stage_install.py's layout: every entry under one folder named after the
+        # archive, each folder with its own entry, the player a program; gzip with no name
+        # or time in its header.
+        top = name.removesuffix(".tar.gz")
+        with tarfile.TarFile(fileobj=archive, mode="w", format=tarfile.PAX_FORMAT) as package:
+            for folder_name in (top, f"{top}/bin"):
+                info = tarfile.TarInfo(folder_name)
+                info.type, info.mode, info.mtime = tarfile.DIRTYPE, 0o755, 1793793600
+                package.addfile(info)
+            for path, data in entries:
+                info = tarfile.TarInfo(f"{top}/{path}")
+                info.size, info.mtime = len(data), 1793793600
+                info.mode = 0o755 if path == player else 0o644
+                package.addfile(info, io.BytesIO(data))
+        data = gzip.compress(archive.getvalue(), mtime=0)
     (folder / name).write_bytes(data)
     digest = "0" * 64 if wrong_checksum else hashlib.sha256(data).hexdigest()
     checksum = f"{digest}  {name}".encode("ascii") + b"\r\n"
@@ -9214,18 +9237,21 @@ class NativePlayerUiTests(unittest.TestCase):
         Install unpacks into a new folder. Each step is waited for by its phase: a
         fixed wait once ended before the install did on a busy runner (CI run
         42312214991). The slow link (600 ms per download request, so the download
-        outlasts the 1.5 s the old script gave it) keeps the script honest."""
-        events = self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}",)
-        if sys.platform == "win32":
-            events += ("KEY_RETURN", f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}")
-        else:
-            events += ("WAIT_MS=300",)
+        outlasts the 1.5 s the old script gave it) keeps the script honest. On Linux the
+        same steps unpack the Linux archive with the system's tar (#5102): its one folder
+        becomes the new version's, the player still a program."""
+        # The page draws the downloaded text before Install is pressed (WAIT_MS), as in
+        # test_update_page_names_the_data_of_each_kind_of_copy, so the run reports it.
+        events = self.UPDATE_TO_DOWNLOAD + (
+            f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=300", "KEY_RETURN",
+            f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=300")
         run, steps, requests = self.update_run(
             "updates", events, {}, env_extra={"NK_UI_TEST_UPDATE_REQUEST_DELAY_MS": "600"})
         names = [step["update"] for step in steps]
         self.assertEqual(steps[0]["newest"], f"v{UPDATE_NEWER_VERSION}")
         self.assertIn("available", names)
         self.assertEqual(requests[0], UPDATE_RELEASES_URL)
+        self.assertEqual(names, ["available", "downloaded", "installed"], steps)
         release_file = f"v{UPDATE_NEWER_VERSION}/{UPDATE_PLATFORM_FILE}"
         self.assertEqual(
             requests[1:],
@@ -9234,37 +9260,27 @@ class NativePlayerUiTests(unittest.TestCase):
              UPDATE_DOWNLOAD_PREFIX + release_file + ".sha256.minisig2",
              UPDATE_DOWNLOAD_PREFIX + release_file],
             "the checksum file and its two signatures first, then the release file, each once")
-        if sys.platform != "win32":
-            # Linux (#5102): Download works and Install is not built yet. The checked file is
-            # kept, and the page's next step is its folder: no Install button, and no text
-            # written for the Windows ZIP.
-            self.assertEqual(names, ["available", "downloaded"], steps)
-            downloaded = steps[-1]
-            self.assertEqual(re.split(r"[\\/]", downloaded["zip"])[-2:],
-                             ["downloads", UPDATE_PLATFORM_FILE], downloaded)
-            self.assertEqual(downloaded["install"], "none")
-            text = self.update_texts(run["stdout"])["downloaded"]
-            self.assertIn("OPEN FOLDER", text)
-            self.assertIn("Unpack it", text)
-            for word in ("INSTALL", "Install", "Windows", "ZIP", ".exe"):
-                self.assertNotIn(word, text)
-            frames = run["frames"]
-            assert isinstance(frames, list)
-            self.assertEqual(frames[-1]["view"], "updates")
-            self.assertEqual(frames[-1]["next_focus"], str(0x4526), "Open folder has the focus")
-            return
-        self.assertEqual(names, ["available", "downloaded", "installed"], steps)
         installed = steps[-1]
         # The player writes its own separator, not the one of the Python running this test
         # (MSYS2's python has os.sep "/" on Windows), so compare the path's last components.
         self.assertEqual(
             re.split(r"[\\/]", installed["zip"])[-4:],
-            ["Nakagawa", "data", "downloads", f"nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip"],
+            ["Nakagawa", "data", "downloads", UPDATE_PLATFORM_FILE],
             installed)
-        self.assertTrue(installed["install"].endswith(f"nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64"), installed)
+        stem = UPDATE_PLATFORM_FILE.removesuffix(".zip").removesuffix(".tar.gz")
+        self.assertTrue(installed["install"].endswith(stem), installed)
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "updates")
+        if sys.platform != "win32":
+            # The Linux words: Install is experimental there, and the new version starts
+            # from bin/nakagawa_player; nothing names Windows or an .exe.
+            texts = self.update_texts(run["stdout"])
+            self.assertIn("experimental", texts["downloaded"])
+            self.assertIn("bin/nakagawa_player", texts["installed"])
+            for text in (texts["downloaded"], texts["installed"]):
+                for word in ("Windows", ".exe", "ZIP"):
+                    self.assertNotIn(word, text)
 
     @staticmethod
     def update_texts(stdout: str) -> dict[str, str]:
@@ -9295,9 +9311,10 @@ class NativePlayerUiTests(unittest.TestCase):
         as shown reads back, through the parser the player starts with (CommandLineToArgvW),
         as that folder. Failing-before: each of the three said otherwise."""
         if sys.platform != "win32":
-            self.skipTest("Install runs on Windows only; elsewhere the page offers the "
-                          "downloaded file's folder (test_update_check_finds_downloads_and_"
-                          "installs_a_newer_release checks that)")
+            self.skipTest("the cases read the option back with Windows' own command-line "
+                          "parser (CommandLineToArgvW); the Linux finished texts are checked "
+                          "by test_update_check_finds_downloads_and_installs_a_newer_release "
+                          "and test_player_screens.c")
         events = self.UPDATE_TO_DOWNLOAD + (
             f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=300", "KEY_RETURN",
             f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=300")
@@ -9637,8 +9654,6 @@ class NativePlayerUiTests(unittest.TestCase):
                     run["stdout"])
 
     def test_update_install_that_loses_a_listed_file_is_refused(self) -> None:
-        if sys.platform != "win32":
-            self.skipTest("the update install runs on Windows only")
         _, steps, _ = self.update_run(
             "updates",
             self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}",
@@ -15453,6 +15468,9 @@ class PlayerUiStringSourceTests(unittest.TestCase):
         '"%s.partial"',
         '"%.*s%cSTART HERE.txt"', '"%.*s%cunins000.exe"', '"%s\\\\SHA256SUMS.txt"', '"SHA256SUMS.txt"',
         '"%s\\\\tar.exe"', '"%s\\\\bin\\\\nakagawa_player.exe"', '"bin\\\\nakagawa_player.exe"',
+        # The Linux archive's release folder and player (#5102).
+        '"%.*s%cSHA256SUMS.txt"', '"%s/SHA256SUMS.txt"', '"%s/bin/nakagawa_player"',
+        '"bin/nakagawa_player"',
         '"nakagawa-update"', '"github.com"',
     })
     # These strings are protocol names, paths, units or proper names. Keep the
@@ -15575,7 +15593,17 @@ class PlayerUiStringSourceTests(unittest.TestCase):
                 return token in cls.UPDATE_CHECK_FILE_NAMES
             if call == "fputs":
                 return token == '"Nakagawa is unpacking an update here.\\n"'
-            return token in {'"https://"', '"-xf"', '"-C"'} and call == ""
+            if call == "fdopen":
+                return token in {'"rb"', '"w+b"'}
+            if call == "memfd_create":
+                return token == '"nakagawa-update"'
+            if call == "" and token == '"PATH=/usr/bin:/bin"':
+                return re.search(r"\bunpack_environment\[\]\s*=\s*\{\s*$", before) is not None
+            if call == "" and token == '"/proc/self/fd/0"':
+                return re.search(r"\bunpack_archive\s*=\s*$", before) is not None
+            # The system's tar by its fixed paths on Linux and its options (#5102) are data as well.
+            return token in {'"https://"', '"-xf"', '"-C"', '"/usr/bin/tar"', '"/bin/tar"',
+                             '"--no-same-owner"', '"--no-same-permissions"'} and call == ""
         if path == "src/rt/overlay/overlay_dev.c":
             # The GE's texture format mnemonics and a hexadecimal guest address, shown verbatim.
             return ((token in cls.OVERLAY_GE_FORMATS and re.fullmatch(r'\s*(?:"\w+",\s*)*', before) is not None)
@@ -15677,6 +15705,19 @@ class PlayerUiStringSourceTests(unittest.TestCase):
         self.assertEqual([p.split(":")[1] for p in problems], ["1", "4", "5", "6", "7", "9"])
         # Another file gets no update-check exemptions.
         self.assertEqual(len(self.problems("src/player/ui/scr_future.c", source)), 12)
+
+    def test_guard_checks_unpack_configuration_in_its_source_context(self) -> None:
+        source = (
+            'FILE *archive = fdopen(fd, "rb");\n'
+            'FILE *snapshot = fdopen(fd, "w+b");\n'
+            'fd = memfd_create("nakagawa-update", flags);\n'
+            'const char *const unpack_environment[] = { "PATH=/usr/bin:/bin", NULL };\n'
+            'unpack_archive = "/proc/self/fd/0";\n'
+            'set_error(error, "UPDATE_UNPACK_FAILED", title, "PATH=/usr/bin:/bin");\n'
+            'set_error(error, "UPDATE_UNPACK_FAILED", title, "/proc/self/fd/0");\n'
+        )
+        problems = self.problems(self.UPDATE_CHECK_SOURCE, source)
+        self.assertEqual([p.split(":")[1] for p in problems], ["6", "7"])
 
     def test_guard_finds_overlay_copy_and_keeps_its_data(self) -> None:
         source = (

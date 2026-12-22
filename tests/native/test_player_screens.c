@@ -20556,10 +20556,13 @@ static size_t test_display_home(const char *in, char *out, size_t out_size) {
     return used;
 }
 
+/* The host the next Updates page is drawn for (#5102): Windows unless a test says. */
+static NkHostKind g_update_page_host = NK_HOST_WINDOWS;
+
 /* One Settings > Updates frame at `step`, with the folder or error message given,
    drawn by a context that applies test_display_home. data_folder and portable say
    where this copy keeps its data when a new version would not find it (#4583). */
-/* A host with Download and no Install (Linux, #5102): the model of the next page drawn. */
+/* A host with Download and no Install (#5102): the model of the next page drawn. */
 static bool g_update_page_download_only;
 
 static bool dump_update_page_data(PlayerUiUpdateStep step, const char *folder, const char *message,
@@ -20578,6 +20581,7 @@ static bool dump_update_page_data(PlayerUiUpdateStep step, const char *folder, c
     set_test_viewport(ui, 1280, 800);
     memset(&settings, 0, sizeof(settings));
     settings.page = PLAYER_UI_SETTINGS_PAGE_UPDATES;
+    settings.host = g_update_page_host;
     settings.current_version = "0.0.5";
     settings.update_step = step;
     settings.update_version = "0.0.6";
@@ -20611,6 +20615,59 @@ static bool dump_update_page_data(PlayerUiUpdateStep step, const char *folder, c
 static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const char *message,
                              char *dump, size_t cap) {
     return dump_update_page_data(step, folder, message, NULL, false, dump, cap);
+}
+
+/* #5102: on Linux the downloaded update says Install is experimental there, and the
+   finished texts name the Linux player, bin/nakagawa_player, for a per-user copy, a portable
+   copy and a --user-data-root copy alike; nothing names Windows, the ZIP or an .exe. On
+   Windows the texts are unchanged. Failing-before: every host was told to start
+   bin\nakagawa_player.exe. */
+static void test_update_page_linux_words(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char folder[] = "/srv/games/nakagawa-recomp-0.0.6-linux-x64";
+    static const char data[] = "/srv/games/nakagawa-recomp-0.0.5-linux-x64/bin/data";
+    static const char root[] = "/srv/NakagawaData";
+    static const char *const windows_words[] = { "Windows", ".exe", "ZIP", "tar.exe" };
+    struct {
+        PlayerUiUpdateStep step;
+        const char *data;
+        bool portable;
+        const char *needs;
+    } cases[] = {
+        { PLAYER_UI_UPDATE_DOWNLOADED, NULL, false, "experimental" },
+        { PLAYER_UI_UPDATE_INSTALLED, NULL, false, "carry" },
+        { PLAYER_UI_UPDATE_INSTALLED, data, true, "portable.txt" },
+        { PLAYER_UI_UPDATE_INSTALLED, root, false, "--user-data-root" },
+    };
+    g_update_page_host = NK_HOST_LINUX;
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        bool ok = dump_update_page_data(cases[i].step, folder, NULL, cases[i].data,
+                                        cases[i].portable, dump, sizeof(dump)) &&
+                  strstr(dump, cases[i].needs) != NULL;
+        for (size_t w = 0u; ok && w < sizeof(windows_words) / sizeof(windows_words[0]); ++w) {
+            ok = strstr(dump, windows_words[w]) == NULL;
+        }
+        if (cases[i].step == PLAYER_UI_UPDATE_INSTALLED) {
+            ok = ok && strstr(dump, "bin/nakagawa_player") != NULL;
+        } else {
+            ok = ok && strstr(dump, "\"INSTALL\"") != NULL && strstr(dump, "stays") != NULL;
+        }
+        CHECK(ok, "Linux: the Updates page names the Linux player and says Install is experimental");
+    }
+    g_update_page_host = NK_HOST_WINDOWS;
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, NULL, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "nakagawa_player.exe") != NULL &&
+              strstr(dump, "bin/nakagawa_player") == NULL,
+          "Windows: the finished text still names bin\\nakagawa_player.exe");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "nakagawa_player.exe") != NULL && strstr(dump, root) != NULL,
+          "Windows: the --user-data-root text names the player before the option");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, NULL, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "experimental") == NULL && strstr(dump, "Install unpacks") != NULL,
+          "Windows: the downloaded text is unchanged");
 }
 
 /* #4583: a portable copy keeps its data in bin\data beside it, and a copy started with
@@ -20744,7 +20801,7 @@ static void test_update_page_shows_a_long_data_folder_whole(void) {
     }
 }
 
-/* #5102: where Download works and Install is not built (Linux), the page offers the
+/* #5102: where Download works and Install is not built, the page offers the
    download, then the folder that holds the checked file, and never Install: no Install
    button, no step that needs one, and nothing that names Windows, a ZIP or an .exe.
    Failing-before: the page had one text for every host, so a downloaded update offered
@@ -21576,6 +21633,7 @@ int main(int argc, char **argv) {
     test_update_page_without_install();
     test_update_page_shows_a_long_data_folder_whole();
     test_wizard_refused_pick_is_not_chosen();
+    test_update_page_linux_words();
     test_add_to_steam_dialog();
     test_build_for_android_dialog();
     test_android_ready_card_deep_path_and_widths();
