@@ -24,9 +24,9 @@ import java.util.regex.Pattern;
  * bare name (nk_title_showcase-scene-v1) or by its path in the native library folder, or one the
  * player built on this device, named by its absolute path in the app's files folder, where
  * package builds write. Any other name is refused, so a launch never loads a library from
- * anywhere else. Paths are compared after symbolic links and ".." are resolved. It also names
- * the variables, files and arguments a launch may pass (#5129), and writes a status file as the
- * title shim does.
+ * anywhere else. Paths are compared as real paths, after symbolic links and ".." are resolved,
+ * on every JVM (#5306). It also names the variables, files and arguments a launch may pass
+ * (#5129), and writes a status file as the title shim does.
  *
  * <p>Plain Java with no Android classes, so tools/test_android_build.py runs it on the host.
  */
@@ -65,7 +65,7 @@ final class TitleLibrary {
 
     /** A library TitleActivity may load. */
     static final class Choice {
-        /** Its canonical path, which SDL passes to dlopen(). */
+        /** Its real path, which SDL passes to dlopen(). */
         final String path;
         /** Its System.loadLibrary() name when the APK ships it, else "". */
         final String bundledName;
@@ -83,20 +83,20 @@ final class TitleLibrary {
     static Choice resolve(String library, String nativeLibraryDir, String filesDir) {
         if (library == null || library.isEmpty() || library.indexOf('\0') >= 0) return null;
         try {
-            File libDir = new File(nativeLibraryDir).getCanonicalFile();
+            File libDir = real(new File(nativeLibraryDir));
             if (library.indexOf('/') < 0 && library.indexOf(File.separatorChar) < 0) {
                 String name = library;
                 if (name.startsWith("lib")) name = name.substring(3);
                 if (name.endsWith(".so")) name = name.substring(0, name.length() - 3);
                 if (name.isEmpty()) return null;
-                return bundled(new File(libDir, "lib" + name + ".so").getCanonicalFile(), libDir);
+                return bundled(real(new File(libDir, "lib" + name + ".so")), libDir);
             }
             if (!new File(library).isAbsolute()) return null;
-            File file = new File(library).getCanonicalFile();
+            File file = real(new File(library));
             if (!file.isFile() || !file.getName().endsWith(".so")) return null;
             if (libDir.equals(file.getParentFile())) return bundled(file, libDir);
             return inFolder(file.getPath(), ANY_NAME, filesDir, true) ? new Choice(file.getPath(), "") : null;
-        } catch (IOException | SecurityException e) {
+        } catch (IOException | SecurityException | InvalidPathException e) {
             return null;
         }
     }
@@ -186,6 +186,15 @@ final class TitleLibrary {
     }
 
     /**
+     * {@code file} with every symbolic link and ".." resolved. A Windows JVM's canonical form of a
+     * File keeps links as they are, so the host tests would not check what Android does (#5306).
+     * A file that does not exist cannot be resolved and throws, so it is refused.
+     */
+    private static File real(File file) throws IOException {
+        return file.toPath().toRealPath().toFile();
+    }
+
+    /**
      * {@code path} when it names one of the launcher's status files for a title launch,
      * title-launch-[pid]-[serial].[suffix] directly in {@code cacheDir} (android_launch_file in
      * src/core/nk_platform_posix.c), else null. The title process records these files by
@@ -218,15 +227,15 @@ final class TitleLibrary {
         File file = new File(path);
         if (!file.isAbsolute() || !name.matcher(file.getName()).matches()) return false;
         try {
-            File root = new File(folder).getCanonicalFile();
-            File parent = (nested ? file.getCanonicalFile() : file).getParentFile();
+            File root = real(new File(folder));
+            File parent = (nested ? real(file) : file).getParentFile();
             if (parent == null) return false;
-            if (!nested) return parent.getCanonicalFile().equals(root);
+            if (!nested) return real(parent).equals(root);
             for (; parent != null; parent = parent.getParentFile()) {
                 if (parent.equals(root)) return true;
             }
             return false;
-        } catch (IOException | SecurityException e) {
+        } catch (IOException | SecurityException | InvalidPathException e) {
             return false;
         }
     }

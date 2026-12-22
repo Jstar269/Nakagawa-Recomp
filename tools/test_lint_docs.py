@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import PurePosixPath
+from typing import ClassVar
 from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -2057,6 +2058,52 @@ class TestPlayerExitCodeGuide(unittest.TestCase):
         self.assertEqual(listed, [str(code) for code, _ in table])
 
 
+class TestAccessibilityInputGuide(unittest.TestCase):
+    guide_input: ClassVar[str]
+    launcher: ClassVar[str]
+    sdl_input: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        guide = (ROOT / "ACCESSIBILITY.md").read_text(encoding="utf-8")
+        cls.guide_input = " ".join(guide.split("### Input\n", 1)[1].split("\n### ", 1)[0].split())
+        cls.launcher = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        cls.sdl_input = (ROOT / "src/ui/nk_ui_sdl_input.c").read_text(encoding="utf-8")
+
+    def test_keyboard_back_and_its_exceptions(self) -> None:
+        self.assertRegex(self.sdl_input, r"case SDLK_ESCAPE:\s+case SDLK_BACKSPACE: button = NK_UI_BTN_BACK;")
+        back = self.launcher.split("static const SDL_Event *player_back_as_escape(", 1)[1].split("\n}", 1)[0]
+        for guard in ("event->key.key == SDLK_BACKSPACE", "!player_ui_nk_find_open(next_ui)",
+                      "!player_ui_nk_nickname_open(next_ui)", "VIEW_CONTROLLER_SETTINGS",
+                      "INPUT_DEVICE_KEYBOARD", "input_settings_is_capturing(&app->input_settings)"):
+            self.assertIn(guard, back)
+        self.assertIn("escape->key.key = SDLK_ESCAPE;", back)
+        self.assertIn("Esc is Back", self.guide_input)
+        self.assertIn(
+            "Backspace also goes back, except while typing text or choosing a new key in *Settings > Controls*.",
+            self.guide_input,
+        )
+
+    def test_arrow_and_dpad_restore_focus_after_touch(self) -> None:
+        for direction in ("UP", "DOWN", "LEFT", "RIGHT"):
+            for key in (f"SDLK_{direction}", f"SDL_GAMEPAD_BUTTON_DPAD_{direction}"):
+                self.assertIn(f"case {key}: button = NK_UI_BTN_{direction};", self.sdl_input)
+        state = (ROOT / "src/ui/nk_ui_input.c").read_text(encoding="utf-8")
+        note_device = state.split("static size_t nk_ui_input_note_device", 1)[1].split("\n}", 1)[0]
+        self.assertIn("input->touch = false;", note_device)
+        self.assertIn("After a tap, the launcher hides the focus ring", self.guide_input)
+        self.assertIn("Press an arrow key on its own or a direction on the D-pad to show the ring again.",
+                      self.guide_input)
+
+    def test_controller_developer_log_shortcut(self) -> None:
+        self.assertRegex(self.launcher,
+                         r"SDL_GAMEPAD_BUTTON_BACK\) \{\s+s_pad_select_held = true;")
+        self.assertRegex(self.launcher,
+                         r"SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER &&\s+s_pad_select_held && app->settings.developer_mode")
+        self.assertIn("With Developer mode on, hold Select and press the right shoulder button to open or close "
+                      "the developer log.", self.guide_input)
+
+
 class TestReleaseCutPageChecklist(unittest.TestCase):
     def test_the_release_checklist_names_every_page_that_names_the_latest_release(self) -> None:
         recipe = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
@@ -2065,7 +2112,11 @@ class TestReleaseCutPageChecklist(unittest.TestCase):
         section = recipe.split(heading, 1)[1].split("\n### ", 1)[0]
         pages = (
             "docs/FIRST_GAME.md",
+            "README.md",
+            "ACCESSIBILITY.md",
             "docs/README.md",
+            "docs/SETUP.md",
+            "docs/YOUR_OWN_GAMES.md",
             "docs/index.html",
             "SECURITY.md",
             ".github/ISSUE_TEMPLATE/bug_report.yml",
@@ -2078,7 +2129,23 @@ class TestReleaseCutPageChecklist(unittest.TestCase):
         )
         for page in pages:
             with self.subTest(page=page):
-                self.assertIn(page, section)
+                self.assertIn(f"`{page}`", section)
+                # A renamed or removed page would still pass on its name alone (#5066).
+                self.assertTrue((ROOT / page).is_file(), f"{page} is not a file")
+
+    def test_every_which_version_banner_page_is_on_the_checklist(self) -> None:
+        """The "Which version is this?" banner names an example release tag, so every page that
+        carries it changes in the release commit (#5066)."""
+        recipe = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
+        section = recipe.split("### Release-cut page checklist", 1)[1].split("\n### ", 1)[0]
+        banner = "> **Which version is this?**"
+        pages = sorted(path.relative_to(ROOT).as_posix()
+                       for path in [ROOT / "README.md", *(ROOT / "docs").glob("*.md")]
+                       if banner in path.read_text(encoding="utf-8"))
+        self.assertIn("docs/README.md", pages)
+        for page in pages:
+            with self.subTest(page=page):
+                self.assertIn(f"`{page}`", section)
 
 
 class TestMainGuard(unittest.TestCase):

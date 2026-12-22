@@ -162,7 +162,7 @@ static const char *stage_default_error(NkResult result) {
         case NK_ERROR_PERMISSION:
             return "[STAGE_PERMISSION] Permission was denied while staging the ISO.";
         case NK_ERROR_CANCELLED:
-            return "[STAGE_CANCELLED] Asset staging was cancelled; the title was not added.";
+            return "[STAGE_CANCELLED] Asset staging was canceled; the title was not added.";
         case NK_ERROR_ALREADY_EXISTS:
             return "[STAGE_ALREADY_EXISTS] A staging folder already exists; retry after cleanup.";
         case NK_ERROR_INVALID_XB:
@@ -181,12 +181,12 @@ static const char *stage_default_error(NkResult result) {
    name before it is looked up or opened (#3337). */
 static const char k_stage_device_path_message[] =
     "[DISC_PATH_IS_DEVICE] This game's disc image path names a Windows device, not a file, "
-    "so its files were not set up. Add the disc again from its .iso file.";
+    "so its files were not set up. Add the disc again from its disc image.";
 
 static bool stage_cancelled(PlayerStageContext *context) {
     if (!context || !context->callbacks.is_cancelled) return false;
     if (!context->callbacks.is_cancelled(context->callbacks.userdata)) return false;
-    stage_error(context, NK_ERROR_CANCELLED, "Asset staging was cancelled.");
+    stage_error(context, NK_ERROR_CANCELLED, "Asset staging was canceled.");
     return true;
 }
 
@@ -1204,7 +1204,7 @@ static bool stage_record_matches(const char *tree, const char *identity,
 const char *player_stage_extraction_text(NkHostKind host, NkResult result) {
     switch (result) {
         case NK_ERROR_CANCELLED:
-            return "[STAGE_CANCELLED] Setup was cancelled before the game's files were in place, so nothing was added. Start setup again whenever you are ready.";
+            return "[STAGE_CANCELLED] Setup was canceled before the game's files were in place, so nothing was added. Start setup again whenever you are ready.";
         case NK_ERROR_FILE_NOT_FOUND:
             return "[STAGE_REQUIRED_FILE_MISSING] The disc image or the game program on it could not be found. Check that the disc image file is still there and complete, then try again.";
         case NK_ERROR_INVALID_ISO:
@@ -1583,7 +1583,7 @@ static bool stage_import_document_filename(const char *uri, const char *display_
         }
     }
     char *decoded = (char *)malloc(raw_len + 1);
-    if (!decoded) return stage_import_refuse(error, error_size, "Out of memory reading the picked file name.");
+    if (!decoded) return stage_import_refuse(error, error_size, "Not enough memory to read the file name.");
     size_t used = 0;
     for (size_t i = 0; i < raw_len; ++i) {
         char ch = raw[i];
@@ -1602,7 +1602,7 @@ static bool stage_import_document_filename(const char *uri, const char *display_
     decoded[used] = '\0';
     if (!nk_json_validate_utf8((const uint8_t *)decoded, used)) {
         free(decoded);
-        return stage_import_refuse(error, error_size, "The picked file name contains invalid UTF-8.");
+        return stage_import_refuse(error, error_size, "The file name has characters Nakagawa can't read.");
     }
 
     size_t clean = 0;
@@ -1633,7 +1633,7 @@ static bool stage_import_document_filename(const char *uri, const char *display_
     free(decoded);
     if (stage_import_filename_safe(out_name)) return true;
     out_name[0] = '\0';
-    return stage_import_refuse(error, error_size, "The picked file name is too long to import.");
+    return stage_import_refuse(error, error_size, "The file name is too long to import.");
 }
 
 bool player_stage_content_uri_filename(const char *uri, const char *fallback_name,
@@ -1822,7 +1822,7 @@ static bool stage_import_copy(PlayerStageReadFn read_fn, void *read_ctx,
         }
     }
     free(buf);
-    if (stage_import_cancelled(options)) failure = "Import cancelled.";
+    if (stage_import_cancelled(options)) failure = "Import canceled.";
     if (failure) {
         (void)nk_remove_utf8(tmp_path);
         return stage_import_refuse(error, error_size, failure);
@@ -2155,7 +2155,7 @@ bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_c
         copied = stage_import_copy(read_fn, read_ctx, options, temp, record.sha, &record.bytes,
                                    error, error_size);
     }
-    if (copied && stage_import_cancelled(options)) failure = "Import cancelled.";
+    if (copied && stage_import_cancelled(options)) failure = "Import canceled.";
     if (copied && !failure && options->keep_digest) {
         snprintf(record.name, sizeof(record.name), "%s", filename);
         nk_platform_file_change_identity(temp, NULL, &record.volume, &record.file_id);
@@ -2175,7 +2175,7 @@ bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_c
     bool consumed = true;
     if (promoted && !failure && options->consume) {
         if (stage_import_cancelled(options)) {
-            failure = "Import cancelled.";
+            failure = "Import canceled.";
         } else {
             consumed = options->consume(options->callback_ctx, final, filename, error, error_size);
             bool removed = nk_remove_utf8(final) == 0;

@@ -68,6 +68,26 @@ static void nk_tb_set_env(const char *key, const char *value) {
 #endif
 }
 
+/* With NK_TEST_WRAP_KILL the link wraps kill (-Wl,--wrap=kill: PACKAGE_BUILDER_WRAP_KILL in
+ * the Makefile, and CMake where the linker has --wrap), so a test can have the host refuse
+ * the terminate's SIGTERM to one process group with EPERM, as a sandbox or a host policy
+ * does (#4613). Every other signal, the child's own included, goes to the real kill. */
+#if defined(NK_TEST_WRAP_KILL) && !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
+int __real_kill(pid_t pid, int sig);
+int __wrap_kill(pid_t pid, int sig);
+static pid_t s_kill_refuse_term_group = 0;
+static int s_kill_refused = 0;
+int __wrap_kill(pid_t pid, int sig) {
+    if (s_kill_refuse_term_group > 0 && pid == -s_kill_refuse_term_group && sig == SIGTERM) {
+        s_kill_refused++;
+        errno = EPERM;
+        return -1;
+    }
+    return __real_kill(pid, sig);
+}
+#define NK_TB_HAS_KILL_WRAP 1
+#endif
+
 static void test_progress_line_parsing(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest 1: progress JSON parsing\n");
     PackageProgressEvent ev;
@@ -595,7 +615,7 @@ static void test_event_names_are_read_whole(void) {
          "[compile] PASS: Needs attention"},
         {"{\"stage\":\"compile\",\"status\":\"PASS\",\"message\":\"Kept\\u0000 cut\"}",
          PACKAGE_BUILD_STAGE_COMPILE, PACKAGE_PROGRESS_STATUS_PASS, PACKAGE_BUILD_LINE_PASSED,
-         "[compile] PASS: Kept"},
+         "[compile] PASS: Kept\xE2\x80\xA6"},
         {"{\"stage\":\"compile\",\"status\":\"PASS\",\"message\":\"\\\\u0000 is text\"}",
          PACKAGE_BUILD_STAGE_COMPILE, PACKAGE_PROGRESS_STATUS_PASS, PACKAGE_BUILD_LINE_PASSED,
          "[compile] PASS: \\u0000 is text"},
@@ -647,6 +667,61 @@ static void test_event_names_are_read_whole(void) {
     }
 }
 
+/* #4876: nk_json ends a string at a decoded NUL, so a FAIL message "START\u0000TAIL" gave the
+ * reason "START" and the line "[compile] FAIL: START" with nothing to show the rest was gone.
+ * A message that held a NUL now ends in the "…" of a cut text, in the reason and the line;
+ * one that fills its field keeps the mark inside it, between characters. */
+static void test_message_cut_at_a_nul_is_marked(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest 3d2: a message cut at a NUL is marked as cut\n");
+    static const char fail[] =
+        "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"START\\u0000TAIL\"}";
+    PackageProgressEvent event;
+    PackageBuildSession session;
+    const char *sentence = NULL;
+    package_builder_init_session(&session, "TEST00001", "Cut Test");
+    assert(package_builder_parse_progress_line(fail, sizeof(fail) - 1u, &event));
+    assert(event.stage_enum == PACKAGE_BUILD_STAGE_COMPILE);
+    assert(event.status_enum == PACKAGE_PROGRESS_STATUS_FAIL);
+    package_builder_apply_event(&session, &event);
+    assert(session.is_failed);
+    if (strcmp(session.failure_boundary, "START\xE2\x80\xA6") != 0) {
+        fprintf(stderr, "reason: %s\n", session.failure_boundary);
+    }
+    assert(strcmp(session.failure_boundary, "START\xE2\x80\xA6") == 0);
+    assert(strcmp(package_builder_get_output_line(&session, 0),
+                  "[compile] FAIL: START\xE2\x80\xA6") == 0);
+    assert(package_builder_get_output_mark(&session, 0, &sentence) == PACKAGE_BUILD_LINE_FAILED);
+
+    /* The build tools' own failure reads its message the same way. */
+    static const char install[] = "{\"event\":\"install-failed\",\"code\":\"FETCH_FAILED\","
+                                  "\"message\":\"Download stopped\\u0000 at 40%\"}";
+    assert(package_builder_parse_progress_line(install, sizeof(install) - 1u, &event));
+    assert(strcmp(event.message, "Download stopped\xE2\x80\xA6") == 0);
+
+    /* No NUL, no mark; a NUL in another field marks nothing in the message. */
+    static const char plain[] = "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"START\","
+                                "\"notice\":\"a\\u0000b\"}";
+    assert(package_builder_parse_progress_line(plain, sizeof(plain) - 1u, &event));
+    assert(strcmp(event.message, "START") == 0);
+
+    /* A message that fills its field before the NUL: the mark replaces its last characters,
+       never half of one. */
+    static char full[PACKAGE_BUILD_MESSAGE_LEN + 128];
+    size_t used = (size_t)snprintf(full, sizeof(full),
+                                   "{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"x");
+    for (size_t i = 0; i < (PACKAGE_BUILD_MESSAGE_LEN - 3u) / 2u; ++i) {
+        memcpy(full + used, "\xC3\xA9", 2u); /* e-acute */
+        used += 2u;
+    }
+    used += (size_t)snprintf(full + used, sizeof(full) - used, "\\u0000TAIL\"}");
+    assert(used < sizeof(full));
+    assert(package_builder_parse_progress_line(full, used, &event));
+    size_t len = strlen(event.message);
+    assert(len < sizeof(event.message) && len > sizeof(event.message) - 8u);
+    assert(memcmp(event.message + len - 3u, "\xE2\x80\xA6", 3u) == 0);
+    assert(whole_utf8(event.message));
+}
+
 /* The review of 93d9ed634 (#4530 round 3): any event that carried a part count was taken for a
  * count update and left out of the output lines, so a warning or a failure with counters
  * disappeared from the log the Build screen shows. Counts come on nk_cli.py's RUNNING compile
@@ -683,6 +758,19 @@ static void test_counted_warning_stays_in_the_log(void) {
     assert(package_builder_get_output_mark(&session, 1, &sentence) == PACKAGE_BUILD_LINE_FAILED);
     assert(sentence != NULL && strcmp(sentence, "Stopped TAIL") == 0);
     assert(session.is_failed && strcmp(session.failure_boundary, "Stopped TAIL") == 0);
+
+    /* #4876: only the compile stage's own RUNNING count stays out of the log. A counted
+       RUNNING line of a stage the parser does not name is shown as it is written. */
+    static const char future[] = "{\"stage\":\"future\",\"status\":\"RUNNING\","
+                                 "\"message\":\"Needs attention TAIL\",\"completed\":1,\"total\":2}";
+    package_builder_init_session(&session, "TEST00001", "Count Test");
+    assert(package_builder_parse_progress_line(future, sizeof(future) - 1u, &event));
+    assert(event.parts_total == 2 && event.status_enum == PACKAGE_PROGRESS_STATUS_RUNNING);
+    package_builder_apply_event(&session, &event);
+    assert(session.output_line_count == 1);
+    assert(strcmp(package_builder_get_output_line(&session, 0),
+                  "[future] RUNNING: Needs attention TAIL") == 0);
+    assert(package_builder_get_output_mark(&session, 0, &sentence) == PACKAGE_BUILD_LINE_RAW);
 }
 
 static void test_python_and_cli_discovery(void) {
@@ -744,7 +832,7 @@ static void test_session_cancellation(void) {
     assert(session.is_cancelled);
     assert(session.current_stage == PACKAGE_BUILD_STAGE_CANCELLED);
     assert(strcmp(session.current_stage_name, "cancelled") == 0);
-    assert(strcmp(session.current_message, "Build cancelled.") == 0);
+    assert(strcmp(session.current_message, "Build canceled.") == 0);
 
     /* #4202: a child that has reported its failure still runs until it ends; neither its
        later events nor Cancel move the failed stage, which the card (a preflight refusal
@@ -2716,6 +2804,60 @@ static void test_prereq_package_record_required(void) {
     assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_UNCHECKED);
     assert(tools_problem_says("GCC version 16.2.0rc1-6"));
 
+    /* #5224: a record with sizes finds a file cut short, which the presence check passes,
+       and offers the download; the size of a program a build runs can come from another
+       tool's record, as binutils and make keep theirs. A record without sizes checks as
+       before. On disk: helper.dll "helper", COPYING "notice", each program "program". */
+    const char *sized =
+        "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[],"
+        "\"file_sizes\":{\"msys64/ucrt64/bin/mingw32-make.exe\":%d}},"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"version\":\"16.2.0-6\","
+        "\"notices\":[\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\"],"
+        "\"package\":{\"dlls\":{\"ucrt64/bin/helper.dll\":\"digest\"}},"
+        "\"file_sizes\":{\"msys64/ucrt64/bin/helper.dll\":%d,"
+        "\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\":%d}}}}";
+    char sized_record[1024];
+    snprintf(sized_record, sizeof(sized_record), sized, 7, 6, 6);
+    bundle_test_write(prereqs_root, "installed.json", sized_record);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "help");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    assert(tools_problem_says("msys64/ucrt64/bin/helper.dll has the wrong size"));
+    assert(package_builder_load_prerequisites(fx.cli_path, &list, error, sizeof(error)));
+    package_builder_mark_prerequisites_installed(&list, data_root);
+    assert(list.items[0].installed && !list.items[1].installed);
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "helper");
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/mingw32-make.exe", "prog");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    assert(tools_problem_says("msys64/ucrt64/bin/mingw32-make.exe has the wrong size"));
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/mingw32-make.exe", "program");
+    snprintf(sized_record, sizeof(sized_record), sized, 7, 6, 60);
+    bundle_test_write(prereqs_root, "installed.json", sized_record);
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+    assert(tools_problem_says("notices/mingw-w64-ucrt-x86_64-gcc/COPYING has the wrong size"));
+    /* The same short file under a record written before sizes passes, as before. */
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "help");
+    bundle_test_write(prereqs_root, "installed.json",
+        "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
+        "\"mingw-w64-ucrt-x86_64-gcc\":{\"version\":\"16.2.0-6\","
+        "\"notices\":[\"notices/mingw-w64-ucrt-x86_64-gcc/COPYING\"],"
+        "\"package\":{\"dlls\":{\"ucrt64/bin/helper.dll\":\"digest\"}}}}}");
+    assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    bundle_test_write(prereqs_root, "msys64/ucrt64/bin/helper.dll", "helper");
+    /* A size the download could not have written is a damaged record, which it rewrites. */
+    static const char *const bad_sizes[] = { "[]", "{\"msys64/ucrt64/bin/helper.dll\":-1}",
+                                             "{\"msys64/ucrt64/bin/helper.dll\":\"6\"}",
+                                             "{\"msys64/ucrt64/bin/helper.dll\":6.5}" };
+    for (size_t i = 0; i < sizeof(bad_sizes) / sizeof(bad_sizes[0]); ++i) {
+        snprintf(sized_record, sizeof(sized_record),
+                 "{\"schema_version\":1,\"installed\":{\"cpython-embed-amd64\":{\"notices\":[]},"
+                 "\"mingw-w64-ucrt-x86_64-gcc\":{\"version\":\"16.2.0-6\",\"notices\":[],"
+                 "\"package\":{\"dlls\":{}},\"file_sizes\":%s}}}", bad_sizes[i]);
+        bundle_test_write(prereqs_root, "installed.json", sized_record);
+        assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_INCOMPLETE);
+        assert(tools_problem_says("installed.json is damaged: mingw-w64-ucrt-x86_64-gcc"));
+    }
+
     /* The target really exists. Neither a sibling's notice nor a redirected
        directory under our own ID can supply this artifact's notice. */
     const char *prefix = "{\"installed\":{\"cpython-embed-amd64\":{},"
@@ -3707,6 +3849,102 @@ static void test_cancel_keeps_a_build_that_has_not_ended(void) {
 }
 #endif
 
+#if defined(NK_TB_HAS_KILL_WRAP)
+/* Child of test_cancel_keeps_a_build_whose_stop_was_refused: stays in the process group the
+ * spawn gave it and waits for the release. */
+static int run_child_wait_for_release(const char *ready, const char *release) {
+    return child_wait_for_release(ready, release);
+}
+
+/* #4613: when the host refused the terminate's SIGTERM with any error but ESRCH, the POSIX
+ * terminate cleared is_active without seeing the build end, so the cancel closed the handle
+ * and stop_pending stayed false: a new start (and Remove build tools, which reads the same
+ * flag) was no longer refused while the build ran on. Failing before: stop_pending is false
+ * after the cancel. The refusal is now reported by name and the handle is kept until the
+ * poll reaps the child. */
+static void test_cancel_keeps_a_build_whose_stop_was_refused(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a cancelled build whose stop was refused is kept\n");
+    char ready[NK_MAX_PATH];
+    char release[NK_MAX_PATH];
+    char log_path[NK_MAX_PATH];
+    const char *root = native_test_get_root();
+    char sep = nk_platform_path_separator();
+    int n;
+    assert(s_self_executable && s_self_executable[0] && root && root[0]);
+    n = snprintf(ready, sizeof(ready), "%s%crefused-stop.ready", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(ready));
+    n = snprintf(release, sizeof(release), "%s%crefused-stop.release", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(release));
+    n = snprintf(log_path, sizeof(log_path), "%s%crefused-stop.stderr", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(log_path));
+    (void)remove(ready);
+    (void)remove(release);
+    (void)remove(log_path);
+    const char *child_argv[] = { s_self_executable, "--child-wait-for-release", ready, release,
+                                 NULL };
+
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80013", "Refused Stop Fixture");
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
+                                  &session.process));
+    session.is_building = true;
+    const int pid = session.process.process_id;
+    assert(pid > 0);
+    assert(wait_for_path(ready, 10000));
+
+    /* The cancel's report goes to stderr; keep it in a file to read the name back. */
+    fflush(stderr);
+    int saved_stderr = dup(STDERR_FILENO);
+    assert(saved_stderr >= 0);
+    int log_fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(log_fd >= 0);
+    assert(dup2(log_fd, STDERR_FILENO) == STDERR_FILENO);
+    close(log_fd);
+    s_kill_refuse_term_group = (pid_t)pid;
+    s_kill_refused = 0;
+    package_builder_cancel(&session);
+    s_kill_refuse_term_group = 0;
+    fflush(stderr);
+    assert(dup2(saved_stderr, STDERR_FILENO) == STDERR_FILENO);
+    close(saved_stderr);
+
+    assert(s_kill_refused == 1);
+    assert(session.is_cancelled);
+    assert(!session.is_building);
+    assert(session.current_stage == PACKAGE_BUILD_STAGE_CANCELLED);
+    assert(session.stop_pending);
+    assert(session.process.is_active);
+    assert(session.process.process_id == pid);
+    assert(kill((pid_t)pid, 0) == 0);
+    char log_text[1024];
+    FILE *log_file = fopen(log_path, "rb");
+    assert(log_file != NULL);
+    size_t log_len = fread(log_text, 1, sizeof(log_text) - 1u, log_file);
+    fclose(log_file);
+    log_text[log_len] = '\0';
+    assert(strstr(log_text, "PROCESS_STOP_REFUSED") != NULL);
+    /* A new start would reset the session over the live handle. */
+    assert(package_builder_start(&session, "nk-no-such-python", "nk-no-such-cli", root, root) ==
+           NK_ERROR_ALREADY_EXISTS);
+    assert(session.stop_pending && session.process.process_id == pid);
+
+    assert(touch_path(release));
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session.stop_pending && route_now_ms() < deadline) {
+        route_pause_ms(20);
+        package_builder_poll(&session, route_now_ms());
+    }
+    assert(!session.stop_pending);
+    assert(session.process.native_handle == NULL && !session.process.is_active);
+    assert(session.is_cancelled && !session.is_failed && !session.is_building);
+    errno = 0;
+    assert(kill((pid_t)pid, 0) != 0 && errno == ESRCH);
+    (void)remove(ready);
+    (void)remove(release);
+    (void)remove(log_path);
+}
+#endif
+
 /* Makes an existing file refuse a write open (read-only on Windows, mode 0 elsewhere) and
  * undoes it through the handle it opened, never by name again, so the file put back is
  * the one changed. */
@@ -4339,7 +4577,9 @@ static void test_long_progress_lines_are_consumed(void) {
     package_builder_poll(&session, 1000u);
     assert(session.is_failed);
     assert(strncmp(session.failure_boundary, "BOUNDARY_LONG: ddd", 18) == 0);
-    assert(strcmp(session.current_message, "after giant") == 0);
+    /* Read after the failure: its line is in the log (the live message keeps the
+       failure's words, #4674). */
+    assert(session_output_has(&session, "[compile] RUNNING: after giant"));
     assert(session_output_has(&session, "PROGRESS_LINE_TOO_LONG"));
     /* The unterminated line is left for the next poll. */
     assert(session.progress_file_offset == size - (int64_t)strlen(partial));
@@ -4349,9 +4589,75 @@ static void test_long_progress_lines_are_consumed(void) {
     fputs("\"message\": \"Runtime package cached\"}\n", progress);
     assert(fclose(progress) == 0);
     package_builder_poll(&session, 1100u);
-    assert(strcmp(session.current_message, "Runtime package cached") == 0);
+    assert(session_output_has(&session, "[package] PASS: Runtime package cached"));
     assert(session.progress_file_offset ==
            nk_platform_get_file_size(session.progress_file_path));
+    (void)nk_remove_utf8(session.progress_file_path);
+}
+
+/* #4649: keep the head of oversized plain text, discard its remainder and read the
+ * next event in the same poll. */
+static void test_oversized_non_json_line_keeps_its_head(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: an oversized non-JSON progress line keeps its head\n");
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80012", "Oversized Text Fixture");
+    int n = snprintf(session.progress_file_path, sizeof(session.progress_file_path),
+                     "%s%coversized-text.progress", native_test_get_root(),
+                     nk_platform_path_separator());
+    assert(n > 0 && (size_t)n < sizeof(session.progress_file_path));
+    FILE *progress = nk_fopen_utf8(session.progress_file_path, "wb");
+    assert(progress != NULL);
+    fputs("HEADTEXT ", progress);
+    for (int i = 0; i < 300 * 1024; i++) fputc('t', progress);
+    fputs(" TAILTEXT\n", progress);
+    fputs("{\"stage\": \"compile\", \"status\": \"START\", \"message\": \"after text\"}\n",
+          progress);
+    assert(fclose(progress) == 0);
+
+    session.is_building = true;
+    package_builder_poll(&session, 1000u);
+    assert(session_output_has(&session, "PROGRESS_LINE_TOO_LONG"));
+    assert(strncmp(package_builder_get_output_line(&session, 0), "HEADTEXT ", 9) == 0);
+    assert(session_output_has(&session, "\xE2\x80\xA6"));
+    assert(!session_output_has(&session, "TAILTEXT"));
+    assert(strcmp(session.current_message, "after text") == 0);
+    assert(session.output_line_count == 3);
+    assert(strcmp(package_builder_get_output_line(&session, 2), "[compile] START: after text") == 0);
+    assert(session.progress_file_offset == nk_platform_get_file_size(session.progress_file_path));
+    (void)nk_remove_utf8(session.progress_file_path);
+}
+
+/* #4674: after a FAIL, a later event of a helper that has not ended yet kept the failed
+ * stage but replaced the live message, so the Build screen read "Package ready." under a
+ * failed compile until the card came. The failure's message now stays with its stage. */
+static void test_late_pass_keeps_the_failure_message(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a late PASS keeps the failure's message\n");
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80013", "Late Pass Fixture");
+    int n = snprintf(session.progress_file_path, sizeof(session.progress_file_path),
+                     "%s%clate-pass.progress", native_test_get_root(),
+                     nk_platform_path_separator());
+    assert(n > 0 && (size_t)n < sizeof(session.progress_file_path));
+    FILE *progress = nk_fopen_utf8(session.progress_file_path, "wb");
+    assert(progress != NULL);
+    fputs("{\"stage\":\"compile\",\"status\":\"FAIL\",\"message\":\"Compiler missing.\"}\n"
+          "{\"stage\":\"package\",\"status\":\"PASS\",\"message\":\"Package ready.\"}\n",
+          progress);
+    assert(fclose(progress) == 0);
+
+    session.is_building = true; /* no child: the poll reads the lines and nothing ends */
+    package_builder_poll(&session, 1000u);
+    assert(session.is_building);
+    assert(session.is_failed && !session.is_complete);
+    assert(session.current_stage == PACKAGE_BUILD_STAGE_FAILED);
+    assert(strcmp(session.current_stage_name, "compile") == 0);
+    if (strcmp(session.current_message, "Compiler missing.") != 0) {
+        fprintf(stderr, "live message: %s\n", session.current_message);
+    }
+    assert(strcmp(session.current_message, "Compiler missing.") == 0);
+    assert(strcmp(session.failure_boundary, "Compiler missing.") == 0);
+    /* The log still shows what the helper wrote. */
+    assert(session_output_has(&session, "[package] PASS: Package ready."));
     (void)nk_remove_utf8(session.progress_file_path);
 }
 
@@ -4464,7 +4770,7 @@ static void test_native_transport_cancel(void) {
                                                      "r=ping", 6u, &response));
     printf("   after the cancel: %s\n", response.refused ? response.refused : "(none)");
     assert(response.refused &&
-           strcmp(response.refused, "refused: the request was cancelled") == 0);
+           strcmp(response.refused, "refused: the request was canceled") == 0);
     assert(!response.context && !response.read && !response.close && response.http_status == 0);
     package_http_cancel_destroy(cancel);
     package_http_cancel(NULL);
@@ -4540,6 +4846,52 @@ static void test_native_transport_cancel_ordering(void) {
  * into its process slot, orphaning the live child, where package_builder_start refuses.
  * Failing before: the start cleared is_building and returned a manifest error. It now
  * refuses a running session and leaves it untouched. */
+/* #5103: the host keeps a running build going (Android: a foreground service whose notification
+ * shows the title and percent) and stops when it ends. It is told the build's state only when
+ * something it shows changes, and a session that is not building reads as no build at all. */
+static void test_host_state_follows_the_build(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: the host is told when a build starts, moves and ends\n");
+    PackageBuildSession session;
+    PackageBuildHostState idle, state, again;
+    package_builder_init_session(&session, "TEST80012", "Host State Fixture");
+    package_builder_host_state(&session, &idle);
+    assert(!idle.running && idle.percent == 0 && idle.process_id == 0 && idle.title[0] == '\0');
+    package_builder_host_state(NULL, &state);
+    assert(!package_builder_host_state_changed(&idle, &state));
+
+    /* Running, before the compile stage counts its parts: no percent yet. */
+    session.is_building = true;
+    session.process.process_id = 4242;
+    package_builder_host_state(&session, &state);
+    assert(state.running && state.percent == -1 && state.process_id == 4242);
+    assert(strcmp(state.title, "Host State Fixture") == 0);
+    assert(package_builder_host_state_changed(&idle, &state));
+
+    /* Parts done move the percent; the same state is no change. */
+    session.parts_total = 8u;
+    session.parts_completed = 6u;
+    package_builder_host_state(&session, &again);
+    assert(again.percent == 75);
+    assert(package_builder_host_state_changed(&state, &again));
+    package_builder_host_state(&session, &state);
+    assert(!package_builder_host_state_changed(&again, &state));
+    /* A count past the total reads as done, never more. */
+    session.parts_completed = 9u;
+    package_builder_host_state(&session, &state);
+    assert(state.percent == 100);
+
+    /* Any end (done, failed, cancelled, or a cancelled child still ending) is one change to
+       idle. */
+    session.is_building = false;
+    session.stop_pending = true;
+    session.is_cancelled = true;
+    package_builder_host_state(&session, &again);
+    assert(!again.running && again.process_id == 0 && again.title[0] == '\0');
+    assert(package_builder_host_state_changed(&state, &again));
+    assert(!package_builder_host_state_changed(&idle, &again));
+    printf("[PACKAGE_BUILDER_TEST] the host is told when a build starts, moves and ends PASS\n");
+}
+
 static void test_prerequisite_fetch_refuses_a_running_session(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: build tools fetch refuses a running session\n");
     PackageBuildSession session;
@@ -4564,6 +4916,11 @@ int main(int argc, char *argv[]) {
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
     if (argc == 4 && strcmp(argv[1], "--child-leave-group") == 0) {
         return run_child_leave_group(argv[2], argv[3]);
+    }
+#endif
+#if defined(NK_TB_HAS_KILL_WRAP)
+    if (argc == 4 && strcmp(argv[1], "--child-wait-for-release") == 0) {
+        return run_child_wait_for_release(argv[2], argv[3]);
     }
 #endif
     static const char *const failed_build_modes[] = {
@@ -4643,12 +5000,20 @@ int main(int argc, char *argv[]) {
          "its POSIX process group to outlive the terminate wait, which Windows has no "
          "equivalent of");
 #endif
+#if defined(NK_TB_HAS_KILL_WRAP)
+    test_cancel_keeps_a_build_whose_stop_was_refused();
+#else
+    puts("[PACKAGE_BUILDER_TEST] SKIP a cancelled build whose stop was refused: the case "
+         "wraps kill at link time (-Wl,--wrap=kill), which this build or host does not do");
+#endif
     test_failed_build_reason();
     test_reused_session_forgets_the_last_failure();
     test_failure_code_is_typed();
     test_pass_then_failed_exit_is_not_complete();
     test_install_complete_is_not_a_package_build();
     test_long_progress_lines_are_consumed();
+    test_oversized_non_json_line_keeps_its_head();
+    test_late_pass_keeps_the_failure_message();
     test_allowed_hosts_overflow_is_named();
     test_prerequisite_fetch_refuses_a_running_session();
 #if defined(_WIN32) || defined(_WIN64)
@@ -4661,6 +5026,7 @@ int main(int argc, char *argv[]) {
     test_output_marks_come_from_the_event();
     test_compiler_failure_reason_reaches_the_player_whole();
     test_event_names_are_read_whole();
+    test_message_cut_at_a_nul_is_marked();
     test_counted_warning_stays_in_the_log();
     test_failed_exit_reason_comes_from_progress();
     test_python_candidate_validation();
@@ -4692,6 +5058,7 @@ int main(int argc, char *argv[]) {
     test_prereq_package_record_required();
     test_prereq_lookup_refused_is_not_missing();
     test_gcc_folder_reads_the_pinned_version();
+    test_host_state_follows_the_build();
 #if defined(_WIN32) || defined(_WIN64)
     test_native_download_verification();
     test_native_transport_user_agent_limit();

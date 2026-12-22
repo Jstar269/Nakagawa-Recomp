@@ -178,9 +178,9 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
   active scope respond: nothing under a dialog. A button with `NK_UI_BUTTON_ROW` keeps Left and Right in
   its row, so a row of actions under cards of different heights is walked end to end.
 - When the screen changes and the old focus is gone, focus lands on the page's first enabled control that may be the
-  default: the title page's PLAY or BUILD PACKAGE, the new card after ADD TO LIBRARY. Top-bar tabs
+  default: the title page's PLAY or BUILD GAME, the new card after ADD TO LIBRARY. Top-bar tabs
   (`NK_UI_BUTTON_NOT_DEFAULT`) and danger buttons never are; a screen whose only control is a danger button (CANCEL
-  BUILD while a build runs) starts with nothing focused, and a move reaches it. PLAY or BUILD PACKAGE gets focus back
+  BUILD while a build runs) starts with nothing focused, and a move reaches it. PLAY or BUILD GAME gets focus back
   when it comes back on after STARTING… or a package check, unless the user moved meanwhile.
 
 ### Scrolling
@@ -193,8 +193,14 @@ focus, by key, pad or pointer, is scrolled fully into view, by the least it take
 list inside a page that scrolls, up to `NK_UI_FOCUS_SCROLL_DEPTH` deep) every container around the control scrolls,
 the innermost first, each to show what the one inside it shows of the control. A move is judged on the layout
 before it, and a page that describes its focused control changes height with the focus, so the two layouts after a
-focus change bring the focused control into view again where they put it (`NK_UI_FOCUS_REVEAL_FRAMES`). The
-launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
+focus change bring the focused control into view again where they put it (`NK_UI_FOCUS_REVEAL_FRAMES`). Later, a
+page can still change shape under the focused control on its own (a card appears above it, or a library refresh
+moves the title page's Play mode beside PLAY): a focused control the screen showed whole that a layout moves out of
+view is scrolled back into view, focus unchanged, while one the user scrolled away from stays where they scrolled.
+When the focused control itself goes (a card replaced or removed under it) or turns off, focus falls back to the
+page's default control, else its first one that is not destructive, and that control is scrolled into view as a
+move would scroll it.
+The launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
 again once it settles. A wheel over anything else is
 the screen's own: the library turns its page with it. Only the lines a long list shows are laid out, with spacers
 for the rest, so its length costs nothing (`test_scroll_container` in `tests/native/test_nk_ui_core.c`).
@@ -353,7 +359,7 @@ size, scaled up with a linear filter, and keep the frame until the command chang
 | Component | Call | Spec |
 | --- | --- | --- |
 | Button | `nk_ui_button(ui, id, label, flags)` | label centred, `LABEL` caps; 44 px (`_LARGE` 52 with `LABEL_L`, `_SMALL` 34 with `LABEL_S`); fits its label (`_GROW` fills); primary = accent fill, ink text; secondary = clear fill, `line_strong` edge, paper text; danger = `error` text; disabled = `dim` text, `line` edge (primary keeps a `surface_high` fill) |
-| Game card | `nk_ui_tile(ui, id, &spec)` | `surface_raised`, `line` edge, radius 12; art panel flush with the top (tint per title, badge top-left; the disc's own `ICON0.PNG` once read, a showcase demo's picture, or the "ART FROM YOUR DISC" placeholder); name in `TILE_TITLE` (two lines); meta row: marker + status word in the status colour, disc ID right in `muted`. The badge says YOUR DISC, or BETA / UNOFFICIAL for a disc whose own ID is not a retail disc ID (a beta or prototype; its disc ID is the X... key Nakagawa derived from its contents, [Betas and other non-retail discs](YOUR_OWN_GAMES.md#betas-and-other-non-retail-discs)) |
+| Game card | `nk_ui_tile(ui, id, &spec)` | `surface_raised`, `line` edge, radius 12; art panel flush with the top (tint per title, badge top-left; the disc's own `ICON0.PNG` once read, a showcase demo's picture, or the "ART FROM YOUR DISC" placeholder); name in `TILE_TITLE` (two lines); meta row: marker + status word in the status colour, disc ID right in `muted` (when another card has the disc ID, the end of the image's path that tells the two apart, such as `retail/Game.iso`, cut to the room the status leaves; Remove from library names it too, #4415). The badge says YOUR DISC, or BETA / UNOFFICIAL for a disc whose own ID is not a retail disc ID (a beta or prototype; its disc ID is the X... key Nakagawa derived from its contents, [Betas and other non-retail discs](YOUR_OWN_GAMES.md#betas-and-other-non-retail-discs)) |
 | Add card | `nk_ui_add_tile` | ground fill, `line_strong` edge; 44 px outlined plus in accent, centred name and one-line note |
 | Hero | `nk_ui_hero` | the title's art panel at 480:272 with a badge caption and the size note; the disc's `PIC1.PNG` fills it, else its `ICON0.PNG` sits centred, else the placeholder |
 | Status pill | `nk_ui_status_pill` | 26 px, `surface_high`, `line_strong`, radius 4, `LABEL_S` in the status colour, marker first |
@@ -443,7 +449,7 @@ Only actions the screen handles appear in its prompt bar.
 Top bar with LIBRARY, ABOUT and SETTINGS tabs (SETTINGS opens the Settings view, whose page shows that tab active;
 Start or F1, the menu prompt, opens it too); `LIBRARY` in `DISPLAY` with the count of the user's games in `CAPTION` beside it ("7 titles"); a pager
 (small PREVIOUS and NEXT buttons around "PAGE 1 OF 2") on the right of that row when the grid spans pages; the card
-grid of the user's games, ending with the add card ("Add a disc image you own", "Choose an .iso file"); prompt bar with MOVE, OPEN and
+grid of the user's games, ending with the add card ("Add a disc image you own", "Choose a disc image"); prompt bar with MOVE, OPEN and
 SETTINGS and no corner text. Past 1600 px of content the side margins grow, so a wide window centres the heading,
 the grid and TEST THIS PC in one column, as Settings centres its cards. The first card, never the pager, has the first
 focus. Page Down and Page Up, the pad's
@@ -480,8 +486,8 @@ model for every input: a Find action (a button, and a controller button) opens a
 as you type, with an on-screen keyboard for controllers, and Esc or B clears and closes it. Typing a letter to open it
 would collide with the letter shortcuts, so "/" and Ctrl+F open it from a hardware keyboard and every letter shortcut stays (#1742). A library holds up to 4096 games; only the page shown reads
 its disc icons and checks its packages, so a page of a large library costs what a small library does. Empty library: one centred 640 px card with a disc icon, `TITLE` "Add your first game", a `BODY`
-line, the primary START SETUP WIZARD button (the default focus), CHOOSE A DISC IMAGE, and a caption about dropping an
-.iso onto the window. Android is not a PC and its window takes no dropped file (`player_ui_host_is_pc`): there the
+line, the primary START SETUP WIZARD button (the default focus), CHOOSE A DISC IMAGE, and a caption about dropping a
+disc image onto the window. Android is not a PC and its window takes no dropped file (`player_ui_host_is_pc`): there the
 card, TEST THIS DEVICE, the setup wizard and the title page say "this device" instead of "this PC", and neither the
 card nor the wizard mentions dropping a file.
 
@@ -509,7 +515,7 @@ since its file may hold other bytes now.
 
 ### Title detail (C5, built)
 
-Aside: the hero, then a PACKAGE card (eyebrow, status pill, the status detail in `BODY_S` `muted`, and any input
+Aside: the hero, then a GAME BUILD card (eyebrow, status pill, the status detail in `BODY_S` `muted`, and any input
 note in an inset `info` box). The detail follows the package state (ready, checking, building, check failed,
 missing, starting, running), never the primary action: while its game runs, a ready package says "Running now.
 Stop the game to rebuild or change settings." The input note about decrypted files shows only while the package
@@ -525,8 +531,21 @@ that fallback's notice for the rest of the session; then, when the game starts i
 fonts. For the original look, get the fonts from your PSP.") and two 44 px secondary buttons, never the default focus: GET
 FONTS FROM MY PSP opens **Settings > PSP fonts** and looks for a connected PSP there (Back returns to the game's
 page), and Hide hides the card for that game for good (`settings.json` `"font_note_hidden"`). It never blocks PLAY,
-and Enhanced and Ace pages have no such card; then one action row on the column's left edge with every button 52 px (the primary action, PLAY when
-the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, then SAVES (the
+and Enhanced and Ace pages have no such card.
+
+After a game with a usable Ace package shows a frame and exits normally for the first time, its page offers Ace
+in place of the font note. PLAY keeps the default focus. TURN ON ACE selects Ace, checks its package and requests
+a build only if needed. NOT NOW leaves the mode alone. The offer is remembered per disc across restarts. A game
+already played in Ace needs no offer: a clean play in Ace also retires an offer still waiting to be seen, while a
+failed play keeps it. The offer counts as shown only once a frame on a window the player can see
+draws the whole card inside the page's visible area, with the page at rest and nothing floating over it
+(`player_ui_title_offer_seen`), and SDL presents that frame: until then it stays pending, so a page scrolled past
+it, a card that passes through the view for one frame, a dialog over the page, a minimised window or a frame SDL
+refused to present does not use it up.
+
+One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
+the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
+for a game with Ace, then SAVES (the
 [Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. Its eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
 and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a title no one has tried). Below it come
 one or two plain sentences on what to expect on this PC in `BODY_S` `paper`, then the known issues in `muted`
@@ -680,7 +699,7 @@ stock package only, written to `<user data>/exports/android/<DISC_ID>`. The eyeb
 (EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Builds
 this game for the Nakagawa app on Android, here on this PC. You copy it to your phone yourself: Nakagawa sends nothing
 anywhere. If its build tools are missing, it asks before downloading them; it never downloads the Android NDK. It is
-the original game; Enhanced and Ace aren't in it." (The build tools download is BUILD PACKAGE's, behind its consent
+the original game; Enhanced and Ace aren't in it." (The build tools download is BUILD GAME's, behind its consent
 card, per build.) A box follows: NAKAGAWA APK
 in `LABEL_S` `muted` over the chosen APK's file name in `DATA`, or "None chosen." and what to choose. The APK chosen is
 kept for every game until the player closes. One row of buttons: CHOOSE APK (the system's file picker for `.apk`
@@ -696,7 +715,7 @@ build is doing ("Building for Android: *step* (*n* of *m* parts)") and that Back
 card shows again when it is opened. The build never shows the PC build's card, changes the game's status or package,
 or joins the build queue; a build tools download it needs comes first, and the build for Android starts when it ends.
 When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
-build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID PACKAGE READY in `LABEL_S`
+build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID BUILD READY in `LABEL_S`
 `ready`, the export's folder in `DATA`, how to put it on the device (copy its `.nkandroid` file there and choose
 Choose exported file on the game's page, then Import and play; or copy its `packages` and `title-input-identities`
 folders into `Android/data/io.github.jstar269.nakagawa/files/package-import/`), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
@@ -736,7 +755,7 @@ Reached from the top bar's ABOUT tab (L / R or Q / E switch tabs; Back returns t
   accent: `v`, then `NK_PLAYER_VERSION`, then the build date as `(MM-DD-YYYY)`, for example `v0.0.2 (11-07-2026)`;
 - a `BODY_L` `muted` line saying what it is, one short sentence ("A new, recompiled life for your PSP games.");
   the privacy promise is on the Welcome step, not here;
-- a LICENCE card (GNU GPL version 3, and a THIRD-PARTY NOTICES button that opens the existing licences screen) beside
+- a LICENSE card (GNU GPL version 3, and a THIRD-PARTY NOTICES button that opens the existing licences screen) beside
   a CREDITS card (the upstream lineage in three lines, pointing at `CREDITS.md` and `NOTICE.md`);
 - the non-affiliation notice ending "No game data is included.", the project link in `DATA`, and the short source
   commit as a `FOOTNOTE`;
@@ -774,7 +793,7 @@ buttons are CHECK AGAIN (primary, the first focus), OPEN FOLDER (it makes the fo
 reads the same disc image again, with no file picker and no new import, and the card becomes NOT TESTED YET with ADD
 TO LIBRARY once every file is in place. It never asks for a key and never says how to decrypt. The wizard's Verify
 step shows the same box, with CHECK AGAIN, OPEN FOLDER, CHOOSE A DIFFERENT ONE and CANCEL, and the title page shows
-it under the action row while BUILD PACKAGE waits for the files, with CHECK AGAIN and OPEN FOLDER.
+it under the action row while BUILD GAME waits for the files, with CHECK AGAIN and OPEN FOLDER.
 
 ### Settings (C6)
 
@@ -813,6 +832,9 @@ the page may have scrolled that row out of view, yet the move never lands on the
 Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPER,
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and
 REMOVE BUILD TOOLS); the online options, the notices, build tools and cache and the removal check are dialog cards.
+A warning about the settings file or the launcher window (#4796) shows on every Settings page while its cause stands
+(#4797). On Android the online options name Online play ONLINE PLAY (EXPERIMENTAL) (#5043); a server host too wide
+for the button beside that name goes into the row's sentence.
 ACCESSIBILITY (#1739) has four settings plus Theme where available. Each has a button that steps through its values beside a
 sentence saying what it does and what Windows asks for now: INTERFACE SIZE (Automatic follows the display scale, or
 100, 125, 150 or 200%; a larger size needs a window large enough for the 1280 x 720 layout at that size), TEXT SIZE
@@ -831,9 +853,10 @@ existing global FRAME PACING control. SOUND contains CLEAN PITCHED SOUND and UNC
 STICK DEAD ZONE. ON-SCREEN contains SPEED READOUT and GAME BADGE. ADVANCED contains FINER PATCHES, WIDER CULLING,
 LOADING SPEED, LATE PAD SAMPLING and SOFT SHADOWS. Loading speed offers Automatic, Short waits (Ace) and Off.
 Automatic works in Enhanced or Ace without an Ace package. Older game packages need rebuilding to use Automatic.
-Short waits requires Ace and a package with declared loading waits. On a game's page TEXTURE PACK FOLDER and, with a folder chosen,
+Short waits requires Ace and a package with declared loading waits. On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL) and, with a folder chosen,
 REMOVE TEXTURE PACK are the last rows of Picture.
-Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. A library
+Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. An Experimental
+option (LOADING SPEED and TEXTURE PACK, #5067) carries an EXPERIMENTAL tag the same way, and the panel repeats it. A library
 row with just On and Off uses the shared switch. A game also offers Library, so it keeps the value boxes.
 Other choices, including FSR 1 and Off, keep their 34 px boxes. The current choice uses the accent with
 `ink` text when on or chosen (16X, ON, FSR 1).
@@ -870,11 +893,12 @@ position while the panel explains why Widescreen is inactive. The per-game value
 1280 x 720, a whole tab at 1920 x 1080), the same number on every tab so that changing tabs moves nothing. A longer
 tab scrolls inside the list, with a thin thumb at the list's right edge, and the panel and BACK stay on screen. At a
 larger text size the panel narrows so that the six tabs stay whole, and a page taller than the window scrolls as a
-whole, as every page does. The title page's ENHANCEMENTS card
-shows PLAY MODE for every game (LIBRARY DEFAULT, AUTHENTIC, ENHANCED, and ACE only for a game with a usable package;
-`PRIMARY` while Enhanced or Ace is in effect, never the default focus), ENHANCED OPTIONS, which opens the same tabs
-for that game alone, and, while Ace is in effect, Ace's 60 FPS switch in the same row (it wraps to the next line
-when the row is too narrow, and Left and Right still pair it with Enhanced options). Under the buttons come what is
+whole, as every page does. On the title page, PLAY MODE cycles through LIBRARY DEFAULT, AUTHENTIC, ENHANCED
+and, for games with a usable package, ACE. It sits beside PLAY when Ace is available and in the ENHANCEMENTS
+card otherwise. It uses `PRIMARY` while Enhanced or Ace is in effect and never takes the default focus.
+The card also holds ENHANCED OPTIONS, which opens the same tabs for that game alone, and, while Ace is in effect,
+Ace's 60 FPS switch in the same row (it wraps to the next line when the row is too narrow, and Left and Right still
+pair it with Enhanced options). Under the buttons come what is
 on and, as its own `BODY_S` `muted` paragraph, the last session. Both sentences wrap whole, however many parts are
 on: the page body scrolls, so the card grows instead of ending either one in an ellipsis. A library card where
 Enhanced or Ace is in effect carries an `ENHANCED` or `ACE` badge at the art's top right. In game, the pause menu's
@@ -1070,7 +1094,7 @@ Built now: the setup wizard's four steps (Welcome, Options, Game, Verify) on the
 dialog card the build and error screens use. Copying the disc's files at Verify ends on the library card, where the
 game is built and played, and the PSP fonts are imported in Settings > PSP fonts, so the step chips name only those
 four steps. The older Fonts and Ready step states remain only for state-only callers.
-Options ("Online and developer options", [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md)) comes right after Welcome because it needs no game: one line saying "Turn on online features in Settings." (an Online mode switch shows only when a stored setting has online mode on), one switch row (Developer mode, with its sentence beside it), then CONTINUE (the default focus, so Enter never flips a switch), SKIP and BACK. A strip of step chips sits at the top (current: accent fill; done:
+Options ("Online and developer options", [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md)) comes right after Welcome because it needs no game: one line saying "Turn on online features in Settings.", one switch row (Developer mode, with its sentence beside it), then CONTINUE (the default focus, so Enter never flips a switch), SKIP and BACK. A strip of step chips sits at the top (current: accent fill; done:
 `ready` edge and a check); each step has one primary action first, then Back and Cancel. Every control returns
 `PLAYER_UI_ACTION_WIZARD` with an op that `main.c` runs through the handlers the existing wizard calls. The Welcome
 step says the privacy promise once. The left rail below is a design that is not built:
@@ -1137,7 +1161,7 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
   Stride and Format (and Capture when the run recorded VRAM captures), the decoded window, and a `FOOTNOTE` that the
   view is read-only. BACK.
 - Profile (developer mode, 760 px): the same eyebrow, "Profile", the host's formatted performance counters as label
-  and value rows ("No interval has closed yet." before the first), and one bar per second for cpu, ge wait, present
+  and value rows ("No data yet." before the first), and one bar per second for cpu, ge wait, present
   and idle. BACK.
 - Quit to library (560 px): `▲ QUIT TO LIBRARY` in `warning`, "Quit" and the game's name, "Anything the game has not saved is
   lost.", then KEEP PLAYING (primary, the default) and QUIT TO LIBRARY (danger, never the default). While a save is
@@ -1281,7 +1305,7 @@ so an improvement or a further drop fails the test until both are updated.
 | Text or edge | On | Ratio | Target | Where |
 | --- | --- | --- | --- | --- |
 | `dim` | `ground` | 4.16 | 4.5 | in ground-filled boxes, the update link in Settings and the file being copied in first run; disabled button labels; a dimmed row's chips and arrows |
-| `dim` | `panel` | 3.86 | 4.5 | the empty library's "Or drop an .iso onto this window."; the title page's developer line, in a card; the build-tool download's per-item line; disabled buttons on a card |
+| `dim` | `panel` | 3.86 | 4.5 | the empty library's "Or drop a disc image onto this window."; the title page's developer line, in a card; the build-tool download's per-item line; disabled buttons on a card |
 | `dim` | `control` | 3.55 | 4.5 | a disabled primary button |
 | `selected_neutral_edge_dimmed` | `control` | 2.64 | 3 | a dimmed row's current value against its own `surface_high` box (accepted when it was added, as a dimmed row is inert) |
 

@@ -69,6 +69,24 @@ static void player_cheat_db_close(PlayerApp *app);
 
 static const char k_invalid_disc_message[] = "This file isn't a PSP disc image.";
 static const char k_ach_credential_target[] = NK_APP_COMPACT_ID "/RetroAchievements";
+/* The token's store: Windows Credential Manager, or in a UI regression build the run's own
+   memory (player_ui_test_credential_*, #4760), so no test reads or writes the PC's store. */
+static bool player_ach_credential_read(char *username, size_t username_size, char *token,
+                                       size_t token_size) {
+    return PLAYER_UI_TEST_BUILD
+               ? player_ui_test_credential_read(username, username_size, token, token_size)
+               : nk_platform_credential_read(k_ach_credential_target, username, username_size,
+                                             token, token_size);
+}
+static bool player_ach_credential_write(const char *username, const char *token) {
+    return PLAYER_UI_TEST_BUILD
+               ? player_ui_test_credential_write(username, token)
+               : nk_platform_credential_write(k_ach_credential_target, username, token);
+}
+static bool player_ach_credential_delete(void) {
+    return PLAYER_UI_TEST_BUILD ? player_ui_test_credential_delete()
+                                : nk_platform_credential_delete(k_ach_credential_target);
+}
 #define PLAYER_ACH_HTTP_BODY_MAX (4u * 1024u * 1024u)
 /* Badge pictures (nk_ach_request_badge): the decoded ones this run keeps
    (PLAYER_ACH_BADGE_SLOTS, player_state.h), and their files in <data>/achievements-badges, at
@@ -217,7 +235,7 @@ static void player_take_picked_disc_from(PlayerApp *app, const char *selected_pa
         const bool named_boundary = res.boundary_code[0] != '\0';
         const char *message = res.error_message[0]
             ? res.error_message
-            : "The selected file is not a valid ISO9660 disc image.";
+            : "The selected file isn't a valid disc image.";
         if (app->active_view == VIEW_SETUP_WIZARD && !named_boundary) {
             player_app_wizard_reset_extraction(app);
             app->wizard.iso_selected = false;
@@ -639,8 +657,8 @@ static void player_take_disc_pick(PlayerApp *app, unsigned nav_serial) {
     } else if (!app->wizard.is_extracting && !app->psn_conversion_active) {
         player_show_picked_refusal(
             app, "DISC_PATH_TOO_LONG", "Disc not added",
-            "The file you picked is too deep in other folders for Nakagawa to read, so it "
-            "wasn't added. Move it somewhere shorter and choose it from there.");
+            "The file is in a folder too deep for Nakagawa to read, so it wasn't added. Move it to "
+            "a shorter path and choose it again.");
     }
     free(picked);
 }
@@ -813,8 +831,8 @@ static void player_take_texpack_folder_pick(PlayerApp *app) {
     } else if (state == 4) {
         player_app_set_error(
             app, "TEXTURE_PACK_PICKER_FAILED", "Texture pack not used",
-            "The folder you picked is too deep in other folders for Nakagawa to read, so no "
-            "texture pack was chosen. Move it somewhere shorter and choose it from there.",
+            "The folder is too deep for Nakagawa to read, so no texture pack was chosen. Move it "
+            "to a shorter path and choose it again.",
             "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
     }
 }
@@ -888,8 +906,8 @@ static void player_take_apk_pick(PlayerApp *app, unsigned nav_serial) {
     } else if (state == PLAYER_PICK_REPLY_TOO_LONG) {
         player_app_set_error(
             app, "ANDROID_APK_PICKER_FAILED", "APK not chosen",
-            "The APK you picked is too deep in other folders for Nakagawa to read. Move it "
-            "somewhere shorter, such as your Desktop, and choose it from there.",
+            "The APK's folder is too deep for Nakagawa to read. Move it to a shorter path, such as "
+            "your Desktop, and choose it again.",
             "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
     }
 }
@@ -1161,16 +1179,16 @@ static void player_take_save_folder_pick(PlayerUiNk *ui, PlayerApp *app) {
             app, "SAVES_PICKER_FAILED", "The folder picker didn't open",
             nk_platform_host_kind() == NK_HOST_ANDROID
                 ? "No save was added. Choose Back to return to your saves. If you report "
-                  "the problem, use Copy details to include the picker error."
+                  "this, use Copy details to include the picker error."
                 : "Nakagawa couldn't show a folder picker, so no save was added. Copy the save's "
-                  "folder into PSP/SAVEDATA in the save folder yourself: Open save folder shows it.",
+                  "folder into PSP/SAVEDATA in the save folder yourself. Open save folder shows where.",
             s_save_pick.error, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
                                                                      : app->active_view);
     } else if (state == 4) {
         player_app_set_error(
             app, "SAVES_ADD_FAILED", "Save not added",
-            "The folder you picked is too deep in other folders for Nakagawa to read, so no "
-            "save was added. Copy it somewhere shorter, such as your Desktop, and add it from "
+            "The folder is too deep for Nakagawa to read, so no save was added. Copy it to a "
+            "shorter path, such as your Desktop, and add it from "
             "there.",
             "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
     }
@@ -1822,9 +1840,6 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             (void)player_ui_wizard_save_title(app);
             if (app->active_view != VIEW_ERROR) player_app_wizard_cancel(app);
             break;
-        case PLAYER_UI_WIZARD_TOGGLE_ONLINE:
-            player_app_set_online_mode(app, !app->settings.online_mode);
-            break;
         case PLAYER_UI_WIZARD_TOGGLE_DEVELOPER:
             player_app_set_developer_mode(app, !app->settings.developer_mode);
             break;
@@ -2068,8 +2083,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                  nk_platform_path_separator()) >= (int)sizeof(job->downloads_dir)) {
         free(job);
         player_update_fail(app, step, "DATA_DIR_UNAVAILABLE", "Couldn't start",
-                           "Nakagawa's data folder is not available, so there is nowhere to "
-                           "save the download.");
+                           "Nakagawa's data folder isn't available, so the download can't be saved.");
         return;
     }
     if (!nk_platform_get_path(NK_PATH_LOGS, log_dir, sizeof(log_dir)) ||
@@ -2095,7 +2109,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                                   sizeof(job->install_dir))) {
         free(job);
         player_update_fail(app, step, "UPDATE_INSTALL_PATH", "Couldn't install",
-                           "The folder for the new version has too long a path. Unpack the "
+                           "The new version's folder path is too long. Unpack the "
                            "ZIP yourself.");
         return;
     }
@@ -2132,7 +2146,8 @@ static void player_update_poll(PlayerApp *app) {
     SDL_WaitThread(job->thread, NULL);
     s_update_job = NULL;
     if (!job->ok) {
-        player_dev_log_add(app, "update", "%s: %s", job->error.code, job->error.message);
+        player_dev_log_add(app, "update", "%s: %s%s%s", job->error.code, job->error.message,
+                           job->error.detail[0] ? " Transport: " : "", job->error.detail);
         if (job->kind == PLAYER_UPDATE_JOB_CHECK && app->update.from_start) {
             /* The check at start never shows a failure; Check for updates does. */
             app->update.phase = PLAYER_UPDATE_IDLE;
@@ -2613,8 +2628,7 @@ static void player_online_play_list_start(PlayerApp *app, bool refresh) {
     }
     if (!job || !job->thread) {
         free(job);
-        player_online_play_load_shipped(app, "The list could not be downloaded: Nakagawa "
-                                             "could not start the download.");
+        player_online_play_load_shipped(app, "Couldn't start the download.");
         return;
     }
     s_adhoc_list_job = job;
@@ -3239,9 +3253,6 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE: (void)player_app_local_play_card_host(app); break;
         case PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW: player_app_online_play_not_now(app); break;
         case PLAYER_UI_SETTINGS_NEW_CONSOLE_ID: player_online_play_new_console_id(app); break;
-        case PLAYER_UI_SETTINGS_TOGGLE_ONLINE:
-            player_app_set_online_mode(app, !app->settings.online_mode);
-            break;
         case PLAYER_UI_SETTINGS_TOGGLE_NEWS:
             player_app_toggle_online_feature(app, 0);
             if (!app->settings.online_news) player_news_clear(app);
@@ -3679,16 +3690,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_RECOVER) {
-        player_app_discard_launch_request(app);
-        if (app->last_error.return_view == VIEW_PREREQ_CONSENT &&
-            app->prerequisites.phase == PLAYER_PREREQ_FAILED) {
-            player_app_prereq_retry(app);
-        } else {
-            player_app_set_view(app, app->last_error.return_view);
-            if (app->last_error.pick_again) {
-                app->request_file_picker = true;
-            }
-        }
+        player_app_error_recover(app);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_CANCEL_SAVES_MOVE) {
@@ -3776,10 +3778,12 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
 
 /* nk_ui draws the frame at the window's real size, from the output's pixels. */
 static bool player_run_sign_in_pending(const PlayerRun *run);
+static bool player_run_window_seen(const PlayerRun *run);
 
 static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerApp *app,
                                     SDL_Renderer *renderer, SDL_Window *window) {
     PlayerUiAction action = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    player_ui_nk_set_window_seen(next_ui, player_run_window_seen(run));
     /* The sign-in form's SIGN IN waits while a sign-in is on its way (#1316). */
     app->achievements_sign_in_pending = player_run_sign_in_pending(run);
     bool drawn = player_ui_nk_view_active(next_ui, app) &&
@@ -3904,6 +3908,7 @@ static PlayerOutdatedScanJob *player_outdated_scan_poll(PlayerApp *app,
 static int SDLCALL player_package_status_thread_main(void *userdata) {
     PlayerPackageStatusJob *job = (PlayerPackageStatusJob *)userdata;
     if (!job) return 1;
+    player_ui_test_package_gate_wait(&job->game);
     player_ui_test_delay_package_status_worker(player_closing);
     char default_root[NK_MAX_PATH];
     const char *root = NULL;
@@ -3983,30 +3988,8 @@ static void player_package_status_queue_game(PlayerApp *app, int game_index,
                                              bool force,
                                              bool requested[MAX_LIBRARY_GAMES],
                                              bool force_requested[MAX_LIBRARY_GAMES]) {
-    if (!app || game_index < 0 || game_index >= app->game_count) return;
-    const PlayerRuntimePackageCacheEntry *cached =
-        &app->runtime_package_cache[game_index];
-    const GameRecord *game = &app->games[game_index];
-    bool same_game = player_runtime_package_cache_entry_is_for(cached, game);
-    /* Worker creation failures recover on a bounded title-keyed backoff.
-       Explicit retries bypass the deadline; ordinary selection and periodic
-       scans can re-arm only after it expires. */
-    bool worker_start_failed =
-        player_app_runtime_package_worker_start_failed(app, game);
-    bool retry_due = player_app_runtime_package_worker_start_failed_retry_due(
-        app, game, SDL_GetTicks());
-    if (!force && worker_start_failed && !retry_due) return;
-    if (!force && same_game && cached->validation_failed &&
-        !worker_start_failed) return;
-    requested[game_index] = true;
-    if (force) force_requested[game_index] = true;
-    /* A queued-but-not-yet-started title has no status of its own. Claiming it
-       as checking keeps the card from offering a build for a package that may
-       already be prepared; a title that already has a status keeps it, so the
-       BUILD/REBUILD actions do not blink away on every rescan. */
-    if (!same_game || !cached->status_valid) {
-        player_app_runtime_package_cache_mark_pending(app, game_index);
-    }
+    player_app_package_status_queue_game(app, game_index, force, SDL_GetTicks(), requested,
+                                         force_requested);
 }
 
 static void player_package_status_queue_all(PlayerApp *app,
@@ -4019,34 +4002,18 @@ static void player_package_status_queue_all(PlayerApp *app,
     }
 }
 
-/* Picks the next queued title to check: the selected one, then the titles the
-   launcher shows, then one a build or staging asked for. A title off screen
-   waits until it is shown: a full check hashes the disc's executable and
-   modules, and checking every title of a large library at every start read
-   every disc. While no launcher view is drawn, any queued title goes, in
-   library order. */
+/* Picks the next queued title to check (player_app_package_status_pick) from the titles the
+   launcher shows; while no launcher view is drawn, any queued title goes. */
 static int player_package_status_pick(const PlayerApp *app, const PlayerUiNk *next_ui,
                                       const bool requested[MAX_LIBRARY_GAMES],
                                       const bool force_requested[MAX_LIBRARY_GAMES]) {
-    int selected = app->selected_game_index;
+    int shown[PLAYER_UI_SHOWN_TITLES_MAX] = {0};
     bool shown_only = player_ui_nk_view_active(next_ui, app);
-    if (selected >= 0 && selected < app->game_count && requested[selected]) {
-        return selected;
-    }
-    if (shown_only) {
-        int shown[PLAYER_UI_SHOWN_TITLES_MAX];
-        size_t shown_count = player_ui_nk_shown_titles(next_ui, shown,
-                                                       PLAYER_UI_SHOWN_TITLES_MAX);
-        for (size_t i = 0; i < shown_count; i++) {
-            if (shown[i] >= 0 && shown[i] < app->game_count && requested[shown[i]]) {
-                return shown[i];
-            }
-        }
-    }
-    for (int i = 0; i < app->game_count; i++) {
-        if (requested[i] && (!shown_only || force_requested[i])) return i;
-    }
-    return -1;
+    size_t shown_count = shown_only ? player_ui_nk_shown_titles(next_ui, shown,
+                                                                PLAYER_UI_SHOWN_TITLES_MAX)
+                                    : 0u;
+    return player_app_package_status_pick(app, shown_only, shown, shown_count, requested,
+                                          force_requested);
 }
 
 static bool player_package_status_start_next(
@@ -4136,6 +4103,9 @@ static bool player_package_status_start_next(
         return false;
     }
     *job_slot = job;
+    if (job->build_session_generation) {
+        player_ui_test_report_build_check_start(app, next_ui, index, job->force);
+    }
     return true;
 }
 
@@ -4514,7 +4484,7 @@ static void finish_staging_job(PlayerApp *app, PlayerStagingJob *job) {
         (result == NK_ERROR_CANCELLED || player_app_wizard_cancel_requested(app))) {
         player_app_finish_content_import(app, false);
         app->wizard.step = WIZARD_STEP_SELECT_GAME;
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "Import cancelled.");
+        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "Import canceled.");
         job->completion_handled = true;
         return;
     }
@@ -4651,9 +4621,9 @@ static void start_psn_job(PlayerApp *app, PlayerPsnJob **job_slot) {
         player_app_psn_conversion_finish(app);
         player_app_finish_content_import(app, false);
         player_show_picked_refusal(app, "INTERNAL_ERROR",
-                                   disc_image ? "Disc image not expanded" : "Package not converted",
+                                   disc_image ? "Disc image not expanded" : "Couldn't convert the PSN file",
                                    disc_image ? "Nakagawa could not start expanding the disc image. Try again."
-                                              : "Nakagawa could not start converting the package. Try again.");
+                                              : "Nakagawa couldn't start converting the PSN file. Try again.");
         return;
     }
     *job_slot = job;
@@ -4681,7 +4651,7 @@ static void finish_psn_job(PlayerApp *app, PlayerPsnJob *job) {
     if (cancelled_import) {
         player_app_finish_content_import(app, false);
         app->wizard.step = WIZARD_STEP_SELECT_GAME;
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "Import cancelled.");
+        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "Import canceled.");
         return;
     }
     if (job->ok && job->package.disc_format != NK_DISC_FORMAT_NONE) {
@@ -4696,17 +4666,14 @@ static void finish_psn_job(PlayerApp *app, PlayerPsnJob *job) {
             player_app_content_import_matches(app, source) ||
             player_stage_path_is_imported_disc(source) ? source : NULL);
     } else if (strcmp(job->code, "CANCELLED") == 0) {
-        if (app->active_view == VIEW_SETUP_WIZARD) {
-            snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "%.200s",
-                     job->message);
-        }
+        player_app_psn_conversion_canceled(app, job->message);
     } else if (strcmp(job->code, "HOMEBREW_ALREADY_ADDED") == 0) {
         player_app_refuse_homebrew_elsewhere(app, &job->package, NULL, 0u);
     } else if (job->package.disc_format != NK_DISC_FORMAT_NONE) {
         player_show_picked_refusal(app, job->code, player_disc_refusal_title(job->code),
                                    job->message);
     } else {
-        player_show_picked_refusal(app, job->code, "Package not converted", job->message);
+        player_show_picked_refusal(app, job->code, "Couldn't convert the PSN file", job->message);
     }
     player_app_content_import_inspected(app);
 }
@@ -6433,16 +6400,7 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
             "The app-data log folder could not be created. Free disk space or check permissions, then retry.");
         return;
     }
-    app->prerequisite_session_generation = app->build_session.session_generation;
-    NkResult result = package_builder_start_prerequisite_fetch(
-        &app->build_session, python_path, cli_path, data_root, log_dir,
-        app->prerequisite_bootstrap_ready);
-    if (result != NK_OK) {
-        player_app_prereq_start_failed(app, &app->build_session);
-        return;
-    }
-    app->prerequisite_fetcher_started = true;
-    app->prerequisites.current_item[0] = '\0';
+    (void)player_app_prereq_start_fetch(app, python_path, cli_path, data_root, log_dir);
 }
 
 static void player_update_prerequisite_operation(PlayerApp *app) {
@@ -6699,6 +6657,10 @@ struct PlayerRun {
     uint64_t build_check_session_generation;
     uint64_t build_check_cache_generation;
     bool build_check_pending;
+    /* What the host was last told about the package build, and when it was last asked
+       whether Local play may reach the home network (#5103). */
+    PackageBuildHostState build_host_state;
+    uint64_t local_network_checked_ms;
     bool running;
     uint64_t last_tick;
     /* This frame's clock step (player_frame_begin): the one clock the Controls page's
@@ -6849,6 +6811,9 @@ static int SDLCALL player_ach_http_thread_main(void *userdata) {
     const char *method = job->post_data ? "POST" : "GET";
     size_t capacity = 0u;
     bool body_ok = true;
+    /* A UI regression build answers from its own files and sends nothing (#4760). */
+    PlayerUiTestHttpRequest send = player_ui_test_achievements_transport();
+    if (!send) send = package_builder_native_transport_request;
     if (!job->user_agent[0]) {
         /* No user agent in RetroAchievements' form: nothing is sent (nk_ach_user_agent). */
         job->response_status = NK_ACH_HTTP_CLIENT_ERROR;
@@ -6856,10 +6821,9 @@ static int SDLCALL player_ach_http_thread_main(void *userdata) {
     }
     /* A badge this PC already keeps is not asked for again. */
     if (job->badge && player_ach_job_cache_read(job, &capacity)) goto finished;
-    if (!package_builder_native_transport_request(
-            &options, job->url, job->badge ? NK_ACH_BADGE_HOST : NK_ACH_HOST, method,
-            job->content_type[0] ? job->content_type : NULL,
-            job->post_data, job->post_data_size, &response)) {
+    if (!send(&options, job->url, job->badge ? NK_ACH_BADGE_HOST : NK_ACH_HOST, method,
+              job->content_type[0] ? job->content_type : NULL,
+              job->post_data, job->post_data_size, &response)) {
         /* A request the transport refused before sending is refused again the same way, so
            rc_client is told to give up, with the reason as its error text. */
         job->response_status = NK_ACH_HTTP_RETRY;
@@ -7407,7 +7371,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
             run->achievements_login_abandoned = true;
             nk_ach_logout(run->achievements);
             snprintf(app->achievements_status, sizeof app->achievements_status,
-                     "Sign-in cancelled.");
+                     "Sign-in canceled.");
         }
     }
     NkAchEvent events[NK_ACH_EVENT_QUEUE];
@@ -7426,13 +7390,12 @@ static void player_achievements_collect_events(PlayerRun *run) {
                     app->achievements_signed_in = false;
                     app->achievements_account[0] = '\0';
                     snprintf(app->achievements_status, sizeof app->achievements_status,
-                             "Sign-in cancelled.");
+                             "Sign-in canceled.");
                     break;
                 }
                 if (run->achievements_signout_pending) {
                     /* Tried again: an account whose token is still stored keeps its records. */
-                    player_achievements_end_account(
-                        run, nk_platform_credential_delete(k_ach_credential_target));
+                    player_achievements_end_account(run, player_ach_credential_delete());
                     run->achievements_signout_pending = false;
                     app->achievements_signed_in = false;
                     app->achievements_account[0] = '\0';
@@ -7453,7 +7416,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
                 const bool have_token = nk_ach_copy_user_token(run->achievements, token,
                                                                 sizeof token);
                 const bool stored = have_user && have_token &&
-                    nk_platform_credential_write(k_ach_credential_target, username, token);
+                    player_ach_credential_write(username, token);
                 nk_secure_zero(token, sizeof token);
                 if (!stored) {
                     nk_ach_logout(run->achievements);
@@ -7481,12 +7444,11 @@ static void player_achievements_collect_events(PlayerRun *run) {
             case NK_ACH_EVENT_LOGIN_UNREACHABLE:
                 run->achievements_login_pending = false;
                 if (run->achievements_login_abandoned) {
-                    /* Its own nk_ach_logout ended it: "Sign-in cancelled." stays. */
+                    /* Its own nk_ach_logout ended it: "Sign-in canceled." stays. */
                     run->achievements_login_abandoned = false;
                 } else if (run->achievements_signout_pending) {
                     run->achievements_signout_pending = false;
-                    player_achievements_end_account(
-                        run, nk_platform_credential_delete(k_ach_credential_target));
+                    player_achievements_end_account(run, player_ach_credential_delete());
                 } else if (!app->settings.achievements_enabled) {
                     /* The switch was turned off while this sign-in was on its way (its
                        nk_ach_logout aborted it): "RetroAchievements is off." stays, and the
@@ -7622,8 +7584,7 @@ static void player_achievements_sign_in_stored(PlayerRun *run) {
     PlayerApp *app = &run->app;
     char username[256] = "";
     char token[1024] = "";
-    if (!nk_platform_credential_read(k_ach_credential_target, username, sizeof username,
-                                     token, sizeof token)) {
+    if (!player_ach_credential_read(username, sizeof username, token, sizeof token)) {
         app->achievements_signed_in = false;
         player_achievements_rest_status(run, "Sign in to connect.");
         return;
@@ -7647,7 +7608,7 @@ static void player_achievements_start(PlayerRun *run) {
     if (!app->settings.achievements_enabled) return;
     if (!app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof app->achievements_status,
-                 "Sign-in needs Windows Credential Manager, which this platform does not provide.");
+                 "Sign-in needs Windows Credential Manager, which this device doesn't have.");
         return;
     }
     if (!player_achievements_create(run)) {
@@ -7881,7 +7842,7 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
 
 static void player_achievements_sign_out(PlayerRun *run) {
     if (!run) return;
-    bool removed = nk_platform_credential_delete(k_ach_credential_target);
+    bool removed = player_ach_credential_delete();
     player_achievements_release_channel(run);
     player_achievements_clear_list(run);
     run->app.achievements_signed_in = false;
@@ -7919,10 +7880,11 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
         (void)player_app_open_achievements_card(app);
         return;
     }
-    if (player_ui_test_active(&run->ui_test)) {
+    if (player_ui_test_active(&run->ui_test) && !player_ui_test_achievements_from_files()) {
         /* A native UI regression run stays offline and reads no credential: the card's AGREE,
            SIGN IN, the switch's Off and Sign out are refused, and say so. The form's password
-           is wiped all the same. */
+           is wiped all the same. A run that names NK_UI_TEST_ACH_DIR (#4760) lets them work:
+           its requests are answered from that folder's files and its token stays in memory. */
         if (op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT) {
             char username[PLAYER_UI_RA_USERNAME_MAX + 1u];
             char password[PLAYER_UI_RA_PASSWORD_MAX + 1u];
@@ -7953,7 +7915,7 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
                    dropped, so no sign-in is pending any more; when it is still stored, the
                    records stay and the aborted sign-in answers as LOGIN_FAILED. */
                 run->achievements_signout_pending = false;
-                const bool removed = nk_platform_credential_delete(k_ach_credential_target);
+                const bool removed = player_ach_credential_delete();
                 player_achievements_end_account(run, removed);
                 if (removed) run->achievements_login_pending = false;
             } else if (run->achievements) {
@@ -8573,7 +8535,7 @@ static int player_load_library(PlayerRun *run) {
             const bool named_boundary = res.boundary_code[0] != '\0';
             const char *message = res.error_message[0]
                 ? res.error_message
-                : "The selected file is not a valid ISO9660 disc image.";
+                : "The selected file isn't a valid disc image.";
             player_app_set_pick_again_error(
                 app,
                 named_boundary ? res.boundary_code : "ISO_CORRUPT",
@@ -9470,13 +9432,22 @@ static void player_frame_begin(PlayerRun *run) {
     (void)input_settings_save_if_dirty(&app->input_settings);
 }
 
+/* Whether the player can see the launcher's window now: minimised, hidden or covered is not
+   seen. A run with no interactive window (a screenshot, a UI test) has a window no one looks
+   at, kept hidden: it counts as seen unless its script minimised it (WINDOW_MINIMIZED). */
+static bool player_run_window_seen(const PlayerRun *run) {
+    SDL_WindowFlags flags = run->interactive_window
+        ? (run->window ? SDL_GetWindowFlags(run->window) : 0)
+        : player_ui_test_window_flags(&run->ui_test);
+    return (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) == 0;
+}
+
 /* This pass's pace (player_launcher_pace, #3740), from the window's state now: minimised,
    hidden or covered is not seen; input focus is focused. */
 static PlayerLauncherPace player_run_pace(PlayerRun *run, uint32_t ui_wait_ms) {
     SDL_WindowFlags flags = run->window ? SDL_GetWindowFlags(run->window) : 0;
-    bool seen = (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) == 0;
     bool focused = (flags & SDL_WINDOW_INPUT_FOCUS) != 0;
-    return player_launcher_pace(run->interactive_window, seen, focused,
+    return player_launcher_pace(run->interactive_window, player_run_window_seen(run), focused,
                                 run->app.is_game_running, ui_wait_ms);
 }
 
@@ -9507,6 +9478,7 @@ static void player_redraw_from_expose(PlayerRun *run) {
     memcpy(run->expose_enhanced_disc, app->enhanced_page_disc, sizeof(run->expose_enhanced_disc));
     player_ui_nk_request_present(run->next_ui);
     if (player_ui_nk_view_active(run->next_ui, app)) {
+        player_ui_nk_set_window_seen(run->next_ui, player_run_window_seen(run));
         (void)player_ui_nk_render(run->next_ui, app, run->renderer, run->window, &action);
     }
     /* Rendering can fail after the UI commits its action. */
@@ -9561,11 +9533,11 @@ static void player_apply_expose_action(PlayerRun *run) {
     if (!player_expose_action_current(run)) {
         player_dev_log_add(&run->app, "ui",
                            "dropped a held Enhanced options choice: its page is gone");
-        player_ui_test_report_held_action_dropped(run->expose_enhanced_disc);
+        player_ui_test_report_held_action_dropped(&run->app, run->expose_enhanced_disc);
     } else if (!player_expose_action_find_game(run)) {
         player_dev_log_add(&run->app, "ui", "dropped a held action: its game %s left the library",
                            run->expose_action_disc[0] ? run->expose_action_disc : "(unknown)");
-        player_ui_test_report_held_action_dropped(run->expose_action_disc);
+        player_ui_test_report_held_action_dropped(&run->app, run->expose_action_disc);
     } else {
         player_ui_nk_apply_action(run, &run->app, &run->expose_action);
     }
@@ -9665,6 +9637,41 @@ static void player_frame_events(PlayerRun *run) {
             player_ui_test_event_handled(&run->ui_test, &event);
         } while (SDL_PollEvent(&event));
     }
+}
+
+/* Tell the host when the package build starts, moves or ends (#5103): Android keeps it going in
+   a foreground service with its progress. Only a change is sent. */
+static void player_build_host_tick(PlayerRun *run) {
+    PackageBuildHostState now;
+    package_builder_host_state(&run->app.build_session, &now);
+    if (!package_builder_host_state_changed(&run->build_host_state, &now)) return;
+    player_host_build_state(now.running, now.title, now.percent, now.process_id);
+    run->build_host_state = now;
+}
+
+/* While Local play is on, ask the host at most once a second whether its sockets may reach the
+   home network (#5103), so Local play's row says so when Android refuses. The answer changes
+   only in Android's own prompt or settings. */
+#define PLAYER_LOCAL_NETWORK_CHECK_MS 1000u
+
+static void player_local_network_tick(PlayerRun *run) {
+    PlayerApp *app = &run->app;
+    if (player_app_take_local_network_ask(app)) {
+        player_host_ask_local_network();
+        run->local_network_checked_ms = 0;
+    }
+    if (!player_app_local_play_consented(&app->settings)) {
+        app->local_network_refused = false;
+        run->local_network_checked_ms = 0;
+        return;
+    }
+    const uint64_t now = SDL_GetTicks();
+    if (run->local_network_checked_ms != 0 &&
+        now - run->local_network_checked_ms < PLAYER_LOCAL_NETWORK_CHECK_MS) {
+        return;
+    }
+    run->local_network_checked_ms = now ? now : 1u;
+    app->local_network_refused = !player_host_local_network_allowed();
 }
 
 /* Services what the UI asked for and the background jobs: dialogs, staging, disc
@@ -9782,6 +9789,7 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_take_texpack_folder_pick(app);
+    player_local_network_tick(run);
     if (app->request_open_folder) {
         app->request_open_folder = false;
         if (app->requested_open_path[0] &&
@@ -9870,25 +9878,11 @@ static void player_frame_requests(PlayerRun *run) {
     }
     if (app->runtime_package_cache_generation !=
         run->last_package_cache_generation) {
-        memset(run->package_status_requested, 0,
-               sizeof(run->package_status_requested));
-        memset(run->package_status_force_requested, 0,
-               sizeof(run->package_status_force_requested));
-        if (!player_ui_test_take_cache_rescan_deferral())
-            player_package_status_queue_all(
-                app, run->package_status_requested,
-                run->package_status_force_requested);
-        /* The rebuilt requests lost the post-build check's forced priority, and an
-           off-screen card is not checked without it: the queue waits for this check
-           (#4558). A worker already running for the build still reports it. */
-        int build_check_card = player_app_build_check_card(app);
-        if (build_check_card >= 0 &&
-            !(run->package_status_job && run->package_status_job->build_session_generation ==
-                                             app->build_check_outstanding_generation)) {
-            player_package_status_queue_game(
-                app, build_check_card, true, run->package_status_requested,
-                run->package_status_force_requested);
-        }
+        player_app_package_status_requests_rebuild(
+            app, !player_ui_test_take_cache_rescan_deferral(),
+            run->package_status_job ? run->package_status_job->build_session_generation : 0,
+            SDL_GetTicks(), run->package_status_requested,
+            run->package_status_force_requested);
         run->last_package_cache_generation =
             app->runtime_package_cache_generation;
     }
@@ -9931,6 +9925,7 @@ static void player_frame_requests(PlayerRun *run) {
        visible. Completion is keyed to the build session's disc, not the
        current library selection. */
     player_app_poll_package_build(app, SDL_GetTicks());
+    player_build_host_tick(run);
     player_storage_tick(app, &run->storage);
     int build_game_index;
     /* nk_cli.py reports the package PASS before it has finished writing, so the
@@ -10181,6 +10176,7 @@ static int player_shutdown(PlayerRun *run) {
     /* Closing: a package check still hashing stops at its next read, so the
        window does not hang until every startup check is done. */
     SDL_SetAtomicInt(&s_player_closing, 1);
+    player_ui_test_package_gate_release();
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, true);
 
     /* A launch still on its worker finishes first, so its game is stopped. */
@@ -10225,6 +10221,8 @@ static int player_shutdown(PlayerRun *run) {
         player_app_cancel_package_build(app);
         fprintf(stderr, "[PLAYER] Closing: the package build was stopped.\n");
     }
+    /* The host's service ends with the build (#5103). */
+    player_build_host_tick(run);
 
     player_update_shutdown();
     player_news_shutdown(app);
@@ -10254,6 +10252,7 @@ static int player_shutdown(PlayerRun *run) {
         free(run->package_status_job);
         run->package_status_job = NULL;
     }
+    player_ui_test_package_gate_destroy();
 
     if (run->gamepad) {
         SDL_CloseGamepad(run->gamepad);

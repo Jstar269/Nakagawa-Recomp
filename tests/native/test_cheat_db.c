@@ -2,12 +2,29 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 /* Unit tests for the cheat database download and import (src/player/cheat_db.c, #2639).
- * Every HTTP exchange goes through an in-memory fake transport; no test here touches the
- * internet (AGENTS.md section 5), and the database is a synthetic one written here. The Cheats
- * panel's list and its saved choices (cheat_db.h) are tested here too, on synthetic files. */
+ * Most HTTP exchanges go through an in-memory fake transport. The route test near the end talks to
+ * a server of its own on the loopback address (127.0.0.1, a port the system picks). No test here
+ * touches the internet (AGENTS.md section 5), and every database is a synthetic one written here.
+ * The Cheats panel's list and its saved choices (cheat_db.h) are tested here too, on synthetic
+ * files. */
 
 #if !defined(_WIN32) && !defined(_WIN64)
 #define _POSIX_C_SOURCE 200809L
+#endif
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#else
+#  include <arpa/inet.h>
+#  include <errno.h>
+#  include <fcntl.h>
+#  include <netinet/in.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
 #endif
 
 #include "cheat_db.h"
@@ -20,11 +37,13 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define COMMIT "0123456789abcdef0123456789abcdef01234567"
 #define DB_URL "https://raw.githubusercontent.com/someone/some-db/" COMMIT "/cheat.db"
@@ -865,13 +884,694 @@ static void test_panel(const char *root) {
     put_text(panel.choices, "nakagawa-cheat-choices 9\non 0000000000000000\n");
     nk_cheat_panel_close(&panel);
     assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
-    assert(strstr(panel.problem, "cannot be used") && strstr(panel.problem, "applies no cheats"));
+    assert(strstr(panel.problem, "saved choices") && strstr(panel.problem, "applies no cheats"));
     assert(!panel.chosen && panel.count == 3u && panel.on[1] == 1u);
     assert(nk_cheat_panel_set(&panel, 1u, false, error, sizeof(error)));
     assert(panel.problem[0] == '\0' && panel.chosen && panel.on[0] == 0u && panel.on[1] == 0u);
     assert(remove(panel.choices) == 0);
     nk_cheat_panel_close(&panel);
     assert(remove(own) == 0 && remove(database) == 0);
+}
+
+/* The socket calls the loopback route test needs, the same on Windows and Linux. */
+#ifdef _WIN32
+typedef SOCKET LbSock;
+#  define LB_INVALID INVALID_SOCKET
+#  define LB_SEND_FLAGS 0
+#  define lb_close closesocket
+static bool lb_would_block(void) { return WSAGetLastError() == WSAEWOULDBLOCK; }
+static void lb_nonblocking(LbSock sock) {
+    u_long on = 1u;
+    (void)ioctlsocket(sock, FIONBIO, &on);
+}
+#else
+typedef int LbSock;
+#  define LB_INVALID (-1)
+#  ifdef MSG_NOSIGNAL
+#    define LB_SEND_FLAGS MSG_NOSIGNAL
+#  else
+#    define LB_SEND_FLAGS 0
+#  endif
+#  define lb_close close
+static bool lb_would_block(void) { return errno == EAGAIN || errno == EWOULDBLOCK; }
+static void lb_nonblocking(LbSock sock) {
+    int flags = fcntl(sock, F_GETFL, 0);
+    (void)fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+}
+#endif
+
+/* ---- A small HTTP server on the loopback address, and a transport that talks to it ----------
+   The route test below sends the player's own requests over a real TCP connection to a server
+   that lives in this process and listens on 127.0.0.1 at a port the system picks, so nothing
+   leaves the machine. Every https:// host the code under test names is mapped to that one server;
+   the server records the request it was sent and answers from a table written for the test. The
+   transport is the one the Cheat database page uses (player_cheat_db_native_get in
+   src/player/main.c, over package_builder_native_transport_request): one GET with the host and
+   the page's client name, no redirect followed, and the answer's status passed on, whatever it
+   is, for cheat_db.c to refuse. The server is pumped from the client's own reads, so no thread,
+   sleep or fixed port is needed. The Content-Type header is sent as a real server sends it, and
+   nothing passes it on: the player's transport does not read it either, so the bytes decide. */
+
+typedef struct {
+    int status;                      /* 200, 302, 404 ... */
+    const char *location;            /* Location header, or NULL */
+    const char *content_type;        /* Content-Type header, or NULL */
+    const unsigned char *body;
+    size_t body_size;                /* bytes sent after the headers, then the connection ends */
+    long declared_length;            /* Content-Length sent: -1 is body_size, -2 sends none */
+} LbReply;
+
+typedef struct {
+    LbSock listener;
+    unsigned short port;
+    const LbReply *replies;          /* answered in order, one per connection */
+    size_t reply_count;
+    size_t served;                   /* connections the server accepted */
+    char requests[4][512];           /* the request text the server read, per connection */
+    char final_url[512];             /* the URL the answer is reported from */
+    LbSock client;
+    LbSock conn;
+    unsigned char *out;
+    size_t out_size;
+    size_t out_sent;
+    unsigned char lead[8192];        /* body bytes that arrived with the headers */
+    size_t lead_size;
+    size_t lead_pos;
+    int responses_closed;
+} LbServer;
+
+#define LB_REQUIRE(cond)                                                              \
+    do {                                                                              \
+        if (!(cond)) {                                                                \
+            fprintf(stderr, "loopback test setup failed at %s:%d: %s\n", __FILE__,    \
+                    __LINE__, #cond);                                                 \
+            exit(1);                                                                  \
+        }                                                                             \
+    } while (0)
+
+static void lb_start(LbServer *srv, const LbReply *replies, size_t count) {
+    struct sockaddr_in addr;
+    socklen_t len = (socklen_t)sizeof(addr);
+#ifdef _WIN32
+    static bool wsa_ready;
+    if (!wsa_ready) {
+        WSADATA data;
+        LB_REQUIRE(WSAStartup(MAKEWORD(2, 2), &data) == 0);
+        wsa_ready = true;
+    }
+#endif
+    memset(srv, 0, sizeof(*srv));
+    srv->client = LB_INVALID;
+    srv->conn = LB_INVALID;
+    srv->replies = replies;
+    srv->reply_count = count;
+    srv->listener = socket(AF_INET, SOCK_STREAM, 0);
+    LB_REQUIRE(srv->listener != LB_INVALID);
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0; /* the system picks a free port */
+    LB_REQUIRE(bind(srv->listener, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    LB_REQUIRE(listen(srv->listener, 4) == 0);
+    LB_REQUIRE(getsockname(srv->listener, (struct sockaddr *)&addr, &len) == 0);
+    srv->port = ntohs(addr.sin_port);
+}
+
+/* From now on a connection is refused, as to a host that does not answer. */
+static void lb_stop_listening(LbServer *srv) {
+    if (srv->listener != LB_INVALID) lb_close(srv->listener);
+    srv->listener = LB_INVALID;
+}
+
+static void lb_drop_connection(LbServer *srv) {
+    if (srv->client != LB_INVALID) lb_close(srv->client);
+    if (srv->conn != LB_INVALID) lb_close(srv->conn);
+    srv->client = LB_INVALID;
+    srv->conn = LB_INVALID;
+    free(srv->out);
+    srv->out = NULL;
+    srv->out_size = srv->out_sent = 0u;
+}
+
+static void lb_finish(LbServer *srv) {
+    lb_drop_connection(srv);
+    lb_stop_listening(srv);
+}
+
+/* Sends what the answer still has to the client without waiting; the end of the answer closes
+   the server's side, which is the client's end of file. */
+static void lb_pump(LbServer *srv) {
+    while (srv->conn != LB_INVALID && srv->out_sent < srv->out_size) {
+        int sent = (int)send(srv->conn, (const char *)srv->out + srv->out_sent,
+                             (int)(srv->out_size - srv->out_sent), LB_SEND_FLAGS);
+        if (sent <= 0) return;
+        srv->out_sent += (size_t)sent;
+    }
+    if (srv->conn != LB_INVALID && srv->out_sent == srv->out_size) {
+        lb_close(srv->conn);
+        srv->conn = LB_INVALID;
+    }
+}
+
+/* 1: bytes, 0: the server ended the answer, -1: nothing came within ten seconds. */
+static int lb_recv_some(LbServer *srv, unsigned char *buffer, size_t capacity, size_t *got) {
+    time_t deadline = time(NULL) + 10;
+    for (;;) {
+        int n;
+        lb_pump(srv);
+        n = (int)recv(srv->client, (char *)buffer, (int)capacity, 0);
+        if (n > 0) {
+            *got = (size_t)n;
+            return 1;
+        }
+        if (n == 0) return 0;
+        if (!lb_would_block() || time(NULL) > deadline) return -1;
+    }
+}
+
+static bool lb_split_url(const char *url, char *host, size_t host_size, char *path,
+                         size_t path_size) {
+    const char *slash;
+    size_t host_len;
+    if (strncmp(url, "https://", 8u) != 0) return false;
+    slash = strchr(url + 8, '/');
+    host_len = slash ? (size_t)(slash - (url + 8)) : strlen(url + 8);
+    if (host_len == 0u || host_len >= host_size) return false;
+    memcpy(host, url + 8, host_len);
+    host[host_len] = '\0';
+    if (snprintf(path, path_size, "%s", slash ? slash : "/") >= (int)path_size) return false;
+    return true;
+}
+
+/* The server's half of one exchange: accept, read the request, queue the answer. */
+static void lb_serve_one(LbServer *srv) {
+    char request[512];
+    size_t used = 0u;
+    const LbReply *reply = srv->served < srv->reply_count ? &srv->replies[srv->served] : NULL;
+    LbReply not_found = {404, NULL, "text/plain", (const unsigned char *)"no", 2u, -1};
+    char head[512];
+    int head_size;
+    time_t deadline = time(NULL) + 10;
+    LB_REQUIRE(srv->conn == LB_INVALID);
+    srv->conn = accept(srv->listener, NULL, NULL);
+    LB_REQUIRE(srv->conn != LB_INVALID);
+    lb_nonblocking(srv->conn);
+    request[0] = '\0';
+    while (strstr(request, "\r\n\r\n") == NULL) {
+        int n;
+        LB_REQUIRE(used + 1u < sizeof(request) && time(NULL) <= deadline);
+        n = (int)recv(srv->conn, request + used, (int)(sizeof(request) - 1u - used), 0);
+        if (n > 0) {
+            used += (size_t)n;
+            request[used] = '\0';
+        } else {
+            LB_REQUIRE(n < 0 && lb_would_block());
+        }
+    }
+    if (srv->served < sizeof(srv->requests) / sizeof(srv->requests[0])) {
+        snprintf(srv->requests[srv->served], sizeof(srv->requests[0]), "%s", request);
+    }
+    srv->served++;
+    if (!reply) reply = &not_found;
+    head_size = snprintf(head, sizeof(head), "HTTP/1.1 %d X\r\n", reply->status);
+    if (reply->content_type) {
+        head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
+                              "Content-Type: %s\r\n", reply->content_type);
+    }
+    if (reply->location) {
+        head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
+                              "Location: %s\r\n", reply->location);
+    }
+    if (reply->declared_length != -2) {
+        head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
+                              "Content-Length: %ld\r\n",
+                              reply->declared_length == -1 ? (long)reply->body_size
+                                                           : reply->declared_length);
+    }
+    head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
+                          "Connection: close\r\n\r\n");
+    LB_REQUIRE(head_size > 0 && (size_t)head_size < sizeof(head));
+    srv->out_size = (size_t)head_size + reply->body_size;
+    srv->out = (unsigned char *)malloc(srv->out_size);
+    LB_REQUIRE(srv->out != NULL);
+    memcpy(srv->out, head, (size_t)head_size);
+    if (reply->body_size) memcpy(srv->out + head_size, reply->body, reply->body_size);
+    srv->out_sent = 0u;
+}
+
+static bool lb_read(void *context, unsigned char *buffer, size_t capacity, size_t *got) {
+    LbServer *srv = (LbServer *)context;
+    int state;
+    if (srv->lead_pos < srv->lead_size) {
+        size_t left = srv->lead_size - srv->lead_pos;
+        *got = left < capacity ? left : capacity;
+        memcpy(buffer, srv->lead + srv->lead_pos, *got);
+        srv->lead_pos += *got;
+        return true;
+    }
+    state = lb_recv_some(srv, buffer, capacity, got);
+    if (state == 0) *got = 0u;
+    return state >= 0;
+}
+
+static void lb_close_response(void *context) {
+    LbServer *srv = (LbServer *)context;
+    srv->responses_closed++;
+    lb_drop_connection(srv);
+}
+
+/* The page's transport over a real connection to the test's server: one GET with the host and
+   the page's client name (NK_CHEAT_DB_USER_AGENT, which the page's job gives its transport) and
+   nothing more, refused before sending for any host but NK_CHEAT_DB_HOST, as
+   player_cheat_db_native_get does. The answer comes back whatever its status, with no redirect
+   followed and the request URL as where it came from, as the single-request native transport
+   returns it. False, with nothing open, when the host does not answer (the server stopped
+   listening) or the connection ends before the answer's headers do. */
+static bool lb_open(void *context, const char *url, const char *allowed_host,
+                    PackageHttpResponse *response) {
+    LbServer *srv = (LbServer *)context;
+    char host[256], path[512], request[700];
+    unsigned char block[8192];
+    struct sockaddr_in addr;
+    size_t used = 0u, request_size;
+    char *end, *length;
+    memset(response, 0, sizeof(*response));
+    if (!allowed_host || strcmp(allowed_host, NK_CHEAT_DB_HOST) != 0 ||
+        !package_builder_url_allowed(url, allowed_host) ||
+        !lb_split_url(url, host, sizeof(host), path, sizeof(path))) {
+        return false;
+    }
+    srv->client = socket(AF_INET, SOCK_STREAM, 0);
+    LB_REQUIRE(srv->client != LB_INVALID);
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(srv->port);
+    if (connect(srv->client, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        lb_drop_connection(srv);
+        return false;
+    }
+    request_size = (size_t)snprintf(request, sizeof(request),
+                                    "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
+                                    "Connection: close\r\n\r\n",
+                                    path, host, NK_CHEAT_DB_USER_AGENT);
+    LB_REQUIRE(request_size < sizeof(request));
+    LB_REQUIRE(send(srv->client, request, (int)request_size, LB_SEND_FLAGS) ==
+               (int)request_size);
+    lb_nonblocking(srv->client);
+    lb_serve_one(srv);
+    for (;;) {
+        size_t got = 0u;
+        int state;
+        block[used] = 0;
+        if (used >= 4u && strstr((const char *)block, "\r\n\r\n")) break;
+        LB_REQUIRE(used + 1u < sizeof(block));
+        state = lb_recv_some(srv, block + used, sizeof(block) - 1u - used, &got);
+        if (state <= 0) {
+            lb_drop_connection(srv);
+            return false;
+        }
+        used += got;
+    }
+    block[used] = 0;
+    end = strstr((char *)block, "\r\n\r\n") + 4;
+    response->http_status = atoi((const char *)block + 9);
+    length = strstr((char *)block, "\r\nContent-Length: ");
+    response->has_content_length = length != NULL && length < end;
+    if (response->has_content_length) {
+        response->content_length = (uint64_t)strtoull(length + 18, NULL, 10);
+    }
+    srv->lead_size = used - (size_t)(end - (char *)block);
+    srv->lead_pos = 0u;
+    LB_REQUIRE(srv->lead_size <= sizeof(srv->lead));
+    memcpy(srv->lead, end, srv->lead_size);
+    snprintf(srv->final_url, sizeof(srv->final_url), "%s", url);
+    response->final_url = srv->final_url;
+    response->context = srv;
+    response->read = lb_read;
+    response->close = lb_close_response;
+    return true;
+}
+
+/* The route the Cheat database page's two buttons take, end to end on loopback (#4757): the list
+   of sources is fetched, then the database it names is downloaded, checked against the list's
+   pinned size and SHA-256, read, turned off, and installed as cheats/cheat.db, all over a real
+   TCP connection with the page's own transport rules (lb_open above). The fixtures are written for
+   the test in the shape of what the page really offers (#4755), not copied from it:
+   - the list as the repository keeps it (assets/cheat_db_sources.json): pretty-printed, one
+     source pinned to a commit;
+   - a database about as large as the one the list names (more than 9 MB, so it arrives over
+     more than a hundred reads), with Windows line endings, cheats that start enabled ("_C1"), one marked
+     with a letter O ("_CO"), games that have a section and no cheat, and one game named by two
+     sections;
+   - both served as text/plain, as raw.githubusercontent.com labels them.
+   Each failure runs with that database installed, which must stay byte for byte as it was, and
+   gives the sentence the page shows (nk_cheat_db_result_text): the host unreachable, a 404, a
+   redirect to another host (not followed: no second request goes anywhere), a download cut short,
+   one that announces or sends more than the pinned size, a page where the database should be, and
+   a file of the pinned size that is not the pinned file. The page has no switch: nothing is
+   requested until a button is pressed, and the second button asks before it replaces a database
+   (test_next_ui_cheat_database_two_step_consent in test_player_ui.py). Here a replace that was not
+   confirmed is shown to send nothing. */
+#define ROUTE_DB_MIN_BYTES (9u * 1024u * 1024u)
+#define ROUTE_COMMIT "89abcdef0123456789abcdef0123456789abcdef"
+#define ROUTE_DB_URL NK_CHEAT_DB_URL_PREFIX "example-keeper/example-cheat-db/" ROUTE_COMMIT "/cheat.db"
+
+typedef struct {
+    char *served;            /* the bytes the server sends */
+    char *installed;         /* the same with every cheat off: what must land on disk */
+    size_t size;
+    uint32_t games;          /* games with at least one cheat, each counted once */
+    uint32_t cheats;
+    uint32_t empty_games;
+    uint32_t enabled;        /* cheats whose state character was not '0' */
+} RouteDatabase;
+
+/* Appends to both copies, what the server sends and what must land on disk. */
+static void route_append(RouteDatabase *db, size_t capacity, const char *format, ...) {
+    va_list args;
+    int n;
+    va_start(args, format);
+    n = vsnprintf(db->served + db->size, capacity - db->size, format, args);
+    va_end(args);
+    assert(n > 0 && (size_t)n < capacity - db->size);
+    memcpy(db->installed + db->size, db->served + db->size, (size_t)n);
+    db->size += (size_t)n;
+}
+
+/* One cheat: its _C line with the state character given (the installed copy has '0'), then one
+   to four code lines. */
+static void route_cheat(RouteDatabase *db, size_t capacity, char state, uint32_t game,
+                        uint32_t index) {
+    const size_t at = db->size;
+    const uint32_t lines = 1u + (game + index) % 4u;
+    route_append(db, capacity, "_C%c Synthetic cheat %u for game %u\r\n", state,
+                 (unsigned)index + 1u, (unsigned)game);
+    db->installed[at + 2u] = '0';
+    if (state != '0') db->enabled++;
+    for (uint32_t l = 0u; l < lines; l++) {
+        route_append(db, capacity, "_L 0x2%07X 0x%08X\r\n",
+                     (unsigned)(0x10000u + ((game * 64u + index * 16u + l * 4u) & 0xFFFFCu)),
+                     (unsigned)(game * 2654435761u + index));
+    }
+    db->cheats++;
+}
+
+static void route_database(RouteDatabase *db) {
+    const size_t capacity = ROUTE_DB_MIN_BYTES + 4096u;
+    uint32_t game = 0u;
+    memset(db, 0, sizeof(*db));
+    db->served = (char *)malloc(capacity);
+    db->installed = (char *)malloc(capacity);
+    assert(db->served && db->installed);
+    route_append(db, capacity, "// A synthetic CWCheat database written for this test\r\n");
+    while (db->size < ROUTE_DB_MIN_BYTES) {
+        game++;
+        route_append(db, capacity, "_S ULUS-%05u\r\n_G Synthetic Game %u\r\n", (unsigned)game,
+                     (unsigned)game);
+        if (game % 9u == 0u) {
+            db->empty_games++; /* a game with a section and no cheat */
+            continue;
+        }
+        for (uint32_t c = 0u, count = 1u + game % 6u; c < count; c++) {
+            const char state = game == 5u && c == 0u ? 'O' : (game + c) % 4u == 0u ? '1' : '0';
+            route_cheat(db, capacity, state, game, c);
+        }
+        db->games++;
+    }
+    /* The first game again, under a second section: one game, one more cheat. */
+    route_append(db, capacity, "_S ULUS-00001\r\n_G Synthetic Game 1\r\n");
+    route_cheat(db, capacity, '1', 1u, 9u);
+}
+
+/* The list as the repository keeps it, naming the one database. */
+static size_t route_list(char *out, size_t capacity, const RouteDatabase *db) {
+    char sha[65];
+    int n;
+    sha256_hex(db->served, db->size, sha);
+    n = snprintf(out, capacity,
+                 "{\n"
+                 "  \"format\": \"nakagawa-cheat-db-sources\",\n"
+                 "  \"schema_version\": 1,\n"
+                 "  \"sources\": [\n"
+                 "    {\n"
+                 "      \"id\": \"example-cheat-db\",\n"
+                 "      \"name\": \"Example Cheat Database\",\n"
+                 "      \"maintainer\": \"Example Keeper\",\n"
+                 "      \"licence\": \"No licence stated\",\n"
+                 "      \"homepage\": \"https://example.invalid/example-cheat-db\",\n"
+                 "      \"commit\": \"" ROUTE_COMMIT "\",\n"
+                 "      \"url\": \"" ROUTE_DB_URL "\",\n"
+                 "      \"size\": %lu,\n"
+                 "      \"sha256\": \"%s\"\n"
+                 "    }\n"
+                 "  ]\n"
+                 "}\n",
+                 (unsigned long)db->size, sha);
+    assert(n > 0 && (size_t)n < capacity);
+    return (size_t)n;
+}
+
+static bool route_file_is(const char *path, const char *bytes, size_t size) {
+    FILE *f = nk_fopen_utf8(path, "rb");
+    char block[65536];
+    size_t at = 0u, got;
+    bool same = f != NULL;
+    while (same && (got = fread(block, 1u, sizeof(block), f)) > 0u) {
+        same = at + got <= size && memcmp(block, bytes + at, got) == 0;
+        at += got;
+    }
+    if (f) fclose(f);
+    return same && at == size;
+}
+
+static void test_route_over_loopback(const char *root) {
+    static char list_text[4096];
+    static const unsigned char kPage[] =
+        "<!DOCTYPE html><html><body><h1>Rate limited</h1></body></html>";
+    static const char kExpectedListRequest[] =
+        "GET /Jstar269/nakagawa-recomp/main/assets/cheat_db_sources.json HTTP/1.1\r\nHost: "
+        NK_CHEAT_DB_HOST "\r\nUser-Agent: " NK_CHEAT_DB_USER_AGENT "\r\nConnection: close\r\n\r\n";
+    static const char kExpectedDbRequest[] =
+        "GET /example-keeper/example-cheat-db/" ROUTE_COMMIT "/cheat.db HTTP/1.1\r\nHost: "
+        NK_CHEAT_DB_HOST "\r\nUser-Agent: " NK_CHEAT_DB_USER_AGENT "\r\nConnection: close\r\n\r\n";
+    static const char kNotReached[] = "Couldn't download from GitHub. Nothing was changed.";
+    static const char kNotExpected[] =
+        "The download wasn't the file the source list names. Nothing was changed.";
+    RouteDatabase db;
+    NkCheatDbSources sources;
+    NkCheatDbCounts counts;
+    NkCheatPanel panel;
+    LbServer srv;
+    char data_root[NK_MAX_PATH];
+    char dest[NK_MAX_PATH];
+    char error[256];
+    char said[192];
+    char want[192];
+    size_t list_size;
+
+    route_database(&db);
+    list_size = route_list(list_text, sizeof(list_text), &db);
+    assert(db.size > ROUTE_DB_MIN_BYTES && db.size < NK_CHEATS_MAX_FILE_BYTES);
+    assert(db.games > 20000u && db.empty_games > 2000u && db.enabled > 20000u);
+    snprintf(data_root, sizeof(data_root), "%s%croute", root, nk_platform_path_separator());
+    assert(nk_platform_mkdir_p(data_root));
+    assert(nk_cheat_db_path(data_root, dest, sizeof(dest)));
+
+    /* First button: one request for the project's list on the one host, read as the page shows
+       it. */
+    {
+        const LbReply list[1] = {{200, NULL, "text/plain; charset=utf-8",
+                                  (const unsigned char *)list_text, list_size, -1}};
+        NkCheatDbStatus status;
+        lb_start(&srv, list, 1u);
+        status = nk_cheat_db_fetch_sources(lb_open, &srv, &sources, error, sizeof(error));
+        if (status != NK_CHEAT_DB_OK) {
+            printf("[CHEAT_DB_TEST] route list: %s\n", error);
+            fflush(stdout); /* before the assert ends the run */
+        }
+        assert(status == NK_CHEAT_DB_OK);
+        assert(srv.served == 1u && strcmp(srv.requests[0], kExpectedListRequest) == 0);
+        assert(srv.responses_closed == 1);
+        assert(sources.count == 1u && strcmp(sources.sources[0].name, "Example Cheat Database") == 0 &&
+               strcmp(sources.sources[0].maintainer, "Example Keeper") == 0 &&
+               strcmp(sources.sources[0].licence, "No licence stated") == 0 &&
+               strcmp(sources.sources[0].url, ROUTE_DB_URL) == 0 && sources.sources[0].size == db.size);
+        lb_finish(&srv);
+    }
+
+    /* Second button: the database, over many reads, installed with every cheat off and
+       nothing else changed (the Windows line endings stay), and the page's sentence. */
+    {
+        const LbReply database[1] = {{200, NULL, "text/plain; charset=utf-8",
+                                      (const unsigned char *)db.served, db.size, -1}};
+        NkCheatDbStatus status;
+        lb_start(&srv, database, 1u);
+        status = nk_cheat_db_download(lb_open, &srv, &sources.sources[0], dest, false, NULL, NULL,
+                                      &counts, error, sizeof(error));
+        if (status != NK_CHEAT_DB_OK) {
+            printf("[CHEAT_DB_TEST] route download: %s\n", error);
+            fflush(stdout); /* before the assert ends the run */
+        }
+        assert(status == NK_CHEAT_DB_OK);
+        assert(srv.served == 1u && strcmp(srv.requests[0], kExpectedDbRequest) == 0);
+        assert(srv.responses_closed == 1);
+        printf("[CHEAT_DB_TEST] route: %lu bytes, %u games (%u with no cheat), %u cheats, %u enabled "
+               "in the source\n", (unsigned long)db.size, (unsigned)db.games,
+               (unsigned)db.empty_games, (unsigned)db.cheats, (unsigned)db.enabled);
+        assert(counts.games == db.games && counts.cheats == db.cheats);
+        assert(route_file_is(dest, db.installed, db.size));
+        lb_finish(&srv);
+        nk_cheat_db_result_text(NK_CHEAT_DB_OK, &counts, said, sizeof(said));
+        {
+            char digits[16], grouped[24];
+            size_t length, at = 0u;
+            snprintf(digits, sizeof(digits), "%u", (unsigned)db.games);
+            length = strlen(digits);
+            for (size_t i = 0u; i < length; i++) {
+                if (i > 0u && (length - i) % 3u == 0u) grouped[at++] = ',';
+                grouped[at++] = digits[i];
+            }
+            grouped[at] = '\0';
+            snprintf(want, sizeof(want), "Cheats added for %s games. All start off.", grouped);
+        }
+        assert(strcmp(said, want) == 0);
+    }
+
+    /* What a game then reads: a game whose cheats started enabled has them all off, the one with
+       the letter O too, the game named by two sections lists the cheats of both, and a game with
+       a section and no cheat lists none. */
+    assert(nk_cheat_panel_open(&panel, data_root, "ULUS00004"));
+    assert(panel.database && panel.count == 5u && !panel.chosen);
+    for (size_t i = 0u; i < panel.count; i++) assert(panel.on[i] == 0u);
+    nk_cheat_panel_close(&panel);
+    assert(nk_cheat_panel_open(&panel, data_root, "ULUS00005"));
+    assert(panel.count == 6u && panel.on[0] == 0u);
+    nk_cheat_panel_close(&panel);
+    assert(nk_cheat_panel_open(&panel, data_root, "ULUS00001"));
+    assert(panel.count == 3u && panel.on[0] == 0u && panel.on[1] == 0u && panel.on[2] == 0u);
+    nk_cheat_panel_close(&panel);
+    assert(nk_cheat_panel_open(&panel, data_root, "ULUS00009"));
+    assert(panel.database && panel.count == 0u);
+    nk_cheat_panel_close(&panel);
+
+    /* Not confirmed: with a database there, the second button sends nothing. */
+    {
+        const LbReply database[1] = {{200, NULL, "text/plain; charset=utf-8",
+                                      (const unsigned char *)db.served, db.size, -1}};
+        lb_start(&srv, database, 1u);
+        assert(nk_cheat_db_download(lb_open, &srv, &sources.sources[0], dest, false, NULL, NULL,
+                                    &counts, error, sizeof(error)) == NK_CHEAT_DB_EXISTS);
+        assert(srv.served == 0u);
+        nk_cheat_db_result_text(NK_CHEAT_DB_EXISTS, &counts, said, sizeof(said));
+        assert(strcmp(said, "A cheat database is already there. Nothing was changed.") == 0);
+        lb_finish(&srv);
+    }
+
+    /* Each refusal, confirmed to replace: the installed database stays byte for byte, the page
+       says why, and one request at most was sent. */
+    {
+        static const char kElsewhere[] =
+            "https://objects.example.invalid/example-cheat-db/" ROUTE_COMMIT "/cheat.db";
+        char *other = (char *)malloc(db.size);
+        assert(other);
+        memcpy(other, db.served, db.size);
+        other[db.size / 2u] = other[db.size / 2u] == '7' ? '8' : '7';
+        const LbReply database[1] = {{200, NULL, "text/plain; charset=utf-8",
+                                      (const unsigned char *)db.served, db.size, -1}};
+        const LbReply gone[1] = {{404, NULL, "text/plain; charset=utf-8",
+                                  (const unsigned char *)"404: Not Found", 14u, -1}};
+        const LbReply elsewhere[2] = {
+            {302, kElsewhere, "text/html", NULL, 0u, -1},
+            {200, NULL, "text/plain", (const unsigned char *)db.served, db.size, -1}};
+        const LbReply cut[1] = {{200, NULL, "text/plain; charset=utf-8",
+                                 (const unsigned char *)db.served, db.size / 3u, (long)db.size}};
+        const LbReply announced[1] = {{200, NULL, "text/plain; charset=utf-8",
+                                       (const unsigned char *)db.served, db.size,
+                                       (long)db.size + 1L}};
+        const LbReply grows[1] = {{200, NULL, "text/plain; charset=utf-8",
+                                   (const unsigned char *)db.served, db.size, -2}};
+        const LbReply page[1] = {{200, NULL, "text/plain; charset=utf-8", kPage,
+                                  sizeof(kPage) - 1u, -1}};
+        const LbReply not_pinned[1] = {{200, NULL, "text/plain; charset=utf-8",
+                                        (const unsigned char *)other, db.size, -1}};
+        NkCheatDbSource shorter = sources.sources[0];
+        struct {
+            const char *name;
+            const LbReply *replies;
+            size_t count;
+            bool listening;
+            const NkCheatDbSource *source;
+            NkCheatDbStatus status;
+            size_t requests;
+            const char *said;
+        } cases[] = {
+            {"host unreachable", database, 1u, false, &sources.sources[0], NK_CHEAT_DB_NOT_REACHED,
+             0u, kNotReached},
+            {"no such file", gone, 1u, true, &sources.sources[0], NK_CHEAT_DB_HTTP_STATUS, 1u,
+             kNotReached},
+            {"redirect to another host", elsewhere, 2u, true, &sources.sources[0],
+             NK_CHEAT_DB_HTTP_STATUS, 1u, kNotReached},
+            {"cut short", cut, 1u, true, &sources.sources[0], NK_CHEAT_DB_TRUNCATED, 1u,
+             "The download stopped early. Nothing was changed."},
+            {"announces more than the pinned size", announced, 1u, true, &sources.sources[0],
+             NK_CHEAT_DB_SIZE_MISMATCH, 1u, kNotExpected},
+            /* The list pins one byte less, and the answer says nothing of its length. */
+            {"sends more than the pinned size", grows, 1u, true, &shorter,
+             NK_CHEAT_DB_SIZE_MISMATCH, 1u, kNotExpected},
+            {"a page where the database should be", page, 1u, true, &sources.sources[0],
+             NK_CHEAT_DB_SIZE_MISMATCH, 1u, kNotExpected},
+            {"the pinned size, not the pinned file", not_pinned, 1u, true, &sources.sources[0],
+             NK_CHEAT_DB_HASH_MISMATCH, 1u, kNotExpected},
+        };
+        shorter.size = db.size - 1u;
+        for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            NkCheatDbStatus status;
+            lb_start(&srv, cases[i].replies, cases[i].count);
+            if (!cases[i].listening) lb_stop_listening(&srv);
+            status = nk_cheat_db_download(lb_open, &srv, cases[i].source, dest, true, NULL, NULL,
+                                          &counts, error, sizeof(error));
+            nk_cheat_db_result_text(status, &counts, said, sizeof(said));
+            printf("[CHEAT_DB_TEST] route %s: %s (%s), %lu request(s); the page says \"%s\"\n",
+                   cases[i].name, nk_cheat_db_status_name(status), error,
+                   (unsigned long)srv.served, said);
+            assert(status == cases[i].status && srv.served == cases[i].requests);
+            assert(strcmp(said, cases[i].said) == 0);
+            if (cases[i].listening) {
+                assert(strcmp(srv.requests[0], kExpectedDbRequest) == 0);
+                assert(srv.responses_closed == 1);
+                assert(srv.requests[1][0] == '\0');
+            }
+            assert(route_file_is(dest, db.installed, db.size));
+            lb_finish(&srv);
+        }
+        free(other);
+    }
+
+    /* The first button's refusals: nothing is read from a list that cannot be used. */
+    {
+        const LbReply page[1] = {{200, NULL, "text/plain; charset=utf-8", kPage,
+                                  sizeof(kPage) - 1u, -1}};
+        lb_start(&srv, page, 1u);
+        assert(nk_cheat_db_fetch_sources(lb_open, &srv, &sources, error, sizeof(error)) ==
+               NK_CHEAT_DB_LIST_INVALID);
+        assert(srv.served == 1u && strcmp(srv.requests[0], kExpectedListRequest) == 0 &&
+               srv.responses_closed == 1);
+        nk_cheat_db_result_text(NK_CHEAT_DB_LIST_INVALID, &counts, said, sizeof(said));
+        assert(strcmp(said, "The list of sources can't be used. Nothing was changed.") == 0);
+        lb_finish(&srv);
+        lb_start(&srv, page, 1u);
+        lb_stop_listening(&srv);
+        assert(nk_cheat_db_fetch_sources(lb_open, &srv, &sources, error, sizeof(error)) ==
+               NK_CHEAT_DB_NOT_REACHED);
+        assert(srv.served == 0u);
+        lb_finish(&srv);
+    }
+    assert(route_file_is(dest, db.installed, db.size));
+    assert(remove(dest) == 0);
+    free(db.served);
+    free(db.installed);
+    printf("[CHEAT_DB_TEST] route over loopback: PASS\n");
 }
 
 int main(void) {
@@ -895,6 +1595,7 @@ int main(void) {
     test_enabled_cheats_start_off(root);
     test_state_character_is_never_a_reason(root);
     test_panel(root);
+    test_route_over_loopback(root);
     printf("test_cheat_db: all passed\n");
     return 0;
 }
