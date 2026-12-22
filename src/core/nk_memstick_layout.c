@@ -3159,7 +3159,15 @@ static bool move_preflight_space(const NkMemstickPaths *paths, const NkMemstickS
         if (unit->decision == NK_MEMSTICK_PLAN_DEDUPLICATE) continue;
         char source[NK_MAX_PATH];
         uint64_t required;
-        if (!plan_unit_source(paths, unit, source) || !nk_platform_tree_size(source, NULL, &required)) {
+        NkTreeTally tally;
+        bool readable;
+        /* The copy writes every name of a hard-linked file as a file of its own. */
+        memset(&tally, 0, sizeof(tally));
+        readable = plan_unit_source(paths, unit, source) &&
+                   nk_platform_tree_tally(&tally, source, NULL, 0u);
+        required = tally.name_bytes;
+        nk_platform_tree_tally_free(&tally);
+        if (!readable) {
             layout_error(err, err_size, "MIGRATION_SOURCE_UNREADABLE");
             return false;
         }
