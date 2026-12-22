@@ -82,6 +82,10 @@ bool nk_platform_paths_fold_case(void);
 int nk_platform_compare_file_names(const char *a, const char *b);
 bool nk_platform_file_exists(const char *path);
 bool nk_platform_dir_exists(const char *path);
+/* False for a missing folder, and for one the system denies this process to list, enter or change:
+ * on Android a folder copied over USB belongs to another user. Any other failure of the question
+ * says nothing about whose it is, so it is no denial. Win32 has no such folder modes. */
+bool nk_platform_dir_usable(const char *path);
 /* True only when the OS says the name does not exist: ENOENT or ENOTDIR on POSIX, and
  * ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND on Win32. Any other failure (access denied, an
  * unreadable parent) is not missing, so a caller about to delete a name must not take it for

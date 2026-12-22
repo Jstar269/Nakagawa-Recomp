@@ -130,6 +130,10 @@ bool nk_platform_dir_exists(const char *path) {
     return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
+bool nk_platform_dir_usable(const char *path) {
+    return nk_platform_dir_exists(path);
+}
+
 bool nk_platform_path_missing(const char *path) {
     if (!path || !*path) return false;
     WCHAR wpath[32768];

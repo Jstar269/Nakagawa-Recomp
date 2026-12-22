@@ -139,6 +139,11 @@ bool nk_platform_dir_exists(const char *path) {
     return S_ISDIR(st.st_mode);
 }
 
+bool nk_platform_dir_usable(const char *path) {
+    return nk_platform_dir_exists(path) &&
+           (access(path, R_OK | W_OK | X_OK) == 0 || errno != EACCES);
+}
+
 bool nk_platform_path_missing(const char *path) {
     struct stat st;
     if (!path || !*path) return false;

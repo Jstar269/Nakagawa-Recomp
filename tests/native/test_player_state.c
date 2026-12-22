@@ -5211,7 +5211,7 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
     assert(app != NULL && work != NULL);
     nk_library_init(&app->library);
     assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID),
-                  "Check that the exported file or both folders copied over, then try importing again.") == 0);
+                  "Choose the game's .nkandroid file again, then try importing.") == 0);
     assert(strcmp(player_package_not_ready_text(NK_HOST_WINDOWS),
                   "This game isn't ready to start yet. Build or repair its game files, then try again.") == 0);
     work->game_index = -1;
@@ -8353,6 +8353,138 @@ static int android_staging_left(const char *destination) {
     assert(nk_platform_list_dir(destination, android_staging_count_entry, &count));
     return count;
 }
+
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+/* A folder is unusable while it holds this file, which stands for one another user owns. */
+static bool android_folder_usable(const char *path) {
+    char mark[NK_MAX_PATH * 3];
+    assert(snprintf(mark, sizeof(mark), "%s/not-ours.txt", path) < (int)sizeof(mark));
+    return !nk_platform_file_exists(mark);
+}
+
+typedef struct { const char *prefix; int found; char name[128]; } AndroidAside;
+static bool android_aside_entry(const char *name, bool is_dir, void *ctx) {
+    AndroidAside *aside = ctx;
+    if (is_dir && strncmp(name, aside->prefix, strlen(aside->prefix)) == 0) {
+        aside->found++;
+        snprintf(aside->name, sizeof(aside->name), "%s", name);
+    }
+    return true;
+}
+
+/* #5535: folders copied over USB belong to another Android user. An exported file gets past them:
+   the inbox, its two folders, or this disc's folder in one of them, whichever the app may not use,
+   keeps its content under another name in the same place. A folder the app can use stays, with
+   the build of another game that waits in it. When the rename fails, the message says what to
+   delete, not that the space ran out, and nothing is added.
+   Failing before: the file was refused with "Check its free space." until the folders were gone. */
+static void test_android_exported_file_gets_past_unusable_folders(void) {
+    char root[NK_MAX_PATH], parent[NK_MAX_PATH], inbox[NK_MAX_PATH], file[NK_MAX_PATH], error[256];
+    char path[NK_MAX_PATH * 3], other[NK_MAX_PATH * 2], before[65], after[65];
+    size_t size;
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    assert(snprintf(parent, sizeof(parent), "%s/usb-files", root) < (int)sizeof(parent));
+    assert(snprintf(inbox, sizeof(inbox), "%s/package-import", parent) < (int)sizeof(inbox));
+    assert(snprintf(file, sizeof(file), "%s/usb.nkandroid", root) < (int)sizeof(file));
+    uint8_t *buf = bundle_test_build(bundle_test_good, sizeof(bundle_test_good) / sizeof(bundle_test_good[0]),
+                                     "TEST00042", &size);
+    write_binary_file(file, buf, size);
+    free(buf);
+    static const struct { const char *folder, *where, *prefix; } cases[] = {
+        {"", "", "package-import-unusable-"},
+        {"packages", "package-import", "packages-unusable-"},
+        {"title-input-identities", "package-import", "title-input-identities-unusable-"},
+        {"packages/TEST00042", "package-import/packages", "TEST00042-unusable-"},
+        {"title-input-identities/TEST00042", "package-import/title-input-identities", "TEST00042-unusable-"},
+    };
+    nk_title_manifest_test_folder_usable = android_folder_usable;
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        for (int blocked = 0; blocked < 2; ++blocked) {
+            assert(nk_platform_remove_tree(parent, NULL));
+            /* Another game's build waits in the inbox where the app can use the folder. */
+            snprintf(other, sizeof(other), "%s/packages/TEST00077", inbox);
+            assert(nk_platform_mkdir_p_private(other));
+            snprintf(path, sizeof(path), "%s/completion-manifest.json", other);
+            write_text_file(path, "{\"other\":1}");
+            snprintf(path, sizeof(path), "%s/%s", inbox, cases[i].folder);
+            assert(nk_platform_mkdir_p_private(path));
+            snprintf(path, sizeof(path), "%s/%s/not-ours.txt", inbox, cases[i].folder);
+            write_text_file(path, "copied over USB");
+            bundle_test_tree_digest(parent, before);
+            nk_title_manifest_test_fail_android_file_step(0);
+            if (blocked) {
+                /* Every step fails from the first on that a run with nothing to rename never has. */
+                bool refused = false;
+                for (unsigned step = 1u; step < 64u && !refused; ++step) {
+                    nk_title_manifest_test_fail_android_file_step(step);
+                    bool ok = nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error));
+                    refused = !ok && strcmp(error, NK_UI_EN_ANDROID_FILE_BLOCKED) == 0;
+                    bundle_test_tree_digest(parent, after);
+                    assert(ok || strcmp(before, after) == 0);
+                    if (ok) break;
+                }
+                nk_title_manifest_test_fail_android_file_step(0);
+                if (!refused) fprintf(stderr, "never blocked: %s\n", cases[i].folder);
+                assert(refused && !strstr(error, "space"));
+                continue;
+            }
+            bool ok = nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error));
+            if (!ok) fprintf(stderr, "unusable '%s': %s\n", cases[i].folder, error);
+            assert(ok && nk_title_manifest_inbox_ready(inbox, "TEST00042"));
+            AndroidAside aside = {.prefix = cases[i].prefix};
+            snprintf(path, sizeof(path), "%s/%s", parent, cases[i].where);
+            assert(nk_platform_list_dir(path, android_aside_entry, &aside) && aside.found == 1);
+            char kept[NK_MAX_PATH * 4];
+            assert(snprintf(kept, sizeof(kept), "%s/%s/not-ours.txt", path, aside.name) < (int)sizeof(kept));
+            assert(nk_platform_file_exists(kept));
+            /* The other game's build stays, unless its own folder is what the app may not use. */
+            assert(nk_platform_dir_exists(other) == (i >= 2u));
+        }
+    }
+    /* Nothing is renamed when every folder can be used, or when the file is refused. */
+    assert(nk_platform_remove_tree(parent, NULL));
+    assert(nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error)));
+    AndroidAside none = {.prefix = "packages-unusable-"};
+    assert(nk_platform_list_dir(inbox, android_aside_entry, &none) && none.found == 0);
+    snprintf(path, sizeof(path), "%s/packages/not-ours.txt", inbox);
+    write_text_file(path, "copied over USB");
+    bundle_test_tree_digest(parent, before);
+    assert(!nk_title_manifest_unpack_android_file(file, "TEST00043", inbox, error, sizeof(error)));
+    bundle_test_tree_digest(parent, after);
+    assert(strcmp(before, after) == 0 && strcmp(error, NK_UI_EN_ANDROID_FILE_OTHER_GAME) == 0);
+    nk_title_manifest_test_folder_usable = NULL;
+#if !defined(_WIN32)
+    /* The real thing: a folder without any permission. Root may use every folder. */
+    if (geteuid() != 0) {
+        assert(nk_platform_remove_tree(parent, NULL));
+        snprintf(path, sizeof(path), "%s/packages", inbox);
+        assert(nk_platform_mkdir_p_private(path) && nk_platform_dir_usable(path) && chmod(path, 0) == 0);
+        assert(!nk_platform_dir_usable(path));
+        assert(nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error)));
+        assert(nk_title_manifest_inbox_ready(inbox, "TEST00042"));
+        AndroidAside real = {.prefix = "packages-unusable-"};
+        assert(nk_platform_list_dir(inbox, android_aside_entry, &real) && real.found == 1);
+        snprintf(path, sizeof(path), "%s/%s", inbox, real.name);
+        assert(chmod(path, 0700) == 0);
+        /* A staging folder left behind that cannot be deleted goes aside as well. */
+        snprintf(path, sizeof(path), "%s/.unpack/left/behind", inbox);
+        assert(nk_platform_mkdir_p_private(path));
+        snprintf(path, sizeof(path), "%s/.unpack/left", inbox);
+        assert(chmod(path, 0) == 0);
+        assert(nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error)));
+        AndroidAside left = {.prefix = ".unpack-unusable-"};
+        assert(nk_platform_list_dir(inbox, android_aside_entry, &left) && left.found == 1);
+        snprintf(path, sizeof(path), "%s/%s/left", inbox, left.name);
+        assert(chmod(path, 0700) == 0);
+    } else {
+        puts("[PLAYER_STATE_TEST] SKIP: a folder without permissions, because root may use every folder");
+    }
+#endif
+    puts("[PLAYER_STATE_TEST] An exported file gets past folders the app may not use PASS");
+    assert(nk_platform_remove_tree(parent, NULL));
+    assert(nk_remove_utf8(file) == 0);
+}
+#endif
 
 /* #4498: with a build installed, a newer one copied to the inbox is offered as Replace and
    play. Its launch checks the new build first and swaps it in only once that passes; a
@@ -32627,6 +32759,9 @@ int main(int argc, char **argv) {
         native_test_isolate_user_data_roots();
         test_android_generic_package_uses_its_build_manifest();
         test_android_inbox_copy();
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        test_android_exported_file_gets_past_unusable_folders();
+#endif
         test_android_exported_file_unpacks_and_refuses();
         test_android_package_import_validates_before_publish();
         test_android_inbox_reads_the_staged_package();
@@ -32786,6 +32921,9 @@ int main(int argc, char **argv) {
     test_skipped_showcase_logs_its_reason();
     test_android_demo_packages_use_the_desktop_discovery();
     test_android_inbox_copy();
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    test_android_exported_file_gets_past_unusable_folders();
+#endif
     test_android_exported_file_unpacks_and_refuses();
     test_android_package_import_validates_before_publish();
     test_android_generic_package_uses_its_build_manifest();
