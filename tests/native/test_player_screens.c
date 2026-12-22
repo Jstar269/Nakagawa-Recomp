@@ -17040,9 +17040,10 @@ static void test_wizard_steps_match_the_route(void) {
         CHECK(dump_flow_case(route[i], dump, sizeof(dump)), "lay out a wizard step");
         CHECK(!dump_has_step_chip(dump, "FONTS") && !dump_has_step_chip(dump, "READY"),
               "no Fonts or Ready chip promises a step the first run never shows");
-        CHECK(strstr(dump, "WELCOME\"") != NULL && strstr(dump, "OPTIONS\"") != NULL &&
-                  strstr(dump, "GAME\"") != NULL && strstr(dump, "VERIFY\"") != NULL,
-              "the chips name Welcome, Options, Game and Verify");
+        CHECK(strstr(dump, "WELCOME\"") != NULL && strstr(dump, "DEVELOPER\"") != NULL &&
+                  !dump_has_step_chip(dump, "OPTIONS") && strstr(dump, "GAME\"") != NULL &&
+                  strstr(dump, "VERIFY\"") != NULL,
+              "the chips name Welcome, Developer, Game and Verify (#5508)");
     }
     CHECK(dump_flow_case(FLOW_WIZ_WELCOME, dump, sizeof(dump)) &&
               strstr(dump, "\"4  VERIFY\"") != NULL,
@@ -17057,6 +17058,55 @@ static void test_outcome_lines_take_their_colour(void) {
     const NkUiTheme *theme = nk_ui_theme_n1();
     (void)snprintf(expect, sizeof(expect), "%08X \"Imported 3 fonts", (unsigned)theme->ready);
     CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) && strstr(dump, expect) != NULL,
+/* #5508: every chip's words fit their chip, the Developer step's among them, before, on and
+   after that step, in the smallest window and at every text size. A chip grows with words too
+   long for it and takes the room from the others, so equally wide chips are part of the fit. */
+static void test_wizard_chips_hold_their_words(void) {
+    static const FlowCase cases[] = {FLOW_WIZ_WELCOME, FLOW_WIZ_OPTIONS, FLOW_WIZ_CHOOSE};
+    static const struct { int w, h; } windows[] = {
+        {640, 480}, {800, 360}, {960, 540}, {1280, 720}, {1280, 800}};
+    static const int pcts[] = {100, 125, 150};
+    const int saved = g_flow_text_size_pct;
+    for (size_t p = 0u; p < sizeof(pcts) / sizeof(pcts[0]); ++p) {
+        for (size_t w = 0u; w < sizeof(windows) / sizeof(windows[0]); ++w) {
+            for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+                NkUi *ui = NULL;
+                g_flow_text_size_pct = pcts[p];
+                const NkUiDrawList *draw = flow_case_layout(cases[c], windows[w].w, windows[w].h, &ui);
+                int first_width = 0;
+                for (uint32_t step = 0u; step < PLAYER_UI_WIZARD_ROUTE_STEPS; ++step) {
+                    const NkUiDrawCmd *chip = NULL, *words = NULL;
+                    int runs = 0;
+                    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                        const NkUiDrawCmd *cmd = &draw->cmd[i];
+                        if (cmd->kind == NK_UI_DRAW_RECTANGLE &&
+                            cmd->element_id == NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x000002u + step)) {
+                            chip = cmd;
+                        }
+                        if (cmd->kind == NK_UI_DRAW_TEXT &&
+                            cmd->element_id == NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x000101u + step)) {
+                            words = cmd;
+                            ++runs;
+                        }
+                    }
+                    CHECK(chip != NULL && words != NULL && runs == 1 &&
+                              words->bounds[0] >= chip->bounds[0] &&
+                              words->bounds[2] <= chip->bounds[2] &&
+                              words->bounds[1] >= chip->bounds[1] &&
+                              words->bounds[3] <= chip->bounds[3],
+                          "a step chip holds its words on one line");
+                    const int width = chip != NULL ? chip->bounds[2] - chip->bounds[0] : 0;
+                    if (step == 0u) first_width = width;
+                    CHECK(width > 0 && abs(width - first_width) <= 1,
+                          "no step chip's words are too long for an equal share of the row");
+                }
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+        }
+    }
+    g_flow_text_size_pct = saved;
+}
+
           "a font import that worked reads in the ready colour");
     (void)snprintf(expect, sizeof(expect), "%08X \"To get your PSP's own fonts",
                    (unsigned)theme->muted);
@@ -21658,6 +21708,7 @@ int main(int argc, char **argv) {
                 const NkUiDrawCmd *cmd = &draw->cmd[i];
                 if (cmd->kind == NK_UI_DRAW_TEXT &&
                     cmd->element_id == nk_ui_child_id(shape_row, 2u)) {
+    test_wizard_chips_hold_their_words();
                     saw_label = true;
                     if (cmd->bounds[0] < 0 || cmd->bounds[2] > 960 ||
                         cmd->bounds[1] < 0 || cmd->bounds[3] > 540) {

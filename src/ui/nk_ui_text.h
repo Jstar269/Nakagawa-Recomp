@@ -210,7 +210,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_LEAVE_FULL_SCREEN "Leave fullscreen"
 #define NK_UI_EN_LEAVE_QUIT "Quit"
 #define NK_UI_EN_WIZARD_STEP_WELCOME "Welcome"
-#define NK_UI_EN_WIZARD_STEP_OPTIONS "Options"
+#define NK_UI_EN_WIZARD_STEP_DEVELOPER "Developer"
 #define NK_UI_EN_WIZARD_STEP_GAME "Game"
 #define NK_UI_EN_WIZARD_STEP_VERIFY "Verify"
 #define NK_UI_EN_WIZARD_STEP_COMPLETE_FORMAT "\xE2\x9C\x93 " "%s"
