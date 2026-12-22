@@ -247,6 +247,8 @@ class ExclusionTests(unittest.TestCase):
             "decrypted/boot.txt", "discs/x.txt", "titles/ULUS/log.txt", "savedata.sav",
             "idstorage.txt", "fuseid.txt", "license.rif", "private_key.txt", "x.pem",
             "console-secret.txt", "libs.dll", "tool.exe",
+            # The player's private console file (#5126), by its folder and by its name.
+            "keys/console_fuse_id.json", "console_fuse_id.json",
         ]
         for name in refused:
             with self.subTest(name=name):
@@ -304,6 +306,9 @@ class Fixture:
         (self.logs / "psp.key").write_text("KEY-MARKER\n", encoding="utf-8")
         (self.logs / "frame-0001.png").write_bytes(b"\x89PNG FRAME-MARKER")
         (self.config / "fuseid.json").write_text('{"fuse": "FUSE-MARKER"}', encoding="utf-8")
+        (self.data / "keys").mkdir()
+        (self.data / "keys" / "console_fuse_id.json").write_text(
+            '{"entries": {"console.fuse_id": "FUSE-MARKER"}}', encoding="utf-8")
         (self.config / "keys.json").write_text('{"k": "KEY-MARKER"}', encoding="utf-8")
         (self.config / "input_profiles").mkdir()
         (self.config / "input_profiles" / "TEST00001.json").write_text("{}", encoding="utf-8")

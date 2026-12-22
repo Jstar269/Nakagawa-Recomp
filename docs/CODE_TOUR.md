@@ -68,7 +68,7 @@ validated PGFs through `nk_font_import_folder()` in staging. The game reads the 
 ## 3. Building the runtime package
 
 Each game becomes its own native program, called its runtime package. When the user presses
-BUILD PACKAGE, `src/player/package_builder.c` finds Python and the build tools and runs
+BUILD GAME, `src/player/package_builder.c` finds Python and the build tools and runs
 `tools/nk_cli.py build-package <disc id>` (`cmd_build_package()`), then shows the JSON progress
 lines that command prints as stages and a progress bar. A package that is still valid for the
 same inputs is reused, not rebuilt.

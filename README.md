@@ -30,8 +30,9 @@
 - **60 FPS.** Ace mode plays a Hot Shots Tennis match at 60 FPS instead of 30 on a Windows PC
   ([measured at 60](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-7799761393);
   [at 30](https://github.com/Jstar269/Nakagawa-Recomp/issues/1296#issuecomment-7799760928)).
-- **Higher resolution and widescreen.** Enhanced mode draws a game sharper, takes texture packs (Experimental), and
-  can show more of a 3D scene on an ultrawide screen ([options and limits](docs/YOUR_OWN_GAMES.md#graphics-presets)).
+- **Higher resolution and widescreen.** Any mode can draw a game at a higher resolution. Enhanced mode draws it
+  sharper, takes texture packs (Experimental), and can show more of a 3D scene on an ultrawide screen
+  ([options and limits](docs/YOUR_OWN_GAMES.md#graphics-presets)).
 - **Faster loading.** Games are compiled before you play, and an optional setting fast-forwards silent disc loads.
   Experimental, and not measured yet ([the setting](docs/YOUR_OWN_GAMES.md#graphics-presets)).
 
@@ -42,7 +43,7 @@ Games start in Authentic mode, as released, until you choose Enhanced or Ace
 
 Nakagawa is a work in progress, and you bring your own game.
 
-- **Games.** One retail game is fully playable so far: Hot Shots Tennis: Get a Grip, tested on its North American
+- **Games.** One retail game is playable so far: Hot Shots Tennis: Get a Grip, tested on its North American
   disc (UCUS-98701). Most others are untested or stop early ([which games work](docs/COMPATIBILITY.md)).
 - **Platforms.** Windows 11 (64-bit) is the one released platform. Linux and Android are Experimental and build
   from source ([platforms](docs/PLATFORMS.md)).
@@ -61,11 +62,19 @@ Windows 11 (64-bit) with a Vulkan graphics card, build tools included
 1. Extract the ZIP and start `bin\nakagawa_player.exe`.
 2. Drag in a disc image of a game you own: an `.iso`, `.cso`, `.zso` or `.chd`, or the `EBOOT.PBP` of a PSN release
    of a UMD game.
-3. Choose **Build package**, then **Play**.
+3. On **Game found**, choose **Add to library**. If the player copies the game's files, wait until the library
+   opens.
+4. Open the game's card and choose **Build game**, then **Play**.
 
 [Your first game on Windows](docs/FIRST_GAME.md) covers every step, updating and your saves. The ZIP isn't
 code-signed, so Windows may warn you the first time
 ([how to check the download](docs/RELEASE_NOTES_v0.0.4.md#checking-your-download)).
+
+On Android, when a release carries its APK, [Obtainium](https://github.com/ImranR98/Obtainium) can install it and
+keep it up to date. The address `obtainium://add/https://github.com/Jstar269/Nakagawa-Recomp` is text, not a button.
+Opened on a device that has Obtainium, it shows the Add App page with this project's address filled in, the same as
+typing `https://github.com/Jstar269/Nakagawa-Recomp` there yourself, and you add the app from that page
+([where Nakagawa is published](docs/PUBLISHING.md)).
 
 No game at hand? The library's **Test this PC** row has two demos that need no game files:
 

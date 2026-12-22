@@ -1816,7 +1816,7 @@ def _windows_host() -> bool:
 # laid out as the app's package inbox (docs/ANDROID_DEVELOPMENT.md, "Import a PC package"),
 # never over the PC's own package for the disc.
 ANDROID_NDK_VERSION = "30.0.16248370"  # android/app/build.gradle.kts ndkVersion
-ANDROID_TITLE_API = 29  # the app's minSdk, the API level the title library links for
+ANDROID_TITLE_API = 29  # the API level a title library links for; at most the app's minSdk (30)
 ANDROID_APK_SDL3_MEMBER = "lib/arm64-v8a/libSDL3.so"
 ANDROID_SDL3_MAX_BYTES = 64 * 1024 * 1024
 _ELF_MACHINE_AARCH64 = 183
@@ -2607,7 +2607,7 @@ def _package_codegen_options(manifest: dict, environment: dict[str, str]) -> dic
     # Mirrors the planner: the LLVM IR backend (#330) names its sources and toolchain.
     options.update(package_cache.llvm_backend_options(environment, repository_root=ROOT))
     # Mirrors the planner: how many code captures the build translates (#4010).
-    options.update(package_cache.code_capture_options(options["codegen_user_args"]))
+    options.update(package_cache.code_capture_options(options["codegen_user_args"], repository_root=ROOT))
     return options
 
 
@@ -2662,6 +2662,8 @@ def _current_package_cache_key(
         options = _package_codegen_options(manifest, environment)
         # Mirrors the planner: an Android package names the APK libSDL3.so it links (#3967).
         sdl3_library_sha256 = package_cache.android_sdl3_library_sha256(environment, target=target)
+    except package_cache.CodeCaptureCacheError as exc:
+        raise PackageBuildError(f"{CODE_CAPTURE_INVALID}: {exc}") from exc
     except package_cache.PackageCacheError as exc:
         raise PackageBuildError(str(exc)) from exc
     return package_cache.build_cache_key(
@@ -3799,6 +3801,8 @@ def _package_preflight(st):
     if keyed is None:
         raise PackageBuildError(f"ISO identity {metadata.disc_id} no longer matches library entry {disc_id}.")
     metadata = keyed
+    _disc_check(iso_path, user_root, metadata.disc_id,
+                lambda line: reporter.log_output(line + "\n", sys.stderr))
     if metadata.qualification_error and not register_local_identity:
         raise PackageBuildError(
             metadata.qualification_error +
@@ -4520,6 +4524,9 @@ _PACKAGE_PROFILE_FILES = frozenset({
     "codegen_profile.json", "runtime_profile.json", "recomp_profile.json",
 })
 _PACKAGE_COMPILER_SUFFIXES = frozenset({".c", ".o", ".d", ".map", ".rsp", ".mk", ".rc"})
+# Make's stamps that carry a value in their name (mk/pipeline.mk). They only decide whether
+# objects are rebuilt, and the cleanup removes those objects too.
+_PACKAGE_STAMP_PREFIXES = (".flight-identity-", ".recomp-trace-")
 
 
 def _package_build_output_paths(root: Path) -> frozenset[str]:
@@ -4556,6 +4563,7 @@ def _remove_package_build_outputs(
         discard = (
             path.suffix.lower() in _PACKAGE_COMPILER_SUFFIXES
             or package_cache._PROFILE_STAMP_HASH_RE.search(name) is not None
+            or name.startswith(_PACKAGE_STAMP_PREFIXES)
             or name in _PACKAGE_PROFILE_FILES
             or name in {
                 ".game-inputs", ".codegen-profile-entries",
@@ -5336,6 +5344,9 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         registry.load_local_manifests(user_data_root / "manifests")
         meta = inspect_iso(args.iso, registry=registry,
                            user_data_root=user_data_root)
+        # Its lines go to stderr, so --json keeps stdout to the JSON alone.
+        _disc_check(Path(args.iso), user_data_root, meta.disc_id,
+                    lambda line: print(line, file=sys.stderr))
         profile_validation = registry.profile_refusal_for_disc(meta.disc_id)
         preflight = inspect_compatibility_preflight(
             args.iso, metadata=meta, runtime_root=user_data_root
@@ -5976,12 +5987,11 @@ def _bringup_stage_summary(report: dict) -> str:
         detail = (" (the game's files on the disc could not be set up; the message above "
                   "says why and what to do next)")
     elif report["failure_class"] == "EXECUTABLE_UNSUPPORTED":
-        detail = (" (the disc's program file is not usable yet; an encrypted one is "
-                  "decrypted by the player's disc check. Run this again with "
-                  "--decrypt-with-disc-check to run that check here; a file it refuses is "
-                  "named above. Or open this disc in the player once, then run this again "
-                  "with --user-data-root set to the player's data folder: this run looks "
-                  "for the decrypted program only in its own data folder)")
+        detail = (" (the disc's program file is not usable yet. This run's disc check "
+                  "decrypts an encrypted one into its own data folder; a file it refused, "
+                  "or a check that could not run, is named above. A decrypted copy you "
+                  "already have, such as the player's, is used when you run this again with "
+                  "--user-data-root set to the data folder that holds it)")
     elif report["failure_class"] == "GUEST_EXIT_REQUESTED":
         frames = (report.get("presentation") or {}).get("frame_submissions") or 0
         detail = (f" (the game asked to exit, with sceKernelExitGame, after presenting {frames} "
@@ -6038,12 +6048,11 @@ def _bringup_stage_summary(report: dict) -> str:
         )
     elif report["failure_class"] == "GUEST_MODULE_DECRYPTION_REQUIRED":
         detail = (
-            " (ENCRYPTED_MODULE: a guest module is encrypted. The player's disc check "
-            "decrypts it from your own disc: run this again with "
-            "--decrypt-with-disc-check to run that check here; a module it refuses is "
-            "named above. Or open this disc in the player once, then run this again with "
-            "--user-data-root set to the player's data folder, or place a decrypted copy "
-            "from your own copy in the title's decrypted folder)"
+            " (ENCRYPTED_MODULE: a guest module is encrypted and this run's disc check "
+            "did not decrypt it; a module it refused, or a check that could not run, is "
+            "named above. A decrypted copy you already have is used when you run this "
+            "again with --user-data-root set to the data folder that holds it, or place "
+            "one from your own copy in the title's decrypted folder)"
         )
     elif report["failure_class"] == "RUNTIME_HLE_REGISTRY_UNAVAILABLE":
         detail = (
@@ -7351,28 +7360,36 @@ def _bringup_expand_disc(st):
     st.iso_path = iso_path
 
 
-def _bringup_disc_check(iso_path: Path, user_root: Path, disc_id: str) -> None:
-    """Run the player's disc check here (``bringup --decrypt-with-disc-check``).
+def _disc_check(iso_path: Path, user_root: Path, disc_id: str,
+                say: Callable[[str], None] | None = None) -> None:
+    """Run the player's disc check here, as every route that reads the disc's program does (#5127).
 
     The disc's own encrypted program and modules are decrypted by the project's one
     decryption boundary (``nk_decrypt``, through ``decrypt_tool.decrypt_disc`` as the
-    library build runs it) into ``titles/<DISC_ID>/decrypted`` of this bring-up's data
-    folder, where the inspection below looks for them. This route decides nothing about a
-    file: one the boundary refuses stays encrypted and is named here, and the bring-up
-    then stops at its own boundary for that file.
+    library build runs it) into ``titles/<DISC_ID>/decrypted`` of the data folder this run
+    uses, where the inspection looks for them. A decrypted copy already there, the user's
+    own included, is kept, and the tool is built only when a file has to be decrypted.
+    This route decides nothing about a file: one the boundary refuses stays encrypted and
+    is named here, and the route then stops at its own boundary for that file.
     """
+    if say is None:
+        say = print  # looked up now, so a caller that captures print sees these lines
     try:
         rows = decrypt_tool.decrypt_disc(iso_path, user_root, disc_id,
-                                         decrypt_tool.find_or_build_tool(ROOT))
+                                         lambda: decrypt_tool.find_or_build_tool(ROOT))
     except (RuntimeError, OSError, ValueError) as exc:
-        print(f"The disc check could not run: {exc}")
+        say(f"The disc check could not run: {exc}")
         return
     refused = [row for row in rows if row["status"] != 0]
+    kept = sum(1 for row in rows if row["status"] == 0 and row.get("kept"))
     for row in refused:
-        print(f"The disc check did not decrypt {row['name']} [{row['code']}]: {row['message']}")
+        say(f"The disc check did not decrypt {row['name']} [{row['code']}]: {row['message']}")
     if rows:
-        print(f"The disc check decrypted {len(rows) - len(refused)} of {len(rows)} "
-              "encrypted file(s) on this disc.")
+        # A decrypted copy already there is counted as kept, not as decrypted now.
+        kept_text = (f" and kept {kept} decrypted file(s) that were already there"
+                     if kept else "")
+        say(f"The disc check decrypted {len(rows) - len(refused) - kept} of {len(rows)} "
+            f"encrypted file(s) on this disc{kept_text}.")
 
 
 def _bringup_inspect(st):
@@ -7403,8 +7420,7 @@ def _bringup_inspect(st):
         metadata = metadata_for_new_library_record(
             metadata, _bringup_library_records(user_root), registry
         )
-        if getattr(st.args, "decrypt_with_disc_check", False):
-            _bringup_disc_check(iso_path, user_root, metadata.disc_id)
+        _disc_check(iso_path, user_root, metadata.disc_id)
         preflight = inspect_compatibility_preflight(
             iso_path, metadata=metadata, runtime_root=user_root
         )
@@ -8589,7 +8605,12 @@ def main() -> int:
 
     p_launch = subparsers.add_parser("launch", help="Plan launch arguments for a prepared game")
     p_launch.add_argument("game_dir", help="Path to prepared game directory (containing manifest.json)")
-    p_launch.add_argument("--profile", default="Standard", choices=["Standard", "Performance", "Benchmark", "Diagnostics"])
+    p_launch.add_argument("--profile", default="Standard",
+                          choices=["Standard", "Performance", "Benchmark", "Diagnostics"],
+                          help="The runtime's debug logging in the plan: Standard leaves SR_DEBUG "
+                               "as the environment sets it, Performance turns it off, Benchmark "
+                               "logs file operations (SR_DEBUG=0x20), Diagnostics logs every "
+                               "category (SR_DEBUG=0xFF)")
     p_launch.add_argument("--fps-cap", type=int, default=-1,
                           help="Host presentation cap (-1 uses PSP scanout pacing)")
     p_launch.add_argument("--software", action="store_true", help="Use software GE rasterizer")
@@ -8671,9 +8692,10 @@ def main() -> int:
     p_bringup.add_argument("--user-data-root", type=Path, default=None,
                            help="Player data folder to build into, shared with other bring-ups "
                                 "(default: <work-dir>/user-data, this run's own)")
+    # The disc check runs on every bring-up (#5127); the switch is accepted and ignored for
+    # one release, so scripts that pass it keep working.
     p_bringup.add_argument("--decrypt-with-disc-check", action="store_true",
-                           help="Run the player's disc check first: decrypt the disc's own "
-                                "encrypted program and modules into the data folder")
+                           help=argparse.SUPPRESS)
     p_bringup.add_argument("--launch-timeout", type=_launch_timeout_argument,
                            default=BRINGUP_LAUNCH_TIMEOUT_DEFAULT_SECONDS,
                            help="Hard launch limit in seconds "
