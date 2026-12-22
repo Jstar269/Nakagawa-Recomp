@@ -128,7 +128,7 @@ message and code, and puts both in the developer log.
 | `PSAR_FONT_NO_UPDATER` | decrypt, player | The disc lookup found no updater file at the required path. |
 | `PSAR_FONT_READ_FAILED` | decrypt, player | The selected file could not be opened or sized. |
 | `PSAR_FONT_RECOVERY_REQUIRED` | decrypt, player | No new fonts were committed. Retry the import to recover unlisted files. If recovery still fails, check the cache and its pending record. |
-| `PSAR_FONT_VERSION` | decrypt, player | The archive revision or declared updater version is missing, unsafe or unsupported. |
+| `PSAR_FONT_VERSION` | decrypt, player | The archive revision or declared updater version is missing, unsafe or unsupported. The import reads updaters up to version 3.52; try a disc with version 3.52 or older. |
 | `PSAR_FONT_WRITE_FAILED` | decrypt, player | A folder, lock, recovery, staging or publication step failed before the cache manifest was committed. Check the message before retrying. |
 | `PSONE_CLASSIC_UNSUPPORTED` | decrypt, disc, player | The package is a PSOne Classic, a PlayStation game for the PSP's emulator, which Nakagawa does not support yet. |
 | `RESOURCE_LIMIT` | decrypt, player | The file on the disc is empty or over the decryption size limit, or memory for it could not be allocated. |
