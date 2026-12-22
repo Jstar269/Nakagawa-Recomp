@@ -48,8 +48,9 @@ Release baseline job (--release-baseline PLAN.json --candidate COMMIT --baseline
 Launch every planned title and mode until the planned number of runs is accepted, and print the
 rows docs/COMPATIBILITY.md needs. Each run passes the guards above and the checks of its build,
 mode, renderer, cheats and host load. A refused run is named with its code and left out of every
-number; an arm short of its runs gets no row, and the exit status is 1. The same command
-continues an interrupted job. docs/DEBUGGING.md describes the plan.
+number; an arm short of its runs gets no row, and the exit status is 1. The game, disc and
+settings in a row are the ones the package and the run recorded. The same command continues an
+interrupted job; a changed plan or input starts another baseline. docs/DEBUGGING.md describes the plan.
 
 Malformed lines
 A line that carries the ``HOST_PRESENT_SUBMITTED`` tag, or starts with a telemetry tag, but does
@@ -147,10 +148,18 @@ PRESENT_PATTERN = re.compile(
 PERF_PATTERN = _line_pattern("PERF", PERF_FIELDS)
 ATTRIB_PATTERN = _line_pattern("PERF_ATTRIB", ATTRIB_FIELDS)
 
-# src/rt/hle_route.c (sr_timing_package_activate) and src/core/nk_shared_helpers.c (nk_render_path_event_format).
-BOOT_STATE_PATTERN = re.compile(
-    r"BOOT_EVENT phase=(?:timing_active package=(?P<package>\S+)"
-    r"|render_path (?P<path>presenter=\S+ ge=\S+ fallback=\S+))"
+# What a run says about itself. src/rt/hle_route.c (sr_timing_package_activate), src/core/nk_shared_helpers.c
+# (nk_render_path_event_format), src/rt/ace.c, src/rt/gpu_sdl3vk/sdl3vk.c and ge_gpu.c print these lines.
+RUN_STATE_PATTERN = re.compile(
+    r"BOOT_EVENT phase=timing_active package=(?P<timing_package>\S+)"
+    r"|BOOT_EVENT phase=render_path (?P<render_path>presenter=\S+ ge=\S+ fallback=\S+)"
+    r"|ACE_MODE: exit \((?P<ace_line>.+); rate [^;]*\)$"
+    r"|ACE_MODE: (?P<ace_unavailable>\w+) unavailable \("
+    r"|sdl3vk: using (?P<gpu>\S.*)"
+    r"|sdl3vk: init ok \((?P<picture>[0-9]+x[0-9]+) swapchain"
+    r"|sdl3vk: swapchain (?:re)?created: present mode (?P<present_mode>\S+ \(VSync o(?:n|ff))"
+    r"|gegpu: render scale (?P<scale>[0-9]+x) "
+    r"|sdl3vk: fullscreen (?P<fullscreen_change>on|off)$"
 )
 BENCHMARK_MAX_WINDOWS = 64
 BENCHMARK_EVIDENCE_LIMIT = 65536
@@ -308,9 +317,8 @@ class _Scan:
         self.paused = False
         self.pause_events = 0
         self.cheats = False
-        self.ace = False
-        self.timing_packages: set[str] = set()
-        self.render_paths: set[str] = set()
+        self.ace = "off"
+        self.run_state: dict[str, set[str]] = {name: set() for name in RUN_STATE_PATTERN.groupindex}
 
     def feed(self, line_no: int, text: str, overlong: bool) -> None:
         self.lines += 1
@@ -331,9 +339,12 @@ class _Scan:
             self.pause_events += 1
         # src/rt/cheats.c prints a CHEATS: line in every run started with cheats on, a refused one included.
         self.cheats |= "CHEATS: " in text
-        self.ace |= text.startswith("ACE_MODE: on ")
-        if event := BOOT_STATE_PATTERN.match(text):
-            (self.timing_packages if event["package"] else self.render_paths).add(event["package"] or event["path"])
+        if text.startswith("ACE_MODE: on "):
+            self.ace = "not recorded"  # Until the exit line gives the whole launch line.
+        if (event := RUN_STATE_PATTERN.match(text)) and event.lastgroup:
+            self.run_state[event.lastgroup].add(event[event.lastgroup])
+            if event.lastgroup == "ace_line":
+                self.ace = event["ace_line"]
         if text.startswith("ROUTE_OK:"):
             done = ROUTE_OK.fullmatch(text)
             if done is not None and not overlong:
@@ -926,8 +937,8 @@ def analyze(perf_path: Path, stderr_path: Path, evidence_path: Path | None = Non
                 _require_benchmark_evidence(evidence_path, benchmark, runtime, route, launcher, captures=captures)
                 if flip_baseline is not None:
                     result["flip_baseline"] = _flip_baseline(scan, flip_baseline, document, benchmark)
-                    result["run_state"] = {"ace": scan.ace, "timing_packages": sorted(scan.timing_packages),
-                                           "render_paths": sorted(scan.render_paths)}
+                    result["run_state"] = {**{name: sorted(values) for name, values in scan.run_state.items()},
+                                           "ace": scan.ace}
             result["benchmark"] = benchmark
         except PerfAttributionError as exc:
             if evidence_path is not None:
@@ -1086,16 +1097,17 @@ BASELINE_COLUMNS = (
     "Accepted runs", "Game FPS (framebuffer flips)", "Median interval per run (ms)",
     "p95 interval per run (ms)",
 )
-BASELINE_HOST_KEYS = ("cpu", "gpu", "os", "driver", "display", "vsync", "presentation")
-BASELINE_CACHE = "warm (one unmeasured run first)"
+BASELINE_WARM = "warm (one unmeasured run first)"
 BASELINE_SAMPLE_SECONDS = 5.0
 MAX_OTHER_LOAD_PERCENT = 5.0
 # Repeating the run cannot change these, so the arm stops at the first one.
-BASELINE_FATAL = frozenset({"WRONG_BUILD", "WRONG_MODE", "WRONG_ROUTE", "CHEATS_ON", "RENDER_FALLBACK", "PLAN_CHANGED"})
+BASELINE_FATAL = frozenset({"WRONG_BUILD", "WRONG_MODE", "WRONG_ROUTE", "CHEATS_ON", "RENDER_FALLBACK",
+                            "SETTINGS_UNKNOWN", "INPUT_CHANGED"})
 # The tool sets or withholds these itself. A plan that names one is refused.
 BASELINE_OWNED_ENV = re.compile(
-    r"SR_(PERF.*|CHEATS.*|PRESENT_TRACE|PADSCRIPT.*|ROUTE_.*|EXPERIMENTAL_60HZ|NOVBPACE|DETERMINISTIC_.*"
-    r"|RECORD|REPLAY|EXIT_AT_VBLANK|LOADSTATE|SAVESTATE_DIR|PAUSE_SCRIPT|VIDEO|HEADLESS_.*)", re.IGNORECASE)
+    r"SR_(PERF.*|CHEATS.*|PRESENT_TRACE|PADSCRIPT.*|ROUTE_.*|EXPERIMENTAL_60HZ|NOVBPACE|DETERMINISTIC_.*|ACE"
+    r"|ACE_LOAD_AUTO|RECORD|REPLAY|EXIT_AT_VBLANK|LOADSTATE|SAVESTATE_DIR|PAUSE_SCRIPT|VIDEO|HEADLESS_.*)",
+    re.IGNORECASE)
 
 
 def _plan_fields(value: Any, where: str, required: dict[str, type], optional: dict[str, type]) -> dict[str, Any]:
@@ -1112,50 +1124,50 @@ def _plan_fields(value: Any, where: str, required: dict[str, type], optional: di
 def _published_text(value: Any, where: str) -> str:
     """Text that goes into the public table: one short line that cannot break the row or hold a path."""
     if (not isinstance(value, str) or not 1 <= len(value.strip()) <= 160
-            or re.search(r"[|\\<>{}\x00-\x1f]|\b[A-Za-z]:/|/(?:home|Users)/", value)
-            or value.strip().lower() in ("unknown", "unverified")):
+            or re.search(r"[|\\<>{}\x00-\x1f]|\b[A-Za-z]:/|(?:^|[\s\"'(=,:])/\S", value)):
         raise PerfAttributionError(f"{where}: needs one short line of text without a path or table character",
                                    "PLAN_INVALID")
     return value.strip()
 
 
 def load_baseline_plan(path: Path, candidate: str) -> dict[str, Any]:
-    """Read the private plan and check every package and input before anything is launched."""
+    """Read the private plan and check every package and named input before anything is launched."""
     if re.fullmatch(r"[0-9a-f]{40}", candidate) is None:
         raise PerfAttributionError("--candidate: needs the full 40-digit commit", "PLAN_INVALID")
     try:
         plan = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError) as exc:
         raise PerfAttributionError(f"cannot read the baseline plan: {exc}", "PLAN_INVALID") from exc
-    _plan_fields(plan, "plan", {"release": str, "runs": int, "host": dict, "arms": list}, {})
-    _published_text(plan["release"], "plan.release")
+    _plan_fields(plan, "plan", {"release": str, "runs": int, "arms": list}, {})
+    text = json.dumps(plan, sort_keys=True)
+    plan["release"] = _published_text(plan["release"], "plan.release")
     if not 1 <= plan["runs"] <= 20 or not plan["arms"]:
         raise PerfAttributionError("plan: needs 1 to 20 runs and at least one arm", "PLAN_INVALID")
-    host = _plan_fields(plan["host"], "plan.host", dict.fromkeys(BASELINE_HOST_KEYS, str), {})
-    for key in host:
-        host[key] = _published_text(host[key], f"plan.host.{key}")
     names: set[str] = set()
     for index, arm in enumerate(plan["arms"], 1):
-        _load_arm(arm, f"plan.arms[{index}]", path.resolve().parent, candidate, host)
+        _load_arm(arm, f"plan.arms[{index}]", path.resolve().parent, candidate)
         if arm["name"] in names:
-            raise PerfAttributionError(f"plan.arms[{index}]: the same game, disc and mode twice", "PLAN_INVALID")
+            raise PerfAttributionError(f"plan.arms[{index}]: the same disc and mode twice", "PLAN_INVALID")
         names.add(arm["name"])
+    # A baseline is one plan with one set of inputs. Changing either starts another one.
+    digest = hashlib.sha256(json.dumps([text, *(arm["inputs"] for arm in plan["arms"])]).encode()).hexdigest()
+    plan["baseline"] = f"{candidate[:12]}-{digest[:12]}"
     return cast("dict[str, Any]", plan)
 
 
-def _load_arm(arm: Any, where: str, base: Path, candidate: str, host: dict[str, str]) -> None:
+def _load_arm(arm: Any, where: str, base: Path, candidate: str) -> None:
     _plan_fields(arm, where, {"game": str, "disc": str, "mode": str, "route": str, "package": str, "pad": str,
                               "arguments": list, "window": list, "exit_at_vblank": int, "env": dict,
                               "timeout_seconds": int},
-                 {"timing_package": str, "seed": str})
-    digest = hashlib.sha256(json.dumps([host, arm], sort_keys=True).encode()).hexdigest()
+                 {"timing_package": str, "ace": str, "seed": str})
     for key in ("game", "disc", "route"):
         arm[key] = _published_text(arm[key], f"{where}.{key}")
-    timing = arm.setdefault("timing_package", "")
-    if (arm["mode"], bool(timing)) not in (("Authentic", False), ("Ace", True)):
+    timing, ace = arm.setdefault("timing_package", ""), arm.setdefault("ace", "off")
+    if ((arm["mode"], bool(timing)) not in (("Authentic", False), ("Ace", True))
+            or (ace != "off" and arm["mode"] == "Authentic")):
         raise PerfAttributionError(f"{where}: mode is Authentic, or Ace with its timing_package", "PLAN_INVALID")
-    if timing:
-        _published_text(timing, f"{where}.timing_package")
+    if not re.fullmatch(r"[\w.+-]*", timing, re.ASCII) or not re.fullmatch(r"[\w.;=+-]{1,512}", ace, re.ASCII):
+        raise PerfAttributionError(f"{where}: timing_package is a package id and ace a launch line", "PLAN_INVALID")
     window = arm["window"]
     if len(window) != 2 or any(type(step) is not int for step in window) or not 1 <= window[0] < window[1] <= 4096:
         raise PerfAttributionError(f"{where}.window: needs the two route steps [begin, end]", "PLAN_INVALID")
@@ -1163,27 +1175,57 @@ def _load_arm(arm: Any, where: str, base: Path, candidate: str, host: dict[str, 
             or arm["timeout_seconds"] < 1 or not 1 <= arm["exit_at_vblank"] <= UINT32_MAX):
         raise PerfAttributionError(f"{where}: arguments and env hold text; timeout_seconds and exit_at_vblank are "
                                    "positive", "PLAN_INVALID")
-    for key in arm["env"]:
-        if BASELINE_OWNED_ENV.fullmatch(key):
-            raise PerfAttributionError(f"{where}.env: {key} is set by the baseline itself", "PLAN_INVALID")
     package = base / arm["package"]
+    for key, value in arm["env"].items():
+        if BASELINE_OWNED_ENV.fullmatch(key) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+            raise PerfAttributionError(f"{where}.env: {key} is set by the baseline itself or is no variable name",
+                                       "PLAN_INVALID")
+        if value and not _is_path(value):
+            _published_text(value, f"{where}.env.{key}")
+    for value in (*arm["arguments"], *arm["env"].values()):
+        named = value.replace("{package}", str(package))
+        # A list of folders or a place inside the run's own folder cannot be checked here.
+        if Path(named).is_absolute() and "{run}" not in named and ";" not in named and not Path(named).exists():
+            raise PerfAttributionError(f"{where}: {value} does not exist", "PLAN_INVALID")
     pad = base / arm["pad"]
     seed = base / arm["seed"] if "seed" in arm else None
     if not pad.is_file() or (seed is not None and not seed.is_dir()):
         raise PerfAttributionError(f"{where}: the pad route or the seed folder is missing", "PLAN_INVALID")
-    arm.update(package=package, pad=pad, seed=seed, plan_sha256=digest,
-               executable=_candidate_executable(package, candidate, where),
-               name=re.sub(r"[^a-z0-9]+", "-", f"{arm['disc']} {arm['mode']} {timing}".lower()).strip("-"))
+    game, disc, executable = _candidate_package(package, candidate, where)
+    if arm["game"] != game or re.sub(r"[^A-Z0-9.]+", "", arm["disc"].upper()) != disc.replace(" ", ""):
+        raise PerfAttributionError(f"{where}: names {arm['game']}, {arm['disc']}; the package is {game}, {disc}",
+                                   "WRONG_GAME")
+    arm.update(package=package, pad=pad, seed=seed, disc=disc, executable=executable,
+               name=re.sub(r"[^a-z0-9]+", "-", f"{disc} {arm['mode']} {timing}".lower()).strip("-"))
+    arm["inputs"] = _arm_inputs(arm)
 
 
-def _candidate_executable(package: Path, candidate: str, where: str) -> Path:
-    """The package's executable, only when the candidate's own installed player built it."""
+def _is_path(value: str) -> bool:
+    """A folder or file, which the row leaves out. Every other value of the plan's env is published."""
+    return "\\" in value or "{" in value or re.match(r"/|[A-Za-z]:/", value) is not None
+
+
+def _arm_inputs(arm: dict[str, Any]) -> list[str]:
+    """Digests of the executable, the route and the starting state, taken again before each launch."""
+    state = hashlib.sha256()
+    if arm["seed"] is not None:
+        for path in sorted(arm["seed"].rglob("*")):
+            name = path.relative_to(arm["seed"]).as_posix()
+            state.update(f"{name}\0{_file_sha256(path) if path.is_file() else 'folder'}\0".encode())
+    return [_file_sha256(arm["executable"]), _file_sha256(arm["pad"]), state.hexdigest()]
+
+
+def _candidate_package(package: Path, candidate: str, where: str) -> tuple[str, str, Path]:
+    """The package's game, disc and executable, only when the candidate's own installed player built it."""
     try:
         document = json.loads((package / "package.json").read_text(encoding="utf-8"))
         recorded = document["executable"]["sha256"]
         executable: Path = package / document["executable"]["path"]
         source = document["runtime"].get("source_commit") or {}
         built_from, origin = source.get("commit"), source.get("origin")
+        game = str(document["title"]["display_name"])
+        disc = document["title_input_identity"]["disc"]
+        disc_id, version = str(disc["id"]), str(disc["disc_version"])
     except (OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError) as exc:
         raise PerfAttributionError(f"{where}: cannot read the runtime package: {exc}", "WRONG_BUILD") from exc
     if built_from != candidate:
@@ -1195,65 +1237,83 @@ def _candidate_executable(package: Path, candidate: str, where: str) -> Path:
                                    "source checkout", "WRONG_BUILD")
     if not executable.resolve().is_relative_to(package.resolve()) or _file_sha256(executable) != recorded:
         raise PerfAttributionError(f"{where}: the executable is not the one its package records", "WRONG_BUILD")
-    return executable
+    return game, f"{disc_id} {version}", executable
+
+
+def _registry(path: str, name: str) -> str:
+    if sys.platform != "win32":
+        return ""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+            return str(winreg.QueryValueEx(key, name)[0]).strip()
+    except OSError:
+        return ""
+
+
+def _host_facts(gpu: str) -> dict[str, str]:
+    """The processor, Windows build, display mode and ``gpu``'s driver, empty where Windows gives none."""
+    facts = dict.fromkeys(("cpu", "os", "driver", "display"), "")
+    if sys.platform != "win32":
+        return facts
+    windows = sys.getwindowsversion()
+    facts["cpu"] = _registry(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString")
+    facts["os"] = (f"Windows {11 if windows.build >= 22000 else windows.major} build {windows.build}."
+                   + _registry(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "UBR"))
+    adapters = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    for index in range(32):
+        if gpu and _registry(rf"{adapters}\{index:04d}", "DriverDesc") == gpu:
+            facts["driver"] = _registry(rf"{adapters}\{index:04d}", "DriverVersion")
+            break
+    mode = (ctypes.c_uint32 * 55)()  # DEVMODEW: dmSize in word 17, the size in 43 and 44, the refresh rate in 46.
+    mode[17] = ctypes.sizeof(mode)
+    if ctypes.WinDLL("user32").EnumDisplaySettingsW(None, ctypes.c_uint32(0xFFFFFFFF), ctypes.byref(mode)):
+        facts["display"] = f"{mode[43]}x{mode[44]} at {mode[46]} Hz"
+    return facts
 
 
 def _host_cpu() -> tuple[float, float] | None:
     """(busy, total) processor time of the whole PC, or None where it cannot be read."""
-    if sys.platform == "win32":
-        idle, kernel, user = (ctypes.c_uint64() for _ in range(3))
-        if not ctypes.WinDLL("kernel32").GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
-            return None
-        total = kernel.value + user.value  # The kernel time includes the idle time.
-        return (total - idle.value) / 1e7, total / 1e7
-    try:
-        ticks = [int(value) for value in Path("/proc/stat").read_text(encoding="ascii").split("\n", 1)[0].split()[1:9]]
-        hz = os.sysconf("SC_CLK_TCK")
-    except (OSError, ValueError):
+    if sys.platform != "win32":
         return None
-    return (sum(ticks) - ticks[3] - ticks[4]) / hz, sum(ticks) / hz
-
-
-def _process_cpu(process: subprocess.Popen[bytes], children: float) -> float | None:
-    """Processor seconds the measured process has used. ``children`` is os.times()'s count before it started."""
-    if sys.platform == "win32":
-        created, ended, kernel, user = (ctypes.c_uint64() for _ in range(4))
-        handle = ctypes.c_void_p(int(process._handle))  # type: ignore[attr-defined]
-        if not ctypes.WinDLL("kernel32").GetProcessTimes(handle, *map(ctypes.byref, (created, ended, kernel, user))):
-            return None
-        return (kernel.value + user.value) / 1e7
-    if process.poll() is not None:
-        return _children_cpu() - children
-    try:
-        fields = Path(f"/proc/{process.pid}/stat").read_text(encoding="utf-8").rpartition(")")[2].split()
-        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
-    except (OSError, ValueError, IndexError):
+    idle, kernel, user = (ctypes.c_uint64() for _ in range(3))
+    if not ctypes.WinDLL("kernel32").GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
         return None
+    total = kernel.value + user.value  # The kernel time includes the idle time.
+    return (total - idle.value) / 1e7, total / 1e7
 
 
-def _children_cpu() -> float:
-    times = os.times()
-    return times.children_user + times.children_system
+def _process_cpu(process: subprocess.Popen[bytes]) -> float | None:
+    """Processor seconds the measured process has used."""
+    if sys.platform != "win32":
+        return None
+    created, ended, kernel, user = (ctypes.c_uint64() for _ in range(4))
+    handle = ctypes.c_void_p(int(process._handle))  # type: ignore[attr-defined]
+    if not ctypes.WinDLL("kernel32").GetProcessTimes(handle, *map(ctypes.byref, (created, ended, kernel, user))):
+        return None
+    return (kernel.value + user.value) / 1e7
 
 
 def _run_measured(command: list[str], cwd: Path, env: dict[str, str], timeout: int) -> dict[str, Any]:
-    """Run once, sampling how much of the PC other programs used. A failed sample ends the sampling."""
+    """Run once, sampling how much of the processor other programs used.
+
+    A failed sample leaves a gap, and a gap in the window refuses the run.
+    """
     # (from ns, to ns, seconds other programs used, seconds the whole PC had)
     samples: list[tuple[int, int, float, float]] = []
     with (cwd / "stderr.log").open("wb") as log, (cwd / "stdout.log").open("wb") as out:
-        children = _children_cpu()
         started = time.perf_counter_ns()
         process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=log)
         timed_out = running = True
         try:
-            before, at = (_host_cpu(), _process_cpu(process, children)), 0
+            before, at = (_host_cpu(), _process_cpu(process)), 0
             while running and at <= timeout * 1_000_000_000:
                 try:
                     process.wait(BASELINE_SAMPLE_SECONDS)
                     running = timed_out = False
                 except subprocess.TimeoutExpired:
                     pass
-                now, after = time.perf_counter_ns() - started, (_host_cpu(), _process_cpu(process, children))
+                now, after = time.perf_counter_ns() - started, (_host_cpu(), _process_cpu(process))
                 if before[0] and after[0] and before[1] is not None and after[1] is not None:
                     busy, total = (b - a for a, b in zip(before[0], after[0], strict=True))
                     sample = (at, now, busy - after[1] + before[1], total)
@@ -1287,15 +1347,16 @@ def _host_observation(run: dict[str, Any], scan: _Scan) -> dict[str, Any]:
         return result
     load = max(sample[2] for sample in inside)
     return {**result, "state": "idle" if load <= MAX_OTHER_LOAD_PERCENT else "busy", "other_load_percent": load,
-            "basis": f"other programs used at most {load:.1f}% of the processor in any sample of the window "
+            "basis": f"other programs used up to {load:.2f}% of the processor in a sample of the window "
                      f"(limit {MAX_OTHER_LOAD_PERCENT:g}%)"}
 
 
-def _capture(arm: dict[str, Any], host: dict[str, str], candidate: str, folder: Path) -> int:
-    """Launch the arm once from its starting state and record the run's evidence beside its captures."""
-    folder.mkdir(parents=True)
-    if arm["seed"] is not None:
-        shutil.copytree(arm["seed"], folder, dirs_exist_ok=True)
+def _exit_text(evidence: dict[str, Any]) -> str:
+    return "was stopped at the time limit" if evidence.get("timed_out") else f"exited with {evidence.get('exit_code')}"
+
+
+def _capture(arm: dict[str, Any], candidate: str, folder: Path, run_id: str, cache: str) -> None:
+    """Launch the arm once in ``folder``, a copy of its seed, and record the run's evidence beside its captures."""
     places = {"{run}": str(folder), "{package}": str(arm["package"].resolve())}
 
     def place(text: str) -> str:
@@ -1303,7 +1364,6 @@ def _capture(arm: dict[str, Any], host: dict[str, str], candidate: str, folder: 
             text = text.replace(key, value)
         return text
 
-    run_id = f"baseline-{secrets.token_hex(16)}"
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith(("SR_", "NK_"))}
     env.update({key: place(value) for key, value in arm["env"].items()})
     env.update({
@@ -1312,7 +1372,7 @@ def _capture(arm: dict[str, Any], host: dict[str, str], candidate: str, folder: 
         "SR_PERF_WINDOWS": "{}-{}".format(*arm["window"]), "SR_PADSCRIPT": str(arm["pad"].resolve()),
         # A finished route leaves the game running. This ends the run with its summary written.
         "SR_EXIT_AT_VBLANK": str(arm["exit_at_vblank"]),
-        "SR_NOVBPACE": "0", "SR_EXPERIMENTAL_60HZ": "1" if arm["timing_package"] else "0",
+        "SR_NOVBPACE": "0", "SR_EXPERIMENTAL_60HZ": "1" if arm["timing_package"] else "0", "SR_ACE": arm["ace"],
     })
     command = [str(arm["executable"].resolve()), *map(place, arm["arguments"])]
     try:
@@ -1320,92 +1380,161 @@ def _capture(arm: dict[str, Any], host: dict[str, str], candidate: str, folder: 
         scan = scan_log(folder / "stderr.log")
     except OSError as exc:
         raise PerfAttributionError(f"cannot start the runtime: {exc}", "RUN_FAILED") from exc
+
+    def recorded(name: str) -> str:
+        values = scan.run_state[name]
+        return next(iter(values)) if len(values) == 1 else "unknown"
+
     frames = folder / "frames.csv"
+    host = _host_facts(recorded("gpu"))
     evidence = {
-        "run_id": run_id, "operator_source_commit": candidate, "plan_sha256": arm["plan_sha256"],
+        "run_id": run_id, "operator_source_commit": candidate,
         "exit_code": run["exit_code"], "timed_out": run["timed_out"], "windows": [arm["window"]],
         "launch": {"mode": "direct", "runtime_pid": run["pid"]},
-        "cpu": host["cpu"], "gpu": f"{host['gpu']}, {host['driver']}", "os": host["os"], "vsync": host["vsync"],
-        "renderer": next(iter(scan.render_paths), "unknown"), "cache_state": BASELINE_CACHE,
+        "cpu": host["cpu"], "gpu": recorded("gpu"), "os": host["os"], "vsync": recorded("present_mode"),
+        "renderer": recorded("render_path"), "cache_state": cache, "driver": host["driver"], "display": host["display"],
+        "environment": {key: value for key, value in sorted(arm["env"].items()) if not _is_path(value)},
         "host_observation": _host_observation(run, scan),
         "present_trace_sha256": _file_sha256(folder / "stderr.log"),
         "perf_frames_sha256": _file_sha256(frames) if frames.is_file() else None,
     }
     (folder / "evidence.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
-    return cast("int", run["exit_code"])
 
 
-def measure_baseline_run(arm: dict[str, Any], candidate: str, folder: Path) -> dict[str, Any]:
-    """The guarded numbers of one captured run, or a named refusal."""
-    path = folder / "evidence.json"
+def _load_evidence(folder: Path, run_id: str) -> dict[str, Any]:
+    """The evidence of a run that ended by itself, or a named refusal."""
     try:
-        evidence = json.loads(path.read_text(encoding="utf-8"))
-        recorded = evidence["operator_source_commit"], evidence["plan_sha256"]
+        evidence = json.loads((folder / "evidence.json").read_text(encoding="utf-8"))
+        recorded = evidence["run_id"]
     except (OSError, ValueError, RecursionError, KeyError, TypeError) as exc:
-        raise PerfAttributionError("the capture was not finished", "RUN_FAILED") from exc
-    if recorded[0] != candidate:
-        raise PerfAttributionError(f"the run measured {recorded[0]}, not the candidate {candidate}", "WRONG_BUILD")
-    if recorded[1] != arm["plan_sha256"]:
-        raise PerfAttributionError("the plan changed after this run: use a new output folder", "PLAN_CHANGED")
+        raise PerfAttributionError("the capture is missing or was not finished", "RUN_FAILED") from exc
+    if recorded != run_id:
+        raise PerfAttributionError("the folder holds another run than the one launched there", "CAPTURE_CHANGED")
     if evidence.get("exit_code") != 0 or evidence.get("timed_out") is not False:
-        raise PerfAttributionError(f"the runtime exited with {evidence.get('exit_code')}"
-                                   + (" at the time limit" if evidence.get("timed_out") else ""), "RUN_FAILED")
-    result = analyze(folder / "perf.json", folder / "stderr.log", path, runtime=arm["executable"],
-                     route=arm["pad"], flip_baseline=folder / "frames.csv")
+        raise PerfAttributionError(f"the runtime {_exit_text(evidence)}", "RUN_FAILED")
+    return cast("dict[str, Any]", evidence)
+
+
+def measure_baseline_run(arm: dict[str, Any], candidate: str, folder: Path, run_id: str) -> dict[str, Any]:
+    """The guarded numbers and recorded settings of one captured run, or a named refusal."""
+    evidence = _load_evidence(folder, run_id)
+    if evidence.get("operator_source_commit") != candidate:
+        raise PerfAttributionError("the run measured another commit", "WRONG_BUILD")
+    try:
+        result = analyze(folder / "perf.json", folder / "stderr.log", folder / "evidence.json",
+                         runtime=arm["executable"], route=arm["pad"], flip_baseline=folder / "frames.csv")
+    except PerfAttributionError as exc:
+        if exc.code == "HOST_NOT_IDLE":
+            raise PerfAttributionError(str(evidence["host_observation"]["basis"]), exc.code) from exc
+        raise
     state = result["run_state"]
-    expected = [arm["timing_package"]] if arm["timing_package"] else []
-    if state["timing_packages"] != expected or (state["ace"] and not expected):
-        raise PerfAttributionError(f"planned {arm['mode']}; the run reports timing packages {state['timing_packages']} "
-                                   f"and Ace features {'on' if state['ace'] else 'off'}", "WRONG_MODE")
-    if (len(state["render_paths"]) != 1
-            or not re.fullmatch(r"presenter=vulkan ge=\S+ fallback=none", state["render_paths"][0])):
-        raise PerfAttributionError(f"not the planned renderer: {state['render_paths']}", "RENDER_FALLBACK")
-    return {**result["flip_baseline"][0], "run": folder.name, "run_id": evidence["run_id"],
-            "renderer": state["render_paths"][0],
+    if (state["timing_package"] != ([arm["timing_package"]] if arm["timing_package"] else [])
+            or state["ace"] != arm["ace"] or state["ace_unavailable"]):
+        raise PerfAttributionError(
+            f"planned {arm['mode']}, timing package {arm['timing_package'] or 'off'}, Ace line {arm['ace']}; the run "
+            f"recorded timing package {', '.join(state['timing_package']) or 'off'}, Ace line {state['ace']}, "
+            f"unavailable: {', '.join(state['ace_unavailable']) or 'none'}", "WRONG_MODE")
+    path = re.fullmatch(r"presenter=vulkan ge=(\S+) fallback=none", evidence["renderer"])
+    if path is None:
+        raise PerfAttributionError(f"not the planned renderer: {evidence['renderer']}", "RENDER_FALLBACK")
+    # A setting that changed during the run, or that Windows or the log does not give, cannot be published.
+    changed = [name for name in ("gpu", "picture", "present_mode") if len(state[name]) != 1]
+    changed += [name for name in ("cpu", "os", "driver", "display") if not evidence.get(name)]
+    changed += [name for name in ("fullscreen_change",) if state[name]] + (["scale"] if len(state["scale"]) > 1 else [])
+    if changed:
+        raise PerfAttributionError(f"missing, or changed during the run: {', '.join(changed)}", "SETTINGS_UNKNOWN")
+    settings = "; ".join([
+        evidence["cpu"], state["gpu"][0], f"driver {evidence['driver']}", evidence["os"],
+        f"primary display {evidence['display']}", f"window {state['picture'][0]}",
+        f"renderer {path[1]} at {(state['scale'] or ['1x'])[0]}", "present mode " + state["present_mode"][0].replace(" (VSync", ", VSync requested"),
+        *(f"{key}={value}" for key, value in evidence["environment"].items())])
+    return {**result["flip_baseline"][0], "run": folder.name, "ace": state["ace"],
+            "settings": settings.replace("|", "/"), "cache": evidence["cache_state"],
             "other_load_percent": evidence["host_observation"]["other_load_percent"]}
 
 
+def _read_launches(out: Path) -> list[dict[str, str]]:
+    path = out / "launches.jsonl"
+    if not path.exists():
+        return []
+    try:
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        return [{key: str(row[key]) for key in ("candidate", "baseline", "arm", "run", "run_id")} for row in rows]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise PerfAttributionError(f"{path.name} is damaged, so the runs cannot be counted", "CAPTURE_CHANGED") from exc
+
+
+def _launch(arm: dict[str, Any], plan: dict[str, Any], candidate: str, out: Path, run: str,
+            cache: str) -> dict[str, str]:
+    """Start one run and record it in launches.jsonl first, so it counts whatever becomes of it."""
+    if _arm_inputs(arm) != arm["inputs"]:
+        raise PerfAttributionError("the executable, the route or the seed folder changed since the job started",
+                                   "INPUT_CHANGED")
+    folder = out / plan["baseline"] / arm["name"] / run
+    entry = {"candidate": candidate, "baseline": plan["baseline"], "arm": arm["name"], "run": run,
+             "run_id": f"baseline-{secrets.token_hex(16)}"}
+    with (out / "launches.jsonl").open("a", encoding="utf-8") as log:
+        log.write(json.dumps(entry) + "\n")
+    folder.mkdir(parents=True)
+    if arm["seed"] is not None:
+        shutil.copytree(arm["seed"], folder, dirs_exist_ok=True)
+    _capture(arm, candidate, folder, entry["run_id"], cache)
+    return entry
+
+
 def _measure_arm(arm: dict[str, Any], plan: dict[str, Any], candidate: str, out: Path) -> dict[str, Any]:
-    """Collect the planned number of accepted runs, in at most twice as many attempts."""
+    """Collect the planned number of accepted runs, in at most twice as many attempts.
+
+    A finished job's runs are read again from launches.jsonl. Every one of them counts.
+    """
     accepted: list[dict[str, Any]] = []
     refused: list[dict[str, str]] = []
+    launches = [row for row in _read_launches(out) if row["candidate"] == candidate and row["arm"] == arm["name"]]
+    saved = [row for row in launches if row["baseline"] == plan["baseline"]]
+    counts = Counter(row["run"].partition("-")[0] for row in saved)
     warm = False
-    for attempt in range(1, 2 * plan["runs"] + 1):
-        folder = out / arm["name"] / f"run-{attempt:02d}"
+    while len(accepted) < plan["runs"] and (saved or len(accepted) + len(refused) < 2 * plan["runs"]):
+        run = saved[0]["run"] if saved else ""
         try:
-            if not folder.exists():
-                if not warm:
-                    # The driver's and runtime's caches see the route once before anything is measured.
-                    if _capture(arm, plan["host"], candidate, out / arm["name"] / f"warm-up-{secrets.token_hex(4)}"):
-                        raise PerfAttributionError("the unmeasured warm-up run failed", "RUN_FAILED")
-                    warm = True
-                _capture(arm, plan["host"], candidate, folder)
-            row = measure_baseline_run(arm, candidate, folder)
-            if any(row["run_id"] == other["run_id"] or row["renderer"] != other["renderer"] for other in accepted):
-                raise PerfAttributionError("a copy of another run, or another renderer", "NOT_COMPARABLE")
+            if saved:
+                entry = saved.pop(0)
+            else:
+                # The driver's and the runtime's caches see the route once before anything is measured.
+                kind, cache = ("run", BASELINE_WARM) if warm else ("warmup", "not measured")
+                counts[kind] += 1
+                run = f"{kind}-{counts[kind]:02d}"
+                entry = _launch(arm, plan, candidate, out, run, cache)
+            folder = out / plan["baseline"] / arm["name"] / run
+            if run.startswith("warmup"):
+                _load_evidence(folder, entry["run_id"])
+                warm = not saved and entry not in launches
+                continue
+            row = measure_baseline_run(arm, candidate, folder, entry["run_id"])
+            if any(row[key] != other[key] for other in accepted for key in ("settings", "cache")):
+                raise PerfAttributionError(f"other settings than the accepted runs: {row['settings']}",
+                                           "NOT_COMPARABLE")
             accepted.append(row)
-            print(f"{arm['name']} {folder.name}: accepted", file=sys.stderr)
+            print(f"{arm['name']} {run}: accepted", file=sys.stderr)
         except (PerfAttributionError, PerfSummaryError) as exc:
             code = getattr(exc, "code", "TRACE_INCOMPLETE")
-            refused.append({"run": folder.name, "code": code, "reason": str(exc)})
-            print(f"{arm['name']} {folder.name}: refused {code}: {exc}", file=sys.stderr)
+            refused.append({"run": run, "code": code, "reason": str(exc)})
+            print(f"{arm['name']} {run}: refused {code}: {exc}", file=sys.stderr)
             if code in BASELINE_FATAL:
                 break
-        if len(accepted) == plan["runs"]:
-            break
-    return {"arm": arm["name"], "accepted": accepted, "refused": refused}
+    others = sum(row["baseline"] != plan["baseline"] and row["run"].startswith("run") for row in launches)
+    return {"arm": arm["name"], "accepted": accepted, "refused": refused, "runs_under_other_plans": others}
 
 
 def baseline_row(plan: dict[str, Any], arm: dict[str, Any], measured: dict[str, Any], candidate: str) -> list[str]:
-    runs, host = measured["accepted"], plan["host"]
-    mode = f"Ace, `{arm['timing_package']}`" if arm["timing_package"] else "Authentic"
+    runs = measured["accepted"]
+    mode = f"Ace, `{arm['timing_package']}`, line `{runs[0]['ace']}`" if arm["timing_package"] else "Authentic"
+    others = measured["runs_under_other_plans"]
     return [
         f"{plan['release']} (`{candidate[:12]}`)", f"{arm['game']}, {arm['disc']}", mode, arm["route"],
-        "; ".join([*(host[key] for key in BASELINE_HOST_KEYS[:5]), f"VSync {host['vsync']}", host["presentation"],
-                   "renderer " + runs[0]["renderer"].split()[1].removeprefix("ge=")]
-                  + (["hidden window"] if arm["env"].get("SR_WINDOW_HIDDEN", "0") not in ("", "0") else [])),
-        f"other programs at most {max(run['other_load_percent'] for run in runs):.1f}% of the CPU; {BASELINE_CACHE}",
-        f"{len(runs)} of {len(runs) + len(measured['refused'])}", _fps_range(runs),
+        runs[0]["settings"],
+        f"other programs up to {max(run['other_load_percent'] for run in runs):.1f}% of the CPU; {runs[0]['cache']}",
+        f"{len(runs)} accepted, {len(measured['refused'])} refused"
+        + (f"; {others} more under another plan" if others else ""), _fps_range(runs),
         ", ".join(f"{run['median_ms']:.2f}" for run in runs), ", ".join(f"{run['p95_ms']:.2f}" for run in runs),
     ]
 
@@ -1425,6 +1554,9 @@ def release_baseline(plan_path: Path, candidate: str, out: Path | None) -> int:
     if inside_tracked_checkout(out):
         raise PerfAttributionError("--baseline-out: captures are private, so choose a folder outside a checkout",
                                    "PLAN_INVALID")
+    folder = out / plan["baseline"]
+    folder.mkdir(parents=True, exist_ok=True)
+    print(f"baseline {plan['baseline']}", file=sys.stderr)
     results = [_measure_arm(arm, plan, candidate, out) for arm in plan["arms"]]
     done = [(arm, result) for arm, result in zip(plan["arms"], results, strict=True)
             if len(result["accepted"]) == plan["runs"]]
@@ -1433,17 +1565,17 @@ def release_baseline(plan_path: Path, candidate: str, out: Path | None) -> int:
         lines = _table(list(BASELINE_COLUMNS), [baseline_row(plan, arm, result, candidate) for arm, result in done])
         lines += ["", "Release notes:", ""]
         lines += [f"- {arm['game']}, {arm['mode']}: {_fps_range(result['accepted'])} game FPS over {plan['runs']} "
-                  "run(s) ([route, PC, settings and method](COMPATIBILITY.md#release-performance-baselines))."
+                  f"run{'s' if plan['runs'] > 1 else ''} ([route, PC, settings and method]"
+                  "(COMPATIBILITY.md#release-performance-baselines))."
                   for arm, result in done]
         print("\n".join(lines))
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "baseline.json").write_text(json.dumps({"candidate": candidate, "arms": results}, indent=2),
-                                       encoding="utf-8")
-    (out / "baseline.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (folder / "baseline.json").write_text(json.dumps({"candidate": candidate, "arms": results}, indent=2),
+                                          encoding="utf-8")
+    (folder / "baseline.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     for result in results:
         if len(result["accepted"]) != plan["runs"]:
-            print(f"pending: {result['arm']}: {len(result['accepted'])} of {plan['runs']} runs accepted, so no row",
-                  file=sys.stderr)
+            print(f"pending: {result['arm']}: {len(result['accepted'])} of {plan['runs']} runs accepted, "
+                  f"{len(result['refused'])} refused, so no row", file=sys.stderr)
     return 0 if len(done) == len(results) else 1
 
 
@@ -1481,6 +1613,13 @@ def main(argv: list[str] | None = None) -> int:
         except PerfAttributionError as exc:
             print(f"error: {exc.code}: {exc}", file=sys.stderr)
             return 2
+        except OSError as exc:
+            print(f"error: OUTPUT_FAILED: {exc}", file=sys.stderr)
+            return 2
+        except KeyboardInterrupt:
+            print("stopped: the interrupted run counts as refused; start the same command again to continue",
+                  file=sys.stderr)
+            return 130
     if args.candidate is not None or args.baseline_out is not None:
         parser.error("--candidate and --baseline-out need --release-baseline")
     if args.diff is not None:

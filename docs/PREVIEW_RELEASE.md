@@ -726,8 +726,8 @@ python tools/perf_attribution.py --release-baseline <private plan.json> --candid
     --baseline-out <private folder>
 ```
 
-It refuses an invalid run by name, repeats it, and prints the table rows for the compatibility document and the
-lines for the release notes. The replay check of both landmarks above stays a separate step.
+It refuses an invalid run by name, repeats it where that can help, and prints the table rows for the compatibility
+document and the lines for the release notes. Each row says how many runs were refused. The replay check of both landmarks above stays a separate step.
 
 For each title and mode, match the flip observations and wall-clock intervals from the same
 paced run to both guarded edges. Preserve the order of events that share a VBlank. The ordered

@@ -17,7 +17,6 @@ import io
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -961,15 +960,23 @@ class TestReleaseBaseline(_FlipFixture):
     """
 
     COMMIT = "c" * 40
+    FATAL = ("CHEATS_ON", "WRONG_MODE", "RENDER_FALLBACK", "WRONG_ROUTE", "SETTINGS_UNKNOWN")
 
     def setUp(self) -> None:
         super().setUp()
-        self.good_lines = ["BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none t_ns=5", *self.lines,
+        self.good_lines = ["sdl3vk: using GPU Y",
+                           "sdl3vk: swapchain created: present mode FIFO (VSync on); surface offers FIFO MAILBOX",
+                           "sdl3vk: init ok (1920x1088 swapchain, fmt 44, gamepad=none)",
+                           "gegpu: render scale 2x (960x544 internal)",
+                           "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none t_ns=5", *self.lines,
                            "BOOT_EVENT phase=exit_at_vblank vblanks=900 (SR_EXIT_AT_VBLANK=900)"]
         self.package = self.root / "package"
         self.package.mkdir()
         (self.package / "game.exe").write_bytes(b"synthetic runtime")
+        self.facts = {"cpu": "CPU X", "os": "Windows 11 build 1.2", "driver": "31.0", "display": "2560x1440 at 120 Hz"}
         self.record: dict[str, Any] = {
+            "title": {"display_name": "Synthetic Tennis"},
+            "title_input_identity": {"disc": {"id": "TEST00001", "region": "NA", "disc_version": "1.01"}},
             "executable": {"path": "game.exe", "sha256": self.runtime_sha},
             "runtime": {"source_commit": {"commit": self.COMMIT, "origin": "install-record", "reason": None}},
         }
@@ -983,10 +990,7 @@ class TestReleaseBaseline(_FlipFixture):
             "timeout_seconds": 60, "seed": "seed",
         }
         self.plan: dict[str, Any] = {
-            "release": "v0.1.0", "runs": 1, "arms": [self.arm],
-            "host": {"cpu": "CPU X", "gpu": "GPU Y", "os": "Windows 11", "driver": "driver 1.2",
-                     "display": "2560x1440 at 120 Hz", "vsync": "on", "presentation": "sharp scaling, scale 2"},
-        }
+            "release": "v0.1.0", "runs": 1, "arms": [self.arm]}
         self.out = self.root / "captures"
         self.launches: list[tuple[list[str], dict[str, str]]] = []
         # One entry per launch: the changes to that run. The first launch is the unmeasured warm-up.
@@ -1016,6 +1020,7 @@ class TestReleaseBaseline(_FlipFixture):
         args = ["--release-baseline", str(plan), "--candidate", self.COMMIT]
         out, err = io.StringIO(), io.StringIO()
         with (mock.patch.object(perf_attribution, "_run_measured", self.fake_run),
+              mock.patch.object(perf_attribution, "_host_facts", lambda gpu: {**self.facts}),
               contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
             status = perf_attribution.main(args if check else [*args, "--baseline-out", str(self.out)])
         return status, out.getvalue(), err.getvalue()
@@ -1025,8 +1030,10 @@ class TestReleaseBaseline(_FlipFixture):
         self.out = self.root / f"captures-{len(list(self.root.iterdir()))}"
         status, out, err = self.job()
         self.assertEqual((status, out), (1, ""), err)
-        self.assertIn(f"run-01: refused {code}: ", err)
+        self.assertIn(f"run-01: refused {code}" + (": " if ":" not in code else ""), err)
         self.assertIn("pending: ", err)
+        # A refusal that repeating cannot change ends the arm; any other gets the second attempt.
+        self.assertEqual(len(self.launches), 2 if code in self.FATAL else 3, code)
 
     def test_exact_row_and_a_refused_run_stays_out_of_every_number(self) -> None:
         # The end edge at 250 ms makes 3 flips in 150 ms: 20 FPS. The present after it comes later too.
@@ -1036,7 +1043,7 @@ class TestReleaseBaseline(_FlipFixture):
         busy = {"lines": [line.replace("wall_ns=100000000", "wall_ns=110000000") for line in self.good_lines],
                 "samples": [(0, 5_000_000_000, 5.1), (5_000_000_000, 10_000_000_000, 0.0)]}
         self.plan["runs"] = 2
-        self.script = [{"lines": []}, {}, busy, slow]
+        self.script = [{}, {}, busy, slow]
         status, out, err = self.job()
         self.assertEqual(status, 0, err)
         self.assertIn("run-02: refused HOST_NOT_IDLE: ", err)
@@ -1044,11 +1051,11 @@ class TestReleaseBaseline(_FlipFixture):
         lines = out.splitlines()
         self.assertEqual(lines[0], "| " + " | ".join(perf_attribution.BASELINE_COLUMNS) + " |")
         self.assertEqual(lines[2], (
-            "| v0.1.0 (`cccccccccccc`) | Synthetic Tennis, TEST-00001 1.01 | Authentic | three points | CPU X; GPU Y; "
-            "Windows 11; driver 1.2; 2560x1440 at 120 Hz; VSync on; sharp scaling, scale 2; renderer gpu; hidden window | "
-            "other programs at most 1.2% of the CPU; warm (one unmeasured run first) | 2 of 3 | 20.00 to 30.00 | "
-            "35.00, 35.00 | 40.00, 40.00 |"))
-        self.assertIn("- Synthetic Tennis, Authentic: 20.00 to 30.00 game FPS over 2 run(s) ([route, PC,", out)
+            "| v0.1.0 (`cccccccccccc`) | Synthetic Tennis, TEST00001 1.01 | Authentic | three points | CPU X; GPU Y; "
+            "driver 31.0; Windows 11 build 1.2; primary display 2560x1440 at 120 Hz; window 1920x1088; renderer gpu at "
+            "2x; present mode FIFO, VSync requested on; SR_WINDOW_HIDDEN=1 | other programs up to 1.2% of the CPU; "
+            "warm (one unmeasured run first) | 2 accepted, 1 refused | 20.00 to 30.00 | 35.00, 35.00 | 40.00, 40.00 |"))
+        self.assertIn("- Synthetic Tennis, Authentic: 20.00 to 30.00 game FPS over 2 runs ([route, PC,", out)
         # The same command continues the job: nothing is launched again and the numbers are the same.
         again = self.job()
         self.assertEqual(len(self.launches), 4)
@@ -1058,7 +1065,7 @@ class TestReleaseBaseline(_FlipFixture):
         with mock.patch.dict("os.environ", {"SR_CHEATS": "1", "SR_FPS_CAP": "30", "NK_INPUT_PROFILE": "x"}):
             self.assertEqual(self.job()[0], 0)
         command, env = self.launches[1]
-        run = str(self.out.resolve() / "test-00001-1-01-authentic" / "run-01")
+        run = str(next(self.out.resolve().glob("*/test00001-1-01-authentic/run-01")))
         self.assertEqual(command, [str((self.package / "game.exe").resolve()), "--root", f"{run}/memstick",
                                    str(self.package.resolve())])
         self.assertFalse({"SR_CHEATS", "SR_FPS_CAP", "NK_INPUT_PROFILE"} & env.keys())
@@ -1066,7 +1073,7 @@ class TestReleaseBaseline(_FlipFixture):
             "SR_PERF": "1", "SR_PRESENT_TRACE": "1", "SR_PERF_JSON": str(Path(run) / "perf.json"),
             "SR_PERF_FRAMES": str(Path(run) / "frames.csv"), "SR_PERF_WINDOWS": "2-5",
             "SR_PADSCRIPT": str(self.route.resolve()), "SR_EXIT_AT_VBLANK": "900", "SR_NOVBPACE": "0",
-            "SR_EXPERIMENTAL_60HZ": "0", "SR_WINDOW_HIDDEN": "1", "SR_DATAROOT": f"{run}/memstick"})
+            "SR_EXPERIMENTAL_60HZ": "0", "SR_ACE": "off", "SR_WINDOW_HIDDEN": "1", "SR_DATAROOT": f"{run}/memstick"})
 
     def test_every_invalid_run_is_refused_by_name(self) -> None:
         good = self.good_lines
@@ -1086,8 +1093,14 @@ class TestReleaseBaseline(_FlipFixture):
             ("cheats asked for", "CHEATS_ON", insert(1, "CHEATS: on, but SR_CHEATS_FILE names no cheat file; ...")),
             ("timing package on", "WRONG_MODE", insert(1, "BOOT_EVENT phase=timing_active package=pkg.60 t_ns=6")),
             ("Ace on", "WRONG_MODE", insert(1, "ACE_MODE: on (tier=ace, af=16, text=on)")),
-            ("software fallback", "RENDER_FALLBACK", swap(0, "ge=gpu fallback=none", "ge=software fallback=software_ge")),
-            ("no renderer line", "MEASUREMENT_REFUSED", {"lines": good[1:]}),
+            ("software fallback", "RENDER_FALLBACK",
+             swap(4, "ge=gpu fallback=none", "ge=software fallback=software_ge")),
+            ("no renderer line", "MEASUREMENT_REFUSED", {"lines": [*good[:4], *good[5:]]}),
+            ("no GPU line", "MEASUREMENT_REFUSED", {"lines": good[1:]}),
+            ("no window size", "SETTINGS_UNKNOWN", {"lines": [*good[:2], *good[3:]]}),
+            ("fullscreen toggled", "SETTINGS_UNKNOWN", insert(6, "sdl3vk: fullscreen on")),
+            ("VSync changed", "MEASUREMENT_REFUSED",
+             insert(6, "sdl3vk: swapchain recreated: present mode MAILBOX (VSync off; x); surface offers FIFO")),
             ("log cut in the window", "TRACE_INCOMPLETE", {"lines": good[:end]}),
             ("log cut after the window", "TRACE_INCOMPLETE", {"lines": good[:-3]}),
             ("no route verdict", "ROUTE_FAILED", {"lines": good[:-2]}),
@@ -1106,8 +1119,8 @@ class TestReleaseBaseline(_FlipFixture):
             ("other route steps", "WRONG_ROUTE", swap(end, "step=5", "step=4")),
             ("crash", "RUN_FAILED", {"exit_code": 3}),
             ("time limit", "RUN_FAILED", {"exit_code": 1, "timed_out": True}),
-            ("busy PC", "HOST_NOT_IDLE", {"samples": [(0, 5_000_000_000, 5.1)]}),
-            ("load not measured", "HOST_NOT_IDLE", {"samples": []}),
+            ("busy PC", "HOST_NOT_IDLE: other programs used up to 5.10%", {"samples": [(0, 5_000_000_000, 5.1)]}),
+            ("load not measured", "HOST_NOT_IDLE: the load of other programs was not measured", {"samples": []}),
             ("another process", "MEASUREMENT_REFUSED", {"pid": 52}),
         ]
         for name, code, change in cases:
@@ -1117,15 +1130,116 @@ class TestReleaseBaseline(_FlipFixture):
         self.refuses("NO_INTERVAL", {"lines": [*good[:begin + 1], present_line(9, BUF_B), *good[end:]]})
 
     def test_ace_needs_its_own_timing_package(self) -> None:
-        self.arm.update(mode="Ace", timing_package="pkg.60")
-        for line in ("BOOT_EVENT phase=timing_active package=pkg.61 t_ns=6", "ACE_MODE: on (tier=ace)"):
-            self.refuses("WRONG_MODE", {"lines": [line, *self.good_lines]})
-        self.good_lines.insert(1, "BOOT_EVENT phase=timing_active package=pkg.60 t_ns=6")
+        line = "v1;tier=ace;af=16"
+        self.arm.update(mode="Ace", timing_package="pkg.60", ace=line)
+        timing = "BOOT_EVENT phase=timing_active package=pkg.60 t_ns=6"
+        on, ended = "ACE_MODE: on (tier=ace, af=16)", f"ACE_MODE: exit ({line}; rate 60 Hz)"
+        for name, extra in (
+                ("another package", [timing.replace("60", "61"), on, ended]), ("no package", [on, ended]),
+                ("Ace features off", [timing]), ("no exit line", [timing, on]),
+                ("a feature the plan does not name", [timing, on, ended.replace("af=16", "af=16;load=fast")]),
+                ("a feature that did not start", [timing, on, "ACE_MODE: af unavailable (no device)", ended])):
+            with self.subTest(name):
+                self.refuses("WRONG_MODE", {"lines": [*extra, *self.good_lines]})
+        self.good_lines += [timing, on, ended]
         self.out, self.script = self.root / "ace", []
         status, out, err = self.job()
         self.assertEqual(status, 0, err)
-        self.assertIn("| Ace, `pkg.60` |", out)
-        self.assertEqual(self.launches[-1][1]["SR_EXPERIMENTAL_60HZ"], "1")
+        self.assertIn("| Ace, `pkg.60`, line `v1;tier=ace;af=16` |", out)
+        env = self.launches[-1][1]
+        self.assertEqual((env["SR_EXPERIMENTAL_60HZ"], env["SR_ACE"]), ("1", line))
+
+    def test_the_row_states_what_the_run_recorded(self) -> None:
+        self.arm["env"].update(SR_VSYNC="0", SR_PRESENT_SCALING="bilinear")
+        self.good_lines[1] = ("sdl3vk: swapchain created: present mode MAILBOX (VSync off; the surface offers MAILBOX, "
+                              "which does not tear); surface offers FIFO MAILBOX")
+        self.good_lines.pop(3)  # A scale of 1 has no line.
+        status, out, err = self.job()
+        self.assertEqual(status, 0, err)
+        self.assertIn("renderer gpu at 1x; present mode MAILBOX, VSync requested off; SR_PRESENT_SCALING=bilinear; "
+                      "SR_VSYNC=0; SR_WINDOW_HIDDEN=1 |", out)
+        self.assertNotIn("memstick", out)
+        self.facts["driver"] = ""
+        self.refuses("SETTINGS_UNKNOWN", {})
+
+    def test_a_package_of_another_game_or_disc_is_refused(self) -> None:
+        for change in ({"title": {"display_name": "Synthetic Golf"}},
+                       {"title_input_identity": {"disc": {"id": "TEST00002", "disc_version": "1.01"}}},
+                       {"title_input_identity": {"disc": {"id": "TEST00001", "disc_version": "1.00"}}}):
+            with self.subTest(change), mock.patch.dict(self.record, change):
+                status, out, err = self.job(check=True)
+                self.assertEqual((status, out), (2, ""))
+                self.assertIn("error: WRONG_GAME: ", err)
+
+    def test_an_arm_short_of_its_runs_gets_no_row_and_its_runs_keep_counting(self) -> None:
+        bad = {"exit_code": 3}
+        self.plan["runs"] = 3
+        self.script = [{}, {}, *[bad] * 5]
+        status, out, err = self.job()
+        self.assertEqual((status, out, len(self.launches)), (1, "", 7))
+        self.assertIn("1 of 3 runs accepted, 5 refused, so no row", err)
+        # Asking for fewer runs is another plan: it starts again and names the earlier runs.
+        self.plan["runs"] = 1
+        status, out, err = self.job()
+        self.assertEqual((status, len(self.launches)), (0, 9), err)
+        self.assertIn("| 1 accepted, 0 refused; 6 more under another plan |", out)
+        self.assertEqual(len(list(self.out.glob("*/baseline.json"))), 2)
+
+    def test_a_changed_starting_state_is_never_mixed(self) -> None:
+        save = self.root / "seed" / "memstick" / "save"
+        self.plan["runs"] = 2
+        real = self.fake_run
+
+        def change_after_the_first(*args: Any) -> dict[str, Any]:
+            result = real(*args)
+            if len(self.launches) == 2:
+                save.write_text("other", encoding="utf-8")
+            return result
+
+        with mock.patch.object(self, "fake_run", change_after_the_first):
+            status, out, err = self.job()
+        self.assertEqual((status, out, len(self.launches)), (1, "", 2))
+        self.assertIn("run-02: refused INPUT_CHANGED: ", err)
+        # With the first state back the same baseline continues.
+        save.write_text("start", encoding="utf-8")
+        status, out, err = self.job()
+        self.assertEqual((status, len(self.launches)), (0, 4), err)
+        self.assertIn("| 2 accepted, 0 refused |", out)
+        # A new state between two jobs is another baseline.
+        (save.parent / "extra").write_text("x", encoding="utf-8")
+        self.assertIn("2 accepted, 0 refused; 2 more under another plan", self.job()[1])
+
+    def test_failed_warm_up_other_settings_and_deleted_runs(self) -> None:
+        for change, said in (({"exit_code": 3}, "exited with 3"), ({"exit_code": 1, "timed_out": True}, "time limit")):
+            self.launches, self.script, self.out = [], [change, change], self.root / f"warm-{said[-1]}"
+            status, out, err = self.job()
+            self.assertEqual((status, out, len(self.launches)), (1, "", 2))
+            self.assertRegex(err, f"warmup-01: refused RUN_FAILED: .*{said}")
+        self.launches, self.out, self.plan["runs"] = [], self.root / "mixed", 2
+        other = {"lines": [line.replace("scale 2x", "scale 3x") for line in self.good_lines]}
+        self.script = [{}, {}, other, {}]
+        status, out, err = self.job()
+        self.assertIn("run-02: refused NOT_COMPARABLE: ", err)
+        self.assertIn("| 2 accepted, 1 refused |", out)
+        # A run whose folder is gone was still launched.
+        folder = next(self.out.glob("*/*/run-02"))
+        folder.rename(self.root / "moved-away")
+        self.assertIn("| 2 accepted, 1 refused |", self.job()[1])
+
+    def test_interrupted_or_unwritable_jobs_end_with_a_message(self) -> None:
+        with mock.patch.object(self, "fake_run", mock.Mock(side_effect=KeyboardInterrupt)):
+            status, out, err = self.job()
+        self.assertEqual((status, out), (130, ""))
+        self.assertIn("start the same command again", err)
+        self.assertNotIn("Traceback", err)
+        status, out, err = self.job()
+        self.assertEqual(status, 0, err)
+        self.assertIn("| 1 accepted, 1 refused |", out)
+        self.out = self.root / "a-file"
+        self.out.write_text("x", encoding="utf-8")
+        status, out, err = self.job()
+        self.assertEqual((status, out), (2, ""))
+        self.assertIn("error: OUTPUT_FAILED: ", err)
 
     def test_another_build_is_refused_before_anything_starts(self) -> None:
         source = self.record["runtime"]["source_commit"]
@@ -1138,28 +1252,30 @@ class TestReleaseBaseline(_FlipFixture):
         self.assertIn("WRONG_BUILD", self.job()[2])
         self.assertEqual(self.launches, [])
 
-    def test_a_saved_run_of_another_candidate_plan_or_run_is_refused(self) -> None:
+    def test_an_edited_or_copied_saved_run_is_refused(self) -> None:
         self.assertEqual(self.job()[0], 0)
-        run = next(self.out.glob("*/run-01"))
+        run = next(self.out.glob("*/*/run-01"))
         evidence = json.loads((run / "evidence.json").read_text(encoding="utf-8"))
-        shutil.copytree(run, run.parent / "run-02")
         for key, value, code in (("operator_source_commit", "d" * 40, "WRONG_BUILD"),
-                                 ("plan_sha256", "0" * 64, "PLAN_CHANGED"),
+                                 ("run_id", "baseline-1", "CAPTURE_CHANGED"),
                                  ("present_trace_sha256", "0" * 64, "CAPTURE_CHANGED")):
             with self.subTest(key):
                 (run / "evidence.json").write_text(json.dumps({**evidence, key: value}), encoding="utf-8")
                 self.assertIn(f"run-01: refused {code}: ", self.job()[2])
-        (run / "evidence.json").write_text(json.dumps(evidence), encoding="utf-8")
-        self.plan["runs"] = 2
-        self.assertIn("run-02: refused NOT_COMPARABLE: ", self.job()[2])
+        (self.out / "launches.jsonl").write_text("{", encoding="utf-8")
+        self.assertIn("error: CAPTURE_CHANGED: ", self.job()[2])
 
     def test_the_check_reads_the_plan_and_launches_nothing(self) -> None:
         status, out, _ = self.job(check=True)
         self.assertEqual((status, self.launches), (0, []))
         self.assertIn("nothing was launched", out)
         for where, change in (
-                (self.plan, {"runs": 0}), (self.plan, {"extra": 1}), (self.plan["host"], {"cpu": "unknown"}),
-                (self.plan["host"], {"gpu": "a | b"}), (self.arm, {"route": "C:\\captures"}),
+                (self.plan, {"runs": 0}), (self.plan, {"extra": 1}), (self.plan, {"release": "a | b"}),
+                (self.arm, {"route": "C:\\captures"}), (self.arm, {"route": "/home/someone/x"}),
+                (self.arm, {"route": "from /run/media/someone/x"}), (self.arm, {"arguments": ["{package}/none.bin"]}),
+                (self.arm, {"env": {"PSP_ISO": str(self.root / "none.iso")}}), (self.arm, {"ace": "v1;tier=ace"}),
+                *((self.arm, {"env": {name: "1"}}) for name in (
+                    "SR_RECORD", "SR_REPLAY", "SR_LOADSTATE", "SR_EXIT_AT_VBLANK", "SR_ACE", "SR_PERF_FRAMES")),
                 (self.arm, {"mode": "Ace"}), (self.arm, {"timing_package": "pkg.60"}), (self.arm, {"window": [5, 2]}),
                 (self.arm, {"exit_at_vblank": 0}),
                 (self.arm, {"env": {"SR_CHEATS": "1"}}), (self.arm, {"env": {"SR_DETERMINISTIC_CLOCK": "1"}}),
@@ -1197,6 +1313,38 @@ class TestReleaseBaseline(_FlipFixture):
         for skip in (2, 3):
             self.assertEqual(state([0.0] * 6, skip), "unknown")
 
+    def test_the_players_own_work_is_not_other_load(self) -> None:
+        # In each second the PC has 10 processor seconds: 6 are busy, 5.8 of them the player's.
+        clock = {"now": 0.0}
+
+        class Player:
+            pid, returncode = 51, 0
+
+            def poll(self) -> int | None:
+                return 0 if clock["now"] >= 3 else None
+
+            def wait(self, timeout: float | None = None) -> int:
+                if timeout is not None:
+                    clock["now"] += 1
+                    if clock["now"] < 3:
+                        raise subprocess.TimeoutExpired("player", timeout)
+                return 0
+
+        with (mock.patch.object(perf_attribution.subprocess, "Popen", return_value=Player()),
+              mock.patch.object(perf_attribution, "_host_cpu", lambda: (6 * clock["now"], 10 * clock["now"])),
+              mock.patch.object(perf_attribution, "_process_cpu", lambda process: 5.8 * clock["now"]),
+              mock.patch.object(perf_attribution.time, "perf_counter_ns", lambda: int(clock["now"] * 5e9))):
+            samples = perf_attribution._run_measured(["player"], self.root, {}, 60)["samples"]
+        self.assertEqual([round(load, 6) for _, _, load in samples], [2.0, 2.0, 2.0])
+
+    @unittest.skipUnless(sys.platform == "win32", "the release baseline reads the PC from Windows")
+    def test_windows_names_the_pc(self) -> None:
+        facts = perf_attribution._host_facts("no such adapter")
+        self.assertTrue(facts["cpu"])
+        self.assertRegex(facts["os"], r"^Windows \d+ build \d+\.\d+$")
+        self.assertRegex(facts["display"], r"^(\d+x\d+ at \d+ Hz)?$")
+        self.assertEqual(facts["driver"], "")
+
     def test_real_process_is_timed_sampled_and_stopped(self) -> None:
         with mock.patch.object(perf_attribution, "BASELINE_SAMPLE_SECONDS", 0.2):
             run = perf_attribution._run_measured(
@@ -1206,10 +1354,13 @@ class TestReleaseBaseline(_FlipFixture):
             self.assertEqual((self.root / "stderr.log").read_text(encoding="utf-8"), "x\n")
             self.assertGreaterEqual(run["elapsed_ns"], 700_000_000)
             samples = run["samples"]
-            self.assertGreaterEqual(len(samples), 2)
-            self.assertEqual(samples[0][0], 0)
-            self.assertTrue(all(a[1] == b[0] for a, b in pairwise(samples)))
-            self.assertTrue(all(0 <= load <= 100 for _, _, load in samples))
+            if sys.platform == "win32":
+                self.assertGreaterEqual(len(samples), 2)
+                self.assertEqual(samples[0][0], 0)
+                self.assertTrue(all(a[1] == b[0] for a, b in pairwise(samples)))
+                self.assertTrue(all(0 <= load <= 100 for _, _, load in samples))
+            else:
+                self.assertEqual(samples, [])  # Not measured, so a run there is refused.
             run = perf_attribution._run_measured([sys.executable, "-c", "import time; time.sleep(60)"],
                                                  self.root, dict(os.environ), 1)
         self.assertTrue(run["timed_out"])
@@ -1221,12 +1372,25 @@ class TestReleaseBaseline(_FlipFixture):
             return (ROOT / path).read_text(encoding="utf-8")
 
         timing = c_literal_run(text("src/rt/hle_route.c"), '"BOOT_EVENT phase=timing_active').replace("%s", "pkg.60")
-        self.assertEqual(perf_attribution.BOOT_STATE_PATTERN.match(timing)["package"], "pkg.60")
+        pattern = perf_attribution.RUN_STATE_PATTERN
+        self.assertEqual(pattern.match(timing)["timing_package"], "pkg.60")
         shape = '"BOOT_EVENT phase=render_path presenter='
         path = c_literal_run(text("src/core/nk_shared_helpers.c"), shape) % ("vulkan", "gpu", "none", "", "")
-        self.assertEqual(perf_attribution.BOOT_STATE_PATTERN.match(path)["path"],
-                         "presenter=vulkan ge=gpu fallback=none")
-        self.assertIn('"ACE_MODE: on (tier=', text("src/rt/ace.c"))
+        self.assertEqual(pattern.match(path)["render_path"], "presenter=vulkan ge=gpu fallback=none")
+        ace, window = text("src/rt/ace.c"), text("src/rt/gpu_sdl3vk/sdl3vk.c")
+        self.assertIn('"ACE_MODE: on (tier=', ace)
+        for name, source, literal, values, expected in (
+                ("ace_line", ace, '"ACE_MODE: exit (', ("v1;af=4;load=fast", "60 Hz"), "v1;af=4;load=fast"),
+                ("ace_unavailable", ace, '"ACE_MODE: %s unavailable (', ("af", "why"), "af"),
+                ("gpu", window, '"sdl3vk: using %s', ("GPU Y 3080",), "GPU Y 3080"),
+                ("picture", window, '"sdl3vk: init ok (', (1920, 1080, 44, "none"), "1920x1080"),
+                ("fullscreen_change", window, '"sdl3vk: fullscreen %s\\n', ("on",), "on"),
+                ("present_mode", window, '"sdl3vk: swapchain %s: present mode', ("created", "FIFO", "VSync on"),
+                 "FIFO (VSync on"),
+                ("scale", text("src/rt/gpu_sdl3vk/ge_gpu.c"), '"gegpu: render scale %dx (', (3, 1440, 816), "3x")):
+            with self.subTest(name):
+                printed = c_literal_run(source, literal).removesuffix("\\n").replace("%u", "%d") % values
+                self.assertEqual(pattern.match(printed)[name], expected)
         cheats = text("src/rt/cheats.c")
         body = cheats[cheats.index("void sr_cheats_init(void)"):cheats.index("void sr_cheats_vblank(void)")]
         # Each way out of a run with cheats on says so on a CHEATS: line.

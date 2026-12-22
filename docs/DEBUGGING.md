@@ -334,10 +334,16 @@ python tools/perf_attribution.py --release-baseline <private plan.json> --candid
     --baseline-out <private folder>
 ```
 
-The first form checks the plan, the packages and the inputs, and launches nothing. The second runs each arm, a
-title in one mode, until the planned number of runs is accepted, in at most twice as many attempts. One
-unmeasured run comes first, so the caches are warm. If the job is interrupted, start the same command again: it
-keeps the finished runs. For a new candidate or a changed plan, use a new folder.
+The first form launches nothing. It checks the plan, each package's commit, executable, game and disc, and that
+the route, the seed and every absolute or `{package}` path the plan names exist. It cannot tell whether the route
+works. The second form runs each arm, a title in one mode, until the planned number of runs is accepted, in at most
+twice as many attempts. One unmeasured run comes first, so the caches are warm. It reads the processor load, the
+driver and the display from Windows, so it accepts no run on another system.
+
+Keep one output folder for a candidate. Every launch is recorded in its `launches.jsonl` before it starts and stays
+in the count, whatever becomes of it. After an interruption, the same command goes on with the same baseline. A
+changed plan, route, executable or seed starts another baseline in a folder of its own, and its row says how many
+runs were made under other plans. Runs in another output folder are not known to the tool.
 
 The plan is private JSON. Relative paths start at the plan's folder. In `arguments` and `env`, `{package}` is the
 package folder and `{run}` the run's own folder, which starts as a copy of `seed`:
@@ -346,24 +352,28 @@ package folder and `{run}` the run's own folder, which starts as a copy of `seed
 {
   "release": "v0.1.0",
   "runs": 5,
-  "host": {"cpu": "...", "gpu": "...", "os": "...", "driver": "...", "display": "2560x1440 at 120 Hz",
-           "vsync": "on", "presentation": "fullscreen, sharp scaling, render scale 2"},
   "arms": [{
-    "game": "Hot Shots Tennis: Get a Grip (USA)", "disc": "UCUS-98701 1.01",
+    "game": "Hot Shots Tennis: Get a Grip (UCUS98701)", "disc": "UCUS-98701 1.01",
     "mode": "Authentic", "route": "fixed exhibition, first serve to third point",
     "package": "packages/UCUS98701", "pad": "hst.route", "window": [12, 48],
     "seed": "hst-start", "exit_at_vblank": 18000,
     "arguments": ["--image", "{package}/<name>_image.bin", "<base>", "<run entry>", "none", "none", "--sched", "--gui"],
-    "env": {"PSP_ISO": "...", "SR_DATAROOT": "..."}, "timeout_seconds": 900
+    "env": {"PSP_ISO": "...", "SR_DATAROOT": "...", "SR_GPU_GE": "1", "SR_GPU_SCALE": "2"}, "timeout_seconds": 900
   }]
 }
 ```
 
+- `game` and `disc` must be the ones `package.json` records.
 - An `Ace` arm also names its `timing_package`. The tool turns the package on for that arm and off for `Authentic`.
+  With other Ace features, `ace` holds the whole launch line as the run prints it in `ACE_MODE: exit (<line>; ...)`.
 - `window` is the route's first and last landmark, as step ordinals. Each must be a step that proves the landmark.
 - `exit_at_vblank` ends the run, because a finished route leaves the game running. Choose a VBlank safely after the
   route's `ROUTE_OK` line. A route still running then is refused.
-- `host`, `game`, `disc`, `mode` and `route` are published in the row. Everything else stays private.
+- Every folder the game writes to must be below `{run}`. Anything else would carry over from run to run.
+- The row publishes `release`, `game`, `disc`, `mode`, `route`, `timing_package`, `ace` and every `env` value that is
+  not a path. The rest of the plan stays private.
+- The row's PC and settings come from Windows and from the run: processor, GPU, driver, Windows build, the primary
+  display's mode, window size, render scale and present mode. The plan cannot state them.
 - No inherited `SR_` or `NK_` variable reaches the run. The tool sets the measurement, pacing, cheat, replay and route
   switches itself and refuses a plan that names one.
 
@@ -372,17 +382,22 @@ runs gets no row, and the exit status is 1. The refusals:
 
 | Name | The run is refused because |
 | --- | --- |
-| `WRONG_BUILD` | The package was not built from the candidate commit by the candidate's own installed player, or its executable changed. Checked before anything starts. |
+| `WRONG_GAME`, `WRONG_BUILD` | The package is for another game or disc version, or was not built from the candidate commit by the candidate's own installed player. Checked before anything starts. |
 | `CHEATS_ON` | It was started with cheats on, even if none applied. |
-| `WRONG_MODE`, `RENDER_FALLBACK` | Its log reports another timing package or Ace feature than planned, or a fallback renderer. |
+| `WRONG_MODE`, `RENDER_FALLBACK` | Its log reports another timing package or Ace line than planned, an Ace feature that did not start, or a fallback renderer. |
+| `SETTINGS_UNKNOWN` | A setting the row needs is missing, or changed during the run. |
 | `TRACE_INCOMPLETE` | The log or the frame file is cut short, malformed, or disagrees with the run's summary. |
 | `CLOCK_AMBIGUOUS` | Pacing changed, the clocks contradict each other, or a flip cannot be placed in the window. |
-| `HOST_NOT_IDLE` | Other programs used over 5% of the processor in a 5-second sample of the window, or it was not measured. |
+| `HOST_NOT_IDLE` | Other programs used over 5% of the processor in a 5-second sample of the window, or it was not measured. The message gives the load. |
 | `ROUTE_FAILED`, `WRONG_ROUTE`, `RUN_FAILED`, `PAUSED`, `NO_INTERVAL` | The route, the exit, a pause or the window itself disqualifies it. |
-| `CAPTURE_CHANGED`, `PLAN_CHANGED`, `NOT_COMPARABLE` | A saved run was edited, belongs to another plan, or repeats another run. |
+| `INPUT_CHANGED` | The executable, the route or the seed's contents changed since the job started. Nothing was launched. |
+| `CAPTURE_CHANGED`, `NOT_COMPARABLE` | A saved run was edited or replaced, or its settings differ from the accepted runs. |
 | `MEASUREMENT_REFUSED` | Another guard above failed. The message says which. |
 
-`PLAN_INVALID` stops the job before it starts.
+`PLAN_INVALID` stops the job before it starts, and `OUTPUT_FAILED` when the output folder cannot be written.
+
+The 5% limit is a share of the whole processor: on a PC with 24 threads it is a little more than one busy thread.
+GPU work of other programs is not measured, so close whatever draws or plays video.
 
 ### Measured overhead of the perf counters (#282)
 
