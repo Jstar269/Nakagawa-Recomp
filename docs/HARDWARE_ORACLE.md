@@ -1673,16 +1673,22 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   Earlier launches on 2026-12-09 (boots 311, 312 and 313) are captured only and not cited. No completion contract
   was registered for either case then, so the runner classed boots 311 and 313 `UNQUALIFIED_CAPTURE`; that was their
-  only blocker. Boot 312 made no request. Boots 311 and 313 chose ranges by the same rules at other addresses. One
-  layout differs: on boot 313 T was `0x4b600` bytes and the hole could not hold the request at `0x10000`, so that block
-  lay in the rest of the largest range; on 2026-12-22 T was `0x41600` bytes and the hole holds it.
+  only blocker. Boot 312 made no request. Boots 311 and 313 chose ranges by the same rules. Boot 311 had the same
+  ranges and gave the same addresses as boots 343 and 345 below. Boot 313's layout differs: T was `0x4b600` bytes and
+  the hole could not hold the request at `0x10000`, so that block lay in the rest of the largest range; on 2026-12-22
+  T was `0x41600` bytes and the hole holds it.
+
+  Three further sittings on 2026-12-22 stopped before any launch and gave no data: one could not prove its restart
+  (the PSPLINK module id had not changed), one timed out on a check on the PC, and one found no fresh Nakagawa Link
+  heartbeat.
 
   | Evidence id | Cells cited | Not cited | Outcome (2026-12-22) |
   | --- | --- | --- | --- |
   | `PSP-KERNEL-PARTITION-002` | `pf-free-start`, `pf-low-fit`, `pf-low-aligned-skip`, `pf-free-end`, `partition-frag-done` | `pf-high-fit` and `pf-high-aligned-skip`, which made no request in any run: the partition already held a second free range above the largest, so their layout did not form | MEASURED: 7 records, all PASS, three times |
   | `PSP-KERNEL-PARTITION-003` | `pf3-free-start`, `pf3-layout`, `pf3-high-fit`, `pf3-high-aligned-skip`, `pf3-free-end`, `partition-high-frag-done` | none | MEASURED: 6 records, all PASS, three times |
 
-  The free layout, and so the addresses, differ from boot to boot; the ranges chosen follow the same rules every time.
+  The free layout can differ between boots, so the tables give the values per boot; the ranges chosen follow the same
+  rules every time.
 
   `partition-frag`, `0x90000` bytes a request. In `pf-low-fit` the lower range is the larger. In
   `pf-low-aligned-skip` the lower range holds the block only unaligned at `0x10000`:
