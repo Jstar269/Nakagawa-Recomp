@@ -205,7 +205,8 @@ static int player_ui_test_music_state(const char *name) {
 /* PICK_FILE=<path>: the file the next host picker returns, and whether the script has
    reached it. PICK_FILES=<path>|<path>...: the files it returns when the user picked
    several, in that order (s_ui_test_pick then holds them one after another, each ended by
-   a NUL). The main thread is the one that set the harness up. */
+   a NUL). PICK_FAIL=<reason>: the picker could not open, with SDL's error set to <reason>
+   (a count of -1). The main thread is the one that set the harness up. */
 #define UI_TEST_PICK_MAX 8
 static char s_ui_test_pick[1024];
 static int s_ui_test_pick_count;
@@ -615,6 +616,16 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
         event->user.windowID = with_input ? 1u : 0u;
+        return 1;
+    }
+    if (strncmp(token, "PICK_FAIL=", 10) == 0) {
+        /* The next host picker cannot open: its callback gets no file list, and SDL's error
+           is the given reason (#5055). */
+        if (!token[10] || strlen(token + 10) >= sizeof(s_ui_test_pick)) return -1;
+        snprintf(s_ui_test_pick, sizeof(s_ui_test_pick), "%s", token + 10);
+        s_ui_test_pick_count = -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
         return 1;
     }
     if (strncmp(token, "CLIPBOARD_HEX=", 14) == 0) {
@@ -2923,6 +2934,11 @@ typedef struct UiTestPickCall {
 
 static int SDLCALL player_ui_test_pick_thread(void *data) {
     const UiTestPickCall *call = (const UiTestPickCall *)data;
+    if (s_ui_test_pick_count < 0) {
+        (void)SDL_SetError("%s", s_ui_test_pick);
+        call->callback(call->userdata, NULL, -1);
+        return 0;
+    }
     const char *files[UI_TEST_PICK_MAX + 1];
     const char *next = s_ui_test_pick;
     for (int i = 0; i < s_ui_test_pick_count; i++) {

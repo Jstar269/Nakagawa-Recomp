@@ -1899,6 +1899,17 @@ static void settings_enhanced_details(NkUi *ui, const SettingsEnhancedDetail *de
     nk_ui_end_container(ui);
 }
 
+static bool settings_enhanced_row_visible(const PlayerUiSettingsModel *model, int index) {
+    const PlayerUiEnhancedRow *row = &model->enhanced_rows[index];
+    if (row->part != PLAYER_PART_WIDE_SHAPE) return true;
+    for (int i = 0; i < model->enhanced_row_count && i < PLAYER_UI_ENHANCED_ROWS; ++i) {
+        if (model->enhanced_rows[i].part == PLAYER_PART_WIDE) {
+            return model->enhanced_rows[i].on;
+        }
+    }
+    return false;
+}
+
 static void settings_enhanced_row_detail(SettingsEnhancedDetail *detail,
                                          const PlayerUiEnhancedRow *row, bool title,
                                          bool focused) {
@@ -2123,6 +2134,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
        select button steps it (player_app_cycle_title_play_mode). */
     const int mode_index = model->enhanced_mode_index;
     for (int i = 0; i < model->enhanced_row_count && i < PLAYER_UI_ENHANCED_ROWS; ++i) {
+        if (!settings_enhanced_row_visible(model, i)) continue;
         int group = (int)model->enhanced_rows[i].group;
         if (group >= 0 && group < PLAYER_UI_ENHANCED_GROUP_COUNT) ++tab_rows[group];
         if (group == active_group && first_row == 0u) {
@@ -2295,6 +2307,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                             const PlayerUiEnhancedRow *row = &model->enhanced_rows[i];
                             const NkUiId id = PLAYER_UI_ID_ENHANCED_PART(row->part);
                             bool focused;
+                            if (!settings_enhanced_row_visible(model, i)) continue;
                             if ((int)row->group != active_group) continue;
                             settings_enhanced_list_divider(ui, &placed);
                             focused = settings_enhanced_part_row(

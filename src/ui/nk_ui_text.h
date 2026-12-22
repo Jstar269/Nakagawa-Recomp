@@ -1207,7 +1207,20 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_COMPAT_LBP_SAVE "Disc 1.00 stayed on the loading screen with a save from disc 2.00."
 #define NK_UI_EN_ADAPTER_COMPAT_PACMAN_FIRST_STAGE "Reaches the title screen and plays a stage. The rest of the game has not been tried yet."
 #define NK_UI_EN_ADAPTER_UI_INIT_FAILED "The launcher could not start"
-#define NK_UI_EN_ADAPTER_WINDOW_FAILED "Nakagawa can't open its window. Update your graphics driver, then start it again."
+/* The start-up box, one sentence per failure (#5055): SDL_Init, SDL_CreateWindow, SDL_CreateRenderer. */
+#define NK_UI_EN_ADAPTER_START_SDL_FAILED "Nakagawa couldn't start its display and controller support. Restart your device, then start Nakagawa again. If it keeps happening, report it on Nakagawa's GitHub page."
+#define NK_UI_EN_ADAPTER_START_WINDOW_FAILED "Nakagawa couldn't open its window. Close other programs and check that a display is connected, then start Nakagawa again. If it keeps happening, report it on Nakagawa's GitHub page."
+#define NK_UI_EN_ADAPTER_START_RENDERER_FAILED "Nakagawa couldn't draw its window. Update your graphics driver, then start Nakagawa again. If it keeps happening, report it on Nakagawa's GitHub page."
+/* The disc picker could not open (#5055); SDL's reason goes in the card's details. */
+#define NK_UI_EN_DISC_PICKER_FAILED_TITLE "The file picker didn't open"
+#define NK_UI_EN_DISC_PICKER_FAILED_BODY "Nakagawa couldn't show a file picker, so no disc image was chosen. Try again; if it keeps happening, copy the details and report it."
+/* A second start while Nakagawa is open on the same data folder (#3781); %s is a quoted file name or list. */
+#define NK_UI_EN_SECOND_START_TITLE "Nakagawa Recomp is already open"
+#define NK_UI_EN_SECOND_START_GAME "Nakagawa Recomp is already open, so the game was not started. Start it from the open window."
+#define NK_UI_EN_SECOND_START_FILE_FORMAT "Nakagawa Recomp is already open, so %s was not added. Add it from the open window."
+#define NK_UI_EN_SECOND_START_OPTION_FORMAT "Nakagawa Recomp is already open and did not use %s. Check the shortcut that starts it."
+#define NK_UI_EN_SECOND_START_NOT_SHOWN "Nakagawa Recomp is already open, but its window could not be brought to the front. Switch to it from your open windows."
+#define NK_UI_EN_SECOND_START_NOT_SHOWN_TOO "Its window could not be brought to the front: switch to it from your open windows."
 #define NK_UI_EN_ADAPTER_QUIT_NOTICE "A game is still running. Close again to quit and lose anything it hasn't saved."
 #define NK_UI_EN_ADAPTER_UI_FONTS_MISSING "its fonts (assets%cfonts%cui) are missing or damaged"
 #define NK_UI_EN_ADAPTER_UI_FONT_FALLBACK_FAILED "The launcher could not set up its fonts."

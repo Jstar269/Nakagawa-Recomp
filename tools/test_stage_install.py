@@ -1523,9 +1523,24 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertEqual(desktop_exec_words(section["Exec"]), [str(player)])
         self.assertEqual(desktop_string(section["TryExec"]), str(player))
         self.assertEqual(desktop_string(section["Path"]), str(dest / "bin"))
-        # The layers, spelled out for one backslash: the quoting doubles it, the string rule doubles each.
-        self.assertIn('back\\\\\\\\slash and \\\\"quote\\\\" \\\\$HOME \\\\`tick\\\\`', section["Exec"])
-        self.assertIn("back\\\\slash and \"quote\" $HOME `tick`", section["TryExec"])
+        # The entry writes each value through the two escaping layers below, whatever the host's
+        # path separator: Exec is the string rule over the quoted command line, TryExec the
+        # string rule alone.
+        self.assertEqual(section["Exec"], stage_install._entry_string(stage_install._exec_quote(str(player))))
+        self.assertEqual(section["TryExec"], stage_install._entry_string(str(player)))
+        # The layers, spelled out for one backslash, on a literal path every interpreter keeps
+        # as written (#5348): on Windows the path above holds a separator where the backslash
+        # was, and MSYS2's Python writes that separator as "/". The quoting doubles the
+        # backslash, the string rule doubles each.
+        literal = '/opt/back\\slash and "quote" $HOME `tick`/bin/nakagawa_player'
+        self.assertEqual(stage_install._entry_string(stage_install._exec_quote(literal)),
+                         '"/opt/back\\\\\\\\slash and \\\\"quote\\\\" \\\\$HOME \\\\`tick\\\\`'
+                         '/bin/nakagawa_player"')
+        self.assertEqual(stage_install._entry_string(literal),
+                         "/opt/back\\\\slash and \"quote\" $HOME `tick`/bin/nakagawa_player")
+        self.assertEqual(desktop_exec_words(stage_install._entry_string(stage_install._exec_quote(literal))),
+                         [literal])
+        self.assertEqual(desktop_string(stage_install._entry_string(literal)), literal)
 
     def test_arguments_follow_the_player_and_spaces_at_the_ends_survive(self):
         dest = self.root / "install "

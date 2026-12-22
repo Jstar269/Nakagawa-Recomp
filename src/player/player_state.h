@@ -390,6 +390,10 @@ typedef enum {
                                   (the PSP's 16 bits), 1 on. Guest-visible; off in a fresh file and in
                                   every preset. Appended; the line carries depth=32 after load, before
                                   ssaa, in either tier, only when on */
+    PLAYER_PART_WIDE_SHAPE,    /* widescreen Fill picture shape (#4966, contract 10.8): 0 adaptive
+                                  (follow the window), 1 = 16:9, 2 = 21:9, 3 = 32:9. Shown only when
+                                  Widescreen is on; the line carries wideshape=<shape> after smart2d,
+                                  before cull, only when Widescreen is on and a fixed shape is chosen */
     PLAYER_PART_COUNT
 } PlayerEnhancedPart;
 
@@ -1278,6 +1282,12 @@ struct PlayerApp {
        (player_app_take_build_check, player_app_build_check_reported). The build queue
        waits for it, so no other build takes the session before the check reports (#4558). */
     uint64_t build_check_outstanding_generation;
+    /* The card a build session started from (build_check_source_generation names the
+       session), and whether another image shared its disc ID at any time since. A finished
+       build's package check goes to that game only (#4485). */
+    uint64_t build_check_source_generation;
+    GameRecord build_check_game;
+    bool build_check_had_siblings;
     /* The build session the prerequisite fetcher ran in. Its outcome belongs
        to the prerequisite card, not the package build card. */
     uint64_t prerequisite_session_generation;
@@ -2108,6 +2118,26 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
    joined by a space.
    Empty when none is set; a notice that does not fit whole is cut at the end of out. */
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
+/* Copies the first `length` bytes of text (to its NUL) into out[0..size) for a notice or a log
+   line (#3781): a control character (C0, DEL, C1, a line or paragraph separator), a
+   bidirectional control (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069), an invisible
+   U+200B, U+2060 or U+FEFF, and a byte that does not begin a well-formed UTF-8 character each
+   become one '?', so text a program was handed cannot hide or reorder what is around it. The
+   copy ends at the last whole character that fits. Returns the bytes written. */
+size_t player_visible_text(const char *text, size_t length, char *out, size_t size);
+/* A second start of the launcher when one is already open on the same data folder (#2006, #3781):
+   what it was asked to do, and whether the open window came to the front. */
+typedef struct {
+    bool start_game;         /* --launch-now or --launch-index */
+    const char *disc_path;   /* --iso, or NULL */
+    const char *ignored;     /* the ignored arguments, quoted (PlayerCli.ignored), or "" */
+    bool ignored_bare;       /* a file handed to the program is among them */
+    bool window_shown;       /* the open window was brought to the front */
+} PlayerSecondStart;
+/* The second start's message for a box into out: what it did not do and where to do it instead,
+   then whether the open window could not be shown. False, with out "", when the window came to
+   the front and nothing was asked of it. A --launch-title start has a box of its own. */
+bool player_second_start_message(const PlayerSecondStart *start, char *out, size_t size);
 /* A .iso by its name, or a compressed disc image or PSN package by its contents. */
 bool player_path_looks_like_disc_image(const char *path);
 
@@ -3190,6 +3220,9 @@ bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial
                             unsigned nav_serial);
 /* Names a picker reply that was not used (stderr and the developer log), without its path. */
 void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why);
+/* The disc picker could not open (#5055): a card says so, with `reason` (SDL's error, or empty)
+   in its details, and returns to the screen that asked. */
+void player_app_disc_picker_failed(PlayerApp *app, const char *reason);
 /* A request began: whatever an older one left is dropped, and only `serial` may answer. True when
    a held reply was dropped by it (the caller reports that with player_app_pick_dropped). */
 bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial);
@@ -3559,7 +3592,10 @@ void player_app_answer_cancel_job(PlayerApp *app, bool cancel);
 bool player_app_build_ready_for_check(const PlayerApp *app);
 /* Record a finished session once, even if its library entry has gone away. A session whose
    library entry exists now has its package check outstanding until
-   player_app_build_check_reported. */
+   player_app_build_check_reported. The entry is the game the build started from: it may have
+   moved (its own file, or the only image left with its disc ID), but an image that was a
+   second one with that disc ID, or that runs another executable, is not it (#4485). An entry
+   saved without its executable takes the one the build bound before the check (#1276). */
 bool player_app_take_build_check(PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
                                  uint64_t *generation, int *game_index);
 /* The package check of the finished build session is outstanding: it was taken, has not
@@ -3569,6 +3605,10 @@ bool player_app_build_check_outstanding(const PlayerApp *app);
 /* The library entry whose outstanding check must still reach a worker, or -1. A launcher that
    rebuilds its check requests asks for this entry again, off screen or not. */
 int player_app_build_check_card(const PlayerApp *app);
+/* The build session a check of games[game_index] reports for: the outstanding one when that
+   entry is its card, else 0, as for an ordinary scan. A worker carries this from its start;
+   when it no longer matches at the end, the result does not settle the build. */
+uint64_t player_app_build_check_generation(const PlayerApp *app, int game_index);
 /* The launcher's package checks (main.c): requested[] holds the titles queued for a check and
    force_requested[] those that go even while off screen (after a build or a staging).
    Queues one title, unless its worker failed to start and the retry is not due (now_ms) or its
