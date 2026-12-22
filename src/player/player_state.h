@@ -1282,6 +1282,12 @@ struct PlayerApp {
        (player_app_take_build_check, player_app_build_check_reported). The build queue
        waits for it, so no other build takes the session before the check reports (#4558). */
     uint64_t build_check_outstanding_generation;
+    /* The card a build session started from (build_check_source_generation names the
+       session), and whether another image shared its disc ID at any time since. A finished
+       build's package check goes to that game only (#4485). */
+    uint64_t build_check_source_generation;
+    GameRecord build_check_game;
+    bool build_check_had_siblings;
     /* The build session the prerequisite fetcher ran in. Its outcome belongs
        to the prerequisite card, not the package build card. */
     uint64_t prerequisite_session_generation;
@@ -3582,7 +3588,10 @@ void player_app_answer_cancel_job(PlayerApp *app, bool cancel);
 bool player_app_build_ready_for_check(const PlayerApp *app);
 /* Record a finished session once, even if its library entry has gone away. A session whose
    library entry exists now has its package check outstanding until
-   player_app_build_check_reported. */
+   player_app_build_check_reported. The entry is the game the build started from: it may have
+   moved (its own file, or the only image left with its disc ID), but an image that was a
+   second one with that disc ID, or that runs another executable, is not it (#4485). An entry
+   saved without its executable takes the one the build bound before the check (#1276). */
 bool player_app_take_build_check(PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
                                  uint64_t *generation, int *game_index);
 /* The package check of the finished build session is outstanding: it was taken, has not
@@ -3592,6 +3601,10 @@ bool player_app_build_check_outstanding(const PlayerApp *app);
 /* The library entry whose outstanding check must still reach a worker, or -1. A launcher that
    rebuilds its check requests asks for this entry again, off screen or not. */
 int player_app_build_check_card(const PlayerApp *app);
+/* The build session a check of games[game_index] reports for: the outstanding one when that
+   entry is its card, else 0, as for an ordinary scan. A worker carries this from its start;
+   when it no longer matches at the end, the result does not settle the build. */
+uint64_t player_app_build_check_generation(const PlayerApp *app, int game_index);
 /* The launcher's package checks (main.c): requested[] holds the titles queued for a check and
    force_requested[] those that go even while off screen (after a build or a staging).
    Queues one title, unless its worker failed to start and the retry is not due (now_ms) or its
