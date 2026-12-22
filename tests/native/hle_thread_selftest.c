@@ -21628,9 +21628,19 @@ static int test_dialog_renderer(const char *which) {
                "renderer dialog: losing the confirmation abandons the dialog");
         expect(gui_pause_busy_reason() == (terminal ? SR_PAUSE_REFUSED_STOPPING : 0),
                "renderer dialog: pause reports the renderer stop after terminal loss");
+        /* START went down in the dialog, so it stays the dialog's until released (#5246). A button
+         * pressed after the dialog is gone reaches the title at once. */
+        s_test_gui_buttons = NK_PSP_BTN_START_BIT | NK_PSP_BTN_CROSS_BIT;
+        sr_ctrl_sample();
+        expect(osk_latched_buttons(&cpu) == NK_PSP_BTN_CROSS_BIT,
+               "renderer dialog: abandoned confirmation gives the pad back, without the button it held");
+        s_test_gui_buttons = 0u;
+        sr_ctrl_sample();
+        (void)osk_latched_buttons(&cpu);
+        s_test_gui_buttons = NK_PSP_BTN_START_BIT;
         sr_ctrl_sample();
         expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
-               "renderer dialog: abandoned confirmation gives the pad back");
+               "renderer dialog: the held button works again once released");
     }
     expect(sd_ui_frame(&cpu, 0u) == 2u && sd_ui_frame(&cpu, 0u) == 3u,
            "renderer dialog: following Updates finish");
