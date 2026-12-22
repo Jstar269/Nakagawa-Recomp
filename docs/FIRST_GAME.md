@@ -64,7 +64,9 @@ attestation check for `nakagawa_player.exe`. That check needs the GitHub CLI; pl
 3. Open that folder, then `bin`. Start `nakagawa_player.exe` and leave the other files where they are
    ([Install, update and uninstall](SETUP.md#install-update-and-uninstall-windows)).
 4. If **Choose a nickname** opens, choose **Skip** to keep **Player**. To use a different nickname, type it and
-   choose **Done**. This is the name games see for your PSP, not an account sign-in.
+   choose **Done**. This is the name games see for your PSP, not an account sign-in. It opens only on the first
+   start; later starts go straight to the library. To change the nickname later, open **Settings**, then
+   **Online and developer**, and choose **Nickname**.
 
 `nakagawa_player.exe` has no Windows publisher signature, so SmartScreen may say "Windows protected your PC"
 the first time you run it. SmartScreen warns about unrecognized apps and about unsafe ones, and it cannot tell
@@ -91,7 +93,7 @@ one. **About** shows the data folder in use and says when it is the portable one
 
 This guide writes player labels in mixed case. Buttons and some headings appear in capitals, so **Test this PC**
 appears as **TEST THIS PC**.
-For example, **Choose an .iso file** appears as CHOOSE AN .ISO FILE on the populated library.
+For example, **Choose a disc image** appears as CHOOSE A DISC IMAGE on the empty library.
 The library opens after the nickname prompt, if it appeared. In **Test this PC**, open **Nakagawa 3D Showcase**
 or **Nakagawa Breakout Showcase**. Choose **Play** on the demo's page. The Windows release ZIP includes both demos
 and they need no game ([`SHOWCASE.md`](SHOWCASE.md)). If you opened the wizard instead, choose **Skip to library**
@@ -113,19 +115,19 @@ On an empty library, use the setup wizard:
 
 1. Choose **Start setup wizard**.
 2. On **Set up your first game**, choose **Get started**.
-3. On **Online and developer options**, leave the options off and choose **Continue**.
+3. On **Developer mode**, leave the switch off and choose **Continue**.
 4. On **Choose your disc image**, choose **Choose a disc image** and pick your `.iso`. You can also drop the `.iso`
    onto this page. Nakagawa reads the disc and opens **Check the disc**.
 5. Check the title and disc ID. Use **Hot Shots Tennis: Get a Grip**, **UCUS98701**. A **Known game** or **On the list**
    badge means the player recognizes the disc; it does not identify the tested revision. If you see **Not tested yet**,
-   **Not recognised**, or a different ID, do not assume this walkthrough applies.
+   **Not recognized**, or a different ID, do not assume this walkthrough applies.
 6. Choose **Copy files and continue**. Wait while **Copying the game's files** is open. When copying succeeds, the
    library opens with the game's card.
 
-**If the library already lists games**, open **Add a disc image you own** and choose **Choose an .iso file**.
-On an empty library you can use **Choose a disc image** instead. You can also drop the `.iso` onto either library
-view. On **Game found**, check the title and **UCUS98701**, then choose **Add to library**. On a fresh copy of this
-supported disc the player opens **Copying the game's files**, then returns to the library.
+**If the library already lists games**, open **Add a disc image you own** and choose **Choose a disc image**.
+On an empty library you can use the **Choose a disc image** button instead. You can also drop the `.iso` onto either
+library view. On **Game found**, check the title and **UCUS98701**, then choose **Add to library**. On a fresh copy
+of this supported disc the player opens **Copying the game's files**, then returns to the library.
 
 The player finds the game from the disc's `PARAM.SFO` and decrypts the game's encrypted program files from your own
 disc, on your PC. You do not need to extract the ISO or supply an `EBOOT.elf` for this disc. If it names a file it
@@ -135,15 +137,24 @@ ZIP checksum in section 2.
 
 ## 6. Build, play and use the controls
 
-1. Open the game's card. If the button reads **Checking package**, wait for the check to finish.
-2. Choose **Build package** or **Rebuild package**, whichever the game's page offers. If it already offers **Play**,
+1. Open the game's card. If the button reads **Checking build**, wait for the check to finish.
+2. Choose **Build game** or **Rebuild game**, whichever the game's page offers. If it already offers **Play**,
    skip the build.
 3. If you started a build, wait for it to finish. Choose **Play** when available.
 
 The v0.0.4 Windows ZIP includes the build tools. If **Download the build tools this game needs?** appears on a
 copy without bundled tools, review the download and choose **Download** to proceed, or **Cancel** to stop.
 The build starts after **Installing build tools** finishes. If you expected bundled tools, check that you extracted
-the whole ZIP first. If preparation or the build stops, keep the stage name and the error text.
+the whole ZIP first. If preparation stops, keep the error text.
+
+While a build runs, its card has one button, **Cancel build**. In the v0.0.4 ZIP, pressing it cancels immediately.
+On main, it asks **Cancel the build?** first. Choose **Keep building** to continue. A cancelled build can't be
+resumed. When the build ends and its check passes, the player returns to the game's page.
+
+If the build stops, the player shows **Couldn't finish building** with **Back to library**, **Try again** and
+**Copy details**. Choose **Try again** to build again. If it stops again, choose **Copy details**: it puts a short
+report on the clipboard, including the stage that failed, and sends nothing anywhere. Include that report when you
+ask for help.
 
 **On `main`,** after the tools install, **Rebuild all** continues in the background. A standalone build can still
 open its build card. If a queued build would open a start-error card while the setup wizard is open, the queue
@@ -169,15 +180,27 @@ so use the table to find the key. On a PlayStation-style pad the face buttons ar
 Triangle, and the shoulders L1 and R1. The touchpad click and the Mic button do nothing in a game unless you bind them
 in **Controller and keyboard**.
 
+In the launcher, the arrow keys or the D-pad move, **Enter** or the controller's bottom face button selects, and
+**Esc** or the right face button goes back. In the library, where there is no page to go back to, it asks instead:
+**Cancel** (or going back again) stays, **Leave fullscreen** returns to a window, and **Quit** closes the
+launcher. In a window and on Android, only **Cancel** and **Quit** are offered.
+
 During normal play, press **Esc**, **F1** or a controller's **Guide** button (**PS** on a PlayStation-style pad,
 **Home** on a Switch-style pad) to pause. If the in-game keyboard has the input, finish or close it first. The
 controller's **Back** button (**Create** on a PlayStation-style pad) is PSP Select by default, not the pause button.
 Choose **Resume** to continue. Use the game's own save feature before choosing **Quit to library**.
-If a confirmation opens, choose **Quit to library** again.
+If a confirmation opens, choose **Quit to library** again. If the card says **The game is saving** instead, it has
+no quit button: choose **Resume**, let the save finish, then quit from the pause menu again.
+If you close the player's own window while a game runs, a box asks **Quit Nakagawa?**. **Cancel** keeps the
+game running; **Quit** closes it, and anything since the game's last save is lost. If that box cannot open, the
+player shows a notice instead, and the next close quits.
 If the game stays on a black screen, return to the player window and open the running game's page. Choose
 **Stop game** only if you are ready to lose progress since the last save. The black-screen notice's **Stop game**
 button stops the game immediately. If the player opens a confirmation instead, choose **Stop game** again to
 confirm.
+
+The game plays its sound on the Windows default output device. If the sound comes from a controller or the wrong
+speakers, choose another output device in the Windows sound settings.
 
 ### Turn on Ace mode
 
@@ -190,7 +213,7 @@ This is a game-logic target, not a measured frame rate on your PC. Play one matc
    Authentic, the button starts at **Play mode: Authentic (library default)**. Pressing it once selects
    **Play mode: Authentic**, then **Play mode: Enhanced**, then **Play mode: Ace**.
 3. If you want the faster game logic, check that **60 FPS game logic: On** is shown. Wait for the package check.
-4. If **Build package** appears for the Ace build, choose it. If it needs **Rebuild package**, use that instead.
+4. If **Build game** appears for the Ace build, choose it. If it needs **Rebuild game**, use that instead.
 5. Choose **Play** when it is available.
 
 To switch back, press the play-mode button until it reads **Play mode: Authentic**, or use
@@ -223,8 +246,10 @@ folder instead. A new folder does not find them: follow [portable mode](SETUP.md
 before you start the new version. Keep the old folder and a separate backup until the new player can start your
 games without the old folder and load the saves you expect. To look for a newer release, open **Settings**. On the
 **Updates** row, choose **Check for updates** to open the Updates card and ask GitHub whether a newer release is
-available. Wait for the result. If the card says you have the newest version or the check failed, choose
-**Check again** to retry.
+available. Wait for the result. If the check failed, choose **Check again** to retry.
+
+If this is your first copy of Nakagawa, or the card says **You have the newest version.**, stop here: the rest of
+this section is for moving to a newer release.
 
 The steps in full:
 

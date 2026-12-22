@@ -1982,6 +1982,20 @@ class PspDmacProtocolTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             validate_dmac_size_matrix_size(text.split("NAKAGAWA_PSP_TEST", 2)[0], 0xBFFF)
 
+    def test_size_matrix_single_size_validator_takes_the_large_cell_sizes(self) -> None:
+        # #303: 2, 4 and 8 MiB run only as single-size launches; the full matrix keeps 16 cells.
+        for size in (0x200000, 0x400000, 0x800000):
+            # Two blocks inside the user partition (0x08800000-0x0a000000) that do not overlap.
+            text = dmac_matrix_cell_stream(size).replace("out16=0x8c01000", "out16=0x9401000")
+            self.assertEqual(len(validate_dmac_size_matrix_size(text, size).results), 2)
+        # Two 8 MiB blocks 4 MiB apart overlap, and the validator says so.
+        with self.assertRaises(ProtocolError):
+            validate_dmac_size_matrix_size(dmac_matrix_cell_stream(0x800000), 0x800000)
+        text = dmac_matrix_cell_stream(0x1000000).replace("out16=0x8c01000", "out16=0x9c01000")
+        with self.assertRaises(ProtocolError):
+            validate_dmac_size_matrix_size(text, 0x1000000)
+        self.assertEqual(len(validate_dmac_size_matrix(dmac_matrix_stream()).results), 16)
+
     def test_size_matrix_validator_rejects_overlapping_or_unowned_spans(self) -> None:
         text = dmac_matrix_cell_stream(0xC000).replace("out16=0x8c01000", "out16=0x8801000", 1)
         with self.assertRaises(ProtocolError):
@@ -4777,6 +4791,35 @@ class PspDmacProbeTests(unittest.TestCase):
         for size in ("0x0000bfffu", "0x0000c000u", "0x0000c001u", "0x0000d000u",
                      "0x0000f000u", "0x0000ffffu", "0x00010000u", "0x00100000u"):
             self.assert_probe_contains(size)
+        # The single-size allow-list takes 2, 4 and 8 MiB (#303's 1 to 8 MiB safety plan) and
+        # nothing larger; the full matrix list does not take them.
+        allow = self.probe.split("#if defined(DMAC_SIZE_REQUEST)", 1)[1].split(
+            "#error DMAC_SIZE_REQUEST must be one of the supported matrix sizes", 1)[0]
+        for size in ("0x00200000u", "0x00400000u", "0x00800000u"):
+            self.assertIn(f"DMAC_SIZE_REQUEST != {size}", allow)
+        self.assertEqual(
+            [int(value, 16) for value in re.findall(r"DMAC_SIZE_REQUEST != (0x[0-9a-f]{8})u", allow)],
+            [0xBFFF, 0xC000, 0xC001, 0xD000, 0xF000, 0xFFFF, 0x10000, 0x100000,
+             0x200000, 0x400000, 0x800000])
+        full = self.probe.split("static const uint32_t dmac_size_requests[] = {\n", 1)[1].split("};", 1)[0]
+        self.assertNotIn("0x00200000u", full)
+        self.assertNotIn("0x00800000u", full)
+        # Byte k of each word holds 6-bit field k of the word index, so every word of an
+        # 8 MiB span is unique (#303's large transfers).
+        self.assert_probe_contains("return dmac_pattern((offset >> 2) >> (6u * (offset & 3u)));")
+        body = self.probe.split("static void dmac_size_reset_source", 1)[1].split(
+            "static uint32_t dmac_size_guard_mutations", 1)[0]
+        self.assertNotIn("dmac_pattern(offset)", body)
+        self.assertEqual(body.count("dmac_size_pattern(offset)"), 3)
+
+        def pattern(offset: int) -> int:  # the C helper over dmac_pattern (0x10 + low 6 bits)
+            return 0x10 + (((offset >> 2) >> (6 * (offset & 3))) & 0x3F)
+
+        for word in (0, 1, 0x40, 0x1040, 0x41041, 0x1FFFFF):
+            data = [pattern(word * 4 + k) for k in range(4)]
+            self.assertTrue(all(0x10 <= byte <= 0x4F for byte in data))
+            decoded = sum((byte - 0x10) << (6 * k) for k, byte in enumerate(data))
+            self.assertEqual(decoded, word)
         for needle in (
             "DMAC_SIZE_REQUEST",
             "sceKernelDcacheWritebackRange",
@@ -4799,9 +4842,16 @@ class PspDmacProbeTests(unittest.TestCase):
         allocation_helpers = self.probe.split("struct dmac_size_buffer {", 1)[1].split(
             "static void dmac_size_reset_source", 1
         )[0]
+        # HighAligned (type 4) at the page alignment: plain PSP_SMEM_High is not page aligned
+        # under the XMB, so the 2026-12-20 8 MiB launch ended in setup SKIPs.
+        self.assertIn("#define DMAC_SIZE_SMEM_HIGH_ALIGNED 4", self.probe)
+        self.assertIn(
+            "DMAC_SIZE_PARTITION, name, DMAC_SIZE_SMEM_HIGH_ALIGNED, allocation_bytes,\n"
+            "        (void *)(uintptr_t)DMAC_SIZE_ALIGNMENT);", allocation_helpers)
+        self.assertNotIn("PSP_SMEM_High", allocation_helpers)
         for needle in (
             "sceKernelAllocPartitionMemory",
-            "PSP_SMEM_High",
+            "DMAC_SIZE_SMEM_HIGH_ALIGNED",
             "sceKernelGetBlockHeadAddr",
             "DMAC_SIZE_PARTITION",
             "DMAC_SIZE_REDZONE_BYTES",
@@ -5228,7 +5278,11 @@ class PspDmacProbeTests(unittest.TestCase):
         dmac = next(entry for entry in manifest["tests"] if entry["id"] == "PSP-DMAC-001")
         self.assertEqual(dmac["issues"], [23, 303])
         self.assertEqual(dmac["hardware_evidence"], "MEASURED")
-        self.assertEqual(len(dmac["case_ids"]), 43)
+        self.assertEqual(len(dmac["case_ids"]), 45)
+        # #303: the 8 MiB single-size cells measured on 2026-12-20 are cited.
+        for case in ("size-matrix-memcpy-0x00800000", "size-matrix-try-0x00800000"):
+            self.assertIn(case, dmac["case_ids"])
+            self.assertIn(case, dmac["evidence_cases"])
         self.assertIn("dma-invalid-tail-s0", dmac["diagnostic_case_ids"])
         self.assertIn("invalid-tail-s0-a-memcpy", dmac["case_ids"])
         self.assertIn("invalid-tail-b1-delta-0001", dmac["case_ids"])
@@ -7567,7 +7621,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         r"DeleteFpl|CreateVTimer|ReferVTimerStatus|GetVTimerTime|StartVTimer|StopVTimer|"
         r"DeleteVTimer|DelayThread|GetVTimerBase|GetSystemTimeWide|CreateVpl|TryAllocateVpl|"
         r"FreeVpl|DeleteVpl|SetAlarm|CancelAlarm|SetVTimerHandler)|"
-        r"sceAudio(?:SRC(?:ChReserve|ChRelease|OutputBlocking)|Output2(?:Reserve|Release)|"
+        r"sceAudio(?:SRC(?:ChReserve|ChRelease|OutputBlocking)|"
+        r"Output2(?:Reserve|Release|OutputBlocking|GetRestSample)|"
         r"Ch(?:Reserve|Release)|OutputBlocking|GetChannelRestLen(?:gth)?)|"
         r"scePowerGet\w+|sceHprmIs\w+|sceCtrl\w*Latch|"
         r"sceUtilityGetSystemParam\w+|sceUtilitySavedataInitStart|sceIoGetstat|"
@@ -7914,6 +7969,19 @@ class HleMeasureProbeTests(unittest.TestCase):
         self.assertEqual(self._unstepped_measured_lines(stepless)[0],
                          [f"line {stepless.count(chr(10), 0, stepless.rindex(call)) + 1} "
                           f"has no hle_step before it: {call.strip()}"])
+
+    def test_each_output2_call_outside_the_audio_short_measurement_needs_its_own_step(self) -> None:
+        # hle-audio-rest-short measures all four Output2 calls. Only hle_ashort_measure is
+        # exempt: the same call in another function with no step before it is reported.
+        for call in ("    (void)sceAudioOutput2Reserve(64);",
+                     "    (void)sceAudioOutput2OutputBlocking(PSP_AUDIO_VOLUME_MAX, s_hle_ashort_ramp);",
+                     "    (void)sceAudioOutput2GetRestSample();",
+                     "    (void)sceAudioOutput2Release();"):
+            with self.subTest(call=call.strip()):
+                copied = self.probe + "\nstatic void hle_unstepped_output2(void)\n{\n" + call + "\n}\n"
+                self.assertEqual(self._unstepped_measured_lines(copied)[0],
+                                 [f"line {copied.count(chr(10), 0, copied.rindex(call)) + 1} "
+                                  f"has no hle_step before it: {call.strip()}"])
 
     def test_a_writer_anywhere_in_the_audio_short_measurement_is_refused(self) -> None:
         # The hle-audio-rest-short exemption is the whole of hle_ashort_measure, its release
@@ -15153,10 +15221,13 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
     def _cells(self) -> list[tuple[str, str, int, int, int, int, int, int]]:
         table = _matched(re.search(r"grb_cells\[GRB_CELL_COUNT\] = \{(.*?)\n\};", self.section, re.S))
         kinds = {"GRB_K_COLOUR": "colour", "GRB_K_ZBW": "zbw", "GRB_K_ZCLEAR": "zclear"}
-        return [(name, kinds[kind], *(int(value) for value in values))
-                for name, kind, *values in re.findall(
-                    r'\{"([\w-]+)", (GRB_K_\w+), (\d+)u, (\d+)u, (\d+)u, (\d+)u, (\d+)u, (\d+)u\}',
-                    table.group(1))]
+        cells: list[tuple[str, str, int, int, int, int, int, int]] = []
+        for name, kind, a, b, c, d, e, f in re.findall(
+            r'\{"([\w-]+)", (GRB_K_\w+), (\d+)u, (\d+)u, (\d+)u, (\d+)u, (\d+)u, (\d+)u\}',
+            table.group(1),
+        ):
+            cells.append((name, kinds[kind], int(a), int(b), int(c), int(d), int(e), int(f)))
+        return cells
 
     def _reads(self) -> list[tuple[int, int, str, str, int, int, int, int]]:
         table = _matched(re.search(r"grb_reads\[GRB_READ_COUNT\] = \{(.*?)\n\};", self.section, re.S))

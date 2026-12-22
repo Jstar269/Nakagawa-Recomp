@@ -61,6 +61,8 @@ typedef enum NkAdhocListStatus {
     NK_ADHOC_LIST_OK = 0,
     NK_ADHOC_LIST_OFF,              /* Online play is off: nothing was fetched */
     NK_ADHOC_LIST_UNSUPPORTED,      /* this build has no HTTPS transport */
+    NK_ADHOC_LIST_NO_CLIENT,        /* nothing was sent: the system's libcurl can't be used (Linux) */
+    NK_ADHOC_LIST_LOCAL_CURL,       /* nothing was sent: a libcurl file is beside the executable */
     NK_ADHOC_LIST_UNREACHABLE,      /* the request failed or did not answer 200 */
     NK_ADHOC_LIST_REDIRECT_REFUSED, /* the answer came from another host */
     NK_ADHOC_LIST_TOO_LARGE,
@@ -86,6 +88,15 @@ NkAdhocListStatus nk_adhoc_list_parse(const char *text, size_t len, NkAdhocServe
  * through nk_adhoc_list_parse. */
 NkAdhocListStatus nk_adhoc_list_load_shipped(NkAdhocServerList *out, NkAdhocListLogFn log,
                                              void *log_context);
+
+/* Whether this build has a transport for the live list: `transport`, a test's or NULL, else
+ * `native`, the player's own. Without one (#4954) the shipped list is used, and the consent card
+ * and the picker say so instead of naming the list's host. It is not whether a request would
+ * succeed: a transport may still find no HTTPS library when it is first used. */
+bool nk_adhoc_list_has_transport(PackageHttpOpen transport, PackageHttpOpen native);
+
+/* nk_adhoc_list_has_transport with the player's own native transport. */
+bool nk_adhoc_list_downloadable(PackageHttpOpen transport);
 
 /* Downloads and reads the live list. online_play_on is the user's Online play setting: false
  * returns NK_ADHOC_LIST_OFF before any transport is touched. A NULL transport selects the player's

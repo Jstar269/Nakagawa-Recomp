@@ -2,9 +2,9 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 /* Setup wizard on the setup wizard state in player_state.c: model->step is a
-   WizardStep, in six states (0 Welcome, 1 Online and developer options, 2 Select
-   game, 3 Verify, 4 Fonts and system, 5 Ready). A first run shows four of them as
-   chips (Welcome, Options, Game, Verify; PLAYER_UI_WIZARD_ROUTE_STEPS) and ends on
+   WizardStep, in six states (0 Welcome, 1 Developer mode, 2 Select game, 3 Verify,
+   4 Fonts and system, 5 Ready). A first run shows four of them as chips
+   (Welcome, Options, Game, Verify; PLAYER_UI_WIZARD_ROUTE_STEPS) and ends on
    the library card once the files are copied; the Fonts and Ready states remain
    only for state-only callers (docs/PLAYER_UI_DESIGN.md, First run). Every control
    returns PLAYER_UI_ACTION_WIZARD with the op main.c runs, the same handlers the
@@ -166,15 +166,8 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
         wizard_text(ui, 0u, NK_UI_STR(WIZARD_OPTIONS_TITLE), NK_UI_TYPE_TITLE_XL, theme->paper);
         wizard_text(ui, 1u, SCR_ONLINE_OFF_UNTIL_ON_LINE, NK_UI_TYPE_BODY, theme->muted);
         if (scr_wizard_box_begin(ui, 0u)) {
-            WizardColumn column = scr_online_developer_column(ui, model->online_mode,
-                                                              model->developer_mode,
+            WizardColumn column = scr_online_developer_column(ui, model->developer_mode,
                                                               inner - 32.0f);
-            if (model->online_mode &&
-                scr_wizard_switch(ui, PLAYER_UI_ID_WIZARD_ONLINE, WIZ_ID_TEXT + 0x80u,
-                                  NK_UI_STR(WIZARD_ONLINE_MODE), SCR_ONLINE_STORED_ON_SENTENCE, true,
-                                  inner - 32.0f, &column)) {
-                result = wizard_op(PLAYER_UI_WIZARD_TOGGLE_ONLINE);
-            }
             if (scr_wizard_switch(ui, PLAYER_UI_ID_WIZARD_DEVELOPER, WIZ_ID_TEXT + 0x90u,
                               NK_UI_STR(WIZARD_DEVELOPER_MODE), WIZARD_DEVELOPER_SENTENCE,
                               model->developer_mode, inner - 32.0f, &column)) {

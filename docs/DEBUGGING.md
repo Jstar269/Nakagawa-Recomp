@@ -542,7 +542,7 @@ repository ignores `*.nkcap`, and a capture is never committed or published.
 The player's launcher sets `SR_CODE_CAPTURE` for every title it starts, to the title's own folder
 `<user data>/cache/bringup/<DISC_ID>/captures` (created on launch, removed with the title's build
 cache). A value you set yourself is kept, and an empty one turns the capture off where the platform
-keeps empty variables. The player's BUILD PACKAGE and REBUILD PACKAGE (`nk_cli.py build-package`)
+keeps empty variables. The player's BUILD GAME and REBUILD GAME (`nk_cli.py build-package`)
 translate every capture that folder holds, so a rebuild takes the call the last run stopped at
 (#4010). This translation in the player's build is Experimental: it is shown on synthetic captures
 only, not yet measured on a retail title (#1933). Each capture must parse and carry the name the
@@ -1011,11 +1011,15 @@ Cross or Enter types the highlighted key, Circle or Esc cancels, Start or Tab co
 L/R switch letter case. A physical keyboard also types directly, and Backspace deletes. The
 field's maximum length and its inputtype (`SceUtilityOskData` at +0x10, PSPSDK layout) limit
 what it accepts. While it is open the title's pad reads nothing, including the sample whose
-press confirms or cancels it, and guest time keeps running.
+press confirms or cancels it, and guest time keeps running. A button still held when the
+keyboard closes stays out of the title's pad until it is released, so the press that closed it
+never reaches the title as a new press.
 
 A route answers the in-window keyboard with ordinary `PRESS` steps. The keyboard reads every
 controller sample while it is open, as the system keyboard polls the pad on a PSP, so a press
-it takes counts as read by the route. `SR_OSK_TEXT` and `SR_OSK_SCRIPT` are not needed for it.
+it takes counts as read by the route. What is left of that `PRESS` after the keyboard closes does not
+reach the title: give the title a `PRESS` of its own, after a `DELAY` when it is the same button (two
+`PRESS` steps in a row are one hold). `SR_OSK_TEXT` and `SR_OSK_SCRIPT` are not needed for it.
 `SR_WINDOW_HIDDEN=1` runs the same presenter with a hidden window, so a headless route keeps the
 window's keyboard and its frame capture without a visible window. The GDI window (`SR_VIDEO=gdi`)
 is made hidden too, but it draws no keyboard. The GPU selftest make targets (`HIDDEN_WINDOW_TARGETS` in
@@ -1063,7 +1067,8 @@ for the drawing), and a person answers them:
   saved or deleted; stderr names it. A cancel is always a cancel.
 
 While a dialog is open the game's pad reads nothing and guest time keeps running, as under the
-keyboard, and Esc answers the dialog instead of opening the pause menu.
+keyboard, and a button still held when the dialog closes stays out of the game's pad until it is
+released. Esc answers the dialog instead of opening the pause menu.
 
 A run that nobody is watching is answered at the dialog's first update, so no test or route
 waits: a hidden window (`SR_WINDOW_HIDDEN`), a headless or offscreen presenter, and a run with
@@ -1893,7 +1898,8 @@ pulls of WASAPI and the 1024-frame pulls of DirectSound on the reference PC, a 1
 2048-frame channel holds nothing back, and a 256-frame one holds 665 or 1248 frames. A channel
 the device has played dry (a pull came while its stream had nothing to give) gets the hold as
 silence ahead of its next push; when that push is a counted dropout, `starved_ms` includes the
-silence. The start-up line
+silence. The time the device stood stopped while a window move or resize held the game is not
+silence and is left out, a refused restart and its retry included. The start-up line
 `audio: the host device takes N frames at R Hz per pull (T ms, M mixer frames)` gives SDL's chunk
 size at the device's rate and the same in 44.1 kHz mixer frames; the hold uses the mixer-frame
 figure, or the larger pull the device was measured to take: the widest single pull since the
@@ -1929,6 +1935,12 @@ them to the audit's own patterns, so renaming a field in C fails a test instead 
 `mingw32-make audio-selftest` checks the arithmetic the per-channel mixer publishes it from,
 and the HLE selftest's `test_audio_drift_window_reports_the_pacing_value` covers the window the
 runtime's own line prints.
+
+The log names the device the sound plays on when the output opens,
+`audio: playing on "NAME" (the system's default output)`, and again when the system moves the
+output to another device, as it can when a controller with a speaker is plugged in:
+`audio: the system's default output changed: now playing on "NEW" (was "OLD")`. The name is read
+again after each second of audio the device plays.
 
 The seconds before the guest owns its first frame are the runtime's own index
 scan: they are excluded from `presenting` and never counted as a stall.
@@ -2986,7 +2998,14 @@ retail title is private: keep it out of the repository and every upload.
    pass draws nothing, and
    `RENDER_NOTICE: hidden for the rest of this run` when the person hides it; no capture or recording holds the
    notice. Primitives the GPU renderer hands to the software rasterizer during a frame (`GEGPU_FALLBACK_*`) are
-   not part of this line and are not named over the picture.
+   not part of this line and are not named over the picture, except when a render target's or depth surface's image
+   could not be made for want of memory: the same chip then says "Out of graphics memory" once per run, and the run
+   prints `RENDER_NOTICE: gpu_memory is shown over the picture until hidden` (#3783).
+   The runtime also says some refusals the game is told about only by a PSP error (a refused save, a protected
+   disc file it could not read) in a short message in the game window's top-right toast, for 3 s (`gui_toast`,
+   #4850, #4948, #4939). Each prints `TOAST: shown: <caption>: <text>`, or
+   `TOAST: not shown (<reason>): <caption>: <text>` in a window that draws no in-game message (GDI, offscreen) or
+   cannot make the in-game UI.
 5. Check what the GPU renderer hands to the software rasterizer: while the GPU GE runs, `gegpu_fallback_counts`
    counts each primitive drawn by `ge.c` instead, and each synchronous readback that took, by reason, always.
    After each accepted present `gui_present` steps the rule in `src/core/nk_shared_helpers.h`
