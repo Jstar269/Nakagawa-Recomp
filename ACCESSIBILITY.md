@@ -23,12 +23,12 @@ written design system, [`docs/PLAYER_UI_DESIGN.md`](docs/PLAYER_UI_DESIGN.md). I
 - **Colour never carries meaning alone.** A game's status is a word and a shape (`●` ready, `▲` needs setup,
   `◆` experimental, `?` untested), then a colour.
 - **Contrast.** Text aims for at least 4.5:1 against its background. Some falls short today: the labels of disabled
-  controls, which WCAG, our guide, exempts, and text that is neither disabled nor exempt, such as the hint on an empty
-  library, which is 3.86:1 in the Standard theme and 3.36:1 in the unlockable Nami theme (below). The design record's
-  [Known shortfalls](docs/PLAYER_UI_DESIGN.md#known-shortfalls) table lists the pairs below their target in the
-  Standard theme, with each ratio and where it is drawn. About's source commit and data folder lines meet the target
-  in both themes: 7.62:1 on the Standard theme's ground and 4.63:1 where they sit over its brightest waves, 6.91:1
-  and 4.53:1 in Nami.
+  controls, which WCAG, our guide, exempts, and text that is neither disabled nor exempt, such as the "Developer
+  view" line on a game's page, which is 3.86:1 in the Standard theme and 3.36:1 in the unlockable Nami theme (below).
+  The design record's [Known shortfalls](docs/PLAYER_UI_DESIGN.md#known-shortfalls) table lists the pairs below their
+  target in the Standard theme, with each ratio and where it is drawn. About's source commit and data folder lines
+  meet the target in both themes: 7.62:1 on the Standard theme's ground and 4.63:1 where they sit over its brightest
+  waves, 6.91:1 and 4.53:1 in Nami. So does the hint on an empty library: 7.07:1 on its card, and 6.30:1 in Nami.
 - **Targets.** These sizes are layout pixels. At Standard text, buttons are at least 44 pixels high and small
   controls 34. Most buttons keep that height at every *Text size*; a few controls grow to hold larger text, such as
   the character keys of the launcher's on-screen keyboard, which are 34 pixels at Standard, 42 at Large and 50 at
