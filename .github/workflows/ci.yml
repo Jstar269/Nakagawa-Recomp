@@ -277,7 +277,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
           cache: pip
           cache-dependency-path: |
             .pre-commit-config.yaml
@@ -286,46 +286,32 @@ jobs:
       - name: Install pre-commit
         shell: bash
         run: |
-          # Exact CPython 3.15.2 / Ubuntu 26.04 x86_64 bootstrap closure. PyYAML
-          # As of 2026-10-23, PyYAML 6.0.3 has no cp315 wheel, so build its
-          # hashed sdist with pinned tools.
-          cat > "$RUNNER_TEMP/pre-commit-build-requirements.txt" <<'LOCK'
-          Cython==3.3.1 \
-              --hash=sha256:fcb6c86dddaedd1da5d77ba2469c1a4bea52442e02d8f0653ff78667fbaaa8d9
-          setuptools==84.2.1 \
-              --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
-          packaging==26.3 \
-              --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
-          wheel==0.48.0 \
-              --hash=sha256:3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab
-          LOCK
-          python -m pip install --disable-pip-version-check --require-hashes \
-            -r "$RUNNER_TEMP/pre-commit-build-requirements.txt"
+          # Exact CPython 3.15 / Ubuntu 26.04 x86_64 bootstrap closure, hash-pinned.
           cat > "$RUNNER_TEMP/pre-commit-requirements.txt" <<'LOCK'
           cfgv==3.5.0 \
               --hash=sha256:a8dc6b26ad22ff227d2634a65cb388215ce6cc96bbcc5cfde7641ae87e8dacc0
-          distlib==0.4.4 \
-              --hash=sha256:cf09d55b1e85a89576b036aeb71550bfd68320f3f21761ca329eadadad918638
-          filelock==4.2.10 \
-              --hash=sha256:9479aaeb4db20b5a53e3da28493edd24720b66b8a0b84030aa56ccdf243d6857
+          distlib==0.4.5 \
+              --hash=sha256:5ecb9de421959c555a9c322614685c4584c5875030047663ae54042ffca80a61
+          filelock==4.7.0 \
+              --hash=sha256:4683ff145006a0a568ae9ebcacedab5b7c36974ff1852beb8d24eb543b68769b
           identify==2.6.20 \
               --hash=sha256:6a16b69b93187244e0548cbfd25b3e4a6f9a7a2ad784625c3bec2b8d27b81aaa
           nodeenv==1.12.0 \
               --hash=sha256:80644d65c10cc2be12e3e4b54b3367ff288c7ad24ae75c2dcc65454fc7449d4d
-          packaging==26.3 \
-              --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
-          platformdirs==4.14.5 \
-              --hash=sha256:8e778c6fa421516f4d3369449f8df3b0e1b72c0e0005fe88e3ec772d0a14e750
+          packaging==26.4 \
+              --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+          platformdirs==4.16.0 \
+              --hash=sha256:b1e850499b77dd0c1d949a34c72f54efa964c59e66eb94bcc9ea05ceeb33dc18
           pre-commit==4.7.0 \
               --hash=sha256:2e229038ad3656081b70c27913157e4b636ef306f643f024a8a8e3f0f7b2f877
-          PyYAML==6.0.3 \
-              --hash=sha256:d76623373421df22fb4cf8817020cbb7ef15c725b9d5e45f17e189bfc384190f
-          python-discovery==1.9.5 \
-              --hash=sha256:a1fae8fca11e4bc61e38491c2aafff29e430b3c5e272d51ae52fb895bc4c0fac
-          virtualenv==21.15.6 \
-              --hash=sha256:4b99ab9b95ff11043939bb4cad2fa0449175fa5a478372864f62160cb6c1a7ed
+          PyYAML==6.0.5 \
+              --hash=sha256:0ad91b16a4731b59f48a9cf700b05bd47d4d32f12a86ea239c31e7154c435fc6
+          python-discovery==1.9.15 \
+              --hash=sha256:00d778df9a6305af0e7dbbe86a5c383f9e6e7480e847b4d7fa0b7675f4c4a63f
+          virtualenv==21.19.0 \
+              --hash=sha256:184ab6a8b4653ad148ab9bedab2c8b5c79c83736b3a7ece1d5c629780cccbb5b
           LOCK
-          python -m pip install --disable-pip-version-check --no-build-isolation --no-binary=PyYAML --require-hashes -r "$RUNNER_TEMP/pre-commit-requirements.txt"
+          python -m pip install --disable-pip-version-check --require-hashes -r "$RUNNER_TEMP/pre-commit-requirements.txt"
 
       - name: Run shared all-files checks
         env:
@@ -397,13 +383,13 @@ jobs:
       # set up last, after pre-commit, so the hooks' environments are the ones they had.
       - name: Set up Node.js
         if: ${{ !cancelled() && needs.classify.outputs.run_markdown == 'true' }}
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "26.13.1"
+          node-version: "26.15.1"
 
       - name: Lint repository Markdown
         if: ${{ !cancelled() && needs.classify.outputs.run_markdown == 'true' }}
-        run: npx --yes markdownlint-cli2@0.24.1
+        run: npx --yes markdownlint-cli2@0.25.0
 
   # Public-export candidate audit (#293/#294), in its own job so it overlaps the all-files
   # hygiene checks instead of running after them (#735 item 5). It is a separate required
@@ -433,7 +419,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # #293/#294: represent the release-export candidate path in hosted CI.
       # One invocation runs the publication gates, generates the public-safe
@@ -540,7 +526,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # The profile-zero guest
       # (tests/fixtures/profile_zero/main.c) is built here from source with the PSPDEV
@@ -548,7 +534,7 @@ jobs:
       # against the committed tests/fixtures/profile_zero/prebuilt/SHA256SUMS, so the repository
       # stores no generated executable (#1100, OpenSSF OSPS-QA-05.01). The Python and
       # Windows route jobs download the verified bytes as an artifact. `python3` in these
-      # steps is the CPython 3.15.2 set up above, as in public_export; profile_zero_fixture
+      # steps is the CPython 3.15.3 set up above, as in public_export; profile_zero_fixture
       # ran the image's own.
       - name: Install PSPDEV from the checked-in lock
         if: ${{ env.BUILD_PROFILE_ZERO == 'true' }}
@@ -679,10 +665,8 @@ jobs:
     # tools/regen_all.py regenerates routes the Python job (tools/ci_paths.py), so a
     # full run of a documentation-only change still checks it is current.
     name: Generated files and repository lints
-    # Always hosted: a light run never needs the self-hosted pool. ubuntu-24.04, not
-    # 26.04, because it is the hosted image of the Python tooling and native jobs whose
-    # checks this job runs early (the same GCC 13.3 for the -m32 format check), so a
-    # quick run and the later full run judge them on the same system.
+    # Always hosted. Use the native gate's Ubuntu 24.04 compiler for the same
+    # 32-bit format specifier portability check in quick and full runs.
     runs-on: ubuntu-24.04
     needs: classify
     if: >-
@@ -702,7 +686,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
           cache: pip
           cache-dependency-path: |
             pyproject.toml
@@ -744,9 +728,9 @@ jobs:
         shell: bash
         run: |
           cat > "$RUNNER_TEMP/mypy-requirements.txt" <<'LOCK'
-          mypy==2.4.1 --hash=sha256:a2d4a51db92059eecc2c33b2a5194b28585ebfd917292c015fe87a77dbff6cd2
+          mypy==2.5.0 --hash=sha256:15bacc3d66716462b15ea4137193b2282488a7c6c95da07540e23311423df21b
           ast-serialize==0.13.1 --hash=sha256:121e1d08d58b75c15491cc3003609cbad71ac2b0016043c36d30a6b2032b6605
-          librt==0.16.0 --hash=sha256:e56aaf8c167548dc8e5d6f3bd0f48dcdd299a23c73be3f744aab79d99e9c7f5d
+          librt==0.17.0 --hash=sha256:dfbee84c9e0bf961781e45201e1ad110dc4e85d9ad3bad266193300d61f842ef
           mypy-extensions==1.2.0 --hash=sha256:993e7a20aa5671eb41a7132cf555af30062da99729601601b9a8382b11cae768
           pathspec==1.1.1 --hash=sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189
           typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
@@ -784,7 +768,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # The runner's Ubuntu mirror is sometimes very slow rather than stalled (2026-10-23: 43.6 kB/s,
       # 39 minutes for 103 MB; then one package per ~7 minutes), so timeouts alone do not help. The
@@ -996,7 +980,7 @@ jobs:
     # module in most (docs/CI.md, "Early gates"). The full tier's shards still run
     # every module, with the fixtures this job does not build.
     name: Quick Python tests (selected)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     needs: [classify]
@@ -1035,7 +1019,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
           cache: pip
           cache-dependency-path: |
             pyproject.toml
@@ -1124,7 +1108,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # The runner's Ubuntu mirror is sometimes very slow rather than stalled (2026-10-23: 43.6 kB/s,
       # 39 minutes for 103 MB; then one package per ~7 minutes), so timeouts alone do not help. The
@@ -1323,8 +1307,8 @@ jobs:
   python_tools:
     name: Python tooling gates
     # The classifier picks the runner (docs/CI.md, "Self-hosted Linux runners"):
-    # ubuntu-24.04, or the nk-wsl pool for a trusted run while the pool is up.
-    runs-on: ${{ fromJSON(needs.classify.outputs.linux_runner || '"ubuntu-24.04"') }}
+    # ubuntu-26.04, or the Ubuntu 24.04 nk-wsl pool for a trusted run while the pool is up.
+    runs-on: ${{ fromJSON(needs.classify.outputs.linux_runner_2604 || '"ubuntu-26.04"') }}
     env:
       NK_TEST_TIER: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && 'full' || 'pr' }}
     # No id-token: this job runs the candidate's whole test suite, so it keeps the workflow's
@@ -1407,7 +1391,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
           cache: pip
           cache-dependency-path: |
             pyproject.toml
@@ -1430,9 +1414,9 @@ jobs:
         shell: bash
         run: |
           cat > "$RUNNER_TEMP/mypy-requirements.txt" <<'LOCK'
-          mypy==2.4.1 --hash=sha256:a2d4a51db92059eecc2c33b2a5194b28585ebfd917292c015fe87a77dbff6cd2
+          mypy==2.5.0 --hash=sha256:15bacc3d66716462b15ea4137193b2282488a7c6c95da07540e23311423df21b
           ast-serialize==0.13.1 --hash=sha256:121e1d08d58b75c15491cc3003609cbad71ac2b0016043c36d30a6b2032b6605
-          librt==0.16.0 --hash=sha256:e56aaf8c167548dc8e5d6f3bd0f48dcdd299a23c73be3f744aab79d99e9c7f5d
+          librt==0.17.0 --hash=sha256:dfbee84c9e0bf961781e45201e1ad110dc4e85d9ad3bad266193300d61f842ef
           mypy-extensions==1.2.0 --hash=sha256:993e7a20aa5671eb41a7132cf555af30062da99729601601b9a8382b11cae768
           pathspec==1.1.1 --hash=sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189
           typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
@@ -1561,7 +1545,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # The runner's Ubuntu mirror is sometimes very slow rather than stalled (2026-10-23: 43.6 kB/s,
       # 39 minutes for 103 MB; then one package per ~7 minutes), so timeouts alone do not help. The
@@ -2124,12 +2108,12 @@ jobs:
         if: matrix.part == 'gpu'
         run: |
           set -euo pipefail
-          dxc_dir="$RUNNER_TEMP/dxc-v1.9.2609"
+          dxc_dir="$RUNNER_TEMP/dxc-v1.10.2611"
           mkdir -p "$dxc_dir"
-          archive="$dxc_dir/linux_dxc_2026_09_28.x86_x64.tar.gz"
+          archive="$dxc_dir/linux_dxc_2026_11_25.x86_x64.tar.gz"
           curl --fail --location --retry 3 --output "$archive" \
-            https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/linux_dxc_2026_09_28.x86_x64.tar.gz
-          printf '%s  %s\n' 96faadc7f5c282d2ffda49804beb4c3ee38127bc252b723234e3c5cdf7aa39a1 "$archive" \
+            https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/linux_dxc_2026_11_25.x86_x64.tar.gz
+          printf '%s  %s\n' 71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005 "$archive" \
             | sha256sum --check --strict
           tar -xzf "$archive" -C "$dxc_dir"
           python tools/shader_embed.py verify --shader-set fsr3 --recompile --dxc "$dxc_dir/bin/dxc"
@@ -2145,16 +2129,16 @@ jobs:
         timeout-minutes: 15
         run: |
           set -euo pipefail
-          sdk_dir="$RUNNER_TEMP/vulkansdk-1.4.363.0"
+          sdk_dir="$RUNNER_TEMP/vulkansdk-1.4.370.0"
           mkdir -p "$sdk_dir"
-          archive="$sdk_dir/vulkansdk-linux-x86_64-1.4.363.0.tar.xz"
+          archive="$sdk_dir/vulkansdk-linux-x86_64-1.4.370.0.tar.xz"
           curl --fail --location --retry 3 --output "$archive" \
-            https://sdk.lunarg.com/sdk/download/1.4.363.0/linux/vulkansdk-linux-x86_64-1.4.363.0.tar.xz
-          printf '%s  %s\n' 197962f5cbf80baf2775a03336a01cee7c8745686c65aaa70d3f751ade4d7e43 "$archive" \
+            https://sdk.lunarg.com/sdk/download/1.4.370.0/linux/vulkansdk-linux-x86_64-1.4.370.0.tar.xz
+          printf '%s  %s\n' bb620dd5874ca198e07aebaff9a5824af6dc15074927dc93c43dc525bf42fdc4 "$archive" \
             | sha256sum --check --strict
-          tar -xJf "$archive" -C "$sdk_dir" 1.4.363.0/x86_64/bin/glslc
-          python tools/shader_embed.py verify --shader-set psp --recompile --glslc "$sdk_dir/1.4.363.0/x86_64/bin/glslc"
-          python tools/shader_embed.py verify --shader-set ui --recompile --glslc "$sdk_dir/1.4.363.0/x86_64/bin/glslc"
+          tar -xJf "$archive" -C "$sdk_dir" 1.4.370.0/x86_64/bin/glslc
+          python tools/shader_embed.py verify --shader-set psp --recompile --glslc "$sdk_dir/1.4.370.0/x86_64/bin/glslc"
+          python tools/shader_embed.py verify --shader-set ui --recompile --glslc "$sdk_dir/1.4.370.0/x86_64/bin/glslc"
 
       - name: Configure, build, and test CMake Linux player
         if: matrix.part == 'player'
@@ -2602,7 +2586,7 @@ jobs:
     # repository carries every pinned version for aarch64. It is not required: ci_required does
     # not need it, so a failure shows red on this job and on the run without blocking a merge
     # (docs/CI.md, "Linux arm64 canary"). A hosted runner: a container job needs Docker.
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     container:
       # The same mirror and digest as linux_gcc16's.
       image: public.ecr.aws/docker/library/fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c # fedora:45, 2026-11-02
@@ -2696,7 +2680,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # The runner's Ubuntu mirror is sometimes very slow rather than stalled (2026-10-23: 43.6 kB/s,
       # 39 minutes for 103 MB; then one package per ~7 minutes), so timeouts alone do not help. The
@@ -3205,7 +3189,7 @@ jobs:
     # nk-wsl pool. Informational only: ci_required neither needs nor reads this job, and the
     # Codecov statuses are non-blocking (.github/codecov.yml), so an upload failure or a Codecov
     # outage shows red on this job and never fails a gate.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       id-token: write
@@ -3281,7 +3265,7 @@ jobs:
     # then compiles the two source-owned showcase packages' generated C and the runtime for
     # aarch64-linux-android with the NDK Clang, against the SDL3 this APK carries, and
     # tools/test_android_build.py checks each lib<game>.so as a device would load it.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     # Not gated on hygiene (docs/CI.md, "Hygiene beside the substantive gates").
@@ -3340,13 +3324,13 @@ jobs:
         with:
           path: ${{ runner.temp }}/gradle-home/caches/modules-2
           key: >-
-            android-gradle-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{
+            android-gradle-deps-v1-ubuntu-26.04-${{ runner.os }}-${{ runner.arch }}-${{
             hashFiles('android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties',
             'android/gradle.properties', 'android/settings.gradle.kts', 'android/build.gradle.kts',
             'android/app/build.gradle.kts') }}
           restore-keys: >-
             ${{ needs.classify.outputs.save_compiler_cache != 'true' &&
-            format('android-gradle-deps-v1-{0}-{1}-', runner.os, runner.arch) || '' }}
+            format('android-gradle-deps-v1-ubuntu-26.04-{0}-{1}-', runner.os, runner.arch) || '' }}
 
       - name: Build the Android launcher APK for arm64-v8a
         id: android-build
@@ -3468,7 +3452,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       - name: Install PSPDEV from the checked-in lock
         run: |
@@ -3700,15 +3684,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Windows CPython 3.15.2
+      - name: Set up Windows CPython 3.15.3
         id: windows-cpython
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
           architecture: x64
 
       - name: Set up MSYS2 UCRT64
-        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         with:
           msystem: UCRT64
           # Keep the toolchain dependency install explicit.  Build trees are
@@ -3727,17 +3711,17 @@ jobs:
             mingw-w64-ucrt-x86_64-vulkan-headers
             mingw-w64-ucrt-x86_64-vulkan-loader
 
-      # MSYS2 still ships Python 3.14.8. Repository tools and Make recipes use
-      # the separately installed Windows CPython 3.15.2 through PYTHON; the
+      # MSYS2 still ships Python 3.14.11. Repository tools and Make recipes use
+      # the separately installed Windows CPython 3.15.3 through PYTHON; the
       # UCRT64 compiler and libraries remain first on PATH.
-      - name: Pin the Windows Python toolchain (CPython 3.15.2)
+      - name: Pin the Windows Python toolchain (CPython 3.15.3)
         shell: pwsh
         env:
           PYTHON_EXE: ${{ steps.windows-cpython.outputs.python-path }}
         run: |
           $version = & $env:PYTHON_EXE -c "import sys; print('.'.join(map(str, sys.version_info[:3])))"
-          if ($LASTEXITCODE -ne 0 -or $version -ne "3.15.2") {
-            throw "Expected Windows CPython 3.15.2, got '$version'"
+          if ($LASTEXITCODE -ne 0 -or $version -ne "3.15.3") {
+            throw "Expected Windows CPython 3.15.3, got '$version'"
           }
           $pythonPath = $env:PYTHON_EXE.Replace('\', '/')
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
@@ -4416,10 +4400,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Windows CPython 3.15.2
+      - name: Set up Windows CPython 3.15.3
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
           architecture: x64
 
       - name: Download the Windows installer package

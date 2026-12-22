@@ -77,7 +77,7 @@ where it ran before:
   export still failed `CI required`. They are their own job again, `guest_fixtures` (see
   [Hygiene beside the substantive gates](#hygiene-beside-the-substantive-gates)), and wait
   for the export step no more.
-- The profile-zero steps' `python3` is the job's CPython 3.15.2, not the runner image's own;
+- The profile-zero steps' `python3` is the job's CPython 3.15.3, not the runner image's own;
   `guest_fixtures` keeps that Python setup.
 
 The jobs:
@@ -119,7 +119,7 @@ The jobs:
 - **Guest fixtures.** The job runs under the former job's condition (`allow_substantive` and
   `run_python` or `run_windows`) plus `run_installer`, the condition its steps carried in
   `public_export` as `BUILD_PROFILE_ZERO` and still carry. It builds the profile-zero fixture
-  and uploads the same `profile-zero-fixture` artifact, with `python3` the job's CPython 3.15.2
+  and uploads the same `profile-zero-fixture` artifact, with `python3` the job's CPython 3.15.3
   as in `public_export`, rather than the runner image's. It then builds Nakagawa Font Copy and
   the two homebrew fixtures
   (`tests/fixtures/pspdev_phase5`, `tests/fixtures/homebrew_view`) and uploads them as `homebrew-fixtures`
@@ -617,8 +617,8 @@ gate runs in exactly one part with the command it had in the serial job:
   six passing pixel cases per API and a bare unittest `OK`. A missing context, a different
   renderer or any unittest skip fails this part and therefore `CI required`.
   It reproduces the embedded
-  SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with the DXC release and the
-  GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.363.0 glslc
+  SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with DXC v1.10.2611 and the
+  GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.370.0 glslc
   (`tools/shader_embed.py`, `DXC_RELEASE` and `GLSLC_RELEASE`). Each archive is checked against
   the SHA-256 written in the workflow before it is unpacked, and a SKIP (any other compiler)
   fails the step. The nightly schedule also
@@ -734,7 +734,10 @@ skip counted at coefficient 0) and requires each to fail with its own message.
 
 Every `ci.yml` step that installs Ubuntu packages (the native parts' and `c_coverage`'s
 dependencies, and `libc6-dev-i386` for the quick checks' 32-bit format check) runs one helper, the
-workflow-level `NK_APT_INSTALL`. It installs only the packages that are missing, so an
+workflow-level `NK_APT_INSTALL`. So does the candidate Linux build of `provenance-attestation.yml`, the
+release's Linux bundle, from a byte-for-byte copy of the helper and its mirror list in that workflow
+([#4590](https://github.com/Jstar269/nakagawa-recomp/issues/4590)); no other workflow installs Ubuntu
+packages. It installs only the packages that are missing, so an
 image that carries them needs no mirror. Otherwise it probes each mirror in
 `NK_APT_MIRRORS` once for the release's `InRelease`, points the Ubuntu sources at the
 mirrors that answered, in list order, and makes up to three attempts, moving the head mirror to
@@ -768,8 +771,9 @@ never reach the pool's image or the next job, and every job repeats the fetch un
 image carries the package.
 
 `tools/test_public_ci_wiring.py` (`AptInstallHelperTests`) runs the helper against stubs. It
-fails if a `ci.yml` step calls `apt-get` itself, if a failing source outside Ubuntu fails the
-install, if the helper drops a source's `Signed-By`, or if
+fails if a step of any workflow or action runs `apt-get` (or `apt install` or `apt update`) itself, if
+a workflow's copy of the helper or the mirror list is not `ci.yml`'s byte for byte, if a failing source
+outside Ubuntu fails the install, if the helper drops a source's `Signed-By`, or if
 any workflow switches apt's signature check off: `--allow-unauthenticated`,
 `--allow-insecure-repositories`, `--allow-downgrade-to-insecure-repositories`, `force-yes`
 as a flag or setting, a `trusted` source option with any value, or an `AllowInsecure*`,
@@ -778,7 +782,7 @@ as a flag or setting, a `trusted` source option with any value, or an `AllowInse
 ### Android launcher build
 
 The `android_build` job (#360) runs whenever the native gates do (`run_native`), beside
-them, and `CI required` reads its result (`ANDROID_RESULT`). On `ubuntu-24.04` it installs
+them, and `CI required` reads its result (`ANDROID_RESULT`). On `ubuntu-26.04` it installs
 the SDK platform, build-tools, NDK and CMake versions that `android/app/build.gradle.kts`
 names, downloads the Gradle distribution named in
 `android/gradle/wrapper/gradle-wrapper.properties` and checks it against that file's
@@ -878,7 +882,7 @@ self-tests, registered NIDs and the reviewed allowlist in that file (one entry p
 with its reason). A fix for one game goes in its title config, not the core. Markdown linting is separate from the native and Windows jobs. Those jobs remain
 synthetic/public-input gates; no private game input is put in Actions.
 
-The shared pre-commit hooks include `mypy-tools`, which requires mypy 2.4.1 and checks the clean
+The shared pre-commit hooks include `mypy-tools`, which requires mypy 2.5.0 and checks the clean
 issue #1391 scope. Hygiene skips that local hook because the `python_tools` job installs
 the same version from a hash-locked requirements file, runs the clean-scope check, then runs the
 full `tools/` per-module ratchet, in its first shard only (the baseline reads the whole tree). This keeps the developer hook and hosted checks on one pin
@@ -958,12 +962,14 @@ plants a symbolic link in its place).
 The Linux job also runs `hle-title-selftest`, the same harness built under the generic and both
 fixture title configurations.
 
-By their hosted image, seven Linux jobs run on Ubuntu 26.04 (`classify`, `hygiene`, `public_export`,
-`guest_fixtures`, `linux_gcc16`, `ci_quick` and `ci_required`) and seven on Ubuntu 24.04 (`quick_checks`,
-`python_tools`, `native_tools`, `c_coverage`, `coverage_upload` and `android_build`, and `linux_arm64` on
-`ubuntu-24.04-arm`). The `native_tools` job stays on Ubuntu 24.04 because its
-translation gate installs `gcc-mipsel-linux-gnu`, which is absent from the Ubuntu 26.04 package
-archive ([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)). It builds
+Hosted Linux jobs use Ubuntu 26.04, with an Ubuntu 24.04 cohort for the translation gate and
+its companion checks. The `native_tools` translation gate installs `gcc-mipsel-linux-gnu`, which is
+absent from the Ubuntu 26.04 package archive
+([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)).
+`quick_c_compile`, `quick_player_ui` and `c_coverage` share its setup, apt archives and SDL caches.
+`quick_checks` uses the same compiler for its 32-bit format check as the full gate. The Linux
+release bundle build and startup check in the provenance workflow use Ubuntu 24.04 for the glibc
+2.39 baseline. The `native_tools` job builds
 SDL3 from its pinned 3.4.22 release commit with X11, Vulkan, offscreen, desktop OpenGL and OpenGL ES enabled,
 and SDL3_ttf 3.2.2 from upstream commit
 `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b`, with vendored FreeType and HarfBuzz enabled.
@@ -1064,13 +1070,13 @@ operation (#3285) seven ways (`SR_GPU_LOGIC_MUTANT`: no split where a logic-op b
 fixed-function blend kept for a blended logic-op state, the wrong operation handed to the shader, the operation run
 in clear mode, a logic-op state left out of the destination reads, no logic-op state in a stencil-pass draw
 sent to ge.c, and the logic op left out of the built-state template's key), and `gpu-line-mutants` breaks the
-textured line path fourteen ways (`SR_GPU_LINE_MUTANT`, the lines and fallback-reasons cases: the endpoint rule, the texel coordinate's place along the
+line path fifteen ways (`SR_GPU_LINE_MUTANT`, the lines and fallback-reasons cases: the endpoint rule, the texel coordinate's place along the
 line, depth along the line, the major-axis choice, the footprint's filter pick, the texel-centre placement, the
 batch placement of lines that read the destination on the snapshot route, the rule that keeps a line whose
 texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and its overlap test, the filter
 gate's last pixel in transform mode, its threshold at exactly one texel per pixel, an antialiased line
-drawn on the GPU, and `hook_line` asking the textured rule alone, so an antialiased list drawn through the
-hook reaches the GPU).
+drawn on the GPU, `hook_line` asking the textured rule alone, so an antialiased list drawn through the
+hook reaches the GPU, and a clear-mode line drawn on the GPU with a sprite's clear state).
 A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fails with status 77, so a
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.
@@ -1202,7 +1208,7 @@ the names are the ones in the ruleset snapshot `tools/test_public_ci_wiring.py` 
 The `linux_arm64` job ("Linux arm64 canary") runs the native core suite (`native-core-tests`),
 the FPU conversion selftest (`fp-convert-selftest`), the vendored FFmpeg H.264 media selftest
 (`psmf-media-selftest` with `H264_FFMPEG=1`, plain C on every host as the Android app carries it)
-and the headless display smoke (`display-smoke-run`) on a hosted `ubuntu-24.04-arm` runner,
+and the headless display smoke (`display-smoke-run`) on a hosted `ubuntu-26.04-arm` runner,
 under the same condition as
 `native_tools` (`run_native`). It is stage 2 of
 [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444): the AArch64 host paths, the
@@ -1216,7 +1222,7 @@ CI.
   image, and the same pinned packages, which Fedora 45's GA repository carries for aarch64 at
   the same versions. Its `--init`, `SR_SOURCE_COMMIT` and `safe.directory` steps are there for
   the reasons [GCC 16 canary](#gcc-16-canary) gives.
-- **The machine is checked.** The `runs-on: ubuntu-24.04-arm` label is what selects a native
+- **The machine is checked.** The `runs-on: ubuntu-26.04-arm` label is what selects a native
   arm64 runner. The install step first requires `uname -m` inside the container to be
   `aarch64`, so a run whose container sees x86-64 fails instead of passing for the wrong
   architecture. The check does not prove the run is native: an AArch64 process under QEMU's
@@ -1774,7 +1780,7 @@ Both reports are uploaded by `coverage_upload`, a short job of its own, with
 authenticated with that job's OIDC identity (`use_oidc: true`). `coverage_upload` is the only job
 that declares `id-token: write` beside `contents: read`, and no byte of the candidate may run in
 it. Its steps are the pinned checkout, artifact download and Codecov actions, with no `run` step,
-on a hosted `ubuntu-24.04` runner:
+on a hosted `ubuntu-26.04` runner:
 
 - The checkout goes into `commit-files/` only so the uploader can list the commit's files for
   Codecov's path fixing (`root_dir`). The Codecov steps run in the workspace root, which holds
@@ -2746,10 +2752,10 @@ hosted images, exactly as before.
 
 **What runs there.** The classifier's `linux_runner` and `linux_runner_2604` outputs
 (`tools/ci_paths.py`) name the runner for these Linux jobs of CI: the native and translation gates and
-the Python shards (hosted fallback `ubuntu-24.04`), and hygiene with its Markdown and main smoke steps,
-the export audit, the guest fixture builds, and `CI required` (hosted fallback
-`ubuntu-26.04`; the
-pool's image is Ubuntu 24.04 for all of them). The other Linux jobs never read them and stay on
+the Python shards, hygiene with its Markdown and main smoke steps, the export audit, the guest
+fixture builds, and `CI required`. The native and translation gates use the `ubuntu-24.04` hosted
+fallback. The other pool-routed jobs use `ubuntu-26.04` when hosted. The pool's image is Ubuntu
+24.04 for all of them. The other Linux jobs never read them and stay on
 their fixed hosted images: `classify`, which decides, the quick checks (`quick_checks`, `ci_quick`),
 the GCC 16 and arm64 canaries, `c_coverage`, `coverage_upload` and `android_build`. The Windows gates
 stay on GitHub's Windows runners. The outputs name the pool only for a trusted run, whose code is
@@ -2835,7 +2841,7 @@ WSL distro and every runner container; a fine-grained token scoped to this repos
 with only those permissions is the intended form.
 
 The pool's image matches what the hosted Ubuntu 24.04 jobs rely on (the native apt
-packages, Python 3.15.2 in the tool cache, CMake 3.31.6 so the SDL3 caches match, and
+packages, Python 3.15.3 in the tool cache, CMake 3.31.6 so the SDL3 caches match, and
 the CodeQL bundle the pinned CodeQL action uses). Its
 build files and supervisor are kept in the maintainer's workspace, not in this
 repository, because nobody else can run them.
@@ -2847,9 +2853,9 @@ first on `PATH` (#294). The contract is explicit:
 
 | Job / environment | Python running `tools/*` and the fixture generators |
 | --- | --- |
-| Linux jobs (`hygiene`, `public_export`, `guest_fixtures`, `python_tools`, `native_tools`) | `actions/setup-python` CPython 3.15.2 |
+| Linux jobs (`hygiene`, `public_export`, `guest_fixtures`, `python_tools`, `native_tools`) | `actions/setup-python` CPython 3.15.3 |
 | `classify` and `ci_required` | the runner image's own `python`: these two jobs have no `actions/setup-python` step |
-| `windows_runtime` (MSYS2 UCRT64 shell) | Windows CPython 3.15.2 from `actions/setup-python`, passed through `PYTHON`; MSYS2's UCRT64 Python 3.14.8 is not used for repository tools |
+| `windows_runtime` (MSYS2 UCRT64 shell) | Windows CPython 3.15.3 from `actions/setup-python`, passed through `PYTHON`; MSYS2's UCRT64 Python 3.14.11 is not used for repository tools |
 | Local Windows runs | Windows CPython 3.15.x from the python.org installer; set `PYTHON` explicitly when MSYS2 comes first on `PATH` |
 
 Stages that invoke the repository's PowerShell asset-copy script opt into

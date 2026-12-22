@@ -34,6 +34,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import textwrap
 import types
 from typing import IO, Any, NoReturn
 import unittest
@@ -46,6 +47,8 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_test_runner as runner  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
+import stage_install  # noqa: E402
+from test_release_notes_download_checks import POWERSHELL_7, find_shell, shell_env  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ANDROID = ROOT / "android"
@@ -1271,6 +1274,19 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("sdl3vk_suboptimal_needs_rebuild(", source.split("static int swap_suboptimal_needs_rebuild", 1)[1]
                       .split("\n}\n", 1)[0])
 
+    def test_the_frame_rate_request_uses_the_surfaces_own_window(self) -> None:
+        """The request read the window SDL holds now, which SDL can release before the call
+        (#5089). Only Android compiles the caller, so the surface selftest's case (w) checks
+        frame_rate_window() and this checks that the caller takes its window from there."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        match = re.search(r"^static void android_send_frame_rate\(void\) \{\n(.*?)^\}$", source, re.S | re.M)
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertEqual(re.findall(r"(?<!\.)\bwindow = ([^;]*);", match.group(1)),
+                         ["(ANativeWindow *)frame_rate_window()"])
+        self.assertIn("s_adr.set_rate(window, hz,", match.group(1))
+        self.assertNotIn("SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER", match.group(1))
+
     def test_the_swapchain_line_is_not_added_to_desktop_output(self) -> None:
         """Every desktop swapchain replacement printed a new line: it is now Android's, and a
         desktop surface's only when its transform is not the identity."""
@@ -1287,7 +1303,8 @@ class AndroidAppContractTests(unittest.TestCase):
         for manifest in manifests:
             root = ET.parse(manifest).getroot()
             # Include SDK-specific declarations and reject a version cap on INTERNET.
-            permissions = [(node.tag, node.attrib) for node in root if node.tag.startswith("uses-permission")]
+            permissions = [(node.tag, node.attrib) for node in root if node.tag.startswith("uses-permission")
+                           and node.get(ANDROID_NS + "name") not in _PERMISSIONS_5103]
             internet = ("uses-permission", {ANDROID_NS + "name": "android.permission.INTERNET"})
             self.assertEqual(permissions, [internet] if manifest == main else [], manifest)
             app = root.find("application")
@@ -1478,7 +1495,7 @@ class AndroidAppContractTests(unittest.TestCase):
         shutdown = main.split("static void content_import_shutdown(void) {", 1)[1].split("\n}", 1)[0]
         self.assertLess(shutdown.index("SDL_DetachThread(thread);"), shutdown.index("SDL_WaitThread("))
         self.assertIn("Closing without waiting for the document", shutdown)
-        self.assertIn("player_queue_picked_disc((unsigned)(uintptr_t)userdata, filelist[0]);", main)
+        self.assertIn("player_queue_picked_disc((unsigned)(uintptr_t)userdata, filelist[0], false);", main)
         # The font picker's whole list is queued, not its first path alone (#4031).
         self.assertIn("PlayerFontPick *pick = player_font_pick_from_list(filelist);", main)
         self.assertNotIn("player_queue_picked_path(&s_font_pick, filelist[0]);", main)
@@ -1841,6 +1858,48 @@ class AndroidAppContractTests(unittest.TestCase):
                     import_trace = "import " if imported is not None else ""
                     self.assertEqual(traced, f"{import_trace}{trace}{handler_trace}shutdown(no-exit-file) ")
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_the_perf_counters_file_turns_the_counters_on_for_a_title_from_the_app(self) -> None:
+        """#5088: in-app Play names a fixed set of variables (nk_launch.c), so a title started from
+        the app could not turn on SR_PERF, and only an adb start printed the PERF lines. A file
+        named perf-counters in the app's data folder (NK_ANDROID_DATA_DIR) now turns them on for
+        every title started while it is there, and the run log says why. Off without the file; a
+        value the launch or the process named, 0 included, is kept."""
+        with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
+            work = Path(tmp)
+            program = self._build_title_shim(work)
+            handler_trace = "[] " if "void sr_coro_call_on_thread_stack(" in _TITLE_SHIM_HARNESS else ""
+            with_file, without_file = work / "data-on", work / "data-off"
+            with_file.mkdir()
+            without_file.mkdir()
+            (with_file / "perf-counters").write_text("", encoding="utf-8")
+            on_line = f"performance counters on (SR_PERF=1): {with_file}/perf-counters is there"
+            cases = {
+                "file": ({}, f"NK_ANDROID_DATA_DIR={with_file}\n", "perf=1 ", True),
+                "no-file": ({}, f"NK_ANDROID_DATA_DIR={without_file}\n", "perf=(unset) ", False),
+                "no-data-dir": ({}, None, "perf=(unset) ", False),
+                "launch-zero": ({}, f"NK_ANDROID_DATA_DIR={with_file}\nSR_PERF=0\n", "perf=0 ", False),
+                "launch-empty": ({}, f"NK_ANDROID_DATA_DIR={with_file}\nSR_PERF=\n", "perf= ", False),
+                "process-zero": ({"SR_PERF": "0"}, f"NK_ANDROID_DATA_DIR={with_file}\n", "perf=0 ", False),
+            }
+            for name, (extra, imported, trace, says_on) in cases.items():
+                with self.subTest(case=name):
+                    env = {key: value for key, value in os.environ.items()
+                           if key not in ("SR_PERF", "NK_ANDROID_DATA_DIR", "NK_TEST_IMPORTED_ENV",
+                                          "NK_ANDROID_PID_FILE", "NK_ANDROID_EXIT_FILE")}
+                    env.update(extra)
+                    env["NK_TEST_TRACE"] = str(work / f"trace-{name}")
+                    if imported is not None:
+                        env["NK_TEST_IMPORTED_ENV"] = imported
+                    ran = subprocess.run([str(program), "perf"], env=env, check=False, timeout=60,
+                                         stderr=subprocess.PIPE, text=True)
+                    self.assertEqual(ran.returncode, 11)
+                    traced = (work / f"trace-{name}").read_text(encoding="utf-8")
+                    import_trace = "import " if imported is not None else ""
+                    self.assertEqual(traced, f"{import_trace}{trace}{handler_trace}shutdown(no-exit-file) ")
+                    self.assertEqual(on_line in ran.stderr, says_on, ran.stderr)
+                    self.assertEqual("performance counters" in ran.stderr, says_on, ran.stderr)
+
     def test_the_apk_ships_the_project_fonts_where_the_launch_reads_them(self) -> None:
         """#4012: on Android no project font reached a game, so text drawn in a PSP system font
         was blank while the title page claimed stand-in fonts. The APK now carries the 18 PGFs
@@ -1933,6 +1992,9 @@ class AndroidAppContractTests(unittest.TestCase):
         # The project fonts the APK unpacks to <files>/font, for a direct launch (#4012).
         self.assertEqual(statements[3], "set_project_font_default();")
         self.assertEqual(statements[4], '(void)nk_platform_host_startup("nakagawa-title");')
+        # The perf-counters file (#5088), read once the log is open so the run log says why.
+        self.assertEqual(statements[5], "set_perf_counters_default();")
+        self.assertEqual(statements[6], "__wrap_exit(main(argc, argv));")
         self.assertIn("#include <SDL3/SDL_system.h>", shim)
         header = (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
         self.assertIn("bool nk_platform_android_import_environment(void *jni_env);", header)
@@ -2001,6 +2063,7 @@ class AndroidDeviceMetadataTests(unittest.TestCase):
         notes belong to another change and are left out here."""
         fastlane = ROOT / "fastlane" / "metadata" / "android"
         texts = sorted(fastlane.rglob("*.txt")) + [ROOT / "README.md"]
+        # The v0.1.0 notes are corrected in their own release-notes lane (#4369).
         texts += [path for path in sorted((ROOT / "docs").glob("*.md")) if path.name != "RELEASE_NOTES_v0.1.0.md"]
         old = re.compile(r"Android (?:10|Q)(?: or later| or newer| and later|\+)", re.IGNORECASE)
         for path in texts:
@@ -2308,6 +2371,181 @@ class AndroidReleaseSigningTests(unittest.TestCase):
             text = workflow.read_text(encoding="utf-8")
             with self.subTest(workflow=workflow.name):
                 self.assertNotRegex(text, r"nk\.signing\.|NK_ANDROID_SIGNING_|(?i:keystore)|apksigner\s+sign")
+
+    @staticmethod
+    def _section(text: str, heading: str) -> str:
+        """The body of the Markdown section under `heading` (a whole heading line), up to the next
+        heading of the same or a higher level."""
+        level = len(heading) - len(heading.lstrip("#"))
+        match = re.search(rf"(?ms)^{re.escape(heading)}\n(.*?)(?=^#{{1,{level}}} |\Z)", text)
+        if match is None:
+            raise AssertionError(f"no section {heading!r}")
+        return match.group(1)
+
+    @staticmethod
+    def _asset_check_names(step: str, variables: Mapping[str, str]) -> list[str]:
+        """The file names the one `--check-assets` command of a step passes, its PowerShell variables
+        read from `variables` and its continuation lines joined."""
+        commands = re.findall(r"(?m)^ *python tools/stage_install\.py --check-assets ((?:.*`\n)*.*)$", step)
+        if len(commands) != 1:
+            raise AssertionError(f"{len(commands)} --check-assets commands in the step, not 1")
+        names = []
+        for argument in commands[0].replace("`\n", " ").split():
+            match = re.fullmatch(r'"?(\$[A-Za-z]+)([^"$]*)"?', argument)
+            if match is None or match.group(1) not in variables:
+                raise AssertionError(f"{argument!r} is not one of the release's files")
+            names.append(variables[match.group(1)] + match.group(2))
+        return names
+
+    def _sign_the_apk(self) -> tuple[str, re.Match[str], re.Match[str]]:
+        """'Sign the APK', its checksum recipe block (the whole block, the APK's name and the
+        recipe's last two lines) and the guard block (whole) that checks the file the recipe wrote."""
+        steps = self._section((ROOT / "docs" / "RELEASE_SIGNING.md").read_text(encoding="utf-8"), "### Sign the APK")
+        block = re.search(r"(?m)^   ```powershell\n(   \$Apk = '([^']+)'\n   \$ApkHash = (.+)\n   (.+)\n)   ```$", steps)
+        self.assertIsNotNone(block, "Sign the APK gives no command that writes the APK's checksum file")
+        guards = [found for found in re.finditer(r"(?ms)^   ```powershell\n(.*?)^   ```$", steps)
+                  if "Test-Path" in found.group(1) and "-cnotmatch" in found.group(1)]
+        self.assertEqual(len(guards), 1, "Sign the APK has no guard after the checksum recipe")
+        assert block is not None
+        return steps, block, guards[0]
+
+    def test_the_apk_checksum_guard_stops_in_powershell_7(self) -> None:
+        """#4004: step 3's recipe and guard, run unchanged in PowerShell 7 on files made here. The
+        guard passes the recipe's own file and stops, with its own message, on each file the
+        owner must not sign: an APK missing under $Apk (step 2's --out mistyped, where the recipe
+        writes a line with no hash), a line with no hash, a missing or empty checksum file, and
+        another file's hash. Without pwsh this test is a visible skip, never a pass."""
+        shell, reason = find_shell(*POWERSHELL_7)
+        if shell is None:
+            self.skipTest(reason)
+        _, block, guard = self._sign_the_apk()
+        name = block.group(2).replace("<version>", "0.1.0")
+        recipe = textwrap.dedent(block.group(1)).replace("<version>", "0.1.0")
+        # The guard runs whole inside try, so its message comes back on one line; the recipe runs
+        # outside, as pasted, so its failures do not stop it before it writes the file.
+        checked = f"try {{\n{textwrap.dedent(guard.group(1))}'GUARD PASSED'\n}} catch {{ 'GUARD STOPPED: ' + $_.Exception.Message }}\n"
+        data = b"release apk bytes"
+        digest = hashlib.sha256(data).hexdigest()
+        missing, form = f"There is no file named {name} here.", (
+            f"{name}.sha256 is not one line of a lower-case SHA-256, two spaces and the APK's name.")
+        cases = (
+            # (case, files made first, run the recipe before the guard, the guard's last line)
+            ("the recipe's own file", {name: data}, True, "GUARD PASSED"),
+            ("step 2's --out mistyped", {name.replace("0.1.0", "0.1.O"): data}, True, f"GUARD STOPPED: {missing}"),
+            ("a line with no hash", {name: data, f"{name}.sha256": f"  {name}\r\n".encode()}, False, f"GUARD STOPPED: {form}"),
+            ("no checksum file", {name: data}, False, f"GUARD STOPPED: There is no file named {name}.sha256 here."),
+            ("an empty checksum file", {name: data, f"{name}.sha256": b""}, False, f"GUARD STOPPED: {form}"),
+            ("another file's hash", {name: data, f"{name}.sha256": f"{hashlib.sha256(b'other').hexdigest()}  {name}\r\n".encode()},
+             False, f"GUARD STOPPED: {name}.sha256 does not hold the SHA-256 of {name}."),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            for index, (case, files, run_recipe, expected) in enumerate(cases):
+                with self.subTest(case=case):
+                    folder = Path(temp) / f"case{index}"
+                    folder.mkdir()
+                    for file, content in files.items():
+                        (folder / file).write_bytes(content)
+                    script = (recipe if run_recipe else f"$Apk = '{name}'\n") + checked
+                    done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script], cwd=folder,
+                                          env=shell_env(os.environ, Path(temp) / "home"), capture_output=True,
+                                          encoding="utf-8", errors="replace", timeout=120)
+                    printed = [line for line in done.stdout.splitlines() if line.strip()]
+                    self.assertEqual(printed[-1:], [expected], done.stdout + done.stderr)
+                    if expected == "GUARD PASSED":
+                        self.assertEqual(done.stderr.strip(), "")
+                        written = (folder / f"{name}.sha256").read_text(encoding="utf-8")
+                        self.assertRegex(written, rf"\A{digest}  {re.escape(name)}\r?\n\Z")
+
+    def test_the_owners_apk_steps_check_the_build_and_write_the_checksum_as_the_zips(self) -> None:
+        """#4004: the owner's APK steps run the release build's own checks, write the APK's checksum
+        file with the ZIP recipe's two lines (one lower-case SHA-256, two spaces, the file name alone),
+        under the asset name the release contract and the player's updater use, and check the names
+        of the release's whole list twice: before the checksum file is signed, and with the
+        signatures before anything is attached."""
+        steps, block, guard = self._sign_the_apk()
+        self.assertIn("(ANDROID_DEVELOPMENT.md#the-release-apk), run its 16 KB check", steps)
+        self.assertIn("(ANDROID_DEVELOPMENT.md#check-that-the-release-apk-is-reproducible)", steps)
+        preview = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
+        recipe = re.search(r"(?m)^    \$AssetHash = (.+)\n    (\"\$AssetHash  .+)$", preview)
+        self.assertIsNotNone(recipe, "PREVIEW_RELEASE.md no longer writes the ZIP's checksum file as this test reads it")
+        assert recipe is not None
+        # "$Asset" -> "$Apk" also turns the recipe's "$AssetHash" into "$ApkHash".
+        self.assertEqual(block.group(3), recipe.group(1).replace("$Asset", "$Apk"))
+        self.assertEqual(block.group(4), recipe.group(2).replace("$Asset", "$Apk"))
+        self.assertIn("-Encoding utf8NoBOM", block.group(4))
+        apk = block.group(2)
+
+        # A guard runs after the recipe and before anything is checked or signed: when step 2's
+        # --out name differs from $Apk, Get-FileHash fails and the recipe still writes a checksum
+        # file with no hash, which both name checks pass. Its line pattern is applied here as
+        # PowerShell's case-sensitive -cnotmatch applies it; test_the_apk_checksum_guard_stops_in_powershell_7
+        # runs the block itself.
+        self.assertLess(block.end(), guard.start())
+        self.assertLess(guard.end(), steps.index("python tools/stage_install.py --check-assets"))
+        self.assertLess(guard.end(), steps.index("Then sign"))
+        self.assertIn("sign nothing", " ".join(steps[block.end():guard.start()].split()))
+        name = apk.replace("<version>", "0.1.0")
+        parts = re.search(r"-cnotmatch \('([^']+)' \+ \[regex\]::Escape\(\(Split-Path -Leaf \$Apk\)\) \+ '([^']+)'\)",
+                          guard.group(1))
+        self.assertIsNotNone(parts, "the guard no longer matches the checksum line as this test reads it")
+        assert parts is not None
+        pattern = parts.group(1) + re.escape(name) + parts.group(2)
+        digest = hashlib.sha256(b"apk").hexdigest()
+        for written in (f"{digest}  {name}\r\n", f"{digest}  {name}\n"):
+            self.assertIsNotNone(re.search(pattern, written), repr(written))
+        for wrong in (f"  {name}\r\n", f"{digest.upper()}  {name}\r\n", f"{digest} {name}\r\n",
+                      f"{digest}  dist/{name}\r\n", f"{digest}  {name}\r\n{digest}  {name}\r\n", ""):
+            self.assertIsNone(re.search(pattern, wrong), repr(wrong))
+        self.assertIn(f"`{apk}`", self._section(preview, "## Release asset names"))
+        updater = (ROOT / "src" / "player" / "update_check.c").read_text(encoding="utf-8")
+        self.assertIn(f'"{apk.replace("<version>", "%s")}"', updater)
+        self.assertIn("`nakagawa-recomp <version> android-arm64 apk checksum`", steps)
+        self.assertIn("(PREVIEW_RELEASE.md#release-asset-names)", steps)
+
+        # The release's other files, as the package step in PREVIEW_RELEASE.md names them.
+        version = "0.1.0"
+        defined = dict(re.findall(r'(?m)^\$(Zip|SourceZip) = Join-Path \$ArtifactRoot "([^"]+)"$', preview))
+        self.assertEqual(sorted(defined), ["SourceZip", "Zip"])
+        variables = {f"${name}": path.replace("$Version", version) for name, path in defined.items()}
+        variables["$Apk"] = apk.replace("<version>", version)
+        step3, step4 = (re.search(rf"(?ms)^{n}\. (.*?)(?=^{n + 1}\. |\Z)", steps) for n in (3, 4))
+        self.assertIsNotNone(step3)
+        self.assertIsNotNone(step4)
+        assert step3 is not None and step4 is not None
+        step3_text, step4_text = step3.group(1), step4.group(1)
+
+        def codes(names: list[str]) -> set[str]:
+            return {problem.split(":", 1)[0] for problem in stage_install.check_release_assets(names)}
+
+        # Step 3 checks the whole list before the checksum file is signed: the list without any
+        # signature passes, so a mistyped APK name is caught before an offline session, and the
+        # step names the codes such a name gets.
+        unsigned = self._asset_check_names(step3_text, variables)
+        flat3 = " ".join(step3_text.split())
+        self.assertLess(flat3.index("--check-assets"), flat3.index(f"Then sign `{apk}.sha256` twice"))
+        self.assertEqual(stage_install.check_release_assets(unsigned), [])
+        self.assertIn(f"{variables['$Apk']}.sha256", unsigned)
+        self.assertEqual([name for name in unsigned if ".minisig" in name], [])
+        for typo, code in ((apk.replace("<version>", "0.1.O"), "ASSET_NAME_UNKNOWN"),
+                           (apk.replace("<version>", "0.1.1"), "ASSET_VERSION_MIXED")):
+            mistyped = [name.replace(variables["$Apk"], typo) for name in unsigned]
+            self.assertIn(code, codes(mistyped), typo)
+            self.assertIn(f"`{code}`", step3_text)
+
+        # Step 4 checks the same whole list with the signatures, and says what a run on the APK's
+        # files alone reports: exactly the codes the asset check gives for them.
+        signed = self._asset_check_names(step4_text, variables)
+        self.assertEqual(stage_install.check_release_assets(signed), [])
+        self.assertLessEqual(set(unsigned), set(signed))
+        added = set(signed) - set(unsigned)
+        self.assertTrue(all(name.endswith((".minisig", ".minisig2")) for name in added), added)
+        apk_files = [f"{variables['$Apk']}{suffix}" for suffix in ("", ".sha256", ".sha256.minisig", ".sha256.minisig2")]
+        self.assertLessEqual(set(apk_files), set(signed))
+        alone = codes(apk_files)
+        self.assertEqual(alone, {"ASSET_PLAYER_MISSING", "ASSET_SOURCE_MISSING"})
+        for code in alone:
+            self.assertIn(f"`{code}`", step4_text)
+        self.assertIn("Then attach the APK", " ".join(step4_text.split()))
 
 
 # The device scratch folder, kept out of literals: the publication audit reads a literal
@@ -3385,6 +3623,9 @@ class AndroidPackageExportRouteTests(unittest.TestCase):
         self.assertTrue((export / "title-input-identities" / route.DISC_ID /
                          "title-input-identity.json").is_file())
         self.assertEqual(android_package_manifest_problems(package), [])
+        # #5428: the whole export in one file, which a dot file left in the package prevents.
+        self.assertTrue((export / f"{route.DISC_ID}{nk_cli.ANDROID_FILE_SUFFIX}").is_file(),
+                        (built.stdout + built.stderr)[-4000:])
         self.assertEqual([path.name for path in package.rglob("*.dll")], [])
         document = json.loads((package / "package.json").read_text(encoding="utf-8"))
         library = package / document["executable"]["path"]
@@ -3636,6 +3877,15 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         the player built (#360)."""
         demo = self.files / "demos" / "packages" / "TEST00007" / "libshowcase-scene.so"
         self.assertEqual(self._resolve(demo.as_posix()), [f"{self._abs(demo)}|"])
+
+    def test_containment_compares_real_paths(self) -> None:
+        """A Windows JVM's getCanonicalFile() does not follow symbolic links, so the link cases
+        above passed only where links resolve that way (#5306). Path.toRealPath() follows them
+        on every JVM, Android's included, so the host run checks what Android does."""
+        source = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/TitleLibrary.java").read_text(
+            encoding="utf-8")
+        self.assertNotIn("getCanonicalFile", source)
+        self.assertIn(".toRealPath()", source)
 
     def test_every_other_name_is_refused(self) -> None:
         refused = [
@@ -4421,6 +4671,13 @@ int nk_shim_runtime_main(int argc, char **argv) {
         say(font ? font : "(unset)");
         say(" ");
         return 10;
+    }
+    if (strcmp(mode, "perf") == 0) {
+        const char *perf = getenv("SR_PERF");
+        say("perf=");
+        say(perf ? perf : "(unset)");
+        say(" ");
+        return 11;
     }
     if (strcmp(mode, "import") == 0) {
         say(s_startup_app_dir ? "startup-app=" : "startup-app=(unset)");
@@ -5673,6 +5930,264 @@ class AndroidBundleWriterTests(unittest.TestCase):
         self.assertFalse(written.exists())
         logged = [call.args[0] for call in reporter.log.call_args_list]
         self.assertTrue(any(line.startswith("ANDROID_FILE_SKIPPED: ") for line in logged))
+
+
+
+# #5103: the permissions a build on the device and Local play need, each beside the code that
+# uses it (AndroidPermissionTests). The online-play test above holds the rest of the manifest.
+_PERMISSIONS_5103 = frozenset({
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+    "android.permission.WAKE_LOCK",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.ACCESS_LOCAL_NETWORK",
+})
+
+_PERMISSION_PROBE = """
+public final class PermissionProbe {
+    static final String NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS";
+    static final String LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK";
+// METHODS
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError(what);
+    }
+
+    public static void main(String[] args) {
+        check(processEnded(null), "no stat line is an exited process");
+        check(processEnded(""), "an empty stat line is an exited process");
+        check(processEnded("garbage"), "a stat line with no command name is an exited process");
+        check(processEnded("4242 (libnk_python.so)"), "a stat line cut after the name");
+        check(!processEnded("4242 (libnk_make.so) S 4100 4242 0 0 -1"), "a sleeping build runs");
+        check(!processEnded("4242 (libnk_clang.so) R 4100"), "a running build runs");
+        check(!processEnded("4242 (odd) Z name) D 4100"), "the state follows the last parenthesis");
+        check(processEnded("4242 (libnk_python.so) Z 4100 4242"), "a zombie has exited");
+        check(processEnded("4242 (a (b) c) X 4100"), "a dead process has exited");
+        check(shownPercent(-7) == -1 && shownPercent(-1) == -1, "no count yet shows no percent");
+        check(shownPercent(0) == 0 && shownPercent(42) == 42, "a percent shows as it is");
+        check(shownPercent(150) == 100, "a percent never passes 100");
+        check(shouldAsk(false, false), "a permission never asked for is asked for");
+        check(!shouldAsk(true, false), "after a second refusal Android shows no prompt: no sentence");
+        check(shouldAsk(true, true), "Android says a reason would help: asked again");
+        check(showsSentence(false, false, false, false), "a first ask shows the sentence");
+        check(!showsSentence(false, false, true, false), "no second sentence while one is on screen");
+        check(!showsSentence(false, true, false, true), "Not now holds even when a reason would help");
+        check(!showsSentence(true, false, false, false), "the old rule still applies");
+        // One build moving from 0 to 100 percent, ending, then a second build: two starts.
+        boolean[] states = { true, true, true, true, false, false, true, true };
+        boolean was = false;
+        int starts = 0;
+        for (boolean running : states) {
+            if (buildStarts(was, running)) starts++;
+            was = running;
+        }
+        check(starts == 2, "each build asks at its start only, not on its percent steps");
+        check(firstAskedOn(NOTIFICATIONS) == 33, "notifications are asked for from Android 13");
+        check(firstAskedOn(LOCAL_NETWORK) == 37, "the home network is asked for from Android 17");
+        System.out.println("PERMISSION_PROBE_OK");
+    }
+}
+"""
+
+
+def _java_method(source: str, signature: str) -> str:
+    """The method whose declaration starts with `signature`, through its closing brace at the
+    same four-space indent."""
+    start = source.index(signature)
+    start = source.rindex("\n", 0, start) + 1
+    end = source.index("\n    }\n", start) + len("\n    }\n")
+    return source[start:end]
+
+
+class AndroidPermissionTests(unittest.TestCase):
+    """#5103: what a build on the device and Local play ask Android for. Each permission is
+    declared beside the code that uses it, asked for only at the moment its feature needs it,
+    with one sentence why, and the feature still works when it is refused. No all-files access,
+    no location, nothing for Wi-Fi scans. Gradle and a device cannot run here: the manifest and
+    the Java are read, and the Java's own decisions run with the host JDK."""
+
+    JAVA = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa"
+    MAIN = ANDROID / "app/src/main/AndroidManifest.xml"
+
+    def _manifest(self) -> ET.Element:
+        return ET.parse(self.MAIN).getroot()
+
+    def _java(self, name: str) -> str:
+        return (self.JAVA / name).read_text(encoding="utf-8")
+
+    def test_each_permission_is_declared_once_and_nothing_broader(self) -> None:
+        root = self._manifest()
+        names = [node.get(ANDROID_NS + "name") for node in root
+                 if node.tag.startswith("uses-permission")]
+        self.assertEqual(len(names), len(set(names)), "a permission is declared twice")
+        self.assertTrue(_PERMISSIONS_5103 <= set(names), sorted(_PERMISSIONS_5103 - set(names)))
+        for node in root:
+            if node.tag.startswith("uses-permission") and node.get(ANDROID_NS + "name") in _PERMISSIONS_5103:
+                self.assertEqual(node.tag, "uses-permission")
+                self.assertEqual(set(node.attrib), {ANDROID_NS + "name"}, "no version cap or flag")
+        refused = {
+            # All-files and old storage access: the file picker needs none.
+            "android.permission.MANAGE_EXTERNAL_STORAGE", "android.permission.READ_EXTERNAL_STORAGE",
+            "android.permission.WRITE_EXTERNAL_STORAGE", "android.permission.READ_MEDIA_IMAGES",
+            # Location, and the Wi-Fi permission that stands in for it: Local play opens sockets
+            # by address and uses no Wi-Fi API, scan, broadcast or multicast.
+            "android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION",
+            "android.permission.ACCESS_BACKGROUND_LOCATION", "android.permission.NEARBY_WIFI_DEVICES",
+            "android.permission.ACCESS_WIFI_STATE", "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+            # A foreground service type with no use here.
+            "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+            "android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING",
+        }
+        for manifest in sorted(ANDROID.glob("app/src/*/AndroidManifest.xml")):
+            text = manifest.read_text(encoding="utf-8")
+            for name in refused:
+                self.assertNotIn(name, text, manifest)
+            self.assertNotIn("requestLegacyExternalStorage", text, manifest)
+
+    def test_the_build_service_is_a_data_sync_service_in_the_main_process(self) -> None:
+        app = self._manifest().find("application")
+        assert app is not None
+        services = [node for node in app if node.tag == "service"]
+        self.assertEqual(len(services), 1)
+        service = services[0]
+        self.assertEqual(service.get(ANDROID_NS + "name"), ".BuildService")
+        self.assertEqual(service.get(ANDROID_NS + "exported"), "false")
+        # Android 14 requires a type, with its permission; "local file processing" is dataSync.
+        self.assertEqual(service.get(ANDROID_NS + "foregroundServiceType"), "dataSync")
+        # The build is a child of the launcher's process, which the service must keep alive.
+        self.assertIsNone(service.get(ANDROID_NS + "process"))
+        java = self._java("BuildService.java")
+        self.assertIn("public final class BuildService extends Service", java)
+        self.assertIn("startForeground(ONGOING, ongoing(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)", java)
+        self.assertIn("PowerManager.PARTIAL_WAKE_LOCK", java)
+        # The wake lock ends with the service, and never outlasts the type's 6 hours.
+        self.assertIn("mWakeLock.acquire(WAKE_LOCK_MS)", java)
+        self.assertIn("if (mWakeLock != null && mWakeLock.isHeld()) mWakeLock.release();",
+                      _java_method(java, "    public void onDestroy()"))
+        # Android 15's dataSync limit: the service stops at once when told.
+        self.assertIn("end(false);", _java_method(java, "    public void onTimeout(int startId"))
+        self.assertIn("stopSelf();", _java_method(java, "    private void end(boolean exited)"))
+
+    def test_each_permission_is_asked_for_only_where_its_feature_starts(self) -> None:
+        launcher = self._java("LauncherActivity.java")
+        # One place asks Android, after the sentence's Continue.
+        self.assertEqual(launcher.count("requestPermissions("), 1)
+        ask = _java_method(launcher, "    private void ask(String permission)")
+        self.assertIn("requestPermissions(", ask)
+        self.assertIn(".setPositiveButton(R.string.ask_continue", ask)
+        self.assertLess(ask.index(".setMessage("), ask.index("requestPermissions("))
+        # Notifications when a build starts; the home network when Local play is turned on.
+        self.assertEqual(launcher.count("ask(NOTIFICATIONS)"), 1)
+        build_state = _java_method(launcher, "    private void buildState(")
+        self.assertIn("if (starts && sCurrent == this) ask(NOTIFICATIONS);", build_state)
+        self.assertLess(build_state.index("buildStarts(mBuildRunning, running)"),
+                        build_state.index("mBuildRunning = running;"))
+        # One sentence at a time, and Not now (or closing it) holds until the app restarts.
+        ask_method = _java_method(launcher, "    private void ask(String permission)")
+        self.assertIn("mShowing.contains(permission), sNotNow.contains(permission)", ask_method)
+        self.assertLess(ask_method.index("mShowing.add(permission);"), ask_method.index(".show();"))
+        self.assertEqual(launcher.count("ask(LOCAL_NETWORK)"), 1)
+        self.assertIn("ask(LOCAL_NETWORK)", _java_method(launcher, "    private void askLocalNetwork()"))
+        for start in ("    protected void onCreate(", "    protected void main()"):
+            self.assertNotIn("ask(", _java_method(launcher, start))
+        for other in ("NakagawaHost.java", "TitleActivity.java", "TitleLibrary.java",
+                      "ToolchainArchive.java", "BuildService.java"):
+            self.assertNotIn("requestPermissions(", self._java(other), other)
+        # The native side: TURN ON is the one place that asks for the network, and the build's
+        # state goes to the host from the frame loop only when it changed.
+        state = (ROOT / "src/player/player_state.c").read_text(encoding="utf-8")
+        self.assertEqual(state.count("app->local_network_ask = true;"), 1)
+        self.assertIn("app->local_network_ask = true;",
+                      state.split("bool player_app_local_play_turn_on(PlayerApp *app) {", 1)[1]
+                      .split("\n}\n", 1)[0])
+        main = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        self.assertEqual(main.count("player_host_ask_local_network();"), 1)
+        tick = main.split("static void player_local_network_tick(PlayerRun *run) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if (player_app_take_local_network_ask(app)) {\n        player_host_ask_local_network();", tick)
+        self.assertEqual(main.count("player_host_build_state("), 1)
+        build = main.split("static void player_build_host_tick(PlayerRun *run) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if (!package_builder_host_state_changed(&run->build_host_state, &now)) return;", build)
+
+    def test_a_refusal_leaves_each_feature_working(self) -> None:
+        launcher = self._java("LauncherActivity.java")
+        build = _java_method(launcher, "    private void buildState(")
+        # The service starts whatever the notification answer: the ask does not gate it.
+        self.assertIn("BuildService.update(getApplicationContext(), running, name, percent, process);", build)
+        self.assertNotRegex(build, r"if \([^)]*allowed\(")
+        # Not now does nothing; a refusal is only logged.
+        ask = _java_method(launcher, "    private void ask(String permission)")
+        self.assertIn(".setNegativeButton(R.string.ask_not_now, (dialog, which) -> sNotNow.add(permission))",
+                      ask)
+        self.assertIn(".setOnCancelListener(dialog -> sNotNow.add(permission))", ask)
+        self.assertIn(".setOnDismissListener(dialog -> mShowing.remove(permission))", ask)
+        answered = _java_method(launcher, "    public void onRequestPermissionsResult(")
+        self.assertIn("return;", answered)
+        self.assertIn("super.onRequestPermissionsResult(requestCode, permissions, grantResults);", answered)
+        # Allowed below the version that asks, and otherwise as Android says.
+        allowed = _java_method(launcher, "    boolean allowed(String permission)")
+        self.assertIn("Build.VERSION.SDK_INT < firstAskedOn(permission)", allowed)
+        self.assertIn("checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED", allowed)
+        service = self._java("BuildService.java")
+        # A refused start (background start, or Android 15's used-up time) leaves the build alone.
+        update = _java_method(service, "    static void update(")
+        self.assertIn("catch (IllegalStateException refused)", update)
+        start = _java_method(service, "    public int onStartCommand(")
+        self.assertIn("catch (RuntimeException refused)", start)
+        # Local play stays on when the network is refused; its row says what is missing.
+        ui = (ROOT / "src/player/ui/player_ui_nk.c").read_text(encoding="utf-8")
+        fill = ui.split("static void player_ui_local_play_fill(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("player_app_local_play_blocked_text(app)", fill)
+        text = (ROOT / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+        self.assertIn("NK_UI_EN_SETTINGS_LOCAL_PLAY_NETWORK_REFUSED", text)
+
+    def test_the_native_and_java_names_agree(self) -> None:
+        host = (ROOT / "src/player/player_host.c").read_text(encoding="utf-8")
+        launcher = self._java("LauncherActivity.java")
+        for name, signature, declaration in (
+                ("buildState", "(Z[BII)V",
+                 "private void buildState(boolean running, byte[] title, int percent, int process)"),
+                ("askLocalNetwork", "()V", "private void askLocalNetwork()"),
+                ("localNetworkAllowed", "()Z", "private boolean localNetworkAllowed()")):
+            self.assertIn(f'"{name}", "{signature}"', host)
+            self.assertIn(declaration, launcher)
+
+    def test_every_string_the_java_names_exists(self) -> None:
+        strings = ET.parse(ANDROID / "app/src/main/res/values/strings.xml").getroot()
+        defined = {node.get("name") for node in strings.iter("string")}
+        for name in ("BuildService.java", "LauncherActivity.java"):
+            for used in re.findall(r"R\.string\.([a-z_]+)", self._java(name)):
+                self.assertIn(used, defined, f"{name} names R.string.{used}")
+        for node in strings.iter("string"):
+            if (node.get("name") or "").startswith(("build_", "ask_")):
+                self.assertNotIn("phone", (node.text or "").lower(), node.get("name"))
+
+    def test_the_java_decisions(self) -> None:
+        """BuildService's reading of /proc/<id>/stat and its percent, and when the launcher asks:
+        the methods themselves, compiled and run with the host JDK."""
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            self.skipTest("a JDK (javac) is required")
+        java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
+        assert java
+        service = self._java("BuildService.java")
+        launcher = self._java("LauncherActivity.java")
+        methods = "".join((
+            _java_method(service, "    static boolean processEnded(String stat)"),
+            _java_method(service, "    static int shownPercent(int percent)"),
+            _java_method(launcher, "    static int firstAskedOn(String permission)"),
+            _java_method(launcher, "    static boolean shouldAsk(boolean askedBefore, boolean rationale)"),
+            _java_method(launcher, "    static boolean showsSentence(boolean askedBefore"),
+            _java_method(launcher, "    static boolean buildStarts(boolean wasRunning, boolean running)"),
+        ))
+        with tempfile.TemporaryDirectory(prefix="nk-permission-") as directory:
+            source = Path(directory) / "PermissionProbe.java"
+            source.write_text(_PERMISSION_PROBE.replace("// METHODS", methods), encoding="utf-8")
+            subprocess.run([javac, "-encoding", "UTF-8", str(source)], check=True,
+                           capture_output=True, text=True, timeout=120)
+            result = subprocess.run([java, "-cp", directory, "PermissionProbe"],
+                                    capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PERMISSION_PROBE_OK", result.stdout)
 
 
 if __name__ == "__main__":

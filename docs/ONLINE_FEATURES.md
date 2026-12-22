@@ -16,16 +16,21 @@ for the hosts and data each feature uses.
   **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc
   not yet cached; the news request on the first visit to About after enabling **Show news** or starting with it on;
   RetroAchievements' requests while **Achievements** is on (the sign-in at start and its retries,
-  a running game's requests, Rich Presence every two minutes and the badge pictures); and, while Online play is on,
-  its server list when the picker opens and the relay connections of a game that uses ad hoc play. Requests carry
-  no cookie and no ID beyond what a feature's consent card names; the update check's user agent is the fixed
-  string `NakagawaRecomp/UpdateCheck`, with no version or system details.
+  a running game's requests, Rich Presence every two minutes and the badge pictures); while Online play is on,
+  its server list when the picker opens and the relay connections of a game that uses ad hoc play; and, while
+  Local play is on, the connections of a game that uses ad hoc play to the room at the home-network address the
+  Local play card names, where a hosting game also listens. Requests carry no cookie and no ID beyond what a
+  feature's consent card names; the update check's user agent is the fixed string `NakagawaRecomp/UpdateCheck`,
+  with no version or system details.
 - **Game data never leaves the PC.** No game code, game data, decrypted module, package, save, guest memory or
   capture is ever uploaded (`AGENTS.md`, section 5). A report sends only the fields the user sees in its preview.
+  The same holds for your PSP's Fuse ID, if you add it for console-bound content: it stays in its private file and
+  no log, report or request carries it ([Console-bound content](SETUP.md#console-bound-content-your-psps-fuse-id)).
 - **Offline stays complete.** The library, local problem reports and games work with the opt-in features off.
   Network failures never block the library or a game.
-- **Games stay offline.** The PSP network services a game calls stay fail-closed. Only the separate opt-in
-  [Online play](#online-play) feature connects a game's ad hoc networking, and only to the server its card names.
+- **Games stay offline.** The PSP network services a game calls stay fail-closed. Only two separate opt-ins
+  connect a game's ad hoc networking: [Online play](#online-play), only to the server its card names, and the
+  Experimental [Local play](#local-play), only to the home-network address its card names.
 
 ## Setup wizard step: "Online and developer options"
 
@@ -35,9 +40,9 @@ Developer mode switch starts off. Skipping the step keeps developer mode off.
 ## Settings > Online and developer
 
 The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**, **Online play**,
-**Download cover art**, **Show news**, **Cheats**, **Achievements** where it can run, and **Cheat database**. The
-page says "Turn on online features in Settings." Where RetroAchievements can run, it instead says
-"RetroAchievements stays off until you turn it on and agree to what is sent." When **Achievements** is on,
+**Local play**, **Download cover art**, **Show news**, **Cheats**, **Achievements** where it can run, and
+**Cheat database**. The page says "Turn on online features in Settings." Where RetroAchievements can run, it
+instead says "RetroAchievements stays off until you turn it on and agree to what is sent." When **Achievements** is on,
 the page shows the account row and skips the hint.
 
 | Switch or setting | Default | What it does |
@@ -58,21 +63,26 @@ turns every online feature off is proposed in #4959.
 ## Update check
 
 Built for v0.0.2: a way for users to check for updates and, when they choose, download and unpack the newer
-version. It works on Windows only for now; elsewhere the player says so and points to the release page. It
+version. Check and Download work on Windows and, through the system's libcurl, on Linux (Experimental until run
+on a real Linux desktop). Install works on Windows only for now: on Linux the page opens the folder with the
+checked archive. Elsewhere the player says so and points to the release page. It
 replaces the signed `updates.json` design this section held before: the update check is its own opt-in feature, and it uses GitHub, where the releases
 already are.
 
-- **Settings > Updates.** CHECK FOR UPDATES asks GitHub's public Releases API for this repository once
-  (`src/player/update_check.c`), anonymously. The page shows this version, the newest full release (from
-  v0.1.0 on, pre-releases such as Nightlies are skipped, and so is a version named with a date, such as
-  `0.1.1-20261225`), its date, the release page link and the first lines of its notes.
+- **Settings > Updates.** CHECK FOR UPDATES anonymously asks GitHub's public Releases API once for the
+  full release GitHub has selected as **Latest** (`releases/latest`, `src/player/update_check.c`).
+  Nightlies are published as pre-releases and stay out of that selection. The page shows this version,
+  that release (the player itself also skips a pre-release
+  and a version named with a date, such as `0.1.1-20261225`), its date, the release page link and the first
+  lines of its notes.
 - **Check at start** is a switch on that page, off by default (`check_updates_at_start` in `settings.json`).
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
 - **DOWNLOAD** and **INSTALL** are separate clicks. DOWNLOAD first checks the release's `.sha256` file
   against its two minisign signatures, `.sha256.minisig` (Ed25519) and the post-quantum `.sha256.minisig2`
   (SLH-DSA-SHA2-128s), made offline by the owner with the two update-signing keys
-  ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); both must hold. The Windows ZIP is
+  ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); both must hold. The release file for this system (the
+  Windows ZIP, or the Linux archive) is
   fetched only after that, and kept only if its SHA-256 matches the signed checksum file and GitHub's own
   digest of the asset; Install unpacks it into a new folder and tells the user how to start it. Nothing is
   replaced and nothing runs on its own.
@@ -231,7 +241,8 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   order, instead of failing. When the player closes, the request on its way is ended at once instead
   of waiting out the connection's timeouts; an unlock it carried stays in the queue for the next run.
 - **After a factory reset** the player writes no unlock queue before it closes, so the moved-aside data
-  folder is not made again. The token stays in Windows Credential Manager until the user signs out.
+  folder is not made again. The reset also deletes the token from Windows Credential Manager; when that
+  fails, the player says so.
 - **The queue belongs to one account.** It names that account by a tag, the MD5 of a fixed label and the
   account name in lower case: the name itself and the token are not in the file. Only that account's
   session sends the records. Signing out discards what is still waiting, also when it comes while a
@@ -297,7 +308,7 @@ Built for v0.1.0 (#4897). **Show news** is off by default and has its own switch
 - The first visit to **About** after turning Show news on or starting with it on starts one request.
   **Refresh** asks again. Turning the switch off clears the card and cancels any active fetch.
   The player keeps the feed in memory for the session.
-- The Windows HTTPS transport sends one GET to
+- The player's HTTPS transport (WinHTTP on Windows, the system's libcurl on Linux) sends one GET to
   `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json` with the fixed user agent
   `NakagawaRecomp/News`. The request has no body, cookie or identifier. GitHub sees your IP address as any
   web host does. The player refuses redirects.
@@ -356,9 +367,10 @@ The plan below is the later in-player report.
 Status: opt-in implementation ([#1139](https://github.com/Jstar269/nakagawa-recomp/issues/1139)),
 off by default (`online_play: false` in `settings.json`, `SR_ADHOC_ENABLED=0` in runtime). It is on only while
 `online_play_consent` names the server in `online_play_server`, which only the card's **TURN ON** writes; a file
-that says on without it is read as off. When off,
+that says on without it is read as off. With Online play and [Local play](#local-play) both off,
 zero host sockets open; lone-console `sceNetAdhocctl` follows PSP measurements and strictly online
-ad hoc imports stay named refusals (`0x80010086`).
+ad hoc imports stay named refusals (`0x80010086`). With Online play off and Local play on, those imports run,
+but only to the home-network room Local play's card names.
 
 A separate switch, **Online play** (**Settings > Online and developer > Online play**), lets games use
 the PSP's ad hoc multiplayer over the internet. It lets games reach other
@@ -418,10 +430,10 @@ default 10000).
     PSP-measured** (classified `derived-translated` from PPSSPP rev `3bc60270`) and logs once when first activated.
     The network dialog's ad hoc actions (`sceUtilityNetconf` connect, create and join, in `src/rt/hle_utility.c`)
     run that library on the online tier as PPSSPP's dialog does (`Core/Dialog/PSPNetconfDialog.cpp`, PPSSPP-derived,
-    not PSP-measured) and finish with result 0 once the console is in the group; with Online play off, or for an
-    access point action, the dialog is refused by name and finishes cancelled. Game Sharing is refused by name
-    whatever this switch says: its dialog finishes cancelled and `sceNetAdhocctlInit` with its system id (type 2)
-    stops the run, since it would send a program from the game disc to another console
+    not PSP-measured) and finish with result 0 once the console is in the group; with Online play and Local play
+    both off, or for an access point action, the dialog is refused by name and finishes cancelled. Game Sharing is
+    refused by name whatever either switch says: its dialog finishes cancelled and `sceNetAdhocctlInit` with its
+    system id (type 2) stops the run, since it would send a program from the game disc to another console
     ([#3365](https://github.com/Jstar269/nakagawa-recomp/issues/3365)).
     The ad hoc game-mode and discovery calls (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`) and a few HTTP and
     SSL calls (`sceHttpInit`, `sceHttpEnd`, `sceSslEnd` and others) are registered refusals: they return
@@ -434,9 +446,12 @@ default 10000).
     for deterministic two-console selftests, and `src/core/nk_adhoc_relay_client.c/.h` implements the non-blocking
     plain-TCP `aemu_postoffice` / PPSSPP relay client (`relay-client-selftest`).
   - **Config seam & tests:** the launcher always exports `SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`,
-    `SR_ADHOC_PORT_OFFSET` and `SR_ADHOC_OFF_FILE` (`src/core/nk_launch.c`), so an inherited value never turns
-    Online play on: with **Online play** on, `1`, the server, the user's **Port offset** and the turn-off marker
-    file; otherwise `0` and empty values. Offline selftests (`make hle-thread-selftest`, which
+    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE` and `SR_LOCAL_PLAY_HOST` (`src/core/nk_launch.c`), so an inherited
+    value never turns Online play or Local play on: with **Online play** on, `1`, the server, the user's
+    **Port offset** and the turn-off marker file; with **Local play** on, `1`, the room's address as the server,
+    the default port offset `10000` and the same marker file, and on the hosting device `SR_LOCAL_PLAY_HOST` with
+    that address and its subnet (`a.b.c.d/nn`); otherwise `0` and empty values.
+    Offline selftests (`make hle-thread-selftest`, which
     builds and runs the whole HLE suite; the built `hle_thread_selftest.exe --adhocctl` runs only its ad hoc cases)
     and local `127.0.0.1` loopback tests (`relay-client-selftest`, `test_adhoc_online_real_tcp_loopback_e2e`,
     `test_adhoc_online_all_39_handlers_real_tcp`) cover the full stack without touching the internet.
@@ -506,6 +521,10 @@ client already speaks, so the same client serves Local play and Online play.
 - **Launch.** The launcher exports `SR_LOCAL_PLAY_HOST` (`a.b.c.d/nn`) beside `SR_ADHOC_ENABLED=1` and
   `SR_ADHOC_SERVER` (that address), empty unless this launch hosts; the runtime hosts only when the two name the
   same address. `network_mode` stays `"offline"`.
+- **Android 17.** For an app that targets Android 17, as the Android app does, Android blocks connections to the
+  home network until the player allows Nearby devices. **TURN ON** asks for it, with one sentence why; refused,
+  Local play stays on and its row says it can't connect until Nearby devices is allowed
+  ([Permissions](ANDROID_DEVELOPMENT.md#permissions-5103), [#5103](https://github.com/Jstar269/nakagawa-recomp/issues/5103)).
 
 ## Testing online features
 
@@ -558,7 +577,11 @@ client already speaks, so the same client serves Local play and Online play.
 2. A small HTTPS client behind a host allowlist. **Built** on Windows: the WinHTTP transport the build-tool download
    uses (`src/player/package_builder.c`) takes each caller's own allowed hosts and serves the update check, cover
    art, RetroAchievements, the Online play server list, the cheat database and news. Their tests use fake transports or a fake server.
-   Not built: a backend for other systems, where the player has no HTTPS transport.
+   **Built** on Linux (Experimental, #5102): the same file reaches the system's libcurl, loaded at run time, through
+   the same redirect rule and host lists; it sends GET only, so it serves the update check and download, cover art,
+   the Online play server list, the cheat database and news, and RetroAchievements stays on Windows. Its tests give
+   it a libcurl of their own and send nothing. Not built: Android's client, which plugs into the same rule
+   (`package_http_open_following`).
 3. Update check. **Built** as its own opt-in feature on GitHub's Releases API, with a SHA-256 check of the
    download ([Update check](#update-check)); tests: `tests/native/test_update_check.c` and
    `tests/native/test_player_ui.py`, on recorded and synthetic answers, never the internet.

@@ -6,6 +6,9 @@
 #define _CRT_RAND_S /* rand_s, for nk_platform_random_bytes */
 
 #include "nk_platform.h"
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#include "nk_launch.h"
+#endif
 #include "nk_data_migrate.h"
 #include "nk_shared_helpers.h"
 #include "nk_types.h"
@@ -658,8 +661,28 @@ bool nk_platform_random_bytes(void *out, size_t n) {
     return true;
 }
 
+/* FlushFileBuffers answers one of these when the file system has no flush for a directory,
+   as fsync answers EINVAL on POSIX. Any other error is a flush that failed. */
+static bool win32_directory_flush_unsupported(DWORD error) {
+    return error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED ||
+           error == ERROR_INVALID_PARAMETER;
+}
+
 bool nk_platform_sync_dir(const char *dir) {
-    return nk_platform_dir_exists(dir);
+    WCHAR wdir[32768];
+    if (!dir || !*dir || !utf8_to_wide(dir, wdir, sizeof(wdir) / sizeof(wdir[0]))) return false;
+    /* The directory handle needs write access for FlushFileBuffers. */
+    HANDLE handle = CreateFileW(wdir, FILE_ADD_FILE | FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    bool synced = GetFileInformationByHandle(handle, &info) &&
+                  (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                  (FlushFileBuffers(handle) != 0 ||
+                   win32_directory_flush_unsupported(GetLastError()));
+    CloseHandle(handle);
+    return synced;
 }
 
 /* Stops a card reader with no card raising a system dialog while the calling thread works on
@@ -1296,12 +1319,19 @@ bool nk_platform_file_lock_probe_existing(const char *path, NkFileLockFailure *f
     if (!path || !*path || !utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
         return false;
     }
-    /* OPEN_EXISTING: a name that is gone is not a lock that was let go, and nothing is
-       created here. */
+    /* Inspect the opened entry itself. A missing name or a reparse point cannot
+       confirm that this build lock is free. */
     HANDLE handle = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                                OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (handle == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+        GetFileType(handle) != FILE_TYPE_DISK) {
+        CloseHandle(handle);
+        return false;
+    }
     OVERLAPPED at_zero;
     memset(&at_zero, 0, sizeof(at_zero));
     if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
@@ -2142,14 +2172,22 @@ bool nk_platform_describe_os_error(int os_error, char *out, size_t out_size) {
 bool nk_platform_spawn_tool(const char *executable_path, const char * const *argv,
                             const char * const *envp, const char *working_directory,
                             const char *output_log_path, NkProcessHandle *out_process) {
-    return nk_platform_spawn_process(executable_path, argv, envp, working_directory,
-                                     output_log_path, out_process);
+    return nk_platform_spawn_tool_at_priority(executable_path, argv, envp, working_directory,
+                                              output_log_path, NK_PROCESS_PRIORITY_NORMAL,
+                                              out_process);
 }
 
 bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char * const *argv,
                                         const char * const *envp, const char *working_directory,
                                         const char *output_log_path, NkProcessPriority priority,
                                         NkProcessHandle *out_process) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
+        memset(out_process, 0, sizeof(*out_process));
+        out_process->spawn_error = ERROR_ACCESS_DENIED;
+        return false;
+    }
+#endif
     return nk_platform_spawn_process_at_priority(executable_path, argv, envp, working_directory,
                                                  output_log_path, priority, out_process);
 }
@@ -2504,6 +2542,13 @@ const char *nk_platform_android_package_inbox(void) {
 
 NkHostKind nk_platform_host_kind(void) {
     return NK_HOST_WINDOWS;
+}
+
+NkDeviceForm nk_platform_device_form(void) {
+    /* Windows handhelds report themselves only through SMBIOS strings this backend does not
+       read yet (#5109); the rule then calls the machine a desktop, today's behaviour. */
+    NkDeviceFacts facts = {NK_HOST_WINDOWS, NULL, NULL, getenv("SteamDeck"), NULL};
+    return (NkDeviceForm)nk_device_form_from(&facts);
 }
 
 bool nk_platform_is_path_separator(char c) {

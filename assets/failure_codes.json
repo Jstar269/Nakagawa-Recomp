@@ -297,12 +297,6 @@
         "player"
       ]
     },
-    "PBP_ENCRYPTED_EXECUTABLE_UNSUPPORTED": {
-      "stage": "inspect",
-      "in": [
-        "player"
-      ]
-    },
     "PBP_PACKAGE_UNSUPPORTED": {
       "stage": "inspect",
       "in": [
@@ -1720,6 +1714,12 @@
         "player"
       ]
     },
+    "DISC_PICKER_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "DISK_FULL": {
       "stage": "host",
       "in": [
@@ -2220,6 +2220,12 @@
         "player"
       ]
     },
+    "UPDATE_TRANSPORT_MISSING": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "UPDATE_UNPACK_FAILED": {
       "stage": "host",
       "in": [
@@ -2441,7 +2447,8 @@
     "ANALYSIS_FAILED": "never emitted",
     "ANALYZER_FAILURE_UNCLASSIFIED": "replaced by named analyze-stage codes and ANALYZER_INTERNAL_ERROR",
     "ANALYZER_VARIABLE_IMPORTS_UNSUPPORTED": "variable imports are linked at run time (#308)",
-    "HASH_UNAVAILABLE": "a download's SHA-256 is the project's own, which cannot fail to start (#5102)"
+    "HASH_UNAVAILABLE": "a download's SHA-256 is the project's own, which cannot fail to start (#5102)",
+    "PBP_ENCRYPTED_EXECUTABLE_UNSUPPORTED": "an encrypted program in a package is decrypted; one that can't be stops with the decryption result's code (#5125)"
   },
   "stop_boundaries": {
     "names": {

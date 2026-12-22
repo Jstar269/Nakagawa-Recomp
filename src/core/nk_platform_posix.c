@@ -18,6 +18,9 @@
 #define _FILE_OFFSET_BITS 64
 
 #include "nk_platform.h"
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#include "nk_launch.h"
+#endif
 #include "nk_data_migrate.h"
 #include "nk_types.h"
 #include <errno.h>
@@ -1747,14 +1750,22 @@ bool nk_platform_spawn_process_at_priority(const char *executable_path, const ch
 bool nk_platform_spawn_tool(const char *executable_path, const char * const *argv,
                             const char * const *envp, const char *working_directory,
                             const char *output_log_path, NkProcessHandle *out_process) {
-    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, -1, out_process);
+    return nk_platform_spawn_tool_at_priority(executable_path, argv, envp, working_directory,
+                                              output_log_path, NK_PROCESS_PRIORITY_NORMAL,
+                                              out_process);
 }
 
 bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char * const *argv,
                                         const char * const *envp, const char *working_directory,
                                         const char *output_log_path, NkProcessPriority priority,
                                         NkProcessHandle *out_process) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
+        memset(out_process, 0, sizeof(*out_process));
+        out_process->spawn_error = EACCES;
+        return false;
+    }
+#endif
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
                              priority, -1, out_process);
 }
@@ -1850,6 +1861,12 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
                                         NkProcessHandle *out_process) {
     if (!executable_path || !out_process) return false;
     memset(out_process, 0, sizeof(*out_process));
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (!nk_launch_test_spawn_allowed(executable_path)) {
+        out_process->spawn_error = EACCES;
+        return false;
+    }
+#endif
     char tool_dir[NK_MAX_PATH];
     if (!nk_platform_get_tool_dir(tool_dir, sizeof(tool_dir)) ||
         !nk_platform_path_is_tool_in_dir(tool_dir, executable_path)) {
@@ -2500,6 +2517,32 @@ bool nk_platform_can_front_process_windows(void) {
     /* X11 and Wayland leave focus to the window manager, which gives a new game window
        focus itself; no POSIX backend raises another process's window. */
     return false;
+}
+
+/* The first line of a small /sys file, or "" (#5109). */
+static const char *device_sys_line(const char *path, char *out, size_t size) {
+    out[0] = '\0';
+    FILE *file = fopen(path, "rb");
+    if (!file) return out;
+    if (!fgets(out, (int)size, file)) out[0] = '\0';
+    fclose(file);
+    return out;
+}
+
+NkDeviceForm nk_platform_device_form(void) {
+    static int form = -1;
+    if (form < 0) {
+        char vendor[64], product[64];
+        NkDeviceFacts facts = {
+            nk_platform_host_kind(),
+            device_sys_line("/sys/devices/virtual/dmi/id/board_vendor", vendor, sizeof(vendor)),
+            device_sys_line("/sys/devices/virtual/dmi/id/product_name", product, sizeof(product)),
+            getenv("SteamDeck"),
+            getenv("NK_ANDROID_DEVICE_FORM"),
+        };
+        form = nk_device_form_from(&facts);
+    }
+    return (NkDeviceForm)form;
 }
 
 NkHostKind nk_platform_host_kind(void) {

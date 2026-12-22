@@ -548,8 +548,13 @@ typedef enum {
 typedef void (*NkLaunchRunLogCheckpointFn)(NkLaunchRunLogPoint point, const char *staged_path,
                                            void *ctx);
 void nk_launch_test_set_run_log_checkpoint(NkLaunchRunLogCheckpointFn fn, void *ctx);
-/* While true, every look-up of the staging file's volume and file number fails (reads 0). */
-void nk_launch_test_set_run_log_identity_unreadable(bool unreadable);
+/* Bit 0 fails the next identity read, bit 1 fails the following read. */
+void nk_launch_test_fail_run_log_identity_reads(unsigned mask);
+#endif
+
+#if defined(NK_LAUNCH_TEST_SEAMS) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Treat the selected absolute path as the root of a volume in the next launch. */
+void nk_launch_test_set_memstick_volume_root(const char *path);
 #endif
 
 /* The card for a program the OS refused to start because a security product or
@@ -580,6 +585,18 @@ bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out
 /* Test builds only: 0 stands for a platform whose game cannot hold the stick's lock
    (nk_platform_title_holds_launch_lock false), 1 for one that can, -1 asks the platform. */
 void nk_launch_test_set_title_holds_lock(int holds);
+#endif
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test seam (the player-state test build only): fn sees the program's path just before
+ * nk_launch_start creates the game's process. False refuses it: no process is created, and the
+ * start fails with NK_ERROR_PROCESS_SPAWN. That test's fixture packages hold placeholder bytes,
+ * not a program, and Windows answers each one it is asked to start with a dialog that blocks the
+ * run (#4854). NULL turns it off. */
+typedef bool (*NkLaunchSpawnGuardFn)(const char *executable_path, void *ctx);
+void nk_launch_test_set_spawn_guard(NkLaunchSpawnGuardFn fn, void *ctx);
+/* The platform tool spawners also consult the same player-state test guard. */
+bool nk_launch_test_spawn_allowed(const char *executable_path);
 #endif
 
 #ifdef __cplusplus

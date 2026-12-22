@@ -166,7 +166,7 @@ below are the ones this was built and tested with.
 
 - Android SDK with platform `android-37.2`, build-tools 37.0.0, platform-tools, CMake 4.1.2 and
   NDK 30.0.16248370 (`android sdk install` from cmdline-tools 23, or the SDK manager).
-- Gradle 9.9.3 (`android/gradle/wrapper/gradle-wrapper.properties` pins it; run
+- Gradle 9.9.4 (`android/gradle/wrapper/gradle-wrapper.properties` pins it; run
   `gradle -p android wrapper` once to create a local `gradlew`, which stays untracked).
   The root build script pins Android Gradle plugin 9.5.3 and its built-in Kotlin support to
   Kotlin Gradle plugin 2.5.0. The dependency constraints cover AGP's transitive tools
@@ -288,9 +288,9 @@ Without the three variables it reports `NOT_RUN` as a skip.
 
 ### The release APK
 
-A release carries the launcher-only APK for arm64-v8a
-([#4004](https://github.com/Jstar269/Nakagawa-Recomp/issues/4004)). Build it from a clean checkout
-of the release's commit, without `nk.demos`, `nk.titles` or `nk.toolchain`:
+A release that ships Android carries the launcher-only APK for arm64-v8a
+([#4004](https://github.com/Jstar269/Nakagawa-Recomp/issues/4004)); no published release has carried one yet.
+Build it from a clean checkout of the release's commit, without `nk.demos`, `nk.titles` or `nk.toolchain`:
 
 ```bash
 gradle -p android assembleRelease -Pnk.abis=arm64-v8a
@@ -1068,8 +1068,20 @@ system answered once per change (the `nakagawa-title` lines of the capture above
 With `SR_PERF=1` the `PERF_PACING` line (see [`DEBUGGING.md`](DEBUGGING.md)) carries the present's
 acquire, fence and queue time, the VBLANK waits that had a VBLANK owed first, and the core the game
 thread was on. A debug build starts a title with it by `--esa env "SR_PERF=1"` as under
-[Run in the emulator](#run-in-the-emulator). Both requests are measured, not yet proven to help:
-nothing here says a match is smoother.
+[Run in the emulator](#run-in-the-emulator). A title started from the app gets the counters while a
+file named `perf-counters` is in the app's data folder (#5088). They are off by default. They go to
+the system log under `nakagawa-title` and to the title's run log, which the launcher keeps as
+`files/Nakagawa/logs/game-<DISC_ID>-last.txt` once the run has ended. A line that begins
+`nk_android_title: performance counters on (SR_PERF=1)` says that the file turned them on. A debug
+build lets `adb` create and remove the file:
+
+```bash
+adb shell run-as io.github.jstar269.nakagawa touch files/Nakagawa/perf-counters
+adb shell run-as io.github.jstar269.nakagawa rm files/Nakagawa/perf-counters
+```
+
+A launch that gives `SR_PERF` a number, `--esa env "SR_PERF=0"` included, keeps its own value. Both
+requests are measured, not yet proven to help: nothing here says a match is smoother.
 
 ## Native tests on a device
 
@@ -1117,7 +1129,7 @@ skipped.
 ## On-device toolchain
 
 To compile a title's generated C on the device, the APK can carry a C toolchain: clang and lld
-21.1.8, GNU make 4.4.1, CPython 3.15.2 and a sysroot for `aarch64-linux-android29`. None of it comes
+23.1.8, GNU make 4.4.1, CPython 3.15.3 and a sysroot for `aarch64-linux-android29`. None of it comes
 from the NDK. `tools/android_toolchain.py` builds clang, lld, the runtimes, the sysroot and make
 from pinned sources, and stages the official CPython Android release unchanged
 ([`android/toolchain/PROVENANCE.md`](../android/toolchain/PROVENANCE.md) has every pin and licence).
@@ -1130,10 +1142,10 @@ section covers building it and putting it in the APK.
    UCRT64's `bin` on `PATH`:
 
    ```bash
-   python -I tools/android_toolchain.py --llvm-tarball <dl>/llvm-project-21.1.8.src.tar.xz \
+   python -I tools/android_toolchain.py --llvm-tarball <dl>/llvm-project-23.1.8.src.tar.xz \
      --bionic <bionic clone> --extra <pinned files> \
      --make-tarball <dl>/make-4.4.1.tar.gz \
-     --python-tarball <dl>/python-3.15.2-aarch64-linux-android.tar.gz \
+     --python-tarball <dl>/python-3.15.3-aarch64-linux-android.tar.gz \
      --sh C:/msys64/usr/bin/sh.exe --cmake <sdk>/cmake/4.1.2/bin/cmake.exe \
      --ninja <sdk>/cmake/4.1.2/bin/ninja.exe --work <scratch>/tc-work --out <scratch>/tc-out --jobs 3
    ```
@@ -1244,6 +1256,57 @@ already in progress, so closing the launcher detaches a worker still in such a c
 `DISC_IMPORT_FAILED` in the player log. If the provider returns, the worker rolls back its
 pending disc copy. If the process exits first, the next startup recovers it. A provider still
 holding the import lock can refuse another disc import until its call returns or the process exits.
+
+## Permissions (#5103)
+
+The app asks Android for a permission at the moment the feature that needs it starts, says why in one sentence
+first, and keeps working when the answer is no
+([#5103](https://github.com/Jstar269/nakagawa-recomp/issues/5103)). It asks for no all-files storage access (the
+system file picker needs none), no location and no Wi-Fi scanning. `tools.test_android_build.AndroidPermissionTests`
+checks the list below, where each one is asked for, and what a refusal leaves working.
+
+| Permission | What uses it | When Android asks | If it is refused |
+| --- | --- | --- | --- |
+| `INTERNET` | Online play and the update check ([above](#online-play-experimental)) | Never: granted at install | Not applicable |
+| `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `WAKE_LOCK` | `BuildService`, while a package build runs on the device | Never: granted at install | Not applicable |
+| `POST_NOTIFICATIONS` | `BuildService`'s notification: the game's title and the build's percent | Android 13 and later, when a build on the device starts (not on its later progress) | The build runs as before; Android lists the service in its task manager instead of showing the notification |
+| `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title` | Android 17 and later, at Local play's **TURN ON** | Local play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed |
+
+The sentence and Android's prompt come together: **Continue** shows the prompt, **Not now** shows nothing. One
+sentence shows at a time, and **Not now** (or closing the sentence) holds until the app is started again
+(`LauncherActivity.showsSentence`). After that, the launcher shows the sentence again only while Android would still
+show its prompt: after a second refusal Android answers no by itself, and the app does not ask again
+(`LauncherActivity.shouldAsk`). The answer is changed in Android's settings for the app.
+
+**A build on the device.** The build is a child process of the launcher's process (`nk_platform_spawn_tool`). With
+the screen off or another app in front, Android may freeze or end that process, and the processor sleeps. While a
+build runs, `BuildService` keeps it going: a foreground service of type `dataSync`, whose uses Android lists
+include local file processing, holding a partial wake lock. The player tells it when a build starts, moves and
+ends (`player_host_build_state`, from `package_builder_host_state` in the frame loop, only when something changed).
+While the launcher is paused, SDL's thread waits and the notification keeps the last percent it was given, so the
+service also reads the build process's `/proc/<id>/stat` every 5 seconds and ends, with a "The build has ended"
+notification, once that process has exited. Android 15 and later give a `dataSync` service 6 hours in 24 while
+the app is in the background; the count starts again when Nakagawa comes to the front, and at the limit the
+service stops and the build goes on as an ordinary background process. On `main` the player refuses a package
+build on Android (`title_page_can_build_here`), so nothing starts the service until the on-device build of
+[#4900](https://github.com/Jstar269/nakagawa-recomp/issues/4900) offers one.
+
+**Local play.** Local play opens plain TCP sockets by IPv4 address on the home network: the host binds the
+address its card names (`src/core/nk_adhoc_lan_host.c`) and the others connect to it by that address. It uses no
+Wi-Fi API, scan, broadcast or multicast. So it needs no `NEARBY_WIFI_DEVICES`, which Android requires only for
+Wi-Fi APIs such as a local hotspot, Wi-Fi Direct, Wi-Fi Aware and scans, no `CHANGE_WIFI_MULTICAST_STATE`, and no
+location. On Android 11 to 16, `INTERNET` covers it. Android 17 adds
+[local network protection](https://developer.android.com/privacy-and-security/local-network-permission): for an
+app that targets API 37, as this one does, every TCP and UDP connection to a private, link-local or CGNAT address
+over Wi-Fi or Ethernet, native sockets included, fails (a TCP connect times out) unless the user allows
+`ACCESS_LOCAL_NETWORK`, in the Nearby devices group. The permission is the whole app's, so the prompt the launcher
+shows at **TURN ON** also covers the game in `:title`. A player who already allowed another Nearby devices
+permission is not asked again. An Online play relay on a home-network address is blocked the same way; the app
+asks only at Local play's **TURN ON**.
+
+The update check's install permission (`REQUEST_INSTALL_PACKAGES`, asked for only when the player presses
+Install) is part of [#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102). Network state, vibration and
+Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet.
 
 ## What the device and the stores read
 

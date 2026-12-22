@@ -53,6 +53,11 @@ Codex wrote the C implementation and its project-specific interface, staging and
     and the keyvault rows 0x38, 0x39 and 0x63 (`kirk.keyvault.56/57/99`) the DRM BB MAC and cipher use (added
     2026-10-27 for PSN UMD images, phase 2). The disc PGD reader also uses `dnas_key1A90` as
     `amctrl.dnas_key1A90` for the flag-2 header MAC.
+- Added 2026-12-20 ([#5126](https://github.com/Jstar269/nakagawa-recomp/issues/5126)), values unchanged: from PPSSPP
+  `v2.0` (`30ac244e064748164c2ea4a135a597761aa1ab63`), `ext/libkirk/kirk_engine.c` (SHA-256
+  `0e3a7086b21770e7c27435c7353302d3b465a7becbc6e762a165c13afe83e130`), KIRK-ENGINE, GPL-3.0-or-later: `kirk16_key`, as
+  `kirk.cmd16.key`, and keyvault row 0x3A, as `kirk.keyvault.58`. The DRM BB MAC and cipher of type 2 use them with the
+  user's own Fuse ID. The table holds no console value, and the KeyStore refuses a built-in `console.` entry.
 - Licence: the file is GPL-3.0-or-later, which both upstream licences permit; both copyright notices are kept in its
   header.
 - LOCAL DELTA: the values and array names are unchanged. The file is C data in one table; a tag that appears in both
@@ -87,7 +92,8 @@ Codex wrote the C implementation and its project-specific interface, staging and
     `dnas_key1AA0`. Disc PGD uses only flag 2, and so does PSP-EDAT data (#5124), whose version key
     comes from the file's own MAC_70: neither needs these values, and none was added for it.
   - every KIRK value no game recipe uses: curve 2, the signing key `kirk16_key`, and the keyvault rows no included
-    recipe names (among them `0x4E`, the updater's, and `0x52`, the Media Engine image's).
+    recipe names (among them `0x4E`, the updater's, and `0x52`, the Media Engine image's). Since 2026-12-20,
+    `kirk16_key` and row 0x3A are carried for console-bound DRM BB (#5126, above).
 - Regenerating: the table is a mechanical extraction of the two pinned files under the rules above. A refresh pins a new
   revision here, records both SHA-256 values, and keeps the exclusions.
 
@@ -113,6 +119,12 @@ Codex wrote the C implementation and its project-specific interface, staging and
   what they write. Each file header records its change.
 - LOCAL DELTA, 2026-11-19: `nk_psp_kirk.c`'s CMD10 refuses an input shorter than the 0x90-byte CMD1 header with
   `KIRK_INVALID_SIZE` before it reads the mode or any other header field (it read them past a short input first).
+- LOCAL DELTA, 2026-12-20 ([#5126](https://github.com/Jstar269/nakagawa-recomp/issues/5126)), `derived-translated`:
+  `nk_psp_kirk.c/.h` add `kirk5` and `kirk8`, raw passes under the per-console key of KIRK commands 5 and 8. The key
+  comes from the user's own Fuse ID (KeyStore entry `console.fuse_id`) and `kirk.cmd16.key`, adapted from
+  `kirk_individual_key` (seed 1) in PPSSPP `v2.0`'s `ext/libkirk/kirk_engine.c` (hash above), which cites psdevwiki's
+  Kirk page and uofw's KIRK ROM notes. Without the user's Fuse ID they refuse as `CONTEXT_REQUIRED`; the dispatch
+  still does not take commands 5 and 8. PPSSPP-derived, not PSP-measured.
 - Licence note: a GPL-3.0-only file can be combined with the project's GPL-3.0-or-later files; the player and
   `nk_decrypt`, which link them, are conveyed under the GNU GPL version 3 (`NOTICE.md`).
 
@@ -127,11 +139,14 @@ it; the phase-1 disc route then runs unchanged.
   `ec416616fcf8facf305e4969376ab15a933a4290915b5913d8ceef1cf0450c91`) and `ext/libkirk/amctrl.h` (SHA-256
   `c2f4d9f24d86f9a6f5157de03a01707efee20d29d89edd68dbd2edbea2886d90`), "written by tpu". The upstream files carry no
   licence notice; PPSSPP ships them under its GPL-2.0-or-later licence beside KIRK-ENGINE (GPL-3.0-or-later), and the
-  port is GPL-3.0-or-later. LOCAL DELTA: the MAC (types 1 and 3) and cipher (type 1, decrypt) subset only
+  port is GPL-3.0-or-later. LOCAL DELTA: the MAC (types 1, 2 and 3) and cipher (types 1 and 2, decrypt) subset only
   (`sceDrmBBMacInit/Update/Final`, `bbmac_getkey`, `sceDrmBBCipherInit/Update/Final`); the KIRK passes go through
   the engine's `kirk4`/`kirk7` and the constants come from the KeyStore, so a missing one fails closed by name; the
   fuse-ID types (MAC type 2, cipher type 2, KIRK commands 5 and 8) fail `CONTEXT_REQUIRED` instead of running with a
-  default fuse ID; local bounded buffers; a cipher run that is not a multiple of 16 derives its last keystream block in
+  default fuse ID, and since 2026-12-20 ([#5126](https://github.com/Jstar269/nakagawa-recomp/issues/5126)) run when
+  the KeyStore holds the user's own Fuse ID, as PPSSPP `v2.0`'s `ext/libkirk/amctrl.c` (SHA-256
+  `99d1fd3f77f3dea4ae18c2c0e6c1d513984524c619da3bad9f3905e5465946cf`) does: row 0x3A for the MAC and `kirk5`/`kirk8`
+  for the console's own key; local bounded buffers; a cipher run that is not a multiple of 16 derives its last keystream block in
   full; a MAC update that leaves only the previous full pad block chains it instead of dropping it; since 2026-11-18
   the cipher's counter base is derived once per `sceDrmBBCipherInit` instead of once per 2 KiB chunk. Not ported:
   `sceNpDrmGetFixedKey` and the encrypt direction. The disc reader adds `sceDrmBBMacFinal2` for
@@ -283,7 +298,7 @@ expect of each code form follows PPSSPP's reading of it.
 
 The transport seam of the PSP's ad hoc services, its in-process loopback medium, the relay wire
 codec, the opt-in plain-TCP relay client, and Local play's LAN host (#4085). Only
-`nk_adhoc_relay_client.c` (when the user opts in via **Online play** / `SR_ADHOC_ENABLED=1`) and
+`nk_adhoc_relay_client.c` (when the user opts in via **Online play** or **Local play** / `SR_ADHOC_ENABLED=1`) and
 `nk_adhoc_lan_host.c` (when the user hosts with **Local play**) open host sockets.
 
 - Upstream for the medium's lobby and relay transport: PPSSPP, `https://github.com/hrydgard/ppsspp`, revision
