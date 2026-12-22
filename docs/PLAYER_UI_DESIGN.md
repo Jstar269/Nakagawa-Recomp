@@ -557,6 +557,10 @@ draws the whole card inside the page's visible area, with the page at rest and n
 it, a card that passes through the view for one frame, a dialog over the page, a minimised window or a frame SDL
 refused to present does not use it up.
 
+A game whose recorded rating is WON'T BOOT that can be built on this device has one sentence in `BODY_S` `warning`
+right above the action row: "You can build this game, but it may not start up yet." A game nobody has rated, an
+untested one included, has no such line. Building stays possible (#5355).
+
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
 for a game with Ace, then SAVES (the

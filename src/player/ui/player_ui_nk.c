@@ -216,6 +216,9 @@ struct PlayerUiNk {
     int build_built;
     int build_checking;
     int build_details;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    bool test_no_start_note; /* the title page drawn last had a recorded does-not-start (#5355) */
+#endif
     /* The build card's scrolling, kept for the build whose session_generation is
        build_scroll_session: a new build starts it again. */
     PlayerUiBuildScroll build_scroll;
@@ -2942,6 +2945,16 @@ const PlayerUiTitle *player_ui_nk_test_title(const PlayerUiNk *player, size_t in
 
 int player_ui_nk_test_route(const PlayerUiNk *player) {
     return player != NULL ? (int)nk_ui_router_current(player->router) : 0;
+}
+
+bool player_ui_nk_test_no_start_note(const PlayerUiNk *player) {
+    bool note = false;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    note = player != NULL && player->test_no_start_note;
+#else
+    (void)player;
+#endif
+    return note;
 }
 
 int player_ui_nk_test_build_built(const PlayerUiNk *player) {
@@ -6171,6 +6184,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             if (getenv("NK_UI_TEST_ANDROID_TITLE")) model.host = NK_HOST_ANDROID;
 #endif
             model.title = &player->titles[index];
+            {
+                const PlayerUiCompatibilityRecord *record = player_ui_compatibility_record(game);
+                model.recorded_no_start =
+                    record != NULL && player_ui_record_tier(record) == PLAYER_UI_TIER_WONT_BOOT;
+            }
             if (!can_build &&
                 player_app_cached_runtime_package_status(app, game) == NK_RUNTIME_PACKAGE_MISSING &&
                 model.title->package_state == PLAYER_UI_PACKAGE_MISSING)
@@ -6383,6 +6401,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     player->title_primary_refocus = false;
                 }
             }
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            player->test_no_start_note = model.recorded_no_start;
+#endif
             action = player_ui_screen_title(player->ui, &model);
             /* The package worker checks the newly selected variant. Never build
                on an empty cache, a failed check, a different card or a later visit. */
