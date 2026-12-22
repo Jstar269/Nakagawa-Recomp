@@ -986,7 +986,8 @@ class TestReleaseBaseline(_FlipFixture):
         self.arm: dict[str, Any] = {
             "game": "Synthetic Tennis", "disc": "TEST-00001 1.01", "mode": "Authentic", "route": "three points",
             "package": "package", "pad": "planned.route", "arguments": ["--root", "{run}/memstick", "{package}"],
-            "window": [2, 5], "exit_at_vblank": 900, "env": {"SR_WINDOW_HIDDEN": "1", "SR_DATAROOT": "{run}/memstick"},
+            "window": [2, 5], "exit_at_vblank": 900, "env": {"SR_WINDOW_HIDDEN": "1", "SR_DATAROOT": "{run}/memstick",
+                                                             "SR_BOOT_PATH": "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN"},
             "timeout_seconds": 60, "seed": "seed",
         }
         self.plan: dict[str, Any] = {
@@ -996,8 +997,10 @@ class TestReleaseBaseline(_FlipFixture):
         # One entry per launch: the changes to that run. The first launch is the unmeasured warm-up.
         self.script: list[dict[str, Any]] = []
 
-    def fake_run(self, command: list[str], cwd: Path, env: dict[str, str], timeout: int) -> dict[str, Any]:
+    def fake_run(self, command: list[str], package: Path, env: dict[str, str], timeout: int,
+                 cwd: Path) -> dict[str, Any]:
         self.launches.append((command, env))
+        self.assertEqual(package, self.package.resolve())
         # Every run starts from the seed, not from what the last one left.
         self.assertEqual((cwd / "memstick" / "save").read_text(encoding="utf-8"), "start")
         (cwd / "memstick" / "save").write_text("played", encoding="utf-8")
@@ -1073,7 +1076,8 @@ class TestReleaseBaseline(_FlipFixture):
             "SR_PERF": "1", "SR_PRESENT_TRACE": "1", "SR_PERF_JSON": str(Path(run) / "perf.json"),
             "SR_PERF_FRAMES": str(Path(run) / "frames.csv"), "SR_PERF_WINDOWS": "2-5",
             "SR_PADSCRIPT": str(self.route.resolve()), "SR_EXIT_AT_VBLANK": "900", "SR_NOVBPACE": "0",
-            "SR_EXPERIMENTAL_60HZ": "0", "SR_ACE": "off", "SR_WINDOW_HIDDEN": "1", "SR_DATAROOT": f"{run}/memstick"})
+            "SR_EXPERIMENTAL_60HZ": "0", "SR_ACE": "off", "SR_WINDOW_HIDDEN": "1", "SR_DATAROOT": f"{run}/memstick",
+            "SR_BOOT_PATH": "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN"})
 
     def test_every_invalid_run_is_refused_by_name(self) -> None:
         good = self.good_lines
@@ -1150,14 +1154,15 @@ class TestReleaseBaseline(_FlipFixture):
         self.assertEqual((env["SR_EXPERIMENTAL_60HZ"], env["SR_ACE"]), ("1", line))
 
     def test_the_row_states_what_the_run_recorded(self) -> None:
-        self.arm["env"].update(SR_VSYNC="0", SR_PRESENT_SCALING="bilinear")
+        self.arm["env"].update(SR_VSYNC="0", SR_PADSCRIPT_READ_BUDGET="6700", SR_PRESENT_SCALING="bilinear")
         self.good_lines[1] = ("sdl3vk: swapchain created: present mode MAILBOX (VSync off; the surface offers MAILBOX, "
                               "which does not tear); surface offers FIFO MAILBOX")
         self.good_lines.pop(3)  # A scale of 1 has no line.
         status, out, err = self.job()
         self.assertEqual(status, 0, err)
-        self.assertIn("renderer gpu at 1x; present mode MAILBOX, VSync requested off; SR_PRESENT_SCALING=bilinear; "
-                      "SR_VSYNC=0; SR_WINDOW_HIDDEN=1 |", out)
+        self.assertIn("renderer gpu at 1x; present mode MAILBOX, VSync requested off; "
+                      "SR_PADSCRIPT_READ_BUDGET=6700; SR_PRESENT_SCALING=bilinear; SR_VSYNC=0; "
+                      "SR_WINDOW_HIDDEN=1 |", out)
         self.assertNotIn("memstick", out)
         self.facts["driver"] = ""
         self.refuses("SETTINGS_UNKNOWN", {})
@@ -1334,7 +1339,7 @@ class TestReleaseBaseline(_FlipFixture):
               mock.patch.object(perf_attribution, "_host_cpu", lambda: (6 * clock["now"], 10 * clock["now"])),
               mock.patch.object(perf_attribution, "_process_cpu", lambda process: 5.8 * clock["now"]),
               mock.patch.object(perf_attribution.time, "perf_counter_ns", lambda: int(clock["now"] * 5e9))):
-            samples = perf_attribution._run_measured(["player"], self.root, {}, 60)["samples"]
+            samples = perf_attribution._run_measured(["player"], self.root, {}, 60, self.root)["samples"]
         self.assertEqual([round(load, 6) for _, _, load in samples], [2.0, 2.0, 2.0])
 
     @unittest.skipUnless(sys.platform == "win32", "the release baseline reads the PC from Windows")
@@ -1349,7 +1354,7 @@ class TestReleaseBaseline(_FlipFixture):
         with mock.patch.object(perf_attribution, "BASELINE_SAMPLE_SECONDS", 0.2):
             run = perf_attribution._run_measured(
                 [sys.executable, "-c", "import sys, time; time.sleep(0.7); print('x', file=sys.stderr); sys.exit(3)"],
-                self.root, dict(os.environ), 60)
+                self.root, dict(os.environ), 60, self.root)
             self.assertEqual((run["exit_code"], run["timed_out"]), (3, False))
             self.assertEqual((self.root / "stderr.log").read_text(encoding="utf-8"), "x\n")
             self.assertGreaterEqual(run["elapsed_ns"], 700_000_000)
@@ -1362,7 +1367,7 @@ class TestReleaseBaseline(_FlipFixture):
             else:
                 self.assertEqual(samples, [])  # Not measured, so a run there is refused.
             run = perf_attribution._run_measured([sys.executable, "-c", "import time; time.sleep(60)"],
-                                                 self.root, dict(os.environ), 1)
+                                                 self.root, dict(os.environ), 1, self.root)
         self.assertTrue(run["timed_out"])
         self.assertNotEqual(run["exit_code"], 0)
         self.assertLess(run["elapsed_ns"], 30_000_000_000)

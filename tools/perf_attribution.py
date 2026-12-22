@@ -1105,7 +1105,7 @@ BASELINE_FATAL = frozenset({"WRONG_BUILD", "WRONG_MODE", "WRONG_ROUTE", "CHEATS_
                             "SETTINGS_UNKNOWN", "INPUT_CHANGED"})
 # The tool sets or withholds these itself. A plan that names one is refused.
 BASELINE_OWNED_ENV = re.compile(
-    r"SR_(PERF.*|CHEATS.*|PRESENT_TRACE|PADSCRIPT.*|ROUTE_.*|EXPERIMENTAL_60HZ|NOVBPACE|DETERMINISTIC_.*|ACE"
+    r"SR_(PERF.*|CHEATS.*|PRESENT_TRACE|PADSCRIPT|ROUTE_.*|EXPERIMENTAL_60HZ|NOVBPACE|DETERMINISTIC_.*|ACE"
     r"|ACE_LOAD_AUTO|RECORD|REPLAY|EXIT_AT_VBLANK|LOADSTATE|SAVESTATE_DIR|PAUSE_SCRIPT|VIDEO|HEADLESS_.*)",
     re.IGNORECASE)
 
@@ -1202,7 +1202,7 @@ def _load_arm(arm: Any, where: str, base: Path, candidate: str) -> None:
 
 def _is_path(value: str) -> bool:
     """A folder or file, which the row leaves out. Every other value of the plan's env is published."""
-    return "\\" in value or "{" in value or re.match(r"/|[A-Za-z]:/", value) is not None
+    return any(mark in value for mark in "/\\{")
 
 
 def _arm_inputs(arm: dict[str, Any]) -> list[str]:
@@ -1294,14 +1294,14 @@ def _process_cpu(process: subprocess.Popen[bytes]) -> float | None:
     return (kernel.value + user.value) / 1e7
 
 
-def _run_measured(command: list[str], cwd: Path, env: dict[str, str], timeout: int) -> dict[str, Any]:
+def _run_measured(command: list[str], cwd: Path, env: dict[str, str], timeout: int, logs: Path) -> dict[str, Any]:
     """Run once, sampling how much of the processor other programs used.
 
     A failed sample leaves a gap, and a gap in the window refuses the run.
     """
     # (from ns, to ns, seconds other programs used, seconds the whole PC had)
     samples: list[tuple[int, int, float, float]] = []
-    with (cwd / "stderr.log").open("wb") as log, (cwd / "stdout.log").open("wb") as out:
+    with (logs / "stderr.log").open("wb") as log, (logs / "stdout.log").open("wb") as out:
         started = time.perf_counter_ns()
         process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=log)
         timed_out = running = True
@@ -1376,7 +1376,8 @@ def _capture(arm: dict[str, Any], candidate: str, folder: Path, run_id: str, cac
     })
     command = [str(arm["executable"].resolve()), *map(place, arm["arguments"])]
     try:
-        run = _run_measured(command, folder, env, arm["timeout_seconds"])
+        # The player starts a package in its own folder, where the runtime finds its fonts and tables.
+        run = _run_measured(command, arm["package"].resolve(), env, arm["timeout_seconds"], folder)
         scan = scan_log(folder / "stderr.log")
     except OSError as exc:
         raise PerfAttributionError(f"cannot start the runtime: {exc}", "RUN_FAILED") from exc

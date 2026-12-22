@@ -345,8 +345,9 @@ in the count, whatever becomes of it. After an interruption, the same command go
 changed plan, route, executable or seed starts another baseline in a folder of its own, and its row says how many
 runs were made under other plans. Runs in another output folder are not known to the tool.
 
-The plan is private JSON. Relative paths start at the plan's folder. In `arguments` and `env`, `{package}` is the
-package folder and `{run}` the run's own folder, which starts as a copy of `seed`:
+The plan is private JSON. A package runs in its own folder, as the player starts it, so an `env` value needs an
+absolute path or a placeholder. The plan's own relative paths start at the plan's folder. In `arguments` and
+`env`, `{package}` is the package folder and `{run}` the run's own folder, which starts as a copy of `seed`:
 
 ```json
 {
@@ -358,7 +359,8 @@ package folder and `{run}` the run's own folder, which starts as a copy of `seed
     "package": "packages/UCUS98701", "pad": "hst.route", "window": [12, 48],
     "seed": "hst-start", "exit_at_vblank": 18000,
     "arguments": ["--image", "{package}/<name>_image.bin", "<base>", "<run entry>", "none", "none", "--sched", "--gui"],
-    "env": {"PSP_ISO": "...", "SR_DATAROOT": "...", "SR_GPU_GE": "1", "SR_GPU_SCALE": "2"}, "timeout_seconds": 900
+    "env": {"PSP_ISO": "...", "SR_DATAROOT": "...", "SR_MEMSTICK": "{run}/memstick", "SR_GPU_GE": "1"},
+    "timeout_seconds": 900
   }]
 }
 ```
@@ -370,8 +372,8 @@ package folder and `{run}` the run's own folder, which starts as a copy of `seed
 - `exit_at_vblank` ends the run, because a finished route leaves the game running. Choose a VBlank safely after the
   route's `ROUTE_OK` line. A route still running then is refused.
 - Every folder the game writes to must be below `{run}`. Anything else would carry over from run to run.
-- The row publishes `release`, `game`, `disc`, `mode`, `route`, `timing_package`, `ace` and every `env` value that is
-  not a path. The rest of the plan stays private.
+- The row publishes `release`, `game`, `disc`, `mode`, `route`, `timing_package`, `ace` and every `env` value
+  without a slash, which marks a path. The rest of the plan stays private.
 - The row's PC and settings come from Windows and from the run: processor, GPU, driver, Windows build, the primary
   display's mode, window size, render scale and present mode. The plan cannot state them.
 - No inherited `SR_` or `NK_` variable reaches the run. The tool sets the measurement, pacing, cheat, replay and route
