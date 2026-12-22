@@ -1490,6 +1490,18 @@ def _register_campaign_probe(
     CAMPAIGN_PROBE_CASES[campaign_case] = (spec, counts)
 
 
+# probe_kernel_semantics.c cases 202 and 203 (#4050). A row whose free layout did not form is still a
+# PASS record: it makes no request and leaves the request words at the sentinel.
+_register_campaign_probe(
+    "partition-frag", "PSP-KERNEL-PARTITION-002",
+    {"pf-free-start": 2, "pf-low-fit": 11, "pf-low-aligned-skip": 10, "pf-high-fit": 11,
+     "pf-high-aligned-skip": 11, "pf-free-end": 2},
+)
+_register_campaign_probe(
+    "partition-high-frag", "PSP-KERNEL-PARTITION-003",
+    {"pf3-free-start": 2, "pf3-layout": 8, "pf3-high-fit": 12, "pf3-high-aligned-skip": 8,
+     "pf3-free-end": 2},
+)
 _register_campaign_probe(
     "kernel-alarm", "PSP-ALARM-001",
     {"alarm-null-handler": 2, "alarm-zero-clock": 3, "alarm-table-exhaustion": 3,
