@@ -371,6 +371,10 @@ struct PlayerUiNk {
     size_t saves_kept_count;
     size_t saves_kept_more;
     NkMemstickPlanUnit saves_bring_in;
+    /* The question and note for the offer, with each copy's date (#4585), made with the offer
+       and not each frame, since they read the saves. */
+    char saves_bring_in_question[NK_MAX_PATH + 160];
+    char saves_bring_in_note[320];
     char saves_bring_in_problem[160];
     char saves_status[NK_MAX_PATH + 200];
     PlayerUiNoteKind saves_status_kind;
@@ -417,13 +421,8 @@ struct PlayerUiNk {
     PlayerUiRebuildOp rebuild_origin;
     char rebuild_text[256];
     char rebuild_notice[96];
-    /* the content import notice, the failed automatic save backup, the data folder notice, the
-       library file's notice, the drop summary, what the command line had that was ignored
-       (player_cli_notice), the first move's kept copies, the saves the last run's recovery
-       refused and the last cancel, together */
-    char library_notice[sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED)) +
-                        4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 96u + 1024u + 768u + 192u +
-                        9u];
+    /* every library notice whole, together (player_app_library_notices_join) */
+    char library_notice[PLAYER_LIBRARY_NOTICES_MAX];
     char verify_notice[96];     /* the library's disc check line */
     /* A rebuilding card's status word with its progress ("Rebuilding 40%"),
        or a queued card's with its place ("Queued 2 of 4"). */
@@ -3189,6 +3188,13 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
     }
     NkMemstickCollisionResult offer = player_app_bring_in_offer(app, index, &player->saves_bring_in);
     player->saves_bring_in_problem[0] = '\0';
+    player->saves_bring_in_question[0] = '\0';
+    player->saves_bring_in_note[0] = '\0';
+    if (player->saves_bring_in.name[0])
+        player_app_bring_in_words(&player->saves_bring_in, player->saves_bring_in_question,
+                                  sizeof(player->saves_bring_in_question),
+                                  player->saves_bring_in_note,
+                                  sizeof(player->saves_bring_in_note));
     if (offer != NK_MEMSTICK_COLLISION_COPIED && offer != NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED &&
         offer != NK_MEMSTICK_COLLISION_INVALID) {
         (void)snprintf(player->saves_bring_in_problem, sizeof(player->saves_bring_in_problem),
@@ -3241,15 +3247,6 @@ static void player_ui_saves_status(PlayerUiNk *player, PlayerUiNoteKind kind, co
 static NkUiId player_ui_saves_initial_focus(const PlayerUiNk *player) {
     if (player->saves_bring_in.name[0]) return PLAYER_UI_ID_SAVES_BRING_IN;
     return player->saves_has ? PLAYER_UI_ID_SAVES_BACK_UP : PLAYER_UI_ID_SAVES_ADD;
-}
-
-static const char *player_ui_saves_bring_in_note(NkMemstickPlanDecision decision) {
-    switch (decision) {
-    case NK_MEMSTICK_PLAN_KEEP: return NK_UI_STR(REMOVE_SAVES_BRING_IN_KEEP);
-    case NK_MEMSTICK_PLAN_DEDUPLICATE: return NK_UI_STR(REMOVE_SAVES_BRING_IN_IDENTICAL);
-    case NK_MEMSTICK_PLAN_STAGE: return NK_UI_STR(REMOVE_SAVES_BRING_IN_ACTIVE);
-    }
-    return NULL;
 }
 
 /* Add to Steam (#2152): finds Steam, its accounts and the shortcut; writes nothing. */
@@ -3637,6 +3634,8 @@ static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int ind
     NkMemstickCollisionResult result = player_app_bring_in(app, index, &selected);
     char text[sizeof(player->saves_status)];
     player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+    /* A save brought in is no longer one the library marks (#4585). */
+    if (result == NK_MEMSTICK_COLLISION_COPIED) player_app_check_older_saves(app, false);
     player_ui_saves_reload(player, app, index);
     player->saves_focus = player_ui_saves_initial_focus(player);
     if (result == NK_MEMSTICK_COLLISION_COPIED) {
@@ -4845,6 +4844,21 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         if (rebuild.rebuilding) out->package_state = PLAYER_UI_PACKAGE_BUILDING;
         out->rebuild_offered = rebuild.can_rebuild && package_ready && !app->launch_pending &&
                                !app->is_game_running && !app->build_session.is_building;
+    }
+    /* An older Nakagawa saved to this game's old folder after the move (#4585): the card
+       says so, with the date, until the save is brought in. A stop below says more. */
+    const PlayerOlderSave *older_save = starting || running || older
+        ? NULL : player_app_older_save(app, index);
+    char older_date[64];
+    if (older_save && player_app_save_date_text(older_save->saved_at, older_date,
+                                                sizeof(older_date))) {
+        out->library_status = NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE);
+        out->status_rgba = PLAYER_UI_WARNING;
+        out->status_marker = "▲";
+        int n = snprintf(player->status_text[index], sizeof(player->status_text[index]),
+                         NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE_DETAIL), older_date);
+        out->library_status_detail = n > 0 && (size_t)n < sizeof(player->status_text[index])
+            ? player->status_text[index] : NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE);
     }
     if (on_title_page && out->package_state == PLAYER_UI_PACKAGE_READY &&
         !older && game->last_startup_stop[0]) {
@@ -6623,7 +6637,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.ask_name = player->saves_ask_name;
             if (player->saves_bring_in.name[0]) {
                 model.bring_in_name = player->saves_bring_in.name;
-                model.bring_in_note = player_ui_saves_bring_in_note(player->saves_bring_in.decision);
+                model.bring_in_question = player->saves_bring_in_question;
+                model.bring_in_note = player->saves_bring_in_note;
             }
             model.bring_in_problem = player->saves_bring_in_problem;
             if (player->saves_place == PLAYER_SAVES_SHARED_STICK) {

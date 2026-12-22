@@ -4812,7 +4812,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(observed, fixture)
                     continue
                 self.assertIn("SAVES_BRING_IN BRING_IN_OK", run["stderr"])
-                self.assertIn("Kept the older version of TEST00005_SLOT in Kept copies.", run["stderr"])
+                self.assertIn("Put the older Nakagawa's copy of TEST00005_SLOT in Kept copies.",
+                              run["stderr"])
                 for name, data in fixture.items():
                     self.assertEqual(observed[name], data)
                 journal = ".nakagawa-migration/bring-in/test00005/"
