@@ -3996,6 +3996,20 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         self.assertIn("TitleLibrary.writeStatus(mExitFile, status)", source)
         self.assertNotIn("renameTo(", source)
 
+    def test_a_start_that_ends_early_is_not_started_again(self) -> None:
+        """#5484: Android starts an activity on screen again when its process ends, so a refused or
+        failed start came back about six times a second over the launcher. Ending the process
+        records the status, finishes the activity and only then kills the process, and no other
+        code in the title's activity kills it."""
+        source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+                  / "TitleActivity.java").read_text(encoding="utf-8")
+        body = _java_method(source, "    private void endProcess(int status)")
+        steps = [body.index(step) for step in ("TitleLibrary.writeStatus(mExitFile, status)", "\n        finish();",
+                                               "Process.killProcess(Process.myPid());", "System.exit(status);")]
+        self.assertEqual(steps, sorted(steps))
+        for call in ("Process.killProcess(", "System.exit("):
+            self.assertEqual(source.count(call), 1, f"{call} is called outside endProcess")
+
     def test_a_title_that_never_starts_records_a_status(self) -> None:
         """nk_android_title_main ends the process itself, so SDL's main returning, or SDL failing
         to load a library, means the runtime never ran: the launcher gets status 127 instead of
