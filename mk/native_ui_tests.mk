@@ -300,6 +300,8 @@ nk-cheats-selftest:
 # gets _DEFAULT_SOURCE and <strings.h> as CMakeLists.txt gives the player (MinGW declares them).
 # An implicit declaration is an error here on every compiler: one that only warns (GCC 13) would
 # take strdup to return int and cut its pointer on 64-bit hosts.
+# The guest-memory channel exists only on Windows: elsewhere its cases print NOT_RUN and the test
+# exits 77, which this recipe reports as SKIP, never as a pass (#4973).
 ifeq ($(OS),Windows_NT)
 ACHIEVEMENTS_SELFTEST_LIBC_FLAGS :=
 else
@@ -313,11 +315,14 @@ define ACHIEVEMENTS_SELFTEST_CMD
 		-Isrc/core -Ithird_party/rcheevos/include -Ithird_party/rcheevos/src \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(ACHIEVEMENTS_SELFTEST_SRCS) $(NC_OBJS_CORE) \
 		-lm $(PLAYER_PLATFORM_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_nk_achievements$(EXE_EXT)
-	$(BUILD_ROOT_RUN)/test_nk_achievements$(EXE_EXT)
+	rc=0; $(BUILD_ROOT_RUN)/test_nk_achievements$(EXE_EXT) || rc=$$?; \
+	if [ $$rc -eq 77 ]; then echo "SKIP achievements-selftest guest-memory channel cases (exit 77: NOT_RUN on this host; each is named above; every other case passed)"; \
+	elif [ $$rc -ne 0 ]; then echo "FAIL achievements-selftest (exit $$rc)"; exit $$rc; fi
 endef
 
 .PHONY: achievements-selftest
 achievements-selftest: native-core-objects-core
+	$(NK_REQUIRE_POSIX_SHELL)
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call ACHIEVEMENTS_SELFTEST_CMD)
 
