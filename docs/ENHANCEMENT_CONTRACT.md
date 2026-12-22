@@ -1120,6 +1120,13 @@ checkpoint refuses the run (`reason=timing_package`). A timing build launched wi
 this and stays eligible. `display-smoke-timing-package` (part of `display-smoke-run`) checks the checkpoint's refusal
 and the bundle on the full runtime, with a synthetic package switched on and off and no window.
 
+A run in which a cheat applied (`src/rt/cheats.h`) is not the game as it is either (#4117). The first VBLANK that
+applies one writes a `phase=cheats_applied` boot event and puts `"cheats_applied": true` in the bundle's
+`runtime.enhancements`. `tools/boot_gate.py` refuses that event (`cheats-applied-run`). A cheat whose condition is false
+on that VBLANK counts as applied. A run whose cheats are off, all refused or held on every VBLANK records nothing of
+this and stays eligible. The acceptance checkpoint refuses the cheats, not the run. `display-smoke-cheats-base0` (part of
+`display-smoke-run`) checks applied, switched-off and refused runs on the full runtime without a window.
+
 ### 10.5. Per-Title Choice and Precedence
 
 The library's default is Authentic or Enhanced. Ace is never a library default: it depends on a package only some titles

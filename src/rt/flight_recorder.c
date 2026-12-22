@@ -9,6 +9,7 @@
 #include "recomp.h"  /* SR_CPUSTATE_ABI_VERSION, stamped into the bundle header */
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -317,6 +318,10 @@ static char s_flight_upscale[32];
 /* The active timing package's id (sr_flight_set_timing_package): a validated package id is at most
  * 64 characters (tools/enhancement_package.py ID_RE), so 65 bytes keep it whole. */
 static char s_flight_timing[65];
+/* Set by sr_flight_note_cheats_applied for the rest of the process. A bundle can be written while the
+ * process ends abnormally, so the stamp must be lock-free: a negative size fails the build. */
+typedef char s_flight_cheats_lock_free[ATOMIC_INT_LOCK_FREE == 2 ? 1 : -1];
+static atomic_int s_flight_cheats_applied;
 /* The longest stamp gui.c writes must fit (C99 has no _Static_assert): a negative size fails the build. */
 typedef char s_flight_upscale_fits[sizeof "fsr1+movie-anime4k" <= sizeof(s_flight_upscale) ? 1 : -1];
 static int s_flight_exit_registered;
@@ -601,6 +606,10 @@ void sr_flight_set_present_upscale(const char *mode) {
 }
 
 const char *sr_flight_build_id(void) { return s_flight_build_id; }
+
+void sr_flight_note_cheats_applied(void) {
+    atomic_store_explicit(&s_flight_cheats_applied, 1, memory_order_relaxed);
+}
 
 void sr_flight_init(void) {
     sr_watch_configure();
@@ -1349,11 +1358,10 @@ static int write_bundle(int reason) {
         }
     }
     ok = ok && fprintf(file, "{\n  \"schema_version\": %u,\n", SR_FLIGHT_SCHEMA_VERSION) >= 0;
-    /* An authentic run writes the same bytes as before; an Ace Mode run adds its line, a run
-     * whose window was upscaled adds the upscaler, and a run with a timing package active adds
-     * the package's id (#3946). */
+    /* Add only the stamps for features this run used. */
+    const int cheats_applied = atomic_load_explicit(&s_flight_cheats_applied, memory_order_relaxed);
     ok = ok && fputs("  \"runtime\": {\"name\": \"nakagawa-recomp\", ", file) != EOF;
-    if (s_flight_ace[0] || s_flight_upscale[0] || s_flight_timing[0]) {
+    if (s_flight_ace[0] || s_flight_upscale[0] || s_flight_timing[0] || cheats_applied) {
         const char *separator = "";
         ok = ok && fputs("\"enhancements\": {", file) != EOF;
         if (s_flight_ace[0]) {
@@ -1364,8 +1372,12 @@ static int write_bundle(int reason) {
             ok = ok && fprintf(file, "%s\"present_upscale\": \"%s\"", separator, s_flight_upscale) >= 0;
             separator = ", ";
         }
-        if (s_flight_timing[0])
+        if (s_flight_timing[0]) {
             ok = ok && fprintf(file, "%s\"timing\": \"%s\"", separator, s_flight_timing) >= 0;
+            separator = ", ";
+        }
+        if (cheats_applied)
+            ok = ok && fprintf(file, "%s\"cheats_applied\": true", separator) >= 0;
         ok = ok && fputs("}, ", file) != EOF;
     }
     ok = ok && fprintf(file, "\"cpu_state_abi\": %u},\n",
@@ -1487,6 +1499,7 @@ void sr_flight_test_reset(uint32_t enabled_classes, uint32_t limit) {
     memset(s_refusal_nids, 0, sizeof(s_refusal_nids));
     memset(s_refusal_nid_counts, 0, sizeof(s_refusal_nid_counts));
     s_refusal_unlisted = 0u;
+    atomic_store_explicit(&s_flight_cheats_applied, 0, memory_order_relaxed);
     trigger_clear();
     memset(s_watch_shadow, 0, sizeof(s_watch_shadow));
     memset(s_watch_known, 0, sizeof(s_watch_known));

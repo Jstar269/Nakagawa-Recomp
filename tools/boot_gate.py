@@ -169,6 +169,7 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
         or (event.get("phase") == "timing_package" and event.get("mode") == "timing")
         for event in events
     )
+    cheats_applied = "cheats_applied" in phases
     reached = {phase: phase in phases for phase in EXPECTED}
     sequence_ok = milestones_in_order(phases, EXPECTED)
 
@@ -237,6 +238,8 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
         reasons.append("present-upscale-run")
     if timing_package:
         reasons.append("timing-package-run")
+    if cheats_applied:
+        reasons.append("cheats-applied-run")
 
     ok = not reasons
     last_phase = phases[-1] if phases else "not-started"
@@ -262,6 +265,7 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
         "aceMode": ace_mode,
         "presentUpscale": present_upscale,
         "timingPackage": timing_package,
+        "cheatsApplied": cheats_applied,
         "disqualifyingReasons": reasons,
         "events": events,
         "logPath": os.path.abspath(path),

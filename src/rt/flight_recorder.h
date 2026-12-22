@@ -350,6 +350,8 @@ void sr_flight_set_timing_package(const char *package_id);
  * block then carries "enhancements": {"present_upscale": "<mode>"} (beside "ace" when Ace Mode is
  * on too), and tools/flight_diff.py refuses to compare it. NULL or "" clears it. */
 void sr_flight_set_present_upscale(const char *mode);
+/* Stamps every later bundle once a cheat has applied during this run. */
+void sr_flight_note_cheats_applied(void);
 int sr_flight_class_enabled(uint32_t event_class);
 void sr_flight_record(uint32_t event_class, uint32_t kind, uint32_t arg0, uint32_t arg1,
                       uint32_t arg2, uint32_t arg3);
@@ -447,6 +449,7 @@ static inline const char *sr_flight_build_id(void) { return ""; }
 static inline void sr_flight_set_enhancements(const char *ace_line) { (void)ace_line; }
 static inline void sr_flight_set_timing_package(const char *package_id) { (void)package_id; }
 static inline void sr_flight_set_present_upscale(const char *mode) { (void)mode; }
+static inline void sr_flight_note_cheats_applied(void) {}
 static inline int sr_flight_class_enabled(uint32_t event_class) {
     (void)event_class;
     return 0;

@@ -7,11 +7,14 @@
 
 #include "cheats.h"
 
+#include "flight_recorder.h"
+#include "perf.h"
 #include "recomp.h"
 #include "../core/nk_cheats.h"
 #include "../core/nk_platform.h"
 #include "../core/nk_shared_helpers.h"
 
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +43,7 @@ static int s_no_marker;
 static int s_program_gone; /* the program the file was read for is no longer the one running */
 static uint32_t s_image_base, s_image_end;   /* the host-loaded image the file was read for */
 static int s_origin_said;  /* this run has said where the code forms' meaning comes from */
+static int s_applied_said; /* this run has applied at least one cheat */
 static int s_run_ended;    /* sr_cheats_run_end has given the counts */
 /* The marker's words, and what the thread that presents is given (sr_cheats_marker): s_marker
  * while the marker shows, else NULL. The words are written only when the counts they say
@@ -50,6 +54,14 @@ static _Atomic(const char *) s_marker_shown;
 /* Set by the thread that presents (sr_cheats_marker_drawn), read at the next VBLANK on the
  * scheduler's thread, which is the only one that changes what is applied. */
 static atomic_int s_marker_lost;
+static atomic_int s_marker_said;
+
+static void cheats_boot_event(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, sr_perf_now_ns(), format, args);
+    va_end(args);
+}
 
 static void host_read(void *ctx, uint32_t addr, void *out, uint32_t size) {
     (void)ctx;
@@ -115,10 +127,12 @@ void sr_cheats_reset(void) {
     s_program_gone = 0;
     s_image_base = s_image_end = 0u;
     s_origin_said = 0;
+    s_applied_said = 0;
     s_run_ended = 0;
     atomic_store_explicit(&s_marker_shown, NULL, memory_order_release);
     s_marker[0] = '\0';
     atomic_store_explicit(&s_marker_lost, 0, memory_order_release);
+    atomic_store_explicit(&s_marker_said, 0, memory_order_relaxed);
 }
 
 /* Where the game's memory is, for the reader (nk_cheats.h, NkCheatConfig). A code names a PSP
@@ -349,7 +363,11 @@ void sr_cheats_vblank(void) {
         fprintf(stderr, "CHEATS: the code forms are read as PPSSPP reads them (Core/CwCheat.cpp at "
                         NK_CHEATS_PPSSPP_REVISION "): PPSSPP-derived, not PSP-measured\n");
     }
-    (void)nk_cheats_apply(s_set, &k_host);
+    if (nk_cheats_apply(s_set, &k_host) && !s_applied_said) {
+        s_applied_said = 1;
+        sr_flight_note_cheats_applied();
+        cheats_boot_event("BOOT_EVENT phase=cheats_applied");
+    }
 }
 
 const char *sr_cheats_marker(void) {
@@ -366,6 +384,12 @@ void sr_cheats_marker_unavailable(const char *why) {
 
 void sr_cheats_marker_drawn(int drawn) {
     if (!drawn) atomic_store_explicit(&s_marker_lost, 1, memory_order_release);
+}
+
+void sr_cheats_marker_presented(void) {
+    if (!atomic_load_explicit(&s_marker_said, memory_order_relaxed) &&
+        !atomic_exchange_explicit(&s_marker_said, 1, memory_order_relaxed))
+        cheats_boot_event("BOOT_EVENT phase=cheats_marker_drawn");
 }
 
 void sr_cheats_set_hardcore(int on) {

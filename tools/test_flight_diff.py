@@ -435,6 +435,24 @@ class ComparabilityContractTests(unittest.TestCase):
         recorder = (ROOT / "src" / "rt" / "flight_recorder.c").read_text(encoding="utf-8")
         self.assertRegex(recorder, r"(?m)^static char s_flight_timing\[65\];")
 
+    def test_applied_cheats_stamp_is_valid_and_never_comparable(self):
+        _, clean = self._comparable_pair()
+        for stamps in ({"cheats_applied": True},
+                       {"ace": self.ACE_LINE, "present_upscale": "fsr1",
+                        "timing": "synth.timing.60hz", "cheats_applied": True}):
+            with self.subTest(stamps=stamps):
+                cheated = copy.deepcopy(clean)
+                cheated["runtime"]["enhancements"] = stamps
+                flight_diff.validate_bundle(cheated)
+                with self.assertRaisesRegex(flight_diff.BundleIncomparable, "cheats_applied"):
+                    flight_diff.diff_bundles(clean, cheated, "sequence")
+        for value in (False, 1, "true"):
+            with self.subTest(value=value):
+                invalid = copy.deepcopy(clean)
+                invalid["runtime"]["enhancements"] = {"cheats_applied": value}
+                with self.assertRaises(ValueError):
+                    flight_diff.validate_bundle(invalid)
+
     def test_ace_line_limit_is_the_parsers_limit(self):
         # The bundle keeps any line the runtime accepts (#2050): ace_parse refuses a
         # line of ACE_SPEC_MAX characters or more, flight_recorder.c stores the line
@@ -1698,7 +1716,8 @@ _RECORDER_FORBIDDEN_CALL = re.compile(
 # ace.h is declarations, constants and pure inline arithmetic; the recorder takes ACE_SPEC_MAX from it.
 # windows.h is included on Win32 only, for MoveFileExA (the bundle's atomic replace); the call
 # check above still refuses Sleep, SwitchToThread and the WaitFor* family it declares.
-_RECORDER_INCLUDES = {"flight_recorder.h", "ace.h", "recomp.h", "errno.h", "stdio.h", "stdlib.h",
+# The cheats stamp uses an atomic int with a compile-time requirement that it is lock-free.
+_RECORDER_INCLUDES = {"flight_recorder.h", "ace.h", "recomp.h", "errno.h", "stdatomic.h", "stdio.h", "stdlib.h",
                       "string.h", "windows.h"}
 _C_COMMENT_OR_LITERAL = re.compile(
     r"/\*.*?\*/|//[^\n]*|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'", re.DOTALL)

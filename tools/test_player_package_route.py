@@ -2206,11 +2206,13 @@ class TestPlayerPackageRoute(unittest.TestCase):
     def run_launch(
         self, perf_csv: Path, *, accept_presented_frames: int | None = None,
         headless_timeout_ms: int | None = None, user_data_root: Path | None = None,
-        extra_environment: dict[str, str] | None = None, own_desktop: bool = False,
+        extra_environment: dict[str, str] | None = None, headless: bool = True,
+        own_desktop: bool = False,
     ) -> subprocess.CompletedProcess:
-        """Launch index 0 through the player, headless. With *own_desktop* (Windows), the player
-        runs on a desktop of its own (run_on_a_desktop_of_its_own) with the game's window shown,
-        and the player's process ID and the visible windows seen there are kept in
+        """Launch index 0 through the player: headless, or by the normal PLAY route when
+        *headless* is false. With *own_desktop* (Windows), the player runs on a desktop of its own
+        (run_on_a_desktop_of_its_own) with the game's window shown, and the player's process ID
+        and the visible windows seen there are kept in
         ``self.desktop_windows``."""
         environment = os.environ.copy()
         environment["LOCALAPPDATA"] = str(self.local_appdata)
@@ -2236,9 +2238,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
         if os.name == "nt" and ucrt_bin.is_dir():
             environment["PATH"] = str(ucrt_bin) + os.pathsep + environment.get("PATH", "")
         arguments = [
-            str(self.player), "--empty", "--launch-index=0", "--headless-launch",
+            str(self.player), "--empty", "--launch-index=0",
             f"--runtime-root={user_data_root or self.user_root}",
         ]
+        if headless:
+            arguments.append("--headless-launch")
         if user_data_root is not None:
             arguments.append(f"--user-data-root={user_data_root}")
         if accept_presented_frames is not None:
@@ -3543,6 +3547,101 @@ class TestPlayerPackageRoute(unittest.TestCase):
             hashlib.sha256(plan_bytes).hexdigest(),
             "9179a38d7fac856165c8f9d27c41b522e06be654480e8d0a644d038e55886f85",
         )
+
+    @unittest.skipUnless(os.environ.get("NK_DISPLAY_SMOKE_PLAYER_CHEATS") == "1",
+                         "the windowed display-smoke-player-cheats gate runs this case")
+    def test_player_cheats_file_choice_reaches_windowed_guest(self):
+        try:
+            self.skip_if_toolchain_unavailable()
+        except unittest.SkipTest as reason:
+            print(f"DISPLAY_SMOKE_PLAYER_CHEATS status=SKIP: {reason}")
+            raise
+        # Let the guest run several seconds so the normal PLAY route keeps its run log.
+        generated = subprocess.run(
+            [sys.executable, str(ROOT / "tests/fixtures/display_smoke/generate.py"),
+             "generate", "--out-dir", str(self.fixture_dir), "--frames", "180"],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
+        self._bind_fixed_address_main(LOW_FIXED_ADDRESS_BASE)
+        built = self.run_build_action(self.user_root)
+        self.assertEqual(built.returncode, 0, self.build_failure_message(built))
+        self.assertIn("PACKAGE_BUILD_ROUTE status=PASS", built.stdout)
+
+        ui_player = self.player.with_name("nakagawa_player_ui_test" + self.player.suffix)
+        make = "mingw32-make" if os.name == "nt" else "make"
+        ui_built = subprocess.run(
+            [make, "--no-print-directory", f"-j{route_make_jobs()}",
+             f"BUILD_ROOT={self.binary_dir.as_posix()}", ui_player.as_posix()],
+            cwd=ROOT, capture_output=True, text=True, timeout=1200, check=False,
+        )
+        self.assertEqual(ui_built.returncode, 0, ui_built.stdout[-8000:] + ui_built.stderr[-8000:])
+
+        data = self.user_root / "data"
+        data.mkdir(exist_ok=True)
+        shutil.copyfile(self.user_root / "library.json", data / "library.json")
+        config = self.user_root / "config"
+        config.mkdir(exist_ok=True)
+        (config / "settings.json").write_text(
+            json.dumps({"schema_version": 2, "nickname_asked": True, "cheats": False}), encoding="utf-8")
+        cheats = self.user_root / "cheats"
+        cheats.mkdir()
+        # A direct byte write to the end of the guest's data segment, initially off.
+        _, high = self._load_span(self.executable_bytes)
+        code = (f"_S {DISC_ID[:4]}-{DISC_ID[4:]}\n_C0 Display fixture data byte\n"
+                f"_L 0x{high - 1 - 0x08800000:08X} 0x000000A5\n")
+        placed = cheats / f"{DISC_ID}.ini"
+        placed.write_text(code, encoding="ascii")
+        choices = cheats / f"{DISC_ID}.choices"
+        self.assertFalse(choices.exists())
+
+        def click(control: int) -> tuple[str, ...]:
+            return ("WAIT_LAID_OUT=10000", f"MOUSE_ON={control}", "WAIT_MS=60",
+                    "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP")
+
+        # The title's Cheats button, then the panel's switch and its first row. The title's page is
+        # laid out again when its package check ends, so a click before that can miss the button.
+        events = (("WAIT_LAID_OUT=10000", "KEY_RETURN", "WAIT_PACKAGE_STATUS=OK,10000")
+                  + click(0x2023) + click(0x4461) + click(0x4470))
+        env = os.environ.copy()
+        env.pop("NK_UI_TEST_GAME_RUNNING", None)
+        env.pop("NK_UI_TEST_BIND_EBOOT", None)
+        panel = subprocess.run(
+            [str(ui_player), "--empty", "--view=library", "--width=1280", "--height=720",
+             "--ui-test-wait-background", f"--ui-test-events={';'.join(events)}",
+             f"--ui-test-screenshot={self.sandbox / 'cheats-panel.bmp'}",
+             f"--user-data-root={self.user_root}", f"--runtime-root={self.user_root}"],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False,
+        )
+        report = panel.stdout[-8000:] + panel.stderr[-8000:]
+        self.assertEqual(panel.returncode, 0, report)
+        self.assertIn("UI_NEXT_ACTIVE", panel.stdout, report)
+        self.assertTrue(choices.is_file(), report)
+        self.assertRegex(choices.read_text(encoding="utf-8"),
+                         r"(?m)^on [0-9a-f]{16} Display fixture data byte$")
+        self.assertEqual(placed.read_text(encoding="ascii"), code)
+        self.assertTrue(json.loads((config / "settings.json").read_text(encoding="utf-8"))["cheats"])
+
+        flight = self.sandbox / "cheats-flight.json"
+        launched = self.run_launch(
+            self.sandbox / "cheats-perf.csv", user_data_root=self.user_root, headless=False,
+            extra_environment={"SR_FLIGHT": "ge,present;128", "SR_FLIGHT_OUTPUT": str(flight)},
+        )
+        self.assertEqual(launched.returncode, 0, launched.stdout + launched.stderr)
+        self.assertIn("Launch argv contains --gui: yes", launched.stdout)
+        log = self.kept_run_log(self.user_root)
+        self.assertIn("BOOT_EVENT phase=window_ready backend=vulkan", log)
+        # The player combines the child's stderr and the explicit event channel.
+        # Both copies of one emission have the same timestamp and contents.
+        lines = set(log.splitlines())
+        for phase in ("first_frame", "cheats_applied", "cheats_marker_drawn"):
+            self.assertEqual(sum(line.startswith(f"BOOT_EVENT phase={phase} ") for line in lines),
+                             1, log)
+        import flight_diff
+        bundle = json.loads(flight.read_text(encoding="utf-8"))
+        flight_diff.validate_bundle(bundle)
+        self.assertTrue(bundle["runtime"]["enhancements"]["cheats_applied"])
+        print("DISPLAY_SMOKE_PLAYER_CHEATS status=PASS listed=1 saved=1 applied=1 marker_drawn=1")
 
     def test_build_validates_and_launches_through_the_player(self):
         self.skip_if_toolchain_unavailable()
