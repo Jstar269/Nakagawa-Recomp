@@ -159,6 +159,7 @@ RUN_STATE_PATTERN = re.compile(
     r"|sdl3vk: init ok \((?P<picture>[0-9]+x[0-9]+) swapchain"
     r"|sdl3vk: swapchain (?:re)?created: present mode (?P<present_mode>\S+ \(VSync o(?:n|ff))"
     r"|gegpu: render scale (?P<scale>[0-9]+x) "
+    r"|gegpu: pipeline cache: (?!exit)(?P<pipeline_cache>\w+)"
     r"|sdl3vk: fullscreen (?P<fullscreen_change>on|off)$"
 )
 BENCHMARK_MAX_WINDOWS = 64
@@ -1105,7 +1106,7 @@ BASELINE_FATAL = frozenset({"WRONG_BUILD", "WRONG_MODE", "WRONG_ROUTE", "CHEATS_
                             "SETTINGS_UNKNOWN", "INPUT_CHANGED"})
 # The tool sets or withholds these itself. A plan that names one is refused.
 BASELINE_OWNED_ENV = re.compile(
-    r"SR_(PERF.*|CHEATS.*|PRESENT_TRACE|PADSCRIPT|ROUTE_.*|EXPERIMENTAL_60HZ|NOVBPACE|DETERMINISTIC_.*|ACE"
+    r"SR_(PERF.*|CHEATS.*|PRESENT_TRACE|PADSCRIPT|USER_DATA_ROOT|ROUTE_.*|EXPERIMENTAL_60HZ|NOVBPACE|DETERMINISTIC_.*|ACE"
     r"|ACE_LOAD_AUTO|RECORD|REPLAY|EXIT_AT_VBLANK|LOADSTATE|SAVESTATE_DIR|PAUSE_SCRIPT|VIDEO|HEADLESS_.*)",
     re.IGNORECASE)
 
@@ -1372,6 +1373,8 @@ def _capture(arm: dict[str, Any], candidate: str, folder: Path, run_id: str, cac
         "SR_PERF_WINDOWS": "{}-{}".format(*arm["window"]), "SR_PADSCRIPT": str(arm["pad"].resolve()),
         # A finished route leaves the game running. This ends the run with its summary written.
         "SR_EXIT_AT_VBLANK": str(arm["exit_at_vblank"]),
+        # One data folder for all runs of the arm: the pipeline cache lives there.
+        "SR_USER_DATA_ROOT": str(folder.parent / "user-data"),
         "SR_NOVBPACE": "0", "SR_EXPERIMENTAL_60HZ": "1" if arm["timing_package"] else "0", "SR_ACE": arm["ace"],
     })
     command = [str(arm["executable"].resolve()), *map(place, arm["arguments"])]
@@ -1438,6 +1441,9 @@ def measure_baseline_run(arm: dict[str, Any], candidate: str, folder: Path, run_
     path = re.fullmatch(r"presenter=vulkan ge=(\S+) fallback=none", evidence["renderer"])
     if path is None:
         raise PerfAttributionError(f"not the planned renderer: {evidence['renderer']}", "RENDER_FALLBACK")
+    if path[1] == "gpu" and state["pipeline_cache"] != ["loaded"]:
+        raise PerfAttributionError(f"pipeline cache: {', '.join(state['pipeline_cache']) or 'not reported'}; a measured "
+                                   "run starts with the one the earlier run saved", "CACHE_COLD")
     # A setting that changed during the run, or that Windows or the log does not give, cannot be published.
     changed = [name for name in ("gpu", "picture", "present_mode") if len(state[name]) != 1]
     changed += [name for name in ("cpu", "os", "driver", "display") if not evidence.get(name)]
@@ -1477,6 +1483,7 @@ def _launch(arm: dict[str, Any], plan: dict[str, Any], candidate: str, out: Path
     with (out / "launches.jsonl").open("a", encoding="utf-8") as log:
         log.write(json.dumps(entry) + "\n")
     folder.mkdir(parents=True)
+    (folder.parent / "user-data").mkdir(exist_ok=True)
     if arm["seed"] is not None:
         shutil.copytree(arm["seed"], folder, dirs_exist_ok=True)
     _capture(arm, candidate, folder, entry["run_id"], cache)

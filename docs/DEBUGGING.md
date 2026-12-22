@@ -388,6 +388,7 @@ runs gets no row, and the exit status is 1. The refusals:
 | `CHEATS_ON` | It was started with cheats on, even if none applied. |
 | `WRONG_MODE`, `RENDER_FALLBACK` | Its log reports another timing package or Ace line than planned, an Ace feature that did not start, or a fallback renderer. |
 | `SETTINGS_UNKNOWN` | A setting the row needs is missing, or changed during the run. |
+| `CACHE_COLD` | The GPU renderer did not start with a saved pipeline cache. The runs of an arm share one, in its `user-data` folder. |
 | `TRACE_INCOMPLETE` | The log or the frame file is cut short, malformed, or disagrees with the run's summary. |
 | `CLOCK_AMBIGUOUS` | Pacing changed, the clocks contradict each other, or a flip cannot be placed in the window. |
 | `HOST_NOT_IDLE` | Other programs used over 5% of the processor in a 5-second sample of the window, or it was not measured. The message gives the load. |

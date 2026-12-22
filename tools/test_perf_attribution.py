@@ -968,7 +968,8 @@ class TestReleaseBaseline(_FlipFixture):
                            "sdl3vk: swapchain created: present mode FIFO (VSync on); surface offers FIFO MAILBOX",
                            "sdl3vk: init ok (1920x1088 swapchain, fmt 44, gamepad=none)",
                            "gegpu: render scale 2x (960x544 internal)",
-                           "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none t_ns=5", *self.lines,
+                           "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none t_ns=5",
+                           "gegpu: pipeline cache: loaded 4096 bytes (gpu.bin)", *self.lines,
                            "BOOT_EVENT phase=exit_at_vblank vblanks=900 (SR_EXIT_AT_VBLANK=900)"]
         self.package = self.root / "package"
         self.package.mkdir()
@@ -1001,6 +1002,7 @@ class TestReleaseBaseline(_FlipFixture):
                  cwd: Path) -> dict[str, Any]:
         self.launches.append((command, env))
         self.assertEqual(package, self.package.resolve())
+        self.assertTrue(Path(env["SR_USER_DATA_ROOT"]).is_dir())
         # Every run starts from the seed, not from what the last one left.
         self.assertEqual((cwd / "memstick" / "save").read_text(encoding="utf-8"), "start")
         (cwd / "memstick" / "save").write_text("played", encoding="utf-8")
@@ -1076,7 +1078,9 @@ class TestReleaseBaseline(_FlipFixture):
             "SR_PERF": "1", "SR_PRESENT_TRACE": "1", "SR_PERF_JSON": str(Path(run) / "perf.json"),
             "SR_PERF_FRAMES": str(Path(run) / "frames.csv"), "SR_PERF_WINDOWS": "2-5",
             "SR_PADSCRIPT": str(self.route.resolve()), "SR_EXIT_AT_VBLANK": "900", "SR_NOVBPACE": "0",
-            "SR_EXPERIMENTAL_60HZ": "0", "SR_ACE": "off", "SR_WINDOW_HIDDEN": "1", "SR_DATAROOT": f"{run}/memstick",
+            "SR_EXPERIMENTAL_60HZ": "0", "SR_ACE": "off",
+            "SR_USER_DATA_ROOT": str(Path(run).parent / "user-data"),
+            "SR_WINDOW_HIDDEN": "1", "SR_DATAROOT": f"{run}/memstick",
             "SR_BOOT_PATH": "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN"})
 
     def test_every_invalid_run_is_refused_by_name(self) -> None:
@@ -1100,6 +1104,7 @@ class TestReleaseBaseline(_FlipFixture):
             ("software fallback", "RENDER_FALLBACK",
              swap(4, "ge=gpu fallback=none", "ge=software fallback=software_ge")),
             ("no renderer line", "MEASUREMENT_REFUSED", {"lines": [*good[:4], *good[5:]]}),
+            ("cold pipeline cache", "CACHE_COLD", swap(5, "loaded 4096 bytes (gpu.bin)", "none yet (gpu.bin)")),
             ("no GPU line", "MEASUREMENT_REFUSED", {"lines": good[1:]}),
             ("no window size", "SETTINGS_UNKNOWN", {"lines": [*good[:2], *good[3:]]}),
             ("fullscreen toggled", "SETTINGS_UNKNOWN", insert(6, "sdl3vk: fullscreen on")),
@@ -1276,7 +1281,7 @@ class TestReleaseBaseline(_FlipFixture):
         self.assertIn("nothing was launched", out)
         for where, change in (
                 (self.plan, {"runs": 0}), (self.plan, {"extra": 1}), (self.plan, {"release": "a | b"}),
-                (self.arm, {"route": "C:\\captures"}), (self.arm, {"route": "/home/someone/x"}),
+                (self.arm, {"route": "C:\\captures"}), (self.arm, {"route": "/srv/someone/x"}),
                 (self.arm, {"route": "from /run/media/someone/x"}), (self.arm, {"arguments": ["{package}/none.bin"]}),
                 (self.arm, {"env": {"PSP_ISO": str(self.root / "none.iso")}}), (self.arm, {"ace": "v1;tier=ace"}),
                 *((self.arm, {"env": {name: "1"}}) for name in (
@@ -1383,6 +1388,7 @@ class TestReleaseBaseline(_FlipFixture):
         path = c_literal_run(text("src/core/nk_shared_helpers.c"), shape) % ("vulkan", "gpu", "none", "", "")
         self.assertEqual(pattern.match(path)["render_path"], "presenter=vulkan ge=gpu fallback=none")
         ace, window = text("src/rt/ace.c"), text("src/rt/gpu_sdl3vk/sdl3vk.c")
+        renderer = text("src/rt/gpu_sdl3vk/ge_gpu.c")
         self.assertIn('"ACE_MODE: on (tier=', ace)
         for name, source, literal, values, expected in (
                 ("ace_line", ace, '"ACE_MODE: exit (', ("v1;af=4;load=fast", "60 Hz"), "v1;af=4;load=fast"),
@@ -1392,9 +1398,11 @@ class TestReleaseBaseline(_FlipFixture):
                 ("fullscreen_change", window, '"sdl3vk: fullscreen %s\\n', ("on",), "on"),
                 ("present_mode", window, '"sdl3vk: swapchain %s: present mode', ("created", "FIFO", "VSync on"),
                  "FIFO (VSync on"),
-                ("scale", text("src/rt/gpu_sdl3vk/ge_gpu.c"), '"gegpu: render scale %dx (', (3, 1440, 816), "3x")):
+                ("scale", renderer, '"gegpu: render scale %dx (', (3, 1440, 816), "3x"),
+                ("pipeline_cache", renderer, '"gegpu: pipeline cache: loaded ', (4096, "gpu.bin"), "loaded")):
             with self.subTest(name):
-                printed = c_literal_run(source, literal).removesuffix("\\n").replace("%u", "%d") % values
+                printed = c_literal_run(source, literal).removesuffix("\\n")
+                printed = printed.replace("%u", "%d").replace("%z", "%") % values
                 self.assertEqual(pattern.match(printed)[name], expected)
         cheats = text("src/rt/cheats.c")
         body = cheats[cheats.index("void sr_cheats_init(void)"):cheats.index("void sr_cheats_vblank(void)")]
