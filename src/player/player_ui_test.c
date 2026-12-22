@@ -1279,12 +1279,15 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
     if (strcmp(last_achievements_status, app->achievements_status) != 0) {
         snprintf(last_achievements_status, sizeof(last_achievements_status), "%s",
                  app->achievements_status);
-        printf("[PLAYER_UI_TEST] achievements frame=%d enabled=%d status_hex=", frame_number,
-               app->settings.achievements_enabled ? 1 : 0);
-        for (size_t i = 0; app->achievements_status[i] != '\0'; i++) {
-            printf("%02x", (unsigned)(unsigned char)app->achievements_status[i]);
+        /* One call for the whole line: the request's own thread prints its line meanwhile, and
+           between two pieces it cut the status short or off (#5518). */
+        char status_hex[2u * sizeof(app->achievements_status) + 1u] = "";
+        for (size_t i = 0; last_achievements_status[i] != '\0'; i++) {
+            snprintf(status_hex + 2u * i, 3u, "%02x",
+                     (unsigned)(unsigned char)last_achievements_status[i]);
         }
-        printf("\n");
+        printf("[PLAYER_UI_TEST] achievements frame=%d enabled=%d status_hex=%s\n", frame_number,
+               app->settings.achievements_enabled ? 1 : 0, status_hex);
     }
 
     if (g_ui_test_next_ui != NULL) {
