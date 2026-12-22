@@ -389,7 +389,9 @@ static void check_derived(uint32_t accent, uint32_t ground) {
     check_contrast("paper on surface", t.paper, t.surface, 7.0);
     check_contrast("paper on surface_high", t.paper, t.surface_high, 7.0);
     check_contrast("muted on surface_high", t.muted, t.surface_high, 4.5);
+    check_over_waves("paper", t.paper, 4.5);
     check_over_waves("muted", t.muted, 4.5);
+    check_over_waves("error", t.error, 4.5);
     check_contrast("dim on surface_high", t.dim, t.surface_high, 3.0);
     check_contrast("accent on surface_high", t.accent_dark, t.surface_high, 3.0);
     check_contrast("ink on accent", t.ink, t.accent_dark, 4.5);

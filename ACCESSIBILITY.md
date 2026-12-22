@@ -23,14 +23,12 @@ written design system, [`docs/PLAYER_UI_DESIGN.md`](docs/PLAYER_UI_DESIGN.md). I
 - **Colour never carries meaning alone.** A game's status is a word and a shape (`●` ready, `▲` needs setup,
   `◆` experimental, `?` untested), then a colour.
 - **Contrast.** Text aims for at least 4.5:1 against its background. Some falls short today: the labels of disabled
-  controls, which WCAG, our guide, exempts, and text that is neither disabled nor exempt. In the Standard theme,
-  About's source commit and data folder lines are 4.16:1 (2.53:1 where they sit over the brightest waves) and the
-  hint on an empty library is 3.86:1; in the unlockable Nami theme (below) the same lines are 3.69:1 on its ground
-  and the hint 3.36:1. Locked achievements' descriptions, the overflow footnote of a long achievement list, the
-  Love All screen's credits-file note and, in a game, the VRAM viewer's "Nothing to show" fall short as well
-  ([#4563](https://github.com/Jstar269/nakagawa-recomp/issues/4563)). The design record's
+  controls, which WCAG, our guide, exempts, and text that is neither disabled nor exempt, such as the hint on an empty
+  library, which is 3.86:1 in the Standard theme and 3.36:1 in the unlockable Nami theme (below). The design record's
   [Known shortfalls](docs/PLAYER_UI_DESIGN.md#known-shortfalls) table lists the pairs below their target in the
-  Standard theme, with each ratio and where it is drawn.
+  Standard theme, with each ratio and where it is drawn. About's source commit and data folder lines meet the target
+  in both themes: 7.62:1 on the Standard theme's ground and 4.63:1 where they sit over its brightest waves, 6.91:1
+  and 4.53:1 in Nami.
 - **Targets.** These sizes are layout pixels. At Standard text, buttons are at least 44 pixels high and small
   controls 34. Most buttons keep that height at every *Text size*; a few controls grow to hold larger text, such as
   the character keys of the launcher's on-screen keyboard, which are 34 pixels at Standard, 42 at Large and 50 at
@@ -62,7 +60,8 @@ values as a guide for the launcher only.
 - **Keyboard and mouse** in the launcher: arrow keys move, Enter selects, Esc is Back, Space opens a
   screen's extra options, `Q` and `E` switch tabs, Tab and Shift+Tab move focus in order, Home and End go to the
   first and last game in the library, `/` or Ctrl+F finds a game, `O` adds a disc image, `S` opens Settings, `F11` or
-  Alt+Enter toggles full screen. The mouse works everywhere but is never required, and its back button goes back too.
+  Alt+Enter toggles full screen. Backspace also goes back, except while typing text or choosing a new key in
+  *Settings > Controls*. The mouse works everywhere but is never required, and its back button goes back too.
 - **Finding a game.** The library's FIND button, Space or the pad's west button opens a find box that narrows the
   library to the games whose name or disc ID holds what you type. A controller types with an on-screen keyboard; a
   hardware keyboard, and the system's input methods, type directly. Esc or the pad's right face button clears it.
@@ -74,6 +73,7 @@ values as a guide for the launcher only.
   types directly. Esc or the pad's right face button closes it without changing the nickname.
 - **Controllers** the operating system exposes through SDL3 (Xbox, PlayStation and Switch-style pads): D-pad to move,
   the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs.
+  With Developer mode on, hold Select and press the right shoulder button to open or close the developer log.
 - **Touch and focus.** After a tap, the launcher hides the focus ring and shows buttons you can tap in the prompt
   bar. The next key or controller press, or a click, shows the ring again. Letters typed into the find box or the
   nickname editor keep the touch prompts, as does the system Back action, such as Android's Back button.
@@ -102,7 +102,7 @@ values as a guide for the launcher only.
   crosses the brightest part of the moving background waves. The design record also measures 3.7:1 for the in-game
   menu's ring over a white game picture. A second theme, Nami, deep blue-green, is unlocked by a hidden code in the
   launcher; once it is, *Settings > Accessibility > Theme* chooses between them. Nami's text measures lower: its
-  secondary text is 6.4:1 against its ground, and its fainter text is lower than Standard's (see Contrast, above).
+  secondary text is 6.9:1 against its ground, and its fainter text is lower than Standard's (see Contrast, above).
 - **Fonts** are the project's own open fonts (Geist, Geist Mono, Chakra Petch, with Noto Sans JP as a fallback,
   all SIL Open Font License). Body text is 15 pixels at 100% scale. The Latin and Japanese scripts are covered;
   other scripts may show as missing glyphs.
@@ -122,8 +122,8 @@ values as a guide for the launcher only.
   at 100%.
 - **High-contrast focus.** *Settings > Accessibility > Contrast* draws the focus ring in white between black
   lines, so it shows on any background. Automatic, the default, turns it on while Windows uses a contrast theme. It
-  is saved as `high_contrast_focus` (`auto`, `on` or `off`). It applies to the launcher only: the in-game menu keeps
-  its ordinary ring.
+  is saved as `high_contrast_focus` (`auto`, `on` or `off`). It also applies to the player's in-game menu, but not
+  to the game itself.
 - **Reduce motion.** *Settings > Accessibility > Motion* holds the animated background waves still and turns pulses
   and sweeps into cuts. It also applies to the player's in-game menu, where the focus ring then cuts from entry to
   entry instead of easing, but not to the game itself. Automatic, the default, follows Windows' *Animation effects*

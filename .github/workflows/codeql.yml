@@ -87,7 +87,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # The analyses run on the maintainer's self-hosted pool only for a target that is
       # already trusted (a push to main, a merge group, a desk batch) and only while the
@@ -384,6 +384,37 @@ jobs:
           name: codeql-source-${{ github.run_id }}-${{ github.run_attempt }}
           path: codeql-source
 
+      # With build-mode none the C/C++ and Python extractors index the job's whole working
+      # directory, not only the source root. That directory also holds the default-branch
+      # checkout, so each of them read every file twice, and a candidate source could be
+      # analysed against the checkout's copy of a header or module: in the dispatched run
+      # 50521624738 the C/C++ leg indexed 1,116 sources and 1,070 headers of a tree with 558
+      # and 535, and the Python leg extracted each of the 504 modules from both trees (#5132).
+      # These legs therefore leave two things in their working directory: the checkout's .git
+      # and the candidate's copy. No later step of the job reads a file of the checkout. The
+      # actions leg keeps the checkout: its extractor reads .github/workflows/ at the top of
+      # the working directory only, and would find nothing there.
+      - name: Leave only the candidate's copy in the working directory
+        if: ${{ matrix.language == 'c-cpp' || matrix.language == 'python' }}
+        run: |
+          set -euo pipefail
+          # The checkout tracks no path under codeql-source/, so this pattern takes every
+          # file of the default branch out of the working directory and leaves its .git.
+          git sparse-checkout set --no-cone '/codeql-source/'
+          python - <<'PY'
+          from pathlib import Path
+
+          root = Path("codeql-source")
+          if root.is_symlink() or not root.is_dir():
+              raise SystemExit("the materialized source directory is missing")
+          others = sorted(entry.name for entry in Path.cwd().iterdir() if entry.name not in {".git", "codeql-source"})
+          if others:
+              raise SystemExit("the working directory still holds other files: " + ", ".join(others))
+          if not any(root.iterdir()):
+              raise SystemExit("the materialized source directory is empty")
+          print("the working directory holds the checkout's .git and the candidate's copy only")
+          PY
+
       # With build-mode none the Java extractor still runs Gradle or Maven on every build
       # definition it finds, to ask for the dependencies, and a build definition is code. It
       # also scans the whole working directory, not only the source root: beside the copy it
@@ -392,8 +423,8 @@ jobs:
       # The Java leg therefore leaves two things in its working directory: the checkout's
       # .git, and in the copy only what the analysis reads without a build, Java sources and
       # Android manifests. No build tool has anything to run, and the sources analysed are
-      # the candidate's. Kotlin needs a build and is not analysed. The other languages keep
-      # the whole tree.
+      # the candidate's. Kotlin needs a build and is not analysed. The C/C++ and Python legs
+      # keep the whole copy (the step above); the actions leg keeps the checkout.
       - name: Keep only Java sources and Android manifests for the Java analysis
         if: ${{ matrix.language == 'java-kotlin' }}
         run: |
