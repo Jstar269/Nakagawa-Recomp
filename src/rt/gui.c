@@ -6571,7 +6571,6 @@ static void selftest_memory_notice(void) {
     s_render_notice = saved;
     printf("gui_present_selftest: memory notice PASS\n");
 }
-#endif /* SR_SDL3VK */
 
 /* #4850, #4948, #4939: the runtime's own message (gui_toast) waits for the present, makes the
  * in-game UI for the first one, and the UI pass draws it in the toast with its own caption; four
@@ -6649,6 +6648,7 @@ static void selftest_runtime_toast(void) {
     s_gui_toast_why[0] = '\0';
     printf("gui_present_selftest: runtime toast PASS\n");
 }
+#endif /* SR_SDL3VK */
 
 /* Lines of path that are exactly line. */
 static int selftest_count_lines(const char *path, const char *line) {
