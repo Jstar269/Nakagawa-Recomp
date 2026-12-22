@@ -172,8 +172,9 @@ PLAYER_NOT_CODES = {
     "MOUSE_DOWN", "MOUSE_UP", "MOUSE_X1", "MOUSE_X1_DOWN", "MOUSE_X1_UP", "OPEN_FOLDER",
     "AC_BACK", "TOUCH_DOWN", "TOUCH_UP",
     "ASSERT_GAME_RUNNING", "DROP_BEGIN", "DROP_COMPLETE", "FOCUS_GAINED", "FOCUS_LOST",
-    "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET", "WINDOW_EXPOSED", "MODAL_EXPOSE",
-    "FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN",
+    "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET", "WINDOW_EXPOSED", "WINDOW_MINIMIZED",
+    "WINDOW_RESTORED", "MODAL_EXPOSE", "FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN",
+    "QUEUE_BEHIND_BUILD_CHECK", "SYNC_DURING_BUILD_CHECK",
     "DISPLAY_SCALE_CHANGED", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
     "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD", "END_OTHER_PACKAGE_BUILD",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
@@ -1136,6 +1137,75 @@ class LiveCodeTests(unittest.TestCase):
         self.assertEqual(sorted(set(REGISTRY["codes"]) - quoted), [],
                          "move a code no emitter uses to \"retired\"")
 
+
+class DestinationConflictStepsTests(unittest.TestCase):
+    """The MIGRATION_DESTINATION_CONFLICT card points at its row, and the row's by-hand steps are
+    the ones the refusal-cards case in ``tests/native/test_player_state.c`` follows: the record
+    check, the new folder's name and the folders moved, in the row's order."""
+
+    TEST = (ROOT / "tests" / "native" / "test_player_state.c").read_text(encoding="utf-8")
+    CARD = (ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8")
+
+    @classmethod
+    def _row(cls) -> str:
+        rows = [line for line in DOC.splitlines()
+                if line.startswith("| `MIGRATION_DESTINATION_CONFLICT` |")]
+        assert len(rows) == 1, rows
+        return rows[0]
+
+    @classmethod
+    def _steps(cls) -> dict[int, str]:
+        parts = re.split(r"\((\d)\) ", cls._row())
+        return {int(number): text for number, text in zip(parts[1::2], parts[2::2], strict=True)}
+
+    def _c_string(self, name: str) -> str:
+        match = re.search(r'#define %s ("(?:[^"\\]|\\.)*")' % name, self.TEST)
+        self.assertIsNotNone(match, name)
+        assert match is not None
+        value = ast.literal_eval(match.group(1))
+        self.assertIsInstance(value, str, name)
+        assert isinstance(value, str)
+        return value
+
+    def test_the_card_names_the_row_and_keeps_only_the_old_folders(self) -> None:
+        match = re.search(r'#define NK_UI_EN_ERROR_SAVES_CONFLICT_MESSAGE ((?:"[^"]*"\s*)+)',
+                          self.CARD)
+        self.assertIsNotNone(match)
+        assert match is not None
+        card = "".join(re.findall(r'"([^"]*)"', match.group(1)))
+        self.assertIn("Leave your original save folders where they are", card)
+        self.assertIn("Copy details has the steps", card)
+        self.assertNotIn("docs/", card)
+        self.assertNotIn("already copied", card)
+        steps = re.search(r'#define NK_UI_EN_ERROR_SAVES_CONFLICT_STEPS ("[^"]*")', self.CARD)
+        self.assertIsNotNone(steps)
+        assert steps is not None
+        self.assertEqual('"docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT"', steps.group(1))
+        self.assertLess(len(card.encode("utf-8")), 512)  # ErrorState.message
+
+    def test_the_row_moves_exactly_what_the_native_test_moves(self) -> None:
+        steps = self._steps()
+        self.assertEqual(sorted(steps), [1, 2, 3, 4, 5, 6])
+        listed = re.search(r"memstick_by_hand_moves\[\] = \{(.*?)\};", self.TEST, re.S)
+        self.assertIsNotNone(listed)
+        assert listed is not None
+        moves = re.findall(r'"([^"]*)"', listed.group(1))
+        self.assertEqual(re.findall(r"`saves/([^`]+)`", steps[5]), moves)
+        self.assertIn("`%s`" % self._c_string("MEMSTICK_BY_HAND_STATE"), steps[3])
+        self.assertIn("`%s`" % self._c_string("MEMSTICK_BY_HAND_FOLDER"), steps[4])
+
+    def test_no_step_moves_without_a_copy_or_merges_two_folders(self) -> None:
+        steps = self._steps()
+        self.assertEqual(sorted(steps), [1, 2, 3, 4, 5, 6])
+        self.assertIn("Copy the whole `saves` folder into a new, empty folder", steps[2])
+        self.assertIn("keep that copy until your saves load", steps[2])
+        self.assertTrue(steps[5].startswith("With the copy from step 2 kept, move"))
+        self.assertIn("never use a folder that already exists", steps[4])
+        for number, text in steps.items():
+            if number != 5:
+                self.assertNotRegex(text, r"\b[Mm]ove (each|the|it|them)\b", number)
+        self.assertIn("delete nothing", self._row())
+        self.assertNotIn("any files already copied in place", self._row())
 
 if __name__ == "__main__":
     unittest.main()

@@ -414,6 +414,7 @@ class ReleaseToolsTests(unittest.TestCase):
         self.assertIn('VALUE "FileDescription", "Nakagawa Recomp"\n', report["rc"])
         self.assertEqual(report["defines"], {
             "AppName": "Nakagawa Recomp", "AppUserModelID": "Nakagawa.Recomp",
+            "AppCompactId": "NakagawaRecomp",
             "AppIdGuid": "A37F65B8-FB5B-41BB-AC7B-3700FE43CB02", "DataFolder": "Nakagawa",
             "OtherCopyName": "Nakagawa"})
         self.assertEqual(report["verify"], [
@@ -432,7 +433,8 @@ class ReleaseToolsTests(unittest.TestCase):
         self.assertIn('VALUE "ProductName", "Example Fork 2"\n', report["rc"])
         self.assertIn('VALUE "FileDescription", "Example Fork 2"\n', report["rc"])
         self.assertEqual(report["defines"], {
-            "AppName": FORK_NAME, "AppUserModelID": FORK_ID, "AppIdGuid": guid, "DataFolder": FORK_ID,
+            "AppName": FORK_NAME, "AppUserModelID": FORK_ID, "AppCompactId": "ExampleFork",
+            "AppIdGuid": guid, "DataFolder": FORK_ID,
             "OtherCopyName": FORK_NAME})
         self.assertEqual(report["verify"], [
             FORK_NAME, guid, FORK_ID,
