@@ -4099,7 +4099,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             if (model->tools_incomplete || model->tool_count == 0u) {
                 const char *message = NK_UI_STR(SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS);
                 if (model->tools_incomplete)
-                    message = model->host == NK_HOST_WINDOWS ? NK_UI_STR(SETTINGS_NOTICES_TOOLS_INCOMPLETE)
+                    message = model->host == NK_HOST_WINDOWS ? NK_UI_STR(SETTINGS_NOTICES_TOOLS_INCOMPLETE_NEXT_BUILD)
                                                              : NK_UI_STR(SETTINGS_NOTICES_SYSTEM_TOOLS);
                 nk_ui_text_role(ui, SET_ID_TEXT + 0x9Fu, message, NK_UI_TYPE_BODY_S, theme->muted);
             }

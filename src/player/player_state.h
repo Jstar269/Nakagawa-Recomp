@@ -3766,6 +3766,8 @@ void player_app_remove_prerequisites(PlayerApp *app);
  * is the backup suffix (YYYYMMDD-HHMMSS). */
 #define PLAYER_FACTORY_RESET_FOLDERS 5
 void player_app_open_factory_reset(PlayerApp *app);
+/* The FACTORY_RESET_UNVERIFIED_ROOT card's text; folders_named: its details name a folder. */
+const char *player_factory_reset_unverified_text(NkHostKind host, bool folders_named);
 size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_PATH],
                                         size_t cap);
 bool player_app_factory_reset(PlayerApp *app, const char *stamp);
