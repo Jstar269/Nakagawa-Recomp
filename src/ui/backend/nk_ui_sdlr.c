@@ -214,6 +214,7 @@ struct NkUiSdlr {
     NkUiSdlrKept *incoming;    /* the same for the list being drawn; swapped when it is */
     uint32_t incoming_capacity;
     bool kept_valid;
+    bool left_out;             /* a draw went without an image or a text that failed */
     int kept_w;
     int kept_h;
     NkUiSdlrStats stats;
@@ -630,7 +631,8 @@ static bool nk_ui_sdlr_draw_text(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
     count = r->text.shape(r->text.user, run->font, run->size_px, run->text, run->length,
                           r->glyphs, (int)needed);
     if (count <= 0) {
-        return true;
+        r->left_out = true;
+        return true; /* the text has no glyphs, or could not be laid out */
     }
     if ((size_t)count > needed) {
         count = (int)needed; /* never read past the glyphs the buffer holds */
@@ -1011,6 +1013,7 @@ static bool nk_ui_sdlr_draw_image(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
     texture = nk_ui_sdlr_image_texture(r, image, width, height, cmd->bounds, &crop, &transient);
     if (texture == NULL) {
         ++r->stats.images_failed;
+        r->left_out = true;
         return true; /* an image that cannot upload is left out, never fatal */
     }
     x0 = (float)(crop.w > 0 ? crop.x : cmd->bounds[0]);
@@ -1440,18 +1443,35 @@ static void nk_ui_sdlr_add_change(NkUiPixelRect *areas, int *count, NkUiPixelRec
     areas[(*count)++] = add;
 }
 
+/* Whether two commands draw the same pixels. The digest is not enough: a rounded shape's soft
+   edge lies a pixel outside its bounds, so when only the scissor beside it moves, its clip and
+   so its digest stay, and only its box tells (#5496). */
+static bool nk_ui_sdlr_same(const NkUiSdlrKept *a, const NkUiSdlrKept *b) {
+    return a->digest == b->digest && a->box.x0 == b->box.x0 && a->box.y0 == b->box.y0 &&
+           a->box.x1 == b->box.x1 && a->box.y1 == b->box.y1;
+}
+
 /* The areas in which two lists can draw different pixels. A pixel shows the commands that touch
    it, in order, so the commands of a longest common subsequence change nothing: only the boxes
-   of the others count. False when out of memory. */
+   of the others count, the old one and the new. False when out of memory.
+
+   What else a pixel depends on: the scale, the target's size and SDL's textures (a new one of
+   either, or a device reset, draws everything); an image's pixels (new ones have a new serial,
+   which the digest has); the draw color and the blend mode (each draw sets its own, and SDL finds
+   no box to change them by, nk_ui_sdlr_box); an image or a text left out for want of memory
+   (NkUiSdlr.left_out: the next call draws everything); and the area drawn, whose edges are whole
+   pixels, with a box a pixel wider than its vertices for those that are not. SDL cuts triangles,
+   and since 3.4.0 scaled textures, to it exactly; SDL 3.2 rounds a scaled texture's cut. The
+   renderer's own viewport, scale and color scale belong to the host, which leaves them alone. */
 static bool nk_ui_sdlr_changes(const NkUiSdlrKept *old, uint32_t n, const NkUiSdlrKept *now,
                                uint32_t m, NkUiPixelRect *areas, int *count) {
     uint16_t *length;
     uint32_t i;
     uint32_t j;
-    while (n > 0 && m > 0 && old->digest == now->digest) {
+    while (n > 0 && m > 0 && nk_ui_sdlr_same(old, now)) {
         ++old; ++now; --n; --m;
     }
-    while (n > 0 && m > 0 && old[n - 1].digest == now[m - 1].digest) {
+    while (n > 0 && m > 0 && nk_ui_sdlr_same(&old[n - 1], &now[m - 1])) {
         --n; --m;
     }
     if (n == 0 || m == 0 || n >= UINT16_MAX || m >= UINT16_MAX ||
@@ -1468,7 +1488,7 @@ static bool nk_ui_sdlr_changes(const NkUiSdlrKept *old, uint32_t n, const NkUiSd
 #define NK_UI_SDLR_LENGTH(row, column) length[(size_t)(row) * (m + 1u) + (column)]
     for (i = n; i-- > 0;) {
         for (j = m; j-- > 0;) {
-            NK_UI_SDLR_LENGTH(i, j) = old[i].digest == now[j].digest
+            NK_UI_SDLR_LENGTH(i, j) = nk_ui_sdlr_same(&old[i], &now[j])
                 ? (uint16_t)(NK_UI_SDLR_LENGTH(i + 1u, j + 1u) + 1u)
                 : SDL_max(NK_UI_SDLR_LENGTH(i + 1u, j), NK_UI_SDLR_LENGTH(i, j + 1u));
         }
@@ -1476,7 +1496,7 @@ static bool nk_ui_sdlr_changes(const NkUiSdlrKept *old, uint32_t n, const NkUiSd
     i = 0;
     j = 0;
     while (i < n || j < m) {
-        if (i < n && j < m && old[i].digest == now[j].digest) {
+        if (i < n && j < m && nk_ui_sdlr_same(&old[i], &now[j])) {
             ++i; ++j;
         } else if (j == m ||
                    (i < n && NK_UI_SDLR_LENGTH(i + 1u, j) >= NK_UI_SDLR_LENGTH(i, j + 1u))) {
@@ -1516,7 +1536,6 @@ bool nk_ui_sdlr_render_changes(NkUiSdlr *r, const NkUiDrawList *list) {
     NkUiPixelRect all = {0, 0, 0, 0};
     NkUiSdlrKept *drawn;
     uint32_t capacity;
-    uint32_t failed;
     int count = 0;
     int k;
     bool same;
@@ -1545,7 +1564,7 @@ bool nk_ui_sdlr_render_changes(NkUiSdlr *r, const NkUiDrawList *list) {
     } else {
         nk_ui_sdlr_add_change(areas, &count, all);
     }
-    failed = r->stats.images_failed;
+    r->left_out = false;
     for (k = 0; k < count; ++k) {
         if (!nk_ui_sdlr_clear_area(r, &areas[k]) ||
             !nk_ui_sdlr_draw(r, list, &areas[k], r->incoming)) {
@@ -1563,8 +1582,7 @@ bool nk_ui_sdlr_render_changes(NkUiSdlr *r, const NkUiDrawList *list) {
     r->kept_count = list->ncmd;
     r->kept_w = all.x1;
     r->kept_h = all.y1;
-    /* An image that could not upload was left out: the next call draws everything, to try again. */
-    r->kept_valid = r->stats.images_failed == failed;
+    r->kept_valid = !r->left_out; /* else the next call draws everything, to try again */
     return true;
 }
 

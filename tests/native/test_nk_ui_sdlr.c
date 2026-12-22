@@ -1222,12 +1222,13 @@ static bool second_page_matches(const NkUiDrawList *first, const NkUiDrawList *s
 }
 
 /* Pages of the same boxes in which one thing alone differs. */
-enum { SAME_RADIUS, SAME_BORDER, SAME_SCISSOR, SAME_IMAGE_GAP, SAME_KINDS };
+enum { SAME_RADIUS, SAME_BORDER, SAME_SCISSOR, SAME_SOFT_EDGE, SAME_SOFT_BORDER, SAME_IMAGE_GAP, SAME_KINDS };
 
 static bool same_box_page(NkUiDrawBuffer *buffer, int kind, bool second, const NkUiImage *image) {
     const NkUiRect rect = {20.0f, 20.0f, 120.0f, 90.0f};
     const NkUiPixelRect tall = {0, 60, 200, 150};
     const NkUiPixelRect scissor = {30, 30, second ? 80 : 130, 100};
+    const NkUiPixelRect flush = {second ? 10 : 20, 10, 190, 190};
     const float corners[4] = {10.0f, 10.0f, 10.0f, 10.0f};
     memset(buffer, 0, sizeof(*buffer));
     switch (kind) {
@@ -1240,6 +1241,13 @@ static bool same_box_page(NkUiDrawBuffer *buffer, int kind, bool second, const N
         return nk_ui_draw_add_scissor(buffer, true, scissor, 1u) &&
                nk_ui_draw_add_rect(buffer, rect, 1.0f, 0.0f, 0x6B9FF0FFu, 2u) &&
                nk_ui_draw_add_scissor(buffer, false, scissor, 1u);
+    case SAME_SOFT_EDGE:   /* the scissor lies along the shape's left side, then lets its soft edge show */
+    case SAME_SOFT_BORDER:
+        return nk_ui_draw_add_scissor(buffer, true, flush, 1u) &&
+               (kind == SAME_SOFT_EDGE
+                    ? nk_ui_draw_add_rect(buffer, rect, 1.0f, 6.0f, 0x6B9FF0FFu, 2u)
+                    : nk_ui_draw_add_border_corners(buffer, rect, 1.0f, 2.0f, corners, 0x6B9FF0FFu, 2u)) &&
+               nk_ui_draw_add_scissor(buffer, false, flush, 1u);
     default:
         /* The image lies above its scissor, so its clip ends before it starts (y 60 to 50), and
            the rectangle that changes spans the gap. */
@@ -1267,6 +1275,10 @@ static int test_one_change_in_the_same_box_is_drawn(void) {
                   same_box_page(&second, kind, true, &image), "build the pages");
         same = second_page_matches(&first.list, &second.list) &&
                second_page_matches(&second.list, &first.list);
+        if (kind == SAME_SCISSOR) {   /* the box tells here too, so the digest is asked itself */
+            same = same && nk_ui_draw_command_digest(&first.list, 1u) !=
+                               nk_ui_draw_command_digest(&second.list, 1u);
+        }
         nk_ui_draw_buffer_destroy(&first);
         nk_ui_draw_buffer_destroy(&second);
         if (!same) {
@@ -2044,6 +2056,44 @@ static int test_an_image_left_out_is_tried_again(void) {
     return 1;
 }
 
+static bool g_shape_fails;
+
+static int failing_shape(void *user, int font, int px, const char *s, size_t n, NkUiGlyph *out,
+                         int max) {
+    return g_shape_fails ? 0 : overstating_shape(user, font, px, s, n, out, max);
+}
+
+static int test_a_text_left_out_is_tried_again(void) {
+    /* The same for a text that could not be laid out. */
+    NkUiTextBackend text;
+    Target target;
+    NkUiSdlr *backend;
+    NkUiSdlrStats stats;
+    NkUiDrawBuffer buffer;
+    memset(&text, 0, sizeof(text));
+    text.shape = failing_shape;
+    text.raster = square_raster;
+    memset(&buffer, 0, sizeof(buffer));
+    CHECK(target_open(&target, 64, 16), "open a render target");
+    backend = nk_ui_sdlr_create(target.renderer, &text);
+    CHECK(backend != NULL, "create the backend");
+    CHECK(nk_ui_draw_add_text(&buffer, (NkUiPixelRect){0, 0, 64, 16}, "xxxx", 4, 0, 8, 0xFFFFFFFFu, 1u),
+          "queue a text");
+    g_shape_fails = true;
+    CHECK(nk_ui_sdlr_render_changes(backend, &buffer.list), "the frame is drawn without the text");
+    g_shape_fails = false;
+    CHECK(nk_ui_sdlr_render_changes(backend, &buffer.list), "draw the same page again");
+    nk_ui_sdlr_get_stats(backend, &stats);
+    CHECK(stats.glyphs_drawn == 4u, "the text is there");
+    CHECK(nk_ui_sdlr_render_changes(backend, &buffer.list), "and once more");
+    nk_ui_sdlr_get_stats(backend, &stats);
+    CHECK(stats.glyphs_drawn == 4u && stats.changes_px == 0u, "a page that is whole is kept");
+    nk_ui_draw_buffer_destroy(&buffer);
+    nk_ui_sdlr_destroy(backend);
+    target_close(&target);
+    return 1;
+}
+
 static int test_geometry_failure_fails_the_render(void) {
     /* Geometry SDL cannot queue (here for want of memory) fails the render
        rather than reporting a frame that is missing it. */
@@ -2294,6 +2344,7 @@ int main(void) {
     RUN(test_shapes_are_drawn_in_order);
     RUN(test_one_change_in_the_same_box_is_drawn);
     RUN(test_an_image_left_out_is_tried_again);
+    RUN(test_a_text_left_out_is_tried_again);
     RUN(test_changes_leave_the_pixels_of_a_whole_draw);
 #undef RUN
     nk_ui_ttf_destroy(g_ttf);
