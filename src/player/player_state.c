@@ -8242,7 +8242,9 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
                  app->launch_leave_out_saves);
     }
     player_app_discard_launch_request(app);
-    char recovery[PLAYER_ERROR_DETAILS_MAX];
+    /* Empty until the recovery writes its reason, so a refusal that writes none never shows
+       stack bytes (#5029). */
+    char recovery[PLAYER_ERROR_DETAILS_MAX] = "";
     if (!player_saves_recover(recovery, sizeof(recovery))) {
         player_app_set_error(app, "SAVES_LAYOUT_IO", "Check your saves", recovery,
                              "Back to library", VIEW_LIBRARY);
@@ -13143,7 +13145,7 @@ static void player_stick_lock_refusal(bool io, const char *tail, char *error,
     if (io) {
         player_saves_error(error, error_size,
                            "SAVES_LAYOUT_IO: the lock file of the shared Memory Stick could not "
-                           "be opened. %s", tail);
+                           "be opened.%s%s", tail[0] ? " " : "", tail);
         return;
     }
     player_saves_error(error, error_size,
