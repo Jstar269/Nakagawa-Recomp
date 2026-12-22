@@ -476,6 +476,32 @@ def _vendored_directories_in_runtime() -> dict[Path, list[str]]:
     return reached
 
 
+class TestAndroidToolchainCredits(unittest.TestCase):
+    """CREDITS.md names the versions android/toolchain/PROVENANCE.md pins (they drifted apart when the pins moved)."""
+
+    #: How PROVENANCE.md's table pins each version, and how CREDITS.md's Android entries name it.
+    PINS = (
+        (r"\| `llvmorg-([\d.]+)`, release tarball", "**LLVM {} — the LLVM Project**"),
+        (r"\| ([\d.]+), release tarball `make-", "**GNU make {} — "),
+        (r"\| ([\d.]+), the official release `python-", "**CPython {} — "),
+        (r"\| `openssl-([\d.]+)`", "OpenSSL {} (Apache-2.0)"),
+        (r"\| `bzip2-([\d.]+)`", "bzip2 {} (bzip2-1.0.6 licence)"),
+        (r"tukaani-project/xz\) \| `v([\d.]+)`", "XZ Utils {} (liblzma"),
+        (r"facebook/zstd\) \| `v([\d.]+)`", "Zstandard {} (BSD-3-Clause) code in its `_bz2`"),
+        (r"AOSP bionic\]\([^)]*\) \| `(android-[\w.]+)`", "**Android Open Source Project, `{}`**"),
+        (r"Khronos Vulkan-Headers\]\([^)]*\) \| `v([\d.]+)`", "**Khronos Vulkan-Headers v{}**"),
+    )
+
+    def test_the_android_credits_name_the_pinned_versions(self) -> None:
+        pins = (ROOT / "android/toolchain/PROVENANCE.md").read_text(encoding="utf-8")
+        credits = " ".join((ROOT / "CREDITS.md").read_text(encoding="utf-8").split())
+        for pattern, form in self.PINS:
+            with self.subTest(pin=pattern):
+                versions = set(re.findall(pattern, pins))
+                self.assertEqual(len(versions), 1, f"PROVENANCE.md should pin one version: {versions}")
+                self.assertIn(form.format(versions.pop()), credits)
+
+
 class TestRuntimeLinkedComponents(unittest.TestCase):
     """Every vendored component compiled into a title runtime is in the linked-component inventory."""
 
