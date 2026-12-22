@@ -5605,9 +5605,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
     }
     /* Back to build while Android's build runs (#5427): its game's page with the Build for
-       Android dialog over it, or the library when that game is gone. */
-    if (app->android_export.open_dialog && !player_ui_nk_flow_view(app->active_view)) {
-        app->android_export.open_dialog = false;
+       Android dialog over it, or the library when that game is gone. A view that opened before
+       this frame takes its place, so leaving that view later does not open the dialog. */
+    const bool open_android = app->android_export.open_dialog;
+    app->android_export.open_dialog = false;
+    if (open_android && !player_ui_nk_flow_view(app->active_view)) {
         int index = player_app_find_built_game(app, app->build_session.disc_id,
                                                app->build_session.iso_path);
         (void)nk_ui_router_replace(player->router, PLAYER_UI_ROUTE_LIBRARY);

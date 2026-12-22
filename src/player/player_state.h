@@ -732,7 +732,8 @@ typedef struct {
        download ends, not for the PC. */
     bool resume_after_tools;
     /* Back to build was chosen while the running build was this export: the UI opens its
-       dialog once, on the library (#5427). */
+       dialog once, on the library, or drops the request when another view opened first
+       (#5427). */
     bool open_dialog;
 } PlayerAndroidExport;
 

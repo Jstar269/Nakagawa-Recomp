@@ -11642,6 +11642,7 @@ class NativePlayerUiTests(unittest.TestCase):
             dialog = [frame for frame in frames if frame["next_route"] == self.ROUTE_ANDROID]
             self.assertGreater(len(dialog), 1, "Back to build opens the dialog")
             self.assertEqual(dialog[-1]["next_focus"], self.ANDROID_BACK)
+            self.assertEqual(dialog[-1]["selected"], "0", "the game that builds, not the one chosen")
             self.assertEqual((frames[-1]["next_route"], frames[-1]["next_focus"]),
                              ("2", self.TITLE_ANDROID), "Back returns to that game's page")
         with self.subTest("its game left the library"):
@@ -11653,6 +11654,22 @@ class NativePlayerUiTests(unittest.TestCase):
             frames = run("pc")
             self.assertIn("building_package", [frame["view"] for frame in frames])
             self.assertNotIn(self.ROUTE_ANDROID, [frame["next_route"] for frame in frames])
+
+    def test_a_view_that_opens_first_drops_the_android_dialog_request(self) -> None:
+        """#5427: a view that opens between Back to build and the next frame takes the place of
+        the Build for Android dialog. Here S opens Settings, and leaving it shows the library
+        with no dialog over it.
+        Failing before: the dialog opened once the player was back on the library."""
+        result = self.run_player(
+            "library", ("WAIT_MS=1000", "BUILD_RUNNING_CARD=android", "WAIT_MS=300",
+                        "KEY_RETURN", "KEY_S", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300"),
+            wait_background=True, library_titles=2, timeout=120.0)
+        self.assert_next_ui_active(str(result["stdout"]))
+        frames = result["frames"]
+        assert isinstance(frames, list)
+        self.assertIn("settings", [frame["view"] for frame in frames])
+        self.assertEqual(frames[-1]["view"], "library")
+        self.assertNotIn(self.ROUTE_ANDROID, [frame["next_route"] for frame in frames])
 
     TITLE_ANDROID_FILE = str(0x2025)
 
