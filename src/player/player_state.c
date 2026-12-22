@@ -789,6 +789,12 @@ void player_app_sync_library(PlayerApp *app) {
     /* Each title's package variant follows its enhancement setting before any
        check or launch reads the entries. */
     player_app_refresh_title_enhancements(app);
+    /* Remember a second image even if only that sibling is left by the time
+       a check returns. A sole survivor need not be a relocation. */
+    if (app->build_session.disc_id[0] &&
+        player_app_count_games_with_disc_id(app, app->build_session.disc_id) > 1) {
+        app->build_check_had_siblings = true;
+    }
     /* Library synchronization intentionally invalidates the result cache, but
        a title-keyed worker-start failure remains actionable while that title
        is still present. Removal drops it; re-adding then starts clean. */
@@ -10492,6 +10498,9 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     const GameRecord *game = &app->games[game_index];
 
     package_builder_init_session(&app->build_session, game->disc_id, game->title_name);
+    app->build_check_source_generation = app->build_session.session_generation;
+    app->build_check_game = *game;
+    app->build_check_had_siblings = player_app_count_games_with_disc_id(app, game->disc_id) > 1;
     snprintf(app->build_session.enhancement_package_id,
              sizeof(app->build_session.enhancement_package_id), "%s",
              pinned ? target.enhancement_package_id : game->enhancement_package_id);
@@ -10960,6 +10969,29 @@ bool player_app_build_ready_for_check(const PlayerApp *app) {
            !app->build_session.is_failed && !app->build_session.is_cancelled;
 }
 
+/* The library entry a finished build's package check belongs to, or -1: the game the build
+   started from. Taking the check, the queue and a returning worker must agree on it. The
+   lookup allows a move, but an image that was a second one with this disc ID, or that runs
+   another executable, does not inherit the check because it now has the only card for the
+   disc. PLAY's choice of package does not matter: it is the same game. */
+static int player_build_check_recipient(const PlayerApp *app) {
+    const PackageBuildSession *build = &app->build_session;
+    int index = player_app_find_built_game(app, build->disc_id, build->iso_path);
+    if (index < 0 || app->build_check_source_generation != build->session_generation) return index;
+    const GameRecord *original = &app->build_check_game;
+    const GameRecord *card = &app->games[index];
+    /* The build may have bound the executable the entry was saved without (#1276). */
+    if (strcmp(original->title_id, card->title_id) != 0 ||
+        (original->selected_executable[0] &&
+         strcmp(original->selected_executable, card->selected_executable) != 0)) return -1;
+    if (original->content_sha1[0] && card->content_sha1[0]) {
+        return strcmp(original->content_sha1, card->content_sha1) == 0 ? index : -1;
+    }
+    if (app->build_check_had_siblings && strcmp(original->iso_path, card->iso_path) != 0)
+        return -1;
+    return index;
+}
+
 bool player_app_take_build_check(PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
                                  uint64_t *generation, int *game_index) {
     if (!player_app_build_ready_for_check(app) || player_app_build_session_is_prerequisite_fetch(app))
@@ -10970,8 +11002,15 @@ bool player_app_take_build_check(PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
 
     snprintf(disc_id, MAX_DISC_ID_LEN, "%s", build->disc_id);
     *generation = build->session_generation;
-    *game_index = player_app_find_built_game(app, build->disc_id, build->iso_path);
+    *game_index = player_build_check_recipient(app);
     app->build_check_outstanding_generation = *game_index >= 0 ? build->session_generation : 0;
+    if (*game_index >= 0) {
+        /* The build may have bound the executable this entry was saved without; the check
+           validates against that one, and the entry stays the check's game with it. */
+        (void)player_app_adopt_profile_executable(app, *game_index);
+        app->build_check_source_generation = build->session_generation;
+        app->build_check_game = app->games[*game_index];
+    }
     return true;
 }
 
@@ -10981,8 +11020,14 @@ int player_app_build_check_card(const PlayerApp *app) {
         !player_app_build_ready_for_check(app)) return -1;
     /* A check whose library entry has gone cannot report; waiting for it would hold the
        queue for good. */
-    return player_app_find_built_game(app, app->build_session.disc_id,
-                                      app->build_session.iso_path);
+    return player_build_check_recipient(app);
+}
+
+uint64_t player_app_build_check_generation(const PlayerApp *app, int game_index) {
+    if (!app || game_index < 0 || app->build_check_outstanding_generation == 0 ||
+        app->build_check_outstanding_generation != app->build_session.session_generation ||
+        player_build_check_recipient(app) != game_index) return 0;
+    return app->build_check_outstanding_generation;
 }
 
 bool player_app_build_check_outstanding(const PlayerApp *app) {
@@ -11640,7 +11685,7 @@ void player_app_remove_prerequisites(PlayerApp *app) {
        and been checked, and that game would find the tools gone (#4457). A paused or held
        queue starts nothing by itself, so its games alone do not hold the tools (#4449); the
        notice below says what Resume will need then. Nor does a game that left the library:
-       the queue builds it no more (#4485 is the queue that stops on such a game). */
+       the queue builds it no more, and drops it once its build has ended (#4485). */
     bool queue_goes_on = player_app_build_queue_offers_pause(app);
     /* A build can be running behind the confirmation card. When it is one of the queue's
        games, waiting for it alone is not enough. */
@@ -20145,6 +20190,22 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
     if (!app->rebuild_queue.active) return;
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     int active = player_rebuild_active_index(queue);
+    /* The queue's finished build whose game left the library: no check can report for it,
+       so the queue would wait for good (#4485). A held queue or its last entry can leave
+       this session in place indefinitely, so its check is retired here, before the queue
+       gives up the build. The row is dropped so that another card with this disc ID cannot
+       inherit a failure. */
+    if (player_app_rebuild_queue_owns_build(app) && player_app_build_ready_for_check(app) &&
+        player_build_check_recipient(app) < 0) {
+        player_app_build_check_reported(app);
+        player_dev_log_add(app, "rebuild", "%s: no matching card for the package check; "
+                           "left the queue", app->build_session.disc_id);
+        player_rebuild_queue_drop(queue, active);
+        queue->build_generation = 0;
+        player_rebuild_queue_settle(app);
+        if (!queue->active) return;
+        active = player_rebuild_active_index(queue);
+    }
     if (active >= 0) {
         PlayerRebuildEntry *entry = &queue->entries[active];
         /* A Build for Android holds the session while this entry has no build of its
