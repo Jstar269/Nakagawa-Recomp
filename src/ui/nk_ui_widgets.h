@@ -71,6 +71,10 @@ void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool 
 bool nk_ui_toggle(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flags);
 bool nk_ui_toggle_between(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flags,
                           NkUiId up, NkUiId down);
+/* Names what switch id stands for, just before the switch in every frame, where one id serves
+   several things (a row of a paged list). When the subject changes the switch is drawn at its
+   end at once: another cheat's state is not a change to slide to. */
+void nk_ui_toggle_subject(NkUi *ui, NkUiId id, uint32_t subject);
 
 /* A stable child id for the k-th part of component `id`. */
 NkUiId nk_ui_child_id(NkUiId id, uint32_t k);
