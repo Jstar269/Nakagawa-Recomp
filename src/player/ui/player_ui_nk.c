@@ -5604,6 +5604,23 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
         }
     }
+    /* Back to build while Android's build runs (#5427): its game's page with the Build for
+       Android dialog over it, or the library when that game is gone. */
+    if (app->android_export.open_dialog && !player_ui_nk_flow_view(app->active_view)) {
+        app->android_export.open_dialog = false;
+        int index = player_app_find_built_game(app, app->build_session.disc_id,
+                                               app->build_session.iso_path);
+        (void)nk_ui_router_replace(player->router, PLAYER_UI_ROUTE_LIBRARY);
+        if (index >= 0) {
+            app->selected_game_index = index;
+            player->title_game = player_game_identity(&app->games[index]);
+            (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
+            nk_ui_router_set_focus(player->router, PLAYER_UI_ID_TITLE_ANDROID);
+            player_ui_open_android(player, app);
+            player->android_focus = player_ui_android_focus_for(player_ui_android_stage(app, index));
+            (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_ANDROID);
+        }
+    }
     {
         /* The owner's first run: one click on COPY FILES AND CONTINUE swapped
            in the copy screen, whose CANCEL sits where the button was, and the

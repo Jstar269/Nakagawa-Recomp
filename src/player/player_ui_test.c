@@ -524,6 +524,15 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
             : PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK;
         return 1;
     }
+    if (strncmp(token, "BUILD_RUNNING_CARD=", 19) == 0) {
+        const char *kind = token + 19;
+        if (strcmp(kind, "pc") != 0 && strcmp(kind, "android") != 0 &&
+            strcmp(kind, "android-gone") != 0) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD;
+        event->user.windowID = kind[0] == 'p' ? 0u : strcmp(kind, "android") == 0 ? 1u : 2u;
+        return 1;
+    }
     if (strncmp(token, "START_SYNTHETIC_BUILD=", 22) == 0) {
         uint64_t ordinal = 0;
         if (!player_ui_test_parse_positive_u64(token + 22, &ordinal) ||
@@ -856,6 +865,30 @@ bool player_ui_test_start_synthetic_build(PlayerApp *app,
     app->build_session.is_complete = true;
     player_app_set_view(app, VIEW_BUILDING_PACKAGE);
     return true;
+}
+
+/* The first game builds with no child process, for this PC (kind 0) or for Android (1, or 2
+   when that game is not in the library), and Build on the second game raises the card. */
+static bool player_ui_test_build_running_card(PlayerApp *app, unsigned kind) {
+    if (app->game_count < 2) return false;
+    const GameRecord *game = &app->games[0];
+    PackageBuildSession *build = &app->build_session;
+    package_builder_init_session(build, kind == 2u ? "TEST99999" : game->disc_id,
+                                 game->title_name);
+    if (kind != 2u) snprintf(build->iso_path, sizeof(build->iso_path), "%s", game->iso_path);
+    if (kind != 0u) {
+        PlayerAndroidExport *export_state = &app->android_export;
+        snprintf(export_state->apk_path, sizeof(export_state->apk_path), "synthetic.apk");
+        snprintf(build->android_apk_path, sizeof(build->android_apk_path), "synthetic.apk");
+        snprintf(export_state->disc_id, sizeof(export_state->disc_id), "%s", build->disc_id);
+        snprintf(export_state->iso_path, sizeof(export_state->iso_path), "%s", build->iso_path);
+        export_state->state = PLAYER_ANDROID_EXPORT_BUILDING;
+        export_state->session_generation = build->session_generation;
+    }
+    build->is_building = true;
+    app->selected_game_index = 1;
+    return !player_app_start_package_build(app, 1) && app->active_view == VIEW_ERROR &&
+           strcmp(app->last_error.error_code, "PACKAGE_BUILD_IN_PROGRESS") == 0;
 }
 
 const char *player_ui_test_view_name(PlayerView view) {
@@ -2257,6 +2290,14 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 *running = false;
             }
             player_ui_test_package_gate_release();
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD) {
+            if (!player_ui_test_build_running_card(app, scripted_event.user.windowID)) {
+                fprintf(stderr, "[PLAYER_UI_TEST] the Build already running card did not open\n");
+                t->failed = true;
+                t->quit_queued = true;
+                *running = false;
+            }
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_START_SYNTHETIC_BUILD) {
             bool started = player_ui_test_start_synthetic_build(
