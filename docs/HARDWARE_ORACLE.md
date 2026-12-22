@@ -1711,6 +1711,66 @@ One console is one data point; see §11. Nothing here closes issue #70
   The 2026-12-08 attempts of earlier commits took an exception in the enqueue of their first transfer list:
   those lists wrote the texture registers `0xa0`, `0xa8`, `0xa1` and `0xa9` where the transfer registers
   `0xb2` to `0xb5` belong.
+- **PSP-3000 runs of `hle-io-open-cells` and `cpu-edges` (2026-12-22 UTC)**: one PSP-3000, XMB context, three
+  launches of each case, one launch per boot after the `transport-write` preflight (PSP-TRANSPORT-001 is not
+  re-cited): `hle-io-open-cells` on boots 335, 337 and 339, `cpu-edges` on boots 336, 338 and 340. Boot 335 was found idle;
+  each later boot followed a Nakagawa Link restart. Nobody was at the console. Firmware identity: system software
+  6.61 (operator-declared); PSPLink `pspver` reports 6.6.0 in the XMB context; custom firmware ARK-5 5.2.0
+  (operator-declared, not read by a tool); PSPLink v3.2.1 built from `pspdev/psplinkusb` `7a0035d9`. The first
+  two launches of each case were built from `f9cb9ff68` and the third from `cd8d0a20f`, which adds progress steps to case 208 and
+  leaves its measured calls, their order and its records as they were: case 208 in `tests/fixtures/psp_oracle/probe_hle_measure.c` (82 records and the done record) and
+  case 209 in `tests/fixtures/psp_oracle/probe_hle_issues.c` (37 records and the done record). All six envelopes are
+  acceptance-eligible with 0 blockers (evidence class `PSP_HARDWARE`), every record is PASS, and every stream ends
+  COMPLETE PASS. The three `hle-io-open-cells` streams give the same return values and positions. They differ only in
+  how many polls the nine `io-flash-async-*` requests took: 2 in the first two launches and 1 in the third, whose
+  build writes a progress step before the first poll. So the poll count is not cited. The three `cpu-edges` streams
+  are identical except the measured counts and times of `count-rate-222` and `count-rate-333`. The probe removed its `ms0:/NKIOSK03`
+  directory each time. The raw envelopes and host0 logs stay in the private run directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-22) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-IO-OPEN-001` | `io-open-*`, `io-seek-*`, `io-ioctl-ms-*`, `io-write-async-*`, `io-flash-*`, `io-host-*`, `hle-io-open-cells-done` | writes on `flash0:` (never attempted), `disc0:` and UMD devices, the poll counts of `io-flash-async-*`, the high word of a refused seek on fonts other than `ltn0.pgf` | MEASURED: 82 records and the done record, all PASS, three times |
+  | `PSP-CPU-EDGES-001` | `div-*`, `divu-*`, `llsc-*`, `mtic-*`, `count-rate-*`, `registry-close*`, `cpu-edges-done` | a system-timer interrupt's acknowledge, `sceRegOpenRegistry` with an invalid mode (neither was attempted) | MEASURED: 37 records and the done record, all PASS, three times |
+
+  What `hle-io-open-cells` establishes (#2811), with a 16-byte probe-owned file:
+  - *Read-only creates.* `ms0:` and `fatms0:` answer alike. `PSP_O_RDONLY | PSP_O_CREAT` opens an existing file and is
+    `0x80010016` on a missing one. With `PSP_O_APPEND` or with `PSP_O_TRUNC` it is `0x80010016` on an existing and on a
+    missing file. With `PSP_O_EXCL` it is `0x80010011` on an existing file, `0x80010016` on a missing one and
+    `0x80010002` under a missing directory. Nothing was created or cut.
+  - *Truncating opens.* `PSP_O_RDONLY | PSP_O_TRUNC` on an existing file (both names) and `PSP_O_RDWR | PSP_O_TRUNC |
+    PSP_O_APPEND` on an existing `ms0:` file are `0x80010016`; the file keeps its 16 bytes.
+  - *Seeks on a read-only descriptor.* On `ms0:` and `fatms0:` a destination of `0x100000000` or more, from any
+    whence, and `SEEK_SET` -1 return `0x80010016` (high word `0xffffffff`) and leave the position at 8; size+16 is
+    reached. A `host0:` file (PSPLink's USB file system, not a game device) reaches every 64-bit destination up to
+    `0x7fffffffffffffff` and returns -1 for `SEEK_SET` -1.
+  - *`sceIoIoctl` on an `ms0:` file.* All 17 calls return `0x80020325` and change neither the output nor the position:
+    `0x01010005` with `SEEK_CUR`, `SEEK_END`, a nonzero reserved word, a 12-byte or no input; `0x01020004` with a 2-byte
+    output or an input; `0x01020007` with a 4-byte output; `0x01030008` with an input; `0x01020001`, `0x01020002`,
+    `0x01d20001`, `0x01f30003`, `0x01f100a6`; and the PGD commands `0x04100001`, `0x04100002` and `0x04100010` on this
+    file, which is not a PGD and was opened without the protected-file flag.
+  - *`sceIoWriteAsync` on a `PSP_O_RDONLY` descriptor* returns `0x80020323` at once on `fatms0:` and `host0:`, as on
+    `ms0:`; the file is unchanged.
+  - *`flash0:` asynchronous seeks* (`ltn0.pgf`, opened read-only). The call returns 0 and the request completes with
+    the direct call's answer: 16 for `SEEK_SET` 16; otherwise `0x80010016`, position unchanged, with high word 0 for
+    `0x100000000` and `0xffffffff` for size+16, -1, `SEEK_CUR` -9 and `SEEK_END` +16. `sceIoLseek32Async` matches.
+  - *Other fonts.* `ltn8.pgf`, `jpn0.pgf` and `kr0.pgf` refuse size+16, -1, `SEEK_END` +16 and `0x100000000` with
+    `0x80010016` and keep the position, as `ltn0.pgf` does.
+
+  What `cpu-edges` establishes (#3915):
+  - *`div` and `divu`.* A zero divisor leaves HI = rs. `div` then leaves LO 1 for a negative rs and `0xffffffff`
+    otherwise; `divu` leaves LO `0xffff` for rs up to `0xffff` and `0xffffffff` from `0x10000`. `0x80000000 / -1`
+    leaves LO `0x80000000` and HI 0. The values HI and LO held before make no difference.
+  - *`ll`/`sc`.* `sc` stores and writes 1 in 8 of 8 trials with nothing between, after a store to the same word and
+    after a store to the next word; it writes 0 and stores nothing in 8 of 8 trials after a `sceKernelGetThreadId`
+    call and after a 1 ms `sceKernelDelayThread`.
+  - *`mfic`/`mtic`.* With interrupts enabled the interrupt-enable word reads 1 and Status `0x00088601`. `mtic` of 0
+    clears Status.IE: the next instruction reads `0x00088600`, and the word reads 0. Writing 1 back restores both.
+    Inside `sceKernelCpuSuspendIntr` the word is 0 and Status `0x00088600`. So the word and Status.IE are one state.
+  - *COP0 Count* advances once per CPU clock cycle: 220.8 to 221.1 counts per system-clock microsecond at 222 MHz
+    and 331.2 to 331.6 at 333 MHz, over windows of about 0.1 s.
+  - *`sceRegCloseRegistry`* returns `0x80082715` for a handle already closed and for the forged handle `0xffffffff`.
+    That is not the `0x8008272E` that `sceRegGetKeysNum` gives a forged handle.
+
 - **PSP-3000 single-case run of `hle-io-seek-edges` (2026-11-11 UTC)**: one PSP-3000, XMB context, one launch on
   its own boot (boot 192) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware
   identity: console PSP-3000; system software 6.61 (operator-declared; `flash0:/vsh/etc/version.txt` read
@@ -4421,6 +4481,8 @@ not expected PSP values.
 | `hle-adhocctl-switch` | `PSP-HLE-ADHOCCTL-SWITCH-001` | `MEASURED` (WLAN OFF, `bfbfc20d63b1`) | #4084, case 204. See the [WLAN-off measurement](#psp-hle-adhocctl-switch-001-wlan-off-measurement) for the exact calls and return codes. Each switch position uses a separate boot. |
 | `hle-io-seek` | `PSP-HLE-IO-SEEK-001` | `MEASURED` (2026-11-08, PSP-3000, boot 156, `59520eb0`; 30 records) | #1380: flash0 seeks (64- and 32-bit), sceIoIoctl file commands, and writes on read-only descriptors. |
 | `hle-io-seek-edges` | `PSP-HLE-IO-SEEK-002` | `MEASURED` (2026-11-11, PSP-3000, boot 192, `1a5157e37`; 24 records) | #1380: flash0 SEEK_CUR and past-0x100000000 seeks, and Memory Stick open-flag and async-write cells on a probe-owned file. |
+| `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | `MEASURED` (2026-12-22, PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`; 83 records, three runs with the same results) | #2811: `ms0:` and `fatms0:` open flags, seeks past 4 GiB off `flash0:`, `sceIoIoctl` forms, async writes on read-only descriptors, and `flash0:` async seeks and other fonts. |
+| `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |
 | `hle-nickname-limit` | `PSP-HLE-NICKNAME-001` | `MEASURED` (2026-11-08, PSP-3000, boot 155, `07e58170`; 16 records) | W-NET-1 (#2197): the owner_name key type and the nickname string call at eight buffer lengths; no value bytes. |
 | `vfpu-unmodeled` | `PSP-VFPU-UNMODELED-001` | `MEASURED` (2026-11-08, PSP-3000, boot 157, `d1d8558a`; 115 records; the PSP needed its watchdog afterwards) | #326: VFPU forms the runtime refuses (vcrs, vcmov imm3 7, control 255, VFPU9 widths). POWER RISK. |
 | `vfpu-quad-wb` | `PSP-VFPU-QUADWB-001` | `MEASURED` (2026-11-08, PSP-3000, boot 159, `ecc203af`; 19 records) | #326: lv.q and sv.q with the write-back flag; the base register is unchanged and the access is base plus offset. |

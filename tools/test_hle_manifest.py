@@ -1005,6 +1005,8 @@ class LiveManifestTests(unittest.TestCase):
                     evidence,
                     [
                         f"docs/HARDWARE_ORACLE.md ({record_id}: {cells_text})",
+                        *(["docs/HARDWARE_ORACLE.md (PSP-HLE-IO-OPEN-001: io-ioctl-ms-*)"]
+                          if handler == "h_IoIoctl" else []),
                         *(f"tests/native/hle_thread_selftest.c:{cell}" for cell in cells),
                     ],
                 )
@@ -3335,8 +3337,8 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-GE-XFER-MIRROR-001",
                 "PSP-HLE-ADHOCCTL-SWITCH-001", "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-SRC-001",
                 "PSP-HLE-CTRL-LATCH-001",
-                "PSP-HLE-GE-EDRAM-001", "PSP-HLE-HPRM-001", "PSP-HLE-INTR-001", "PSP-HLE-IO-SEEK-001",
-                "PSP-HLE-IO-OPEN-001", "PSP-HLE-IO-SEEK-002", "PSP-HLE-IO-TRUNC-001", "PSP-HLE-ISSUES-001",
+                "PSP-HLE-GE-EDRAM-001", "PSP-HLE-HPRM-001", "PSP-HLE-INTR-001", "PSP-HLE-IO-OPEN-001",
+                "PSP-HLE-IO-SEEK-001", "PSP-HLE-IO-SEEK-002", "PSP-HLE-IO-TRUNC-001", "PSP-HLE-ISSUES-001",
                 "PSP-HLE-KERNEL-STATUS-001", "PSP-HLE-KERNEL-STATUS-002", "PSP-HLE-MODULE-NOSTART-001",
                 "PSP-HLE-NICKNAME-001",
                 "PSP-HLE-POWER-001", "PSP-HLE-POWER-002", "PSP-HLE-SAVEDATA-GETSIZE-001",

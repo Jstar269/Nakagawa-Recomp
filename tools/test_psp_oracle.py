@@ -4050,7 +4050,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         )
         # Sequential probe.c and HLE cases use distinct numbered ranges. The count and
         # the id set are exact: a probe PR bumps both, and an accidental removal fails here.
-        self.assertEqual(len(routes), 182)
+        self.assertEqual(len(routes), 184)
         names = [name for name, _ in routes]
         ids = [int(case_id) for _, case_id in routes]
         self.assertEqual(len(names), len(set(names)))
@@ -4061,7 +4061,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207},
+                         | {204, 206, 207, 208, 209},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -5179,7 +5179,7 @@ class PspDmacProbeTests(unittest.TestCase):
                 # The 2026-12-09 (UTC) ge-transfer-mirror (#3578, boot 314, game context) run of beabf427d.
                 "PSP-GE-XFER-MIRROR-001",
                 # The 2026-12-22 (UTC) hle-io-open-cells (#2811) and cpu-edges (#3915) runs of
-                # f9cb9ff68, XMB context, three launches each on a boot of its own.
+                # f9cb9ff68 and cd8d0a20f, XMB context, three launches each on a boot of its own.
                 "PSP-HLE-IO-OPEN-001", "PSP-CPU-EDGES-001",
             },
         )
@@ -21371,7 +21371,9 @@ class RegistryFontSourceTests(unittest.TestCase):
 
     def test_registry_cases_pin_exactly_the_read_nids(self) -> None:
         self.assertIn("REGISTRY_CASES = registry-readonly registry-font", self.makefile)
-        line = next(line for line in self.makefile.splitlines()
+        # Read after the REGISTRY_CASES line: cpu-edges (case 209) pins its own two NIDs above it.
+        block = self.makefile.split("REGISTRY_CASES = ", 1)[1]
+        line = next(line for line in block.splitlines()
                     if line.startswith("USER_MODE_IMPORT_GATE_ARGS += --exact-library sceReg="))
         nids = {int(item, 16) for item in line.split("sceReg=", 1)[1].split(",")}
         self.assertEqual(nids, set(user_mode_imports.REGISTRY_READ_NIDS))
