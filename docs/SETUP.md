@@ -535,9 +535,9 @@ compiled on your own PC from your own disc:
 | Needed for | Ubuntu 24.04 package |
 | --- | --- |
 | Starting a game: the Vulkan loader | `libvulkan1` (installed with `libvulkan-dev`) |
-| BUILD PACKAGE: compiler and Make | `build-essential` |
-| BUILD PACKAGE: CPython 3.15 or 3.14 | `python3.15` from the deadsnakes PPA |
-| BUILD PACKAGE: Vulkan headers and loader library | `libvulkan-dev` |
+| BUILD GAME: compiler and Make | `build-essential` |
+| BUILD GAME: CPython 3.15 or 3.14 | `python3.15` from the deadsnakes PPA |
+| BUILD GAME: Vulkan headers and loader library | `libvulkan-dev` |
 
 ```sh
 sudo apt install build-essential libvulkan-dev software-properties-common
@@ -550,9 +550,8 @@ On Fedora, the project's Fedora 45 CI job installs these under the names `gcc`, 
 distributions have not been tried, so their package names are not listed here.
 
 You do not need SDL3 from your distribution: when the system has none, the build uses the archive's own. When
-something is missing, BUILD PACKAGE stops before it starts and names it (`BUILD_TOOLCHAIN_MISSING` for the compiler,
-Make or Python; `BUILD_LIBRARIES_MISSING` for Vulkan or SDL3; the SDL3 message names no Fedora package yet,
-[#4346](https://github.com/Jstar269/nakagawa-recomp/issues/4346)). Build tools are downloaded only on Windows; on
+something is missing, BUILD GAME stops before it starts and names it (`BUILD_TOOLCHAIN_MISSING` for the compiler,
+Make or Python; `BUILD_LIBRARIES_MISSING` for Vulkan or SDL3). Build tools are downloaded only on Windows; on
 Linux the build uses the ones your system has.
 
 **Install.**
@@ -576,14 +575,14 @@ Linux the build uses the ones your system has.
 
 **Where things live.** Your settings, data and saves are in `~/.local/share/Nakagawa` (or
 `$XDG_DATA_HOME/Nakagawa`), the cache in `~/.cache/nakagawa-recomp` and the logs in
-`~/.local/state/nakagawa-recomp/logs`; the unpacked folder holds only the program. **Check for updates** shows the
-release page. To update, unpack the new archive; if you added the desktop entry, remove the old copy's entry first
+`~/.local/state/nakagawa-recomp/logs`; the unpacked folder holds only the program. **Check for updates** and
+**Download** use your system's libcurl; **Install** is not built on Linux yet. To update, unpack the new archive; if you added the desktop entry, remove the old copy's entry first
 (the command below, in the old folder), because step 4 does not take over the entry of a copy that is still there,
 then run step 4 in the new folder. To remove it, run
 `python3 source/tools/stage_install.py --dest "$PWD" --remove-desktop-entry` in the unpacked folder if you added the
 entry, then delete that folder. Your data folders stay until you delete them yourself.
 
-**What is different from Windows.** There is no installer and no in-app update. A game's in-game overlay (the pause
+**What is different from Windows.** There is no installer, and you unpack an update yourself. A game's in-game overlay (the pause
 menu pages and an Ace run's text) needs SDL3_ttf's development files on your system when the game is built
 (`pkg-config sdl3-ttf`); without them the game runs with no overlay. Ubuntu 24.04 packages no SDL3, so there that
 means building SDL3 and SDL3_ttf as [Linux development](LINUX_DEVELOPMENT.md#prerequisites) shows. When a game asks
