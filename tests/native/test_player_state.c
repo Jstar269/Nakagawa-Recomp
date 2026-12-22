@@ -26826,9 +26826,8 @@ static void test_android_file_job_refuses_a_disc(void) {
         bundle_test_tree_digest(g_test_android_inbox, before);
         assert(!player_android_file_run(&job, error, sizeof(error)));
         bundle_test_tree_digest(g_test_android_inbox, after);
-        assert(strcmp(error, "This is a disc image, not the exported file. On your PC, open this game "
-                             "in Nakagawa and choose Build for Android. Copy the .nkandroid file it "
-                             "makes to this device, then choose that file.") == 0);
+        assert(strcmp(error, "This is a disc image. Choose the .nkandroid file that Build for "
+                             "Android makes on a computer.") == 0);
         assert(t.copy_calls == 1u && strcmp(before, after) == 0);
         assert(test_android_file_left_over(dest) == 0u);
     }

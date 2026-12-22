@@ -18036,7 +18036,7 @@ static PlayerUiAction android_fonts_frame(NkUi *ui, const PlayerUiTitleModel *ti
 static void test_android_inbox_page(void) {
     static const struct { NkInboxCopy copy; const char *words; } cases[] = {
         {NK_INBOX_PENDING, NK_UI_EN_TITLE_PACKAGE_CHECKING},
-        {NK_INBOX_EMPTY, "On your PC, open this game in Nakagawa and choose Build for Android. Copy the .nkandroid file it makes to this device and choose it here, or copy its packages and title-input-identities folders to the folder below."},
+        {NK_INBOX_EMPTY, "Build this game with Build for Android in Nakagawa on a computer, then choose its .nkandroid file here."},
         {NK_INBOX_NESTED, "Move packages and title-input-identities up one folder."},
         {NK_INBOX_MISSING_IDENTITY, "Copy the title-input-identities folder again."},
         {NK_INBOX_MISSING_MANIFEST, "Copy the packages folder again to include the missing manifest."},
