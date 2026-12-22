@@ -197,10 +197,9 @@ The jobs:
   own command (`python -m tools.nk_core.prereq_fetcher --bundle-dest`, as in
   [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md)), from an Actions cache of the downloaded archives
   keyed by `assets/prereq_manifest.json`; staging checks each archive's pinned size and SHA-256
-  before use. A cache miss downloads about 290 MB: the binaries from `repo.msys2.org` and
-  `www.python.org`, and the sources whose licence files the bundle copies from `repo.msys2.org`,
-  `github.com` (whose downloads redirect to `release-assets.githubusercontent.com` or
-  `codeload.github.com`), `sourceware.org` and `www.bytereef.org`. It then runs
+  before use. A cache miss downloads about 330 MB: the binaries from `repo.msys2.org` and
+  `www.python.org`, and the sources whose licence files the bundle copies from `www.python.org`,
+  `repo.msys2.org` and `github.com` (whose downloads redirect to `codeload.github.com`). It then runs
   `TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs`
   (`tools/test_player_package_route.py`) with `NK_RELEASE_PREREQS_REQUIRED=1`: `bin/`, `source/` and
   that `prereqs/` side by side, checked first by `release_layout_problems`, and the player's BUILD
