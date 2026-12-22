@@ -3486,6 +3486,26 @@ static int pixel_in_bounds(int x, int y) {
            x >= ge.scis_x1 && x <= ge.scis_x2 && y >= ge.scis_y1 && y <= ge.scis_y2;
 }
 
+/* The pixels pixel_in_bounds() accepts, as one rectangle with inclusive bounds; empty when x1 < x0
+ * or y1 < y0. A loop that visits only these pixels writes what a loop over the whole primitive
+ * writes, because every other pixel is refused before it is read or written (#3407, path 5). */
+static void pixel_bounds_rect(int *x0, int *y0, int *x1, int *y1) {
+    if (__builtin_expect(s_wing != NULL, 0)) {
+        *x0 = s_wing_x0;
+        *x1 = s_wing_x1;
+    } else {
+        int columns = raster_columns() - 1;
+        *x0 = ge.scis_x1 > 0 ? ge.scis_x1 : 0;
+        *x1 = ge.scis_x2 < columns ? ge.scis_x2 : columns;
+    }
+    *y0 = ge.scis_y1 > 0 ? ge.scis_y1 : 0;
+    *y1 = ge.scis_y2 < 271 ? ge.scis_y2 : 271;
+}
+
+/* Sprite pixels whose colour was computed (selftest only: the scissor clamp of #3407). */
+static uint64_t s_sprite_shaded_px;
+uint64_t ge_sprite_selftest_shaded_pixels(void) { return s_sprite_shaded_px; }
+
 static uint32_t read_fb_raw(int x, int y) {
     if (__builtin_expect(s_wing != NULL, 0)) return s_wing->color[WING_PX(x, y)];
     uint32_t stride = ge.fbw ? ge.fbw : 512;
@@ -6290,7 +6310,11 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         if (wc && !wa && !ge.dither_enable && fb_write_mask_native() == 0u &&
             fill_rect_clear_rgb8888(xa, ya, xb, yb, p1))
             return;
-        for (int y=ya; y<yb; y++) for (int x=xa; x<xb; x++)
+        int cx0, cy0, cx1, cy1;
+        pixel_bounds_rect(&cx0, &cy0, &cx1, &cy1);
+        int cxa = xa > cx0 ? xa : cx0, cxb = xb < cx1 + 1 ? xb : cx1 + 1;
+        int cya = ya > cy0 ? ya : cy0, cyb = yb < cy1 + 1 ? yb : cy1 + 1;
+        for (int y=cya; y<cyb; y++) for (int x=cxa; x<cxb; x++)
             put_px_rgba(x, y, p1->r, p1->g, p1->b, p1->a);
         return;
     }
@@ -6349,9 +6373,19 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
                 ge.scis_x1, ge.scis_y1, ge.scis_x2, ge.scis_y2);
     }
 
-    for (int y = ya; y < yb; y++) {
+    /* Only the pixels put_px_rgba_tested would accept are shaded: the sprite's rectangle clipped to
+     * the scissor and the target (pixel_bounds_rect), as a triangle's bounding box already is. Each
+     * pixel's texture coordinate is still taken from the sprite's own corner, so the pixels
+     * written are the same (#3407, path 5). With SR_GESTAT on, the counters shade() keeps (alpha
+     * test failures, fog, texture alpha) count only those pixels, as for a triangle. */
+    int cx0, cy0, cx1, cy1;
+    pixel_bounds_rect(&cx0, &cy0, &cx1, &cy1);
+    int cxa = xa > cx0 ? xa : cx0, cxb = xb < cx1 + 1 ? xb : cx1 + 1;
+    int cya = ya > cy0 ? ya : cy0, cyb = yb < cy1 + 1 ? yb : cy1 + 1;
+    for (int y = cya; y < cyb; y++) {
         float fv = v_start + (float)(y - ya) * v_dir;
-        for (int x = xa; x < xb; x++) {
+        s_sprite_shaded_px += cxb > cxa ? (uint64_t)(cxb - cxa) : 0u;
+        for (int x = cxa; x < cxb; x++) {
             float u = u_start + (float)(x - xa) * u_dir;
             int r, g, b, a;
             if (!shade(u, fv, rho2, spr_auto16, sq, fog, p1->r, p1->g, p1->b, p1->a, &r, &g, &b, &a)) continue;

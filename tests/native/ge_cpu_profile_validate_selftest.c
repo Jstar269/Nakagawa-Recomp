@@ -617,6 +617,98 @@ static uint32_t mip_draw(uint32_t max_level, uint32_t level_word, uint32_t min_f
     return mip_draw_route(MIP_ROUTE_PRIM, max_level, level_word, min_filter, size);
 }
 
+/* ---- Sprites clamped to the scissor (#3407, path 5) ----
+ * A through-mode sprite shades only the pixels the scissor and the target let it write: the
+ * pixels drawn are the same as with the full-screen scissor, nothing is written outside the
+ * scissor, and the sprite's other pixels are never shaded (ge_sprite_selftest_shaded_pixels). */
+#define SCIS_LIST  0x08170000u
+#define SCIS_VERTS 0x08174000u
+#define SCIS_TEX   0x08178000u
+#define SCIS_FB    0x04150000u
+#define SCIS_SIZE  64u
+
+uint64_t ge_sprite_selftest_shaded_pixels(void);
+
+/* Draw a SCIS_SIZE-square textured sprite at (x, y) under the scissor (x1,y1)-(x2,y2), after
+ * zeroing the 128x128 framebuffer corner; returns the pixels it shaded, or UINT64_MAX when the
+ * list did not end. */
+static uint64_t scissor_sprite_draw(float x, float y, unsigned x1, unsigned y1, unsigned x2,
+                                    unsigned y2) {
+    const float verts[10] = { 0.0f, 0.0f, x, y, 0.0f,
+                              16.0f, 16.0f, x + (float)SCIS_SIZE, y + (float)SCIS_SIZE, 0.0f };
+    memcpy(SR_HOST(SCIS_VERTS), verts, sizeof verts);
+    for (unsigned row = 0; row < 128u; row++)
+        for (unsigned col = 0; col < 128u; col++)
+            MEM_W32(SCIS_FB + (row * 512u + col) * 4u, 0u);
+    s_pc = SCIS_LIST;
+    W(0x10, 0x080000u);                     /* BASE */
+    W(0x9C, SCIS_FB & 0x00FFFFFFu);         /* FRAMEBUFPTR */
+    W(0x9D, 512u);
+    W(0xD2, 3u);                            /* 8888 */
+    W(0xD4, (y1 << 10) | x1);               /* SCISSOR1 */
+    W(0xD5, (y2 << 10) | x2);               /* SCISSOR2 */
+    W(0xD3, 0u);                            /* not clear mode */
+    W(0x21, 0u); W(0x22, 0u); W(0x23, 0u); W(0x24, 0u); W(0x27, 0u); W(0x28, 0u);
+    W(0xA0, SCIS_TEX & 0x00FFFFFFu);        /* TEXADDR0 */
+    W(0xA8, ((SCIS_TEX >> 8) & 0x00FF0000u) | 16u);
+    W(0xB8, (4u << 8) | 4u);                /* TEXSIZE0 16x16 */
+    W(0xC2, 0u);                            /* TEXMODE: one level, unswizzled */
+    W(0xC3, 3u);                            /* TEXFORMAT 8888 */
+    W(0xC6, 1u | (1u << 8));                /* TEXFILTER linear, both ways */
+    W(0xC7, 0u);                            /* TEXWRAP repeat */
+    W(0xC8, 0u);
+    W(0xC9, 3u | 0x100u);                   /* TEXFUNC replace, RGBA */
+    W(0x1E, 1u);                            /* TEXTUREMAPENABLE */
+    W(0x12, 3u | (3u << 7) | (1u << 23));   /* float UV and position, through mode */
+    prim(6u, 2u, SCIS_VERTS);
+    W(0x0C, 0u);
+    uint64_t before = ge_sprite_selftest_shaded_pixels();
+    if (ge_run_list(SCIS_LIST, 0) != 0) return UINT64_MAX;
+    return ge_sprite_selftest_shaded_pixels() - before;
+}
+
+static void test_ge_sprite_scissor_clamp(void) {
+    for (unsigned v = 0; v < 16u; v++)
+        for (unsigned u = 0; u < 16u; u++)
+            MEM_W32(SCIS_TEX + (v * 16u + u) * 4u,
+                    0xFF000000u | (u * 0x11u) | ((v * 0x11u) << 8) | (((u ^ v) * 0x0Fu) << 16));
+    static uint32_t full[128u * 128u];
+    uint64_t shaded = scissor_sprite_draw(20.0f, 24.0f, 0u, 0u, 479u, 271u);
+    char detail[160];
+    snprintf(detail, sizeof detail, "full scissor shaded %" PRIu64 " pixels, expected %u",
+             shaded, SCIS_SIZE * SCIS_SIZE);
+    expect(shaded == (uint64_t)SCIS_SIZE * SCIS_SIZE, "sprite_scissor_clamp", detail);
+    for (unsigned row = 0; row < 128u; row++)
+        for (unsigned col = 0; col < 128u; col++)
+            full[row * 128u + col] = MEM_R32(SCIS_FB + (row * 512u + col) * 4u);
+
+    static const struct { unsigned x1, y1, x2, y2; uint64_t want; const char *name; } cases[] = {
+        { 30u, 40u, 45u, 50u, 16u * 11u, "inside the sprite" },
+        { 0u, 0u, 23u, 27u, 4u * 4u, "over the sprite's top-left corner" },
+        { 70u, 80u, 127u, 127u, 14u * 8u, "over the sprite's bottom-right corner" },
+        { 100u, 100u, 120u, 120u, 0u, "beside the sprite" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        shaded = scissor_sprite_draw(20.0f, 24.0f, cases[i].x1, cases[i].y1, cases[i].x2,
+                                     cases[i].y2);
+        snprintf(detail, sizeof detail, "scissor %s shaded %" PRIu64 " pixels, expected %" PRIu64,
+                 cases[i].name, shaded, cases[i].want);
+        expect(shaded == cases[i].want, "sprite_scissor_clamp", detail);
+        unsigned wrong = 0u;
+        for (unsigned row = 0; row < 128u; row++) {
+            for (unsigned col = 0; col < 128u; col++) {
+                int inside = col >= cases[i].x1 && col <= cases[i].x2 &&
+                             row >= cases[i].y1 && row <= cases[i].y2;
+                uint32_t want = inside ? full[row * 128u + col] : 0u;
+                if (MEM_R32(SCIS_FB + (row * 512u + col) * 4u) != want) wrong++;
+            }
+        }
+        snprintf(detail, sizeof detail, "scissor %s: %u pixels differ from the full-scissor draw "
+                 "inside it, or are written outside it", cases[i].name, wrong);
+        expect(wrong == 0u, "sprite_scissor_clamp", detail);
+    }
+}
+
 /* The mip-use count is the evidence that a title enables mipmapping (#1373), so a route that
  * textures without reaching it would let a title mip unseen. Each route counts once with a mip
  * filter and a highest level above 0, and not at all with either off; the "GE mip:" line has
@@ -6150,6 +6242,7 @@ int main(int argc, char **argv) {
     test_ge_zbuf_span_bounds_cache();
     test_ge_texture_mip_levels();
     test_ge_mip_use_trace_routes();
+    test_ge_sprite_scissor_clamp();
     test_ge_immediate_mode();
     test_ge_immediate_stream();
     test_ge_wide_fill();
