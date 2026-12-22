@@ -1234,6 +1234,8 @@ Clock ownership:
   A second controller does not displace the first. Both callers scan at startup and
   after the selected device disconnects. Each owns its SDL handles. Switching from
   a remote to a controller releases held launcher input and does not pause the game.
+  The pause menu's prompts follow the selected device from the first frame, and a pad
+  the game left closed never leads them or counts as connected (#4981).
 
   In the SDL3/Vulkan window, `Esc`, `F1` or the controller's Guide button asks for the pause,
   and so does losing the open controller (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). On
