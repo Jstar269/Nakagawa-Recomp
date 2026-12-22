@@ -4680,6 +4680,10 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
 static NkInboxCopy player_ui_inbox_copy(const PlayerUiNk *player, const GameRecord *game,
                                         bool import_ready) {
     if (import_ready) return NK_INBOX_READY;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    /* The regression run's Android page: its stand-in import folder is empty. */
+    if (getenv("NK_UI_TEST_ANDROID_TITLE")) return NK_INBOX_EMPTY;
+#endif
     if (!nk_platform_android_package_inbox()) return NK_INBOX_UNAVAILABLE;
     if (!player->inbox_check.checked_this_visit ||
         !player_android_inbox_same_game(&player->inbox_check.game, game))
@@ -6109,6 +6113,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             const GameRecord *game = &app->games[index];
             memset(&model, 0, sizeof(model));
             model.host = nk_platform_host_kind();
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            if (getenv("NK_UI_TEST_ANDROID_TITLE")) model.host = NK_HOST_ANDROID;
+#endif
             const bool can_build = title_page_can_build_here(model.host);
             model.build_unavailable = !can_build;
             /* The page plays this game's own startup clip (player_ui_snd0.h). */
@@ -6132,9 +6139,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->titles[index].can_build_for_android =
                 player_app_can_build_for_android(app, index);
             player_ui_title_art(player, app, (size_t)index, true);
-#ifdef NK_PLAYER_UI_REGRESSION_TEST
-            if (getenv("NK_UI_TEST_ANDROID_TITLE")) model.host = NK_HOST_ANDROID;
-#endif
             model.title = &player->titles[index];
             if (!can_build &&
                 player_app_cached_runtime_package_status(app, game) == NK_RUNTIME_PACKAGE_MISSING &&
@@ -6142,11 +6146,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.inbox_folder = nk_platform_android_package_inbox();
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
             /* A PC has no inbox: the regression run's Android page gets a stand-in path, so the
-               page's inbox line and its Choose exported file can be looked at. */
+               page's inbox folder and its Choose exported file can be looked at. */
             if (model.host == NK_HOST_ANDROID && !model.inbox_folder &&
                 model.title->package_state == PLAYER_UI_PACKAGE_MISSING)
                 model.inbox_folder = "Android/data/test/files/package-import";
 #endif
+            model.inbox_folder_shown = app->settings.developer_mode;
             {
                 /* The exported file being added for this game: one line with its percent. */
                 static char working[96];

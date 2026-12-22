@@ -475,6 +475,8 @@ static bool g_android_file_working = false;
 #define INBOX_CASES 8
 /* The older copy this app already imported (TITLE_INBOX_IMPORTED): the last case. */
 #define INBOX_CASE_IMPORTED (INBOX_CASES - 1)
+/* FLOW_PAGE_TITLE_ANDROID_FILE with Developer mode on: the page draws the import folder's path. */
+static bool g_android_folder_shown = false;
 
 static NkHostKind g_notices_host = NK_HOST_WINDOWS;
 /* The window size the game-found and Settings cases lay out for. */
@@ -1811,6 +1813,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.host = NK_HOST_ANDROID;
         title.build_unavailable = true;
         title.inbox_folder = "Android/data/io.github.jstar269.nakagawa/files/package-import";
+        title.inbox_folder_shown = g_android_folder_shown;
         if (g_android_file_working) {
             (void)snprintf(working, sizeof(working), NK_UI_STR(TITLE_ANDROID_FILE_WORKING_FORMAT), 42);
             title.android_file_working = working;
@@ -3958,7 +3961,11 @@ static int pseudo_layout_report(bool pseudo) {
             pseudo_check_flow(FLOW_PAGE_TITLE_ANDROID_FILE, report_case + 3);
             g_android_file_working = true;
             pseudo_check_flow(FLOW_PAGE_TITLE_ANDROID_FILE, report_case + 4);
+            g_android_folder_shown = true;
+            pseudo_check_flow(FLOW_PAGE_TITLE_ANDROID_FILE, report_case + 5);
             g_android_file_working = false;
+            pseudo_check_flow(FLOW_PAGE_TITLE_ANDROID_FILE, report_case + 6);
+            g_android_folder_shown = false;
             /* Build tools and cache with its sizes still being measured (#4313). */
             g_storage_measuring = true;
             pseudo_check_flow(FLOW_SETTINGS_BUILD_CACHE, report_case + 2);
@@ -16557,6 +16564,7 @@ static void test_title_unknown_game_has_no_expect_card(void) {
                 if (android) {
                     model.host = NK_HOST_ANDROID;
                     model.inbox_folder = "Android/data/synthetic/package-import/";
+                    model.inbox_folder_shown = true;
                 }
                 nk_ui_begin(ui, 0.0);
                 (void)player_ui_screen_title(ui, &model);
@@ -17050,14 +17058,6 @@ static void test_wizard_steps_match_the_route(void) {
           "Verify is the last of four steps");
 }
 
-/* The walkthrough: lines that report something that worked, or nothing at
-   all, were drawn in the warning colour. Only a warning is amber. */
-static void test_outcome_lines_take_their_colour(void) {
-    static char dump[CASE_DUMP_CAP];
-    char expect[96];
-    const NkUiTheme *theme = nk_ui_theme_n1();
-    (void)snprintf(expect, sizeof(expect), "%08X \"Imported 3 fonts", (unsigned)theme->ready);
-    CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) && strstr(dump, expect) != NULL,
 /* #5508: every chip's words fit their chip, the Developer step's among them, before, on and
    after that step, in the smallest window and at every text size. A chip grows with words too
    long for it and takes the room from the others, so equally wide chips are part of the fit. */
@@ -17107,6 +17107,14 @@ static void test_wizard_chips_hold_their_words(void) {
     g_flow_text_size_pct = saved;
 }
 
+/* The walkthrough: lines that report something that worked, or nothing at
+   all, were drawn in the warning colour. Only a warning is amber. */
+static void test_outcome_lines_take_their_colour(void) {
+    static char dump[CASE_DUMP_CAP];
+    char expect[96];
+    const NkUiTheme *theme = nk_ui_theme_n1();
+    (void)snprintf(expect, sizeof(expect), "%08X \"Imported 3 fonts", (unsigned)theme->ready);
+    CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) && strstr(dump, expect) != NULL,
           "a font import that worked reads in the ready colour");
     (void)snprintf(expect, sizeof(expect), "%08X \"To get your PSP's own fonts",
                    (unsigned)theme->muted);
@@ -19436,6 +19444,7 @@ static void test_android_inbox_page(void) {
     model.build_unavailable = !title_page_can_build_here(model.host);
     model.logical_width = 1280.0f;
     model.logical_height = 800.0f;
+    model.inbox_folder_shown = true;
     CHECK(!title_page_can_build_here(model.host) && title_page_can_build_here(NK_HOST_WINDOWS),
           "only the desktop offers a build for a missing package");
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -19460,8 +19469,70 @@ static void test_android_inbox_page(void) {
     nk_ui_destroy(ui);
 }
 
-/* #4212: an Android game's page with no package offers Choose exported file beside the inbox
-   folder line; a PC's page does not; while a file is being added the button gives way to one
+/* The top of element `id`'s first shown command, or -1 when it draws nothing. */
+static int draw_top_of(const NkUiDrawList *draw, NkUiId id) {
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->element_id == id && cmd->bounds[3] > cmd->bounds[1]) return cmd->bounds[1];
+    }
+    return -1;
+}
+
+/* #5509: an Android game's page draws the import folder's path only in Developer mode. Without
+   it what follows takes its place, with no gap, and nothing above it moves; with it the path
+   reads in full. The sentence that asks for the .nkandroid file is there either way. On a phone's and a handheld's window, at every text size.
+   Failing before: the path was drawn whatever Developer mode said. */
+static void test_android_inbox_folder_needs_developer_mode(void) {
+    static const char folder[] = "Android/data/io.github.jstar269.nakagawa/files/package-import";
+    static char dump[CASE_DUMP_CAP];
+    static const struct { int w, h; } windows[] = {
+        {800, 360}, {960, 540}, {640, 480}, {1280, 720}, {1280, 800}};
+    static const int pcts[] = {100, 125, 150};
+    const NkUiId folder_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x0000D6u);
+    const NkUiId working_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x0000D7u);
+    const int saved = g_flow_text_size_pct;
+    g_android_file_working = true;
+    for (size_t p = 0u; p < sizeof(pcts) / sizeof(pcts[0]); ++p) {
+        for (size_t w = 0u; w < sizeof(windows) / sizeof(windows[0]); ++w) {
+            NkUi *with_ui = NULL, *without_ui = NULL;
+            char what[160];
+            g_flow_text_size_pct = pcts[p];
+            g_android_folder_shown = true;
+            const NkUiDrawList *with = flow_case_layout(FLOW_PAGE_TITLE_ANDROID_FILE, windows[w].w,
+                                                        windows[w].h, &with_ui);
+            g_android_folder_shown = false;
+            const NkUiDrawList *without = flow_case_layout(FLOW_PAGE_TITLE_ANDROID_FILE,
+                                                           windows[w].w, windows[w].h, &without_ui);
+            const int path_top = draw_top_of(with, folder_id);
+            (void)snprintf(what, sizeof(what), "at %d x %d with %d%% text ", windows[w].w,
+                           windows[w].h, pcts[p]);
+            const size_t used = strlen(what);
+            (void)snprintf(what + used, sizeof(what) - used, "Developer mode shows the whole path");
+            CHECK(path_top >= 0 && draw_text_is(with, folder_id, folder), what);
+            (void)snprintf(what + used, sizeof(what) - used, "no path without Developer mode");
+            CHECK(without != NULL && draw_top_of(without, folder_id) < 0, what);
+            (void)snprintf(what + used, sizeof(what) - used, "the next line takes the path's place");
+            CHECK(draw_top_of(with, working_id) > path_top &&
+                      draw_top_of(without, working_id) == path_top, what);
+            (void)snprintf(what + used, sizeof(what) - used, "the page asks for the file either way");
+            CHECK(with_ui != NULL && nk_ui_dump(with_ui, dump, sizeof(dump)) > 0u &&
+                      dump_says(dump, NK_UI_EN_TITLE_INBOX_EMPTY), what);
+            CHECK(without_ui != NULL && nk_ui_dump(without_ui, dump, sizeof(dump)) > 0u &&
+                      dump_says(dump, NK_UI_EN_TITLE_INBOX_EMPTY), what);
+            (void)snprintf(what + used, sizeof(what) - used, "the buttons above stay where they were");
+            CHECK(draw_top_of(with, PLAYER_UI_ID_TITLE_BACK) >= 0 &&
+                      draw_top_of(with, PLAYER_UI_ID_TITLE_BACK) ==
+                          draw_top_of(without, PLAYER_UI_ID_TITLE_BACK), what);
+            if (with_ui != NULL) nk_ui_destroy(with_ui);
+            if (without_ui != NULL) nk_ui_destroy(without_ui);
+        }
+    }
+    g_android_file_working = false;
+    g_flow_text_size_pct = saved;
+}
+
+/* #4212: an Android game's page with no package offers Choose exported file, with or without
+   its inbox folder's path; a PC's page does not; while a file is being added the button gives way to one
    line with the percent; the page and the PC's Build for Android card fit small windows and big
    text. Failing before: neither the button, the action nor the line existed, and the card's steps
    told the user to copy the two folders only. */
@@ -19486,13 +19557,18 @@ static void test_android_exported_file_page(void) {
     model.logical_height = 800.0f;
     player_ui_package_action(&game, false, NK_RUNTIME_PACKAGE_MISSING, false, false);
     player_ui_title_inbox(&game, NK_INBOX_EMPTY);
-    PlayerUiAction act = android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
-    act = android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
-    CHECK(strstr(dump, "\"CHOOSE EXPORTED FILE\"") != NULL,
-          "an Android page with a missing package offers Choose exported file");
-    act = android_fonts_frame(ui, &model, NULL, PLAYER_UI_ID_TITLE_ANDROID_FILE, dump, sizeof(dump));
-    CHECK(act.kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE && act.title_index == 3u,
-          "pressing it asks for the picker for that game");
+    PlayerUiAction act;
+    for (int shown = 0; shown < 2; ++shown) {
+        /* The way in does not depend on Developer mode, which only draws the path (#5509). */
+        model.inbox_folder_shown = shown != 0;
+        (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+        (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+        CHECK(strstr(dump, "\"CHOOSE EXPORTED FILE\"") != NULL,
+              "an Android page with a missing package offers Choose exported file");
+        act = android_fonts_frame(ui, &model, NULL, PLAYER_UI_ID_TITLE_ANDROID_FILE, dump, sizeof(dump));
+        CHECK(act.kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE && act.title_index == 3u,
+              "pressing it asks for the picker for that game");
+    }
 
     /* While a file is being added: the line with its percent, and no button to press again. */
     model.android_file_working = "Adding the exported file: 42%";
@@ -19516,7 +19592,7 @@ static void test_android_exported_file_page(void) {
     (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
     (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
     CHECK(strstr(dump, "CHOOSE EXPORTED FILE") == NULL,
-          "an Android page that has no inbox folder line offers no file either");
+          "an Android page that has no inbox folder offers no file either");
     nk_ui_destroy(ui);
 
     /* The page fits: the button whole at the small window and at 150 % text, and the working
@@ -21630,6 +21706,7 @@ int main(int argc, char **argv) {
     test_build_for_android_dialog();
     test_android_ready_card_deep_path_and_widths();
     test_wizard_steps_match_the_route();
+    test_wizard_chips_hold_their_words();
     test_outcome_lines_take_their_colour();
     test_cancel_job_questions();
     test_stop_game_asks_first();
@@ -21643,6 +21720,7 @@ int main(int argc, char **argv) {
     test_shared_device_words();
     test_android_inbox_page();
     test_android_exported_file_page();
+    test_android_inbox_folder_needs_developer_mode();
     test_host_words_on_android();
     test_android_fonts_offer_no_psp_search();
     test_safe_area_pixel_rect();
@@ -21708,7 +21786,6 @@ int main(int argc, char **argv) {
                 const NkUiDrawCmd *cmd = &draw->cmd[i];
                 if (cmd->kind == NK_UI_DRAW_TEXT &&
                     cmd->element_id == nk_ui_child_id(shape_row, 2u)) {
-    test_wizard_chips_hold_their_words();
                     saw_label = true;
                     if (cmd->bounds[0] < 0 || cmd->bounds[2] > 960 ||
                         cmd->bounds[1] < 0 || cmd->bounds[3] > 540) {

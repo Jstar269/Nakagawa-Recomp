@@ -1004,8 +1004,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                 : PLAYER_UI_QUEUE_REMOVE));
                         }
                     }
-                    /* An exported file (#4212): beside the inbox folder line it is the way in, and
-                       while one is being added the line under the row says so instead. */
+                    /* An exported file (#4212): the way in wherever the page has an inbox folder.
+                       While one is being added the line under the row says so instead. */
                     if (!player_ui_host_is_pc(model->host) && model->inbox_folder &&
                         model->inbox_folder[0] && model->android_file_working == NULL) {
                         const char *choose = NK_UI_STR(TITLE_CHOOSE_ANDROID_FILE);
@@ -1048,11 +1048,15 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                 NK_UI_TYPE_BODY_S, theme->muted);
             }
             if (!player_ui_host_is_pc(model->host) && model->inbox_folder && model->inbox_folder[0]) {
-                NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
-                path.wrap = true;
-                float room = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside;
-                nk_ui_text(ui, TITLE_ID_INBOX_FOLDER,
-                           nk_ui_text_break_path(ui, model->inbox_folder, &path, room), &path);
+                /* The page asks for the exported file, not for this folder, so only Developer
+                   mode shows its path (#5509). */
+                if (model->inbox_folder_shown) {
+                    NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+                    path.wrap = true;
+                    float room = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside;
+                    nk_ui_text(ui, TITLE_ID_INBOX_FOLDER,
+                               nk_ui_text_break_path(ui, model->inbox_folder, &path, room), &path);
+                }
                 if (model->android_file_working != NULL) {
                     nk_ui_text_role(ui, TITLE_ID_INBOX_WORKING, model->android_file_working,
                                     NK_UI_TYPE_BODY_S, theme->paper);

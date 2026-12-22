@@ -50,7 +50,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    copy `packages` and `title-input-identities`, with their contents and names intact, into
    `Android/data/io.github.jstar269.nakagawa/files/package-import/` on the handheld's primary Android profile.
    For example, the result should contain `package-import/packages/<DISC_ID>/completion-manifest.json` and
-   `package-import/title-input-identities/<DISC_ID>/title-input-identity.json`. Don't copy the whole
+   `package-import/title-input-identities/<DISC_ID>/title-input-identity.json`. The page of a game with no
+   package shows this folder's path only while **Developer mode** is on (**Settings > Online and developer
+   options**); the import works either way. Don't copy the whole
    `<DISC_ID>` export folder as another layer, and don't substitute files from the PC's normal package folder.
    If your transfer method cannot write there, see the [PC transfer example](#build-the-package-on-the-pc-experimental).
 5. **Start the game.** Open the matching disc's page. Wait if it says **CHECKING BUILD**. Choose

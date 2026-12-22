@@ -12102,33 +12102,73 @@ class NativePlayerUiTests(unittest.TestCase):
     TITLE_ANDROID_FILE = str(0x2025)
 
     def test_android_title_page_offers_choose_exported_file(self) -> None:
-        """#4212: on an Android host a game with no package offers Choose exported file beside the
-        inbox folder line; the button takes the focus and opens the picker, and the file picked
-        goes to the job, which here (a PC has no package inbox) refuses with ANDROID_FILE_FAILED
-        and "Nothing was added.", on the usual error screen.
-        Failing before: the page had no such button and nothing asked for the picker."""
+        """#4212: on an Android host a game with no package offers Choose exported file; the button
+        takes the focus and opens the picker, and the file picked goes to the job, which here (a PC
+        has no package inbox) refuses with ANDROID_FILE_FAILED and "Nothing was added.", on the
+        usual error screen. All of it is the same with Developer mode off and on; only on draws the
+        import folder's path (#5509).
+        Failing before: the page had no such button and nothing asked for the picker; then the path
+        was drawn with Developer mode off too."""
         picked = str(ROOT / "build" / "synthetic-exported.nkandroid")
+        for developer_mode in (False, True):
+            with self.subTest(developer_mode=developer_mode):
+                with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                    session = Path(tmp) / "session.txt"
+                    session.write_bytes(b"")
+                    run = self.run_player(
+                        "library",
+                        ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "KEY_LEFT", "WAIT_MS=200",
+                         "KEY_RETURN", "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=600",
+                         "KEY_ESCAPE", "WAIT_MS=200"),
+                        wait_background=True, library_titles=1, timeout=120.0,
+                        settings={"developer_mode": developer_mode},
+                        env_extra={"NK_UI_TEST_ANDROID_TITLE": "1",
+                                   "NK_UI_TEST_GAME_EVENTS": str(session)})
+                self.assert_next_ui_active(str(run["stdout"]))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                focus = [(frame["next_route"], frame["next_focus"]) for frame in frames]
+                self.assertIn(("2", self.TITLE_ANDROID_FILE), focus,
+                              f"the Android title page offers Choose exported file: {focus}")
+                draws = re.findall(r"title_draw running=\d (.*)", str(run["stdout"]))
+                self.assertTrue(any("CHOOSE EXPORTED FILE" in line.upper() for line in draws),
+                                "the page draws the button")
+                self.assertEqual(any("package-import" in line for line in draws), developer_mode,
+                                 "only Developer mode draws the import folder's path")
+                self.assertTrue(any(
+                    "Build this game with Build for Android in Nakagawa on a computer, then choose "
+                    "its .nkandroid file here." in " ".join(line.split()) for line in draws),
+                    "the page asks for the exported file either way")
+                self.assertIn("pick_file answered", str(run["stdout"]),
+                              "the button asked for the picker")
+                self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]),
+                              "the refused file names its code")
+
+    def test_android_title_page_follows_a_developer_mode_change(self) -> None:
+        """#5509: Developer mode turned on in Settings shows the import folder's path when the
+        game's page is opened again, in the same run.
+        Failing before: the path was there before Developer mode was on."""
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             session = Path(tmp) / "session.txt"
             session.write_bytes(b"")
             run = self.run_player(
                 "library",
-                ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "KEY_LEFT", "WAIT_MS=200",
-                 "KEY_RETURN", "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=600",
-                 "KEY_ESCAPE", "WAIT_MS=200"),
+                ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000",
+                 "KEY_ESCAPE", "WAIT_MS=200", "WAIT_LAID_OUT=5000", "KEY_S", "WAIT_MS=200",
+                 "WAIT_LAID_OUT=5000", *self.TO_SETTINGS_BUTTONS, "KEY_LEFT", "KEY_RETURN",
+                 "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_ESCAPE",
+                 "WAIT_LAID_OUT=5000", "KEY_ESCAPE", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+                 "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
                 wait_background=True, library_titles=1, timeout=120.0,
                 env_extra={"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_GAME_EVENTS": str(session)})
         self.assert_next_ui_active(str(run["stdout"]))
         frames = run["frames"]
         assert isinstance(frames, list)
-        focus = [(frame["next_route"], frame["next_focus"]) for frame in frames]
-        self.assertIn(("2", self.TITLE_ANDROID_FILE), focus,
-                      f"the Android title page offers Choose exported file: {focus}")
+        self.assertEqual((frames[-1]["next_route"], frames[-1]["developer_mode"]), ("2", "1"))
         draws = re.findall(r"title_draw running=\d (.*)", str(run["stdout"]))
-        self.assertTrue(any("CHOOSE EXPORTED FILE" in line.upper() for line in draws),
-                        "the page draws the button")
-        self.assertIn("pick_file answered", str(run["stdout"]), "the button asked for the picker")
-        self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]), "the refused file names its code")
+        self.assertGreater(len(draws), 1)
+        self.assertNotIn("package-import", draws[0], "Developer mode was off on the first visit")
+        self.assertIn("package-import", draws[-1], "the page opened again draws the path")
 
     def test_build_for_android_drops_a_late_apk_reply_from_a_closed_dialog(self) -> None:
         """#4736: Choose APK is asked, the dialog is left and opened again, and only then does the

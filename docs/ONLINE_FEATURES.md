@@ -47,7 +47,7 @@ what is sent." When **Achievements** is on, the page shows the account row and s
 
 | Switch or setting | Default | What it does |
 | --- | --- | --- |
-| Developer mode (`developer_mode`) | Off | Shows a local developer log. |
+| Developer mode (`developer_mode`) | Off | Shows a local developer log, and on Android the import folder's path on the page of a game with no package. |
 | Show news (`online_news`) | Off | "Get the latest information on Nakagawa Recomp!", with the details line "Reads the news from raw.githubusercontent.com." |
 | `online_reports` | Off | Reserved for in-player reports. |
 | `news_area_version` | Written as `1` | Records the version of the news consent in this file. |
