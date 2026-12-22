@@ -753,6 +753,19 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->button.y = s_ui_test_mouse_y;
         return 1;
     }
+    if (strncmp(token, "PAD_RIGHT_Y=", 12) == 0) {
+        /* The right stick's push in percent, down positive; it stays there until the next. */
+        int percent = 0;
+        char trailing = '\0';
+        if (sscanf(token + 12, "%d%c", &percent, &trailing) != 1 || percent < -100 ||
+            percent > 100) {
+            return -1;
+        }
+        event->type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        event->gaxis.axis = SDL_GAMEPAD_AXIS_RIGHTY;
+        event->gaxis.value = (Sint16)(percent * 32767 / 100);
+        return 1;
+    }
     if (strncmp(token, "TEXT=", 5) == 0) {
         /* Typed text, as SDL reports it while text input is on. */
         static char text[64];
