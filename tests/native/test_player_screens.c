@@ -493,6 +493,8 @@ static bool g_online_play_list_shipped = false;
 /* What the card's server reads as, where a case names its own (the player's model reads it
    with nk_adhoc_relay_parse_server, unit-tested in test_nk_adhoc_relay.c). */
 static const char *g_online_play_card_host = NULL;
+/* Why the shipped copy is shown, where a case names it, or NULL for a server that did not answer. */
+static const char *g_online_play_list_why = NULL;
 /* RetroAchievements' sign-in form (#1316): empty instead of filled in. */
 static bool g_ra_form_empty = false;
 /* The Online play card's page shows Local play's card (#4085), with this line, or none. */
@@ -867,7 +869,9 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.online_play_servers = servers;
         settings.online_play_server_count = sizeof(servers) / sizeof(servers[0]);
         settings.online_play_list_status =
-            g_online_play_list_shipped ? "Live list unavailable: the list server did not answer."
+            g_online_play_list_shipped
+                ? (g_online_play_list_why ? g_online_play_list_why
+                                          : "Live list unavailable: the list server did not answer.")
                                        : "Downloaded now from the list's host.";
         settings.online_play_list_live = !g_online_play_list_shipped;
     }
@@ -11456,6 +11460,22 @@ static void test_online_play_text_is_never_cut(void) {
                                        sizeof(names) / sizeof(names[0])),
               "at 960 x 540 with 150% text no label in the picker is elided: every server's "
               "whole name and whole host, and the own server's row with its Port offset");
+        g_flow_text_size_pct = saved;
+    }
+    {
+        /* #5446: the longest reason the picker gives, no libcurl to use, is read to its end. */
+        static const char *const why_ends[] = {"Live list unavailable", "restart Nakagawa."};
+        g_online_play_list_shipped = true;
+        g_online_play_list_why =
+            "Live list unavailable: Nakagawa couldn't load this device's libcurl. Install it from "
+            "your system's packages, then restart Nakagawa."; /* pinned in test_adhoc_servers.c */
+        g_flow_text_size_pct = 150;
+        CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 960, 540,
+                                   ONLINE_PLAY_TEST_LIST, why_ends,
+                                   sizeof(why_ends) / sizeof(why_ends[0])),
+              "at 960 x 540 with 150% text the picker shows the whole missing-libcurl sentence");
+        g_online_play_list_why = NULL;
+        g_online_play_list_shipped = false;
         g_flow_text_size_pct = saved;
     }
     {

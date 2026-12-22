@@ -235,7 +235,8 @@ rebuild with SDL3_ttf installed.
   yet: the page opens that folder, and you unpack the archive yourself. Experimental until it has
   run on a real Linux desktop ([`SETUP.md`](SETUP.md#network-use) has the request and its limits).
 - **Download cover art**, the Online play server list, **Download cheat database** and **Show news**
-  use the same libcurl transport, each only after its own switch or button. RetroAchievements stays on Windows.
+  use the same libcurl transport, each only after its own switch or button. Without a libcurl it can use, the
+  server picker says so and offers the list that came with Nakagawa. RetroAchievements stays on Windows.
 - The launcher does not bring the game window to the front: X11 and Wayland leave focus to the
   window manager.
 
