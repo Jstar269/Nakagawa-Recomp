@@ -2108,12 +2108,12 @@ jobs:
         if: matrix.part == 'gpu'
         run: |
           set -euo pipefail
-          dxc_dir="$RUNNER_TEMP/dxc-v1.9.2609"
+          dxc_dir="$RUNNER_TEMP/dxc-v1.10.2611"
           mkdir -p "$dxc_dir"
-          archive="$dxc_dir/linux_dxc_2026_09_28.x86_x64.tar.gz"
+          archive="$dxc_dir/linux_dxc_2026_11_25.x86_x64.tar.gz"
           curl --fail --location --retry 3 --output "$archive" \
-            https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/linux_dxc_2026_09_28.x86_x64.tar.gz
-          printf '%s  %s\n' 96faadc7f5c282d2ffda49804beb4c3ee38127bc252b723234e3c5cdf7aa39a1 "$archive" \
+            https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/linux_dxc_2026_11_25.x86_x64.tar.gz
+          printf '%s  %s\n' 71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005 "$archive" \
             | sha256sum --check --strict
           tar -xzf "$archive" -C "$dxc_dir"
           python tools/shader_embed.py verify --shader-set fsr3 --recompile --dxc "$dxc_dir/bin/dxc"
@@ -2129,16 +2129,16 @@ jobs:
         timeout-minutes: 15
         run: |
           set -euo pipefail
-          sdk_dir="$RUNNER_TEMP/vulkansdk-1.4.363.0"
+          sdk_dir="$RUNNER_TEMP/vulkansdk-1.4.370.0"
           mkdir -p "$sdk_dir"
-          archive="$sdk_dir/vulkansdk-linux-x86_64-1.4.363.0.tar.xz"
+          archive="$sdk_dir/vulkansdk-linux-x86_64-1.4.370.0.tar.xz"
           curl --fail --location --retry 3 --output "$archive" \
-            https://sdk.lunarg.com/sdk/download/1.4.363.0/linux/vulkansdk-linux-x86_64-1.4.363.0.tar.xz
-          printf '%s  %s\n' 197962f5cbf80baf2775a03336a01cee7c8745686c65aaa70d3f751ade4d7e43 "$archive" \
+            https://sdk.lunarg.com/sdk/download/1.4.370.0/linux/vulkansdk-linux-x86_64-1.4.370.0.tar.xz
+          printf '%s  %s\n' bb620dd5874ca198e07aebaff9a5824af6dc15074927dc93c43dc525bf42fdc4 "$archive" \
             | sha256sum --check --strict
-          tar -xJf "$archive" -C "$sdk_dir" 1.4.363.0/x86_64/bin/glslc
-          python tools/shader_embed.py verify --shader-set psp --recompile --glslc "$sdk_dir/1.4.363.0/x86_64/bin/glslc"
-          python tools/shader_embed.py verify --shader-set ui --recompile --glslc "$sdk_dir/1.4.363.0/x86_64/bin/glslc"
+          tar -xJf "$archive" -C "$sdk_dir" 1.4.370.0/x86_64/bin/glslc
+          python tools/shader_embed.py verify --shader-set psp --recompile --glslc "$sdk_dir/1.4.370.0/x86_64/bin/glslc"
+          python tools/shader_embed.py verify --shader-set ui --recompile --glslc "$sdk_dir/1.4.370.0/x86_64/bin/glslc"
 
       - name: Configure, build, and test CMake Linux player
         if: matrix.part == 'player'
