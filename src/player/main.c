@@ -1659,6 +1659,11 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             src.index = event->gaxis.axis;
             input_settings_feed_capture_source(&app->input_settings, src);
         }
+        /* The right stick is no binding here. The UI still hears it let go, or the page would
+           scroll on after the capture. */
+        if (use_next_ui && event->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTY) {
+            return player_ui_nk_handle_event(next_ui, event);
+        }
         return true;
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
         if (event->gbutton.button == SDL_GAMEPAD_BUTTON_BACK) {

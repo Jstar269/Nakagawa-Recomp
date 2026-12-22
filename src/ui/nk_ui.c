@@ -68,6 +68,11 @@ typedef struct {
    notch. A held pointer that scrolls a container further than the slop is a
    drag, so its release is no click. */
 #define NK_UI_WHEEL_NOTCH_PX 48.0f
+/* The right stick pushed all the way scrolls this many logical px a second, and less in
+   proportion. A frame after an idle wait counts as no longer than NK_UI_STICK_FRAME_S, so
+   the first one does not jump by the time the launcher slept. */
+#define NK_UI_STICK_SCROLL_PX_S 1200.0f
+#define NK_UI_STICK_FRAME_S 0.05f
 #define NK_UI_DRAG_SLOP 8.0f
 /* Floating layers: a modal card over the page, the focus ring over both. */
 #define NK_UI_Z_MODAL 1
@@ -147,15 +152,18 @@ struct NkUi {
        one moved. */
     NkUiId scroll_ids[NK_UI_SCROLL_MAX];
     bool scroll_bars[NK_UI_SCROLL_MAX];
+    bool scroll_modal[NK_UI_SCROLL_MAX]; /* the frame's modal card, or in it */
     size_t scroll_count;
     NkUiId laid_ids[NK_UI_SCROLL_MAX];
+    bool laid_modal[NK_UI_SCROLL_MAX];
     size_t laid_count;
     NkUiId open_scroller;
     NkUiId scroller_stack[64];
     NkUiId container_ids[64];   /* the open containers, outermost first */
     float wheel_notches;
+    float stick_push;           /* the right stick's last NK_UI_EV_SCROLL */
     bool scroll_moving;
-    /* The laid containers the player's wheel, drag or a drag's momentum moved in this
+    /* The laid containers the player's wheel, stick, drag or a drag's momentum moved in this
        frame's nk_ui_begin (nk_ui_scrolled_by_player). */
     NkUiId player_scrolled[NK_UI_SCROLL_MAX];
     size_t player_scrolled_count;
@@ -626,12 +634,18 @@ void nk_ui_drop_input(NkUi *ui) {
     ui->event_count = 0u;
     ui->held_count = 0u;
     ui->input_held = false;
+    ui->stick_push = 0.0f;
 }
 
 void nk_ui_push_event(NkUi *ui, const NkUiEvent *event) {
     bool down;
     size_t i;
     if (ui == NULL || event == NULL) {
+        return;
+    }
+    if (event->type == NK_UI_EV_SCROLL) {
+        /* A state, not a press: only the newest counts, so none waits in the queue. */
+        ui->stick_push = isfinite(event->y) ? fmaxf(-1.0f, fminf(1.0f, event->y)) : 0.0f;
         return;
     }
     if (ui->event_count == sizeof(ui->events) / sizeof(ui->events[0])) {
@@ -685,6 +699,74 @@ static void nk_ui_restore_held_events(NkUi *ui) {
     memcpy(ui->events, ui->held_events, ui->held_count * sizeof(ui->events[0]));
     ui->event_count = ui->held_count + keep;
     ui->held_count = 0u;
+}
+
+/* The container the right stick scrolls towards push (down positive), or 0: the innermost
+   one around the focused control with room that way, so a list at its end hands on to its
+   page. Focus outside every container that can scroll (a card's buttons under its text, a
+   top bar's tab) leaves the largest one; a modal card's page never moves behind it. */
+static NkUiId nk_ui_stick_target(const NkUi *ui, float push, NkUiScrollState *state) {
+    NkUiId around[NK_UI_SCROLL_MAX];
+    size_t count = nk_ui_focus_containers(ui->focus_graph, ui->focused, around, NK_UI_SCROLL_MAX);
+    NkUiId target = 0u;
+    float largest = 0.0f;
+    bool scrolls = false;
+    size_t i;
+    for (i = 0u; i < count; ++i) {
+        if (!nk_ui_clay_scroll_state(ui->clay, around[i], state) || state->max_offset <= 0.0f) {
+            continue;
+        }
+        scrolls = true;
+        if (push > 0.0f ? state->offset < state->max_offset : state->offset > 0.0f) {
+            return around[i];
+        }
+    }
+    for (i = 0u; !scrolls && i < ui->laid_count; ++i) {
+        NkUiScrollState laid;
+        NkUiRect rect;
+        if ((!ui->modal_declared || ui->laid_modal[i]) &&
+            nk_ui_clay_scroll_state(ui->clay, ui->laid_ids[i], &laid) &&
+            laid.max_offset > 0.0f && nk_ui_clay_element_rect(ui->clay, ui->laid_ids[i], &rect) &&
+            rect.w * rect.h > largest) {
+            largest = rect.w * rect.h;
+            target = ui->laid_ids[i];
+            *state = laid;
+        }
+    }
+    return target;
+}
+
+/* The right stick's scrolling for this frame, after Clay's own. */
+static void nk_ui_stick_scroll(NkUi *ui) {
+    NkUiScrollState state;
+    NkUiId target;
+    float offset;
+    size_t i;
+    if (ui->stick_push == 0.0f) {
+        return;
+    }
+    target = nk_ui_stick_target(ui, ui->stick_push, &state);
+    if (target == 0u) {
+        return;
+    }
+    offset = state.offset + ui->stick_push * NK_UI_STICK_SCROLL_PX_S *
+                                fminf((float)ui->frame_delta_s, NK_UI_STICK_FRAME_S);
+    offset = fmaxf(0.0f, fminf(state.max_offset, offset));
+    /* A held stick with room left is in motion even on a frame that added no time, so the
+       host does not go back to waiting for input. */
+    if (ui->stick_push > 0.0f ? state.offset < state.max_offset : state.offset > 0.0f) {
+        ui->scroll_moving = true;
+    }
+    if (offset == state.offset) {
+        return;
+    }
+    nk_ui_clay_scroll_to(ui->clay, target, offset);
+    for (i = 0u; i < ui->player_scrolled_count; ++i) {
+        if (ui->player_scrolled[i] == target) return;
+    }
+    if (ui->player_scrolled_count < NK_UI_SCROLL_MAX) {
+        ui->player_scrolled[ui->player_scrolled_count++] = target;
+    }
 }
 
 void nk_ui_begin(NkUi *ui, double now_s) {
@@ -753,6 +835,7 @@ void nk_ui_begin(NkUi *ui, double now_s) {
                 ui->player_scrolled[ui->player_scrolled_count++] = ui->laid_ids[laid];
             }
         }
+        nk_ui_stick_scroll(ui);
         /* Focus that moved into a scroll container brings its control into view. */
         while (nk_ui_focus_take_scroll(ui->focus_graph, &request)) {
             nk_ui_clay_scroll_to(ui->clay, request.scroller, request.scroll_y);
@@ -828,6 +911,8 @@ static bool nk_ui_open(NkUi *ui, NkUiId id, const NkUiLayout *layout, const NkUi
                        "The frame opened more scroll containers than NK_UI_SCROLL_MAX.");
         } else {
             ui->scroll_bars[ui->scroll_count] = layout->scroll_bar;
+            ui->scroll_modal[ui->scroll_count] =
+                ui->modal_declared || (floating != NULL && floating->z == NK_UI_Z_MODAL);
             ui->scroll_ids[ui->scroll_count++] = id;
         }
         nk_ui_register_scroller(ui, id);
@@ -2376,6 +2461,7 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
         ui->art_fading = false;
     }
     memcpy(ui->laid_ids, ui->scroll_ids, ui->scroll_count * sizeof(ui->scroll_ids[0]));
+    memcpy(ui->laid_modal, ui->scroll_modal, ui->scroll_count * sizeof(ui->scroll_modal[0]));
     ui->laid_count = ui->scroll_count;
     nk_ui_focus_place(ui->focus_graph, nk_ui_clay_element_rect, nk_ui_layout_scroll, ui->clay);
     if (ui->focus_pending) {

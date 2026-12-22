@@ -3562,6 +3562,61 @@ static bool flow_case_has_scroll(FlowCase which, int width, int height) {
     return scrolls;
 }
 
+/* #5337: in a window too short for the page, a controller goes down to where the page is
+   scrolled and back up until Up moves no more: the page's own start (its title, its heading)
+   shows again, though none of it takes focus. */
+static void test_up_shows_the_top_of_the_page(void) {
+    static const struct {
+        const char *name;
+        FlowCase which;
+        NkUiId body;
+        int width, height;
+    } pages[] = {
+        {"library, finding", FLOW_PAGE_LIBRARY_FIND, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000020u),
+         853, 480},
+        {"a game's page", FLOW_PAGE_TITLE_TALL, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u),
+         800, 480},
+        {"news", FLOW_ABOUT_NEWS_READY, NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000020u), 800, 480},
+        {"settings", FLOW_SETTINGS, NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000020u), 800, 480}
+    };
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    g_flow_text_size_pct = 150;
+    for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+        NkUi *ui = NULL;
+        NkUiScrollState body = {0.0f, 0.0f, 0.0f};
+        float furthest = 0.0f;
+        const NkUiDrawList *draw = flow_case_layout(pages[p].which, pages[p].width,
+                                                    pages[p].height, &ui);
+        const NkUiViewport viewport = launcher_viewport(pages[p].width, pages[p].height, 1.0f);
+        const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        CHECK(draw != NULL && ui != NULL, "lay the page out");
+        g_flow_width = scale.logical_w;
+        g_flow_height = scale.logical_h;
+        for (int press = 0; ui != NULL && press < 80; ++press) {
+            push_nav(ui, press < 40 ? NK_UI_DIR_DOWN : NK_UI_DIR_UP);
+            for (int frame = 0; frame < 4; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)draw_flow_case(ui, pages[p].which);
+                (void)end_frame(ui);
+            }
+            if (nk_ui_scroll_state(ui, pages[p].body, &body) && body.offset > furthest) {
+                furthest = body.offset;
+            }
+        }
+        if (furthest <= 0.0f || body.offset != 0.0f) {
+            fprintf(stderr, "%s: scrolled to %.1f of %.1f, then rests at %.1f\n",
+                    pages[p].name, (double)furthest, (double)body.max_offset,
+                    (double)body.offset);
+        }
+        CHECK(furthest > 0.0f, "moving down scrolls the page");
+        CHECK(body.offset == 0.0f, "moving back up shows the page's top");
+        g_flow_width = 1280.0f;
+        g_flow_height = 800.0f;
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+}
+
 static bool dump_flow_case_sized(FlowCase which, int width, int height, char *dump, size_t cap) {
     NkUi *ui = NULL;
     const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
@@ -20408,6 +20463,7 @@ int main(int argc, char **argv) {
     test_build_log_following_is_the_players();
     test_build_log_follows_again_at_the_end();
     test_build_bar_shows_compiled_parts();
+    test_up_shows_the_top_of_the_page();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();

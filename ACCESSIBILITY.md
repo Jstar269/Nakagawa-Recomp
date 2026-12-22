@@ -72,7 +72,8 @@ values as a guide for the launcher only.
   the character is not allowed) is dimmed and loses its outline, so the cue is not colour alone. A hardware keyboard
   types directly. Esc or the pad's right face button closes it without changing the nickname.
 - **Controllers** the operating system exposes through SDL3 (Xbox, PlayStation and Switch-style pads): D-pad to move,
-  the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs.
+  the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs, and the right
+  stick to scroll a page without moving the focus.
   With Developer mode on, hold Select and press the right shoulder button to open or close the developer log.
 - **Touch and focus.** After a tap, the launcher hides the focus ring and shows buttons you can tap in the prompt
   bar. The next key or controller press, or a click, shows the ring again. Letters typed into the find box or the
