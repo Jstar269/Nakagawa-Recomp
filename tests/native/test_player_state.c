@@ -27942,6 +27942,18 @@ static void test_older_saves_after_move(void) {
     assert(app->older_saves_notice_visible);
     player_app_library_notices_join(app, joined, sizeof(joined));
     assert(strstr(joined, app->older_saves_notice));
+    /* A second image with this disc ID shares the old folder: each card is marked, and the
+       notice still names the game once. Failing-before: it named the game twice. */
+    char once[sizeof(app->older_saves_notice)];
+    snprintf(once, sizeof(once), "%s", app->older_saves_notice);
+    assert(app->game_count >= 1 && app->game_count < MAX_LIBRARY_GAMES);
+    app->games[app->game_count] = app->games[0];
+    ++app->game_count;
+    player_app_check_older_saves(app, true);
+    assert(player_app_older_save(app, 0) && player_app_older_save(app, app->game_count - 1));
+    assert(strcmp(app->older_saves_notice, once) == 0);
+    --app->game_count;
+    memset(&app->games[app->game_count], 0, sizeof(app->games[0]));
     assert(older_saves_status(&s, "SVO04585", NULL, 0u) == NK_MEMSTICK_SOURCE_CHANGED_AFTER_MOVE);
     assert(older_saves_status(&s, "RMV01305", NULL, 0u) == NK_MEMSTICK_SOURCE_MOVED);
     assert(nk_memstick_layout_read(s.f.saves_root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);

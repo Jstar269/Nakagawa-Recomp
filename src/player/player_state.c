@@ -13483,7 +13483,8 @@ static void player_app_set_older_saves_notice(PlayerApp *app) {
     notice[0] = '\0';
     for (int g = 0; g < app->game_count; ++g) {
         const PlayerOlderSave *older = player_app_older_save(app, g);
-        if (!older) continue;
+        /* Two images with one disc ID share the old folder: one game, named by its first card. */
+        if (!older || player_app_find_game_by_disc_id(app, app->games[g].disc_id) != g) continue;
         ++games;
         char date[64], line[sizeof(app->older_saves_notice)];
         if (named >= PLAYER_OLDER_SAVES_NOTICE_GAMES ||
