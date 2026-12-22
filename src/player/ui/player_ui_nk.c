@@ -417,6 +417,12 @@ struct PlayerUiNk {
     /* STOP GAME asks first: the title page the question was asked from. */
     bool stop_focus_pending;
     bool leave_focus_pending;   /* the library's Back question (PLAYER_UI_ROUTE_LEAVE) */
+    /* "Add this game build?" (PLAYER_UI_ROUTE_ADD_BUILD) is open; Back closing it is Cancel, as
+       is a press that began and ended beside its card. */
+    bool add_build_pushed;
+    bool add_build_focus_pending;
+    bool pointer_down;
+    bool add_build_press_beside;
     /* The older-build prompt or launch reminder (PLAYER_UI_ROUTE_REBUILD) is
        open; Back closing it answers with the second choice. */
     bool rebuild_pushed;
@@ -4125,6 +4131,25 @@ bool player_ui_nk_take_secret(PlayerUiNk *player, const SDL_Event *event) {
     }
 }
 
+/* A tap or click beside the card of "Add this game build?" closes it, as Back does. The press
+   that opened the question began before it, so it never counts. */
+static void player_ui_add_build_pointer(PlayerUiNk *player, const NkUiEvent *event) {
+    const bool pressed = event->down && !player->pointer_down;
+    const bool released = !event->down && player->pointer_down;
+    player->pointer_down = event->down;
+    if (nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_ADD_BUILD) {
+        player->add_build_press_beside = false;
+        return;
+    }
+    if (pressed) {
+        player->add_build_press_beside = player_ui_beside_flow_card(player->ui, event->x, event->y);
+    } else if (released && player->add_build_press_beside) {
+        player->add_build_press_beside = false;
+        if (player_ui_beside_flow_card(player->ui, event->x, event->y))
+            (void)nk_ui_router_pop(player->router);
+    }
+}
+
 bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
     NkUiEvent translated[8];
     size_t count;
@@ -4201,6 +4226,7 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
                 (void)nk_ui_router_handle_event(player->router, &translated[i]);
             }
         } else {
+            if (translated[i].type == NK_UI_EV_POINTER) player_ui_add_build_pointer(player, &translated[i]);
             nk_ui_push_event(player->ui, &translated[i]);
         }
     }
@@ -5779,6 +5805,38 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->rebuild_pushed = false;
             route = nk_ui_router_current(player->router);
         }
+        /* The question about a build from the inbox follows player_state the same way; closing it
+           without a button is Cancel. */
+        const bool add_build = player_app_add_build_asked(app);
+        if (player->add_build_pushed && route != PLAYER_UI_ROUTE_ADD_BUILD) {
+            player->add_build_pushed = false;
+            if (add_build) {
+                rebuild_answer.kind = PLAYER_UI_ACTION_ADD_BUILD;
+                rebuild_answer.choice_index = 0;
+            }
+        } else if (add_build && (route == PLAYER_UI_ROUTE_LIBRARY || route == PLAYER_UI_ROUTE_TITLE)) {
+            nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
+            if (nk_ui_router_push(player->router, PLAYER_UI_ROUTE_ADD_BUILD)) {
+                player->add_build_pushed = true;
+                player->add_build_focus_pending = true;
+                player->add_build_press_beside = false;
+                route = PLAYER_UI_ROUTE_ADD_BUILD;
+            }
+        } else if (!add_build && route == PLAYER_UI_ROUTE_ADD_BUILD) {
+            (void)nk_ui_router_pop(player->router);
+            player->add_build_pushed = false;
+            route = nk_ui_router_current(player->router);
+        }
+    } else if (player->add_build_pushed) {
+        /* A card or another view over the question is Cancel, however it got there: the question
+           does not come back with it, nor with the focus it had. */
+        if (route == PLAYER_UI_ROUTE_ADD_BUILD) (void)nk_ui_router_pop(player->router);
+        player->add_build_pushed = false;
+        if (app->add_build_ask.visible) {
+            rebuild_answer.kind = PLAYER_UI_ACTION_ADD_BUILD;
+            rebuild_answer.choice_index = 0;
+        }
+        route = nk_ui_router_current(player->router);
     }
     if (route != PLAYER_UI_ROUTE_TITLE || player_ui_nk_flow_view(app->active_view)) {
         player->ace_offer_disc[0] = '\0';
@@ -6605,6 +6663,22 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         if (action.kind != PLAYER_UI_ACTION_NONE) {
             if (action.kind != PLAYER_UI_ACTION_BACK && out_action != NULL) *out_action = action;
             (void)nk_ui_router_pop(player->router);
+            action.kind = PLAYER_UI_ACTION_NONE;
+        }
+    } else if (route == PLAYER_UI_ROUTE_ADD_BUILD) {
+        PlayerUiAddBuildModel model;
+        if (player->add_build_focus_pending) {
+            nk_ui_focus(player->ui, PLAYER_UI_ID_ADD_BUILD_CANCEL);
+            player->add_build_focus_pending = false;
+        }
+        memset(&model, 0, sizeof(model));
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        action = player_ui_screen_add_build(player->ui, &model);
+        if (action.kind == PLAYER_UI_ACTION_ADD_BUILD) {
+            if (out_action != NULL) *out_action = action;
+            (void)nk_ui_router_pop(player->router);
+            player->add_build_pushed = false;
             action.kind = PLAYER_UI_ACTION_NONE;
         }
     } else if (route == PLAYER_UI_ROUTE_REMOVE) {

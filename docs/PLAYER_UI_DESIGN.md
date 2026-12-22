@@ -608,6 +608,15 @@ card is the only question; closing the window still asks in the host's box. Back
 where it was. The find box and the nickname editor take Back first: it closes them and asks nothing. On Android
 QUIT ends the launcher as its Back did before. Prompt bar: MOVE, SELECT, CANCEL.
 
+### Add this game build? (built)
+
+On Android, Import and play and Replace and play ask first, once for each build they add, because it contains a
+program. The Stop game card's shape again: the title "Add this game build?", one `BODY_S` line in `paper` ("It contains
+a program that will run on this device. Only add files you exported from your own computer."), then CANCEL (the first
+focus) and ADD, neither of them a danger or primary button. Back is CANCEL, and so is a press that begins and ends
+beside the card, between the two bars. The question goes when its game leaves the library or another card opens. PLAY of
+an installed build never asks, and no setting turns the question off. Prompt bar: MOVE, SELECT, CANCEL.
+
 ### Remove from library (built)
 
 A flow card, 640 px wide, opened over the title page. Cancel has the first focus, and Back closes it, as Cancel

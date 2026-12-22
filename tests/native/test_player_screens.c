@@ -452,7 +452,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                 FLOW_CONTROLLER_AIM, FLOW_CONTROLLER_AIM_ON, FLOW_CONTROLLER_KEYS_AIM_ON,
                FLOW_PAGE_ACE_OFFER,
                /* The library's Back question (#5343), at its longest. */
-               FLOW_PAGE_LEAVE,
+               FLOW_PAGE_LEAVE, FLOW_PAGE_ADD_BUILD,
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
                FLOW_PAGE_LOVE_ALL,
 #endif
@@ -1920,6 +1920,13 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         leave.logical_height = g_flow_height;
         return player_ui_screen_leave(ui, &leave);
     }
+    if (which == FLOW_PAGE_ADD_BUILD) {
+        PlayerUiAddBuildModel add;
+        memset(&add, 0, sizeof(add));
+        add.logical_width = g_flow_width;
+        add.logical_height = g_flow_height;
+        return player_ui_screen_add_build(ui, &add);
+    }
     if (which == FLOW_PAGE_STOP) {
         PlayerUiStopModel stop;
         memset(&stop, 0, sizeof(stop));
@@ -3260,7 +3267,7 @@ static void test_router(void) {
           !nk_ui_router_push(router, (PlayerUiRoute)0) &&
           !nk_ui_router_replace(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
           !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
-          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_LEAVE + 1)),
+          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_ADD_BUILD + 1)),
           "router refuses routes it does not draw");
     CHECK(nk_ui_router_current(router) == PLAYER_UI_ROUTE_ABOUT &&
           nk_ui_router_depth(router) == 1u, "a refused route leaves the stack alone");
@@ -15657,7 +15664,8 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
         {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file", PLAYER_UI_ID_TITLE_ANDROID_FILE, false},
         {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file-working", PLAYER_UI_ID_TITLE_SAVES, true},
         {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER, false},
-        {FLOW_PAGE_LEAVE, "leave", PLAYER_UI_ID_LEAVE_CANCEL, false}
+        {FLOW_PAGE_LEAVE, "leave", PLAYER_UI_ID_LEAVE_CANCEL, false},
+        {FLOW_PAGE_ADD_BUILD, "add-build", PLAYER_UI_ID_ADD_BUILD_CANCEL, false}
     };
     SDL_Surface *surface = SDL_CreateSurface(pixel_w, pixel_h, SDL_PIXELFORMAT_RGBA32);
     SDL_Renderer *renderer = surface != NULL ? SDL_CreateSoftwareRenderer(surface) : NULL;
@@ -18691,6 +18699,70 @@ static PlayerUiAction activate_leave_button(NkUiId id, const PlayerUiLeaveModel 
     (void)end_frame(ui);
     nk_ui_destroy(ui);
     return result;
+}
+
+static PlayerUiAction add_build_frame(NkUi *ui, NkUiId activate_id, char *dump, size_t dump_size) {
+    PlayerUiAddBuildModel model = {1280.0f, 800.0f};
+    if (activate_id != 0u) {
+        NkUiEvent activate;
+        nk_ui_focus(ui, activate_id);
+        memset(&activate, 0, sizeof(activate));
+        activate.type = NK_UI_EV_ACTIVATE;
+        activate.down = true;
+        nk_ui_push_event(ui, &activate);
+    }
+    nk_ui_begin(ui, 0.0);
+    PlayerUiAction result = player_ui_screen_add_build(ui, &model);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, dump_size);
+    return result;
+}
+
+/* "Add this game build?": the owner's words, CANCEL first and in focus, each button's answer, and
+   which presses are beside the card: not those on it, nor on the bars. Whole in small windows
+   and with big text. */
+static void test_add_build_asks_first(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the question about a game build");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    CHECK(!player_ui_beside_flow_card(ui, 10.0f, 400.0f), "nothing is beside a card not drawn yet");
+    for (int frame = 0; frame < 2; ++frame) (void)add_build_frame(ui, 0u, dump, sizeof(dump));
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_ADD_BUILD_CANCEL, "Cancel has the first focus");
+    CHECK(dump_says(dump, "Add this game build?"), "the question");
+    CHECK(dump_says(dump, "It contains a program that will run on this device. Only add files you "
+                          "exported from your own computer."), "and what it is about");
+    const char *cancel = strstr(dump, "\"CANCEL\""), *add = strstr(dump, "\"ADD\"");
+    CHECK(cancel != NULL && add != NULL && cancel < add, "Cancel, then Add");
+    PlayerUiAction act = add_build_frame(ui, PLAYER_UI_ID_ADD_BUILD_CANCEL, dump, sizeof(dump));
+    CHECK(act.kind == PLAYER_UI_ACTION_ADD_BUILD && act.choice_index == 0, "Cancel answers no");
+    act = add_build_frame(ui, PLAYER_UI_ID_ADD_BUILD_ADD, dump, sizeof(dump));
+    CHECK(act.kind == PLAYER_UI_ACTION_ADD_BUILD && act.choice_index == 1, "Add answers yes");
+    CHECK(player_ui_beside_flow_card(ui, 40.0f, 400.0f) && player_ui_beside_flow_card(ui, 1240.0f, 400.0f) &&
+              player_ui_beside_flow_card(ui, 640.0f, 120.0f), "beside the card");
+    CHECK(!player_ui_beside_flow_card(ui, 640.0f, 400.0f), "the card itself");
+    CHECK(!player_ui_beside_flow_card(ui, 640.0f, 10.0f) && !player_ui_beside_flow_card(ui, 1200.0f, 790.0f),
+          "the bars at the top and the bottom");
+    nk_ui_destroy(ui);
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 100}, {960, 540, 150}, {640, 480, 150}, {800, 360, 150}};
+    static const char *const labels[] = {"CANCEL", "ADD"};
+    const int saved = g_flow_text_size_pct;
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        g_flow_text_size_pct = sizes[i].pct;
+        for (size_t b = 0u; b < sizeof(labels) / sizeof(labels[0]); ++b) {
+            CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_ADD_BUILD, sizes[i].w, sizes[i].h, labels[b]),
+                  "the question's buttons are whole");
+        }
+        CHECK(flow_case_text_holds(FLOW_PAGE_ADD_BUILD, sizes[i].w, sizes[i].h, FLOW_ID_LEAD, "computer."),
+              "its text is there to the last word");
+    }
+    g_flow_text_size_pct = saved;
 }
 
 /* #5343: Back at the library asks whether to quit. CANCEL holds focus first; a full-screen
@@ -21901,6 +21973,7 @@ int main(int argc, char **argv) {
     test_cancel_job_questions();
     test_stop_game_asks_first();
     test_leave_asks_first();
+    test_add_build_asks_first();
     test_rebuild_prompt_reminder_and_banner();
     test_rebuild_choice_goldens();
     test_build_queue_screens();

@@ -516,6 +516,18 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.windowID = strcmp(token, "CARD_BUILD=android") == 0;
         return 1;
     }
+    if (strcmp(token, "ASK_ADD_BUILD=card-over") == 0 || strcmp(token, "ASK_ADD_BUILD=view-over") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_CARD_OVER_QUESTION;
+        event->user.windowID = strcmp(token, "ASK_ADD_BUILD=view-over") == 0;
+        return 1;
+    }
+    if (strcmp(token, "ASK_ADD_BUILD=import") == 0 || strcmp(token, "ASK_ADD_BUILD=replace") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_ASK_ADD_BUILD;
+        event->user.windowID = strcmp(token, "ASK_ADD_BUILD=replace") == 0;
+        return 1;
+    }
     if (strcmp(token, "START_OTHER_PACKAGE_BUILD") == 0 ||
         strcmp(token, "END_OTHER_PACKAGE_BUILD") == 0) {
         event->type = SDL_EVENT_USER;
@@ -2324,6 +2336,20 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             if (package_builder_parse_progress_line(line, sizeof(line) - 1u, &step))
                 package_builder_apply_event(&app->build_session, &step);
             player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_CARD_OVER_QUESTION) {
+            /* An error card opens over "Add this game build?". ASK_ADD_BUILD=view-over stands for a
+               place that changes the view by itself and leaves the question set. */
+            const PlayerAddBuildAsk asked = app->add_build_ask;
+            player_app_set_error(app, "ANDROID_FILE_FAILED", "Synthetic card", "Synthetic card over the question.",
+                                 "Back", VIEW_LIBRARY);
+            if (scripted_event.user.windowID != 0) app->add_build_ask = asked;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_ASK_ADD_BUILD) {
+            /* A PC has no package inbox: the question opens as a launch that would import, or
+               Replace and play, opens it. The answer runs the player's own code. */
+            player_app_ask_add_build(app, app->selected_game_index,
+                                     scripted_event.user.windowID != 0);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD) {
             /* A background build leaves the ready Authentic title on screen.

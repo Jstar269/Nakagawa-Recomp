@@ -1149,6 +1149,13 @@ typedef struct {
     char played_anyway[64][MAX_DISC_ID_LEN];
 } PlayerOutdatedState;
 
+/* The question "Add this game build?" while it is up (player_app_ask_add_build). */
+typedef struct {
+    bool visible;
+    bool replace;   /* Replace and play asked, not Import and play */
+    PlayerGameIdentity game;
+} PlayerAddBuildAsk;
+
 typedef enum {
     PLAYER_REBUILD_PENDING = 0,
     PLAYER_REBUILD_ACTIVE,      /* its build is starting or running */
@@ -1488,6 +1495,11 @@ struct PlayerApp {
        (#4498), armed by the title page's Replace and play (player_app_request_replace_and_play)
        and taken like launch_without_pack. */
     char launch_replace_package[PLAYER_DISC_ID_KEY_LEN];
+    /* The game whose requested launch may add the inbox's build, by Import or by Replace: armed
+       only by Add in the "Add this game build?" question (player_app_add_build_answer) and taken
+       like launch_without_pack. Without it no launch installs a build from the inbox. */
+    char launch_add_build[PLAYER_DISC_ID_KEY_LEN];
+    PlayerAddBuildAsk add_build_ask;
     /* "Start without these saves" (#2744), armed by the SAVES_NOT_MOVED card with its
        request_launch and taken by that launch alone, like launch_without_pack: the game's key
        and the old folders the user chose to leave out of the first move, one per line. */
@@ -3058,6 +3070,8 @@ typedef struct {
     size_t save_backup_library_count;
     /* Results, written by player_launch_work_run. */
     bool installed_android_package;
+    /* The user answered Add: this launch may install the inbox's build. */
+    bool add_android_package;
     /* This launch replaces the installed package with the inbox's first (#4498). */
     bool replace_android_package;
     bool replace_refused; /* that replace failed: package_error is its reason */
@@ -3089,8 +3103,20 @@ bool player_app_android_package_available(const PlayerApp *app, const GameRecord
 bool player_app_can_replace_and_play(const PlayerApp *app, int index);
 /* The title page's Replace and play (#4498): asks for a launch of the game at `index` that
    first replaces its installed package with the inbox's, once that passes Import's check.
-   False, with nothing armed, where player_app_can_replace_and_play is false. */
+   It asks first (player_app_ask_add_build). False, with nothing asked, where
+   player_app_can_replace_and_play is false. */
 bool player_app_request_replace_and_play(PlayerApp *app, int index);
+
+/* "Add this game build?": a build from the inbox holds a program, so no launch installs one
+   before the user said so, once for each import. player_app_request_launch asks when its launch
+   would import, player_app_request_replace_and_play always; a build that is installed already
+   starts without it. ask_first opens the question and returns true when the launch of games[index]
+   would import, for a caller that launches without a request. The answer Add requests that launch;
+   Cancel changes nothing. */
+bool player_app_add_build_ask_first(PlayerApp *app, int index);
+void player_app_ask_add_build(PlayerApp *app, int index, bool replace);
+bool player_app_add_build_asked(const PlayerApp *app);
+void player_app_add_build_answer(PlayerApp *app, bool add);
 /* `library` is the library file (player_android_inbox_library_path); Replace and play is
    offered only where it can be read. The rule the result follows is at
    player_android_package_recheck in player_state.c. */

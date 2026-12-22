@@ -56,7 +56,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    `<DISC_ID>` export folder as another layer, and don't substitute files from the PC's normal package folder.
    If your transfer method cannot write there, see the [PC transfer example](#build-the-package-on-the-pc-experimental).
 5. **Start the game.** Open the matching disc's page. Wait if it says **CHECKING BUILD**. Choose
-   **IMPORT AND PLAY** if it appears; if the installed package is ready, choose **PLAY**. Import does not
+   **IMPORT AND PLAY** if it appears; if the installed package is ready, choose **PLAY**. Before a build is
+   added, the app asks **Add this game build?**, because it contains a program: choose **Add** for a file you
+   exported from your own computer. **Cancel** changes nothing. Import does not
    replace a package already installed. If neither launch button is available, finish or retry the package
    check if the page offers that action, then check the two inbox paths and the disc image. An existing but
    unusable package can also block import; Import does not replace it, but a different build in the inbox
@@ -723,6 +725,10 @@ not confirm" notice, which offers nothing.
     play, it takes the offer away until the new check finishes;
   - the installed build's completion record is missing or is not a valid list of files, so the two builds
     cannot be compared.
+
+**Import and play** and **Replace and play** both ask **Add this game build?** first, with **Cancel** in focus. Only
+the launch that follows **Add** installs a build from the inbox (`player_app_add_build_answer`); any other launch
+leaves the inbox alone, and **PLAY** of an installed build does not ask.
 
 **Replace and play** ([#4498](https://github.com/Jstar269/nakagawa-recomp/issues/4498)) starts a launch that
 first does what Import does: it copies the inbox build's listed files into private staging and checks them
