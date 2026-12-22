@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from datetime import datetime
 from functools import lru_cache
 import json
 import os
@@ -30,8 +31,7 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
-import time
-from typing import TYPE_CHECKING, Iterable, Literal, Mapping, Sequence, TypedDict
+from typing import TYPE_CHECKING, Callable, Iterable, Literal, Mapping, Sequence, TypedDict
 import urllib.request
 
 if TYPE_CHECKING:
@@ -1242,7 +1242,10 @@ SELF_HOSTED_UNTRUSTED_PREFIXES = ("carry/", "desk/")
 #: The pool's supervisor refreshes NK_SELF_HOSTED_HEARTBEAT every two minutes while the
 #: pool is healthy. An older heartbeat means the supervisor, the PC or the pool is gone,
 #: and trusted runs go back to hosted runners instead of waiting for a runner that will
-#: not come. A heartbeat from the future beyond clock skew is not trusted either.
+#: not come. A heartbeat from the future beyond clock skew is not trusted either. A run
+#: attempt keeps the variables it was created with, so the age is counted at that moment
+#: (``attempt_started``): counted at the classifier's own start, a healthy pool's heartbeat
+#: would look as old as the attempt's wait for a runner.
 SELF_HOSTED_HEARTBEAT_MAX_AGE = 600
 SELF_HOSTED_HEARTBEAT_MAX_SKEW = 120
 
@@ -1369,8 +1372,12 @@ def batch_run(event_name: str, event: Mapping[str, object], *, ref: str) -> bool
     return isinstance(head_ref, str) and head_ref.startswith(SELF_HOSTED_LANDING_PREFIXES)
 
 
-def self_hosted_pool_available(switch: str, heartbeat: str, now: float) -> bool:
-    """Whether the pool's switch is open (``on``, ``landing`` or ``batch``) and its supervisor reported in recently."""
+def self_hosted_pool_available(switch: str, heartbeat: str, started: Callable[[], float | None]) -> bool:
+    """Whether the pool's switch was open and its heartbeat fresh when this run attempt was created.
+
+    ``started`` gives that moment, or None when it cannot be read, which is not available.
+    It is called only when the switch and the heartbeat leave the answer to it.
+    """
 
     if self_hosted_switch(switch) == "off":
         return False
@@ -1378,7 +1385,10 @@ def self_hosted_pool_available(switch: str, heartbeat: str, now: float) -> bool:
         beat = int(heartbeat.strip())
     except ValueError:
         return False
-    age = now - beat
+    created = started()
+    if created is None:
+        return False
+    age = created - beat
     return -SELF_HOSTED_HEARTBEAT_MAX_SKEW <= age <= SELF_HOSTED_HEARTBEAT_MAX_AGE
 
 
@@ -1438,7 +1448,7 @@ class _RunnerPoolKwargs(TypedDict):
     ref: str
     switch: str
     heartbeat: str
-    now: float
+    started: Callable[[], float | None]
 
 
 def codeql_runner(
@@ -1449,7 +1459,7 @@ def codeql_runner(
     ref: str,
     switch: str,
     heartbeat: str,
-    now: float,
+    started: Callable[[], float | None],
 ) -> str:
     """The ``runs-on`` value, as JSON, for Trusted CodeQL's analyses.
 
@@ -1460,8 +1470,8 @@ def codeql_runner(
 
     if (
         codeql_trusted_target(event_name, event, repository=repository, ref=ref)
-        and self_hosted_pool_available(switch, heartbeat, now)
         and (self_hosted_switch(switch) == SELF_HOSTED_SWITCH_ON or codeql_landing_target(event_name, event, ref=ref))
+        and self_hosted_pool_available(switch, heartbeat, started)
     ):
         return json.dumps(list(SELF_HOSTED_LINUX_RUNNER), separators=(",", ":"))
     return json.dumps(HOSTED_CODEQL_RUNNER)
@@ -1496,7 +1506,7 @@ def linux_runner(
     ref: str,
     switch: str,
     heartbeat: str,
-    now: float,
+    started: Callable[[], float | None],
     hosted: str = HOSTED_LINUX_RUNNER,
 ) -> str:
     """The ``runs-on`` value, as JSON, for the jobs that read a ``linux_runner*`` output.
@@ -1517,8 +1527,8 @@ def linux_runner(
         admitted = False
     if (
         trusted_for_self_hosted(event_name, event, repository=repository, ref=ref)
-        and self_hosted_pool_available(switch, heartbeat, now)
         and admitted
+        and self_hosted_pool_available(switch, heartbeat, started)
     ):
         return json.dumps(list(SELF_HOSTED_LINUX_RUNNER), separators=(",", ":"))
     return json.dumps(hosted)
@@ -1613,7 +1623,10 @@ FULL_TIER_LABEL = "ci-full-matrix"
 #: on the classify step alone and nothing else reads it, so a test or a local run never
 #: calls GitHub by accident.
 LABEL_TOKEN_VARIABLE = "NK_CI_LABEL_TOKEN"
-LABEL_READ_TIMEOUT = 15
+#: The same token for the read of the run attempt's creation time (``attempt_started``), under
+#: its own name because Trusted CodeQL's runner step makes that read and no label read.
+RUN_TOKEN_VARIABLE = "NK_CI_RUN_TOKEN"
+GITHUB_READ_TIMEOUT = 15
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
@@ -1705,13 +1718,20 @@ def live_labels(event: Mapping[str, object], *, repository: str, token: str, api
 
     pull_request = event.get("pull_request")
     number = pull_request.get("number") if isinstance(pull_request, dict) else None
-    if not token or not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+    if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
         return None
+    return _label_names(_github_read(
+        f"issues/{number}/labels?per_page=100", repository=repository, token=token, api_root=api_root))
+
+
+def _github_read(path: str, *, repository: str, token: str, api_root: str) -> object:
+    """One GET below ``/repos/<repository>/`` with the job's token, decoded, or None when it fails."""
+
     root = api_root.rstrip("/")
-    if not root.startswith("https://") or not _REPOSITORY_NAME.fullmatch(repository):
+    if not token or not root.startswith("https://") or not _REPOSITORY_NAME.fullmatch(repository):
         return None
     request = urllib.request.Request(
-        f"{root}/repos/{repository}/issues/{number}/labels?per_page=100",
+        f"{root}/repos/{repository}/{path}",
         headers={
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {token}",
@@ -1720,11 +1740,45 @@ def live_labels(event: Mapping[str, object], *, repository: str, token: str, api
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=LABEL_READ_TIMEOUT) as response:
-            answer = json.loads(response.read().decode("utf-8"))
+        with urllib.request.urlopen(request, timeout=GITHUB_READ_TIMEOUT) as response:
+            answer: object = json.loads(response.read().decode("utf-8"))
     except (OSError, ValueError):
         return None
-    return _label_names(answer)
+    return answer
+
+
+def attempt_started(run_id: str, attempt: str, *, repository: str, token: str, api_root: str) -> float | None:
+    """When GitHub created this run attempt, as a Unix time, or None when it cannot be read.
+
+    ``run_started_at`` of the attempt: a first attempt's is the run's creation, a re-run's its
+    own, and no wait for a runner moves it. No context or default variable holds it. The run
+    and attempt numbers are the runner's own variables and the answer is GitHub's, so a pull
+    request's files can no more change it than they can the switch or the heartbeat.
+    """
+
+    if not all(re.fullmatch(r"[1-9][0-9]*", number, re.ASCII) for number in (run_id, attempt)):
+        return None
+    answer = _github_read(f"actions/runs/{run_id}/attempts/{attempt}", repository=repository, token=token,
+                          api_root=api_root)
+    started = answer.get("run_started_at") if isinstance(answer, dict) else None
+    if not isinstance(started, str) or not started.endswith("Z"):
+        return None
+    try:
+        return datetime.fromisoformat(started).timestamp()
+    except ValueError:
+        return None
+
+
+def _this_attempt_started() -> float | None:
+    """``attempt_started`` for the run this process belongs to."""
+
+    return attempt_started(
+        os.environ.get("GITHUB_RUN_ID", ""),
+        os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+        repository=os.environ.get("GITHUB_REPOSITORY", ""),
+        token=os.environ.get(RUN_TOKEN_VARIABLE, ""),
+        api_root=os.environ.get("GITHUB_API_URL", "https://api.github.com"),
+    )
 
 
 def pull_request_labels(event: Mapping[str, object]) -> tuple[list[str], str]:
@@ -2095,7 +2149,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "ref": os.environ.get("GITHUB_REF", ""),
         "switch": os.environ.get("NK_SELF_HOSTED_LINUX", ""),
         "heartbeat": os.environ.get("NK_SELF_HOSTED_HEARTBEAT", ""),
-        "now": time.time(),
+        "started": lru_cache(maxsize=None)(_this_attempt_started),
     }
     if args.codeql_runner:
         runner = codeql_runner(args.event_name, event, **pool)

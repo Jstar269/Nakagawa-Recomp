@@ -216,8 +216,10 @@ jobs:
           '["self-hosted","linux","x64","nk-wsl"]' || '"ubuntu-26.04"') }}
     timeout-minutes: 5
     # pull-requests: read is for one request, the pull request's current labels
-    # (tools/ci_paths.py live_labels). contents: read restates the workflow's own.
+    # (tools/ci_paths.py live_labels), and actions: read for one, this run attempt's
+    # creation time (attempt_started). contents: read restates the workflow's own.
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -261,10 +263,12 @@ jobs:
         env:
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
           # The self-hosted pool's off switch and its supervisor's heartbeat. The
-          # classifier routes a trusted run there only while both say it is up; every
-          # other run gets the hosted image (tools/ci_paths.py linux_runner, docs/CI.md).
+          # classifier routes a trusted run there only when both said it was up as the
+          # attempt was created; every other run gets the hosted image (tools/ci_paths.py
+          # linux_runner, docs/CI.md). The read-only token is for that creation time.
           NK_SELF_HOSTED_LINUX: ${{ vars.NK_SELF_HOSTED_LINUX }}
           NK_SELF_HOSTED_HEARTBEAT: ${{ vars.NK_SELF_HOSTED_HEARTBEAT }}
+          NK_CI_RUN_TOKEN: ${{ github.token }}
           # The tier switch: only `on` lets a pull request that is not a Draft run
           # light. GitHub does not pass repository variables to a fork's run; the
           # classifier gives a fork the full checks by its own rule, not by that.

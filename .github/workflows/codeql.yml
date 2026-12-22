@@ -63,7 +63,10 @@ jobs:
            startsWith(github.event.workflow_run.head_branch, 'batch/')) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    # actions: read is for one request, this run attempt's creation time
+    # (tools/ci_paths.py attempt_started).
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -99,6 +102,7 @@ jobs:
         env:
           NK_SELF_HOSTED_LINUX: ${{ vars.NK_SELF_HOSTED_LINUX }}
           NK_SELF_HOSTED_HEARTBEAT: ${{ vars.NK_SELF_HOSTED_HEARTBEAT }}
+          NK_CI_RUN_TOKEN: ${{ github.token }}
         run: python tools/ci_paths.py --codeql-runner --github-output "$GITHUB_OUTPUT"
 
       - name: Resolve exact PR or default-branch target

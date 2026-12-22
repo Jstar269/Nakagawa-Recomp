@@ -5745,6 +5745,9 @@ class SelfHostedRunnerWiringTests(unittest.TestCase):
         step_text = "\n".join(step)
         self.assertIn("          NK_SELF_HOSTED_LINUX: ${{ vars.NK_SELF_HOSTED_LINUX }}", step_text)
         self.assertIn("          NK_SELF_HOSTED_HEARTBEAT: ${{ vars.NK_SELF_HOSTED_HEARTBEAT }}", step_text)
+        self.assertIn(f"          {ci_paths.RUN_TOKEN_VARIABLE}: ${{{{ github.token }}}}", step_text)
+        self.assertIn("    permissions:\n      actions: read\n      contents: read\n      pull-requests: read\n",
+                      prepare_text)
         self.assertIn('run: python tools/ci_paths.py --codeql-runner --github-output "$GITHUB_OUTPUT"', step_text)
         # The classifier it runs is the default branch's copy: the only checkout before it
         # is the default branch.
@@ -5845,7 +5848,7 @@ class FirstJobPoolRoutingTests(unittest.TestCase):
         event = _required_dict(self.github(run)["event"], "the event must be a dictionary")
         decoded: object = json.loads(ci_paths.linux_runner(
             str(run["event_name"]), event, repository=str(run["repository"]), ref="refs/pull/1/merge",
-            switch=str(run["switch"] or ""), heartbeat="1000", now=1000.0, hosted=ci_paths.HOSTED_LINUX_RUNNER_2604))
+            switch=str(run["switch"] or ""), heartbeat="1000", started=lambda: 1000.0, hosted=ci_paths.HOSTED_LINUX_RUNNER_2604))
         return decoded
 
     def test_a_batch_uses_the_pool_while_a_known_switch_value_is_set(self) -> None:
@@ -7167,11 +7170,13 @@ class TwoTierInvariantTests(CiRunHarness):
             if not line.startswith("      "):
                 break
             granted.append(line.strip())
-        self.assertEqual(granted, ["contents: read", "pull-requests: read"])
+        self.assertEqual(granted, ["actions: read", "contents: read", "pull-requests: read"])
+        self.assertIn(f"          {ci_paths.RUN_TOKEN_VARIABLE}: ${{{{ github.token }}}}", text)
         # The token and the variable go to the classify step alone.
         ci = _workflow_text("ci.yml")
         self.assertEqual(ci.count("vars.NK_CI_TIERS"), 1)
         self.assertEqual(ci.count(ci_paths.LABEL_TOKEN_VARIABLE), 1)
+        self.assertEqual(ci.count(ci_paths.RUN_TOKEN_VARIABLE), 1)
 
     def test_no_label_event_starts_ci(self) -> None:
         # GitHub cannot filter pull_request events by label name: `labeled` would start a run for every

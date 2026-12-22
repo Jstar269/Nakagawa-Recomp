@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ast
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import json
@@ -1549,7 +1550,7 @@ class TierLabelReadTests(unittest.TestCase):
                          f"https://api.github.com/repos/{THIS_REPOSITORY_NAME}/issues/7/labels?per_page=100")
         self.assertEqual(request.get_header("Authorization"), "Bearer job-token")
         self.assertEqual(request.get_method(), "GET")
-        self.assertEqual(urlopen.call_args.kwargs["timeout"], ci_paths_module.LABEL_READ_TIMEOUT)
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], ci_paths_module.GITHUB_READ_TIMEOUT)
 
     def test_a_label_removed_after_the_event_makes_the_rerun_light(self) -> None:
         urlopen = self._github([{"name": "bug"}])
@@ -2355,6 +2356,15 @@ RENAMED_REPO = "Jstar269/Nakagawa-Recomp"
 HOSTED = json.dumps("ubuntu-24.04")
 SELF_HOSTED = json.dumps(["self-hosted", "linux", "x64", "nk-wsl"], separators=(",", ":"))
 NOW = 1_800_000_000
+#: What the runner and the workflow give the classifier to read its attempt's creation time.
+ATTEMPT_ENV = {"GITHUB_RUN_ID": "77", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_API_URL": "https://api.github.com",
+               ci_paths_module.RUN_TOKEN_VARIABLE: "run-token"}
+
+
+def _attempt_answer(created: int) -> mock.Mock:
+    """GitHub's answer about a run attempt created at ``created``."""
+    started = datetime.fromtimestamp(created, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return mock.Mock(return_value=_Response(json.dumps({"run_started_at": started}).encode("utf-8")))
 
 
 def _pull_request(head_ref: str = "batch/desk-20261030T185810Z", *, head_repo: str = REPO,
@@ -2389,7 +2399,7 @@ class CodeqlRunnerRoutingTests(unittest.TestCase):
     def route(self, event_name: str, event: dict[str, object] | None = None, *, ref: str = "refs/heads/main",
               repository: str = REPO, switch: str = "on", heartbeat: str = str(NOW - 30)) -> str:
         return ci_paths_module.codeql_runner(
-            event_name, event or {}, repository=repository, ref=ref, switch=switch, heartbeat=heartbeat, now=NOW)
+            event_name, event or {}, repository=repository, ref=ref, switch=switch, heartbeat=heartbeat, started=lambda: NOW)
 
     def test_trusted_targets_use_the_pool(self) -> None:
         self.assertEqual(self.route("push"), SELF_HOSTED)
@@ -2470,13 +2480,13 @@ class LandingOnlyPoolRoutingTests(unittest.TestCase):
     def route(self, event_name: str, event: dict[str, object] | None = None, *, ref: str = "refs/pull/1/merge",
               switch: str = "landing", heartbeat: str = str(NOW - 30)) -> str:
         runner: str = ci_paths_module.linux_runner(
-            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=heartbeat, now=NOW)
+            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=heartbeat, started=lambda: NOW)
         return runner
 
     def codeql(self, event_name: str, event: dict[str, object] | None = None, *, ref: str = "refs/heads/main",
                switch: str = "landing") -> str:
         runner: str = ci_paths_module.codeql_runner(
-            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=str(NOW - 30), now=NOW)
+            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=str(NOW - 30), started=lambda: NOW)
         return runner
 
     def test_landing_runs_use_the_pool(self) -> None:
@@ -2537,13 +2547,13 @@ class BatchOnlyPoolRoutingTests(unittest.TestCase):
     def route(self, event_name: str, event: dict[str, object] | None = None, *, ref: str = "refs/pull/1/merge",
               switch: str = "batch", heartbeat: str = str(NOW - 30)) -> str:
         runner: str = ci_paths_module.linux_runner(
-            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=heartbeat, now=NOW)
+            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=heartbeat, started=lambda: NOW)
         return runner
 
     def codeql(self, event_name: str, event: dict[str, object] | None = None, *, ref: str = "refs/heads/main",
                switch: str = "batch") -> str:
         runner: str = ci_paths_module.codeql_runner(
-            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=str(NOW - 30), now=NOW)
+            event_name, event or {}, repository=REPO, ref=ref, switch=switch, heartbeat=str(NOW - 30), started=lambda: NOW)
         return runner
 
     def test_batch_is_a_switch_value(self) -> None:
@@ -2620,7 +2630,7 @@ class SelfHostedRunnerRoutingTests(unittest.TestCase):
     def route(self, event_name: str, event: dict[str, object] | None = None, *, ref: str = "refs/pull/1/merge",
               repository: str = REPO, switch: str = "on", heartbeat: str = str(NOW - 30)) -> str:
         return ci_paths_module.linux_runner(
-            event_name, event or {}, repository=repository, ref=ref, switch=switch, heartbeat=heartbeat, now=NOW)
+            event_name, event or {}, repository=repository, ref=ref, switch=switch, heartbeat=heartbeat, started=lambda: NOW)
 
     def test_trusted_runs_use_the_pool_while_it_is_up(self) -> None:
         self.assertEqual(self.route("push", ref="refs/heads/main"), SELF_HOSTED)
@@ -2754,7 +2764,7 @@ class SelfHostedRunnerRoutingTests(unittest.TestCase):
             with self.subTest(event=event_name, ref=ref):
                 self.assertEqual(
                     ci_paths_module.linux_runner(event_name, event, repository=REPO, ref=ref, switch="on",
-                                                 heartbeat=str(NOW), now=NOW, hosted="ubuntu-26.04"),
+                                                 heartbeat=str(NOW), started=lambda: NOW, hosted="ubuntu-26.04"),
                     expected,
                 )
 
@@ -2765,14 +2775,18 @@ class SelfHostedRunnerRoutingTests(unittest.TestCase):
                 event_path.write_text(json.dumps(event), encoding="utf-8")
                 output_path = Path(scratch) / "github_output"
                 base = {"GITHUB_REPOSITORY": REPO, "NK_SELF_HOSTED_LINUX": "on",
-                        "NK_SELF_HOSTED_HEARTBEAT": str(NOW - 5)}
-                with patch.dict(os.environ, {**base, **env}), patch.object(ci_paths_module.time, "time",
-                                                                           return_value=NOW), \
-                        patch("sys.stdout"):
+                        "NK_SELF_HOSTED_HEARTBEAT": str(NOW - 5), **ATTEMPT_ENV}
+                urlopen = _attempt_answer(NOW)
+                with patch.dict(os.environ, {**base, **env}), \
+                        patch.object(ci_paths_module.urllib.request, "urlopen", urlopen), patch("sys.stdout"):
                     ci_paths_module.main(["--files", "src/rt/hle.c", "--event-name", event_name,
                                           "--event-path", str(event_path), "--github-output", str(output_path)])
                 values = dict(line.split("=", 1) for line in output_path.read_text(encoding="utf-8").splitlines())
-            # Both outputs come from the same decision; only the hosted fallback differs.
+            # Both outputs come from the same decision; only the hosted fallback differs. The
+            # attempt's time is read once, and only for a run the pool could take.
+            self.assertLessEqual(urlopen.call_count, 1)
+            if values["linux_runner"] == HOSTED:
+                urlopen.assert_not_called()
             pooled = values["linux_runner"] == SELF_HOSTED
             self.assertEqual(values["linux_runner_2604"], SELF_HOSTED if pooled else json.dumps("ubuntu-26.04"))
             return values["linux_runner"]
@@ -2796,8 +2810,9 @@ class SelfHostedRunnerRoutingTests(unittest.TestCase):
             event_path.write_text(json.dumps(_wake("pull_request", "batch/desk-1")), encoding="utf-8")
             output_path = Path(scratch) / "github_output"
             env = {"GITHUB_REPOSITORY": REPO, "GITHUB_REF": "refs/heads/main", "NK_SELF_HOSTED_LINUX": "on",
-                   "NK_SELF_HOSTED_HEARTBEAT": str(NOW - 5)}
-            with patch.dict(os.environ, env), patch.object(ci_paths_module.time, "time", return_value=NOW), \
+                   "NK_SELF_HOSTED_HEARTBEAT": str(NOW - 5), **ATTEMPT_ENV}
+            with patch.dict(os.environ, env), \
+                    patch.object(ci_paths_module.urllib.request, "urlopen", _attempt_answer(NOW)), \
                     patch.object(ci_paths_module.subprocess, "run") as run, patch("sys.stdout"):
                 ci_paths_module.main(["--codeql-runner", "--event-name", "workflow_run",
                                       "--event-path", str(event_path), "--github-output", str(output_path)])
@@ -2809,6 +2824,70 @@ class SelfHostedRunnerRoutingTests(unittest.TestCase):
                                   "NK_SELF_HOSTED_HEARTBEAT": ""}),
             HOSTED,
         )
+
+
+class AttemptTimeTests(unittest.TestCase):
+    """The heartbeat's age is counted when GitHub created the run attempt, not when classify starts.
+
+    An attempt keeps the variables it was created with, so after a long wait for a runner a
+    healthy pool's heartbeat looks old by the clock.
+    """
+
+    WAIT = 1800
+
+    def outputs(self, urlopen: mock.Mock, *, beat: int = NOW - 60, codeql: bool = False,
+                env: dict[str, str] | None = None) -> str:
+        """The runner ``main`` writes for a batch, ``WAIT`` seconds after its attempt was created."""
+        event = _wake("pull_request", "batch/desk-1") if codeql else _pull_request()
+        with tempfile.TemporaryDirectory() as scratch:
+            event_path = Path(scratch) / "event.json"
+            event_path.write_text(json.dumps(event), encoding="utf-8")
+            output_path = Path(scratch) / "github_output"
+            base = {"GITHUB_REPOSITORY": REPO, "GITHUB_REF": "refs/heads/main" if codeql else "refs/pull/9/merge",
+                    "NK_SELF_HOSTED_LINUX": "on", "NK_SELF_HOSTED_HEARTBEAT": str(beat), **ATTEMPT_ENV}
+            arguments = ["--codeql-runner"] if codeql else ["--files", "src/rt/hle.c"]
+            with patch.dict(os.environ, {**base, **(env or {})}), patch("time.time", return_value=NOW + self.WAIT), \
+                    patch.object(ci_paths_module.urllib.request, "urlopen", urlopen), patch("sys.stdout"):
+                ci_paths_module.main([*arguments, "--event-name", "workflow_run" if codeql else "pull_request",
+                                      "--event-path", str(event_path), "--github-output", str(output_path)])
+            values = dict(line.split("=", 1) for line in output_path.read_text(encoding="utf-8").splitlines())
+        return values["runner" if codeql else "linux_runner"]
+
+    def test_a_run_that_waited_half_an_hour_keeps_the_pool(self) -> None:
+        for codeql in (False, True):
+            with self.subTest(codeql=codeql):
+                urlopen = _attempt_answer(NOW)
+                self.assertEqual(self.outputs(urlopen, codeql=codeql), SELF_HOSTED)
+                request = urlopen.call_args.args[0]
+                self.assertEqual(request.full_url, f"https://api.github.com/repos/{REPO}/actions/runs/77/attempts/2")
+                self.assertEqual(request.get_header("Authorization"), "Bearer run-token")
+                self.assertEqual(request.get_method(), "GET")
+                urlopen.assert_called_once()
+
+    def test_a_heartbeat_stale_when_the_attempt_was_created_stays_hosted(self) -> None:
+        stale = NOW - ci_paths_module.SELF_HOSTED_HEARTBEAT_MAX_AGE - 1
+        self.assertEqual(self.outputs(_attempt_answer(NOW), beat=stale), HOSTED)
+        self.assertEqual(self.outputs(_attempt_answer(NOW), beat=stale, codeql=True), json.dumps("ubuntu-26.04"))
+
+    def test_an_unreadable_attempt_time_stays_hosted(self) -> None:
+        for answer in (OSError("network"), TimeoutError()):
+            with self.subTest(answer=type(answer).__name__):
+                self.assertEqual(self.outputs(mock.Mock(side_effect=answer), beat=NOW + self.WAIT), HOSTED)
+        for body in (b"not json", b"[]", b"{}", b'{"run_started_at": null}', b'{"run_started_at": 1800000000}',
+                     b'{"run_started_at": "soonZ"}', b'{"run_started_at": "2027-01-15T08:00:00"}'):
+            with self.subTest(body=body):
+                answered = mock.Mock(return_value=_Response(body))
+                self.assertEqual(self.outputs(answered), HOSTED)
+                with patch.object(ci_paths_module.urllib.request, "urlopen", answered):
+                    self.assertIsNone(ci_paths_module.attempt_started(
+                        "77", "2", repository=REPO, token="t", api_root="https://api.github.com"))
+        for name, value in ((ci_paths_module.RUN_TOKEN_VARIABLE, ""), ("GITHUB_RUN_ID", ""), ("GITHUB_RUN_ID", "7/x"),
+                            ("GITHUB_RUN_ATTEMPT", ""), ("GITHUB_RUN_ATTEMPT", "0"),
+                            ("GITHUB_API_URL", "http://api.github.com")):
+            with self.subTest(name=name, value=value):
+                urlopen = _attempt_answer(NOW)
+                self.assertEqual(self.outputs(urlopen, env={name: value}), HOSTED)
+                urlopen.assert_not_called()
 
 
 class CodeqlScopeTests(unittest.TestCase):

@@ -2782,7 +2782,8 @@ Every other run, a fork's pull request above all, gets the job's hosted image
 (`ubuntu-24.04` or `ubuntu-26.04`, whichever that job names when it is not on the pool). Two
 repository variables, which only the maintainer can set, gate it further:
 `NK_SELF_HOSTED_LINUX` must be `on`, `landing` or `batch`, and `NK_SELF_HOSTED_HEARTBEAT`
-must be a Unix time less than ten minutes old. `on` sends every trusted run above to the
+must be a Unix time less than ten minutes old when the run attempt was created
+([why then](#when-a-run-reads-the-pools-variables)). `on` sends every trusted run above to the
 pool. `landing` sends only the trusted runs that land work: a push to `main`, a merge group,
 a desk batch branch (`batch/`) and a Ready pull request; for Trusted CodeQL, a push to `main`
 and a wake of a merge group or a batch. A Draft pull request's CI then stays hosted, so a
@@ -2792,9 +2793,9 @@ tests it again in its batch) and the pool runs only the batches; Trusted CodeQL 
 same targets as in `landing`. Each value only narrows the trusted runs above, never widens
 them, and any other value is off. The pool's supervisor refreshes the heartbeat every
 two minutes while the pool is healthy, sets the switch to the mode it was started with (`on`,
-`landing` or `batch`), and turns it `off` when it stops or the pool fails, so a sleeping PC or a
-dead pool sends trusted runs back to hosted runners within minutes instead of leaving them
-queued. Only `runs-on` changes: every step, check name, `CI required` and the Trusted CI
+`landing` or `batch`), and turns it `off` when it stops or the pool fails, so with a sleeping PC or a
+dead pool, trusted runs created from about ten minutes later on go to hosted runners. A run created before
+that keeps asking for the pool ([Stuck jobs](#when-a-run-reads-the-pools-variables)). Only `runs-on` changes: every step, check name, `CI required` and the Trusted CI
 verdict are the same on either runner.
 
 **The routing is not the security boundary.** On a `pull_request` event, `ci.yml` and
@@ -2824,7 +2825,7 @@ names the pool's labels directly, apart from `classify`'s own `runs-on`, or a jo
 listed ones reads `linux_runner` or CodeQL's `analyze_runner`.
 
 **Stuck jobs.** A run routed to the pool whose jobs then cannot start (the pool broke
-after `classify` decided) would wait for a self-hosted runner for up to 24 hours, because
+after the run attempt was created) would wait for a self-hosted runner for up to 24 hours, because
 `timeout-minutes` does not count queue time. While the pool is unhealthy, its supervisor
 turns the switch off, cancels every run that has had a job queued for the pool for more
 than five minutes, and re-runs it once cancelled; the re-run classifies again and goes to
@@ -2863,27 +2864,34 @@ in time order. The supervisor is meant to write now plus ten minutes, the heartb
 writes the heartbeat. While the variable is unset, malformed or out of date, `classify` is hosted, so
 a pool whose supervisor does not write it changes nothing.
 
-**When a run reads the variables.** A run keeps the repository variables it had when it was created,
-however long its jobs wait. GitHub documents this only for secrets ("read when a workflow run is
-queued"), but the logs of 2026-12-22 show it for variables: a run created at 01:40 UTC, whose
-`classify` started at 02:28, still read the switch as `off` after it had been `on` for 40 minutes. So:
+### When a run reads the pool's variables
 
-- The lease and the event's `updated_at` both date from the run's creation, and a wait does not change
-  their comparison.
-- `classify` compares the heartbeat it was given with the time it starts. A run that waited more than ten
-  minutes for `classify` therefore sends its later jobs to hosted runners, even with a healthy pool.
-- Turning the switch `off` does not move a run that exists. A batch created while the pool was up keeps
-  asking for the pool if the pool stops before `classify` starts, and that job waits.
+A run attempt keeps the repository variables it was created with, however long its jobs wait. GitHub
+documents this only for secrets ("read when a workflow run is queued"); for variables it is measured. On
+2026-12-22 a run created at 01:40 UTC, whose `classify` started at 02:28, still read the switch as `off`
+after it had been `on` for 40 minutes, and a re-run created at 02:29 of an older run read the new values. So:
 
-**A batch whose `classify` waits for a dead pool.** This happens when the pool stops after the run was
+- **The heartbeat's age is counted at the attempt's creation**, not when `classify` starts. Counted at the
+  start, a healthy pool's heartbeat looked as old as the wait, so every run that queued for more than
+  about eight minutes went to hosted runners, just when the pool was needed. `tools/ci_paths.py`
+  (`attempt_started`) asks GitHub for the attempt's `run_started_at` with the job's read-only token, in
+  `classify` and in Trusted CodeQL's `prepare`, and only for a trusted run while the switch is open. When
+  the time cannot be read, the run is hosted. The run and attempt numbers come from the runner, and the
+  answer from GitHub, so no file in the candidate's tree supplies them.
+- The lease and the event's `updated_at` date from the same moment on a first attempt, so a wait does not
+  change their comparison either.
+- **A run whose pool dies after the run was created no longer falls back to hosted runners by itself.** Before,
+  a long wait made its heartbeat look old. Turning the switch `off` does not move it either, because the
+  attempt does not see the change. Its jobs wait for the pool, or for the rescue in **Stuck jobs** above, which works
+  because the re-run is a new attempt and reads the switch again.
+
+**A batch whose `classify` waits for a dead pool.** This happens when the pool stops after the attempt was
 created, or when the PC lost power or the supervisor was killed so shortly before that the lease was still
 good. Only the desk creates `batch/` branches, on the same PC as the pool, so a PC that is off starts no
 new batch. If the pool returns, the job starts by itself. A supervisor that is still running, or that stops
-in order, turns the switch `off` and cancels and re-runs the run, as for any stuck job. After a hard stop, do that by hand
-with the commands above, the switch first: a re-run repeats the first attempt's event, so the lease can
-still look good and only the switch keeps it off the pool. GitHub does not say whether a re-run reads the
-variables again. If the new attempt still asks for `nk-wsl`, cancel it, then close and reopen the pull
-request: that is a new event and a new run, which reads the current values.
+in order, does the rescue. After a hard stop, do it by hand with the commands above, the switch first: a re-run
+repeats the first attempt's event, so the lease can still look good and only the switch keeps it off
+the pool.
 
 ## Windows Python and PATH contract
 
