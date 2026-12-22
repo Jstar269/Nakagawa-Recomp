@@ -2167,6 +2167,41 @@ HLE_IO_SEEK_EDGES_ROWS = (
 _register_campaign_probe(
     "hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", HLE_IO_SEEK_EDGES_ROWS,
 )
+# hle-io-open-cells (208, probe_hle_measure.c): #2811's cells the two cases above left open: ms0: and
+# fatms0: open flags, seeks past 4 GiB off flash0:, sceIoIoctl forms, async writes on read-only
+# descriptors, and flash0: async seeks and other fonts. Every row has a fixed word count.
+HLE_IO_OPEN_SEEKS = (
+    "s64-set-2p32", "s64-set-2p32-plus1", "s64-set-2p33", "s64-set-max", "s64-set-neg1",
+    "s64-set-past16", "s64-cur-to-2p32", "s64-end-to-2p32", "s32-set-neg1", "s32-set-past16",
+)
+HLE_IO_OPEN_CELLS_ROWS = (
+    ("io-open-ms-setup", 3),
+    *((f"io-open-{name}", 6) for name in (
+        "ms-creat-append-existing", "ms-creat-append-missing", "ms-creat-trunc-missing",
+        "ms-creat-excl-existing", "ms-creat-excl-nodir", "ms-rdonly-trunc-existing",
+        "ms-rdwr-trunc-append-existing", "fat-creat-existing", "fat-creat-missing",
+        "fat-creat-append-existing", "fat-creat-append-missing", "fat-creat-trunc-existing",
+        "fat-creat-trunc-missing", "fat-creat-excl-existing", "fat-creat-excl-missing",
+        "fat-creat-excl-nodir", "fat-rdonly-trunc-existing")),
+    *((f"io-seek-{device}-{name}", 5) for device in ("ms", "fat") for name in HLE_IO_OPEN_SEEKS),
+    *((f"io-ioctl-ms-{name}", 5) for name in (
+        "seek-cur", "seek-end", "seek-reserved1", "seek-in12", "seek-noin", "getpos-out2",
+        "getpos-in4", "size-out4", "read-in4", "01020001", "01020002", "01d20001", "01f30003",
+        "01f100a6", "pgd-key-plain", "pgd-offset-plain", "pgd-size-plain")),
+    ("io-write-async-fat", 8),
+    ("io-open-ms-cleanup", 3),
+    *((f"io-flash-async-{name}", 8) for name in (
+        "s64-set-16", "s64-set-past16", "s64-set-neg1", "s64-set-2p32", "s64-cur-neg9",
+        "s64-end-plus16", "s32-set-16", "s32-set-past16", "s32-set-neg1")),
+    *((f"io-flash-font-{name}", 8) for name in ("ltn8", "jpn0", "kr0")),
+    ("io-host-setup", 1),
+    *((f"io-seek-host-{name}", 5) for name in HLE_IO_OPEN_SEEKS),
+    ("io-write-async-host", 8),
+    ("io-host-cleanup", 1),
+)
+_register_campaign_probe(
+    "hle-io-open-cells", "PSP-HLE-IO-OPEN-001", HLE_IO_OPEN_CELLS_ROWS,
+)
 # hle-nickname-limit (164, probe_hle_measure.c): W-NET-1, read-only. The registry walk to the
 # owner_name key (type and size only; no value call and no value bytes), then the system-parameter
 # string with eight buffer lengths (the return only) and one summary row. Every row is emitted on
@@ -2835,6 +2870,18 @@ _register_campaign_probe(
     "insn-trace-exception", "PSP-TRACE-EXCEPTION-001", {"exception-armed": 1}, terminal_case="exception-armed",
 )
 
+# cpu-edges (209, probe_hle_issues.c): #3915. div/divu edges, sc after a store, a syscall or a
+# thread switch, mtic against Status.IE, the Count rate, sceRegCloseRegistry on bad handles.
+CPU_EDGES_ROWS = (
+    *((f"div-{i:02d}", 6) for i in range(13)),
+    *((f"divu-{i:02d}", 6) for i in range(12)),
+    *((f"llsc-{name}", 4) for name in (
+        "nothing", "store-same", "store-near", "syscall", "thread-switch")),
+    ("mtic-enabled", 7), ("mtic-suspended", 7),
+    ("count-rate-222", 4), ("count-rate-333", 4), ("count-rate-restore", 4),
+    ("registry-close", 2), ("registry-close-forged", 1),
+)
+_register_campaign_probe("cpu-edges", "PSP-CPU-EDGES-001", CPU_EDGES_ROWS)
 # intr-cause (120, probe_hle_issues.c): the #325 COP0 interrupt state. Every row is emitted
 # on every run, so the stream is fixed-shape: four snapshots with interrupts enabled, then per
 # pass 25 snapshots 1 ms apart inside a sceKernelCpuSuspendIntr window, one snapshot 200 us
@@ -4200,6 +4247,7 @@ VFPU_RAW_WORD_CASES = frozenset({"vfpu-transcendental-corpus"})
 HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause", "vfpu-forms2",
                                    "vfpu-funnel", "vfpu-sort", "vfpu-unmodeled", "vfpu-quad-wb", "vfpu-convert", "vfpu-cc-cmov", "vfpu-vus2i", "vfpu-basic-arith",
                                    "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload",
+                                   "hle-io-open-cells", "cpu-edges",
                                    "hle-module-nostart", "vfpu-wide-dot-matrix",
                                    "vfpu-mfv-mtv", "vfpu-constants", "vfpu-round-sep",
                                    "vfpu-prefix-state",
