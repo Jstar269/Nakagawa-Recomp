@@ -154,7 +154,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   content hash (CLUT RAM + format word included for CLUT4/CLUT8). Decode goes through
   `ge_decode_tex_rgba()` in ge.c — the exact software sampler path — so swizzle/CLUT
   behaviour is reference-correct by construction. 1024 entries (`MAX_TEX`); when the cache is
-  full, `tex_evict_lru` evicts the least recently used quarter, oldest first.
+  full, `tex_evict_lru` evicts the 8 least recently used (`TEX_EVICT_STEP`), oldest first, and
+  destroys them once the GPU has finished with them. Destroying a texture blocks the thread that
+  runs the game's threads, so at most 8 go at one draw (#1296).
 - Invalidation is the content hash ("hash on use", PPSSPP-style). Render-to-texture
   works because texturing from VRAM forces a flush+writeback first, then the hash
   sees the new pixels.
