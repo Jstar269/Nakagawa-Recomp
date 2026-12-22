@@ -2213,6 +2213,24 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/gu-cube-smoke.log"
           grep -Eq '^GU_CUBE_RUNTIME_SMOKE presents=120 ' "$RUNNER_TEMP/gu-cube-smoke.log"
 
+      # #4975: the UI-test player adds a disc, builds its package, opens it and presses Play, and
+      # the test checks the frames the guest presented. A skip is not a pass: a bare OK is needed.
+      - name: Run the Linux player package route
+        if: matrix.part == 'routes'
+        timeout-minutes: 20
+        env:
+          SDL_VIDEODRIVER: x11
+        run: |
+          set -euo pipefail
+          export PYTHON="$(command -v python)"
+          export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"
+          log="$RUNNER_TEMP/linux-package-route.log"
+          PYTHONPATH=tools xvfb-run -a -s "-screen 0 1280x800x24" \
+            python -m unittest -v \
+            test_player_package_route.TestPlayerPackageRoute.test_build_validates_and_launches_through_the_player \
+            2>&1 | tee "$log"
+          tail -n 1 "$log" | grep -qx 'OK'
+
       - name: Build and run the Linux showcase headlessly
         if: matrix.part == 'player'
         id: showcase
@@ -3633,10 +3651,10 @@ jobs:
     # needs.windows_runtime.result aggregates all groups, and a failing step fails
     # its group's job.
     # A group's timeout is 25 minutes for each of its parts, plus the own limit of any
-    # step in them: homebrew has the homebrew import routes' 15 minutes (#2143), as the
-    # smoke group had while they ran there (in smoke, measured at 8.1 minutes, rather
+    # step in them: homebrew has the homebrew import routes' 25 minutes (15 until
+    # the CSO and PSN discs joined them, #4979; #2143 put them in smoke, measured at 8.1 minutes, rather
     # than routes, at 13.9, so that no group became the run's longest job), and the
-    # release prerequisites route's 35 (#3458), so 75;
+    # release prerequisites route's 35 (#3458), so 85;
     # selftests has the Windows-only Python tests' 20 minutes, so 45; smoke-ladder-fuzz
     # has three parts, so 75. Three groups hold more than that sum (#4694), because
     # a slow hosted runner cancelled routes at its limit (the native core suite takes
@@ -3655,7 +3673,7 @@ jobs:
             timeout: 30
           - group: homebrew
             parts: [homebrew]
-            timeout: 75
+            timeout: 85
           - group: routes
             parts: [routes]
             timeout: 50
@@ -4043,11 +4061,12 @@ jobs:
       # than skip, and a skipped test is not a pass either: the summary must be a bare OK.
       # The tests build the player themselves, so VULKAN_SDK names the UCRT64 Vulkan headers
       # as every other Windows step does, and MAKEFLAGS lets that build use the runner's cores.
-      # The --prepare cases share the player built here with VULKAN_SDK set (#3299).
+      # The --prepare cases share the player built here with VULKAN_SDK set (#3299), and so do the
+      # sealed CSO and PSN discs, each played from import to its checked frames (#4979).
       - name: Run the homebrew import routes on the fixtures built from source
         if: contains(matrix.parts, 'homebrew')
         shell: msys2 {0}
-        timeout-minutes: 15
+        timeout-minutes: 25
         env:
           MSYS2_PATH_TYPE: inherit
           VULKAN_SDK: /ucrt64
@@ -4077,6 +4096,8 @@ jobs:
             test_player_package_route.TestPlayerPackageRoute.test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list \
             test_player_package_route.TestPlayerPackageRoute.test_prepare_without_build_tools_stops_with_code_3 \
             test_player_package_route.TestPlayerPackageRoute.test_prepare_build_failure_stops_with_code_4 \
+            test_player_package_route.TestPlayerPackageRoute.test_sealed_disc_goes_from_cso_to_play_through_the_player \
+            test_player_package_route.TestPlayerPackageRoute.test_sealed_disc_goes_from_psn_to_play_through_the_player \
             2>&1 | tee "$log"
           tail -n 1 "$log" | tr -d '\r' | grep -qx 'OK'
 

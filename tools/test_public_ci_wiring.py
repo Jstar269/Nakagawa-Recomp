@@ -1447,7 +1447,7 @@ _WINDOWS_GROUPS = {
 _WINDOWS_GROUP_TIMEOUTS = {
     "smoke-ladder-fuzz": 75,
     "player": 30,
-    "homebrew": 75,
+    "homebrew": 85,
     "routes": 50,
     "cosim": 35,
     "selftests": 45,
@@ -1695,7 +1695,7 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
                 self.assertIsNotNone(part, f"{name}: a step with its own limit must be in a part")
                 required_part = _required(part, f"{name}: a step with its own limit must be in a part")
                 step_limits[required_part] = step_limits.get(required_part, 0) + int(limit.group(1))
-        self.assertEqual(step_limits, {"homebrew": 50, "selftests": 20})
+        self.assertEqual(step_limits, {"homebrew": 60, "selftests": 20})
         entries = _windows_matrix_entries(self.block)
         self.assertEqual({group: timeout for group, (_parts, timeout) in entries.items()}, _WINDOWS_GROUP_TIMEOUTS)
         for group, (parts, timeout) in entries.items():
@@ -2059,6 +2059,8 @@ _NATIVE_SERIAL_GATES = {
         'cmake --build "$bootstrap_build" --parallel 2 --target SDL3-shared nakagawa_player',
     "Run the pinned gu-cube player smoke":
         "python -m unittest -v tools.test_homebrew_corpus.CorpusRuntimeSmokeTests.test_gu_cube_runtime_smoke",
+    "Run the Linux player package route":
+        "test_player_package_route.TestPlayerPackageRoute.test_build_validates_and_launches_through_the_player",
     "Build and run the Linux showcase headlessly": "make CC=gcc showcase-linux",
     "Build and run the profile-zero production route on Linux":
         "run: make --no-print-directory CC=gcc profile-zero-e2e",
@@ -2187,6 +2189,21 @@ class NativeToolsPartitionTests(unittest.TestCase):
                          "set -euo pipefail", "grep -Eq '^GU_CUBE_RUNTIME_SMOKE presents=120 "):
             self.assertIn(required, step)
         for prerequisite in ("Install PSPDEV from the checked-in lock", "Select the lavapipe Vulkan ICD"):
+            self.assertLess(self.names.index(prerequisite), self.names.index(name))
+
+    def test_the_linux_package_route_runs_in_the_routes_leg_and_a_skip_fails_it(self) -> None:
+        """#4975: the route test skips without a display or a tool, so the step needs a bare OK."""
+        name = "Run the Linux player package route"
+        self.assertEqual(self.part_of(name), "routes")
+        step = "\n".join(line.strip() for line in _required(self.steps[name], f"missing {name!r}"))
+        for required in ("SDL_VIDEODRIVER: x11", "set -euo pipefail", "timeout-minutes: 20",
+                         'export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"', "xvfb-run -a",
+                         '2>&1 | tee "$log"', "tail -n 1 \"$log\" | grep -qx 'OK'"):
+            self.assertIn(required, step)
+        self.assertNotIn("continue-on-error", step)
+        for prerequisite in ("Install the pinned SDL3 into the Linux prefix",
+                             "Install and verify pinned SDL3_ttf and shaping libraries",
+                             "Select the lavapipe Vulkan ICD"):
             self.assertLess(self.names.index(prerequisite), self.names.index(name))
 
     def test_the_cmake_release_configuration_is_built_in_its_own_tree(self) -> None:
@@ -2360,6 +2377,7 @@ class NativeToolsPartitionTests(unittest.TestCase):
         ]
         routes = [
             "Run the pinned gu-cube player smoke",
+            "Run the Linux player package route",
             "Build and run the profile-zero production route on Linux",
         ]
         player = [
@@ -3818,7 +3836,7 @@ class PublicExportJobTests(unittest.TestCase):
         step = "\n".join(_ci_step(windows, run) or [])
         self.assertIn('NK_HOMEBREW_E2E_REQUIRED: "1"', step)
         self.assertIn("NK_HOMEBREW_EBOOT_DIR: ${{ runner.temp }}/homebrew-fixtures", step)
-        self.assertIn("timeout-minutes: 15", step)
+        self.assertIn("timeout-minutes: 25", step)
         # The tests build the player: without the UCRT64 Vulkan headers that build fails
         # and the route would never run (the bare-OK check below would then fail the step).
         self.assertIn("VULKAN_SDK: /ucrt64", step)
@@ -3843,6 +3861,8 @@ class PublicExportJobTests(unittest.TestCase):
                 "test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list",
                 "test_prepare_without_build_tools_stops_with_code_3",
                 "test_prepare_build_failure_stops_with_code_4",
+                "test_sealed_disc_goes_from_cso_to_play_through_the_player",
+                "test_sealed_disc_goes_from_psn_to_play_through_the_player",
             )
         ])
         # A skip is not a pass.
@@ -3998,6 +4018,7 @@ class CoverageWiringTests(unittest.TestCase):
         "Build the CMake Linux Release configuration": "compiles only",
         "Build the CMake Linux player against the bootstrapped SDL3": "compiles only",
         "Run the pinned gu-cube player smoke": "an end-to-end player route",
+        "Run the Linux player package route": "an end-to-end player route",
         "Build and run the Linux showcase headlessly": "an end-to-end player route",
         "Build and run the profile-zero production route on Linux": "an end-to-end route",
         "Smoke the CMake Linux player headlessly": "an end-to-end player route",
