@@ -153,15 +153,18 @@ static void test_fetch_waits_for_online_play(void) {
           "both entries are read with their name, host and place");
 }
 
-/* #4954: the card and the picker name the list's host only where nk_adhoc_list_downloadable says
-   there is a transport: one given, else the native one, as the fetch picks it. */
+/* #4954: the card and the picker name the list's host only where there is a transport: one given,
+   else the native one, as the fetch picks it. */
 static void test_downloadable_needs_a_transport(void) {
     NkAdhocServerList list;
     LogSink log = {0};
-    CHECK(nk_adhoc_list_downloadable(fake_open, NULL), "a transport given can download the list");
-    CHECK(nk_adhoc_list_downloadable(NULL, fake_open), "so can the native one");
-    CHECK(!nk_adhoc_list_downloadable(NULL, NULL), "with neither, nothing can");
-    if (package_builder_native_transport() == NULL) {
+    const bool native = package_builder_native_transport() != NULL;
+    CHECK(nk_adhoc_list_has_transport(fake_open, NULL), "a transport given can download the list");
+    CHECK(nk_adhoc_list_has_transport(NULL, fake_open), "so can the native one");
+    CHECK(!nk_adhoc_list_has_transport(NULL, NULL), "with neither, nothing can");
+    CHECK(nk_adhoc_list_downloadable(fake_open), "the player passes on a transport given");
+    CHECK(nk_adhoc_list_downloadable(NULL) == native, "and else asks its own (%d)", native);
+    if (!native) {
         CHECK(nk_adhoc_list_fetch(NULL, NULL, true, &list, sink, &log) ==
                       NK_ADHOC_LIST_UNSUPPORTED && list.count == 0u,
               "a build without a transport, the one that says so on the card, fetches nothing");

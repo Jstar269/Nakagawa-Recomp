@@ -91,7 +91,10 @@ NkAdhocListStatus nk_adhoc_list_load_shipped(NkAdhocServerList *out, NkAdhocList
  * `native`, the player's own. Without one (#4954) the shipped list is used, and the consent card
  * and the picker say so instead of naming the list's host. It is not whether a request would
  * succeed: a transport may still find no HTTPS library when it is first used. */
-bool nk_adhoc_list_downloadable(PackageHttpOpen transport, PackageHttpOpen native);
+bool nk_adhoc_list_has_transport(PackageHttpOpen transport, PackageHttpOpen native);
+
+/* nk_adhoc_list_has_transport with the player's own native transport. */
+bool nk_adhoc_list_downloadable(PackageHttpOpen transport);
 
 /* Downloads and reads the live list. online_play_on is the user's Online play setting: false
  * returns NK_ADHOC_LIST_OFF before any transport is touched. A NULL transport selects the player's

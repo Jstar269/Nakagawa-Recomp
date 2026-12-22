@@ -8023,8 +8023,7 @@ static void player_run_init(PlayerRun *run) {
        shipped list, and the card and the picker say so (#4954). */
     run->app.online_play_list_downloadable =
         !player_ui_test_adhoc_list_no_transport() &&
-        nk_adhoc_list_downloadable(player_ui_test_adhoc_list_transport(),
-                                   package_builder_native_transport());
+        nk_adhoc_list_downloadable(player_ui_test_adhoc_list_transport());
     run->launch_index = -1;
     run->override_w = 1280;
     run->override_h = 720;
