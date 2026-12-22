@@ -6458,7 +6458,7 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
     /* The build tools' log goes to the one logs folder (#2003). */
     char log_dir[NK_MAX_PATH];
     if (!player_app_logs_dir(log_dir, sizeof(log_dir))) {
-        player_app_prereq_fail(app, "DISK_FULL",
+        player_app_prereq_fail(app, "DATA_DIR_UNAVAILABLE",
             "The app-data log folder could not be created. Free disk space or check permissions, then retry.");
         return;
     }
@@ -8588,10 +8588,7 @@ static int player_load_library(PlayerRun *run) {
                         fprintf(stderr, "[PLAYER] Disc %s is not in the library after adding it.\n",
                                 app->inspecting_game.disc_id);
                         if (app->launch_headless) return 4;
-                        player_app_set_error(app, "LIBRARY_WRITE_FAILED", "Could not save to library",
-                                             "The title could not be found in the library after "
-                                             "adding it. Add the disc again from the library.",
-                                             "Back to library", VIEW_LIBRARY);
+                        player_app_set_added_title_missing_error(app);
                     } else if (app->launch_headless) {
                         /* --launch-now stands in for pressing PLAY NOW: the
                            same launch function and the same bounded wait as

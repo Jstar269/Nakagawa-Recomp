@@ -2149,6 +2149,8 @@ bool player_path_looks_like_disc_image(const char *path);
 
 /* LIBRARY_WRITE_FAILED: a title could not be stored in the library file. */
 void player_app_set_library_write_error(PlayerApp *app);
+/* LIBRARY_TITLE_NOT_FOUND: the add succeeded, but the title is not in the library afterward. */
+void player_app_set_added_title_missing_error(PlayerApp *app);
 /* LINK_OPEN_FAILED: the browser could not be asked to open url (reason is the
    host's error, or empty). The card puts the address in its details so the
    user can paste it into a browser, and returns to the view it was raised

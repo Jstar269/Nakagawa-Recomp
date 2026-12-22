@@ -424,7 +424,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `CHEAT_DB_TOO_LARGE` | player | The cheat database or its list of sources is larger than allowed. |
 | `CHEAT_DB_TRUNCATED` | player | The cheat database download broke off before its end. |
 | `CLI_NOT_FOUND` | player | The player couldn't find the project's build script. For the Windows release, check that the complete ZIP was extracted and that `source` is beside `bin`. Installing a compiler alone does not replace the script. |
-| `DATA_DIR_UNAVAILABLE` | route, player | Nakagawa's data folder is not available. |
+| `DATA_DIR_UNAVAILABLE` | route, player | Nakagawa's data folder is not available, or its logs folder could not be made; the code does not say why. |
 | `DESTINATION_WRITE_FAILED` | player | A verified download could not be moved into place, or its downloads folder could not be prepared. |
 | `DISC_IMPORT_FAILED` | player | The launcher could not copy the picked Android document into its library. The message names the cause. |
 | `DISC_PATH_TOO_LONG` | player | The disc image picked in the file picker, or dropped alone on the window, is in a folder too deep to read, so it was not added. |
@@ -440,6 +440,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `HOMEBREW_KEPT_COPY_NOT_DELETED` | player | **Delete kept copy** could not remove a homebrew program's kept copy; the message says why. |
 | `INSTALL_CANCELLED` | player | The prerequisite install was cancelled. |
 | `INTERNAL_ERROR` | decrypt, disc, player | A C engine returned a result it has no name for. This is a defect in Nakagawa. |
+| `LIBRARY_TITLE_NOT_FOUND` | player | A disc's add to the library reported success, but its title could not be found there afterward, so the game was not started. |
 | `LIBRARY_WRITE_FAILED` | player | The library could not be saved. |
 | `LINK_OPEN_FAILED` | player | A web link could not be opened in the browser. |
 | `MANIFEST_INVALID` | player | A prerequisite's pinned download entry (URL, size or SHA-256) is invalid. |
@@ -475,6 +476,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `SWEEP_ROUTE_FAILED` | library | A sweep run wrote no report. |
 | `SWEEP_TIME_BUDGET` | library | A sweep run ended at its time budget. |
 | `TEXTURE_PACK_PICKER_FAILED` | player | The folder picker for choosing a game's texture pack could not open, or returned a folder too deep to read. |
+| `TITLE_SETTINGS_FULL` | player | A game's play setting was not saved: the list of per-game settings is full, even after the settings of discs no longer in the library were dropped. Nothing was changed. |
 | `TITLE_TIME_BUDGET` | library | A library build ended at the title's time budget; `failed_stage` names the stage that was running. |
 | `TOOLS_IN_USE` | player | The build tools are in use and cannot be removed now. |
 | `TOOLS_REMOVE_FAILED` | player | The downloaded build tools could not be removed. |
