@@ -1368,6 +1368,21 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertEqual(body.count("requestFocus()"), 1, "the focus is requested only inside that test")
         self.assertLess(body.index("super.onWindowFocusChanged(hasWindowFocus);"), body.index("requestFocus();"))
 
+    def test_the_surface_has_no_default_focus_highlight(self) -> None:
+        """#5342: after Back closed the on-screen keyboard, the player stayed gray until it was
+        closed. Android tints a focused view gray while touch mode is off, and leaves the tint
+        when touch mode returns; the surface fills the window, and takes the focus each time SDL
+        hides its text field. SDL's content shows its own focus, so the surface turns it off."""
+        java = ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+        host = (java / "NakagawaHost.java").read_text(encoding="utf-8")
+        surface = host[host.index("    static final class Surface extends SDLSurface {"):]
+        surface = surface[:surface.index("\n    }\n")]
+        made = re.search(r"        Surface\(Context context\) \{\n(.*?)\n        \}", surface, re.S)
+        self.assertIsNotNone(made, "NakagawaHost.Surface has no constructor")
+        assert made is not None
+        self.assertEqual([line.strip() for line in made.group(1).splitlines()],
+                         ["super(context);", "setDefaultFocusHighlightEnabled(false);"])
+
     def test_back_reaches_sdl_on_android_16_and_newer(self) -> None:
         """On Android 16 and newer an app that targets API 36+ gets no KEYCODE_BACK and no
         onBackPressed. With no back callback registered, the system finished the activity
