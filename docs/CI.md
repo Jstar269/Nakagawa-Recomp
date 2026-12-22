@@ -617,8 +617,8 @@ gate runs in exactly one part with the command it had in the serial job:
   six passing pixel cases per API and a bare unittest `OK`. A missing context, a different
   renderer or any unittest skip fails this part and therefore `CI required`.
   It reproduces the embedded
-  SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with the DXC release and the
-  GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.363.0 glslc
+  SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with DXC v1.10.2611 and the
+  GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.370.0 glslc
   (`tools/shader_embed.py`, `DXC_RELEASE` and `GLSLC_RELEASE`). Each archive is checked against
   the SHA-256 written in the workflow before it is unpacked, and a SKIP (any other compiler)
   fails the step. The nightly schedule also
