@@ -464,12 +464,19 @@ class ComparabilityContractTests(unittest.TestCase):
         ace_c = (ROOT / "src" / "rt" / "ace.c").read_text(encoding="utf-8")
         table = re.search(r"\} k_ace_keys\[\] = \{(.*?)\n\};", ace_c, re.S)
         assert table is not None
-        rows = re.findall(r'\{"([a-z][a-z0-9]*)", ACE_KEY_[A-Z0-9_]+, [01], "([a-z0-9]+)"\}',
+        rows = re.findall(r'\{"([a-z][a-z0-9]*)", ACE_KEY_[A-Z0-9_]+, [01], "([a-z0-9:]+)"\}',
                           table.group(1))
         self.assertEqual(len(rows), table.group(1).count("ACE_KEY_"),
                          "every key table row names its longest value")
         longest_now = "v1" + "".join(f";{name}={value}" for name, value in rows)
         flight_diff.validate_bundle(bundle_with(longest_now))
+        # Fixed Picture shape values carry a colon (e.g. wideshape=21:9, #4966); values
+        # outside the widened set (space, uppercase) stay refused.
+        flight_diff.validate_bundle(bundle_with(self.ACE_LINE + ";wideshape=21:9"))
+        for bad in (self.ACE_LINE + ";wideshape=21 9", self.ACE_LINE + ";wideshape=21A9"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    flight_diff.validate_bundle(bundle_with(bad))
         pad = spec_max - 1 - len(longest_now) - len(";s2d=")
         self.assertGreater(pad, 0)
         at_limit = longest_now + ";s2d=" + "a" * pad
