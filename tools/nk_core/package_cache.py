@@ -1782,8 +1782,8 @@ def _key_from_document(value: Mapping[str, Any] | None) -> Mapping[str, Any] | N
         returned: Mapping[str, Any] | None = cache["key"]
         return returned
     if isinstance(value.get("key"), Mapping) and "aot" not in value:
-        returned = value["key"]
-        return returned
+        key: Mapping[str, Any] | None = value["key"]
+        return key
     if "aot" in value and "native" in value:
         return value
     return None
