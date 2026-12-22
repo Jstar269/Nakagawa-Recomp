@@ -303,7 +303,7 @@ folder. The `saves` folder holds:
 | In `saves/` | What it is |
 | --- | --- |
 | `Memory Stick/` | the shared stick; its `PSP/SAVEDATA` holds saves for games using this stick |
-| `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.4. The first shared-stick copy leaves these originals intact. An older player can still read and write them; changes do not sync between these folders and the shared stick |
+| `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.4. The first shared-stick copy leaves these originals intact. An older player can still read and write them; changes do not sync between these folders and the shared stick. When an older player saves into one after the copy, Nakagawa says so when it starts and marks the game in the library, with the date of that save, and the game's **Saves** page offers **Bring in** ([#4585](https://github.com/Jstar269/nakagawa-recomp/issues/4585)) |
 | `Kept copies/` | a save Nakagawa set aside rather than overwrite: the other copy when two old folders held different versions of one save, and a save that a restore, **Add a save** or **Bring in** replaced or did not make active |
 | `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder |
 | `.nakagawa-migration/`, `.nakagawa-claims/`, `.nakagawa-stick.lock`, `.nakagawa-stick.owner` | Nakagawa's own bookkeeping: the first move's plan and progress, which saves each game made, and the lock below |
@@ -585,14 +585,15 @@ Make or Python; `BUILD_LIBRARIES_MISSING` for Vulkan or SDL3, whose Fedora packa
 `~/.local/state/nakagawa-recomp/logs`; the unpacked folder holds only the program. If you used an earlier
 Linux build, Nakagawa keeps using its folders ([which ones](#switching-to-the-new-data-folder)). **Check for updates**
 uses your system's libcurl. **Download** appears only when this build and the new release both carry the project's
-update signatures; otherwise the page links to the release on GitHub. **Install** is not built on Linux yet. To
-update, unpack the new archive; if you added the desktop entry, remove the old copy's entry first (the command below,
+update signatures; otherwise the page links to the release on GitHub. **Install** (Experimental) then unpacks the
+checked archive into a new folder beside this copy with the system's tar; or unpack the new archive
+yourself. Either way, if you added the desktop entry, remove the old copy's entry first (the command below,
 in the old folder), because step 4 does not take over the entry of a copy that is still there,
 then run step 4 in the new folder. To remove it, run
 `python3 source/tools/stage_install.py --dest "$PWD" --remove-desktop-entry` in the unpacked folder if you added the
 entry, then delete that folder. Your data folders stay until you delete them yourself.
 
-**What is different from Windows.** There is no installer, and you unpack an update yourself. A game's in-game
+**What is different from Windows.** There is no installer. A game's in-game
 overlay (the pause menu pages and an Ace run's text) needs SDL3_ttf's development files on your system when the game is built
 (`pkg-config sdl3-ttf`); without them the game runs with no overlay. Ubuntu 24.04 packages no SDL3, so there that
 means building SDL3 and SDL3_ttf as [Linux development](LINUX_DEVELOPMENT.md#prerequisites) shows. When a game asks
@@ -792,7 +793,7 @@ The supported and tested core development environment is:
 - Windows 11 x64. Older or unsupported Windows versions may work, but receive no compatibility guarantee.
 - PowerShell 7.6+ (`pwsh`) as the shell you type into. Windows PowerShell 5.1 is not supported for that,
   although the build tools fall back to it where PowerShell 7 is missing ([Which PowerShell](#prerequisites)).
-- CPython 3.15.x (3.14.x is also accepted, `>=3.14,<3.16`), with `python` resolving to that feature line. 3.15 is the default: hosted CI uses 3.15.3 and the pinned prerequisite 3.15.2.
+- CPython 3.15.x (3.14.x is also accepted, `>=3.14,<3.16`), with `python` resolving to that feature line. 3.15 is the default: hosted CI and the pinned prerequisite both use 3.15.3.
 - Current MSYS2 UCRT64 GCC/G++, GNU Make, SDL3, and Vulkan loader packages. The release
   manifest's `toolchain_policy` records only the floors the code actually needs: a C11 compiler
   (GCC 4.9+), GNU Make 4.0+ (the title link uses `$(file ...)`), SDL3 3.x, a Vulkan SDK for API 1.1+, and Python 3.15 (the manifest says `>=3.15,<3.16`; the tooling itself also accepts 3.14, see the first bullet). The rolling
@@ -1116,7 +1117,10 @@ nk_decrypt psar-fonts --iso game.iso
 Both commands accept `--user-data-root DIR`. The importer reads the updater's own version and file
 descriptions. It accepts only PSAR revisions 2 and 3 with direct file paths, a declared version in the
 early direct-path range and self-contained blocks. It refuses short names, archives without a declared version and blocks
-that need bytes from the next record. Only synthetic archives have been tested. No real updater is confirmed.
+that need bytes from the next record. It reads updaters up to version 3.52 for now. A later disc often
+carries a newer updater, which is refused with its version (`PSAR_FONT_VERSION`): try a disc with
+version 3.52 or older. Reading newer updaters is [#5341](https://github.com/Jstar269/nakagawa-recomp/issues/5341).
+Only synthetic archives have been tested. No real updater is confirmed.
 
 Only `flash0:/font/jpn0.pgf`, `kr0.pgf` and `ltn0.pgf` through `ltn15.pgf` in that same directory qualify.
 The importer skips other payloads, including the boot loader (IPL), without reading or decrypting them.
@@ -2088,16 +2092,16 @@ open, the queue pauses, setup stays on screen, and the error appears when you re
 cards explain offline, redirect, size, hash, and disk errors and offer a retry.
 
 The pinned candidate download set is recorded in
-[`assets/prereq_manifest.json`](../assets/prereq_manifest.json): CPython 3.15.2
+[`assets/prereq_manifest.json`](../assets/prereq_manifest.json): CPython 3.15.3
 and 34 MSYS2 UCRT64 packages (GCC/binutils, make, SDL3 and `SDL3_ttf` with the
 readable-font runtime closure — FreeType, HarfBuzz, Graphite2, libpng, bzip2,
 Brotli, GLib, and PCRE2 — Vulkan headers/loader, and their runtime dependencies),
-totaling 101,892,265 bytes. Package hashes and
+totaling 117,557,862 bytes. Package hashes and
 sizes come from the signed MSYS2 repository database; the Python hash is from
-python.org's release page. The manifest's `source_snapshot_date` dates the MSYS2
-package pins only, and a package re-pinned after that snapshot (Brotli 1.2.1 for
-CVE-2026-111497; SDL3, the mingw-w64 CRT, headers and winpthreads, libiconv, libpng, tzdata and
-zlib on 2026-11-05) records its own `sha256_source.retrieved_utc`; the locked developer-tool pins carry their own retrieval
+python.org's release page. The manifest's `source_snapshot_date` identifies the signed UCRT64
+database snapshot used for the MSYS2 packages. It includes the required package dependencies,
+including libffi for GLib and wineditline for PCRE2. A later individual re-pin records its own
+`sha256_source.retrieved_utc`. The locked developer-tool pins carry their own retrieval
 date in `assets/pypi_tool_metadata_*.json`. `tools/requirements-lock.txt` contains developer and
 build-generation tools; the consumer `build-package` path needs no third-party
 Python packages, and `glslc` is only used by opt-in shader regeneration.
@@ -2105,7 +2109,7 @@ Python packages, and `glslc` is only used by opt-in shader regeneration.
 Each artifact also names its corresponding source in the manifest's `sources` list: the MSYS2
 source package (`*.src.tar.zst`) of its pkgbase at the same version, or the CPython source
 release, pinned by URL, size and SHA-256 ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)).
-The CPython entry also names the source releases of the libraries built into its runtime
+The CPython entry also names the exact Windows build inputs for the libraries in its runtime
 (`bundled_sources`), and `source_notices` copies licence files out of the pinned sources for the
 packages whose binaries carry none. The player never downloads them. A release publishes them as one archive next to its zip, and
 the zip's bundled build tools leave out the GFDL-licensed manuals in `share/doc`, `share/info`
@@ -2344,9 +2348,14 @@ file in the `downloads` folder of Nakagawa's data folder (on Windows `%LOCALAPPD
 if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the ZIP when GitHub lists
 one; on any mismatch the file is deleted. A release without both signatures, a signature that doesn't
 match, or a build without both signing keys gets no download from the player: the Updates page offers the release
-page instead. **INSTALL** is a separate click: it unpacks the checked ZIP into a new folder
+page instead. **INSTALL** is a separate click: it unpacks the checked file into a new folder
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
-tells you to start the new `bin\nakagawa_player.exe` yourself. It never replaces the running version.
+tells you to start the new `bin\nakagawa_player.exe` (on Linux, `bin/nakagawa_player`) yourself. It never
+replaces the running version. Windows' own `tar.exe` unpacks the ZIP. On Linux x86-64 (Experimental until it
+has run on a real Linux desktop) the system's tar, `/usr/bin/tar` or else `/bin/tar`, unpacks the
+`linux-x64.tar.gz`; the player refuses an archive that leaves a link, a special file or anything beside its
+one top folder, or loses a file its `SHA256SUMS.txt` lists, and removes what it unpacked
+([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check) has the details).
 The new version finds your library, saves and settings in the per-user folders by default. In portable mode,
 follow the [copy and verification steps](#portable-mode-portabletxt) before removing the old version.
 The player checks when asked or at startup if **Check at start** is on. The Updates page shows manual check
@@ -2366,8 +2375,7 @@ Linux sets a 15-second connection timeout and asks libcurl to stop a transfer wh
 below 1 byte per second for 30 seconds. The speed limit can also apply while waiting for the server's answer.
 With a synchronous DNS resolver, the lookup can exceed the connection timeout. The player checks for
 cancellation between libcurl calls, so a synchronous lookup can also delay cancellation until it returns.
-There is no **INSTALL** on Linux yet. After a download the page opens the folder that holds the checked
-archive, and you unpack it yourself. The same
+The same
 transport carries **Download cover art**, the Online play server list, **Download cheat database** and
 **Show news** on Linux, each under the control the table names; it sends no POST, so RetroAchievements stays on Windows.
 
@@ -2383,10 +2391,8 @@ Release packaging is a maintainer step, not part of the player:
 `python -m tools.nk_core.prereq_fetcher` with `--bundle-dest` or `--source-archive` downloads
 the same pinned archives and their source files to build a release
 ([`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md#recreate-the-package)). It uses the two hosts in
-the table and, for the source releases of the libraries built into the CPython runtime, also
-`github.com` (whose downloads redirect to `release-assets.githubusercontent.com` and
-`codeload.github.com`), `www.sqlite.org`, `sourceware.org` and `www.bytereef.org`. The player
-never passes those options.
+the table and, for CPython's Windows build inputs, also `github.com`, whose tag archive
+downloads redirect to `codeload.github.com`. The player never passes those options.
 
 #### Adding an opt-in host or feature
 

@@ -1422,7 +1422,7 @@ static bool s_pad_select_held;
 /* Back, from Escape or the controller's East button: one ladder of views, so a
    view added later goes back the same way from both. Only Escape cancels a
    control's capture (a controller press during it is the binding) and asks to
-   quit at the library; East does nothing at the library. */
+   quit at the library, where the next UI asks instead (PLAYER_UI_ROUTE_LEAVE). */
 static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
                            bool from_keyboard) {
     if (app->active_view == VIEW_SETUP_WIZARD) {
@@ -1619,15 +1619,11 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
                    !app->wizard.is_extracting && player_view_is_library(app->active_view) &&
                    player_ui_nk_at_library_root(next_ui)) {
             /* The library's shortcuts work the same in the next UI: O adds a
-               disc image, S opens Settings, Esc at the library asks to quit. */
+               disc image, S opens Settings. */
             app->request_file_picker = true;
         } else if (use_next_ui && !event->key.repeat && event->key.key == SDLK_S &&
                    player_view_is_library(app->active_view)) {
             player_app_set_view(app, VIEW_SETTINGS);
-        } else if (use_next_ui && !event->key.repeat && event->key.key == SDLK_ESCAPE &&
-                   player_view_is_library(app->active_view) &&
-                   player_ui_nk_at_library_root(next_ui)) {
-            if (player_confirm_quit(window, app)) *running = false;
         } else if (use_next_ui && !(event->key.key == SDLK_ESCAPE &&
                                     !player_view_is_library(app->active_view))) {
             return player_ui_nk_handle_event(next_ui, event);
@@ -2008,6 +2004,7 @@ typedef struct {
     bool has_signing_keys;       /* false: the download fails closed, asking nothing */
     char downloads_dir[NK_MAX_PATH];
     char zip_path[NK_MAX_PATH];
+    NkUpdateArchiveIdentity archive_identity;
     char install_dir[NK_MAX_PATH];
     char log_path[NK_MAX_PATH];
     bool ok;
@@ -2049,11 +2046,13 @@ static int SDLCALL player_update_thread_main(void *userdata) {
             job->ok = nk_update_download(job->transport, job->transport_context, &job->release,
                                          job->has_signing_keys ? &job->signing_keys : NULL,
                                          job->downloads_dir, player_update_progress, job,
-                                         job->zip_path, sizeof(job->zip_path), &job->error);
+                                         job->zip_path, sizeof(job->zip_path),
+                                         &job->archive_identity, &job->error);
             break;
         case PLAYER_UPDATE_JOB_INSTALL:
             job->ok = nk_update_install(job->zip_path, job->install_dir,
-                                        job->log_path[0] ? job->log_path : NULL, &job->error);
+                                        job->log_path[0] ? job->log_path : NULL,
+                                        &job->archive_identity, &job->error);
             break;
     }
     SDL_SetAtomicInt(&job->done, 1);
@@ -2098,6 +2097,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     job->release = app->update.check.newest;
     job->has_signing_keys = player_update_signing_keys(&job->signing_keys);
     snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
+    job->archive_identity = app->update.archive_identity;
     if (!nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
         snprintf(job->downloads_dir, sizeof(job->downloads_dir), "%s%cdownloads", data_dir,
                  nk_platform_path_separator()) >= (int)sizeof(job->downloads_dir)) {
@@ -2118,9 +2118,13 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                                            job->install_dir, sizeof(job->install_dir))) {
         free(job);
         player_update_fail(app, step, "UPDATE_INSTALL_PATH", "Couldn't install",
-                           "Nakagawa couldn't choose a folder beside this portable copy for the "
-                           "new version. Unpack the ZIP yourself, outside this copy's data "
-                           "folder.");
+                           nk_platform_host_kind() == NK_HOST_WINDOWS
+                               ? "Nakagawa couldn't choose a folder beside this portable copy for "
+                                 "the new version. Unpack the ZIP yourself, outside this copy's "
+                                 "data folder."
+                               : "Nakagawa couldn't choose a folder beside this portable copy for "
+                                 "the new version. Unpack the archive yourself, outside this "
+                                 "copy's data folder.");
         return;
     }
     if (kind == PLAYER_UPDATE_JOB_INSTALL && !player_app_uses_portable_data(app) &&
@@ -2129,8 +2133,11 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                                   sizeof(job->install_dir))) {
         free(job);
         player_update_fail(app, step, "UPDATE_INSTALL_PATH", "Couldn't install",
-                           "The new version's folder path is too long. Unpack the "
-                           "ZIP yourself.");
+                           nk_platform_host_kind() == NK_HOST_WINDOWS
+                               ? "The new version's folder path is too long. Unpack the "
+                                 "ZIP yourself."
+                               : "The new version's folder path is too long. Unpack the "
+                                 "archive yourself.");
         return;
     }
     job->thread = SDL_CreateThread(player_update_thread_main, "nakagawa-update", job);
@@ -2148,6 +2155,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
         memset(&app->update.check, 0, sizeof(app->update.check));
         app->update.can_verify = job->has_signing_keys;
         app->update.zip_path[0] = '\0';
+        memset(&app->update.archive_identity, 0, sizeof(app->update.archive_identity));
         app->update.install_dir[0] = '\0';
     }
     player_dev_log_add(app, "update", "%s started",
@@ -2187,6 +2195,7 @@ static void player_update_poll(PlayerApp *app) {
                            job->check.newest.tag, NK_PLAYER_VERSION);
     } else if (job->kind == PLAYER_UPDATE_JOB_DOWNLOAD) {
         snprintf(app->update.zip_path, sizeof(app->update.zip_path), "%s", job->zip_path);
+        app->update.archive_identity = job->archive_identity;
         app->update.received_bytes = job->release.zip_size;
         app->update.phase = PLAYER_UPDATE_DOWNLOADED;
     } else {
@@ -3522,6 +3531,15 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     /* Most frames carry no action, and its title_index is 0: selecting that
        index here made every open title page show the first game (#1301). */
     if (app == NULL || action == NULL || action->kind == PLAYER_UI_ACTION_NONE) return;
+    if (action->kind == PLAYER_UI_ACTION_QUIT) {
+        /* The question the player answered already said what a running game loses. */
+        if (player_app_close_decision(app, true) == PLAYER_CLOSE_QUIT) app->should_quit = true;
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_LEAVE_FULL_SCREEN) {
+        if (app->settings.launcher_fullscreen) player_app_toggle_launcher_fullscreen(app);
+        return;
+    }
     if (action->kind == PLAYER_UI_ACTION_WIZARD) {
         player_ui_wizard_apply(app, (PlayerUiWizardOp)action->primary);
         return;
@@ -3723,6 +3741,11 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     }
     if (action->kind == PLAYER_UI_ACTION_LEAVE_BUILD) {
         player_app_set_view(app, VIEW_LIBRARY);
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_BUILD_DETAILS) {
+        uint64_t build = app->build_session.session_generation;
+        app->build_details_generation = app->build_details_generation == build ? 0u : build;
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_PREREQ_ACCEPT) {
@@ -9079,7 +9102,7 @@ static int player_open_window(PlayerRun *run) {
     nk_title_manifest_set_cancel_check(player_closing, NULL);
 
     /* Android: the system's Back reaches the launcher only as SDLK_AC_BACK, which goes back
-       one view as Esc does (player_back_as_escape) and, on the library, quits as Esc does.
+       one view as Esc does (player_back_as_escape) and, on the library, asks as Esc does.
        Untrapped, the system also ended the launcher on every Back, whatever page was open.
        The hint does nothing on other hosts. */
     (void)SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");

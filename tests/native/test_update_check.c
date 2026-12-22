@@ -16,6 +16,10 @@
  * update-signing keys and verify nothing outside this test. Real minisign output and
  * NIST's SLH-DSA vectors are checked in tests/native/test_nk_sig.c. */
 
+#if defined(__linux__) && !defined(__ANDROID__)
+/* unshare(CLONE_NEWUSER): the Linux install run as a user namespace's root (#5102). */
+#define _GNU_SOURCE
+#endif
 #if !defined(_WIN32) && !defined(_WIN64)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -45,7 +49,13 @@
 #include <bcrypt.h>   /* the download's SHA-256 before #5102, compared below */
 #else
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <fcntl.h>
+#include <sched.h>
+#include <sys/wait.h>
 #endif
 
 /* A case the host could not run: main then exits 77, which the Makefile reports as
@@ -1322,23 +1332,23 @@ static void test_download(void) {
     memset(&net, 0, sizeof(net));
     release.has_checksum = false;
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_CHECKSUM_MISSING") == 0 && net.request_count == 0);
     assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
     release.has_checksum = true;
     release.has_signature = false;
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_SIGNATURE_MISSING") == 0 && net.request_count == 0);
     release.has_signature = true;
     release.has_signature_pq = false;   /* signed the classic way only */
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_SIGNATURE_MISSING") == 0 && net.request_count == 0);
     assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
     release.has_signature_pq = true;
     assert(!nk_update_download(fake_open, &net, &release, NULL, downloads, NULL, NULL, zip,
-                               sizeof(zip), &error));
+                               sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_NO_SIGNING_KEY") == 0 && net.request_count == 0);
     assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
 
@@ -1351,8 +1361,11 @@ static void test_download(void) {
     add_answer(&net, release.zip_url, "hello", 5);
     net.answers[3].final_url = "https://release-assets.githubusercontent.com/asset";
     {
+        NkUpdateArchiveIdentity identity;
         bool ok = nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
-                                     NULL, zip, sizeof(zip), &error);
+                                     NULL, zip, sizeof(zip), &identity, &error);
+        assert(identity.size_bytes == 5u);
+        assert(strncmp(identity.sha256, k_good_checksum, 64) == 0 && identity.sha256[64] == '\0');
         assert(net.request_count == 4);
         assert(strcmp(net.requested[0], release.checksum_url) == 0);
         assert(strcmp(net.requested[1], release.signature_url) == 0);
@@ -1380,7 +1393,7 @@ static void test_download(void) {
     add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
     add_answer(&net, release.zip_url, "hello", 5);
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0 && net.request_count == 3);
     assert(zip[0] == '\0');
     /* A good .minisig beside a .minisig2 over another checksum file: stop before the
@@ -1391,7 +1404,7 @@ static void test_download(void) {
     add_answer(&net, release.signature_pq_url, wrong_sig2, strlen(wrong_sig2));
     add_answer(&net, release.zip_url, "hello", 5);
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0 && net.request_count == 3);
     assert(zip[0] == '\0');
 
@@ -1409,7 +1422,7 @@ static void test_download(void) {
         add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
         add_answer(&net, release.zip_url, "hello", 5);
         assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                                   zip, sizeof(zip), &error));
+                                   zip, sizeof(zip), NULL, &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_UNKNOWN_KEY") == 0 && net.request_count == 3);
         memset(&net, 0, sizeof(net));
         add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
@@ -1417,7 +1430,7 @@ static void test_download(void) {
         add_answer(&net, release.signature_pq_url, stranger_sig2, strlen(stranger_sig2));
         add_answer(&net, release.zip_url, "hello", 5);
         assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                                   zip, sizeof(zip), &error));
+                                   zip, sizeof(zip), NULL, &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_UNKNOWN_KEY") == 0 && net.request_count == 3);
         assert(zip[0] == '\0');
     }
@@ -1427,7 +1440,7 @@ static void test_download(void) {
     add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
     add_answer(&net, release.zip_url, "hello", 5);
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && net.request_count == 2);
 
     /* A .minisig larger than any signature: refused unread. */
@@ -1439,7 +1452,7 @@ static void test_download(void) {
         add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
         add_answer(&net, release.signature_url, huge, size);
         assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                                   zip, sizeof(zip), &error));
+                                   zip, sizeof(zip), NULL, &error));
         assert(strcmp(error.code, "UPDATE_ANSWER_TOO_LARGE") == 0 && net.request_count == 2);
         free(huge);
     }
@@ -1450,7 +1463,7 @@ static void test_download(void) {
     add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
     add_answer(&net, release.zip_url, "hello", 5);
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && net.request_count == 3);
     assert(strcmp(net.requested[2], release.signature_pq_url) == 0 && zip[0] == '\0');
 
@@ -1465,7 +1478,7 @@ static void test_download(void) {
         add_answer(&net, release.signature_pq_url, huge, size);
         add_answer(&net, release.zip_url, "hello", 5);
         assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                                   zip, sizeof(zip), &error));
+                                   zip, sizeof(zip), NULL, &error));
         assert(strcmp(error.code, "UPDATE_ANSWER_TOO_LARGE") == 0 && net.request_count == 3);
         free(huge);
     }
@@ -1478,7 +1491,7 @@ static void test_download(void) {
     add_answer(&net, release.signature_pq_url, wrong_sig2, strlen(wrong_sig2));
     add_answer(&net, release.zip_url, "hello", 5);
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0);
     assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
     {
@@ -1492,7 +1505,7 @@ static void test_download(void) {
     add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
     net.answers[0].final_url = "https://example.com/sums";
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 1);
     /* The signature redirected off GitHub: stop before the ZIP. */
     memset(&net, 0, sizeof(net));
@@ -1500,7 +1513,7 @@ static void test_download(void) {
     add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
     net.answers[1].final_url = "https://example.com/sig";
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 2);
     /* The .minisig2 redirected off GitHub: stop before the ZIP. */
     memset(&net, 0, sizeof(net));
@@ -1510,7 +1523,7 @@ static void test_download(void) {
     add_answer(&net, release.zip_url, "hello", 5);
     net.answers[2].final_url = "https://example.com/sig2";
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 3);
     assert(zip[0] == '\0');
 
@@ -1526,7 +1539,7 @@ static void test_download(void) {
             add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
             net.answers[0].final_url = disguised[i];
             assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
-                                       NULL, zip, sizeof(zip), &error));
+                                       NULL, zip, sizeof(zip), NULL, &error));
             assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 1);
             memset(&net, 0, sizeof(net));
             add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
@@ -1535,7 +1548,7 @@ static void test_download(void) {
             add_answer(&net, release.zip_url, "hello", 5);
             net.answers[3].final_url = disguised[i];
             assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
-                                       NULL, zip, sizeof(zip), &error));
+                                       NULL, zip, sizeof(zip), NULL, &error));
             assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.request_count == 4);
             assert(zip[0] == '\0');
             assert_nothing_left(expected_zip);
@@ -1565,7 +1578,7 @@ static void test_download(void) {
             net.answers[3].misdeclared = wrong_size[i].misdeclared;
             net.answers[3].declared_length = wrong_size[i].declared_length;
             assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
-                                       NULL, zip, sizeof(zip), &error));
+                                       NULL, zip, sizeof(zip), NULL, &error));
             assert(strcmp(error.code, "UPDATE_INCOMPLETE_DOWNLOAD") == 0);
             assert(strcmp(error.title, "Download incomplete") == 0);
             assert(zip[0] == '\0');
@@ -1582,7 +1595,7 @@ static void test_download(void) {
         add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
         add_answer(&net, release.zip_url, "hello", 5);
         assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads,
-                                   stop_download, &calls, zip, sizeof(zip), &error));
+                                   stop_download, &calls, zip, sizeof(zip), NULL, &error));
         assert(calls == 1);
         assert(strcmp(error.code, "UPDATE_DOWNLOAD_CANCELLED") == 0);
         assert(zip[0] == '\0');
@@ -1592,7 +1605,7 @@ static void test_download(void) {
     /* Offline at the checksum: the clear offline card. */
     memset(&net, 0, sizeof(net));
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
-                               zip, sizeof(zip), &error));
+                               zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
     printf("[UPDATE_CHECK_TEST] download verification: PASS\n");
 }
@@ -2044,14 +2057,14 @@ static void test_redirect_rule(void) {
         script_hop(&script, 302, ASSET_HOST "zip", NULL);
         script_hop(&script, 200, NULL, "hello");
         assert(nk_update_download(following_open, &script, &release, &signer.keys, downloads,
-                                  NULL, NULL, zip, sizeof(zip), &error));
+                                  NULL, NULL, zip, sizeof(zip), NULL, &error));
         assert(strcmp(zip, expected_zip) == 0 && script.requests == 6);
         assert(script.closed == script.opened);
         (void)nk_remove_utf8(expected_zip);
         memset(&script, 0, sizeof(script));
         script_hop(&script, 302, "https://example.com/checksum", NULL);
         assert(!nk_update_download(following_open, &script, &release, &signer.keys, downloads,
-                                   NULL, NULL, zip, sizeof(zip), &error));
+                                   NULL, NULL, zip, sizeof(zip), NULL, &error));
         assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0);
         assert(script.requests == 1 && script.closed == 1);
         assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
@@ -2584,9 +2597,11 @@ static void test_curl_missing(const NkUpdateSigningKeys *keys, const char *downl
     assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
     assert(strcmp(error.title, "libcurl is missing") == 0);
     assert(strstr(error.message, "libcurl") && strstr(error.message, "release page"));
+    /* libcurl is looked for once per run (curl_system_api), so only a restart finds a new copy. */
+    assert(strstr(error.message, "restart Nakagawa") && !strstr(error.message, "try again"));
     assert(!strstr(error.message, "Windows") && !strstr(error.message, "phone"));
     assert(!nk_update_download(curl_transport_open, &transport, &release, keys, downloads, NULL,
-                               NULL, zip, sizeof(zip), &error));
+                               NULL, zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0 && zip[0] == '\0');
     assert(g_curl.easy_inits == 0 && g_curl.multi_inits == 0 && g_curl.requests == 0);
     printf("[UPDATE_CHECK_TEST] no libcurl: PASS\n");
@@ -3068,7 +3083,7 @@ static void test_curl_download(const PackageCurlApi *api) {
     file->announced = 11;
     fake_curl_answer(OK_HEADERS, "hello")->chunk = 2u;
     assert(nk_update_download(curl_transport_open, &transport, &release, &signer.keys, downloads,
-                              NULL, NULL, zip, sizeof(zip), &error));
+                              NULL, NULL, zip, sizeof(zip), NULL, &error));
     assert(strcmp(zip, expected_zip) == 0 && g_curl.requests == 5);
     assert(strcmp(g_curl.urls[0], release.checksum_url) == 0);
     assert(strcmp(g_curl.urls[1], release.signature_url) == 0);
@@ -3100,7 +3115,7 @@ static void test_curl_download(const PackageCurlApi *api) {
             file->headers = off_list[i];
             (void)fake_curl_answer(OK_HEADERS, "hello");
             assert(!nk_update_download(curl_transport_open, &transport, &release, &signer.keys,
-                                       downloads, NULL, NULL, zip, sizeof(zip), &error));
+                                       downloads, NULL, NULL, zip, sizeof(zip), NULL, &error));
             assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0);
             assert(g_curl.requests == 4 && zip[0] == '\0');
             assert_nothing_left(expected_zip);
@@ -3116,7 +3131,7 @@ static void test_curl_download(const PackageCurlApi *api) {
     file->announced = 5;
     file->result = T_CURLE_PARTIAL_FILE;
     assert(!nk_update_download(curl_transport_open, &transport, &release, &signer.keys, downloads,
-                               NULL, NULL, zip, sizeof(zip), &error));
+                               NULL, NULL, zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && zip[0] == '\0');
     assert_nothing_left(expected_zip);
     assert_curl_idle();
@@ -3125,7 +3140,7 @@ static void test_curl_download(const PackageCurlApi *api) {
     file->body_size = 3u;
     file->announced = -1;
     assert(!nk_update_download(curl_transport_open, &transport, &release, &signer.keys, downloads,
-                               NULL, NULL, zip, sizeof(zip), &error));
+                               NULL, NULL, zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_INCOMPLETE_DOWNLOAD") == 0 && zip[0] == '\0');
     assert_nothing_left(expected_zip);
     assert_curl_idle();
@@ -3133,7 +3148,7 @@ static void test_curl_download(const PackageCurlApi *api) {
     file = curl_download_script(signature, signature_pq);
     file->body = "hellx";
     assert(!nk_update_download(curl_transport_open, &transport, &release, &signer.keys, downloads,
-                               NULL, NULL, zip, sizeof(zip), &error));
+                               NULL, NULL, zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0 && zip[0] == '\0');
     assert_nothing_left(expected_zip);
     assert_curl_idle();
@@ -3144,7 +3159,7 @@ static void test_curl_download(const PackageCurlApi *api) {
                      sizeof(other));
         (void)curl_download_script(other, signature_pq);
         assert(!nk_update_download(curl_transport_open, &transport, &release, &signer.keys,
-                                   downloads, NULL, NULL, zip, sizeof(zip), &error));
+                                   downloads, NULL, NULL, zip, sizeof(zip), NULL, &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0 && g_curl.requests == 3);
         assert_nothing_left(expected_zip);
         assert_curl_idle();
@@ -3153,7 +3168,7 @@ static void test_curl_download(const PackageCurlApi *api) {
     file = curl_download_script(signature, signature_pq);
     file->chunk = 1u;
     assert(!nk_update_download(curl_transport_open, &transport, &release, &signer.keys, downloads,
-                               stop_download, &stops, zip, sizeof(zip), &error));
+                               stop_download, &stops, zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_DOWNLOAD_CANCELLED") == 0 && stops == 1);
     assert_nothing_left(expected_zip);
     assert_curl_idle();
@@ -3207,7 +3222,10 @@ static void test_install_folder(void) {
     snprintf(games, sizeof(games), "%s%cgames", native_test_get_root(), sep);
     snprintf(install, sizeof(install), "%s%cnakagawa-recomp-0.0.1-windows-x64", games, sep);
     snprintf(bin, sizeof(bin), "%s%cbin%c", install, sep, sep);
-    snprintf(marker, sizeof(marker), "%s%cSTART HERE.txt", install, sep);
+    /* What makes <install> a release folder: the Windows ZIP's START HERE.txt; on Linux the
+       SHA256SUMS.txt every release folder holds (#5102). */
+    snprintf(marker, sizeof(marker), "%s%c%s", install, sep,
+             nk_platform_host_kind() == NK_HOST_WINDOWS ? "START HERE.txt" : "SHA256SUMS.txt");
     snprintf(downloads, sizeof(downloads), "%s%cdata%cdownloads", native_test_get_root(), sep, sep);
     assert(nk_platform_mkdir_p(bin));
 
@@ -3229,10 +3247,42 @@ static void test_install_folder(void) {
     assert(strcmp(out, expected) == 0);
     assert(nk_update_install_folder(NULL, downloads, zip, out, sizeof(out)));
     assert(strcmp(out, expected) == 0);
-    /* Only a plain ZIP name. */
+    /* Only a plain ZIP or Linux archive name. */
     assert(!nk_update_install_folder(bin, downloads, "x.tar", out, sizeof(out)));
     assert(!nk_update_install_folder(bin, downloads, "../x.zip", out, sizeof(out)));
     assert(!nk_update_install_folder(bin, downloads, ".zip", out, sizeof(out)));
+    assert(!nk_update_install_folder(bin, downloads, ".tar.gz", out, sizeof(out)));
+    assert(!nk_update_install_folder(bin, downloads, "../x.tar.gz", out, sizeof(out)));
+    assert(!nk_update_install_folder(bin, downloads, "x.gz", out, sizeof(out)));
+    /* #5102: the Linux archive's folder is its name without ".tar.gz", beside the running
+       version from a release folder, else in the downloads folder. Failing-before: only a
+       ".zip" name was taken, so Linux had no folder to install into. */
+    {
+        const char *archive = "nakagawa-recomp-0.0.2-linux-x64.tar.gz";
+        snprintf(expected, sizeof(expected), "%s%cnakagawa-recomp-0.0.2-linux-x64", games, sep);
+        assert(nk_update_install_folder(bin, downloads, archive, out, sizeof(out)));
+        assert(strcmp(out, expected) == 0);
+        snprintf(expected, sizeof(expected), "%s%cnakagawa-recomp-0.0.2-linux-x64", downloads, sep);
+        assert(nk_update_install_folder(install, downloads, archive, out, sizeof(out)));
+        assert(strcmp(out, expected) == 0);
+        snprintf(expected, sizeof(expected), "%s%cnakagawa-recomp-0.0.2-linux-x64", games, sep);
+        assert(nk_update_portable_install_folder(bin, archive, out, sizeof(out)));
+        assert(strcmp(out, expected) == 0);
+        assert(!nk_update_portable_install_folder(bin, "x.tar", out, sizeof(out)));
+    }
+    /* The other host's marker alone does not make a release folder. */
+    {
+        char other_marker[NATIVE_TEST_PATH_MAX + 72];
+        snprintf(other_marker, sizeof(other_marker), "%s%c%s", install, sep,
+                 nk_platform_host_kind() == NK_HOST_WINDOWS ? "SHA256SUMS.txt" : "START HERE.txt");
+        assert(nk_remove_utf8(marker) == 0);
+        write_file(other_marker);
+        snprintf(expected, sizeof(expected), "%s%cnakagawa-recomp-0.0.2-windows-x64", downloads, sep);
+        assert(nk_update_install_folder(bin, downloads, zip, out, sizeof(out)));
+        assert(strcmp(out, expected) == 0);
+        assert(nk_remove_utf8(other_marker) == 0);
+        write_file(marker);
+    }
 
     /* #4583: a portable copy's data, downloads folder included, is in bin\data, which the
        player copies into the new version: the new version goes beside this copy, with or
@@ -3252,7 +3302,7 @@ static void test_install_folder(void) {
         assert(nk_update_portable_install_folder(portable_bin, zip, out, sizeof(out)));
         assert(strcmp(out, expected) == 0);
         assert(strncmp(out, portable_data, strlen(portable_data)) != 0);
-        assert(nk_remove_utf8(marker) == 0);         /* START HERE.txt deleted */
+        assert(nk_remove_utf8(marker) == 0);         /* the release-folder marker deleted */
         assert(nk_update_portable_install_folder(portable_bin, zip, out, sizeof(out)));
         assert(strcmp(out, expected) == 0);
         strcat(portable_bin, "/");                   /* with a trailing separator */
@@ -3306,15 +3356,18 @@ static void test_install_folder(void) {
         NkUpdateError error;
         char log_path[NATIVE_TEST_PATH_MAX + 16];
         snprintf(log_path, sizeof(log_path), "%s%cinstall.log", native_test_get_root(), sep);
-#if defined(_WIN32) || defined(_WIN64)
+#if defined(_WIN32) || defined(_WIN64) || (defined(__linux__) && !defined(__ANDROID__))
         /* An existing folder is never written into. */
-        assert(!nk_update_install("missing.zip", install, log_path, &error));
+        assert(!nk_update_install("missing.zip", install, log_path, NULL, &error));
         assert(strcmp(error.code, "UPDATE_INSTALL_EXISTS") == 0);
         assert(nk_platform_file_exists(marker));
-        /* The launcher offers the download exactly where install works. */
-        assert(nk_update_install_supported());
+        /* The launcher offers the download exactly where install works: Windows, and the
+           Linux build that has a release file to unpack (#5102). */
+        assert(nk_update_install_supported() ==
+               (nk_platform_host_kind() == NK_HOST_WINDOWS ||
+                nk_update_host_target().platform == NK_UPDATE_PLATFORM_LINUX_X64));
 #else
-        assert(!nk_update_install("missing.zip", install, log_path, &error));
+        assert(!nk_update_install("missing.zip", install, log_path, NULL, &error));
         assert(strcmp(error.code, "UPDATE_PLATFORM_UNSUPPORTED") == 0);
         assert(!nk_update_install_supported());
 #endif
@@ -3450,9 +3503,9 @@ static void test_interrupted_install_staging(void) {
     assert(strcmp(error.code, "UPDATE_INSTALL_PATH") == 0);
     assert(!nk_update_claim_staging("", &error));
 
-#if defined(_WIN32) || defined(_WIN64)
+#if defined(_WIN32) || defined(_WIN64) || (defined(__linux__) && !defined(__ANDROID__))
     /* Through the install itself: a marked leftover beside a new target no longer stops
-       it; the unpack of a missing ZIP fails next, and removes the staging folder. */
+       it; a missing archive fails next, and removes the staging folder. */
     {
         char target[NATIVE_TEST_PATH_MAX + 40];
         char log_path[NATIVE_TEST_PATH_MAX + 24];
@@ -3460,14 +3513,18 @@ static void test_interrupted_install_staging(void) {
                  native_test_get_root(), sep);
         snprintf(log_path, sizeof(log_path), "%s%cinstall-retry.log", native_test_get_root(), sep);
         assert(nk_update_claim_staging(staging, &error));
-        assert(!nk_update_install("missing.zip", target, log_path, &error));
+        assert(!nk_update_install("missing.zip", target, log_path, NULL, &error));
+#if defined(__linux__) && !defined(__ANDROID__)
+        assert(strcmp(error.code, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED") == 0);
+#else
         assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
+#endif
         assert(nk_platform_path_missing(staging));
         assert(nk_platform_path_missing(target));
         /* An unmarked folder still stops it, untouched. */
         assert(nk_platform_mkdir_p(staging));
         write_file(theirs);
-        assert(!nk_update_install("missing.zip", target, log_path, &error));
+        assert(!nk_update_install("missing.zip", target, log_path, NULL, &error));
         assert(strcmp(error.code, "UPDATE_INSTALL_LEFTOVER") == 0);
         assert(nk_platform_file_exists(theirs));
         assert(nk_platform_remove_tree(staging, NULL));
@@ -3542,7 +3599,7 @@ static void test_install_listed_names(void) {
     snprintf(log_path, sizeof(log_path), "%s%cinstall-names.log", native_test_get_root(), sep);
 
     write_release_archive(archive, NULL);
-    assert(nk_update_install(archive, target, log_path, &error));
+    assert(nk_update_install(archive, target, log_path, NULL, &error));
     assert(error.code[0] == '\0');
     assert(nk_platform_file_exists(notes));
     assert(nk_platform_remove_tree(target, NULL));
@@ -3550,7 +3607,7 @@ static void test_install_listed_names(void) {
     write_release_archive(archive,
                           "0000000000000000000000000000000000000000000000000000000000000000"
                           "  licenses/../SHA256SUMS.txt\r\n");
-    assert(!nk_update_install(archive, target, log_path, &error));
+    assert(!nk_update_install(archive, target, log_path, NULL, &error));
     assert(strcmp(error.code, "UPDATE_INSTALL_INCOMPLETE") == 0);
     assert(strstr(error.message, "licenses/../SHA256SUMS.txt") != NULL);
     assert(nk_platform_path_missing(target));
@@ -3559,7 +3616,7 @@ static void test_install_listed_names(void) {
     memcpy(long_line, "0000000000000000000000000000000000000000000000000000000000000000  ", 66);
     memcpy(long_line + sizeof(long_line) - 3, "\r\n", 3);
     write_release_archive(archive, long_line);
-    assert(!nk_update_install(archive, target, log_path, &error));
+    assert(!nk_update_install(archive, target, log_path, NULL, &error));
     assert(strcmp(error.code, "UPDATE_INSTALL_PATH") == 0);
     assert(strstr(error.message, "too long") != NULL);
     assert(strstr(error.message, "SHA256SUMS.txt") == NULL);
@@ -3588,7 +3645,7 @@ static void test_install_unpack_failures(void) {
     assert(fputs("this is not an archive\n", not_a_zip) >= 0);
     fclose(not_a_zip);
 
-    assert(!nk_update_install(archive, target, log_path, &error));
+    assert(!nk_update_install(archive, target, log_path, NULL, &error));
     assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
     assert(strstr(error.message, "stopped with code") != NULL);
     assert(strstr(error.message, log_path) != NULL);
@@ -3596,7 +3653,7 @@ static void test_install_unpack_failures(void) {
     assert(nk_platform_file_exists(log_path));
     assert(nk_platform_path_missing(target));
 
-    assert(!nk_update_install(archive, target, NULL, &error));
+    assert(!nk_update_install(archive, target, NULL, NULL, &error));
     assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
     assert(strstr(error.message, "stopped with code") != NULL);
     assert(strstr(error.message, "output") == NULL);
@@ -3617,12 +3674,714 @@ static void test_install_unpack_failures(void) {
         assert(fwrite(end, 1, sizeof(end), rewrite) == sizeof(end));
         fclose(rewrite);
     }
-    assert(!nk_update_install(archive, target, log_path, &error));
+    assert(!nk_update_install(archive, target, log_path, NULL, &error));
     assert(strcmp(error.code, "UPDATE_INSTALL_INCOMPLETE") == 0);
     assert(strstr(error.message, "bin/nakagawa_player.exe") != NULL);
     assert(nk_platform_path_missing(target));
     assert(nk_remove_utf8(archive) == 0);
     printf("[UPDATE_CHECK_TEST] install unpack failures: PASS\n");
+}
+#endif
+
+/* #5102 review: the unpacker's command line. On Linux it starts with --no-same-owner and
+   --no-same-permissions, so tar run as root never applies the archive's owners or its
+   setuid, setgid and sticky bits, and a relative archive path gets "./" first, so a colon
+   before its first "/" is never read as host:file. Failing-before: neither flag was passed. */
+static void test_unpack_argv(void) {
+    const char *argv[NK_UPDATE_UNPACK_ARGV_MAX];
+    char arg[64];
+    char tiny[8];
+    size_t count = 0;
+    assert(nk_update_unpack_argv("TAR", "/games/x:y.tar.gz", "/games/new.partial", arg, sizeof(arg),
+                                 argv));
+    while (count < NK_UPDATE_UNPACK_ARGV_MAX && argv[count]) count++;
+    assert(count < NK_UPDATE_UNPACK_ARGV_MAX && count >= 5u);
+    assert(strcmp(argv[0], "TAR") == 0);
+    assert(strcmp(argv[count - 4u], "-xf") == 0 && argv[count - 3u] == arg);
+    assert(strcmp(argv[count - 2u], "-C") == 0 && strcmp(argv[count - 1u], "/games/new.partial") == 0);
+    assert(strcmp(arg, "/games/x:y.tar.gz") == 0);
+#if defined(__linux__) && !defined(__ANDROID__)
+    assert(count == 7u);
+    assert(strcmp(argv[1], "--no-same-owner") == 0);
+    assert(strcmp(argv[2], "--no-same-permissions") == 0);
+    assert(nk_update_unpack_argv("TAR", "host:file.tar.gz", "s", arg, sizeof(arg), argv));
+    assert(strcmp(arg, "./host:file.tar.gz") == 0);
+    assert(nk_update_unpack_argv("TAR", "downloads/a.tar.gz", "s", arg, sizeof(arg), argv));
+    assert(strcmp(arg, "./downloads/a.tar.gz") == 0);
+#else
+    /* Windows' tar.exe gets the ZIP's path as it is. */
+    assert(count == 5u);
+    assert(nk_update_unpack_argv("TAR", "a.zip", "s", arg, sizeof(arg), argv));
+    assert(strcmp(arg, "a.zip") == 0);
+#endif
+    assert(!nk_update_unpack_argv("TAR", "/games/longer-than-tiny.tar.gz", "s", tiny, sizeof(tiny),
+                                  argv));
+    assert(!nk_update_unpack_argv(NULL, "a.tar.gz", "s", arg, sizeof(arg), argv));
+    assert(!nk_update_unpack_argv("TAR", "a.tar.gz", "s", arg, 0u, argv));
+    printf("[UPDATE_CHECK_TEST] unpack command line: PASS\n");
+}
+
+#if defined(__linux__) && !defined(__ANDROID__)
+/* ---- Linux install (#5102) ------------------------------------------------------- */
+
+/* A synthetic release archive built in memory: ustar entries, then gzip around them, as
+   the Linux release's .tar.gz is (the system's tar finds the gzip itself). */
+typedef struct {
+    unsigned char *data;
+    size_t size, capacity;
+} TarBuffer;
+
+static void tar_append(TarBuffer *tar, const void *bytes, size_t size) {
+    if (tar->size + size > tar->capacity) {
+        size_t capacity = tar->capacity ? tar->capacity : 4096u;
+        while (capacity < tar->size + size) capacity *= 2u;
+        tar->data = (unsigned char *)realloc(tar->data, capacity);
+        assert(tar->data);
+        tar->capacity = capacity;
+    }
+    memcpy(tar->data + tar->size, bytes, size);
+    tar->size += size;
+}
+
+/* The owner and group each entry names (octal): root unless a case says otherwise. */
+static const char *g_tar_owner = "0000000";
+
+/* One entry: type '0' a file holding bytes, '1' a hard link and '2' a symbolic link to
+   link, '5' a folder. A name of 100 bytes or more is split at a "/" into ustar's prefix. */
+static void tar_entry(TarBuffer *tar, const char *name, char type, const char *mode,
+                      const char *bytes, const char *link) {
+    unsigned char header[512];
+    static const unsigned char zeros[512];
+    size_t size = type == '0' && bytes ? strlen(bytes) : 0u;
+    size_t length = strlen(name);
+    unsigned sum = 0;
+    memset(header, 0, sizeof(header));
+    if (length < 100u) {
+        memcpy(header, name, length);
+    } else {
+        size_t cut = length;
+        while (cut > 0u && (name[cut - 1u] != '/' || length - cut >= 100u || cut - 1u > 155u)) cut--;
+        assert(cut > 0u && length - cut < 100u && cut - 1u <= 155u);
+        memcpy(header, name + cut, length - cut);
+        memcpy(header + 345, name, cut - 1u);
+    }
+    memcpy(header + 100, mode, 7);
+    memcpy(header + 108, g_tar_owner, 7);
+    memcpy(header + 116, g_tar_owner, 7);
+    snprintf((char *)header + 124, 12, "%011o", (unsigned)size);
+    memcpy(header + 136, "00000000000", 11);
+    memset(header + 148, ' ', 8);
+    header[156] = (unsigned char)type;
+    if (link) {
+        assert(strlen(link) < 100u);
+        memcpy(header + 157, link, strlen(link));
+    }
+    memcpy(header + 257, "ustar", 6);
+    memcpy(header + 263, "00", 2);
+    for (size_t i = 0; i < sizeof(header); i++) sum += header[i];
+    snprintf((char *)header + 148, 8, "%06o", sum);
+    header[155] = ' ';
+    tar_append(tar, header, sizeof(header));
+    if (size) {
+        tar_append(tar, bytes, size);
+        if (size % 512u) tar_append(tar, zeros, 512u - size % 512u);
+    }
+}
+
+static uint32_t crc32_bytes(const unsigned char *bytes, size_t size) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < size; i++) {
+        crc ^= bytes[i];
+        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+/* Ends the archive and writes it to path as gzip (RFC 1952) with stored deflate blocks. */
+static void tar_write_gzip(TarBuffer *tar, const char *path) {
+    static const unsigned char end[1024];
+    static const unsigned char header[10] = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255 };
+    FILE *file;
+    size_t offset = 0;
+    uint32_t crc;
+    unsigned char trailer[8];
+    tar_append(tar, end, sizeof(end));
+    file = nk_fopen_utf8(path, "wb");
+    assert(file);
+    assert(fwrite(header, 1, sizeof(header), file) == sizeof(header));
+    do {
+        size_t n = tar->size - offset > 65535u ? 65535u : tar->size - offset;
+        unsigned char block[5];
+        block[0] = offset + n == tar->size ? 1u : 0u;
+        block[1] = (unsigned char)(n & 255u);
+        block[2] = (unsigned char)(n >> 8);
+        block[3] = (unsigned char)(~n & 255u);
+        block[4] = (unsigned char)((~n >> 8) & 255u);
+        assert(fwrite(block, 1, sizeof(block), file) == sizeof(block));
+        assert(fwrite(tar->data + offset, 1, n, file) == n);
+        offset += n;
+    } while (offset < tar->size);
+    crc = crc32_bytes(tar->data, tar->size);
+    for (int i = 0; i < 4; i++) {
+        trailer[i] = (unsigned char)(crc >> (8 * i));
+        trailer[4 + i] = (unsigned char)((uint32_t)tar->size >> (8 * i));
+    }
+    assert(fwrite(trailer, 1, sizeof(trailer), file) == sizeof(trailer));
+    fclose(file);
+    free(tar->data);
+    memset(tar, 0, sizeof(*tar));
+}
+
+#define LINUX_TOP "nakagawa-recomp-0.2.0-linux-x64"
+
+/* The release's own entries under LINUX_TOP: its folders, the player (a program unless
+   player_mode says otherwise), a file with two dots in its name, and a SHA256SUMS.txt that
+   lists both, then extra_line when it is not NULL. */
+static void tar_release(TarBuffer *tar, const char *player_mode, const char *extra_line) {
+    static const char digest[] =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+    char sums[1024];
+    snprintf(sums, sizeof(sums), "%s  bin/nakagawa_player\n%s *licenses/notes..txt\n%s", digest,
+             digest, extra_line ? extra_line : "");
+    tar_entry(tar, LINUX_TOP "/", '5', "0000755", NULL, NULL);
+    tar_entry(tar, LINUX_TOP "/bin/", '5', "0000755", NULL, NULL);
+    tar_entry(tar, LINUX_TOP "/bin/nakagawa_player", '0', player_mode ? player_mode : "0000755",
+              "synthetic player\n", NULL);
+    tar_entry(tar, LINUX_TOP "/licenses/", '5', "0000755", NULL, NULL);
+    tar_entry(tar, LINUX_TOP "/licenses/notes..txt", '0', "0000644", "synthetic notes\n", NULL);
+    tar_entry(tar, LINUX_TOP "/SHA256SUMS.txt", '0', "0000644", sums, NULL);
+}
+
+static bool fixture_archive_identity(const char *path, NkUpdateArchiveIdentity *identity) {
+    FILE *file = nk_fopen_utf8(path, "rb");
+    NkSha256 hash;
+    unsigned char buffer[4096];
+    unsigned char bytes[32];
+    size_t count;
+    bool ok;
+    if (!file) return false;
+    identity->size_bytes = 0;
+    nk_sha256_init(&hash);
+    while ((count = fread(buffer, 1, sizeof(buffer), file)) != 0) {
+        identity->size_bytes += count;
+        nk_sha256_update(&hash, buffer, count);
+    }
+    ok = !ferror(file);
+    fclose(file);
+    nk_sha256_finish(&hash, bytes);
+    for (size_t i = 0; i < sizeof(bytes); i++) {
+        snprintf(identity->sha256 + i * 2, 3, "%02x", (unsigned)bytes[i]);
+    }
+    return ok;
+}
+
+/* Existing extraction fixtures supply the digest of their own synthetic input. */
+static bool install_fixture(const char *archive, const char *target, const char *log_path,
+                            NkUpdateError *error) {
+    NkUpdateArchiveIdentity identity;
+    assert(fixture_archive_identity(archive, &identity));
+    return nk_update_install(archive, target, log_path, &identity, error);
+}
+
+/* Installs in a child whose standard descriptors from first_closed through 2 are closed,
+   as a player started without them runs; the test keeps its own output. Exit status: 0
+   installed, 1 UPDATE_UNPACK_FAILED, 2 any other refusal, 3 no set-up. */
+static int install_with_closed_streams(int first_closed, const char *archive, const char *target,
+                                       const char *log) {
+    pid_t child;
+    int status = 0;
+    fflush(stdout);
+    fflush(stderr);
+    child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        NkUpdateError error;
+        /* Descriptors below first_closed stay open, so the layout is the same on every host. */
+        for (int fd = STDIN_FILENO; fd < first_closed; fd++) {
+            if (fcntl(fd, F_GETFD) < 0 && open("/dev/null", O_RDWR) != fd) _exit(3);
+        }
+        for (int fd = first_closed; fd <= STDERR_FILENO; fd++) (void)close(fd);
+        if (install_fixture(archive, target, log, &error)) _exit(0);
+        _exit(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0 ? 1 : 2);
+    }
+    assert(waitpid(child, &status, 0) == child);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+/* #5152 review: with standard output and error closed, the files the install opens take
+   descriptors 1 and 2, the verified snapshot among them. Moving the log onto standard error
+   in the child replaced the snapshot before it became tar's standard input, so a valid
+   archive failed to install. The same with all three closed. With standard error alone
+   closed, the log took 2 and was closed again after the move, so tar's message was lost. */
+static bool closed_streams_install(const char *archive, const char *target, const char *staging,
+                                   const char *log) {
+    char player[NATIVE_TEST_PATH_MAX + 96];
+    FILE *file;
+    bool ok = true;
+    bool logged;
+    int code;
+
+    snprintf(player, sizeof(player), "%s/bin/nakagawa_player", target);
+    for (int first_closed = STDIN_FILENO; first_closed <= STDOUT_FILENO; first_closed++) {
+        code = install_with_closed_streams(first_closed, archive, target, log);
+        printf("[UPDATE_CHECK_TEST] install with descriptors %d-2 closed: exit %d\n", first_closed,
+               code);
+        ok = ok && code == 0 && nk_platform_file_exists(player) && nk_platform_path_missing(staging);
+        if (!nk_platform_path_missing(target)) assert(nk_platform_remove_tree(target, NULL));
+        if (!nk_platform_path_missing(log)) assert(nk_remove_utf8(log) == 0);
+    }
+
+    file = nk_fopen_utf8(archive, "wb");
+    assert(file && fputs("synthetic non-archive\n", file) >= 0);
+    assert(fclose(file) == 0);
+    code = install_with_closed_streams(STDERR_FILENO, archive, target, log);
+    file = nk_fopen_utf8(log, "rb");
+    logged = file && fgetc(file) != EOF && !ferror(file);
+    if (file) fclose(file);
+    printf("[UPDATE_CHECK_TEST] unpack failure with descriptor 2 closed: exit %d, log %s\n", code,
+           logged ? "holds tar's message" : "empty");
+    ok = ok && code == 1 && logged && nk_platform_path_missing(staging) &&
+         nk_platform_path_missing(target);
+    if (!nk_platform_path_missing(log)) assert(nk_remove_utf8(log) == 0);
+    return ok;
+}
+
+#define UNPACK_YOURSELF ". You can also unpack the archive yourself."
+static bool ends_with(const char *text, const char *end) {
+    size_t length = strlen(text), tail = strlen(end);
+    return length >= tail && strcmp(text + length - tail, end) == 0;
+}
+
+static void test_linux_install_findings(void) {
+    const char *root = native_test_get_root();
+    char archive[NATIVE_TEST_PATH_MAX + 48];
+    char target[NATIVE_TEST_PATH_MAX + 48];
+    char staging[NATIVE_TEST_PATH_MAX + 56];
+    char log[NATIVE_TEST_PATH_MAX + 48];
+    NkUpdateArchiveIdentity identity;
+    NkUpdateArchiveIdentity other;
+    TarBuffer tar = { NULL, 0, 0 };
+    NkUpdateError error;
+    FILE *file;
+    bool identity_ok, environment_ok, closed_ok, no_log_ok;
+
+    snprintf(archive, sizeof(archive), "%s/verified.tar.gz", root);
+    snprintf(target, sizeof(target), "%s/" LINUX_TOP, root);
+    snprintf(staging, sizeof(staging), "%s.partial", target);
+    snprintf(log, sizeof(log), "%s/install-findings.log", root);
+
+    tar_release(&tar, NULL, NULL);
+    tar_write_gzip(&tar, archive);
+    assert(fixture_archive_identity(archive, &identity));
+    /* Two ordinary release fixtures with the same size and different digests. */
+    tar_release(&tar, "0000751", NULL);
+    tar_write_gzip(&tar, archive);
+    assert(fixture_archive_identity(archive, &other));
+    assert(other.size_bytes == identity.size_bytes && strcmp(other.sha256, identity.sha256) != 0);
+    identity_ok = !nk_update_install(archive, target, log, &identity, &error) &&
+                  strcmp(error.code, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED") == 0 &&
+                  nk_platform_path_missing(log) && nk_platform_path_missing(target) &&
+                  nk_platform_path_missing(staging);
+    printf("[UPDATE_CHECK_TEST] install archive identity: %s\n", identity_ok ? "PASS" : "FAIL");
+    if (!nk_platform_path_missing(target)) assert(nk_platform_remove_tree(target, NULL));
+    if (!nk_platform_path_missing(log)) assert(nk_remove_utf8(log) == 0);
+
+    /* Verbosity is harmless. With a controlled PATH, gzip is still found even when
+       the player's PATH names a nonexistent directory. */
+    {
+        const char *tar_options = getenv("TAR_OPTIONS");
+        char *saved_options = tar_options ? strdup(tar_options) : NULL;
+        const char *path = getenv("PATH");
+        char *saved_path = path ? strdup(path) : NULL;
+        assert(!tar_options || saved_options);
+        assert(!path || saved_path);
+        assert(setenv("TAR_OPTIONS", "--verbose", 1) == 0);
+        assert(setenv("PATH", "/nonexistent", 1) == 0);
+        environment_ok = install_fixture(archive, target, log, &error);
+        assert((saved_options ? setenv("TAR_OPTIONS", saved_options, 1)
+                              : unsetenv("TAR_OPTIONS")) == 0);
+        assert((saved_path ? setenv("PATH", saved_path, 1) : unsetenv("PATH")) == 0);
+        free(saved_options);
+        free(saved_path);
+    }
+    file = nk_fopen_utf8(log, "rb");
+    environment_ok = environment_ok && file && fgetc(file) == EOF && !ferror(file);
+    if (file) fclose(file);
+    printf("[UPDATE_CHECK_TEST] install unpack environment: %s\n",
+           environment_ok ? "PASS" : "FAIL");
+    if (!nk_platform_path_missing(target)) assert(nk_platform_remove_tree(target, NULL));
+    if (!nk_platform_path_missing(log)) assert(nk_remove_utf8(log) == 0);
+
+    closed_ok = closed_streams_install(archive, target, staging, log);
+    printf("[UPDATE_CHECK_TEST] install with closed standard streams: %s\n",
+           closed_ok ? "PASS" : "FAIL");
+
+    /* A verified file can still fail to unpack. Only a retained log may be named. */
+    file = nk_fopen_utf8(archive, "wb");
+    assert(file && fputs("synthetic non-archive\n", file) >= 0);
+    assert(fclose(file) == 0);
+    no_log_ok = !install_fixture(archive, target, NULL, &error) &&
+                strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0 &&
+                strstr(error.message, "Couldn't unpack the new version (tar stopped with code ") != NULL &&
+                strstr(error.message, "). You can also unpack the archive yourself.") != NULL &&
+                strstr(error.message, "details") == NULL;
+    no_log_ok = !install_fixture(archive, target, "", &error) &&
+                strstr(error.message, "). You can also unpack the archive yourself.") != NULL &&
+                strstr(error.message, "details") == NULL && no_log_ok;
+    no_log_ok = !install_fixture(archive, target, log, &error) &&
+                strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0 &&
+                strstr(error.message, log) != NULL && nk_platform_file_exists(log) &&
+                ends_with(error.message, UNPACK_YOURSELF) &&
+                nk_platform_path_missing(staging) && nk_platform_path_missing(target) && no_log_ok;
+    /* A log path longer than the 300 bytes the message shows: the next step is still whole.
+       Failing-before: with a log the message ended after its path. */
+    {
+        char folder[NATIVE_TEST_PATH_MAX + 200];
+        char long_log[NATIVE_TEST_PATH_MAX + 400];
+        char name[161];
+        memset(name, 'n', sizeof(name) - 1u);
+        name[sizeof(name) - 1u] = '\0';
+        snprintf(folder, sizeof(folder), "%s/%s", root, name);
+        snprintf(long_log, sizeof(long_log), "%s/%s", folder, name);
+        assert(strlen(long_log) > 300u);
+        assert(nk_platform_mkdir_p(folder));
+        no_log_ok = !install_fixture(archive, target, long_log, &error) &&
+                    strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0 &&
+                    strncmp(strstr(error.message, root) ? strstr(error.message, root) : "",
+                            long_log, 300u) == 0 &&
+                    ends_with(error.message, UNPACK_YOURSELF) && no_log_ok;
+        assert(nk_platform_remove_tree(folder, NULL));
+    }
+    printf("[UPDATE_CHECK_TEST] install unpack log messages: %s\n", no_log_ok ? "PASS" : "FAIL");
+    assert(nk_remove_utf8(archive) == 0);
+    if (!nk_platform_path_missing(log)) assert(nk_remove_utf8(log) == 0);
+    fflush(stdout);
+    assert(identity_ok && environment_ok && closed_ok && no_log_ok);
+}
+
+/* An install that must be refused: error code, a word the message names, nothing installed
+   and nothing left in staging. */
+static void expect_refused(const char *archive, const char *target, const char *staging,
+                           const char *log_path, const char *code, const char *named) {
+    NkUpdateError error;
+    assert(!install_fixture(archive, target, log_path, &error));
+    if (strcmp(error.code, code) != 0 || (named && !strstr(error.message, named))) {
+        printf("[UPDATE_CHECK_TEST] unexpected refusal: %s: %s (wanted %s naming %s)\n",
+               error.code, error.message, code, named ? named : "-");
+        fflush(stdout);
+        assert(0);
+    }
+    assert(nk_platform_path_missing(target));
+    assert(nk_platform_path_missing(staging));
+}
+
+/* A ".." member: GNU tar refuses it itself (UPDATE_UNPACK_FAILED); a tar that strips it
+   instead leaves it beside the release's folder, which the check refuses. */
+static void expect_dots_refused(const char *archive, const char *target, const char *staging,
+                                const char *log_path) {
+    NkUpdateError error;
+    assert(!install_fixture(archive, target, log_path, &error));
+    printf("[UPDATE_CHECK_TEST] \"..\" member: %s\n", error.code);
+    assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0 ||
+           (strcmp(error.code, "UPDATE_INSTALL_INCOMPLETE") == 0 &&
+            strstr(error.message, "escape.txt") != NULL));
+    assert(nk_platform_path_missing(target));
+    assert(nk_platform_path_missing(staging));
+}
+
+/* Writes text to one of this process's /proc files; false when the kernel refuses. */
+static bool write_proc_file(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY);
+    bool ok;
+    if (fd < 0) return false;
+    ok = write(fd, text, strlen(text)) == (ssize_t)strlen(text);
+    close(fd);
+    return ok;
+}
+
+/* #5102 review: Nakagawa run as root. A child becomes root of a user namespace of its own (its
+   real user mapped to 0) and installs a release whose player is setuid and whose files belong
+   to user 1234. Run as root, GNU tar would keep the setuid bit and try to give the files to
+   1234 (which fails in the namespace, so the install would stop): with --no-same-owner and
+   --no-same-permissions the install succeeds, the player keeps its execute bit, loses its
+   setuid bit and belongs to the user who installed it. NOT_RUN where the host gives no user
+   namespace. */
+static void test_linux_install_as_root(const char *archive, const char *target,
+                                       const char *log_path) {
+    TarBuffer tar = { NULL, 0, 0 };
+    pid_t child;
+    int status = 0;
+    g_tar_owner = "0002322"; /* 1234 */
+    tar_release(&tar, "0004755", NULL);
+    g_tar_owner = "0000000";
+    tar_write_gzip(&tar, archive);
+    fflush(stdout);
+    child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        char map[64];
+        char player[NATIVE_TEST_PATH_MAX + 96];
+        unsigned uid = (unsigned)getuid();
+        unsigned gid = (unsigned)getgid();
+        struct stat st;
+        NkUpdateError error;
+        if (unshare(CLONE_NEWUSER) != 0) _exit(77);
+        snprintf(map, sizeof(map), "0 %u 1\n", uid);
+        if (!write_proc_file("/proc/self/uid_map", map)) _exit(77);
+        (void)write_proc_file("/proc/self/setgroups", "deny\n");
+        snprintf(map, sizeof(map), "0 %u 1\n", gid);
+        if (!write_proc_file("/proc/self/gid_map", map) || getuid() != 0) _exit(77);
+        if (!install_fixture(archive, target, log_path, &error)) {
+            printf("[UPDATE_CHECK_TEST] as root: %s: %s\n", error.code, error.message);
+            fflush(stdout);
+            _exit(1);
+        }
+        snprintf(player, sizeof(player), "%s/bin/nakagawa_player", target);
+        if (stat(player, &st) != 0) _exit(2);
+        if ((st.st_mode & (S_ISUID | S_ISGID)) != 0 || (st.st_mode & S_IXUSR) == 0) _exit(3);
+        if (st.st_uid != 0) _exit(4);
+        _exit(0);
+    }
+    assert(waitpid(child, &status, 0) == child);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
+        printf("[UPDATE_CHECK_TEST] NOT_RUN: install as root: this host gives no user namespace\n");
+        assert(nk_platform_path_missing(target));
+        return;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        printf("[UPDATE_CHECK_TEST] install as root failed (status %d)\n", status);
+        fflush(stdout);
+        assert(0);
+    }
+    assert(nk_platform_remove_tree(target, NULL));
+    printf("[UPDATE_CHECK_TEST] install as root: PASS\n");
+}
+
+/* #5102: Install on Linux unpacks the verified .tar.gz with the system's tar beside the
+   running copy, exactly as Windows unpacks its ZIP. Failing-before: nk_update_install
+   answered UPDATE_PLATFORM_UNSUPPORTED on Linux. */
+static void test_linux_install(void) {
+    const char *root = native_test_get_root();
+    char archive[NATIVE_TEST_PATH_MAX + 64];
+    char target[NATIVE_TEST_PATH_MAX + 64];
+    char staging[NATIVE_TEST_PATH_MAX + 72];
+    char log_path[NATIVE_TEST_PATH_MAX + 32];
+    char path[NATIVE_TEST_PATH_MAX + 128];
+    TarBuffer tar = { NULL, 0, 0 };
+    NkUpdateError error;
+    struct stat st;
+    snprintf(archive, sizeof(archive), "%s/" LINUX_TOP ".tar.gz", root);
+    snprintf(target, sizeof(target), "%s/" LINUX_TOP, root);
+    snprintf(staging, sizeof(staging), "%s.partial", target);
+    snprintf(log_path, sizeof(log_path), "%s/install-linux.log", root);
+
+    /* The release: its folder becomes the new version's, with every file, the player still
+       a program, and no staging folder or mark left. */
+    tar_release(&tar, NULL, NULL);
+    tar_write_gzip(&tar, archive);
+    memset(&error, 'x', sizeof(error));
+    if (!install_fixture(archive, target, log_path, &error)) {
+        printf("[UPDATE_CHECK_TEST] linux install failed: %s: %s\n", error.code, error.message);
+        fflush(stdout);
+        assert(0);
+    }
+    assert(error.code[0] == '\0');
+    snprintf(path, sizeof(path), "%s/bin/nakagawa_player", target);
+    assert(stat(path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & S_IXUSR) != 0);
+    snprintf(path, sizeof(path), "%s/licenses/notes..txt", target);
+    assert(nk_platform_file_exists(path));
+    snprintf(path, sizeof(path), "%s/%s", target, NK_UPDATE_STAGING_MARK);
+    assert(nk_platform_path_missing(path));
+    snprintf(path, sizeof(path), "%s/" LINUX_TOP, target);
+    assert(nk_platform_path_missing(path));
+    assert(nk_platform_path_missing(staging));
+    /* An existing folder is never written into. */
+    assert(!install_fixture(archive, target, log_path, &error));
+    assert(strcmp(error.code, "UPDATE_INSTALL_EXISTS") == 0);
+    assert(nk_platform_remove_tree(target, NULL));
+
+    /* A listed file the archive left out, checked before the folder takes its name. */
+    tar_release(&tar, NULL,
+                "0000000000000000000000000000000000000000000000000000000000000000"
+                "  bin/libSDL3.so.0\n");
+    tar_write_gzip(&tar, archive);
+    expect_refused(archive, target, staging, log_path, "UPDATE_INSTALL_INCOMPLETE",
+                   "bin/libSDL3.so.0");
+
+    /* A component of dots alone in the list is refused as a name, never read as a path. */
+    tar_release(&tar, NULL,
+                "0000000000000000000000000000000000000000000000000000000000000000"
+                "  licenses/../SHA256SUMS.txt\n");
+    tar_write_gzip(&tar, archive);
+    expect_refused(archive, target, staging, log_path, "UPDATE_INSTALL_INCOMPLETE",
+                   "licenses/../SHA256SUMS.txt");
+
+    /* The player without its execute bit cannot start: refused. */
+    tar_release(&tar, "0000644", NULL);
+    tar_write_gzip(&tar, archive);
+    expect_refused(archive, target, staging, log_path, "UPDATE_INSTALL_INCOMPLETE",
+                   "bin/nakagawa_player");
+
+    /* A second entry beside the release's one folder. */
+    tar_release(&tar, NULL, NULL);
+    tar_entry(&tar, "other.txt", '0', "0000644", "not the release\n", NULL);
+    tar_write_gzip(&tar, archive);
+    expect_refused(archive, target, staging, log_path, "UPDATE_INSTALL_INCOMPLETE", "other.txt");
+
+    /* The Windows ZIP's layout, with no folder of its own: its first entry is foreign. */
+    tar_entry(&tar, "SHA256SUMS.txt", '0', "0000644", "x\n", NULL);
+    tar_write_gzip(&tar, archive);
+    expect_refused(archive, target, staging, log_path, "UPDATE_INSTALL_INCOMPLETE",
+                   "SHA256SUMS.txt");
+
+    /* An empty archive has no file list. */
+    tar_write_gzip(&tar, archive);
+    expect_refused(archive, target, staging, log_path, "UPDATE_INSTALL_INCOMPLETE",
+                   "SHA256SUMS.txt");
+
+    /* Hostile entries; nothing is ever written outside staging. GNU tar (1.35 here) skips a
+       member whose name holds a ".." component and exits 2 (UPDATE_UNPACK_FAILED); it strips
+       a leading "/" and unpacks the rest inside staging, beside the release's folder, where
+       the check finds it. A tar that strips ".." instead lands it there too. */
+    {
+        char outside[NATIVE_TEST_PATH_MAX + 32];
+        char canary[NATIVE_TEST_PATH_MAX + 32];
+        char keep[NATIVE_TEST_PATH_MAX + 48];
+        char member[NATIVE_TEST_PATH_MAX + 64];
+        snprintf(canary, sizeof(canary), "%s/canary", root);
+        snprintf(keep, sizeof(keep), "%s/keep.txt", canary);
+        assert(nk_platform_mkdir_p(canary));
+        write_file(keep);
+
+        /* A ".." member aimed at staging's parent. */
+        snprintf(outside, sizeof(outside), "%s/escape.txt", root);
+        tar_release(&tar, NULL, NULL);
+        tar_entry(&tar, "../escape.txt", '0', "0000644", "escaped\n", NULL);
+        tar_write_gzip(&tar, archive);
+        expect_dots_refused(archive, target, staging, log_path);
+        assert(nk_platform_path_missing(outside));
+        /* The same through the release's own folder. */
+        tar_release(&tar, NULL, NULL);
+        tar_entry(&tar, LINUX_TOP "/bin/../../escape.txt", '0', "0000644", "escaped\n", NULL);
+        tar_write_gzip(&tar, archive);
+        expect_dots_refused(archive, target, staging, log_path);
+        assert(nk_platform_path_missing(outside));
+
+        /* An absolute name, aimed at the test's own folder. */
+        snprintf(outside, sizeof(outside), "%s/absolute.txt", root);
+        snprintf(member, sizeof(member), "%s", outside);
+        assert(member[0] == '/');
+        tar_release(&tar, NULL, NULL);
+        tar_entry(&tar, member, '0', "0000644", "absolute\n", NULL);
+        tar_write_gzip(&tar, archive);
+        expect_refused(archive, target, staging, log_path, "UPDATE_INSTALL_INCOMPLETE", NULL);
+        assert(nk_platform_path_missing(outside));
+
+        /* A symbolic link inside the release's folder, to a folder outside it: refused,
+           removed as itself, and its target keeps its files. */
+        tar_release(&tar, NULL, NULL);
+        tar_entry(&tar, LINUX_TOP "/bin/elsewhere", '2', "0000777", NULL, canary);
+        tar_write_gzip(&tar, archive);
+        expect_refused(archive, target, staging, log_path, "UPDATE_INSTALL_INCOMPLETE",
+                       LINUX_TOP "/bin/elsewhere");
+        assert(nk_platform_file_exists(keep));
+        /* A relative link with "..", and one that stays inside: neither is a release's. */
+        tar_release(&tar, NULL, NULL);
+        tar_entry(&tar, LINUX_TOP "/up", '2', "0000777", NULL, "../..");
+        tar_write_gzip(&tar, archive);
+        expect_refused(archive, target, staging, log_path, "UPDATE_INSTALL_INCOMPLETE",
+                       LINUX_TOP "/up");
+        tar_release(&tar, NULL, NULL);
+        tar_entry(&tar, LINUX_TOP "/bin/player", '2', "0000777", NULL, "nakagawa_player");
+        tar_write_gzip(&tar, archive);
+        expect_refused(archive, target, staging, log_path, "UPDATE_INSTALL_INCOMPLETE",
+                       LINUX_TOP "/bin/player");
+
+        /* A file written through a link to a folder outside: tar makes such a link only
+           after every other entry, so the write fails and nothing lands in the target. */
+        tar_release(&tar, NULL, NULL);
+        tar_entry(&tar, LINUX_TOP "/through", '2', "0000777", NULL, canary);
+        tar_entry(&tar, LINUX_TOP "/through/pwned.txt", '0', "0000644", "pwned\n", NULL);
+        tar_write_gzip(&tar, archive);
+        if (install_fixture(archive, target, log_path, &error)) {
+            printf("[UPDATE_CHECK_TEST] through a link: installed without the link\n");
+            assert(nk_platform_remove_tree(target, NULL));
+        } else {
+            printf("[UPDATE_CHECK_TEST] through a link: %s\n", error.code);
+            assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0 ||
+                   strcmp(error.code, "UPDATE_INSTALL_INCOMPLETE") == 0);
+        }
+        snprintf(path, sizeof(path), "%s/pwned.txt", canary);
+        assert(nk_platform_path_missing(path));
+        assert(nk_platform_path_missing(target));
+        assert(nk_platform_path_missing(staging));
+        assert(nk_platform_file_exists(keep));
+
+        /* A hard link: a second name of one of the release's files. */
+        tar_release(&tar, NULL, NULL);
+        tar_entry(&tar, LINUX_TOP "/bin/again", '1', "0000755", NULL,
+                  LINUX_TOP "/bin/nakagawa_player");
+        tar_write_gzip(&tar, archive);
+        expect_refused(archive, target, staging, log_path, "UPDATE_INSTALL_INCOMPLETE", LINUX_TOP "/bin/");
+
+        assert(nk_platform_remove_tree(canary, NULL));
+    }
+
+    /* #5102 review: nesting. A release nests far less than 32 levels; the walk takes 31
+       folders under the release's folder and refuses the 32nd, naming it. */
+    {
+        char deep[512];
+        char named[512];
+        size_t used = (size_t)snprintf(deep, sizeof(deep), "%s", LINUX_TOP);
+        for (int level = 0; level < 31; level++) {
+            used += (size_t)snprintf(deep + used, sizeof(deep) - used, "/d");
+        }
+        snprintf(deep + used, sizeof(deep) - used, "/deep.txt");
+        tar_release(&tar, NULL, NULL);
+        tar_entry(&tar, deep, '0', "0000644", "deep\n", NULL);
+        tar_write_gzip(&tar, archive);
+        if (!install_fixture(archive, target, log_path, &error)) {
+            printf("[UPDATE_CHECK_TEST] 31 folders deep: %s: %s\n", error.code, error.message);
+            fflush(stdout);
+            assert(0);
+        }
+        assert(nk_platform_remove_tree(target, NULL));
+        snprintf(named, sizeof(named), "%.*s/d", (int)used, deep);
+        used += (size_t)snprintf(deep + used, sizeof(deep) - used, "/d");
+        snprintf(deep + used, sizeof(deep) - used, "/deep.txt");
+        tar_release(&tar, NULL, NULL);
+        tar_entry(&tar, deep, '0', "0000644", "deep\n", NULL);
+        tar_write_gzip(&tar, archive);
+        expect_refused(archive, target, staging, log_path, "UPDATE_INSTALL_INCOMPLETE", named);
+    }
+
+    /* #5102 review: a relative archive path with a colon before its first "/" is read as this
+       computer's file, not as host:file: it installs. */
+    {
+        char cwd[NATIVE_TEST_PATH_MAX];
+        char colon_archive[NATIVE_TEST_PATH_MAX + 64];
+        bool installed;
+        snprintf(colon_archive, sizeof(colon_archive), "%s/nakagawa:release.tar.gz", root);
+        tar_release(&tar, NULL, NULL);
+        tar_write_gzip(&tar, colon_archive);
+        assert(getcwd(cwd, sizeof(cwd)) != NULL);
+        assert(chdir(root) == 0);
+        installed = install_fixture("nakagawa:release.tar.gz", target, log_path, &error);
+        assert(chdir(cwd) == 0);
+        if (!installed) {
+            printf("[UPDATE_CHECK_TEST] colon name: %s: %s\n", error.code, error.message);
+            fflush(stdout);
+            assert(0);
+        }
+        snprintf(path, sizeof(path), "%s/bin/nakagawa_player", target);
+        assert(nk_platform_file_exists(path));
+        assert(nk_platform_remove_tree(target, NULL));
+        assert(nk_remove_utf8(colon_archive) == 0);
+    }
+
+    test_linux_install_as_root(archive, target, log_path);
+    assert(nk_remove_utf8(archive) == 0);
+    printf("[UPDATE_CHECK_TEST] linux install: PASS\n");
 }
 #endif
 
@@ -3718,6 +4477,15 @@ int main(int argc, char **argv) {
     }
     native_test_create_root("update-check");
     native_test_isolate_user_data_roots();
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (argc == 2 && strcmp(argv[1], "--install-findings") == 0) {
+        test_linux_install_findings();
+        return 0;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     test_versions();
     test_recorded_release_list();
     test_synthetic_release_lists();
@@ -3736,6 +4504,11 @@ int main(int argc, char **argv) {
 #if defined(_WIN32) || defined(_WIN64)
     test_install_listed_names();
     test_install_unpack_failures();
+#endif
+    test_unpack_argv();
+#if defined(__linux__) && !defined(__ANDROID__)
+    test_linux_install_findings();
+    test_linux_install();
 #endif
     free_minisig2_cache();
     if (g_skipped) {

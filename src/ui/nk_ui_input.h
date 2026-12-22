@@ -88,6 +88,7 @@ typedef struct {
     NkUiRepeatConfig config;
     NkUiRepeatRate rate;
     bool down[NK_UI_BTN_COUNT];
+    int down_device[NK_UI_BTN_COUNT]; /* while down: the device that pressed it */
     /* Who holds each direction (UP, DOWN, LEFT, RIGHT): the devices whose key or
        D-pad button is down, and the stick. A direction is one logical hold: it
        presses when its first holder goes down and lets go after its last. */
@@ -203,6 +204,9 @@ bool nk_ui_input_pad_connected(const NkUiInput *input);
    was a pad, else the most recently connected pad's, else NK_UI_PROMPT_NEUTRAL. Never
    NK_UI_PROMPT_KEYCAPS. */
 NkUiPromptStyle nk_ui_input_pad_prompt_style(const NkUiInput *input);
+/* The family of the pad that set comes from, which the launcher's and the pause menu's
+   Controls pages both name buttons for (#5091): never NK_UI_PAD_KEYBOARD. */
+NkUiPadFamily nk_ui_input_pad_family(const NkUiInput *input);
 
 /* Decodes one UTF-8 code point from *cursor (advancing it). Returns 0 at end of input;
    a malformed sequence yields U+FFFD and advances one byte. */

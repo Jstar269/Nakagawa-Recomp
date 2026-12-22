@@ -510,6 +510,12 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_INVALIDATE_PACKAGE_CACHE;
         return 1;
     }
+    if (strcmp(token, "CARD_BUILD=pc") == 0 || strcmp(token, "CARD_BUILD=android") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_CARD_BUILD;
+        event->user.windowID = strcmp(token, "CARD_BUILD=android") == 0;
+        return 1;
+    }
     if (strcmp(token, "START_OTHER_PACKAGE_BUILD") == 0 ||
         strcmp(token, "END_OTHER_PACKAGE_BUILD") == 0) {
         event->type = SDL_EVENT_USER;
@@ -524,6 +530,18 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
             ? PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK
             : PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK;
         return 1;
+    }
+    if (strncmp(token, "BUILD_RUNNING_CARD=", 19) == 0) {
+        static const char *const kinds[] = {"pc", "android", "android-gone", "android-done",
+                                            "android-failed", "android-cancelled"};
+        for (Uint32 kind = 0; kind < SDL_arraysize(kinds); ++kind) {
+            if (strcmp(token + 19, kinds[kind]) != 0) continue;
+            event->type = SDL_EVENT_USER;
+            event->user.code = PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD;
+            event->user.windowID = kind;
+            return 1;
+        }
+        return -1;
     }
     if (strncmp(token, "START_SYNTHETIC_BUILD=", 22) == 0) {
         uint64_t ordinal = 0;
@@ -840,7 +858,8 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
             { "BACKSPACE", SDLK_BACKSPACE, SDL_SCANCODE_BACKSPACE },
             { "D", SDLK_D, SDL_SCANCODE_D }, { "E", SDLK_E, SDL_SCANCODE_E },
             { "Q", SDLK_Q, SDL_SCANCODE_Q }, { "SLASH", SDLK_SLASH, SDL_SCANCODE_SLASH },
-            { "F12", SDLK_F12, SDL_SCANCODE_F12 }, { "W", SDLK_W, SDL_SCANCODE_W },
+            { "F11", SDLK_F11, SDL_SCANCODE_F11 }, { "F12", SDLK_F12, SDL_SCANCODE_F12 },
+            { "W", SDLK_W, SDL_SCANCODE_W },
             { "AC_BACK", SDLK_AC_BACK, SDL_SCANCODE_AC_BACK }
         };
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
@@ -891,6 +910,38 @@ bool player_ui_test_start_synthetic_build(PlayerApp *app,
     app->build_session.is_complete = true;
     player_app_set_view(app, VIEW_BUILDING_PACKAGE);
     return true;
+}
+
+/* The first game builds with no child process, for this PC (kind 0) or for Android (1; 2 when
+   that game is not in the library; 3, 4 or 5 when the build is written, fails or is cancelled
+   while the card is up), and Build on the second game raises the card. */
+static bool player_ui_test_build_running_card(PlayerApp *app, unsigned kind) {
+    if (app->game_count < 2) return false;
+    const GameRecord *game = &app->games[0];
+    PackageBuildSession *build = &app->build_session;
+    package_builder_init_session(build, kind == 2u ? "TEST99999" : game->disc_id,
+                                 game->title_name);
+    if (kind != 2u) snprintf(build->iso_path, sizeof(build->iso_path), "%s", game->iso_path);
+    if (kind != 0u) {
+        PlayerAndroidExport *export_state = &app->android_export;
+        snprintf(export_state->apk_path, sizeof(export_state->apk_path), "synthetic.apk");
+        snprintf(build->android_apk_path, sizeof(build->android_apk_path), "synthetic.apk");
+        snprintf(export_state->disc_id, sizeof(export_state->disc_id), "%s", build->disc_id);
+        snprintf(export_state->iso_path, sizeof(export_state->iso_path), "%s", build->iso_path);
+        export_state->state = PLAYER_ANDROID_EXPORT_BUILDING;
+        export_state->session_generation = build->session_generation;
+    }
+    build->is_building = true;
+    app->selected_game_index = 1;
+    bool started = player_app_start_package_build(app, 1);
+    if (kind >= 3u) {
+        build->is_building = false;
+        build->is_complete = kind == 3u;
+        build->is_failed = kind == 4u;
+        build->is_cancelled = kind == 5u;
+    }
+    return !started && app->active_view == VIEW_ERROR &&
+           strcmp(app->last_error.error_code, "PACKAGE_BUILD_IN_PROGRESS") == 0;
 }
 
 const char *player_ui_test_view_name(PlayerView view) {
@@ -1071,6 +1122,11 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
          strcmp(app->wizard.status_message, invalid_disc_message) == 0) ||
         (app->active_view == VIEW_ERROR &&
          strcmp(app->last_error.message, invalid_disc_message) == 0);
+    /* Whether the title page's model has the line that the game may not start up (#5355). */
+    const bool no_start_note =
+        g_ui_test_next_ui != NULL &&
+        player_ui_nk_test_route(g_ui_test_next_ui) == PLAYER_UI_ROUTE_TITLE &&
+        player_ui_nk_test_no_start_note(g_ui_test_next_ui);
     bool backdrop_shown = false;
     int backdrop_index = g_ui_test_next_ui != NULL
         ? player_ui_nk_test_backdrop(g_ui_test_next_ui, &backdrop_shown) : -1;
@@ -1101,7 +1157,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "developer_mode=%d online_play=%d online_play_server=%s "
            "dev_log_lines=%zu next_primary=%d next_primary_label=%s next_detail=%s "
            "next_preflight=%s next_preflight_code=%s next_preflight_detail=%s "
-           "next_preflight_action=%s next_build_built=%d "
+           "next_preflight_action=%s next_build_built=%d next_build_checking=%d next_build_details=%d "
            "next_at_root=%d next_route=%d "
            "error_title=%s error_badge=%s error_retry=%s error_copied=%d "
            "next_package=%d next_expect=%s launch_pending=%d next_focus=%u "
@@ -1113,7 +1169,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "backdrop=%d backdrop_shown=%d disc_check=%d drop_pending=%zu drop_notice=%s "
            "music=%s game_music=%s inspect_layout=%d script_step=%u presented=%d font_bytes=%zu "
            "online_play_consented=%d cover_art=%d cheats=%d achievements=%d "
-           "news=%d news_count=%zu\n",
+           "news=%d news_count=%zu no_start_note=%d\n",
            frame_number, (unsigned long long)SDL_GetTicks(),
            player_ui_test_view_name(app->active_view),
            app->selected_game_index,
@@ -1178,6 +1234,10 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            next_preflight_action,
            app->active_view == VIEW_BUILDING_PACKAGE && g_ui_test_next_ui != NULL
                ? player_ui_nk_test_build_built(g_ui_test_next_ui) : -1,
+           app->active_view == VIEW_BUILDING_PACKAGE && g_ui_test_next_ui != NULL
+               ? player_ui_nk_test_build_checking(g_ui_test_next_ui) : -1,
+           app->active_view == VIEW_BUILDING_PACKAGE && g_ui_test_next_ui != NULL
+               ? player_ui_nk_test_build_details(g_ui_test_next_ui) : -1,
            g_ui_test_next_ui != NULL ? (player_ui_nk_at_library_root(g_ui_test_next_ui) ? 1 : 0) : -1,
            g_ui_test_next_ui != NULL ? player_ui_nk_test_route(g_ui_test_next_ui) : -1,
            error_title, error_badge, error_retry,
@@ -1209,7 +1269,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            player_app_online_play_consented(&app->settings) ? 1 : 0,
            app->settings.download_cover_art ? 1 : 0, app->settings.cheats ? 1 : 0,
            app->settings.achievements_enabled ? 1 : 0, app->settings.online_news ? 1 : 0,
-           app->news_feed.count);
+           app->news_feed.count,
+           no_start_note ? 1 : 0);
 
     /* RetroAchievements (#1316): its status line each time it changes, in hex so every byte
        reads back exactly. A UI regression run refuses the feature's actions unless
@@ -1218,12 +1279,15 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
     if (strcmp(last_achievements_status, app->achievements_status) != 0) {
         snprintf(last_achievements_status, sizeof(last_achievements_status), "%s",
                  app->achievements_status);
-        printf("[PLAYER_UI_TEST] achievements frame=%d enabled=%d status_hex=", frame_number,
-               app->settings.achievements_enabled ? 1 : 0);
-        for (size_t i = 0; app->achievements_status[i] != '\0'; i++) {
-            printf("%02x", (unsigned)(unsigned char)app->achievements_status[i]);
+        /* One call for the whole line: the request's own thread prints its line meanwhile, and
+           between two pieces it cut the status short or off (#5518). */
+        char status_hex[2u * sizeof(app->achievements_status) + 1u] = "";
+        for (size_t i = 0; last_achievements_status[i] != '\0'; i++) {
+            snprintf(status_hex + 2u * i, 3u, "%02x",
+                     (unsigned)(unsigned char)last_achievements_status[i]);
         }
-        printf("\n");
+        printf("[PLAYER_UI_TEST] achievements frame=%d enabled=%d status_hex=%s\n", frame_number,
+               app->settings.achievements_enabled ? 1 : 0, status_hex);
     }
 
     if (g_ui_test_next_ui != NULL) {
@@ -2246,6 +2310,21 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE) {
             player_ui_test_push_modal_expose(window);
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_CARD_BUILD) {
+            /* A new running build on its card, for this PC or for Android (whose card "Back
+               to build" opens). Only the session is supplied, with one line of output. */
+            static const char line[] = "{\"stage\":\"compile\",\"status\":\"START\","
+                                       "\"message\":\"Compiling the translated code\"}";
+            PackageProgressEvent step;
+            package_builder_init_session(&app->build_session, "TEST80002", "Synthetic next build");
+            if (scripted_event.user.windowID != 0)
+                SDL_strlcpy(app->build_session.android_apk_path, "nakagawa.apk",
+                            sizeof(app->build_session.android_apk_path));
+            app->build_session.is_building = true;
+            if (package_builder_parse_progress_line(line, sizeof(line) - 1u, &step))
+                package_builder_apply_event(&app->build_session, &step);
+            player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD) {
             /* A background build leaves the ready Authentic title on screen.
                Only supply the build session. The adapter chooses the action. */
@@ -2304,6 +2383,14 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 *running = false;
             }
             player_ui_test_package_gate_release();
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD) {
+            if (!player_ui_test_build_running_card(app, scripted_event.user.windowID)) {
+                fprintf(stderr, "[PLAYER_UI_TEST] the Build already running card did not open\n");
+                t->failed = true;
+                t->quit_queued = true;
+                *running = false;
+            }
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_START_SYNTHETIC_BUILD) {
             bool started = player_ui_test_start_synthetic_build(
@@ -2723,12 +2810,36 @@ static void player_ui_test_report_queue_text(const PlayerApp *app) {
     fflush(stdout);
 }
 
+/* #5343: the text the quit question drew, so a run can read its running-game warning. */
+static void player_ui_test_report_leave_text(void) {
+    static uint64_t last_hash;
+    static bool drawn;
+    uint64_t hash;
+    if (g_ui_test_next_ui == NULL ||
+        player_ui_nk_test_route(g_ui_test_next_ui) != PLAYER_UI_ROUTE_LEAVE) {
+        last_hash = 0u;
+        drawn = false;
+        return;
+    }
+    /* The screen it opened from drew the frame the route changed on. */
+    if (!drawn) {
+        drawn = true;
+        return;
+    }
+    const char *text = player_ui_test_drawn_text(&hash);
+    if (hash == last_hash) return;
+    last_hash = hash;
+    printf("[PLAYER_UI_TEST] leave_text text=%s\n", text);
+    fflush(stdout);
+}
+
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
                               bool running, const char *invalid_disc_message) {
     if (t->mode) {
         player_ui_test_report_update_text(app);
         player_ui_test_report_about_text();
         player_ui_test_report_queue_text(app);
+        player_ui_test_report_leave_text();
         t->frame++;
         player_ui_test_report_list_order(app);
         uint64_t validations = player_app_ui_test_validation_calls();

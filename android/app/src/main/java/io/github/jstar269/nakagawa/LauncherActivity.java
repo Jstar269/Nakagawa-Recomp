@@ -624,6 +624,7 @@ public class LauncherActivity extends SDLActivity {
         synchronized (sWaitLock) {
             sClosing = false;
         }
+        NakagawaHost.holdHandheldLandscape(this);
         NakagawaHost.prepare(this);
         File inbox = new File(getNoBackupFilesDir(), "save-import");
         mSaveInbox = inbox;
@@ -732,6 +733,12 @@ public class LauncherActivity extends SDLActivity {
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (mUnpackPanel != null && mUnpackPanel.key(event)) return true;
         return super.dispatchKeyEvent(event);
+    }
+
+    /** SDL asks for every rotation for the player's window; a handheld held one way up keeps its own. */
+    @Override
+    public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        if (!NakagawaHost.holdHandheldLandscape(this)) super.setOrientationBis(w, h, resizable, hint);
     }
 
     /** SDL's surface, without its accelerometer request on a device that has none. */

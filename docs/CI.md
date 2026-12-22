@@ -197,10 +197,9 @@ The jobs:
   own command (`python -m tools.nk_core.prereq_fetcher --bundle-dest`, as in
   [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md)), from an Actions cache of the downloaded archives
   keyed by `assets/prereq_manifest.json`; staging checks each archive's pinned size and SHA-256
-  before use. A cache miss downloads about 290 MB: the binaries from `repo.msys2.org` and
-  `www.python.org`, and the sources whose licence files the bundle copies from `repo.msys2.org`,
-  `github.com` (whose downloads redirect to `release-assets.githubusercontent.com` or
-  `codeload.github.com`), `sourceware.org` and `www.bytereef.org`. It then runs
+  before use. A cache miss downloads about 330 MB: the binaries from `repo.msys2.org` and
+  `www.python.org`, and the sources whose licence files the bundle copies from `www.python.org`,
+  `repo.msys2.org` and `github.com` (whose downloads redirect to `codeload.github.com`). It then runs
   `TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs`
   (`tools/test_player_package_route.py`) with `NK_RELEASE_PREREQS_REQUIRED=1`: `bin/`, `source/` and
   that `prereqs/` side by side, checked first by `release_layout_problems`, and the player's BUILD
@@ -512,6 +511,13 @@ Clang/libFuzzer build is defined by `.clusterfuzzlite/Dockerfile` and
 `.clusterfuzzlite/build.sh`. AddressSanitizer code-change fuzzing is capped
 at 60 seconds with a 4 KiB maximum input. The target does not use title files,
 retail inputs, or hardware.
+
+A hang fails the check in minutes: `Build fuzzers` (normally about one minute) stops at 6
+minutes, the fuzzing step (a little over five minutes on the nightly run) at 8, and the whole job
+at 16. The build sets the action's `keep-unaffected-fuzz-targets` input. Without it, a pull request
+run searches the repository's artifacts for a coverage report to decide which fuzz targets to
+drop, and that search hung for up to 19 minutes (#5444). The project uploads no coverage report
+and has one target, so the search had nothing to decide.
 
 ### Project website (GitHub Pages)
 
