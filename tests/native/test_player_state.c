@@ -30927,7 +30927,7 @@ static void test_memstick_refusal_cards(const char *self) {
         const ErrorState *card = &app->last_error;
         assert(app->active_view == VIEW_ERROR && !app->is_game_running);
         assert(strcmp(card->error_code, "HOMEBREW_FOLDER_TAKEN") == 0);
-        assert(strcmp(card->title, "This homebrew's folder can't be used") == 0);
+        assert(strcmp(card->title, "Can't use this homebrew folder") == 0);
         assert(strcmp(card->boundary_text, "HOMEBREW_FOLDER_TAKEN: PSP/GAME/MYHB") == 0);
         assert(card->return_view == VIEW_LIBRARY && card->retry == PLAYER_ERROR_RETRY_NONE);
     }

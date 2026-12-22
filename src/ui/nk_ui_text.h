@@ -115,7 +115,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ERROR_WINDOW_UNAVAILABLE_TITLE "Game window couldn't open"
 #define NK_UI_EN_ERROR_WINDOW_UNAVAILABLE_MESSAGE "Nakagawa couldn't open a window for the game, so it didn't start. Check that a display is connected and your graphics driver supports Vulkan, then select Restart game."
 #define NK_UI_EN_ERROR_WINDOW_UNAVAILABLE_REASON_FORMAT "Stopped at %s: no game window could be opened."
-#define NK_UI_EN_ERROR_HOMEBREW_FOLDER_TAKEN_TITLE "This homebrew's folder can't be used"
+#define NK_UI_EN_ERROR_HOMEBREW_FOLDER_TAKEN_TITLE "Can't use this homebrew folder"
 #define NK_UI_EN_ERROR_HOMEBREW_FOLDER_TAKEN_MESSAGE "The Memory Stick already has a folder with this name from another program, so this game wasn't started. Nothing was changed."
 #define NK_UI_EN_ERROR_SAVES_NOT_MOVED_TITLE "Your saves could not be moved"
 #define NK_UI_EN_ERROR_SAVES_NOT_MOVED_MESSAGE "The game wasn't started: its saves on the shared Memory Stick couldn't be made ready. Keep the saves folder as it is. Use Copy details if you need help."
