@@ -1152,6 +1152,43 @@ static int create_swapchain(void) {
  * window. A VkSurfaceKHR made on the old window can present nothing more, so it is replaced, not
  * treated as a lost renderer; the device and everything made on it stay. */
 
+/* The platform window a VkSurfaceKHR is made from, as SDL holds it now: on Android the
+ * ANativeWindow in SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, which SDL releases on the Java UI
+ * thread when the surface is destroyed, with no lock the presenter can take; NULL elsewhere. The
+ * surface selftest stands in its own windows (s_surface_window_fn, NULL in production).
+ * s_surf_window is the window s_surf was made from, NULL when that is not known. */
+static void *(*s_surface_window_fn)(void) = NULL;
+static void *s_surf_window = NULL;
+
+static void *surface_native_window(void) {
+    if (s_surface_window_fn) return s_surface_window_fn();
+#ifdef SDL_PLATFORM_ANDROID
+    return SDL_GetPointerProperty(SDL_GetWindowProperties(s_win),
+                                  SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+#else
+    return NULL;
+#endif
+}
+
+/* Makes a VkSurfaceKHR from the window and records the window it was made from (#5089). A
+ * surface holds its window: vkCreateAndroidSurfaceKHR takes a reference to the ANativeWindow and
+ * vkDestroySurfaceKHR gives it back (VK_KHR_android_surface), so the recorded window stays valid
+ * while the surface lives, whatever SDL does with its own reference. SDL reads the window inside
+ * SDL_Vulkan_CreateSurface, so it is the window read both before and after the call; when the two
+ * reads differ, the window the surface was made from is not known and none is recorded. */
+static bool create_window_surface(VkSurfaceKHR *out) {
+    void *const before = surface_native_window();
+    const bool created = SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, out);
+    void *const after = surface_native_window();
+    s_surf_window = created && before && before == after ? before : NULL;
+    return created;
+}
+
+/* The window the Android frame-rate request goes to (#4815): the one the live surface was made
+ * from, which that surface keeps alive, never the window SDL holds now, which SDL can release
+ * between the read and the call (#5089). NULL while no surface holds a known window. */
+static void *frame_rate_window(void) { return s_surf != VK_NULL_HANDLE ? s_surf_window : NULL; }
+
 /* 1 while the platform has no window surface to make a VkSurfaceKHR from. */
 static int window_surface_absent(void) {
     if (s_app_background || s_no_window_surface_fault) return 1;
@@ -1195,13 +1232,14 @@ static int replace_surface(void) {
         vkDestroySurfaceKHR(s_inst, s_surf, NULL);
         s_surf = VK_NULL_HANDLE;
     }
+    s_surf_window = NULL;
     VkSurfaceKHR made = VK_NULL_HANDLE;
     bool created;
     if (s_surface_create_fault) {
         s_surface_create_fault = 0;
         created = SDL_SetError("surface creation failed (selftest fault)");
     } else {
-        created = SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, &made);
+        created = create_window_surface(&made);
     }
     if (!created) {
         if (window_surface_gone()) return 0;   /* gone again before it could be made */
@@ -2014,7 +2052,7 @@ int sdl3vk_init(const char *title) {
                 "sdl3vk: could not create the validation messenger\n");
     }
 
-    INIT_OK(SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, &s_surf),
+    INIT_OK(create_window_surface(&s_surf),
             "sdl3vk: SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError());
 
     /* Physical device: among the first 16 the instance lists, those with a graphics queue that
@@ -4528,9 +4566,10 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
  * Frame rate. The window asked for none, so a 120 Hz panel ran a 60 Hz override and frames landed
  * on 16.7 ms steps. ANativeWindow_setFrameRate (Android 11, API 30) tells the system the rate the
  * title shows pictures at, with FIXED_SOURCE compatibility: ace_display_rate_hz of the Ace
- * detector's class (59.94 Hz when there is none, which is every title with Ace off). It is sent
- * again when the rate changes and when the window changes (the surface replacement of #360 gives
- * SDL a new ANativeWindow). SDL 3.4.22 has no call for it, so it is the NDK's, found at run time
+ * detector's class (59.94 Hz when there is none, which is every title with Ace off). It goes
+ * only to the window the live surface was made from, which that surface keeps alive
+ * (frame_rate_window, #5089), and is sent again when the rate changes and when a new surface
+ * replaces the old one (#360). SDL 3.4.22 has no call for it, so it is the NDK's, found at run time
  * because a title library links for API 29. A zero return means the system took the request, not that
  * the display switched: dumpsys shows the mode.
  *
@@ -4580,8 +4619,7 @@ static float android_title_rate_hz(void) {
 
 static void android_send_frame_rate(void) {
     float hz = android_title_rate_hz();
-    ANativeWindow *window = (ANativeWindow *)SDL_GetPointerProperty(
-        SDL_GetWindowProperties(s_win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+    ANativeWindow *window = (ANativeWindow *)frame_rate_window();
     if (!window) return;
     if (window == s_adr.window && s_surface_gen == s_adr.surface_gen && hz == s_adr.hz) return;
     if (!s_adr.rate_tried) {
@@ -6464,6 +6502,7 @@ static void shutdown_on_this_stack(void *unused) {
     s_interlock_asked = false;
     if (s_surf)        vkDestroySurfaceKHR(s_inst, s_surf, NULL);
     s_surf = VK_NULL_HANDLE;
+    s_surf_window = NULL;
     if (s_validation_msgr && s_validation_destroy) {
         s_validation_destroy(s_inst, s_validation_msgr, NULL);
         s_validation_msgr = VK_NULL_HANDLE;
