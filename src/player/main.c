@@ -4051,7 +4051,8 @@ static bool player_package_status_start_next(
         strcmp(build_check_disc_id, job->game.disc_id) == 0 &&
         build_check_session_generation != 0 &&
         app->build_session.session_generation == build_check_session_generation) {
-        job->build_session_generation = build_check_session_generation;
+        /* Only the card the build was made for, not another image of its disc ID. */
+        job->build_session_generation = player_app_build_check_generation(app, index);
     }
     player_ui_test_catalog_begin(&job->catalog_test);
     snprintf(job->runtime_root, sizeof(job->runtime_root), "%s",
@@ -4145,17 +4146,19 @@ static void player_package_status_finish(PlayerApp *app,
         player_app_runtime_package_worker_start_failed_clear(app, &job->game);
     }
     /* The build may be for a different package than PLAY. Settle that
-       exact session without publishing its result to the selected card. */
-    if (current_index < 0 && build_check_pending && *build_check_pending &&
+       exact session without publishing its result to the selected card. A build whose
+       game has gone is the queue step's to retire (#4485). */
+    int build_card = player_app_build_check_card(app);
+    if (build_card >= 0 && build_card != current_index &&
+        build_check_pending && *build_check_pending &&
         build_check_cache_generation && job->build_session_generation &&
         job->build_session_generation == app->rebuild_queue.build_generation &&
         player_app_rebuild_queue_owns_build(app)) {
-        int index = player_app_find_built_game(app, job->game.disc_id, job->game.iso_path);
         *build_check_pending = false;
         *build_check_cache_generation = 0;
-        player_app_rebuild_queue_build_checked(app, index >= 0 &&
-            job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available);
-        if (index >= 0) player_package_status_queue_game(app, index, true, requested, force_requested);
+        player_app_rebuild_queue_build_checked(app, job->status == NK_RUNTIME_PACKAGE_OK &&
+                                                    job->runtime_available);
+        player_package_status_queue_game(app, build_card, true, requested, force_requested);
     }
     if (current_index >= 0 && cache_generation_matches) {
         if (job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available) {
@@ -4193,7 +4196,8 @@ static void player_package_status_finish(PlayerApp *app,
 
     /* The finished job owns the build's outcome only when it is still the same
        disc: a library edit between the build and its check can move the entry,
-       and the index it had then is not an identity. */
+       and the index it had then is not an identity. Nor is the package: another
+       image of the disc can name the same one (#4485). */
     bool handles_build = build_check_pending && *build_check_pending &&
                          current_index >= 0 && build_check_disc_id &&
                          strcmp(build_check_disc_id, job->game.disc_id) == 0 &&
@@ -4201,7 +4205,7 @@ static void player_package_status_finish(PlayerApp *app,
                          *build_check_session_generation != 0 &&
                          job->build_session_generation ==
                              *build_check_session_generation &&
-                         app->build_session.session_generation ==
+                         player_app_build_check_generation(app, current_index) ==
                              *build_check_session_generation;
     /* The ordinary cache update above still describes the package on disk.
        Only a successful build may take the result as its own. */
@@ -9986,9 +9990,6 @@ static void player_frame_requests(PlayerRun *run) {
                                            &run->build_check_session_generation,
                                            &build_game_index)) {
         if (build_game_index >= 0 && build_game_index < app->game_count) {
-            /* The build may have bound the executable this entry was
-               saved without; the check validates against that one. */
-            (void)player_app_adopt_profile_executable(app, build_game_index);
             run->build_check_cache_generation =
                 app->runtime_package_cache_generation;
             run->build_check_pending = true;
@@ -9998,10 +9999,8 @@ static void player_frame_requests(PlayerRun *run) {
                 run->package_status_force_requested);
         } else {
             run->build_check_cache_generation = 0;
-            if (player_app_rebuild_queue_owns_build(app)) {
-                /* Its title left the library during the rebuild. */
-                player_app_rebuild_queue_build_checked(app, false);
-            } else {
+            /* The queue's own build: the queue step below retires it (#4485). */
+            if (!player_app_rebuild_queue_owns_build(app)) {
                 player_app_set_build_error(
                     app, "package",
                     "Package completed without its library title.",
