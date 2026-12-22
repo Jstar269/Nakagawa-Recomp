@@ -1930,6 +1930,12 @@ them to the audit's own patterns, so renaming a field in C fails a test instead 
 and the HLE selftest's `test_audio_drift_window_reports_the_pacing_value` covers the window the
 runtime's own line prints.
 
+The log names the device the sound plays on when the output opens,
+`audio: playing on "NAME" (the system's default output)`, and again when the system moves the
+output to another device, as it can when a controller with a speaker is plugged in:
+`audio: the system's default output changed: now playing on "NEW" (was "OLD")`. The name is read
+again after each second of audio the device plays.
+
 The seconds before the guest owns its first frame are the runtime's own index
 scan: they are excluded from `presenting` and never counted as a stall.
 

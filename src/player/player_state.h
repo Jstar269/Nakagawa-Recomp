@@ -1369,6 +1369,11 @@ struct PlayerApp {
     /* Local play's last notice (what changed and when it applies), shown as the Local play
        row's sentence on Online and developer; empty when none. */
     char local_play_notice[256];
+    /* Local play and the host (#5103): TURN ON asks the host for what Local play's sockets
+       need (main.c takes the ask, player_host_ask_local_network), and main.c keeps
+       local_network_refused as the host says, while Local play is on. */
+    bool local_network_ask;
+    bool local_network_refused;
     uint64_t launch_time_ms;
     uint64_t boot_event_read_offset;
     /* A named boundary before first_frame, while the title process can still be alive. */
@@ -2023,6 +2028,9 @@ void player_app_set_view(PlayerApp *app, PlayerView view);
 void player_app_set_error(PlayerApp *app, const char *code, const char *title, const char *msg, const char *recovery_label, PlayerView return_view);
 void player_app_set_pick_again_error(PlayerApp *app, const char *code, const char *title,
                                      const char *message, PlayerView return_view);
+/* The error card's recovery button: back to its return view, opening the disc picker only for a
+   card that still asks to pick again; a failed build tools download retries instead. */
+void player_app_error_recover(PlayerApp *app);
 /* player_app_set_error, plus the technical text a plain card keeps in its
    details box and in Copy details (a tool's own error line, a path). */
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
@@ -2601,10 +2609,9 @@ const char *player_ssaa_sentence(int value, int render_scale);
 /* A title that launches its enhanced 60 FPS build (GameRecord.enhancement_package_id set) calls
  * this with logic_60 true. An Enhanced or Ace launch then runs as Ace with its 60 FPS game logic
  * (the session flag on a title on Enhanced included), and smooth motion is off for it whatever
- * the settings say. The two may be stacked by contract (docs/ENHANCEMENT_CONTRACT.md section
- * 10.5), but this build's smooth motion interpolates only a 30 Hz source (section 10.6); the item
- * that adds interpolation above 30 Hz removes this limit. The other parts are untouched, and an
- * Authentic resolution stays off. */
+ * the settings say (docs/ENHANCEMENT_CONTRACT.md section 10.5): this build's smooth motion
+ * interpolates only a 30 Hz source (section 10.6), and the item that interpolates a 60 Hz one is
+ * #5196. The other parts are untouched, and an Authentic resolution stays off. */
 void player_play_apply_logic_60(PlayerPlayResolved *play, bool logic_60);
 /* The resolved Ace line for a session: "off", or "v1;tier=enhanced;af=16;text=on;readout=off;
  * notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off" (tier=ace for Ace; smooth=match is never written).
@@ -3534,6 +3541,31 @@ bool player_app_build_check_outstanding(const PlayerApp *app);
 /* The library entry whose outstanding check must still reach a worker, or -1. A launcher that
    rebuilds its check requests asks for this entry again, off screen or not. */
 int player_app_build_check_card(const PlayerApp *app);
+/* The launcher's package checks (main.c): requested[] holds the titles queued for a check and
+   force_requested[] those that go even while off screen (after a build or a staging).
+   Queues one title, unless its worker failed to start and the retry is not due (now_ms) or its
+   last check failed; force queues it regardless. */
+void player_app_package_status_queue_game(PlayerApp *app, int game_index, bool force,
+                                          uint64_t now_ms, bool requested[MAX_LIBRARY_GAMES],
+                                          bool force_requested[MAX_LIBRARY_GAMES]);
+/* The next queued title to check, or -1: the selected one, then those of `shown` (the titles the
+   launcher draws, when shown_only), then any forced one. A title off screen waits until it is
+   shown: a full check hashes the disc's executable and modules, and checking every title of a
+   large library at every start read every disc. With shown_only false any queued title goes, in
+   library order. */
+int player_app_package_status_pick(const PlayerApp *app, bool shown_only, const int *shown,
+                                   size_t shown_count,
+                                   const bool requested[MAX_LIBRARY_GAMES],
+                                   const bool force_requested[MAX_LIBRARY_GAMES]);
+/* The package cache changed: every request is cleared and, with queue_all, each title queued
+   again. A post-build check still outstanding (player_app_build_check_card) is queued forced
+   once more, unless the running check is already the one for that build
+   (running_check_generation, 0 with none running). */
+void player_app_package_status_requests_rebuild(PlayerApp *app, bool queue_all,
+                                                uint64_t running_check_generation,
+                                                uint64_t now_ms,
+                                                bool requested[MAX_LIBRARY_GAMES],
+                                                bool force_requested[MAX_LIBRARY_GAMES]);
 /* The package check of the finished build session has reported, whatever it found. */
 void player_app_build_check_reported(PlayerApp *app);
 /* Per-build consent and progress state. Consent is never persisted. */
@@ -3770,6 +3802,11 @@ bool player_app_local_play_card_host(PlayerApp *app);
 bool player_app_local_play_turn_on(PlayerApp *app);
 /* Whether a game launched now uses Local play: on, with consent for the address. */
 bool player_app_local_play_consented(const PlayerSettings *settings);
+/* Whether TURN ON asked the host for Local play's network since the last call; clears the ask. */
+bool player_app_take_local_network_ask(PlayerApp *app);
+/* The sentence Local play's row shows while it is on and the host refuses its network
+   (local_network_refused), else NULL. */
+const char *player_app_local_play_blocked_text(const PlayerApp *app);
 /* The wizard's options step: skipping keeps both switches off. */
 void player_app_wizard_skip_options(PlayerApp *app);
 

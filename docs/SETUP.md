@@ -622,10 +622,12 @@ player and your own game.
 ## Linux headless showcase
 
 Linux can build and run the two source-owned showcase packages through the runtime.
-The route needs GCC, GNU Make, Python 3.15 (3.14 is also accepted), CMake, Ninja, `libvulkan-dev`, SDL3 3.4.22,
-and PSPDEV v20261101 installed at `/usr/local/pspdev`. CI builds SDL3 from its pinned
-3.4.22 release commit and verifies the PSPDEV archive against
-[`pspdev.lock.json`](../assets/upstream/pspdev.lock.json).
+The route builds with Make. It needs GCC, GNU Make, `pkg-config`, Python 3.15 (3.14 is also accepted),
+`libvulkan-dev`, an SDL3 development install, and PSPDEV v20261101 installed at `/usr/local/pspdev`.
+Make uses the SDL3 it finds through `pkg-config` or under `/usr`. CI pins SDL3 3.4.22 and builds it from
+its pinned release commit, as [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md) shows. That source build, and
+the CMake Linux build there, are what need CMake and Ninja; the showcase route itself runs neither. CI
+verifies the PSPDEV archive against [`pspdev.lock.json`](../assets/upstream/pspdev.lock.json).
 
 Run the showcase from the repository root:
 
@@ -646,7 +648,8 @@ Experimental and not a release: the release asset contract refuses its name, and
 still the only player release ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
 
 Build it on a Linux checkout with the pinned SDL3 3.4.22 and SDL3_ttf 3.2.2 built as in
-[`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md):
+[`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md), and `objdump` from binutils (on Debian and Ubuntu,
+`build-essential` installs it). Without `objdump` the build stops with `LINUX_PORTABLE_OBJDUMP_MISSING`.
 
 ```bash
 make CC=gcc linux-portable   # writes build/linux-portable/nakagawa-recomp-portable-<commit>-linux-x64.tar.gz
@@ -685,10 +688,13 @@ the player's headless checks in a temporary data folder: `--version`, `--help` a
 `--screenshot` of the launcher page, which loads the bundled SDL3, SDL3_ttf and fonts. It prints
 `LINUX_PORTABLE_SELFTEST: PASS` when all three pass.
 
-The archive needs the glibc of the system it was built on or newer: one built on Ubuntu 24.04 needs
-glibc 2.38 and is refused on Ubuntu 22.04 (glibc 2.35). Build on an older distribution to reach older
-systems. Building a game for this PC still uses the system's build tools; the route without a
-compiler is [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057). No Steam Deck and no
+The archive's glibc minimum comes from its bundled programs, not from the build system's glibc. When
+`tools/linux_portable.py` writes the archive, it reads each bundled ELF file's version references with
+`objdump -p` and takes the newest `GLIBC_` version any of them needs. The launcher refuses an older glibc with
+`LINUX_PORTABLE_GLIBC_TOO_OLD` and names that version. It can be older than the build system's glibc:
+one built on Ubuntu 24.04 (glibc 2.39) needs glibc 2.38 and is refused on Ubuntu 22.04 (glibc 2.35).
+Build on an older distribution to reach older systems. Building a game for this PC still uses the
+system's build tools; the route without a compiler is [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057). No Steam Deck and no
 game disc has been tried with the archive. `tools/test_linux_portable.py` checks the archive and the
 launcher; its module docstring names the switch that also runs `make linux-portable` and checks every
 `ldd` need against `bin/` and the host libraries (`host_library_patterns` in
@@ -966,7 +972,7 @@ Git history.
 ### Per-title decrypted input folder (standalone player and CLI)
 
 For the standalone player (`nakagawa_player.exe`) and `tools/nk_cli.py`:
-When an imported ISO contains an encrypted executable (`EBOOT.BIN`), the player's disc check decrypts it and the disc's encrypted modules into a per-title folder under the per-user data directory, and `nk_cli inspect` and `nk_cli build-package` read them from there (those two decrypt nothing themselves). `nk_cli bringup --decrypt-with-disc-check` runs the same disc check first, with the same engine and the same refusals, into that folder of the data folder the bring-up builds into; a file the check refuses is named and stays encrypted:
+When an imported ISO contains an encrypted executable (`EBOOT.BIN`), the player's disc check decrypts it and the disc's encrypted modules into a per-title folder under the per-user data directory. `nk_cli inspect`, `nk_cli build-package` and `nk_cli bringup` run the same disc check first, by default, with the same engine and the same refusals, into that folder of the data folder the run uses ([#5127](https://github.com/Jstar269/Nakagawa-Recomp/issues/5127)). A plain copy already there, one you placed yourself included, is used and never overwritten. A file the check refuses is named and stays encrypted. `bringup --decrypt-with-disc-check` is still accepted for v0.1.x and does nothing more:
 
 ```text
 <user data>/titles/<DISC_ID>/decrypted/
@@ -1001,6 +1007,10 @@ A PSN release of a UMD game (an `EBOOT.PBP` whose `DATA.PSAR` is an NPUMDIMG dis
 For PGD-protected files on the disc image you added, the game supplies a 16-byte key at run time. Nakagawa checks both header MACs and decrypts the requested blocks in memory, on your device. It writes no decrypted file. The reader (`src/rt/pgd.c`) is in every runtime build and runs by itself whenever a game asks for PGD data: there is no setting ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)). It follows PPSSPP and has not been compared with a PSP. A file it can't open stops by name, and console-bound PGD is unsupported.
 
 PSP-EDAT data files (`.EDAT`, a file that starts with `\0PSPEDAT`) are decrypted the same way: in memory, on your device, when the game asks with `sceNpDrmEdataSetupKey`, and with no setting ([#5124](https://github.com/Jstar269/Nakagawa-Recomp/issues/5124)). PSN add-on content and some PSN releases keep their data in this form. The file can be on the disc image you added or in the game's Memory Stick folder, opened read-only. The EDAT header is followed by a PGD, and its key comes from the file itself, so no key file and no setting are involved and no new key value was added to the built-in tables. Nakagawa writes no decrypted file. These stop by name instead: an EDAT that wraps no PGD data, such as an NPDRM module (`EDATA_NOT_DATA`); one bound to the console that bought it (`EDATA_CONTEXT_REQUIRED`, [#5126](https://github.com/Jstar269/Nakagawa-Recomp/issues/5126)); a damaged or cut-short header (`EDATA_MAC_MISMATCH`, `EDATA_HEADER_INVALID`, `EDATA_TRUNCATED`); and a file from anywhere else, or a Memory Stick file open for writing (`EDATA_SOURCE_UNSUPPORTED`). A file without the EDAT header is left as it is. This follows PPSSPP and has not been compared with a PSP.
+
+A homebrew `EBOOT.PBP` whose program (`DATA.PSP`) is encrypted, as signed homebrew's is, goes through the same boundary ([#5125](https://github.com/Jstar269/nakagawa-recomp/issues/5125)). When you pick it, the player hands the program to the boundary as a package's bytes, with the built-in game tables, so the refusals above for a loose file or a package (by form, by tag and by the VSH attribute) come before any key is read. The program that comes out must be a user-mode PSP ELF32/MIPS program that passes the layout check a decrypted `EBOOT.BIN` passes; that copy is checked and dropped, never written. The private disc image keeps the package's own encrypted program as its `EBOOT.BIN`, and the disc check decrypts it from there into `<user data>/titles/<key>/decrypted/`, as it does a disc's. A program that can't be decrypted stops with the result's code (`KEY_REQUIRED`, `MALFORMED_INPUT`, `INTEGRITY_FAILURE`, `FIRMWARE_OUT_OF_SCOPE`, `VALIDATION_FAILURE` and the others above), a kernel-mode one as `HOMEBREW_KERNEL_MODE_UNSUPPORTED`, and nothing is written. A package whose program is encrypted and whose `DATA.PSAR` holds data that is not an NPUMDIMG image stops as `PBP_PACKAGE_UNSUPPORTED` before any key is read: the image would hold the program without that data. Signed homebrew has an empty `DATA.PSAR`.
+
+An NPUMDIMG image whose block table marks a block as made by a packaging tool, not the PlayStation Store, stays refused as `UNSUPPORTED_SCHEME`, and the message says so. PPSSPP fails such a block, except a last one, which it takes as read without reading it, and no public reference says what a marked block holds, so converting it would guess at the game's bytes. Such a package is made from a disc image: add that image instead.
 
 ### Your own firmware
 
@@ -1041,6 +1051,42 @@ The result gives the number of valid fonts found. Missing fonts use the usual fa
 See [failure codes](FAILURE_CODES.md#decrypt) for refusals. Under [the firmware rule](../AGENTS.md#5-private-and-public-boundaries)
 the importer downloads and uploads nothing, uses no console-specific values, runs no firmware and writes nothing
 to a PSP.
+
+### Console-bound content (your PSP's Fuse ID)
+
+Some protected game data is tied to the PSP that bought or installed it
+([#5126](https://github.com/Jstar269/nakagawa-recomp/issues/5126)). Its DRM, the DRM BB MAC and cipher of type 2,
+uses a key the PSP derives from its own Fuse ID, a value each console carries. Nakagawa never uses a default Fuse ID
+and never guesses one. It decrypts such data only with the Fuse ID of your own PSP, which only you can supply.
+
+**Not used in play yet.** In this version the decryption engine can use your Fuse ID, and its tests run with made-up
+values only. The readers that open console-bound files while a game runs, PGD and PSP-EDAT, don't read it yet, so
+console-bound PGD is still unsupported in play. A later change connects them.
+
+Your Fuse ID goes in one file, `<user data>/keys/console_fuse_id.json`, which you write yourself:
+
+```json
+{"format": "nakagawa-psp-keystore-1", "entries": {"console.fuse_id": "<your Fuse ID>"}}
+```
+
+Write the Fuse ID as 16 hexadecimal digits, without `0x`, the way a system-information program on your PSP shows
+it. The file holds this one entry. If it holds any other entry, a value of another length, or anything that is not a
+hexadecimal digit, the whole file is refused and nothing in it is used. The refusal never repeats what the file
+holds. Without the file, console-bound data stops as `CONTEXT_REQUIRED`, and the message says that this file is what
+it needs.
+
+What happens to the value:
+
+- It stays on your device, in that file. Nakagawa never writes it anywhere else and never commits, packages,
+  exports, uploads or sends it.
+- Logs, messages and **Copy details** text never show it. They say only whether one is there.
+- Problem reports skip the `keys` folder and every file whose name mentions a Fuse ID.
+- Delete the file to remove it. Keep it private to your user account, like the rest of the data folder.
+
+The built-in tables in `src/core/nk_psp_builtin_keys.c` carry the two values this needs besides your Fuse ID, both
+also carried by PPSSPP 2.0: KIRK's per-console seed key (`kirk.cmd16.key`) and keyvault row `0x3A`. They hold no
+console's value. The type-3 DRM BB patch tag, the SPRX decrypt-mode pad and the KIRK command-2 results stay left out
+([`src/core/PROVENANCE.md`](../src/core/PROVENANCE.md)).
 
 ### Compressed disc images
 

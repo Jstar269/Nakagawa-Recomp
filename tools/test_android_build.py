@@ -1112,8 +1112,9 @@ class AndroidAppContractTests(unittest.TestCase):
     def test_the_apk_licence_check_refuses_a_missing_empty_truncated_or_changed_text(self) -> None:
         """apk_licence_problems on a constructed APK passes a complete one and names each defect of
         one text. AndroidApkLicenceTextTests runs the same check on a built APK, only when
-        NK_ANDROID_EXPORT_APK names one (it skips otherwise, and hosted CI does not build one for
-        it); without NK_ANDROID_DEPS_DIR it checks the SDL3_ttf texts present and not empty only."""
+        NK_ANDROID_EXPORT_APK names one (it skips otherwise; hosted CI's android_build job names the
+        APK it builds); without NK_ANDROID_DEPS_DIR it checks the SDL3_ttf texts present and not
+        empty only."""
         unpinned = apk_expected_licence_texts(None)
         # The inventory is the project's root documents and the SDL3_ttf texts, from their own
         # files: nothing the Gradle script stages adds to it or changes its bytes.
@@ -1163,6 +1164,43 @@ class AndroidAppContractTests(unittest.TestCase):
         # A staging that copies CREDITS.md under NOTICE.md's name ships the wrong notice.
         swapped = {**complete, "NOTICE.md": complete["CREDITS.md"]}
         self.assertEqual(apk_licence_problems(apk(swapped), complete), ["NOTICE.md: not the expected text"])
+
+    def test_the_export_route_and_the_apk_licence_check_never_pass_on_nothing_when_required(self) -> None:
+        """#4644, #4977: hosted CI runs both on the APK it builds, with NK_ANDROID_EXPORT_REQUIRED=1, so a
+        lost APK, NDK or SDL3_ttf checkout fails the step instead of reporting NOT_RUN. Without the
+        variable each still reports NOT_RUN and why, as on a PC without an Android toolchain."""
+        route = (AndroidPackageExportRouteTests,
+                 "test_a_pc_build_for_android_writes_the_inbox_and_keeps_the_pc_package")
+        licence = (AndroidApkLicenceTextTests, "test_the_apk_carries_every_licence_text_byte_for_byte")
+        with tempfile.TemporaryDirectory(prefix="nk-android-export-") as scratch:
+            empty = Path(scratch) / "no sdk"
+            empty.mkdir()
+            apk = Path(scratch) / "app-debug.apk"
+            apk.write_bytes(b"")
+            # No NDK anywhere the build looks for one.
+            no_ndk = {"ANDROID_NDK_HOME": "", "ANDROID_NDK_ROOT": "", "ANDROID_HOME": "", "ANDROID_SDK_ROOT": "",
+                      "LOCALAPPDATA": str(empty), "HOME": str(empty)}
+            cases = (
+                (route, {ANDROID_EXPORT_APK: ""}, f"{ANDROID_EXPORT_APK} names no arm64 Nakagawa APK"),
+                (route, {ANDROID_EXPORT_APK: str(apk), **no_ndk}, "ANDROID_NDK_MISSING: "),
+                (licence, {ANDROID_EXPORT_APK: ""}, f"{ANDROID_EXPORT_APK} names no Nakagawa APK"),
+            )
+            for (case_class, name), env, reason in cases:
+                with self.subTest(test=case_class.__name__, reason=reason):
+                    result, _ = _run_alignment_case(case_class, name, {**env, ANDROID_EXPORT_REQUIRED: ""})
+                    self.assertEqual((result.failures, result.errors), ([], []))
+                    self.assertEqual(len(result.skipped), 1)
+                    self.assertTrue(result.skipped[0][1].startswith(f"NOT_RUN: {reason}"), result.skipped[0][1])
+                    result, _ = _run_alignment_case(case_class, name, {**env, ANDROID_EXPORT_REQUIRED: "1"})
+                    self.assertEqual((len(result.failures), result.errors, result.skipped), (1, [], []))
+                    self.assertIn(f"{ANDROID_EXPORT_REQUIRED}=1: {reason}", result.failures[0][1])
+            # Required, the licence check also needs the pinned checkout: without it the SDL3_ttf texts
+            # would be checked present and not empty only. It fails before it reads the APK.
+            result, _ = _run_alignment_case(*licence, {ANDROID_EXPORT_APK: str(apk), ANDROID_DEPS_DIR: "",
+                                                       ANDROID_EXPORT_REQUIRED: "1"})
+            self.assertEqual((len(result.failures), result.errors, result.skipped), (1, [], []))
+            self.assertIn(f"{ANDROID_EXPORT_REQUIRED}=1: {ANDROID_DEPS_DIR} names no pinned SDL3_ttf checkout",
+                          result.failures[0][1])
 
     @staticmethod
     def _sdl_orientation_request(hint: str, resizable: bool) -> str:
@@ -1249,7 +1287,8 @@ class AndroidAppContractTests(unittest.TestCase):
         for manifest in manifests:
             root = ET.parse(manifest).getroot()
             # Include SDK-specific declarations and reject a version cap on INTERNET.
-            permissions = [(node.tag, node.attrib) for node in root if node.tag.startswith("uses-permission")]
+            permissions = [(node.tag, node.attrib) for node in root if node.tag.startswith("uses-permission")
+                           and node.get(ANDROID_NS + "name") not in _PERMISSIONS_5103]
             internet = ("uses-permission", {ANDROID_NS + "name": "android.permission.INTERNET"})
             self.assertEqual(permissions, [internet] if manifest == main else [], manifest)
             app = root.find("application")
@@ -3287,8 +3326,20 @@ class AndroidPackageExportTests(unittest.TestCase):
 
 
 # A local run of the whole export route: the arm64 Nakagawa APK whose libSDL3.so the package
-# links, and the NDK (found as the build finds it). Without them the route reports NOT_RUN.
+# links, and the NDK (found as the build finds it). Without them the route reports NOT_RUN. Hosted
+# CI's android_build job names the APK it built and sets NK_ANDROID_EXPORT_REQUIRED=1 (#4644,
+# #4977), which turns a missing input of this route or of the APK licence check into a failure.
 ANDROID_EXPORT_APK = "NK_ANDROID_EXPORT_APK"
+ANDROID_EXPORT_REQUIRED = "NK_ANDROID_EXPORT_REQUIRED"
+
+
+def _export_not_run(case: unittest.TestCase, reason: str) -> NoReturn:
+    """Report an export route or APK licence check that cannot run: a skip that says NOT_RUN and
+    why, or with NK_ANDROID_EXPORT_REQUIRED=1 a failure, so a required check never passes by
+    checking nothing."""
+    if os.environ.get(ANDROID_EXPORT_REQUIRED) == "1":
+        case.fail(f"{ANDROID_EXPORT_REQUIRED}=1: {reason}")
+    case.skipTest(f"NOT_RUN: {reason}")
 
 
 class AndroidPackageExportRouteTests(unittest.TestCase):
@@ -3299,11 +3350,11 @@ class AndroidPackageExportRouteTests(unittest.TestCase):
 
         apk = os.environ.get(ANDROID_EXPORT_APK)
         if not apk:
-            self.skipTest(f"NOT_RUN: {ANDROID_EXPORT_APK} names no arm64 Nakagawa APK")
+            _export_not_run(self, f"{ANDROID_EXPORT_APK} names no arm64 Nakagawa APK")
         try:
             clang = nk_cli._resolve_android_ndk_clang(None, os.environ)
         except nk_cli.PackageBuildError as exc:
-            self.skipTest(f"NOT_RUN: {exc}")
+            _export_not_run(self, str(exc))
         import test_player_package_route as route  # noqa: PLC0415
 
         temporary = tempfile.TemporaryDirectory(prefix="nk-android-export-route-")
@@ -3383,15 +3434,19 @@ ANDROID_DEPS_DIR = "NK_ANDROID_DEPS_DIR"
 class AndroidApkLicenceTextTests(unittest.TestCase):
     """A built APK carries every licence text, byte for byte (#4541). It runs only when
     NK_ANDROID_EXPORT_APK names an APK built from this checkout (`gradle -p android assembleDebug
-    -Pnk.abis=arm64-v8a`) and skips otherwise; hosted CI does not run it yet. It needs only the
-    APK, so a host without the NDK still runs it. The SDL3_ttf texts are checked byte for byte
-    when NK_ANDROID_DEPS_DIR names the pinned checkout, and present and not empty without it."""
+    -Pnk.abis=arm64-v8a`) and skips otherwise; hosted CI's android_build job runs it on the APK it
+    builds (#4644). It needs only the APK, so a host without the NDK still runs it. The SDL3_ttf
+    texts are checked byte for byte when NK_ANDROID_DEPS_DIR names the pinned checkout, and present
+    and not empty without it; NK_ANDROID_EXPORT_REQUIRED=1 requires that checkout too."""
 
     def test_the_apk_carries_every_licence_text_byte_for_byte(self) -> None:
         apk = os.environ.get(ANDROID_EXPORT_APK)
         if not apk:
-            self.skipTest(f"NOT_RUN: {ANDROID_EXPORT_APK} names no Nakagawa APK")
+            _export_not_run(self, f"{ANDROID_EXPORT_APK} names no Nakagawa APK")
         deps = os.environ.get(ANDROID_DEPS_DIR)
+        if not deps and os.environ.get(ANDROID_EXPORT_REQUIRED) == "1":
+            self.fail(f"{ANDROID_EXPORT_REQUIRED}=1: {ANDROID_DEPS_DIR} names no pinned SDL3_ttf checkout, so its "
+                      "texts would be checked present and not empty only")
         expected = apk_expected_licence_texts(Path(deps) if deps else None)
         self.assertEqual(apk_licence_problems(Path(apk), expected), [])
 
@@ -5619,6 +5674,264 @@ class AndroidBundleWriterTests(unittest.TestCase):
         self.assertFalse(written.exists())
         logged = [call.args[0] for call in reporter.log.call_args_list]
         self.assertTrue(any(line.startswith("ANDROID_FILE_SKIPPED: ") for line in logged))
+
+
+
+# #5103: the permissions a build on the device and Local play need, each beside the code that
+# uses it (AndroidPermissionTests). The online-play test above holds the rest of the manifest.
+_PERMISSIONS_5103 = frozenset({
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+    "android.permission.WAKE_LOCK",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.ACCESS_LOCAL_NETWORK",
+})
+
+_PERMISSION_PROBE = """
+public final class PermissionProbe {
+    static final String NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS";
+    static final String LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK";
+// METHODS
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError(what);
+    }
+
+    public static void main(String[] args) {
+        check(processEnded(null), "no stat line is an exited process");
+        check(processEnded(""), "an empty stat line is an exited process");
+        check(processEnded("garbage"), "a stat line with no command name is an exited process");
+        check(processEnded("4242 (libnk_python.so)"), "a stat line cut after the name");
+        check(!processEnded("4242 (libnk_make.so) S 4100 4242 0 0 -1"), "a sleeping build runs");
+        check(!processEnded("4242 (libnk_clang.so) R 4100"), "a running build runs");
+        check(!processEnded("4242 (odd) Z name) D 4100"), "the state follows the last parenthesis");
+        check(processEnded("4242 (libnk_python.so) Z 4100 4242"), "a zombie has exited");
+        check(processEnded("4242 (a (b) c) X 4100"), "a dead process has exited");
+        check(shownPercent(-7) == -1 && shownPercent(-1) == -1, "no count yet shows no percent");
+        check(shownPercent(0) == 0 && shownPercent(42) == 42, "a percent shows as it is");
+        check(shownPercent(150) == 100, "a percent never passes 100");
+        check(shouldAsk(false, false), "a permission never asked for is asked for");
+        check(!shouldAsk(true, false), "after a second refusal Android shows no prompt: no sentence");
+        check(shouldAsk(true, true), "Android says a reason would help: asked again");
+        check(showsSentence(false, false, false, false), "a first ask shows the sentence");
+        check(!showsSentence(false, false, true, false), "no second sentence while one is on screen");
+        check(!showsSentence(false, true, false, true), "Not now holds even when a reason would help");
+        check(!showsSentence(true, false, false, false), "the old rule still applies");
+        // One build moving from 0 to 100 percent, ending, then a second build: two starts.
+        boolean[] states = { true, true, true, true, false, false, true, true };
+        boolean was = false;
+        int starts = 0;
+        for (boolean running : states) {
+            if (buildStarts(was, running)) starts++;
+            was = running;
+        }
+        check(starts == 2, "each build asks at its start only, not on its percent steps");
+        check(firstAskedOn(NOTIFICATIONS) == 33, "notifications are asked for from Android 13");
+        check(firstAskedOn(LOCAL_NETWORK) == 37, "the home network is asked for from Android 17");
+        System.out.println("PERMISSION_PROBE_OK");
+    }
+}
+"""
+
+
+def _java_method(source: str, signature: str) -> str:
+    """The method whose declaration starts with `signature`, through its closing brace at the
+    same four-space indent."""
+    start = source.index(signature)
+    start = source.rindex("\n", 0, start) + 1
+    end = source.index("\n    }\n", start) + len("\n    }\n")
+    return source[start:end]
+
+
+class AndroidPermissionTests(unittest.TestCase):
+    """#5103: what a build on the device and Local play ask Android for. Each permission is
+    declared beside the code that uses it, asked for only at the moment its feature needs it,
+    with one sentence why, and the feature still works when it is refused. No all-files access,
+    no location, nothing for Wi-Fi scans. Gradle and a device cannot run here: the manifest and
+    the Java are read, and the Java's own decisions run with the host JDK."""
+
+    JAVA = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa"
+    MAIN = ANDROID / "app/src/main/AndroidManifest.xml"
+
+    def _manifest(self) -> ET.Element:
+        return ET.parse(self.MAIN).getroot()
+
+    def _java(self, name: str) -> str:
+        return (self.JAVA / name).read_text(encoding="utf-8")
+
+    def test_each_permission_is_declared_once_and_nothing_broader(self) -> None:
+        root = self._manifest()
+        names = [node.get(ANDROID_NS + "name") for node in root
+                 if node.tag.startswith("uses-permission")]
+        self.assertEqual(len(names), len(set(names)), "a permission is declared twice")
+        self.assertTrue(_PERMISSIONS_5103 <= set(names), sorted(_PERMISSIONS_5103 - set(names)))
+        for node in root:
+            if node.tag.startswith("uses-permission") and node.get(ANDROID_NS + "name") in _PERMISSIONS_5103:
+                self.assertEqual(node.tag, "uses-permission")
+                self.assertEqual(set(node.attrib), {ANDROID_NS + "name"}, "no version cap or flag")
+        refused = {
+            # All-files and old storage access: the file picker needs none.
+            "android.permission.MANAGE_EXTERNAL_STORAGE", "android.permission.READ_EXTERNAL_STORAGE",
+            "android.permission.WRITE_EXTERNAL_STORAGE", "android.permission.READ_MEDIA_IMAGES",
+            # Location, and the Wi-Fi permission that stands in for it: Local play opens sockets
+            # by address and uses no Wi-Fi API, scan, broadcast or multicast.
+            "android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION",
+            "android.permission.ACCESS_BACKGROUND_LOCATION", "android.permission.NEARBY_WIFI_DEVICES",
+            "android.permission.ACCESS_WIFI_STATE", "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+            # A foreground service type with no use here.
+            "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+            "android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING",
+        }
+        for manifest in sorted(ANDROID.glob("app/src/*/AndroidManifest.xml")):
+            text = manifest.read_text(encoding="utf-8")
+            for name in refused:
+                self.assertNotIn(name, text, manifest)
+            self.assertNotIn("requestLegacyExternalStorage", text, manifest)
+
+    def test_the_build_service_is_a_data_sync_service_in_the_main_process(self) -> None:
+        app = self._manifest().find("application")
+        assert app is not None
+        services = [node for node in app if node.tag == "service"]
+        self.assertEqual(len(services), 1)
+        service = services[0]
+        self.assertEqual(service.get(ANDROID_NS + "name"), ".BuildService")
+        self.assertEqual(service.get(ANDROID_NS + "exported"), "false")
+        # Android 14 requires a type, with its permission; "local file processing" is dataSync.
+        self.assertEqual(service.get(ANDROID_NS + "foregroundServiceType"), "dataSync")
+        # The build is a child of the launcher's process, which the service must keep alive.
+        self.assertIsNone(service.get(ANDROID_NS + "process"))
+        java = self._java("BuildService.java")
+        self.assertIn("public final class BuildService extends Service", java)
+        self.assertIn("startForeground(ONGOING, ongoing(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)", java)
+        self.assertIn("PowerManager.PARTIAL_WAKE_LOCK", java)
+        # The wake lock ends with the service, and never outlasts the type's 6 hours.
+        self.assertIn("mWakeLock.acquire(WAKE_LOCK_MS)", java)
+        self.assertIn("if (mWakeLock != null && mWakeLock.isHeld()) mWakeLock.release();",
+                      _java_method(java, "    public void onDestroy()"))
+        # Android 15's dataSync limit: the service stops at once when told.
+        self.assertIn("end(false);", _java_method(java, "    public void onTimeout(int startId"))
+        self.assertIn("stopSelf();", _java_method(java, "    private void end(boolean exited)"))
+
+    def test_each_permission_is_asked_for_only_where_its_feature_starts(self) -> None:
+        launcher = self._java("LauncherActivity.java")
+        # One place asks Android, after the sentence's Continue.
+        self.assertEqual(launcher.count("requestPermissions("), 1)
+        ask = _java_method(launcher, "    private void ask(String permission)")
+        self.assertIn("requestPermissions(", ask)
+        self.assertIn(".setPositiveButton(R.string.ask_continue", ask)
+        self.assertLess(ask.index(".setMessage("), ask.index("requestPermissions("))
+        # Notifications when a build starts; the home network when Local play is turned on.
+        self.assertEqual(launcher.count("ask(NOTIFICATIONS)"), 1)
+        build_state = _java_method(launcher, "    private void buildState(")
+        self.assertIn("if (starts && sCurrent == this) ask(NOTIFICATIONS);", build_state)
+        self.assertLess(build_state.index("buildStarts(mBuildRunning, running)"),
+                        build_state.index("mBuildRunning = running;"))
+        # One sentence at a time, and Not now (or closing it) holds until the app restarts.
+        ask_method = _java_method(launcher, "    private void ask(String permission)")
+        self.assertIn("mShowing.contains(permission), sNotNow.contains(permission)", ask_method)
+        self.assertLess(ask_method.index("mShowing.add(permission);"), ask_method.index(".show();"))
+        self.assertEqual(launcher.count("ask(LOCAL_NETWORK)"), 1)
+        self.assertIn("ask(LOCAL_NETWORK)", _java_method(launcher, "    private void askLocalNetwork()"))
+        for start in ("    protected void onCreate(", "    protected void main()"):
+            self.assertNotIn("ask(", _java_method(launcher, start))
+        for other in ("NakagawaHost.java", "TitleActivity.java", "TitleLibrary.java",
+                      "ToolchainArchive.java", "BuildService.java"):
+            self.assertNotIn("requestPermissions(", self._java(other), other)
+        # The native side: TURN ON is the one place that asks for the network, and the build's
+        # state goes to the host from the frame loop only when it changed.
+        state = (ROOT / "src/player/player_state.c").read_text(encoding="utf-8")
+        self.assertEqual(state.count("app->local_network_ask = true;"), 1)
+        self.assertIn("app->local_network_ask = true;",
+                      state.split("bool player_app_local_play_turn_on(PlayerApp *app) {", 1)[1]
+                      .split("\n}\n", 1)[0])
+        main = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        self.assertEqual(main.count("player_host_ask_local_network();"), 1)
+        tick = main.split("static void player_local_network_tick(PlayerRun *run) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if (player_app_take_local_network_ask(app)) {\n        player_host_ask_local_network();", tick)
+        self.assertEqual(main.count("player_host_build_state("), 1)
+        build = main.split("static void player_build_host_tick(PlayerRun *run) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if (!package_builder_host_state_changed(&run->build_host_state, &now)) return;", build)
+
+    def test_a_refusal_leaves_each_feature_working(self) -> None:
+        launcher = self._java("LauncherActivity.java")
+        build = _java_method(launcher, "    private void buildState(")
+        # The service starts whatever the notification answer: the ask does not gate it.
+        self.assertIn("BuildService.update(getApplicationContext(), running, name, percent, process);", build)
+        self.assertNotRegex(build, r"if \([^)]*allowed\(")
+        # Not now does nothing; a refusal is only logged.
+        ask = _java_method(launcher, "    private void ask(String permission)")
+        self.assertIn(".setNegativeButton(R.string.ask_not_now, (dialog, which) -> sNotNow.add(permission))",
+                      ask)
+        self.assertIn(".setOnCancelListener(dialog -> sNotNow.add(permission))", ask)
+        self.assertIn(".setOnDismissListener(dialog -> mShowing.remove(permission))", ask)
+        answered = _java_method(launcher, "    public void onRequestPermissionsResult(")
+        self.assertIn("return;", answered)
+        self.assertIn("super.onRequestPermissionsResult(requestCode, permissions, grantResults);", answered)
+        # Allowed below the version that asks, and otherwise as Android says.
+        allowed = _java_method(launcher, "    boolean allowed(String permission)")
+        self.assertIn("Build.VERSION.SDK_INT < firstAskedOn(permission)", allowed)
+        self.assertIn("checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED", allowed)
+        service = self._java("BuildService.java")
+        # A refused start (background start, or Android 15's used-up time) leaves the build alone.
+        update = _java_method(service, "    static void update(")
+        self.assertIn("catch (IllegalStateException refused)", update)
+        start = _java_method(service, "    public int onStartCommand(")
+        self.assertIn("catch (RuntimeException refused)", start)
+        # Local play stays on when the network is refused; its row says what is missing.
+        ui = (ROOT / "src/player/ui/player_ui_nk.c").read_text(encoding="utf-8")
+        fill = ui.split("static void player_ui_local_play_fill(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("player_app_local_play_blocked_text(app)", fill)
+        text = (ROOT / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+        self.assertIn("NK_UI_EN_SETTINGS_LOCAL_PLAY_NETWORK_REFUSED", text)
+
+    def test_the_native_and_java_names_agree(self) -> None:
+        host = (ROOT / "src/player/player_host.c").read_text(encoding="utf-8")
+        launcher = self._java("LauncherActivity.java")
+        for name, signature, declaration in (
+                ("buildState", "(Z[BII)V",
+                 "private void buildState(boolean running, byte[] title, int percent, int process)"),
+                ("askLocalNetwork", "()V", "private void askLocalNetwork()"),
+                ("localNetworkAllowed", "()Z", "private boolean localNetworkAllowed()")):
+            self.assertIn(f'"{name}", "{signature}"', host)
+            self.assertIn(declaration, launcher)
+
+    def test_every_string_the_java_names_exists(self) -> None:
+        strings = ET.parse(ANDROID / "app/src/main/res/values/strings.xml").getroot()
+        defined = {node.get("name") for node in strings.iter("string")}
+        for name in ("BuildService.java", "LauncherActivity.java"):
+            for used in re.findall(r"R\.string\.([a-z_]+)", self._java(name)):
+                self.assertIn(used, defined, f"{name} names R.string.{used}")
+        for node in strings.iter("string"):
+            if (node.get("name") or "").startswith(("build_", "ask_")):
+                self.assertNotIn("phone", (node.text or "").lower(), node.get("name"))
+
+    def test_the_java_decisions(self) -> None:
+        """BuildService's reading of /proc/<id>/stat and its percent, and when the launcher asks:
+        the methods themselves, compiled and run with the host JDK."""
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            self.skipTest("a JDK (javac) is required")
+        java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
+        assert java
+        service = self._java("BuildService.java")
+        launcher = self._java("LauncherActivity.java")
+        methods = "".join((
+            _java_method(service, "    static boolean processEnded(String stat)"),
+            _java_method(service, "    static int shownPercent(int percent)"),
+            _java_method(launcher, "    static int firstAskedOn(String permission)"),
+            _java_method(launcher, "    static boolean shouldAsk(boolean askedBefore, boolean rationale)"),
+            _java_method(launcher, "    static boolean showsSentence(boolean askedBefore"),
+            _java_method(launcher, "    static boolean buildStarts(boolean wasRunning, boolean running)"),
+        ))
+        with tempfile.TemporaryDirectory(prefix="nk-permission-") as directory:
+            source = Path(directory) / "PermissionProbe.java"
+            source.write_text(_PERMISSION_PROBE.replace("// METHODS", methods), encoding="utf-8")
+            subprocess.run([javac, "-encoding", "UTF-8", str(source)], check=True,
+                           capture_output=True, text=True, timeout=120)
+            result = subprocess.run([java, "-cp", directory, "PermissionProbe"],
+                                    capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PERMISSION_PROBE_OK", result.stdout)
 
 
 if __name__ == "__main__":
