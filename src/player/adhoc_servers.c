@@ -58,7 +58,7 @@ const char *nk_adhoc_list_status_text(NkAdhocListStatus status) {
     case NK_ADHOC_LIST_LOCAL_CURL:
         return "Live list unavailable: a libcurl file is beside the Nakagawa executable. Remove it, "
                "then restart Nakagawa.";
-    case NK_ADHOC_LIST_UNREACHABLE: return "Live list unavailable: the list server did not answer.";
+    case NK_ADHOC_LIST_UNREACHABLE: return "Live list unavailable: the list couldn't be downloaded.";
     case NK_ADHOC_LIST_REDIRECT_REFUSED:
         return "Live list refused: it was sent from another host.";
     case NK_ADHOC_LIST_TOO_LARGE: return "Live list refused: the list is too large.";
@@ -210,8 +210,9 @@ NkAdhocListStatus nk_adhoc_list_parse(const char *text, size_t len, NkAdhocServe
     return NK_ADHOC_LIST_OK;
 }
 
-/* A request the transport did not open: nothing was sent, because there is no libcurl it can use,
- * or the list's host was not reached. */
+/* A request the transport did not open: nothing was sent (there is no libcurl it can use, for one),
+ * the list's host answered with an HTTP error, or no answer came. The picker's sentence is the same
+ * for the last two; the log says which it was, with the HTTPS client's own words where it gives any. */
 static NkAdhocListStatus list_unopened(const PackageHttpResponse *response, NkAdhocListLogFn log,
                                        void *log_context) {
     NkAdhocListStatus status = NK_ADHOC_LIST_UNREACHABLE;
@@ -221,12 +222,16 @@ static NkAdhocListStatus list_unopened(const PackageHttpResponse *response, NkAd
                strcmp(response->refused, PACKAGE_HTTP_REFUSED_LOCAL_CURL) == 0) {
         status = NK_ADHOC_LIST_LOCAL_CURL;
     }
-    if (status == NK_ADHOC_LIST_UNREACHABLE) {
-        list_log(log, log_context, "online play: live server list unavailable: %s did not answer",
-                 NK_ADHOC_LIST_HOST);
-    } else {
+    if (response->refused) {
         list_log(log, log_context, "online play: live server list unavailable: nothing was sent: %s",
                  response->refused);
+    } else if (response->http_status != 0) {
+        list_log(log, log_context, "online play: live server list unavailable: %s answered HTTP %d",
+                 NK_ADHOC_LIST_HOST, response->http_status);
+    } else {
+        list_log(log, log_context, "online play: live server list unavailable: no answer from %s%s%s",
+                 NK_ADHOC_LIST_HOST, response->failure ? ": " : "",
+                 response->failure ? response->failure : "");
     }
     return status;
 }

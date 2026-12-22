@@ -887,7 +887,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.online_play_list_status =
             g_online_play_list_shipped
                 ? (g_online_play_list_why ? g_online_play_list_why
-                                          : "Live list unavailable: the list server did not answer.")
+                                          : "Live list unavailable: the list couldn't be downloaded.")
                                        : "Downloaded now from the list's host.";
         settings.online_play_list_live = !g_online_play_list_shipped;
         settings.online_play_list_downloadable = g_online_play_list_downloadable;

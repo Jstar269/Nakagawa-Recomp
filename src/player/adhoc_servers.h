@@ -63,7 +63,7 @@ typedef enum NkAdhocListStatus {
     NK_ADHOC_LIST_UNSUPPORTED,      /* this build has no HTTPS transport */
     NK_ADHOC_LIST_NO_CLIENT,        /* nothing was sent: the system's libcurl can't be used (Linux) */
     NK_ADHOC_LIST_LOCAL_CURL,       /* nothing was sent: a libcurl file is beside the executable */
-    NK_ADHOC_LIST_UNREACHABLE,      /* the request failed or did not answer 200 */
+    NK_ADHOC_LIST_UNREACHABLE,      /* no answer, an HTTP error, or the download broke off */
     NK_ADHOC_LIST_REDIRECT_REFUSED, /* the answer came from another host */
     NK_ADHOC_LIST_TOO_LARGE,
     NK_ADHOC_LIST_MALFORMED,        /* not the list's JSON form */
