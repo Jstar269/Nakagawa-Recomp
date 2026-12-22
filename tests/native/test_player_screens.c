@@ -19567,13 +19567,14 @@ static void test_wizard_refused_pick_is_not_chosen(void) {
     CHECK(strstr(dump, expect) != NULL, "the refusal reads in the warning colour");
 }
 
-/* #5363: a missing file's message ends in its path, which can be one long word. The error card
+/* #5363: a missing file's message starts with its path, which can be one long word. The error card
    and the wizard's Game step break it onto lines and show all of it. */
 static void test_missing_file_path_stays_in_its_box(void) {
     static const char message[] =
-        "This file isn't there. It may have been moved or deleted: \xE2\x80\xA6"
+        "\xE2\x80\xA6"
         "a-long-folder-name-for-my-games/another-long-folder-name-inside-it/"
-        "and-one-more-folder-to-make-it-really-long/Synthetic-Showcase-Scene.iso";
+        "and-one-more-folder-to-make-it-really-long/Synthetic-Showcase-Scene.iso"
+        " isn't there any more. Choose it again, or choose another disc.";
     static const char path_end[] = "Synthetic-Showcase-Scene.iso";
     static const struct { int w; int h; int text_pct; } sizes[] = {
         {1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
@@ -19605,7 +19606,7 @@ static void test_missing_file_path_stays_in_its_box(void) {
             memset(&error, 0, sizeof(error));
             error.title = "File not found";
             error.message = message;
-            error.recovery_label = "Choose the file again";
+            error.recovery_label = "Choose another disc";
             error.logical_width = scale.logical_w;
             error.logical_height = scale.logical_h;
             for (int frame = 0; frame < 2; ++frame) {

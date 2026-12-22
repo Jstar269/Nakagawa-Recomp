@@ -93,7 +93,7 @@ The **Where** column of each table names the places a code can appear:
 | `PBP_OFFSETS_INVALID` | report, route, disc, player | The PBP's section offsets are out of order or outside the file. |
 | `PBP_PACKAGE_UNSUPPORTED` | report, route, disc, player | The PBP is neither a PSN release of a UMD game nor homebrew, the only kinds Nakagawa converts. A package whose program is encrypted and whose `DATA.PSAR` holds data that is not a disc image is refused this way before any key is read ([Encrypted executables](SETUP.md#encrypted-executables)). |
 | `PBP_SFO_INVALID` | report, route, disc, player | The PBP's title information (`PARAM.SFO`) cannot be read. |
-| `SOURCE_NOT_FOUND` | player | The file chosen to add is not there: it was moved or deleted. |
+| `SOURCE_NOT_FOUND` | player | The picked or dropped file is not there any more: it was moved or deleted. |
 
 ## decrypt
 

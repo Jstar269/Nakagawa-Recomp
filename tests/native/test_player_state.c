@@ -26670,10 +26670,12 @@ static void test_replaced_pick_again_card_opens_no_picker(void) {
     free(app);
 }
 
-/* #5363: a file to add that is not there gets its own card, with its path and Choose the file
- * again; one that is there, whatever it holds, is left for the disc check. */
+/* #5363: a file to add that is not there gets its own card, with its path and Choose another
+ * disc; one that is there, whatever it holds, is left for the disc check. */
 static void test_missing_file_to_add_says_so(void) {
-    static const char lead[] = "This file isn't there. It may have been moved or deleted: ";
+    static const char rest[] = " isn't there any more. Choose it again, or choose another disc.";
+    static const char whole[] =
+        "no-such-folder/moved game.iso isn't there any more. Choose it again, or choose another disc.";
     char path[600];
     char kept[128];
     const char *message;
@@ -26688,9 +26690,8 @@ static void test_missing_file_to_add_says_so(void) {
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "SOURCE_NOT_FOUND") == 0);
     assert(strcmp(app->last_error.title, "File not found") == 0);
-    assert(strncmp(message, lead, strlen(lead)) == 0);
-    assert(strcmp(message + strlen(lead), "no-such-folder/moved game.iso") == 0);
-    assert(strcmp(app->last_error.recovery_action_label, "Choose the file again") == 0);
+    assert(strcmp(message, whole) == 0);
+    assert(strcmp(app->last_error.recovery_action_label, "Choose another disc") == 0);
     player_app_error_recover(app);
     assert(app->active_view == VIEW_LIBRARY && app->request_file_picker);
 
@@ -26705,10 +26706,11 @@ static void test_missing_file_to_add_says_so(void) {
         (void)snprintf(path + used, sizeof(path) - used, "/game.iso");
         app->active_view = VIEW_LIBRARY;
         assert(player_app_refuse_missing_file(app, path));
-        assert(strncmp(message, lead, strlen(lead)) == 0);
-        assert(strncmp(message + strlen(lead), "\xE2\x80\xA6", 3u) == 0);
-        assert(((unsigned char)message[strlen(lead) + 3u] & 0xC0u) != 0x80u);
-        assert(strcmp(message + strlen(message) - 9u, "/game.iso") == 0);
+        assert(strncmp(message, "\xE2\x80\xA6", 3u) == 0);
+        assert(((unsigned char)message[3] & 0xC0u) != 0x80u);
+        assert(strlen(message) > strlen(rest) + 9u);
+        assert(strcmp(message + strlen(message) - strlen(rest), rest) == 0);
+        assert(strncmp(message + strlen(message) - strlen(rest) - 9u, "/game.iso", 9u) == 0);
         assert(strlen(message) < sizeof(app->wizard.status_message));
     }
 
@@ -26719,7 +26721,7 @@ static void test_missing_file_to_add_says_so(void) {
     assert(player_app_refuse_missing_file(app, "no-such-folder/moved game.iso"));
     assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SELECT_GAME);
     assert(!app->wizard.iso_selected);
-    assert(strncmp(app->wizard.status_message, lead, strlen(lead)) == 0);
+    assert(strcmp(app->wizard.status_message, whole) == 0);
 
     /* A file that is there, a folder and no path at all are not missing. */
     (void)snprintf(kept, sizeof(kept), "%s", "player_state_missing_file_kept.iso");

@@ -8279,13 +8279,6 @@ static int player_load_library(PlayerRun *run) {
         }
     }
 
-    if (run->initial_iso_path && !run->stage_only && !app->launch_headless &&
-        player_app_refuse_missing_file(app, run->initial_iso_path)) {
-        fprintf(stderr, "[PLAYER] SOURCE_NOT_FOUND: the file given as --iso is not there.\n");
-        run->initial_iso_path = NULL;
-        run->populate_sample = false;
-    }
-
     /* In an interactive run, a compressed disc image or a PSN package given as --iso is
        taken once the window is open, exactly as a picked one: read whole for its identity
        and converted on the worker, with the wizard's progress and Cancel, never as a

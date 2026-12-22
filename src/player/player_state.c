@@ -15094,28 +15094,25 @@ void player_app_wizard_refuse(PlayerApp *app, const char *code, const char *mess
 }
 
 bool player_app_refuse_missing_file(PlayerApp *app, const char *path) {
-    static const char lead[] = "This file isn't there. It may have been moved or deleted: ";
+    static const char rest[] = " isn't there any more. Choose it again, or choose another disc.";
+    static const char cut[] = "\xE2\x80\xA6";
     char shown[MAX_PATH_LEN];
     char message[sizeof(app->wizard.status_message)];
     const char *tail = shown;
-    const size_t room = sizeof(message) - sizeof(lead);
-    size_t used;
+    const size_t room = sizeof(message) - sizeof(rest);
     if (!app || !nk_platform_path_missing(path)) return false;
     (void)player_display_text(path, shown, sizeof(shown));
     if (strlen(shown) > room) {
         /* The end of a long path names the file. */
-        tail += strlen(shown) - (room - strlen("\xE2\x80\xA6"));
+        tail += strlen(shown) - (room - strlen(cut));
         while (((unsigned char)*tail & 0xC0u) == 0x80u) tail++;
     }
-    snprintf(message, sizeof(message), "%s%s", lead, tail == shown ? "" : "\xE2\x80\xA6");
-    used = strlen(message);
-    nk_shared_text_copy(message + used, sizeof(message) - used, tail, NK_SHARED_TEXT_COPY_TRUNCATE);
+    snprintf(message, sizeof(message), "%s%.*s%s", tail == shown ? "" : cut, (int)room, tail, rest);
     if (app->active_view == VIEW_SETUP_WIZARD) {
         player_app_wizard_refuse(app, "SOURCE_NOT_FOUND", message);
     } else {
-        player_app_set_error(app, "SOURCE_NOT_FOUND", "File not found", message,
-                             "Choose the file again", VIEW_LIBRARY);
-        app->last_error.pick_again = true;
+        player_app_set_pick_again_error(app, "SOURCE_NOT_FOUND", "File not found", message,
+                                        VIEW_LIBRARY);
     }
     return true;
 }
