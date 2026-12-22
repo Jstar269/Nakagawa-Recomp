@@ -111,6 +111,10 @@ a retail game works.
 
 ## 5. Add your Hot Shots Tennis disc
 
+The library looks like this on a first start:
+
+![The empty library: the card Add your first game with the buttons Start setup wizard and Choose a disc image, and the two demos below it](media/launcher-first-start.png)
+
 On an empty library, use the setup wizard:
 
 1. Choose **Start setup wizard**.
@@ -141,6 +145,13 @@ ZIP checksum in section 2.
 2. Choose **Build game** or **Rebuild game**, whichever the game's page offers. If it already offers **Play**,
    skip the build.
 3. If you started a build, wait for it to finish. Choose **Play** when available.
+
+Once the game is built, its page shows **Ready** and **Play**:
+
+![The page of Hot Shots Tennis: Get a Grip, marked Ready, with the Play button, the play mode, Saves and Cheats](media/launcher-game-page.png)
+
+Hot Shots Tennis belongs to its publisher. The picture is here to show the page. This repository contains no game
+data, and you need your own copy of the game.
 
 The v0.0.4 Windows ZIP includes the build tools. If **Download the build tools this game needs?** appears on a
 copy without bundled tools, review the download and choose **Download** to proceed, or **Cancel** to stop.
@@ -189,6 +200,12 @@ During normal play, press **Esc**, **F1** or a controller's **Guide** button (**
 **Home** on a Switch-style pad) to pause. If the in-game keyboard has the input, finish or close it first. The
 controller's **Back** button (**Create** on a PlayStation-style pad) is PSP Select by default, not the pause button.
 Choose **Resume** to continue. Use the game's own save feature before choosing **Quit to library**.
+
+![The pause menu over a dimmed Hot Shots Tennis match, with Resume, Settings, Controls and Quit to library](media/pause-menu.png)
+
+The match in the picture belongs to the game's publisher. This repository contains no game data, and you need your
+own copy of the game.
+
 If a confirmation opens, choose **Quit to library** again. If the card says **The game is saving** instead, it has
 no quit button: choose **Resume**, let the save finish, then quit from the pause menu again.
 If you close the player's own window while a game runs, a box asks **Quit Nakagawa?**. **Cancel** keeps the
