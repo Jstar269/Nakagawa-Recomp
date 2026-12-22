@@ -319,7 +319,9 @@ static const NkUiDrawList *wrapped_lines_frame(NkUi *ui, const char *text, float
    Each paragraph is wrapped at every width from 150 to 420 px. No line may measure wider than
    the column, the lines together are the paragraph, and the paragraph takes as many lines as
    nk_ui_text_clamp, which measures each line whole, says it needs (one more is allowed where
-   a word fits a line only without the space after it, which the layout counts). The last
+   a word fits a line only without the space after it, which the layout counts). Two are the
+   live input of the Controls page, whose columns several spaces in a row set apart: each of
+   those spaces dropped its fraction, and the box cut the line's last letter (#5354). The last
    paragraph is longer than the layout measures a word in (256 bytes of its line): there each
    128-byte step of that context may shift the sum by a pixel either way, so its lines get
    2 px, its line count one either way, and its one-line box a pixel a step. */
@@ -329,6 +331,8 @@ static int test_wrapped_lines_fit_their_box(void) {
         "Applies to every game in Enhanced and Ace, not in Authentic. A game's own part choices "
         "come first.",
         "Rounder curved surfaces. Slower. Save pictures show it too.",
+        "Stick       0,      0",
+        "PSP    128, 128  in dead zone",
         "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color on. "
         "Authentic uses your settings. This version smooths only 30 FPS games. The choice here "
         "applies when this game's 60 FPS game logic is off. Shows more 3D space; the HUD keeps "
