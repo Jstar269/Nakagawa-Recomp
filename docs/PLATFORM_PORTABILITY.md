@@ -182,6 +182,9 @@ The build keeps no saves claims record of the shared Memory Stick (#2744): an
 `SR_SAVES_CLAIMS` value set anyway is refused once with `SAVES_CLAIMS_UNSUPPORTED`,
 and nothing is recorded.
 
+While the program runs, the bottom screen names the build, lists which button is which and
+says how to quit. It is drawn once at the start, so it adds nothing to a frame.
+
 The device writes `sdmc:/3ds/nakagawa-lite/log.txt`. It identifies the linked ELF, reports
 available memory and writes frame windows and first-seen HID inputs on exit. Each window
 covers up to 60 observed completions, separating presentation work from any deferred
