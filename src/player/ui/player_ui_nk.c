@@ -368,7 +368,7 @@ struct PlayerUiNk {
     size_t saves_unit_count;
     size_t saves_units_more;
     char saves_units_note[160];
-    char saves_units_problem[256];
+    char saves_units_problem[NK_MAX_PATH * 2 + 128]; /* holds a whole recovery path */
     char saves_kept_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH]; /* the first move's kept copies */
     const char *saves_kept[PLAYER_UI_SAVES_UNIT_CAP];
     size_t saves_kept_count;
@@ -3191,8 +3191,19 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
         player->saves_kept_more = kept_total > player->saves_kept_count
             ? kept_total - player->saves_kept_count : 0u;
     } else if (summary.place == PLAYER_SAVES_REFUSED) {
-        (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
-                       NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
+        if (summary.problem_kind != PLAYER_SAVE_UNITS_PROBLEM_OTHER &&
+            summary.recovery_path[0] != '\0') {
+            const char *format = NK_UI_STR(REMOVE_SAVES_RECOVERY_UNKNOWN_FORMAT);
+            if (summary.problem_kind == PLAYER_SAVE_UNITS_RECOVERY_OLD)
+                format = NK_UI_STR(REMOVE_SAVES_RECOVERY_OLD_FORMAT);
+            else if (summary.problem_kind == PLAYER_SAVE_UNITS_RECOVERY_SHARED)
+                format = NK_UI_STR(REMOVE_SAVES_RECOVERY_SHARED_FORMAT);
+            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
+                           format, summary.recovery_path);
+        } else {
+            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
+                           NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
+        }
     } else if (player_app_save_folder(&app->games[index], folder, sizeof(folder)) &&
                !nk_platform_path_missing(folder) && nk_platform_tree_size(folder, NULL, &bytes) &&
                bytes > 0u) {
@@ -7043,6 +7054,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             if (cmd->kind != NK_UI_DRAW_TEXT) continue;
             const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
             if (run && run->text) printf("%.*s ", (int)run->length, run->text);
+        }
+        printf("\n");
+    }
+    /* The Saves page's problem, in one line however it wraps. */
+    if (route == PLAYER_UI_ROUTE_SAVES && player->saves_units_problem[0] != '\0') {
+        printf("[PLAYER_UI_TEST] saves_problem text=");
+        for (uint32_t j = 0; j < draw_list->ncmd; ++j) {
+            const NkUiDrawCmd *cmd = &draw_list->cmd[j];
+            if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != FLOW_ID_DETAILS + 2u) continue;
+            const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+            printf("%.*s ", (int)run->length, run->text);
         }
         printf("\n");
     }
