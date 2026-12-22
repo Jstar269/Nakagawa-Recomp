@@ -1714,7 +1714,9 @@ One console is one data point; see §11. Nothing here closes issue #70
 - **PSP-3000 runs of `hle-io-open-cells` and `cpu-edges` (2026-12-22 UTC)**: one PSP-3000, XMB context, three
   launches of each case, one launch per boot after the `transport-write` preflight (PSP-TRANSPORT-001 is not
   re-cited): `hle-io-open-cells` on boots 335, 337 and 339, `cpu-edges` on boots 336, 338 and 340. Boot 335 was found idle;
-  each later boot followed a Nakagawa Link restart. Nobody was at the console. Firmware identity: system software
+  each later boot followed a Nakagawa Link restart. A first `cpu-edges` attempt on boot 336
+  stopped while the link was starting, before any module was loaded; the launch cited for that boot followed it. No
+  physical step was needed. Firmware identity: system software
   6.61 (operator-declared); PSPLink `pspver` reports 6.6.0 in the XMB context; custom firmware ARK-5 5.2.0
   (operator-declared, not read by a tool); PSPLink v3.2.1 built from `pspdev/psplinkusb` `7a0035d9`. The first
   two launches of each case were built from `f9cb9ff68` and the third from `cd8d0a20f`, which adds progress steps to case 208 and

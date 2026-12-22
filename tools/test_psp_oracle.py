@@ -4048,9 +4048,8 @@ class PspOracleBuildRouteTests(unittest.TestCase):
             self.makefile,
             re.MULTILINE,
         )
-        # Sequential probe.c and HLE cases use distinct numbered ranges. The count and
-        # the id set are exact: a probe PR bumps both, and an accidental removal fails here.
-        self.assertEqual(len(routes), 184)
+        # Sequential probe.c and HLE cases use distinct numbered ranges. The id set is exact: a
+        # probe PR extends it, and an accidental removal fails here.
         names = [name for name, _ in routes]
         ids = [int(case_id) for _, case_id in routes]
         self.assertEqual(len(names), len(set(names)))

@@ -438,8 +438,7 @@ uint32_t h_IoWrite(CpuState *s) {
      * answers the manager's bad-descriptor error and leaves the file unchanged
      * (PSP-HLE-IO-SEEK-001 io-seek-ms-write-rdonly, measured on a PSP-3000). sceIoWriteAsync on
      * an idle descriptor refuses at submission (PSP-HLE-IO-SEEK-002, PSP-HLE-IO-OPEN-001). */
-    if (!f->writable && strchr(f->guest_path, ':') &&
-        sr_ms0_classify(f->guest_path, NULL) == SR_MS0_OWNED)
+    if (!f->writable && sr_ms0_device_path(f->guest_path))
         return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
     /* A PSP_O_APPEND write lands at the end of the file, wherever the position was (the host
      * stream is opened to append), so the descriptor's position and size follow it there:
@@ -2034,11 +2033,11 @@ static uint32_t h_IoWriteAsync(CpuState *s) {
     /* On an idle PSP_O_RDONLY Memory Stick descriptor the PSP returns 0x80020323 at once and
      * queues nothing (ms0: PSP-HLE-IO-SEEK-002 io-edge-ms-write-async; fatms0:
      * PSP-HLE-IO-OPEN-001 io-write-async-fat). With a request pending (unmeasured) the busy
-     * answer below comes first, as for sceIoWrite. */
+     * answer below comes first, as for sceIoWrite. A PSP answers the same on PSPLink's host0:
+     * (io-write-async-host); here host0: only names extracted disc files, so it queues the write
+     * like any other device, a known difference. */
     if (s_fds[fd].kind == FD_KIND_FILE && !s_fds[fd].writable &&
-        s_fds[fd].async.state != IO_ASYNC_PENDING &&
-        strchr(s_fds[fd].guest_path, ':') &&
-        sr_ms0_classify(s_fds[fd].guest_path, NULL) == SR_MS0_OWNED)
+        s_fds[fd].async.state != IO_ASYNC_PENDING && sr_ms0_device_path(s_fds[fd].guest_path))
         return 0x80020323u;
     if (A2 != 0u && !sr_guest_span_readable(A1, A2)) return 0x80010016u;
     return io_async_submit(fd, IO_ASYNC_WRITE, A1, A2, 0u, 0u, 0u);

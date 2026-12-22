@@ -5814,14 +5814,17 @@ static void test_io_memory_stick_cells_through_syscall(void) {
     expect(ms_cell_refused_open(file_guest, 0x0601u) == MS_EINVAL &&
                fd_host_bytes_equal(host, pattern, MS_SIZE),
            "PSP_O_RDONLY | PSP_O_CREAT | PSP_O_TRUNC is 0x80010016 without truncating");
-    /* PSP-HLE-IO-OPEN-001: the same flags through ms0: and fatms0:, the same card. */
-    static const struct { const char *file, *missing, *no_dir; } devices[] = {
-        {file_guest, missing_guest, missing_parent_guest},
-        {"fatms0:/NAKAGAWA_IO_1380.BIN", "fatms0:/NAKAGAWA_IO_1380_MISSING.BIN",
-         "fatms0:/NAKAGAWA_IO_1380_NO_PARENT/item.bin"},
+    /* PSP-HLE-IO-OPEN-001: the same flags through ms0: and fatms0:, the same card, in every form a
+     * path can name it. The lowercase forms with a slash are measured, the others inferred. */
+#define MS_FORM(prefix) {prefix, prefix "NAKAGAWA_IO_1380.BIN", prefix "NAKAGAWA_IO_1380_MISSING.BIN", \
+                         prefix "NAKAGAWA_IO_1380_NO_PARENT/item.bin"}
+    static const struct { const char *name, *file, *missing, *no_dir; } devices[] = {
+        MS_FORM("ms0:/"), MS_FORM("fatms0:/"), MS_FORM("MS0:/"), MS_FORM("FATMS0:/"),
+        MS_FORM("ms0:"), MS_FORM("fatms0:"),
     };
+#undef MS_FORM
     for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++) {
-        const char *device = i ? "fatms0:" : "ms0:";
+        const char *device = devices[i].name;
         char msg[160];
         fd = ms_cell_path_call(MS_CELL_OPEN, devices[i].file, 0x0201u);
         snprintf(msg, sizeof(msg), "%s PSP_O_RDONLY | PSP_O_CREAT opens an existing file", device);

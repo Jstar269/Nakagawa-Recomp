@@ -2879,7 +2879,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
      * Measured by PSP-HLE-IO-SEEK-002 and PSP-HLE-IO-OPEN-001. PSP_O_RDONLY | PSP_O_CREAT alone
      * opens an existing file read-only and answers 0x80010016 for a missing one (both devices).
      * Every other read-only create stops at the named boundary. */
-    const int memstick_device = strchr(path, ':') && sr_ms0_classify(path, NULL) == SR_MS0_OWNED;
+    const int memstick_device = sr_ms0_device_path(path);
     const int read_only_create = creating && !writing && memstick_device;
     enum { ANSWER_NONE, ANSWER_REFUSE, ANSWER_EXCLUSIVE } answer = ANSWER_NONE;
     if (memstick_device) {
@@ -3284,10 +3284,10 @@ int io_host_seek(FILE *host, uint32_t offset) {
 #endif
 }
 /* A host file opened through either Memory Stick name. fatms0: refuses a seek as ms0: does
- * (PSP-HLE-IO-OPEN-001 io-seek-fat-*). */
+ * (PSP-HLE-IO-OPEN-001 io-seek-fat-*). Measured with a slash after the colon; a path without one
+ * names the same file and takes the same answer, which is inferred. */
 static int io_fd_on_memory_stick(const Fd *f) {
-    return f->host && (loadexec_ms0_path(f->guest_path) ||
-                       sr_vfs_strnicmp(f->guest_path, "fatms0:/", 8u) == 0);
+    return f->host && sr_ms0_device_path(f->guest_path);
 }
 uint32_t io_seek_destination(const Fd *f, int64_t offset, uint32_t whence,
                                     const char *api, uint32_t *position, uint32_t *error_high) {
@@ -3300,8 +3300,9 @@ uint32_t io_seek_destination(const Fd *f, int64_t offset, uint32_t whence,
          * and both asynchronous calls. The high word of the 64-bit answer is 0 exactly when the
          * refused destination is 0x80000000 or more. Measured on ltn0.pgf (PSP-HLE-IO-SEEK-001
          * and -002, asynchronous calls PSP-HLE-IO-OPEN-001); PSP-HLE-IO-OPEN-001 measured the
-         * same low words and position on ltn8.pgf, jpn0.pgf and kr0.pgf, and did not record their
-         * high words. */
+         * same low words and position on ltn8.pgf, jpn0.pgf and kr0.pgf through sceIoLseek, and did
+         * not record their high words. Inferred, not measured: those three fonts' high words and
+         * other calls, and every other flash0: file. */
         if (offset < -base) return 0x80010016u;
         if (offset <= (int64_t)f->size - base) {
             *position = (uint32_t)(base + offset);
@@ -3332,11 +3333,12 @@ uint32_t io_seek_destination(const Fd *f, int64_t offset, uint32_t whence,
     return 0x80010086u;
 }
 
-/* The UMD file driver's sceIoIoctl commands on a regular ms0: Memory Stick file: the PSP answers
- * 0x80020325 and changes nothing, whatever the whence, reserved word and buffer sizes
- * (PSP-HLE-IO-SEEK-001 io-seek-ms-ioctl-*, PSP-HLE-IO-OPEN-001 io-ioctl-ms-*). sceIoIoctlAsync
- * hands the same command to the same driver, so its completion takes the same rule; no
- * asynchronous cell is measured. The PGD commands (0x0410xxxx) answered the same on a file that is
+/* The UMD file driver's sceIoIoctl commands on a regular ms0: Memory Stick file: the PSP answered
+ * 0x80020325 and changed nothing for every one of these commands (PSP-HLE-IO-SEEK-001
+ * io-seek-ms-ioctl-*, PSP-HLE-IO-OPEN-001 io-ioctl-ms-*). 0x01010005, 0x01020004, 0x01020007 and
+ * 0x01030008 were measured in several forms, the others in one form each. Refusing every other form
+ * (whence, reserved word, buffers, an unreadable pointer) is inferred, not measured. sceIoIoctlAsync
+ * hands the same command to the same driver, so its completion takes the same rule, also inferred. The PGD commands (0x0410xxxx) answered the same on a file that is
  * not a PGD, opened without the protected-file flag; they keep the switch below, because no cell
  * measures them on a file opened with it. */
 static int io_ms0_file_ioctl_refused(const Fd *f, uint32_t cmd) {
@@ -3570,8 +3572,7 @@ uint32_t hle_io_edata_setup(uint32_t fd, int licensee_key_set) {
     const int stored_bytes = !f->archive_vfs && !f->enhancement_data && !f->flash0 && !f->raw_umd;
     const int disc_member = stored_bytes && f->on_umd && !f->host;
     const int host_file = stored_bytes && f->host;
-    const int memory_stick = host_file && !f->on_umd && strchr(f->guest_path, ':') &&
-                             sr_ms0_classify(f->guest_path, NULL) == SR_MS0_OWNED;
+    const int memory_stick = host_file && !f->on_umd && sr_ms0_device_path(f->guest_path);
     /* Only a file stored as it is, on the disc or on the host, can be looked at; anything else
      * (an archive member, rewritten enhancement data, the font device) is named rather than
      * guessed to be plain. A host file served in place of a disc member is read for its magic,
