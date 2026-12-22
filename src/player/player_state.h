@@ -390,6 +390,10 @@ typedef enum {
                                   (the PSP's 16 bits), 1 on. Guest-visible; off in a fresh file and in
                                   every preset. Appended; the line carries depth=32 after load, before
                                   ssaa, in either tier, only when on */
+    PLAYER_PART_WIDE_SHAPE,    /* widescreen Fill picture shape (#4966, contract 10.8): 0 adaptive
+                                  (follow the window), 1 = 16:9, 2 = 21:9, 3 = 32:9. Shown only when
+                                  Widescreen is on; the line carries wideshape=<shape> after smart2d,
+                                  before cull, only when Widescreen is on and a fixed shape is chosen */
     PLAYER_PART_COUNT
 } PlayerEnhancedPart;
 
