@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -82,7 +83,221 @@ def _aot_gap_report(cache: dict, region_count: int) -> str:
     }))
 
 
+JUNCTION_TAG = 0xA0000003
+CLOUD_TAG = 0x9000601A
+
+
+def _link_folder(link: Path, target: Path) -> None:
+    """A real link to a folder: a junction on Windows, which needs no privilege, else a symlink."""
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
 class PackageCacheTests(unittest.TestCase):
+    def test_build_rejects_reparse_metadata_before_using_package_folders(self) -> None:
+        root = self.root.resolve()
+        disc = "ABCD12345"
+        cache_dir = root / "cache" / "packages" / disc
+        pc_package = root / "packages" / disc
+        android_package = nk_cli.android_export_root(root, disc) / "packages" / disc
+        for path in (cache_dir, pc_package, android_package):
+            path.mkdir(parents=True)
+
+        state = types.SimpleNamespace(
+            actual_hash="a" * 64, cache_dir=cache_dir, cached_header=None, disc_id=disc,
+            entry={"title_id": "synthetic-allegrex-v1"}, manifest={},
+            manifest_cache_path=root / "manifest.json", module_dir=None,
+            reporter=mock.Mock(is_json_stdout=True), stage_observer=None,
+            title_input_identity={"disc": {"id": disc, "disc_version": None}},
+            user_root=root, decrypted_eboot=None, expected_hash=None, iso_path=None,
+            manifest_selected=None, manifest_source=None, preflight=None, selected=None,
+            uses_decrypted_eboot=False,
+        )
+        lstat = Path.lstat
+        for candidate, target, stage in (
+            (pc_package.parent, "host", nk_cli._package_cache_check),
+            (pc_package, "host", nk_cli._package_cache_check),
+            (android_package.parents[1], "android", nk_cli._package_cache_check),
+            (cache_dir.parent, "host", nk_cli._package_extract),
+            (cache_dir, "host", nk_cli._package_extract),
+        ):
+            with self.subTest(target=target, component=candidate.relative_to(root)):
+                state.args = mock.Mock(target=target, code_hook_package=None, ace_cull=False)
+
+                def inspect(path: Path, checked: Path = candidate) -> os.stat_result | types.SimpleNamespace:
+                    if path == checked:
+                        return types.SimpleNamespace(
+                            st_mode=stat.S_IFDIR, st_reparse_tag=JUNCTION_TAG,
+                            st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                    return lstat(path)
+
+                with (
+                    mock.patch.object(Path, "lstat", inspect),
+                    mock.patch.object(nk_cli, "_select_enhancement_package",
+                                      return_value=(None, pc_package)),
+                    mock.patch.object(nk_cli, "_restore_interrupted_swap") as restore,
+                    mock.patch.object(nk_cli, "_current_package_cache_key") as read_key,
+                    mock.patch.object(Path, "mkdir") as mkdir,
+                    mock.patch.object(Path, "write_text") as write_text,
+                ):
+                    # Keep the old path read-only if it gets past the guard.
+                    restore.side_effect = read_key.side_effect = mkdir.side_effect = AssertionError(
+                        "package route passed its directory guard")
+                    with self.assertRaisesRegex(nk_cli.PackageBuildError, "is a link to another folder"):
+                        stage(state)
+                    restore.assert_not_called()
+                    read_key.assert_not_called()
+                    mkdir.assert_not_called()
+                    write_text.assert_not_called()
+
+    def test_each_package_folder_is_checked_for_links_files_and_access(self) -> None:
+        root = self.root.resolve()
+        parent = root / "cache" / "packages"
+        parent.mkdir(parents=True)
+        folder = parent / "ABCD12345"
+        name = "cache/packages/ABCD12345"
+
+        def check(child: Path = folder / "entries") -> Path:
+            checked: Path = nk_cli._require_package_directory(root, child, "Package cache")
+            return checked
+
+        self.assertEqual(check(), folder / "entries", "a folder not made yet is accepted")
+        folder.write_text("a file", encoding="ascii")
+        with self.assertRaisesRegex(
+                nk_cli.PackageBuildError,
+                f"^{name} in the Nakagawa data folder is not a folder. Move or delete it"):
+            check()
+        folder.unlink()
+
+        elsewhere = root / "moved-cache"
+        elsewhere.mkdir()
+        _link_folder(folder, elsewhere)
+        with self.assertRaisesRegex(
+                nk_cli.PackageBuildError,
+                f"^{name} in the Nakagawa data folder is a link to another folder. Replace it"):
+            check()
+        # The data root itself may be a link: the player chose that folder.
+        linked_root = root / "linked-root"
+        _link_folder(linked_root, elsewhere)
+        self.assertEqual(
+            nk_cli._require_package_directory(linked_root, linked_root / "cache", "Package cache"),
+            elsewhere / "cache")
+        with self.assertRaisesRegex(nk_cli.PackageBuildError, "escaped the per-user data directory"):
+            check(parent / ".." / "packages" / "ABCD12346")
+
+        lstat = Path.lstat
+
+        def cloud(path: Path) -> Any:
+            if path == parent:
+                return types.SimpleNamespace(
+                    st_mode=stat.S_IFDIR, st_reparse_tag=CLOUD_TAG,
+                    st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return lstat(path)
+
+        def deny(path: Path) -> Any:
+            if path == parent:
+                raise PermissionError(13, "Permission denied")
+            return lstat(path)
+
+        with mock.patch.object(Path, "lstat", cloud):
+            check(parent / "ABCD12346")
+        with mock.patch.object(Path, "lstat", deny), self.assertRaisesRegex(
+                nk_cli.PackageBuildError,
+                r"could not open cache/packages in its data folder \(Permission denied\)\. Check"):
+            check()
+
+    def test_no_build_stage_uses_a_linked_package_folder(self) -> None:
+        """#4661: a package or cache folder that is a real link stops the stage that would use
+        it, and the folder it leads to keeps what it holds."""
+        disc = "ABCD12345"
+        linked = "is a link to another folder"
+
+        def cache_check(root: Path, paths: dict[str, Path]) -> None:
+            state = types.SimpleNamespace(
+                actual_hash="a" * 64, cache_dir=paths["cache"], cached_header=None, disc_id=disc,
+                entry={"title_id": "synthetic-allegrex-v1"}, manifest={},
+                manifest_cache_path=root / "manifest.json", module_dir=None,
+                reporter=mock.Mock(is_json_stdout=True), stage_observer=None,
+                title_input_identity={"disc": {"id": disc, "disc_version": None}},
+                user_root=root, args=mock.Mock(target="host", code_hook_package=None, ace_cull=False))
+            with (
+                mock.patch.object(nk_cli, "_select_enhancement_package",
+                                  return_value=(None, paths["target"])),
+                mock.patch.object(nk_cli, "_current_package_cache_key", return_value={}),
+                mock.patch.object(package_cache, "cache_entry_root",
+                                  return_value=paths["entry"].parent),
+                mock.patch.object(package_cache, "aot_stage_root", return_value=paths["stage"]),
+                mock.patch.object(title_codegen_plan, "_package_game_name", return_value="synthetic"),
+            ):
+                nk_cli._package_cache_check(state)
+
+        def reuse(root: Path, paths: dict[str, Path]) -> None:
+            nk_cli._promote_cache_entry(
+                paths["entry"], paths["target"], paths["cache"], {}, root, disc)
+
+        def promote(root: Path, paths: dict[str, Path], copy: Any = None) -> None:
+            state = types.SimpleNamespace(
+                args=types.SimpleNamespace(target="host"), build_dir=paths["build"],
+                cache_dir=paths["cache"], cache_key={}, disc_id=disc, entry_root=None,
+                native_only=False, package_started=0.0, reporter=mock.Mock(is_json_stdout=True),
+                stage_observer=None, target_dir=paths["target"], title_input_identity={},
+                user_root=root)
+            with mock.patch.object(nk_cli, "_copy_package_tree_with_space_diagnostics",
+                                   side_effect=copy or AssertionError("the stage went on")):
+                nk_cli._package_promote(state)
+
+        def promote_linked_staging(root: Path, paths: dict[str, Path]) -> None:
+            promote(root, paths, lambda _build, staging, *_rest: _link_folder(
+                staging, root / "outside"))
+
+        def keep_stage(_root: Path, paths: dict[str, Path]) -> None:
+            nk_cli._cache_aot_stage(paths["build"], [], paths["stage"], {}, {}, "synthetic",
+                                    planner_accepted=False)
+
+        def swap(_root: Path, paths: dict[str, Path]) -> None:
+            nk_cli._swap_in_package_folder(paths["build"], paths["target"], paths["cache"])
+
+        for index, (name, component, stage, message) in enumerate((
+            ("cache check, package", "target", cache_check, linked),
+            ("cache check, cache", "cache", cache_check, linked),
+            ("cache check, entry", "entry", cache_check, linked),
+            ("cache check, codegen stage", "stage", cache_check, linked),
+            ("reuse, package", "target", reuse, linked),
+            ("reuse, entry", "entry", reuse, linked),
+            ("reuse, folder above the package", "packages", reuse, linked),
+            ("promotion, package", "target", promote, linked),
+            ("promotion, cache", "cache", promote, linked),
+            ("promotion, folder above the package", "packages", promote, linked),
+            ("promotion, staging", None, promote_linked_staging, linked),
+            ("codegen stage", "stage", keep_stage, "not a safe directory"),
+            ("swap", "target", swap, "Existing package destination is a symlink"),
+        )):
+            with self.subTest(name):
+                root = self.root.resolve() / f"case-{index}"
+                cache = root / "cache" / "packages" / disc
+                paths = {
+                    "cache": cache, "entry": cache / "entries" / "key" / "package",
+                    "stage": cache / "aot" / "key", "build": root / "build",
+                    "packages": root / "packages", "target": root / "packages" / "set" / disc,
+                }
+                outside = root / "outside"
+                outside.mkdir(parents=True)
+                backup = f"previous-{disc}-100"
+                (outside / backup).mkdir()
+                paths["build"].mkdir()
+                if component is None:
+                    paths["target"].parent.mkdir(parents=True)
+                else:
+                    paths[component].parent.mkdir(parents=True, exist_ok=True)
+                    _link_folder(paths[component], outside)
+                with self.assertRaisesRegex(nk_cli.PackageBuildError, message):
+                    stage(root, paths)
+                self.assertEqual([path.name for path in outside.iterdir()], [backup])
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="package_cache_")
         self.root = Path(self.temp.name)
@@ -2245,6 +2460,29 @@ class PackageCacheTests(unittest.TestCase):
             # Re-parsed as above: MSYS2's Python gives iterdir() children a backslash join.
             self.assertEqual(Path(os.fspath(restored)), cache_dir / "previous-ABCD12345-300")
             self.assertEqual((target / "package.json").read_text(encoding="utf-8"), "kept")
+
+    def test_restore_passes_over_a_linked_or_unreadable_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cache"
+            good = cache_dir / "previous-ABCD12345-100"
+            unreadable = cache_dir / "previous-ABCD12345-200"
+            outside = root / "outside"
+            for folder in (good, unreadable, outside):
+                folder.mkdir(parents=True)
+            (good / "package.json").write_text("good", encoding="utf-8")
+            _link_folder(cache_dir / "previous-ABCD12345-300", outside)
+            lstat = Path.lstat
+
+            def deny(path: Path) -> os.stat_result:
+                if path.name == unreadable.name:
+                    raise PermissionError(13, "Permission denied")
+                return lstat(path)
+
+            target = root / "packages" / "ABCD12345"
+            with mock.patch.object(Path, "lstat", deny):
+                self.assertIsNotNone(nk_cli._restore_interrupted_swap(target, cache_dir))
+            self.assertEqual((target / "package.json").read_text(encoding="utf-8"), "good")
 
     def test_an_unreadable_cache_folder_stops_the_restore_by_name(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

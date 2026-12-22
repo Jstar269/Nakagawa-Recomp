@@ -7339,11 +7339,14 @@ class CodeqlJavaLegTests(unittest.TestCase):
         return step
 
     def _run(self, copy: Sequence[str], *, checkout: Sequence[str] = CHECKOUT, untracked: Sequence[str] = (),
+             links: Sequence[tuple[str, str]] = (),
              ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         """Run the step's own script where the job runs it; return what it left there.
 
         The working directory is a checkout that tracks ``checkout``, holding ``copy``
-        under codeql-source/ and ``untracked`` beside it, neither known to git.
+        under codeql-source/ and ``untracked`` beside it, neither known to git. Each of
+        ``links`` is a symbolic link in the copy: its path there, and what it points to,
+        relative to the link's own folder.
         """
         bash, reason = _step_bash()
         if bash is None:
@@ -7379,6 +7382,13 @@ class CodeqlJavaLegTests(unittest.TestCase):
                 write(relative)
             for relative in copy:
                 write(f"codeql-source/{relative}")
+            for relative, target in links:
+                link = root / "codeql-source" / relative
+                link.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    link.symlink_to(target, target_is_directory=(link.parent / target).is_dir())
+                except OSError as error:  # Windows without the right to make one
+                    self.skipTest(f"this host cannot make a symbolic link: {error}")
             step = Path(temporary) / "step.sh"
             step.write_text(script, encoding="utf-8", newline="\n")
             done = subprocess.run([bash, _bash_path(step)], cwd=root, env=env, capture_output=True, text=True,
@@ -7454,6 +7464,33 @@ class CodeqlJavaLegTests(unittest.TestCase):
             ],
         )
         self.assertIn("kept 3 Java sources and Android manifests, removed 16 other files of the copy", done.stdout)
+
+    def test_symbolic_links_in_the_copy_are_never_kept(self) -> None:
+        """#5170: a symlinked Java source, Android manifest and directory are taken out of the
+        copy, though each leads to a file the step keeps. Failing-before (mutants): keeping a
+        symlinked file of either name, or never unlinking a symlinked directory."""
+        example = "android/app/src/main/java/io/example"
+        done, left = self._run(
+            [f"{example}/Main.java"],
+            links=[(f"{example}/Linked.java", "Main.java"),
+                   (f"{example}/AndroidManifest.xml", "Main.java"),
+                   ("android/app/src/main/java/io/linked", "example")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(
+            left,
+            [
+                "codeql-source/",
+                "codeql-source/android/",
+                "codeql-source/android/app/",
+                "codeql-source/android/app/src/",
+                "codeql-source/android/app/src/main/",
+                "codeql-source/android/app/src/main/java/",
+                "codeql-source/android/app/src/main/java/io/",
+                f"codeql-source/{example}/",
+                f"codeql-source/{example}/Main.java",
+            ],
+        )
+        self.assertIn("kept 1 Java sources and Android manifests, removed 2 other files of the copy", done.stdout)
 
     def test_a_copy_with_nothing_to_analyse_fails_the_leg(self) -> None:
         # The checkout's own Java sources do not count: they are not the candidate's.

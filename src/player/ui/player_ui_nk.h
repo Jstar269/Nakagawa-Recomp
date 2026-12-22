@@ -84,7 +84,7 @@ typedef enum {
 
 /* The player tier on the title page's compatibility chip (#1297): the words
    players know from other compatibility lists. NONE draws no chip, for a
-   title no one has tried. */
+   result without a tier. */
 typedef enum {
     PLAYER_UI_TIER_NONE = 0,
     PLAYER_UI_TIER_WONT_BOOT,
@@ -159,6 +159,8 @@ typedef enum {
                                            the op (PlayerUiDiscVerifyOp) */
     PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE, /* an Android game's page: Choose exported file (#4212);
                                              .title_index is the game */
+    PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE, /* an Android game's page: Replace and play
+                                                 (#4498); .title_index is the game */
     PLAYER_UI_ACTION_OPEN_SAVES,        /* the title page's Saves (#1883) */
     PLAYER_UI_ACTION_SAVES,             /* a Saves dialog control; .primary carries the
                                            op (PlayerUiSavesOp) */
@@ -346,7 +348,8 @@ typedef struct {
     const char *library_status;
     const char *library_status_detail;
     /* What to expect on this PC, in plain words, and the known issues as one
-       sentence (empty when there are none) (#1297). */
+       sentence (empty when there are none) (#1297). NULL words, no known issues and no tier:
+       nothing is known about the game, and its page has no What to expect card (#4320). */
     const char *compatibility_expect;
     const char *compatibility_known_issues;
     /* The docs/COMPATIBILITY.md category, for the developer view only: NULL
@@ -1076,6 +1079,9 @@ typedef struct {
     const char *report_message;     /* why it failed */
     /* Online and developer options */
     bool online_news;
+    /* The build can fetch the news (#5061); without it the Show news row shows only while stored
+       On, so it can be turned off, as the Discord status row does. */
+    bool news_available;
     bool online_reports;
     bool developer_mode;
     /* Online play (#1139): off by default; its own page, the consent card and the picker. */
@@ -1103,6 +1109,7 @@ typedef struct {
     const char *online_play_list_status;
     bool online_play_list_busy;           /* a download is running: Refresh waits */
     bool online_play_list_live;           /* the list was downloaded, not the shipped copy */
+    bool online_play_list_downloadable;   /* this build has a transport for it */
     /* Local play (#4085, Experimental): its switch on the Online and developer page, and its card,
        which the card page shows instead of Online play's while local_play_card is set. */
     bool local_play;
@@ -1397,8 +1404,8 @@ typedef struct {
     const char *android_inbox_state;
     const char *android_inbox_plays;
     const char *android_inbox_reason;
-    const char *android_inbox_before;
-    const char *android_inbox_steps;
+    /* What Replace and play does (#4498); the page draws that button under it. */
+    const char *android_inbox_replace;
     /* The exported file (#4212): the page offers Choose exported file beside the inbox folder
        line. While a copy runs, android_file_working is its one line ("... 42%") and the button
        is not drawn. */
@@ -1534,6 +1541,7 @@ enum {
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
     PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
     PLAYER_UI_ID_TITLE_ANDROID_FILE = 0x2025u,      /* Choose exported file (#4212) */
+    PLAYER_UI_ID_TITLE_INBOX_REPLACE = 0x2030u,     /* the inbox notice's Replace and play (#4498) */
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,
     PLAYER_UI_ID_ANDROID_BACK = 0x4483u,
@@ -1826,6 +1834,9 @@ bool player_ui_title_offer_seen(const NkUi *ui, const NkUiDrawList *list, bool w
    state, whether it has its icon slot, and whether a part was clipped (scr_title.c). */
 void player_ui_title_report_achievement_rows(const NkUiDrawList *list, size_t count,
                                              const PlayerUiAchievementRow *rows);
+/* The same, each time it changes: how far the page is scrolled, whether the game's title was
+   drawn whole, and the focused control (#5337). */
+void player_ui_title_report_scroll(const NkUi *ui, const NkUiDrawList *list);
 #endif
 PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model);
 
@@ -2238,6 +2249,8 @@ bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, floa
 const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, size_t cap);
 /* Test only: true while the nickname editor is open and showing its refusal note. */
 bool player_ui_nk_test_nickname_refused(const PlayerUiNk *player);
+/* Test only: true while touch is the active input, when no focus ring is drawn (#4629). */
+bool player_ui_nk_test_touch(const PlayerUiNk *player);
 /* What the library's find box holds while it is open, else NULL. */
 const char *player_ui_nk_test_find(const PlayerUiNk *player);
 /* What the open editor's or find box's note says of the last paste (#4542): "part",
@@ -2279,6 +2292,10 @@ bool player_ui_nk_handle_event(PlayerUiNk *player,
    bar's input chip follow it. `which` is the SDL joystick id. NULL player is a
    no-op. */
 void player_ui_nk_note_gamepad(PlayerUiNk *player, uint32_t which, bool connected);
+/* A key or pad press the player answers itself, before this UI sees it (a shortcut, or
+   Esc or B leaving a page): it ends touch input as any press does, so the focus ring shows
+   again (#4629). The system's Back keeps touch. NULL player is a no-op. */
+void player_ui_nk_note_host_press(PlayerUiNk *player, const union SDL_Event *event);
 /* The launcher window gained or lost input focus: the launcher music pauses
    while it is away. NULL player is a no-op. */
 void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused);

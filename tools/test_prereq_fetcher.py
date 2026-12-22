@@ -1905,7 +1905,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # that carries prereqs/ makes no download at all. A new egress needs a
 # maintainer decision, a "Network use" entry in docs/SETUP.md, and a line here.
 # nk_adhoc_relay_client.c (#1139) implements opt-in plain-TCP ad hoc relay play,
-# active only when the user enables Online play in Settings (off by default).
+# active only when the user enables Online play or Local play in Settings (both off by default).
 # nk_adhoc_lan_host.c (#4085) is Local play's LAN host: it listens, on the one home-network
 # address the user chose, only while Local play hosts a game (off by default), and never
 # connects out (NETWORK_LISTEN_ALLOWLIST below).
@@ -2357,7 +2357,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # switch is off.
         self.assertIn("settings->online_news = false;", pstate)
         news = main.split("static void player_news_start(", 1)[1]
-        self.assertLess(news.index("if (!app->settings.online_news ||"),
+        self.assertLess(news.index("if (!app->news_available || !app->settings.online_news ||"),
                         news.index("SDL_CreateThread(player_news_thread"))
         self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_news_thread", main)), 1)
         self.assertEqual(len(re.findall(r"\bplayer_news_native_get\b", main)), 2)
@@ -2586,10 +2586,16 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                       "    return player_ach_test_request;\n}", ui_test)
         self.assertRegex(ui_test, r"\nstatic bool player_ach_test_request\(void \*options, "
                                   r"const char \*url, const char \*allowed_hosts,")
+        # The second package_builder_native_transport() only asks whether this build can fetch
+        # the news at all (#5061): it sends nothing.
         self.assertCountEqual(uses, ["package_builder_native_transport_request",
                                      "package_builder_native_transport_request",
                                      "package_builder_native_transport_get_following",
+                                     "package_builder_native_transport",
                                      "package_builder_native_transport"])
+        self.assertIn("run->app.news_available = player_ui_test_news_transport() != NULL ||\n"
+                      "                              package_builder_native_transport() != NULL;",
+                      source)
         self.assertEqual(len(calls), 1)
         # Every request names this player in the form RetroAchievements documents, made once by
         # the bridge (achievements-selftest checks its text): product/version (system) rcheevos.
@@ -3041,6 +3047,29 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                              r"-include strings\.h\nendif\n")
         self.assertNotIn("gnu99, not c99", mk)
 
+    def test_achievements_channel_cases_not_run_are_not_a_pass(self) -> None:
+        # #4973: the guest-memory channel exists only on Windows. Elsewhere its three cases do
+        # not run, and the selftest used to print SKIP for each and then PASS, exit 0. Each now
+        # says NOT_RUN and the run ends in exit 77, which the recipe (run alone and by
+        # native-core-tests) reports as SKIP; any other failing exit stays a failure.
+        test = (REPO_ROOT / "tests" / "native" / "test_nk_achievements.c").read_text(
+            encoding="utf-8")
+        self.assertNotIn('"test_nk_achievements: SKIP', test)
+        self.assertEqual(test.count("note_no_channel(\""), 3)
+        note = test[test.index("static void note_no_channel("):]
+        self.assertIn("g_not_run++;", note[:note.index("\n}")])
+        tail = test[test.index("if (g_failures) {"):]
+        self.assertLess(tail.index("return 1;"), tail.index("if (g_not_run) {"))
+        self.assertLess(tail.index("return 77;"), tail.index('"test_nk_achievements: PASS'))
+        mk = (REPO_ROOT / "mk" / "native_ui_tests.mk").read_text(encoding="utf-8")
+        recipe = mk[mk.index("define ACHIEVEMENTS_SELFTEST_CMD"):]
+        recipe = recipe[:recipe.index("endef")]
+        self.assertIn("rc=0; $(BUILD_ROOT_RUN)/test_nk_achievements$(EXE_EXT) || rc=$$?;", recipe)
+        self.assertIn('if [ $$rc -eq 77 ]; then echo "SKIP achievements-selftest', recipe)
+        self.assertIn("elif [ $$rc -ne 0 ]; then", recipe)
+        self.assertIn("exit $$rc; fi", recipe)
+        self.assertEqual(mk.count("$(call ACHIEVEMENTS_SELFTEST_CMD)"), 2)
+
     def test_runtime_host_toast_captions_unlocks_without_retroachievements_code(self) -> None:
         runtime = REPO_ROOT / "src" / "rt"
         shipped = [path for path in runtime.rglob("*")
@@ -3250,8 +3279,13 @@ class TestNewsEgress(unittest.TestCase):
         self.assertIn("job->transport = player_news_native_get;", main)
         strings = (REPO_ROOT / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
         self.assertIn('NK_UI_EN_SETTINGS_SHOW_NEWS "Show news"', strings)
-        self.assertIn("Reads news from raw.githubusercontent.com "
-                      "when you open About. Nothing about you is sent.", strings)
+        # The host the opt-in contacts is named in the switch's consent text, its details line
+        # (docs/SETUP.md, Adding an opt-in host or feature).
+        self.assertIn('NK_UI_EN_SETTINGS_SHOW_NEWS_DETAILS "Reads the news from raw.githubusercontent.com."\n',
+                      strings)
+        settings = (REPO_ROOT / "src/player/ui/scr_settings.c").read_text(encoding="utf-8")
+        self.assertIn('NK_UI_STR(SETTINGS_SHOW_NEWS_SENTENCE) "\\n" NK_UI_STR(SETTINGS_SHOW_NEWS_DETAILS)',
+                      settings)
 
     def test_news_uses_only_the_documented_get(self) -> None:
         header = (REPO_ROOT / "src/player/news.h").read_text(encoding="utf-8")

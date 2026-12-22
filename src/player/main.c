@@ -67,7 +67,7 @@ static void player_achievements_end_frames(PlayerRun *run);
 static void player_achievements_release_channel(PlayerRun *run);
 static void player_cheat_db_close(PlayerApp *app);
 
-static const char k_invalid_disc_message[] = "This file isn't a PSP disc image.";
+static const char k_invalid_disc_message[] = NK_UI_STR(ERROR_NOT_A_PSP_DISC);
 static const char k_ach_credential_target[] = NK_APP_COMPACT_ID "/RetroAchievements";
 /* The token's store: Windows Credential Manager, or in a UI regression build the run's own
    memory (player_ui_test_credential_*, #4760), so no test reads or writes the PC's store. */
@@ -1520,6 +1520,12 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     bool use_next_ui = player_ui_nk_view_active(next_ui, app);
     if (!app || !running || !event) return false;
     event = player_back_as_escape(app, next_ui, event, &escape);
+    /* Every key and pad press ends touch input, the ones answered below before the UI sees
+       them included, so the focus ring shows again (#4629). Keys typed into the find box or
+       the nickname editor stay theirs. */
+    if (use_next_ui && !player_ui_nk_find_open(next_ui) && !player_ui_nk_nickname_open(next_ui)) {
+        player_ui_nk_note_host_press(next_ui, event);
+    }
     /* The classic cheat code sees each press first, so its B and A are not also a Back, a
        Quit or a Select (launcher_secret.h); a control waiting for its binding keeps them. */
     if (use_next_ui && !(app->active_view == VIEW_CONTROLLER_SETTINGS &&
@@ -1652,6 +1658,11 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             src.type = NK_BINDING_HOST_TRIGGER;
             src.index = event->gaxis.axis;
             input_settings_feed_capture_source(&app->input_settings, src);
+        }
+        /* The right stick is no binding here. The UI still hears it let go, or the page would
+           scroll on after the capture. */
+        if (use_next_ui && event->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTY) {
+            return player_ui_nk_handle_event(next_ui, event);
         }
         return true;
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
@@ -2238,13 +2249,19 @@ static int SDLCALL player_news_thread(void *context) {
 }
 
 static void player_news_failed(PlayerApp *app, NkNewsStatus status) {
+    /* A failed Refresh shows no older headlines under its error line (#5061). */
+    memset(&app->news_feed, 0, sizeof(app->news_feed));
     app->news_state = NK_NEWS_FAILED;
     SDL_strlcpy(app->news_error, NK_UI_STR(ABOUT_NEWS_FAILED), sizeof(app->news_error));
     player_dev_log_add(app, "news", "%s", nk_news_status_name(status));
 }
 
 static void player_news_start(PlayerApp *app) {
-    if (!app->settings.online_news || app->news_state != NK_NEWS_IDLE || app->news_job) return;
+    /* A build with no transport makes no request and logs no unreachable network (#5061). */
+    if (!app->news_available || !app->settings.online_news || app->news_state != NK_NEWS_IDLE ||
+        app->news_job) {
+        return;
+    }
     PlayerNewsJob *job = calloc(1, sizeof(*job));
     SDL_Thread *thread = NULL;
     if (job) {
@@ -2625,6 +2642,11 @@ static void player_online_play_list_start(PlayerApp *app, bool refresh) {
     if (!player_app_online_play_consented(&app->settings)) {
         player_online_play_load_shipped(app, "Turn Online play on to download PPSSPP's "
                                              "current list.");
+        return;
+    }
+    if (!app->online_play_list_downloadable) {
+        /* No transport: no thread, and no "Downloading" line for a download that cannot start. */
+        player_online_play_load_shipped(app, nk_adhoc_list_status_text(NK_ADHOC_LIST_UNSUPPORTED));
         return;
     }
     if (s_adhoc_list_job != NULL || (app->online_play_list_live && !refresh)) return;
@@ -3480,6 +3502,7 @@ static bool player_ui_action_names_game(const PlayerUiAction *action) {
         case PLAYER_UI_ACTION_CHECK_INPUT_AGAIN:
         case PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER:
         case PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE:
+        case PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE:
         case PLAYER_UI_ACTION_HIDE_FONT_NOTE:
             return true;
         case PLAYER_UI_ACTION_QUEUE:
@@ -3658,6 +3681,12 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     if (action->kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE) {
         /* The title page's Choose exported file (#4212): the picker opens in the next frame. */
         (void)player_app_android_file_ask(app, (int)action->title_index);
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE) {
+        /* The inbox notice's Replace and play (#4498): the launch replaces the installed
+           package only once the inbox's passes Import's check, then starts the game. */
+        (void)player_app_request_replace_and_play(app, (int)action->title_index);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER) {
@@ -6429,7 +6458,7 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
     /* The build tools' log goes to the one logs folder (#2003). */
     char log_dir[NK_MAX_PATH];
     if (!player_app_logs_dir(log_dir, sizeof(log_dir))) {
-        player_app_prereq_fail(app, "DISK_FULL",
+        player_app_prereq_fail(app, "DATA_DIR_UNAVAILABLE",
             "The app-data log folder could not be created. Free disk space or check permissions, then retry.");
         return;
     }
@@ -7995,6 +8024,8 @@ static void player_note_data_layout(PlayerApp *app) {
 static void player_run_init(PlayerRun *run) {
     memset(run, 0, sizeof(*run));
     player_app_init(&run->app);
+    run->app.news_available = player_ui_test_news_transport() != NULL ||
+                              package_builder_native_transport() != NULL;
     snprintf(run->app.player_version, sizeof(run->app.player_version), "%s", NK_PLAYER_VERSION);
     player_note_data_layout(&run->app);
     const char *executable_directory = SDL_GetBasePath();
@@ -8002,6 +8033,11 @@ static void player_run_init(PlayerRun *run) {
         player_app_discover_showcase(&run->app, executable_directory);
     }
     player_ui_test_init(&run->ui_test);
+    /* The transports the fetch would use (nk_adhoc_list_fetch). A build with neither uses the
+       shipped list, and the card and the picker say so (#4954). */
+    run->app.online_play_list_downloadable =
+        !player_ui_test_adhoc_list_no_transport() &&
+        nk_adhoc_list_downloadable(player_ui_test_adhoc_list_transport());
     run->launch_index = -1;
     run->override_w = 1280;
     run->override_h = 720;
@@ -8552,10 +8588,7 @@ static int player_load_library(PlayerRun *run) {
                         fprintf(stderr, "[PLAYER] Disc %s is not in the library after adding it.\n",
                                 app->inspecting_game.disc_id);
                         if (app->launch_headless) return 4;
-                        player_app_set_error(app, "LIBRARY_WRITE_FAILED", "Could not save to library",
-                                             "The title could not be found in the library after "
-                                             "adding it. Add the disc again from the library.",
-                                             "Back to library", VIEW_LIBRARY);
+                        player_app_set_added_title_missing_error(app);
                     } else if (app->launch_headless) {
                         /* --launch-now stands in for pressing PLAY NOW: the
                            same launch function and the same bounded wait as

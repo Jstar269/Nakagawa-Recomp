@@ -636,7 +636,8 @@ gate runs in exactly one part with the command it had in the serial job:
 
 The `routes` part builds the pinned PSPSDK `gu-cube` sample offline and runs it through a fresh
 native player profile under Xvfb and lavapipe. It checks the refused filename, package validation,
-120 accepted presents and changing cube pixels. The environment requires the test to run.
+120 accepted presents, changing cube pixels, and a scripted pause: the guest's clock stops, the
+pause menu is drawn, and the guest's frames continue after it. The environment requires the test to run.
 [Homebrew corpus](COMPATIBILITY.md#homebrew-corpus) gives the local command.
 The same part runs the profile-zero production route (`make profile-zero-e2e` with
 `NK_PROFILE_ZERO_REQUIRED=1`). Both build their own player and guest under a scratch build root,

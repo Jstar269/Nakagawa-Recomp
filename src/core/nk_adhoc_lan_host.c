@@ -314,6 +314,9 @@ struct NkLanHost {
     size_t bytes_left;
     uint32_t frames_last_pump;
     uint64_t rx_moved;    /* bytes moved inside receive buffers since start */
+#ifdef NK_LAN_HOST_TEST_HOOKS
+    uint64_t ptp_bytes_queued;
+#endif
     NkLanHostStats st;
     uint32_t logged[WHY_COUNT];
 };
@@ -500,6 +503,12 @@ static bool link_room(const Link *l, size_t n) {
 
 static size_t link_unread(const Link *l) { return l->rx_len - l->rx_off; }
 static const uint8_t *link_next(const Link *l) { return l->rx + l->rx_off; }
+
+static bool stream_input_done(const Link *l) {
+    const size_t unread = link_unread(l);
+    /* At EOF, an incomplete header or body cannot become a complete block. */
+    return unread == 0u || unread < l->rx_need;
+}
 
 /* Takes n bytes off the front: the read offset moves and nothing is copied (#5062). */
 static void link_consume(Link *l, size_t n) {
@@ -1135,6 +1144,9 @@ static void data_stream(NkLanHost *h, int di, uint64_t now) {
             return;
         }
         if (!link_queue(&peer->link, now, link_next(l), total, NULL, 0u)) return;
+#ifdef NK_LAN_HOST_TEST_HOOKS
+        h->ptp_bytes_queued += total;
+#endif
         link_consume(l, total);
     }
 }
@@ -1516,10 +1528,10 @@ void nk_lan_host_pump(NkLanHost *h) {
         const unsigned i = (first + n) % NK_LAN_HOST_MAX_DATA;
         DataConn *d = &h->data[i];
         if (d->state != DATA_FREE) data_process(h, (int)i, now);
-        /* A connection whose peer ended it, once what it sent is relayed: a stream's partner
-         * hears of it as its own end. Frames the budget left waiting are relayed first. */
+        /* End an EOF stream after relaying its complete blocks. A block waiting on the
+         * budget or its partner's queue must still be relayed. */
         if (d->state != DATA_FREE && d->link.eof && !d->link.closing && !d->link.rx_held &&
-            (d->state != DATA_STREAM || link_unread(&d->link) == 0u ||
+            (d->state != DATA_STREAM || stream_input_done(&d->link) ||
              !data_ref(h, d->partner, d->partner_serial)))
             link_mark(&d->link, WHY_PEER_CLOSED);
     }
@@ -1544,7 +1556,13 @@ void nk_lan_host_work_for_test(const NkLanHost *h, NkLanHostWorkForTest *out) {
     memset(out, 0, sizeof *out);
     if (!h) return;
     out->rx_bytes_moved = h->rx_moved;
+    out->ptp_bytes_queued = h->ptp_bytes_queued;
     out->frames_last_pump = h->frames_last_pump;
+}
+
+bool nk_lan_host_stream_input_done_for_test(size_t buffered, size_t needed) {
+    const Link l = {.rx_off = 8u, .rx_len = 8u + buffered, .rx_need = needed};
+    return stream_input_done(&l);
 }
 #endif
 
