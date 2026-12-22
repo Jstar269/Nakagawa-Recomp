@@ -8601,7 +8601,12 @@ def main() -> int:
 
     p_launch = subparsers.add_parser("launch", help="Plan launch arguments for a prepared game")
     p_launch.add_argument("game_dir", help="Path to prepared game directory (containing manifest.json)")
-    p_launch.add_argument("--profile", default="Standard", choices=["Standard", "Performance", "Benchmark", "Diagnostics"])
+    p_launch.add_argument("--profile", default="Standard",
+                          choices=["Standard", "Performance", "Benchmark", "Diagnostics"],
+                          help="The runtime's debug logging in the plan: Standard leaves SR_DEBUG "
+                               "as the environment sets it, Performance turns it off, Benchmark "
+                               "logs file operations (SR_DEBUG=0x20), Diagnostics logs every "
+                               "category (SR_DEBUG=0xFF)")
     p_launch.add_argument("--fps-cap", type=int, default=-1,
                           help="Host presentation cap (-1 uses PSP scanout pacing)")
     p_launch.add_argument("--software", action="store_true", help="Use software GE rasterizer")
