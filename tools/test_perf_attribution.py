@@ -1276,6 +1276,8 @@ class TestReleaseBaseline(_FlipFixture):
         self.assertIn("error: CAPTURE_CHANGED: ", self.job()[2])
 
     def test_the_check_reads_the_plan_and_launches_nothing(self) -> None:
+        # The player gives the loose content roots as a table: folder, mount, precedence and two more columns.
+        self.arm["env"]["SR_LOOSE_CONTENT_ROOTS"] = f"{self.root}\t\t0\t1\t0\n"
         status, out, _ = self.job(check=True)
         self.assertEqual((status, self.launches), (0, []))
         self.assertIn("nothing was launched", out)

@@ -1186,7 +1186,8 @@ def _load_arm(arm: Any, where: str, base: Path, candidate: str) -> None:
     for value in (*arm["arguments"], *arm["env"].values()):
         named = value.replace("{package}", str(package))
         # A list of folders or a place inside the run's own folder cannot be checked here.
-        if Path(named).is_absolute() and "{run}" not in named and ";" not in named and not Path(named).exists():
+        listed = any(mark in named for mark in (";", "\t", "{run}"))
+        if Path(named).is_absolute() and not listed and not Path(named).exists():
             raise PerfAttributionError(f"{where}: {value} does not exist", "PLAN_INVALID")
     pad = base / arm["pad"]
     seed = base / arm["seed"] if "seed" in arm else None
