@@ -510,6 +510,12 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_INVALIDATE_PACKAGE_CACHE;
         return 1;
     }
+    if (strcmp(token, "CARD_BUILD=pc") == 0 || strcmp(token, "CARD_BUILD=android") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_CARD_BUILD;
+        event->user.windowID = strcmp(token, "CARD_BUILD=android") == 0;
+        return 1;
+    }
     if (strcmp(token, "START_OTHER_PACKAGE_BUILD") == 0 ||
         strcmp(token, "END_OTHER_PACKAGE_BUILD") == 0) {
         event->type = SDL_EVENT_USER;
@@ -1101,7 +1107,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "developer_mode=%d online_play=%d online_play_server=%s "
            "dev_log_lines=%zu next_primary=%d next_primary_label=%s next_detail=%s "
            "next_preflight=%s next_preflight_code=%s next_preflight_detail=%s "
-           "next_preflight_action=%s next_build_built=%d "
+           "next_preflight_action=%s next_build_built=%d next_build_checking=%d next_build_details=%d "
            "next_at_root=%d next_route=%d "
            "error_title=%s error_badge=%s error_retry=%s error_copied=%d "
            "next_package=%d next_expect=%s launch_pending=%d next_focus=%u "
@@ -1178,6 +1184,10 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            next_preflight_action,
            app->active_view == VIEW_BUILDING_PACKAGE && g_ui_test_next_ui != NULL
                ? player_ui_nk_test_build_built(g_ui_test_next_ui) : -1,
+           app->active_view == VIEW_BUILDING_PACKAGE && g_ui_test_next_ui != NULL
+               ? player_ui_nk_test_build_checking(g_ui_test_next_ui) : -1,
+           app->active_view == VIEW_BUILDING_PACKAGE && g_ui_test_next_ui != NULL
+               ? player_ui_nk_test_build_details(g_ui_test_next_ui) : -1,
            g_ui_test_next_ui != NULL ? (player_ui_nk_at_library_root(g_ui_test_next_ui) ? 1 : 0) : -1,
            g_ui_test_next_ui != NULL ? player_ui_nk_test_route(g_ui_test_next_ui) : -1,
            error_title, error_badge, error_retry,
@@ -2245,6 +2255,21 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_MODAL_EXPOSE) {
             player_ui_test_push_modal_expose(window);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_CARD_BUILD) {
+            /* A new running build on its card, for this PC or for Android (whose card "Back
+               to build" opens). Only the session is supplied, with one line of output. */
+            static const char line[] = "{\"stage\":\"compile\",\"status\":\"START\","
+                                       "\"message\":\"Compiling the translated code\"}";
+            PackageProgressEvent step;
+            package_builder_init_session(&app->build_session, "TEST80002", "Synthetic next build");
+            if (scripted_event.user.windowID != 0)
+                SDL_strlcpy(app->build_session.android_apk_path, "nakagawa.apk",
+                            sizeof(app->build_session.android_apk_path));
+            app->build_session.is_building = true;
+            if (package_builder_parse_progress_line(line, sizeof(line) - 1u, &step))
+                package_builder_apply_event(&app->build_session, &step);
+            player_app_set_view(app, VIEW_BUILDING_PACKAGE);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD) {
             /* A background build leaves the ready Authentic title on screen.

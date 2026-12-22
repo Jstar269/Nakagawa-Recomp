@@ -11203,6 +11203,13 @@ bool player_app_build_check_outstanding(const PlayerApp *app) {
     return player_app_build_check_card(app) >= 0;
 }
 
+bool player_app_build_being_checked(const PlayerApp *app) {
+    if (!app || player_app_build_session_is_android_export(app)) return false;
+    const PackageBuildSession *build = &app->build_session;
+    return build->is_complete && !build->is_failed && !build->is_cancelled &&
+           (build->is_building || player_app_build_check_outstanding(app));
+}
+
 void player_app_build_check_reported(PlayerApp *app) {
     if (app) app->build_check_outstanding_generation = 0;
 }
