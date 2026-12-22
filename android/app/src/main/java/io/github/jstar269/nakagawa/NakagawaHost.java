@@ -5,14 +5,20 @@ package io.github.jstar269.nakagawa;
 
 import android.app.Activity;
 import android.content.Context;
-import android.hardware.Sensor;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.res.AssetManager;
+import android.content.res.Resources;
+import android.hardware.Sensor;
 import android.os.Build;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
 import android.view.DisplayCutout;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
@@ -28,6 +34,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -137,6 +145,97 @@ final class NakagawaHost {
                 requestFocus();
             }
         }
+    }
+
+    /** The smallest width from which Android calls a screen large: a tablet, or a foldable's inside. */
+    private static final int LARGE_SCREEN_DP = 600;
+
+    /** What {@link #handheldLandscape} decided for this process, or null before the first question. */
+    private static Integer sHandheldLandscape;
+
+    /**
+     * The one landscape a handheld with its own buttons is held in, or SCREEN_ORIENTATION_UNSPECIFIED
+     * to keep turning with the sensor (#5470). The buttons do not turn with the picture, so on such a
+     * device the reversed landscape is never the right one, yet its rotation sensor can report it:
+     * a Retroid Pocket Duo lying almost flat does. Four facts must agree, and any doubt keeps the
+     * sensor:
+     *
+     * <ul>
+     * <li>{@code homes}, the orientations the system's own home screens declare. Each must be a
+     * landscape and one must be fixed, which is then the answer, so the player is the same way up
+     * as the home screen. Rules out phones, tablets and foldables, whose home screen turns or is
+     * upright, with or without a controller.
+     * <li>{@code gamepad}, a gamepad with a stick at the start. Rules out a screen with a landscape
+     * home and no buttons, such as a headset's panel. It decides nothing alone: a clip-on or
+     * Bluetooth pad is one too, and Android calls the Retroid's own pad external.
+     * <li>{@code telephony}. Rules out any phone whose maker fixed its home screen to landscape.
+     * <li>{@code smallestWidthDp}, the main screen's shorter side. Rules out, from Android's own
+     * large-screen line on, a tablet whose maker did the same, with a controller connected at the
+     * start: everything else about it reads as a handheld.
+     * </ul>
+     */
+    static int handheldLandscape(int[] homes, boolean gamepad, boolean telephony, int smallestWidthDp) {
+        int fixed = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+        if (!gamepad || telephony || smallestWidthDp >= LARGE_SCREEN_DP) return fixed;
+        for (int home : homes) {
+            switch (home) {
+                case ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE:
+                case ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE:
+                    // Two home screens fixed to opposite landscapes say nothing.
+                    if (fixed != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED && fixed != home) {
+                        return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+                    }
+                    fixed = home;
+                    break;
+                case ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE:
+                case ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE:
+                    break;
+                default:
+                    return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+            }
+        }
+        return fixed;
+    }
+
+    /**
+     * Asks for the handheld's own landscape and returns true, or returns false where the activity
+     * keeps the orientation it asks for today. Decided once in each process, so a controller
+     * connected or removed later never turns the screen. Each activity calls it before SDL starts
+     * and again in place of SDL's own request, which would let the sensor turn the window.
+     */
+    static synchronized boolean holdHandheldLandscape(Activity activity) {
+        if (sHandheldLandscape == null) {
+            PackageManager packages = activity.getPackageManager();
+            sHandheldLandscape = handheldLandscape(systemHomes(packages), hasGamepad(),
+                    packages.hasSystemFeature(PackageManager.FEATURE_TELEPHONY),
+                    Resources.getSystem().getConfiguration().smallestScreenWidthDp);
+            Log.i(TAG, "HANDHELD_LANDSCAPE " + sHandheldLandscape);
+        }
+        if (sHandheldLandscape == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) return false;
+        activity.setRequestedOrientation(sHandheldLandscape);
+        return true;
+    }
+
+    /**
+     * What the home screens that came with the system declare. The manifest's queries element lets
+     * the app see them. A negative priority is Android's stand-in shown while the device starts.
+     */
+    private static int[] systemHomes(PackageManager packages) {
+        List<Integer> homes = new ArrayList<>();
+        Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+        for (ResolveInfo found : packages.queryIntentActivities(home, PackageManager.MATCH_SYSTEM_ONLY)) {
+            if (found.priority >= 0) homes.add(found.activityInfo.screenOrientation);
+        }
+        return homes.stream().mapToInt(Integer::intValue).toArray();
+    }
+
+    private static boolean hasGamepad() {
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice device = InputDevice.getDevice(id);
+            if (device != null && device.supportsSource(InputDevice.SOURCE_GAMEPAD)
+                    && device.supportsSource(InputDevice.SOURCE_JOYSTICK)) return true;
+        }
+        return false;
     }
 
     /**
